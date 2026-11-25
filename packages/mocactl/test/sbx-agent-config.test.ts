@@ -305,6 +305,13 @@ describe('agent configuration (SBX0 §6.3)', () => {
         join(d, '.pi/settings.json'),
         JSON.stringify({ defaultTools: ['-bash'] }) + '\n',
       );
+      const e = conflictOf(() => writeAgentConfig(d));
+      expect(e.key).toBe('defaultTools');
+      // No entry names the tools left on, so the fix says what to add, not what to remove.
+      expect(e.message).toContain("applies to pi's defaults; add -read, -edit, -write");
+      expect(e.message).not.toContain('remove the entries');
+      // And `[]`, which pi merges into the global selection like any modifiers-only list.
+      writeFileSync(join(d, '.pi/settings.json'), JSON.stringify({ defaultTools: [] }) + '\n');
       expect(conflictOf(() => writeAgentConfig(d)).key).toBe('defaultTools');
     });
 
@@ -325,9 +332,14 @@ describe('agent configuration (SBX0 §6.3)', () => {
       // Absent: pi's own defaults, four of the eight built-ins.
       expect(piLocalToolsOn(undefined)).toEqual(['read', 'bash', 'edit', 'write']);
       expect(piLocalToolsOn({})).toEqual(['read', 'bash', 'edit', 'write']);
-      // An empty list selects nothing; a plain-name list replaces the defaults; modifiers apply
-      // in order to either; non-strings are ignored, as pi ignores them.
-      expect(piLocalToolsOn({ defaultTools: [] })).toEqual([]);
+      // An empty list is modifiers-only, vacuously: it inherits, so it counts as the defaults.
+      expect(piLocalToolsOn({ defaultTools: [] })).toEqual(['read', 'bash', 'edit', 'write']);
+      // A list of only non-strings replaces the global one and, once pi drops them, selects
+      // nothing; mixed with modifiers, the modifiers apply to the defaults.
+      expect(piLocalToolsOn({ defaultTools: [42] })).toEqual([]);
+      expect(piLocalToolsOn({ defaultTools: [42, '-bash'] })).toEqual(['read', 'edit', 'write']);
+      // A plain-name list replaces the defaults; modifiers apply in order to either; non-strings
+      // are ignored, as pi ignores them.
       expect(piLocalToolsOn({ defaultTools: ['codemode'] })).toEqual([]);
       expect(piLocalToolsOn({ defaultTools: ['read', 'grep'] })).toEqual(['read', 'grep']);
       expect(piLocalToolsOn({ defaultTools: ['read', '+grep', '-read'] })).toEqual(['grep']);
@@ -336,16 +348,24 @@ describe('agent configuration (SBX0 §6.3)', () => {
       expect(piLocalToolsOn({ defaultTools: [...PI_OFF] })).toEqual([]);
     });
 
-    it('accepts the entry `pi mcp add -l` writes by hand', () => {
+    it('accepts the entry `pi mcp add -l` writes by hand, and declares its tools', () => {
       const d = dir();
       mkdirSync(join(d, '.pi'), { recursive: true });
       const byHand = {
         mcpServers: { sandbox: { command: 'mocactl', args: ['sbx', 'mcp'] } },
       };
       writeFileSync(join(d, '.pi/mcp.json'), JSON.stringify(byHand, null, 2) + '\n');
+      // Without `exposure` pi runs the server in codemode: doctor says so, up adds `direct`.
+      writeFileSync(join(d, '.pi/settings.json'), JSON.stringify({ defaultTools: [...PI_OFF] }));
+      expect(checkAgentConfig(d).join('\n')).toContain('so pi hides its tools in codemode');
       expect(() => writeAgentConfig(d)).not.toThrow();
-      expect(json(d, '.pi/mcp.json')).toEqual(byHand);
+      expect(json(d, '.pi/mcp.json')).toEqual({
+        mcpServers: { sandbox: { command: 'mocactl', args: ['sbx', 'mcp'], exposure: 'direct' } },
+      });
       expect(checkAgentConfig(d)).toEqual([]);
+      // rm takes back only what up added: the entry is the developer's again.
+      removeAgentConfig(d);
+      expect(json(d, '.pi/mcp.json')).toEqual(byHand);
     });
 
     it('doctor reports a missing server and a local tool left on, and nothing once up has run', () => {

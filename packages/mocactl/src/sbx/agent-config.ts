@@ -350,23 +350,27 @@ function isPiServer(v: unknown): boolean {
 
 /**
  * The local built-ins Pi starts with, per `defaultTools` in `.pi/settings.json`: Pi resolves the
- * project list exactly this way (plain names replace its defaults `read`, `bash`, `edit`,
- * `write`; `+name`/`-name` then add and remove in order; an absent key, and an empty list, mean
- * the defaults; non-strings it ignores). A list of only modifiers changes the selection of
+ * project list exactly this way (pi 1.5.0's settings-manager). A list of only `+name`/`-name`
+ * modifiers — the empty list among them, vacuously — is appended to the selection of
  * `~/.pi/agent/settings.json`, which this repository cannot see: for such a list the answer is
- * what pi's own defaults leave on, so a modifier that fails to name a local tool counts as on.
+ * what pi's own defaults (`read`, `bash`, `edit`, `write`) leave on, so `[]` counts as the
+ * defaults and a modifier that fails to name a local tool counts as on. Any other list replaces
+ * the global one; pi then drops its non-strings, and plain names replace the defaults, modifiers
+ * apply in order, and nothing left (`[42]`) selects nothing. An absent key means the defaults.
  */
 export function piLocalToolsOn(data: Json | undefined): string[] {
   const raw = data?.defaultTools;
-  // An absent key means pi's own defaults; an empty list selects nothing (pi's rule: with no
-  // plain name the base is the defaults, unless the list is empty, when it is nothing).
   if (raw === undefined) return ['read', 'bash', 'edit', 'write'];
   const list = Array.isArray(raw) ? raw : [];
   const str = list.filter((e): e is string => typeof e === 'string');
   const mod = (e: string) => e.startsWith('+') || e.startsWith('-');
   const plain = str.filter((e) => !mod(e));
+  // With no plain name the base is the defaults: inherited for `[]` and a modifiers-only list,
+  // pi's own for one mixed with non-strings. Only a list of nothing but non-strings selects nothing.
   const selected = new Set(
-    plain.length || str.length === 0 ? plain : ['read', 'bash', 'edit', 'write'],
+    plain.length || (str.length === 0 && list.length > 0)
+      ? plain
+      : ['read', 'bash', 'edit', 'write'],
   );
   for (const e of str.filter(mod)) {
     if (e[0] === '+') selected.add(e.slice(1));
@@ -1166,12 +1170,18 @@ export function writeAgentConfig(
   }
   // Only a key that is there can contradict ours: an absent one is what `up` is about to write.
   const piOn = piTools === undefined ? [] : piLocalToolsOn(piSettings.data);
+  const piNamed = (Array.isArray(piTools) ? piTools : []).some(
+    (e) => typeof e === 'string' && !e.startsWith('+') && !e.startsWith('-'),
+  );
   if (piOn.length) {
     throw new ConfigConflict(
       piSettings.rel,
       'defaultTools',
       `selects pi's local built-in tools (${piOn.join(', ')}), which would act on this machine`,
-      'remove the entries naming them',
+      piNamed
+        ? 'remove the entries naming them'
+        : `the list applies to pi's defaults; add ${piOn.map((t) => `-${t}`).join(', ')} (or delete ` +
+            'the key, and mocactl sbx up writes -name modifiers for every local tool)',
     );
   }
 
@@ -1253,6 +1263,11 @@ export function writeAgentConfig(
   if (bobHave === undefined) setKey(bob, ['mcpServers', SERVER], { ...BOB_SERVER }, recs);
   if (bobMcpHave === undefined) setKey(bobMcp, ['mcpServers', SERVER], { ...BOB_SERVER }, recs);
   if (piHave === undefined) setKey(piMcp, ['mcpServers', SERVER], { ...PI_SERVER }, recs);
+  // Ours either way, but one written by hand (`pi mcp add -l`) has pi's default exposure,
+  // `codemode`, which hides the sandbox's tools from the model: declare them.
+  else if (at(piHave, ['exposure']) === undefined) {
+    setKey(piMcp, ['mcpServers', SERVER, 'exposure'], PI_SERVER.exposure, recs);
+  }
   if (at(piSettings.data, ['defaultTools']) === undefined) {
     setKey(piSettings, ['defaultTools'], [...PI_OFF], recs);
   }
@@ -1636,8 +1651,14 @@ export function checkAgentConfig(root: string, mode?: SandboxModeName): string[]
   // Pi, like Claude Code and OpenCode and unlike Bob, has a real deny: `defaultTools` names what
   // starts, so the tools not named never reach the model at all. Unconditional, also in Cortex
   // mode: Cortex wraps Claude Code, not Pi.
-  if (!isPiServer(at(piMcp, ['mcpServers', SERVER]))) {
+  const piServer = at(piMcp, ['mcpServers', SERVER]);
+  if (!isPiServer(piServer)) {
     problems.push(`Pi: ${PI_MCP} has no ${SERVER} MCP server (mocactl sbx mcp)`);
+  } else if (at(piServer, ['exposure']) !== PI_SERVER.exposure) {
+    problems.push(
+      `Pi: ${PI_MCP} ${SERVER} has no exposure: ${PI_SERVER.exposure}, so pi hides its tools in ` +
+        'codemode (mocactl sbx up adds it)',
+    );
   }
   const piToolsThere = at(piSettings, ['defaultTools']);
   if (piToolsThere !== undefined && !Array.isArray(piToolsThere)) {
