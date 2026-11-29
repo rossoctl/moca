@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""test_verify_audit.py — the audit store's integrity cases, one fixture each, made from one valid stream by exactly one
+change: an edit (with and without a recomputed chain), a gap, tail truncation, a torn last line, duplicates, reordering,
+rollback, a missing segment, an unknown format, a seal that disagrees, source ids out of order, and malformed lines.
+Each must give exactly its finding, and the valid stream none. No real data.
+
+    VERIFY_PROVENANCE=<path to verify-provenance.py> python3 test_verify_audit.py
+"""
+import importlib.util
+import json
+import pathlib
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("verify_audit", HERE / "verify-audit.py")
+va = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(va)
+STREAM = "sh:cp:audit"
+
+
+def record(seq, prev, kind, body):
+    return {"schema": va.SCHEMA, "stream": STREAM, "seq": seq, "kind": kind, "prev": prev,
+            "at": f"2026-01-01T00:00:{seq:02d}Z", "subject": "exporter", "body": body}
+
+
+def stream(n=6, seal_after=3):
+    """n entries; a seal after the first `seal_after`, closing segment 1. Returns (segments, head, count)."""
+    segs, cur, prev, seq, first = [], [], None, 0, 1
+    for i in range(1, n + 1):
+        seq += 1
+        r = record(seq, prev, "entry", {"source_stream": STREAM, "source_id": f"1700000000000-{i}",
+                                        "entry": {"event": "audit", "decision": "allow", "i": i}})
+        cur.append(r)
+        prev = va.digest(r)
+        if i == seal_after:
+            seq += 1
+            s = record(seq, prev, "seal", {"count": seq - first, "first_seq": first, "last_seq": seq - 1, "head": prev,
+                                           "last_source_id": f"1700000000000-{i}"})
+            cur.append(s)
+            prev = va.digest(s)
+            segs.append(cur)
+            cur, first = [], seq + 1
+    segs.append(cur)
+    return segs, prev, seq
+
+
+def rechain(records):
+    """The records with seq and prev recomputed from the first, as an attacker who rewrites the chain would."""
+    prev, out = None, []
+    for i, r in enumerate(records, 1):
+        r = dict(r, seq=i, prev=prev)
+        if r["kind"] == "seal":
+            r["body"] = dict(r["body"], head=prev, last_seq=i - 1)
+        out.append(r)
+        prev = va.digest(r)
+    return out, prev
+
+
+def write(segs, raw=None):
+    d = pathlib.Path(tempfile.mkdtemp())
+    for k, seg in enumerate(segs, 1):
+        text = raw[k - 1] if raw and raw[k - 1] is not None else "".join(va.canonical(r) + "\n" for r in seg)
+        (d / f"segment-{k:04d}.ndjson").write_text(text)
+    return d
+
+
+def cases_of(found):
+    return sorted((x["case"], x["class"]) for x in found)
+
+
+class Cases(unittest.TestCase):
+    def setUp(self):
+        self.segs, self.head, self.count = stream()
+        self.anchor = {STREAM: (self.head, self.count)}
+
+    def check(self, segs, expect, raw=None, heads=None):
+        found = va.verify([write(segs, raw)], self.anchor if heads is None else heads)
+        self.assertEqual(cases_of(found), sorted(expect), found)
+
+    def test_valid_stream_has_no_finding(self):
+        self.check(self.segs, [])
+
+    def test_01_edited_record(self):
+        segs = json.loads(json.dumps(self.segs))
+        segs[0][1]["body"]["entry"]["decision"] = "deny"            # the next record's prev no longer matches
+        self.check(segs, [("edited record", "serious")])
+
+    def test_02_edit_with_chain_recomputed(self):
+        flat = [r for s in self.segs for r in s]
+        flat[1] = json.loads(json.dumps(flat[1]))
+        flat[1]["body"]["entry"]["decision"] = "deny"
+        rechained, _ = rechain(flat)
+        self.check([rechained], [("rollback or edit behind a recomputed chain", "serious")])
+
+    def test_03_gap(self):
+        segs = json.loads(json.dumps(self.segs))
+        del segs[1][1]
+        self.check(segs, [("gap", "serious")])
+
+    def test_04_tail_truncation(self):
+        segs = json.loads(json.dumps(self.segs))
+        segs[1] = segs[1][:-1]
+        self.check(segs, [("tail truncation", "serious")])
+
+    def test_05_torn_last_line(self):
+        raw = [None, "".join(va.canonical(r) + "\n" for r in self.segs[1][:-1]) + va.canonical(self.segs[1][-1])[:20]]
+        self.check(self.segs, [("torn last line", "benign"), ("tail truncation", "serious")], raw=raw)
+        # without the anchor, only the torn line shows
+        self.check(self.segs, [("torn last line", "benign")], raw=raw, heads={})
+
+    def test_06_duplicate_same_content(self):
+        segs = json.loads(json.dumps(self.segs))
+        last = segs[1][-1]
+        dup = dict(last, seq=last["seq"] + 1, prev=va.digest(last))
+        segs[1].append(dup)
+        self.check(segs, [("duplicate, same content", "benign")], heads={STREAM: (va.digest(dup), dup["seq"])})
+
+    def test_07_duplicate_different_content(self):
+        segs = json.loads(json.dumps(self.segs))
+        last = segs[1][-1]
+        dup = json.loads(json.dumps(dict(last, seq=last["seq"] + 1, prev=va.digest(last))))
+        dup["body"]["entry"]["decision"] = "deny"
+        segs[1].append(dup)
+        self.check(segs, [("duplicate, different content", "serious")], heads={STREAM: (va.digest(dup), dup["seq"])})
+
+    def test_08_reordering(self):
+        segs = json.loads(json.dumps(self.segs))
+        segs[1][0], segs[1][1] = segs[1][1], segs[1][0]
+        found = va.verify([write(segs)], self.anchor)
+        self.assertIn(("gap", "serious"), cases_of(found))          # seq jumps forward, then back
+        self.assertIn(("reordering", "serious"), cases_of(found))
+
+    def test_09_rollback(self):
+        segs, _, _ = stream(n=4)                                    # an older, consistent copy of the store
+        self.check(segs, [("tail truncation", "serious")])
+
+    def test_10_missing_segment(self):
+        segs = json.loads(json.dumps(self.segs))
+        self.check([segs[1]], [("gap", "serious")], heads={})        # segment 2 starts past seq 1
+
+    def test_14_seal_and_next_segment_disagree(self):
+        segs = json.loads(json.dumps(self.segs))
+        segs[0][-1]["body"]["last_source_id"] = "1700000000000-9"   # the seal says later ids were exported
+        # re-chain from the edited seal so only the id disagreement remains
+        flat, _ = rechain([r for s in segs for r in s])
+        seal_at = len(segs[0])
+        found = va.verify([write([flat[:seal_at], flat[seal_at:]])], {})
+        self.assertEqual(cases_of(found), [("seal and next segment disagree on the Redis id", "serious")])
+
+    def test_12_unknown_format(self):
+        segs = json.loads(json.dumps(self.segs))
+        segs[0][0]["schema"] = "moca-audit-record/9"
+        found = va.verify([write(segs)], {})
+        self.assertEqual(found[0]["class"], "stop")
+
+    def test_seal_disagreeing(self):
+        segs = json.loads(json.dumps(self.segs))
+        segs[0][-1]["body"]["first_seq"] = 2
+        found = va.verify([write(segs)], {})
+        self.assertIn(("seal disagrees with its segment", "serious"), cases_of(found))
+
+    def test_malformed_lines_are_findings_not_crashes(self):
+        # each is one line in place of the first record; the verifier reports it and checks the rest
+        good = "".join(va.canonical(r) + "\n" for r in self.segs[0][1:])
+        first = self.segs[0][0]
+        lines = {
+            "a float": va.canonical(dict(first, seq=1)).replace('"seq":1', '"seq":1.5'),
+            "NaN": va.canonical(first).replace('"i":1', '"i":NaN'),
+            "an unsafe integer": va.canonical(first).replace('"i":1', '"i":9007199254740993'),
+            "a non-ASCII key": va.canonical(first).replace('"i":1', '"\u00e9":1'),
+            "a lone surrogate": va.canonical(first).replace('"allow"', '"\\ud800"'),
+            "a JSON array": "[1]",
+            "a JSON number": "5",
+            "no seq": va.canonical({k: v for k, v in first.items() if k != "seq"}),
+            "a string seq": va.canonical(dict(first, seq="1")),
+            "no subject": va.canonical({k: v for k, v in first.items() if k != "subject"}),
+            "an entry's source_id an object": va.canonical(dict(first, body=dict(first["body"], source_id={"x": 1}))),
+            "an entry's source_id a list": va.canonical(dict(first, body=dict(first["body"], source_id=[1]))),
+            "an entry's source_id not a Redis id": va.canonical(dict(first, body=dict(first["body"], source_id="x"))),
+            "an entry's source_id in non-ASCII digits": va.canonical(dict(first, body=dict(first["body"],
+                                                                                         source_id="\u0661-\u0660"))),
+            "an entry without its entry": va.canonical(dict(first, body={k: v for k, v in first["body"].items()
+                                                                          if k != "entry"})),
+        }
+        for why, line in lines.items():
+            found = va.verify([write(self.segs, [line + "\n" + good, None])], {})
+            kinds = cases_of(found)
+            self.assertIn(("malformed record", "serious"), kinds, why)
+        d = write(self.segs)
+        seg = d / "segment-0001.ndjson"
+        seg.write_bytes(b"\xff\xfe not utf-8\n" + seg.read_bytes())
+        self.assertIn(("malformed record", "serious"), cases_of(va.verify([d], {})))
+
+    def test_malformed_seal_bodies_are_findings(self):
+        seal = self.segs[0][-1]
+        for why, body in {"last_source_id an object": dict(seal["body"], last_source_id={"x": 1}),
+                          "a bool count": dict(seal["body"], count=True),
+                          "head not a digest": dict(seal["body"], head="x"),
+                          "body null": None}.items():
+            segs = json.loads(json.dumps(self.segs))
+            segs[0][-1] = dict(seal, body=body)
+            self.assertIn(("malformed record", "serious"), cases_of(va.verify([write(segs)], {})), why)
+
+    def test_source_ids_out_of_order(self):
+        segs = json.loads(json.dumps(self.segs))
+        a, b = segs[1][0], segs[1][1]
+        a["body"]["source_id"], b["body"]["source_id"] = b["body"]["source_id"], a["body"]["source_id"]
+        flat, head = rechain([r for s in segs for r in s])
+        cut = len(segs[0])
+        self.assertEqual(cases_of(va.verify([write([flat[:cut], flat[cut:]])], {})),
+                         [("source ids out of order", "serious")])
+
+    def test_head_option_is_checked(self):
+        for bad in ("s=sha256:ab@x", "s=sha256:ab", "s=" + "sha256:" + "0" * 64 + "@x", "=sha256:" + "0" * 64):
+            with self.assertRaises(SystemExit) as e:
+                va.main(["/nonexistent", "--head", bad])
+            self.assertEqual(e.exception.code, 2, bad)
+
+    def test_segments_sort_as_numbers(self):
+        d = write(self.segs)
+        (d / "segment-0001.ndjson").rename(d / "segment-9999.ndjson")
+        (d / "segment-0002.ndjson").rename(d / "segment-10000.ndjson")
+        self.assertEqual(cases_of(va.verify([d], self.anchor)), [])
+
+    def test_canonical_form_required(self):
+        raw = [json.dumps(self.segs[0][0]) + "\n" + "".join(va.canonical(r) + "\n" for r in self.segs[0][1:]), None]
+        found = va.verify([write(self.segs, raw)], self.anchor)
+        self.assertEqual(cases_of(found), [("edited record", "serious")])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

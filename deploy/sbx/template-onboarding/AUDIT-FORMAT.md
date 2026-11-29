@@ -1,0 +1,78 @@
+# The durable audit store's file format (proposed)
+
+The control plane's audit (the Redis stream `sh:cp:audit`) is trimmed and not chained, so it isn't durable or
+verifiable on its own. This proposes a file format to keep it in: an append-only, hash-chained segment per period on
+a persistent volume, the way the provenance store keeps its records. It comes with `verify-audit.py`, an offline
+verifier, and its tests. The exporter that writes the format follows separately. Nothing here writes these files
+yet.
+
+## Records
+
+One record per line of a segment file, each line exactly the record's canonical JSON, with a newline. The chain is
+built the way the provenance store builds its chain. Canonical JSON means provenance.ts's `canonicalJson`: keys
+sorted, no whitespace, safe integers only, no lone surrogates. The record shape is the audit store's own: like a
+provenance record, it has a `subject`, but its kinds and body differ.
+
+```json
+{"at":"2026-11-22T04:14:00Z","body":{"entry":{…},"source_id":"1732245286000-0","source_stream":"sh:cp:audit"},"kind":"entry","prev":"sha256:…","schema":"moca-audit-record/1","seq":2025,"stream":"sh:cp:audit","subject":"exporter"}
+```
+
+| Field     | Meaning                                                                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema`  | `moca-audit-record/1`; a verifier that doesn't know it stops, and never reports "verified"                                                              |
+| `stream`  | the source stream, e.g. `sh:cp:audit`                                                                                                                   |
+| `seq`     | 1 for the stream's first record, then +1 with no gaps, across segments                                                                                  |
+| `kind`    | `entry` or `seal`                                                                                                                                       |
+| `prev`    | the previous record's digest, or null for seq 1                                                                                                         |
+| `at`      | RFC 3339, UTC, whole seconds: when the exporter wrote it                                                                                                |
+| `subject` | who wrote it: `exporter` (or `exporter:<id>` when more than one runs)                                                                                   |
+| `body`    | for `entry`: `{source_stream, source_id, entry}`, the Redis entry as read, and its id. For `seal`: `{count, first_seq, last_seq, head, last_source_id}` |
+
+A record's **digest** is `sha256:` plus the sha256 of its canonical JSON. `prev` is inside the hashed bytes, so the
+digest is the chain hash, as in the provenance store.
+
+## Segments and seals
+
+- A segment is one file, `segment-<N>.ndjson`, appended to (O_APPEND) until it's closed. `<N>` counts from 1 and is
+  compared as a number (`segment-10000` follows `segment-9999`), so zero padding is optional.
+- A `seal` record closes it. Its `head` is the digest of the record before it, `first_seq` and `last_seq` give the
+  segment's range, `count` is its entries, and `last_source_id` is the last exported Redis id.
+- The next segment's first record has the seal's own digest as `prev`. The chain runs on across segments.
+- Within a stream, source ids only grow: one exporter reads one Redis stream in order. An id lower than one before it
+  is a serious finding ("source ids out of order"); the same id again is a duplicate.
+- The exporter resumes from the last seal's `last_source_id` (with no gap and no duplicate), and trims Redis only up to
+  an id that has been exported and verified.
+
+## Anchors
+
+The chain alone can't show a truncated end or a rolled-back store. Only a copy of the head kept elsewhere can:
+
+- the seals, for every closed segment;
+- the exporter's own state (head digest and seq);
+- an off-cluster copy of the latest head, taken with each backup.
+
+`verify-audit.py --head STREAM=sha256:HEX@COUNT` checks against such a copy, as `verify-provenance.py --head` does.
+
+## Content rules
+
+The audit is content-free by design, and it stays so: no tokens, keys or secrets, no command text. Ids, codes,
+decisions and times only. A scan before any copy leaves the cluster, as for the provenance copies.
+
+## What the verifier reports
+
+Each finding has its file, line, seq, case and class. A line that can't be checked is a serious `malformed
+record` finding, and the rest are still checked:
+
+- not UTF-8, not JSON, or not an object;
+- a missing or ill-typed field;
+- a value canonical JSON refuses (a float, NaN, an unsafe integer, a non-ASCII key, a lone surrogate).
+
+An edit shows at the record after it, as "the record before this one was changed, or the chain is broken here". An
+edit of the last record shows only against an anchor.
+
+## The verifier and its cases
+
+See `verify-audit.py`. `test_verify_audit.py` makes one fixture per case from one valid stream
+by exactly one change. Each must give exactly its finding, and the valid stream none. Run it with
+`VERIFY_PROVENANCE=<verify-provenance.py>` until both files sit side by side, as the placement intends. It then shares
+`canonical()` with the provenance verifier, and a test like provenance.test.ts keeps the two from drifting.

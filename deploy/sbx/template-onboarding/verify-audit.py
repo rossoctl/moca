@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Verify the durable audit store's segments offline: the chain, the seals, and an anchor kept elsewhere.
+
+    python3 verify-audit.py SEGMENT_OR_DIR ... [--head STREAM=sha256:HEX[@COUNT] ...] [--json]
+
+A segment is a file of canonical-JSON lines, one record per line (schema moca-audit-record/1). Each line is
+{schema, stream, seq, kind, prev, at, subject, body}: `seq` counts from 1 per stream with no gaps, `prev` is the previous
+record's digest (null for seq 1), and a record's digest is the sha256 of its canonical JSON, prev included, so the
+digest is the chain hash. This is the provenance store's chain (provenance.ts, verify-provenance.py), so the
+canonical form is imported from verify-provenance.py, beside this file, and the two can't drift.
+
+`kind` is `entry` (body: {source_stream, source_id, entry}) or `seal` (body: {count, first_seq, last_seq, head,
+last_source_id}). A seal closes a segment: its `head` is the digest of the record before it, and the next segment
+starts with the record whose prev is the seal's own digest.
+
+The chain alone shows an edit, a gap, a reordering and a duplicate. It can't show a truncated end or a rolled-back
+file: only an anchor outside the file can, a seal or a head kept elsewhere (--head, as verify-provenance.py's). Each
+finding is printed with its file, line, seq and class (serious or benign). Benign findings are a torn last line
+(a crash mid-write; reported, never repaired) and a duplicate whose content is identical (an at-least-once replay).
+
+Not in this file's reach: a source gap (Redis trimmed before an entry was exported) needs the exporter's state and
+the records of each Redis trim, and an orphan record exists only in the provenance store's layout.
+
+Exit: 0 verified (benign findings allowed); 1 a serious finding; 2 usage, an unreadable file or an unknown format.
+Standard library only; no cluster, no network.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import sys
+
+SCHEMA = "moca-audit-record/1"
+KINDS = {"entry", "seal"}
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def _canonical():
+    """verify-provenance.py's canonical(), beside this file, or where VERIFY_PROVENANCE points (a checkout elsewhere)."""
+    for p in (HERE / "verify-provenance.py", pathlib.Path(os.environ.get("VERIFY_PROVENANCE", "/nonexistent"))):
+        if p.is_file():
+            spec = importlib.util.spec_from_file_location("verify_provenance", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.canonical
+    sys.exit("verify-audit.py needs verify-provenance.py beside it (or VERIFY_PROVENANCE=<path>) for canonical JSON")
+
+
+canonical = _canonical()
+
+
+def digest(record):
+    return "sha256:" + hashlib.sha256(canonical(record).encode("utf-8")).hexdigest()
+
+
+def shape_error(r):
+    """Why a parsed line isn't a record this verifier can check, or None: the shape and types, before any chain check."""
+    if not isinstance(r, dict):
+        return f"a JSON {type(r).__name__}, not an object"
+    if not isinstance(r.get("stream"), str) or not r["stream"]:
+        return "no stream"
+    if not isinstance(r.get("seq"), int) or isinstance(r.get("seq"), bool) or r["seq"] < 1:
+        return "seq is not an integer of 1 or more"
+    if "prev" not in r or not (r["prev"] is None or isinstance(r["prev"], str)):
+        return "prev is not a digest or null"
+    if not isinstance(r.get("subject"), str) or not r["subject"]:
+        return "no subject"
+    b = r.get("body")
+    if not isinstance(b, dict):
+        return "body is not an object"
+    is_int = lambda v, low: isinstance(v, int) and not isinstance(v, bool) and v >= low
+    if r.get("kind") == "entry":
+        if not isinstance(b.get("source_stream"), str) or not b["source_stream"]:
+            return "entry body: no source_stream"
+        if not isinstance(b.get("source_id"), str) or not REDIS_ID.match(b["source_id"]):
+            return "entry body: source_id is not a Redis stream id (<ms>-<seq>)"
+        if not isinstance(b.get("entry"), dict):
+            return "entry body: entry is not an object"
+    if r.get("kind") == "seal":
+        if not (is_int(b.get("count"), 0) and is_int(b.get("first_seq"), 1) and is_int(b.get("last_seq"), 0)):
+            return "seal body: count, first_seq or last_seq is not an integer in range"
+        if not (b.get("head") is None or (isinstance(b["head"], str) and DIGEST.match(b["head"]))):
+            return "seal body: head is not a sha256 digest or null"
+        if not isinstance(b.get("last_source_id"), str) or not REDIS_ID.match(b["last_source_id"]):
+            return "seal body: last_source_id is not a Redis stream id (<ms>-<seq>)"
+    return None
+
+
+REDIS_ID = re.compile(r"^[0-9]+-[0-9]+$")        # ASCII digits only: Python's \d matches any Unicode digit
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def redis_id(sid):
+    """A Redis stream id (`<ms>-<seq>`, already checked by shape_error) as a comparable pair."""
+    ms, _, n = sid.partition("-")
+    return int(ms), int(n)
+
+
+SEGMENT = re.compile(r"^segment-([0-9]+)\.ndjson$")
+
+
+def segment_order(f):
+    """A segment's number, compared as a number, so segment-10000 follows segment-9999; others after, by name."""
+    m = SEGMENT.match(f.name)
+    return (0, int(m.group(1)), f.name) if m else (1, 0, f.name)
+
+
+def read(paths):
+    """Every line of every segment, in segment order: (file, line number, text or None if not UTF-8, has newline)."""
+    files = []
+    for p in map(pathlib.Path, paths):
+        files += sorted(p.glob("*.ndjson"), key=segment_order) if p.is_dir() else [p]
+    for f in files:
+        lines = f.read_bytes().split(b"\n")
+        for n, raw in enumerate(lines, 1):
+            last = n == len(lines)
+            if last and raw == b"":
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            yield f, n, text, not last
+
+
+def verify(paths, heads=None):
+    """The findings: [{file, line, seq, case, class, detail}]. heads: {stream: (digest, count or None)}."""
+    found = []
+    add = lambda f, n, seq, case, cls, detail: found.append(
+        {"file": str(f), "line": n, "seq": seq, "case": case, "class": cls, "detail": detail})
+    state = {}            # stream -> {prev digest, seq, ids {source_id: digest}, open segment first seq}
+    rows = list(read(paths))
+    for i, (f, n, text, newline) in enumerate(rows):
+        if text is None:
+            add(f, n, None, "malformed record", "serious", "the line isn't UTF-8")
+            continue
+        try:
+            r = json.loads(text)               # NaN and Infinity parse as floats, which canonical() refuses
+        except ValueError:
+            # torn: the file's last line, cut before its newline (a crash mid-write). Anything else that doesn't
+            # parse is serious, a final line that ends with a newline included
+            torn = not newline and (i == len(rows) - 1 or rows[i + 1][0] != f)
+            add(f, n, None, "torn last line" if torn else "malformed record",
+                "benign" if torn else "serious", "the line doesn't parse")
+            continue
+        if not newline and (i == len(rows) - 1 or rows[i + 1][0] != f):
+            add(f, n, r.get("seq"), "torn last line", "benign", "the last record has no newline")
+        bad = shape_error(r)
+        if bad:
+            add(f, n, r.get("seq") if isinstance(r, dict) else None, "malformed record", "serious", bad)
+            continue
+        try:
+            d = digest(r)
+            canon = canonical(r)
+        except ValueError as e:          # a float, NaN, an unsafe integer, a non-ASCII key, a lone surrogate
+            add(f, n, r.get("seq"), "malformed record", "serious", f"not canonical JSON: {e}")
+            continue
+        if r.get("schema") != SCHEMA or r.get("kind") not in KINDS:
+            add(f, n, r.get("seq"), "format or version unknown", "stop",
+                f"schema {r.get('schema')!r}, kind {r.get('kind')!r}")
+            continue
+        if canon != text:
+            add(f, n, r.get("seq"), "edited record", "serious", "the line isn't the record's canonical form")
+        st = state.setdefault(r["stream"], {"prev": None, "seq": 0, "ids": {}, "first": None, "sealed_id": None,
+                                            "last_id": None})
+        if r["kind"] == "entry":
+            sid = (r.get("body") or {}).get("source_id")
+            if sid in st["ids"]:
+                same = st["ids"][sid] == digest(dict(r, seq=0, prev=None, at=None))
+                # an at-least-once replay is appended and chained like any record: report it, and let it chain
+                add(f, n, r["seq"], "duplicate, same content" if same else "duplicate, different content",
+                    "benign" if same else "serious", f"source id {sid} again")
+            elif st["last_id"] is not None and st["sealed_id"] is None and redis_id(sid) < redis_id(st["last_id"]):
+                # one exporter reads one Redis stream in order, so its ids only grow
+                add(f, n, r["seq"], "source ids out of order", "serious",
+                    f"source id {sid} comes after {st['last_id']}")
+            elif st["sealed_id"] is not None and redis_id(sid) <= redis_id(st["sealed_id"]):
+                add(f, n, r["seq"], "seal and next segment disagree on the Redis id", "serious",
+                    f"source id {sid} is not after the seal's last exported id {st['sealed_id']}")
+            st["sealed_id"] = None
+            st["ids"][sid] = digest(dict(r, seq=0, prev=None, at=None))
+            if st["last_id"] is None or redis_id(sid) > redis_id(st["last_id"]):
+                st["last_id"] = sid
+        if r["seq"] != st["seq"] + 1:
+            case = "gap" if r["seq"] > st["seq"] + 1 else "reordering"
+            add(f, n, r["seq"], case, "serious", f"expected seq {st['seq'] + 1}")
+        elif r["prev"] != st["prev"]:
+            add(f, n, r["seq"], "edited record", "serious",
+                f"the record before this one was changed, or the chain is broken here: prev {r['prev']} "
+                f"doesn't name it ({st['prev']})")
+        if st["first"] is None:
+            st["first"] = r["seq"]
+        if r["kind"] == "seal":
+            b = r.get("body") or {}
+            if b.get("head") != st["prev"] or b.get("last_seq") != r["seq"] - 1 or b.get("first_seq") != st["first"]:
+                add(f, n, r["seq"], "seal disagrees with its segment", "serious", "head, first or last seq differs")
+            st["first"] = None
+            st["sealed_id"] = b.get("last_source_id")
+        st["prev"], st["seq"] = d, r["seq"]
+    for stream, (head, count) in (heads or {}).items():
+        st = state.get(stream)
+        if st is None:
+            add("-", 0, None, "tail truncation or rollback", "serious", f"no record of {stream} against its anchor")
+        elif st["prev"] != head or (count is not None and st["seq"] != count):
+            behind = count is not None and st["seq"] < count
+            add("-", 0, st["seq"], "tail truncation" if behind else "rollback or edit behind a recomputed chain",
+                "serious", f"{stream}: head {st['prev']} at seq {st['seq']}, anchor {head} at {count}")
+    return found
+
+
+def main(argv=None):
+    # a stream name or detail from the file is printed as is: a lone surrogate must not end the run
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("paths", nargs="+")
+    ap.add_argument("--head", action="append", default=[], metavar="STREAM=sha256:HEX[@COUNT]")
+    ap.add_argument("--json", action="store_true", help="print the findings as JSON")
+    a = ap.parse_args(argv)
+    heads = {}
+    for h in a.head:
+        stream, _, rest = h.partition("=")
+        dig, _, count = rest.partition("@")
+        if not stream or not DIGEST.match(dig) or (count and not re.fullmatch(r"[0-9]+", count)):
+            ap.error(f"not STREAM=sha256:HEX[@COUNT] (64 lowercase hex digits; COUNT a whole number): {h!r}")
+        heads[stream] = (dig, int(count) if count else None)
+    try:
+        found = verify(a.paths, heads)
+    except OSError as e:
+        print(f"unreadable: {e}", file=sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps(found, indent=1))
+    else:
+        for x in found:
+            print(f"{x['class']}: {x['case']}: {x['file']}:{x['line']} seq {x['seq']}: {x['detail']}")
+        print(f"{sum(x['class'] == 'serious' for x in found)} serious, {sum(x['class'] == 'benign' for x in found)} benign")
+    if any(x["class"] == "stop" for x in found):
+        return 2
+    return 1 if any(x["class"] == "serious" for x in found) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
