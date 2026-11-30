@@ -353,6 +353,13 @@ validate() {
   if [[ "$TEST_USERS" -gt 0 && "${SBX_TEST_USERS_ACK:-}" != 'i-know-this-is-not-for-production' ]]; then
     die "SBX_TEST_USERS=$TEST_USERS: test users are a dev/test feature and this is a shared-cluster deployment. Re-run with SBX_TEST_USERS_ACK=i-know-this-is-not-for-production to confirm, or SBX_TEST_USERS= (or unset) to turn them off"
   fi
+  # And the other direction, which the control plane also refuses at boot (sandboxProfileConfig):
+  # on the sandbox profile enrollment is the login gate, and SUBJECTS_RE below admits no test:<n>
+  # subjects, so a count nothing enrols installs a stack whose control plane crash-loops. Refuse it
+  # here, before anything applies, rather than report success and leave wait_ready to time out.
+  # After the acknowledgement: the risk gate speaks first, then the configuration it gates.
+  [[ "$TEST_USERS" -eq 0 || -n "$TEST_USERS_ENROLLED" ]] ||
+    die "SBX_TEST_USERS=$TEST_USERS needs SBX_TEST_USERS_ENROLLED=1: on the sandbox profile enrollment is the login gate, and the control plane refuses a count nothing enrols"
   if [[ -n "$TEST_USERS_ENROLLED" ]]; then
     log "WARNING: SBX_TEST_USERS_ENROLLED=1: test:1..test:$TEST_USERS may log in and use sandboxes (dev/test only, ADR-0045)"
   fi
@@ -461,9 +468,10 @@ validate_profile() {
   # hardcoded SH_TEST_USERS=0): refuse the knobs rather than ignore them, the same reasoning as
   # the oidc-only knobs above -- a silently ignored SBX_TEST_USERS would look like a deployment
   # that has them.
+  # SBX_TEST_USERS_ENROLLED needs no refusal of its own here: a flag without a count is refused in
+  # validate() and a count needs the flag there, so only the count line can fire.
   [[ "$TEST_USERS" == 0 ]] ||
     die 'SBX_TEST_USERS is not supported with SBX_PROFILE=combined (this installer keeps test users off there); unset it'
-  [[ -z "$TEST_USERS_ENROLLED" ]] || die 'SBX_TEST_USERS_ENROLLED needs SBX_TEST_USERS, refused above with SBX_PROFILE=combined'
   OVERLAY_REL=../../k8s/overlays/ocp-combined
   API_ROUTE='moca-api'
   [[ "${SBX_MOCA_HOST:-}" =~ $HOST_RE ]] || die 'SBX_MOCA_HOST is required with SBX_PROFILE=combined (the supervisor Route host)'

@@ -12,4 +12,7 @@ spec:
           env:
             - name: SH_SANDBOX_TEST_USERS_ENROLLED
               valueFrom:
-                { configMapKeyRef: { name: sbx-settings, key: SH_SANDBOX_TEST_USERS_ENROLLED, optional: true } }
+                {
+                  configMapKeyRef:
+                    { name: sbx-settings, key: SH_SANDBOX_TEST_USERS_ENROLLED, optional: true },
+                }

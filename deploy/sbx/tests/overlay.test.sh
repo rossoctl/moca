@@ -308,12 +308,13 @@ done
   fail 'the vault token sink is not mounted writable at /run/vault'
 # The KEK still comes from sbx-egress: Vault holds ciphertext, so the key that opens it lives apart.
 # A strategic merge REPLACES the source list, so this component restates every source the other two
-# would add: moca-mu1's three items, the optional moca-oidc secret, and sbx-template-hosts (optional,
-# because the template store may be off). Asserted in full, so a source dropped here -- which would
+# would add: moca-mu1's three items, the optional moca-oidc secret, sbx-template-hosts (optional,
+# because the template store may be off) and moca-test-users (optional, ADR-0045 -- only a stack
+# with SBX_TEST_USERS on has the Secret). Asserted in full, so a source dropped here -- which would
 # silently unmount the installer token or the oidc secret -- fails rather than going unnoticed.
-[[ "$(jq -c '[.spec.template.spec.volumes[] | select(.name == "credentials") | .projected.sources[]?.secret | [.name, (.optional // false)]]' <<<"$CP")" == '[["moca-mu1",false],["moca-oidc",true],["moca-relay-release",true],["sbx-egress",false],["sbx-template-hosts",true]]' ]] ||
-  fail "vault store: the credentials volume is not moca-mu1, moca-oidc, moca-relay-release, sbx-egress and sbx-template-hosts: $(jq -c '.spec.template.spec.volumes[] | select(.name == "credentials")' <<<"$CP")"
-[[ "$(jq -c '[.spec.template.spec.volumes[] | select(.name == "credentials") | .projected.sources[] | .secret.items[]?.key]' <<<"$CP")" == '["SH_SESSION_TOKEN_PRIVATE_KEY","SH_JANITOR_TOKEN","SH_INSTALLER_TOKEN","SH_OIDC_CLIENT_SECRET","MOCA_RELAY_RELEASE_TOKEN"]' ]] ||
+[[ "$(jq -c '[.spec.template.spec.volumes[] | select(.name == "credentials") | .projected.sources[]?.secret | [.name, (.optional // false)]]' <<<"$CP")" == '[["moca-mu1",false],["moca-oidc",true],["moca-relay-release",true],["sbx-egress",false],["sbx-template-hosts",true],["moca-test-users",true]]' ]] ||
+  fail "vault store: the credentials volume is not moca-mu1, moca-oidc, moca-relay-release, sbx-egress, sbx-template-hosts and moca-test-users: $(jq -c '.spec.template.spec.volumes[] | select(.name == "credentials")' <<<"$CP")"
+[[ "$(jq -c '[.spec.template.spec.volumes[] | select(.name == "credentials") | .projected.sources[] | .secret.items[]?.key]' <<<"$CP")" == '["SH_SESSION_TOKEN_PRIVATE_KEY","SH_JANITOR_TOKEN","SH_INSTALLER_TOKEN","SH_OIDC_CLIENT_SECRET","MOCA_RELAY_RELEASE_TOKEN","SH_TEST_USER_SECRET"]' ]] ||
   fail "the vault store changed the projected keys in the credentials volume"
 # The sandbox profile still has no Kubernetes API access: the Vault store needs none either.
 [[ "$(jq -r .spec.template.spec.automountServiceAccountToken <<<"$CP")" == false ]] || fail 'the vault store mounts a service account token'

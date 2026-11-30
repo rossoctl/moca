@@ -1936,8 +1936,9 @@ refuse_each reset_state '' \
   'export SBX_TEST_USERS_ENROLLED=true => SBX_TEST_USERS_ENROLLED must be unset or 1' \
   'export SBX_TEST_USERS_ENROLLED=yes => SBX_TEST_USERS_ENROLLED must be unset or 1' \
   'export SBX_TEST_USERS_ENROLLED=1 => SBX_TEST_USERS_ENROLLED needs SBX_TEST_USERS' \
-  'export SBX_TEST_USERS=5 => SBX_TEST_USERS_ACK=i-know-this-is-not-for-production'
-pass 'the test-user knobs are refused before anything applies: a bad count, a near-miss switch, the flag without a count'
+  'export SBX_TEST_USERS=5 => SBX_TEST_USERS_ACK=i-know-this-is-not-for-production' \
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production => SBX_TEST_USERS=5 needs SBX_TEST_USERS_ENROLLED=1'
+pass 'the test-user knobs are refused before anything applies: a bad count, a near-miss switch, the flag without a count, the count without the flag'
 
 reset_state
 run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail "test users on failed: $(cat "$TMP/out")"
@@ -1984,7 +1985,7 @@ pass 'test users off: the Secret deleted, both keys pruned, the Component and it
 reset_state
 RW="ghcr.io/example/moca-remote-worker@sha256:$(printf 'a%.0s' {1..64})"
 MI="ghcr.io/example/moca@sha256:$(printf 'b%.0s' {1..64})"
-! run_setup eval "export SBX_PROFILE=combined SBX_MOCA_HOST=moca.apps.example.invalid SBX_NAMESPACE=moca-sbx-combined-test SBX_SANDBOX_IMAGE=$RW SBX_IMAGE=$MI SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production" ||
+! run_setup eval "export SBX_PROFILE=combined SBX_MOCA_HOST=moca.apps.example.invalid SBX_NAMESPACE=moca-sbx-combined-test SBX_SANDBOX_IMAGE=$RW SBX_IMAGE=$MI SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1" ||
   fail 'SBX_TEST_USERS was accepted on combined'
 grep -q 'SBX_TEST_USERS is not supported with SBX_PROFILE=combined' "$TMP/out" || fail "the combined refusal: $(tail -2 "$TMP/out")"
 ! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail 'the combined refusal changed something first'
