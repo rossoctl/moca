@@ -64,9 +64,19 @@ def digest(record):
     return "sha256:" + hashlib.sha256(canonical(record).encode("utf-8")).hexdigest()
 
 
-def step_past(state, r):
+def shown(value):
+    """A value from a line, for a finding's detail: its repr, cut short, or a note when it's nested too deeply to show."""
+    try:
+        text = repr(value)
+    except RecursionError:
+        return "a value nested too deeply to show"
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def step_past(state, r, f=None, file_last=None):
     """Move a stream past a record that can't be checked, when its seq and digest can be read, so the record after
-    it isn't reported as a gap or a broken chain as well."""
+    it isn't reported as a gap, a broken chain or a segment split as well. Its file and kind (when it's a known one)
+    are kept, as a checked record's are."""
     if not isinstance(r, dict) or not isinstance(r.get("stream"), str) or not isinstance(r.get("seq"), int):
         return
     try:
@@ -78,6 +88,11 @@ def step_past(state, r):
     st["prev"], st["seq"] = d, r["seq"]
     if st["first"] is None:
         st["first"] = r["seq"]
+    if f is not None:
+        kind = r.get("kind") if isinstance(r.get("kind"), str) and r.get("kind") in KINDS else None
+        st["file"], st["kind"] = f, kind
+        if file_last is not None:
+            file_last[f] = (r["stream"], kind)
 
 
 def shape_error(r):
@@ -91,7 +106,7 @@ def shape_error(r):
     if "prev" not in r or not (r["prev"] is None or isinstance(r["prev"], str)):
         return "prev is not a digest or null"
     if not isinstance(r.get("kind"), str) or r["kind"] not in KINDS:
-        return f"kind {r.get('kind')!r} is neither entry nor seal"
+        return f"kind {shown(r.get('kind'))} is neither entry nor seal"
     if not isinstance(r.get("subject"), str) or not r["subject"]:
         return "no subject"
     if not isinstance(r.get("at"), str) or not AT.match(r["at"]) or not real_time(r["at"]):
@@ -104,7 +119,8 @@ def shape_error(r):
         if not isinstance(b.get("source_stream"), str) or not b["source_stream"]:
             return "entry body: no source_stream"
         if b["source_stream"] != r["stream"]:
-            return f"entry body: source_stream {b['source_stream']!r} is not the record's stream {r['stream']!r}"
+            return (f"entry body: source_stream {shown(b['source_stream'])} is not the record's stream "
+                    f"{shown(r['stream'])}")
         if not isinstance(b.get("source_id"), str) or not REDIS_ID.match(b["source_id"]):
             return "entry body: source_id is not a Redis stream id (<ms>-<seq>)"
         if not isinstance(b.get("entry"), dict):
@@ -120,7 +136,9 @@ def shape_error(r):
 
 
 AT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
-REDIS_ID = re.compile(r"^[0-9]{1,20}-[0-9]{1,20}$")   # at most 20 digits each (a 64-bit value has at most 20), so int() can't fail        # ASCII digits only: Python's \d matches any Unicode digit
+# ASCII digits only: Python's \d matches any Unicode digit. At most 20 digits each (a 64-bit value has at most 20),
+# so int() can't fail
+REDIS_ID = re.compile(r"^[0-9]{1,20}-[0-9]{1,20}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -169,8 +187,11 @@ def read(paths):
 def verify(paths, heads=None):
     """The findings: [{file, line, seq, case, class, detail}]. heads: {stream: (digest, count or None)}."""
     found = []
+    # a finding's seq is the line's own only when it's an integer: any other value (e.g. a deeply nested list) could
+    # not be printed or dumped as JSON
     add = lambda f, n, seq, case, cls, detail: found.append(
-        {"file": str(f), "line": n, "seq": seq, "case": case, "class": cls, "detail": detail})
+        {"file": str(f), "line": n, "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) else None,
+         "case": case, "class": cls, "detail": detail})
     state = {}            # stream -> {prev digest, seq, ids {source_id: digest}, open segment first seq}
     stopped = {}          # streams past a record of an unknown format: the last seq checked
     file_last = {}        # file -> (stream, kind) of its last checked record
@@ -191,17 +212,19 @@ def verify(paths, heads=None):
         if not newline:
             add(f, n, r.get("seq") if isinstance(r, dict) else None, "torn last line", "benign",
                 "the last record has no newline")
+            if not isinstance(r, dict):
+                continue                 # a cut-off line that parses as something else: one finding, as torn
         if isinstance(r, dict) and isinstance(r.get("stream"), str) and r["stream"] in stopped:
             continue                     # past an unknown format: nothing further in this stream can be checked
         if isinstance(r, dict) and r.get("schema") != SCHEMA:
-            add(f, n, r.get("seq"), "format or version unknown", "stop", f"schema {r.get('schema')!r}")
+            add(f, n, r.get("seq"), "format or version unknown", "stop", f"schema {shown(r.get('schema'))}")
             if isinstance(r.get("stream"), str):
                 stopped[r["stream"]] = state.get(r["stream"], {}).get("seq", 0)   # one finding, not a cascade
             continue
         bad = shape_error(r)
         if bad:
             add(f, n, r.get("seq") if isinstance(r, dict) else None, "malformed record", "serious", bad)
-            step_past(state, r)
+            step_past(state, r, f, file_last)
             continue
         try:
             d = digest(r)
@@ -209,7 +232,7 @@ def verify(paths, heads=None):
         except (ValueError, RecursionError) as e:   # a float, NaN, an unsafe integer, a non-ASCII key, a lone
             # surrogate, or a value nested too deeply for canonical()
             add(f, n, r.get("seq"), "malformed record", "serious", f"not canonical JSON: {e}")
-            step_past(state, r)
+            step_past(state, r, f, file_last)
             continue
         if canon != text:
             add(f, n, r.get("seq"), "edited record", "serious", "the line isn't the record's canonical form")

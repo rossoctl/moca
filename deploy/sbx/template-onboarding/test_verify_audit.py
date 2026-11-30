@@ -6,7 +6,9 @@ Each must give exactly its finding, and the valid stream none. No real data.
 
     VERIFY_PROVENANCE=<path to verify-provenance.py> python3 test_verify_audit.py
 """
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import tempfile
@@ -288,11 +290,44 @@ class Cases(unittest.TestCase):
         self.assertIn(("malformed record", "serious"), cases_of(found2))
 
     def test_torn_last_line_that_is_not_an_object(self):
-        # a last line cut mid-write can still parse as JSON that isn't an object: benign, and no crash
+        # a last line cut mid-write can still parse as JSON that isn't an object: one benign finding, and no crash
         for tail in ("5", "[1]", '"x"', "true"):
             raw = [None, "".join(va.canonical(r) + "\n" for r in self.segs[1]) + tail]
             found = va.verify([write(self.segs, raw)], {})
-            self.assertIn(("torn last line", "benign"), cases_of(found), tail)
+            self.assertEqual(cases_of(found), [("torn last line", "benign")], tail)
+
+    def test_anchor_naming_a_stream_with_no_records(self):
+        self.check(self.segs, [("tail truncation", "serious")], heads={"sh:cp:other": ("sha256:" + "0" * 64, 1)})
+
+    def test_malformed_seal_at_a_file_boundary(self):
+        # stepping past a malformed seal keeps its file and kind, so the next file's first record isn't a split
+        segs = json.loads(json.dumps(self.segs))
+        segs[0][-1]["body"]["last_source_id"] = "not-an-id"
+        flat, _ = rechain([r for s in segs for r in s])           # the chain runs through the malformed seal
+        cut = len(segs[0])
+        self.assertEqual(cases_of(va.verify([write([flat[:cut], flat[cut:]])], {})), [("malformed record", "serious")])
+        # unchained, the changed seal also breaks the chain at the next record, as AUDIT-FORMAT.md says
+        self.assertEqual(cases_of(va.verify([write(segs)], {})),
+                         [("edited record", "serious"), ("malformed record", "serious")])
+
+    def test_deeply_nested_fields_are_printed(self):
+        # a field nested too deeply to repr() or dump must not end the run, in text or --json output
+        base = va.canonical(self.segs[0][0])
+        for depth in (3000, 100000):
+            deep = "[" * depth + "]" * depth
+            for field, value in (("seq", "1"), ("kind", '"entry"'), ("schema", '"' + va.SCHEMA + '"')):
+                line = base.replace(f'"{field}":{value}', f'"{field}":{deep}', 1)
+                self.assertIn(deep, line, field)
+                d = write(self.segs, [line + "\n" + "".join(va.canonical(r) + "\n" for r in self.segs[0][1:]), None])
+                for extra in ([], ["--json"]):
+                    out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")    # main() reconfigures stdout
+                    with contextlib.redirect_stdout(out):
+                        code = va.main([str(d)] + extra)
+                    self.assertIn(code, (1, 2), (depth, field, extra))
+                    out.flush()
+                    if extra:
+                        found = json.loads(out.buffer.getvalue())
+                        self.assertTrue(all(x["seq"] is None or isinstance(x["seq"], int) for x in found))
 
     def test_segment_placement(self):
         # a seal is its file's last record, and a new file starts right after a seal
