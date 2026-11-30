@@ -319,6 +319,28 @@ class Cases(unittest.TestCase):
             found = va.verify([write(self.segs, [line + "\n" + good, None])], {})
             self.assertEqual(cases_of(found), [("malformed record", "serious")], stream)
 
+    def test_skipped_line_does_not_decide_placement(self):
+        # a malformed line that opens a file, or names another stream, neither hides a split nor reports one
+        segs = json.loads(json.dumps(self.segs))
+        a, b = segs[0][0], segs[0][1]                                 # seq 1-2: a segment with no seal
+        seal = record(3, va.digest(b), "seal", {"count": 2, "first_seq": 1, "last_seq": 2, "head": va.digest(b),
+                                                "last_source_id": b["body"]["source_id"]})
+        seal["subject"] = ""                                          # malformed, but names kind seal
+        nxt = record(4, va.digest(seal), "entry", {"source_stream": STREAM, "source_id": "1700000000000-9",
+                                                   "entry": {"i": 9}})
+        found = va.verify([write([[a, b], [seal, nxt]])], {})
+        self.assertEqual(cases_of(found), [("malformed record", "serious"), ("segment split across files", "serious")])
+        # a malformed line naming another stream, ahead of a valid segment, gives that stream no file
+        other = [record(1, None, "entry", {"source_stream": "sh:cp:other", "source_id": "1-1", "entry": {}})]
+        other[0]["stream"] = "sh:cp:other"
+        other.append(dict(record(2, va.digest(other[0]), "entry", {"source_stream": "sh:cp:other", "source_id": "1-2",
+                                                                    "entry": {}}), stream="sh:cp:other"))
+        bad = dict(other[0], subject="", seq=7)
+        audit = write([self.segs[0]], [va.canonical(bad) + "\n" + "".join(va.canonical(r) + "\n" for r in self.segs[0])])
+        found = va.verify([audit, write([other])], {})
+        # no split; the chain still sees the line's seq 7, so the stream's real seq 1 is out of order
+        self.assertEqual(cases_of(found), [("malformed record", "serious"), ("reordering", "serious")])
+
     def test_deeply_nested_fields_are_printed(self):
         # a field nested too deeply to repr() or dump must not end the run, in text or --json output
         base = va.canonical(self.segs[0][0])

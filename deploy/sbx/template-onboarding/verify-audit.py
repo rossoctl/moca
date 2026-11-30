@@ -75,11 +75,11 @@ def shown(value):
     return text if len(text) <= 80 else text[:77] + "..."
 
 
-def step_past(state, r, f=None):
+def step_past(state, r, f=None, file_last=None):
     """Move a stream past a record that can't be checked, when its seq and digest can be read, so the record after
-    it isn't reported as a gap, a broken chain or a segment split as well. Its file and kind (when it's a known one)
-    are kept for its stream; which stream holds a file is left to checked records, so a skipped line can't make its
-    file look mixed."""
+    it isn't reported as a gap or a broken chain as well. Its file and kind (when it's a known one) are kept for its
+    stream only when it continues its file's last checked record's stream: a skipped line can't decide which stream
+    a file holds, nor hide or invent a segment split."""
     if not isinstance(r, dict) or not isinstance(r.get("stream"), str) or not isinstance(r.get("seq"), int):
         return
     if not r["stream"]:
@@ -93,7 +93,7 @@ def step_past(state, r, f=None):
     st["prev"], st["seq"] = d, r["seq"]
     if st["first"] is None:
         st["first"] = r["seq"]
-    if f is not None:
+    if f is not None and (file_last or {}).get(f, (None,))[0] == r["stream"]:
         kind = r.get("kind") if isinstance(r.get("kind"), str) and r.get("kind") in KINDS else None
         st["file"], st["kind"] = f, kind
 
@@ -227,7 +227,7 @@ def verify(paths, heads=None):
         bad = shape_error(r)
         if bad:
             add(f, n, r.get("seq") if isinstance(r, dict) else None, "malformed record", "serious", bad)
-            step_past(state, r, f)
+            step_past(state, r, f, file_last)
             continue
         try:
             d = digest(r)
@@ -235,7 +235,7 @@ def verify(paths, heads=None):
         except (ValueError, RecursionError) as e:   # a float, NaN, an unsafe integer, a non-ASCII key, a lone
             # surrogate, or a value nested too deeply for canonical()
             add(f, n, r.get("seq"), "malformed record", "serious", f"not canonical JSON: {e}")
-            step_past(state, r, f)
+            step_past(state, r, f, file_last)
             continue
         if canon != text:
             add(f, n, r.get("seq"), "edited record", "serious", "the line isn't the record's canonical form")
