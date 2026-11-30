@@ -26,6 +26,7 @@ import {
   OPENCODE_OFF,
   PI_MIN_VERSION,
   PI_OFF,
+  PI_TOOLS,
   RULES,
   checkAgentConfig,
   claudeTooOld,
@@ -241,14 +242,10 @@ describe('agent configuration (SBX0 §6.3)', () => {
         join(d, '.pi/mcp.json'),
         JSON.stringify({ mcpServers: { mine: { command: 'x' } } }, null, 2) + '\n',
       );
-      // A defaultTools that already denies every tool pi starts with is kept as it is.
+      // A defaultTools that already denies every local tool is kept as it is, in its own order.
       writeFileSync(
         join(d, '.pi/settings.json'),
-        JSON.stringify(
-          { theme: 'light', defaultTools: ['-read', '-bash', '-edit', '-write'] },
-          null,
-          2,
-        ) + '\n',
+        JSON.stringify({ theme: 'light', defaultTools: [...PI_OFF].reverse() }, null, 2) + '\n',
       );
       writeAgentConfig(d);
       const m = json(d, '.pi/mcp.json');
@@ -260,13 +257,13 @@ describe('agent configuration (SBX0 §6.3)', () => {
       expect(m.mcpServers.mine).toEqual({ command: 'x' });
       const s = json(d, '.pi/settings.json');
       expect(s.theme).toBe('light');
-      expect(s.defaultTools).toEqual(['-read', '-bash', '-edit', '-write']);
+      expect(s.defaultTools).toEqual([...PI_OFF].reverse());
       expect(checkAgentConfig(d)).toEqual([]);
       removeAgentConfig(d);
       expect(json(d, '.pi/mcp.json')).toEqual({ mcpServers: { mine: { command: 'x' } } });
       expect(json(d, '.pi/settings.json')).toEqual({
         theme: 'light',
-        defaultTools: ['-read', '-bash', '-edit', '-write'],
+        defaultTools: [...PI_OFF].reverse(),
       });
     });
 
@@ -291,16 +288,16 @@ describe('agent configuration (SBX0 §6.3)', () => {
       expect(e.message).toContain("selects pi's local built-in tools (read, grep)");
     });
 
-    it('refuses a modifiers-only defaultTools, which inherits the defaults it does not remove', () => {
+    it('refuses a modifiers-only defaultTools, which inherits a global selection it does not remove', () => {
       const d = dir();
       mkdirSync(join(d, '.pi'), { recursive: true });
-      // `+codemode` alone leaves read, bash, edit and write selected.
+      // `+codemode` alone leaves whatever ~/.pi/agent/settings.json selects, any local tool among them.
       writeFileSync(
         join(d, '.pi/settings.json'),
         JSON.stringify({ defaultTools: ['+codemode'] }) + '\n',
       );
       expect(conflictOf(() => writeAgentConfig(d)).key).toBe('defaultTools');
-      // So does a `-name` that leaves one of the four on.
+      // So does a `-name` that leaves any of the eight on.
       writeFileSync(
         join(d, '.pi/settings.json'),
         JSON.stringify({ defaultTools: ['-bash'] }) + '\n',
@@ -308,8 +305,19 @@ describe('agent configuration (SBX0 §6.3)', () => {
       const e = conflictOf(() => writeAgentConfig(d));
       expect(e.key).toBe('defaultTools');
       // No entry names the tools left on, so the fix says what to add, not what to remove.
-      expect(e.message).toContain("applies to pi's defaults; add -read, -edit, -write");
+      expect(e.message).toContain(
+        "adds to ~/.pi/agent/settings.json's selection, which may name any local tool; " +
+          'add -read, -edit, -write, -grep, -find, -ls, -powershell',
+      );
       expect(e.message).not.toContain('remove the entries');
+      // So does one that removes only pi's four defaults: a global list may name the other four.
+      writeFileSync(
+        join(d, '.pi/settings.json'),
+        JSON.stringify({ defaultTools: ['-read', '-bash', '-edit', '-write'] }) + '\n',
+      );
+      expect(conflictOf(() => writeAgentConfig(d)).message).toContain(
+        '(grep, find, ls, powershell)',
+      );
       // And `[]`, which pi merges into the global selection like any modifiers-only list.
       writeFileSync(join(d, '.pi/settings.json'), JSON.stringify({ defaultTools: [] }) + '\n');
       expect(conflictOf(() => writeAgentConfig(d)).key).toBe('defaultTools');
@@ -332,8 +340,18 @@ describe('agent configuration (SBX0 §6.3)', () => {
       // Absent: pi's own defaults, four of the eight built-ins.
       expect(piLocalToolsOn(undefined)).toEqual(['read', 'bash', 'edit', 'write']);
       expect(piLocalToolsOn({})).toEqual(['read', 'bash', 'edit', 'write']);
-      // An empty list is modifiers-only, vacuously: it inherits, so it counts as the defaults.
-      expect(piLocalToolsOn({ defaultTools: [] })).toEqual(['read', 'bash', 'edit', 'write']);
+      // A modifiers-only list inherits the global selection, which may name any local tool: `[]`
+      // (modifiers-only, vacuously) counts as all of them, and `-name` removes from all of them.
+      expect(piLocalToolsOn({ defaultTools: [] })).toEqual([...PI_TOOLS]);
+      expect(piLocalToolsOn({ defaultTools: ['-read', '-bash', '-edit', '-write'] })).toEqual([
+        'grep',
+        'find',
+        'ls',
+        'powershell',
+      ]);
+      expect(piLocalToolsOn({ defaultTools: ['-bash'] })).toEqual(
+        PI_TOOLS.filter((t) => t !== 'bash'),
+      );
       // A list of only non-strings replaces the global one and, once pi drops them, selects
       // nothing; mixed with modifiers, the modifiers apply to the defaults.
       expect(piLocalToolsOn({ defaultTools: [42] })).toEqual([]);

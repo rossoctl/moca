@@ -352,11 +352,12 @@ function isPiServer(v: unknown): boolean {
  * The local built-ins Pi starts with, per `defaultTools` in `.pi/settings.json`: Pi resolves the
  * project list exactly this way (pi 1.5.0's settings-manager). A list of only `+name`/`-name`
  * modifiers — the empty list among them, vacuously — is appended to the selection of
- * `~/.pi/agent/settings.json`, which this repository cannot see: for such a list the answer is
- * what pi's own defaults (`read`, `bash`, `edit`, `write`) leave on, so `[]` counts as the
- * defaults and a modifier that fails to name a local tool counts as on. Any other list replaces
- * the global one; pi then drops its non-strings, and plain names replace the defaults, modifiers
- * apply in order, and nothing left (`[42]`) selects nothing. An absent key means the defaults.
+ * `~/.pi/agent/settings.json`, which this repository cannot see and which may name any of the
+ * eight: for such a list the base is every local tool, so `[]` counts as all of them on and only a
+ * list that removes all eight (PI_OFF) counts as none. Any other list replaces the global one; pi
+ * then drops its non-strings, plain names replace pi's defaults (`read`, `bash`, `edit`, `write`),
+ * modifiers apply in order, and nothing left (`[42]`) selects nothing. An absent key means the
+ * defaults.
  */
 export function piLocalToolsOn(data: Json | undefined): string[] {
   const raw = data?.defaultTools;
@@ -365,12 +366,16 @@ export function piLocalToolsOn(data: Json | undefined): string[] {
   const str = list.filter((e): e is string => typeof e === 'string');
   const mod = (e: string) => e.startsWith('+') || e.startsWith('-');
   const plain = str.filter((e) => !mod(e));
-  // With no plain name the base is the defaults: inherited for `[]` and a modifiers-only list,
-  // pi's own for one mixed with non-strings. Only a list of nothing but non-strings selects nothing.
+  // A modifiers-only list (`[]` too) inherits the unseen global selection, so its base is every
+  // local tool. A list that replaces it starts from its plain names, or from pi's defaults when
+  // only modifiers and non-strings are left, or from nothing when only non-strings are.
+  const inherits = str.length === list.length && str.every(mod);
   const selected = new Set(
-    plain.length || (str.length === 0 && list.length > 0)
-      ? plain
-      : ['read', 'bash', 'edit', 'write'],
+    inherits
+      ? PI_TOOLS
+      : plain.length || str.length === 0
+        ? plain
+        : ['read', 'bash', 'edit', 'write'],
   );
   for (const e of str.filter(mod)) {
     if (e[0] === '+') selected.add(e.slice(1));
@@ -1180,8 +1185,9 @@ export function writeAgentConfig(
       `selects pi's local built-in tools (${piOn.join(', ')}), which would act on this machine`,
       piNamed
         ? 'remove the entries naming them'
-        : `the list applies to pi's defaults; add ${piOn.map((t) => `-${t}`).join(', ')} (or delete ` +
-            'the key, and mocactl sbx up writes -name modifiers for every local tool)',
+        : "the list adds to ~/.pi/agent/settings.json's selection, which may name any local tool; " +
+            `add ${piOn.map((t) => `-${t}`).join(', ')} (or delete the key, and mocactl sbx up ` +
+            'writes -name modifiers for every local tool)',
     );
   }
 
