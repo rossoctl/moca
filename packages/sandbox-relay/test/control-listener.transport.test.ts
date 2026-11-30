@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { ReleaseOutcome } from '@moca/k8s-sandbox';
 import {
   CONTROL_RELEASE_MAX_INFLIGHT,
@@ -13,7 +13,7 @@ import {
 } from '../src/control-listener.js';
 import { createRelay } from '../src/relay.js';
 import { makeDefaultValidateToken, makeExecAuth, startRelay } from '../src/main.js';
-import { RELEASE_CAPABILITY } from '../src/relay.js';
+import { RELEASE_CAPABILITY, type RelayTimers } from '../src/relay.js';
 import {
   HARNESS,
   ISS,
@@ -21,6 +21,7 @@ import {
   REQ_ID_KEY,
   closeAll,
   closers,
+  manualTimers,
   records,
   token,
   worker,
@@ -52,7 +53,9 @@ afterEach(() => {
 });
 
 /** A relay with the control listener on loopback (the exec listener split off, as deployed). */
-async function controlRelay(opts: { control?: boolean; timeoutMs?: number } = {}) {
+async function controlRelay(
+  opts: { control?: boolean; timeoutMs?: number; timers?: RelayTimers } = {},
+) {
   const lines: string[] = [];
   const r = await startRelay({
     port: 0,
@@ -70,6 +73,7 @@ async function controlRelay(opts: { control?: boolean; timeoutMs?: number } = {}
       sandboxReqIdKey: REQ_ID_KEY,
       releaseTimeoutMs: opts.timeoutMs ?? SHORT_MS,
       releaseAuth: makeReleaseTokenValidator({ MOCA_RELAY_RELEASE_TOKEN: RELEASE }),
+      ...(opts.timers ? { timers: opts.timers } : {}),
     },
   });
   closers.push(r.shutdown);
@@ -105,7 +109,7 @@ const answers =
     r;
 
 const releaseWorker = (attach: string, reply?: ReleaseReply, caps = [RELEASE_CAPABILITY]) =>
-  worker(attach, 'sbx_default', 'auto', 0, undefined, undefined, undefined, caps, reply);
+  worker(attach, 'sbx_default', 'auto', undefined, undefined, undefined, caps, reply);
 
 const controlLines = (lines: string[]) =>
   lines
@@ -189,6 +193,9 @@ describe('control listener: the release bearer alone (#338)', () => {
   });
 
   it('throttles refused-bearer lines, counting the refusals each next line stands for', async () => {
+    // Only Date is faked: the throttle reads the clock, and the sockets stay on real I/O.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => void vi.useRealTimers());
     const lines: string[] = [];
     const relay = createRelay({ records, validateToken: () => true });
     const server = buildControlServer(relay, {
@@ -207,10 +214,13 @@ describe('control listener: the release bearer alone (#338)', () => {
         .filter((l) => l.outcome === 'refused');
     expect(refused()).toHaveLength(1);
     expect(refused()[0]).not.toHaveProperty('suppressed');
-    await new Promise((res) => setTimeout(res, 350));
+    vi.advanceTimersByTime(299);
+    expect((await post(base, REQ, bad)).status).toBe(401);
+    expect(refused()).toHaveLength(1);
+    vi.advanceTimersByTime(1);
     expect((await post(base, REQ, bad)).status).toBe(401);
     expect(refused()).toHaveLength(2);
-    expect(refused()[1]).toMatchObject({ suppressed: 4, reason: 'release authentication failed' });
+    expect(refused()[1]).toMatchObject({ suppressed: 5, reason: 'release authentication failed' });
     expect(lines.join('\n')).not.toContain(bad);
   });
 
@@ -284,26 +294,33 @@ describe("control listener: the worker's answer (#338)", () => {
   });
 
   it("answers 504 at the relay's timeout when the worker never answers", async () => {
-    const r = await controlRelay({ timeoutMs: 200 });
+    const t = manualTimers();
+    const r = await controlRelay({ timeoutMs: 200, timers: t.timers });
     const w = await releaseWorker(r.attach); // records the release, never answers it
-    const t0 = Date.now();
-    const got = await post(r.control!, REQ);
+    const answer = post(r.control!, REQ);
+    await w.until(() => w.releases.length === 1);
+    expect([...t.armed.values()].map((a) => a.ms)).toEqual([200]);
+    t.fireAll();
+    const got = await answer;
     expect(got.status).toBe(504);
     expect(got.body).toMatchObject({ error: 'timeout' });
-    expect(Date.now() - t0).toBeLessThan(2000);
     expect(w.releases).toHaveLength(1);
   });
 
   it('caps releases in flight: one past the cap is 503 busy, never sent', async () => {
-    const r = await controlRelay({ timeoutMs: 1000 });
+    const t = manualTimers();
+    const r = await controlRelay({ timers: t.timers });
     const w = await releaseWorker(r.attach); // silent: every release stays in flight
     const held = Array.from({ length: CONTROL_RELEASE_MAX_INFLIGHT }, () => post(r.control!, REQ));
-    await new Promise((res) => setTimeout(res, 300));
+    await w.until(() => w.releases.length === CONTROL_RELEASE_MAX_INFLIGHT);
     const over = await post(r.control!, REQ);
     expect(over.status).toBe(503);
     expect(over.body).toMatchObject({ error: 'busy' });
     expect(w.releases).toHaveLength(CONTROL_RELEASE_MAX_INFLIGHT);
-    await Promise.all(held);
+    t.fireAll();
+    expect((await Promise.all(held)).map((h) => h.status)).toEqual(
+      Array(CONTROL_RELEASE_MAX_INFLIGHT).fill(504),
+    );
   });
 });
 

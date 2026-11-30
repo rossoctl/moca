@@ -128,8 +128,8 @@ async function attach(
   const s = fakeAttach(token);
   const err = vi.spyOn(console, 'error').mockImplementation(() => {});
   r.relay.onAttach(s as never);
+  // The relay checks and parks a Hello synchronously, and the fake put sets the map as called.
   s.emitData(hello(id, labels));
-  await new Promise((res) => setTimeout(res, 5));
   err.mockRestore();
   return { stream: s, rec: r.map.get(id) };
 }
@@ -158,8 +158,8 @@ async function drive(
     () => ({ ok: true }),
     (e: unknown) => ({ code: (e as { code?: number }).code }),
   );
-  // Answer the exec if it reached the worker.
-  await new Promise((res) => setTimeout(res, 5));
+  // The pump's first next() runs routeExec up to its write or its refusal synchronously; answer
+  // the exec if it reached the worker.
   const sent = stream.written.find((f) => f.exec && !f.answered);
   if (sent) {
     sent.answered = true;

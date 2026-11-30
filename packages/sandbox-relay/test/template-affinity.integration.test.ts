@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { RedisRecordStore } from '@moca/harness';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { RecordStore } from '@moca/harness';
 import { resetSharedStores, selectPoolSandbox } from '@moca/harness/select-sandbox';
 import { createRelay } from '../src/relay.js';
 import { detachMarks } from '../src/main.js';
+import { TrackedRecordStore } from './helpers/tracked-store.js';
 
 /**
  * Session templates end to end (session-templates spec §8): workers with and without a template
@@ -40,12 +41,19 @@ function fakeAttach() {
   return s;
 }
 
-const records = new RedisRecordStore(env.REDIS_URL);
+const records = new TrackedRecordStore(env.REDIS_URL);
 const relay = createRelay({
   records,
   detach: detachMarks(records, env),
   validateToken: () => true,
 });
+// sh:sandbox:records is one hash shared with every suite on this Redis, and another suite's
+// untemplated workers would pass a plain session's filter: selection reads this run's workers only.
+const ours: RecordStore = {
+  put: (r) => records.put(r),
+  remove: (id) => records.remove(id),
+  list: async () => (await records.list()).filter((r) => ALL.includes(r.sandboxId)),
+};
 const streams = new Map<string, ReturnType<typeof fakeAttach>>();
 const fakeTransport = {
   exec: async () => ({ stdout: Buffer.alloc(0), exitCode: 0, truncated: false }),
@@ -53,14 +61,11 @@ const fakeTransport = {
   fastTier: 'per-call-exec' as const,
 };
 
+/** The relay issues every presence write as the stream event arrives; this waits for them to land. */
 async function present(ids: string[], want: boolean) {
-  await vi.waitFor(
-    async () => {
-      const listed = new Set((await records.list()).map((r) => r.sandboxId));
-      expect(ids.every((id) => listed.has(id) === want)).toBe(true);
-    },
-    { timeout: 5_000, interval: 50 },
-  );
+  await records.landed();
+  const listed = new Set((await records.list()).map((r) => r.sandboxId));
+  expect(ids.every((id) => listed.has(id) === want)).toBe(true);
 }
 
 const select = (sid: string, template?: string) =>
@@ -69,7 +74,7 @@ const select = (sid: string, template?: string) =>
     '/h',
     sid,
     { cap: 8, ttlMs: 60_000, remoteSandbox: true, ...(template ? { template } : {}) },
-    { makeExecClient: () => ({}) as never, makeTransport: () => fakeTransport },
+    { makeExecClient: () => ({}) as never, makeTransport: () => fakeTransport, records: ours },
   );
 
 describe('session templates end to end (session-templates spec §8)', () => {

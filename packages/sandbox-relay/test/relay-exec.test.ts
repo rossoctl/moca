@@ -1,22 +1,30 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { Exec, ExecKind } from '@moca/k8s-sandbox';
 import { createRelay, LEASE_PROCESSES_CAPABILITY, WORKER_WITHOUT_PROCESSES } from '../src/relay.js';
 import type { RecordStore } from '@moca/harness';
+import { conditions } from './helpers/conditions.js';
 
 const records: RecordStore = { put: async () => {}, remove: async () => {}, list: async () => [] };
 
+/** Fake bidi Attach stream; `until` resolves once `pred` holds, re-checked at each relay write. */
 function fakeAttach() {
+  const seen = conditions();
   const s = new EventEmitter() as EventEmitter & {
     metadata: { get: () => string[] };
     write: (f: any) => void;
     end: () => void;
     written: any[];
     emitData: (f: any) => void;
+    until: (pred: () => boolean) => Promise<void>;
   };
   s.metadata = { get: () => [] };
   s.written = [];
-  s.write = (f) => s.written.push(f);
+  s.write = (f) => {
+    s.written.push(f);
+    seen.changed();
+  };
+  s.until = seen.until;
   s.end = () => s.emit('end');
   s.emitData = (f) => s.emit('data', f);
   return s;
@@ -56,7 +64,7 @@ describe('relay Exec/Abort routing', () => {
     })();
 
     // The relay should have sent a ServerFrame{exec} to the worker.
-    await vi.waitFor(() => expect(s.written.at(-1)?.exec?.reqId).toBe(1));
+    await s.until(() => s.written.at(-1)?.exec?.reqId === 1);
     // Worker replies with a chunk then end.
     s.emitData({ chunk: { reqId: 1, data: Buffer.from('hi'), stream: 1 } });
     s.emitData({ end: { reqId: 1, exitCode: 0 } });
@@ -140,14 +148,15 @@ describe('relay Exec/Abort routing', () => {
 
     // Wait until routeExec has registered its sink and written the ServerFrame{exec}
     // to the worker -- i.e. the exec is genuinely in-flight and parked awaiting frames.
-    await vi.waitFor(() => expect(s.written.at(-1)?.exec?.reqId).toBe(1));
+    await s.until(() => s.written.at(-1)?.exec?.reqId === 1);
 
     // Worker disconnects (stream "end") before ever sending a chunk/end/error frame.
     s.end();
 
     // Without the fix, nothing ever notifies the parked generator's internal
     // await, so this would hang until the test's own timeout.
-    await vi.waitFor(() => expect(finished).toBe(true));
+    await pump;
+    expect(finished).toBe(true);
 
     expect(events.at(-1)?.error?.message).toBe('worker disconnected');
     // The sink must have been cleaned up (routeExec's finally ran) -- no leak.
@@ -191,7 +200,7 @@ describe('relay Exec/Abort routing', () => {
 
     // Wait until the first exec's sink is registered and its ServerFrame{exec} written,
     // i.e. it is genuinely in-flight, before the duplicate arrives.
-    await vi.waitFor(() => expect(s.written.at(-1)?.exec?.reqId).toBe(7));
+    await s.until(() => s.written.at(-1)?.exec?.reqId === 7);
 
     await expect(
       (async () => {
@@ -232,7 +241,7 @@ describe('relay Exec/Abort routing', () => {
     });
 
     const events: any[] = [];
-    void (async () => {
+    const pump = (async () => {
       for await (const ev of relay.routeExec(
         'sbx-1',
         Exec.fromPartial({
@@ -250,13 +259,13 @@ describe('relay Exec/Abort routing', () => {
     // The relay is a bridge, not a translator: whatever the harness put on Exec must
     // reach the worker byte-identical, because microvm-worker keys a per-run
     // workspace on it and an altered key is a cross-run bleed (spec §3.4, §6).
-    await vi.waitFor(() =>
-      expect((s.written.at(-1) as { exec?: { workspaceKey?: string } })?.exec?.workspaceKey).toBe(
-        'leaf-abc123',
-      ),
+    await s.until(() => s.written.at(-1)?.exec !== undefined);
+    expect((s.written.at(-1) as { exec?: { workspaceKey?: string } })?.exec?.workspaceKey).toBe(
+      'leaf-abc123',
     );
     s.emitData({ end: { reqId: 11, exitCode: 0, truncated: false } });
-    await vi.waitFor(() => expect(events.at(-1)?.end?.exitCode).toBe(0));
+    await pump;
+    expect(events.at(-1)?.end?.exitCode).toBe(0);
   });
 });
 
@@ -306,9 +315,8 @@ describe('relay routeExec and the lease-processes capability', () => {
     relay.onAttach(s as never);
     s.emitData(hello([LEASE_PROCESSES_CAPABILITY]));
     const pump = drain(relay.routeExec('sbx-1', start));
-    await vi.waitFor(() =>
-      expect(s.written.at(-1)?.exec?.kind).toBe(ExecKind.EXEC_KIND_PROCESS_START),
-    );
+    await s.until(() => s.written.at(-1)?.exec !== undefined);
+    expect(s.written.at(-1)?.exec?.kind).toBe(ExecKind.EXEC_KIND_PROCESS_START);
     s.emitData({ end: { reqId: 1, exitCode: 0 } });
     await pump;
 
@@ -317,7 +325,7 @@ describe('relay routeExec and the lease-processes capability', () => {
     t.onAttach(u as never);
     u.emitData(hello([]));
     const cmd = drain(t.routeExec('sbx-1', Exec.fromPartial({ reqId: 2, command: 'true' })));
-    await vi.waitFor(() => expect(u.written.at(-1)?.exec?.reqId).toBe(2));
+    await u.until(() => u.written.at(-1)?.exec?.reqId === 2);
     u.emitData({ end: { reqId: 2, exitCode: 0 } });
     await cmd;
   });

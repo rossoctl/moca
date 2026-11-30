@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRelay } from '../src/relay.js';
 import type { SandboxRecord, RecordStore } from '@moca/harness';
+import { conditions } from './helpers/conditions.js';
 
 /**
  * Defect A (#423, Task 16b): a presence put that failed once -- Redis not yet reachable when the
@@ -29,27 +30,34 @@ function flakyRecords(failures: number) {
   return { store, map };
 }
 
-/** Injected timers: nothing runs until the test fires it, and every requested delay is recorded. */
+/**
+ * Injected timers: nothing runs until the test fires it, and every requested delay is recorded.
+ * A retry is armed when a put rejects, a microtask after the attempt: `armed` waits for that.
+ */
 function manualTimers() {
   let next = 0;
   const pending = new Map<number, { fn: () => void; ms: number }>();
   const delays: number[] = [];
+  const seen = conditions();
   const timers = {
     setTimeout: (fn: () => void, ms: number) => {
       next += 1;
       pending.set(next, { fn, ms });
       delays.push(ms);
+      seen.changed();
       return next;
     },
     clearTimeout: (h: unknown) => void pending.delete(h as number),
   };
+  /** Resolves once `n` retries in all have been armed. */
+  const armed = (n: number) => seen.until(() => delays.length >= n);
   /** Fire the single pending timer (there is never more than one per session). */
   const fire = () => {
     const [h, t] = [...pending][0]!;
     pending.delete(h);
     t.fn();
   };
-  return { timers, pending, delays, fire };
+  return { timers, pending, delays, fire, armed };
 }
 
 /** Fake bidi Attach stream, as in relay-attach.test.ts. */
@@ -86,17 +94,20 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
   it('retries a rejected put with exponential backoff until it lands, exactly once', async () => {
     const { store, map } = flakyRecords(2);
     const t = manualTimers();
+    const landed = new Promise<void>((r) => infoLog.mockImplementation(() => r()));
     const relay = createRelay({ records: store, validateToken: () => true, timers: t.timers });
     const s = fakeAttach();
     relay.onAttach(s as never);
     s.emitData(hello('sbx-1'));
 
-    await vi.waitFor(() => expect(t.pending.size).toBe(1));
+    await t.armed(1);
+    expect(t.pending.size).toBe(1);
     t.fire();
-    await vi.waitFor(() => expect(t.pending.size).toBe(1));
+    await t.armed(2);
+    expect(t.pending.size).toBe(1);
     expect(store.put).toHaveBeenCalledTimes(2);
     t.fire();
-    await vi.waitFor(() => expect(map.get('sbx-1')).toBeTruthy());
+    expect(map.get('sbx-1')).toBeTruthy();
 
     expect(store.put).toHaveBeenCalledTimes(3);
     expect(t.delays).toEqual([250, 500]);
@@ -109,11 +120,8 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
       expect(String(call[0])).toContain('sbx-1');
     }
     // The recovery line follows the put's settlement, a tick after the write itself.
-    await vi.waitFor(() =>
-      expect(infoLog).toHaveBeenCalledWith(
-        'presence put for sbx-1 landed after 2 failed attempt(s)',
-      ),
-    );
+    await landed;
+    expect(infoLog).toHaveBeenCalledWith('presence put for sbx-1 landed after 2 failed attempt(s)');
   });
 
   it('stops retrying at teardown, and never puts after the remove', async () => {
@@ -123,12 +131,12 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
     const s = fakeAttach();
     relay.onAttach(s as never);
     s.emitData(hello('sbx-1'));
-    await vi.waitFor(() => expect(t.pending.size).toBe(1));
+    await t.armed(1);
     // Hold the pending retry, so it can be run even if the relay forgot to cancel it.
     const stale = [...t.pending.values()][0]!.fn;
 
     s.end();
-    await vi.waitFor(() => expect(store.remove).toHaveBeenCalledTimes(1));
+    expect(store.remove).toHaveBeenCalledTimes(1);
     expect(t.pending.size).toBe(0); // teardown cancelled the retry
 
     stale(); // and a retry that fires anyway is a no-op: identity guard
@@ -148,16 +156,16 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
     const s1 = fakeAttach();
     relay.onAttach(s1 as never);
     s1.emitData(hello('sbx-1'));
-    await vi.waitFor(() => expect(t.pending.size).toBe(1));
+    await t.armed(1);
     const stale = [...t.pending.values()][0]!.fn;
     s1.end();
-    await vi.waitFor(() => expect(store.remove).toHaveBeenCalledTimes(1));
+    expect(store.remove).toHaveBeenCalledTimes(1);
 
     // The worker reconnects: a NEW session for the same sandboxId, whose own put lands.
     const s2 = fakeAttach();
     relay.onAttach(s2 as never);
     s2.emitData(hello('sbx-1'));
-    await vi.waitFor(() => expect(store.put).toHaveBeenCalledTimes(2));
+    expect(store.put).toHaveBeenCalledTimes(2);
 
     stale(); // the first session's retry: the session map holds a different object now
     await new Promise((r) => setImmediate(r));
@@ -209,15 +217,16 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
     const s1 = fakeAttach();
     relay.onAttach(s1 as never);
     s1.emitData(hello('sbx-1'));
-    await vi.waitFor(() => expect(t.pending.size).toBe(1));
+    await t.armed(1);
     s1.emit('end');
-    await vi.waitFor(() => expect(store.remove).toHaveBeenCalledTimes(1));
+    expect(store.remove).toHaveBeenCalledTimes(1);
 
     // The worker reattaches; its first put fails too, so it has a retry pending.
     const s2 = fakeAttach();
     relay.onAttach(s2 as never);
     s2.emitData(hello('sbx-1'));
-    await vi.waitFor(() => expect(t.pending.size).toBe(1));
+    await t.armed(2);
+    expect(t.pending.size).toBe(1);
 
     s1.emit('error', new Error('stream reset')); // the old stream's late second event
     await new Promise((r) => setImmediate(r));
@@ -226,7 +235,7 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
     expect(t.pending.size).toBe(1); // the new session's retry survives
 
     t.fire();
-    await vi.waitFor(() => expect(map.has('sbx-1')).toBe(true));
+    expect(map.has('sbx-1')).toBe(true);
     s2.end();
   });
 
@@ -243,18 +252,20 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
       s.emitData(hello('sbx-1'));
 
       for (let i = 1; i <= 10; i += 1) {
-        await vi.waitFor(() => expect(t.pending.size).toBe(1));
+        await t.armed(i);
+        expect(t.pending.size).toBe(1);
         expect(store.put).toHaveBeenCalledTimes(i);
         t.fire();
       }
-      await vi.waitFor(() => expect(t.pending.size).toBe(1));
+      await t.armed(11);
+      expect(t.pending.size).toBe(1);
       expect(store.put).toHaveBeenCalledTimes(11);
       expect(t.delays).toEqual([
         250, 500, 1000, 2000, 4000, 8000, 10000, 10000, 10000, 10000, 10000,
       ]);
 
       s.end();
-      await vi.waitFor(() => expect(store.remove).toHaveBeenCalledTimes(1));
+      expect(store.remove).toHaveBeenCalledTimes(1);
       expect(t.pending.size).toBe(0);
       await new Promise((r) => setImmediate(r));
       expect(unhandled).toEqual([]);

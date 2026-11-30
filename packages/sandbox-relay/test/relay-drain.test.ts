@@ -33,15 +33,19 @@ const hello = (sandboxId: string) => ({
   },
 });
 
-function harness(delayMs = 0) {
+/** `hold`: each remove and mark lands only when the test runs its entry in `held`. */
+function harness(hold = false) {
   const calls: string[] = [];
+  const held: Array<() => void> = [];
   const later = (s: string) =>
-    new Promise<void>((r) =>
-      setTimeout(() => {
+    new Promise<void>((r) => {
+      const land = () => {
         calls.push(s);
         r();
-      }, delayMs),
-    );
+      };
+      if (hold) held.push(land);
+      else land();
+    });
   const records: RecordStore = {
     put: vi.fn(async (r: SandboxRecord) => void calls.push(`put:${r.sandboxId}`)),
     remove: vi.fn((id: string) => later(`remove:${id}`)),
@@ -51,12 +55,12 @@ function harness(delayMs = 0) {
     mark: vi.fn((id: string) => later(`mark:${id}`)),
     clear: vi.fn(async (id: string) => void calls.push(`clear:${id}`)),
   };
-  return { calls, records, detach };
+  return { calls, records, detach, held };
 }
 
 describe('relay drain (#453)', () => {
   it('removes every record and writes every mark BEFORE it resolves, then ends the streams', async () => {
-    const { calls, records, detach } = harness(20);
+    const { calls, records, detach, held } = harness(true);
     const relay = createRelay({ records, detach, validateToken: () => true });
     const a = fakeAttach();
     const b = fakeAttach();
@@ -64,9 +68,18 @@ describe('relay drain (#453)', () => {
     relay.onAttach(b as never);
     a.emitData(hello('sbx-a'));
     b.emitData(hello('sbx-b'));
-    await vi.waitFor(() => expect(records.put).toHaveBeenCalledTimes(2));
+    expect(records.put).toHaveBeenCalledTimes(2);
 
-    await relay.drain();
+    let drained = false;
+    const drain = relay.drain().then(() => void (drained = true));
+    // Every remove and mark is issued at once; the drain waits for them all to land.
+    expect(held).toHaveLength(4);
+    for (const land of held) {
+      await new Promise((r) => setImmediate(r));
+      expect(drained).toBe(false);
+      land();
+    }
+    await drain;
 
     expect(calls).toEqual(
       expect.arrayContaining(['remove:sbx-a', 'mark:sbx-a', 'remove:sbx-b', 'mark:sbx-b']),
@@ -101,7 +114,6 @@ describe('relay drain (#453)', () => {
     const late = fakeAttach();
     relay.onAttach(late as never);
     late.emitData(hello('sbx-late'));
-    await new Promise((r) => setTimeout(r, 10));
     expect(late.end).toHaveBeenCalled();
     expect(records.put).not.toHaveBeenCalled();
     expect(relay.parked()).toEqual([]);
