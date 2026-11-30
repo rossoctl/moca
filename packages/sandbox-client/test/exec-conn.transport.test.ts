@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { Server, ServerCredentials, status, type ServerWritableStream } from '@grpc/grpc-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ExecEvent,
   ExecKind,
   LeaseEvent,
   LeaseOp,
@@ -15,7 +16,6 @@ import {
   SandboxExecService,
   SandboxMode,
   type AbortRequest,
-  type ExecEvent,
   type ExecRequest,
   type LeaseControlRequest,
   type LeaseControlResponse,
@@ -38,8 +38,10 @@ import {
   type ExecConnOptions,
   type TokenRequest,
 } from '../src/exec-conn.js';
+import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import { LeaseControlError } from '../src/lease.js';
 import { execFailureText } from '../src/mcp-server.js';
+import { received } from './helpers/received.js';
 
 type Behaviour = (call: ServerWritableStream<ExecRequest, ExecEvent>, n: number) => void;
 const closers: Array<() => unknown> = [];
@@ -84,27 +86,40 @@ async function fakeRelay(
   const keepalives: { req: LeaseKeepaliveRequest; auth: string | undefined }[] = [];
   const releases: { req: ReleaseRequest; auth: string | undefined }[] = [];
   const cancelled: number[] = [];
+  const handled = conditions();
+  /** `f`, then a re-check of the waits on what the relay has seen. */
+  const watched =
+    <A extends unknown[]>(f: (...a: A) => void) =>
+    (...a: A) => {
+      f(...a);
+      handled.changed();
+    };
   const server = new Server();
   server.addService(SandboxExecService, {
-    exec: (call: ServerWritableStream<ExecRequest, ExecEvent>) => {
+    exec: watched((call: ServerWritableStream<ExecRequest, ExecEvent>) => {
       seen.push({
         req: call.request,
         auth: call.metadata.get('authorization')[0] as string | undefined,
       });
       const n = seen.length;
-      call.on('cancelled', () => cancelled.push(n));
+      call.on(
+        'cancelled',
+        watched(() => cancelled.push(n)),
+      );
       behave(call, n);
-    },
-    abort: (
-      c: { request: AbortRequest; metadata: { get(k: string): unknown[] } },
-      cb: (e: null, r: object) => void,
-    ) => {
-      aborts.push({ req: c.request, auth: c.metadata.get('authorization')[0] as string });
-      cb(null, {});
-    },
-    leaseControl: unary(controls, lease.control),
-    leaseKeepalive: unary(keepalives, lease.keepalive),
-    release: unary(releases, lease.release),
+    }),
+    abort: watched(
+      (
+        c: { request: AbortRequest; metadata: { get(k: string): unknown[] } },
+        cb: (e: null, r: object) => void,
+      ) => {
+        aborts.push({ req: c.request, auth: c.metadata.get('authorization')[0] as string });
+        cb(null, {});
+      },
+    ),
+    leaseControl: watched(unary(controls, lease.control)),
+    leaseKeepalive: watched(unary(keepalives, lease.keepalive)),
+    release: watched(unary(releases, lease.release)),
   });
   const creds = tls
     ? ServerCredentials.createSsl(null, [{ cert_chain: tls.cert, private_key: tls.key }], false)
@@ -113,7 +128,17 @@ async function fakeRelay(
     server.bindAsync('127.0.0.1:0', creds, (e, p) => (e ? rej(e) : res(p))),
   );
   closers.push(() => server.forceShutdown());
-  return { addr: `127.0.0.1:${port}`, seen, aborts, cancelled, controls, keepalives, releases };
+  return {
+    addr: `127.0.0.1:${port}`,
+    seen,
+    aborts,
+    cancelled,
+    controls,
+    keepalives,
+    releases,
+    until: handled.until,
+    untilLength: handled.untilLength,
+  };
 }
 
 /** A TCP proxy in front of a fake relay whose live connections can be cut, as a load balancer does. */
@@ -253,7 +278,8 @@ describe('SandboxExecConn (SBX0 §6.5)', () => {
   it('NEVER re-runs a command that started: a token refusal after the first event is surfaced', async () => {
     const r = await fakeRelay((call) => {
       call.write(chunk('partial'));
-      setTimeout(() => fail(status.UNAUTHENTICATED, 'late')(call, 0), 20);
+      // grpc-js sends the status after the data written before it.
+      fail(status.UNAUTHENTICATED, 'late')(call, 0);
     });
     const { c, asks } = conn(r.addr);
     const e = await c.exec('x').catch((x: unknown) => x);
@@ -265,12 +291,10 @@ describe('SandboxExecConn (SBX0 §6.5)', () => {
 
   it('NEVER re-runs a command that started: a connection dropped after one chunk is an error', async () => {
     let proxy: Awaited<ReturnType<typeof tcpProxy>> | undefined;
-    const r = await fakeRelay((call) => {
-      call.write(chunk('partial'));
-      // The relay stays up and reachable: a retry would land on it and show as a second Exec.
-      setTimeout(() => proxy!.kill(), 50);
-    });
+    const r = await fakeRelay((call) => call.write(chunk('partial')));
     proxy = await tcpProxy(() => r.addr);
+    // The relay stays up and reachable: a retry would land on it and show as a second Exec.
+    void received(1).then(() => proxy!.kill());
     const { c } = conn(proxy.addr);
     const e = await c.exec('sleep 600', { timeoutS: 600 }).catch((x: unknown) => x);
     expect(e).toBeInstanceOf(ExecMachineryError);
@@ -282,7 +306,7 @@ describe('SandboxExecConn (SBX0 §6.5)', () => {
   it('marks a failure after output as may-have-run, and one before any event as not (final review M2)', async () => {
     const late = await fakeRelay((call) => {
       call.write(chunk('partial'));
-      setTimeout(() => fail(status.INTERNAL, 'worker went away')(call, 0), 20);
+      fail(status.INTERNAL, 'worker went away')(call, 0);
     });
     await expect(conn(late.addr).c.exec('x')).rejects.toMatchObject({ mayHaveRun: true });
     const ended = await fakeRelay((call) => (call.write(chunk('half')), call.end()));
@@ -444,15 +468,17 @@ describe('SandboxExecConn (SBX0 §6.5)', () => {
     const r = await fakeRelay((call) => call.write(chunk('started')));
     const { c } = conn(r.addr);
     const ac = new AbortController();
+    const started = received(1);
     const p = c.exec('sleep 600', { timeoutS: 60, signal: ac.signal });
-    await new Promise((res) => setTimeout(res, 50));
+    await started;
     const reason = new Error('stop');
     ac.abort(reason);
     const e = await p.catch((x: unknown) => x);
     expect(e).toBeInstanceOf(ExecAbortedError);
     expect(e).toMatchObject({ name: 'AbortError', cause: reason, lease: [] });
-    await expect.poll(() => r.aborts.length).toBe(1);
-    await expect.poll(() => r.cancelled).toEqual([1]);
+    await r.untilLength(r.aborts, 1);
+    await r.untilLength(r.cancelled, 1);
+    expect(r.cancelled).toEqual([1]);
     expect(r.aborts[0]).toEqual({
       req: { sandboxId: 'sbx_default', reqId: r.seen[0]!.req.exec!.reqId },
       auth: 'Bearer stale',
@@ -525,28 +551,41 @@ describe('SandboxExecConn (SBX0 §6.5)', () => {
 
   it('gives up on a silent relay at a client-side backstop of timeout_s + 90 s', async () => {
     // The relay accepts the Exec and then says nothing, ever.
-    const r = await fakeRelay(() => {});
+    let accept!: () => void;
+    const accepted = new Promise<void>((r) => (accept = r));
+    const r = await fakeRelay(() => accept());
     const { c } = conn(r.addr, { backstopMarginS: 0.3 });
-    const t0 = Date.now();
-    const e = await c.exec('x', { timeoutS: 1 }).catch((x: unknown) => x);
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(1200);
+    // grpc-js arms the call's deadline with setTimeout: faked, it fires when the test says, once
+    // the relay holds the call.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    closers.push(() => vi.useRealTimers());
+    const p = c.exec('x', { timeoutS: 1 }).catch((x: unknown) => x);
+    await accepted;
+    vi.advanceTimersByTime(1_300);
+    const e = await p;
     expect(e).toBeInstanceOf(ExecMachineryError);
     expect(e).toMatchObject({ kind: 'machinery', grpcCode: status.DEADLINE_EXCEEDED });
-    expect((e as Error).message).toMatch(/client-side backstop deadline/);
+    expect((e as Error).message).toMatch(
+      /^sandbox failure: no answer within 1\.3s, the client-side backstop deadline/,
+    );
     expect(r.seen).toHaveLength(1);
   });
 
   it('defaults the backstop to timeout_s + 90 s', async () => {
     let deadline: number | undefined;
+    let t1: number | undefined;
     const r = await fakeRelay((call, n) => {
+      t1 = Date.now();
       deadline = Number(call.getDeadline());
       ok(call, n);
     });
     const { c } = conn(r.addr);
+    // The client sets the deadline after t0; the relay rebuilds it from the relative grpc-timeout
+    // before t1, so its copy lands between the two.
     const t0 = Date.now();
     await c.exec('x', { timeoutS: 30 });
-    expect(deadline! - t0).toBeGreaterThan(119_000);
-    expect(deadline! - t0).toBeLessThanOrEqual(121_000);
+    expect(deadline).toBeGreaterThanOrEqual(t0 + 120_000);
+    expect(deadline).toBeLessThanOrEqual(t1! + 120_000);
   });
 
   it('pings every 20 s, and draws req_ids below 2^53', () => {
@@ -979,8 +1018,9 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
       call.write(chunk('started'));
     });
     const ac = new AbortController();
+    const started = received(2);
     const p = conn(r.addr).c.exec('sleep 600', { timeoutS: 60, signal: ac.signal });
-    await new Promise((res) => setTimeout(res, 50));
+    await started;
     ac.abort();
     const e = await p.catch((x: unknown) => x);
     expect(e).toBeInstanceOf(ExecAbortedError);
@@ -993,8 +1033,9 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
         return execError('stale_mode: x')(call, n);
       }
       call.write({ lease: start } as ExecEvent);
-      setTimeout(() => ac2.abort(), 20);
     });
+    // The first attempt's lease event and error, then the retry's lease event.
+    void received(3).then(() => ac2.abort());
     const e2 = await conn(twice.addr)
       .c.exec('x', { signal: ac2.signal })
       .catch((x: unknown) => x);
@@ -1268,7 +1309,7 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
     const { c } = conn(r.addr);
     const ac = new AbortController();
     const p = c.leaseControl('set_mode', 'mode.jwt', { signal: ac.signal });
-    await vi.waitFor(() => expect(r.controls).toHaveLength(1));
+    await r.untilLength(r.controls, 1);
     ac.abort();
     await expect(p).rejects.toMatchObject({ name: 'LeaseControlError', code: 'cancelled' });
     // Already aborted: nothing is sent.

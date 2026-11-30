@@ -1,7 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import {
   ExecAbortedError,
   ExecMachineryError,
@@ -28,6 +29,7 @@ import {
 import { PI_SCHEMAS } from '../src/schemas.js';
 import { LEASE_PROCESSES_RULE, LEASE_RULE } from '../src/tools.js';
 import { fakeExecRelay, type FakeExecAnswer } from './helpers/fake-relay.js';
+import { received } from './helpers/received.js';
 
 const res = (over: Partial<ExecResult> = {}): ExecResult => ({
   stdout: Buffer.from('ok\n'),
@@ -52,10 +54,15 @@ afterEach(async () => {
 async function connect(over: Partial<SandboxMcpOptions> & { exec: Exec }) {
   const records: CallRecord[] = [];
   const sessions: SessionRecord[] = [];
+  const written = conditions();
   const server = createSandboxMcpServer({
     info: async () => 'template default',
     lease: async () => NO_LEASE,
-    record: (r) => (r.event === 'session' ? sessions.push(r) : records.push(r)),
+    record: (r) => {
+      if (r.event === 'session') sessions.push(r);
+      else records.push(r);
+      written.changed();
+    },
     ...over,
   });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -63,7 +70,7 @@ async function connect(over: Partial<SandboxMcpOptions> & { exec: Exec }) {
   const client = new Client({ name: 'test', version: '0' });
   await client.connect(b);
   closers.push(() => client.close());
-  return { client, records, sessions, server };
+  return { client, records, sessions, server, untilLength: written.untilLength };
 }
 type Res = { content: { text: string }[]; isError?: boolean };
 const call = (c: Client, name: string, args: Record<string, unknown>, signal?: AbortSignal) =>
@@ -74,7 +81,32 @@ const throwing =
   async () => {
     throw err;
   };
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** A wait out of play. */
+const HOUR = 3_600_000;
+/** `at` resolves once the fake calls `fire`: the call under test has reached it. */
+function reached() {
+  let fire!: () => void;
+  const at = new Promise<void>((r) => (fire = r));
+  return { at, fire };
+}
+/**
+ * An Exec that holds `command` (default: the first one sent) until `release`, firing `running` once
+ * it holds it.
+ */
+function holding(command?: string, sent: string[] = []) {
+  const running = reached();
+  let release!: () => void;
+  const exec: Exec = async (c) => {
+    sent.push(c);
+    if (c === (command ??= c)) {
+      const held = new Promise<void>((r) => (release = r));
+      running.fire();
+      await held;
+    }
+    return res();
+  };
+  return { exec, running: running.at, release: () => release() };
+}
 /** mocactl's ApiError, structurally: the server must not import mocactl. */
 class FakeApiError extends Error {
   constructor(
@@ -341,17 +373,12 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
   });
 
   it("refuses with 'sandbox busy' rather than queue past the wait, and never sends the refused call", async () => {
-    let release!: () => void;
     const sent: string[] = [];
     let t = 1_000_000;
-    const exec: Exec = async (command) => {
-      sent.push(command);
-      if (command === 'sleep 99') await new Promise<void>((r) => (release = r));
-      return res();
-    };
-    const { client, records } = await connect({ exec, busyWaitMs: 50, now: () => t });
+    const { exec, running, release } = holding('sleep 99', sent);
+    const { client, records } = await connect({ exec, busyWaitMs: 0, now: () => t });
     const first = call(client, 'bash', { command: 'sleep 99' });
-    await sleep(20);
+    await running;
     t += 192_000;
     const second = await call(client, 'bash', { command: 'echo next' });
     expect(second.isError).toBe(true);
@@ -379,27 +406,22 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
   it('does not queue a call whose signal was already aborted', async () => {
     // The MCP client never sends such a request, so this pins the queue itself: an abort listener
     // never fires for a signal that is already aborted, and the call must not wait for its turn.
-    const q = line(60_000, () => 0);
+    // Queued, it would wait out the hour: the test times out.
+    const q = line(HOUR, () => 0);
     expect(await q.acquire('slow', new AbortController().signal)).toBe('go');
     const ac = new AbortController();
     ac.abort();
-    const started = Date.now();
     expect(await q.acquire('never', ac.signal)).toBe('cancelled');
-    expect(Date.now() - started).toBeLessThan(1_000);
     q.release(); // nothing was queued behind 'slow'
     expect(await q.acquire('next', new AbortController().signal)).toBe('go');
   });
 
   it('names a running file tool by its tool and path, in seconds under a minute', async () => {
-    let release!: () => void;
     let t = 0;
-    const exec: Exec = async () => {
-      await new Promise<void>((r) => (release = r));
-      return res({ stdout: Buffer.from('x') });
-    };
-    const { client } = await connect({ exec, busyWaitMs: 30, now: () => t });
+    const { exec, running, release } = holding();
+    const { client } = await connect({ exec, busyWaitMs: 0, now: () => t });
     const first = call(client, 'read', { path: 'src/a.ts' });
-    await sleep(10);
+    await running;
     t += 45_400;
     expect(text(await call(client, 'ls', {}))).toBe(
       'sandbox busy: `read src/a.ts` has been running for 45s; retry later or wait for it',
@@ -409,15 +431,11 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
   });
 
   it('cuts a long multi-line command to one line in the busy message', async () => {
-    let release!: () => void;
-    const exec: Exec = async () => {
-      await new Promise<void>((r) => (release = r));
-      return res();
-    };
-    const { client } = await connect({ exec, busyWaitMs: 30 });
     const long = `cd x &&\n  ${'y'.repeat(200)}`;
+    const { exec, running, release } = holding();
+    const { client } = await connect({ exec, busyWaitMs: 0, now: () => 0 });
     const first = call(client, 'bash', { command: long });
-    await sleep(10);
+    await running;
     const msg = text(await call(client, 'bash', { command: 'true' }));
     expect(msg).toMatch(/^sandbox busy: `cd x && y+…` has been running for 0s;/);
     expect(msg.split('`')[1]!.length).toBe(80);
@@ -426,16 +444,12 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
   });
 
   it('defaults the wait to 30 s (spec §6.4)', async () => {
-    let release!: () => void;
     const timers: number[] = [];
     const realSetTimeout = globalThis.setTimeout;
-    const exec: Exec = async (command) => {
-      if (command === 'sleep 99') await new Promise<void>((r) => (release = r));
-      return res();
-    };
+    const { exec, running, release } = holding('sleep 99');
     const { client } = await connect({ exec });
     const first = call(client, 'bash', { command: 'sleep 99' });
-    await sleep(10);
+    await running;
     globalThis.setTimeout = ((fn: () => void, ms?: number) => {
       timers.push(ms ?? 0);
       return realSetTimeout(fn, ms);
@@ -443,7 +457,7 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
     let second: Promise<Res>;
     try {
       second = call(client, 'bash', { command: 'echo' });
-      await sleep(10);
+      await client.ping(); // the second call has joined the line
     } finally {
       globalThis.setTimeout = realSetTimeout;
     }
@@ -455,18 +469,29 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
 
   it('runs calls that arrive within the wait one after another, in order', async () => {
     const order: string[] = [];
+    const gates: Array<() => void> = [];
+    const started = conditions();
     const exec: Exec = async (command) => {
       order.push(`start ${command}`);
-      await sleep(30);
+      const gate = new Promise<void>((r) => gates.push(r));
+      started.changed();
+      await gate;
       order.push(`end ${command}`);
       return res();
     };
-    const { client } = await connect({ exec, busyWaitMs: 1_000 });
-    const [a, b, c] = await Promise.all([
+    const { client } = await connect({ exec, busyWaitMs: HOUR });
+    const calls = [
       call(client, 'bash', { command: 'a' }),
       call(client, 'bash', { command: 'b' }),
       call(client, 'read', { path: 'c' }),
-    ]);
+    ];
+    for (let i = 0; i < 3; i += 1) {
+      await started.until(() => gates.length === i + 1);
+      await client.ping(); // every call has joined the line
+      expect(order).toHaveLength(2 * i + 1); // and only the one let through has started
+      gates[i]!();
+    }
+    const [a, b, c] = await Promise.all(calls);
     expect(a.isError).toBeFalsy();
     expect(b.isError).toBeFalsy();
     expect(c.isError).toBeFalsy();
@@ -486,7 +511,7 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
       if (n++ === 0) throw new ExecMachineryError('sandbox failure: x');
       return res();
     };
-    const { client } = await connect({ exec, busyWaitMs: 1_000 });
+    const { client } = await connect({ exec, busyWaitMs: HOUR });
     const [a, b] = await Promise.all([
       call(client, 'bash', { command: 'a' }),
       call(client, 'bash', { command: 'b' }),
@@ -496,22 +521,18 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
   });
 
   it('drops a cancelled queued call from the line without sending it', async () => {
-    let release!: () => void;
     const sent: string[] = [];
-    const exec: Exec = async (command) => {
-      sent.push(command);
-      if (command === 'slow') await new Promise<void>((r) => (release = r));
-      return res();
-    };
-    const { client, records } = await connect({ exec, busyWaitMs: 5_000 });
+    const { exec, running, release } = holding('slow', sent);
+    const { client, records, untilLength } = await connect({ exec, busyWaitMs: HOUR });
     const first = call(client, 'bash', { command: 'slow' });
-    await sleep(10);
+    await running;
     const ac = new AbortController();
     const second = call(client, 'bash', { command: 'queued' }, ac.signal);
-    await sleep(10);
+    await client.ping(); // the second call has joined the line
     ac.abort();
     await expect(second).rejects.toThrow();
-    await sleep(10);
+    // The client rejects at once; the server records once its handler sees the cancel.
+    await untilLength(records, 1);
     expect(records).toMatchObject([
       { tool: 'bash', execs: 0, ok: false, error: 'cancelled by the client' },
     ]);
@@ -519,22 +540,25 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
     await first;
     expect(sent).toEqual(['slow']);
     expect(text(await call(client, 'bash', { command: 'next' }))).toBe('ok\n');
+    expect(sent).toEqual(['slow', 'next']); // the line is in order: a leaked call runs first
   });
 
   it('passes a cancellation to the running Exec and records it', async () => {
     let seen: AbortSignal | undefined;
+    const sent = reached();
     const exec: Exec = (_c, o) =>
       new Promise((_r, reject) => {
         seen = o?.signal;
         o?.signal?.addEventListener('abort', () => reject(o.signal!.reason));
+        sent.fire();
       });
-    const { client, records } = await connect({ exec });
+    const { client, records, untilLength } = await connect({ exec });
     const ac = new AbortController();
     const p = call(client, 'bash', { command: 'sleep 9' }, ac.signal);
-    await sleep(10);
+    await sent.at;
     ac.abort();
     await expect(p).rejects.toThrow();
-    await sleep(10);
+    await untilLength(records, 1);
     expect(seen?.aborted).toBe(true);
     expect(records).toMatchObject([
       { tool: 'bash', execs: 1, ok: false, error: 'cancelled by the client' },
@@ -694,26 +718,29 @@ describe('lease mode (plan 4, spec §5)', () => {
 
   it('a reset whose reply lands as it is cancelled leaves its end for the next result (re-review New-1)', async () => {
     let first = true;
-    const { client } = await connect({
+    const asked = reached();
+    const { client, records, untilLength } = await connect({
       exec: async () => res({ lease: [RESET_END] }), // the worker keeps the end pending: it rides here
       mode: 'lease',
       lease: async (op, o) => {
         if (op !== 'reset' || !first) return NO_LEASE;
         first = false;
         // The worker's answer arrives just as the call is cancelled: the SDK discards it.
-        return new Promise<LeaseStatusView>((resolve) =>
+        const answer = new Promise<LeaseStatusView>((resolve) =>
           o?.signal?.addEventListener('abort', () =>
             resolve({ ...NO_LEASE, mode: 'lease', epochKnown: true, pending: RESET_END }),
           ),
         );
+        asked.fire();
+        return answer;
       },
     });
     const ac = new AbortController();
     const p = call(client, 'reset', {}, ac.signal);
-    await sleep(10);
+    await asked.at;
     ac.abort();
     await expect(p).rejects.toThrow();
-    await sleep(10);
+    await untilLength(records, 1); // the reset's handler has seen its answer
     // Never said by the reset, so said by the next result, once.
     expect(text(await call(client, 'bash', { command: 'x' })).split('\n')[0]).toMatch(
       /^\[sandbox\] guest restarted \(reset, 14:02\)/,
@@ -761,12 +788,15 @@ describe('lease mode (plan 4, spec §5)', () => {
 
   it('a cancelled reset stops waiting on its lease call and frees the call queue (M1)', async () => {
     const signals: (AbortSignal | undefined)[] = [];
+    const asked = conditions();
     const { client, records } = await connect({
       exec: async () => res(),
       mode: 'lease',
-      busyWaitMs: 200,
+      // A queue left held refuses nothing: the next call waits on it, and the test times out.
+      busyWaitMs: HOUR,
       lease: async (op, o) => {
         signals.push(o?.signal);
+        asked.changed();
         if (op === 'status') return ACTIVE;
         // The worker holds a reset behind another client's Exec, up to grace_limit (30 min).
         return new Promise<LeaseStatusView>((_, reject) =>
@@ -778,11 +808,11 @@ describe('lease mode (plan 4, spec §5)', () => {
     });
     const ac = new AbortController();
     const p = call(client, 'reset', {}, ac.signal);
-    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    await asked.untilLength(signals, 1);
     ac.abort();
     await expect(p).rejects.toThrow();
     expect(signals.every((x) => x instanceof AbortSignal && x.aborted)).toBe(true);
-    // The queue is free: the next call runs at once instead of being refused as busy.
+    // The queue is free: the next call runs at once instead of waiting on it.
     expect(text(await call(client, 'bash', { command: 'echo ok' }))).toBe('ok\n');
     expect(records).toMatchObject([
       { tool: 'reset', execs: 0, ok: false, error: 'cancelled by the client' },
@@ -920,6 +950,7 @@ describe('lease mode (plan 4, spec §5)', () => {
 
   it("sandbox_info's last end includes a cancelled call's held end", async () => {
     const end = ev({ state: 'end', reason: 'idle' });
+    const sent = reached();
     const exec: Exec = (_c, o) =>
       new Promise((_r, reject) => {
         o?.signal?.addEventListener('abort', () => {
@@ -927,14 +958,15 @@ describe('lease mode (plan 4, spec §5)', () => {
           e.lease = [end];
           reject(e);
         });
+        sent.fire();
       });
-    const { client } = await connect({ exec });
+    const { client, records, untilLength } = await connect({ exec });
     const ac = new AbortController();
     const p = call(client, 'bash', { command: 'sleep 9' }, ac.signal);
-    await sleep(10);
+    await sent.at;
     ac.abort();
     await expect(p).rejects.toThrow();
-    await sleep(10);
+    await untilLength(records, 1);
     const info = text(await call(client, 'sandbox_info', {}));
     expect(info.split('\n')[0]).toBe(END_IDLE);
     expect(info).toContain('\nlast end: idle, 14:02\n');
@@ -949,6 +981,7 @@ describe('lease mode (plan 4, spec §5)', () => {
 
   it("a cancelled call's lease events ride the next result", async () => {
     const end = ev({ state: 'end', reason: 'idle' });
+    const sent = reached();
     let first = true;
     const exec: Exec = (_c, o) =>
       first
@@ -959,15 +992,16 @@ describe('lease mode (plan 4, spec §5)', () => {
               e.lease = [end];
               reject(e);
             });
+            sent.fire();
           }))
         : Promise.resolve(res()); // the worker sent it once, on the cancelled Exec
-    const { client } = await connect({ exec });
+    const { client, records, untilLength } = await connect({ exec });
     const ac = new AbortController();
     const p = call(client, 'bash', { command: 'sleep 9' }, ac.signal);
-    await sleep(10);
+    await sent.at;
     ac.abort();
     await expect(p).rejects.toThrow();
-    await sleep(10);
+    await untilLength(records, 1);
     expect(text(await call(client, 'bash', { command: 'next' }))).toBe(`${END_IDLE}\nok\n`);
     expect(text(await call(client, 'bash', { command: 'again' }))).toBe('ok\n');
   });
@@ -999,14 +1033,15 @@ describe('lease mode (plan 4, spec §5)', () => {
       { stdout: 'ok\n' },
       { stdout: 'ok\n' },
     );
-    const { client } = await connect({ exec });
+    const { client, records, untilLength } = await connect({ exec });
+    const started = received(2); // the lease event and the chunk
     const ac = new AbortController();
     const p = call(client, 'bash', { command: 'sleep 600' }, ac.signal);
-    await vi.waitFor(() => expect(relay.seen).toHaveLength(1));
-    await sleep(50); // the lease event and the chunk reach the client
+    await started;
     ac.abort();
     await expect(p).rejects.toThrow();
-    await sleep(10);
+    await untilLength(records, 1);
+    expect(relay.seen).toHaveLength(1);
     expect(text(await call(client, 'bash', { command: 'next' }))).toBe(`${END_IDLE}\nok\n`);
     expect(text(await call(client, 'bash', { command: 'again' }))).toBe('ok\n');
   });
@@ -1026,22 +1061,24 @@ describe('lease mode (plan 4, spec §5)', () => {
 
   it('a call whose run resolves after its cancel holds its events for the next result (review #4569829034)', async () => {
     const end = ev({ state: 'end', reason: 'idle' });
+    const sent = reached();
     let first = true;
     // The Exec's answer lands just as the cancel arrives: the SDK discards the result.
     const exec: Exec = (_c, o) =>
       first
         ? ((first = false),
-          new Promise((resolve) =>
-            o?.signal?.addEventListener('abort', () => resolve(res({ lease: [end] }))),
-          ))
+          new Promise((resolve) => {
+            o?.signal?.addEventListener('abort', () => resolve(res({ lease: [end] })));
+            sent.fire();
+          }))
         : Promise.resolve(res());
-    const { client } = await connect({ exec });
+    const { client, records, untilLength } = await connect({ exec });
     const ac = new AbortController();
     const p = call(client, 'bash', { command: 'sleep 9' }, ac.signal);
-    await sleep(10);
+    await sent.at;
     ac.abort();
     await expect(p).rejects.toThrow();
-    await sleep(10);
+    await untilLength(records, 1);
     expect(text(await call(client, 'bash', { command: 'next' }))).toBe(`${END_IDLE}\nok\n`);
     expect(text(await call(client, 'bash', { command: 'again' }))).toBe('ok\n');
   });
@@ -1405,46 +1442,58 @@ describe('level 2: tracked processes (plan 5, spec §7)', () => {
 
   it('M3: a process call that resolves after its cancel keeps its notice for the next result', async () => {
     const end = ev({ state: 'end', reason: 'idle' });
+    const sent = reached();
     let first = true;
     const process = ((_op: string, _args: unknown, o?: { signal?: AbortSignal }) =>
       first
         ? ((first = false),
-          new Promise((resolve) =>
-            o?.signal?.addEventListener('abort', () => resolve({ result: [], lease: [end] })),
-          ))
+          new Promise((resolve) => {
+            o?.signal?.addEventListener('abort', () => resolve({ result: [], lease: [end] }));
+            sent.fire();
+          }))
         : Promise.resolve({ result: [], lease: [] })) as unknown as ProcessCall;
-    const { client } = await connect({ exec: neverExec, process, mode: 'lease+processes' });
+    const { client, records, untilLength } = await connect({
+      exec: neverExec,
+      process,
+      mode: 'lease+processes',
+    });
     const ac = new AbortController();
     const pending = call(client, 'process_list', {}, ac.signal);
-    await sleep(10);
+    await sent.at;
     ac.abort();
     await expect(pending).rejects.toThrow();
-    await sleep(10);
+    await untilLength(records, 1);
     expect(text(await call(client, 'process_list', {}))).toBe(`${END_IDLE}\nno tracked processes`);
     expect(text(await call(client, 'process_list', {}))).toBe('no tracked processes');
   });
 
   it('M3: a cancelled process call whose rejection carries events holds them for the next result', async () => {
     const end = ev({ state: 'end', reason: 'idle' });
+    const sent = reached();
     let first = true;
     const process = ((_op: string, _args: unknown, o?: { signal?: AbortSignal }) =>
       first
         ? ((first = false),
-          new Promise((_r, reject) =>
+          new Promise((_r, reject) => {
             o?.signal?.addEventListener('abort', () => {
               const e = new ExecAbortedError(o.signal!);
               e.lease = [end];
               reject(e);
-            }),
-          ))
+            });
+            sent.fire();
+          }))
         : Promise.resolve({ result: [], lease: [] })) as unknown as ProcessCall;
-    const { client } = await connect({ exec: neverExec, process, mode: 'lease+processes' });
+    const { client, records, untilLength } = await connect({
+      exec: neverExec,
+      process,
+      mode: 'lease+processes',
+    });
     const ac = new AbortController();
     const pending = call(client, 'process_list', {}, ac.signal);
-    await sleep(10);
+    await sent.at;
     ac.abort();
     await expect(pending).rejects.toThrow();
-    await sleep(10);
+    await untilLength(records, 1);
     expect(text(await call(client, 'process_list', {}))).toBe(`${END_IDLE}\nno tracked processes`);
   });
 
@@ -1478,7 +1527,7 @@ describe('level 2: tracked processes (plan 5, spec §7)', () => {
     const mint = async (m: 'lease' | 'lease+processes') => {
       minted = m;
       server.tokenMinted(m);
-      await sleep(10);
+      await client.ping(); // a notice sent before the ping's answer has been handled
     };
     // Nothing listed yet: the first list will be right, so no notice.
     await mint('lease+processes');
@@ -1502,11 +1551,11 @@ describe('level 2: tracked processes (plan 5, spec §7)', () => {
     await client.listTools(); // listed under lease
     server.tokenMinted('lease+processes');
     server.tokenMinted('lease+processes');
-    await sleep(10);
+    await client.ping();
     expect(changed).toBe(1);
     // Not re-listed yet: a mint back to the listed mode needs no second notice.
     server.tokenMinted('lease');
-    await sleep(10);
+    await client.ping();
     expect(changed).toBe(1);
   });
 
@@ -1523,7 +1572,7 @@ describe('level 2: tracked processes (plan 5, spec §7)', () => {
       });
       await client.listTools();
       server.tokenMinted(minted);
-      await sleep(10);
+      await client.ping();
       expect(changed, `${listed} -> ${minted}`).toBe(want);
     }
   });
@@ -1775,12 +1824,12 @@ describe("a failed re-mint's carried events (Minor 1)", () => {
 
 describe('the flight record, format 2 (TRAJECTORY-JOINER §9)', () => {
   it('writes a session line from the handshake, with ids the server mints itself', async () => {
-    const { sessions, server } = await connect({
+    const { sessions, server, untilLength } = await connect({
       exec: async () => res(),
       sandboxId: 'sbx-0a1b2c3d4e5f60718293a4b5c6',
       version: '9.9.9',
     });
-    await vi.waitFor(() => expect(sessions).toHaveLength(1));
+    await untilLength(sessions, 1);
     expect(sessions[0]).toMatchObject({
       v: 2,
       event: 'session',
@@ -1795,25 +1844,29 @@ describe('the flight record, format 2 (TRAJECTORY-JOINER §9)', () => {
   });
 
   it('records the run id only when the caller sets one', async () => {
-    const { sessions } = await connect({ exec: async () => res(), runId: 'rep-7' });
-    await vi.waitFor(() => expect(sessions).toHaveLength(1));
+    const { sessions, untilLength } = await connect({ exec: async () => res(), runId: 'rep-7' });
+    await untilLength(sessions, 1);
     expect(sessions[0]!.run).toBe('rep-7');
   });
 
   it('keeps clientInfo as sent, only capped', async () => {
+    const got: SessionRecord[] = [];
+    const written = conditions();
     const server = createSandboxMcpServer({
       exec: async () => res(),
       info: async () => 'template default',
       lease: async () => NO_LEASE,
-      record: (r) => (r.event === 'session' ? got.push(r) : undefined),
+      record: (r) => {
+        if (r.event === 'session') got.push(r);
+        written.changed();
+      },
     });
-    const got: SessionRecord[] = [];
     const [a, b] = InMemoryTransport.createLinkedPair();
     await server.connect(a);
     const client = new Client({ name: 'Claude-Code/2.1.270 (x)', version: 'v'.repeat(300) });
     await client.connect(b);
     closers.push(() => client.close());
-    await vi.waitFor(() => expect(got).toHaveLength(1));
+    await written.untilLength(got, 1);
     expect(got[0]!.client!.name).toBe('Claude-Code/2.1.270 (x)');
     expect(got[0]!.client!.version).toHaveLength(128);
   });

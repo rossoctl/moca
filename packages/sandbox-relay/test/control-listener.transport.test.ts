@@ -37,7 +37,8 @@ import {
 afterEach(closeAll);
 
 const RELEASE = 'r'.repeat(64); // notsecret
-const SHORT_MS = 300;
+/** Out of play: the tests that fire the release timeout inject timers. */
+const RELEASE_TIMEOUT_MS = 3_600_000;
 
 let dirs: string[] = [];
 function dirWith(files: Record<string, string>): string {
@@ -71,7 +72,7 @@ async function controlRelay(
       }),
       log: (l: string) => lines.push(l),
       sandboxReqIdKey: REQ_ID_KEY,
-      releaseTimeoutMs: opts.timeoutMs ?? SHORT_MS,
+      releaseTimeoutMs: opts.timeoutMs ?? RELEASE_TIMEOUT_MS,
       releaseAuth: makeReleaseTokenValidator({ MOCA_RELAY_RELEASE_TOKEN: RELEASE }),
       ...(opts.timers ? { timers: opts.timers } : {}),
     },
