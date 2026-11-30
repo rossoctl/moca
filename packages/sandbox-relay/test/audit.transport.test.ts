@@ -177,7 +177,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const a = exec(r.exec, { token: token(), reqId: 10 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     w.close();
     expect((await a.done).code).toBe(status.INTERNAL);
     expect(audit(r.lines)).toEqual([expect.objectContaining({ outcome: 'error', req_id: 10 })]);
@@ -187,7 +187,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'deaf');
     const a = exec(r.exec, { token: token(), reqId: 11 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     a.cancel();
     expect((await a.done).code).toBe(status.CANCELLED);
     await r.until(() => audit(r.lines).length > 0);
@@ -201,7 +201,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay({}, { timers: t.timers });
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const a = exec(r.exec, { token: token(), reqId: 12 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     a.cancel();
     expect((await a.done).code).toBe(status.CANCELLED);
     // The expiry timer is cleared once the drain of the acknowledgement has ended.
@@ -214,7 +214,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold'); // acknowledges with ExecError "aborted"
     const a = exec(r.exec, { token: token(), reqId: 13 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     expect((await abort(r.exec, token(), 13)).code).toBe(status.OK);
     await a.done;
     expect(audit(r.lines)).toEqual([expect.objectContaining({ outcome: 'cancelled', req_id: 13 })]);
@@ -227,7 +227,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
       const r = await relay({}, { timers: t.timers });
       const w = await worker(r.attach, 'sbx_default', mode);
       const call = exec(r.exec, { token: token(), reqId: 14 });
-      await w.until(() => w.execs.length === 1);
+      await w.untilLength(w.execs, 1);
       t.fireAll(); // the token's exp + leeway comes due
       const res = await call.done;
       expect(res.code).toBe(status.DEADLINE_EXCEEDED);
@@ -251,7 +251,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay({ SH_SANDBOX_MAX_INFLIGHT: '1' });
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const one = exec(r.exec, { token: token(), reqId: 1 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     expect((await exec(r.exec, { token: token(), reqId: 2 }).done).code).toBe(
       status.RESOURCE_EXHAUSTED,
     );
@@ -276,7 +276,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const first = exec(r.exec, { token: token(), reqId: 15 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     expect((await exec(r.exec, { token: token(), reqId: 15 }).done).code).toBe(
       status.ALREADY_EXISTS,
     );
@@ -364,7 +364,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const running = exec(r.exec, { token: token(), reqId: 19 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     expect((await abort(r.exec, tokenB(), 19)).code).toBe(status.PERMISSION_DENIED);
     const parsed = r.lines.map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(parsed).toEqual([

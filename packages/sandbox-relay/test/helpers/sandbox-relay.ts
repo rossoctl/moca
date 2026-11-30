@@ -340,6 +340,8 @@ export async function worker(
     close,
     /** Resolves once `pred` holds, re-checked as each frame from the relay arrives. */
     until: seen.until,
+    /** Resolves once `items` holds `n` or more, and fails unless it holds exactly `n`. */
+    untilLength: seen.untilLength,
     /** Resolves when the relay ends this attach stream. */
     closed,
     /** Answer a ReleaseFrame by its ctl_id, whenever the test chooses. */

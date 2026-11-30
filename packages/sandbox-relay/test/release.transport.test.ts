@@ -138,7 +138,7 @@ describe('Release (#338)', () => {
     const r = await relay({}, { ...SHORT, timers: t.timers });
     const w = await releaseWorker(r.attach);
     const call = release(r.exec, token());
-    await w.until(() => w.releases.length === 1);
+    await w.untilLength(w.releases, 1);
     expect([...t.armed.values()].map((a) => a.ms)).toEqual([SHORT.releaseTimeoutMs]);
     t.fireAll();
     const got = await call;
@@ -170,7 +170,7 @@ describe('Release (#338)', () => {
     expect((await release(r.exec, token())).code).toBe(status.UNAVAILABLE);
     const w = await releaseWorker(r.attach);
     const pending = release(r.exec, token());
-    await w.until(() => w.releases.length === 1);
+    await w.untilLength(w.releases, 1);
     w.close();
     expect((await pending).code).toBe(status.UNAVAILABLE);
   });
@@ -179,7 +179,7 @@ describe('Release (#338)', () => {
     const r = await relay({}, { releaseTimeoutMs: 5_000 });
     const w = await releaseWorker(r.attach);
     const held = Array.from({ length: RELEASE_MAX_INFLIGHT }, () => release(r.exec, token()));
-    await w.until(() => w.releases.length === RELEASE_MAX_INFLIGHT);
+    await w.untilLength(w.releases, RELEASE_MAX_INFLIGHT);
     const over = await release(r.exec, token());
     expect(over.code).toBe(status.RESOURCE_EXHAUSTED);
     for (const f of w.releases) {

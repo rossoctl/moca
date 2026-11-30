@@ -300,7 +300,7 @@ describe('Exec kinds (plan 5, level 2)', () => {
       exec(r.exec, { token: PROCESSES, reqId: 11 }),
       exec(r.exec, { token: PROCESSES, reqId: 12 }),
     ];
-    await w.until(() => w.execs.length === 2);
+    await w.untilLength(w.execs, 2);
     const res = await exec(r.exec, { token: PROCESSES, reqId: 13, fields: START }).done;
     expect(res.code).toBe(status.FAILED_PRECONDITION);
     expect(res.details).toBe(WORKER_WITHOUT_PROCESSES);

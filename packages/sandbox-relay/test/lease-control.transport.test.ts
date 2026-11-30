@@ -143,7 +143,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const w = await worker(r.attach, 'sbx_default');
     const a = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
     const b = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_RESET);
-    await w.until(() => w.controls.length === 2);
+    await w.untilLength(w.controls, 2);
     expect(w.controls[0]!.ctlId).not.toBe(w.controls[1]!.ctlId);
     // Answered out of order: the reset first.
     const byOp = (op: LeaseOp) => w.controls.find((c) => c.op === op)!.ctlId;
@@ -294,7 +294,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const r = await relay({}, { ...SHORT, timers: t.timers });
     const w = await worker(r.attach, 'sbx_default');
     const call = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await w.until(() => w.controls.length === 1);
+    await w.untilLength(w.controls, 1);
     expect([...t.armed.values()].map((a) => a.ms)).toEqual([SHORT.leaseTimeoutsMs.status]);
     t.fireAll();
     const got = await call;
@@ -307,7 +307,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default');
     const call = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_RESET);
-    await w.until(() => w.controls.length === 1);
+    await w.untilLength(w.controls, 1);
     w.close();
     const got = await call;
     expect(got.code).toBe(status.UNAVAILABLE);
@@ -319,14 +319,14 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const r = await relay({}, { ...SHORT, timers: t.timers });
     const w = await worker(r.attach, 'sbx_default');
     const first = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await w.until(() => w.controls.length === 1);
+    await w.untilLength(w.controls, 1);
     t.fireAll();
     const timedOut = await first;
     expect(timedOut.code).toBe(status.DEADLINE_EXCEEDED);
     const late = w.controls[0]!.ctlId;
     w.answerControl(late, { status: ACTIVE });
     const next = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await w.until(() => w.controls.length === 2);
+    await w.untilLength(w.controls, 2);
     const id = w.controls[1]!.ctlId;
     w.answerControl(id, { status: ACTIVE });
     w.answerControl(id, { error: 'duplicate' });
@@ -334,7 +334,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     expect(await next).toMatchObject({ code: status.OK, res: { status: ACTIVE } });
     // The worker stays attached and serves the next call.
     const after = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await w.until(() => w.controls.length === 3);
+    await w.untilLength(w.controls, 3);
     w.answerControl(w.controls[2]!.ctlId, { status: ACTIVE });
     expect((await after).code).toBe(status.OK);
   });
@@ -345,19 +345,19 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const pending = Array.from({ length: LEASE_CONTROL_MAX_INFLIGHT }, () =>
       leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS),
     );
-    await w.until(() => w.controls.length === LEASE_CONTROL_MAX_INFLIGHT);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT);
     const busy = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
     expect(busy.code).toBe(status.RESOURCE_EXHAUSTED);
     expect(w.controls).toHaveLength(LEASE_CONTROL_MAX_INFLIGHT);
     expect(leaseLines(r.lines).at(-1)).toMatchObject({ op: 'status', outcome: 'busy' });
     // Another sandbox on the same worker has its own slots.
     const other = leaseControl(r.exec, tokenB(), LeaseOp.LEASE_OP_STATUS);
-    await w.until(() => w.controls.length === LEASE_CONTROL_MAX_INFLIGHT + 1);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT + 1);
     for (const c of w.controls) w.answerControl(c.ctlId, { status: ACTIVE });
     for (const p of [...pending, other]) expect((await p).code).toBe(status.OK);
     // Answered, the slots are free again.
     const again = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await w.until(() => w.controls.length === LEASE_CONTROL_MAX_INFLIGHT + 2);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT + 2);
     w.answerControl(w.controls.at(-1)!.ctlId, { status: ACTIVE });
     expect((await again).code).toBe(status.OK);
   });
@@ -368,7 +368,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const pending = Array.from({ length: LEASE_CONTROL_MAX_INFLIGHT }, () =>
       leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS),
     );
-    await w.until(() => w.controls.length === LEASE_CONTROL_MAX_INFLIGHT);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT);
     // The cap is checked before the set-mode token, so saturation tells a prober nothing about it.
     const bogus = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_SET_MODE, {
       setModeToken: 'not-a-token',
@@ -393,14 +393,14 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const calls = Array.from({ length: LEASE_CONTROL_MAX_INFLIGHT }, () =>
       leaseControlCall(r.exec, token(), LeaseOp.LEASE_OP_RESET),
     );
-    await w.until(() => w.controls.length === LEASE_CONTROL_MAX_INFLIGHT);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT);
     calls[0]!.cancel();
     expect((await calls[0]!.done).code).toBe(status.CANCELLED);
     await r.until(() => leaseLines(r.lines).length > 0);
     expect(leaseLines(r.lines).at(-1)).toMatchObject({ op: 'reset', outcome: 'cancelled' });
     // The slot is free before the worker answers: a new call is sent, not refused.
     const fresh = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await w.until(() => w.controls.length === LEASE_CONTROL_MAX_INFLIGHT + 1);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT + 1);
     // The cancelled call's answer is dropped; the others still reach their callers.
     for (const c of w.controls) w.answerControl(c.ctlId, { status: ACTIVE });
     expect((await fresh).code).toBe(status.OK);
@@ -569,7 +569,7 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     const w = await worker(r.attach, 'sbx_default');
     const got = await leaseKeepalive(r.exec, token());
     expect(got.code).toBe(status.OK);
-    await w.until(() => w.keepalives.length === 1);
+    await w.untilLength(w.keepalives, 1);
     expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }]);
     expect(r.lines).toEqual([]);
   });
@@ -579,7 +579,7 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
     const w = await worker(r.attach, 'sbx_default');
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
-    await w.until(() => w.keepalives.length === 1);
+    await w.untilLength(w.keepalives, 1);
     expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }]);
   });
 
@@ -599,7 +599,7 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }, { workspaceKey: 'sbx-bbbb' }]);
     clock = 1_000_000 + 1_000;
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
-    await w.until(() => w.keepalives.length === 3);
+    await w.untilLength(w.keepalives, 3);
     expect(w.keepalives).toEqual([
       { workspaceKey: 'sbx-aaaa' },
       { workspaceKey: 'sbx-bbbb' },

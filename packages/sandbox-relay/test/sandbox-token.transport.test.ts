@@ -174,7 +174,7 @@ describe('the relay sandbox caller (SBX0 §3.2)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const running = exec(r.exec, { token: token(), reqId: 4242 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     const denied = await abort(r.exec, tokenB(), 4242);
     expect(denied.code).toBe(status.PERMISSION_DENIED);
     expect(denied.details).toMatch(/not an in-flight Exec of this sandbox/);
@@ -199,7 +199,7 @@ describe('the relay sandbox caller (SBX0 §3.2)', () => {
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const n22 = await worker(r.attach, 'sbx_node22', 'hold');
     const running = exec(r.exec, { token: token(), reqId: 55 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     const denied = await abort(r.exec, token(), 55, 'sbx_node22');
     expect(denied.code).toBe(status.PERMISSION_DENIED);
     expect(w.aborts).toHaveLength(0);
@@ -212,7 +212,7 @@ describe('the relay sandbox caller (SBX0 §3.2)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const running = exec(r.exec, { token: token(), reqId: 66 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     const res = await abort(r.exec, token({ iss: 'mallory' }), 66);
     expect(res.code).toBe(status.UNAUTHENTICATED);
     expect(reasons(r.lines)).toEqual([
@@ -272,7 +272,7 @@ describe('sandbox Execs: per-sandbox request ids (SBX0 §3.6)', () => {
     const a = exec(r.exec, { token: token(), reqId: 7, command: 'echo hi' });
     const b = exec(r.exec, { token: tokenB(), reqId: 7, command: 'echo hi', wsk: 'sbx-bbbb' });
     // Both in flight at once before either is answered.
-    await w.until(() => w.execs.length === 2);
+    await w.untilLength(w.execs, 2);
     w.release(wid('sbx-aaaa', 7));
     w.release(wid('sbx-bbbb', 7));
     const [ra, rb] = await Promise.all([a.done, b.done]);
@@ -296,7 +296,7 @@ describe('sandbox Execs: per-sandbox request ids (SBX0 §3.6)', () => {
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const a = exec(r.exec, { token: token(), reqId: 9 });
     const b = exec(r.exec, { token: tokenB(), reqId: 9, wsk: 'sbx-bbbb' });
-    await w.until(() => w.execs.length === 2);
+    await w.untilLength(w.execs, 2);
     expect((await abort(r.exec, tokenB(), 9)).code).toBe(status.OK);
     const rb = await b.done;
     expect(w.aborts).toEqual([wid('sbx-bbbb', 9)]);
@@ -314,7 +314,7 @@ describe('sandbox Execs: per-sandbox request ids (SBX0 §3.6)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const a = exec(r.exec, { token: token(), reqId: 12 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     w.close(); // the worker disconnects: the relay fails the Exec with an in-stream error
     const ra = await a.done;
     expect(ra.code).toBe(status.INTERNAL);
@@ -326,7 +326,7 @@ describe('sandbox Execs: per-sandbox request ids (SBX0 §3.6)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const first = exec(r.exec, { token: token(), reqId: 13 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     const dup = await exec(r.exec, { token: token(), reqId: 13 }).done;
     expect(dup.code).toBe(status.ALREADY_EXISTS);
     expect(dup.details).not.toContain(String(wid('sbx-aaaa', 13)));
@@ -342,7 +342,7 @@ describe('sandbox Execs: per-sandbox request ids (SBX0 §3.6)', () => {
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const id = wid('sbx-aaaa', 14);
     const harness = exec(r.exec, { token: HARNESS, reqId: id, wsk: 'run-1' });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     const res = await exec(r.exec, { token: token(), reqId: 14 }).done;
     expect(res.code).not.toBe(status.OK);
     expect(res.details).toMatch(/req_id 14 already in flight/);
@@ -355,10 +355,10 @@ describe('sandbox Execs: per-sandbox request ids (SBX0 §3.6)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const a = exec(r.exec, { token: token(), reqId: 15 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     a.cancel();
     expect((await a.done).code).toBe(status.CANCELLED);
-    await w.until(() => w.aborts.length === 1);
+    await w.untilLength(w.aborts, 1);
     expect(w.aborts).toEqual([wid('sbx-aaaa', 15)]);
   });
 });
@@ -381,7 +381,7 @@ describe('sandbox Execs: no Exec outlives its token (SBX0 §3.6)', () => {
       // Exactly one Abort: grpc-js reports the call it ended as cancelled, which must not send a
       // second one. The next Exec reaches the worker after any second Abort would have.
       const next = exec(r.exec, { token: token(), reqId: 24 });
-      await w.until(() => w.execs.length === 2);
+      await w.untilLength(w.execs, 2);
       expect(w.aborts).toEqual([wid('sbx-aaaa', 21)]);
       if (mode === 'hold') {
         // The relay is sound afterwards: the next Exec runs, under its own id.
@@ -398,7 +398,7 @@ describe('sandbox Execs: no Exec outlives its token (SBX0 §3.6)', () => {
     const w = await worker(r.attach, 'sbx_default', 'hold');
     // exp 1 s ago: cancelled at exp rather than exp + 30 s, the Exec would end DEADLINE_EXCEEDED.
     const a = exec(r.exec, { token: token({ now: now() - 600, ttlSeconds: 599 }), reqId: 22 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     w.release(wid('sbx-aaaa', 22));
     expect((await a.done).code).toBe(status.OK);
     expect(w.aborts).toHaveLength(0);
@@ -426,7 +426,7 @@ describe('sandbox Execs: no Exec outlives its token (SBX0 §3.6)', () => {
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const ended = exec(r.exec, { token: token(), reqId: 1 });
     const cancelled = exec(r.exec, { token: token(), reqId: 2 });
-    await w.until(() => w.execs.length === 2);
+    await w.untilLength(w.execs, 2);
     expect(t.armed.size).toBe(2);
     w.release(wid('sbx-aaaa', 1));
     expect((await ended.done).code).toBe(status.OK);
@@ -444,14 +444,14 @@ describe('sandbox Execs: the in-flight cap (SBX0 §3.6)', () => {
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const one = exec(r.exec, { token: token(), reqId: 1 });
     const two = exec(r.exec, { token: token(), reqId: 2 });
-    await w.until(() => w.execs.length === 2);
+    await w.untilLength(w.execs, 2);
     const three = await exec(r.exec, { token: token(), reqId: 3 }).done;
     expect(three.code).toBe(status.RESOURCE_EXHAUSTED);
     expect(three.details).toBe('sandbox busy: 2 Execs already in flight');
     expect(w.execs).toHaveLength(2);
     // The cap is per sandbox: another sandbox on the same worker is unaffected.
     const other = exec(r.exec, { token: tokenB(), reqId: 3, wsk: 'sbx-bbbb' });
-    await w.until(() => w.execs.length === 3);
+    await w.untilLength(w.execs, 3);
     w.release(wid('sbx-aaaa', 1));
     expect((await one.done).code).toBe(status.OK);
     const four = exec(r.exec, { token: token(), reqId: 4 });
@@ -468,7 +468,7 @@ describe('sandbox Execs: the in-flight cap (SBX0 §3.6)', () => {
     const r = await relay({ SH_SANDBOX_MAX_INFLIGHT: '1' });
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const one = exec(r.exec, { token: token(), reqId: 1 });
-    await w.until(() => w.execs.length === 1);
+    await w.untilLength(w.execs, 1);
     const two = await exec(r.exec, { token: token(), reqId: 2 }).done;
     expect(two.code).toBe(status.RESOURCE_EXHAUSTED);
     expect(two.details).toBe('sandbox busy: 1 Execs already in flight');
@@ -494,7 +494,7 @@ describe('sandbox Execs: the in-flight cap (SBX0 §3.6)', () => {
       reqId: 1,
       wsk: path === 'refusal' ? 'sbx-other' : 'sbx-aaaa',
     });
-    if (path !== 'refusal') await w.until(() => w.execs.length === 1);
+    if (path !== 'refusal') await w.untilLength(w.execs, 1);
     if (path === 'end') w.release(wid('sbx-aaaa', 1));
     if (path === 'error') await abort(r.exec, token(), 1); // answered with an ExecError
     if (path === 'cancel') first.cancel();
@@ -545,7 +545,7 @@ describe('harness callers are unchanged beside sandbox keys (SBX0 §3.1)', () =>
       exec(r.exec, { token: HARNESS, reqId: 900 + n, wsk: `run-${n}` }),
     );
     // All three in flight at once, past a sandbox cap of 1.
-    await w.until(() => w.execs.length === 3);
+    await w.untilLength(w.execs, 3);
     for (const n of [1, 2, 3]) w.release(900 + n);
     const results = await Promise.all(runs.map((x) => x.done));
     expect(results.map((x) => x.code)).toEqual([status.OK, status.OK, status.OK]);

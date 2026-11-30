@@ -84,7 +84,16 @@ function store() {
       h.land();
     }
   };
-  return { live, marked, records, detach, held, land, until: seen.until };
+  return {
+    live,
+    marked,
+    records,
+    detach,
+    held,
+    land,
+    until: seen.until,
+    untilLength: seen.untilLength,
+  };
 }
 
 const settled = (p: Promise<unknown>) => {
@@ -98,7 +107,7 @@ const flush = () => new Promise((r) => setImmediate(r));
 describe('relay graceful shutdown (#453)', () => {
   for (const split of [false, true]) {
     it(`removes both records and writes both marks before shutdown resolves (${split ? 'split' : 'one'} listener)`, async () => {
-      const { live, marked, records, detach, held, land, until } = store();
+      const { live, marked, records, detach, held, land, until, untilLength } = store();
       const relay = await startRelay({
         port: 0,
         execAddr: split ? '127.0.0.1:0' : undefined,
@@ -121,7 +130,7 @@ describe('relay graceful shutdown (#453)', () => {
       let w1Ended = false;
       void w1.ended.then(() => (w1Ended = true));
       // Two removes and two marks, held: the stop waits on them.
-      await until(() => held.length === 4);
+      await untilLength(held, 4);
       await flush();
       expect(done()).toBe(false);
       // sbx-2's land and its stream ends; sbx-1's stream, its writes still held, is still open.
@@ -144,7 +153,7 @@ describe('relay graceful shutdown (#453)', () => {
 
 describe('relay graceful shutdown with an attach stream that never sent a Hello (#462 review)', () => {
   it('still resolves promptly instead of waiting on the open stream', async () => {
-    const { live, records, detach, held, land, until } = store();
+    const { live, records, detach, held, land, until, untilLength } = store();
     const relay = await startRelay({
       port: 0,
       env: {},
@@ -166,7 +175,7 @@ describe('relay graceful shutdown with an attach stream that never sent a Hello 
 
     // Held open by the silent stream, the stop would never resolve.
     const stopped = relay.shutdown();
-    await until(() => held.length === 2);
+    await untilLength(held, 2);
     land();
     await stopped;
   });

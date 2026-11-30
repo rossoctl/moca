@@ -45,7 +45,7 @@ function store() {
     },
     list: async () => [],
   };
-  return { puts, removes, records, until: seen.until };
+  return { puts, removes, records, until: seen.until, untilLength: seen.untilLength };
 }
 
 /**
@@ -151,7 +151,7 @@ async function frozenWorker(keepalive: Keepalive) {
   closers.push(relay.shutdown);
   const proxy = await freezableProxy(relay.port);
   attach(`127.0.0.1:${proxy.port}`, 'sbx_dead_peer');
-  await s.until(() => s.puts.length === 1);
+  await s.untilLength(s.puts, 1);
   proxy.freeze();
   return { s, relay, proxy, pingsAtFreeze: proxy.n.relayPings };
 }
@@ -164,19 +164,19 @@ describe('relay keepalive detects a dead peer (#439)', () => {
     // connection: keepalive time + timeout after the freeze, at most.
     await proxy.until(() => proxy.closedAfter() !== undefined);
     expect(proxy.closedAfter()).toBeGreaterThan(pingsAtFreeze);
-    await s.until(() => s.removes.length === 1);
+    await s.untilLength(s.removes, 1);
     expect(s.removes).toEqual(['sbx_dead_peer']);
 
     // The reconnect the stale stream used to refuse as a duplicate sandbox id.
     attach(`127.0.0.1:${relay.port}`, 'sbx_dead_peer');
-    await s.until(() => s.puts.length === 2);
+    await s.untilLength(s.puts, 2);
   }, 15_000);
 
   it('negative control: with keepalive off, the frozen worker is still held after the same window', async () => {
     const { s, relay, proxy } = await frozenWorker(KEEPALIVE_OFF);
     // The window: a relay with keepalive on, frozen after this one, tears its worker down.
     const on = await frozenWorker(KEEPALIVE);
-    await on.s.until(() => on.s.removes.length === 1);
+    await on.s.untilLength(on.s.removes, 1);
 
     expect(s.removes).toEqual([]);
     expect(proxy.n.relayPings).toBe(0);
@@ -205,7 +205,7 @@ describe('relay keepalive detects a dead peer (#439)', () => {
       'grpc.keepalive_timeout_ms': 1_000,
       'grpc.keepalive_permit_without_calls': 1,
     });
-    await s.until(() => s.puts.length === 1);
+    await s.untilLength(s.puts, 1);
     const channel = w.client.getChannel();
     const states: connectivityState[] = [];
     let watching = true;

@@ -94,7 +94,11 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
   it('retries a rejected put with exponential backoff until it lands, exactly once', async () => {
     const { store, map } = flakyRecords(2);
     const t = manualTimers();
-    const landed = new Promise<void>((r) => infoLog.mockImplementation(() => r()));
+    const landed = new Promise<void>((r) =>
+      infoLog.mockImplementation((line: unknown) => {
+        if (String(line).includes('landed after')) r();
+      }),
+    );
     const relay = createRelay({ records: store, validateToken: () => true, timers: t.timers });
     const s = fakeAttach();
     relay.onAttach(s as never);

@@ -298,7 +298,7 @@ describe("control listener: the worker's answer (#338)", () => {
     const r = await controlRelay({ timeoutMs: 200, timers: t.timers });
     const w = await releaseWorker(r.attach); // records the release, never answers it
     const answer = post(r.control!, REQ);
-    await w.until(() => w.releases.length === 1);
+    await w.untilLength(w.releases, 1);
     expect([...t.armed.values()].map((a) => a.ms)).toEqual([200]);
     t.fireAll();
     const got = await answer;
@@ -312,7 +312,7 @@ describe("control listener: the worker's answer (#338)", () => {
     const r = await controlRelay({ timers: t.timers });
     const w = await releaseWorker(r.attach); // silent: every release stays in flight
     const held = Array.from({ length: CONTROL_RELEASE_MAX_INFLIGHT }, () => post(r.control!, REQ));
-    await w.until(() => w.releases.length === CONTROL_RELEASE_MAX_INFLIGHT);
+    await w.untilLength(w.releases, CONTROL_RELEASE_MAX_INFLIGHT);
     const over = await post(r.control!, REQ);
     expect(over.status).toBe(503);
     expect(over.body).toMatchObject({ error: 'busy' });

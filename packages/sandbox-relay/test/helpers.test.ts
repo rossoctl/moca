@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { conditions } from './helpers/conditions.js';
 import {
   closeAll,
   manualTimers,
@@ -11,6 +12,21 @@ import {
 afterEach(closeAll);
 
 // The transport kit's own fakes: each test that leans on them assumes these.
+
+describe('conditions', () => {
+  it('untilLength resolves at exactly n, and fails when the items pass n in one step', async () => {
+    const c = conditions();
+    const items: number[] = [];
+    const exact = c.untilLength(items, 1);
+    items.push(1);
+    c.changed();
+    await exact;
+    const over = c.untilLength(items, 2);
+    items.push(2, 3);
+    c.changed();
+    await expect(over).rejects.toThrow(/length/);
+  });
+});
 
 describe('manualTimers', () => {
   it('fireAll skips a timer an earlier callback cleared in the same pass, as real timers would', () => {
