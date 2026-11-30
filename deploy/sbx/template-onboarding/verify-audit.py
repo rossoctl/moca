@@ -12,7 +12,7 @@ canonical form is imported from verify-provenance.py, beside this file, and the 
 `kind` is `entry` (body: {source_stream, source_id, entry}, source_stream being the record's own stream) or `seal`
 (body: {count, first_seq, last_seq, head, last_source_id}). A seal closes a segment: its `head` is the digest of the
 record before it, and the next segment starts with the record whose prev is the seal's own digest. A segment is one
-file: a seal is its file's last record, and a new file starts right after a seal.
+file of one stream: a seal is its file's last record, and a new file starts right after a seal.
 
 The chain alone shows an edit, a gap, a reordering and a duplicate. It can't show a truncated end or a rolled-back
 file: only an anchor outside the file can, a seal or a head kept elsewhere (--head, as verify-provenance.py's). Each
@@ -120,7 +120,7 @@ def shape_error(r):
 
 
 AT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
-REDIS_ID = re.compile(r"^[0-9]+-[0-9]+$")        # ASCII digits only: Python's \d matches any Unicode digit
+REDIS_ID = re.compile(r"^[0-9]{1,20}-[0-9]{1,20}$")   # at most 20 digits each (a 64-bit value has at most 20), so int() can't fail        # ASCII digits only: Python's \d matches any Unicode digit
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -173,6 +173,7 @@ def verify(paths, heads=None):
         {"file": str(f), "line": n, "seq": seq, "case": case, "class": cls, "detail": detail})
     state = {}            # stream -> {prev digest, seq, ids {source_id: digest}, open segment first seq}
     stopped = {}          # streams past a record of an unknown format: the last seq checked
+    file_last = {}        # file -> (stream, kind) of its last checked record
     anchor_count = {s: c for s, (_, c) in (heads or {}).items() if c is not None}
     for f, n, text, newline in read(paths):
         if text is None:
@@ -253,14 +254,19 @@ def verify(paths, heads=None):
                 add(f, n, r["seq"], "seal disagrees with its segment", "serious", f"{', '.join(wrong)} differs")
             st["first"] = None
             st["sealed_id"] = b.get("last_source_id")
-        # a segment is one file: a seal ends its file, and a new file starts right after a seal
-        if st.get("file") is not None and st["file"] != f and st.get("kind") != "seal":
-            add(f, n, r["seq"], "segment split across files", "serious",
-                f"the file starts at seq {r['seq']}, but the record before it in {st['file']} is not a seal")
-        elif st.get("file") == f and st.get("kind") == "seal":
+        # a segment is one file of one stream: a seal ends its file, and a new file starts right after a seal
+        holder = file_last.get(f)
+        if holder is not None and holder[0] != r["stream"]:
+            add(f, n, r["seq"], "file holds more than one stream", "serious",
+                f"a record of {r['stream']} follows one of {holder[0]} in the same file")
+        elif holder is not None and holder[1] == "seal":
             add(f, n, r["seq"], "seal is not its file's last record", "serious",
                 f"a record follows the seal at seq {st['seq']} in the same file")
+        elif st.get("file") is not None and st["file"] != f and st.get("kind") != "seal":
+            add(f, n, r["seq"], "segment split across files", "serious",
+                f"the file starts at seq {r['seq']}, but the record before it in {st['file']} is not a seal")
         st["file"], st["kind"] = f, r["kind"]
+        file_last[f] = (r["stream"], r["kind"])
         st["prev"], st["seq"] = d, r["seq"]
         if r["seq"] == anchor_count.get(r["stream"]):     # only the anchors' positions are kept, so memory stays flat
             st["at_anchor"] = d
@@ -296,7 +302,7 @@ def main(argv=None):
     for h in a.head:
         stream, _, rest = h.partition("=")
         dig, _, count = rest.partition("@")
-        if not stream or not DIGEST.match(dig) or (count and not re.fullmatch(r"[0-9]+", count)):
+        if not stream or not DIGEST.match(dig) or (count and not re.fullmatch(r"[0-9]{1,19}", count)):
             ap.error(f"not STREAM=sha256:HEX[@COUNT] (64 lowercase hex digits; COUNT a whole number): {h!r}")
         heads[stream] = (dig, int(count) if count else None)
     try:

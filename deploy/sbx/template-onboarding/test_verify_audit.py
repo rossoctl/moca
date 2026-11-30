@@ -197,6 +197,7 @@ class Cases(unittest.TestCase):
             "an entry without its entry": va.canonical(dict(first, body={k: v for k, v in first["body"].items()
                                                                           if k != "entry"})),
             "a kind that is an object": va.canonical(dict(first, kind={"entry": 1})),
+            "an over-long source_id": va.canonical(dict(first, body=dict(first["body"], source_id="1" * 5000 + "-0"))),
             "a stream that is a list": va.canonical(dict(first, stream=["sh:cp:audit"])),
             "a stream that is an object": va.canonical(dict(first, stream={"x": 1})),
             "a source_stream not the record's stream": va.canonical(dict(first, body=dict(first["body"],
@@ -214,6 +215,7 @@ class Cases(unittest.TestCase):
     def test_malformed_seal_bodies_are_findings(self):
         seal = self.segs[0][-1]
         for why, body in {"last_source_id an object": dict(seal["body"], last_source_id={"x": 1}),
+                          "an over-long last_source_id": dict(seal["body"], last_source_id="1" * 5000 + "-0"),
                           "a bool count": dict(seal["body"], count=True),
                           "head not a digest": dict(seal["body"], head="x"),
                           "body null": None}.items():
@@ -231,7 +233,8 @@ class Cases(unittest.TestCase):
                          [("source ids out of order", "serious")])
 
     def test_head_option_is_checked(self):
-        for bad in ("s=sha256:ab@x", "s=sha256:ab", "s=" + "sha256:" + "0" * 64 + "@x", "=sha256:" + "0" * 64):
+        for bad in ("s=sha256:ab@x", "s=sha256:ab", "s=" + "sha256:" + "0" * 64 + "@x", "=sha256:" + "0" * 64,
+                    "s=" + "sha256:" + "0" * 64 + "@" + "1" * 4301):
             with self.assertRaises(SystemExit) as e:
                 va.main(["/nonexistent", "--head", bad])
             self.assertEqual(e.exception.code, 2, bad)
@@ -283,6 +286,10 @@ class Cases(unittest.TestCase):
         self.assertEqual(cases_of(va.verify([write(split)], {})), [("segment split across files", "serious")])
         merged = [segs[0] + segs[1]]                                 # a seal followed by records in its file
         self.assertEqual(cases_of(va.verify([write(merged)], {})), [("seal is not its file's last record", "serious")])
+        other = dict(segs[1][0], stream="sh:cp:other", body=dict(segs[1][0]["body"], source_stream="sh:cp:other"),
+                     seq=1, prev=None)
+        mixed = [segs[0] + [other]]                                  # one file, two streams
+        self.assertIn(("file holds more than one stream", "serious"), cases_of(va.verify([write(mixed)], {})))
 
     def test_stopped_stream_is_not_checked_against_its_anchor(self):
         segs = json.loads(json.dumps(self.segs))
