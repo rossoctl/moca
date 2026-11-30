@@ -16,8 +16,8 @@ updates:
     schedule:
       interval: weekly
     groups:
-      # vitest pins its @vitest/* packages exactly and needs vite as a peer, so they move together,
-      # majors included.
+      # vitest pins its @vitest/* packages exactly and needs vite as a peer, so they move together
+      # in this group at every bump, majors included, and never in dev-dependencies below.
       vitest:
         patterns:
           - 'vitest'
