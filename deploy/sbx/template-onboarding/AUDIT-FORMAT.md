@@ -17,16 +17,16 @@ provenance record, it has a `subject`, but its kinds and body differ.
 {"at":"2026-11-22T04:14:00Z","body":{"entry":{…},"source_id":"1732245286000-0","source_stream":"sh:cp:audit"},"kind":"entry","prev":"sha256:…","schema":"moca-audit-record/1","seq":2025,"stream":"sh:cp:audit","subject":"exporter"}
 ```
 
-| Field     | Meaning                                                                                                                                                 |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema`  | `moca-audit-record/1`; a verifier that doesn't know it stops, and never reports "verified"                                                              |
-| `stream`  | the source stream, e.g. `sh:cp:audit`                                                                                                                   |
-| `seq`     | 1 for the stream's first record, then +1 with no gaps, across segments                                                                                  |
-| `kind`    | `entry` or `seal`                                                                                                                                       |
-| `prev`    | the previous record's digest, or null for seq 1                                                                                                         |
-| `at`      | RFC 3339 in UTC with whole seconds (`YYYY-MM-DDTHH:MM:SSZ`): when the exporter wrote it; checked                                                        |
-| `subject` | who wrote it: `exporter` (or `exporter:<id>` when more than one runs)                                                                                   |
-| `body`    | for `entry`: `{source_stream, source_id, entry}`, the Redis entry as read, and its id. For `seal`: `{count, first_seq, last_seq, head, last_source_id}` |
+| Field     | Meaning                                                                                                                                                                                               |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema`  | `moca-audit-record/1`; a verifier that doesn't know it stops, and never reports "verified"                                                                                                            |
+| `stream`  | the source stream, e.g. `sh:cp:audit`                                                                                                                                                                 |
+| `seq`     | 1 for the stream's first record, then +1 with no gaps, across segments                                                                                                                                |
+| `kind`    | `entry` or `seal`                                                                                                                                                                                     |
+| `prev`    | the previous record's digest, or null for seq 1                                                                                                                                                       |
+| `at`      | RFC 3339 in UTC with whole seconds (`YYYY-MM-DDTHH:MM:SSZ`): when the exporter wrote it; checked                                                                                                      |
+| `subject` | who wrote it: `exporter` (or `exporter:<id>` when more than one runs)                                                                                                                                 |
+| `body`    | for `entry`: `{source_stream, source_id, entry}`, the Redis entry as read, and its id; `source_stream` is the record's own `stream`. For `seal`: `{count, first_seq, last_seq, head, last_source_id}` |
 
 A record's **digest** is `sha256:` plus the sha256 of its canonical JSON. `prev` is inside the hashed bytes, so the
 digest is the chain hash, as in the provenance store.
@@ -34,7 +34,9 @@ digest is the chain hash, as in the provenance store.
 ## Segments and seals
 
 - A segment is one file, `segment-<N>.ndjson`, appended to (O_APPEND) until it's closed. `<N>` counts from 1 and is
-  compared as a number (`segment-10000` follows `segment-9999`), so zero padding is optional.
+  compared as a number (`segment-10000` follows `segment-9999`), so zero padding is optional. The seal is its file's
+  last record, and a new file starts right after a seal; the verifier reports a seal followed by records in the same
+  file, and a file that starts mid-segment.
 - A `seal` record closes it. Its `head` is the digest of the record before it, `first_seq` and `last_seq` give the
   segment's range, `count` is its entries (`last_seq - first_seq + 1`; a segment holds at least one entry, so it's never 0), and
   `last_source_id` is the last exported Redis id, the source id of the segment's last entry. The verifier checks every
@@ -70,7 +72,8 @@ record` finding, and the rest are still checked:
 - a value canonical JSON refuses (a float, NaN, an unsafe integer, a non-ASCII key, a lone surrogate).
 
 The stream steps past such a line when its `seq` and digest can be read, so the record after it isn't reported too.
-An unknown `schema` is a `stop`: that stream isn't checked further, and nothing about it is reported as verified.
+An unknown `schema` is a `stop`: that stream isn't checked further, nor against its anchor, and nothing about it is
+reported as verified.
 
 An edit shows at the record after it, as "the record before this one was changed, or the chain is broken here". An
 edit of the last record shows only against an anchor.

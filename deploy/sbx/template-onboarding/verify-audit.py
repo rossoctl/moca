@@ -9,14 +9,21 @@ record's digest (null for seq 1), and a record's digest is the sha256 of its can
 digest is the chain hash. This is the provenance store's chain (provenance.ts, verify-provenance.py), so the
 canonical form is imported from verify-provenance.py, beside this file, and the two can't drift.
 
-`kind` is `entry` (body: {source_stream, source_id, entry}) or `seal` (body: {count, first_seq, last_seq, head,
-last_source_id}). A seal closes a segment: its `head` is the digest of the record before it, and the next segment
-starts with the record whose prev is the seal's own digest.
+`kind` is `entry` (body: {source_stream, source_id, entry}, source_stream being the record's own stream) or `seal`
+(body: {count, first_seq, last_seq, head, last_source_id}). A seal closes a segment: its `head` is the digest of the
+record before it, and the next segment starts with the record whose prev is the seal's own digest. A segment is one
+file: a seal is its file's last record, and a new file starts right after a seal.
 
 The chain alone shows an edit, a gap, a reordering and a duplicate. It can't show a truncated end or a rolled-back
 file: only an anchor outside the file can, a seal or a head kept elsewhere (--head, as verify-provenance.py's). Each
-finding is printed with its file, line, seq and class (serious or benign). Benign findings are a torn last line
-(a crash mid-write; reported, never repaired) and a duplicate whose content is identical (an at-least-once replay).
+finding is printed with its file, line, seq and class (serious, benign or stop). Benign findings are a torn last line
+(a crash mid-write; reported, never repaired), a duplicate whose content is identical (an at-least-once replay), and
+a store ahead of an older anchor. A stop is an unknown format: that stream isn't checked further, nor against its
+anchor.
+
+Memory: records are read one file at a time, and the verifier keeps one digest per entry (for duplicates), so its
+memory grows with the store's entries. Measured: 200,000 entries in 10,000-entry segments peaked at about 52 MB of
+Python allocations.
 
 Not in this file's reach: a source gap (Redis trimmed before an entry was exported) needs the exporter's state and
 the records of each Redis trim, and an orphan record exists only in the provenance store's layout.
@@ -83,7 +90,7 @@ def shape_error(r):
         return "seq is not an integer of 1 or more"
     if "prev" not in r or not (r["prev"] is None or isinstance(r["prev"], str)):
         return "prev is not a digest or null"
-    if r.get("kind") not in KINDS:
+    if not isinstance(r.get("kind"), str) or r["kind"] not in KINDS:
         return f"kind {r.get('kind')!r} is neither entry nor seal"
     if not isinstance(r.get("subject"), str) or not r["subject"]:
         return "no subject"
@@ -96,6 +103,8 @@ def shape_error(r):
     if r.get("kind") == "entry":
         if not isinstance(b.get("source_stream"), str) or not b["source_stream"]:
             return "entry body: no source_stream"
+        if b["source_stream"] != r["stream"]:
+            return f"entry body: source_stream {b['source_stream']!r} is not the record's stream {r['stream']!r}"
         if not isinstance(b.get("source_id"), str) or not REDIS_ID.match(b["source_id"]):
             return "entry body: source_id is not a Redis stream id (<ms>-<seq>)"
         if not isinstance(b.get("entry"), dict):
@@ -163,10 +172,9 @@ def verify(paths, heads=None):
     add = lambda f, n, seq, case, cls, detail: found.append(
         {"file": str(f), "line": n, "seq": seq, "case": case, "class": cls, "detail": detail})
     state = {}            # stream -> {prev digest, seq, ids {source_id: digest}, open segment first seq}
-    stopped = set()       # streams past a record of an unknown format
+    stopped = {}          # streams past a record of an unknown format: the last seq checked
     anchor_count = {s: c for s, (_, c) in (heads or {}).items() if c is not None}
-    rows = list(read(paths))
-    for i, (f, n, text, newline) in enumerate(rows):
+    for f, n, text, newline in read(paths):
         if text is None:
             add(f, n, None, "malformed record", "serious", "the line isn't UTF-8")
             continue
@@ -175,18 +183,19 @@ def verify(paths, heads=None):
         except ValueError:
             # torn: the file's last line, cut before its newline (a crash mid-write). Anything else that doesn't
             # parse is serious, a final line that ends with a newline included
-            torn = not newline and (i == len(rows) - 1 or rows[i + 1][0] != f)
+            torn = not newline                  # only a file's last line can lack its newline
             add(f, n, None, "torn last line" if torn else "malformed record",
                 "benign" if torn else "serious", "the line doesn't parse")
             continue
-        if not newline and (i == len(rows) - 1 or rows[i + 1][0] != f):
-            add(f, n, r.get("seq"), "torn last line", "benign", "the last record has no newline")
-        if isinstance(r, dict) and r.get("stream") in stopped:
+        if not newline:
+            add(f, n, r.get("seq") if isinstance(r, dict) else None, "torn last line", "benign",
+                "the last record has no newline")
+        if isinstance(r, dict) and isinstance(r.get("stream"), str) and r["stream"] in stopped:
             continue                     # past an unknown format: nothing further in this stream can be checked
         if isinstance(r, dict) and r.get("schema") != SCHEMA:
             add(f, n, r.get("seq"), "format or version unknown", "stop", f"schema {r.get('schema')!r}")
             if isinstance(r.get("stream"), str):
-                stopped.add(r["stream"])     # one finding, not one plus a cascade of consequences
+                stopped[r["stream"]] = state.get(r["stream"], {}).get("seq", 0)   # one finding, not a cascade
             continue
         bad = shape_error(r)
         if bad:
@@ -244,11 +253,23 @@ def verify(paths, heads=None):
                 add(f, n, r["seq"], "seal disagrees with its segment", "serious", f"{', '.join(wrong)} differs")
             st["first"] = None
             st["sealed_id"] = b.get("last_source_id")
+        # a segment is one file: a seal ends its file, and a new file starts right after a seal
+        if st.get("file") is not None and st["file"] != f and st.get("kind") != "seal":
+            add(f, n, r["seq"], "segment split across files", "serious",
+                f"the file starts at seq {r['seq']}, but the record before it in {st['file']} is not a seal")
+        elif st.get("file") == f and st.get("kind") == "seal":
+            add(f, n, r["seq"], "seal is not its file's last record", "serious",
+                f"a record follows the seal at seq {st['seq']} in the same file")
+        st["file"], st["kind"] = f, r["kind"]
         st["prev"], st["seq"] = d, r["seq"]
         if r["seq"] == anchor_count.get(r["stream"]):     # only the anchors' positions are kept, so memory stays flat
             st["at_anchor"] = d
     for stream, (head, count) in (heads or {}).items():
         st = state.get(stream)
+        if stream in stopped:
+            add("-", 0, stopped[stream], "anchor not checked", "stop",
+                f"{stream} stopped at an unknown format after seq {stopped[stream]}: not verified against its anchor")
+            continue
         if st is None:
             add("-", 0, None, "tail truncation or rollback", "serious", f"no record of {stream} against its anchor")
         elif count is not None and st["seq"] > count and st.get("at_anchor") == head:

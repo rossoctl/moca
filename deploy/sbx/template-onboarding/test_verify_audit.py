@@ -91,7 +91,8 @@ class Cases(unittest.TestCase):
         flat[1] = json.loads(json.dumps(flat[1]))
         flat[1]["body"]["entry"]["decision"] = "deny"
         rechained, _ = rechain(flat)
-        self.check([rechained], [("the head does not match the anchor", "serious")])
+        cut = len(self.segs[0])
+        self.check([rechained[:cut], rechained[cut:]], [("the head does not match the anchor", "serious")])
 
     def test_03_gap(self):
         segs = json.loads(json.dumps(self.segs))
@@ -195,6 +196,11 @@ class Cases(unittest.TestCase):
                                                                                          source_id="\u0661-\u0660"))),
             "an entry without its entry": va.canonical(dict(first, body={k: v for k, v in first["body"].items()
                                                                           if k != "entry"})),
+            "a kind that is an object": va.canonical(dict(first, kind={"entry": 1})),
+            "a stream that is a list": va.canonical(dict(first, stream=["sh:cp:audit"])),
+            "a stream that is an object": va.canonical(dict(first, stream={"x": 1})),
+            "a source_stream not the record's stream": va.canonical(dict(first, body=dict(first["body"],
+                                                                                         source_stream="sh:cp:other"))),
         }
         for why, line in lines.items():
             found = va.verify([write(self.segs, [line + "\n" + good, None])], {})
@@ -260,6 +266,30 @@ class Cases(unittest.TestCase):
         self.check(self.segs, [("store ahead of its anchor", "benign")], heads={STREAM: (old_head, old_count)})
         self.check(self.segs, [("the head does not match the anchor", "serious")],
                    heads={STREAM: ("sha256:" + "0" * 64, old_count)})
+
+    def test_torn_last_line_that_is_not_an_object(self):
+        # a last line cut mid-write can still parse as JSON that isn't an object: benign, and no crash
+        for tail in ("5", "[1]", '"x"', "true"):
+            raw = [None, "".join(va.canonical(r) + "\n" for r in self.segs[1]) + tail]
+            found = va.verify([write(self.segs, raw)], {})
+            self.assertIn(("torn last line", "benign"), cases_of(found), tail)
+
+    def test_segment_placement(self):
+        # a seal is its file's last record, and a new file starts right after a seal
+        segs = json.loads(json.dumps(self.segs))
+        moved = [segs[0][:-1], [segs[0][-1]] + segs[1]]              # the seal at the head of the next file
+        self.assertIn(("segment split across files", "serious"), cases_of(va.verify([write(moved)], {})))
+        split = [segs[0], segs[1][:1], segs[1][1:]]                  # one segment over two files, no seal between
+        self.assertEqual(cases_of(va.verify([write(split)], {})), [("segment split across files", "serious")])
+        merged = [segs[0] + segs[1]]                                 # a seal followed by records in its file
+        self.assertEqual(cases_of(va.verify([write(merged)], {})), [("seal is not its file's last record", "serious")])
+
+    def test_stopped_stream_is_not_checked_against_its_anchor(self):
+        segs = json.loads(json.dumps(self.segs))
+        segs[1][0]["schema"] = "moca-audit-record/9"
+        found = va.verify([write(segs)], self.anchor)
+        self.assertEqual(sorted((x["case"], x["class"]) for x in found),
+                         [("anchor not checked", "stop"), ("format or version unknown", "stop")])
 
     def test_segments_sort_as_numbers(self):
         d = write(self.segs)
