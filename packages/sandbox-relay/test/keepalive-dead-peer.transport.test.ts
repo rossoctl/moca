@@ -51,13 +51,14 @@ function store() {
 /**
  * A TCP proxy whose `freeze()` turns every open connection into a black hole: bytes either way are
  * dropped and the sockets stay open, so neither side sees a close. It reads the HTTP/2 frame
- * headers both ways, frozen or not, and counts the PINGs, their ACKs and any GOAWAY.
+ * headers both ways, frozen or not, and counts the PINGs, their ACKs and any GOAWAY. `forwardedAcks`
+ * counts the client's ACKs that reached the relay.
  */
 async function freezableProxy(targetPort: number) {
   let frozen = false;
-  const n = { relayPings: 0, relayAcks: 0, relayGoaways: 0, clientPings: 0 };
-  /** relayPings when the relay closed its side, once it has. */
-  let closedAfter: number | undefined;
+  const n = { relayPings: 0, relayAcks: 0, relayGoaways: 0, clientPings: 0, forwardedAcks: 0 };
+  /** The relay's PINGs sent and client ACKs it received when it closed its side, once it has. */
+  let closedAfter: { pings: number; acks: number } | undefined;
   const seen = conditions();
   const sockets: Socket[] = [];
   const server: NetServer = createServer((client: Socket) => {
@@ -70,6 +71,7 @@ async function freezableProxy(targetPort: number) {
     }, false);
     const fromClient = h2Frames((type, flags) => {
       if (type === H2_PING && !(flags & H2_ACK)) n.clientPings += 1;
+      if (type === H2_PING && flags & H2_ACK && !frozen) n.forwardedAcks += 1;
       seen.changed();
     }, true);
     client.on('data', (b: Buffer) => {
@@ -89,7 +91,7 @@ async function freezableProxy(targetPort: number) {
     // Before the freeze a close passes through; after it, the black hole swallows closes too.
     client.on('close', () => void (frozen || end()));
     upstream.on('close', () => {
-      closedAfter ??= n.relayPings;
+      closedAfter ??= { pings: n.relayPings, acks: n.forwardedAcks };
       seen.changed();
       if (!frozen) end();
     });
@@ -137,9 +139,10 @@ function attach(addr: string, sandboxId: string, channelOptions: Record<string, 
   return { client, failed: () => failed, closed };
 }
 
+// timing: grpc-js's real keepalive pings over a real HTTP/2 socket are what is under test.
 const KEEPALIVE: Keepalive = { timeMs: 300, timeoutMs: 300 };
 /** grpc-js's own "keepalive off" value (KEEPALIVE_MAX_TIME_MS in its server.ts). */
-const KEEPALIVE_OFF: Keepalive = { timeMs: 2 ** 31 - 1, timeoutMs: 300 };
+const KEEPALIVE_OFF: Keepalive = { timeMs: 2 ** 31 - 1, timeoutMs: 300 }; // timing: as above
 
 async function frozenWorker(keepalive: Keepalive) {
   const s = store();
@@ -153,17 +156,18 @@ async function frozenWorker(keepalive: Keepalive) {
   attach(`127.0.0.1:${proxy.port}`, 'sbx_dead_peer');
   await s.untilLength(s.puts, 1);
   proxy.freeze();
-  return { s, relay, proxy, pingsAtFreeze: proxy.n.relayPings };
+  return { s, relay, proxy };
 }
 
 describe('relay keepalive detects a dead peer (#439)', () => {
   it('tears a frozen worker down once its keepalive PING goes unanswered, and the same id attaches again', async () => {
-    const { s, relay, proxy, pingsAtFreeze } = await frozenWorker(KEEPALIVE);
+    const { s, relay, proxy } = await frozenWorker(KEEPALIVE);
 
     // The relay sends a PING into the black hole and, with no ACK by its timeout, closes the
-    // connection: keepalive time + timeout after the freeze, at most.
+    // connection: when it does, a PING of its own is still unacked.
     await proxy.until(() => proxy.closedAfter() !== undefined);
-    expect(proxy.closedAfter()).toBeGreaterThan(pingsAtFreeze);
+    const { pings, acks } = proxy.closedAfter()!;
+    expect(pings).toBeGreaterThan(acks);
     await s.untilLength(s.removes, 1);
     expect(s.removes).toEqual(['sbx_dead_peer']);
 

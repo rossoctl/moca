@@ -24,6 +24,8 @@ afterEach(closeAll);
 
 /** The release timeout, which the tests that reach it fire through manualTimers. */
 const SHORT = { releaseTimeoutMs: 300 };
+/** A release timeout out of play: the tests that use it end every release themselves. */
+const LONG = { releaseTimeoutMs: 3_600_000 };
 const CAPS = [RELEASE_CAPABILITY];
 
 interface CallResult {
@@ -166,7 +168,7 @@ describe('Release (#338)', () => {
   });
 
   it('is unavailable with no live worker, and fails a waiting call when the worker goes away', async () => {
-    const r = await relay({}, { releaseTimeoutMs: 5_000 });
+    const r = await relay({}, LONG);
     expect((await release(r.exec, token())).code).toBe(status.UNAVAILABLE);
     const w = await releaseWorker(r.attach);
     const pending = release(r.exec, token());
@@ -176,7 +178,7 @@ describe('Release (#338)', () => {
   });
 
   it(`answers busy past ${RELEASE_MAX_INFLIGHT} releases in flight for one sandbox`, async () => {
-    const r = await relay({}, { releaseTimeoutMs: 5_000 });
+    const r = await relay({}, LONG);
     const w = await releaseWorker(r.attach);
     const held = Array.from({ length: RELEASE_MAX_INFLIGHT }, () => release(r.exec, token()));
     await w.untilLength(w.releases, RELEASE_MAX_INFLIGHT);

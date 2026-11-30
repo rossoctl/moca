@@ -103,6 +103,7 @@ function waitForLine(child: ChildProcess, pattern: RegExp, timeoutMs: number): P
       cleanup();
       reject(new Error(`worker exited (code=${code}) before matching ${pattern}; output:\n${buf}`));
     };
+    // timing: a real worker process; on a miss this names the line and what it printed.
     const timer = setTimeout(() => {
       cleanup();
       reject(new Error(`timed out waiting for ${pattern}; output so far:\n${buf}`));
@@ -143,14 +144,11 @@ describe.skipIf(!LIVE)('GrpcRelayTransport against a live relay + worker', () =>
   it('enforces the dual-ended timeout against a real long-running command', async () => {
     const t = makeLiveTransport();
     // The worker kills its own child at timeout_s AND the harness has its own deadline;
-    // whichever fires, the caller must see timeout:2 rather than hang (spec §8). Asserting
-    // elapsed time (not just the rejection) is what catches a timeout that was silently
-    // ignored — a `sleep 30` that merely ran to completion would also "reject" eventually
-    // via the transport's own 120s default deadline, but it would blow past this bound.
-    const started = Date.now();
+    // whichever fires, the caller must see timeout:2 rather than hang (spec §8). The command
+    // outlasts the test, so a timeout silently ignored on both ends fails at the test timeout.
     try {
-      await expect(t.exec('sleep 30', { timeout: 2 })).rejects.toThrow('timeout:2');
-      expect(Date.now() - started).toBeLessThan(10_000);
+      // timing: the real worker's and the transport's 2 s timeouts are what is under test.
+      await expect(t.exec('sleep 60', { timeout: 2 })).rejects.toThrow('timeout:2');
     } finally {
       await t.close();
     }
@@ -182,11 +180,21 @@ describe.skipIf(!LIVE)('GrpcRelayTransport against a live relay + worker', () =>
     const worker = await spawnSelfManagedWorker(disconnectId);
     try {
       const t = makeLiveTransport({}, disconnectId);
-      const p = t.exec('sleep 20');
-      // Let the exec actually land: the relay must have parked the sink and written
-      // ServerFrame{exec} to the worker before we kill it, or we'd just be testing
-      // "Attach never happened," not "Attach was torn down mid-exec".
-      await new Promise((r) => setTimeout(r, 1000));
+      // The exec must have landed before the kill -- the relay parked the sink and the worker
+      // runs the command -- or we'd just be testing "Attach never happened," not "Attach was
+      // torn down mid-exec". Its first output says it has.
+      let running!: () => void;
+      const ran = new Promise<void>((r) => (running = r));
+      // Matched on all output so far: a chunk boundary can split the word.
+      let out = '';
+      const p = t.exec('echo running; sleep 20', {
+        onData: (d) => {
+          out += d.toString();
+          if (out.includes('running')) running();
+        },
+      });
+      // An exec that fails or ends before its output fails here, not at the test timeout.
+      await Promise.race([ran, p]);
       worker.kill('SIGKILL');
       await expect(p).rejects.toThrow(/worker disconnected|timeout|CANCELLED|UNAVAILABLE/);
       await t.close();
