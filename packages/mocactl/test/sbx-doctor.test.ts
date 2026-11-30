@@ -194,9 +194,9 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
     const w = world();
     const names = (cs: DoctorCheck[]) => cs.map((k) => k.name);
     for (const v of [CLAUDE_CURRENT, () => undefined]) {
-      expect(names(await runDoctor(w.ctx(), w.r, SBX, fakeExec().factory, v))).not.toContain(
-        'claude code',
-      );
+      expect(
+        names(await runDoctor(w.ctx(), w.r, SBX, fakeExec().factory, v, PI_CURRENT)),
+      ).not.toContain('claude code');
     }
     const cs = await runDoctor(
       w.ctx(),
@@ -204,6 +204,7 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
       SBX,
       fakeExec().factory,
       () => '1.0.128 (Claude Code)',
+      PI_CURRENT,
     );
     const c = byName(cs, 'claude code');
     expect(c.ok).toBe(false);
@@ -424,7 +425,14 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
   it('warns, without failing, when the sandbox has changes not yet pulled', async () => {
     for (const state of ['dirty', 'no_baseline']) {
       const w = world();
-      const cs = await runDoctor(w.ctx(), w.r, SBX, fakeExec({ state }).factory, CLAUDE_CURRENT);
+      const cs = await runDoctor(
+        w.ctx(),
+        w.r,
+        SBX,
+        fakeExec({ state }).factory,
+        CLAUDE_CURRENT,
+        PI_CURRENT,
+      );
       const c = byName(cs, 'changes');
       expect(c.ok).toBe(true);
       expect(c.warn).toBe(true);

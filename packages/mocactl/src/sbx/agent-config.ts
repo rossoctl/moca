@@ -1668,13 +1668,21 @@ export function checkAgentConfig(root: string, mode?: SandboxModeName): string[]
   // Pi, like Claude Code and OpenCode and unlike Bob, has a real deny: `defaultTools` names what
   // starts, so the tools not named never reach the model at all. Unconditional, also in Cortex
   // mode: Cortex wraps Claude Code, not Pi.
+  // Our command with any exposure is our server; only its exposure can hide the tools, as `up`
+  // reports it too.
   const piServer = at(piMcp, ['mcpServers', SERVER]);
-  if (!isPiServer(piServer)) {
+  const piExposure = at(piServer, ['exposure']);
+  if (!isObj(piServer) || !isPiServer({ ...piServer, exposure: undefined })) {
     problems.push(`Pi: ${PI_MCP} has no ${SERVER} MCP server (mocactl sbx mcp)`);
-  } else if (at(piServer, ['exposure']) !== PI_SERVER.exposure) {
+  } else if (piExposure === undefined) {
     problems.push(
       `Pi: ${PI_MCP} ${SERVER} has no exposure: ${PI_SERVER.exposure}, so pi hides its tools in ` +
         'codemode (mocactl sbx up adds it)',
+    );
+  } else if (piExposure !== PI_SERVER.exposure) {
+    problems.push(
+      `Pi: ${PI_MCP} ${SERVER} has exposure ${JSON.stringify(piExposure)}, so pi hides its tools ` +
+        `from the model; set it to ${PI_SERVER.exposure}`,
     );
   }
   const piToolsThere = at(piSettings, ['defaultTools']);

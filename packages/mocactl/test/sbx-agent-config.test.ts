@@ -348,6 +348,13 @@ describe('agent configuration (SBX0 §6.3)', () => {
       expect(e.message).toContain('is "codemode", so pi hides');
       expect(e.message).toContain('set it to direct');
       expect(e.message).not.toContain('names another server');
+      // doctor tells the same story: the server is there, its exposure hides the tools.
+      const problems = checkAgentConfig(d).join('\n');
+      expect(problems).toContain(
+        'Pi: .pi/mcp.json sandbox has exposure "codemode", so pi hides its tools from the model; ' +
+          'set it to direct',
+      );
+      expect(problems).not.toContain('Pi: .pi/mcp.json has no sandbox MCP server');
     });
 
     it('resolves defaultTools the way pi does (piLocalToolsOn)', () => {
