@@ -43,10 +43,10 @@ WORKDIR /app
 
 # The test runner is not shipped: nothing at runtime imports vite or vitest, and only vite uses
 # rolldown and lightningcss. The checks fail the build if an esbuild 0.20 to 0.24 is in the pnpm
-# tree or pi-fork's npm tree: those binaries carry an old Go stdlib with critical CVEs (0.21.x: Go 1.20.12,
-# CVE-2024-24790), and a cluster admission policy that blocks images with old critical CVEs (RHACS
-# "Block Critical CVE older than 180 days") then refuses every deployment of the image, rollbacks
-# included.
+# tree or pi-fork's npm tree: those binaries carry an old Go stdlib with critical CVEs (0.21.x:
+# Go 1.20.12, CVE-2024-24790), and a cluster admission policy that blocks images with old critical
+# CVEs (RHACS "Block Critical CVE older than 180 days") then refuses every deployment of the image,
+# rollbacks included.
 RUN rm -rf node_modules/.pnpm/vite@* node_modules/.pnpm/vitest@* node_modules/.pnpm/@vitest+* \
       node_modules/.pnpm/rolldown@* node_modules/.pnpm/@rolldown+* node_modules/.pnpm/lightningcss* && \
     test -z "$(find node_modules/.pnpm -maxdepth 1 \( -name 'esbuild@0.2[0-4].*' -o -name '@esbuild+*@0.2[0-4].*' \))" && \
