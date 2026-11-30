@@ -91,7 +91,7 @@ class Cases(unittest.TestCase):
         flat[1] = json.loads(json.dumps(flat[1]))
         flat[1]["body"]["entry"]["decision"] = "deny"
         rechained, _ = rechain(flat)
-        self.check([rechained], [("rollback or edit behind a recomputed chain", "serious")])
+        self.check([rechained], [("the head does not match the anchor", "serious")])
 
     def test_03_gap(self):
         segs = json.loads(json.dumps(self.segs))
@@ -239,6 +239,27 @@ class Cases(unittest.TestCase):
         cut = len(segs[0])
         found = va.verify([write([flat[:cut], flat[cut:cut + 1], flat[cut + 1:]])], {})
         self.assertIn(("seal disagrees with its segment", "serious"), cases_of(found))
+
+    def test_unknown_kind_is_one_finding(self):
+        # an ill-typed kind is a malformed record; the stream steps past it, so nothing after it is reported
+        segs = json.loads(json.dumps(self.segs))
+        segs[1][0]["kind"] = "seel"
+        flat, head = rechain([r for s in segs for r in s])
+        cut = len(segs[0])
+        self.assertEqual(cases_of(va.verify([write([flat[:cut], flat[cut:]])], {})), [("malformed record", "serious")])
+
+    def test_unknown_schema_stops_the_stream(self):
+        segs = json.loads(json.dumps(self.segs))
+        segs[0][1]["schema"] = "moca-audit-record/9"
+        found = va.verify([write(segs)], {})
+        self.assertEqual([(x["case"], x["class"]) for x in found], [("format or version unknown", "stop")])
+
+    def test_store_ahead_of_its_anchor(self):
+        # an anchor from an older copy whose head is in the chain: benign; one that isn't in it: serious
+        old, old_head, old_count = stream(n=4)
+        self.check(self.segs, [("store ahead of its anchor", "benign")], heads={STREAM: (old_head, old_count)})
+        self.check(self.segs, [("the head does not match the anchor", "serious")],
+                   heads={STREAM: ("sha256:" + "0" * 64, old_count)})
 
     def test_segments_sort_as_numbers(self):
         d = write(self.segs)

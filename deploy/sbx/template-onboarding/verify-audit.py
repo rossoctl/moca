@@ -57,6 +57,22 @@ def digest(record):
     return "sha256:" + hashlib.sha256(canonical(record).encode("utf-8")).hexdigest()
 
 
+def step_past(state, r):
+    """Move a stream past a record that can't be checked, when its seq and digest can be read, so the record after
+    it isn't reported as a gap or a broken chain as well."""
+    if not isinstance(r, dict) or not isinstance(r.get("stream"), str) or not isinstance(r.get("seq"), int):
+        return
+    try:
+        d = digest(r)
+    except (ValueError, TypeError):
+        return
+    st = state.setdefault(r["stream"], {"prev": None, "seq": 0, "ids": {}, "first": None, "sealed_id": None,
+                                        "last_id": None})
+    st["prev"], st["seq"] = d, r["seq"]
+    if st["first"] is None:
+        st["first"] = r["seq"]
+
+
 def shape_error(r):
     """Why a parsed line isn't a record this verifier can check, or None: the shape and types, before any chain check."""
     if not isinstance(r, dict):
@@ -67,6 +83,8 @@ def shape_error(r):
         return "seq is not an integer of 1 or more"
     if "prev" not in r or not (r["prev"] is None or isinstance(r["prev"], str)):
         return "prev is not a digest or null"
+    if r.get("kind") not in KINDS:
+        return f"kind {r.get('kind')!r} is neither entry nor seal"
     if not isinstance(r.get("subject"), str) or not r["subject"]:
         return "no subject"
     if not isinstance(r.get("at"), str) or not AT.match(r["at"]) or not real_time(r["at"]):
@@ -145,6 +163,8 @@ def verify(paths, heads=None):
     add = lambda f, n, seq, case, cls, detail: found.append(
         {"file": str(f), "line": n, "seq": seq, "case": case, "class": cls, "detail": detail})
     state = {}            # stream -> {prev digest, seq, ids {source_id: digest}, open segment first seq}
+    stopped = set()       # streams past a record of an unknown format
+    anchor_count = {s: c for s, (_, c) in (heads or {}).items() if c is not None}
     rows = list(read(paths))
     for i, (f, n, text, newline) in enumerate(rows):
         if text is None:
@@ -161,19 +181,24 @@ def verify(paths, heads=None):
             continue
         if not newline and (i == len(rows) - 1 or rows[i + 1][0] != f):
             add(f, n, r.get("seq"), "torn last line", "benign", "the last record has no newline")
+        if isinstance(r, dict) and r.get("stream") in stopped:
+            continue                     # past an unknown format: nothing further in this stream can be checked
+        if isinstance(r, dict) and r.get("schema") != SCHEMA:
+            add(f, n, r.get("seq"), "format or version unknown", "stop", f"schema {r.get('schema')!r}")
+            if isinstance(r.get("stream"), str):
+                stopped.add(r["stream"])     # one finding, not one plus a cascade of consequences
+            continue
         bad = shape_error(r)
         if bad:
             add(f, n, r.get("seq") if isinstance(r, dict) else None, "malformed record", "serious", bad)
+            step_past(state, r)
             continue
         try:
             d = digest(r)
             canon = canonical(r)
         except ValueError as e:          # a float, NaN, an unsafe integer, a non-ASCII key, a lone surrogate
             add(f, n, r.get("seq"), "malformed record", "serious", f"not canonical JSON: {e}")
-            continue
-        if r.get("schema") != SCHEMA or r.get("kind") not in KINDS:
-            add(f, n, r.get("seq"), "format or version unknown", "stop",
-                f"schema {r.get('schema')!r}, kind {r.get('kind')!r}")
+            step_past(state, r)
             continue
         if canon != text:
             add(f, n, r.get("seq"), "edited record", "serious", "the line isn't the record's canonical form")
@@ -220,13 +245,19 @@ def verify(paths, heads=None):
             st["first"] = None
             st["sealed_id"] = b.get("last_source_id")
         st["prev"], st["seq"] = d, r["seq"]
+        if r["seq"] == anchor_count.get(r["stream"]):     # only the anchors' positions are kept, so memory stays flat
+            st["at_anchor"] = d
     for stream, (head, count) in (heads or {}).items():
         st = state.get(stream)
         if st is None:
             add("-", 0, None, "tail truncation or rollback", "serious", f"no record of {stream} against its anchor")
+        elif count is not None and st["seq"] > count and st.get("at_anchor") == head:
+            # the anchor is older than the store, and the store's chain passes through it: nothing is wrong
+            add("-", 0, st["seq"], "store ahead of its anchor", "benign",
+                f"{stream}: the anchor at seq {count} is in the chain; the store goes on to seq {st['seq']}")
         elif st["prev"] != head or (count is not None and st["seq"] != count):
             behind = count is not None and st["seq"] < count
-            add("-", 0, st["seq"], "tail truncation" if behind else "rollback or edit behind a recomputed chain",
+            add("-", 0, st["seq"], "tail truncation" if behind else "the head does not match the anchor",
                 "serious", f"{stream}: head {st['prev']} at seq {st['seq']}, anchor {head} at {count}")
     return found
 

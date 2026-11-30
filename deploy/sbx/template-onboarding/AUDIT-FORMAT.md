@@ -66,15 +66,27 @@ Each finding has its file, line, seq, case and class. A line that can't be check
 record` finding, and the rest are still checked:
 
 - not UTF-8, not JSON, or not an object;
-- a missing or ill-typed field;
+- a missing or ill-typed field, a `kind` other than `entry` or `seal` included;
 - a value canonical JSON refuses (a float, NaN, an unsafe integer, a non-ASCII key, a lone surrogate).
+
+The stream steps past such a line when its `seq` and digest can be read, so the record after it isn't reported too.
+An unknown `schema` is a `stop`: that stream isn't checked further, and nothing about it is reported as verified.
 
 An edit shows at the record after it, as "the record before this one was changed, or the chain is broken here". An
 edit of the last record shows only against an anchor.
 
+Against an anchor (`--head`):
+
+- a store whose head and count match it verifies;
+- a store behind it is a serious "tail truncation";
+- a store ahead of it, whose chain passes through the anchor's head at the anchor's count, is a benign "store ahead
+  of its anchor" (the anchor is an older copy, such as a backup's);
+- any other difference is a serious "the head does not match the anchor".
+
 ## The verifier and its cases
 
 See `verify-audit.py`. `test_verify_audit.py` makes one fixture per case from one valid stream
-by exactly one change. Each must give exactly its finding, and the valid stream none. Run it with
-`VERIFY_PROVENANCE=<verify-provenance.py>` until both files sit side by side, as the placement intends. It then shares
-`canonical()` with the provenance verifier, and a test like provenance.test.ts keeps the two from drifting.
+by exactly one change. Each must give exactly its finding, and the valid stream none. It imports `canonical()` from
+`verify-provenance.py` beside it, and `verify-audit.test.ts` runs it from vitest, as `provenance.test.ts` runs the
+provenance verifier, so the two can't drift. Set `VERIFY_PROVENANCE` only when running from a checkout that lacks the
+sibling file.
