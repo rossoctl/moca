@@ -136,7 +136,7 @@ function epochWorker(addr: string) {
       }),
     };
   };
-  return worker(addr, 'sbx_default', 'auto', 0, reply, undefined, lease);
+  return worker(addr, 'sbx_default', 'auto', reply, undefined, lease);
 }
 
 function leaseControl(

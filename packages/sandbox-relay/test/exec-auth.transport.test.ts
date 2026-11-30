@@ -96,8 +96,8 @@ function abortCode(addr: string, token?: string): Promise<number> {
 const WorkerClient = makeGenericClientConstructor(SandboxWorkerService, 'SandboxWorker');
 
 /**
- * Terminal code of an Attach stream opened against `addr` (a Hello is sent, then we wait). A stream
- * still open after 3s -- the listener serves Attach and parked the session -- resolves to -1.
+ * Terminal code of an Attach stream opened against `addr` (a Hello is sent, then we wait). A
+ * listener that serves Attach parks the session and never ends the stream, so the test hangs.
  */
 function attachCode(addr: string): Promise<number> {
   const client = new WorkerClient(addr, credentials.createInsecure()) as unknown as Client & {
@@ -115,14 +115,11 @@ function attachCode(addr: string): Promise<number> {
       trust: 'trusted',
     },
   } as WorkerFrame);
-  let timer: ReturnType<typeof setTimeout> | undefined;
   return new Promise<number>((resolve) => {
-    timer = setTimeout(() => resolve(-1), 3000);
     stream.on('data', () => {});
     stream.on('error', (err: { code: number }) => resolve(err.code));
     stream.on('status', (s: { code: number }) => resolve(s.code));
   }).finally(() => {
-    clearTimeout(timer);
     stream.cancel();
     client.close();
   });

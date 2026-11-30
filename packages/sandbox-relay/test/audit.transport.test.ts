@@ -11,9 +11,9 @@ import {
   closeAll,
   closers,
   exec,
+  manualTimers,
   records,
   relay,
-  sleep,
   token,
   tokenB,
   worker,
@@ -34,7 +34,7 @@ const audit = (lines: string[]) =>
 /** A relay with a worker answering every Exec with `reply`. */
 async function answering(reply: Reply, env: NodeJS.ProcessEnv = {}) {
   const r = await relay(env);
-  await worker(r.attach, 'sbx_default', 'auto', 0, () => reply);
+  await worker(r.attach, 'sbx_default', 'auto', () => reply);
   return r;
 }
 
@@ -94,7 +94,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
   it('carries the wid the worker was sent, so the line joins the worker journal exactly', async () => {
     const seen: number[] = [];
     const r = await relay();
-    await worker(r.attach, 'sbx_default', 'auto', 0, (ex) => {
+    await worker(r.attach, 'sbx_default', 'auto', (ex) => {
       seen.push(ex.reqId);
       return [{ end: { exitCode: 0 } }];
     });
@@ -177,7 +177,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const a = exec(r.exec, { token: token(), reqId: 10 });
-    await sleep(200);
+    await w.untilLength(w.execs, 1);
     w.close();
     expect((await a.done).code).toBe(status.INTERNAL);
     expect(audit(r.lines)).toEqual([expect.objectContaining({ outcome: 'error', req_id: 10 })]);
@@ -185,34 +185,36 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
 
   it('records a client cancel as cancelled when it happens, even if the worker never acknowledges', async () => {
     const r = await relay();
-    await worker(r.attach, 'sbx_default', 'deaf');
+    const w = await worker(r.attach, 'sbx_default', 'deaf');
     const a = exec(r.exec, { token: token(), reqId: 11 });
-    await sleep(200);
+    await w.untilLength(w.execs, 1);
     a.cancel();
     expect((await a.done).code).toBe(status.CANCELLED);
-    await sleep(150);
+    await r.until(() => audit(r.lines).length > 0);
     expect(audit(r.lines)).toEqual([
       expect.objectContaining({ outcome: 'cancelled', req_id: 11, sub: 'github:1', out_bytes: 0 }),
     ]);
   });
 
   it('records a client cancel the worker acknowledges as one cancelled line', async () => {
-    const r = await relay();
+    const t = manualTimers();
+    const r = await relay({}, { timers: t.timers });
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const a = exec(r.exec, { token: token(), reqId: 12 });
-    await sleep(200);
+    await w.untilLength(w.execs, 1);
     a.cancel();
     expect((await a.done).code).toBe(status.CANCELLED);
-    await sleep(200);
+    // The expiry timer is cleared once the drain of the acknowledgement has ended.
+    await t.until(() => t.armed.size === 0);
     expect(w.aborts).toEqual([WID(12)]);
     expect(audit(r.lines)).toEqual([expect.objectContaining({ outcome: 'cancelled', req_id: 12 })]);
   });
 
   it("records the owner's Abort as cancelled, however the worker acknowledges it", async () => {
     const r = await relay();
-    await worker(r.attach, 'sbx_default', 'hold'); // acknowledges with ExecError "aborted"
+    const w = await worker(r.attach, 'sbx_default', 'hold'); // acknowledges with ExecError "aborted"
     const a = exec(r.exec, { token: token(), reqId: 13 });
-    await sleep(200);
+    await w.untilLength(w.execs, 1);
     expect((await abort(r.exec, token(), 13)).code).toBe(status.OK);
     await a.done;
     expect(audit(r.lines)).toEqual([expect.objectContaining({ outcome: 'cancelled', req_id: 13 })]);
@@ -221,9 +223,13 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
   it.each(['deaf', 'hold'] as const)(
     'records expired when the expiry fires, exactly once (a %s worker)',
     async (mode) => {
-      const r = await relay({}, { sandboxLeewayS: 0 });
-      await worker(r.attach, 'sbx_default', mode);
-      const res = await exec(r.exec, { token: token({ ttlSeconds: 1 }), reqId: 14 }).done;
+      const t = manualTimers();
+      const r = await relay({}, { timers: t.timers });
+      const w = await worker(r.attach, 'sbx_default', mode);
+      const call = exec(r.exec, { token: token(), reqId: 14 });
+      await w.untilLength(w.execs, 1);
+      t.fireAll(); // the token's exp + leeway comes due
+      const res = await call.done;
       expect(res.code).toBe(status.DEADLINE_EXCEEDED);
       // A deaf worker never lets the drain finish: the line cannot wait for it.
       expect(audit(r.lines)).toEqual([
@@ -234,7 +240,9 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
           sbx: 'sbx-aaaa',
         }),
       ]);
-      await sleep(300);
+      // The drain then ends: on the hold worker's acknowledgement, or as the deaf one goes away.
+      if (mode === 'deaf') w.close();
+      await t.until(() => t.armed.size === 0);
       expect(audit(r.lines)).toHaveLength(1);
     },
   );
@@ -243,7 +251,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay({ SH_SANDBOX_MAX_INFLIGHT: '1' });
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const one = exec(r.exec, { token: token(), reqId: 1 });
-    await sleep(200);
+    await w.untilLength(w.execs, 1);
     expect((await exec(r.exec, { token: token(), reqId: 2 }).done).code).toBe(
       status.RESOURCE_EXHAUSTED,
     );
@@ -268,7 +276,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const first = exec(r.exec, { token: token(), reqId: 15 });
-    await sleep(200);
+    await w.untilLength(w.execs, 1);
     expect((await exec(r.exec, { token: token(), reqId: 15 }).done).code).toBe(
       status.ALREADY_EXISTS,
     );
@@ -356,7 +364,7 @@ describe('one audit line per sandbox Exec (SBX0 §3.5)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
     const running = exec(r.exec, { token: token(), reqId: 19 });
-    await sleep(200);
+    await w.untilLength(w.execs, 1);
     expect((await abort(r.exec, tokenB(), 19)).code).toBe(status.PERMISSION_DENIED);
     const parsed = r.lines.map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(parsed).toEqual([
@@ -446,7 +454,7 @@ describe('an audit sink that throws (SBX0 §3.5)', () => {
         },
       },
     );
-    await worker(r.attach, 'sbx_default', 'auto', 0, () => [{ end: { exitCode: 0 } }]);
+    await worker(r.attach, 'sbx_default', 'auto', () => [{ end: { exitCode: 0 } }]);
     const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       expect((await exec(r.exec, { token: token(), reqId: 1 }).done).code).toBe(status.OK);
@@ -484,7 +492,7 @@ describe('a MOCA relay writes no audit lines (SBX0 §3.5)', () => {
   it('beside sandbox keys: a harness Exec writes a caller=harness line, with no subject or command', async () => {
     const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS, SH_SANDBOX_AUDIT_COMMANDS: '1' });
     const seen: number[] = [];
-    await worker(r.attach, 'sbx_default', 'auto', 0, (ex) => {
+    await worker(r.attach, 'sbx_default', 'auto', (ex) => {
       seen.push(ex.reqId);
       return [{ chunk: { data: 'hi' } }, { end: { exitCode: 0 } }];
     });

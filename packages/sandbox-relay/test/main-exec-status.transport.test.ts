@@ -8,6 +8,7 @@ import {
 } from '@grpc/grpc-js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildServer } from '../src/main.js';
+import { announcing, nextPresence } from './helpers/sandbox-relay.js';
 import {
   Exec,
   SandboxWorkerService,
@@ -16,7 +17,6 @@ import {
   type ServerFrame,
   type ExecEvent,
 } from '@moca/k8s-sandbox';
-import type { RecordStore } from '@moca/harness';
 
 // These tests go over a REAL grpc-js transport -- a bound server, a real client, real
 // trailers -- because the terminal status is a property of the transport, not of the
@@ -31,7 +31,7 @@ import type { RecordStore } from '@moca/harness';
 // A hang is strictly worse than the OK that #295 is about: an OK at least lets a driver
 // finish its rung. So every non-OK termination path in the exec handler is pinned here.
 
-const records: RecordStore = { put: async () => {}, remove: async () => {}, list: async () => [] };
+const records = announcing({ put: async () => {}, remove: async () => {}, list: async () => [] });
 
 type Harness = {
   addr: string;
@@ -85,7 +85,7 @@ function execStatus(
 
 const WorkerClient = makeGenericClientConstructor(SandboxWorkerService, 'SandboxWorker');
 
-/** Attaches a real worker over the wire and resolves once its Hello is parked. */
+/** Attaches a real worker over the wire; resolves once the relay parks it or closes the stream. */
 async function attachWorker(
   addr: string,
   sandboxId: string,
@@ -97,6 +97,8 @@ async function attachWorker(
   };
   const stream = client.attach();
   stream.on('error', () => {});
+  const closed = new Promise<void>((r) => stream.on('status', () => r()));
+  const parked = nextPresence('put', sandboxId, closed);
   stream.write({
     hello: {
       sandboxId,
@@ -108,9 +110,7 @@ async function attachWorker(
       trust: 'trusted',
     },
   } as WorkerFrame);
-  // The relay parks the session synchronously on the Hello frame; give the round trip a
-  // moment rather than reaching into server internals.
-  await new Promise((r) => setTimeout(r, 150));
+  await parked;
   return stream;
 }
 

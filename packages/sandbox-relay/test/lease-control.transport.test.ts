@@ -16,11 +16,11 @@ import {
   K,
   REQ_ID_KEY,
   closeAll,
+  manualTimers,
   now,
   reasons,
   relay,
   setModeToken,
-  sleep,
   token,
   tokenB,
   worker,
@@ -35,7 +35,7 @@ import {
 
 afterEach(closeAll);
 
-/** Short per-op timeouts (ruling R4), so a silent worker ends a call in the test's time. */
+/** Per-op timeouts (ruling R4), which the tests that reach them fire through manualTimers. */
 const SHORT = { leaseTimeoutsMs: { status: 300, mutate: 300 } };
 
 const ACTIVE = LeaseStatus.fromPartial({
@@ -114,7 +114,7 @@ const leaseLines = (lines: string[]) =>
 describe('LeaseControl (lease-mode §8.2)', () => {
   it('status round-trips: the worker gets the token workspace, the caller its status', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
     expect(got.code).toBe(status.OK);
     expect(got.res?.status).toEqual(ACTIVE);
@@ -143,8 +143,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const w = await worker(r.attach, 'sbx_default');
     const a = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
     const b = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_RESET);
-    await sleep(150);
-    expect(w.controls).toHaveLength(2);
+    await w.untilLength(w.controls, 2);
     expect(w.controls[0]!.ctlId).not.toBe(w.controls[1]!.ctlId);
     // Answered out of order: the reset first.
     const byOp = (op: LeaseOp) => w.controls.find((c) => c.op === op)!.ctlId;
@@ -158,7 +157,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it('set_mode with a valid token: the worker gets the token mode and epoch', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_SET_MODE, {
       setModeToken: setModeToken({ mode: 'lease+processes', modeEpoch: 7 }),
     });
@@ -183,7 +182,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it("refuses another sandbox's set-mode token, and sends the worker nothing", async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     for (const over of [{ sbx: 'sbx-bbbb' }, { wrk: 'sbx_other' }, { wsk: 'sbx-bbbb' }]) {
       const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_SET_MODE, {
         setModeToken: setModeToken(over),
@@ -200,7 +199,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it('every set-mode token refusal tells the client the same thing', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     const got = await Promise.all(
       [
         setModeToken({ now: now() - 1000 }), // expired
@@ -218,7 +217,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it('refuses an expired set-mode token', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     // Minted 1000 s ago with a 300 s TTL: past exp plus the 30 s leeway.
     const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_SET_MODE, {
       setModeToken: setModeToken({ now: now() - 1000 }),
@@ -230,7 +229,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it('refuses a sandbox token presented as the set-mode token', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_SET_MODE, {
       setModeToken: token({ mode: 'lease', modeEpoch: 9 }),
     });
@@ -240,7 +239,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it('refuses set_mode without a set-mode token', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_SET_MODE);
     expect(got.code).toBe(status.PERMISSION_DENIED);
     expect(w.controls).toEqual([]);
@@ -248,7 +247,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it('refuses a harness caller, an unauthenticated one, and another worker', async () => {
     const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS });
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     expect((await leaseControl(r.exec, HARNESS, LeaseOp.LEASE_OP_STATUS)).code).toBe(
       status.PERMISSION_DENIED,
     );
@@ -267,7 +266,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it('refuses an unspecified op', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_UNSPECIFIED);
     expect(got.code).toBe(status.INVALID_ARGUMENT);
     expect(w.controls).toEqual([]);
@@ -275,7 +274,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it("maps the worker's error to FAILED_PRECONDITION with its message", async () => {
     const r = await relay();
-    await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, () => ({
+    await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, () => ({
       error: 'lease_unsupported: the container tier has no leases',
     }));
     const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_RESET);
@@ -291,12 +290,15 @@ describe('LeaseControl (lease-mode §8.2)', () => {
   });
 
   it('the worker never answers: DEADLINE_EXCEEDED at the per-op timeout', async () => {
-    const r = await relay({}, SHORT);
+    const t = manualTimers();
+    const r = await relay({}, { ...SHORT, timers: t.timers });
     const w = await worker(r.attach, 'sbx_default');
-    const t0 = Date.now();
-    const got = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
+    const call = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
+    await w.untilLength(w.controls, 1);
+    expect([...t.armed.values()].map((a) => a.ms)).toEqual([SHORT.leaseTimeoutsMs.status]);
+    t.fireAll();
+    const got = await call;
     expect(got.code).toBe(status.DEADLINE_EXCEEDED);
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(250);
     expect(w.controls).toHaveLength(1);
     expect(leaseLines(r.lines)[0]).toMatchObject({ op: 'status', outcome: 'timeout' });
   });
@@ -305,8 +307,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default');
     const call = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_RESET);
-    await sleep(150);
-    expect(w.controls).toHaveLength(1);
+    await w.untilLength(w.controls, 1);
     w.close();
     const got = await call;
     expect(got.code).toBe(status.UNAVAILABLE);
@@ -314,14 +315,18 @@ describe('LeaseControl (lease-mode §8.2)', () => {
   });
 
   it('a late answer, after the timeout, and a duplicate are dropped', async () => {
-    const r = await relay({}, SHORT);
+    const t = manualTimers();
+    const r = await relay({}, { ...SHORT, timers: t.timers });
     const w = await worker(r.attach, 'sbx_default');
-    const timedOut = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
+    const first = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
+    await w.untilLength(w.controls, 1);
+    t.fireAll();
+    const timedOut = await first;
     expect(timedOut.code).toBe(status.DEADLINE_EXCEEDED);
     const late = w.controls[0]!.ctlId;
     w.answerControl(late, { status: ACTIVE });
     const next = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await sleep(100);
+    await w.untilLength(w.controls, 2);
     const id = w.controls[1]!.ctlId;
     w.answerControl(id, { status: ACTIVE });
     w.answerControl(id, { error: 'duplicate' });
@@ -329,7 +334,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     expect(await next).toMatchObject({ code: status.OK, res: { status: ACTIVE } });
     // The worker stays attached and serves the next call.
     const after = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await sleep(100);
+    await w.untilLength(w.controls, 3);
     w.answerControl(w.controls[2]!.ctlId, { status: ACTIVE });
     expect((await after).code).toBe(status.OK);
   });
@@ -340,21 +345,19 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const pending = Array.from({ length: LEASE_CONTROL_MAX_INFLIGHT }, () =>
       leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS),
     );
-    await sleep(150);
-    expect(w.controls).toHaveLength(LEASE_CONTROL_MAX_INFLIGHT);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT);
     const busy = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
     expect(busy.code).toBe(status.RESOURCE_EXHAUSTED);
     expect(w.controls).toHaveLength(LEASE_CONTROL_MAX_INFLIGHT);
     expect(leaseLines(r.lines).at(-1)).toMatchObject({ op: 'status', outcome: 'busy' });
     // Another sandbox on the same worker has its own slots.
     const other = leaseControl(r.exec, tokenB(), LeaseOp.LEASE_OP_STATUS);
-    await sleep(100);
-    expect(w.controls).toHaveLength(LEASE_CONTROL_MAX_INFLIGHT + 1);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT + 1);
     for (const c of w.controls) w.answerControl(c.ctlId, { status: ACTIVE });
     for (const p of [...pending, other]) expect((await p).code).toBe(status.OK);
     // Answered, the slots are free again.
     const again = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await sleep(100);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT + 2);
     w.answerControl(w.controls.at(-1)!.ctlId, { status: ACTIVE });
     expect((await again).code).toBe(status.OK);
   });
@@ -365,8 +368,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const pending = Array.from({ length: LEASE_CONTROL_MAX_INFLIGHT }, () =>
       leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS),
     );
-    await sleep(150);
-    expect(w.controls).toHaveLength(LEASE_CONTROL_MAX_INFLIGHT);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT);
     // The cap is checked before the set-mode token, so saturation tells a prober nothing about it.
     const bogus = await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_SET_MODE, {
       setModeToken: 'not-a-token',
@@ -391,16 +393,14 @@ describe('LeaseControl (lease-mode §8.2)', () => {
     const calls = Array.from({ length: LEASE_CONTROL_MAX_INFLIGHT }, () =>
       leaseControlCall(r.exec, token(), LeaseOp.LEASE_OP_RESET),
     );
-    await sleep(150);
-    expect(w.controls).toHaveLength(LEASE_CONTROL_MAX_INFLIGHT);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT);
     calls[0]!.cancel();
     expect((await calls[0]!.done).code).toBe(status.CANCELLED);
-    await sleep(100);
+    await r.until(() => leaseLines(r.lines).length > 0);
     expect(leaseLines(r.lines).at(-1)).toMatchObject({ op: 'reset', outcome: 'cancelled' });
     // The slot is free before the worker answers: a new call is sent, not refused.
     const fresh = leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS);
-    await sleep(100);
-    expect(w.controls).toHaveLength(LEASE_CONTROL_MAX_INFLIGHT + 1);
+    await w.untilLength(w.controls, LEASE_CONTROL_MAX_INFLIGHT + 1);
     // The cancelled call's answer is dropped; the others still reach their callers.
     for (const c of w.controls) w.answerControl(c.ctlId, { status: ACTIVE });
     expect((await fresh).code).toBe(status.OK);
@@ -409,7 +409,7 @@ describe('LeaseControl (lease-mode §8.2)', () => {
 
   it('sandbox_deleted reaches the worker as LEASE_OP_SANDBOX_DELETED and is audited', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, () => ({
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, () => ({
       status: LeaseStatus.fromPartial({ state: 'none' }),
     }));
     // A set-mode token sent with it is ignored: the op takes no mode and no epoch.
@@ -487,7 +487,7 @@ describe("LeaseControl's cancel listener (review #4559538392)", () => {
       status.UNAVAILABLE,
     );
     // An answer.
-    await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, answers);
+    await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, answers);
     expect((await leaseControl(r.exec, token(), LeaseOp.LEASE_OP_STATUS)).code).toBe(status.OK);
     expect(w.seen).toHaveLength(2);
     for (const { call, before } of w.seen) {
@@ -569,7 +569,7 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     const w = await worker(r.attach, 'sbx_default');
     const got = await leaseKeepalive(r.exec, token());
     expect(got.code).toBe(status.OK);
-    await sleep(100);
+    await w.untilLength(w.keepalives, 1);
     expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }]);
     expect(r.lines).toEqual([]);
   });
@@ -579,7 +579,7 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
     const w = await worker(r.attach, 'sbx_default');
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
-    await sleep(100);
+    await w.untilLength(w.keepalives, 1);
     expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }]);
   });
 
@@ -594,11 +594,12 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     }
     // Per workspace: another workspace's keepalive inside the same window is its own.
     expect((await leaseKeepalive(r.exec, tokenB())).code).toBe(status.OK);
-    await sleep(100);
+    // Frames on one stream keep their order: any coalesced keepalive would have come before this.
+    await w.until(() => w.keepalives.some((k) => k.workspaceKey === 'sbx-bbbb'));
     expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }, { workspaceKey: 'sbx-bbbb' }]);
     clock = 1_000_000 + 1_000;
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
-    await sleep(100);
+    await w.untilLength(w.keepalives, 3);
     expect(w.keepalives).toEqual([
       { workspaceKey: 'sbx-aaaa' },
       { workspaceKey: 'sbx-bbbb' },
@@ -615,7 +616,9 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     expect((await leaseKeepalive(r.exec, token(), 'sbx_other')).code).toBe(
       status.PERMISSION_DENIED,
     );
-    await sleep(100);
-    expect(w.keepalives).toEqual([]);
+    // One let through comes after any refused one would have, on the same stream.
+    expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
+    await w.until(() => w.keepalives.length > 0);
+    expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }]);
   });
 });

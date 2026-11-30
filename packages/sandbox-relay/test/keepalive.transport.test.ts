@@ -16,7 +16,6 @@ import {
   type ServerFrame,
   type WorkerFrame,
 } from '@moca/k8s-sandbox';
-import type { RecordStore } from '@moca/harness';
 import {
   MIN_KEEPALIVE_MS,
   RELAY_KEEPALIVE,
@@ -24,15 +23,18 @@ import {
   relayServerOptions,
   startRelay,
 } from '../src/main.js';
+import { conditions } from './helpers/conditions.js';
+import { H2_ACK, H2_PING, h2Frames } from './helpers/h2-frames.js';
+import { announcing, nextPresence } from './helpers/sandbox-relay.js';
 
 // SBX0 §3.4: some load balancers in front of a cluster router close a TCP connection after a short
 // idle period (one measured at 50 s), so an Exec whose command prints nothing would die. The relay's
 // servers ping every connection; this suite proves the pings flow while a command is silent, on
 // both listeners (the client's Exec connection and the worker's Attach connection), and -- the
-// negative control -- that with keepalive off the same silent window carries no bytes at all, so the
-// bytes counted are the pings and nothing else.
+// negative control -- that with keepalive off neither connection carries a PING at all. The proxies
+// read the HTTP/2 frame headers, so what they count is the servers' PINGs and nothing else.
 
-const records: RecordStore = { put: async () => {}, remove: async () => {}, list: async () => [] };
+const records = announcing({ put: async () => {}, remove: async () => {}, list: async () => [] });
 const EXEC_TOKEN = 'keepalive-exec-token'; // notsecret
 const deps = {
   records,
@@ -47,21 +49,25 @@ afterEach(async () => {
 
 const WorkerClient = makeGenericClientConstructor(SandboxWorkerService, 'SandboxWorker');
 
-/** A worker that waits `silentMs` before answering each Exec: a command that prints nothing. */
-async function attachSilentWorker(addr: string, sandboxId: string, silentMs: number) {
+/**
+ * A worker that answers each Exec only when `answer()` is called: a command that prints nothing
+ * until then. Resolves once the relay has parked it, or has closed the stream instead.
+ */
+async function attachSilentWorker(addr: string, sandboxId: string) {
   const client = new WorkerClient(addr, credentials.createInsecure()) as unknown as Client & {
     attach: () => ClientDuplexStream<WorkerFrame, ServerFrame>;
   };
   const stream = client.attach();
+  const pending: number[] = [];
+  const seen = conditions();
   stream.on('error', () => {});
+  const closed = new Promise<void>((r) => stream.on('status', () => r()));
   stream.on('data', (frame: ServerFrame) => {
     if (!frame.exec) return;
-    const reqId = frame.exec.reqId;
-    setTimeout(() => {
-      stream.write({ chunk: { reqId, data: Buffer.from('done'), stream: 1 } } as WorkerFrame);
-      stream.write({ end: { reqId, exitCode: 0 } } as WorkerFrame);
-    }, silentMs);
+    pending.push(frame.exec.reqId);
+    seen.changed();
   });
+  const parked = nextPresence('put', sandboxId, closed);
   stream.write({
     hello: {
       sandboxId,
@@ -77,20 +83,33 @@ async function attachSilentWorker(addr: string, sandboxId: string, silentMs: num
     stream.cancel();
     client.close();
   });
-  await new Promise((r) => setTimeout(r, 150));
+  await parked;
+  return {
+    /** Resolves once an Exec has reached the worker. */
+    received: () => seen.until(() => pending.length > 0),
+    answer: () => {
+      for (const reqId of pending.splice(0)) {
+        stream.write({ chunk: { reqId, data: Buffer.from('done'), stream: 1 } } as WorkerFrame);
+        stream.write({ end: { reqId, exitCode: 0 } } as WorkerFrame);
+      }
+    },
+  };
 }
 
-/**
- * A TCP proxy in front of a relay listener that timestamps every server->client byte, so the test
- * can see traffic during the window in which the command itself sends nothing.
- */
-async function countingProxy(targetPort: number) {
-  const downstream: number[] = [];
+/** A TCP proxy in front of a relay listener that counts the server's PING frames to its peer. */
+async function pingProxy(targetPort: number) {
+  let pings = 0;
+  const seen = conditions();
   const server: NetServer = createServer((client: Socket) => {
     const upstream = connect(targetPort, '127.0.0.1');
     client.pipe(upstream);
+    const frames = h2Frames((type, flags) => {
+      if (type !== H2_PING || flags & H2_ACK) return;
+      pings += 1;
+      seen.changed();
+    }, false);
     upstream.on('data', (b: Buffer) => {
-      downstream.push(Date.now());
+      frames(b);
       client.write(b);
     });
     const end = () => {
@@ -105,7 +124,15 @@ async function countingProxy(targetPort: number) {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   closers.push(() => new Promise<void>((r) => server.close(() => r())));
   const port = (server.address() as { port: number }).port;
-  return { port, downstream };
+  return {
+    port,
+    pings: () => pings,
+    /** Resolves once the server has sent `n` more PINGs than it had when this was called. */
+    more: (n: number) => {
+      const from = pings;
+      return seen.until(() => pings >= from + n);
+    },
+  };
 }
 
 function exec(addr: string, sandboxId: string) {
@@ -137,24 +164,21 @@ function exec(addr: string, sandboxId: string) {
 
 /** grpc-js's own "keepalive off" value (KEEPALIVE_MAX_TIME_MS in its server.ts). */
 const KEEPALIVE_OFF = { timeMs: 2 ** 31 - 1, timeoutMs: 2_000 };
+const KEEPALIVE_ON = { timeMs: 250, timeoutMs: 2_000 };
 
 /**
- * One Exec whose command is silent for 2 s, with the worker attached through one counting proxy and
- * the client calling through another. Returns the server->peer bytes each proxy saw in the window
- * after the call settled and before the command answered.
+ * One Exec whose command stays silent until `answer()`, with the worker attached through one ping
+ * proxy and the client calling through another. Resolves once the Exec has reached the worker.
  */
-async function silentExec(keepalive: { timeMs: number; timeoutMs: number }) {
+async function silentExec(keepalive: { timeMs: number; timeoutMs: number }, sandboxId: string) {
   const relay = await startRelay({ port: 0, execAddr: '127.0.0.1:0', deps, keepalive });
   closers.push(relay.shutdown);
-  const attachProxy = await countingProxy(relay.port);
-  const execProxy = await countingProxy(relay.execPort!);
-  await attachSilentWorker(`127.0.0.1:${attachProxy.port}`, 'sbx_keepalive', 2_000);
-
-  const started = Date.now();
-  const r = await exec(`127.0.0.1:${execProxy.port}`, 'sbx_keepalive');
-  const inWindow = (ts: number[]) =>
-    ts.filter((t) => t > started + 500 && t < started + 1_900).length;
-  return { r, exec: inWindow(execProxy.downstream), attach: inWindow(attachProxy.downstream) };
+  const attachProxy = await pingProxy(relay.port);
+  const execProxy = await pingProxy(relay.execPort!);
+  const w = await attachSilentWorker(`127.0.0.1:${attachProxy.port}`, sandboxId);
+  const done = exec(`127.0.0.1:${execProxy.port}`, sandboxId);
+  await w.received();
+  return { done, answer: w.answer, attachProxy, execProxy };
 }
 
 describe('relay keepalive (SBX0 §3.4)', () => {
@@ -219,38 +243,45 @@ describe('relay keepalive (SBX0 §3.4)', () => {
   });
 
   it('startRelay takes the keepalive from the env when no override is passed', async () => {
-    // Only the env sets keepalive here, at the 1 s floor: with it unread, the relay would keep the
-    // 20 s default and the window would carry no ping.
+    // Only the env sets keepalive here, at the 1 s floor. With it unread, the relay would keep the
+    // 20 s default, and no PING would come within this test's timeout.
     const relay = await startRelay({
       port: 0,
       deps,
       env: { MOCA_RELAY_KEEPALIVE_TIME_MS: '1000', MOCA_RELAY_KEEPALIVE_TIMEOUT_MS: '2000' },
     });
     closers.push(relay.shutdown);
-    const attachProxy = await countingProxy(relay.port);
-    await attachSilentWorker(`127.0.0.1:${attachProxy.port}`, 'sbx_keepalive_env', 5_000);
-    const started = Date.now();
-    await new Promise((r) => setTimeout(r, 2_500));
-    expect(attachProxy.downstream.filter((t) => t > started).length).toBeGreaterThan(0);
+    const attachProxy = await pingProxy(relay.port);
+    const pinged = attachProxy.more(1);
+    await attachSilentWorker(`127.0.0.1:${attachProxy.port}`, 'sbx_keepalive_env');
+    await pinged;
   }, 15_000);
 
   it('pings both connections while the command prints nothing, and the Exec still completes', async () => {
-    const { r, exec: execBytes, attach } = await silentExec({ timeMs: 250, timeoutMs: 2_000 });
+    const k = await silentExec(KEEPALIVE_ON, 'sbx_keepalive');
+    // From here until answer() the command is silent: the servers' PINGs on the exec listener and
+    // on the attach listener.
+    await Promise.all([k.execProxy.more(1), k.attachProxy.more(1)]);
+    k.answer();
 
+    const r = await k.done;
     expect(r.code).toBe(status.OK);
     expect(r.events.at(-1)?.end?.exitCode).toBe(0);
-    // Bytes reached the client and the worker during the silent window: the servers' HTTP/2 PINGs,
-    // on the exec listener and on the attach listener.
-    expect(execBytes).toBeGreaterThan(0);
-    expect(attach).toBeGreaterThan(0);
   }, 15_000);
 
-  it('negative control: with keepalive off, the same silent window carries no bytes on either connection', async () => {
-    const { r, exec: execBytes, attach } = await silentExec(KEEPALIVE_OFF);
+  it('negative control: with keepalive off, the same silent window carries no PING on either connection', async () => {
+    const off = await silentExec(KEEPALIVE_OFF, 'sbx_keepalive_off');
+    // The window: a relay with keepalive on, silent alongside, pings each connection twice.
+    const on = await silentExec(KEEPALIVE_ON, 'sbx_keepalive_on');
+    await Promise.all([on.execProxy.more(2), on.attachProxy.more(2)]);
+    expect(off.execProxy.pings()).toBe(0);
+    expect(off.attachProxy.pings()).toBe(0);
+    on.answer();
+    off.answer();
 
+    const r = await off.done;
     expect(r.code).toBe(status.OK);
     expect(r.events.at(-1)?.end?.exitCode).toBe(0);
-    expect(execBytes).toBe(0);
-    expect(attach).toBe(0);
+    expect((await on.done).code).toBe(status.OK);
   }, 15_000);
 });

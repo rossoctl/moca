@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { status } from '@grpc/grpc-js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { Exec, ExecKind, ProcessArgs, SandboxMode } from '@moca/k8s-sandbox';
 import { SANDBOX_TOKEN_TYP, type SandboxTokenClaims } from '@moca/control-plane';
 import { claimsToExecMode, makeAudit, makeSandboxCaller } from '../src/sandbox-caller.js';
@@ -122,7 +122,7 @@ describe('the relay sets Exec mode fields from the token (lease-mode §8.2)', ()
 describe('lease events reach the caller (lease-mode §4)', () => {
   it('lease event reaches the sandbox caller with its own req_id', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, () => [
+    const w = await worker(r.attach, 'sbx_default', 'auto', () => [
       {
         lease: {
           state: 'start',
@@ -174,7 +174,7 @@ describe('Exec kinds (plan 5, level 2)', () => {
   });
   /** A worker that serves the process kinds: it advertises the capability (P5-R37). */
   const procWorker = (addr: string, mode: 'auto' | 'hold' = 'auto') =>
-    worker(addr, 'sbx_default', mode, 0, undefined, undefined, undefined, [
+    worker(addr, 'sbx_default', mode, undefined, undefined, undefined, [
       'bash',
       LEASE_PROCESSES_CAPABILITY,
     ]);
@@ -260,7 +260,7 @@ describe('Exec kinds (plan 5, level 2)', () => {
   // container tier refuses it anyway) gets no process kind at all: the relay refuses it first.
   it('a worker without the capability: every process kind is refused lease_unsupported, a command still runs', async () => {
     const r = await relay();
-    const w = await worker(r.attach, 'sbx_default', 'auto', 0, undefined, undefined, undefined, [
+    const w = await worker(r.attach, 'sbx_default', 'auto', undefined, undefined, undefined, [
       'bash',
     ]);
     for (const kind of [
@@ -300,7 +300,7 @@ describe('Exec kinds (plan 5, level 2)', () => {
       exec(r.exec, { token: PROCESSES, reqId: 11 }),
       exec(r.exec, { token: PROCESSES, reqId: 12 }),
     ];
-    await vi.waitFor(() => expect(w.execs).toHaveLength(2));
+    await w.untilLength(w.execs, 2);
     const res = await exec(r.exec, { token: PROCESSES, reqId: 13, fields: START }).done;
     expect(res.code).toBe(status.FAILED_PRECONDITION);
     expect(res.details).toBe(WORKER_WITHOUT_PROCESSES);

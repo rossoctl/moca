@@ -31,17 +31,65 @@ import {
   mintSetModeToken,
 } from '@moca/control-plane';
 import { makeExecAuth, startRelay, type RelayServerDeps } from '../../src/main.js';
+import type { RelayTimers } from '../../src/relay.js';
 import { workerReqId } from '../../src/sandbox-auth.js';
+import { conditions } from './conditions.js';
 
 // The sandbox relay's transport test kit: a real grpc-js relay, a fake worker attached to it and a
 // SandboxExec client, over loopback. Shared by sandbox-token.transport.test.ts and
 // audit.transport.test.ts. A test file registers `afterEach(closeAll)`.
 
-export const records: RecordStore = {
+/** Waiters for the next presence put or remove, by sandbox id. */
+const presenceWaiters = {
+  put: new Map<string, Array<() => void>>(),
+  remove: new Map<string, Array<() => void>>(),
+};
+type PresenceOp = keyof typeof presenceWaiters;
+function announce(op: PresenceOp, id: string): void {
+  const waiting = presenceWaiters[op].get(id) ?? [];
+  presenceWaiters[op].delete(id);
+  for (const f of waiting) f();
+}
+/**
+ * Resolves at the next `op` for `id` on any store `announcing` wraps. The relay puts a sandbox's
+ * record as it parks it and removes it at teardown, so these are those two events. Call it before
+ * the action that causes the event. Resolves instead, dropping its waiter, if `unless` settles
+ * first: a worker's stream closing, say, when the relay rejects its Hello.
+ */
+export function nextPresence(op: PresenceOp, id: string, unless?: Promise<unknown>): Promise<void> {
+  return new Promise((r) => {
+    const waiting = presenceWaiters[op].get(id) ?? [];
+    waiting.push(r);
+    presenceWaiters[op].set(id, waiting);
+    const drop = () => {
+      const left = (presenceWaiters[op].get(id) ?? []).filter((f) => f !== r);
+      if (left.length) presenceWaiters[op].set(id, left);
+      else presenceWaiters[op].delete(id);
+      r();
+    };
+    unless?.then(drop, drop);
+  });
+}
+/** `store`, announcing each put and remove to nextPresence as it is called. */
+export function announcing(store: RecordStore): RecordStore {
+  return {
+    put: (rec) => {
+      announce('put', rec.sandboxId);
+      return store.put(rec);
+    },
+    remove: (id) => {
+      announce('remove', id);
+      return store.remove(id);
+    },
+    list: () => store.list(),
+  };
+}
+
+export const records: RecordStore = announcing({
   put: async () => {},
   remove: async () => {},
   list: async () => [],
-};
+});
 export const ISS = 'sbx-control-plane';
 /** The relay's req_id key, pinned so a test can name the worker id an Exec will get. */
 export const REQ_ID_KEY = Buffer.alloc(32, 7);
@@ -60,7 +108,41 @@ export function keypair() {
 }
 export const K = keypair();
 export const now = () => Math.floor(Date.now() / 1000);
-export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** RelayTimers that fire only when the test says so, as if each delay had passed. */
+export function manualTimers() {
+  const armed = new Map<number, { fn: () => void; ms: number }>();
+  const seen = conditions();
+  let next = 0;
+  const timers: RelayTimers = {
+    setTimeout: (fn, ms) => {
+      armed.set(++next, { fn, ms });
+      seen.changed();
+      return next;
+    },
+    clearTimeout: (h) => {
+      armed.delete(h as number);
+      seen.changed();
+    },
+  };
+  return {
+    timers,
+    armed,
+    /** Resolves once `pred` holds, re-checked at each arm, clear and fire. */
+    until: seen.until,
+    /**
+     * Fires every timer armed now; one armed by a firing waits for the next call, and one cleared
+     * by an earlier firing does not fire.
+     */
+    fireAll: () => {
+      for (const [h, t] of [...armed]) {
+        if (!armed.delete(h)) continue;
+        t.fn();
+      }
+      seen.changed();
+    },
+  };
+}
 
 export type MintOver = Partial<Parameters<typeof mintSandboxToken>[1]>;
 export const token = (over: MintOver = {}, signer = K.signer) =>
@@ -133,17 +215,18 @@ export type ReleaseReply = (f: ReleaseFrame) => Omit<Partial<ReleaseResult>, 'ct
 
 /**
  * A fake worker. `auto`: answers each Exec with a chunk (its workspace key, so each caller's frames
- * are recognisable) and an End after `delayMs`, or with `reply(exec)` when given. `hold`: answers
- * only when released, or with an ExecError when aborted (the Go worker's behaviour). `deaf`: never
- * answers anything. `attachToken` is presented as the attach bearer (a workload sandbox's).
+ * are recognisable) and an End, or with `reply(exec)` when given. `hold`: answers only when
+ * released, or with an ExecError when aborted (the Go worker's behaviour). `deaf`: never answers
+ * anything. `attachToken` is presented as the attach bearer (a workload sandbox's).
  * Lease frames are recorded; a LeaseControlFrame is answered only through `lease`, and without it
  * never, as a worker on code older than lease mode would.
+ *
+ * Resolves once the relay has parked it (its presence put), or has closed the stream instead.
  */
 export async function worker(
   addr: string,
   sandboxId: string,
   mode: 'auto' | 'hold' | 'deaf' = 'auto',
-  delayMs = 0,
   reply?: (e: Exec) => Reply,
   attachToken?: string,
   lease?: LeaseReply,
@@ -157,6 +240,7 @@ export async function worker(
   const controls: LeaseControlFrame[] = [];
   const keepalives: LeaseKeepaliveFrame[] = [];
   const releases: ReleaseFrame[] = [];
+  const seen = conditions();
   const client = new WorkerClient(addr, credentials.createInsecure()) as unknown as Client & {
     attach: (md?: Metadata) => ClientDuplexStream<WorkerFrame, ServerFrame>;
   };
@@ -164,6 +248,7 @@ export async function worker(
   if (attachToken) md.set('authorization', `Bearer ${attachToken}`);
   const stream = client.attach(md);
   stream.on('error', () => {});
+  const closed = new Promise<void>((r) => stream.on('status', () => r()));
   const answer = (e: Exec) => {
     if (reply) {
       for (const f of reply(e)) {
@@ -195,7 +280,7 @@ export async function worker(
     stream.write({ leaseResult: LeaseControlResult.fromPartial({ ...r, ctlId }) } as WorkerFrame);
   const answerRelease = (ctlId: number, r: Omit<Partial<ReleaseResult>, 'ctlId'>) =>
     stream.write({ releaseResult: ReleaseResult.fromPartial({ ...r, ctlId }) } as WorkerFrame);
-  stream.on('data', (f: ServerFrame) => {
+  const onFrame = (f: ServerFrame) => {
     if (f.release) {
       releases.push(f.release);
       const r = releaseReply?.(f.release);
@@ -222,8 +307,13 @@ export async function worker(
     if (!f.exec) return;
     const e = f.exec;
     execs.push(e);
-    if (mode === 'auto') setTimeout(() => answer(e), delayMs);
+    if (mode === 'auto') answer(e);
+  };
+  stream.on('data', (f: ServerFrame) => {
+    onFrame(f);
+    seen.changed();
   });
+  const parked = nextPresence('put', sandboxId, closed);
   stream.write({
     hello: {
       sandboxId,
@@ -240,7 +330,7 @@ export async function worker(
     client.close();
   };
   closers.push(close);
-  await sleep(150);
+  await parked;
   return {
     execs,
     aborts,
@@ -248,6 +338,12 @@ export async function worker(
     keepalives,
     releases,
     close,
+    /** Resolves once `pred` holds, re-checked as each frame from the relay arrives. */
+    until: seen.until,
+    /** Resolves once `items` holds `n` or more, and fails unless it holds exactly `n`. */
+    untilLength: seen.untilLength,
+    /** Resolves when the relay ends this attach stream. */
+    closed,
     /** Answer a ReleaseFrame by its ctl_id, whenever the test chooses. */
     answerRelease,
     /** Answer a LeaseControlFrame by its ctl_id, whenever the test chooses. */
@@ -263,6 +359,7 @@ export async function worker(
 
 export async function relay(env: NodeJS.ProcessEnv = {}, over: Partial<RelayServerDeps> = {}) {
   const lines: string[] = [];
+  const logged = conditions();
   const r = await startRelay({
     port: 0,
     execAddr: '127.0.0.1:0',
@@ -274,13 +371,22 @@ export async function relay(env: NodeJS.ProcessEnv = {}, over: Partial<RelayServ
         SH_SANDBOX_TOKEN_ISSUER: ISS,
         ...env,
       }),
-      log: (l: string) => lines.push(l),
+      log: (l: string) => {
+        lines.push(l);
+        logged.changed();
+      },
       sandboxReqIdKey: REQ_ID_KEY,
       ...over,
     },
   });
   closers.push(r.shutdown);
-  return { attach: `127.0.0.1:${r.port}`, exec: `127.0.0.1:${r.execPort}`, lines };
+  return {
+    attach: `127.0.0.1:${r.port}`,
+    exec: `127.0.0.1:${r.execPort}`,
+    lines,
+    /** Resolves once `pred` holds, re-checked as each line is logged. */
+    until: logged.until,
+  };
 }
 
 /** The refusal-log reasons, parsed from the relay's JSON lines. */
@@ -331,14 +437,19 @@ export function exec(
     md,
   );
   const events: ExecEvent[] = [];
-  call.on('data', (ev: ExecEvent) => events.push(ev));
+  const seen = conditions();
+  call.on('data', (ev: ExecEvent) => {
+    events.push(ev);
+    seen.changed();
+  });
   call.on('error', () => {});
   const done = new Promise<Result>((resolve) =>
     call.on('status', (s: { code: number; details: string }) =>
       resolve({ code: s.code, details: s.details, events }),
     ),
   ).finally(() => client.close());
-  return { done, cancel: () => call.cancel(), events };
+  /** `until`: resolves once `pred` holds, re-checked as each event arrives. */
+  return { done, cancel: () => call.cancel(), events, until: seen.until };
 }
 
 export function abort(

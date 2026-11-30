@@ -1,9 +1,10 @@
 import { EventEmitter } from 'node:events';
 import { status } from '@grpc/grpc-js';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { buildServer } from '../src/main.js';
 import type { RecordStore } from '@moca/harness';
 import { MAX_EXEC_MESSAGE_BYTES } from '@moca/k8s-sandbox';
+import { conditions } from './helpers/conditions.js';
 
 const records: RecordStore = { put: async () => {}, remove: async () => {}, list: async () => [] };
 
@@ -52,17 +53,26 @@ describe('relay server wiring', () => {
   });
 });
 
-/** Fake bidi Attach stream, same shape used by relay-attach/relay-exec tests. */
+/**
+ * Fake bidi Attach stream, same shape used by relay-attach/relay-exec tests. `until` resolves once
+ * `pred` holds, re-checked at each relay write.
+ */
 function fakeAttach() {
+  const seen = conditions();
   const s = new EventEmitter() as EventEmitter & {
     metadata: { get: () => string[] };
     write: (f: unknown) => void;
     end: () => void;
     written: unknown[];
+    until: (pred: () => boolean) => Promise<void>;
   };
   s.metadata = { get: () => [] };
   s.written = [];
-  s.write = (f) => s.written.push(f);
+  s.write = (f) => {
+    s.written.push(f);
+    seen.changed();
+  };
+  s.until = seen.until;
   s.end = () => s.emit('end');
   return s;
 }
@@ -79,8 +89,11 @@ function fakeAttach() {
  * on grpc-js 1.14.4 destroying a ServerWritableStream sends no status at all, because the
  * status is sent from `_final` and Node's Writable skips `_final` once destroyed. This fake
  * cannot show that; `main-exec-status.transport.test.ts` pins it over a real transport.
+ *
+ * `until` resolves once `pred` holds, re-checked at each write, end and error.
  */
 function fakeExecCall(request: unknown) {
+  const seen = conditions();
   const c = new EventEmitter() as EventEmitter & {
     request: unknown;
     metadata: { get: () => string[] };
@@ -91,6 +104,7 @@ function fakeExecCall(request: unknown) {
     ended: boolean;
     destroyed?: Error;
     streamError?: Error;
+    until: (pred: () => boolean) => Promise<void>;
   };
   c.request = request;
   // The exec/abort handlers now authenticate off call.metadata (MI1 R5); these tests exercise
@@ -99,12 +113,20 @@ function fakeExecCall(request: unknown) {
   c.metadata = { get: () => [] };
   c.written = [];
   c.ended = false;
-  c.write = (ev) => c.written.push(ev);
-  c.end = () => (c.ended = true);
+  c.write = (ev) => {
+    c.written.push(ev);
+    seen.changed();
+  };
+  c.end = () => {
+    c.ended = true;
+    seen.changed();
+  };
   c.destroy = (err) => (c.destroyed = err);
   c.on('error', (err: Error) => {
     c.streamError = err;
+    seen.changed();
   });
+  c.until = seen.until;
   return c;
 }
 
@@ -146,8 +168,8 @@ describe('relay server exec cancellation wiring (via the real registered handler
     exec(call);
 
     // routeExec has parked its sink and written ServerFrame{exec} to the worker.
-    await vi.waitFor(() =>
-      expect((worker.written.at(-1) as { exec?: { reqId: number } })?.exec?.reqId).toBe(1),
+    await worker.until(
+      () => (worker.written.at(-1) as { exec?: { reqId: number } })?.exec?.reqId === 1,
     );
 
     // Harness (client) cancels its own call -- e.g. its deadline fired.
@@ -155,20 +177,18 @@ describe('relay server exec cancellation wiring (via the real registered handler
 
     // The handler must NOT just call .return() on the idling generator; it must
     // tell the worker to abort so the worker's own reply drives cleanup.
-    await vi.waitFor(() =>
-      expect((worker.written.at(-1) as { abort?: { reqId: number } })?.abort?.reqId).toBe(1),
+    await worker.until(
+      () => (worker.written.at(-1) as { abort?: { reqId: number } })?.abort?.reqId === 1,
     );
 
     // Worker honors the abort with an error frame for that reqId.
     worker.emit('data', { error: { reqId: 1, message: 'aborted' } });
 
     // The generator yields that event and returns -- exec handler writes it and ends.
-    await vi.waitFor(() =>
-      expect((call.written.at(-1) as { error?: { message: string } })?.error?.message).toBe(
-        'aborted',
-      ),
+    await call.until(() => call.ended);
+    expect((call.written.at(-1) as { error?: { message: string } })?.error?.message).toBe(
+      'aborted',
     );
-    await vi.waitFor(() => expect(call.ended).toBe(true));
     expect(call.destroyed).toBeUndefined();
     // A cancel is our own abort completing, not a server-side failure, so it must not be
     // reclassified into a non-OK status.
@@ -198,7 +218,8 @@ describe('relay server exec cancellation wiring (via the real registered handler
 
     // Via the 'error' event, not destroy(): destroying sends no status, so an absent
     // sandbox would hang the caller instead of answering it.
-    await vi.waitFor(() => expect(call.streamError).toBeInstanceOf(Error));
+    await call.until(() => call.streamError !== undefined);
+    expect(call.streamError).toBeInstanceOf(Error);
     expect(call.streamError?.message).toMatch(/no live worker/);
     expect(call.destroyed).toBeUndefined();
   });
@@ -250,24 +271,24 @@ describe('relay server exec error status wiring', () => {
     });
     exec(call);
 
-    await vi.waitFor(() =>
-      expect((worker.written.at(-1) as { exec?: { reqId: number } })?.exec?.reqId).toBe(7),
+    await worker.until(
+      () => (worker.written.at(-1) as { exec?: { reqId: number } })?.exec?.reqId === 7,
     );
 
     worker.emit('data', { error: { reqId: 7, message: 'exec failed: boom' } });
 
     // The client still receives the error event itself -- the payload is unchanged.
-    await vi.waitFor(() =>
-      expect((call.written.at(-1) as { error?: { message: string } })?.error?.message).toBe(
-        'exec failed: boom',
-      ),
+    await call.until(() => call.written.length > 0);
+    expect((call.written.at(-1) as { error?: { message: string } })?.error?.message).toBe(
+      'exec failed: boom',
     );
 
     // But the stream must NOT terminate OK, and the status must carry the worker's message.
     // Raised as an 'error' event: that is the only termination grpc-js turns into a status
     // (destroy() sends none at all), which main-exec-status.transport.test.ts proves on a
     // real transport.
-    await vi.waitFor(() => expect(call.streamError).toBeInstanceOf(Error));
+    await call.until(() => call.streamError !== undefined);
+    expect(call.streamError).toBeInstanceOf(Error);
     expect(call.streamError?.message).toMatch(/exec failed: boom/);
     // INTERNAL specifically, not grpc-js's default UNKNOWN for a bare Error: the exec
     // machinery failed server-side, which is not the caller's fault. A non-zero command
@@ -319,7 +340,8 @@ describe('relay server exec workload wiring (workload sandboxes spec §3.3)', ()
       },
     });
     exec(call);
-    await vi.waitFor(() => expect(call.streamError).toBeInstanceOf(Error));
+    await call.until(() => call.streamError !== undefined);
+    expect(call.streamError).toBeInstanceOf(Error);
     expect((call.streamError as { code?: number }).code).toBe(status.PERMISSION_DENIED);
     expect(worker.written).toEqual([]);
   });

@@ -10,6 +10,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { SandboxWorkerService, type ServerFrame, type WorkerFrame } from '@moca/k8s-sandbox';
 import type { RecordStore, SandboxRecord } from '@moca/harness';
 import { startRelay, type Keepalive } from '../src/main.js';
+import { conditions } from './helpers/conditions.js';
+import { H2_ACK, H2_GOAWAY, H2_PING, h2Frames } from './helpers/h2-frames.js';
 
 // #439: a P4 host whose network drops without a TCP close (a NAT or security-group change, a reboot,
 // a cable pull) leaves the relay holding its Attach stream. Until that stream ends, the host's
@@ -18,7 +20,7 @@ import { startRelay, type Keepalive } from '../src/main.js';
 // keepalive time + timeout. This suite freezes a worker's connection mid-attach -- every byte in
 // both directions is swallowed and no FIN or RST is sent, which is what a dropped network looks like
 // from the relay -- and checks the session is torn down, presence removed, and the same id can
-// attach again, all inside that bound. The negative control runs the same freeze with keepalive off.
+// attach again. The negative control runs the same freeze with keepalive off.
 
 const closers: Array<() => unknown> = [];
 afterEach(async () => {
@@ -27,34 +29,57 @@ afterEach(async () => {
 
 const WorkerClient = makeGenericClientConstructor(SandboxWorkerService, 'SandboxWorker');
 
-/** A presence store that records when each id was put and removed. */
+/** A presence store that records each id put and removed. */
 function store() {
-  const puts: Array<{ id: string; at: number }> = [];
-  const removes: Array<{ id: string; at: number }> = [];
+  const puts: string[] = [];
+  const removes: string[] = [];
+  const seen = conditions();
   const records: RecordStore = {
-    put: async (r: SandboxRecord) => void puts.push({ id: r.sandboxId, at: Date.now() }),
-    remove: async (id: string) => void removes.push({ id, at: Date.now() }),
+    put: async (r: SandboxRecord) => {
+      puts.push(r.sandboxId);
+      seen.changed();
+    },
+    remove: async (id: string) => {
+      removes.push(id);
+      seen.changed();
+    },
     list: async () => [],
   };
-  return { puts, removes, records };
+  return { puts, removes, records, until: seen.until, untilLength: seen.untilLength };
 }
 
 /**
  * A TCP proxy whose `freeze()` turns every open connection into a black hole: bytes either way are
- * dropped and the sockets stay open, so neither side sees a close.
+ * dropped and the sockets stay open, so neither side sees a close. It reads the HTTP/2 frame
+ * headers both ways, frozen or not, and counts the PINGs, their ACKs and any GOAWAY.
  */
 async function freezableProxy(targetPort: number) {
   let frozen = false;
-  let upChunks = 0;
+  const n = { relayPings: 0, relayAcks: 0, relayGoaways: 0, clientPings: 0 };
+  /** relayPings when the relay closed its side, once it has. */
+  let closedAfter: number | undefined;
+  const seen = conditions();
   const sockets: Socket[] = [];
   const server: NetServer = createServer((client: Socket) => {
     const upstream = connect(targetPort, '127.0.0.1');
     sockets.push(client, upstream);
+    const fromRelay = h2Frames((type, flags) => {
+      if (type === H2_PING) n[flags & H2_ACK ? 'relayAcks' : 'relayPings'] += 1;
+      if (type === H2_GOAWAY) n.relayGoaways += 1;
+      seen.changed();
+    }, false);
+    const fromClient = h2Frames((type, flags) => {
+      if (type === H2_PING && !(flags & H2_ACK)) n.clientPings += 1;
+      seen.changed();
+    }, true);
     client.on('data', (b: Buffer) => {
-      upChunks += 1;
+      fromClient(b);
       if (!frozen) upstream.write(b);
     });
-    upstream.on('data', (b: Buffer) => void (frozen || client.write(b)));
+    upstream.on('data', (b: Buffer) => {
+      fromRelay(b);
+      if (!frozen) client.write(b);
+    });
     const end = () => {
       client.destroy();
       upstream.destroy();
@@ -63,7 +88,11 @@ async function freezableProxy(targetPort: number) {
     upstream.on('error', end);
     // Before the freeze a close passes through; after it, the black hole swallows closes too.
     client.on('close', () => void (frozen || end()));
-    upstream.on('close', () => void (frozen || end()));
+    upstream.on('close', () => {
+      closedAfter ??= n.relayPings;
+      seen.changed();
+      if (!frozen) end();
+    });
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   closers.push(() => {
@@ -73,8 +102,9 @@ async function freezableProxy(targetPort: number) {
   return {
     port: (server.address() as { port: number }).port,
     freeze: () => void (frozen = true),
-    /** Client->relay writes seen so far: with the call idle and the relay not pinging, PINGs. */
-    upChunks: () => upChunks,
+    n,
+    closedAfter: () => closedAfter,
+    until: seen.until,
   };
 }
 
@@ -88,6 +118,7 @@ function attach(addr: string, sandboxId: string, channelOptions: Record<string, 
   let failed = false;
   stream.on('error', () => void (failed = true));
   stream.on('data', () => {});
+  const closed = new Promise<void>((r) => stream.on('status', () => r()));
   stream.write({
     hello: {
       sandboxId,
@@ -103,16 +134,7 @@ function attach(addr: string, sandboxId: string, channelOptions: Record<string, 
     stream.cancel();
     client.close();
   });
-  return { client, failed: () => failed };
-}
-
-async function until(cond: () => boolean, ms: number): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    if (cond()) return true;
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  return cond();
+  return { client, failed: () => failed, closed };
 }
 
 const KEEPALIVE: Keepalive = { timeMs: 300, timeoutMs: 300 };
@@ -129,45 +151,47 @@ async function frozenWorker(keepalive: Keepalive) {
   closers.push(relay.shutdown);
   const proxy = await freezableProxy(relay.port);
   attach(`127.0.0.1:${proxy.port}`, 'sbx_dead_peer');
-  expect(await until(() => s.puts.length === 1, 3_000)).toBe(true);
+  await s.untilLength(s.puts, 1);
   proxy.freeze();
-  return { s, relay, frozenAt: Date.now() };
+  return { s, relay, proxy, pingsAtFreeze: proxy.n.relayPings };
 }
 
 describe('relay keepalive detects a dead peer (#439)', () => {
-  it('tears a frozen worker down within keepalive time + timeout, and the same id attaches again', async () => {
-    const { s, relay, frozenAt } = await frozenWorker(KEEPALIVE);
+  it('tears a frozen worker down once its keepalive PING goes unanswered, and the same id attaches again', async () => {
+    const { s, relay, proxy, pingsAtFreeze } = await frozenWorker(KEEPALIVE);
 
-    // One ping interval to send the PING, one timeout for it to go unanswered; the slack is for a
-    // loaded test machine, and stays far below the router's 5 m idle limit the issue started from.
-    const bound = KEEPALIVE.timeMs + KEEPALIVE.timeoutMs;
-    expect(await until(() => s.removes.length === 1, bound + 2_000)).toBe(true);
-    expect(s.removes[0]!.id).toBe('sbx_dead_peer');
-    expect(s.removes[0]!.at - frozenAt).toBeLessThan(bound + 2_000);
+    // The relay sends a PING into the black hole and, with no ACK by its timeout, closes the
+    // connection: keepalive time + timeout after the freeze, at most.
+    await proxy.until(() => proxy.closedAfter() !== undefined);
+    expect(proxy.closedAfter()).toBeGreaterThan(pingsAtFreeze);
+    await s.untilLength(s.removes, 1);
+    expect(s.removes).toEqual(['sbx_dead_peer']);
 
     // The reconnect the stale stream used to refuse as a duplicate sandbox id.
     attach(`127.0.0.1:${relay.port}`, 'sbx_dead_peer');
-    expect(await until(() => s.puts.length === 2, 3_000)).toBe(true);
+    await s.untilLength(s.puts, 2);
   }, 15_000);
 
   it('negative control: with keepalive off, the frozen worker is still held after the same window', async () => {
-    const { s, relay } = await frozenWorker(KEEPALIVE_OFF);
+    const { s, relay, proxy } = await frozenWorker(KEEPALIVE_OFF);
+    // The window: a relay with keepalive on, frozen after this one, tears its worker down.
+    const on = await frozenWorker(KEEPALIVE);
+    await on.s.untilLength(on.s.removes, 1);
 
-    await new Promise((r) => setTimeout(r, KEEPALIVE.timeMs + KEEPALIVE.timeoutMs + 1_500));
     expect(s.removes).toEqual([]);
+    expect(proxy.n.relayPings).toBe(0);
+    expect(proxy.closedAfter()).toBeUndefined();
     // The issue's symptom: the host's reconnect is refused as a duplicate sandbox id.
-    attach(`127.0.0.1:${relay.port}`, 'sbx_dead_peer');
-    await new Promise((r) => setTimeout(r, 500));
-    expect(s.puts.length).toBe(1);
+    await attach(`127.0.0.1:${relay.port}`, 'sbx_dead_peer').closed;
+    expect(s.puts).toEqual(['sbx_dead_peer']);
   }, 15_000);
 
   it("accepts a worker's own frequent pings: no GOAWAY too_many_pings, the connection stays up", async () => {
     // The Go worker pings every 30 s while its Attach stream is open (remote-worker/internal/session/
     // dial.go). grpc-js's server polices no client ping rate, so it never answers a ping with GOAWAY
     // ENHANCE_YOUR_CALM; this pins that with a client pinging 300 times faster, so a grpc-js upgrade
-    // that starts enforcing a minimum interval fails here instead of in the field. The relay's own
-    // keepalive is off here, so it sends no PING the client would ack: every client->relay write in
-    // the idle window is the client's own PING.
+    // that starts enforcing a minimum interval fails here instead of in the field. A server that
+    // did would answer with GOAWAY and stop acking, so the wait for the ACKs below would hang.
     const s = store();
     const relay = await startRelay({
       port: 0,
@@ -181,7 +205,7 @@ describe('relay keepalive detects a dead peer (#439)', () => {
       'grpc.keepalive_timeout_ms': 1_000,
       'grpc.keepalive_permit_without_calls': 1,
     });
-    expect(await until(() => s.puts.length === 1, 3_000)).toBe(true);
+    await s.untilLength(s.puts, 1);
     const channel = w.client.getChannel();
     const states: connectivityState[] = [];
     let watching = true;
@@ -194,11 +218,12 @@ describe('relay keepalive detects a dead peer (#439)', () => {
     watch();
     closers.push(() => void (watching = false));
 
-    const before = proxy.upChunks();
-    await new Promise((r) => setTimeout(r, 2_000));
+    // Twenty of the client's PINGs, every one acked.
+    const acked = proxy.n.relayAcks;
+    await proxy.until(() => proxy.n.relayAcks >= acked + 20);
     watching = false;
-    // The client did ping, about 20 times: with the relay silent, nothing else writes in this window.
-    expect(proxy.upChunks() - before).toBeGreaterThanOrEqual(5);
+    expect(proxy.n.clientPings).toBeGreaterThanOrEqual(20);
+    expect(proxy.n.relayGoaways).toBe(0);
     // A GOAWAY would move the channel off READY and end the Attach stream with an error.
     expect(states).toEqual([]);
     expect(channel.getConnectivityState(false)).toBe(connectivityState.READY);

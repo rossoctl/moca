@@ -42,6 +42,8 @@ const hello = (sandboxId: string) => ({
   },
 });
 
+// The relay parks a Hello, puts its presence and tears a closed stream down synchronously, inside
+// the stream's own events, so each effect is asserted as soon as the event is emitted.
 describe('relay Attach + presence', () => {
   it('parks the stream and mirrors presence on Hello', async () => {
     const { store, map } = fakeRecords();
@@ -49,7 +51,7 @@ describe('relay Attach + presence', () => {
     const s = fakeAttach('good');
     relay.onAttach(s as never);
     s.emitData(hello('sbx-1'));
-    await vi.waitFor(() => expect(map.get('sbx-1')).toBeTruthy());
+    expect(map.get('sbx-1')).toBeTruthy();
     expect(map.get('sbx-1')!.transport).toBe('grpc');
     expect(relay.parked()).toContain('sbx-1');
   });
@@ -60,9 +62,9 @@ describe('relay Attach + presence', () => {
     const s = fakeAttach('good');
     relay.onAttach(s as never);
     s.emitData(hello('sbx-1'));
-    await vi.waitFor(() => expect(map.get('sbx-1')).toBeTruthy());
+    expect(map.get('sbx-1')).toBeTruthy();
     s.end();
-    await vi.waitFor(() => expect(map.get('sbx-1')).toBeUndefined());
+    expect(map.get('sbx-1')).toBeUndefined();
     expect(relay.parked()).not.toContain('sbx-1');
   });
 
@@ -70,9 +72,12 @@ describe('relay Attach + presence', () => {
     const { store, map } = fakeRecords();
     const relay = createRelay({ records: store, validateToken: () => false } as never);
     const s = fakeAttach('bad');
+    let ended = false;
+    s.on('end', () => (ended = true));
     relay.onAttach(s as never);
     s.emitData(hello('sbx-1'));
-    await new Promise((r) => setTimeout(r, 10));
+    expect(ended).toBe(true);
+    expect(store.put).not.toHaveBeenCalled();
     expect(map.get('sbx-1')).toBeUndefined();
     expect(relay.parked()).not.toContain('sbx-1');
   });
@@ -84,7 +89,7 @@ describe('relay Attach + presence', () => {
     const s1 = fakeAttach('good');
     relay.onAttach(s1 as never);
     s1.emitData(hello('sbx-1'));
-    await vi.waitFor(() => expect(map.get('sbx-1')).toBeTruthy());
+    expect(map.get('sbx-1')).toBeTruthy();
     const presenceAfterFirst = map.get('sbx-1');
 
     // A second worker tries to claim the same sandboxId while worker-1 is still live.
@@ -105,7 +110,7 @@ describe('relay Attach + presence', () => {
     // Worker-1's teardown (its own "end") still removes the (only, original) session —
     // proof that worker-2's Hello never replaced it.
     s1.end();
-    await vi.waitFor(() => expect(map.get('sbx-1')).toBeUndefined());
+    expect(map.get('sbx-1')).toBeUndefined();
     expect(relay.parked()).not.toContain('sbx-1');
   });
 });

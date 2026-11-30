@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createClient } from 'redis';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { detachedKey, RedisRecordStore } from '@moca/harness';
+import { detachedKey } from '@moca/harness';
 import {
   resetSharedStores,
   SandboxAffinityPendingError,
@@ -11,6 +11,7 @@ import {
 } from '@moca/harness/select-sandbox';
 import { createRelay } from '../src/relay.js';
 import { detachMarks } from '../src/main.js';
+import { TrackedRecordStore } from './helpers/tracked-store.js';
 
 // Unique tier names per run: sh:sandbox:records is one hash shared with every other suite on this
 // Redis, and a tier filter is exactly what makes foreign records invisible to this test.
@@ -48,7 +49,7 @@ function fakeAttach() {
   return s;
 }
 
-const records = new RedisRecordStore(baseEnv.REDIS_URL);
+const records = new TrackedRecordStore(baseEnv.REDIS_URL);
 const relay = createRelay({
   records,
   detach: detachMarks(records, baseEnv),
@@ -61,14 +62,11 @@ const fakeTransport = {
   fastTier: 'per-call-exec' as const,
 };
 
+/** The relay issues every presence write as the stream event arrives; this waits for them to land. */
 async function present(ids: string[], want: boolean) {
-  await vi.waitFor(
-    async () => {
-      const listed = new Set((await records.list()).map((r) => r.sandboxId));
-      expect(ids.every((id) => listed.has(id) === want)).toBe(true);
-    },
-    { timeout: 5_000, interval: 50 },
-  );
+  await records.landed();
+  const listed = new Set((await records.list()).map((r) => r.sandboxId));
+  expect(ids.every((id) => listed.has(id) === want)).toBe(true);
 }
 async function attach(ids: string[]) {
   for (const id of ids) {

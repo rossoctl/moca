@@ -15,15 +15,15 @@ import {
   type ServerFrame,
   type WorkerFrame,
 } from '@moca/k8s-sandbox';
-import type { RecordStore } from '@moca/harness';
 import { startRelay } from '../src/main.js';
+import { announcing, nextPresence } from './helpers/sandbox-relay.js';
 
 // The split shape compose and deploy/vm run by default (MI1 §5 R5): sandboxes attach on one
 // listener, workers call SandboxExec on another, and both are served by ONE relay instance -- so an
 // Exec presented on the exec listener must route to a worker attached on the attach listener. Real
 // grpc-js transport end to end, modelled on main-exec-status.transport.test.ts.
 
-const records: RecordStore = { put: async () => {}, remove: async () => {}, list: async () => [] };
+const records = announcing({ put: async () => {}, remove: async () => {}, list: async () => [] });
 const EXEC_TOKEN = 'split-exec-token'; // notsecret
 const deps = {
   records,
@@ -38,19 +38,24 @@ afterEach(async () => {
 
 const WorkerClient = makeGenericClientConstructor(SandboxWorkerService, 'SandboxWorker');
 
-/** Attaches a worker that answers every Exec with `hi` on stdout and exit code 0. */
+/**
+ * Attaches a worker that answers every Exec with `hi` on stdout and exit code 0; resolves once
+ * parked, or once the relay closes the stream instead.
+ */
 async function attachEchoWorker(addr: string, sandboxId: string): Promise<void> {
   const client = new WorkerClient(addr, credentials.createInsecure()) as unknown as Client & {
     attach: () => ClientDuplexStream<WorkerFrame, ServerFrame>;
   };
   const stream = client.attach();
   stream.on('error', () => {});
+  const closed = new Promise<void>((r) => stream.on('status', () => r()));
   stream.on('data', (frame: ServerFrame) => {
     if (!frame.exec) return;
     const reqId = frame.exec.reqId;
     stream.write({ chunk: { reqId, data: Buffer.from('hi'), stream: 1 } } as WorkerFrame);
     stream.write({ end: { reqId, exitCode: 0 } } as WorkerFrame);
   });
+  const parked = nextPresence('put', sandboxId, closed);
   stream.write({
     hello: {
       sandboxId,
@@ -66,9 +71,7 @@ async function attachEchoWorker(addr: string, sandboxId: string): Promise<void> 
     stream.cancel();
     client.close();
   });
-  // The relay parks the session on the Hello frame; give the round trip a moment rather than
-  // reaching into server internals.
-  await new Promise((r) => setTimeout(r, 150));
+  await parked;
 }
 
 function exec(
