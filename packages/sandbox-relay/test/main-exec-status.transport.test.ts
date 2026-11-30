@@ -85,7 +85,7 @@ function execStatus(
 
 const WorkerClient = makeGenericClientConstructor(SandboxWorkerService, 'SandboxWorker');
 
-/** Attaches a real worker over the wire and resolves once the relay parks it (its presence put). */
+/** Attaches a real worker over the wire; resolves once the relay parks it or closes the stream. */
 async function attachWorker(
   addr: string,
   sandboxId: string,
@@ -97,7 +97,8 @@ async function attachWorker(
   };
   const stream = client.attach();
   stream.on('error', () => {});
-  const parked = nextPresence('put', sandboxId);
+  const closed = new Promise<void>((r) => stream.on('status', () => r()));
+  const parked = nextPresence('put', sandboxId, closed);
   stream.write({
     hello: {
       sandboxId,

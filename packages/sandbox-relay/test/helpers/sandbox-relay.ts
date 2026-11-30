@@ -53,13 +53,21 @@ function announce(op: PresenceOp, id: string): void {
 /**
  * Resolves at the next `op` for `id` on any store `announcing` wraps. The relay puts a sandbox's
  * record as it parks it and removes it at teardown, so these are those two events. Call it before
- * the action that causes the event.
+ * the action that causes the event. Resolves instead, dropping its waiter, if `unless` settles
+ * first: a worker's stream closing, say, when the relay rejects its Hello.
  */
-export function nextPresence(op: PresenceOp, id: string): Promise<void> {
+export function nextPresence(op: PresenceOp, id: string, unless?: Promise<unknown>): Promise<void> {
   return new Promise((r) => {
     const waiting = presenceWaiters[op].get(id) ?? [];
     waiting.push(r);
     presenceWaiters[op].set(id, waiting);
+    const drop = () => {
+      const left = (presenceWaiters[op].get(id) ?? []).filter((f) => f !== r);
+      if (left.length) presenceWaiters[op].set(id, left);
+      else presenceWaiters[op].delete(id);
+      r();
+    };
+    unless?.then(drop, drop);
   });
 }
 /** `store`, announcing each put and remove to nextPresence as it is called. */
@@ -122,11 +130,15 @@ export function manualTimers() {
     armed,
     /** Resolves once `pred` holds, re-checked at each arm, clear and fire. */
     until: seen.until,
-    /** Fires every timer armed now; one armed by a firing waits for the next call. */
+    /**
+     * Fires every timer armed now; one armed by a firing waits for the next call, and one cleared
+     * by an earlier firing does not fire.
+     */
     fireAll: () => {
-      const due = [...armed.values()];
-      armed.clear();
-      for (const t of due) t.fn();
+      for (const [h, t] of [...armed]) {
+        if (!armed.delete(h)) continue;
+        t.fn();
+      }
       seen.changed();
     },
   };
@@ -301,7 +313,7 @@ export async function worker(
     onFrame(f);
     seen.changed();
   });
-  const parked = nextPresence('put', sandboxId);
+  const parked = nextPresence('put', sandboxId, closed);
   stream.write({
     hello: {
       sandboxId,
@@ -318,7 +330,7 @@ export async function worker(
     client.close();
   };
   closers.push(close);
-  await Promise.race([parked, closed]);
+  await parked;
   return {
     execs,
     aborts,

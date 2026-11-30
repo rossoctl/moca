@@ -38,20 +38,24 @@ afterEach(async () => {
 
 const WorkerClient = makeGenericClientConstructor(SandboxWorkerService, 'SandboxWorker');
 
-/** Attaches a worker that answers every Exec with `hi` on stdout and exit code 0; resolves once parked. */
+/**
+ * Attaches a worker that answers every Exec with `hi` on stdout and exit code 0; resolves once
+ * parked, or once the relay closes the stream instead.
+ */
 async function attachEchoWorker(addr: string, sandboxId: string): Promise<void> {
   const client = new WorkerClient(addr, credentials.createInsecure()) as unknown as Client & {
     attach: () => ClientDuplexStream<WorkerFrame, ServerFrame>;
   };
   const stream = client.attach();
   stream.on('error', () => {});
+  const closed = new Promise<void>((r) => stream.on('status', () => r()));
   stream.on('data', (frame: ServerFrame) => {
     if (!frame.exec) return;
     const reqId = frame.exec.reqId;
     stream.write({ chunk: { reqId, data: Buffer.from('hi'), stream: 1 } } as WorkerFrame);
     stream.write({ end: { reqId, exitCode: 0 } } as WorkerFrame);
   });
-  const parked = nextPresence('put', sandboxId);
+  const parked = nextPresence('put', sandboxId, closed);
   stream.write({
     hello: {
       sandboxId,

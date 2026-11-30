@@ -51,7 +51,7 @@ const WorkerClient = makeGenericClientConstructor(SandboxWorkerService, 'Sandbox
 
 /**
  * A worker that answers each Exec only when `answer()` is called: a command that prints nothing
- * until then. Resolves once the relay has parked it.
+ * until then. Resolves once the relay has parked it, or has closed the stream instead.
  */
 async function attachSilentWorker(addr: string, sandboxId: string) {
   const client = new WorkerClient(addr, credentials.createInsecure()) as unknown as Client & {
@@ -61,12 +61,13 @@ async function attachSilentWorker(addr: string, sandboxId: string) {
   const pending: number[] = [];
   const seen = conditions();
   stream.on('error', () => {});
+  const closed = new Promise<void>((r) => stream.on('status', () => r()));
   stream.on('data', (frame: ServerFrame) => {
     if (!frame.exec) return;
     pending.push(frame.exec.reqId);
     seen.changed();
   });
-  const parked = nextPresence('put', sandboxId);
+  const parked = nextPresence('put', sandboxId, closed);
   stream.write({
     hello: {
       sandboxId,
