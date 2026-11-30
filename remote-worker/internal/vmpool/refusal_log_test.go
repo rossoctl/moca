@@ -111,7 +111,9 @@ func TestRefusalLogsReclaimQueueFull(t *testing.T) {
 	leasesOn(t, p, clk, "a")
 	clk.Advance(time.Second)
 	// reclaimLoop is held in a destroy, so the queue it drains stays full once filled.
-	held, unhold := make(chan struct{}), make(chan struct{})
+	// held is buffered: the destroy can run before recvWithin parks, and an unbuffered send
+	// would take the default branch and drop the signal, failing the test on the wait bound.
+	held, unhold := make(chan struct{}, 1), make(chan struct{})
 	lc.setDestroyHook(func(string) {
 		select {
 		case held <- struct{}{}:
@@ -162,7 +164,9 @@ func TestAFundedAdmissionLogsNoRefusal(t *testing.T) {
 func TestEvictedOutcomeCountsItsOwnBatch(t *testing.T) {
 	p, lc, clk := leasePool(t, func(c *Config) { c.MaxCommittedBytes = DefaultLeaseStartBytes })
 	leasesOn(t, p, clk, "a")
-	held, unhold := make(chan struct{}), make(chan struct{})
+	// Buffered for the same reason as TestRefusalLogsReclaimQueueFull: the destroy may signal
+	// before recvWithin parks, and a dropped signal costs the whole wait bound.
+	held, unhold := make(chan struct{}, 1), make(chan struct{})
 	lc.setDestroyHook(func(string) {
 		select {
 		case held <- struct{}{}:
