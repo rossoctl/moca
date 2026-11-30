@@ -16,7 +16,7 @@ capabilities**. You can use either one on its own, or both together.
 |                       | **Moca sandbox service**                                                                                            | **Moca harness**                                                                                                          |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | **In one line**       | Your coding agent stays on your laptop, and every command it runs goes to a fresh, isolated VM on a shared service. | Moca runs the agent itself: long-lived sessions on a warm worker pool, with state in Redis and tools in a remote sandbox. |
-| **Who uses it**       | Developers using Claude Code, OpenCode, Codex or IBM Bob                                                            | Teams and orchestrators that send agent work over HTTP, or users of `mocactl`                                             |
+| **Who uses it**       | Developers using Claude Code, OpenCode, Codex, IBM Bob or Pi                                                        | Teams and orchestrators that send agent work over HTTP, or users of `mocactl`                                             |
 | **You drive it with** | `mocactl sbx`                                                                                                       | The HTTP API (`/turn`, `/v1/runs`) or `mocactl`                                                                           |
 | **What you get back** | The agent's edits, as a patch you apply (`mocactl sbx pull --apply`)                                                | Replies, streamed or not, from sessions that resume by `sessionId`                                                        |
 | **Where it runs**     | You host it: an OpenShift cluster plus KVM hosts                                                                    | A laptop (Docker Compose), a single VM, or Kubernetes / OpenShift                                                         |
@@ -35,7 +35,7 @@ _where the agent runs_.
 ```mermaid
 flowchart LR
   subgraph S["Sandbox service: the agent runs on your laptop"]
-    A1["Claude Code / OpenCode /<br/>Codex / IBM Bob"] -->|"MCP tools"| M["mocactl sbx mcp"]
+    A1["Claude Code / OpenCode /<br/>Codex / IBM Bob / Pi"] -->|"MCP tools"| M["mocactl sbx mcp"]
     M -->|"Exec"| CP1["sandbox service<br/>(control plane + relay)"]
     CP1 --> V1["KVM host:<br/>a fresh microVM per command"]
   end
