@@ -185,10 +185,16 @@ describe.skipIf(!LIVE)('GrpcRelayTransport against a live relay + worker', () =>
       // torn down mid-exec". Its first output says it has.
       let running!: () => void;
       const ran = new Promise<void>((r) => (running = r));
+      // Matched on all output so far: a chunk boundary can split the word.
+      let out = '';
       const p = t.exec('echo running; sleep 20', {
-        onData: (d) => void (d.toString().includes('running') && running()),
+        onData: (d) => {
+          out += d.toString();
+          if (out.includes('running')) running();
+        },
       });
       // An exec that fails or ends before its output fails here, not at the test timeout.
+
       await Promise.race([ran, p]);
       worker.kill('SIGKILL');
       await expect(p).rejects.toThrow(/worker disconnected|timeout|CANCELLED|UNAVAILABLE/);
