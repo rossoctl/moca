@@ -339,8 +339,9 @@ describe('push of a file over 12 MiB (--max-file)', () => {
     expect(await hasUnpulled(exec)).toBe(false);
   }, 120_000);
 
-  // Year 10000, year -1, and past the largest Date; no filesystem here stores the first two.
-  it.each([253402300800, -62198755201, 9e12])(
+  // The first second of year 10000, the last of year -1, and past the largest Date; no filesystem
+  // here stores the first two.
+  it.each([253402300800, -62167219201, 9e12])(
     'sends one whose mtime (%d) touch -t cannot take, leaving it its write time',
     async (mtime) => {
       const r = repo();

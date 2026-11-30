@@ -50,7 +50,7 @@ WORKDIR /app
 RUN rm -rf node_modules/.pnpm/vite@* node_modules/.pnpm/vitest@* node_modules/.pnpm/@vitest+* \
       node_modules/.pnpm/rolldown@* node_modules/.pnpm/@rolldown+* node_modules/.pnpm/lightningcss* && \
     test -z "$(find node_modules/.pnpm -maxdepth 1 \( -name 'esbuild@0.2[0-4].*' -o -name '@esbuild+*@0.2[0-4].*' \))" && \
-    test -z "$(find pi-fork/node_modules \( -path '*/node_modules/esbuild/package.json' -o -path '*/node_modules/@esbuild/*/package.json' \) \
+    test -z "$(find pi-fork \( -path '*/node_modules/esbuild/package.json' -o -path '*/node_modules/@esbuild/*/package.json' \) \
       -exec grep -l '"version": "0\.2[0-4]\.' {} +)"
 
 # Stage 2: slim runtime
