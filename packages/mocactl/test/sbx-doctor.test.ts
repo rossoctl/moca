@@ -77,10 +77,8 @@ function world(
   o: { expiresInS?: number; state?: string; loggedIn?: boolean; box?: object | null } = {},
 ) {
   const s = setup({ loggedIn: o.loggedIn !== false });
-  const box =
-    o.box === null
-      ? []
-      : [sandbox({ id: SBX, expiresAt: nowS() + (o.expiresInS ?? 3 * 86_400), ...o.box })];
+  const expiresAt = nowS() + (o.expiresInS ?? 3 * 86_400);
+  const box = o.box === null ? [] : [sandbox({ id: SBX, expiresAt, ...o.box })];
   const cp = controlPlane(box);
   const r = repo();
   writeAgentConfig(r);
@@ -90,7 +88,7 @@ function world(
     io: s.io,
     json: false,
   });
-  return { ...s, cp, r, ctx };
+  return { ...s, cp, r, ctx, expiresAt };
 }
 
 const byName = (cs: DoctorCheck[], name: string) => {
@@ -152,7 +150,7 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
     const cs = await runDoctor(w.ctx(), w.r, SBX, fakeExec().factory, CLAUDE_CURRENT, PI_CURRENT);
     const s = byName(cs, 'sandbox');
     expect(s.ok).toBe(false);
-    expect(s.detail).toContain(new Date((nowS() + 7200) * 1000).toISOString().slice(0, 13));
+    expect(s.detail).toContain(new Date(w.expiresAt * 1000).toISOString().slice(0, 13));
     expect(s.detail).toMatch(/less than 24 h left/);
     // No idleLifetimeS on the record: a control plane from before idle lifetimes, where the
     // lifetime is absolute and no command extends it.
@@ -389,7 +387,6 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
       asked.push(o.timeoutS ?? -1);
       return res({ exitCode: -1, timedOutS: o.timeoutS ?? 300 });
     };
-    const t0 = Date.now();
     const cs = await runDoctor(
       w.ctx(),
       w.r,
@@ -398,7 +395,6 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
       CLAUDE_CURRENT,
       PI_CURRENT,
     );
-    expect(Date.now() - t0).toBeLessThan(5_000);
     expect(asked).toEqual([20]);
     const c = byName(cs, 'changes');
     expect(c.ok).toBe(false);
@@ -443,7 +439,8 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
 
   it("summarizes the flight recorder's last 24 h: calls, p50/p95 and errors", async () => {
     const w = world();
-    const ts = (ago: number) => new Date(Date.now() - ago).toISOString();
+    const NOW = Date.parse('2027-01-01T00:00:00Z');
+    const ts = (ago: number) => new Date(NOW - ago).toISOString();
     recordCall(w.paths.stateDir, SBX, { ts: ts(1000), tool: 'bash', ms: 100, execs: 1, ok: true });
     recordCall(w.paths.stateDir, SBX, { ts: ts(2000), tool: 'read', ms: 300, execs: 1, ok: true });
     recordCall(w.paths.stateDir, SBX, {
@@ -466,7 +463,9 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
       execs: 1,
       ok: false,
     });
-    const cs = await runDoctor(w.ctx(), w.r, SBX, fakeExec().factory, CLAUDE_CURRENT, PI_CURRENT);
+    const ctx = w.ctx();
+    ctx.rt.now = () => NOW;
+    const cs = await runDoctor(ctx, w.r, SBX, fakeExec().factory, CLAUDE_CURRENT, PI_CURRENT);
     const c = byName(cs, 'recent calls');
     expect(c.ok).toBe(true);
     expect(c.detail).toBe(

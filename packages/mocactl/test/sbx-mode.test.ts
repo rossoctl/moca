@@ -8,7 +8,8 @@ import {
   type LeaseStatusView,
   type TrackedProcessView,
 } from '@moca/sandbox-client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import { sbxMain } from '../src/sbx/cli.js';
 import type { ExecFactory } from '../src/sbx/exec.js';
 import { modeRank, sendSetMode } from '../src/sbx/mode.js';
@@ -179,12 +180,19 @@ describe('mocactl sbx create --mode (lease-mode spec §8.1, §8.2)', () => {
     });
     let sent = 0;
     let closed = 0;
+    let reached!: () => void;
+    const waiting = new Promise<void>((r) => (reached = r));
     const factory: ExecFactory = () => ({
       exec: async () => {
         throw new Error('no command runs in this test');
       },
       close: () => void closed++,
-      leaseControl: (op, t, o) => (sent++, untilAborted(op, t, o)),
+      leaseControl: (op, t, o) => {
+        sent++;
+        const p = untilAborted(op, t, o);
+        reached();
+        return p;
+      },
       leaseKeepalive: async () => {},
     });
     const p = sbxMain(['create', '--mode', 'lease', '--seed'], s.env, s.io, {
@@ -194,7 +202,8 @@ describe('mocactl sbx create --mode (lease-mode spec §8.1, §8.2)', () => {
       stdinIsTTY: true,
       signal: ac.signal,
     });
-    await vi.waitFor(() => expect(sent).toBe(1));
+    await waiting;
+    expect(sent).toBe(1);
     ac.abort();
     expect(await p).toBe(130);
     expect(s.io.outs.join('')).toBe(`${SBX}\n`);
@@ -564,6 +573,7 @@ function leaseWorld(
     }),
   });
   const calls: { op: LeaseOpName; token?: string; signal: boolean }[] = [];
+  const seen = conditions();
   const answer = o.lease ?? (() => ACTIVE);
   let opened = 0;
   let closed = 0;
@@ -582,6 +592,7 @@ function leaseWorld(
           activity: opts?.activity ?? op !== 'status',
         });
         calls.push({ op, ...(token !== undefined ? { token } : {}), signal: !!opts?.signal });
+        seen.changed();
         const a = await answer(op, token, opts);
         if (a instanceof Error) throw a;
         return a;
@@ -605,6 +616,8 @@ function leaseWorld(
     ...s,
     cp,
     calls,
+    /** Resolves once `n` lease calls have been made. */
+    called: (n: number) => seen.untilLength(calls, n),
     ac,
     run,
     rec: () => rec,
@@ -845,7 +858,7 @@ describe('mocactl sbx mode (lease-mode spec §8.1, §8.2)', () => {
   it('Ctrl-C during set_mode prints the pending line and exits 130 (P4-R12)', async () => {
     const w = leaseWorld({ record: { mode: 'lease' }, lease: untilAborted });
     const p = w.run(['mode', 'per-exec', SBX]);
-    await vi.waitFor(() => expect(w.calls).toHaveLength(1));
+    await w.called(1);
     w.ac.abort();
     expect(await p).toBe(130);
     expect(w.out()).toBe(
@@ -944,7 +957,7 @@ describe('mocactl sbx reset (spec §8.3)', () => {
       lease: (op, t, o) => (op === 'status' ? ACTIVE : untilAborted(op, t, o)),
     });
     const p = w.run(['reset', SBX]);
-    await vi.waitFor(() => expect(w.calls).toHaveLength(2));
+    await w.called(2);
     w.ac.abort();
     expect(await p).toBe(130);
     expect(w.out()).toBe('');

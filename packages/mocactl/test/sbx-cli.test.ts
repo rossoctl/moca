@@ -23,6 +23,7 @@ import {
   sbxMain,
   sbxPaths,
 } from '../src/sbx/cli.js';
+import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import { createWaitingForActivation } from '../src/sbx/commands.js';
 import { readBoundSandbox } from '../src/sbx/state.js';
 import { LeaseControlError } from '@moca/sandbox-client';
@@ -1608,6 +1609,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         }),
       });
       const leaseCalls: string[] = [];
+      const seen = conditions();
       const execFactory: ExecFactory = () => ({
         exec: async () => {
           throw new Error('no command runs in this test');
@@ -1617,13 +1619,14 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         leaseControl: (op, _t, o) =>
           new Promise((_res, rej) => {
             leaseCalls.push(op);
+            seen.changed();
             o?.signal?.addEventListener('abort', () =>
               rej(new LeaseControlError('cancelled', 'cancelled on client')),
             );
           }),
         leaseKeepalive: async () => {},
       });
-      return { ...s, cp, leaseCalls, execFactory };
+      return { ...s, cp, leaseCalls, called: () => seen.untilLength(leaseCalls, 1), execFactory };
     };
     // The bound passes (the sleep seam answers once the call is waiting): the DELETE goes ahead.
     const w = world();
@@ -1635,7 +1638,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         execFactory: w.execFactory,
         sleep: async (ms) => {
           slept.push(ms);
-          await vi.waitFor(() => expect(w.leaseCalls).toHaveLength(1));
+          await w.called();
         },
       }),
     ).toBe(0);
@@ -1650,8 +1653,9 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       fetchImpl: x.cp.fetchImpl,
       execFactory: x.execFactory,
       signal: ac.signal,
+      sleep: () => new Promise(() => {}), // the 15 s bound is out of play
     });
-    await vi.waitFor(() => expect(x.leaseCalls).toHaveLength(1));
+    await x.called();
     ac.abort();
     expect(await p).toBe(130);
     expect(x.cp.calls.some((c) => c.method === 'DELETE')).toBe(false);
@@ -1668,6 +1672,8 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       }),
     });
     let releasing = 0;
+    let released!: () => void;
+    const waiting = new Promise<void>((r) => (released = r));
     const rFactory: ExecFactory = () => ({
       exec: async () => {
         throw new Error('no command runs in this test');
@@ -1681,6 +1687,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
           o?.signal?.addEventListener('abort', () =>
             rej(new LeaseControlError('cancelled', 'the release was cancelled')),
           );
+          released();
         }),
     });
     const rac = new AbortController();
@@ -1689,8 +1696,10 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       fetchImpl: rcp.fetchImpl,
       execFactory: rFactory,
       signal: rac.signal,
+      sleep: () => new Promise(() => {}),
     });
-    await vi.waitFor(() => expect(releasing).toBe(1));
+    await waiting;
+    expect(releasing).toBe(1);
     rac.abort();
     expect(await rp).toBe(130);
     expect(rcp.calls.some((c) => c.method === 'DELETE')).toBe(false);
@@ -1710,6 +1719,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         }),
       });
       const hung: string[] = [];
+      const seen = conditions();
       // A control plane that never answers the record read (or the mint): only an abort ends it.
       const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
         const u = new URL(String(input));
@@ -1720,6 +1730,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
             : method === 'POST' && u.pathname === `/v1/sandboxes/${SBX}/token`;
         if (!slow) return cp.fetchImpl(input, init);
         hung.push(`${method} ${u.pathname}`);
+        seen.changed();
         return new Promise<Response>((_res, rej) => {
           const stop = () => rej(new DOMException('aborted', 'AbortError'));
           if (init?.signal?.aborted) stop();
@@ -1739,7 +1750,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
           idleTimeoutS: 0,
         })),
       });
-      return { ...s, cp, fetchImpl, hung, execFactory };
+      return { ...s, cp, fetchImpl, hung, hanging: () => seen.untilLength(hung, 1), execFactory };
     };
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
@@ -1750,7 +1761,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
           fetchImpl: w.fetchImpl,
           execFactory: w.execFactory,
         });
-        await vi.waitFor(() => expect(w.hung).toHaveLength(1));
+        await w.hanging();
         await vi.advanceTimersByTimeAsync(15_000);
         expect(await p, hang).toBe(0);
         expect(w.cp.calls.at(-1), hang).toMatchObject({ method: 'DELETE' });
@@ -1765,7 +1776,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         execFactory: x.execFactory,
         signal: ac.signal,
       });
-      await vi.waitFor(() => expect(x.hung).toHaveLength(1));
+      await x.hanging();
       ac.abort();
       expect(await p).toBe(130);
       expect(x.cp.calls.some((c) => c.method === 'DELETE')).toBe(false);
