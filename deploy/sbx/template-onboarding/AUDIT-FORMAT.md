@@ -74,9 +74,11 @@ record` finding, and the rest are still checked:
 
 The stream steps past such a line when its `seq` and digest can be read, so an intact record after it isn't reported
 too. A line whose content was changed as well still breaks the chain: the record after it then shows "edited record"
-too. A finding's `seq` is the line's own when it is an integer, and null otherwise. A torn last line that parses as
-something other than an object is reported once, as torn. An unknown `schema` is a `stop`: that stream isn't checked
-further, nor against its anchor, and nothing about it is reported as verified.
+too. Which stream holds a file, and whether a seal is its file's last record, are judged from checked records only:
+after a malformed seal, its segment's placement is checked only at the next file. A finding's `seq` is the line's own
+when it is an integer, and null otherwise. A torn last line that parses as something other than an object is reported
+once, as torn. An unknown `schema` is a `stop`: that stream isn't checked further, nor against its anchor, and nothing
+about it is reported as verified.
 
 An edit shows at the record after it, as "the record before this one was changed, or the chain is broken here". An
 edit of the last record shows only against an anchor.

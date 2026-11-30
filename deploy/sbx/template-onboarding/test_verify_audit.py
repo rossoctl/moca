@@ -310,6 +310,15 @@ class Cases(unittest.TestCase):
         self.assertEqual(cases_of(va.verify([write(segs)], {})),
                          [("edited record", "serious"), ("malformed record", "serious")])
 
+    def test_skipped_line_with_another_stream_is_one_finding(self):
+        # a malformed line whose stream is empty, or another stream's, doesn't make its file look mixed
+        first = self.segs[0][0]
+        good = "".join(va.canonical(r) + "\n" for r in self.segs[0])
+        for stream in ("", "sh:cp:other"):
+            line = va.canonical(dict(first, stream=stream, subject=""))      # malformed: no subject
+            found = va.verify([write(self.segs, [line + "\n" + good, None])], {})
+            self.assertEqual(cases_of(found), [("malformed record", "serious")], stream)
+
     def test_deeply_nested_fields_are_printed(self):
         # a field nested too deeply to repr() or dump must not end the run, in text or --json output
         base = va.canonical(self.segs[0][0])

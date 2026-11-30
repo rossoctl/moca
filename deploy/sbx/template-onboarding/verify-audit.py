@@ -73,12 +73,15 @@ def shown(value):
     return text if len(text) <= 80 else text[:77] + "..."
 
 
-def step_past(state, r, f=None, file_last=None):
+def step_past(state, r, f=None):
     """Move a stream past a record that can't be checked, when its seq and digest can be read, so the record after
     it isn't reported as a gap, a broken chain or a segment split as well. Its file and kind (when it's a known one)
-    are kept, as a checked record's are."""
+    are kept for its stream; which stream holds a file is left to checked records, so a skipped line can't make its
+    file look mixed."""
     if not isinstance(r, dict) or not isinstance(r.get("stream"), str) or not isinstance(r.get("seq"), int):
         return
+    if not r["stream"]:
+        return                    # no stream to step: shape_error calls an empty one "no stream"
     try:
         d = digest(r)
     except (ValueError, TypeError, RecursionError):
@@ -91,8 +94,6 @@ def step_past(state, r, f=None, file_last=None):
     if f is not None:
         kind = r.get("kind") if isinstance(r.get("kind"), str) and r.get("kind") in KINDS else None
         st["file"], st["kind"] = f, kind
-        if file_last is not None:
-            file_last[f] = (r["stream"], kind)
 
 
 def shape_error(r):
@@ -224,7 +225,7 @@ def verify(paths, heads=None):
         bad = shape_error(r)
         if bad:
             add(f, n, r.get("seq") if isinstance(r, dict) else None, "malformed record", "serious", bad)
-            step_past(state, r, f, file_last)
+            step_past(state, r, f)
             continue
         try:
             d = digest(r)
@@ -232,7 +233,7 @@ def verify(paths, heads=None):
         except (ValueError, RecursionError) as e:   # a float, NaN, an unsafe integer, a non-ASCII key, a lone
             # surrogate, or a value nested too deeply for canonical()
             add(f, n, r.get("seq"), "malformed record", "serious", f"not canonical JSON: {e}")
-            step_past(state, r, f, file_last)
+            step_past(state, r, f)
             continue
         if canon != text:
             add(f, n, r.get("seq"), "edited record", "serious", "the line isn't the record's canonical form")
@@ -282,7 +283,7 @@ def verify(paths, heads=None):
         holder = file_last.get(f)
         if holder is not None and holder[0] != r["stream"]:
             add(f, n, r["seq"], "file holds more than one stream", "serious",
-                f"a record of {r['stream']} follows one of {holder[0]} in the same file")
+                f"a record of {shown(r['stream'])} follows one of {shown(holder[0])} in the same file")
         elif holder is not None and holder[1] == "seal":
             add(f, n, r["seq"], "seal is not its file's last record", "serious",
                 f"a record follows the seal at seq {st['seq']} in the same file")
