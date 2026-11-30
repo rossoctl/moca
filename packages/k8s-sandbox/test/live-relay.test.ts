@@ -194,7 +194,6 @@ describe.skipIf(!LIVE)('GrpcRelayTransport against a live relay + worker', () =>
         },
       });
       // An exec that fails or ends before its output fails here, not at the test timeout.
-
       await Promise.race([ran, p]);
       worker.kill('SIGKILL');
       await expect(p).rejects.toThrow(/worker disconnected|timeout|CANCELLED|UNAVAILABLE/);
