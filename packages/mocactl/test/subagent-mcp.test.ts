@@ -19,7 +19,7 @@ const refuses = (message: string, code = 1) =>
     return code;
   });
 
-const rt = {} as Runtime;
+const rt = { paths: { stateDir: '/state/mocactl' } } as Runtime;
 const closers: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   for (const c of closers.splice(0)) await c();
@@ -109,6 +109,38 @@ describe('the subagent MCP server (#396)', () => {
     expect(optsOf(get)).toMatchObject({ sessionId: 's1', outDir: '/tmp', json: true });
   });
 
+  it("defaults the result files to mocactl's state directory, not the server's cwd", async () => {
+    const get = answers({ sessionId: 's1', status: 'responded' });
+    const client = await connect({ get });
+    await call(client, 'get', { session_id: 's1' });
+    expect(optsOf(get)).toMatchObject({ outDir: '/state/mocactl/results' });
+  });
+
+  it.each([
+    [{ prompt: 'p', kind: 'Solve' }, 'kind must be prompt or solve'],
+    [{ prompt: 'p', require_approval: 'true' }, 'require_approval must be true or false'],
+    [{ prompt: 'p', async: 1 }, 'async must be true or false'],
+    [{ prompt: 'p', max_concurrent: 0 }, 'max_concurrent must be a whole number from 1 to 9999'],
+    [{ prompt: 'p', max_concurrent: 1.5 }, 'max_concurrent must be a whole number from 1 to 9999'],
+    [{ prompt: 'p', max_concurrent: 10_000 }, 'max_concurrent must be a whole number from 1 to'],
+  ])('refuses %j rather than falling back to the permissive default', async (args, message) => {
+    const spawn = answers({ sessionId: 's1' });
+    const client = await connect({ spawn });
+    const r = await call(client, 'spawn', args);
+    expect(r.isError).toBe(true);
+    expect(r.content[0]!.text).toContain(message);
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('refuses a gate id outside the range the CLI accepts', async () => {
+    const decide = answers({ sessionId: 's1' });
+    const client = await connect({ decide });
+    const r = await call(client, 'approve', { session_id: 's1', gate: -1 });
+    expect(r.isError).toBe(true);
+    expect(r.content[0]!.text).toContain('gate must be a whole gate number');
+    expect(decide).not.toHaveBeenCalled();
+  });
+
   it('approve and reject are one command, told apart by the action', async () => {
     const decide = answers({ sessionId: 's1', gateId: 0, action: 'reject' });
     const client = await connect({ decide });
@@ -129,6 +161,21 @@ describe('the subagent MCP server (#396)', () => {
     expect(got.subagents).toHaveLength(50);
     expect(got.subagents[49]).toEqual({ sessionId: 's59' });
     expect(got.omitted).toBe(10);
+  });
+
+  it('cuts a heavy list down to what fits rather than refusing the whole answer', async () => {
+    // 50 rows of ~1 KiB each: under the row cap, over the byte ceiling.
+    const rows = Array.from({ length: 50 }, (_, i) => ({
+      sessionId: `s${i}`,
+      detail: 'x'.repeat(1024),
+    }));
+    const client = await connect({ list: answers({ subagents: rows }) });
+    const got = body(await call(client, 'list'));
+    expect(got.subagents.length).toBeGreaterThan(0);
+    expect(got.subagents.length).toBeLessThan(50);
+    expect(got.omitted).toBe(50 - got.subagents.length);
+    // The newest rows are the ones kept.
+    expect(got.subagents.at(-1).sessionId).toBe('s49');
   });
 
   it('a short list is passed through untouched', async () => {
