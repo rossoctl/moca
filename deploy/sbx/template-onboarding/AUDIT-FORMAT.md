@@ -69,7 +69,8 @@ record` finding, and the rest are still checked:
 
 - not UTF-8, not JSON, or not an object;
 - a missing or ill-typed field, a `kind` other than `entry` or `seal` included;
-- a value canonical JSON refuses (a float, NaN, an unsafe integer, a non-ASCII key, a lone surrogate).
+- a value canonical JSON refuses (a float, NaN, an unsafe integer, a non-ASCII key, a lone surrogate);
+- a line or value nested too deeply to parse or digest.
 
 The stream steps past such a line when its `seq` and digest can be read, so the record after it isn't reported too.
 An unknown `schema` is a `stop`: that stream isn't checked further, nor against its anchor, and nothing about it is
@@ -81,7 +82,7 @@ edit of the last record shows only against an anchor.
 Against an anchor (`--head`):
 
 - a store whose head and count match it verifies;
-- a store behind it is a serious "tail truncation";
+- a store behind it, or with no records of the anchored stream at all, is a serious "tail truncation";
 - a store ahead of it, whose chain passes through the anchor's head at the anchor's count, is a benign "store ahead
   of its anchor" (the anchor is an older copy, such as a backup's);
 - any other difference is a serious "the head does not match the anchor".

@@ -71,7 +71,7 @@ def step_past(state, r):
         return
     try:
         d = digest(r)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return
     st = state.setdefault(r["stream"], {"prev": None, "seq": 0, "ids": {}, "first": None, "sealed_id": None,
                                         "last_id": None})
@@ -181,7 +181,7 @@ def verify(paths, heads=None):
             continue
         try:
             r = json.loads(text)               # NaN and Infinity parse as floats, which canonical() refuses
-        except ValueError:
+        except (ValueError, RecursionError):   # a line nested too deeply to parse is malformed, not a crash
             # torn: the file's last line, cut before its newline (a crash mid-write). Anything else that doesn't
             # parse is serious, a final line that ends with a newline included
             torn = not newline                  # only a file's last line can lack its newline
@@ -206,7 +206,8 @@ def verify(paths, heads=None):
         try:
             d = digest(r)
             canon = canonical(r)
-        except ValueError as e:          # a float, NaN, an unsafe integer, a non-ASCII key, a lone surrogate
+        except (ValueError, RecursionError) as e:   # a float, NaN, an unsafe integer, a non-ASCII key, a lone
+            # surrogate, or a value nested too deeply for canonical()
             add(f, n, r.get("seq"), "malformed record", "serious", f"not canonical JSON: {e}")
             step_past(state, r)
             continue
@@ -277,7 +278,7 @@ def verify(paths, heads=None):
                 f"{stream} stopped at an unknown format after seq {stopped[stream]}: not verified against its anchor")
             continue
         if st is None:
-            add("-", 0, None, "tail truncation or rollback", "serious", f"no record of {stream} against its anchor")
+            add("-", 0, None, "tail truncation", "serious", f"no record of {stream}, though its anchor names one")
         elif count is not None and st["seq"] > count and st.get("at_anchor") == head:
             # the anchor is older than the store, and the store's chain passes through it: nothing is wrong
             add("-", 0, st["seq"], "store ahead of its anchor", "benign",

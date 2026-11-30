@@ -270,6 +270,23 @@ class Cases(unittest.TestCase):
         self.check(self.segs, [("the head does not match the anchor", "serious")],
                    heads={STREAM: ("sha256:" + "0" * 64, old_count)})
 
+    def test_deeply_nested_line_is_a_finding(self):
+        # one appended line nested past the recursion limit: a finding, and the findings before it still come back
+        segs = json.loads(json.dumps(self.segs))
+        segs[1][1]["prev"] = "sha256:" + "0" * 64                 # a broken chain, the positive control
+        deep = "[" * 100000 + "]" * 100000
+        nested = dict(segs[1][0], body=dict(segs[1][0]["body"], entry={"x": 1}))
+        raw = [None, "".join(va.canonical(r) + "\n" for r in segs[1]) + deep + "\n"]
+        found = va.verify([write(segs, raw)], {})
+        self.assertIn(("edited record", "serious"), cases_of(found))
+        self.assertIn(("malformed record", "serious"), cases_of(found))
+        # a value nested too deeply for canonical() inside an otherwise valid record is a finding too
+        # built as text: json.dumps itself can't write a value this deep on every Python
+        deep_rec = json.dumps(nested).replace('"entry": {"x": 1}', '"entry": {"v": ' + "[" * 5000 + "1" + "]" * 5000 + "}")
+        self.assertIn("[[[", deep_rec)
+        found2 = va.verify([write(self.segs, [None, deep_rec + "\n"])], {})
+        self.assertIn(("malformed record", "serious"), cases_of(found2))
+
     def test_torn_last_line_that_is_not_an_object(self):
         # a last line cut mid-write can still parse as JSON that isn't an object: benign, and no crash
         for tail in ("5", "[1]", '"x"', "true"):
