@@ -146,9 +146,12 @@ describe.skipIf(!LIVE)('GrpcRelayTransport against a live relay + worker', () =>
     // The worker kills its own child at timeout_s AND the harness has its own deadline;
     // whichever fires, the caller must see timeout:2 rather than hang (spec §8). The command
     // outlasts the test, so a timeout silently ignored on both ends fails at the test timeout.
+    const started = Date.now();
     try {
       // timing: the real worker's and the transport's 2 s timeouts are what is under test.
       await expect(t.exec('sleep 60', { timeout: 2 })).rejects.toThrow('timeout:2');
+      // timing: a loose bound, so only a timeout honoured late fails it.
+      expect(Date.now() - started).toBeLessThan(20_000);
     } finally {
       await t.close();
     }
