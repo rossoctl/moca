@@ -65,11 +65,13 @@ def digest(record):
 
 
 def shown(value):
-    """A value from a line, for a finding's detail: its repr, cut short, or a note when it's nested too deeply to show."""
-    try:
-        text = repr(value)
-    except RecursionError:
-        return "a value nested too deeply to show"
+    """A value from a line, for a finding's detail: a string or number as its repr, cut short; a list or an object
+    by its size only, so a value nested however deeply costs nothing to show (a repr would recurse into it)."""
+    if isinstance(value, list):
+        return f"a list of {len(value)} item(s)"
+    if isinstance(value, dict):
+        return f"an object of {len(value)} key(s)"
+    text = repr(value)
     return text if len(text) <= 80 else text[:77] + "..."
 
 
