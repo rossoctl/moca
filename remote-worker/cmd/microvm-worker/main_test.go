@@ -846,3 +846,27 @@ func TestSettleSweepFailsTheStartNamingWhatIsStillHeld(t *testing.T) {
 		t.Fatal("settleSweep waited on jails after a stuck cgroup, which already fails the start")
 	}
 }
+
+// #1052: the launcher's per-VM bound (each VM cgroup's memory.max) must be the figure
+// admission charges, guest + the VM overhead, not the bare guest size poolConfig's
+// un-normalized config gives.
+func TestLauncherVMBytesIsWhatAdmissionCharges(t *testing.T) {
+	for _, mb := range []string{"2048", "4096"} {
+		cfg, err := poolConfig(baseEnv(map[string]string{"SH_GUEST_RAM_MB": mb}))
+		if err != nil {
+			t.Fatalf("poolConfig: %v", err)
+		}
+		got, err := launcherVMBytes(cfg)
+		if err != nil {
+			t.Fatalf("launcherVMBytes: %v", err)
+		}
+		norm := cfg
+		if err := norm.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		if want := vmpool.PerVMBytes(norm); got != want || got != cfg.GuestRAMBytes+vmpool.DefaultVMOverheadBytes {
+			t.Fatalf("guest %s MiB: launcher bound %d, admission charges %d (guest %d + overhead %d)",
+				mb, got, want, cfg.GuestRAMBytes, vmpool.DefaultVMOverheadBytes)
+		}
+	}
+}

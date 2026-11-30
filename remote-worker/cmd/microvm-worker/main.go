@@ -86,6 +86,19 @@ func envInt64(get func(string) string, k string, def int64) (int64, error) {
 // where slots stop paying is its own sweep. The default must not wander past the evidence.
 const microvmDefaultConcurrency = 16
 
+// launcherVMBytes is the per-VM bound the launcher writes as each VM cgroup's memory.max
+// (CgroupMemoryMaxBytes): PerVMBytes of a normalized COPY, the figure admission charges.
+// poolConfig never sets VMOverheadBytes, and only Normalize fills its default, which
+// vmpool.New does on its own copy; so PerVMBytes of main's cfg is the bare guest size,
+// and the bound sat one overhead below the charge (#1052).
+func launcherVMBytes(cfg vmpool.Config) (int64, error) {
+	c := cfg
+	if err := c.Normalize(); err != nil {
+		return 0, err
+	}
+	return vmpool.PerVMBytes(c), nil
+}
+
 // slotBudgetWarning returns a warning when the slot count can commit more RUNNING VM
 // memory than the admission budget allows, or "" when it fits.
 //
@@ -842,7 +855,11 @@ func main() {
 	// kernel/rootfs/agent/manifest.json set), not cfg.SnapshotDir itself, which is
 	// only the parent directory a specific image lives under.
 	snapDir := filepath.Join(cfg.SnapshotDir, env(get, "SH_SNAPSHOT_IMAGE", "default"))
-	lc, err := launcherFor(cfg.VMM, get, snapDir, vmpool.PerVMBytes(cfg))
+	perVM, err := launcherVMBytes(cfg)
+	if err != nil {
+		log.Fatalf("microvm-worker: %v", err)
+	}
+	lc, err := launcherFor(cfg.VMM, get, snapDir, perVM)
 	if err != nil {
 		log.Fatalf("microvm-worker: %v", err)
 	}
