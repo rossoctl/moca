@@ -422,6 +422,13 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(statSync(join(h.ws.get(NEW).ws, 'big.bin')).size).toBe(13 << 20);
   }, 60_000);
 
+  it('up --max-file pushes a file over 12 MiB', async () => {
+    const h = harness();
+    writeFileSync(join(h.r, 'big.bin'), Buffer.alloc(13 << 20));
+    expect(await h.run(['up', '--max-file', '13'])).toBe(0);
+    expect(statSync(join(h.ws.get(NEW).ws, 'big.bin')).size).toBe(13 << 20);
+  }, 60_000);
+
   it('pull prints the patch; --apply applies it and advances the baseline; then nothing to pull', async () => {
     const h = harness();
     expect(await h.run(['up'])).toBe(0);

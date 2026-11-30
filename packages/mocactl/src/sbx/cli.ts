@@ -885,7 +885,7 @@ function wholeSeconds(io: Io, flag: string, raw: string | undefined): number | u
   return n;
 }
 /** `--max-push` and `--max-file` in MiB: up to 4 GiB, far above what a push should ever be. */
-const MAX_PUSH_MIB = 4096;
+const MAX_LIMIT_MIB = 4096;
 
 const mib = (n: number) => `${(n / (1024 * 1024)).toFixed(n % (1024 * 1024) ? 1 : 0)} MiB`;
 
@@ -1350,9 +1350,9 @@ async function sbxMainWith(
     if (values[flag] === undefined) continue;
     const raw = values[flag].trim();
     const n = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
-    if (!Number.isSafeInteger(n) || n < 1 || n > MAX_PUSH_MIB) {
+    if (!Number.isSafeInteger(n) || n < 1 || n > MAX_LIMIT_MIB) {
       io.err(
-        `sbx: --${flag} must be a whole number of MiB, 1 to ${MAX_PUSH_MIB} (got '${values[flag]}')`,
+        `sbx: --${flag} must be a whole number of MiB, 1 to ${MAX_LIMIT_MIB} (got '${values[flag]}')`,
       );
       return SBX_EXIT.usage;
     }

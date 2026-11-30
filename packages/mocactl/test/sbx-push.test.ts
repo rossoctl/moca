@@ -17,6 +17,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -307,6 +308,8 @@ describe('push of a file over 12 MiB (--max-file)', () => {
     const big = incompressible(SIZE);
     writeFileSync(join(r, 'src/big.bin'), big);
     chmodSync(join(r, 'src/big.bin'), 0o755);
+    // A past mtime, so the copy's write time cannot pass for it.
+    utimesSync(join(r, 'src/big.bin'), 1_000_000_000, 1_000_000_000);
     const plan = await planPush(r, { maxFile: 64 << 20 });
     for (const c of plan.chunks) expect(c.length).toBeLessThan(1 << 20);
     const { ws, exec, sent } = localWorkspace();
@@ -319,9 +322,7 @@ describe('push of a file over 12 MiB (--max-file)', () => {
     expect(pushed.length).toBe(SIZE);
     expect(pushed.equals(big)).toBe(true);
     expect(statSync(join(ws, 'src/big.bin')).mode & 0o777).toBe(0o755);
-    expect(Math.floor(statSync(join(ws, 'src/big.bin')).mtimeMs / 1000)).toBe(
-      Math.floor(statSync(join(r, 'src/big.bin')).mtimeMs / 1000),
-    );
+    expect(statSync(join(ws, 'src/big.bin')).mtimeMs).toBe(1_000_000_000_000);
     expect(await hasUnpulled(exec)).toBe(false);
   }, 120_000);
 
@@ -337,6 +338,25 @@ describe('push of a file over 12 MiB (--max-file)', () => {
     expect(readFileSync(join(ws, "it's -x.bin")).equals(big)).toBe(true);
     expect(await hasUnpulled(exec)).toBe(false);
   }, 120_000);
+
+  // The first second of year 10000, the last of year -1, and past the largest Date; no filesystem
+  // here stores the first two.
+  it.each([253402300800, -62167219201, 9e12])(
+    'sends one whose mtime (%d) touch -t cannot take, leaving it its write time',
+    async (mtime) => {
+      const r = repo();
+      const big = incompressible(SIZE);
+      writeFileSync(join(r, 'big.bin'), big);
+      const plan = await planPush(r, { maxFile: 64 << 20 });
+      plan.large[0]!.mtime = mtime;
+      const { ws, exec, sent } = localWorkspace();
+      await pushTree(exec, plan);
+      expect(readFileSync(join(ws, 'big.bin')).equals(big)).toBe(true);
+      expect(sent.some((s) => s.command.includes('touch -m'))).toBe(false);
+      expect(await hasUnpulled(exec)).toBe(false);
+    },
+    120_000,
+  );
 
   const root = process.getuid?.() === 0; // permissions do not stop root
 

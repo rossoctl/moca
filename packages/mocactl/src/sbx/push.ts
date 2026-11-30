@@ -493,7 +493,10 @@ export interface LargeFile {
 
 const CHANGED = 'a file changed, or was removed, during the push: run it again';
 
-/** Changes with any write to the file, or another file at its path. */
+/**
+ * Changes with any write to the file, another file at its path, or a metadata change such as
+ * `chmod` (ctime), so a push aborts on those too. ctime catches a rewrite that restores the mtime.
+ */
 const identity = (s: Stats) => `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 
 /** The file's own stat, never a symlink's target. */
@@ -787,11 +790,17 @@ async function must(
   return r;
 }
 
-/** `touch -t`'s CCYYMMDDhhmm.SS, in UTC, for epoch seconds. */
-const touchStamp = (s: number) =>
-  new Date(s * 1000)
-    .toISOString()
-    .replace(/^(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+).*/, '$1$2$3$4$5.$6');
+/**
+ * `touch -t`'s CCYYMMDDhhmm.SS, in UTC, for epoch seconds; undefined outside years 0 to 9999,
+ * which `touch -t` cannot take.
+ */
+const touchStamp = (s: number): string | undefined => {
+  const d = new Date(s * 1000);
+  const m = Number.isNaN(d.getTime())
+    ? null
+    : /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)/.exec(d.toISOString());
+  return m ? `${m[1]}${m[2]}${m[3]}${m[4]}${m[5]}.${m[6]}` : undefined;
+};
 
 /** A large file in MAX_STDIN-byte pieces, with their offsets; CHANGED if it is not as planned. */
 function* pieces(f: LargeFile): Generator<[number, Buffer]> {
@@ -894,11 +903,13 @@ export async function pushTree(
         off === 0
           ? `mkdir -p ${q(`./${posix.dirname(f.path)}`)} && cat > ${dest}`
           : `cat >> ${dest}`;
-      // The size check also catches a file another push emptied the workspace under.
+      // The size check also catches a file another push emptied the workspace under. A stamp
+      // `touch -t` cannot take leaves the file its write time.
+      const stamp = touchStamp(f.mtime);
       const end =
         off + buf.length === f.size
           ? ` && n=$(wc -c < ${dest}) && [ $n -eq ${f.size} ] && chmod ${f.mode.toString(8)} ${dest}` +
-            ` && TZ=UTC0 touch -m -t ${touchStamp(f.mtime)} ${dest}`
+            (stamp ? ` && TZ=UTC0 touch -m -t ${stamp} ${dest}` : '')
           : '';
       o.onChunk?.(++part, n);
       const r = await exec(`${cd} && ${later}${write}${end}`, {
