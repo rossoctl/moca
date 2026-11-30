@@ -334,6 +334,20 @@ describe('agent configuration (SBX0 §6.3)', () => {
         JSON.stringify({ mcpServers: { sandbox: { command: 'other' } } }) + '\n',
       );
       expect(conflictOf(() => writeAgentConfig(d)).message).toContain('names another server');
+      // Our command with another exposure is refused as an exposure, not as a foreign server.
+      writeFileSync(
+        join(d, '.pi/mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            sandbox: { command: 'mocactl', args: ['sbx', 'mcp'], exposure: 'codemode' },
+          },
+        }) + '\n',
+      );
+      const e = conflictOf(() => writeAgentConfig(d));
+      expect(e.key).toBe('mcpServers.sandbox.exposure');
+      expect(e.message).toContain('is "codemode", so pi hides');
+      expect(e.message).toContain('set it to direct');
+      expect(e.message).not.toContain('names another server');
     });
 
     it('resolves defaultTools the way pi does (piLocalToolsOn)', () => {

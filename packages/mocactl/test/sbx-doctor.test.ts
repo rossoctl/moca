@@ -236,8 +236,8 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
     const c = byName(cs, 'pi');
     expect(c.ok).toBe(false);
     expect(c.detail).toBe(
-      '1.4.2 is older than 1.5.0: it reads no .pi/mcp.json and has no defaultTools setting, so it ' +
-        'runs with its local tools and no sandbox server',
+      '1.4.2 is older than 1.5.0, the oldest Pi tested with .pi/mcp.json and defaultTools: it may ' +
+        'run with its local tools and no sandbox server',
     );
     expect(c.fix).toContain('pi update');
     // Right after the agent-config check, which passes: the two files themselves are fine.

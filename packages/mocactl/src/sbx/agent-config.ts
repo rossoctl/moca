@@ -143,9 +143,10 @@ export const PI_TOOLS: readonly string[] = Object.freeze([
  */
 export const PI_OFF: readonly string[] = Object.freeze([...PI_TOOLS].sort().map((t) => `-${t}`));
 /**
- * The oldest Pi the two project files work on: 1.5.0 is the oldest checked (`mcpServers` read from
- * `.pi/mcp.json` in a trusted project, and the `defaultTools` setting). Older ones have no MCP
- * support at all, so Pi would run with its local tools and no sandbox server, unnoticed.
+ * The oldest Pi the two project files are tested on: 1.5.0 is the oldest checked (`mcpServers`
+ * read from `.pi/mcp.json` in a trusted project, and project `defaultTools` merged onto the user's
+ * as `piLocalToolsOn` models it). An older Pi may read them differently, or not at all, and run
+ * with its local tools and no sandbox server, unnoticed, so `doctor` fails it rather than guess.
  */
 export const PI_MIN_VERSION = '1.5.0';
 export const MARK_BEGIN = '<!-- sbx:begin -->';
@@ -1163,6 +1164,16 @@ export function writeAgentConfig(
   needObjects(piMcp, ['mcpServers']);
   const piHave = at(piMcp.data, ['mcpServers', SERVER]);
   if (piHave !== undefined && !isPiServer(piHave)) {
+    // Our command with another exposure (`codemode`, which `pi mcp add --exposure` or `/mcp` can
+    // set) is the developer's choice, so it is refused, not overwritten: but as what it is.
+    if (isObj(piHave) && isPiServer({ ...piHave, exposure: undefined })) {
+      throw new ConfigConflict(
+        piMcp.rel,
+        `mcpServers.${SERVER}.exposure`,
+        `is ${JSON.stringify(piHave.exposure)}, so pi hides the sandbox's tools from the model`,
+        `set it to ${PI_SERVER.exposure} or delete the key (mocactl sbx up then writes it)`,
+      );
+    }
     throw new ConfigConflict(
       piMcp.rel,
       `mcpServers.${SERVER}`,

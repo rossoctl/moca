@@ -204,9 +204,9 @@ export async function installedPiVersion(): Promise<string | undefined> {
 }
 
 /**
- * A Pi too old for the two project files (no MCP support, no `defaultTools`): a failing check;
- * undefined otherwise. Older than the floor and Pi runs with its local tools and no sandbox
- * server, while the configuration `up` wrote looks correct.
+ * A Pi older than the oldest tested with the two project files: a failing check; undefined
+ * otherwise. Such a Pi may not read them as `up` expects, and run with its local tools and no
+ * sandbox server while the configuration `up` wrote looks correct.
  */
 function piVersionCheck(version: string | undefined): DoctorCheck | undefined {
   if (version === undefined || !piTooOld(version)) return undefined;
@@ -214,8 +214,8 @@ function piVersionCheck(version: string | undefined): DoctorCheck | undefined {
     name: 'pi',
     ok: false,
     detail:
-      `${version.split('\n')[0]} is older than ${PI_MIN_VERSION}: it reads no .pi/mcp.json and has ` +
-      'no defaultTools setting, so it runs with its local tools and no sandbox server',
+      `${version.split('\n')[0]} is older than ${PI_MIN_VERSION}, the oldest Pi tested with ` +
+      '.pi/mcp.json and defaultTools: it may run with its local tools and no sandbox server',
     fix: 'update Pi (pi update --self)',
   };
 }
