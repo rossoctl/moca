@@ -146,7 +146,9 @@ class Cases(unittest.TestCase):
         flat, _ = rechain([r for s in segs for r in s])
         seal_at = len(segs[0])
         found = va.verify([write([flat[:seal_at], flat[seal_at:]])], {})
-        self.assertEqual(cases_of(found), [("seal and next segment disagree on the Redis id", "serious")])
+        # the seal claims a later id than its segment's entries reached, and the next segment starts below it
+        self.assertEqual(cases_of(found), [("seal and next segment disagree on the Redis id", "serious"),
+                                           ("seal disagrees with its segment", "serious")])
 
     def test_12_unknown_format(self):
         segs = json.loads(json.dumps(self.segs))
@@ -155,10 +157,15 @@ class Cases(unittest.TestCase):
         self.assertEqual(found[0]["class"], "stop")
 
     def test_seal_disagreeing(self):
-        segs = json.loads(json.dumps(self.segs))
-        segs[0][-1]["body"]["first_seq"] = 2
-        found = va.verify([write(segs)], {})
-        self.assertIn(("seal disagrees with its segment", "serious"), cases_of(found))
+        # each attested field, wrong on its own; the chain is recomputed so only the seal's claim differs
+        for field, value in (("first_seq", 2), ("count", 0), ("count", 999), ("last_source_id", "1700000000000-1")):
+            segs = json.loads(json.dumps(self.segs))
+            segs[0][-1]["body"][field] = value
+            flat, _ = rechain([r for s in segs for r in s])
+            cut = len(segs[0])
+            found = va.verify([write([flat[:cut], flat[cut:]])], {})
+            self.assertIn(("seal disagrees with its segment", "serious"), cases_of(found), (field, value))
+            self.assertIn(field, [x["detail"] for x in found if x["case"].startswith("seal")][0])
 
     def test_malformed_lines_are_findings_not_crashes(self):
         # each is one line in place of the first record; the verifier reports it and checks the rest
@@ -175,6 +182,12 @@ class Cases(unittest.TestCase):
             "no seq": va.canonical({k: v for k, v in first.items() if k != "seq"}),
             "a string seq": va.canonical(dict(first, seq="1")),
             "no subject": va.canonical({k: v for k, v in first.items() if k != "subject"}),
+            "no at": va.canonical({k: v for k, v in first.items() if k != "at"}),
+            "an integer at": va.canonical(dict(first, at=1)),
+            "an at that isn't a time": va.canonical(dict(first, at="not-a-time")),
+            "an at with fractional seconds": va.canonical(dict(first, at="2026-01-01T00:00:01.5Z")),
+            "an at not in UTC": va.canonical(dict(first, at="2026-01-01T00:00:01+01:00")),
+            "an at that isn't a real time": va.canonical(dict(first, at="2026-13-45T99:99:99Z")),
             "an entry's source_id an object": va.canonical(dict(first, body=dict(first["body"], source_id={"x": 1}))),
             "an entry's source_id a list": va.canonical(dict(first, body=dict(first["body"], source_id=[1]))),
             "an entry's source_id not a Redis id": va.canonical(dict(first, body=dict(first["body"], source_id="x"))),
@@ -216,6 +229,16 @@ class Cases(unittest.TestCase):
             with self.assertRaises(SystemExit) as e:
                 va.main(["/nonexistent", "--head", bad])
             self.assertEqual(e.exception.code, 2, bad)
+
+    def test_empty_segment_is_never_sealed(self):
+        # a segment holds at least one entry: a seal right after a seal (or as the first record) is a finding
+        segs = json.loads(json.dumps(self.segs))
+        seal = segs[0][-1]
+        empty = dict(seal, body=dict(seal["body"], count=0, first_seq=seal["seq"] + 1, last_seq=seal["seq"]))
+        flat, _ = rechain([r for s in segs for r in s][:len(segs[0])] + [empty] + segs[1])
+        cut = len(segs[0])
+        found = va.verify([write([flat[:cut], flat[cut:cut + 1], flat[cut + 1:]])], {})
+        self.assertIn(("seal disagrees with its segment", "serious"), cases_of(found))
 
     def test_segments_sort_as_numbers(self):
         d = write(self.segs)

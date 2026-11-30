@@ -24,7 +24,7 @@ provenance record, it has a `subject`, but its kinds and body differ.
 | `seq`     | 1 for the stream's first record, then +1 with no gaps, across segments                                                                                  |
 | `kind`    | `entry` or `seal`                                                                                                                                       |
 | `prev`    | the previous record's digest, or null for seq 1                                                                                                         |
-| `at`      | RFC 3339, UTC, whole seconds: when the exporter wrote it                                                                                                |
+| `at`      | RFC 3339 in UTC with whole seconds (`YYYY-MM-DDTHH:MM:SSZ`): when the exporter wrote it; checked                                                        |
 | `subject` | who wrote it: `exporter` (or `exporter:<id>` when more than one runs)                                                                                   |
 | `body`    | for `entry`: `{source_stream, source_id, entry}`, the Redis entry as read, and its id. For `seal`: `{count, first_seq, last_seq, head, last_source_id}` |
 
@@ -36,7 +36,9 @@ digest is the chain hash, as in the provenance store.
 - A segment is one file, `segment-<N>.ndjson`, appended to (O_APPEND) until it's closed. `<N>` counts from 1 and is
   compared as a number (`segment-10000` follows `segment-9999`), so zero padding is optional.
 - A `seal` record closes it. Its `head` is the digest of the record before it, `first_seq` and `last_seq` give the
-  segment's range, `count` is its entries, and `last_source_id` is the last exported Redis id.
+  segment's range, `count` is its entries (`last_seq - first_seq + 1`; a segment holds at least one entry, so it's never 0), and
+  `last_source_id` is the last exported Redis id, the source id of the segment's last entry. The verifier checks every
+  one of these against the segment.
 - The next segment's first record has the seal's own digest as `prev`. The chain runs on across segments.
 - Within a stream, source ids only grow: one exporter reads one Redis stream in order. An id lower than one before it
   is a serious finding ("source ids out of order"); the same id again is a duplicate.

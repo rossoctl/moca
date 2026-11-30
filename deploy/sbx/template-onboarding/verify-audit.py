@@ -25,6 +25,7 @@ Exit: 0 verified (benign findings allowed); 1 a serious finding; 2 usage, an unr
 Standard library only; no cluster, no network.
 """
 import argparse
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -68,6 +69,8 @@ def shape_error(r):
         return "prev is not a digest or null"
     if not isinstance(r.get("subject"), str) or not r["subject"]:
         return "no subject"
+    if not isinstance(r.get("at"), str) or not AT.match(r["at"]) or not real_time(r["at"]):
+        return "at is not a real RFC 3339 UTC time in whole seconds (YYYY-MM-DDTHH:MM:SSZ)"
     b = r.get("body")
     if not isinstance(b, dict):
         return "body is not an object"
@@ -89,8 +92,18 @@ def shape_error(r):
     return None
 
 
+AT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 REDIS_ID = re.compile(r"^[0-9]+-[0-9]+$")        # ASCII digits only: Python's \d matches any Unicode digit
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def real_time(at):
+    """Whether a time in AT's form names a real date and time (month 13 or hour 99 doesn't)."""
+    try:
+        datetime.datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ")
+        return True
+    except ValueError:
+        return False
 
 
 def redis_id(sid):
@@ -195,8 +208,15 @@ def verify(paths, heads=None):
             st["first"] = r["seq"]
         if r["kind"] == "seal":
             b = r.get("body") or {}
-            if b.get("head") != st["prev"] or b.get("last_seq") != r["seq"] - 1 or b.get("first_seq") != st["first"]:
-                add(f, n, r["seq"], "seal disagrees with its segment", "serious", "head, first or last seq differs")
+            # the seal attests its segment: the head before it, its first and last seq, its entry count, and the last
+            # Redis id exported (the exporter resumes from it, so a low one would re-read exported entries)
+            entries = r["seq"] - st["first"]
+            wrong = [k for k, ok in (("head", b.get("head") == st["prev"]), ("last_seq", b.get("last_seq") == r["seq"] - 1),
+                                     ("first_seq", b.get("first_seq") == st["first"]),
+                                     ("count", b.get("count") == entries and entries >= 1),       # never an empty segment
+                                     ("last_source_id", b.get("last_source_id") == st["last_id"])) if not ok]
+            if wrong:
+                add(f, n, r["seq"], "seal disagrees with its segment", "serious", f"{', '.join(wrong)} differs")
             st["first"] = None
             st["sealed_id"] = b.get("last_source_id")
         st["prev"], st["seq"] = d, r["seq"]
