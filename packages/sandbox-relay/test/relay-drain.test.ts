@@ -1,6 +1,7 @@
+import { status } from '@grpc/grpc-js';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { createRelay, type DetachMarks } from '../src/relay.js';
+import { createRelay, type DetachMarks, type RelayTimers } from '../src/relay.js';
 import type { RecordStore, SandboxRecord } from '@moca/harness';
 
 // #453: a graceful relay stop must run every parked session's teardown -- remove its presence
@@ -58,6 +59,22 @@ function harness(hold = false) {
   return { calls, records, detach, held };
 }
 
+/** Timers the test fires by hand, so the drain's exec grace never waits in real time. */
+function fakeTimers() {
+  const pending: Array<{ fn: () => void; ms: number; cancelled?: boolean }> = [];
+  const timers: RelayTimers = {
+    setTimeout: (fn, ms) => {
+      const t = { fn, ms };
+      pending.push(t);
+      return t;
+    },
+    clearTimeout: (h) => void ((h as { cancelled?: boolean }).cancelled = true),
+  };
+  return { timers, pending };
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+
 describe('relay drain (#453)', () => {
   it('removes every record and writes every mark BEFORE it resolves, then ends the streams', async () => {
     const { calls, records, detach, held } = harness(true);
@@ -102,7 +119,8 @@ describe('relay drain (#453)', () => {
     a.emitData(hello('sbx-x'));
     const it = relay.routeExec('sbx-x', { reqId: 7 } as never)[Symbol.asyncIterator]();
     const first = it.next();
-    await relay.drain();
+    // No grace: the teardown is what this test is about.
+    await relay.drain(0);
     const ev = await first;
     expect(ev.value?.error?.message).toBe('worker disconnected');
   });
@@ -138,6 +156,78 @@ describe('relay drain (#453)', () => {
     gone.end.mockClear();
     await relay.drain();
     expect(gone.end).not.toHaveBeenCalled();
+  });
+
+  // #1066 step 3: the teardown fails an Exec in flight with `worker disconnected`, and a client
+  // rightly does not retry a command that may already have run -- so the drain gives the ones in
+  // flight its grace to answer, and refuses new ones for as long as it waits.
+  it('waits for an exec in flight and lets it answer before the teardown', async () => {
+    const { records } = harness();
+    const { timers, pending } = fakeTimers();
+    const relay = createRelay({ records, validateToken: () => true, timers });
+    const a = fakeAttach();
+    relay.onAttach(a as never);
+    a.emitData(hello('sbx-w'));
+    const it = relay.routeExec('sbx-w', { reqId: 1 } as never)[Symbol.asyncIterator]();
+    const first = it.next();
+
+    let drained = false;
+    const drain = relay.drain().then(() => void (drained = true));
+    await tick();
+    expect(drained).toBe(false);
+    expect(pending).toHaveLength(1); // the grace timer, still unfired
+
+    // The worker answers, and the caller reads the terminal event, so the exec is no longer in flight.
+    a.emitData({ end: { reqId: 1, exitCode: 0 } });
+    expect((await first).value?.end?.exitCode).toBe(0);
+    expect((await it.next()).done).toBe(true);
+
+    await drain;
+    expect(pending[0]!.cancelled).toBe(true); // nothing left to wait for; the grace timer went
+    expect(a.end).toHaveBeenCalled();
+    expect(relay.parked()).toEqual([]);
+  });
+
+  it('gives up at the grace and fails what is still in flight', async () => {
+    const { records } = harness();
+    const { timers, pending } = fakeTimers();
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const relay = createRelay({ records, validateToken: () => true, timers });
+    const a = fakeAttach();
+    relay.onAttach(a as never);
+    a.emitData(hello('sbx-s'));
+    const it = relay.routeExec('sbx-s', { reqId: 3 } as never)[Symbol.asyncIterator]();
+    const first = it.next();
+
+    let drained = false;
+    const drain = relay.drain().then(() => void (drained = true));
+    await tick();
+    expect(drained).toBe(false);
+    pending[0]!.fn(); // the grace elapses with the worker still silent
+    await drain;
+
+    expect((await first).value?.error?.message).toBe('worker disconnected');
+    expect(err).toHaveBeenCalledWith(expect.stringContaining('1 exec(s) still in flight'));
+    err.mockRestore();
+  });
+
+  it('refuses a new exec while draining, before a frame is written', async () => {
+    const { records, held } = harness(true);
+    const relay = createRelay({ records, validateToken: () => true });
+    const a = fakeAttach();
+    a.write = vi.fn();
+    relay.onAttach(a as never);
+    a.emitData(hello('sbx-n'));
+    // Held removes, so the drain is still in progress when the exec arrives.
+    const drain = relay.drain(0);
+    await tick();
+
+    const it = relay.routeExec('sbx-n', { reqId: 4 } as never)[Symbol.asyncIterator]();
+    await expect(it.next()).rejects.toMatchObject({ code: status.UNAVAILABLE });
+    expect(a.write).not.toHaveBeenCalled();
+
+    for (const land of held) land();
+    await drain;
   });
 
   it('a failing remove is logged and the drain still resolves', async () => {

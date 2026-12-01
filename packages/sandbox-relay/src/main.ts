@@ -685,9 +685,10 @@ export function detachMarks(records: RedisRecordStore, env: NodeJS.ProcessEnv): 
 
 /**
  * Graceful stop (#453), in this order: every server stops accepting new calls, the relay drains
- * (each parked session's record removed and detach mark written, awaited, then its stream ended),
- * and only then do the servers finish. `tryShutdown` waits for open calls, and an Attach stream is
- * open for the worker's whole life, so without the drain ending them it never returns at all.
+ * (the Execs in flight given EXEC_DRAIN_GRACE_MS to end, then each parked session's record removed
+ * and detach mark written, awaited, then its stream ended), and only then do the servers finish.
+ * `tryShutdown` waits for open calls, and an Attach stream is open for the worker's whole life, so
+ * without the drain ending them it never returns at all.
  */
 async function stopGracefully(
   servers: Server[],

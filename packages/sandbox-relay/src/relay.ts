@@ -113,6 +113,16 @@ export interface RelayDeps {
  */
 export const LEASE_KEEPALIVE_COALESCE_MS = 1_000;
 
+/**
+ * How long drain waits for the Execs already in flight before it tears their workers down (#1066,
+ * step 3). A teardown fails them with `worker disconnected`, and a client rightly does not retry a
+ * command that may already have run, so a restart used to lose whatever was running; with the wait,
+ * a short command finishes and answers. New Execs are refused for the whole wait, so it only
+ * shrinks. Well under main.ts's SHUTDOWN_DEADLINE_MS, which bounds the whole stop: the record
+ * removes and the stream ends still come after this.
+ */
+export const EXEC_DRAIN_GRACE_MS = 5_000;
+
 interface Parked {
   stream: AttachStream;
   /** The worker's Hello.capabilities, as sent. */
@@ -275,12 +285,15 @@ export interface Relay {
    */
   routeKeepalive(sandboxId: string, workspaceKey: string): void;
   /**
-   * Graceful stop (#453): refuse every later Hello, run each parked session's teardown and await
-   * its record remove and detach mark, then end its stream. A relay stopped without this leaves
-   * stale records that turns lease until the worker reattaches, failing inside the turn with `no
-   * live worker` instead of answering 503 pending. Never rejects: store failures are logged.
+   * Graceful stop (#453): refuse every later Hello and every later Exec, wait up to `graceMs` for
+   * the Execs already in flight to end (#1066, step 3), then run each parked session's teardown and
+   * await its record remove and detach mark, then end its stream. A relay stopped without this
+   * leaves stale records that turns lease until the worker reattaches, failing inside the turn with
+   * `no live worker` instead of answering 503 pending. Never rejects: store failures are logged.
+   *
+   * `graceMs` defaults to EXEC_DRAIN_GRACE_MS; 0 tears down at once, as before the wait existed.
    */
-  drain(): Promise<void>;
+  drain(graceMs?: number): Promise<void>;
 }
 
 function bearer(md?: { get: (k: string) => string[] }): string | undefined {
@@ -293,6 +306,11 @@ export function createRelay(deps: RelayDeps): Relay {
   const timers = deps.timers ?? defaultTimers;
   const now = deps.now ?? (() => performance.now());
   let draining = false;
+  // Execs with a sink registered, over every session: what drain waits for. A counter, not a sum
+  // over the session map, because teardown drops a session while its generators are still returning.
+  let inflight = 0;
+  // Set only while drain waits for those Execs; called when the last one ends.
+  let execsEnded: (() => void) | undefined;
   // One ctl_id space for the whole relay, so an id is never reused while any call could hold it.
   let nextCtlId = 0;
   // Every attach stream still open, parked or not. A stream connected but not yet parked (its Hello
@@ -550,6 +568,9 @@ export function createRelay(deps: RelayDeps): Relay {
     opts: { workload?: string } = {},
   ): AsyncGenerator<ExecEvent> {
     const reqId = exec.reqId;
+    // Refused before a frame is written, so this Exec never ran and its caller may retry it on the
+    // successor relay -- unlike the `worker disconnected` a teardown hands one already in flight.
+    if (draining) throw statusError(status.UNAVAILABLE, 'sandbox-relay is draining; retry');
     const parked = sessions.get(sandboxId);
     if (!parked) throw new Error(`no live worker for sandbox '${sandboxId}'`);
     if (deps.verifyAttach) {
@@ -591,6 +612,7 @@ export function createRelay(deps: RelayDeps): Relay {
       if (ev.end || ev.error) done = true;
       notify?.();
     });
+    inflight += 1;
 
     parked.stream.write({ exec } as ServerFrame);
 
@@ -606,6 +628,8 @@ export function createRelay(deps: RelayDeps): Relay {
       }
     } finally {
       parked.sinks.delete(reqId);
+      inflight -= 1;
+      if (inflight === 0) execsEnded?.();
     }
   }
 
@@ -784,8 +808,26 @@ export function createRelay(deps: RelayDeps): Relay {
     return workloadMismatch(`${what} not permitted: sandbox '${sandboxId}' belongs to a workload`);
   }
 
-  async function drain(): Promise<void> {
+  async function drain(graceMs = EXEC_DRAIN_GRACE_MS): Promise<void> {
     draining = true;
+    // The Execs already in flight first: `draining` refuses new ones from here on, so this waits on
+    // a set that only shrinks, and a stream that dies meanwhile ends its own Execs through teardown.
+    if (inflight > 0 && graceMs > 0) {
+      await new Promise<void>((resolve) => {
+        const handle = timers.setTimeout(() => {
+          execsEnded = undefined;
+          console.error(
+            `drain: ${inflight} exec(s) still in flight after ${graceMs} ms; ending them`,
+          );
+          resolve();
+        }, graceMs);
+        execsEnded = () => {
+          execsEnded = undefined;
+          timers.clearTimeout(handle);
+          resolve();
+        };
+      });
+    }
     const parked = [...sessions.values()];
     const parkedStreams = new Set(parked.map((p) => p.stream));
     // Unparked streams have no record to remove, so they end at once.
