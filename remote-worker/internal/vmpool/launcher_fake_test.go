@@ -32,6 +32,7 @@ type fakeLauncher struct {
 	keyOverride   string                       // hand back a VM bound to this key instead of the requested one
 	serialize     bool                         // SerializesExecsPerRun's return value; false unless a test sets it
 	standbyFn     func(*fakeVM) (int64, error) // fakeVM.StandbyBytes' answer; nil = "unreadable"
+	console       string                       // every fakeVM's ConsoleTail (console_test.go); "" = a silent guest
 }
 
 func newFakeLauncher() *fakeLauncher {
@@ -137,6 +138,19 @@ func (l *fakeLauncher) destroyedFor(key string) int {
 	l.mu.Lock()
 	defer l.mu.unlockQuiet()
 	return l.destroyed[key]
+}
+
+// setConsole puts a line on every fakeVM's guest console (consoleTailer, console.go).
+func (l *fakeLauncher) setConsole(s string) {
+	l.mu.Lock()
+	l.console = s
+	l.mu.Unlock()
+}
+
+func (l *fakeLauncher) getConsole() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.console
 }
 
 func (l *fakeLauncher) getRunFn() func(*fakeVM, Command, Sink) (Result, error) {

@@ -487,6 +487,18 @@ vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="fir
 vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808
 ```
 
+**When the guest dies:** a failed Exec or resume adds one `vmpool: console` line with the VM's
+serial console — the last 4 KiB, which is where a kernel panic and a guest-agent fatal go
+(`console=ttyS0` in the template's boot args). It names the same `workspace_key`, the VM and the
+failing step (`reason=run`, `lease_run` or `resume`), and quotes the tail so the guest's newlines
+cannot split the line. A healthy restored guest is silent — it does not boot, and command output
+travels over vsock, not the serial port — so this line appears only when something went wrong, and
+its absence after a failure says the guest was not the cause:
+
+```
+vmpool: console workspace_key="<session id>" vm=vm-7 reason=run tail="[ 512.004] Kernel panic - not syncing: … | CPU: 0 PID: 1"
+```
+
 **A model with a direct Anthropic key:** a host with no gateway can use the public API with
 `ANTHROPIC_API_KEY` alone. Set **no** `ANTHROPIC_BASE_URL` and **no** `ANTHROPIC_AUTH_TOKEN`
 (`applyModelGateway`, `harness/src/run-turn.ts`):

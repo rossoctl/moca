@@ -981,6 +981,24 @@ jq -c 'select(.sampler != "sample")' samples.ndjson   # the fields it could not 
 The worker's `wrk` is the relay's (step 3). `sudo <checkout>/deploy/sbx/status.sh --host` (§8) adds
 a view of now: the units' states, the janitor's last run and one sample.
 
+**5. Whether the guest itself died.** When an Exec or a resume fails, the worker logs the VM's
+guest console — the last 4 KiB of its serial port, which is where a kernel panic and a guest-agent
+fatal go (`vmpool: console`, `remote-worker/internal/vmpool/console.go`). One line per failure,
+with the sandbox's workspace key, the VM and the failing step (`reason=run`, `lease_run` or
+`resume`); the tail is quoted, so the guest's own newlines cannot split it. Nothing is logged when
+the console is silent, which it is for a healthy restored guest: it does not boot, and command
+output travels over vsock, not the serial port. So a line here means the guest was in trouble, and
+no line means it was not — a member's failed command with no console line failed somewhere else.
+Checked against the code:
+
+```bash
+ssh <host> "sudo journalctl -u sbx-worker@<wrk>.service --since '$FROM UTC' --until '$TO UTC' \
+  -o short-iso-precise --no-pager" | grep -F 'vmpool: console' | grep -F "$SBX"
+```
+
+The console carries no command text or output — the serial port cannot see them — but it does carry
+whatever the guest printed, so treat a tail as member data when attaching it to a ticket.
+
 **What is not stored.** No command text and no output is stored anywhere server-side. The relay's
 audit line has neither (`docs/notes/sandbox-security-review.md` §1.5 lists it as tested), unless the relay
 runs with `SH_SANDBOX_AUDIT_COMMANDS=1`, the debug flag of §8, which adds each command's first 200

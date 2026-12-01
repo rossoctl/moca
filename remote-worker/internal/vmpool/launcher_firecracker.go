@@ -647,6 +647,7 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 		id:            req.ID,
 		key:           req.Key,
 		cmd:           cmd,
+		console:       jailerOut,
 		jailRoot:      jailRoot,
 		cgroups:       l.cgroups,
 		cgroupRel:     cgroupRel,
@@ -1026,6 +1027,12 @@ type firecrackerVM struct {
 
 	cmd      *exec.Cmd // the jailer process; execve's into FirecrackerBin, same pid
 	jailRoot string
+	// console is cmd's stdout and stderr: the guest's serial port, Firecracker's log and
+	// the jailer's own errors, last jailerOutputTail bytes only. The restore reads it for
+	// its error message; it is kept here for the VM's life because a guest that dies
+	// later prints there too (consoleTailer, console.go). Its own mutex guards it, so the
+	// VMM's copying goroutines and a reader need no lock of this struct's.
+	console *tailBuffer
 	// cgroups is the pool cgroupRel came from, and where Destroy returns it. Nil means there is
 	// nothing pooled: either no ParentCgroup, or a VM built outside the launcher.
 	cgroups *cgroupPool
@@ -1153,6 +1160,16 @@ func (v *firecrackerVM) CgroupCPU() (user, sys time.Duration, ok bool) {
 // the jailer process, which execve'd into Firecracker under the same pid, so this is the
 // VM's own host memory and not a parent's. cmd is set once when the VM is built and never
 // reassigned, so no lock. Not measured after the VMM is killed -- the read fails.
+// ConsoleTail implements consoleTailer (console.go): what the guest, Firecracker and the
+// jailer have printed, last jailerOutputTail bytes, on one line. A VM built outside the
+// launcher has no buffer and reports nothing.
+func (v *firecrackerVM) ConsoleTail() string {
+	if v.console == nil {
+		return ""
+	}
+	return v.console.String()
+}
+
 func (v *firecrackerVM) VMMPrivateDirtyKB() (int64, bool) {
 	if v.cmd == nil || v.cmd.Process == nil {
 		return 0, false
