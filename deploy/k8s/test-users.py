@@ -131,14 +131,22 @@ class CliDriver(Driver):
         env['XDG_STATE_HOME'] = str(self._home(index) / 'state')
         env['MOCA_TEST_USER_SECRET'] = self.secret
         cmd = [*self.mocactl.split(), '--control-plane-url', self.cp, *argv]
-        return subprocess.run(
-            cmd,
-            input=stdin,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout,
-            env=env,
-        )
+        try:
+            return subprocess.run(
+                cmd,
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            # A hung mocactl FAILS this user's step; it must not abort every other user's run,
+            # and under --jobs it must not throw away the whole baseline from inside pool.map.
+            # Same shape as ApiDriver, which turns its own urlopen timeout into a failed claim.
+            # 124 is timeout(1)'s code. The exception's partial output is dropped: on POSIX it
+            # stays raw bytes even under text=True, and it is never the diagnosis anyway.
+            return subprocess.CompletedProcess(cmd, 124, '', f'timed out after {self.timeout}s')
 
     def login(self, u: UserRun) -> bool:
         p = self._run(u.index, ['login', '--test-user', str(u.index)])
@@ -370,6 +378,22 @@ def self_check() -> int:
     u = UserRun(index=1)
     u.claims = [Claim('login', True, ms=10.0), Claim('turn', True, ms=30.0)]
     assert u.total_ms == 40.0
+
+    # UserRun.add itself, on a pinned clock: a claim's ms is the time since the PREVIOUS claim,
+    # the baseline's central assumption, and it is silently wrong the moment mark moves too
+    # early. mark is passed in because the field's default_factory captured the real
+    # perf_counter when the class was defined, so patching cannot reach it.
+    ticks = iter([100.5, 102.0])
+    real_clock = time.perf_counter
+    time.perf_counter = lambda: next(ticks)
+    try:
+        v = UserRun(index=2, mark=100.0)
+        v.add('login', True)
+        v.add('turn', True)
+    finally:
+        time.perf_counter = real_clock
+    assert [c.ms for c in v.claims] == [500.0, 1500.0], [c.ms for c in v.claims]
+    assert v.total_ms == 2000.0
     args = argparse.Namespace(api=True, jobs=4)
     b = baseline([u], wall_ms=1000.0, args=args)
     assert b == {
