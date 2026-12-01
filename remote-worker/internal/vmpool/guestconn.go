@@ -145,6 +145,7 @@ func runOverConn(ctx context.Context, rw io.ReadWriteCloser, c Command, out Sink
 				TeardownFailed: e.TeardownFailed,
 				Tracked:        trackedFromGuest(e.Tracked),
 				Aborted:        e.Aborted,
+				GuestPeakKB:    e.GuestPeakKB,
 			}, nil
 		case ga.KindError:
 			return Result{}, &guestError{msg: string(payload)}

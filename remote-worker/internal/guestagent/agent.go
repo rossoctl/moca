@@ -334,6 +334,10 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 	}
 	w := &frameWriter{rw: rw, cap: capBytes}
 
+	// Sampled across every dispatch path below, the lease kinds included, and stopped
+	// before the terminal frame goes out either way (#1064).
+	peak := startMemPeak(memPeakInterval)
+
 	var end End
 	if req.Lease {
 		// Every lease kind, the process kinds included (lease_linux.go).
@@ -353,6 +357,7 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 	} else {
 		end, err = a.runOnParkedShell(req, w)
 	}
+	end.GuestPeakKB = peak.stopAndPeak()
 	// Both terminal frames go out through w, never straight to rw. From the moment the
 	// first drain goroutine starts, w's mutex is the ONLY thing serialising writes to
 	// this connection, and a frame is two Writes (header, then payload — see
