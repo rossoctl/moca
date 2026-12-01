@@ -1285,7 +1285,7 @@ apply_configmap() {
     --args "$@" | kc apply --server-side --force-conflicts --field-manager=sbx-setup -f - >/dev/null
 }
 
-# The relay control listener's bearer, moca-relay-release (SBX_RELEASE_CONTROL=1 only, #338):
+# The relay control listener's bearer, moca-relay-release (unless SBX_RELEASE_CONTROL=0, #338, #879):
 # MOCA_RELAY_RELEASE_TOKEN (rand_hex), generated once and kept, in a Secret of its own so it can
 # rotate (delete the key and re-run) without moving moca-mu1: it can only release, and only the
 # relay and the control plane mount it. It must differ from every other bearer either pod holds --
