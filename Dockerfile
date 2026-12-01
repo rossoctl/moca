@@ -1,5 +1,5 @@
 # Stage 1: install + build pi-fork
-FROM node:24-alpine AS builder
+FROM node:25-alpine AS builder
 RUN apk add --no-cache build-base python3 pkgconfig pixman-dev cairo-dev pango-dev jpeg-dev giflib-dev librsvg-dev
 RUN corepack enable && corepack prepare pnpm@9 --activate
 WORKDIR /app
@@ -54,7 +54,7 @@ RUN rm -rf node_modules/.pnpm/vite@* node_modules/.pnpm/vitest@* node_modules/.p
       -exec grep -l '"version": "0\.2[0-4]\.' {} +)"
 
 # Stage 2: slim runtime
-FROM node:24-alpine
+FROM node:25-alpine
 # kubectl is spawned by the control plane's K8sSecretStore on deploy/k8s
 # (packages/control-plane/src/kubectl.ts), so the runtime image must carry it.
 RUN apk add --no-cache kubectl cairo pango libjpeg-turbo giflib librsvg pixman
