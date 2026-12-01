@@ -743,10 +743,15 @@ func TestLeaseFootprintFallsOnWritebackAlone(t *testing.T) {
 		return got
 	}
 	// 80 of the 600 file bytes start dirty and are then written back: the same cgroup, the
-	// same memory.current, nothing freed.
-	before, after := foot(stat(80, 0)), foot(stat(0, 0))
+	// same memory.current, nothing freed. The blob passes through all three states, so the
+	// in-flight one (file_writeback, what #1048's failing log sampled) is pinned too.
+	before, inflight, after := foot(stat(80, 0)), foot(stat(0, 80)), foot(stat(0, 0))
 	if before-after != 80 {
 		t.Fatalf("footprint %d -> %d over writeback alone, want a fall of exactly 80", before, after)
+	}
+	if inflight != before {
+		t.Fatalf("footprint while the 80 is in writeback = %d, want %d: both terms are charged alike",
+			inflight, before)
 	}
 	if after != current-file {
 		t.Fatalf("footprint once clean = %d, want %d: the whole file cache is excluded", after, current-file)
