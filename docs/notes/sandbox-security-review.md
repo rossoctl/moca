@@ -176,15 +176,15 @@ Rows for the user-scoped credential injection. The live acceptance (plan Task 15
 | Findings |       |
 | Decision |       |
 
-## 6. Lease mode, level 1 (SBX0.3): DRAFT
+## 6. Lease mode, level 1 (SBX0.3): SIGNED OFF
 
-> **Draft: needs the security owner's sign-off.** Nothing in this section is signed off, and §6.5 is
-> empty. Lease mode stays off by default: `SBX_MODES_ALLOWED` (the control plane's
-> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec`, and the change that adds this draft does not
-> change that. The [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11 allow
-> `per-exec,lease` only after this section is signed off and live smoke step 8 has passed. Level 2
-> (`lease+processes`) has a section of its own, §7, also a draft: it is out of scope here and stays
-> off.
+> **Signed off by the security owner on 2026-12-01 (§6.5).** Live smoke step 8 passed on
+> 2026-11-24 (§6.4). The sign-off does not change the policy: `SBX_MODES_ALLOWED` (the control
+> plane's `SH_SANDBOX_MODES_ALLOWED`) still defaults to `per-exec`. Adding `lease` to the default
+> `SBX_MODES_ALLOWED` list is a separate v0.12.0 change (the
+> [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11). It follows the gate
+> re-run at the release commit (§6.2). Level 2 (`lease+processes`) has a section of its own, §7. That
+> section is still a draft, is out of scope here, and stays off.
 
 **What level 1 is.** A sandbox in mode `lease` keeps its microVM between Execs of that one sandbox,
 so the guest's tmpfs (`/tmp`, `/var`) and its page cache last until the lease ends. Every process an
@@ -254,7 +254,10 @@ Plans 3 and 4's worker changes (the lease frames; the expiring deadline, `sandbo
 status cap and the boot marker) are in every tree. The merged commit `e5ae5151` was not gate-run
 itself: E17c measured it (rossoctl/moca-experiments#38) but ran no gate. The 2026-11-24 run is the
 gate run at the deployed commit that this section asked for. SBX0 was upgraded to `main-a9a11a2` the
-same day, with its worker on the snapshot the gates ran against.
+same day, with its worker on the snapshot the gates ran against. The sign-off (§6.5) adds one
+condition: the gates run again at the v0.12.0 release commit before the default allows `lease`.
+#1048 (the `TestGateLeaseIdleCacheDrop` "drop off" control) is fixed first, so that run cannot pass
+for the wrong reason.
 
 ### 6.3 What level 1 does not claim
 
@@ -301,8 +304,10 @@ same day, with its worker on the snapshot the gates ran against.
   the arm without the drop follows 49 of 49. Neither changes a bound in §6.1. A Firecracker restore
   can fail its 5 s API-socket wait under `memory.high` throttling on a bounded slice (#1006); the
   shipped slices are unbounded (`MemoryMax=infinity`).
-- **The terminal-rule residual** (§6.3): accept it, or ask for a stronger rule.
-- **The delete residual** (§6.3): accept it, or ask the control plane to end the lease on delete.
+- **The terminal-rule residual** (§6.3). Accepted (security owner, 2026-12-01). The rule is a guard
+  against accidents; §3 bounds an agent with local tools, which acts as the user.
+- **The delete residual** (§6.3). Accepted (security owner, 2026-12-01), with the bound §6.3 gives.
+  `setup.sh` enforces the janitor wait.
 - **Turning lease on is a separate change** after sign-off: `SBX_MODES_ALLOWED=per-exec,lease` and a
   re-run of `setup.sh` (`deploy/sbx/README.md`).
 - **Decided (user, as security owner, 2026-11-24).** v0.12.0 only _allows_ `lease`: a create that
@@ -312,12 +317,12 @@ same day, with its worker on the snapshot the gates ran against.
 
 ### 6.5 Security owner sign-off (level 1 only)
 
-| Field    | Entry |
-| -------- | ----- |
-| Reviewer |       |
-| Date     |       |
-| Findings |       |
-| Decision |       |
+| Field    | Entry                                                                                                                                                                                                                                                                                                                                                                        |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reviewer | Paolo Dettori (security owner)                                                                                                                                                                                                                                                                                                                                               |
+| Date     | 2026-12-01                                                                                                                                                                                                                                                                                                                                                                   |
+| Findings | No open confidentiality finding. The §6.1 bounds are tested. Their KVM gates passed at SBX0's deployed commit `a9a11a22` (§6.2), and live smoke step 8 passed on SBX0 (§6.4). Accepted residuals: the terminal rule and the delete (§6.3). E17c's 3′ refusals and its 5a′ miss are accepted as explained: they are availability limits, and #1005 tracks the refusals (§6.4) |
+| Decision | Level 1 (`lease`) is approved to be allowed in v0.12.0, with owners opting in. It is not the default mode: a create that names no mode gets `per-exec`. Per-`Exec` stays root in v1. Condition: the lease gates re-run at the release commit, after #1048, before the policy allows `lease`. Level 2 is not covered (§7)                                                     |
 
 ## 7. Lease mode, level 2 (SBX0.3): DRAFT
 
@@ -326,8 +331,9 @@ same day, with its worker on the snapshot the gates ran against.
 > `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec`, and the change that adds this draft does not
 > change that. The [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11
 > allow `lease+processes` only after this section is signed off. This section builds on §6: every
-> level-1 row there holds at level 2 unless §7.1 says otherwise, so level 1's sign-off (§6.5) comes
-> first.
+> level-1 row there holds at level 2 unless §7.1 says otherwise. Level 1 was signed off on
+> 2026-12-01 (§6.5). This sign-off moved to v0.13.0 (decided 2026-12-01), along with the level-2
+> policy change. It waits for live smoke step 9 and E17's level-2 extension (E17d).
 
 **What level 2 is.** A sandbox in mode `lease+processes` is a level-1 lease in which an Exec of a
 process kind (`process_start`) starts a **tracked process**, which outlives the Exec. Every other
@@ -445,7 +451,7 @@ on the branch before the second run:
   audit and the lease's lifetime, or ask for level 2 to run with egress off. A rig check confirmed
   a tracked process reaches the in-guest forwarder on `127.0.0.1:3128` between Execs; no test
   drives one through a live moca-egress yet.
-- **Level 1 first.** §6 must be signed off before this section.
+- **Level 1 first.** Done: §6 was signed off on 2026-12-01.
 - **Turning level 2 on is a separate change** after sign-off: `lease+processes` added to
   `SBX_MODES_ALLOWED` and a re-run of `setup.sh` (`deploy/sbx/README.md`).
 

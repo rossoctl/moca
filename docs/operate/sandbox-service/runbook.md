@@ -1510,8 +1510,9 @@ SBX_LIVE_SMOKE=1 SBX_API_URL=https://<api host> SBX_SMOKE_HOME_A="$HOME" SBX_SMO
 ```
 
 `SBX_MODES_ALLOWED` is deployment-wide: listing `lease` for the smoke lets every enrolled user create
-lease sandboxes. Until `docs/notes/sandbox-security-review.md` §6 is signed off, run step 8 on a test
-deployment, or list `lease` for the run only and set `SBX_MODES_ALLOWED` back afterwards (§2's
+lease sandboxes. `docs/notes/sandbox-security-review.md` §6 is signed off, but its condition still
+holds: the lease gates must re-run at the release commit, after #1048, before the default list
+names `lease` (§6.2). Until then, run step 8 on a test deployment, or list `lease` for the run only and set `SBX_MODES_ALLOWED` back afterwards (§2's
 re-run of `setup.sh`; the next token mint then moves any lease sandbox left to `per-exec`). The
 create is an upgrade, which `mocactl` takes only from a terminal, so the step runs it under `script`
 (util-linux `script -qec` on Linux, the BSD `script -q` on macOS), which must be on `PATH`.
