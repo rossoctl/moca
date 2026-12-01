@@ -52,7 +52,7 @@ func tickLeases(p *pool, clk *fakeClock) {
 
 func leaseCommitted(p *pool) int64 {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.mu.unlockQuiet()
 	return p.leaseCommittedLocked()
 }
 
@@ -68,13 +68,13 @@ func TestLeaseChargedMeasuredTimesHeadroom(t *testing.T) {
 
 		entered, release := blockRuns(lc)
 		errc := execAsync(p, "k", secretLeaseExec())
-		recvWithin(t, entered, "the second Exec's Run")
+		<-entered
 		if s := p.Stats(); s.CommittedBytes != want || s.LeaseExecuting != 1 {
 			t.Fatalf("while an Exec runs: CommittedBytes %d (executing %d), want %d: a lease VM is never re-priced to PerVMBytes (%d)",
 				s.CommittedBytes, s.LeaseExecuting, want, p.perVMBytes())
 		}
 		close(release)
-		if err := recvWithin(t, errc, "the second Exec"); err != nil {
+		if err := <-errc; err != nil {
 			t.Fatalf("second Exec: %v", err)
 		}
 
@@ -103,12 +103,12 @@ func TestLeaseChargedStartBeforeFirstSample(t *testing.T) {
 
 	entered, release := blockRuns(lc)
 	errc := execAsync(p, "k", secretLeaseExec())
-	recvWithin(t, entered, "the first Exec's Run")
+	<-entered
 	if got := leaseCommitted(p); got != p.cfg.LeaseStartBytes {
 		t.Fatalf("during the first Exec, before any sample: charge %d, want LeaseStartBytes %d", got, p.cfg.LeaseStartBytes)
 	}
 	close(release)
-	if err := recvWithin(t, errc, "the first Exec"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("first Exec: %v", err)
 	}
 	if got, want := leaseCommitted(p), int64(500<<20); got != want {
@@ -222,7 +222,7 @@ func TestReclaimSkipsALeaseWhoseGateIsHeld(t *testing.T) {
 		leasesOn(t, p, clk, "a", "b")
 		entered, release := blockRuns(lc)
 		errc := execAsync(p, "a", secretLeaseExec())
-		recvWithin(t, entered, "a's Exec")
+		<-entered
 
 		avail.Store(0)
 		tickLeases(p, clk)
@@ -231,7 +231,7 @@ func TestReclaimSkipsALeaseWhoseGateIsHeld(t *testing.T) {
 			t.Fatal("a's lease, with an Exec in flight, was reclaimed")
 		}
 		close(release)
-		if err := recvWithin(t, errc, "a's Exec"); err != nil {
+		if err := <-errc; err != nil {
 			t.Fatalf("a's Exec: %v, want it to finish in its lease", err)
 		}
 		if !keyLeased(p, "a") {
@@ -284,11 +284,11 @@ func TestAdmissionReclaimsIdleLeasesThenRefuses(t *testing.T) {
 	// a and c run, so d is the one idle lease, and the next new lease takes it.
 	entered, release := blockRuns(lc)
 	errs := []<-chan error{execAsync(p, "a", secretLeaseExec()), execAsync(p, "c", secretLeaseExec())}
-	recvWithin(t, entered, "a's Exec")
-	recvWithin(t, entered, "c's Exec")
+	<-entered
+	<-entered
 	mustSetMode(t, p, "e", ModeLease, 1)
 	errs = append(errs, execAsync(p, "e", secretLeaseExec()))
-	recvWithin(t, entered, "e's Exec")
+	<-entered
 	if keyLeased(p, "d") {
 		t.Fatal("d, the one idle lease, survived e's admission")
 	}
@@ -305,7 +305,7 @@ func TestAdmissionReclaimsIdleLeasesThenRefuses(t *testing.T) {
 	}
 	close(release)
 	for _, errc := range errs {
-		if err := recvWithin(t, errc, "a running Exec"); err != nil {
+		if err := <-errc; err != nil {
 			t.Fatalf("running Exec: %v", err)
 		}
 	}

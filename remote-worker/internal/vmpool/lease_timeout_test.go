@@ -96,21 +96,25 @@ func TestLeaseHostDeadlineIsBudgetPlusSlack(t *testing.T) {
 		return Result{}, ErrAborted
 	})
 	errc := execAsync(p, "k", Exec{Command: "sleep", TimeoutS: 5, Mode: ModeLease, ModeEpoch: 1})
-	c := recvWithin(t, entered, "the lease Exec's Run")
+	c := <-entered
 	if c.TimeoutS != 5 {
 		t.Fatalf("guest timeout_s = %d, want 5 (nothing of the budget was spent before Run)", c.TimeoutS)
 	}
+	// A lease command's Run context is cancelled off the host's timer asynchronously, so
+	// the timer itself is checked: moved off the budget's end before Run, to budget + slack.
+	if execTimerArmed(clk, clk.Now().Add(5*time.Second)) {
+		t.Fatal("the host timer at the budget's end is still armed after Run started")
+	}
+	hostFiresAt := clk.Now().Add(5*time.Second + LeaseTimeoutSlack)
 	clk.Advance(5*time.Second + LeaseTimeoutSlack - time.Millisecond)
-	select {
-	case err := <-errc:
-		t.Fatalf("the Exec ended before budget + slack: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	if !execTimerArmed(clk, hostFiresAt) {
+		t.Fatal("no host timer armed at budget + slack")
 	}
 	if liveLease(p, "k") == nil {
 		t.Fatal("the lease ended before budget + slack")
 	}
 	clk.Advance(time.Millisecond)
-	if err := recvWithin(t, errc, "the timed-out Exec"); !errors.Is(err, ErrTimeout) {
+	if err := <-errc; !errors.Is(err, ErrTimeout) {
 		t.Fatalf("err = %v, want ErrTimeout", err)
 	}
 	assertEnded(t, p, lc, LeaseEndAgentDead)
@@ -123,13 +127,13 @@ func TestLeaseGuestGetsTheRemainingBudget(t *testing.T) {
 	mustSetMode(t, p, "k", ModeLease, 1)
 	entered, release := blockRuns(lc)
 	first := execAsync(p, "k", Exec{Command: "long", TimeoutS: 600, Mode: ModeLease, ModeEpoch: 1})
-	recvWithin(t, entered, "the first Exec's Run")
+	<-entered
 	second := execAsync(p, "k", Exec{Command: "queued", TimeoutS: 60, Mode: ModeLease, ModeEpoch: 1})
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2) // queued on the gate, its timer armed
 	clk.Advance(50 * time.Second)
 	close(release)
 	for _, errc := range []<-chan error{first, second} {
-		if err := recvWithin(t, errc, "an Exec"); err != nil {
+		if err := <-errc; err != nil {
 			t.Fatalf("Exec: %v", err)
 		}
 	}
@@ -188,9 +192,9 @@ func abortedLeaseRun(t *testing.T, p *pool, lc *leaseLauncher, answer func(c Com
 		_, err := p.Exec(ctx, "k", leaseExec("sleep", 1), &capturingSink{})
 		errc <- err
 	}()
-	c := recvWithin(t, entered, "the lease Exec's Run")
+	c := <-entered
 	cancel()
-	return recvWithin(t, errc, "the aborted Exec"), c
+	return <-errc, c
 }
 
 // F3 of the E17b report: the caller's abort of a lease command reaches the guest as
@@ -283,9 +287,9 @@ func TestLeaseHostDeadlineCancelsTheRunWithoutAnAbort(t *testing.T) {
 		return Result{}, ErrAborted
 	})
 	errc := execAsync(p, "k", leaseExec("sleep", 1))
-	recvWithin(t, entered, "the lease Exec's Run")
+	<-entered
 	clk.Advance(30*time.Second + LeaseTimeoutSlack)
-	if err := recvWithin(t, errc, "the timed-out Exec"); err == nil || err.Error() != ErrTimeout.Error()+":30" {
+	if err := <-errc; err == nil || err.Error() != ErrTimeout.Error()+":30" {
 		t.Fatalf("err = %v, want %s:30", err, ErrTimeout)
 	}
 	assertEnded(t, p, lc, LeaseEndAgentDead)
@@ -311,12 +315,12 @@ func TestPerExecTimeoutUnchangedOnALeasePool(t *testing.T) {
 				return Result{}, ErrAborted
 			})
 			errc := execAsync(p, "k", tc.e)
-			c := recvWithin(t, entered, "the per-Exec Exec's Run")
+			c := <-entered
 			if c.TimeoutS != 5 || c.Lease {
 				t.Fatalf("Command = %+v, want timeout_s 5 and no lease", c)
 			}
 			clk.Advance(5 * time.Second)
-			if err := recvWithin(t, errc, "the timed-out Exec"); err == nil || err.Error() != ErrTimeout.Error()+":5" {
+			if err := <-errc; err == nil || err.Error() != ErrTimeout.Error()+":5" {
 				t.Fatalf("err = %v, want %s:5 at exactly the budget", err, ErrTimeout)
 			}
 		})
@@ -328,13 +332,14 @@ func TestPerExecTimeoutUnchangedOnALeasePool(t *testing.T) {
 // so the queued Exec is served per-Exec once it gets the gate (execLease's
 // errServePerExec). Lease Runs block until release; the per-Exec Run blocks until the
 // host's timer cancels it. It returns the first Exec's, the queued Exec's and the
-// SetMode's results.
-func downgradedWhileQueued(t *testing.T) (lc *leaseLauncher, clk *fakeClock, release chan struct{}, first, queued, setMode <-chan error) {
+// SetMode's results, and the per-Exec Run's context once it starts.
+func downgradedWhileQueued(t *testing.T) (lc *leaseLauncher, clk *fakeClock, release chan struct{}, first, queued, setMode <-chan error, perExecRun <-chan (<-chan struct{})) {
 	t.Helper()
 	p, lc, clk := leasePool(t, func(c *Config) { c.LeaseGraceLimit, c.LeaseMaxDuration = time.Hour, 2*time.Hour })
 	mustSetMode(t, p, "k", ModeLease, 3)
 	entered := make(chan struct{}, 8)
 	release = make(chan struct{})
+	run := make(chan (<-chan struct{}), 1)
 	lc.setRunFn(func(_ *fakeVM, c Command, _ Sink) (Result, error) {
 		entered <- struct{}{}
 		if c.Lease {
@@ -345,33 +350,34 @@ func downgradedWhileQueued(t *testing.T) (lc *leaseLauncher, clk *fakeClock, rel
 				return Result{}, ErrAborted
 			}
 		}
+		run <- c.ctxDone
 		<-c.ctxDone
 		return Result{}, ErrAborted
 	})
 	e := Exec{Command: "x", TimeoutS: 10, Mode: ModeLease, ModeEpoch: 3}
 	first = execAsync(p, "k", e)
-	recvWithin(t, entered, "the first Exec's Run")
+	<-entered
 	queued = execAsync(p, "k", e)
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2)
 	sm := make(chan error, 1)
 	go func() { sm <- setModeErr(p, "k", ModePerExec, 3) }()
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 3)
-	return lc, clk, release, first, queued, sm
+	return lc, clk, release, first, queued, sm, run
 }
 
 // A lease Exec served per-Exec after a same-epoch downgrade whose budget was spent at the
 // gate times out at once: the per-Exec budget has no slack to run on, so it never runs.
 func TestPerExecFallbackWithItsBudgetSpentTimesOutAtOnce(t *testing.T) {
-	lc, clk, release, first, queued, setMode := downgradedWhileQueued(t)
+	lc, clk, release, first, queued, setMode, _ := downgradedWhileQueued(t)
 	clk.Advance(11 * time.Second) // past the 10 s budget, inside budget + slack
 	close(release)
-	if err := recvWithin(t, first, "the first Exec"); err != nil && !errors.Is(err, ErrTimeout) {
+	if err := <-first; err != nil && !errors.Is(err, ErrTimeout) {
 		t.Fatalf("the first Exec: %v", err)
 	}
-	if err := recvWithin(t, queued, "the queued Exec"); !errors.Is(err, ErrTimeout) {
+	if err := <-queued; !errors.Is(err, ErrTimeout) {
 		t.Fatalf("the queued Exec: err = %v, want ErrTimeout", err)
 	}
-	if err := recvWithin(t, setMode, "the SetMode"); err != nil {
+	if err := <-setMode; err != nil {
 		t.Fatalf("SetMode: %v", err)
 	}
 	for _, c := range lc.commands()[1:] {
@@ -385,27 +391,28 @@ func TestPerExecFallbackWithItsBudgetSpentTimesOutAtOnce(t *testing.T) {
 // per-Exec budget: with 6 s of 10 s left when it falls back, it is killed at 10 s, not at
 // budget + slack (18 s).
 func TestPerExecFallbackTimesOutAtTheBudgetNotTheSlack(t *testing.T) {
-	lc, clk, release, first, queued, setMode := downgradedWhileQueued(t)
+	lc, clk, release, first, queued, setMode, perExecRun := downgradedWhileQueued(t)
 	clk.Advance(4 * time.Second)
 	close(release)
-	if err := recvWithin(t, first, "the first Exec"); err != nil {
+	if err := <-first; err != nil {
 		t.Fatalf("the first Exec: %v", err)
 	}
-	waitForValue(t, `len(lc.commands())`, func() int { return len(lc.commands()) }, 2) // the queued Exec is in its per-Exec Run
+	runDone := <-perExecRun // the queued Exec is in its per-Exec Run
 	if c := lc.commands()[1]; c.Lease || c.TimeoutS != 10 {
 		t.Fatalf("the queued Exec's Command = %+v, want per-Exec with timeout_s 10", c)
 	}
+	// The host's timer cancels the Run's context inside Advance.
 	clk.Advance(6*time.Second - time.Millisecond)
 	select {
-	case err := <-queued:
-		t.Fatalf("the queued Exec ended before its budget: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	case <-runDone:
+		t.Fatal("the queued Exec's Run was cancelled before its budget")
+	default:
 	}
 	clk.Advance(time.Millisecond) // the budget's end, 10 s after the Exec arrived
-	if err := recvWithin(t, queued, "the queued Exec"); !errors.Is(err, ErrTimeout) {
+	if err := <-queued; !errors.Is(err, ErrTimeout) {
 		t.Fatalf("the queued Exec: err = %v, want ErrTimeout at the budget", err)
 	}
-	if err := recvWithin(t, setMode, "the SetMode"); err != nil {
+	if err := <-setMode; err != nil {
 		t.Fatalf("SetMode: %v", err)
 	}
 }
@@ -418,16 +425,16 @@ func TestLeaseExecSpentWhileQueuedNeverRuns(t *testing.T) {
 	mustSetMode(t, p, "k", ModeLease, 1)
 	entered, release := blockRuns(lc)
 	first := execAsync(p, "k", Exec{Command: "long", TimeoutS: 600, Mode: ModeLease, ModeEpoch: 1})
-	recvWithin(t, entered, "the first Exec's Run")
+	<-entered
 	before := liveLease(p, "k")
 	queued := execAsync(p, "k", Exec{Command: "queued", TimeoutS: 10, Mode: ModeLease, ModeEpoch: 1})
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2) // queued on the gate, its timer armed
 	clk.Advance(12 * time.Second)
 	close(release)
-	if err := recvWithin(t, first, "the first Exec"); err != nil {
+	if err := <-first; err != nil {
 		t.Fatalf("the first Exec: %v", err)
 	}
-	err := recvWithin(t, queued, "the queued Exec")
+	err := <-queued
 	if !errors.Is(err, ErrTimeout) || err.Error() != ErrTimeout.Error()+":10" {
 		t.Fatalf("the queued Exec: err = %v, want %s:10", err, ErrTimeout)
 	}
@@ -466,25 +473,29 @@ func TestLeaseGuestGetsWhatIsLeftAndTheHostWaitsTheSlack(t *testing.T) {
 		return Result{}, ErrAborted
 	})
 	first := execAsync(p, "k", Exec{Command: "long", TimeoutS: 600, Mode: ModeLease, ModeEpoch: 1})
-	recvWithin(t, entered, "the first Exec's Run")
+	<-entered
 	queued := execAsync(p, "k", Exec{Command: "queued", TimeoutS: 10, Mode: ModeLease, ModeEpoch: 1})
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2)
 	clk.Advance(7 * time.Second)
 	close(release)
-	if err := recvWithin(t, first, "the first Exec"); err != nil {
+	if err := <-first; err != nil {
 		t.Fatalf("the first Exec: %v", err)
 	}
-	if c := recvWithin(t, entered, "the queued Exec's Run"); c.TimeoutS != 3 {
+	c := <-entered
+	if c.TimeoutS != 3 {
 		t.Fatalf("the queued Exec's guest timeout_s = %d, want 3 (10 s less 7 s at the gate)", c.TimeoutS)
 	}
+	// The host's timer is checked, as in TestLeaseHostDeadlineIsBudgetPlusSlack.
+	if execTimerArmed(clk, clk.Now().Add(3*time.Second)) {
+		t.Fatal("the host timer at the queued Exec's budget end is still armed after Run started")
+	}
+	hostFiresAt := clk.Now().Add(3*time.Second + LeaseTimeoutSlack)
 	clk.Advance(3*time.Second + LeaseTimeoutSlack - time.Millisecond)
-	select {
-	case err := <-queued:
-		t.Fatalf("the queued Exec ended before 3 s + slack: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	if !execTimerArmed(clk, hostFiresAt) {
+		t.Fatal("no host timer armed at 3 s + slack")
 	}
 	clk.Advance(time.Millisecond)
-	if err := recvWithin(t, queued, "the queued Exec"); !errors.Is(err, ErrTimeout) {
+	if err := <-queued; !errors.Is(err, ErrTimeout) {
 		t.Fatalf("the queued Exec: err = %v, want ErrTimeout", err)
 	}
 	assertEnded(t, p, lc, LeaseEndAgentDead)
@@ -502,10 +513,10 @@ func TestLeaseExecSpentDuringAColdStartNeverRuns(t *testing.T) {
 		return nil
 	})
 	errc := execAsync(p, "k", Exec{Command: "slow-start", TimeoutS: 10, Mode: ModeLease, ModeEpoch: 1})
-	recvWithin(t, inResume, "the lease start's Resume")
+	<-inResume
 	clk.Advance(12 * time.Second)
 	close(resume)
-	err := recvWithin(t, errc, "the Exec")
+	err := <-errc
 	if !errors.Is(err, ErrTimeout) || err.Error() != ErrTimeout.Error()+":10" {
 		t.Fatalf("err = %v, want %s:10", err, ErrTimeout)
 	}

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/egress/control"
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
@@ -128,12 +129,12 @@ func jailerRanSignal(t *testing.T, base string) string {
 
 // restoreUntilJailerRan runs a Restore and cancels it once the fake jailer has signalled
 // jailerRan, so the restore ends in its API socket wait (the fake jailer never creates the
-// socket) as soon as the jailer has done its work. The socket wait is raised to testWaitBound
+// socket) as soon as the jailer has done its work. The socket wait is raised to an hour
 // so a slow jailer start cannot end the restore first.
 func restoreUntilJailerRan(t *testing.T, lc Launcher, base, id string) error {
 	t.Helper()
 	oldWait := apiSocketWait
-	apiSocketWait = testWaitBound
+	apiSocketWait = time.Hour
 	t.Cleanup(func() { apiSocketWait = oldWait })
 	ran := filepath.Join(base, "jailer-ran")
 	ctx, cancel := context.WithCancel(context.Background())

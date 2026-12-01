@@ -213,7 +213,7 @@ func TestRunnerLogsTheWorkspaceKeyAndVMOfEveryExec(t *testing.T) {
 func TestRunnerExecLogCarriesTheExecTimingOfTheOptInLine(t *testing.T) {
 	p, lc, _ := testPool(t)
 	lc.setRunFn(func(_ *fakeVM, _ Command, _ Sink) (Result, error) {
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond) // timing: Runner measures dur_ms on the wall clock, so the Run takes real time
 		return Result{}, nil
 	})
 	var lines, timing []string
@@ -345,6 +345,7 @@ func TestRunnerForwardsLeaseFields(t *testing.T) {
 	}
 
 	want := []Exec{
+		// timing: an expected Exec value; nothing is armed from it
 		{ReqID: 1, Command: "work", TimeoutS: 30, Mode: ModeLeaseProcesses, ModeEpoch: 4, IdleTimeout: 90 * time.Second, Keepalive: true},
 		{ReqID: 2, Command: "true", TimeoutS: 30, Mode: ModePerExec, ModeEpoch: 7},
 	}
@@ -495,9 +496,9 @@ func TestLeaseEndedWireString(t *testing.T) {
 		_, err := r.Run(context.Background(), s, sink)
 		errc <- err
 	}()
-	recvWithin(t, entered, "the Exec to reach the guest")
+	<-entered
 	clk.Advance(p.cfg.LeaseGraceLimit + time.Minute)
-	err := recvWithin(t, errc, "the Exec's return at the grace limit")
+	err := <-errc
 	if err == nil || err.Error() != "lease_ended(grace_limit)" {
 		t.Fatalf("err = %v, want exactly lease_ended(grace_limit)", err)
 	}

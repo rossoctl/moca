@@ -812,6 +812,13 @@ func fcJailOccupied(path string) bool {
 // listener fails at once, so this only paces the wait on a VMM that is still exiting.
 const heldJailPoll = 50 * time.Millisecond
 
+// heldJailNow and heldJailSleep are WaitForHeldJails's clock. Variables so a test can run the
+// wait on a fake one.
+var (
+	heldJailNow   = time.Now
+	heldJailSleep = time.Sleep
+)
+
 // jailHolder is implemented by launchers whose VM ids own a host path a VMM left by an earlier
 // worker can still be holding. Only the Firecracker arm: its jail's API socket is what
 // Restore's collision guard (fcJailOccupied) refuses.
@@ -857,7 +864,7 @@ func WaitForHeldJails(lc Launcher, timeout time.Duration) []string {
 	if !ok {
 		return nil
 	}
-	start := time.Now()
+	start := heldJailNow()
 	deadline := start.Add(timeout)
 	var first []string
 	for {
@@ -865,15 +872,15 @@ func WaitForHeldJails(lc Launcher, timeout time.Duration) []string {
 		if first == nil && len(held) > 0 {
 			first = held
 		}
-		if len(held) == 0 || !time.Now().Before(deadline) {
+		if len(held) == 0 || !heldJailNow().Before(deadline) {
 			// Only a wait that actually waited is logged, so a future occurrence shows in the journal.
 			if first != nil {
 				log.Printf("vmpool: waited %s for VM id(s) %v to release their API sockets; still held: %v",
-					time.Since(start).Round(time.Millisecond), first, held)
+					heldJailNow().Sub(start).Round(time.Millisecond), first, held)
 			}
 			return held
 		}
-		time.Sleep(heldJailPoll)
+		heldJailSleep(heldJailPoll)
 	}
 }
 
@@ -954,6 +961,10 @@ var socketSleep = func(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// socketNow is waitForUnixSocket's clock. A variable so a test can run the overall timeout
+// on a fake clock that its socketSleep advances.
+var socketNow = time.Now
+
 // waitForUnixSocket returns once something ANSWERS at path, or on timeout/cancellation.
 // File existence alone is not enough: Firecracker creates the socket file before it is
 // actually accept()ing on it.
@@ -983,7 +994,7 @@ func waitForUnixSocket(ctx context.Context, path string, timeout time.Duration) 
 // jailer_setup and fc_bind accurate to different quanta and their sum no longer sockwait. observe
 // is nil on the production path, which leaves this exactly the old loop.
 func waitForUnixSocketObserved(ctx context.Context, path string, timeout time.Duration, observe func()) error {
-	deadline := time.Now().Add(timeout)
+	deadline := socketNow().Add(timeout)
 	wait := socketPollMin
 	for {
 		if observe != nil {
@@ -992,7 +1003,7 @@ func waitForUnixSocketObserved(ctx context.Context, path string, timeout time.Du
 		if socketProbe(path) {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if socketNow().After(deadline) {
 			return fmt.Errorf("timed out after %s waiting for %s", timeout, path)
 		}
 		if err := socketSleep(ctx, wait); err != nil {

@@ -154,7 +154,7 @@ func TestAReleasedKeyIsRefusedOnlyForWorkspaceIdle(t *testing.T) {
 	waitForValue(t, `len(released)`, func() int {
 		pp := p.(*pool)
 		pp.mu.Lock()
-		defer pp.mu.Unlock()
+		defer pp.mu.unlockQuiet()
 		return len(pp.released)
 	}, 0)
 	if _, err := p.Exec(context.Background(), "run-b", Exec{Command: "true"}, &capturingSink{}); err != nil {

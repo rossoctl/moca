@@ -7,7 +7,6 @@ import (
 	"math"
 	"sync"
 	"testing"
-	"time"
 )
 
 // This file pins #644: paused standbys are charged at dirty-page cost (their
@@ -211,8 +210,6 @@ func TestEvictionShedsAsMuchDirtyChargeAsAdmissionNeeds(t *testing.T) {
 	case <-entered: // run-z's own Run started: the admission went through
 	case err := <-done:
 		t.Fatalf("new run against a standby-heavy host: %v — eviction must shed enough dirty charge to fund it", err)
-	case <-time.After(testWaitBound):
-		t.Fatal("run-z neither reached Run nor returned — admission stuck")
 	}
 	if evicted := p.Stats().BudgetEvictions - before; evicted != 8 {
 		t.Fatalf("BudgetEvictions delta = %d, want 8 — funding one full-price admission from floor-charged standbys takes all of them",
@@ -260,7 +257,7 @@ func refusedAtHostFloor(t *testing.T, p Pool, key string) {
 		_, err := p.Exec(context.Background(), key, Exec{Command: "true"}, &capturingSink{})
 		done <- err
 	}()
-	if err := recvWithin(t, done, "Exec below the host floor"); ReasonOf(err) != RefuseHostMemory {
+	if err := <-done; ReasonOf(err) != RefuseHostMemory {
 		t.Fatalf("Exec %s below the host floor: err = %v, want a %s refusal", key, err, RefuseHostMemory)
 	}
 	after := p.Stats()
@@ -307,7 +304,7 @@ func TestAdmissionFundingIsOneReclaimBatch(t *testing.T) {
 	pp.mu.Lock()
 	pp.evictForBudgetLocked(perVM)
 	pp.mu.Unlock()
-	recvWithin(t, destroying, "reclaimLoop's first Destroy")
+	<-destroying
 	if n := len(pp.reclaimQ); n != 0 {
 		t.Fatalf("reclaimQ holds %d batches behind the one reclaimLoop took, want 0", n)
 	}
@@ -352,8 +349,6 @@ func TestSequentialWarmAcquiresOnOneRunShedIdleStandbys(t *testing.T) {
 	case <-entered: // the second warm acquire reached Run: the promotion was funded
 	case err := <-done:
 		t.Fatalf("second warm acquire on run-z: %v — the promotion must be funded from other runs' standbys", err)
-	case <-time.After(testWaitBound):
-		t.Fatal("second warm acquire neither reached Run nor returned — promotion stuck")
 	}
 	// 2816 - 32 + 288 = 3072 > 2880, short 192 MiB = six floor-charged standbys.
 	if evicted := p.Stats().BudgetEvictions - before; evicted != 6 {
@@ -404,23 +399,13 @@ func TestPromotionEvictionSparesThePromotingRun(t *testing.T) {
 
 	before := p.Stats().BudgetEvictions
 	runYDestroyed := lc.destroyedFor("run-y") // its priming Exec's destroy, +0 expected
-	// In a goroutine with a timeout, not a synchronous call: under the exclusion
-	// this Exec is refused before Run and returns immediately, but a regression
-	// that admitted it would park it in hold's gate until release — a hang, and
-	// the timeout is what turns that into a failure with a name.
-	done := make(chan error, 1)
-	go func() {
-		_, err := p.Exec(context.Background(), "run-y", Exec{Command: "true"}, &capturingSink{})
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if ReasonOf(err) != RefuseMemoryBudget {
-			t.Fatalf("warm acquire fundable only by the promoting run's own standbys: err = %v, want a %s refusal — those standbys are excluded from the victim set",
-				err, RefuseMemoryBudget)
-		}
-	case <-time.After(testWaitBound):
-		t.Fatal("run-y's warm acquire was admitted instead of refused — it is now parked in hold's gate, which is exactly what spending the promoting run's own standbys would buy")
+	// Under the exclusion this Exec is refused before Run and returns at once. A
+	// regression that admitted it parks it in hold's gate until release, which hangs
+	// the test.
+	_, err := p.Exec(context.Background(), "run-y", Exec{Command: "true"}, &capturingSink{})
+	if ReasonOf(err) != RefuseMemoryBudget {
+		t.Fatalf("warm acquire fundable only by the promoting run's own standbys: err = %v, want a %s refusal — those standbys are excluded from the victim set",
+			err, RefuseMemoryBudget)
 	}
 	if evicted := p.Stats().BudgetEvictions - before; evicted != 0 {
 		t.Fatalf("BudgetEvictions delta = %d, want 0 — an unfundable promotion must shed nothing", evicted)

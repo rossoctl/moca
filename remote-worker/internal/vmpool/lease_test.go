@@ -21,7 +21,7 @@ import (
 type leaseLauncher struct {
 	*fakeLauncher
 
-	rec        sync.Mutex
+	rec        notifyMutex
 	events     []string
 	cmds       []Command
 	cgroupMax  []int64
@@ -49,13 +49,13 @@ func (l *leaseLauncher) setSyncFn(f func(Command) (Result, error)) {
 
 func (l *leaseLauncher) syncCommands() []Command {
 	l.rec.Lock()
-	defer l.rec.Unlock()
+	defer l.rec.unlockQuiet()
 	return slices.Clone(l.syncs)
 }
 
 func (l *leaseLauncher) normaliseCommands() []Command {
 	l.rec.Lock()
-	defer l.rec.Unlock()
+	defer l.rec.unlockQuiet()
 	return slices.Clone(l.normalises)
 }
 
@@ -79,13 +79,13 @@ func (l *leaseLauncher) record(ev string) {
 
 func (l *leaseLauncher) eventLog() []string {
 	l.rec.Lock()
-	defer l.rec.Unlock()
+	defer l.rec.unlockQuiet()
 	return slices.Clone(l.events)
 }
 
 func (l *leaseLauncher) commands() []Command {
 	l.rec.Lock()
-	defer l.rec.Unlock()
+	defer l.rec.unlockQuiet()
 	return slices.Clone(l.cmds)
 }
 
@@ -126,7 +126,7 @@ func (v *leaseFakeVM) LeaseCgroup(maxBytes int64) error {
 
 func (v *leaseFakeVM) LeaseBytes() (int64, error) {
 	v.l.rec.Lock()
-	defer v.l.rec.Unlock()
+	defer v.l.rec.unlockQuiet()
 	if v.l.leaseBytes == 0 {
 		return 0, fmt.Errorf("leaseFakeVM %s: no lease footprint configured", v.id)
 	}
@@ -188,7 +188,7 @@ func (v *leaseFakeVM) Run(ctx context.Context, c Command, out Sink) (Result, err
 func (v *leaseFakeVM) Destroy() error {
 	v.l.rec.Lock()
 	hook := v.l.destroyHook
-	v.l.rec.Unlock()
+	v.l.rec.unlockQuiet()
 	if hook != nil {
 		hook(v.id)
 	}
@@ -250,7 +250,7 @@ func setModeErr(p *pool, key string, m Mode, epoch uint64) error {
 
 func liveLease(p *pool, key string) *vmLease {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.mu.unlockQuiet()
 	if rp := p.runs[key]; rp != nil {
 		return rp.lease
 	}
@@ -405,9 +405,10 @@ func TestLeaseExecsSerialise(t *testing.T) {
 	}
 	go run("a")
 	<-entered
+	parked := parkedIn("(*pool).execLease")
 	go run("b")
 	// b must be parked on the gate, not in Run, while a runs.
-	time.Sleep(50 * time.Millisecond)
+	waitParked(t, "(*pool).execLease", parked+1, entered, errs)
 	if n := lc.count("run "); n != 1 {
 		t.Fatalf("Runs while the first holds the gate = %d, want 1", n)
 	}
@@ -711,19 +712,6 @@ func (l *leaseLauncher) setDestroyHook(f func(id string)) {
 	l.rec.Unlock()
 }
 
-// recvWithin receives from c, failing the test after testWaitBound rather than hanging it.
-func recvWithin[T any](t *testing.T, c <-chan T, what string) T {
-	t.Helper()
-	select {
-	case v := <-c:
-		return v
-	case <-time.After(testWaitBound):
-		t.Fatalf("%s: not within %s", what, testWaitBound)
-	}
-	var zero T
-	return zero
-}
-
 // leaseExecIdle is leaseExec with an owner idle timeout.
 func leaseExecIdle(cmd string, idle time.Duration) Exec {
 	e := leaseExec(cmd, 1)
@@ -954,7 +942,7 @@ func TestGraceLimitEndsMidExec(t *testing.T) {
 	}
 	leaseAlive(t, p, "before the grace limit")
 	clk.Advance(2 * time.Minute)
-	err := recvWithin(t, errc, "the Exec's return at the grace limit")
+	err := <-errc
 	var le *LeaseEndedError
 	if !errors.Is(err, ErrLeaseEnded) || !errors.As(err, &le) || le.Reason != LeaseEndGraceLimit {
 		t.Fatalf("err = %v, want ErrLeaseEnded(grace_limit)", err)
@@ -1056,24 +1044,25 @@ func TestLeaseExecDuringIdleEndGetsAFreshVM(t *testing.T) {
 		}
 	})
 	clk.Advance(31 * time.Second)
-	recvWithin(t, inDestroy, "the idle end's Destroy")
+	<-inDestroy
 
 	type out struct {
 		ph  Phases
 		err error
 	}
 	done := make(chan out, 1)
+	parked := parkedIn("(*pool).execLease")
 	go func() {
 		var ph Phases
 		_, err := p.ExecPhased(context.Background(), "k", leaseExec("two", 1), &capturingSink{}, &ph)
 		done <- out{ph, err}
 	}()
-	time.Sleep(50 * time.Millisecond) // the Exec must be parked on the gate
+	waitParked(t, "(*pool).execLease", parked+1, done) // the Exec must be parked on the gate
 	if n := lc.count("restore "); n != 1 {
 		t.Fatalf("Restore calls while the old lease VM is being destroyed = %d, want 1", n)
 	}
 	close(release)
-	o := recvWithin(t, done, "the second Exec")
+	o := <-done
 	if o.err != nil {
 		t.Fatalf("Exec: %v", o.err)
 	}
@@ -1108,7 +1097,7 @@ func TestWorkspaceReclaimRetiresTheStateFile(t *testing.T) {
 			clk.Advance(5 * time.Minute)
 			waitFor(t, `p.runs["k"] == nil`, func() bool {
 				p.mu.Lock()
-				defer p.mu.Unlock()
+				defer p.mu.unlockQuiet()
 				return p.runs["k"] == nil
 			})
 		}},
@@ -1204,7 +1193,7 @@ func TestPerExecOnlyWorkerLeavesTheStateFileAlone(t *testing.T) {
 			clk.Advance(5 * time.Minute)
 			waitFor(t, `p.runs["k"] == nil`, func() bool {
 				p.mu.Lock()
-				defer p.mu.Unlock()
+				defer p.mu.unlockQuiet()
 				return p.runs["k"] == nil
 			})
 		}},

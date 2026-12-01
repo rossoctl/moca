@@ -93,11 +93,15 @@ func (s *cachedSnapshot) entryFor(t *testing.T, name string) (verifyCacheEntry, 
 	return e, ok
 }
 
-// rewrite replaces the content of an existing file in place (same inode), after a pause
-// long enough for the filesystem's coarse timestamp clock to move on.
+// rewrite replaces the content of an existing file in place (same inode), and sets its mtime a
+// second before the old one: the identity changes without waiting out the filesystem's coarse
+// timestamp clock, and the file stays out of the future, where the racy window would skip it.
 func rewrite(t *testing.T, path, body string) {
 	t.Helper()
-	time.Sleep(20 * time.Millisecond)
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +113,10 @@ func rewrite(t *testing.T, path, body string) {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	at := fi.ModTime().Add(-time.Second)
+	if err := os.Chtimes(path, at, at); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -577,13 +585,19 @@ func mustWrite(t *testing.T, path, body string, mode os.FileMode) {
 
 func TestVerifyCacheSettleWaitsOutTheRacyWindow(t *testing.T) {
 	h := installCountingHasher(t)
-	verifyCacheRacyWindow = 300 * time.Millisecond
+	verifyCacheRacyWindow = time.Hour
 	s := newCachedSnapshot(t)
-	start := time.Now()
+	// A clock that a sleep advances: the files were written just now, so only a wait carries
+	// them out of the window.
+	now, slept := time.Now(), time.Duration(0)
+	prevNow, prevSleep := verifyCacheNow, verifyCacheSleep
+	verifyCacheNow = func() time.Time { return now }
+	verifyCacheSleep = func(d time.Duration) { slept += d; now = now.Add(d) }
+	t.Cleanup(func() { verifyCacheNow, verifyCacheSleep = prevNow, prevSleep })
 	if err := s.m.VerifyWith(s.img, VerifyOptions{Cache: s.cache, Settle: true, Logf: func(string, ...any) {}}); err != nil {
 		t.Fatal(err)
 	}
-	if time.Since(start) < 100*time.Millisecond {
+	if slept == 0 {
 		t.Errorf("Settle did not wait for files changed just now")
 	}
 	if n := len(s.entries(t)); n != 4 {

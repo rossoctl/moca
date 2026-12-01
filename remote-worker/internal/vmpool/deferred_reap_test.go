@@ -5,10 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // reapingLauncher is fakeLauncher with VMs that split their teardown the way
@@ -138,7 +138,7 @@ func TestDeferredReapOpensTheGateAtTheBarrierNotAfterTheReap(t *testing.T) {
 		_, err := p.Exec(context.Background(), "run-a", Exec{ReqID: 1, Command: "one", TimeoutS: 5}, discardingSink{})
 		first <- err
 	}()
-	if err := recvWithin(t, first, "the first Exec, its reap held"); err != nil {
+	if err := <-first; err != nil {
 		t.Fatalf("first Exec: %v", err)
 	}
 	<-entered
@@ -146,6 +146,7 @@ func TestDeferredReapOpensTheGateAtTheBarrierNotAfterTheReap(t *testing.T) {
 	// The first VM's reap is parked in Reap() right now. If the gate were still held for it,
 	// this Exec would block until the deferred close above -- i.e. forever within this test.
 	done := make(chan error, 1)
+	parked := parkedIn(gateWaiter)
 	go func() {
 		_, err := p.Exec(context.Background(), "run-a", Exec{ReqID: 2, Command: "two", TimeoutS: 5}, discardingSink{})
 		done <- err
@@ -154,22 +155,30 @@ func TestDeferredReapOpensTheGateAtTheBarrierNotAfterTheReap(t *testing.T) {
 	// returns at once, so the second Exec can finish and fill done before this goroutine reaches
 	// the select; with both cases ready Go picks one at random (#805). Run's send happens before
 	// Exec returns, so a done with nothing on entered is the only real "returned without
-	// entering Run" -- check entered without blocking before calling it that.
+	// entering Run" -- check entered without blocking before calling it that. The first Exec
+	// has returned, so the gate is free unless its reap still holds it: the second Exec waiting
+	// on it is the failure.
 	var secondErr error
 	secondDone := false
-	select {
-	case <-entered:
-	case err := <-done:
+	for waiting := true; waiting; {
 		select {
 		case <-entered:
-			secondErr, secondDone = err, true
+			waiting = false
+		case err := <-done:
+			select {
+			case <-entered:
+				secondErr, secondDone, waiting = err, true, false
+			default:
+				t.Fatalf("second Exec returned without entering Run: %v", err)
+			}
 		default:
-			t.Fatalf("second Exec returned without entering Run: %v", err)
+			if parkedIn(gateWaiter) > parked {
+				barriers, reaps, _ := lc.counts()
+				t.Fatalf("second Exec is waiting on the gate while a reap is outstanding: the gate is "+
+					"still held across the reap (barriers=%d reaps=%d)", barriers, reaps)
+			}
+			runtime.Gosched() // timing: blocking has no event to wait on; yields, with no duration
 		}
-	case <-time.After(testWaitBound):
-		barriers, reaps, _ := lc.counts()
-		t.Fatalf("second Exec never reached Run while a reap was outstanding: the gate is "+
-			"still held across the reap (barriers=%d reaps=%d)", barriers, reaps)
 	}
 	// NOT VACUOUS: the first VM's tail must still be unfinished at this point, or the second
 	// Exec simply followed a reap that had already completed and this test would pass with the
@@ -238,8 +247,8 @@ func TestAFullReapQueueFallsBackToReapingInline(t *testing.T) {
 	}
 	first := make(chan error, 1)
 	go func() { first <- exec(0) }()
-	recvWithin(t, lc.parked, "the first reap held")
-	if err := recvWithin(t, first, "the first Exec"); err != nil {
+	<-lc.parked
+	if err := <-first; err != nil {
 		t.Fatalf("Exec 0: %v", err)
 	}
 	const n = 8

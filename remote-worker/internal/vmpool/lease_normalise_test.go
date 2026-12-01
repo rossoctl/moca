@@ -66,7 +66,9 @@ func TestLeaseNormaliseIsNotChargedToTheBudget(t *testing.T) {
 	mustSetMode(t, p, "k", ModeLease, 1)
 	inStep, release := make(chan struct{}, 1), make(chan struct{})
 	cancelled := make(chan bool, 1)
+	stepReturned := make(chan struct{})
 	lc.setNormaliseFn(func(c Command) (Result, error) {
+		defer close(stepReturned)
 		inStep <- struct{}{}
 		<-release
 		select {
@@ -79,24 +81,34 @@ func TestLeaseNormaliseIsNotChargedToTheBudget(t *testing.T) {
 	})
 	var ph Phases
 	errc := make(chan error, 1)
+	early := make(chan bool, 1) // whether the Exec returned before its normalise step
+	execs := blockedIn("(*pool).ExecPhased")
 	go func() {
 		e := Exec{Command: "one", TimeoutS: 10, Mode: ModeLease, ModeEpoch: 1}
 		_, err := p.ExecPhased(context.Background(), "k", e, &capturingSink{}, &ph)
+		select {
+		case <-stepReturned:
+			early <- false
+		default:
+			early <- true
+		}
 		errc <- err
 	}()
-	recvWithin(t, inStep, "the normalise step")
+	<-inStep
 	clk.Advance(15 * time.Second) // past the Exec's 10 s budget
-	select {
-	case err := <-errc:
-		t.Fatalf("the Exec ended while its lease was still normalising: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
+	// The budget's timer fired inside Advance, readying an Exec that waits on it; the Exec must
+	// block on its normalise step again, not return.
+	waitGoroutines(t, "the Exec ended while its lease was still normalising",
+		func() int { return blockedIn("(*pool).ExecPhased") }, execs+1, early)
 	close(release)
-	err := recvWithin(t, errc, "the Exec")
+	err := <-errc
+	if <-early {
+		t.Fatalf("the Exec ended while its lease was still normalising: %v", err)
+	}
 	if !errors.Is(err, ErrTimeout) || err.Error() != ErrTimeout.Error()+":10" {
 		t.Fatalf("err = %v, want %s:10", err, ErrTimeout)
 	}
-	if recvWithin(t, cancelled, "the step's context") {
+	if <-cancelled {
 		t.Fatal("the normalise step's context was cancelled by the Exec's timer")
 	}
 	if ph.Normalise != 15*time.Second {
@@ -141,19 +153,24 @@ func TestLeaseNormaliseFailureFailsTheLeaseStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p, lc, clk := leasePool(t, nil)
 			mustSetMode(t, p, "k", ModeLease, 1)
-			lc.setNormaliseFn(tc.step)
+			stepDone := make(chan (<-chan struct{}), 1)
+			lc.setNormaliseFn(func(c Command) (Result, error) {
+				stepDone <- c.ctxDone
+				return tc.step(c)
+			})
 			errc := execAsync(p, "k", Exec{Command: "one", TimeoutS: 30, Mode: ModeLease, ModeEpoch: 1})
-			waitForValue(t, `len(lc.normaliseCommands())`, func() int { return len(lc.normaliseCommands()) }, 1)
+			done := <-stepDone
 			if tc.wait > 0 {
+				// The step's timer cancels its context inside Advance.
 				clk.Advance(tc.wait - time.Millisecond)
 				select {
-				case err := <-errc:
-					t.Fatalf("the Exec ended before the step's own bound: %v", err)
-				case <-time.After(50 * time.Millisecond):
+				case <-done:
+					t.Fatal("the step's context ended before its own bound")
+				default:
 				}
 				clk.Advance(time.Millisecond)
 			}
-			err := recvWithin(t, errc, "the Exec")
+			err := <-errc
 			if ReasonOf(err) != RefuseSpawn || !strings.Contains(err.Error(), "lease normalise") {
 				t.Fatalf("err = %v, want a %s refusal naming the lease normalise", err, RefuseSpawn)
 			}
@@ -206,9 +223,9 @@ func TestLeaseNormaliseAbortFailsTheLeaseStart(t *testing.T) {
 		_, err := p.Exec(ctx, "k", leaseExec("one", 1), &capturingSink{})
 		errc <- err
 	}()
-	recvWithin(t, inStep, "the normalise step")
+	<-inStep
 	cancel()
-	if err := recvWithin(t, errc, "the aborted Exec"); !errors.Is(err, ErrAborted) {
+	if err := <-errc; !errors.Is(err, ErrAborted) {
 		t.Fatalf("err = %v, want ErrAborted", err)
 	}
 	if liveLease(p, "k") != nil {
@@ -232,16 +249,16 @@ func TestLeaseEndDuringTheNormaliseStepCancelsIt(t *testing.T) {
 		return Result{}, ErrAborted
 	})
 	errc := execAsync(p, "k", Exec{Command: "one", TimeoutS: MaxExecTimeoutS, Mode: ModeLease, ModeEpoch: 1})
-	recvWithin(t, inStep, "the normalise step")
+	<-inStep
 	setc := make(chan error, 1)
 	deadline := clk.Now().Add(p.cfg.LeaseGraceLimit)
 	go func() { setc <- setModeErr(p, "k", ModePerExec, 2) }()
 	waitFor(t, `timerArmed(clk, deadline)`, func() bool { return timerArmed(clk, deadline) })
 	clk.Advance(p.cfg.LeaseGraceLimit)
-	if err := recvWithin(t, setc, "the SetMode"); err != nil {
+	if err := <-setc; err != nil {
 		t.Fatalf("SetMode: %v", err)
 	}
-	if err := recvWithin(t, errc, "the Exec"); err == nil {
+	if err := <-errc; err == nil {
 		t.Fatal("the Exec succeeded, want its lease start to fail")
 	}
 	if liveLease(p, "k") != nil {

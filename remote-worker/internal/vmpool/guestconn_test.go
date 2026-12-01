@@ -101,16 +101,11 @@ func TestRunOverConnFeedsStdinAndClosesIt(t *testing.T) {
 	}, &capturingSink{}, time.Now()); err != nil {
 		t.Fatalf("runOverConn: %v", err)
 	}
-	select {
-	case b := <-got:
-		if len(b) != len(payload) || string(b) != string(payload) {
-			t.Fatalf("guest got %d bytes, want %d identical", len(b), len(payload))
-		}
-	case <-time.After(testWaitBound):
-		// The EOF is the point: `base64 -d > file` only terminates at EOF
-		// (remote-worker/DESIGN.md step 4), so a protocol that never closes stdin
-		// hangs every write.
-		t.Fatal("guest never saw KindStdinEOF")
+	// The EOF is the point: `base64 -d > file` only terminates at EOF
+	// (remote-worker/DESIGN.md step 4), so a protocol that never closes stdin
+	// hangs every write, and this receive with it.
+	if b := <-got; len(b) != len(payload) || string(b) != string(payload) {
+		t.Fatalf("guest got %d bytes, want %d identical", len(b), len(payload))
 	}
 }
 
@@ -185,7 +180,7 @@ func TestRunOverConnReportsDroppedBytes(t *testing.T) {
 
 func TestRunOverConnUnblocksOnContextCancel(t *testing.T) {
 	conn := fakeGuest(t, func(rw io.ReadWriteCloser, req ga.Request) {
-		time.Sleep(10 * time.Second) // never answers
+		<-t.Context().Done() // never answers
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -194,16 +189,11 @@ func TestRunOverConnUnblocksOnContextCancel(t *testing.T) {
 		done <- err
 	}()
 	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, ErrAborted) {
-			t.Fatalf("err = %v, want ErrAborted", err)
-		}
-	case <-time.After(testWaitBound):
-		// A read that only unblocks when the guest answers would leave Abort unable to
-		// stop anything, and Abort is GrpcRelayTransport's DECLARED truncation
-		// mechanism (transport.ts:57-73).
-		t.Fatal("runOverConn did not unblock on cancel")
+	// A read that only unblocks when the guest answers would leave Abort unable to
+	// stop anything, and Abort is GrpcRelayTransport's DECLARED truncation
+	// mechanism (transport.ts:57-73).
+	if err := <-done; !errors.Is(err, ErrAborted) {
+		t.Fatalf("err = %v, want ErrAborted", err)
 	}
 }
 
@@ -212,30 +202,20 @@ func TestRunOverConnUnblocksOnContextCancel(t *testing.T) {
 // for an answer the guest could never send, so the Exec hung to the caller's deadline.
 // It is refused at once now, before anything reaches the guest.
 func TestRunOverConnRefusesACommandLargerThanOneFrameAtOnce(t *testing.T) {
-	got := make(chan struct{}, 1)
 	host, guest := net.Pipe()
+	// Reads a frame, so a write before the refusal does not block on the pipe. That none
+	// reaches the guest is TestRunOverConnClosesTheConnOnACommandTooLarge's to assert.
 	go func() {
 		defer guest.Close()
-		if _, _, err := ga.ReadFrame(guest); err == nil {
-			got <- struct{}{}
-		}
+		_, _, _ = ga.ReadFrame(guest)
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), testWaitBound)
-	defer cancel()
-	_, err := runOverConn(ctx, host, Command{Command: strings.Repeat("x", ga.MaxFrame), CapBytes: OutputCapBytes}, &capturingSink{}, time.Now())
+	// No deadline: a refusal that waited for an answer would hang here.
+	_, err := runOverConn(context.Background(), host, Command{Command: strings.Repeat("x", ga.MaxFrame), CapBytes: OutputCapBytes}, &capturingSink{}, time.Now())
 	if !errors.Is(err, ErrCommandTooLarge) {
 		t.Fatalf("err = %v, want ErrCommandTooLarge", err)
 	}
 	if !strings.Contains(err.Error(), "stdin") {
 		t.Fatalf("err = %v, want it to name stdin as the way to send large content", err)
-	}
-	if ctx.Err() != nil {
-		t.Fatal("refused only at the caller's deadline, want at once")
-	}
-	select {
-	case <-got:
-		t.Fatal("the guest received a frame for a command it cannot take")
-	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -272,13 +252,8 @@ func TestRunOverConnClosesTheConnOnACommandTooLarge(t *testing.T) {
 	default:
 		t.Fatal("runOverConn returned ErrCommandTooLarge without closing the connection")
 	}
-	select {
-	case err := <-guestDone:
-		if err == nil {
-			t.Fatal("the guest read a frame for a command it cannot take")
-		}
-	case <-time.After(testWaitBound):
-		t.Fatal("the guest's read is still blocked after the refusal")
+	if err := <-guestDone; err == nil {
+		t.Fatal("the guest read a frame for a command it cannot take")
 	}
 }
 
@@ -293,11 +268,9 @@ func TestRunOverConnAgainstTheAgentTakesLargeStdinButNotALargeCommand(t *testing
 		defer a.Close()
 		host, guest := net.Pipe()
 		go func() { _ = a.ServeConn(guest) }()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
 		var out capturingSink
 		c.TimeoutS, c.CapBytes = 5, OutputCapBytes
-		_, err = runOverConn(ctx, host, c, &out, time.Now())
+		_, err = runOverConn(context.Background(), host, c, &out, time.Now())
 		return out.out(), err
 	}
 	// Just under the frame once encoded: the JSON envelope is well under 1 KiB.
@@ -571,7 +544,7 @@ func TestRunOverConnAbortThenCancelStillCloses(t *testing.T) {
 		}
 		_, _, _ = ga.ReadFrame(rw)
 		close(read)
-		time.Sleep(10 * time.Second) // never answers
+		<-t.Context().Done() // never answers
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	abort := make(chan struct{})
@@ -583,19 +556,10 @@ func TestRunOverConnAbortThenCancelStillCloses(t *testing.T) {
 		done <- err
 	}()
 	close(abort)
-	select {
-	case <-read:
-	case <-time.After(testWaitBound):
-		t.Fatal("the guest never read the abort frame")
-	}
+	<-read
 	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, ErrAborted) {
-			t.Fatalf("err = %v, want ErrAborted", err)
-		}
-	case <-time.After(testWaitBound):
-		t.Fatal("runOverConn did not unblock on cancel after an abort frame")
+	if err := <-done; !errors.Is(err, ErrAborted) {
+		t.Fatalf("err = %v, want ErrAborted", err)
 	}
 }
 

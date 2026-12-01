@@ -40,45 +40,42 @@ func sockBase(t *testing.T) string {
 func TestWaitForUnixSocketNoticesARealBind(t *testing.T) {
 	path := filepath.Join(sockBase(t), "fc.sock")
 
-	// Stands in for Firecracker binding its API socket a couple of ms after the jailer
-	// execs it. The bind error comes BACK rather than being swallowed: a failed bind (an
-	// unwritable /tmp, a sun_path overflow -- the hazard sockBase exists to avoid) would
-	// otherwise surface as a 5 s timeout and read as "the production poll is broken", which
-	// is exactly the wrong diagnosis. Close happens inside this goroutine too: t.Cleanup
-	// registered from a non-test goroutine races the test's return, and waitForUnixSocket can
-	// return the instant the bind is visible, so a cleanup registered after tRunner drained
-	// the list never runs and the listener fd leaks for the life of the test binary.
-	bindErr := make(chan error, 1)
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		time.Sleep(2 * time.Millisecond)
-		l, err := net.Listen("unix", path)
-		bindErr <- err
-		if err == nil {
-			defer func() { _ = l.Close() }()
-			<-done
+	// Stands in for Firecracker binding its API socket after the wait's first probe has
+	// missed it: observe runs before each probe, so the bind lands on the second. The bind
+	// error is reported as the fixture's: a failed bind (an unwritable /tmp, a sun_path
+	// overflow -- the hazard sockBase exists to avoid) would otherwise read as "the
+	// production poll is broken", which is exactly the wrong diagnosis.
+	polls := 0
+	var bindErr error
+	err := waitForUnixSocketObserved(context.Background(), path, time.Hour, func() {
+		if polls++; polls != 2 {
+			return
 		}
-	}()
-
-	err := waitForUnixSocket(context.Background(), path, testWaitBound)
-	if be := <-bindErr; be != nil {
-		t.Fatalf("FIXTURE failed to bind %s: %v (not a failure of waitForUnixSocket)", path, be)
+		l, err := net.Listen("unix", path)
+		if bindErr = err; err == nil {
+			t.Cleanup(func() { _ = l.Close() })
+		}
+	})
+	if bindErr != nil {
+		t.Fatalf("FIXTURE failed to bind %s: %v (not a failure of waitForUnixSocket)", path, bindErr)
 	}
 	if err != nil {
 		t.Fatalf("waitForUnixSocket: %v", err)
 	}
+	if polls != 2 {
+		t.Fatalf("polls = %d, want 2: the first probe misses the socket, the second finds it", polls)
+	}
 }
 
 // The overall timeout is a refusal path and must not be loosened by finer polling. It is
-// also reachable in practice: the c=64 rung behind #255 took 396 of these.
+// also reachable in practice: the c=64 rung behind #255 took 396 of these. The wait runs on
+// fakeSocketClock.
 func TestWaitForUnixSocketStillHonoursItsOverallTimeout(t *testing.T) {
 	path := filepath.Join(sockBase(t), "never.sock")
-	start := time.Now()
-	errc := make(chan error, 1)
-	go func() { errc <- waitForUnixSocket(context.Background(), path, 80*time.Millisecond) }()
-	err := recvWithin(t, errc, "a wait for a socket that never appears")
-	elapsed := time.Since(start)
+	const budget = 80 * time.Millisecond
+	clk := fakeSocketClock(t)
+	start := clk.Now()
+	err := waitForUnixSocket(context.Background(), path, budget)
 	if err == nil {
 		t.Fatal("waitForUnixSocket succeeded against a socket that never appeared")
 	}
@@ -88,20 +85,37 @@ func TestWaitForUnixSocketStillHonoursItsOverallTimeout(t *testing.T) {
 			t.Errorf("timeout error omits %q: %v", want, err)
 		}
 	}
-	if elapsed < 80*time.Millisecond {
-		t.Fatalf("returned after %v, before its own %v budget", elapsed, 80*time.Millisecond)
+	// It gives up on the first probe past its budget.
+	if elapsed := clk.Now().Sub(start); elapsed <= budget || elapsed > budget+socketPollMax {
+		t.Fatalf("gave up after %v, want past its %v budget by at most one %v poll", elapsed, budget, socketPollMax)
 	}
 }
 
+// fakeSocketClock runs waitForUnixSocket on a fake clock, which each poll's sleep advances.
+func fakeSocketClock(t *testing.T) *fakeClock {
+	t.Helper()
+	clk := newFakeClock()
+	prevNow, prevSleep := socketNow, socketSleep
+	socketNow = clk.Now
+	socketSleep = func(_ context.Context, d time.Duration) error { clk.Advance(d); return nil }
+	t.Cleanup(func() { socketNow, socketSleep = prevNow, prevSleep })
+	return clk
+}
+
 // ctx cancellation is the other refusal path: Restore's cleanup() depends on it to unwind
-// promptly rather than sitting out the full timeout.
+// promptly rather than sitting out the full timeout. The cancel comes on the third poll, so
+// the wait has also kept polling while it had budget left.
 func TestWaitForUnixSocketStillHonoursContextCancellation(t *testing.T) {
 	path := filepath.Join(sockBase(t), "never.sock")
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(5 * time.Millisecond); cancel() }()
-
-	// A wait that ignored ctx would sit out testWaitBound and fail with its timeout error.
-	err := waitForUnixSocket(ctx, path, testWaitBound)
+	defer cancel()
+	polls := 0
+	// A wait that ignored ctx would sit out the hour, which hangs the test.
+	err := waitForUnixSocketObserved(ctx, path, time.Hour, func() {
+		if polls++; polls == 3 {
+			cancel()
+		}
+	})
 	if err == nil {
 		t.Fatal("waitForUnixSocket succeeded despite a cancelled context")
 	}
@@ -123,6 +137,7 @@ func TestWaitForUnixSocketDialsRatherThanStats(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("fixture: the path must exist for stat: %v", err)
 	}
+	fakeSocketClock(t)
 	if err := waitForUnixSocket(context.Background(), path, 60*time.Millisecond); err == nil {
 		t.Fatal("a plain file at the socket path was accepted as ready -- this stats instead of dialling")
 	}
@@ -162,7 +177,8 @@ func TestWaitForUnixSocketBackoffGrowsAndIsCapped(t *testing.T) {
 	socketProbe = func(string) bool { return false }
 	t.Cleanup(func() { socketProbe = restoreProbe })
 
-	if err := waitForUnixSocket(context.Background(), path, time.Second); err == nil {
+	// The sleep stub ends the wait, not the budget.
+	if err := waitForUnixSocket(context.Background(), path, time.Hour); err == nil {
 		t.Fatal("waitForUnixSocket succeeded against a probe that never answers")
 	}
 	if len(asked) < 10 {

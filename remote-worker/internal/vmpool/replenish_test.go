@@ -90,7 +90,7 @@ func TestConcurrentColdAcquiresShareOneWarming(t *testing.T) {
 	p, lc, _ := testPool(t)
 	gate := make(chan struct{})
 	var restores int
-	var mu sync.Mutex
+	var mu notifyMutex
 	lc.setBeforeRestore(func(RestoreRequest) {
 		mu.Lock()
 		restores++
@@ -111,7 +111,7 @@ func TestConcurrentColdAcquiresShareOneWarming(t *testing.T) {
 		}(i)
 	}
 	// Let the second goroutine reach the wait before releasing the first.
-	waitFor(t, "the first restore started", func() bool { mu.Lock(); defer mu.Unlock(); return restores == 1 })
+	waitFor(t, "the first restore started", func() bool { mu.Lock(); defer mu.unlockQuiet(); return restores == 1 })
 	// A cold acquire in the middle of its restore is charged as WARMING, not as
 	// inFlight — inFlight is incremented only once the VM exists, so that one VM is not
 	// charged to the budget twice (see acquire). CommittedBytes covers both, so it is

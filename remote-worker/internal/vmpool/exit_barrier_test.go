@@ -135,7 +135,7 @@ func TestWaitFDsGoneReturnsAsSoonAsTheDescriptorsAreClosed(t *testing.T) {
 		func(int) (int, bool) { calls++; return map[bool]int{true: 2, false: 0}[calls < 3], true },
 		func(int) (int, bool) { return 1, true },
 	)
-	d, ok := fcWaitFDsGone(1234, time.Second)
+	d, ok := fcWaitFDsGone(1234, time.Second) // timing: the wait runs on the wall clock; the descriptors drain on the third probe
 	if !ok {
 		t.Fatal("ok=false with the descriptors reported closed")
 	}
@@ -153,10 +153,10 @@ func TestWaitFDsGoneGivesUpRatherThanHoldingTheGateForever(t *testing.T) {
 		func(int) (int, bool) { probes++; return 3, true }, // never drains
 		func(int) (int, bool) { return 1, true },
 	)
-	const budget = 60 * time.Millisecond
+	const budget = 60 * time.Millisecond // timing: the wait runs on the wall clock; the probe bound below holds however loaded the host is
 	okc := make(chan bool, 1)
 	go func() { _, ok := fcWaitFDsGone(1234, budget); okc <- ok }()
-	if recvWithin(t, okc, "a barrier wait with a 60ms budget") {
+	if <-okc {
 		t.Fatal("ok=true for a barrier that never arrived")
 	}
 	// Each probe is followed by at least one poll interval of sleep, so a wait that honours
@@ -173,7 +173,7 @@ func TestWaitFDsGoneRefusesAnUnreadableCount(t *testing.T) {
 		func(int) (int, bool) { return 0, false },
 		func(int) (int, bool) { return 1, true },
 	)
-	if _, ok := fcWaitFDsGone(1234, 60*time.Millisecond); ok {
+	if _, ok := fcWaitFDsGone(1234, 60*time.Millisecond); ok { // timing: an unreadable count never drains, whatever the wait's length
 		t.Fatal("ok=true from an unreadable count: 'cannot tell' was treated as 'drained'")
 	}
 }

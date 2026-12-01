@@ -69,6 +69,13 @@ var verifyHashFile = fileSHA256
 // same way. Tests set it to 0.
 var verifyCacheRacyWindow = 2 * time.Second
 
+// verifyCacheNow and verifyCacheSleep are the racy window's clock; variables so a test can
+// settle without waiting the window out.
+var (
+	verifyCacheNow   = time.Now
+	verifyCacheSleep = time.Sleep
+)
+
 type verifyCache struct {
 	path    string
 	entries map[string]verifyCacheEntry
@@ -154,8 +161,8 @@ func (c *verifyCache) check(path, want string) (got string, cached bool, err err
 			return want, true, nil
 		}
 		if c.settle {
-			if wait := verifyCacheRacyWindow - time.Since(time.Unix(0, before.MtimeNs)); wait > 0 {
-				time.Sleep(wait + 10*time.Millisecond)
+			if wait := verifyCacheRacyWindow - verifyCacheNow().Sub(time.Unix(0, before.MtimeNs)); wait > 0 {
+				verifyCacheSleep(wait + 10*time.Millisecond)
 				before, ok = identityOf(path)
 			}
 		}
@@ -171,7 +178,7 @@ func (c *verifyCache) check(path, want string) (got string, cached bool, err err
 		c.forget(path) // never record a mismatch, nor keep an entry for a drifted file
 	case !ok || !okAfter || before != after:
 		c.forget(path) // changed (or unstat-able) across the hash: hashed, but not recorded
-	case time.Since(time.Unix(0, after.MtimeNs)) < verifyCacheRacyWindow:
+	case verifyCacheNow().Sub(time.Unix(0, after.MtimeNs)) < verifyCacheRacyWindow:
 		c.forget(path) // too recent to tell a later same-tick write apart
 	default:
 		if e, hit := c.entries[path]; !hit || e.fileIdentity != after || e.SHA256 != got {

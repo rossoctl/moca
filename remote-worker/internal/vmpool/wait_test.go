@@ -1,75 +1,108 @@
 package vmpool
 
 import (
+	"fmt"
+	"reflect"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
 
-// testWaitBound bounds a wait for something a real goroutine must do. It is a hang guard,
-// not a latency budget: a correct run meets the condition long before it, so the bound only
-// decides how long a regression takes to fail.
-const testWaitBound = 30 * time.Second
+// changeCh is closed and replaced on every notifyMutex Unlock, so a wait that took it
+// before checking its condition wakes on any change after that check.
+var (
+	changeMu sync.Mutex
+	changeCh = make(chan struct{})
+)
 
-// waitFor polls cond until it holds, for a real goroutine reaching a real blocking point.
-// what names the condition in the failure.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	if !pollUntil(testWaitBound, cond) {
-		t.Fatalf("%s never held within %s", what, testWaitBound)
-	}
+func init() { stateChanged = broadcastChange }
+
+func broadcastChange() {
+	changeMu.Lock()
+	close(changeCh)
+	changeCh = make(chan struct{})
+	changeMu.Unlock()
 }
 
-// waitForValue polls get until it returns want, and reports the last value seen if it
-// never does.
+func nextChange() <-chan struct{} {
+	changeMu.Lock()
+	defer changeMu.Unlock()
+	return changeCh
+}
+
+// maxWakes bounds a wait's wake-ups. A condition that releases a notifyMutex with Unlock
+// rather than unlockQuiet wakes its own wait, which then spins through this many checks.
+const maxWakes = 1 << 20
+
+// waitFor blocks until cond holds, rechecking it after each change to a notifyMutex-guarded
+// state. cond must read that state through unlockQuiet. what names the condition in the
+// failure.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for range maxWakes {
+		changed := nextChange()
+		if cond() {
+			return
+		}
+		<-changed
+	}
+	t.Fatalf("%s: woken %d times without holding; does the condition release a notifyMutex with Unlock?", what, maxWakes)
+}
+
+// waitForValue blocks until get returns want, as waitFor does.
 func waitForValue[T comparable](t *testing.T, what string, get func() T, want T) {
 	t.Helper()
 	var got T
-	if !pollUntil(testWaitBound, func() bool { got = get(); return got == want }) {
-		t.Fatalf("%s never reached %v within %s (last saw %v)", what, want, testWaitBound, got)
+	for range maxWakes {
+		changed := nextChange()
+		if got = get(); got == want {
+			return
+		}
+		<-changed
 	}
+	t.Fatalf("%s: woken %d times without reaching %v (last saw %v)", what, maxWakes, want, got)
 }
 
-// pollUntil reports whether cond held before bound passed. cond is always evaluated once
-// after the deadline is observed, so a process descheduled across the deadline still sees
-// a condition that holds.
-func pollUntil(bound time.Duration, cond func() bool) bool {
-	deadline := time.Now().Add(bound)
-	for {
-		expired := !time.Now().Before(deadline)
-		if cond() {
-			return true
-		}
-		if expired {
-			return false
-		}
-		time.Sleep(time.Millisecond)
+// beforeTimeout is closed shortly before the test binary's -timeout, and never without one. A
+// wait that only a defect leaves blocked, with no event for that defect, selects on it to
+// report the defect rather than the timeout's panic.
+func beforeTimeout(t *testing.T) <-chan struct{} {
+	c := make(chan struct{})
+	if d, ok := t.Deadline(); ok {
+		tm := time.AfterFunc(time.Until(d)-10*time.Second, func() { close(c) }) // timing: a failing run's report, just inside the package timeout
+		t.Cleanup(func() { tm.Stop() })
 	}
+	return c
 }
 
-func TestPollUntilRechecksAfterTheDeadline(t *testing.T) {
-	// The first evaluation outlasts the deadline, as a descheduled process would; the
-	// condition holds by the next one, which must still run.
-	const bound = 10 * time.Millisecond
-	calls := 0
-	ok := pollUntil(bound, func() bool {
-		calls++
-		if calls == 1 {
-			time.Sleep(2 * bound)
-			return false
-		}
-		return true
-	})
-	if !ok {
-		t.Fatalf("pollUntil = false after %d evaluations, want true: the condition held at the post-deadline check", calls)
-	}
+// waitParked blocks until at least want goroutines are parked in fn (parkedIn), as
+// waitGoroutines does.
+func waitParked(t *testing.T, fn string, want int, past ...any) {
+	t.Helper()
+	waitGoroutines(t, "parked in "+fn, func() int { return parkedIn(fn) }, want, past...)
 }
 
-func TestPollUntilGivesUpOnAConditionThatNeverHolds(t *testing.T) {
-	calls := 0
-	if pollUntil(0, func() bool { calls++; return false }) {
-		t.Fatal("pollUntil = true for a condition that never held")
+// waitGoroutines blocks until count, a count of goroutines blocked at some point, reaches
+// want: a baseline taken before the goroutine started, plus it. A goroutine blocking changes
+// no pool state, so this yields and rechecks. past are the channels the goroutine sends on,
+// or closes, once it has gone past the point it should block at; one becoming ready fails
+// the wait rather than leaving it spinning.
+func waitGoroutines(t *testing.T, what string, count func() int, want int, past ...any) {
+	t.Helper()
+	cases := make([]reflect.SelectCase, 0, len(past)+1)
+	for _, ch := range past {
+		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)})
 	}
-	if calls != 1 {
-		t.Fatalf("cond evaluated %d times with an expired bound, want 1", calls)
+	cases = append(cases, reflect.SelectCase{Dir: reflect.SelectDefault})
+	for count() < want {
+		if i, v, ok := reflect.Select(cases); i < len(past) {
+			got := "closed"
+			if ok {
+				got = fmt.Sprintf("%+v", v.Interface())
+			}
+			t.Fatalf("%s: channel %d became ready (%s) before %d goroutines blocked", what, i, got, want)
+		}
+		runtime.Gosched() // timing: blocking has no event to wait on; yields, with no duration
 	}
 }
