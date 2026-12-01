@@ -668,11 +668,15 @@ Uninstalling the last worker leaves the janitor. Remove it with
 
 ### The release listener
 
-With `SBX_RELEASE_CONTROL=1` the control plane does not leave an ended sandbox's workspace to the
-janitor's wait or the worker's idle reclaim: it asks the worker to release it, through the relay's
-control listener (`sandbox-relay-control`, port 9445, which a NetworkPolicy opens to the control
-plane alone). The worker frees the workspace's standby VMs and disk at once, or when its running
-Exec ends, and refuses new Execs on it. The control plane sends the release
+By default (`SBX_RELEASE_CONTROL` unset or `1`), the control plane does not leave an ended
+sandbox's workspace to the janitor's wait or the worker's idle reclaim. It asks the worker to
+release the workspace through the relay's control listener (`sandbox-relay-control`, port 9445,
+which a NetworkPolicy opens to the control plane alone). The worker frees the workspace's standby
+VMs at once, and its disk at once or when its running Exec ends. It then refuses new Execs on the
+workspace. Freeing the standbys returns their memory booking to the worker's budget at the delete,
+not `StandbyIdle` (90 s) later. Without the release, create-and-destroy churn faster than that
+fills the budget with the standbys of sandboxes that no longer exist, and new VM starts are
+refused `memory-budget` (#879). The control plane sends the release
 
 - at `DELETE /v1/sandboxes/{id}`, after the record is marked deleted;
 - from the janitor's `GET /v1/janitor/sandboxes`, for every ended sandbox the worker has not yet
@@ -699,7 +703,7 @@ kubectl patch secret moca-relay-release -n <namespace> --type=merge \
 deploy/sbx/setup.sh --env-file <env file>
 ```
 
-Turning `SBX_RELEASE_CONTROL` off again leaves `moca-relay-release`, the `sandbox-relay-control`
+Turning it off (`SBX_RELEASE_CONTROL=0`) after it was on leaves `moca-relay-release`, the `sandbox-relay-control`
 Service and its two NetworkPolicies in place, inert: nothing listens on 9445.
 
 ## 8. Status and the audit lines

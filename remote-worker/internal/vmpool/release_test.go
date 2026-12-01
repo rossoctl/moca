@@ -46,6 +46,29 @@ func TestReleaseOfAnIdleRunFreesItAndRefusesTheKey(t *testing.T) {
 	}
 }
 
+// #879: a destroyed sandbox's standbys must stop booking the memory budget at its Release,
+// not at StandbyIdle. Before the release signal, create-and-destroy churn faster than
+// StandbyIdle filled the budget with the standbys of sandboxes that no longer existed.
+func TestReleaseReturnsTheStandbysBudgetAtOnce(t *testing.T) {
+	p, lc, clk := standbyPool(t, 100*perVM, 1, perVM) // each standby books its full PerVMBytes
+	primed(t, p, clk, "run-a")
+	primed(t, p, clk, "run-b")
+	if got, want := p.Stats().StandbyCommittedBytes, int64(2*DefaultStandbyDepth)*perVM; got != want {
+		t.Fatalf("StandbyCommittedBytes = %d before the release, want %d", got, want)
+	}
+
+	if got, err := p.Release(context.Background(), "run-a"); err != nil || got != ReleaseReleased {
+		t.Fatalf("Release = %q, %v; want %q", got, err, ReleaseReleased)
+	}
+	// No clock advance: StandbyIdle has not passed, so only the release can have freed them.
+	s := p.Stats()
+	if want := int64(DefaultStandbyDepth) * perVM; s.StandbyCommittedBytes != want || s.CommittedBytes != want {
+		t.Fatalf("after releasing run-a: CommittedBytes = %d, StandbyCommittedBytes = %d; want %d each "+
+			"(run-b's standbys only)", s.CommittedBytes, s.StandbyCommittedBytes, want)
+	}
+	waitForValue(t, `lc.liveCount()`, func() int { return lc.liveCount() }, DefaultStandbyDepth)
+}
+
 // A Release never cuts an Exec: with one in flight the standbys go, the workspace is
 // kept (kept_busy), and it is freed when that Exec ends, not at WorkspaceIdle.
 func TestReleaseDuringAnExecKeepsTheWorkspaceUntilTheExecEnds(t *testing.T) {

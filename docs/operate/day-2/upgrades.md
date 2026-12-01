@@ -126,6 +126,15 @@ that use a promoted bundle.
 Changes that alter a default or what a re-run of `setup.sh` writes ([change policy](../../reference/change-policy.md),
 rule 5).
 
+- **The sandbox service's release listener is on by default
+  ([#879](https://github.com/rossoctl/moca/issues/879)).** `deploy/sbx/setup.sh` now treats an unset
+  `SBX_RELEASE_CONTROL` as `1`. A deployment that never set it gets the relay's control listener at
+  its first `setup.sh` run after the upgrade. That run generates the Secret `moca-relay-release` and
+  rolls the relay and the control plane once. From then on, a sandbox's delete or expiry frees its
+  standby VMs and their memory booking on the worker at once, not at `StandbyIdle`
+  ([the release listener](../sandbox-service/runbook.md#the-release-listener)). To keep the old
+  behaviour, set `SBX_RELEASE_CONTROL=0`. `deploy/k8s`'s `SH_RELAY_RELEASE_CONTROL` is unchanged
+  (off unless `1`).
 - **Rotating a `moca-mu1` key rolls the control plane ([#939](https://github.com/rossoctl/moca/issues/939)).** The
   sandbox service's settings hash now covers `moca-mu1` (the signing key, the janitor and installer tokens, and on
   the combined profile the exchange token and the credential KEK), so deleting a key and re-running `setup.sh`
