@@ -164,8 +164,8 @@ func TestFirecrackerProceedsPastTheCollisionGuardWhenTheJailIsFree(t *testing.T)
 // RETURNS its cgroup rather than stranding it.
 //
 // Driven through the REAL path: the fake jailer exits 0 without ever creating the API socket, so
-// Restore reaches waitForUnixSocket, and a cancelled context makes that return in ~20 ms instead of
-// its 5 s timeout. opts.cgroupRoot points the pool at a temp tree because Cgroup2Root names the
+// Restore reaches waitForUnixSocket, which a zero apiSocketWait ends on its first probe.
+// opts.cgroupRoot points the pool at a temp tree because Cgroup2Root names the
 // host's real cgroupfs.
 func TestRestoreCleanupReturnsThePooledCgroupOnAFailedRestore(t *testing.T) {
 	base := shortdir.New(t, "fccg", len("/firecracker/vm-99999999999999999999/root/run/firecracker.socket"))
@@ -179,14 +179,29 @@ func TestRestoreCleanupReturnsThePooledCgroupOnAFailedRestore(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(cgRoot, parent), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The snapshot components Restore hardlinks before it spawns the jailer.
+	snap := filepath.Join(base, "snap")
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{fileVMState, fileMemory, fileKernel, fileRootfs, fileAgent} {
+		if err := os.WriteFile(filepath.Join(snap, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prevMkfs := mkfsExt4
+	mkfsExt4 = func(context.Context, string) error { return nil }
+	t.Cleanup(func() { mkfsExt4 = prevMkfs })
 	lc, err := NewFirecrackerLauncher(FirecrackerOptions{
 		JailerBin:            jailer,
 		FirecrackerBin:       filepath.Join(base, "firecracker"),
 		ChrootBase:           base,
-		SnapshotDir:          base,
+		SnapshotDir:          snap,
 		ParentCgroup:         parent,
 		CgroupMemoryMaxBytes: 256 << 20,
 		cgroupRoot:           cgRoot,
+		UID:                  os.Getuid(),
+		GID:                  os.Getgid(),
 	})
 	if err != nil {
 		t.Fatalf("NewFirecrackerLauncher: %v", err)
@@ -196,12 +211,14 @@ func TestRestoreCleanupReturnsThePooledCgroupOnAFailedRestore(t *testing.T) {
 		t.Fatal("launcher built no cgroup pool despite a ParentCgroup")
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
-	if _, err := lc.Restore(ctx, RestoreRequest{
+	// A zero socket wait gives up on its first probe, so Restore fails at once on this path.
+	prevWait := apiSocketWait
+	apiSocketWait = 0
+	t.Cleanup(func() { apiSocketWait = prevWait })
+	if _, err := lc.Restore(context.Background(), RestoreRequest{
 		ID: "vm-42", Key: "run-a", WorkspaceDir: t.TempDir(), GuestRAMBytes: 256 << 20,
-	}); err == nil {
-		t.Fatal("Restore succeeded against a jailer that never creates an API socket")
+	}); err == nil || !strings.Contains(err.Error(), "API socket never appeared") {
+		t.Fatalf("Restore = %v, want the API socket wait to fail", err)
 	}
 
 	// The whole property: the cgroup is back for reuse, not stranded.
@@ -221,11 +238,28 @@ func TestRestoreCleanupReturnsThePooledCgroupOnAFailedRestore(t *testing.T) {
 	}
 }
 
+// fakeHeldJailClock runs WaitForHeldJails on a fake clock: each poll interval advances it, after
+// onSleep has seen the interval's number (1-based). It returns the count of intervals slept.
+func fakeHeldJailClock(t *testing.T, onSleep func(n int)) *int {
+	t.Helper()
+	clk := newFakeClock()
+	slept := new(int)
+	prevNow, prevSleep := heldJailNow, heldJailSleep
+	heldJailNow = clk.Now
+	heldJailSleep = func(d time.Duration) {
+		*slept++
+		onSleep(*slept)
+		clk.Advance(d)
+	}
+	t.Cleanup(func() { heldJailNow, heldJailSleep = prevNow, prevSleep })
+	return slept
+}
+
 // TestWaitForHeldJailsWaitsForAKilledVMMToLetGoOfItsSocket is #797's wait before Probe. A
 // SIGKILLed VMM can still be answering on its API socket while the kernel tears it down, and
 // Probe's first Restore then meets it in the collision guard above and fails the start. The
-// listener here closes 300 ms in, standing in for that teardown: WaitForHeldJails must still
-// be waiting then, and return with nothing held once it has gone.
+// listener here closes during the wait's second interval, standing in for that teardown:
+// WaitForHeldJails must still be waiting then, and return with nothing held once it has gone.
 func TestWaitForHeldJailsWaitsForAKilledVMMToLetGoOfItsSocket(t *testing.T) {
 	lc, base, _ := collisionLauncher(t)
 	jailRoot := filepath.Join(base, "firecracker", "vm-1", "root")
@@ -236,24 +270,18 @@ func TestWaitForHeldJailsWaitsForAKilledVMMToLetGoOfItsSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	// closing is signalled before the Close, so a closer descheduled between the two
-	// cannot make a correct return look early.
-	closing, closed := make(chan struct{}), make(chan struct{})
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		close(closing)
-		_ = ln.Close()
-		close(closed)
-	}()
-	t.Cleanup(func() { <-closed })
+	t.Cleanup(func() { _ = ln.Close() })
+	slept := fakeHeldJailClock(t, func(n int) {
+		if n == 2 {
+			_ = ln.Close()
+		}
+	})
 
-	if held := WaitForHeldJails(lc, testWaitBound); len(held) != 0 {
+	if held := WaitForHeldJails(lc, time.Hour); len(held) != 0 {
 		t.Fatalf("WaitForHeldJails = %v, want none: the listener closed well inside the bound", held)
 	}
-	select {
-	case <-closing:
-	default:
-		t.Fatal("WaitForHeldJails returned while vm-1's API socket still had a listener — Probe would collide with it")
+	if *slept != 2 {
+		t.Fatalf("WaitForHeldJails returned after %d interval(s), want 2: the listener closed in the second — before it, Probe would collide with it", *slept)
 	}
 }
 
@@ -277,13 +305,13 @@ func TestWaitForHeldJailsNamesTheJailsStillHeldWhenItGivesUp(t *testing.T) {
 	stale.(*net.UnixListener).SetUnlinkOnClose(false)
 	_ = stale.Close()
 
-	start := time.Now()
-	held := WaitForHeldJails(lc, 150*time.Millisecond)
+	slept := fakeHeldJailClock(t, func(int) {})
+	held := WaitForHeldJails(lc, 3*heldJailPoll)
 	if len(held) != 1 || held[0] != "vm-2" {
 		t.Fatalf("WaitForHeldJails = %v, want exactly [vm-2]", held)
 	}
-	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
-		t.Fatalf("WaitForHeldJails gave up after %s, before its 150ms bound", elapsed)
+	if *slept != 3 {
+		t.Fatalf("WaitForHeldJails gave up after %d interval(s), want 3: its bound is 3 intervals", *slept)
 	}
 }
 
@@ -304,8 +332,12 @@ func TestWaitForHeldJailsIsANoOpForALauncherWithNoJails(t *testing.T) {
 func TestRestoreKillsTheJailerItStartedWhenTheAPISocketNeverAppears(t *testing.T) {
 	base := shortdir.New(t, "fcpk", len("/firecracker/vm-1/root/run/firecracker.socket"))
 	pidFile := filepath.Join(base, "jailer.pid")
+	recorded := filepath.Join(base, "recorded")
+	if err := syscall.Mkfifo(recorded, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	jailer := filepath.Join(base, "jailer")
-	if err := os.WriteFile(jailer, []byte("#!/bin/sh\necho $$ >"+pidFile+"\nexec sleep 300\n"), 0o755); err != nil {
+	if err := os.WriteFile(jailer, []byte("#!/bin/sh\necho $$ >"+pidFile+"\necho >"+recorded+"\nexec sleep 300\n"), 0o755); err != nil {
 		t.Fatalf("write fake jailer: %v", err)
 	}
 	// The snapshot components Restore hardlinks before it spawns anything, so it gets as far as
@@ -336,18 +368,25 @@ func TestRestoreKillsTheJailerItStartedWhenTheAPISocketNeverAppears(t *testing.T
 
 	// Cancelled once the jailer has recorded its pid, not after a fixed delay: under load a
 	// fixed delay can end the wait before the shell has run at all, and then there is nothing
-	// to assert on. The socket wait is raised to match, so it cannot end Restore first.
+	// to assert on. The socket wait is raised to match, so it cannot end Restore first. A
+	// jailer that never records is reported below, not at the package timeout.
 	prevWait := apiSocketWait
-	apiSocketWait = testWaitBound
+	apiSocketWait = time.Hour
 	t.Cleanup(func() { apiSocketWait = prevWait })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		pollUntil(testWaitBound, func() bool {
-			b, err := os.ReadFile(pidFile)
-			return err == nil && strings.HasSuffix(string(b), "\n")
-		})
+		// Opening the FIFO blocks until the jailer opens it, after it has recorded its pid.
+		_, _ = os.ReadFile(recorded)
 		cancel()
+	}()
+	giveUp := beforeTimeout(t)
+	go func() {
+		select {
+		case <-giveUp:
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
 	_, err = lc.Restore(ctx, RestoreRequest{
 		ID: "vm-1", Key: "probe", WorkspaceDir: t.TempDir(), GuestRAMBytes: 256 << 20,

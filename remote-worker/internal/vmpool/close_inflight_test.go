@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
 )
 
 // TestCloseWaitsForAnInFlightReplenishmentWarm pins the leak that made E10 rung 4's
@@ -50,19 +49,19 @@ func TestCloseWaitsForAnInFlightReplenishmentWarm(t *testing.T) {
 	<-entered
 
 	closed := make(chan error, 1)
+	waiting := waitingIn("(*pool).Close")
 	go func() { closed <- p.Close() }()
 
 	// The property: Close must not return while a warm whose VM it is responsible for
-	// destroying is still in flight. Asserted as a happens-before with a generous
-	// bound rather than as a latency — the unfixed Close returns in microseconds, five
-	// orders of magnitude inside this window, so the margin is not a close call, and a
-	// loaded machine can only make this spuriously GREEN, never spuriously red.
+	// destroying is still in flight. Close blocks on the warm's WaitGroup; the unfixed
+	// Close never waits there, so this hangs or Close has returned below.
+	waitGoroutines(t, "Close waiting on the warm", func() int { return waitingIn("(*pool).Close") }, waiting+1, closed)
 	select {
 	case err := <-closed:
 		t.Fatalf("Close returned (err=%v) while a replenishment warm was still in flight — "+
 			"the process can now exit before that warm's VM is destroyed, leaking a live VMM "+
 			"that holds this VM id's API socket", err)
-	case <-time.After(500 * time.Millisecond):
+	default:
 	}
 
 	close(release)
@@ -90,15 +89,9 @@ func TestCloseStillReturnsWhenNoWarmIsInFlight(t *testing.T) {
 		t.Fatalf("StandbysResident = %d, want D = %d before closing", s.StandbysResident, DefaultStandbyDepth)
 	}
 
-	done := make(chan error, 1)
-	go func() { done <- p.Close() }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	case <-time.After(testWaitBound):
-		t.Fatal("Close did not return with no warm in flight — it is waiting on something that will never settle")
+	// Hangs if Close waits on something that will never settle.
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	if n := lc.liveCount(); n != 0 {
 		t.Fatalf("liveCount = %d after Close, want 0", n)

@@ -1,7 +1,5 @@
 package vmpool
 
-import "sync"
-
 // Stats is spec §7.1's vocabulary, kept apart on purpose. The dishonest number
 // available here is "we ran 5,000 microVMs on one host": standbys are paused and
 // CoW-shared, so that count inflates almost arbitrarily. StandbysResident is a
@@ -81,7 +79,7 @@ type Stats struct {
 // counters is the mutable half. A mutex over two small maps rather than atomics
 // per key: this is read once per scrape and written once per Exec.
 type counters struct {
-	mu                sync.Mutex
+	mu                notifyMutex
 	warm              uint64
 	cold              map[ColdCause]uint64
 	refusals          map[RefusalReason]uint64
@@ -128,7 +126,7 @@ func (c *counters) evicted() { c.mu.Lock(); c.budgetEvictions++; c.mu.Unlock() }
 
 func (c *counters) snapshot(into *Stats) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.mu.unlockQuiet()
 	into.WarmAcquires = c.warm
 	into.Replenishments = c.replenishments
 	into.ReplenishFailures = c.replenishFailures

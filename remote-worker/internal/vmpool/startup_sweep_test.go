@@ -101,8 +101,9 @@ func TestStartupSweepKeepsAYoungWorkspace(t *testing.T) {
 	if err := os.Chtimes(filepath.Join(recent, "workspace.img"), at, at); err != nil {
 		t.Fatal(err)
 	}
+	// New's sweep detaches a workspace by renaming it before New returns, so a wrong removal
+	// has already moved it by now.
 	startupPool(t, root)
-	time.Sleep(50 * time.Millisecond) // give a wrong removal the chance to happen
 	requireExists(t, filepath.Join(young, "workspace.img"), "a young workspace was removed")
 	requireExists(t, filepath.Join(recent, "workspace.img"), "a workspace whose image is recent was removed")
 }

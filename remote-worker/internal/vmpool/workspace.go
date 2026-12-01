@@ -46,7 +46,13 @@ func (p *pool) workspaceDir(key string) (string, error) {
 // §2.3's cross-tenant path is this file-mode question one layer down.
 func ensureWorkspace(dir string) error { return os.MkdirAll(dir, 0o700) }
 
-func removeWorkspace(dir string) error { return os.RemoveAll(dir) }
+// removeWorkspace notifies stateChanged, as a notifyMutex Unlock does: a removal runs outside
+// any lock, on the reclaim goroutine.
+func removeWorkspace(dir string) error {
+	err := os.RemoveAll(dir)
+	notifyChanged()
+	return err
+}
 
 // tombstonePrefix names a workspace that has been detached from its key and is queued
 // for removal. It starts with a dot, and validKey requires an alphanumeric first

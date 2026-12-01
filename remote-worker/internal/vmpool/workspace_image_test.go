@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // The image size every test below builds. Small on purpose: these tests are about the
@@ -199,31 +198,19 @@ func TestConcurrentWorkspaceImageBuildsNeverExposeAnUnformattedImage(t *testing.
 			}
 		}()
 	}
-	// Hold the first builder inside its formatter — the window in which the image is
-	// half-built — and give the others long enough to make the old mistake. Deliberately
-	// NOT "wait for all four to reach the formatter": under the pre-fix code the other
-	// three return early instead of formatting anything, so waiting for them would hang
-	// on the very regression this test exists to catch.
+	// Hold the first builder inside its formatter, the window in which an image is half-built,
+	// until every builder is blocked: in its own formatter or behind another's build. Under the
+	// pre-fix code the others return early with the image unformatted, which errs reports.
 	select {
 	case <-inFormat:
-	case <-time.After(testWaitBound):
-		t.Fatal("no builder ever reached the formatter")
-	}
-	select {
 	case err := <-errs:
 		close(release)
 		t.Fatalf("a builder finished while the image was still being built: %v", err)
-	case <-time.After(300 * time.Millisecond):
 	}
+	waitGoroutines(t, "a builder finished while the image was still being built",
+		func() int { return blockedIn("ensureWorkspaceImage") }, builders, errs)
 	close(release)
-
-	waited := make(chan struct{})
-	go func() { wg.Wait(); close(waited) }()
-	select {
-	case <-waited:
-	case <-time.After(testWaitBound):
-		t.Fatal("a builder never returned after the formatter was released")
-	}
+	wg.Wait()
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent build: %v", err)

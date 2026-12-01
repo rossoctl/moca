@@ -17,7 +17,7 @@ func osStat(p string) (os.FileInfo, error) { return os.Stat(p) }
 // Destroy — so a pool bug fails loudly here rather
 // than surfacing in Phase D as a density number nobody can explain.
 type fakeLauncher struct {
-	mu        sync.Mutex
+	mu        notifyMutex
 	seq       int
 	created   int
 	destroyed map[string]int
@@ -47,7 +47,7 @@ func (l *fakeLauncher) Kind() VMMKind { return Firecracker }
 // exist to exercise the per-run gate opt in.
 func (l *fakeLauncher) SerializesExecsPerRun() bool {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	defer l.mu.unlockQuiet()
 	return l.serialize
 }
 
@@ -56,7 +56,7 @@ func (l *fakeLauncher) setSerialize(v bool) { l.mu.Lock(); l.serialize = v; l.mu
 func (l *fakeLauncher) Restore(ctx context.Context, req RestoreRequest) (VM, error) {
 	l.mu.Lock()
 	hook, rErr, override := l.beforeRestore, l.restoreErr, l.keyOverride
-	l.mu.Unlock()
+	l.mu.unlockQuiet()
 	if hook != nil {
 		hook(req)
 	}
@@ -125,29 +125,29 @@ func (l *fakeLauncher) setStandbyFn(f func(*fakeVM) (int64, error)) {
 
 func (l *fakeLauncher) getStandbyFn() func(*fakeVM) (int64, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	defer l.mu.unlockQuiet()
 	return l.standbyFn
 }
 
-func (l *fakeLauncher) createdCount() int { l.mu.Lock(); defer l.mu.Unlock(); return l.created }
+func (l *fakeLauncher) createdCount() int { l.mu.Lock(); defer l.mu.unlockQuiet(); return l.created }
 
-func (l *fakeLauncher) liveCount() int { l.mu.Lock(); defer l.mu.Unlock(); return len(l.live) }
+func (l *fakeLauncher) liveCount() int { l.mu.Lock(); defer l.mu.unlockQuiet(); return len(l.live) }
 
 func (l *fakeLauncher) destroyedFor(key string) int {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	defer l.mu.unlockQuiet()
 	return l.destroyed[key]
 }
 
 func (l *fakeLauncher) getRunFn() func(*fakeVM, Command, Sink) (Result, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	defer l.mu.unlockQuiet()
 	return l.runFn
 }
 
 func (l *fakeLauncher) getResumeFn() func(*fakeVM, context.Context) error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	defer l.mu.unlockQuiet()
 	return l.resumeFn
 }
 
@@ -241,7 +241,7 @@ func (v *fakeVM) Destroy() error {
 	v.mu.Unlock()
 	v.lc.mu.Lock()
 	hook := v.lc.beforeDestroy
-	v.lc.mu.Unlock()
+	v.lc.mu.unlockQuiet()
 	if hook != nil {
 		hook()
 	}

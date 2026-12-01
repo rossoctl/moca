@@ -20,31 +20,19 @@ func blockUntilCancelled(lc *fakeLauncher) <-chan Command {
 	return seen
 }
 
-// mustReturn waits for a bound that is supposed to have fired already. Every caller
-// below is asserting that SOMETHING bounds the call, so a plain `<-done` would hang the
-// whole package on the very regression these tests exist to catch, and the failure would
-// arrive as a 90-second panic naming a goroutine rather than as this message.
-func mustReturn(t *testing.T, done <-chan error, what string) error {
+// notYet asserts the bound under test has not fired. The pool's timers cancel the run
+// context inside clk.Advance, so a bound that fired early has closed c's by now.
+func notYet(t *testing.T, c Command, done <-chan error, what string) {
 	t.Helper()
 	select {
-	case err := <-done:
-		return err
-	case <-time.After(testWaitBound):
-		t.Fatalf("%s: still running %s after its bound should have fired — nothing is bounding it", what, testWaitBound)
-		return nil
+	case <-c.ctxDone:
+		t.Fatalf("%s: the run context ended already — the bound fired earlier than the value under test", what)
+	default:
 	}
-}
-
-// notYet asserts an Exec still has not returned. A bounded wait rather than a bare
-// sleep, matching the convention in serialize_test.go: the point is that the bound has
-// NOT fired yet, and a test that cannot tell "not yet" from "never" would pass whether
-// or not the clamp used the value it claims to.
-func notYet(t *testing.T, done <-chan error, what string) {
-	t.Helper()
 	select {
 	case err := <-done:
-		t.Fatalf("%s: Exec returned %v already — the bound fired earlier than the value under test", what, err)
-	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("%s: returned %v already — the bound fired earlier than the value under test", what, err)
+	default:
 	}
 }
 
@@ -66,10 +54,10 @@ func TestAnExecThatNamesNoTimeoutIsStillBounded(t *testing.T) {
 		_, err := p.Exec(context.Background(), "run-a", Exec{Command: "cat"}, &capturingSink{})
 		done <- err
 	}()
-	<-seen
+	c := <-seen
 
 	clk.Advance(time.Duration(DefaultExecTimeoutS)*time.Second - time.Second)
-	notYet(t, done, "one second short of DefaultExecTimeoutS")
+	notYet(t, c, done, "one second short of DefaultExecTimeoutS")
 
 	// Advance EXACTLY to the deadline, not past it: fakeClock.Advance fires every
 	// timer due at-or-before its target, including ones armed by callbacks while it
@@ -81,7 +69,7 @@ func TestAnExecThatNamesNoTimeoutIsStillBounded(t *testing.T) {
 	// 2026-09-22). Advancing exactly to the deadline leaves that timer strictly in
 	// the future. Same convention as pool_test.go's timeout tests.
 	clk.Advance(time.Second)
-	if err := mustReturn(t, done, "an Exec with no timeout_s"); !errors.Is(err, ErrTimeout) {
+	if err := <-done; !errors.Is(err, ErrTimeout) {
 		t.Fatalf("err = %v, want ErrTimeout at DefaultExecTimeoutS", err)
 	}
 	if n := lc.liveCount(); n != 0 {
@@ -125,12 +113,12 @@ func TestATimeoutAboveTheCeilingIsClampedToIt(t *testing.T) {
 	}
 
 	clk.Advance(time.Duration(MaxExecTimeoutS)*time.Second - time.Second)
-	notYet(t, done, "one second short of MaxExecTimeoutS")
+	notYet(t, c, done, "one second short of MaxExecTimeoutS")
 
 	// Exactly to the deadline — see TestAnExecThatNamesNoTimeoutIsStillBounded for
 	// why an overshoot lets Advance fire the destroyed Exec's replenish refill.
 	clk.Advance(time.Second)
-	if err := mustReturn(t, done, "an Exec above MaxExecTimeoutS"); !errors.Is(err, ErrTimeout) {
+	if err := <-done; !errors.Is(err, ErrTimeout) {
 		t.Fatalf("err = %v, want ErrTimeout at MaxExecTimeoutS", err)
 	}
 	if got := p.Stats().TimeoutsClamped; got != 1 {
@@ -173,17 +161,13 @@ func TestProbeIsBoundedWhenTheGuestNeverAnswers(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() { done <- p.Probe(context.Background()) }()
-	<-seen
+	c := <-seen
 
 	clk.Advance(probeTimeout - time.Second)
-	select {
-	case err := <-done:
-		t.Fatalf("Probe returned %v before its deadline — the bound must be probeTimeout, not something shorter", err)
-	case <-time.After(100 * time.Millisecond):
-	}
+	notYet(t, c, done, "Probe one second short of probeTimeout")
 
 	clk.Advance(2 * time.Second)
-	if err := mustReturn(t, done, "Probe against a guest that never answers"); err == nil {
+	if err := <-done; err == nil {
 		t.Fatal("Probe returned nil against a guest that never answered — startup must fail, not hang")
 	}
 	if n := lc.liveCount(); n != 0 {

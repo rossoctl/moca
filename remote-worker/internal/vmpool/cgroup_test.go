@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -118,6 +120,7 @@ func TestSweepOrphansSparesTheWorkersOwnCgroupAndStillKillsAVMOrphan(t *testing.
 	workerPid, workerReaped := startSleeper(t, false) // shares this process's group, as the worker does
 	vmPid, vmReaped := startSleeper(t, true)          // Setpgid'd, as both launchers do to their VMM
 
+	signalled := recordSweepKills(t)
 	root := fakeSlice(t, map[string][]string{
 		// systemd's own child of the slice: the worker doing the sweeping.
 		"microvm-worker.service": {strconv.Itoa(workerPid)},
@@ -135,11 +138,10 @@ func TestSweepOrphansSparesTheWorkersOwnCgroupAndStillKillsAVMOrphan(t *testing.
 
 	// Half 1 (the presence — proves the sweep still fires at all): the VM-shaped
 	// orphan's real process is dead and its directory is gone.
-	select {
-	case <-vmReaped:
-	case <-time.After(testWaitBound):
-		t.Fatal("the VM-shaped orphan (vm-9) survived the sweep — the fail-closed filter has narrowed to nothing, which is the orphan leak spec §6 lists as its first practical failure mode")
+	if !slices.Contains(signalled(), vmPid) {
+		t.Fatal("the VM-shaped orphan (vm-9) was not signalled — the fail-closed filter has narrowed to nothing, which is the orphan leak spec §6 lists as its first practical failure mode")
 	}
+	<-vmReaped
 	if _, err := os.Stat(filepath.Join(root, "vm-9")); !os.IsNotExist(err) {
 		t.Fatalf("vm-9's cgroup directory was not removed: stat err = %v", err)
 	}
@@ -147,10 +149,13 @@ func TestSweepOrphansSparesTheWorkersOwnCgroupAndStillKillsAVMOrphan(t *testing.
 	// Half 2 (the absence): the worker's own cgroup was left strictly alone. Asserted
 	// AFTER half 1 and BEFORE any bookkeeping check, so a regression reports the
 	// self-kill itself rather than a count that merely implies it.
+	if slices.Contains(signalled(), workerPid) {
+		t.Fatalf("SweepOrphans SIGKILLed the stand-in worker process (pid %d) — it swept microvm-worker.service's own cgroup, which systemd nests under Slice=microvm-vms.slice (final review H1)", workerPid)
+	}
 	select {
 	case <-workerReaped:
-		t.Fatalf("SweepOrphans SIGKILLed the stand-in worker process (pid %d) — it swept microvm-worker.service's own cgroup, which systemd nests under Slice=microvm-vms.slice (final review H1)", workerPid)
-	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("the stand-in worker process (pid %d) exited during the sweep", workerPid)
+	default:
 	}
 	if _, err := os.Stat(filepath.Join(root, "microvm-worker.service")); err != nil {
 		t.Fatalf("microvm-worker.service's cgroup directory was removed or damaged: %v", err)
@@ -174,6 +179,7 @@ func TestSweepOrphansSkipsEveryDirectoryTheKernelPutsInTheSliceItselfDidNotName(
 	// Isolated (true) so that if any of these names were wrongly accepted, guard 3 would
 	// NOT quietly cover for it: only the name filter stands between this pid and SIGKILL.
 	pid, reaped := startSleeper(t, true)
+	signalled := recordSweepKills(t)
 	root := fakeSlice(t, map[string][]string{
 		"microvm-worker.service": {strconv.Itoa(pid)},
 		"some-other.service":     {strconv.Itoa(pid)},
@@ -194,10 +200,13 @@ func TestSweepOrphansSkipsEveryDirectoryTheKernelPutsInTheSliceItselfDidNotName(
 	if len(res.Skipped) != 7 {
 		t.Fatalf("Skipped = %v, want all 7 reported", res.Skipped)
 	}
+	if got := signalled(); len(got) != 0 {
+		t.Fatalf("pids %v listed only in directories the pool never named were SIGKILLed", got)
+	}
 	select {
 	case <-reaped:
-		t.Fatal("a pid listed only in directories the pool never named was SIGKILLed")
-	case <-time.After(500 * time.Millisecond):
+		t.Fatal("a pid listed only in directories the pool never named exited during the sweep")
+	default:
 	}
 	entries, _ := os.ReadDir(root)
 	if len(entries) != 7 {
@@ -354,13 +363,9 @@ func TestSweepOrphansActuallyKillsALiveProcess(t *testing.T) {
 		t.Fatalf("Swept = %d, want 1", res.Swept)
 	}
 
-	select {
-	case <-waitDone:
-		// Good: the kernel actually reaped the process, i.e. SweepOrphans really
-		// signalled it — not merely removed a cgroup directory around it.
-	case <-time.After(testWaitBound):
-		t.Fatal("real child process was still running well after SweepOrphans returned — the kill was not actually delivered")
-	}
+	// The kernel reaps the process only if SweepOrphans really signalled it — not merely
+	// removed a cgroup directory around it; otherwise this receive hangs.
+	<-waitDone
 }
 
 // TestSweepOrphansSummaryTellsAKilledVMFromAnEmptyDirectory pins the startup log line's
@@ -388,11 +393,7 @@ func TestSweepOrphansSummaryTellsAKilledVMFromAnEmptyDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SweepOrphans: %v", err)
 	}
-	select {
-	case <-liveReaped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the live process in vm-12 survived the sweep")
-	}
+	<-liveReaped // hangs if the live process in vm-12 survived the sweep
 	if res.Swept != 3 || res.Killed != 1 {
 		t.Fatalf("Swept = %d, Killed = %d; want 3 swept, 1 of them holding a live process", res.Swept, res.Killed)
 	}
@@ -544,6 +545,24 @@ func withSweepExitWait(t *testing.T, d time.Duration) {
 }
 
 // withSweepKill substitutes how the sweep signals a pid, for one test.
+// recordSweepKills wraps sweepKill to record each pid the sweep signals, and returns them.
+func recordSweepKills(t *testing.T) func() []int {
+	t.Helper()
+	var mu sync.Mutex
+	var pids []int
+	withSweepKill(t, func(p int) error {
+		mu.Lock()
+		pids = append(pids, p)
+		mu.Unlock()
+		return killPidIgnoringAbsent(p)
+	})
+	return func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(pids)
+	}
+}
+
 func withSweepKill(t *testing.T, kill func(int) error) {
 	t.Helper()
 	prev := sweepKill
@@ -561,6 +580,7 @@ func TestSweepOrphansWaitsForAKilledProcessThatIsSlowToExit(t *testing.T) {
 	pid, reaped := startSleeper(t, true)
 	withSweepKill(t, func(p int) error {
 		go func() {
+			// timing: a VMM's teardown after SIGKILL takes real time, past the old 200 ms the sweep gave it
 			time.Sleep(300 * time.Millisecond)
 			_ = killPidIgnoringAbsent(p)
 		}()
@@ -595,7 +615,7 @@ func TestSweepOrphansWaitsForAKilledProcessThatIsSlowToExit(t *testing.T) {
 func TestSweepOrphansReportsACgroupWhoseProcessOutlivesTheWaitAsStuck(t *testing.T) {
 	pid, reaped := startSleeper(t, true)
 	withSweepKill(t, func(int) error { return nil })
-	withSweepExitWait(t, 100*time.Millisecond)
+	withSweepExitWait(t, 100*time.Millisecond) // timing: the process never exits, whatever the wait's length
 	root := fakeSlice(t, map[string][]string{
 		"vm-13": {strconv.Itoa(pid)},
 		"vm-14": {}, // already empty: still swept, so one stuck cgroup does not stop the rest

@@ -207,7 +207,7 @@ type pool struct {
 	// mounted guests at once, so ExecPhased consults this instead of Config.VMM.
 	serialize bool
 
-	mu   sync.Mutex
+	mu   notifyMutex
 	runs map[string]*runPool
 	// released holds each workspace_key a Release named, with when, so an Exec for it is
 	// refused (RefuseReleased). Entries expire after WorkspaceIdle (release.go): by then
@@ -218,11 +218,8 @@ type pool struct {
 	// every Exec, takes no lock when none is (dropRunLocked keeps it).
 	pendingReleases atomic.Int64
 	closed          bool
-	// closeSyncBound is Close's one bound on syncing the leases it detaches
-	// (LeaseCloseSyncTimeout); a field so a test need not wait it out.
-	closeSyncBound time.Duration
 	// syncCtx is the parent of every lease-end sync, the sweep's queued batches included.
-	// Close cancels it once closeSyncBound has passed since it began, so a batch still queued
+	// Close cancels it once LeaseCloseSyncTimeout has passed since it began, so a batch still queued
 	// when Close starts shares Close's bound instead of adding a LeaseEndSyncTimeout after it
 	// (PR #814 follow-up review).
 	syncCtx    context.Context
@@ -295,8 +292,7 @@ func New(cfg Config, lc Launcher, clk Clock) (Pool, error) {
 	if err := markLeaseBoot(cfg.WorkspaceRoot, cfg.LeaseEnabled); err != nil {
 		return nil, err
 	}
-	p := &pool{cfg: cfg, lc: lc, clk: clk, serialize: lc.SerializesExecsPerRun(), runs: map[string]*runPool{}, released: map[string]time.Time{}, counters: newCounters(),
-		closeSyncBound: LeaseCloseSyncTimeout}
+	p := &pool{cfg: cfg, lc: lc, clk: clk, serialize: lc.SerializesExecsPerRun(), runs: map[string]*runPool{}, released: map[string]time.Time{}, counters: newCounters()}
 	p.syncCtx, p.syncCancel = context.WithCancel(context.Background())
 	// nil unless DeferReapWorkers > 0, and nil is the whole "off" implementation: destroy
 	// below checks it, and reaper's methods are nil-safe.
@@ -1013,7 +1009,7 @@ func (p *pool) Stats() Stats {
 	s.CommittedBytes = p.committedLocked()
 	s.LeaseCommittedBytes = p.leaseCommittedLocked()
 	s.StandbyCommittedBytes = p.standbyCommittedLocked()
-	p.mu.Unlock()
+	p.mu.unlockQuiet()
 	p.counters.snapshot(&s)
 	// Read off the reaper rather than the counters: it owns the number, and a nil reaper
 	// (deferral off) reports 0 without a branch here.
@@ -1039,7 +1035,7 @@ func (p *pool) Close() error {
 	}
 	p.closed = true
 	// One bound for every sync Close and the already queued sweep batches still have to do.
-	boundTimer := time.AfterFunc(p.closeSyncBound, p.syncCancel)
+	boundTimer := p.clk.AfterFunc(LeaseCloseSyncTimeout, p.syncCancel)
 	defer boundTimer.Stop()
 	defer p.syncCancel()
 	if p.ticker != nil {
@@ -1096,7 +1092,7 @@ func (p *pool) Close() error {
 	}
 	// The detached leases: synced concurrently under one bound (LeaseCloseSyncTimeout,
 	// below the units' TimeoutStopSec), then destroyed, each gate released after its VM.
-	waitSyncs := p.syncLeaseVictimsWithin(leases, p.closeSyncBound)
+	waitSyncs := p.syncLeaseVictimsWithin(leases, LeaseCloseSyncTimeout)
 	for _, v := range leases {
 		if err := p.destroyLeaseVM(v.key, v.vm); err != nil && firstErr == nil {
 			firstErr = err

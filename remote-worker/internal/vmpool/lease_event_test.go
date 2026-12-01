@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -100,7 +101,7 @@ func execAsync(p *pool, key string, e Exec) <-chan error {
 // timerArmed reports whether clk has a live timer due exactly at at.
 func timerArmed(clk *fakeClock, at time.Time) bool {
 	clk.mu.Lock()
-	defer clk.mu.Unlock()
+	defer clk.mu.unlockQuiet()
 	for _, tm := range clk.timers {
 		if !tm.stopped && tm.at.Equal(at) {
 			return true
@@ -109,9 +110,24 @@ func timerArmed(clk *fakeClock, at time.Time) bool {
 	return false
 }
 
+// execTimerArmed is timerArmed for an Exec's host timer alone: the lease ticker can fall
+// due at the same instant.
+func execTimerArmed(clk *fakeClock, at time.Time) bool {
+	clk.mu.Lock()
+	defer clk.mu.unlockQuiet()
+	for _, tm := range clk.timers {
+		if !tm.stopped && tm.at.Equal(at) && strings.HasPrefix(funcName(tm.f), "github.com/rossoctl/moca/remote-worker/internal/vmpool.(*pool).ExecPhased.") {
+			return true
+		}
+	}
+	return false
+}
+
+func funcName(f func()) string { return runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name() }
+
 func pinnedCount(p *pool, key string) int {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.mu.unlockQuiet()
 	if rp := p.runs[key]; rp != nil {
 		return rp.pinned
 	}
@@ -123,16 +139,37 @@ func pinnedCount(p *pool, key string) int {
 // one counted here is already queued on the channels it waits for, so it gets the gate
 // before any waiter that queues after it.
 func parkedIn(fn string) int {
+	return countGoroutines(func(header, frames string) bool {
+		top, _, _ := strings.Cut(frames, "\n")
+		return (strings.Contains(header, "[select") || strings.Contains(header, "[chan send")) &&
+			strings.Contains(top, "."+fn+"(")
+	})
+}
+
+// waitingIn counts the goroutines blocked in a sync.WaitGroup.Wait that fn called.
+func waitingIn(fn string) int {
+	return countGoroutines(func(header, frames string) bool {
+		return strings.Contains(header, "[sync.WaitGroup.Wait") && strings.Contains(frames, "."+fn+"(")
+	})
+}
+
+// blockedIn counts the goroutines blocked, on anything, with fn on their stack.
+func blockedIn(fn string) int {
+	return countGoroutines(func(header, frames string) bool {
+		return !strings.Contains(header, "[running") && !strings.Contains(header, "[runnable") &&
+			strings.Contains(frames, "."+fn+"(")
+	})
+}
+
+// countGoroutines counts the goroutines whose stack header and frames match.
+func countGoroutines(match func(header, frames string) bool) int {
 	buf := make([]byte, 1<<20)
 	for n := runtime.Stack(buf, true); n == len(buf); n = runtime.Stack(buf, true) {
 		buf = make([]byte, 2*len(buf))
 	}
 	count := 0
 	for _, g := range strings.Split(string(buf), "\n\n") {
-		header, frames, _ := strings.Cut(g, "\n")
-		top, _, _ := strings.Cut(frames, "\n")
-		if (strings.Contains(header, "[select") || strings.Contains(header, "[chan send")) &&
-			strings.Contains(top, "."+fn+"(") {
+		if header, frames, _ := strings.Cut(g, "\n"); match(header, frames) {
 			count++
 		}
 	}
@@ -179,9 +216,9 @@ func TestEveryEndReasonLeavesOnePendingEvent(t *testing.T) {
 			end: func(t *testing.T, e env) (*pool, *leaseLauncher) {
 				entered, _ := blockRuns(e.lc)
 				errc := execAsync(e.p, "k", Exec{Command: secretCommand, TimeoutS: MaxExecTimeoutS, Mode: ModeLease, ModeEpoch: 1})
-				recvWithin(t, entered, "the long Exec's Run")
+				<-entered
 				e.clk.Advance(2*time.Minute + 5*time.Second)
-				if err := recvWithin(t, errc, "the cut Exec"); !errors.Is(err, ErrLeaseEnded) {
+				if err := <-errc; !errors.Is(err, ErrLeaseEnded) {
 					t.Fatalf("err = %v, want ErrLeaseEnded", err)
 				}
 				return e.p, e.lc
@@ -397,11 +434,12 @@ func TestDowngradeToPerExecWaitsForTheInFlightExec(t *testing.T) {
 	mustSetMode(t, p, "k", ModeLease, 1)
 	entered, release := blockRuns(lc)
 	errc := execAsync(p, "k", leaseExec("work", 1))
-	recvWithin(t, entered, "the Exec's Run")
+	<-entered
 
 	setc := make(chan error, 1)
+	parked := parkedIn("(*pool).waitLeaseGate")
 	go func() { setc <- setModeErr(p, "k", ModePerExec, 2) }()
-	time.Sleep(50 * time.Millisecond) // SetMode must be waiting for the Exec
+	waitParked(t, "(*pool).waitLeaseGate", parked+1, setc, errc) // SetMode must be waiting for the Exec
 	select {
 	case err := <-setc:
 		t.Fatalf("SetMode returned (%v) while the Exec was in flight", err)
@@ -409,10 +447,10 @@ func TestDowngradeToPerExecWaitsForTheInFlightExec(t *testing.T) {
 	}
 	leaseAlive(t, p, "during the in-flight Exec")
 	close(release)
-	if err := recvWithin(t, errc, "the in-flight Exec"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("the in-flight Exec: %v, want its own clean result", err)
 	}
-	if err := recvWithin(t, setc, "SetMode"); err != nil {
+	if err := <-setc; err != nil {
 		t.Fatalf("SetMode: %v", err)
 	}
 	leaseEnded(t, p, lc, LeaseEndModeChange)
@@ -436,7 +474,7 @@ func TestEndingALeaseIsBoundedByTheGraceLimit(t *testing.T) {
 			mustSetMode(t, p, "k", ModeLease, 1)
 			entered, _ := blockRuns(lc)
 			errc := execAsync(p, "k", Exec{Command: "long", TimeoutS: MaxExecTimeoutS, Mode: ModeLease, ModeEpoch: 1})
-			recvWithin(t, entered, "the Exec's Run")
+			<-entered
 			endc := make(chan error, 1)
 			deadline := clk.Now().Add(p.cfg.LeaseGraceLimit)
 			go func() { endc <- tc.end(p) }()
@@ -449,12 +487,12 @@ func TestEndingALeaseIsBoundedByTheGraceLimit(t *testing.T) {
 			default:
 			}
 			clk.Advance(time.Second)
-			err := recvWithin(t, errc, "the cut Exec")
+			err := <-errc
 			var le *LeaseEndedError
 			if !errors.As(err, &le) || le.Reason != tc.reason {
 				t.Fatalf("err = %v, want lease_ended(%s)", err, tc.reason)
 			}
-			if err := recvWithin(t, endc, "the end call"); err != nil {
+			if err := <-endc; err != nil {
 				t.Fatalf("end call: %v", err)
 			}
 			leaseEnded(t, p, lc, tc.reason)
@@ -472,7 +510,7 @@ func TestEndLeaseAfterTheCutEndsOnlyThatLease(t *testing.T) {
 	entered, release := blockRuns(lc)
 	long := Exec{Command: "long", TimeoutS: MaxExecTimeoutS, Mode: ModeLease, ModeEpoch: 1}
 	errA := execAsync(p, "k", long)
-	recvWithin(t, entered, "Exec a's Run")
+	<-entered
 	first := vmID(leaseAlive(t, p, "during Exec a").vm)
 	errB := execAsync(p, "k", long)
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2) // b waits on the gate
@@ -484,13 +522,13 @@ func TestEndLeaseAfterTheCutEndsOnlyThatLease(t *testing.T) {
 	clk.Advance(p.cfg.LeaseGraceLimit)
 
 	var le *LeaseEndedError
-	if err := recvWithin(t, errA, "the cut Exec a"); !errors.As(err, &le) || le.Reason != LeaseEndReset {
+	if err := <-errA; !errors.As(err, &le) || le.Reason != LeaseEndReset {
 		t.Fatalf("Exec a: %v, want lease_ended(reset)", err)
 	}
-	if err := recvWithin(t, endc, "EndLease at the grace limit"); err != nil {
+	if err := <-endc; err != nil {
 		t.Fatalf("EndLease: %v", err)
 	}
-	recvWithin(t, entered, "Exec b's Run, in a fresh lease")
+	<-entered
 	second := leaseAlive(t, p, "while Exec b runs")
 	if vmID(second.vm) == first || !second.running {
 		t.Fatalf("live lease = %s (running %v), want b's fresh lease, not %s", vmID(second.vm), second.running, first)
@@ -503,7 +541,7 @@ func TestEndLeaseAfterTheCutEndsOnlyThatLease(t *testing.T) {
 	}
 
 	close(release)
-	if err := recvWithin(t, errB, "Exec b"); err != nil {
+	if err := <-errB; err != nil {
 		t.Fatalf("Exec b: %v", err)
 	}
 	if l := leaseAlive(t, p, "after Exec b"); l != second {
@@ -522,7 +560,7 @@ func TestDowngradeRefusesALeaseExecQueuedBehindIt(t *testing.T) {
 	mustSetMode(t, p, "k", ModeLease, 1)
 	entered, release := blockRuns(lc)
 	errA := execAsync(p, "k", leaseExec("a", 1))
-	recvWithin(t, entered, "Exec a's Run")
+	<-entered
 	errB := execAsync(p, "k", leaseExec("b", 1))
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2) // b is past routeExec
 
@@ -531,13 +569,13 @@ func TestDowngradeRefusesALeaseExecQueuedBehindIt(t *testing.T) {
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 3) // SetMode waits on the gate
 	close(release)
 
-	if err := recvWithin(t, errA, "Exec a"); err != nil {
+	if err := <-errA; err != nil {
 		t.Fatalf("Exec a: %v", err)
 	}
-	if err := recvWithin(t, errB, "Exec b"); ReasonOf(err) != RefuseStaleMode {
+	if err := <-errB; ReasonOf(err) != RefuseStaleMode {
 		t.Fatalf("Exec b: %v, want %s", err, RefuseStaleMode)
 	}
-	if err := recvWithin(t, setc, "SetMode"); err != nil {
+	if err := <-setc; err != nil {
 		t.Fatalf("SetMode: %v", err)
 	}
 	leaseEnded(t, p, lc, LeaseEndModeChange)
@@ -718,12 +756,12 @@ func TestStatsCountLeases(t *testing.T) {
 	}
 	entered, release := blockRuns(lc)
 	errc := execAsync(p, "a", leaseExec("two", 1))
-	recvWithin(t, entered, "the Exec's Run")
+	<-entered
 	if st := p.Stats(); st.LeaseVMs != 2 || st.LeaseExecuting != 1 {
 		t.Fatalf("one lease running: VMs %d, executing %d; want 2, 1", st.LeaseVMs, st.LeaseExecuting)
 	}
 	close(release)
-	if err := recvWithin(t, errc, "the Exec"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("Exec: %v", err)
 	}
 	if err := p.EndLease("b", LeaseEndReset); err != nil {
@@ -795,7 +833,7 @@ func TestPendingEndSurvivesWorkspaceRemoval(t *testing.T) {
 			tc.remove(t, p, clk)
 			waitFor(t, `p.runs["k"] == nil`, func() bool {
 				p.mu.Lock()
-				defer p.mu.Unlock()
+				defer p.mu.unlockQuiet()
 				return p.runs["k"] == nil
 			})
 			info := p.LeaseStatus("k")
@@ -850,7 +888,7 @@ func TestLeaseModeSurvivesAnIdleWorkspaceReclaim(t *testing.T) {
 			tc.remove(t, p, clk)
 			waitFor(t, `p.runs["k"] == nil`, func() bool {
 				p.mu.Lock()
-				defer p.mu.Unlock()
+				defer p.mu.unlockQuiet()
 				return p.runs["k"] == nil
 			})
 
@@ -899,7 +937,7 @@ func TestQueuedExecOnACutLeaseNeverRuns(t *testing.T) {
 	release()
 
 	var le *LeaseEndedError
-	if err := recvWithin(t, errc, "the queued Exec"); !errors.As(err, &le) || le.Reason != LeaseEndReset {
+	if err := <-errc; !errors.As(err, &le) || le.Reason != LeaseEndReset {
 		t.Fatalf("queued Exec: %v, want lease_ended(reset)", err)
 	}
 	if n := lc.count("run "); n != 1 {
@@ -924,7 +962,7 @@ func TestPerExecOnACutLeaseEndsItWithTheCutsReason(t *testing.T) {
 	errc := execAsync(p, "k", Exec{Command: "per-exec", TimeoutS: 30})
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 1) // endFirst waits on the gate
 	release()
-	if err := recvWithin(t, errc, "the per-Exec Exec"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("per-Exec Exec: %v", err)
 	}
 	if s := loadLeaseState(p.cfg.WorkspaceRoot, "k"); s.Pending == nil || s.Pending.Reason != LeaseEndReset {
@@ -952,7 +990,7 @@ func TestCutDuringLeaseStartNeverRuns(t *testing.T) {
 		return nil
 	})
 	errc := execAsync(p, "k", Exec{Command: "first", TimeoutS: MaxExecTimeoutS, Mode: ModeLease, ModeEpoch: 1})
-	recvWithin(t, inResume, "the lease start's Resume")
+	<-inResume
 
 	setc := make(chan error, 1)
 	deadline := clk.Now().Add(p.cfg.LeaseGraceLimit)
@@ -963,10 +1001,10 @@ func TestCutDuringLeaseStartNeverRuns(t *testing.T) {
 	close(resume)
 
 	var le *LeaseEndedError
-	if err := recvWithin(t, errc, "the starting Exec"); !errors.As(err, &le) || le.Reason != LeaseEndModeChange {
+	if err := <-errc; !errors.As(err, &le) || le.Reason != LeaseEndModeChange {
 		t.Fatalf("starting Exec: %v, want lease_ended(mode_change)", err)
 	}
-	if err := recvWithin(t, setc, "SetMode"); err != nil {
+	if err := <-setc; err != nil {
 		t.Fatalf("SetMode: %v", err)
 	}
 	if n := lc.count("run "); n != 0 {
@@ -977,7 +1015,7 @@ func TestCutDuringLeaseStartNeverRuns(t *testing.T) {
 
 func leaseCut(p *pool, l *vmLease) LeaseEndReason {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.mu.unlockQuiet()
 	return l.cut
 }
 
@@ -1063,7 +1101,7 @@ func TestSameEpochDowngradeWhileQueued(t *testing.T) {
 		l2 := Exec{Command: "l2", TimeoutS: 30, Mode: ModeLeaseProcesses, ModeEpoch: 3}
 		entered, release := blockRuns(lc)
 		first := execAsync(p, "k", l2)
-		recvWithin(t, entered, "the first Exec's Run")
+		<-entered
 		queued := execAsync(p, "k", l2)
 		waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2) // routed at lease+processes, on the gate
 		mustSetMode(t, p, "k", ModeLease, 3)
@@ -1072,7 +1110,7 @@ func TestSameEpochDowngradeWhileQueued(t *testing.T) {
 		}
 		close(release)
 		for _, errc := range []<-chan error{first, queued} {
-			if err := recvWithin(t, errc, "an Exec"); err != nil {
+			if err := <-errc; err != nil {
 				t.Fatalf("Exec: %v", err)
 			}
 		}
@@ -1089,7 +1127,7 @@ func TestSameEpochDowngradeWhileQueued(t *testing.T) {
 		e := Exec{Command: "lease", TimeoutS: 30, Mode: ModeLease, ModeEpoch: 3}
 		entered, release := blockRuns(lc)
 		first := execAsync(p, "k", e)
-		recvWithin(t, entered, "the first Exec's Run")
+		<-entered
 		queued := execAsync(p, "k", e)
 		waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2)
 		setMode := make(chan error, 1)
@@ -1097,7 +1135,7 @@ func TestSameEpochDowngradeWhileQueued(t *testing.T) {
 		waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 3)
 		close(release)
 		for _, errc := range []<-chan error{first, queued, setMode} {
-			if err := recvWithin(t, errc, "an Exec or the SetMode"); err != nil {
+			if err := <-errc; err != nil {
 				t.Fatalf("%v", err)
 			}
 		}

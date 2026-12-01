@@ -38,7 +38,7 @@ func TestFakeClockFiresDueTimersEarliestFirst(t *testing.T) {
 func TestFakeClockStoppedTimerDoesNotFire(t *testing.T) {
 	c := newFakeClock()
 	fired := false
-	tm := c.AfterFunc(time.Millisecond, func() { fired = true })
+	tm := c.AfterFunc(time.Millisecond, func() { fired = true }) // timing: a fakeClock timer; no real time passes
 	if !tm.Stop() {
 		t.Fatal("Stop() on a live timer returned false")
 	}
@@ -59,7 +59,7 @@ func TestFakeClockReArmingTickerTerminates(t *testing.T) {
 	ticks := 0
 	var arm func()
 	arm = func() {
-		c.AfterFunc(10*time.Millisecond, func() {
+		c.AfterFunc(10*time.Millisecond, func() { // timing: a fakeClock timer; no real time passes
 			ticks++
 			arm()
 		})

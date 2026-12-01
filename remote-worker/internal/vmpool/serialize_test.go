@@ -8,6 +8,10 @@ import (
 	"time"
 )
 
+// gateWaiter is the function an Exec parks in while it waits on its run's execGate: the
+// gate's select is ExecPhased's only one.
+const gateWaiter = "(*pool).ExecPhased"
+
 // testSerializingPool is testPool's helper, but with SerializesExecsPerRun set to
 // true BEFORE New is called. Pool.serialize is read once at construction (see
 // pool.go's New), matching the real launchers — a real Firecracker launcher's
@@ -49,29 +53,23 @@ func TestExecSerializesRunsPerKeyWhenLauncherRequiresIt(t *testing.T) {
 	// Wait for the first Exec to actually enter Run before starting the second —
 	// otherwise a race in launch order could make this test pass for the wrong
 	// reason.
-	select {
-	case n := <-entered:
-		if n != 1 {
-			t.Fatalf("first entrant saw inFlight=%d, want 1", n)
-		}
-	case <-time.After(testWaitBound):
-		t.Fatal("first Exec never entered Run")
+	if n := <-entered; n != 1 {
+		t.Fatalf("first entrant saw inFlight=%d, want 1", n)
 	}
 
+	parked := parkedIn(gateWaiter)
 	go func() {
 		_, _ = p.Exec(context.Background(), "run-a", Exec{ReqID: 2, Command: "two", TimeoutS: 5}, discardingSink{})
 		done <- struct{}{}
 	}()
 
 	// The second Exec targets the SAME key, so it must block on execGate rather
-	// than entering Run while the first still holds it. A bounded wait, not a
-	// bare sleep, matches the convention in guestconn_test.go for this kind of
-	// negative assertion.
+	// than entering Run while the first still holds it.
+	waitParked(t, gateWaiter, parked+1, entered, done)
 	select {
 	case n := <-entered:
 		t.Fatalf("second Exec for the same key entered Run (inFlight=%d) while the first was still running", n)
-	case <-time.After(200 * time.Millisecond):
-		// Expected: the gate is held.
+	default:
 	}
 
 	// Release the first; the second must now proceed through Run alone (never
@@ -79,13 +77,8 @@ func TestExecSerializesRunsPerKeyWhenLauncherRequiresIt(t *testing.T) {
 	// released here).
 	release <- struct{}{}
 	<-done
-	select {
-	case n := <-entered:
-		if n != 1 {
-			t.Fatalf("second entrant saw inFlight=%d, want 1 — it overlapped another Run for the same key", n)
-		}
-	case <-time.After(testWaitBound):
-		t.Fatal("second Exec for the same key never entered Run after the first was released")
+	if n := <-entered; n != 1 {
+		t.Fatalf("second entrant saw inFlight=%d, want 1 — it overlapped another Run for the same key", n)
 	}
 	release <- struct{}{}
 	<-done
@@ -105,63 +98,54 @@ func TestExecSerializesRunsPerKeyWhenLauncherRequiresIt(t *testing.T) {
 // ErrAborted and a TimeoutS expiry must report ErrTimeout, from the same select.
 func TestAnExecWaitingOnTheRunGateCanStillBeCancelled(t *testing.T) {
 	// holdFirstExec starts an Exec that occupies the gate and stays inside Run, and
-	// returns a release for it. Every subtest needs the same setup: a wedged guest is
-	// the only situation in which the gate is held long enough to matter.
-	holdFirstExec := func(t *testing.T, p Pool, lc *fakeLauncher) (release func()) {
+	// returns a release for it and the channel each later Run's entry is sent on. Every
+	// subtest needs the same setup: a wedged guest is the only situation in which the gate
+	// is held long enough to matter.
+	holdFirstExec := func(t *testing.T, p Pool, lc *fakeLauncher) (release func(), entered <-chan struct{}) {
 		t.Helper()
 		// Buffered and sent to, not closed: if the gate ever lets the second Exec
 		// through — which is exactly what a regression here would do once the first is
 		// released — a second entrant must report that, not panic on a closed channel.
-		entered := make(chan struct{}, 4)
+		entrants := make(chan struct{}, 4)
 		gate := make(chan struct{})
 		lc.setRunFn(func(_ *fakeVM, c Command, _ Sink) (Result, error) {
-			entered <- struct{}{}
+			entrants <- struct{}{}
 			<-gate
 			return Result{ExitCode: 0}, nil
 		})
 		go func() {
 			_, _ = p.Exec(context.Background(), "run-a", Exec{ReqID: 1, Command: "wedged", TimeoutS: 300}, discardingSink{})
 		}()
-		select {
-		case <-entered:
-		case <-time.After(testWaitBound):
-			t.Fatal("the first Exec never entered Run")
-		}
-		return func() { close(gate) }
+		<-entrants
+		return func() { close(gate) }, entrants
 	}
 
-	// waitingOnTheGate asserts the second Exec is parked on the gate rather than in Run,
-	// the same bounded negative check the serialization test uses.
-	waitingOnTheGate := func(t *testing.T, done <-chan error) {
+	// waitingOnTheGate waits for the second Exec, started by start, to park on the gate. past
+	// are as waitGoroutines takes them.
+	waitingOnTheGate := func(t *testing.T, start func(), past ...any) {
 		t.Helper()
-		select {
-		case err := <-done:
-			t.Fatalf("the second Exec returned %v instead of waiting on the gate", err)
-		case <-time.After(200 * time.Millisecond):
-		}
+		parked := parkedIn(gateWaiter)
+		start()
+		waitParked(t, gateWaiter, parked+1, past...)
 	}
 
 	t.Run("abort", func(t *testing.T) {
 		p, lc, _ := testSerializingPool(t)
-		release := holdFirstExec(t, p, lc)
+		release, entered := holdFirstExec(t, p, lc)
 		defer release()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
-		go func() {
-			_, err := p.Exec(ctx, "run-a", Exec{ReqID: 2, Command: "queued", TimeoutS: 300}, discardingSink{})
-			done <- err
-		}()
-		waitingOnTheGate(t, done)
+		waitingOnTheGate(t, func() {
+			go func() {
+				_, err := p.Exec(ctx, "run-a", Exec{ReqID: 2, Command: "queued", TimeoutS: 300}, discardingSink{})
+				done <- err
+			}()
+		}, entered, done)
 
 		cancel()
-		select {
-		case err := <-done:
-			if !errors.Is(err, ErrAborted) {
-				t.Fatalf("err = %v, want ErrAborted", err)
-			}
-		case <-time.After(testWaitBound):
-			t.Fatal("a cancelled Exec never unwound from the gate — it is still queued behind a guest that will not answer")
+		if err := <-done; !errors.Is(err, ErrAborted) {
+			t.Fatalf("err = %v, want ErrAborted", err)
 		}
 		// Its VM and its budget charge are released, not held until the wedged guest
 		// finishes: the first Exec's VM is the only one that may still be alive.
@@ -171,15 +155,16 @@ func TestAnExecWaitingOnTheRunGateCanStillBeCancelled(t *testing.T) {
 
 	t.Run("timeout", func(t *testing.T) {
 		p, lc, clk := testSerializingPool(t)
-		release := holdFirstExec(t, p, lc)
+		release, entered := holdFirstExec(t, p, lc)
 		defer release()
 
 		done := make(chan error, 1)
-		go func() {
-			_, err := p.Exec(context.Background(), "run-a", Exec{ReqID: 2, Command: "queued", TimeoutS: 5}, discardingSink{})
-			done <- err
-		}()
-		waitingOnTheGate(t, done)
+		waitingOnTheGate(t, func() {
+			go func() {
+				_, err := p.Exec(context.Background(), "run-a", Exec{ReqID: 2, Command: "queued", TimeoutS: 5}, discardingSink{})
+				done <- err
+			}()
+		}, entered, done)
 
 		// Advance EXACTLY to the deadline, not past it: fakeClock.Advance fires every
 		// timer due at-or-before its target, including ones armed by callbacks while
@@ -188,16 +173,11 @@ func TestAnExecWaitingOnTheRunGateCanStillBeCancelled(t *testing.T) {
 		// its chained second slot) mid-loop — minting standbys the liveCount assertion
 		// below then reads as a leak. Same convention as pool_test.go's timeout tests.
 		clk.Advance(5 * time.Second)
-		select {
-		case err := <-done:
-			// Not ErrAborted: the timer cancels runCtx, so classify must report the
-			// timeout it is, or the worker emits a terminal signal frame where the wire
-			// contract wants ExecError{"timeout:<n>"}.
-			if !errors.Is(err, ErrTimeout) {
-				t.Fatalf("err = %v, want ErrTimeout", err)
-			}
-		case <-time.After(testWaitBound):
-			t.Fatal("a timed-out Exec never unwound from the gate")
+		// Not ErrAborted: the timer cancels runCtx, so classify must report the
+		// timeout it is, or the worker emits a terminal signal frame where the wire
+		// contract wants ExecError{"timeout:<n>"}.
+		if err := <-done; !errors.Is(err, ErrTimeout) {
+			t.Fatalf("err = %v, want ErrTimeout", err)
 		}
 		waitForValue(t, `lc.liveCount()`, func() int { return lc.liveCount() }, 1)
 		waitForValue(t, `p.Stats().InFlight`, func() int { return p.Stats().InFlight }, 1)
@@ -230,14 +210,9 @@ func TestExecDoesNotSerializeAcrossDifferentKeys(t *testing.T) {
 
 	// Both must enter Run without either being released first — if the gate were
 	// global rather than per-run, the second would block here until the first's
-	// release, and this loop would time out.
-	for i := 0; i < 2; i++ {
-		select {
-		case <-entered:
-		case <-time.After(testWaitBound):
-			t.Fatalf("only %d of 2 different-key Execs entered Run concurrently", i)
-		}
-	}
+	// release, and the test would hang.
+	<-entered
+	<-entered
 
 	close(release)
 	<-done

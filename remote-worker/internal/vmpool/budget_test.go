@@ -216,8 +216,6 @@ func TestAColdAcquireIsChargedOnceNotTwice(t *testing.T) {
 	case <-restoring:
 	case err := <-second:
 		t.Fatalf("the second cold acquire never reached Restore: %v — a two-VM budget must admit two concurrent cold acquires", err)
-	case <-time.After(testWaitBound):
-		t.Fatal("the second cold acquire neither reached Restore nor returned")
 	}
 	if got := p.Stats().CommittedBytes; got != 2*perVM {
 		t.Fatalf("CommittedBytes = %d with two cold acquires in flight, want %d", got, 2*perVM)

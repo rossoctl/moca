@@ -524,7 +524,7 @@ func TestProcessKindRefusedOnASameEpochDowngradeWithALiveLease(t *testing.T) {
 	mustSetMode(t, p, "k", ModeLeaseProcesses, 1)
 	entered, release := blockRuns(lc)
 	first := execAsync(p, "k", level2Exec("one", 1))
-	recvWithin(t, entered, "the first Exec's Run")
+	<-entered
 	vm := vmID(leaseAlive(t, p, "during the first Exec").vm)
 	setMode := make(chan error, 1)
 	go func() { setMode <- setModeErr(p, "k", ModePerExec, 1) }() // stored at once, then waits for the gate
@@ -546,7 +546,7 @@ func TestProcessKindRefusedOnASameEpochDowngradeWithALiveLease(t *testing.T) {
 
 	close(release)
 	for _, errc := range []<-chan error{first, setMode} {
-		if err := recvWithin(t, errc, "the first Exec or the SetMode"); err != nil {
+		if err := <-errc; err != nil {
 			t.Fatalf("%v", err)
 		}
 	}
@@ -617,27 +617,29 @@ func TestProcessKindFloorCountsFromRun(t *testing.T) {
 		}
 	})
 	long := execAsync(p, "k", Exec{Command: "long", TimeoutS: 600, Mode: ModeLeaseProcesses, ModeEpoch: 1})
-	recvWithin(t, entered, "the long Exec's Run")
+	<-entered
 	stop := execAsync(p, "k", processExec(ExecKindProcessStop, ProcessArgs{Name: "web"}, 1))
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2)
 	clk.Advance(25 * time.Second) // the stop's 30 s budget is nearly spent at the gate
 	close(release)
-	if err := recvWithin(t, long, "the long Exec"); err != nil {
+	if err := <-long; err != nil {
 		t.Fatalf("the long Exec: %v", err)
 	}
-	if c := recvWithin(t, entered, "the stop's Run"); c.TimeoutS < ProcessKindMinTimeoutS {
+	c := <-entered
+	if c.TimeoutS < ProcessKindMinTimeoutS {
 		t.Fatalf("the stop's guest timeout_s = %d after 25 s at the gate, want at least %d from Run", c.TimeoutS, ProcessKindMinTimeoutS)
 	}
 	// The guest takes ~20 s (TERM, the 10 s grace, cgroup.kill, the teardown bound): past the
-	// budget's end plus the slack (13 s from Run), well inside the floor.
+	// budget's end plus the slack (13 s from Run), well inside the floor. A host timer that
+	// fired would have cancelled the Run's context inside Advance.
 	clk.Advance(20 * time.Second)
 	select {
-	case err := <-stop:
-		t.Fatalf("the stop ended 20 s into its Run: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	case <-c.ctxDone:
+		t.Fatal("the stop's Run was cancelled 20 s in")
+	default:
 	}
 	close(stopDone)
-	if err := recvWithin(t, stop, "the stop"); err != nil {
+	if err := <-stop; err != nil {
 		t.Fatalf("the stop: %v", err)
 	}
 	leaseAlive(t, p, "after a stop that ran past its arrival budget")
@@ -646,7 +648,7 @@ func TestProcessKindFloorCountsFromRun(t *testing.T) {
 	late := execAsync(p, "k", processExec(ExecKindProcessStop, ProcessArgs{Name: "web"}, 1))
 	<-entered2
 	clk.Advance(time.Duration(ProcessKindMinTimeoutS)*time.Second + LeaseTimeoutSlack)
-	if err := recvWithin(t, late, "a stop whose guest never answers"); !errors.Is(err, ErrTimeout) {
+	if err := <-late; !errors.Is(err, ErrTimeout) {
 		t.Fatalf("a stop whose guest never answers: %v, want ErrTimeout", err)
 	}
 }
@@ -1021,19 +1023,22 @@ func TestDowngradeWaitsForInFlightExec(t *testing.T) {
 	inFlight := processExec(ExecKindProcessStart, ProcessArgs{Name: "api"}, 1)
 	inFlight.Command = "long"
 	errc := execAsync(p, "k", inFlight)
-	recvWithin(t, entered, "the in-flight Exec's Run")
+	<-entered
 
 	type setResult struct {
 		stopped []TrackedProcess
 		err     error
 	}
 	setc := make(chan setResult, 1)
+	parked := parkedIn("(*pool).waitLeaseGate")
 	go func() {
 		stopped, err := p.SetMode("k", ModeLease, 2)
 		setc <- setResult{stopped, err}
 	}()
-	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2) // the Exec's pin and the downgrade's
-	time.Sleep(50 * time.Millisecond)
+	waitParked(t, "(*pool).waitLeaseGate", parked+1, setc, errc) // the downgrade waits on the Exec's gate
+	if n := pinnedCount(p, "k"); n != 2 {
+		t.Fatalf(`pinnedCount(p, "k") = %d, want 2: the Exec's pin and the downgrade's`, n)
+	}
 	select {
 	case r := <-setc:
 		t.Fatalf("SetMode returned (%+v) while the Exec was in flight", r)
@@ -1044,10 +1049,10 @@ func TestDowngradeWaitsForInFlightExec(t *testing.T) {
 	}
 
 	close(release)
-	if err := recvWithin(t, errc, "the in-flight Exec"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("the in-flight Exec: %v, want its own clean result", err)
 	}
-	res := recvWithin(t, setc, "SetMode")
+	res := <-setc
 	if res.err != nil {
 		t.Fatalf("SetMode: %v", res.err)
 	}
@@ -1081,7 +1086,7 @@ func TestDowngradeStopsALeaseStartedAtLevel2WhileItWaited(t *testing.T) {
 	})
 	tab.set(running("1", "web", 412, clk.Now()))
 	errc := execAsync(p, "k", processExec(ExecKindProcessStart, ProcessArgs{Name: "web"}, 1))
-	recvWithin(t, inResume, "the lease start's Resume")
+	<-inResume
 
 	type setResult struct {
 		stopped []TrackedProcess
@@ -1094,10 +1099,10 @@ func TestDowngradeStopsALeaseStartedAtLevel2WhileItWaited(t *testing.T) {
 	}()
 	waitForValue(t, `pinnedCount(p, "k")`, func() int { return pinnedCount(p, "k") }, 2)
 	close(resume)
-	if err := recvWithin(t, errc, "the starting Exec"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("the starting Exec: %v", err)
 	}
-	res := recvWithin(t, setc, "SetMode")
+	res := <-setc
 	if res.err != nil || !trackedIDsEqual(res.stopped, "1") {
 		t.Fatalf("SetMode = %+v, %v; want web stopped", res.stopped, res.err)
 	}
@@ -1148,10 +1153,10 @@ func TestDowngradeGraceDoesNotCutAfterAnExecStopped(t *testing.T) {
 	vm := vmID(leaseAlive(t, p, "after the start").vm)
 
 	errA := execAsync(p, "k", Exec{Command: "a", TimeoutS: MaxExecTimeoutS, Mode: ModeLeaseProcesses, ModeEpoch: 1})
-	recvWithin(t, enteredA, "A's Run")
+	<-enteredA
 	parked := parkedIn("(*pool).execLease") // any that another test left parked
 	errB := execAsync(p, "k", Exec{Command: "b", TimeoutS: MaxExecTimeoutS, Mode: ModeLease, ModeEpoch: 2})
-	waitForValue(t, `parkedIn("(*pool).execLease")`, func() int { return parkedIn("(*pool).execLease") }, parked+1) // B queued on the gate
+	waitParked(t, "(*pool).execLease", parked+1, errB) // B queued on the gate
 	type setResult struct {
 		stopped []TrackedProcess
 		err     error
@@ -1165,16 +1170,16 @@ func TestDowngradeGraceDoesNotCutAfterAnExecStopped(t *testing.T) {
 	waitFor(t, `pinnedCount(p, "k") == 3 && timerArmed(clk, deadline)`, func() bool { return pinnedCount(p, "k") == 3 && timerArmed(clk, deadline) })
 
 	close(releaseA)
-	if err := recvWithin(t, errA, "A"); err != nil {
+	if err := <-errA; err != nil {
 		t.Fatalf("A: %v", err)
 	}
-	recvWithin(t, enteredB, "B's Run")
+	<-enteredB
 	if got, want := commandKinds(lc), []ExecKind{ExecKindProcessStart, ExecKindCommand, execKindProcessStopAll, ExecKindCommand}; !slices.Equal(got, want) {
 		t.Fatalf("guest requests = %q, want %q: B did the stop", got, want)
 	}
 
 	clk.Advance(p.cfg.LeaseGraceLimit)
-	res := recvWithin(t, setc, "SetMode at the grace limit")
+	res := <-setc
 	if res.err != nil || len(res.stopped) != 0 {
 		t.Fatalf("SetMode = %+v, %v; want (nil, nil): the stop was B's", res.stopped, res.err)
 	}
@@ -1182,7 +1187,7 @@ func TestDowngradeGraceDoesNotCutAfterAnExecStopped(t *testing.T) {
 		t.Fatalf("lease cut %q at the grace limit, want no cut: nothing was owed", c)
 	}
 	close(releaseB)
-	if err := recvWithin(t, errB, "B"); err != nil {
+	if err := <-errB; err != nil {
 		t.Fatalf("B: %v, want its own clean result", err)
 	}
 	if got := vmID(leaseAlive(t, p, "after B").vm); got != vm {
@@ -1218,7 +1223,7 @@ func TestDowngradeStopIsBoundedByTheGraceLimit(t *testing.T) {
 	tab.set(running("1", "web", 412, clk.Now()))
 	mustExec(t, p, "k", processExec(ExecKindProcessStart, ProcessArgs{Name: "web"}, 1))
 	errc := execAsync(p, "k", Exec{Command: "long", TimeoutS: MaxExecTimeoutS, Mode: ModeLeaseProcesses, ModeEpoch: 1})
-	recvWithin(t, entered, "the in-flight Exec's Run")
+	<-entered
 
 	type setResult struct {
 		stopped []TrackedProcess
@@ -1234,10 +1239,10 @@ func TestDowngradeStopIsBoundedByTheGraceLimit(t *testing.T) {
 	clk.Advance(p.cfg.LeaseGraceLimit)
 
 	var le *LeaseEndedError
-	if err := recvWithin(t, errc, "the cut Exec"); !errors.As(err, &le) || le.Reason != LeaseEndModeChange {
+	if err := <-errc; !errors.As(err, &le) || le.Reason != LeaseEndModeChange {
 		t.Fatalf("the in-flight Exec: %v, want lease_ended(mode_change)", err)
 	}
-	res := recvWithin(t, setc, "SetMode")
+	res := <-setc
 	if res.err != nil || res.stopped != nil {
 		t.Fatalf("SetMode = %+v, %v; want (nil, nil)", res.stopped, res.err)
 	}
@@ -1476,6 +1481,35 @@ func TestLeaseEndSyncRefreshesTheMirror(t *testing.T) {
 	}
 }
 
+// A lease end's sync that outlasts LeaseEndSyncTimeout is cancelled there, and its log
+// names the timeout.
+func TestLeaseEndSyncEndsAtItsBound(t *testing.T) {
+	logs := captureLog(t)
+	p, lc, clk := processPool(t)
+	level2On(t, p, lc, "k")
+	wedged := make(chan struct{})
+	lc.setSyncFn(func(c Command) (Result, error) {
+		close(wedged)
+		<-c.ctxDone // the guest answers nothing until the bound
+		return Result{}, ErrAborted
+	})
+	ended := make(chan error, 1)
+	go func() { ended <- p.EndLease("k", LeaseEndReset) }()
+	<-wedged
+	clk.Advance(LeaseEndSyncTimeout)
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Fatalf("EndLease: %v", err)
+		}
+	case <-beforeTimeout(t):
+		t.Fatal("EndLease is still waiting on its sync past LeaseEndSyncTimeout")
+	}
+	if l := logs.String(); !strings.Contains(l, "lease end sync") || !strings.Contains(l, context.DeadlineExceeded.Error()) {
+		t.Fatalf("the sync's log does not name its timeout: %s", l)
+	}
+}
+
 // level2On makes key's lease a level-2 one with web running: an end syncs its guest.
 func level2On(t *testing.T, p *pool, lc *leaseLauncher, key string) {
 	t.Helper()
@@ -1512,27 +1546,37 @@ func TestCloseSyncsLeasesConcurrentlyUnderOneBound(t *testing.T) {
 	if LeaseCloseSyncTimeout != 20*time.Second || LeaseCloseSyncTimeout >= LeaseEndSyncTimeout {
 		t.Fatalf("LeaseCloseSyncTimeout = %s, want 20 s, below TimeoutStopSec=30", LeaseCloseSyncTimeout)
 	}
-	p, lc, _ := processPool(t)
+	p, lc, clk := processPool(t)
 	keys := []string{"a", "b", "c", "d"}
 	for _, k := range keys {
 		level2On(t, p, lc, k)
 	}
 	var calls atomic.Int32
+	entered := make(chan struct{}, len(keys))
 	lc.setSyncFn(func(c Command) (Result, error) {
+		entered <- struct{}{}
 		if calls.Add(1) == 1 {
 			<-c.ctxDone // the wedged guest: it answers nothing until the bound
 			return Result{}, ErrAborted
 		}
 		return Result{}, nil
 	})
-	p.closeSyncBound = 300 * time.Millisecond
-	start := time.Now()
-	if err := p.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	// Close arms its bound before it starts a sync. Every sync starts before the bound fires:
+	// one that started after it would follow its VM's destroy.
+	giveUp := beforeTimeout(t)
+	for n := range len(keys) {
+		select {
+		case <-entered:
+		case <-giveUp:
+			t.Fatalf("%d of %d syncs started with one guest wedged: Close syncs them serially", n, len(keys))
+		}
 	}
-	// A Close that ignored closeSyncBound would wait out LeaseCloseSyncTimeout at least.
-	if el := time.Since(start); el >= LeaseCloseSyncTimeout {
-		t.Fatalf("Close took %s with one wedged guest: it waited out a default bound, not the %s closeSyncBound", el, p.closeSyncBound)
+	clk.Advance(LeaseCloseSyncTimeout)
+	// Hangs if Close waits out a longer bound than LeaseCloseSyncTimeout.
+	if err := <-closed; err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	synced, destroyed, ok := syncedBeforeDestroyed(lc.eventLog())
 	if synced != len(keys) || destroyed != len(keys) || !ok {
@@ -1583,7 +1627,7 @@ func TestSweptLeasesSyncInParallel(t *testing.T) {
 	})
 	reportTable(lc, &fakeTable{})
 	errc := execAsync(p, free, level2Exec("ls", 1))
-	if err := recvWithin(t, errc, "an Exec on a swept key while another victim's sync is wedged"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("Exec on %s: %v", free, err)
 	}
 	release()
@@ -1600,16 +1644,17 @@ func TestCloseBoundsAQueuedSweepBatchsSync(t *testing.T) {
 		<-c.ctxDone // wedged: answers nothing until its context is cancelled
 		return Result{}, ErrAborted
 	})
-	p.closeSyncBound = 300 * time.Millisecond
 	clk.Advance(p.cfg.LeaseIdleDefault) // the lease is idle: its victim is queued for the reclaim goroutine
 	waitForValue(t, `len(lc.syncCommands())`, func() int { return len(lc.syncCommands()) }, 1)
-	start := time.Now()
-	if err := p.Close(); err != nil {
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	bound := clk.Now().Add(LeaseCloseSyncTimeout)
+	waitFor(t, "Close's sync bound armed", func() bool { return timerArmed(clk, bound) })
+	clk.Advance(LeaseCloseSyncTimeout)
+	// Unbounded by Close, the batch's sync would run its own LeaseEndSyncTimeout, which is
+	// longer, and this hangs.
+	if err := <-closed; err != nil {
 		t.Fatalf("Close: %v", err)
-	}
-	// Unbounded by Close, the batch's sync would run its own LeaseEndSyncTimeout, which is longer.
-	if el := time.Since(start); el >= LeaseCloseSyncTimeout {
-		t.Fatalf("Close took %s with a wedged queued batch: it waited out a default bound, not the %s closeSyncBound", el, p.closeSyncBound)
 	}
 	if lc.liveCount() != 0 {
 		t.Fatalf("live VMs after Close = %d, want 0", lc.liveCount())

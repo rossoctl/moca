@@ -49,14 +49,14 @@ func TestRefusalLogsNoIdleLease(t *testing.T) {
 	leasesOn(t, p, clk, "a")
 	entered, release := blockRuns(lc)
 	errc := execAsync(p, "a", secretLeaseExec())
-	recvWithin(t, entered, "a's Exec")
+	<-entered
 	logs := captureLog(t)
 
 	refuseLease(t, p, "b")
 	wantFields(t, refusalLine(t, logs, "b"), "why=futile", "idle_leases=0", "gate_held=0", "lease_bytes=0",
 		"short_by=201326592", "standby_bytes=0")
 	close(release)
-	if err := recvWithin(t, errc, "a's Exec"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("a's Exec: %v", err)
 	}
 }
@@ -90,7 +90,7 @@ func TestRefusalLogsFutileWithTheIdleCharges(t *testing.T) {
 	mustSetMode(t, p, "c", ModeLease, 1)
 	entered, release := blockRuns(lc)
 	errc := execAsync(p, "c", secretLeaseExec())
-	recvWithin(t, entered, "c's Exec")
+	<-entered
 	logs := captureLog(t)
 
 	refuseLease(t, p, "b")
@@ -101,7 +101,7 @@ func TestRefusalLogsFutileWithTheIdleCharges(t *testing.T) {
 		t.Fatal("a futile reclaim ended a's lease")
 	}
 	close(release)
-	if err := recvWithin(t, errc, "c's Exec"); err != nil {
+	if err := <-errc; err != nil {
 		t.Fatalf("c's Exec: %v", err)
 	}
 }
@@ -111,8 +111,8 @@ func TestRefusalLogsReclaimQueueFull(t *testing.T) {
 	leasesOn(t, p, clk, "a")
 	clk.Advance(time.Second)
 	// reclaimLoop is held in a destroy, so the queue it drains stays full once filled.
-	// held is buffered: the destroy can run before recvWithin parks, and an unbuffered send
-	// would take the default branch and drop the signal, failing the test on the wait bound.
+	// held is buffered: the destroy can run before the receive parks, and an unbuffered send
+	// would take the default branch and drop the signal, hanging the test.
 	held, unhold := make(chan struct{}, 1), make(chan struct{})
 	lc.setDestroyHook(func(string) {
 		select {
@@ -128,7 +128,7 @@ func TestRefusalLogsReclaimQueueFull(t *testing.T) {
 	p.mu.Lock()
 	p.reclaimQ <- reclaimBatch{vms: []VM{vm}}
 	p.mu.Unlock()
-	recvWithin(t, held, "the held destroy")
+	<-held
 	defer close(unhold)
 
 	p.mu.Lock()
@@ -165,7 +165,7 @@ func TestEvictedOutcomeCountsItsOwnBatch(t *testing.T) {
 	p, lc, clk := leasePool(t, func(c *Config) { c.MaxCommittedBytes = DefaultLeaseStartBytes })
 	leasesOn(t, p, clk, "a")
 	// Buffered for the same reason as TestRefusalLogsReclaimQueueFull: the destroy may signal
-	// before recvWithin parks, and a dropped signal costs the whole wait bound.
+	// before the receive parks, and a dropped signal hangs the test.
 	held, unhold := make(chan struct{}, 1), make(chan struct{})
 	lc.setDestroyHook(func(string) {
 		select {
@@ -181,7 +181,7 @@ func TestEvictedOutcomeCountsItsOwnBatch(t *testing.T) {
 	p.mu.Lock()
 	p.reclaimQ <- reclaimBatch{vms: []VM{vm}}
 	p.mu.Unlock()
-	recvWithin(t, held, "the held destroy")
+	<-held
 	defer close(unhold)
 
 	p.mu.Lock()

@@ -1,15 +1,12 @@
 package vmpool
 
-import (
-	"sync"
-	"time"
-)
+import "time"
 
 // fakeClock is virtual time for the whole package's tests. Advance fires due
 // timers with the lock RELEASED, so a callback may arm another timer — which the
 // reclaim ticker does on every tick.
 type fakeClock struct {
-	mu     sync.Mutex
+	mu     notifyMutex
 	now    time.Time
 	timers []*fakeTimer
 }
@@ -27,7 +24,7 @@ func newFakeClock() *fakeClock {
 
 func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.mu.unlockQuiet()
 	return c.now
 }
 

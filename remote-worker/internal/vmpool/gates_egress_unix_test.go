@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/egress"
 	"github.com/rossoctl/moca/remote-worker/internal/egress/control"
@@ -34,15 +33,34 @@ func (m mapResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Add
 
 // recordingAudit keeps every audit event in memory.
 type recordingAudit struct {
-	mu sync.Mutex
-	ev []egress.Event
+	mu      sync.Mutex
+	ev      []egress.Event
+	emitted chan struct{} // closed and replaced on every Emit
 }
 
-func (r *recordingAudit) Emit(e egress.Event) { r.mu.Lock(); r.ev = append(r.ev, e); r.mu.Unlock() }
+func (r *recordingAudit) Emit(e egress.Event) {
+	r.mu.Lock()
+	r.ev = append(r.ev, e)
+	if r.emitted != nil {
+		close(r.emitted)
+	}
+	r.emitted = make(chan struct{})
+	r.mu.Unlock()
+}
+
 func (r *recordingAudit) events() []egress.Event {
+	ev, _ := r.eventsAndNext()
+	return ev
+}
+
+// eventsAndNext returns the events so far and a channel closed by the next Emit.
+func (r *recordingAudit) eventsAndNext() ([]egress.Event, <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]egress.Event(nil), r.ev...)
+	if r.emitted == nil {
+		r.emitted = make(chan struct{})
+	}
+	return append([]egress.Event(nil), r.ev...), r.emitted
 }
 
 // TestGateEgressThroughVsock drives the whole P4.1 path with a real guest: guest bash ->
@@ -177,20 +195,22 @@ func TestGateEgressThroughVsock(t *testing.T) {
 	}
 
 	// The audit event is emitted when the proxied connection finishes, which can trail the
-	// guest seeing EOF, so poll briefly.
-	var sawForward bool
-	for i := 0; i < 50 && !sawForward; i++ {
-		for _, e := range audit.events() {
+	// guest seeing EOF, so wait for it.
+	giveUp := beforeTimeout(t)
+	for sawForward := false; !sawForward; {
+		ev, next := audit.eventsAndNext()
+		for _, e := range ev {
 			if e.Decision == egress.DecisionForward && e.SID == "egress-gate" && e.Path == "/hi" {
 				sawForward = true
 			}
 		}
 		if !sawForward {
-			time.Sleep(100 * time.Millisecond)
+			select {
+			case <-next:
+			case <-giveUp:
+				t.Fatalf("no forward audit event with sid=egress-gate path=/hi; events: %+v", ev)
+			}
 		}
-	}
-	if !sawForward {
-		t.Errorf("no forward audit event with sid=egress-gate path=/hi; events: %+v", audit.events())
 	}
 
 	if err := vm.Destroy(); err != nil {

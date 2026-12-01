@@ -1038,10 +1038,16 @@ func (p *pool) syncLeaseVictim(ctx context.Context, v *leaseVictim) {
 	if !v.sync {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, LeaseEndSyncTimeout)
+	ctx, cancel := context.WithCancelCause(ctx)
+	tm := p.clk.AfterFunc(LeaseEndSyncTimeout, func() { cancel(context.DeadlineExceeded) })
 	res, err := v.vm.Run(ctx, Command{Command: leaseEndSyncCommand, Lease: true,
 		TimeoutS: uint32(LeaseEndSyncTimeout / time.Second), CapBytes: OutputCapBytes}, discardingSink{})
-	cancel()
+	tm.Stop()
+	// The timers cancel rather than expire a deadline, so the log names a timeout's cause.
+	if cause := context.Cause(ctx); err != nil && errors.Is(cause, context.DeadlineExceeded) {
+		err = fmt.Errorf("%w (%w)", err, cause)
+	}
+	cancel(nil)
 	if err != nil || res.ExitCode != 0 || res.TeardownFailed {
 		log.Printf("vmpool: lease end sync workspace_key=%q vm=%s: exit %d, teardown_failed=%t, %v; destroying it anyway",
 			v.key, vmID(v.vm), res.ExitCode, res.TeardownFailed, err)
@@ -1056,7 +1062,8 @@ func (p *pool) syncLeaseVictim(ctx context.Context, v *leaseVictim) {
 // stuck where it cannot see the cancel (a vsock connect) ends with its VM before the
 // caller returns.
 func (p *pool) syncLeaseVictimsWithin(vs []*leaseVictim, bound time.Duration) (wait func()) {
-	ctx, cancel := context.WithTimeout(p.syncCtx, bound)
+	ctx, cancel := context.WithCancelCause(p.syncCtx)
+	tm := p.clk.AfterFunc(bound, func() { cancel(context.DeadlineExceeded) })
 	var wg sync.WaitGroup
 	for _, v := range vs {
 		if !v.sync {
@@ -1077,7 +1084,8 @@ func (p *pool) syncLeaseVictimsWithin(vs []*leaseVictim, bound time.Duration) (w
 	case <-done:
 	case <-ctx.Done():
 	}
-	cancel()
+	tm.Stop()
+	cancel(nil)
 	return func() { <-done }
 }
 
