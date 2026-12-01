@@ -1249,10 +1249,19 @@ func gateMemoryStat(t *testing.T, dir string) string {
 // it in its guest's page cache, which free-page reporting never returns. With the idle
 // drop on, the guest drops that cache once the lease has served nothing for
 // LeaseCacheDropAfter, the pages are reported free, and LeaseBytes falls toward the
-// working set; the file still reads back whole, in the same VM. With the drop off, the
-// charge stays (the control: a fall there would mean something else freed it). Then, once
+// working set; the file still reads back whole, in the same VM. With the drop off, nothing
+// is freed (the control: a fall there would mean the 'on' case proves nothing). Then, once
 // the host has written the file back, the host's clean cache of it is still charged to the
 // VM's cgroup (memory.current) but left out of LeaseBytes, by at least 64 MiB.
+//
+// The control's verdict is memory.current, not LeaseBytes (#1048). The host's writeback of
+// the blob moves it from file_dirty, which readLeaseFootprint charges, to the clean
+// unmapped cache, which it excludes -- so the footprint falls by the whole blob with
+// nothing freed at all, and whether that happens inside the control's window depends on
+// how busy the disk was in the arm before it (TestLeaseFootprintFallsOnWritebackAlone
+// pins the arithmetic). Writeback cannot move memory.current: both terms it shifts between
+// are inside the same charge. A guest drop can -- the pages are reported free and the host
+// punches them out of the memfile -- which is what the control is there to rule out.
 func TestGateLeaseIdleCacheDrop(t *testing.T) {
 	requireKVM(t)
 	snapshotDir, man := requireLeaseSnapshot(t)
@@ -1272,41 +1281,55 @@ func TestGateLeaseIdleCacheDrop(t *testing.T) {
 			mustSetMode(t, g.p, key, ModeLease, 1)
 			g.run(t, key, gateLease(fmt.Sprintf("head -c %dM /dev/urandom > blob && sync && cat blob > /dev/null && sha256sum blob > blob.sum", fileMiB), 1))
 			v := g.leaseVM(t, key)
-			after, err := v.LeaseBytes()
-			if err != nil {
-				t.Fatalf("LeaseBytes: %v", err)
+			dir := v.cgroups.abs(v.cgroupRel)
+			// Both figures every poll; which one the verdict rests on is the arm's business.
+			// memory.current's error is fatal here even though the 'on' arm only logs it: a
+			// zero from a vanished cgroup would read as the whole charge falling away.
+			sample := func() (fp, cur int64) {
+				fp, err := v.LeaseBytes()
+				if err != nil {
+					t.Fatalf("LeaseBytes: %v", err)
+				}
+				if cur, err = readMemoryCurrent(dir); err != nil {
+					t.Fatalf("memory.current: %v", err)
+				}
+				return fp, cur
 			}
-			cur, _ := readMemoryCurrent(v.cgroups.abs(v.cgroupRel))
+			// The drop-on arm is judged on the production figure; the control on
+			// memory.current, which writeback cannot move. See the note above the test.
+			verdict := func(fp, cur int64) int64 {
+				if tc.after < 0 {
+					return cur
+				}
+				return fp
+			}
+			fp0, cur0 := sample()
 			wait := 30 * time.Second
 			if tc.after < 0 {
 				wait = 10 * time.Second
 			}
 			start := time.Now()
-			now := after
-			for time.Since(start) < wait && after-now < fall {
+			fp, cur := fp0, cur0
+			for time.Since(start) < wait && verdict(fp0, cur0)-verdict(fp, cur) < fall {
 				time.Sleep(250 * time.Millisecond)
-				if now, err = v.LeaseBytes(); err != nil {
-					t.Fatalf("LeaseBytes: %v", err)
-				}
+				fp, cur = sample()
 			}
-			curNow, _ := readMemoryCurrent(v.cgroups.abs(v.cgroupRel))
-			t.Logf("drop %s: LeaseBytes %d -> %d MiB in %s (memory.current %d -> %d MiB; memory.stat %s)", tc.name,
-				after>>20, now>>20, time.Since(start).Round(100*time.Millisecond), cur>>20, curNow>>20,
-				gateMemoryStat(t, v.cgroups.abs(v.cgroupRel)))
-			switch fell := after-now >= fall; {
+			t.Logf("drop %s: LeaseBytes %d -> %d MiB, memory.current %d -> %d MiB in %s (memory.stat %s)", tc.name,
+				fp0>>20, fp>>20, cur0>>20, cur>>20, time.Since(start).Round(100*time.Millisecond),
+				gateMemoryStat(t, dir))
+			switch fell := verdict(fp0, cur0)-verdict(fp, cur) >= fall; {
 			case tc.after > 0 && !fell:
 				t.Fatalf("LeaseBytes fell %d MiB in %s with the drop on, want at least %d MiB: the guest's page cache stayed",
-					(after-now)>>20, wait, fall>>20)
+					(fp0-fp)>>20, wait, fall>>20)
 			case tc.after < 0 && fell:
-				t.Fatalf("LeaseBytes fell %d MiB with the drop off: something else freed the cache, so the 'on' case proves nothing",
-					(after-now)>>20)
+				t.Fatalf("memory.current fell %d MiB with the drop off: something else freed the guest's pages, so the "+
+					"'on' case proves nothing (LeaseBytes %d -> %d MiB)", (cur0-cur)>>20, fp0>>20, fp>>20)
 			}
 			if tc.after > 0 {
 				// The host's cache of the file the guest wrote is charged to this cgroup but
 				// dirty until the host writes it back (dirty_expire, 30 s by default); dirty
 				// pages stay in the footprint. Once clean, the footprint leaves it out:
 				// LeaseBytes sits that far below memory.current.
-				dir := v.cgroups.abs(v.cgroupRel)
 				deadline := time.Now().Add(60 * time.Second)
 				for {
 					fp, err1 := v.LeaseBytes()
