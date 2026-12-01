@@ -10,7 +10,8 @@ import {
   type ProcessOp,
   type TrackedProcessView,
 } from '@moca/sandbox-client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import { sbxMain } from '../src/sbx/cli.js';
 import type { ExecFactory } from '../src/sbx/exec.js';
 import {
@@ -80,6 +81,7 @@ function world(
     }),
   });
   const calls: { op: ProcessOp; args: unknown; signal: boolean }[] = [];
+  const seen = conditions();
   let closed = 0;
   const answer: Answer =
     o.answer ??
@@ -92,6 +94,7 @@ function world(
       })[op]);
   const process = (async (op: ProcessOp, args: unknown, opts?: { signal?: AbortSignal }) => {
     calls.push({ op, args, signal: !!opts?.signal });
+    seen.changed();
     const a = await answer(op, args, opts?.signal);
     if (a instanceof Error) throw a;
     return { result: a, lease: o.lease ?? [] };
@@ -121,6 +124,8 @@ function world(
     ...s,
     cp,
     calls,
+    /** Resolves once `n` process calls have been made. */
+    called: (n: number) => seen.untilLength(calls, n),
     ac,
     run,
     err: () => s.io.errs.join('\n'),
@@ -474,7 +479,7 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
         ),
     });
     const p = w.run(['proc', 'start', SBX, '--', 'sleep', '100']);
-    await vi.waitFor(() => expect(w.calls).toHaveLength(1));
+    await w.called(1);
     w.ac.abort();
     expect(await p).toBe(130);
     expect(w.err()).toContain(
@@ -500,7 +505,7 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
           ),
       });
       const p = w.run([...argv]);
-      await vi.waitFor(() => expect(w.calls).toHaveLength(1));
+      await w.called(1);
       w.ac.abort();
       expect(await p, argv.join(' ')).toBe(130);
       expect(w.io.errs, argv.join(' ')).toEqual(said === undefined ? [] : [said]);
@@ -515,8 +520,11 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
     ]) {
       const s = setup();
       let hung = 0;
+      let fetched!: () => void;
+      const reached = new Promise<void>((r) => (fetched = r));
       const fetchImpl = (async (_input: string | URL, init?: RequestInit) => {
         hung++;
+        fetched();
         return new Promise<Response>((_res, rej) => {
           const stop = () => rej(new DOMException('aborted', 'AbortError'));
           if (init?.signal?.aborted) stop();
@@ -535,7 +543,8 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
         signal: ac.signal,
         cwd: tmp('sbx-proc-cwd-'),
       });
-      await vi.waitFor(() => expect(hung).toBe(1));
+      await reached;
+      expect(hung).toBe(1);
       ac.abort();
       expect(await p, argv.join(' ')).toBe(130);
       expect(dialled).toBe(0);

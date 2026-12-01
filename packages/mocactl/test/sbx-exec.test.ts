@@ -34,6 +34,7 @@ import { jwtMode, sandboxTokenFn, type ExecFactory } from '../src/sbx/exec.js';
 import { busyRetries } from '../src/sbx/run.js';
 import { readRecords, recordCall } from '../src/sbx/recorder.js';
 import { fakeExecRelay } from '../../sandbox-client/test/helpers/fake-relay.js';
+import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import {
   jwt,
   LOGIN,
@@ -642,16 +643,23 @@ describe('mocactl sbx run lease notices (spec §5)', () => {
       }),
     ).toBe(130);
     expect(s.io.errs).toEqual([leaseNotice(abortedEnd, Date.now())]);
-    // An expiring event is shown on every result: it marks nothing seen.
+    // An expiring event is shown on every result: it marks nothing seen. The notice counts down
+    // from the clock, held here so the count is the same at every render.
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     const exp = {
       ...end,
       state: 'expiring',
       reason: 'max_duration',
-      endsByUnixMs: Date.now() + 120_000,
+      endsByUnixMs: now + 120_000,
     };
-    for (let i = 0; i < 2; i++) {
-      expect(await runIt(s, () => res({ lease: [exp] }))).toBe(0);
-      expect(s.io.errs).toEqual([leaseNotice(exp, Date.now())]);
+    try {
+      for (let i = 0; i < 2; i++) {
+        expect(await runIt(s, () => res({ lease: [exp] }))).toBe(0);
+        expect(s.io.errs).toEqual(['[sandbox] guest restarts within 2 min (max_duration)']);
+      }
+    } finally {
+      clock.mockRestore();
     }
   });
 });
@@ -884,13 +892,17 @@ describe('the sandbox token source (SBX0 §6.5)', () => {
   describe('the activity hint', () => {
     const fakeApi = (answer: (n: number) => Promise<SbxToken> | SbxToken = () => TOKEN) => {
       const calls: (boolean | undefined)[] = [];
+      const seen = conditions();
       const api = {
         mintSandboxToken: async (_id: string, o: { activity?: boolean } = {}) => {
           calls.push(o.activity);
+          seen.changed();
           return answer(calls.length);
         },
       } as unknown as SandboxApiClient;
-      return { api, calls };
+      /** Resolves once `n` mints have started. */
+      const minted = (n: number) => seen.untilLength(calls, n);
+      return { api, calls, minted };
     };
     const ask = (activity: boolean) => ({ force: false, minValidS: 60, activity });
 
@@ -918,7 +930,7 @@ describe('the sandbox token source (SBX0 §6.5)', () => {
 
     it('an activity ask does not share a no-activity mint in flight', async () => {
       const gates: ((t: SbxToken) => void)[] = [];
-      const { api, calls } = fakeApi(() => new Promise<SbxToken>((r) => gates.push(r)));
+      const { api, calls, minted } = fakeApi(() => new Promise<SbxToken>((r) => gates.push(r)));
       const t = sandboxTokenFn(api, SBX, () => at(TOKEN_IAT));
       const quiet = t.token(ask(false));
       const busy = t.token(ask(true));
@@ -926,7 +938,7 @@ describe('the sandbox token source (SBX0 §6.5)', () => {
       expect(calls).toEqual([false]);
       gates[0]!({ ...TOKEN, token: 'quiet' });
       expect((await quiet).token).toBe('quiet');
-      await vi.waitFor(() => expect(calls).toHaveLength(2));
+      await minted(2);
       expect(calls[1]).not.toBe(false);
       gates[1]!({ ...TOKEN, token: 'busy' });
       expect((await busy).token).toBe('busy');
@@ -934,7 +946,7 @@ describe('the sandbox token source (SBX0 §6.5)', () => {
 
     it('an activity ask aborted while it waits out a no-activity mint starts no mint', async () => {
       const gates: ((t: SbxToken) => void)[] = [];
-      const { api, calls } = fakeApi(() => new Promise<SbxToken>((r) => gates.push(r)));
+      const { api, calls, minted } = fakeApi(() => new Promise<SbxToken>((r) => gates.push(r)));
       const t = sandboxTokenFn(api, SBX, () => at(TOKEN_IAT));
       const quiet = t.first(undefined, false);
       const ac = new AbortController();
@@ -945,12 +957,12 @@ describe('the sandbox token source (SBX0 §6.5)', () => {
       await settled;
       gates[0]!({ ...TOKEN, token: 'quiet' });
       await quiet;
-      // Let the abandoned waiter run on, if it is going to.
-      await new Promise((r) => setTimeout(r, 10));
+      // Let the abandoned waiter run on, if it is going to: it waits on promises only.
+      await new Promise((r) => setImmediate(r));
       expect(calls).toEqual([false]);
       // An unrelated ask mints normally.
       const next = t.force();
-      await vi.waitFor(() => expect(calls).toHaveLength(2));
+      await minted(2);
       gates[1]!({ ...TOKEN, token: 'next' });
       expect((await next).token).toBe('next');
     });
@@ -1439,21 +1451,25 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
   });
 
   it("the reset tool passes its call's cancel signal to the lease calls (M1)", async () => {
+    let reached!: () => void;
+    const resetting = new Promise<void>((r) => (reached = r));
     const m = leaseSession(['lease'], {
       // Held behind another client's Exec until the call is cancelled.
       reset: (signal) =>
-        new Promise((_, reject) =>
+        new Promise((_, reject) => {
           signal?.addEventListener('abort', () =>
             reject(new LeaseControlError('cancelled', 'the lease call was cancelled')),
-          ),
-        ),
+          );
+          reached();
+        }),
     });
     await m.connect();
     const ac = new AbortController();
     const p = m.client.callTool({ name: 'reset', arguments: {} }, undefined, {
       signal: ac.signal,
     });
-    await vi.waitFor(() => expect(m.ops).toEqual(['reset']));
+    await resetting;
+    expect(m.ops).toEqual(['reset']);
     ac.abort();
     await expect(p).rejects.toThrow();
     expect(m.signals.every((x) => x instanceof AbortSignal && x.aborted)).toBe(true);
@@ -1585,7 +1601,8 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     expect(await names()).not.toContain('process_start'); // the lease record, no token yet
     await m.bash('echo'); // the first mint: lease, as listed
     await m.bash('remint'); // the owner upgraded: lease+processes
-    await vi.waitFor(() => expect(changed).toBe(1));
+    await m.client.ping(); // a notice sent before the ping's answer has been handled
+    expect(changed).toBe(1);
     expect(await names()).toEqual(expect.arrayContaining(['process_start', 'process_stop']));
     const bash = (await m.client.listTools()).tools.find((t) => t.name === 'bash')!;
     expect(bash.description).toContain(PROCESS_RULE);
@@ -1596,7 +1613,8 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     expect(m.processOps).toEqual(['list']);
     await m.bash('remint'); // the same mode again: nothing to tell
     await m.bash('remint'); // a downgrade
-    await vi.waitFor(() => expect(changed).toBe(2));
+    await m.client.ping();
+    expect(changed).toBe(2);
     expect(await names()).not.toContain('process_start');
     await m.client.close();
     await m.served;
@@ -1617,7 +1635,8 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     expect(info.content[0]!.text).toContain('process_start');
     expect(info.content[0]!.text).not.toContain('no process survives');
     await m.bash('echo'); // the held token: lease, unlike the list: the client is told
-    await vi.waitFor(() => expect(changed).toBe(1));
+    await m.client.ping();
+    expect(changed).toBe(1);
     expect(m.mints()).toBe(1);
     const r = (await m.client.callTool({
       name: 'process_start',
@@ -1641,6 +1660,8 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     let mintSignal: AbortSignal | undefined;
     let markReached!: () => void;
     const reached = new Promise<void>((r) => (markReached = r));
+    let markAborted!: () => void;
+    const aborted = new Promise<void>((r) => (markAborted = r));
     const m = leaseSession(['lease', 'lease+processes'], {
       record: () => 'lease+processes',
       fetchWrap: (f) =>
@@ -1651,9 +1672,14 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
           mintSignal = init?.signal ?? undefined;
           markReached();
           return new Promise<Response>((_, reject) => {
-            init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), {
-              once: true,
-            });
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                reject(init.signal!.reason);
+                markAborted();
+              },
+              { once: true },
+            );
           });
         }) as typeof fetch,
     });
@@ -1667,7 +1693,8 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     expect(mintSignal).toBeDefined();
     ac.abort();
     await expect(call).rejects.toThrow();
-    await vi.waitFor(() => expect(mintSignal!.aborted).toBe(true));
+    await aborted;
+    expect(mintSignal!.aborted).toBe(true);
     expect(m.processOps).toEqual([]);
     await m.client.close();
     await m.served;

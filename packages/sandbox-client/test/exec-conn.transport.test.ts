@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { Server, ServerCredentials, status, type ServerWritableStream } from '@grpc/grpc-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  ExecEvent,
   ExecKind,
   LeaseEvent,
   LeaseOp,
@@ -16,6 +15,7 @@ import {
   SandboxExecService,
   SandboxMode,
   type AbortRequest,
+  type ExecEvent,
   type ExecRequest,
   type LeaseControlRequest,
   type LeaseControlResponse,

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
+import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import { HANDLERS } from '../src/handlers.js';
 import { CONTROL_PLANE_SECRETS } from '../src/main.js';
 import {
@@ -22,7 +23,10 @@ const NOW = Math.floor(NOW_MS / 1000);
 const DAY_MS = 86_400_000;
 const TOKEN = 't'.repeat(64); // notsecret
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 interface Call {
   worker: string;
@@ -68,7 +72,41 @@ const record = (d: TestDeps, id: string) => d.sandboxes!.get(id, NOW);
 const decisions = (d: TestDeps, decision: string) =>
   [...d.streams.values()].flat().filter((r) => r.decision === decision);
 const quiet = () => vi.spyOn(console, 'error').mockImplementation(() => {});
-const tick = () => new Promise((r) => setTimeout(r, 20));
+/** A release bound out of play: the tests that use it end the release themselves. */
+const NO_BOUND_MS = 3_600_000;
+
+/**
+ * A DELETE's release runs in its background: this re-checks a wait at each audit write and each
+ * dropped claim, the last step of an answered and an unanswered release.
+ */
+function watched(d: TestDeps) {
+  const seen = conditions();
+  let unclaimed = 0;
+  const s = d.sandboxes!;
+  const unclaim = s.unclaimRelease.bind(s);
+  s.unclaimRelease = async (id) => {
+    await unclaim(id);
+    unclaimed++;
+    seen.changed();
+  };
+  const audit = d.index.audit.bind(d.index);
+  d.index.audit = async (entry) => {
+    try {
+      await audit(entry);
+    } finally {
+      seen.changed();
+    }
+  };
+  return {
+    ...seen,
+    unclaimed: () => unclaimed,
+    /** Resolves once `n` lines of `decision` are audited, and fails unless exactly `n` are. */
+    audited: async (decision: string, n: number) => {
+      await seen.until(() => decisions(d, decision).length >= n);
+      expect(decisions(d, decision)).toHaveLength(n);
+    },
+  };
+}
 
 describe('relayReleaseFromEnv (#338)', () => {
   it('is off without SH_RELAY_CONTROL_URL, whatever else is set', () => {
@@ -158,11 +196,10 @@ describe('releaseUrl and releaserOf (#338)', () => {
     expect(releaseUrl('http://relay:9445/')).toBe('http://relay:9445/v1/release');
     expect(releaseUrl('http://relay:9445///')).toBe('http://relay:9445/v1/release');
     expect(releaseUrl('http://relay:9445/base//')).toBe('http://relay:9445/base/v1/release');
-    // Many slashes stay linear: a regex like /\/+$/ can backtrack on these.
+    // Many slashes stay linear: a regex like /\/+$/ backtracks on these for seconds, past the
+    // test timeout.
     const many = `http://relay:9445${'/'.repeat(100_000)}x`;
-    const t0 = Date.now();
     expect(releaseUrl(many)).toBe(`${many}/v1/release`);
-    expect(Date.now() - t0).toBeLessThan(200);
   });
 
   it("uses an injected releaser, else the config's listener, else none", async () => {
@@ -185,14 +222,18 @@ describe('releaseUrl and releaserOf (#338)', () => {
 
 describe('withinBound (#338)', () => {
   it('returns at the bound whatever the work does, aborting its signal', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let aborted = false;
-    const t0 = Date.now();
-    await withinBound(50, async (signal) => {
+    let settled = false;
+    const bounded = withinBound(50, async (signal) => {
       signal.addEventListener('abort', () => (aborted = true));
       // Ignores the abort entirely: the bound still holds.
       await new Promise(() => {});
-    });
-    expect(Date.now() - t0).toBeLessThan(1000);
+    }).then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(49);
+    expect({ settled, aborted }).toEqual({ settled: false, aborted: false });
+    await vi.advanceTimersByTimeAsync(1);
+    await bounded;
     expect(aborted).toBe(true);
   });
 
@@ -208,6 +249,7 @@ describe('withinBound (#338)', () => {
 describe('a sandbox delete releases its workspace (#338)', () => {
   it('sends the worker and workspace key only after markDeleted, and records releasedAt', async () => {
     const d = sbxDeps();
+    const w = watched(d);
     const { id } = await create(d);
     const states: Array<string | undefined> = [];
     const { releaser, calls } = fakeReleaser();
@@ -220,33 +262,33 @@ describe('a sandbox delete releases its workspace (#338)', () => {
     };
     const res = await HANDLERS.deleteSandbox!(on(id), d);
     expect(res.status).toBe(200);
-    await vi.waitFor(async () => expect((await record(d, id))?.releasedAt).toBe(NOW));
+    await w.audited('sandbox_workspace_release', 1);
+    expect((await record(d, id))?.releasedAt).toBe(NOW);
     expect(calls).toEqual([{ worker: 'sbx_default', workspaceKey: id }]);
     expect(states).toEqual(['deleted']);
-    await vi.waitFor(() =>
-      expect(decisions(d, 'sandbox_workspace_release')).toEqual([
-        expect.objectContaining({ subject: 'github:1234', sandboxId: id, outcome: 'released' }),
-      ]),
-    );
+    expect(decisions(d, 'sandbox_workspace_release')).toEqual([
+      expect.objectContaining({ subject: 'github:1234', sandboxId: id, outcome: 'released' }),
+    ]);
   });
 
   it.each(['released', 'kept_busy', 'unknown_key', 'unsupported'] as const)(
     'records releasedAt on the terminal answer %s',
     async (answer) => {
       const d = sbxDeps();
+      const w = watched(d);
       const { id } = await create(d);
       d.relayRelease = fakeReleaser(() => answer).releaser;
       await HANDLERS.deleteSandbox!(on(id), d);
-      await vi.waitFor(async () => expect((await record(d, id))?.releasedAt).toBe(NOW));
-      await vi.waitFor(() =>
-        expect(decisions(d, 'sandbox_workspace_release')[0]).toMatchObject({ outcome: answer }),
-      );
+      await w.audited('sandbox_workspace_release', 1);
+      expect((await record(d, id))?.releasedAt).toBe(NOW);
+      expect(decisions(d, 'sandbox_workspace_release')[0]).toMatchObject({ outcome: answer });
     },
   );
 
   it('leaves releasedAt unset on a transport failure, and the next sweep retries', async () => {
     quiet();
     const d = sbxDeps();
+    const w = watched(d);
     const { id } = await create(d);
     let fail = true;
     const { releaser, calls } = fakeReleaser(() =>
@@ -254,8 +296,9 @@ describe('a sandbox delete releases its workspace (#338)', () => {
     );
     d.relayRelease = releaser;
     expect((await HANDLERS.deleteSandbox!(on(id), d)).status).toBe(200);
-    await vi.waitFor(() => expect(calls).toHaveLength(1));
-    await tick();
+    // Unanswered, the release drops its claim, and ends.
+    await w.until(() => w.unclaimed() === 1);
+    expect(calls).toHaveLength(1);
     expect((await record(d, id))?.releasedAt).toBeUndefined();
     expect(decisions(d, 'sandbox_workspace_release')).toEqual([]);
     // The sweep sends it again (the failed attempt dropped its claim): still failing, still unset.
@@ -272,15 +315,28 @@ describe('a sandbox delete releases its workspace (#338)', () => {
 
   it('returns before a release that never answers settles, not at the bound', async () => {
     quiet();
-    const d = sbxDeps(); // the default 5 s bound
+    // A DELETE that waited for the release would wait out this bound, and fail at the test timeout.
+    const d = sbxDeps({ releaseBoundMs: NO_BOUND_MS });
+    const w = watched(d);
     const { id } = await create(d);
-    // Never settles and ignores the abort.
-    d.relayRelease = { release: () => new Promise(() => {}) };
-    const t0 = Date.now();
-    const res = await HANDLERS.deleteSandbox!(on(id), d);
-    expect(Date.now() - t0).toBeLessThan(500);
-    expect(res.body).toMatchObject({ id, state: 'terminated', reason: 'deleted' });
-    expect((await record(d, id))?.releasedAt).toBeUndefined();
+    let answer!: (a: ReleaseAnswer) => void;
+    let sent!: () => void;
+    const sending = new Promise<void>((s) => (sent = s));
+    d.relayRelease = {
+      release: () => {
+        sent();
+        return new Promise((r) => (answer = r));
+      },
+    };
+    try {
+      const res = await HANDLERS.deleteSandbox!(on(id), d);
+      expect(res.body).toMatchObject({ id, state: 'terminated', reason: 'deleted' });
+      await sending;
+      expect((await record(d, id))?.releasedAt).toBeUndefined();
+    } finally {
+      answer?.('released'); // ends the release, and its bound
+    }
+    await w.audited('sandbox_workspace_release', 1);
   });
 
   it('a release that rejects or throws synchronously is no unhandled rejection, and the DELETE stands', async () => {
@@ -290,6 +346,8 @@ describe('a sandbox delete releases its workspace (#338)', () => {
     process.on('unhandledRejection', onUnhandled);
     try {
       const d = sbxDeps();
+      const w = watched(d);
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => w.changed());
       const a = await create(d);
       d.relayRelease = { release: () => Promise.reject(new Error('connect ECONNREFUSED')) };
       expect((await HANDLERS.deleteSandbox!(on(a.id), d)).body).toMatchObject({
@@ -319,7 +377,12 @@ describe('a sandbox delete releases its workspace (#338)', () => {
       expect((await HANDLERS.deleteSandbox!(on(e.id), d)).body).toMatchObject({
         reason: 'deleted',
       });
-      await new Promise((r) => setTimeout(r, 50));
+      // Each logs why it went unanswered; a, b and c drop their claim after, e never had one.
+      await w.until(() => errors.mock.calls.length >= 4 && w.unclaimed() >= 3);
+      expect(errors).toHaveBeenCalledTimes(4);
+      expect(w.unclaimed()).toBe(3);
+      // A rejection nobody handles is reported once the promises settled: by the next macrotask.
+      await new Promise(setImmediate);
       expect(unhandled).toEqual([]);
       for (const x of [a, b]) expect((await record(d, x.id))?.releasedAt).toBeUndefined();
       // A failed releasedAt write is not audited: the release will be sent, and audited, again.
@@ -331,27 +394,31 @@ describe('a sandbox delete releases its workspace (#338)', () => {
 
   it('sends once: two DELETEs, or a DELETE and a sweep, race for one claim', async () => {
     const d = sbxDeps();
+    const w = watched(d);
     const { id } = await create(d);
     let answer!: (a: ReleaseAnswer) => void;
     const calls: string[] = [];
     d.relayRelease = {
       release: (_w, k) => {
         calls.push(k);
+        w.changed();
+        // The first stays unanswered while the others race it; a second send is answered at once.
+        if (calls.length > 1) return Promise.resolve('released');
         return new Promise<ReleaseAnswer>((r) => (answer = r));
       },
     };
     await HANDLERS.deleteSandbox!(on(id), d);
     await HANDLERS.deleteSandbox!(on(id), d);
-    await vi.waitFor(() => expect(calls).toHaveLength(1));
-    const swept = sweep(d);
-    await tick();
-    expect(calls).toHaveLength(1);
-    answer('released');
-    await swept;
-    await vi.waitFor(async () => expect((await record(d, id))?.releasedAt).toBe(NOW));
+    await w.untilLength(calls, 1);
+    // Ends once its claim is refused; by then the second DELETE's release has been refused too.
     await sweep(d);
     expect(calls).toHaveLength(1);
-    await vi.waitFor(() => expect(decisions(d, 'sandbox_workspace_release')).toHaveLength(1));
+    answer('released');
+    await w.audited('sandbox_workspace_release', 1);
+    expect((await record(d, id))?.releasedAt).toBe(NOW);
+    await sweep(d);
+    expect(calls).toHaveLength(1);
+    expect(decisions(d, 'sandbox_workspace_release')).toHaveLength(1);
   });
 
   it('sends nothing and records nothing without a releaser', async () => {
@@ -387,49 +454,61 @@ describe("the janitor's sweep releases expired sandboxes (#338)", () => {
 
   it('answers the janitor within the bound when the relay never answers', async () => {
     quiet();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const d = sbxDeps({ releaseBoundMs: 100 });
     const aged = await create(d, NOW_MS - 7 * DAY_MS);
-    d.relayRelease = fakeReleaser(() => 'hang').releaser;
-    const t0 = Date.now();
-    const res = await sweep(d);
-    expect(Date.now() - t0).toBeLessThan(1000);
+    const { releaser, calls } = fakeReleaser(() => 'hang');
+    d.relayRelease = releaser;
+    let settled = false;
+    const swept = sweep(d).then((r) => ((settled = true), r));
+    await vi.advanceTimersByTimeAsync(99);
+    expect(calls).toHaveLength(1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const res = await swept;
     expect((res.body as { terminated: unknown[] }).terminated).toHaveLength(1);
     expect((await record(d, aged.id))?.releasedAt).toBeUndefined();
   });
 
   it('runs the releases a few at a time, and stops starting new ones at the bound', async () => {
     quiet();
-    const d = sbxDeps({ releaseBoundMs: 150, config: { routeProfile: 'sandbox' } });
+    // The bound runs out once the first round is in flight: its claims settle on promises alone.
+    const d = sbxDeps({ releaseBoundMs: 0, config: { routeProfile: 'sandbox' } });
+    const w = watched(d);
     d.config.sandbox!.maxTotal = 100;
     d.config.sandbox!.maxPerSubject = 100;
     for (let i = 0; i < 20; i++) await create(d, NOW_MS - 7 * DAY_MS);
     let open = 0;
     let most = 0;
     const calls: string[] = [];
+    const unanswered: Array<() => void> = [];
     d.relayRelease = {
-      release: async (_w, k) => {
+      // Ignores the abort: answered only when the test answers it, after the bound.
+      release: (_w, k) => {
         calls.push(k);
         open++;
         most = Math.max(most, open);
-        await new Promise((r) => setTimeout(r, 100));
-        open--;
-        return 'released';
+        return new Promise((r) =>
+          unanswered.push(() => {
+            open--;
+            r('released');
+          }),
+        );
       },
     };
-    await sweep(d);
-    expect(most).toBe(8);
-    // At most two rounds of 8 start inside the 150 ms bound; the rest wait for the next sweep.
-    expect(calls.length).toBeLessThanOrEqual(16);
-    const released = async () =>
-      (await d.sandboxes!.listAll(NOW)).filter((r) => r.releasedAt !== undefined).length;
-    for (let i = 0; i < 5 && (await released()) < 20; i++) {
-      await new Promise((r) => setTimeout(r, 200));
+    // Each sweep starts one round of at most 8; answered after the bound, its lanes start no more.
+    for (const sent of [8, 16, 20]) {
       await sweep(d);
+      expect(calls).toHaveLength(sent);
+      expect(most).toBe(8);
+      for (const answer of unanswered.splice(0)) answer();
+      await w.audited('sandbox_workspace_release', sent);
+      expect(calls).toHaveLength(sent);
     }
-    await new Promise((r) => setTimeout(r, 200));
-    expect(await released()).toBe(20);
     // Each answered once: nothing answered is sent again.
-    expect(new Set(calls).size).toBe(calls.length);
+    expect(new Set(calls).size).toBe(20);
+    await sweep(d);
+    expect(calls).toHaveLength(20);
   });
 });
 
@@ -453,9 +532,10 @@ describe('a session delete releases its workspace (#338)', () => {
         return releaser.release(w, k, s);
       },
     });
+    const w = watched(d);
     await d.index.putRuntime('sid-fixed', { sandboxPod: 'moca-sandbox-0', sandboxId: 'other' });
     expect((await del(d)).status).toBe(204);
-    await vi.waitFor(() => expect(lines(d)).toHaveLength(1));
+    await w.audited('session_workspace_release', 1);
     expect(calls).toEqual([{ worker: 'moca-sandbox-0', workspaceKey: 'sid-fixed' }]);
     // The session was already gone when the release went out.
     expect(seen).toEqual([null]);
@@ -471,9 +551,10 @@ describe('a session delete releases its workspace (#338)', () => {
   it('falls back to the sandboxId its last leased turn ran on', async () => {
     const { releaser, calls } = fakeReleaser(() => 'kept_busy');
     const d = await sessionDeps(releaser);
+    const w = watched(d);
     await d.index.putRuntime('sid-fixed', { sandboxId: 'moca_microvm_0' });
     await del(d);
-    await vi.waitFor(() => expect(lines(d)).toHaveLength(1));
+    await w.audited('session_workspace_release', 1);
     expect(calls).toEqual([{ worker: 'moca_microvm_0', workspaceKey: 'sid-fixed' }]);
     expect(lines(d)[0]).toMatchObject({ outcome: 'kept_busy', worker: 'moca_microvm_0' });
     // A worker id is not a sandbox record: the line names no sandboxId.
@@ -483,8 +564,9 @@ describe('a session delete releases its workspace (#338)', () => {
   it('sends nothing with no worker recorded, and audits that', async () => {
     const { releaser, calls } = fakeReleaser();
     const d = await sessionDeps(releaser);
+    const w = watched(d);
     expect((await del(d)).status).toBe(204);
-    await vi.waitFor(() => expect(lines(d)).toHaveLength(1));
+    await w.audited('session_workspace_release', 1);
     expect(calls).toEqual([]);
     expect(lines(d)).toEqual([
       expect.objectContaining({ sessionId: 'sid-fixed', outcome: 'no_worker' }),
@@ -506,13 +588,15 @@ describe('a session delete releases its workspace (#338)', () => {
         },
       ] as RelayReleaser['release'][]) {
         const d = await sessionDeps({ release });
+        const w = watched(d);
         await d.index.putRuntime('sid-fixed', { sandboxPod: 'moca-sandbox-0' });
         expect((await del(d)).status).toBe(204);
         expect(await d.index.get('sid-fixed')).toBeNull();
-        await vi.waitFor(() => expect(lines(d)).toHaveLength(1));
+        await w.audited('session_workspace_release', 1);
         expect(lines(d)[0]).toMatchObject({ outcome: 'not_answered' });
       }
-      await new Promise((r) => setTimeout(r, 50));
+      // A rejection nobody handles is reported once the promises settled: by the next macrotask.
+      await new Promise(setImmediate);
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
@@ -527,17 +611,33 @@ describe('a session delete releases its workspace (#338)', () => {
       throw new Error('redis down');
     };
     await expect(del(d)).rejects.toThrow('redis down');
-    await tick();
+    // Anything the failed DELETE started runs on promises only: done by the next macrotask.
+    await new Promise(setImmediate);
     expect(calls).toEqual([]);
   });
 
   it('returns before a release that never answers settles, not at the bound', async () => {
     quiet();
-    const d = await sessionDeps({ release: () => new Promise(() => {}) }); // the default 5 s bound
+    let answer!: (a: ReleaseAnswer) => void;
+    let sent!: () => void;
+    const sending = new Promise<void>((s) => (sent = s));
+    const d = await sessionDeps({
+      release: () => {
+        sent();
+        return new Promise((r) => (answer = r));
+      },
+    });
+    // A DELETE that waited for the release would wait out this bound, and fail at the test timeout.
+    d.releaseBoundMs = NO_BOUND_MS;
+    const w = watched(d);
     await d.index.putRuntime('sid-fixed', { sandboxPod: 'moca-sandbox-0' });
-    const t0 = Date.now();
-    expect((await del(d)).status).toBe(204);
-    expect(Date.now() - t0).toBeLessThan(500);
+    try {
+      expect((await del(d)).status).toBe(204);
+      await sending;
+    } finally {
+      answer?.('released'); // ends the release, and its bound
+    }
+    await w.audited('session_workspace_release', 1);
   });
 
   it('makes no extra runtime read and writes no audit line without a releaser', async () => {
