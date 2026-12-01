@@ -21,7 +21,7 @@ that shipped it ("The data plane's twin … goes to"):
 
 ## 1.39.0
 
-An owner-set lease page-cache drop delay
+Owners choose when an idle lease drops its page cache
 ([#1011](https://github.com/rossoctl/moca/issues/1011)). Additive:
 
 - `POST /v1/sandboxes` and `PUT /v1/sandboxes/{id}/mode` take an optional `cacheDropS`, 30 s to
