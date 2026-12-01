@@ -2,7 +2,7 @@
 # deploy/sbx/install-host.sh -- install, update or remove one SBX0 template worker on a KVM host
 # (docs/specs/2026-10-15-sbx0-internal-sandbox-service-design.md §8.2).
 #
-#   sudo deploy/sbx/install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress]
+#   sudo deploy/sbx/install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] [--force]
 #   sudo deploy/sbx/install-host.sh --uninstall WORKER_ID [--keep-shared]
 #   sudo deploy/sbx/install-host.sh --janitor JANITOR_BUNDLE_DIR
 #   sudo deploy/sbx/install-host.sh --uninstall-janitor
@@ -20,6 +20,13 @@
 # a P4 worker never runs or replaces the binary that one runs; a missing one is refused before systemd.
 # The worker's guest RAM (SH_GUEST_RAM_MB) is the snapshot's (guest_ram_mb in its manifest.json), and
 # --budget-mb must hold one session of it.
+#
+# A re-install restarts the worker, and a restart ends what it runs: the reaper kills every VM in its
+# slice, and the next start ends every open lease as worker_restart. So a re-install of an active
+# worker that is busy -- a populated pool-N cgroup in its slice ($SBX_CGROUP_ROOT/sbx.slice/sbx-<id>.slice,
+# default /sys/fs/cgroup) or a lease state file with an open lease in its workspace root's
+# .lease-state -- is refused before anything is written, with what it found (#1066). --force
+# restarts it anyway. The script has no API to the worker: it reads the host.
 #
 # Guest egress (#623, P4.1): a worker install also installs and starts moca-egress, the host's
 # allowlisted egress proxy, before the worker, and wires the worker to its control socket
@@ -157,7 +164,7 @@ die() { echo "deploy/sbx/install-host.sh: $*" >&2; exit 1; }
 
 env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-; }
 
-BUNDLE='' SNAPSHOT='' BUDGET_MB="$DEFAULT_BUDGET_MB" UNINSTALL='' KEEP_SHARED='' JANITOR='' UNINSTALL_JANITOR='' NO_EGRESS='' EGRESS_BUNDLE='' UNINSTALL_EGRESS='' EGRESS_CA_OUT=''
+BUNDLE='' SNAPSHOT='' BUDGET_MB="$DEFAULT_BUDGET_MB" FORCE='' UNINSTALL='' KEEP_SHARED='' JANITOR='' UNINSTALL_JANITOR='' NO_EGRESS='' EGRESS_BUNDLE='' UNINSTALL_EGRESS='' EGRESS_CA_OUT=''
 parse_args() {
   while (($#)); do
     case "$1" in
@@ -168,6 +175,7 @@ parse_args() {
     --janitor) [[ $# -ge 2 ]] || die '--janitor needs the janitor bundle directory'; JANITOR="$2"; shift 2 ;;
     --uninstall-janitor) UNINSTALL_JANITOR=1; shift ;;
     --no-egress) NO_EGRESS=1; shift ;;
+    --force) FORCE=1; shift ;;
     --egress) [[ $# -ge 2 ]] || die '--egress needs the egress bundle directory'; EGRESS_BUNDLE="$2"; shift 2 ;;
     --uninstall-egress) UNINSTALL_EGRESS=1; shift ;;
     --egress-ca-out) EGRESS_CA_OUT=1; shift ;;
@@ -751,6 +759,7 @@ validate_worker() {
   check_jail_path "$id"
   check_lease_state "$id"
   check_template_record "$id"
+  [[ -n "$FORCE" ]] || check_worker_idle "$id"
   W_ID="$id" W_ADDR="$addr" W_TOK="$tok" W_IDLE="$idle" W_IMAGE_MB="$image_mb" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
 }
 
@@ -763,6 +772,37 @@ check_lease_state() {
   [[ -d "$dir" && ! -L "$dir" ]] ||
     die "$dir is a symlink or not a directory: move it aside (the worker keeps its lease state files there), then re-run"
   [[ ! -d "$dir/.boot" || -L "$dir/.boot" ]] || die "$dir/.boot is a directory: remove it, then re-run"
+}
+
+# check_worker_idle WORKER_ID: refuses to restart an active worker that runs VMs or holds open leases
+# (see the header). VMs: the pool-N cgroups in its slice that hold a process (reap-vms.sh's test:
+# `populated 1` in cgroup.events, or a pid in cgroup.procs). Leases: the key state files
+# (<key>.json) whose `open` record is set, the ones the next start ends as worker_restart. The host
+# is read first, so an idle host asks systemd nothing; an inactive or failed unit has nothing a
+# start would not end too, but one between states (activating, deactivating, reloading) counts as active.
+check_worker_idle() {
+  local slice="${SBX_CGROUP_ROOT:-/sys/fs/cgroup}/sbx.slice/sbx-$1.slice" state="$SBX_SRV/workspaces/$1/.lease-state" d f vms=0 leases=0
+  for d in "$slice"/pool-*/; do
+    d="${d%/}"
+    [[ -d "$d" && "${d##*/}" =~ ^pool-[0-9]+$ ]] || continue
+    if [[ -f "$d/cgroup.events" ]]; then
+      grep -qx 'populated 1' "$d/cgroup.events" && vms=$((vms + 1))
+    elif grep -q '[0-9]' "$d/cgroup.procs" 2>/dev/null; then
+      vms=$((vms + 1))
+    fi
+  done
+  for f in "$state"/*.json; do
+    [[ -f "$f" ]] && grep -qE '"open":[[:space:]]*\{' "$f" && leases=$((leases + 1))
+  done
+  ((vms + leases > 0)) || return 0
+  # active, or between states (a worker mid-start is restoring VMs; mid-stop or mid-reload still runs them)
+  if ! systemctl is-active --quiet "sbx-worker@$1.service"; then
+    case "$(systemctl show -p ActiveState --value "sbx-worker@$1.service" 2>/dev/null)" in
+    activating | deactivating | reloading | refreshing) ;;
+    *) return 0 ;;
+    esac
+  fi
+  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart). Re-run when it is idle, or pass --force to restart it anyway"
 }
 
 # clear_boot_marker WORKER_ID: deletes the worker's lease boot marker, .lease-state/.boot, before the
@@ -1098,6 +1138,7 @@ main() {
   for m in "$BUNDLE" "$UNINSTALL" "$JANITOR" "$UNINSTALL_JANITOR" "$EGRESS_BUNDLE" "$UNINSTALL_EGRESS" "$EGRESS_CA_OUT"; do [[ -z "$m" ]] || modes=$((modes + 1)); done
   ((modes <= 1)) || die 'one of BUNDLE_DIR, --uninstall, --janitor, --uninstall-janitor, --egress, --uninstall-egress or --egress-ca-out at a time'
   [[ -z "$KEEP_SHARED" || -n "$UNINSTALL" ]] || die '--keep-shared goes with --uninstall'
+  [[ -z "$FORCE" || -n "$BUNDLE" ]] || die '--force goes with BUNDLE_DIR'
   if [[ -n "$UNINSTALL" ]]; then uninstall_worker "$UNINSTALL"; return; fi
   if [[ -n "$UNINSTALL_JANITOR" ]]; then uninstall_janitor; return; fi
   if [[ -n "$JANITOR" ]]; then install_janitor; return; fi
@@ -1123,7 +1164,7 @@ main() {
     die "SBX_SAMPLER_INTERVAL_S='$SBX_SAMPLER_INTERVAL_S' must be whole seconds from 5 to 3600, or 0 (no host sampler)"
   [[ "$SBX_WORKER_AT_BOOT" =~ ^[01]$ ]] ||
     die "SBX_WORKER_AT_BOOT='$SBX_WORKER_AT_BOOT' must be 1 (start the worker at boot, the default) or 0 (do not; under a host agent)"
-  [[ -n "$BUNDLE" ]] || die 'usage: install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] | --uninstall ID [--keep-shared] | --janitor DIR | --uninstall-janitor | --egress DIR | --uninstall-egress | --egress-ca-out'
+  [[ -n "$BUNDLE" ]] || die 'usage: install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] | --uninstall ID [--keep-shared] | --janitor DIR | --uninstall-janitor | --egress DIR | --uninstall-egress | --egress-ca-out'
   validate_worker
   [[ -n "$NO_EGRESS" ]] || install_egress
   install_units

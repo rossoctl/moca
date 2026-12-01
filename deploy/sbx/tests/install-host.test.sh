@@ -19,7 +19,8 @@ cat >"$TMP/bin/systemctl" <<'MOCK'
 printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 # MOCK_SYSTEMCTL_FAIL: the one call (its exact arguments) that fails.
 [[ -z "${MOCK_SYSTEMCTL_FAIL:-}" || "$*" != "$MOCK_SYSTEMCTL_FAIL" ]] || { echo "mock systemctl: $* failed" >&2; exit 1; }
-[[ "$1" == show ]] && { echo "InvocationID=abc123"; exit 0; }
+# MOCK_ACTIVE_STATE is every unit's ActiveState (show -p ActiveState); other shows answer an InvocationID.
+[[ "$1" == show ]] && { [[ "$*" == *ActiveState* ]] && { echo "${MOCK_ACTIVE_STATE:-inactive}"; exit 0; }; echo "InvocationID=abc123"; exit 0; }
 # enable and disable keep each unit's boot state as a file in MOCK_ENABLED_DIR (the unit is the last
 # argument: `disable --now UNIT` too), so a test can check what a re-install leaves enabled.
 case "$1" in
@@ -55,6 +56,7 @@ MOCK
 chmod +x "$TMP/bin/systemctl" "$TMP/bin/journalctl" "$TMP/bin/findmnt"
 export PATH="$TMP/bin:$PATH" SBX_UNIT_DIR="$TMP/units" SBX_ENV_DIR="$TMP/etc" SBX_SRV="$TMP/srv"
 export SBX_SYSFS="$TMP/sys" # the read-ahead's sysfs, faked in its block
+export SBX_CGROUP_ROOT="$TMP/cg-host" # the busy-worker check's cgroup tree, faked in its block
 export SBX_SKIP_ROOT_CHECK=1 SBX_ATTACH_TIMEOUT=2 SBX_ATTACH_SETTLE=1 SBX_LIBEXEC_DIR="$TMP/libexec"
 INSTALL="$SRC/deploy/sbx/install-host.sh"
 # A snapshot as build-snapshot.sh writes it, as far as install-host.sh reads one: its guest RAM.
@@ -263,6 +265,58 @@ grep -q '.lease-state' "$TMP/out" || fail "the symlinked .lease-state refusal do
 rm -f "$WS/.lease-state"
 bash "$INSTALL" --uninstall sbx_mark >"$TMP/out" 2>&1 || fail 'uninstall sbx_mark'
 pass "a worker install deletes the lease boot marker (a symlink as the link), keeps the keys' state, and refuses a symlinked .lease-state"
+
+# #1066: a re-install restarts the worker, which ends its VMs and open leases, so an ACTIVE worker
+# with a populated pool-N cgroup in its slice or an open lease state file is refused before anything
+# is written, naming what it found; --force restarts it as before. A unit between states (activating,
+# deactivating, reloading) counts as active. An inactive or failed unit, or an active one that is idle, is restarted as before.
+SL="$SBX_CGROUP_ROOT/sbx.slice/sbx-sbx_busy.slice" LS="$SBX_SRV/workspaces/sbx_busy/.lease-state"
+mkdir -p "$SL/pool-0" "$SL/pool-1" "$SL/sbx-worker@sbx_busy.service" "$LS"
+printf 'populated 1\nfrozen 0\n' >"$SL/pool-0/cgroup.events"
+echo "$$" >"$SL/pool-1/cgroup.procs" # no cgroup.events: a pid in cgroup.procs is a VM
+printf 'populated 1\nfrozen 0\n' >"$SL/sbx-worker@sbx_busy.service/cgroup.events" # the unit's own: not a VM
+OPEN='{"mode":"lease","epoch":2,"known":true,"root_wrote":false,"open":{"vm_id":"vm-7","mode":"lease","started":"2026-11-30T00:00:00Z"}}'
+echo "$OPEN" >"$LS/sbx-open.json"
+echo '{"mode":"lease","epoch":1,"known":true,"root_wrote":false}' >"$LS/sbx-closed.json"
+cp "$MOCK_LOG" "$TMP/mock.keep" # the checks after this block read the log of the installs before it
+: >"$MOCK_LOG"
+MOCK_ACTIVE_RC=3 bash "$INSTALL" "$(bundle sbx_busy)" --snapshot default >"$TMP/out" 2>&1 || fail "install sbx_busy while inactive: $(cat "$TMP/out")"
+[[ "$(grep -cx 'systemctl restart sbx-worker@sbx_busy.service' "$MOCK_LOG")" == 1 ]] || fail 'an inactive unit with VMs and leases was not started once'
+cp "$SBX_ENV_DIR/workers/sbx_busy.env" "$TMP/busy.env"
+: >"$MOCK_LOG"
+! bash "$INSTALL" "$(bundle sbx_busy $'SH_WORKSPACE_IDLE=240h\n')" --snapshot default >"$TMP/out" 2>&1 || fail 're-installed an active worker with VMs and an open lease'
+grep -q "sbx-worker@sbx_busy is busy: 2 VM cgroup(s) in use in $SL and 1 open lease(s) in $LS" "$TMP/out" && grep -q -- '--force' "$TMP/out" ||
+  fail "the busy refusal does not name what it found and --force: $(cat "$TMP/out")"
+[[ "$(cat "$MOCK_LOG")" == 'systemctl is-active --quiet sbx-worker@sbx_busy.service' ]] || fail "the busy refusal did more than ask is-active: $(cat "$MOCK_LOG")"
+cmp -s "$TMP/busy.env" "$SBX_ENV_DIR/workers/sbx_busy.env" || fail 'the busy refusal rewrote the worker env file'
+for st in activating deactivating reloading; do # between states: busy as when active
+  : >"$MOCK_LOG"
+  ! MOCK_ACTIVE_RC=3 MOCK_ACTIVE_STATE=$st bash "$INSTALL" "$(bundle sbx_busy)" --snapshot default >"$TMP/out" 2>&1 ||
+    fail "re-installed a busy worker that is $st"
+  ! grep -q 'restart sbx-worker' "$MOCK_LOG" || fail "restarted a busy worker that is $st"
+done
+: >"$MOCK_LOG"
+MOCK_ACTIVE_RC=3 MOCK_ACTIVE_STATE=failed bash "$INSTALL" "$(bundle sbx_busy)" --snapshot default >"$TMP/out" 2>&1 ||
+  fail "a failed unit with VMs and leases was refused: $(cat "$TMP/out")"
+rm -f "$SL/pool-0/cgroup.events" "$SL/pool-1/cgroup.procs" # VMs gone, the open lease stays
+: >"$MOCK_LOG"
+! bash "$INSTALL" "$(bundle sbx_busy)" --snapshot default >"$TMP/out" 2>&1 || fail 're-installed an active worker with an open lease'
+grep -q "sbx-worker@sbx_busy is busy: 0 VM cgroup(s) in use in $SL and 1 open lease(s) in $LS" "$TMP/out" || fail "the lease refusal does not count it: $(cat "$TMP/out")"
+! grep -q 'restart sbx-worker' "$MOCK_LOG" || fail 'restarted a worker with an open lease'
+: >"$MOCK_LOG"
+bash "$INSTALL" "$(bundle sbx_busy)" --snapshot default --force >"$TMP/out" 2>&1 || fail "--force re-install of a busy worker: $(cat "$TMP/out")"
+[[ "$(grep -cx 'systemctl restart sbx-worker@sbx_busy.service' "$MOCK_LOG")" == 1 ]] || fail '--force did not restart the busy worker once'
+! grep -q 'is-active --quiet sbx-worker@sbx_busy' "$MOCK_LOG" || fail '--force still checked the worker'
+echo '{"mode":"lease","epoch":2,"known":true,"root_wrote":false}' >"$LS/sbx-open.json" # the lease ended
+printf 'populated 0\nfrozen 0\n' >"$SL/pool-0/cgroup.events"
+: >"$MOCK_LOG"
+bash "$INSTALL" "$(bundle sbx_busy)" --snapshot default >"$TMP/out" 2>&1 || fail "re-install of an idle active worker: $(cat "$TMP/out")"
+[[ "$(grep -cx 'systemctl restart sbx-worker@sbx_busy.service' "$MOCK_LOG")" == 1 ]] || fail 'an idle active worker was not restarted once'
+! bash "$INSTALL" --uninstall sbx_busy --force >"$TMP/out" 2>&1 || fail 'accepted --force with --uninstall'
+bash "$INSTALL" --uninstall sbx_busy >"$TMP/out" 2>&1 || fail 'uninstall sbx_busy'
+rm -rf "$SBX_CGROUP_ROOT"
+cp "$TMP/mock.keep" "$MOCK_LOG"
+pass 'a re-install refuses an active worker with VMs (pool-N cgroups) or open leases, naming them, before writing anything; --force, an inactive unit or an idle worker restart as before'
 
 [[ -f "$SBX_UNIT_DIR/sbx-worker@.service" && -f "$SBX_UNIT_DIR/sbx.slice" ]] || fail 'template unit or parent slice missing'
 [[ -f "$SBX_UNIT_DIR/sbx-sbx_py312.slice" ]] || fail 'per-worker slice missing'
