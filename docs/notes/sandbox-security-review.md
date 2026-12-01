@@ -180,8 +180,8 @@ Rows for the user-scoped credential injection. The live acceptance (plan Task 15
 
 > **Signed off by the security owner on 2026-12-01 (§6.5).** Live smoke step 8 passed on
 > 2026-11-24 (§6.4). The sign-off does not change the policy: `SBX_MODES_ALLOWED` (the control
-> plane's `SH_SANDBOX_MODES_ALLOWED`) still defaults to `per-exec`. Allowing `per-exec,lease` by
-> default is a separate v0.12.0 change (the
+> plane's `SH_SANDBOX_MODES_ALLOWED`) still defaults to `per-exec`. Adding `lease` to the default
+> `SBX_MODES_ALLOWED` list is a separate v0.12.0 change (the
 > [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11). It follows the gate
 > re-run at the release commit (§6.2). Level 2 (`lease+processes`) has a section of its own, §7. That
 > section is still a draft, is out of scope here, and stays off.
