@@ -360,6 +360,11 @@ jobs:
       - name: Check Markdown links
         run: python3 scripts/check-doc-links.py
 
+      # The test-user driver's baseline arithmetic (#854). Stdlib only and no cluster, so it
+      # rides along here rather than growing a Python test job of its own.
+      - name: Check the test-user driver's baseline arithmetic
+        run: python3 deploy/k8s/test-users.py --self-check
+
       # rossoctl.dev publishes docs/ (less the design records) and skips its whole Moca section
       # when a published file matches docs/.publish-denylist: fail here first.
       - name: Check the published docs against the denylist

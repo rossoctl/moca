@@ -1400,6 +1400,47 @@ Tested on OpenShift 4.x (IBM Cloud ROKS, `--target ocp-single`, edit-only namesp
 2026-10-26: N=10 passed in both CLI and `--api` modes, with ten distinct `test:N` subjects and ten
 credential names in the audit stream.
 
+### 13.5 The performance baseline (#854)
+
+The same run is the baseline: every step is timed, and the report ends with the per-step and
+per-user percentiles.
+
+```bash
+export MOCA_TEST_USER_SECRET=<the secret>
+./deploy/k8s/test-users.py --users 50 --jobs 10 --api --control-plane-url http://127.0.0.1:8090 \
+  --json > "$LOG_DIR/baseline-50.json"
+```
+
+```
+baseline: 50 users, jobs=10, mode=api, wall 13.4s, 3.72 users/s
+  step              n      min      p50      p95      max  (ms)
+  login            50      103      696     7803     7805
+  me               50        2      342     1431     1891
+  …
+```
+
+With `--json` the document is the **only** thing on stdout, so the redirect above keeps a file
+`jq` can read; the human report goes to stderr, where a terminal still shows it. The document
+gains `baseline` (the block above, plus `mode`, `users`, `jobs`, `wall_ms`, `users_per_s`), and
+`ms` on every claim.
+
+Reading it:
+
+- **`jobs` is part of the measurement.** At `--jobs 10` the per-step figures are latencies under
+  tenfold contention; only `wall_ms` and `users_per_s` are a throughput. Compare a baseline only
+  against one taken with the same `mode`, `users` and `jobs` — which is why the document carries
+  all three.
+- **Percentiles are nearest-rank**, so each figure is a step that actually ran, not a blend of two.
+- **A failed step is counted like any other** — a timeout is usually why the run failed, and
+  dropping it would hide that. So compare only runs whose `pass` is `true`.
+- `--jobs` above 1 needs a control plane that can take the concurrency; the per-step `n` falling
+  below `users` means some users never got that far, and the `FAIL user N` lines say why.
+- `--api` is the mode to baseline the control plane in: `--cli` measures a `mocactl` process
+  start per step as well, which on 50 users dominates the figures it is not about.
+
+`--self-check` checks the percentile and summary arithmetic and exits; it needs no cluster and no
+secret.
+
 ## 14. Async fan-out, opt-in (`SH_ASYNC_DRAIN`)
 
 An orchestrator that wants to dispatch many leaves and collect them later submits them to the

@@ -19,23 +19,30 @@ WHY A DIRECTORY PER USER: mocactl keeps its login in one auth.json holding exact
 therefore CANNOT hold ten logins -- a second `login` overwrites the first. So each user gets its
 own XDG_CONFIG_HOME, which is also what makes --jobs safe.
 
+Every step is timed, so the same run is also the performance baseline (#854): --json puts
+the document alone on stdout, with the per-step and per-user percentiles under "baseline",
+and the human report on stderr.
+
 Stdlib only, so `uv run` needs no PyPI egress from a locked-down network.
 
 Usage:
     export MOCA_TEST_USER_SECRET=...
     ./test-users.py --users 10
     ./test-users.py --users 10 --api --json
+    ./test-users.py --users 50 --jobs 10 --api --json > baseline.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -53,6 +60,9 @@ class Claim:
     name: str
     ok: bool
     detail: str = ''
+    # How long the step that produced this claim took. A cross-user claim leaves it 0: those
+    # run once, after every user, and are correctness, not a baseline.
+    ms: float = 0.0
 
 
 @dataclass
@@ -62,13 +72,23 @@ class UserRun:
     display_name: str = ''
     session_id: str = ''
     claims: list[Claim] = field(default_factory=list)
+    # Timing lives here rather than in each driver method: a user's claims are added strictly
+    # in order, one per step, so "since the previous claim" IS that step's duration -- and the
+    # two drivers stay free of stopwatch code they would have to keep identical.
+    mark: float = field(default_factory=time.perf_counter)
 
     @property
     def ok(self) -> bool:
         return all(c.ok for c in self.claims)
 
+    @property
+    def total_ms(self) -> float:
+        return sum(c.ms for c in self.claims)
+
     def add(self, name: str, ok: bool, detail: str = '') -> bool:
-        self.claims.append(Claim(name, ok, detail))
+        now = time.perf_counter()
+        self.claims.append(Claim(name, ok, detail, ms=(now - self.mark) * 1000))
+        self.mark = now
         return ok
 
 
@@ -111,14 +131,22 @@ class CliDriver(Driver):
         env['XDG_STATE_HOME'] = str(self._home(index) / 'state')
         env['MOCA_TEST_USER_SECRET'] = self.secret
         cmd = [*self.mocactl.split(), '--control-plane-url', self.cp, *argv]
-        return subprocess.run(
-            cmd,
-            input=stdin,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout,
-            env=env,
-        )
+        try:
+            return subprocess.run(
+                cmd,
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            # A hung mocactl FAILS this user's step; it must not abort every other user's run,
+            # and under --jobs it must not throw away the whole baseline from inside pool.map.
+            # Same shape as ApiDriver, which turns its own urlopen timeout into a failed claim.
+            # 124 is timeout(1)'s code. The exception's partial output is dropped: on POSIX it
+            # stays raw bytes even under text=True, and it is never the diagnosis anyway.
+            return subprocess.CompletedProcess(cmd, 124, '', f'timed out after {self.timeout}s')
 
     def login(self, u: UserRun) -> bool:
         p = self._run(u.index, ['login', '--test-user', str(u.index)])
@@ -276,6 +304,112 @@ class ApiDriver(Driver):
 # ---------------------------------------------------------------- the run
 
 
+def pct(values: list[float], q: float) -> float:
+    """The nearest-rank percentile of values (q in 0..1), on the plain sorted list.
+
+    Nearest-rank, not interpolated: at N=50 an interpolated p95 is a blend of the two
+    slowest users, and a baseline an operator compares releases against should be a
+    measurement that actually happened.
+    """
+    s = sorted(values)
+    return s[min(len(s) - 1, max(0, math.ceil(len(s) * q) - 1))]
+
+
+def stats(values: list[float]) -> dict:
+    return {
+        'n': len(values),
+        'min_ms': round(min(values), 1),
+        'p50_ms': round(pct(values, 0.5), 1),
+        'p95_ms': round(pct(values, 0.95), 1),
+        'max_ms': round(max(values), 1),
+    }
+
+
+def baseline(runs: list[UserRun], wall_ms: float, args: argparse.Namespace) -> dict:
+    """The machine-readable baseline (#854): what ran, how it was run, and how long it took.
+
+    --jobs is part of the answer, not a detail: at jobs > 1 the per-step figures are latencies
+    under that much contention, and only wall_ms and users_per_s are a throughput.
+
+    A FAILED step is counted like any other: a step that timed out is usually why the run
+    failed, and dropping it would hide that in the one number an operator looks at. So compare
+    only runs whose "pass" is true -- a failing run's percentiles carry its timeouts.
+    """
+    steps: dict[str, list[float]] = {}
+    for u in runs:
+        for c in u.claims:
+            steps.setdefault(c.name, []).append(c.ms)
+    return {
+        'mode': 'api' if args.api else 'cli',
+        'users': len(runs),
+        'jobs': args.jobs,
+        'wall_ms': round(wall_ms, 1),
+        'users_per_s': round(len(runs) / (wall_ms / 1000), 2) if wall_ms > 0 else 0,
+        # Only steps that ran: a mode's claim names differ (doctor vs me), and a skipped
+        # credential is still a step that took no time.
+        'steps': {name: stats(v) for name, v in steps.items()},
+        'per_user_total': stats([u.total_ms for u in runs]),
+    }
+
+
+def print_baseline(b: dict) -> None:
+    print()
+    print(f"baseline: {b['users']} users, jobs={b['jobs']}, mode={b['mode']}, "
+          f"wall {b['wall_ms'] / 1000:.1f}s, {b['users_per_s']} users/s")
+    print(f"  {'step':<14}{'n':>5}{'min':>9}{'p50':>9}{'p95':>9}{'max':>9}  (ms)")
+    for name, s in [*b['steps'].items(), ('ALL (per user)', b['per_user_total'])]:
+        print(f"  {name:<14}{s['n']:>5}{s['min_ms']:>9.0f}{s['p50_ms']:>9.0f}"
+              f"{s['p95_ms']:>9.0f}{s['max_ms']:>9.0f}")
+
+
+def self_check() -> int:
+    """Assert the baseline arithmetic without a cluster: --self-check, and CI can run it."""
+    assert pct([1.0], 0.95) == 1.0
+    assert pct([1.0, 2.0], 0.5) == 1.0
+    # Nearest-rank at N=20: p95 is the 19th value, p50 the 10th -- never a blend, never the max.
+    twenty = [float(i) for i in range(1, 21)]
+    assert pct(twenty, 0.95) == 19.0, pct(twenty, 0.95)
+    assert pct(twenty, 0.5) == 10.0, pct(twenty, 0.5)
+    assert pct(twenty, 1.0) == 20.0
+    # Unsorted input, and a q so small the rank floors below the first element.
+    assert pct([9.0, 1.0, 5.0], 0.5) == 5.0
+    assert pct([9.0, 1.0, 5.0], 0.0) == 1.0
+
+    u = UserRun(index=1)
+    u.claims = [Claim('login', True, ms=10.0), Claim('turn', True, ms=30.0)]
+    assert u.total_ms == 40.0
+
+    # UserRun.add itself, on a pinned clock: a claim's ms is the time since the PREVIOUS claim,
+    # the baseline's central assumption, and it is silently wrong the moment mark moves too
+    # early. mark is passed in because the field's default_factory captured the real
+    # perf_counter when the class was defined, so patching cannot reach it.
+    ticks = iter([100.5, 102.0])
+    real_clock = time.perf_counter
+    time.perf_counter = lambda: next(ticks)
+    try:
+        v = UserRun(index=2, mark=100.0)
+        v.add('login', True)
+        v.add('turn', True)
+    finally:
+        time.perf_counter = real_clock
+    assert [c.ms for c in v.claims] == [500.0, 1500.0], [c.ms for c in v.claims]
+    assert v.total_ms == 2000.0
+    args = argparse.Namespace(api=True, jobs=4)
+    b = baseline([u], wall_ms=1000.0, args=args)
+    assert b == {
+        'mode': 'api', 'users': 1, 'jobs': 4, 'wall_ms': 1000.0, 'users_per_s': 1.0,
+        'steps': {
+            'login': {'n': 1, 'min_ms': 10.0, 'p50_ms': 10.0, 'p95_ms': 10.0, 'max_ms': 10.0},
+            'turn': {'n': 1, 'min_ms': 30.0, 'p50_ms': 30.0, 'p95_ms': 30.0, 'max_ms': 30.0},
+        },
+        'per_user_total': {'n': 1, 'min_ms': 40.0, 'p50_ms': 40.0, 'p95_ms': 40.0, 'max_ms': 40.0},
+    }, json.dumps(b)
+    # The document must survive the round trip a baseline file is read back through.
+    assert json.loads(json.dumps(b)) == b
+    print('self-check: ok')
+    return 0
+
+
 def one_user(driver: Driver, index: int, prompt: str) -> UserRun:
     u = UserRun(index=index)
     if not driver.login(u):
@@ -300,8 +434,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument('--model-kind', default='bearer', choices=['bearer', 'api-key'])
     ap.add_argument('--timeout', type=float, default=300.0)
     ap.add_argument('--keep', action='store_true', help='keep the per-user config dirs')
-    ap.add_argument('--json', dest='as_json', action='store_true')
+    ap.add_argument('--json', dest='as_json', action='store_true',
+                    help='the result document alone on stdout, the human report on stderr')
+    ap.add_argument('--self-check', action='store_true',
+                    help='check the baseline arithmetic and exit; needs no cluster')
     args = ap.parse_args(argv)
+
+    if args.self_check:
+        return self_check()
 
     # Secrets from the environment only, never a flag.
     args.secret = os.environ.get('MOCA_TEST_USER_SECRET', '')
@@ -322,17 +462,27 @@ def main(argv: list[str]) -> int:
     rundir = Path(tempfile.mkdtemp(prefix='moca-test-users-'))
     driver: Driver = ApiDriver(args) if args.api else CliDriver(args, rundir)
 
+    # Under --json the document is the ONLY thing on stdout, so `--json > baseline.json` keeps a
+    # baseline a tool can read; the human report moves to stderr, where a terminal still shows it.
+    doc_out = sys.stdout
+    if args.as_json:
+        sys.stdout = sys.stderr
+
     print(f'moca test users: N={args.users}  mode={"api" if args.api else "cli"}  '
           f'cp={args.control_plane_url}')
     print(f'  config dirs: {rundir}' if not args.api else '  (no config dirs in api mode)')
 
     try:
+        # Only the user runs are timed as the baseline: the cross-user claims below are a handful
+        # of extra calls by two of the users, and counting them would inflate every figure.
+        t0 = time.perf_counter()
         if args.jobs > 1:
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 runs = list(pool.map(lambda i: one_user(driver, i, args.prompt),
                                      range(1, args.users + 1)))
         else:
             runs = [one_user(driver, i, args.prompt) for i in range(1, args.users + 1)]
+        base = baseline(runs, (time.perf_counter() - t0) * 1000, args)
 
         # ---- cross-user claims, the reason this script exists ----
         cross: list[Claim] = []
@@ -391,6 +541,8 @@ def main(argv: list[str]) -> int:
         for c in cross:
             print(f'  {"ok  " if c.ok else "FAIL"} {c.name}' + (f' — {c.detail}' if c.detail and not c.ok else ''))
 
+        print_baseline(base)
+
         users_ok = sum(1 for u in runs if u.ok)
         cross_ok = sum(1 for c in cross if c.ok)
         print()
@@ -402,12 +554,17 @@ def main(argv: list[str]) -> int:
             print(json.dumps({
                 'users': [
                     {'index': u.index, 'subject': u.subject, 'sessionId': u.session_id,
-                     'claims': [{'name': c.name, 'ok': c.ok, 'detail': c.detail} for c in u.claims]}
+                     'totalMs': round(u.total_ms, 1),
+                     'claims': [{'name': c.name, 'ok': c.ok, 'detail': c.detail,
+                                 'ms': round(c.ms, 1)} for c in u.claims]}
                     for u in runs
                 ],
                 'crossUser': [{'name': c.name, 'ok': c.ok, 'detail': c.detail} for c in cross],
+                # A baseline is only comparable to one taken the same way, so it carries how it
+                # was taken (mode, users, jobs) beside the figures.
+                'baseline': base,
                 'pass': passed,
-            }, indent=2))
+            }, indent=2), file=doc_out)
         return 0 if passed else 1
     finally:
         # --api creates no per-user config dirs, so its rundir is always an empty leftover: remove
