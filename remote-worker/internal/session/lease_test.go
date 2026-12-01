@@ -508,17 +508,17 @@ func TestSpecCarriesLeaseFields(t *testing.T) {
 
 			st.exec(&pb.Exec{
 				ReqId: 1, Command: "true", WorkspaceKey: "leaf-a",
-				Mode: tc.mode, ModeEpoch: 7, IdleTimeoutS: 120, Keepalive: true,
+				Mode: tc.mode, ModeEpoch: 7, IdleTimeoutS: 120, Keepalive: true, CacheDropAfterS: 90,
 			})
 			waitFor(t, "terminal frame", func() bool { return terminalFor(st.sent(), 1) != nil })
 			if r.count() != 1 {
 				t.Fatalf("runner ran %d times, want 1", r.count())
 			}
 			got := r.specs[0]
-			if got.Mode != tc.want || got.ModeEpoch != 7 || got.IdleTimeoutS != 120 || !got.Keepalive {
-				t.Errorf("Spec lease fields = {Mode:%q ModeEpoch:%d IdleTimeoutS:%d Keepalive:%v}, "+
-					"want {Mode:%q ModeEpoch:7 IdleTimeoutS:120 Keepalive:true}",
-					got.Mode, got.ModeEpoch, got.IdleTimeoutS, got.Keepalive, tc.want)
+			if got.Mode != tc.want || got.ModeEpoch != 7 || got.IdleTimeoutS != 120 || !got.Keepalive || got.CacheDropAfterS != 90 {
+				t.Errorf("Spec lease fields = {Mode:%q ModeEpoch:%d IdleTimeoutS:%d Keepalive:%v CacheDropAfterS:%d}, "+
+					"want {Mode:%q ModeEpoch:7 IdleTimeoutS:120 Keepalive:true CacheDropAfterS:90}",
+					got.Mode, got.ModeEpoch, got.IdleTimeoutS, got.Keepalive, got.CacheDropAfterS, tc.want)
 			}
 		})
 	}
@@ -760,10 +760,10 @@ func TestReqIDReusedAcrossLeaseFieldsRunsFresh(t *testing.T) {
 	}
 }
 
-// The other side of the fingerprint's scope: a retry that differs only in idle_timeout_s or
-// keepalive -- as one sent under a re-minted token can, after a lowered idle ceiling -- is the
-// same Exec, answered from the cache rather than run a second time.
-func TestRetryDifferingInIdleOrKeepaliveIsAnsweredFromCache(t *testing.T) {
+// The other side of the fingerprint's scope: a retry that differs only in idle_timeout_s,
+// keepalive or cache_drop_after_s -- as one sent under a re-minted token can, after a lowered
+// ceiling -- is the same Exec, answered from the cache rather than run a second time.
+func TestRetryDifferingInIdleKeepaliveOrCacheDropIsAnsweredFromCache(t *testing.T) {
 	lease := pb.SandboxMode_SANDBOX_MODE_LEASE
 	for _, tc := range []struct {
 		name   string
@@ -771,6 +771,7 @@ func TestRetryDifferingInIdleOrKeepaliveIsAnsweredFromCache(t *testing.T) {
 	}{
 		{"idle_timeout_s", &pb.Exec{IdleTimeoutS: 600}},
 		{"keepalive", &pb.Exec{IdleTimeoutS: 1800, Keepalive: true}},
+		{"cache_drop_after_s", &pb.Exec{IdleTimeoutS: 1800, CacheDropAfterS: 600}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStream()

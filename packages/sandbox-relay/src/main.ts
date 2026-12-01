@@ -416,6 +416,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         modeEpoch: 0,
         idleTimeoutS: 0,
         keepalive: false,
+        cacheDropAfterS: 0,
         kind: ExecKind.EXEC_KIND_COMMAND,
         process: undefined,
       };

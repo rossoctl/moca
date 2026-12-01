@@ -47,10 +47,11 @@ const CacheSize = 256
 // worker upgrade still matches its cached entry; a command's process args change nothing it
 // does and are not hashed.
 //
-// idle_timeout_s and keepalive are deliberately OUT of scope, though they ride on the same
-// Exec. Neither changes the Exec's result -- they set how the lease ends later -- and both can
-// differ between a genuine retry and its original: the relay stamps idle_timeout_s from the
-// token, and a token re-minted after a lowered idle ceiling carries a clamped value. Hashing
+// idle_timeout_s, keepalive and cache_drop_after_s are deliberately OUT of scope, though they
+// ride on the same Exec. None changes the Exec's result -- they set what the lease does while
+// idle -- and each can differ between a genuine retry and its original: the relay stamps
+// idle_timeout_s and cache_drop_after_s from the token, and a token re-minted after a lowered
+// ceiling carries a clamped value. Hashing
 // them would turn such a retry into a second run of a possibly non-idempotent command.
 func Fingerprint(e *pb.Exec) [32]byte {
 	h := sha256.New()

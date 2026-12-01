@@ -78,6 +78,10 @@ const (
 	// MaxLeaseCacheDrop bounds it, as the guest's field is whole seconds.
 	DefaultLeaseCacheDrop = 30 * time.Second
 	MaxLeaseCacheDrop     = 24 * time.Hour
+	// An owner's delay (Exec.CacheDropAfter) is raised to MinLeaseCacheDrop, as each drop
+	// syncs the guest's disk, and clamped to SH_LEASE_CACHE_DROP_CEILING_S.
+	MinLeaseCacheDrop            = 30 * time.Second
+	DefaultLeaseCacheDropCeiling = 1800 * time.Second
 	// DefaultLeaseMaxProcesses is SH_LEASE_MAX_PROCESSES' default (spec §7): the running
 	// tracked processes one lease may hold.
 	DefaultLeaseMaxProcesses = 4
@@ -173,6 +177,9 @@ type Config struct {
 	// request, rounded up to whole seconds. 0 fills DefaultLeaseCacheDrop; a negative
 	// value turns the drop off (SH_LEASE_CACHE_DROP_S=0).
 	LeaseCacheDropAfter time.Duration
+	// LeaseCacheDropCeiling bounds an owner's delay (SH_LEASE_CACHE_DROP_CEILING_S), not
+	// LeaseCacheDropAfter. 0 fills DefaultLeaseCacheDropCeiling.
+	LeaseCacheDropCeiling time.Duration
 }
 
 // Normalize fills defaults and then validates, returning the first violation.
@@ -296,6 +303,13 @@ func (c *Config) normalizeLease() error {
 		c.LeaseCacheDropAfter = DefaultLeaseCacheDrop
 	case c.LeaseCacheDropAfter > MaxLeaseCacheDrop:
 		return fmt.Errorf("vmpool: LeaseCacheDropAfter (%v) must be at most %v", c.LeaseCacheDropAfter, MaxLeaseCacheDrop)
+	}
+	switch {
+	case c.LeaseCacheDropCeiling == 0:
+		c.LeaseCacheDropCeiling = DefaultLeaseCacheDropCeiling
+	case c.LeaseCacheDropCeiling < MinLeaseCacheDrop || c.LeaseCacheDropCeiling > MaxLeaseCacheDrop:
+		return fmt.Errorf("vmpool: LeaseCacheDropCeiling (%v) must lie within [%v, %v]",
+			c.LeaseCacheDropCeiling, MinLeaseCacheDrop, MaxLeaseCacheDrop)
 	}
 	switch {
 	case c.LeaseMaxProcesses == 0:

@@ -258,6 +258,11 @@ refusals=(
   'export SBX_LEASE_CACHE_DROP_S=1.5 => SBX_LEASE_CACHE_DROP_S must be'
   'export SBX_LEASE_CACHE_DROP_S=030 => SBX_LEASE_CACHE_DROP_S must be'
   'export SBX_LEASE_CACHE_DROP_S=86401 => SBX_LEASE_CACHE_DROP_S must be a whole number of seconds, 0 \(off\) to 86400'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=29 => SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=0 => SBX_LEASE_CACHE_DROP_CEILING_S must be'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=060 => SBX_LEASE_CACHE_DROP_CEILING_S must be'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=30m => SBX_LEASE_CACHE_DROP_CEILING_S must be'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=86401 => SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
   'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
   'export SBX_MODES_ALLOWED=lease+processes SBX_IDLE_CEILING_S=2700 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed .* \(3630 s\)'
   'export SBX_MODES_ALLOWED=per-exec,lease SBX_TOKEN_TTL_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3900 s\) must exceed .* \(5430 s\)'
@@ -399,6 +404,7 @@ fi
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_INFLIGHT)" == 2 ]] || fail 'in-flight cap'
 [[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec ]] || fail 'lease is not off by default (SH_SANDBOX_MODES_ALLOWED)'
 [[ "$(cm sbx-settings SH_SANDBOX_IDLE_CEILING_S)" == 1800 ]] || fail 'idle ceiling default (1800 s)'
+[[ "$(cm sbx-settings SH_SANDBOX_CACHE_DROP_CEILING_S)" == 1800 ]] || fail 'cache drop ceiling default (1800 s)'
 [[ "$(cm sbx-settings SH_SANDBOX_TOKEN_TTL_SECONDS)" == 900 ]] || fail 'token TTL default (15 min)'
 [[ "$(cm sbx-settings SH_SANDBOX_RETENTION_SECONDS)" == 1209600 ]] || fail 'retention default (14 d)'
 [[ "$(cm sbx-settings SH_SANDBOX_TOKEN_ISSUER)" == sbx-control-plane ]] || fail 'issuer'
@@ -437,6 +443,7 @@ grep -qx 'SH_WORKSPACE_IDLE=768h' "$W/worker.env" || fail 'worker bundle idle is
 grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$W/worker.env" || fail 'worker bundle image size'
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle idle ceiling is not the default 1800'
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$W/worker.env" || fail 'worker bundle cache drop is not the default 30'
+grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle cache drop ceiling is not the default 1800'
 [[ -f "$W/relay-ca.crt" ]] || fail 'self-signed attach certificate not shipped in the worker bundle'
 [[ "$(stat -c %a "$W/worker.env" 2>/dev/null || stat -f %Lp "$W/worker.env")" == 600 ]] || fail 'worker.env is not 0600'
 pass 'writes 0600 worker bundles in the P6.2 format, with the idle derived from the lifetime and the image size'
@@ -860,6 +867,30 @@ run_setup true || fail 'the run back to the default cache drop failed'
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle cache drop did not return to 30'
 grep -q 'WARNING: SH_LEASE_CACHE_DROP_S changes from 0 to 30' "$TMP/out" || fail 'the cache drop back to 30 does not warn'
 pass 'SBX_LEASE_CACHE_DROP_S reaches every worker bundle, 0 included, and a change names the hosts to reinstall'
+
+# 4c''''. SBX_LEASE_CACHE_DROP_CEILING_S reaches sbx-settings as SH_SANDBOX_CACHE_DROP_CEILING_S and
+# every worker bundle as SH_LEASE_CACHE_DROP_CEILING_S, so both clamp an owner's cache drop alike. It
+# moves the control plane's hash; a bundle change warns and names the hosts.
+run_setup export SBX_LEASE_CACHE_DROP_CEILING_S=600 || fail 'a run with a cache drop ceiling failed'
+[[ "$(cm sbx-settings SH_SANDBOX_CACHE_DROP_CEILING_S)" == 600 ]] || fail 'SBX_LEASE_CACHE_DROP_CEILING_S not written'
+for w in sbx_default sbx_py312; do
+  grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=600' "$GEN/workers/$w/worker.env" || fail "the $w bundle's cache drop ceiling is not 600"
+  [[ "$(grep -c '^SH_LEASE_CACHE_DROP_CEILING_S=' "$GEN/workers/$w/worker.env")" == 1 ]] ||
+    fail "the $w bundle has the cache drop ceiling twice"
+done
+grep -q 'WARNING: SH_LEASE_CACHE_DROP_CEILING_S changes from 1800 to 600' "$TMP/out" ||
+  fail 'a cache drop ceiling change does not warn, naming SH_LEASE_CACHE_DROP_CEILING_S and both values'
+grep -q 'WARNING: SH_LEASE_CACHE_DROP_CEILING_S changed: re-run deploy/sbx/install-host.sh now on the host of each of: sbx_default sbx_py312' "$TMP/out" ||
+  fail 'a cache drop ceiling change does not end by naming the hosts to reinstall'
+render
+[[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'the cache drop ceiling is not in the settings hash'
+grep -A4 -- '- name: SH_SANDBOX_CACHE_DROP_CEILING_S$' "$TMP/render.yaml" | grep -q 'name: sbx-settings' ||
+  fail 'the control plane does not read SH_SANDBOX_CACHE_DROP_CEILING_S from sbx-settings'
+run_setup true || fail 'the run back to the default cache drop ceiling failed'
+grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle cache drop ceiling did not return to 1800'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the hash did not return with the default cache drop ceiling'
+pass 'SBX_LEASE_CACHE_DROP_CEILING_S reaches sbx-settings and every worker bundle, moves the hash, and a change names the hosts'
 
 # 4c''. A running worker keeps the SH_LEASE_IDLE_CEILING_S it was installed with until install-host.sh
 # is re-run on its host, so a ceiling change names the hosts to reinstall. A warning, not a refusal:
@@ -1338,7 +1369,7 @@ HASH="$({
     'SH_SANDBOX_EXEC_ENDPOINT=sbx-exec.apps.example.invalid:443' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' \
     'SH_SANDBOX_LIFETIME_SECONDS=604800' 'SH_SANDBOX_MAX_LIFETIME_SECONDS=2592000' 'SH_SANDBOX_TOKEN_TTL_SECONDS=900' 'SH_SANDBOX_RETENTION_SECONDS=1209600' \
     'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' 'SH_SANDBOX_MAX_INFLIGHT=2' \
-    'SH_SANDBOX_MODES_ALLOWED=per-exec' 'SH_SANDBOX_IDLE_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
+    'SH_SANDBOX_MODES_ALLOWED=per-exec' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
   raw_val sbx-exec-tls tls.crt
@@ -1383,7 +1414,7 @@ GOLD
 diff <(expected_off_kustomization) "$K" >"$TMP/golden.diff" || { cat "$TMP/golden.diff" >&2; fail 'the generated kustomization.yaml with egress off is not today'"'"'s'; }
 jq -e '.data | keys == ["SH_ADMIN_SUBJECTS","SH_API_TOKEN_TTL_SECONDS","SH_GITHUB_CLIENT_ID","SH_SESSION_TOKEN_TTL_SECONDS"]' \
   "$MOCK_STATE/configmap-moca-settings.json" >/dev/null || fail 'moca-settings keys changed with egress off'
-jq -e '.data | keys == ["SH_ALLOWED_SUBJECTS","SH_SANDBOX_EXEC_CA","SH_SANDBOX_EXEC_ENDPOINT","SH_SANDBOX_IDLE_CEILING_S","SH_SANDBOX_LIFETIME_SECONDS","SH_SANDBOX_MAX_INFLIGHT","SH_SANDBOX_MAX_LIFETIME_SECONDS","SH_SANDBOX_MAX_PER_SUBJECT","SH_SANDBOX_MAX_TOTAL","SH_SANDBOX_MODES_ALLOWED","SH_SANDBOX_RETENTION_SECONDS","SH_SANDBOX_TEMPLATES","SH_SANDBOX_TOKEN_ISSUER","SH_SANDBOX_TOKEN_TTL_SECONDS"]' \
+jq -e '.data | keys == ["SH_ALLOWED_SUBJECTS","SH_SANDBOX_CACHE_DROP_CEILING_S","SH_SANDBOX_EXEC_CA","SH_SANDBOX_EXEC_ENDPOINT","SH_SANDBOX_IDLE_CEILING_S","SH_SANDBOX_LIFETIME_SECONDS","SH_SANDBOX_MAX_INFLIGHT","SH_SANDBOX_MAX_LIFETIME_SECONDS","SH_SANDBOX_MAX_PER_SUBJECT","SH_SANDBOX_MAX_TOTAL","SH_SANDBOX_MODES_ALLOWED","SH_SANDBOX_RETENTION_SECONDS","SH_SANDBOX_TEMPLATES","SH_SANDBOX_TOKEN_ISSUER","SH_SANDBOX_TOKEN_TTL_SECONDS"]' \
   "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'sbx-settings keys changed with egress off'
 [[ "$(applied_names)" == 'configmap moca-settings;configmap sbx-settings;secret moca-mu1;secret moca-redis;secret moca-relay;secret moca-relay-sandbox-tokens;secret moca-relay-tls;secret sbx-exec-tls;secret sbx-token-keys;' ]] ||
   fail "the applied object set changed with egress off: $(applied_names)"

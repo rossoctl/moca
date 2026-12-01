@@ -132,7 +132,7 @@ for k in SH_CREDENTIAL_STORE SH_CREDENTIAL_NAMESPACE SH_SANDBOX_NAMESPACE SH_SAN
 done
 for k in SH_ALLOWED_SUBJECTS SH_SANDBOX_TEMPLATES SH_SANDBOX_EXEC_ENDPOINT SH_SANDBOX_EXEC_CA \
   SH_SANDBOX_TOKEN_ISSUER SH_SANDBOX_LIFETIME_SECONDS SH_SANDBOX_TOKEN_TTL_SECONDS SH_SANDBOX_RETENTION_SECONDS \
-  SH_SANDBOX_MAX_PER_SUBJECT SH_SANDBOX_MAX_TOTAL SH_SANDBOX_MODES_ALLOWED SH_SANDBOX_IDLE_CEILING_S; do
+  SH_SANDBOX_MAX_PER_SUBJECT SH_SANDBOX_MAX_TOTAL SH_SANDBOX_MODES_ALLOWED SH_SANDBOX_IDLE_CEILING_S SH_SANDBOX_CACHE_DROP_CEILING_S; do
   [[ "$(cp_env "$k" | jq -r '.valueFrom.configMapKeyRef | "\(.name)/\(.key)"')" == "sbx-settings/$k" ]] ||
     fail "the control plane does not read $k from sbx-settings"
 done
@@ -142,7 +142,7 @@ done
 [[ "$(cp_env SH_SANDBOX_MAX_LIFETIME_SECONDS | jq -r '.valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == sbx-settings/SH_SANDBOX_MAX_LIFETIME_SECONDS/true ]] ||
   fail 'SH_SANDBOX_MAX_LIFETIME_SECONDS must be read from sbx-settings, optional'
 # The lease policy keys are optional: absent, the control plane's defaults apply (per-exec, 1800 s).
-for k in SH_SANDBOX_MODES_ALLOWED SH_SANDBOX_IDLE_CEILING_S; do
+for k in SH_SANDBOX_MODES_ALLOWED SH_SANDBOX_IDLE_CEILING_S SH_SANDBOX_CACHE_DROP_CEILING_S; do
   [[ "$(cp_env "$k" | jq -r .valueFrom.configMapKeyRef.optional)" == true ]] ||
     fail "$k must be optional (the control plane defaults it)"
 done

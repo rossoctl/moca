@@ -53,7 +53,7 @@ function world(
   let modeMints = 0;
   const cp = fakeCp({
     'POST /v1/sandboxes': (req) => {
-      const b = req.body as { mode?: string; idleTimeoutS?: number };
+      const b = req.body as { mode?: string; idleTimeoutS?: number; cacheDropS?: number };
       const mode = b.mode ?? 'per-exec';
       return {
         status: 201,
@@ -61,6 +61,7 @@ function world(
           mode,
           modeEpoch: mode === 'per-exec' ? 0 : 1,
           idleTimeoutS: b.idleTimeoutS ?? 0,
+          cacheDropS: b.cacheDropS ?? 0,
         }),
       };
     },
@@ -224,28 +225,36 @@ describe('mocactl sbx create --mode (lease-mode spec §8.1, §8.2)', () => {
     expect(w.conns().opened).toBe(0);
   });
 
-  it('--idle-timeout 900 reaches the body', async () => {
-    const w = world();
-    expect(await w.run(['create', '--mode', 'lease', '--idle-timeout', '900'])).toBe(0);
-    expect(w.createBody()).toEqual({
-      name: expect.stringMatching(MADE_UP_NAME),
-      template: 'default',
-      mode: 'lease',
-      idleTimeoutS: 900,
-    });
-  });
-
-  it('--idle-timeout must be a whole number of seconds, and only applies to create and mode', async () => {
-    for (const bad of ['0', '-5', '1.5', 'soon', '']) {
+  for (const [flag, field] of [
+    ['--idle-timeout', 'idleTimeoutS'],
+    ['--cache-drop', 'cacheDropS'],
+  ] as const) {
+    it(`${flag} 900 reaches the body`, async () => {
       const w = world();
-      expect(await w.run(['create', '--mode', 'lease', '--idle-timeout', bad])).toBe(2);
-      expect(w.err()).toContain('--idle-timeout');
-      expect(w.cp.calls).toEqual([]);
-    }
-    const w = world();
-    expect(await w.run(['ls', '--idle-timeout', '900'])).toBe(2);
-    expect(w.err()).toContain('--idle-timeout only applies to create and mode');
-  });
+      expect(await w.run(['create', '--mode', 'lease', flag, '900'])).toBe(0);
+      expect(w.createBody()).toEqual({
+        name: expect.stringMatching(MADE_UP_NAME),
+        template: 'default',
+        mode: 'lease',
+        [field]: 900,
+      });
+    });
+
+    it(`${flag} must be a whole number of seconds, and only applies to create and mode`, async () => {
+      for (const bad of ['0', '-5', '1.5', 'soon', '']) {
+        const w = world();
+        expect(await w.run(['create', '--mode', 'lease', flag, bad])).toBe(2);
+        expect(w.err()).toContain(flag);
+        expect(w.cp.calls).toEqual([]);
+        const m = leaseWorld();
+        expect(await m.run(['mode', 'lease', SBX, flag, bad])).toBe(2);
+        expect(m.puts()).toEqual([]);
+      }
+      const w = world();
+      expect(await w.run(['ls', flag, '900'])).toBe(2);
+      expect(w.err()).toContain(`${flag} only applies to create and mode`);
+    });
+  }
 
   it('--mode bogus is a usage error (exit 2)', async () => {
     const w = world();
@@ -256,14 +265,26 @@ describe('mocactl sbx create --mode (lease-mode spec §8.1, §8.2)', () => {
     expect(w.err()).toContain('--mode only applies to create');
   });
 
-  it('--json adds mode, modeEpoch and idleTimeoutS', async () => {
+  it('--json adds mode, modeEpoch, idleTimeoutS and cacheDropS', async () => {
     const w = world();
-    expect(await w.run(['create', '--mode', 'lease', '--idle-timeout', '600', '--json'])).toBe(0);
+    expect(
+      await w.run([
+        'create',
+        '--mode',
+        'lease',
+        '--idle-timeout',
+        '600',
+        '--cache-drop',
+        '120',
+        '--json',
+      ]),
+    ).toBe(0);
     expect(JSON.parse(w.out())).toMatchObject({
       id: SBX,
       mode: 'lease',
       modeEpoch: 1,
       idleTimeoutS: 600,
+      cacheDropS: 120,
     });
   });
 
@@ -528,8 +549,15 @@ function leaseWorld(
     tty?: boolean;
     /** The working directory sbxMain sees (default: the test process's). */
     cwd?: string;
-    /** A PUT body the control plane refuses with 400 invalid_request. */
-    putRefuses?: (body: { mode: string; idleTimeoutS?: number }) => boolean;
+    /**
+     * The field of a PUT body the control plane refuses with 400 invalid_request, named in its
+     * message as the control plane's is; undefined accepts the body.
+     */
+    putRefuses?: (body: {
+      mode: string;
+      idleTimeoutS?: number;
+      cacheDropS?: number;
+    }) => 'idleTimeoutS' | 'cacheDropS' | undefined;
     lease?: (
       op: LeaseOpName,
       token?: string,
@@ -544,17 +572,19 @@ function leaseWorld(
   const cp = fakeCp({
     [`GET /v1/sandboxes/${SBX}`]: () => ({ status: 200, body: rec }),
     [`PUT /v1/sandboxes/${SBX}/mode`]: (req) => {
-      const b = req.body as { mode: string; idleTimeoutS?: number };
-      if (o.putRefuses?.(b)) {
+      const b = req.body as { mode: string; idleTimeoutS?: number; cacheDropS?: number };
+      const refused = o.putRefuses?.(b);
+      if (refused) {
         return {
           status: 400,
-          body: { error: 'invalid_request', message: 'idleTimeoutS must be 30..600' },
+          body: { error: 'invalid_request', message: `${refused} must be 30..600` },
         };
       }
       rec = {
         ...rec,
         mode: b.mode,
         idleTimeoutS: b.idleTimeoutS ?? 0,
+        cacheDropS: b.cacheDropS ?? 0,
         modeEpoch: rec.modeEpoch + 1,
       };
       return { status: 200, body: { sandbox: rec, setModeToken: 'smt-put' } };
@@ -676,14 +706,18 @@ describe('mocactl sbx mode (lease-mode spec §8.1, §8.2)', () => {
     expect(refused.err()).not.toContain(HINT);
   });
 
-  it('mode keeps the current idle timeout', async () => {
-    const w = leaseWorld({ record: { mode: 'lease', idleTimeoutS: 900 } });
+  it('mode keeps the current idle timeout and cache drop', async () => {
+    const record = { mode: 'lease', idleTimeoutS: 900, cacheDropS: 300 };
+    const w = leaseWorld({ record });
     expect(await w.run(['mode', 'lease+processes', SBX])).toBe(0);
-    expect(w.puts()).toEqual([{ mode: 'lease+processes', idleTimeoutS: 900 }]);
-    // --idle-timeout wins over the record's.
-    const x = leaseWorld({ record: { mode: 'lease', idleTimeoutS: 900 } });
+    expect(w.puts()).toEqual([{ mode: 'lease+processes', idleTimeoutS: 900, cacheDropS: 300 }]);
+    // A flag wins over the record's; the other setting is still kept.
+    const x = leaseWorld({ record });
     expect(await x.run(['mode', 'lease', SBX, '--idle-timeout', '120'])).toBe(0);
-    expect(x.puts()).toEqual([{ mode: 'lease', idleTimeoutS: 120 }]);
+    expect(x.puts()).toEqual([{ mode: 'lease', idleTimeoutS: 120, cacheDropS: 300 }]);
+    const y = leaseWorld({ record });
+    expect(await y.run(['mode', 'lease', SBX, '--cache-drop', '60'])).toBe(0);
+    expect(y.puts()).toEqual([{ mode: 'lease', idleTimeoutS: 900, cacheDropS: 60 }]);
   });
 
   it("mode sends set_mode with the PUT's token and prints the new epoch", async () => {
@@ -805,7 +839,7 @@ describe('mocactl sbx mode (lease-mode spec §8.1, §8.2)', () => {
   it('mode retries without a carried idle timeout the deployment no longer allows (P4-R18)', async () => {
     const w = leaseWorld({
       record: { mode: 'lease', idleTimeoutS: 900 },
-      putRefuses: (b) => b.idleTimeoutS !== undefined,
+      putRefuses: (b) => (b.idleTimeoutS !== undefined ? 'idleTimeoutS' : undefined),
     });
     expect(await w.run(['mode', 'per-exec', SBX])).toBe(0);
     expect(w.puts()).toEqual([{ mode: 'per-exec', idleTimeoutS: 900 }, { mode: 'per-exec' }]);
@@ -816,11 +850,58 @@ describe('mocactl sbx mode (lease-mode spec §8.1, §8.2)', () => {
     // One the user gave is the user's: refused, not retried.
     const x = leaseWorld({
       record: { mode: 'lease', idleTimeoutS: 900 },
-      putRefuses: (b) => b.idleTimeoutS !== undefined,
+      putRefuses: (b) => (b.idleTimeoutS !== undefined ? 'idleTimeoutS' : undefined),
     });
     expect(await x.run(['mode', 'per-exec', SBX, '--idle-timeout', '900'])).toBe(1);
     expect(x.puts()).toHaveLength(1);
     expect(x.err()).toContain('idleTimeoutS must be 30..600');
+  });
+
+  it('mode retries without only the carried setting the 400 names, keeping the others', async () => {
+    const record = { mode: 'lease', idleTimeoutS: 900, cacheDropS: 1800 };
+    const overCacheCeiling = (b: { cacheDropS?: number }) =>
+      b.cacheDropS !== undefined && b.cacheDropS > 600 ? ('cacheDropS' as const) : undefined;
+    // Both carried, only the cache drop above its lowered ceiling: the idle timeout is kept.
+    const w = leaseWorld({ record, putRefuses: overCacheCeiling });
+    expect(await w.run(['mode', 'lease', SBX])).toBe(0);
+    expect(w.puts()).toEqual([
+      { mode: 'lease', idleTimeoutS: 900, cacheDropS: 1800 },
+      { mode: 'lease', idleTimeoutS: 900 },
+    ]);
+    expect(w.err()).toContain(
+      "cache drop reset to the worker default: the deployment's ceiling no longer allows 1800 s",
+    );
+    expect(w.err()).not.toContain('idle timeout reset');
+    // A given idle timeout is sent on the retry as given.
+    const x = leaseWorld({ record, putRefuses: overCacheCeiling });
+    expect(await x.run(['mode', 'lease', SBX, '--idle-timeout', '600'])).toBe(0);
+    expect(x.puts()).toEqual([
+      { mode: 'lease', idleTimeoutS: 600, cacheDropS: 1800 },
+      { mode: 'lease', idleTimeoutS: 600 },
+    ]);
+    // Both above their ceilings: each is dropped in turn, and each is said.
+    const y = leaseWorld({
+      record,
+      putRefuses: (b) =>
+        b.idleTimeoutS !== undefined
+          ? 'idleTimeoutS'
+          : b.cacheDropS !== undefined
+            ? 'cacheDropS'
+            : undefined,
+    });
+    expect(await y.run(['mode', 'lease', SBX])).toBe(0);
+    expect(y.puts()).toEqual([
+      { mode: 'lease', idleTimeoutS: 900, cacheDropS: 1800 },
+      { mode: 'lease', cacheDropS: 1800 },
+      { mode: 'lease' },
+    ]);
+    expect(y.err()).toContain('idle timeout reset to the worker default');
+    expect(y.err()).toContain('cache drop reset to the worker default');
+    // A given cache drop the 400 names is the user's: refused, not retried.
+    const z = leaseWorld({ record, putRefuses: overCacheCeiling });
+    expect(await z.run(['mode', 'lease', SBX, '--cache-drop', '900'])).toBe(1);
+    expect(z.puts()).toHaveLength(1);
+    expect(z.err()).toContain('cacheDropS must be 30..600');
   });
 
   it('mode with an unreachable worker prints the pending line, exit 0', async () => {
@@ -976,11 +1057,15 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
         'mode          lease',
         'epoch         3',
         'idle timeout  900 s',
+        'cache drop    worker default',
         'lease         active (age 42 s)',
         '',
       ].join('\n'),
     );
     expect(w.calls.map((c) => c.op)).toEqual(['status']);
+    const c = leaseWorld({ record: { mode: 'lease', cacheDropS: 120 } });
+    expect(await c.run(['get', SBX])).toBe(0);
+    expect(c.out()).toContain('cache drop    120 s\n');
     const d = leaseWorld({ record: { mode: 'lease' }, lease: () => APPLIED });
     expect(await d.run(['get', SBX])).toBe(0);
     expect(d.out()).toContain('idle timeout  worker default\n');
@@ -1029,6 +1114,7 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
         'mode          lease+processes',
         'epoch         3',
         'idle timeout  worker default',
+        'cache drop    worker default',
         'lease         active (age 42 s)',
         'processes     p3 web (pid 412): running, 2m10s, 12.5 MiB',
         '              p4 (pid 9): exited(1), 0.0 MiB',

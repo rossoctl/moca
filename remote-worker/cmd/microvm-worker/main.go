@@ -313,6 +313,7 @@ func leaseConfig(get func(string) string, cfg *vmpool.Config) error {
 	}
 	seconds("SH_LEASE_IDLE_DEFAULT_S", &cfg.LeaseIdleDefault)
 	seconds("SH_LEASE_IDLE_CEILING_S", &cfg.LeaseIdleCeiling)
+	seconds("SH_LEASE_CACHE_DROP_CEILING_S", &cfg.LeaseCacheDropCeiling)
 	seconds("SH_LEASE_MAX_DURATION_S", &cfg.LeaseMaxDuration)
 	seconds("SH_LEASE_MAX_DURATION_L2_S", &cfg.LeaseMaxDurationProcesses)
 	seconds("SH_LEASE_GRACE_S", &cfg.LeaseGraceLimit)
@@ -377,10 +378,10 @@ func leaseBanner(cfg vmpool.Config) string {
 		drop = c.LeaseCacheDropAfter.String()
 	}
 	return fmt.Sprintf("lease=on lease_idle=%s/%s lease_max=%s/%s lease_grace=%s lease_start=%dMiB "+
-		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s",
+		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s/%s",
 		c.LeaseIdleDefault, c.LeaseIdleCeiling, c.LeaseMaxDuration, c.LeaseMaxDurationProcesses,
 		c.LeaseGraceLimit, c.LeaseStartBytes>>20, strconv.FormatFloat(c.LeaseHeadroom, 'g', -1, 64),
-		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop)
+		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop, c.LeaseCacheDropCeiling)
 }
 
 // balloonWarning is the start-up warning for a lease-v1 snapshot built without the

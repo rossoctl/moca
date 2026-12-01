@@ -172,6 +172,7 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
     // operator lists it, until the §11 lease section of the security review.
     expect([...c.sandbox!.modesAllowed].sort()).toEqual(['per-exec']);
     expect(c.sandbox!.idleCeilingS).toBe(1800);
+    expect(c.sandbox!.cacheDropCeilingS).toBe(1800);
   });
 
   it('defaults the maximum idle lifetime to the default lifetime, so an unset key offers nothing longer', () => {
@@ -252,6 +253,21 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
     for (const v of ['1', '29']) {
       expect(() => configFromEnv(env({ SH_SANDBOX_IDLE_CEILING_S: v })), v).toThrow(
         /^SH_SANDBOX_IDLE_CEILING_S must be at least 30/,
+      );
+    }
+  });
+
+  it('bounds SH_SANDBOX_CACHE_DROP_CEILING_S to the 30 s floor of an owner cache drop and a day', () => {
+    const ceil = (v: string) =>
+      configFromEnv(env({ SH_SANDBOX_CACHE_DROP_CEILING_S: v })).sandbox!.cacheDropCeilingS;
+    expect(ceil('30')).toBe(30);
+    expect(ceil('86400')).toBe(86_400);
+    for (const v of ['29', '86401']) {
+      expect(() => ceil(v), v).toThrow(/^SH_SANDBOX_CACHE_DROP_CEILING_S must be from 30 to 86400/);
+    }
+    for (const v of ['0', '-5', '30s']) {
+      expect(() => ceil(v), v).toThrow(
+        /^SH_SANDBOX_CACHE_DROP_CEILING_S must be a positive integer/,
       );
     }
   });

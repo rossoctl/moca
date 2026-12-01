@@ -228,8 +228,8 @@ a repository's sandbox, in the order you use it:
 
 a sandbox by hand: create one, its lease and processes, a direct client:
   mocactl sbx create [--template ID[:TAG|@BUILD]] [--name N] [--label k=v ...] [--seed]
-                     [--mode per-exec|lease|lease+processes] [--idle-timeout S] [--lifetime DURATION]
-                     [--json]
+                     [--mode per-exec|lease|lease+processes] [--idle-timeout S] [--cache-drop S]
+                     [--lifetime DURATION] [--json]
                                                  create a sandbox; prints its id; --template: its
                                                  template, at a TAG or one BUILD (default: default,
                                                  at its default tag); --name: a name sbx ls shows
@@ -246,17 +246,22 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  it; an upgrade, so only from a terminal);
                                                  --idle-timeout: the lease ends after S idle
                                                  seconds (default: the worker's);
+                                                 --cache-drop: the guest drops its clean page
+                                                 cache after S idle seconds (default: the
+                                                 worker's);
                                                  --lifetime: the sandbox ends after DURATION (36h,
                                                  14d, 90m or seconds; at least 1 h) without use
                                                  (default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default)
-  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch and idle timeout, and its
+  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch, idle timeout and cache
+                                                 drop, and its
                                                  lease's state (a lease mode the worker has not
                                                  taken yet is sent again)
-  mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S]
+  mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S] [--cache-drop S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle
-                                                 seconds, kept unless given); a
+                                                 seconds; --cache-drop: its page-cache drop
+                                                 delay; each kept unless given); a
                                                  worker that cannot be reached takes it at the next
                                                  command; a downgrade to per-exec ends the lease;
                                                  lease+processes to lease keeps it and stops the
@@ -463,7 +468,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   rm: 'delete the sandbox and its agent config',
   logout: 'log out',
   create: 'create a sandbox from a template',
-  get: "a sandbox's mode, idle timeout and lease",
+  get: "a sandbox's mode, idle timeout, cache drop and lease",
   mode: "change a sandbox's mode",
   reset: "end a sandbox's lease",
   proc: 'start, list, read the logs of and stop tracked processes',
@@ -852,6 +857,7 @@ const SYNC_FLAGS: [
     | 'seed'
     | 'mode'
     | 'idle-timeout'
+    | 'cache-drop'
     | 'lifetime'
   ),
   string[],
@@ -860,6 +866,7 @@ const SYNC_FLAGS: [
   ['seed', ['create']],
   ['mode', ['create']],
   ['idle-timeout', ['create', 'mode']],
+  ['cache-drop', ['create', 'mode']],
   ['lifetime', ['create', 'up']],
   ['include-secrets', ['up', 'push']],
   ['max-push', ['up', 'push']],
@@ -890,14 +897,18 @@ const MAX_LIMIT_MIB = 4096;
 const mib = (n: number) => `${(n / (1024 * 1024)).toFixed(n % (1024 * 1024) ? 1 : 0)} MiB`;
 
 /**
- * `--idle-timeout S`: a whole number of seconds, at least 1 (the control plane holds the range,
- * 30 to its ceiling). Undefined when absent; null, after saying why, when malformed.
+ * `--idle-timeout S` and `--cache-drop S`: a whole number of seconds, at least 1 (the control plane
+ * holds the range, 30 to its ceiling). Undefined when absent; null, after saying why, when malformed.
  */
-function parseIdleTimeout(io: Io, raw: string | undefined): number | undefined | null {
+function parseLeaseSeconds(
+  io: Io,
+  flag: 'idle-timeout' | 'cache-drop',
+  raw: string | undefined,
+): number | undefined | null {
   if (raw === undefined) return undefined;
   const n = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
   if (!Number.isSafeInteger(n) || n < 1) {
-    io.err(`sbx: --idle-timeout must be a whole number of seconds (got '${sanitizeRemote(raw)}')`);
+    io.err(`sbx: --${flag} must be a whole number of seconds (got '${sanitizeRemote(raw)}')`);
     return null;
   }
   return n;
@@ -956,6 +967,7 @@ const SBX_OPTIONS = {
   seed: { type: 'boolean' },
   mode: { type: 'string' },
   'idle-timeout': { type: 'string' },
+  'cache-drop': { type: 'string' },
   lifetime: { type: 'string' },
   name: { type: 'string' },
   cwd: { type: 'string' },
@@ -1526,8 +1538,12 @@ async function sbxMainWith(
       .map((h) => h.trim())
       .filter(Boolean),
   });
-  const modeIdle = command === 'mode' ? parseIdleTimeout(io, values['idle-timeout']) : undefined;
+  const modeIdle =
+    command === 'mode' ? parseLeaseSeconds(io, 'idle-timeout', values['idle-timeout']) : undefined;
   if (modeIdle === null) return SBX_EXIT.usage;
+  const modeDrop =
+    command === 'mode' ? parseLeaseSeconds(io, 'cache-drop', values['cache-drop']) : undefined;
+  if (modeDrop === null) return SBX_EXIT.usage;
   const timeoutRaw = parseTimeout(io, values.timeout);
   if (timeoutRaw === null) return SBX_EXIT.usage;
   const timeout: number | undefined = timeoutRaw;
@@ -1597,8 +1613,10 @@ async function sbxMainWith(
       io.err(`sbx: --mode must be one of ${MODE_NAMES.join(', ')} (got '${sanitizeRemote(mode)}')`);
       return SBX_EXIT.usage;
     }
-    const idle = parseIdleTimeout(io, values['idle-timeout']);
+    const idle = parseLeaseSeconds(io, 'idle-timeout', values['idle-timeout']);
     if (idle === null) return SBX_EXIT.usage;
+    const drop = parseLeaseSeconds(io, 'cache-drop', values['cache-drop']);
+    if (drop === null) return SBX_EXIT.usage;
     const lifetime = parseLifetimeFlag(io, values.lifetime);
     if (lifetime === null) return SBX_EXIT.usage;
     // Creating with a lease mode is an upgrade: the user's own act, never an agent's (spec §8.1).
@@ -1612,6 +1630,7 @@ async function sbxMainWith(
       ...(Object.keys(labels).length ? { labels } : {}),
       ...(mode !== undefined ? { mode } : {}),
       ...(idle !== undefined ? { idleTimeoutS: idle } : {}),
+      ...(drop !== undefined ? { cacheDropS: drop } : {}),
       ...(lifetime !== undefined ? { idleLifetimeS: lifetime } : {}),
     };
   }
@@ -1788,6 +1807,7 @@ async function sbxMainWith(
     case 'mode':
       return cmdMode(ctx, id!, arg as SandboxModeName, {
         ...(modeIdle !== undefined ? { idleTimeoutS: modeIdle } : {}),
+        ...(modeDrop !== undefined ? { cacheDropS: modeDrop } : {}),
         tty: deps.stdinIsTTY === true,
         boundHere: readBoundSandbox(deps.cwd ?? process.cwd()) === id,
         ...(deps.execFactory ? { factory: deps.execFactory } : {}),

@@ -52,7 +52,8 @@ function connFailed(c: SbxCtx, err: unknown): number {
 /**
  * `mocactl sbx mode <mode> [SANDBOX] [--idle-timeout S]` (spec §8.1, §8.2). The record is read first: a
  * move to a higher rank is an upgrade, the user's own act at a terminal. The PUT keeps the record's
- * idle timeout unless `--idle-timeout` is given (an omitted one is stored as 0). Then the PUT's
+ * idle timeout and cache drop unless `--idle-timeout` or `--cache-drop` is given (an omitted one
+ * is stored as 0). Then the PUT's
  * set-mode token is sent once (sendSetMode); a worker that cannot be reached is pending, exit 0,
  * and Ctrl-C leaves it pending too, exit 130 (P4-R12).
  */
@@ -62,6 +63,7 @@ export async function cmdMode(
   mode: SandboxModeName,
   o: {
     idleTimeoutS?: number;
+    cacheDropS?: number;
     tty: boolean;
     factory?: ExecFactory;
     /** The working directory is bound to this sandbox (`.sbx/sandbox.json`): `up` wrote its rules. */
@@ -78,26 +80,46 @@ export async function cmdMode(
       c.io.err(`sbx: ${UPGRADE_NEEDS_TTY}`);
       return SBX_EXIT.usage;
     }
-    const carried = o.idleTimeoutS === undefined && cur.idleTimeoutS > 0;
-    const idle = o.idleTimeoutS ?? (carried ? cur.idleTimeoutS : undefined);
-    try {
-      ({ sandbox: s, setModeToken } = await c.api.setSandboxMode(id, {
-        mode,
-        ...(idle !== undefined ? { idleTimeoutS: idle } : {}),
-      }));
-    } catch (err) {
-      // A carried idle timeout an operator's lowered ceiling refuses must not refuse the mode
-      // change: once more without it, stored as 0, the worker default, and said (P4-R18).
-      if (!(
-        carried &&
-        err instanceof ApiError &&
-        err.status === 400 &&
-        err.code === 'invalid_request'
-      ))
-        throw err;
-      ({ sandbox: s, setModeToken } = await c.api.setSandboxMode(id, { mode }));
+    // What the PUT sends beyond the mode: each setting given, else the current one carried.
+    const given = {
+      ...(o.idleTimeoutS !== undefined ? { idleTimeoutS: o.idleTimeoutS } : {}),
+      ...(o.cacheDropS !== undefined ? { cacheDropS: o.cacheDropS } : {}),
+    };
+    const carried: { idleTimeoutS?: number; cacheDropS?: number } = {
+      ...(o.idleTimeoutS === undefined && cur.idleTimeoutS > 0
+        ? { idleTimeoutS: cur.idleTimeoutS }
+        : {}),
+      ...(o.cacheDropS === undefined && cur.cacheDropS > 0 ? { cacheDropS: cur.cacheDropS } : {}),
+    };
+    // A carried setting an operator's lowered ceiling refuses must not refuse the mode change: the
+    // control plane's 400 names the field, so that one is sent again without, stored as 0, the
+    // worker's, and said (P4-R18). Any other refusal, a given setting's included, is the caller's.
+    const reset: Array<keyof typeof carried> = [];
+    for (;;) {
+      try {
+        ({ sandbox: s, setModeToken } = await c.api.setSandboxMode(id, {
+          mode,
+          ...carried,
+          ...given,
+        }));
+        break;
+      } catch (err) {
+        const key =
+          err instanceof ApiError && err.status === 400 && err.code === 'invalid_request'
+            ? (Object.keys(carried) as Array<keyof typeof carried>).find((k) =>
+                err.message.includes(k),
+              )
+            : undefined;
+        if (key === undefined) throw err;
+        reset.push(key);
+        delete carried[key];
+      }
+    }
+    for (const key of reset) {
+      const what = key === 'idleTimeoutS' ? 'idle timeout' : 'cache drop';
+      const was = key === 'idleTimeoutS' ? cur.idleTimeoutS : cur.cacheDropS;
       c.io.err(
-        `sbx: idle timeout reset to the worker default: the deployment's ceiling no longer allows ${cur.idleTimeoutS} s`,
+        `sbx: ${what} reset to the worker default: the deployment's ceiling no longer allows ${was} s`,
       );
     }
   } catch (err) {
@@ -283,6 +305,7 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
     ['mode', s.mode],
     ['epoch', String(s.modeEpoch)],
     ['idle timeout', s.idleTimeoutS > 0 ? `${s.idleTimeoutS} s` : 'worker default'],
+    ['cache drop', s.cacheDropS > 0 ? `${s.cacheDropS} s` : 'worker default'],
     ...(validLifetime(s.idleLifetimeS)
       ? [['lifetime', `${lifetimeText(s.idleLifetimeS)} without use`] as [string, string]]
       : []),

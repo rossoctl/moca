@@ -40,16 +40,17 @@ const EXEC_MODE: Record<SandboxModeName, SandboxMode> = {
 /**
  * An Exec's mode fields, from the verified token (lease-mode spec §8.2). On the sandbox path the
  * relay is their only setter: whatever the client wrote is overwritten with these, so a client
- * cannot raise its own lease mode. A token minted before the claims existed was defaulted to
- * per-exec, 0, 0 by verifySandboxToken.
+ * cannot raise its own lease mode or pick its own cache drop. A token minted before the claims
+ * existed was defaulted to per-exec, 0, 0, 0 by verifySandboxToken.
  */
 export function claimsToExecMode(
-  claims: Pick<SandboxTokenClaims, 'mode' | 'mode_epoch' | 'idle_timeout_s'>,
-): Pick<Exec, 'mode' | 'modeEpoch' | 'idleTimeoutS'> {
+  claims: Pick<SandboxTokenClaims, 'mode' | 'mode_epoch' | 'idle_timeout_s' | 'cache_drop_s'>,
+): Pick<Exec, 'mode' | 'modeEpoch' | 'idleTimeoutS' | 'cacheDropAfterS'> {
   return {
     mode: EXEC_MODE[claims.mode],
     modeEpoch: claims.mode_epoch,
     idleTimeoutS: claims.idle_timeout_s,
+    cacheDropAfterS: claims.cache_drop_s,
   };
 }
 
@@ -820,7 +821,8 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
       if (setMode.sbx !== claims.sbx || setMode.wrk !== claims.wrk || setMode.wsk !== claims.wsk) {
         throw refusal(status.PERMISSION_DENIED, denied, 'set-mode token is for another sandbox');
       }
-      ({ mode, modeEpoch } = claimsToExecMode(setMode));
+      mode = EXEC_MODE[setMode.mode];
+      modeEpoch = setMode.mode_epoch;
     }
 
     leaseInflight.set(claims.sbx, n + 1);

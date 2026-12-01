@@ -652,6 +652,23 @@ func TestPoolConfigLeaseCacheDrop(t *testing.T) {
 	}
 }
 
+// SH_LEASE_CACHE_DROP_CEILING_S, the most an owner's delay may be, is whole seconds like the
+// other _S knobs: unset leaves the default to Normalize, and 0 or anything unparsable refuses.
+func TestPoolConfigLeaseCacheDropCeiling(t *testing.T) {
+	const k = "SH_LEASE_CACHE_DROP_CEILING_S"
+	if cfg, err := poolConfig(baseEnv(map[string]string{k: "600"})); err != nil || cfg.LeaseCacheDropCeiling != 10*time.Minute {
+		t.Errorf("%s=600: LeaseCacheDropCeiling %v, err %v; want 10m", k, cfg.LeaseCacheDropCeiling, err)
+	}
+	if cfg, err := poolConfig(baseEnv(nil)); err != nil || cfg.LeaseCacheDropCeiling != 0 {
+		t.Errorf("unset: LeaseCacheDropCeiling %v, err %v; want 0 for Normalize", cfg.LeaseCacheDropCeiling, err)
+	}
+	for _, bad := range []string{"0", "-1", "abc", "30s"} {
+		if _, err := poolConfig(baseEnv(map[string]string{k: bad})); err == nil || !strings.Contains(err.Error(), k) {
+			t.Errorf("%s=%q: err = %v, want a refusal naming the variable", k, bad, err)
+		}
+	}
+}
+
 // M6 (plan 4): the relay gives reset and set_mode 31 min, the default grace plus 60 s,
 // and a downgrade or reset waits up to the grace limit. A grace above 1800 s would let the
 // relay fail a call the worker is still running, so it is refused at boot, naming why.
@@ -732,10 +749,14 @@ func TestLeaseBannerReportsResolvedValues(t *testing.T) {
 	}
 	cfg.ManifestFeatures = []string{vmpool.FeatureLeaseV1}
 	on := leaseBanner(cfg)
-	for _, want := range []string{"lease=on", "lease_idle=5m0s/30m0s", "lease_max=8h0m0s/4h0m0s", "lease_start=192MiB", "lease_reclaim_free=2624MiB"} {
+	for _, want := range []string{"lease=on", "lease_idle=5m0s/30m0s", "lease_max=8h0m0s/4h0m0s", "lease_start=192MiB", "lease_reclaim_free=2624MiB", "lease_cache_drop=30s/30m0s"} {
 		if !strings.Contains(on, want) {
 			t.Errorf("banner %q lacks %q", on, want)
 		}
+	}
+	cfg.LeaseCacheDropAfter = -1 // SH_LEASE_CACHE_DROP_S=0: the drop off, the owners' ceiling still shown
+	if b := leaseBanner(cfg); !strings.Contains(b, "lease_cache_drop=off/30m0s") {
+		t.Errorf("banner with the drop off = %q, want lease_cache_drop=off/30m0s", b)
 	}
 }
 

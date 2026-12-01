@@ -21,6 +21,7 @@ import { MEMBER_SUBJECT_FORMS, MEMBER_SUBJECT_RE } from './identity.js';
 import {
   isEnrolledForSandbox,
   MIN_IDLE_TIMEOUT_S,
+  MIN_CACHE_DROP_S,
   MIN_SANDBOX_LIFETIME_S,
   type SandboxConfig,
 } from './sandbox-config.js';
@@ -179,6 +180,7 @@ function sandboxBody(v: SandboxView, cfg: SandboxConfig) {
     labels: v.labels,
     mode: v.mode,
     idleTimeoutS: v.idleTimeoutS,
+    cacheDropS: v.cacheDropS ?? 0,
     modeEpoch: v.modeEpoch,
     idleLifetimeS: lifetimeOf(cfg, v),
   };
@@ -242,6 +244,22 @@ function parseIdleTimeout(raw: unknown, cfg: SandboxConfig): number {
   return raw as number;
 }
 
+/** The owner's lease page-cache drop delay: omitted is 0 (the worker's); given, 30..the ceiling. */
+function parseCacheDrop(raw: unknown, cfg: SandboxConfig): number {
+  if (raw === undefined) return 0;
+  if (
+    !Number.isSafeInteger(raw) ||
+    (raw as number) < MIN_CACHE_DROP_S ||
+    (raw as number) > cfg.cacheDropCeilingS
+  ) {
+    throw new CpError(
+      'invalid_request',
+      `cacheDropS must be an integer from ${MIN_CACHE_DROP_S} to ${cfg.cacheDropCeilingS}`,
+    );
+  }
+  return raw as number;
+}
+
 /**
  * Expiry is computed (spec §5.2): a sandbox past its expiresAt, or deleted, refuses here with no job
  * run. A record past its retention never gets here: the store's get has purged it (404).
@@ -287,7 +305,13 @@ async function underPolicy(
 ): Promise<SandboxRecord> {
   const { cfg, store } = service(deps);
   if (rec.mode === 'per-exec' || cfg.modesAllowed.has(rec.mode)) return rec;
-  const changed = await store.setMode(rec.id, 'per-exec', rec.idleTimeoutS, now);
+  const changed = await store.setMode(
+    rec.id,
+    'per-exec',
+    rec.idleTimeoutS,
+    rec.cacheDropS ?? 0,
+    now,
+  );
   if (!changed) return refuseGone(store, rec.id, now);
   const next = changed.record;
   await auditBestEffort(deps, 'sandbox_mode_changed', rec.id, {
@@ -336,6 +360,10 @@ async function extend(deps: CpDeps, rec: SandboxRecord, now: number): Promise<Sa
  */
 const idleClaim = (deps: CpDeps, rec: SandboxRecord): number =>
   Math.min(rec.idleTimeoutS, service(deps).cfg.idleCeilingS);
+
+/** The cache drop a sandbox token carries, clamped to the ceiling as idleClaim is. 0 stays 0. */
+const cacheDropClaim = (deps: CpDeps, rec: SandboxRecord): number =>
+  Math.min(rec.cacheDropS ?? 0, service(deps).cfg.cacheDropCeilingS);
 
 /** A set-mode token for the record's mode and epoch, as they are now (spec §8.2). */
 function setModeTokenFor(deps: CpDeps, rec: SandboxRecord, now: number): string {
@@ -3034,6 +3062,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const labels = parseLabels(b.labels);
     const mode = b.mode === undefined ? 'per-exec' : parseMode(b.mode, cfg);
     const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
+    const cacheDropS = parseCacheDrop(b.cacheDropS, cfg);
     const idleLifetimeS = parseLifetime(b.idleLifetimeS, cfg);
     await requireActive(deps, p, template, b.activate !== false);
     const now = seconds(deps);
@@ -3055,6 +3084,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       idleLifetimeS,
       mode,
       idleTimeoutS,
+      ...(cacheDropS ? { cacheDropS } : {}),
       // Per-exec is epoch 0, as every sandbox made before modes existed is. A lease mode starts at
       // 1 (ruling R8): the worker serves every epoch-0 Exec as unversioned per-Exec, so a lease at
       // 0 could never be served. At 1 it is served per-Exec only until the first set_mode makes
@@ -3213,6 +3243,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       mode: rec.mode,
       modeEpoch: rec.modeEpoch,
       idleTimeoutS: idleClaim(deps, rec),
+      cacheDropS: cacheDropClaim(deps, rec),
       ttlSeconds: cfg.tokenTtlS,
       notAfter: rec.expiresAt,
       iss: cfg.issuer,
@@ -3253,10 +3284,11 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       );
     const mode = parseMode(b.mode, cfg);
     const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
+    const cacheDropS = parseCacheDrop(b.cacheDropS, cfg);
     // A mode change is activity: slide the deadline first, so a refusal (a delete that landed since
     // the read) or a Redis failure leaves the epoch alone; setMode's read-back carries the move.
     await extend(deps, rec, now);
-    const changed = await store.setMode(rec.id, mode, idleTimeoutS, now);
+    const changed = await store.setMode(rec.id, mode, idleTimeoutS, cacheDropS, now);
     // Deleted, expired or past retention since the read above.
     if (!changed) return refuseGone(store, rec.id, now);
     const next = changed.record;

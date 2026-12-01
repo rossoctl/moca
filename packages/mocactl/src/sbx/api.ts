@@ -29,6 +29,8 @@ export interface SbxSandbox {
   mode: SandboxModeName;
   /** The lease idle timeout in seconds; 0 = the worker's default. */
   idleTimeoutS: number;
+  /** The lease page-cache drop delay in seconds; 0 = the worker's. */
+  cacheDropS: number;
   /** Raised by every accepted mode change; 0 for per-exec from create, 1 for a lease mode. */
   modeEpoch: number;
   /** The idle lifetime in seconds; absent from an older control plane. */
@@ -36,8 +38,11 @@ export interface SbxSandbox {
 }
 
 /** The mode fields as a control plane from before modes answers them: absent. */
-type WireSandbox<T extends SbxSandbox> = Omit<T, 'mode' | 'idleTimeoutS' | 'modeEpoch'> &
-  Partial<Pick<SbxSandbox, 'mode' | 'idleTimeoutS' | 'modeEpoch'>>;
+type WireSandbox<T extends SbxSandbox> = Omit<
+  T,
+  'mode' | 'idleTimeoutS' | 'cacheDropS' | 'modeEpoch'
+> &
+  Partial<Pick<SbxSandbox, 'mode' | 'idleTimeoutS' | 'cacheDropS' | 'modeEpoch'>>;
 
 /**
  * A sandbox with its mode fields: a control plane from before modes sends none, which is a per-exec
@@ -48,6 +53,7 @@ function withMode<T extends SbxSandbox>(s: WireSandbox<T>): T {
     ...s,
     mode: s.mode === 'lease' || s.mode === 'lease+processes' ? s.mode : 'per-exec',
     idleTimeoutS: s.idleTimeoutS ?? 0,
+    cacheDropS: s.cacheDropS ?? 0,
     modeEpoch: s.modeEpoch ?? 0,
   } as T;
 }
@@ -61,6 +67,8 @@ export interface SbxSandboxCreate {
   mode?: SandboxModeName;
   /** Omitted: the worker's default (stored as 0). */
   idleTimeoutS?: number;
+  /** Omitted: the worker's (stored as 0). */
+  cacheDropS?: number;
   /** Omitted: the deployment's default; the control plane's 400 names the range. */
   idleLifetimeS?: number;
 }
@@ -527,12 +535,12 @@ export class SandboxApiClient extends ControlPlaneClient {
 
   /**
    * Change the mode (lease-mode spec §8.1): `PUT /v1/sandboxes/{id}/mode`. Every accepted call
-   * raises the epoch. An omitted `idleTimeoutS` is stored as 0, not kept. The set-mode token is for
+   * raises the epoch. An omitted `idleTimeoutS` or `cacheDropS` is stored as 0, not kept. The set-mode token is for
    * one `LeaseControl set_mode`, never cached (M8).
    */
   async setSandboxMode(
     id: string,
-    body: { mode: SandboxModeName; idleTimeoutS?: number },
+    body: { mode: SandboxModeName; idleTimeoutS?: number; cacheDropS?: number },
   ): Promise<{ sandbox: SbxSandbox; setModeToken: string }> {
     const r = await this.json<{ sandbox: WireSandbox<SbxSandbox>; setModeToken: string }>(
       'PUT',

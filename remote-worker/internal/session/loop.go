@@ -1002,18 +1002,19 @@ func (s *Session) runOne(ctx context.Context, connDone <-chan struct{}, send fun
 
 	sink := &frameSink{reqID: reqID, send: send, connDone: connDone}
 	code, err := s.runner.Run(ctx, wexec.Spec{
-		ReqID:        reqID,
-		Command:      e.GetCommand(),
-		Stdin:        e.GetStdin(),
-		TimeoutS:     e.GetTimeoutS(),
-		Streaming:    e.GetStreaming(),
-		WorkspaceKey: e.GetWorkspaceKey(),
-		Mode:         specMode(e.GetMode()),
-		ModeEpoch:    e.GetModeEpoch(),
-		IdleTimeoutS: e.GetIdleTimeoutS(),
-		Keepalive:    e.GetKeepalive(),
-		Kind:         specKind(e.GetKind()),
-		Process:      specProcess(e.GetProcess()),
+		ReqID:           reqID,
+		Command:         e.GetCommand(),
+		Stdin:           e.GetStdin(),
+		TimeoutS:        e.GetTimeoutS(),
+		Streaming:       e.GetStreaming(),
+		WorkspaceKey:    e.GetWorkspaceKey(),
+		Mode:            specMode(e.GetMode()),
+		ModeEpoch:       e.GetModeEpoch(),
+		IdleTimeoutS:    e.GetIdleTimeoutS(),
+		Keepalive:       e.GetKeepalive(),
+		CacheDropAfterS: e.GetCacheDropAfterS(),
+		Kind:            specKind(e.GetKind()),
+		Process:         specProcess(e.GetProcess()),
 	}, sink)
 
 	var frame *pb.WorkerFrame

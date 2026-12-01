@@ -92,7 +92,8 @@ b="$(bundle sbx_bad)"; sed -i.bak 's/^SANDBOX_TOKEN=.*/SANDBOX_TOKEN=short/' "$b
 ! grep -q 'short' "$TMP/out" || fail 'the refusal printed the token value'
 for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' 'SH_WORKSPACE_IMAGE_MB=2g' 'SH_WORKSPACE_IMAGE_MB=0' 'SH_WORKSPACE_IMAGE_MB=2049' \
   'SH_LEASE_IDLE_CEILING_S=30m' 'SH_LEASE_IDLE_CEILING_S=1.5' 'SH_LEASE_IDLE_CEILING_S=0' 'SH_LEASE_IDLE_CEILING_S=299' 'SH_LEASE_IDLE_CEILING_S=86401' 'SH_LEASE_IDLE_CEILING_S= ' \
-  'SH_LEASE_CACHE_DROP_S=30s' 'SH_LEASE_CACHE_DROP_S=-1' 'SH_LEASE_CACHE_DROP_S=030' 'SH_LEASE_CACHE_DROP_S=86401' 'SH_LEASE_CACHE_DROP_S= '; do
+  'SH_LEASE_CACHE_DROP_S=30s' 'SH_LEASE_CACHE_DROP_S=-1' 'SH_LEASE_CACHE_DROP_S=030' 'SH_LEASE_CACHE_DROP_S=86401' 'SH_LEASE_CACHE_DROP_S= ' \
+  'SH_LEASE_CACHE_DROP_CEILING_S=0' 'SH_LEASE_CACHE_DROP_CEILING_S=29' 'SH_LEASE_CACHE_DROP_CEILING_S=060' 'SH_LEASE_CACHE_DROP_CEILING_S=86401' 'SH_LEASE_CACHE_DROP_CEILING_S= '; do
   : >"$MOCK_LOG"
   # The bad line last: env_value takes the last one, so it overrides the valid idle before it.
   ! bash "$INSTALL" "$(bundle sbx_bad $'SH_WORKSPACE_IDLE=216h\n'"$extra"$'\n')" --snapshot default >"$TMP/out" 2>&1 || fail "accepted $extra"
@@ -114,12 +115,16 @@ grep -q 'SH_LEASE_IDLE_CEILING_S in .* must be a whole number of seconds, 300-86
   fail 'accepted a cache drop above 86400 s'
 grep -q 'SH_LEASE_CACHE_DROP_S in .* must be a whole number of seconds, 0 (off) to 86400' "$TMP/out" ||
   fail "the cache drop refusal does not name 0-86400: $(cat "$TMP/out")"
-pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (without printing it), a missing or bad idle, a bad or too large (#907) image size, idle ceiling or cache drop'
+! bash "$INSTALL" "$(bundle sbx_bad $'SH_WORKSPACE_IDLE=216h\nSH_LEASE_CACHE_DROP_CEILING_S=29\n')" --snapshot default >"$TMP/out" 2>&1 ||
+  fail 'accepted a cache drop ceiling below 30 s'
+grep -q 'SH_LEASE_CACHE_DROP_CEILING_S in .* must be a whole number of seconds, 30-86400' "$TMP/out" ||
+  fail "the cache drop ceiling refusal does not name 30-86400: $(cat "$TMP/out")"
+pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (without printing it), a missing or bad idle, a bad or too large (#907) image size, idle ceiling, cache drop or cache drop ceiling'
 
 # py312 has a template record (template-build.sh's); default has none.
 mkdir -p "$SBX_SRV/templates" && printf '{\n  "schema": "moca-sbx-template/1",\n  "id": "py312",\n  "worker": "sbx_py312"\n}\n' >"$SBX_SRV/templates/py312.json"
 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_default'
-bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\n')" --snapshot py312 --budget-mb 8192 \
+bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\n')" --snapshot py312 --budget-mb 8192 \
   >"$TMP/out" 2>&1 || fail 'install sbx_py312'
 
 A="$SBX_ENV_DIR/workers/sbx_default.env" B="$SBX_ENV_DIR/workers/sbx_py312.env"
@@ -137,6 +142,9 @@ grep -qx 'SH_LEASE_IDLE_CEILING_S=3600' "$B" || fail "$B: SH_LEASE_IDLE_CEILING_
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$A" || fail "$A: SH_LEASE_CACHE_DROP_S is not the 30 default"
 grep -qx 'SH_LEASE_CACHE_DROP_S=0' "$B" || fail "$B: SH_LEASE_CACHE_DROP_S is not the bundle's 0"
 [[ "$(grep -c '^SH_LEASE_CACHE_DROP_S=' "$B")" == 1 ]] || fail "$B: SH_LEASE_CACHE_DROP_S written twice"
+grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$A" || fail "$A: SH_LEASE_CACHE_DROP_CEILING_S is not the 1800 default"
+grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=600' "$B" || fail "$B: SH_LEASE_CACHE_DROP_CEILING_S is not the bundle's 600"
+[[ "$(grep -c '^SH_LEASE_CACHE_DROP_CEILING_S=' "$B")" == 1 ]] || fail "$B: SH_LEASE_CACHE_DROP_CEILING_S written twice"
 [[ "$(grep -c '^SH_WORKSPACE_IDLE=' "$B")" == 1 ]] || fail "$B: SH_WORKSPACE_IDLE written twice"
 grep -qx 'SH_SNAPSHOT_IMAGE=py312' "$B" || fail 'snapshot not set'
 grep -qx 'SH_MAX_COMMITTED_MB=8192' "$B" || fail 'budget not set'

@@ -74,6 +74,8 @@ export interface SandboxConfig {
   modesAllowed: ReadonlySet<SandboxModeName>;
   /** `SH_SANDBOX_IDLE_CEILING_S`: the most an owner's idleTimeoutS may be. */
   idleCeilingS: number;
+  /** `SH_SANDBOX_CACHE_DROP_CEILING_S`: the most an owner's cacheDropS may be. */
+  cacheDropCeilingS: number;
   /** `SH_EGRESS_HOSTS` + `SH_CREDENTIAL_KEK`: user-scoped egress credentials (SBX0.2b); absent = off. */
   egress?: EgressConfig;
   /**
@@ -112,6 +114,14 @@ const MAX_SANDBOX_TOKEN_TTL_S = 3600;
 
 /** The shortest lease idle timeout an owner may set (`idleTimeoutS`); 0 means the worker's default. */
 export const MIN_IDLE_TIMEOUT_S = 30;
+
+/**
+ * The bounds of an owner's lease page-cache drop delay (`cacheDropS`); 0 means the worker's
+ * SH_LEASE_CACHE_DROP_S. The floor limits how often a drop syncs the guest's disk; the worker
+ * refuses a ceiling above a day.
+ */
+export const MIN_CACHE_DROP_S = 30;
+const MAX_CACHE_DROP_CEILING_S = 86_400;
 
 /** The shortest idle lifetime a sandbox may have (and the floor for both lifetime settings). */
 export const MIN_SANDBOX_LIFETIME_S = 3600;
@@ -244,6 +254,12 @@ export function sandboxConfigFromEnv(
       `SH_SANDBOX_IDLE_CEILING_S must be at least ${MIN_IDLE_TIMEOUT_S}: the smallest idle timeout an owner may set`,
     );
   }
+  const cacheDropCeilingS = positive(env, 'SH_SANDBOX_CACHE_DROP_CEILING_S', 1800);
+  if (cacheDropCeilingS < MIN_CACHE_DROP_S || cacheDropCeilingS > MAX_CACHE_DROP_CEILING_S) {
+    throw new Error(
+      `SH_SANDBOX_CACHE_DROP_CEILING_S must be from ${MIN_CACHE_DROP_S} to ${MAX_CACHE_DROP_CEILING_S}`,
+    );
+  }
   const lifetimeS = positive(env, 'SH_SANDBOX_LIFETIME_SECONDS', 7 * 86_400);
   if (lifetimeS < MIN_SANDBOX_LIFETIME_S) {
     throw new Error(
@@ -286,6 +302,7 @@ export function sandboxConfigFromEnv(
     execEndpoint,
     modesAllowed: modesAllowedFromEnv(env),
     idleCeilingS,
+    cacheDropCeilingS,
     ...(execCa ? { execCa } : {}),
     ...(janitorToken ? { janitorToken } : {}),
     ...(egress ? { egress } : {}),

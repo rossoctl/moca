@@ -52,6 +52,8 @@ export interface SandboxRecord {
   mode: SandboxModeName;
   /** The owner's lease idle timeout in seconds; 0 = the worker's default. */
   idleTimeoutS: number;
+  /** The owner's lease page-cache drop delay in seconds; absent or 0 = the worker's. */
+  cacheDropS?: number;
   /**
    * Raised by 1 on every setMode, so the worker can refuse an older mode. A per-exec create starts
    * at 0, a lease create at 1.
@@ -107,7 +109,7 @@ export interface SandboxStore {
   listAll(nowS: number): Promise<SandboxRecord[]>;
   markDeleted(id: string, nowS: number, retentionS: number): Promise<DeleteOutcome>;
   /**
-   * Sets mode and idle timeout and raises modeEpoch by 1, atomically, on EVERY call -- the same mode
+   * Sets mode, idle timeout and cache drop and raises modeEpoch by 1, atomically, on EVERY call -- the same mode
    * again included. Stores what it is given: the policy bounds are the caller's. Undefined for a
    * missing, deleted or expired sandbox (expired at `nowS >= expiresAt`, as markDeleted reads it), so
    * a PUT that crosses expiry stores, and audits, nothing. `previousMode` is read in the same atomic
@@ -118,6 +120,7 @@ export interface SandboxStore {
     id: string,
     mode: SandboxModeName,
     idleTimeoutS: number,
+    cacheDropS: number,
     nowS: number,
   ): Promise<SetModeResult | undefined>;
   /**
@@ -220,6 +223,7 @@ export class MemorySandboxStore implements SandboxStore {
     id: string,
     mode: SandboxModeName,
     idleTimeoutS: number,
+    cacheDropS: number,
     nowS: number,
   ): Promise<SetModeResult | undefined> {
     const r = this.recs.get(id);
@@ -227,6 +231,7 @@ export class MemorySandboxStore implements SandboxStore {
     const previousMode = r.mode;
     r.mode = mode;
     r.idleTimeoutS = idleTimeoutS;
+    r.cacheDropS = cacheDropS;
     r.modeEpoch += 1;
     return { record: strip(r), previousMode };
   }

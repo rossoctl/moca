@@ -107,6 +107,12 @@ message Exec {
   // The arguments of a process kind. For EXEC_KIND_PROCESS_START the command stays in
   // Exec.command; the other process kinds leave it empty.
   ProcessArgs process        = 12;
+
+  // The owner's idle page-cache drop delay for a lease, ADDITIVE: 0 = the worker's
+  // SH_LEASE_CACHE_DROP_S. The worker clamps it to its floor and ceiling and ignores it when
+  // its own drop is off. Set by the relay from the token, as idle_timeout_s is, and zeroed on
+  // the harness path.
+  uint32      cache_drop_after_s = 13;
 }
 
 // What an Exec asks the worker to do. COMMAND (0) is the default, so an Exec from a client

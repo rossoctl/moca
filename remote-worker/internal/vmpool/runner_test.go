@@ -359,7 +359,7 @@ func TestRunnerForwardsLeaseFields(t *testing.T) {
 	mustSetMode(t, p, "k", ModeLeaseProcesses, 4)
 
 	s := leaseSpec(1, 4)
-	s.Mode, s.IdleTimeoutS, s.Keepalive = "lease+processes", 90, true
+	s.Mode, s.IdleTimeoutS, s.Keepalive, s.CacheDropAfterS = "lease+processes", 90, true, 120
 	runLease(t, r, s)
 	// A per-exec Exec with a nonzero epoch (a per-exec token after a downgrade) takes the
 	// per-Exec path unchanged: per-exec, its epoch forwarded, no refusal.
@@ -369,7 +369,7 @@ func TestRunnerForwardsLeaseFields(t *testing.T) {
 
 	want := []Exec{
 		// timing: an expected Exec value; nothing is armed from it
-		{ReqID: 1, Command: "work", TimeoutS: 30, Mode: ModeLeaseProcesses, ModeEpoch: 4, IdleTimeout: 90 * time.Second, Keepalive: true},
+		{ReqID: 1, Command: "work", TimeoutS: 30, Mode: ModeLeaseProcesses, ModeEpoch: 4, IdleTimeout: 90 * time.Second, Keepalive: true, CacheDropAfter: 2 * time.Minute},
 		{ReqID: 2, Command: "true", TimeoutS: 30, Mode: ModePerExec, ModeEpoch: 7},
 	}
 	spy.mu.Lock()
@@ -381,7 +381,8 @@ func TestRunnerForwardsLeaseFields(t *testing.T) {
 	for i := range want {
 		if got[i].ReqID != want[i].ReqID || got[i].Command != want[i].Command || got[i].TimeoutS != want[i].TimeoutS ||
 			got[i].Mode != want[i].Mode || got[i].ModeEpoch != want[i].ModeEpoch ||
-			got[i].IdleTimeout != want[i].IdleTimeout || got[i].Keepalive != want[i].Keepalive {
+			got[i].IdleTimeout != want[i].IdleTimeout || got[i].Keepalive != want[i].Keepalive ||
+			got[i].CacheDropAfter != want[i].CacheDropAfter {
 			t.Fatalf("Exec %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}

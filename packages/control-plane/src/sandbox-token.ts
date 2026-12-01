@@ -35,6 +35,11 @@ export interface SandboxTokenClaims {
   mode: SandboxModeName;
   mode_epoch: number;
   idle_timeout_s: number;
+  /**
+   * The owner's lease page-cache drop delay (0 = the worker's), which the relay sets on each Exec.
+   * A token minted before it existed reads as 0.
+   */
+  cache_drop_s: number;
   iat: number;
   exp: number;
   jti: string;
@@ -50,6 +55,8 @@ export interface SandboxMintInput {
   mode?: SandboxModeName;
   modeEpoch?: number;
   idleTimeoutS?: number;
+  /** The record's cache drop, clamped to the ceiling; absent means 0. */
+  cacheDropS?: number;
   ttlSeconds: number;
   /** The sandbox's expiresAt (epoch s): no token outlives its sandbox (spec §5.4 invariant 2). */
   notAfter: number;
@@ -136,6 +143,7 @@ export function mintSandboxToken(
     mode: i.mode ?? 'per-exec',
     mode_epoch: i.modeEpoch ?? 0,
     idle_timeout_s: i.idleTimeoutS ?? 0,
+    cache_drop_s: i.cacheDropS ?? 0,
     iat: i.now,
     exp,
     jti: randomUUID(),
@@ -154,7 +162,13 @@ export function verifySandboxToken(
   if (!Array.isArray(scope) || !scope.includes(SANDBOX_SCOPE_EXEC)) {
     bad('token scope does not include exec');
   }
-  return { ...c, ...modeClaims(c, false) } as unknown as SandboxTokenClaims;
+  if (c.cache_drop_s !== undefined && !isCount(c.cache_drop_s))
+    bad('token has no valid cache_drop_s');
+  return {
+    ...c,
+    ...modeClaims(c, false),
+    cache_drop_s: c.cache_drop_s ?? 0,
+  } as unknown as SandboxTokenClaims;
 }
 
 /**

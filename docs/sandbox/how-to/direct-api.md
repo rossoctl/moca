@@ -209,12 +209,13 @@ A sandbox in a lease mode keeps its VM between Execs, so the page cache stays wa
 Exec gets a fresh shell. The design is
 [the lease-mode spec](../../specs/2026-11-08-sbx-lease-mode-design.md); the modes are `per-exec`
 (the default), `lease` and `lease+processes`, and the deployment decides which of them a user may
-pick. A sandbox's mode is set on the control plane: `mode` and `idleTimeoutS` on
+pick. A sandbox's mode is set on the control plane: `mode`, `idleTimeoutS` and `cacheDropS` on
 `POST /v1/sandboxes`, and `PUT /v1/sandboxes/{id}/mode` to change them ([openapi.yaml](../../api/openapi.yaml)).
 
 **The mode reaches the worker in your token.** A sandbox token carries the claims `mode`,
-`mode_epoch` and `idle_timeout_s`, and the relay writes them into every `Exec` it routes, over
-whatever the client sent. Leave `Exec.mode`, `mode_epoch` and `idle_timeout_s` unset. After a mode
+`mode_epoch`, `idle_timeout_s` and `cache_drop_s`, and the relay writes them into every `Exec` it
+routes (`cache_drop_s` as `Exec.cache_drop_after_s`), over whatever the client sent. Leave
+`Exec.mode`, `mode_epoch`, `idle_timeout_s` and `cache_drop_after_s` unset. After a mode
 change, mint a fresh token: the old one still carries the old epoch. For a sandbox created
 `per-exec`, a token from before its first mode change carries epoch 0, and it is not refused: the
 worker serves an epoch-0 Exec per-`Exec`, and that ends a live lease. A sandbox created in a lease
