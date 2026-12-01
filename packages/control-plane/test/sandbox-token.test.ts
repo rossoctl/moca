@@ -246,30 +246,41 @@ const oldClaims = (over: object = {}) => ({
 });
 
 describe('sandbox token mode claims (lease-mode spec §8.2)', () => {
-  it('carries the mode, the mode epoch and the idle timeout it was minted with', () => {
+  it('carries the mode, the mode epoch, the idle timeout and the cache drop it was minted with', () => {
     const { signer, ring } = keys();
     const { token } = mintSandboxToken(
       signer,
-      input({ mode: 'lease', modeEpoch: 3, idleTimeoutS: 600 }),
+      input({ mode: 'lease', modeEpoch: 3, idleTimeoutS: 600, cacheDropS: 120 }),
     );
+    const want = { mode: 'lease', mode_epoch: 3, idle_timeout_s: 600, cache_drop_s: 120 };
     const payload = JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString());
-    expect(payload).toMatchObject({ mode: 'lease', mode_epoch: 3, idle_timeout_s: 600 });
+    expect(payload).toMatchObject(want);
     const c = verifySandboxToken(token, ring, { issuer: DEFAULT_SANDBOX_ISSUER, now: NOW });
-    expect(c).toMatchObject({ mode: 'lease', mode_epoch: 3, idle_timeout_s: 600 });
+    expect(c).toMatchObject(want);
   });
 
-  it('mints per-exec, epoch 0, idle 0 when given no mode', () => {
+  it('mints per-exec, epoch 0, idle 0, cache drop 0 when given no mode', () => {
     const { signer, ring } = keys();
     const { token } = mintSandboxToken(signer, input());
     const c = verifySandboxToken(token, ring, { issuer: DEFAULT_SANDBOX_ISSUER, now: NOW });
-    expect(c).toMatchObject({ mode: 'per-exec', mode_epoch: 0, idle_timeout_s: 0 });
+    expect(c).toMatchObject({
+      mode: 'per-exec',
+      mode_epoch: 0,
+      idle_timeout_s: 0,
+      cache_drop_s: 0,
+    });
   });
 
-  it('reads a token minted before the change as per-exec, epoch 0, idle 0', () => {
+  it('reads a token minted before the change as per-exec, epoch 0, idle 0, cache drop 0', () => {
     const { signer, ring } = keys();
     const t = signer.signJws(SANDBOX_TOKEN_TYP, oldClaims());
     const c = verifySandboxToken(t, ring, { issuer: DEFAULT_SANDBOX_ISSUER, now: NOW });
-    expect(c).toMatchObject({ mode: 'per-exec', mode_epoch: 0, idle_timeout_s: 0 });
+    expect(c).toMatchObject({
+      mode: 'per-exec',
+      mode_epoch: 0,
+      idle_timeout_s: 0,
+      cache_drop_s: 0,
+    });
   });
 
   it.each([
@@ -281,6 +292,9 @@ describe('sandbox token mode claims (lease-mode spec §8.2)', () => {
     ['mode_epoch', { mode_epoch: '3' }],
     ['idle_timeout_s', { idle_timeout_s: -30 }],
     ['idle_timeout_s', { idle_timeout_s: 'forever' }],
+    ['cache_drop_s', { cache_drop_s: -30 }],
+    ['cache_drop_s', { cache_drop_s: 1.5 }],
+    ['cache_drop_s', { cache_drop_s: null }],
   ] as const)('refuses a present but malformed %s claim (%j)', (field, over) => {
     const { signer, ring } = keys();
     const t = signer.signJws(SANDBOX_TOKEN_TYP, oldClaims(over));

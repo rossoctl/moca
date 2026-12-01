@@ -547,6 +547,7 @@ describe('the audit line for a req_id the worker id cannot be derived from', () 
       mode: 'per-exec' as const,
       mode_epoch: 0,
       idle_timeout_s: 0,
+      cache_drop_s: 0,
       iat: 0,
       exp: 0,
       jti: 'j',

@@ -30,11 +30,13 @@ type Exec struct {
 	// token's claims; the zero values are today's per-Exec path. IdleTimeout is the
 	// owner's lease idle timeout: 0 means Config.LeaseIdleDefault, and any value is
 	// clamped to [LeaseIdleMin, LeaseIdleCeiling]. Keepalive opts the lease into the
-	// keepalive-loss rule (spec §4).
-	Mode        Mode
-	ModeEpoch   uint64
-	IdleTimeout time.Duration
-	Keepalive   bool
+	// keepalive-loss rule (spec §4). CacheDropAfter is the owner's idle page-cache drop
+	// delay, resolved by Config.leaseCacheDrop: 0 means Config.LeaseCacheDropAfter.
+	Mode           Mode
+	ModeEpoch      uint64
+	IdleTimeout    time.Duration
+	Keepalive      bool
+	CacheDropAfter time.Duration
 
 	// Kind is what the Exec asks for (plan 5): a command (the zero value) or one of the
 	// tracked-process kinds, which need lease+processes and a snapshot with

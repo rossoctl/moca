@@ -1260,3 +1260,34 @@ func TestLeaseRunsCarryTheCacheDrop(t *testing.T) {
 		})
 	}
 }
+
+// An owner's delay (Exec.CacheDropAfter, from the token) replaces the worker's, raised to
+// MinLeaseCacheDrop and clamped to LeaseCacheDropCeiling; 0 keeps the worker's, and a worker
+// with its drop off stays off whatever the owner asks.
+func TestLeaseRunsCarryTheOwnersCacheDrop(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		worker, ceil time.Duration
+		owner        time.Duration
+		want         uint32
+	}{
+		{"unset keeps the worker's", 45 * time.Second, 0, 0, 45},
+		{"within bounds", 0, 0, 2 * time.Minute, 120},
+		{"raised to the floor", 0, 0, 10 * time.Second, uint32(MinLeaseCacheDrop / time.Second)},
+		{"clamped to the default ceiling", 0, 0, 2 * time.Hour, uint32(DefaultLeaseCacheDropCeiling / time.Second)},
+		{"clamped to a set ceiling", 0, 10 * time.Minute, 15 * time.Minute, 600},
+		{"the worker's off wins", -1, 0, 2 * time.Minute, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, lc, _ := leasePool(t, func(c *Config) { c.LeaseCacheDropAfter, c.LeaseCacheDropCeiling = tc.worker, tc.ceil })
+			mustSetMode(t, p, "k", ModeLease, 1)
+			e := leaseExec("one", 1)
+			e.CacheDropAfter = tc.owner
+			mustExec(t, p, "k", e)
+			cmds := lc.commands()
+			if len(cmds) != 1 || cmds[0].CacheDropAfterS != tc.want {
+				t.Fatalf("Commands = %+v, want one with CacheDropAfterS %d", cmds, tc.want)
+			}
+		})
+	}
+}

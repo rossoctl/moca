@@ -59,6 +59,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
       labels: { project: 'p1' },
       mode: 'per-exec',
       idleTimeoutS: 0,
+      cacheDropS: 0,
       modeEpoch: 0,
       idleLifetimeS: 7 * 86_400,
     });
@@ -705,30 +706,30 @@ describe('sandbox handlers (SBX0 §5)', () => {
       expect(await d.sandboxes!.listByOwner(alice.sub, NOW)).toEqual([]);
     });
 
-    it('bounds the idle timeout to 30..SH_SANDBOX_IDLE_CEILING_S, on create and on PUT', async () => {
-      const d = sbxDeps();
-      const { id } = await create(d);
-      const c = (body: object) => create(d, alice, { template: 'default', ...body });
-      for (const idleTimeoutS of [29, 1801, 0, -1, 30.5, '60', null]) {
-        expect(await codeOf(() => c({ idleTimeoutS })), `create ${idleTimeoutS}`).toBe(
-          'invalid_request',
-        );
-        expect(
-          await codeOf(() => put(d, id, { mode: 'lease', idleTimeoutS })),
-          `put ${idleTimeoutS}`,
-        ).toBe('invalid_request');
-      }
-      // The bounds themselves are in range.
-      expect((await c({ idleTimeoutS: 30 })).idleTimeoutS).toBe(30);
-      expect((await put(d, id, { mode: 'lease', idleTimeoutS: 1800 })).status).toBe(200);
-      // Nothing refused raised the epoch: only the one accepted PUT did.
-      expect((await d.sandboxes!.get(id as string, NOW))!.modeEpoch).toBe(1);
-    });
+    // SH_SANDBOX_IDLE_CEILING_S and SH_SANDBOX_CACHE_DROP_CEILING_S are both 1800 in these deps.
+    for (const field of ['idleTimeoutS', 'cacheDropS'] as const) {
+      it(`bounds ${field} to 30..its ceiling, on create and on PUT`, async () => {
+        const d = sbxDeps();
+        const { id } = await create(d);
+        const c = (body: object) => create(d, alice, { template: 'default', ...body });
+        for (const v of [29, 1801, 0, -1, 30.5, '60', null]) {
+          expect(await codeOf(() => c({ [field]: v })), `create ${v}`).toBe('invalid_request');
+          expect(await codeOf(() => put(d, id, { mode: 'lease', [field]: v })), `put ${v}`).toBe(
+            'invalid_request',
+          );
+        }
+        // The bounds themselves are in range.
+        expect((await c({ [field]: 30 }))[field]).toBe(30);
+        expect((await put(d, id, { mode: 'lease', [field]: 1800 })).status).toBe(200);
+        // Nothing refused raised the epoch: only the one accepted PUT did.
+        expect((await d.sandboxes!.get(id as string, NOW))!.modeEpoch).toBe(1);
+      });
+    }
 
     it('raises the epoch on an owner PUT and returns the sandbox and a set-mode token', async () => {
       const d = sbxDeps();
       const { id } = await create(d, alice, { template: 'node22' });
-      const r = await put(d, id, { mode: 'lease', idleTimeoutS: 900 });
+      const r = await put(d, id, { mode: 'lease', idleTimeoutS: 900, cacheDropS: 120 });
       expect(r.status).toBe(200);
       const b = r.body as { sandbox: Record<string, unknown>; setModeToken: string };
       expect(b.sandbox).toMatchObject({
@@ -736,6 +737,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
         state: 'ready',
         mode: 'lease',
         idleTimeoutS: 900,
+        cacheDropS: 120,
         modeEpoch: 1,
       });
       expect(Object.keys(b).sort()).toEqual(['sandbox', 'setModeToken']);
@@ -753,14 +755,26 @@ describe('sandbox handlers (SBX0 §5)', () => {
         idle_timeout_s: 900,
         exp: NOW + 300,
       });
-      // A second PUT, the same mode, raises it again; an omitted idle timeout is the worker's default.
+      // The set-mode token carries no cache drop: the worker takes it from each Exec.
+      expect(c).not.toHaveProperty('cache_drop_s');
+      const mint = async () =>
+        verifySandboxToken(
+          ((await HANDLERS.mintSandboxToken!(on(alice, id), d)).body as { token: string }).token,
+          keysOf(d),
+          { issuer: 'sbx-control-plane', now: NOW },
+        );
+      expect(await mint()).toMatchObject({ mode_epoch: 1, idle_timeout_s: 900, cache_drop_s: 120 });
+      // A second PUT, the same mode, raises it again; an omitted idle timeout or cache drop is the
+      // worker's.
       const again = (await put(d, id, { mode: 'lease' })).body as { sandbox: object };
-      expect(again.sandbox).toMatchObject({ modeEpoch: 2, idleTimeoutS: 0 });
+      expect(again.sandbox).toMatchObject({ modeEpoch: 2, idleTimeoutS: 0, cacheDropS: 0 });
       // Sandbox tokens minted from now on carry the record's mode.
-      const t = (await HANDLERS.mintSandboxToken!(on(alice, id), d)).body as { token: string };
-      expect(
-        verifySandboxToken(t.token, keysOf(d), { issuer: 'sbx-control-plane', now: NOW }),
-      ).toMatchObject({ mode: 'lease', mode_epoch: 2, idle_timeout_s: 0 });
+      expect(await mint()).toMatchObject({
+        mode: 'lease',
+        mode_epoch: 2,
+        idle_timeout_s: 0,
+        cache_drop_s: 0,
+      });
     });
 
     it('audits a mode change with who, the old mode, the new mode and the epoch', async () => {
@@ -807,7 +821,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
       store.setMode = async (...a) => {
         if (!raced) {
           raced = true;
-          await setMode(id as string, 'lease', 0, NOW);
+          await setMode(id as string, 'lease', 0, 0, NOW);
         }
         return setMode(...a);
       };
@@ -905,6 +919,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
             template: 'default',
             mode: 'lease',
             idleTimeoutS: 600,
+            cacheDropS: 120,
           });
           const n = narrowed(d, { modesAllowed: new Set(['per-exec']) });
           // A mint before the policy changed is untouched: lease at the create's epoch 1.
@@ -916,8 +931,11 @@ describe('sandbox handlers (SBX0 §5)', () => {
             first === 'sandbox token' ? await setModeToken(n, id) : await sandboxToken(n, id);
           // A raised epoch, not a same-epoch re-issue, which the worker would treat as a retry.
           for (const c of [a, b]) expect(c).toMatchObject({ mode: 'per-exec', mode_epoch: 2 });
+          // The owner's idle timeout and cache drop survive the policy's downgrade.
           expect(await d.sandboxes!.get(id as string, NOW)).toMatchObject({
             mode: 'per-exec',
+            idleTimeoutS: 600,
+            cacheDropS: 120,
             modeEpoch: 2,
           });
           // Audited once, as the policy's change rather than the owner's.
@@ -954,19 +972,21 @@ describe('sandbox handlers (SBX0 §5)', () => {
         expect(modeChanges(d)).toEqual([]);
       });
 
-      it('clamps the idle timeout claim to a lowered ceiling, changing neither the record nor the epoch', async () => {
+      it('clamps the idle timeout and cache drop claims to lowered ceilings, changing neither the record nor the epoch', async () => {
         const d = sbxDeps();
         const { id } = await create(d, alice, {
           template: 'default',
           mode: 'lease',
           idleTimeoutS: 1800,
+          cacheDropS: 1800,
         });
         const dflt = await create(d, alice, { template: 'default', mode: 'lease' });
-        const n = narrowed(d, { idleCeilingS: 600 });
+        const n = narrowed(d, { idleCeilingS: 600, cacheDropCeilingS: 300 });
         expect(await sandboxToken(n, id)).toMatchObject({
           mode: 'lease',
           mode_epoch: 1,
           idle_timeout_s: 600,
+          cache_drop_s: 300,
         });
         expect(await setModeToken(n, id)).toMatchObject({
           mode: 'lease',
@@ -974,9 +994,13 @@ describe('sandbox handlers (SBX0 §5)', () => {
           idle_timeout_s: 600,
         });
         // 0 is the worker's default, not a value above the ceiling.
-        expect(await sandboxToken(n, dflt.id)).toMatchObject({ idle_timeout_s: 0 });
+        expect(await sandboxToken(n, dflt.id)).toMatchObject({
+          idle_timeout_s: 0,
+          cache_drop_s: 0,
+        });
         expect(await d.sandboxes!.get(id as string, NOW)).toMatchObject({
           idleTimeoutS: 1800,
+          cacheDropS: 1800,
           modeEpoch: 1,
         });
         expect(modeChanges(d)).toEqual([]);

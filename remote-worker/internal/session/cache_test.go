@@ -125,15 +125,17 @@ func TestFingerprintSeparatesModeAndEpoch(t *testing.T) {
 	}
 }
 
-// idle_timeout_s and keepalive are NOT in scope: neither changes what an Exec does, and both
-// can differ between a genuine retry and its original when the token was re-minted in between
-// (a lowered idle ceiling clamps the claim). Hashing them would rerun a non-idempotent command.
-func TestFingerprintIgnoresIdleTimeoutAndKeepalive(t *testing.T) {
+// idle_timeout_s, keepalive and cache_drop_after_s are NOT in scope: none changes what an Exec
+// does, and each can differ between a genuine retry and its original when the token was
+// re-minted in between (a lowered ceiling clamps the claim). Hashing them would rerun a
+// non-idempotent command.
+func TestFingerprintIgnoresIdleTimeoutKeepaliveAndCacheDrop(t *testing.T) {
 	lease := pb.SandboxMode_SANDBOX_MODE_LEASE
 	ref := &pb.Exec{Command: "echo x >> log", TimeoutS: 10, Mode: lease, ModeEpoch: 3, IdleTimeoutS: 1800}
 	for name, retry := range map[string]*pb.Exec{
-		"idle_timeout_s": {Command: "echo x >> log", TimeoutS: 10, Mode: lease, ModeEpoch: 3, IdleTimeoutS: 600},
-		"keepalive":      {Command: "echo x >> log", TimeoutS: 10, Mode: lease, ModeEpoch: 3, IdleTimeoutS: 1800, Keepalive: true},
+		"idle_timeout_s":     {Command: "echo x >> log", TimeoutS: 10, Mode: lease, ModeEpoch: 3, IdleTimeoutS: 600},
+		"keepalive":          {Command: "echo x >> log", TimeoutS: 10, Mode: lease, ModeEpoch: 3, IdleTimeoutS: 1800, Keepalive: true},
+		"cache_drop_after_s": {Command: "echo x >> log", TimeoutS: 10, Mode: lease, ModeEpoch: 3, IdleTimeoutS: 1800, CacheDropAfterS: 600},
 	} {
 		if session.Fingerprint(ref) != session.Fingerprint(retry) {
 			t.Errorf("fingerprint depends on %s: a retry after a re-mint would rerun the command", name)

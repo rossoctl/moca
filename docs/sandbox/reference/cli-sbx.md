@@ -140,8 +140,8 @@ a repository's sandbox, in the order you use it:
 
 a sandbox by hand: create one, its lease and processes, a direct client:
   mocactl sbx create [--template ID[:TAG|@BUILD]] [--name N] [--label k=v ...] [--seed]
-                     [--mode per-exec|lease|lease+processes] [--idle-timeout S] [--lifetime DURATION]
-                     [--json]
+                     [--mode per-exec|lease|lease+processes] [--idle-timeout S] [--cache-drop S]
+                     [--lifetime DURATION] [--json]
                                                  create a sandbox; prints its id; --template: its
                                                  template, at a TAG or one BUILD (default: default,
                                                  at its default tag); --name: a name sbx ls shows
@@ -158,17 +158,22 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  it; an upgrade, so only from a terminal);
                                                  --idle-timeout: the lease ends after S idle
                                                  seconds (default: the worker's);
+                                                 --cache-drop: the guest drops its clean page
+                                                 cache after S idle seconds (default: the
+                                                 worker's);
                                                  --lifetime: the sandbox ends after DURATION (36h,
                                                  14d, 90m or seconds; at least 1 h) without use
                                                  (default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default)
-  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch and idle timeout, and its
+  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch, idle timeout and cache
+                                                 drop, and its
                                                  lease's state (a lease mode the worker has not
                                                  taken yet is sent again)
-  mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S]
+  mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S] [--cache-drop S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle
-                                                 seconds, kept unless given); a
+                                                 seconds; --cache-drop: its page-cache drop
+                                                 delay; each kept unless given); a
                                                  worker that cannot be reached takes it at the next
                                                  command; a downgrade to per-exec ends the lease;
                                                  lease+processes to lease keeps it and stops the

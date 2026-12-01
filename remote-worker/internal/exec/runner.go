@@ -105,16 +105,17 @@ type Spec struct {
 	// Dir is the directory the child starts in; empty means the worker's own. Never on the
 	// wire: WorkspaceRunner derives it from a validated WorkspaceKey (#408).
 	Dir string
-	// The lease fields, from Exec.mode, mode_epoch, idle_timeout_s and keepalive. The relay
-	// sets the first three from the caller's verified token. Mode is "" for per-exec (proto
-	// UNSPECIFIED or PER_EXEC), else "lease" or "lease+processes" (vmpool's Mode.String());
-	// a proto value the session does not know arrives as "unknown(<n>)", so a runner refuses
-	// it rather than reading it as per-exec. BashRunner ignores all four; vmpool.Runner
-	// forwards them to the pool.
-	Mode         string
-	ModeEpoch    uint64
-	IdleTimeoutS uint32
-	Keepalive    bool
+	// The lease fields, from Exec.mode, mode_epoch, idle_timeout_s, keepalive and
+	// cache_drop_after_s. The relay sets all but keepalive from the caller's verified token.
+	// Mode is "" for per-exec (proto UNSPECIFIED or PER_EXEC), else "lease" or
+	// "lease+processes" (vmpool's Mode.String()); a proto value the session does not know
+	// arrives as "unknown(<n>)", so a runner refuses it rather than reading it as per-exec.
+	// BashRunner ignores them all; vmpool.Runner forwards them to the pool.
+	Mode            string
+	ModeEpoch       uint64
+	IdleTimeoutS    uint32
+	Keepalive       bool
+	CacheDropAfterS uint32
 	// Kind is Exec.kind (plan 5): KindCommand ("") for a command, else one of the process
 	// kinds below, in the guest protocol's spelling. A proto value the session does not know
 	// arrives as "unknown(<n>)", so a runner refuses it (UnknownKind) rather than running it

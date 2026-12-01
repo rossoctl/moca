@@ -137,6 +137,7 @@ export type FakeSandbox = {
   labels: Record<string, string>;
   mode: string;
   idleTimeoutS: number;
+  cacheDropS: number;
   modeEpoch: number;
 };
 export const sandbox = (over: Record<string, unknown> = {}): FakeSandbox => ({
@@ -152,6 +153,7 @@ export const sandbox = (over: Record<string, unknown> = {}): FakeSandbox => ({
   labels: {},
   mode: 'per-exec',
   idleTimeoutS: 0,
+  cacheDropS: 0,
   modeEpoch: 0,
   ...over,
 });

@@ -412,7 +412,16 @@ export interface Exec {
    * The arguments of a process kind. For EXEC_KIND_PROCESS_START the command stays in
    * Exec.command; the other process kinds leave it empty.
    */
-  process: ProcessArgs | undefined;
+  process:
+    | ProcessArgs
+    | undefined;
+  /**
+   * The owner's idle page-cache drop delay for a lease, ADDITIVE: 0 = the worker's
+   * SH_LEASE_CACHE_DROP_S. The worker clamps it to its floor and ceiling and ignores it when
+   * its own drop is off. Set by the relay from the token, as idle_timeout_s is, and zeroed on
+   * the harness path.
+   */
+  cacheDropAfterS: number;
 }
 
 /**
@@ -1297,6 +1306,7 @@ function createBaseExec(): Exec {
     keepalive: false,
     kind: 0,
     process: undefined,
+    cacheDropAfterS: 0,
   };
 }
 
@@ -1337,6 +1347,9 @@ export const Exec: MessageFns<Exec> = {
     }
     if (message.process !== undefined) {
       ProcessArgs.encode(message.process, writer.uint32(98).fork()).join();
+    }
+    if (message.cacheDropAfterS !== 0) {
+      writer.uint32(104).uint32(message.cacheDropAfterS);
     }
     return writer;
   },
@@ -1444,6 +1457,14 @@ export const Exec: MessageFns<Exec> = {
           message.process = ProcessArgs.decode(reader, reader.uint32());
           continue;
         }
+        case 13: {
+          if (tag !== 104) {
+            break;
+          }
+
+          message.cacheDropAfterS = reader.uint32();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1467,6 +1488,7 @@ export const Exec: MessageFns<Exec> = {
       keepalive: isSet(object.keepalive) ? globalThis.Boolean(object.keepalive) : false,
       kind: isSet(object.kind) ? execKindFromJSON(object.kind) : 0,
       process: isSet(object.process) ? ProcessArgs.fromJSON(object.process) : undefined,
+      cacheDropAfterS: isSet(object.cacheDropAfterS) ? globalThis.Number(object.cacheDropAfterS) : 0,
     };
   },
 
@@ -1508,6 +1530,9 @@ export const Exec: MessageFns<Exec> = {
     if (message.process !== undefined) {
       obj.process = ProcessArgs.toJSON(message.process);
     }
+    if (message.cacheDropAfterS !== 0) {
+      obj.cacheDropAfterS = Math.round(message.cacheDropAfterS);
+    }
     return obj;
   },
 
@@ -1530,6 +1555,7 @@ export const Exec: MessageFns<Exec> = {
     message.process = (object.process !== undefined && object.process !== null)
       ? ProcessArgs.fromPartial(object.process)
       : undefined;
+    message.cacheDropAfterS = object.cacheDropAfterS ?? 0;
     return message;
   },
 };

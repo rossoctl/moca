@@ -129,8 +129,8 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
   wait. `activate: false` is refused the same way without starting anything. `Retry-After` is
   30 s, or the build's place in its host's start line when the host reports its start limit and a
   measured start time.
-- The rest of a sandbox create is unrelated to templates: its `name`, `labels`, lease `mode` and
-  `idleTimeoutS`, and its idle lifetime `idleLifetimeS` (at least 3600 s, at most the
+- The rest of a sandbox create is unrelated to templates: its `name`, `labels`, lease `mode`,
+  `idleTimeoutS` and `cacheDropS`, and its idle lifetime `idleLifetimeS` (at least 3600 s, at most the
   deployment's maximum; `mocactl sbx create --lifetime`). See
   [Call the sandbox API from your own code](../how-to/direct-api.md).
 

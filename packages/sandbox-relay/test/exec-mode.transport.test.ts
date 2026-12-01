@@ -23,7 +23,7 @@ import {
 // fields. Whatever a client writes into Exec.mode, mode_epoch or idle_timeout_s is overwritten
 // from the verified claims, so a per-exec token can never raise its own lease mode; keepalive is
 // the client's opt-in and passes through. The harness never uses leases: its Execs go out with all
-// four zeroed. A worker's lease event reaches the caller on the Exec it names, under the caller's
+// five zeroed. A worker's lease event reaches the caller on the Exec it names, under the caller's
 // own req_id.
 
 afterEach(closeAll);
@@ -33,25 +33,41 @@ const FORGED = {
   mode: SandboxMode.SANDBOX_MODE_LEASE,
   modeEpoch: 999,
   idleTimeoutS: 5,
+  cacheDropAfterS: 5,
 };
-const modeOf = (e: { mode: number; modeEpoch: number; idleTimeoutS: number }) => ({
+const modeOf = (e: {
+  mode: number;
+  modeEpoch: number;
+  idleTimeoutS: number;
+  cacheDropAfterS: number;
+}) => ({
   mode: e.mode,
   modeEpoch: e.modeEpoch,
   idleTimeoutS: e.idleTimeoutS,
+  cacheDropAfterS: e.cacheDropAfterS,
 });
 
 describe('claimsToExecMode', () => {
   const c = (over: Partial<SandboxTokenClaims>) =>
-    ({ mode: 'per-exec', mode_epoch: 0, idle_timeout_s: 0, ...over }) as SandboxTokenClaims;
+    ({
+      mode: 'per-exec',
+      mode_epoch: 0,
+      idle_timeout_s: 0,
+      cache_drop_s: 0,
+      ...over,
+    }) as SandboxTokenClaims;
   it.each([
     ['per-exec', SandboxMode.SANDBOX_MODE_PER_EXEC],
     ['lease', SandboxMode.SANDBOX_MODE_LEASE],
     ['lease+processes', SandboxMode.SANDBOX_MODE_LEASE_PROCESSES],
   ] as const)('maps the %s claim to its proto enum', (mode, want) => {
-    expect(claimsToExecMode(c({ mode, mode_epoch: 4, idle_timeout_s: 600 }))).toEqual({
+    expect(
+      claimsToExecMode(c({ mode, mode_epoch: 4, idle_timeout_s: 600, cache_drop_s: 120 })),
+    ).toEqual({
       mode: want,
       modeEpoch: 4,
       idleTimeoutS: 600,
+      cacheDropAfterS: 120,
     });
   });
 });
@@ -63,14 +79,24 @@ describe('the relay sets Exec mode fields from the token (lease-mode §8.2)', ()
     const perExec = await exec(r.exec, { token: token(), reqId: 1, fields: FORGED }).done;
     expect(perExec.code).toBe(status.OK);
     const lease = await exec(r.exec, {
-      token: token({ mode: 'lease', modeEpoch: 3, idleTimeoutS: 600 }),
+      token: token({ mode: 'lease', modeEpoch: 3, idleTimeoutS: 600, cacheDropS: 120 }),
       reqId: 2,
       fields: { ...FORGED, mode: SandboxMode.SANDBOX_MODE_LEASE_PROCESSES },
     }).done;
     expect(lease.code).toBe(status.OK);
     expect(w.execs.map(modeOf)).toEqual([
-      { mode: SandboxMode.SANDBOX_MODE_PER_EXEC, modeEpoch: 0, idleTimeoutS: 0 },
-      { mode: SandboxMode.SANDBOX_MODE_LEASE, modeEpoch: 3, idleTimeoutS: 600 },
+      {
+        mode: SandboxMode.SANDBOX_MODE_PER_EXEC,
+        modeEpoch: 0,
+        idleTimeoutS: 0,
+        cacheDropAfterS: 0,
+      },
+      {
+        mode: SandboxMode.SANDBOX_MODE_LEASE,
+        modeEpoch: 3,
+        idleTimeoutS: 600,
+        cacheDropAfterS: 120,
+      },
     ]);
   });
 
@@ -100,6 +126,7 @@ describe('the relay sets Exec mode fields from the token (lease-mode §8.2)', ()
         mode: SandboxMode.SANDBOX_MODE_UNSPECIFIED,
         modeEpoch: 0,
         idleTimeoutS: 0,
+        cacheDropAfterS: 0,
         keepalive: false,
       },
     ]);
@@ -114,7 +141,12 @@ describe('the relay sets Exec mode fields from the token (lease-mode §8.2)', ()
     const res = await exec(r.exec, { token: t, reqId: 1, fields: FORGED }).done;
     expect(res.code).toBe(status.OK);
     expect(w.execs.map(modeOf)).toEqual([
-      { mode: SandboxMode.SANDBOX_MODE_PER_EXEC, modeEpoch: 0, idleTimeoutS: 0 },
+      {
+        mode: SandboxMode.SANDBOX_MODE_PER_EXEC,
+        modeEpoch: 0,
+        idleTimeoutS: 0,
+        cacheDropAfterS: 0,
+      },
     ]);
   });
 });

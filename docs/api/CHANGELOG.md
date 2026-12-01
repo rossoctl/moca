@@ -19,6 +19,17 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.39.0
+
+Owners choose when an idle lease drops its page cache
+([#1011](https://github.com/rossoctl/moca/issues/1011)). Additive:
+
+- `POST /v1/sandboxes` and `PUT /v1/sandboxes/{id}/mode` take an optional `cacheDropS`, 30 s to
+  `SH_SANDBOX_CACHE_DROP_CEILING_S` (default 1800). Omitted, it is stored as 0: the worker's
+  `SH_LEASE_CACHE_DROP_S`.
+- A sandbox carries `cacheDropS`, and its sandbox token the `cache_drop_s` claim, clamped to the
+  ceiling as it is when minted. A token without the claim reads as 0.
+
 ## 1.38.0
 
 Push notifications for a subject's paused and finished subagents

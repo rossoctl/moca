@@ -800,7 +800,7 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 		Process:   e.Process,
 		Abort:     abort, // nil for a process kind
 		// Every lease request restarts the guest's idle page-cache drop (F1).
-		CacheDropAfterS: leaseCacheDropS(p.cfg.LeaseCacheDropAfter),
+		CacheDropAfterS: leaseCacheDropS(p.cfg.leaseCacheDrop(e)),
 	}
 	if e.Kind == ExecKindProcessStart {
 		c.MaxProcesses = p.cfg.LeaseMaxProcesses

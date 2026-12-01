@@ -48,6 +48,7 @@ interface SandboxBody {
   id: string;
   mode: SandboxModeName;
   idleTimeoutS: number;
+  cacheDropS: number;
   modeEpoch: number;
 }
 
@@ -163,25 +164,32 @@ const modeOf = (e: Exec) => ({
   mode: e.mode,
   modeEpoch: e.modeEpoch,
   idleTimeoutS: e.idleTimeoutS,
+  cacheDropAfterS: e.cacheDropAfterS,
   keepalive: e.keepalive,
 });
 const kindsOf = (events: ExecEvent[]) =>
   events.map((ev) => Object.entries(ev).flatMap(([k, v]) => (v ? [k] : [])));
 
 describe('the lease wire, control plane to worker (lease-mode §8)', () => {
-  it("a lease create's token reaches the worker's Exec as its mode, epoch 1 and idle timeout", async () => {
+  it("a lease create's token reaches the worker's Exec as its mode, epoch 1, idle timeout and cache drop", async () => {
     const cp = controlPlane();
     const r = await relay();
     const w = await epochWorker(r.attach);
-    const sbx = await cp.create({ mode: 'lease', idleTimeoutS: 600 });
-    expect(sbx).toMatchObject({ mode: 'lease', idleTimeoutS: 600, modeEpoch: 1 });
+    const sbx = await cp.create({ mode: 'lease', idleTimeoutS: 600, cacheDropS: 120 });
+    expect(sbx).toMatchObject({ mode: 'lease', idleTimeoutS: 600, cacheDropS: 120, modeEpoch: 1 });
     const t = await cp.token(sbx.id);
-    // The client writes per-exec, epoch 0 into its Exec; only keepalive is its own to set.
+    // The client writes per-exec, epoch 0 and its own cache drop into its Exec; only keepalive is
+    // its own to set.
     const res = await exec(r.exec, {
       token: t.token,
       sandboxId: t.wrk,
       wsk: t.wsk,
-      fields: { mode: SandboxMode.SANDBOX_MODE_PER_EXEC, modeEpoch: 0, keepalive: true },
+      fields: {
+        mode: SandboxMode.SANDBOX_MODE_PER_EXEC,
+        modeEpoch: 0,
+        cacheDropAfterS: 5,
+        keepalive: true,
+      },
     }).done;
     expect(res.code).toBe(status.OK);
     expect(w.execs.map(modeOf)).toEqual([
@@ -190,6 +198,7 @@ describe('the lease wire, control plane to worker (lease-mode §8)', () => {
         mode: SandboxMode.SANDBOX_MODE_LEASE,
         modeEpoch: 1,
         idleTimeoutS: 600,
+        cacheDropAfterS: 120,
         keepalive: true,
       },
     ]);
@@ -203,7 +212,7 @@ describe('the lease wire, control plane to worker (lease-mode §8)', () => {
     const r = await relay();
     const w = await epochWorker(r.attach);
     const sbx = await cp.create({});
-    expect(sbx).toMatchObject({ mode: 'per-exec', idleTimeoutS: 0, modeEpoch: 0 });
+    expect(sbx).toMatchObject({ mode: 'per-exec', idleTimeoutS: 0, cacheDropS: 0, modeEpoch: 0 });
     const t = await cp.token(sbx.id);
     const res = await exec(r.exec, { token: t.token, sandboxId: t.wrk, wsk: t.wsk }).done;
     expect(res.code).toBe(status.OK);
@@ -213,6 +222,7 @@ describe('the lease wire, control plane to worker (lease-mode §8)', () => {
         mode: SandboxMode.SANDBOX_MODE_PER_EXEC,
         modeEpoch: 0,
         idleTimeoutS: 0,
+        cacheDropAfterS: 0,
         keepalive: false,
       },
     ]);
@@ -285,7 +295,7 @@ describe('the lease wire, control plane to worker (lease-mode §8)', () => {
     const r = await relay();
     const w = await epochWorker(r.attach);
     const sbx = await cp.create({ mode: 'lease' });
-    await cp.setMode(sbx.id, { mode: 'lease', idleTimeoutS: 900 });
+    await cp.setMode(sbx.id, { mode: 'lease', idleTimeoutS: 900, cacheDropS: 300 });
     const { setModeToken } = await cp.modeToken(sbx.id);
     expect(await cp.get(sbx.id)).toMatchObject({ mode: 'lease', modeEpoch: 2 });
     const t = await cp.token(sbx.id);
@@ -294,13 +304,14 @@ describe('the lease wire, control plane to worker (lease-mode §8)', () => {
     expect(w.controls).toEqual([
       expect.objectContaining({ mode: SandboxMode.SANDBOX_MODE_LEASE, modeEpoch: 2 }),
     ]);
-    // The idle timeout reaches the worker on the Exec, never on set_mode (ruling R12).
+    // The idle timeout and cache drop reach the worker on the Exec, never on set_mode (ruling R12).
     await exec(r.exec, { token: t.token, sandboxId: t.wrk, wsk: t.wsk }).done;
     expect(w.execs.map(modeOf)).toEqual([
       expect.objectContaining({
         mode: SandboxMode.SANDBOX_MODE_LEASE,
         modeEpoch: 2,
         idleTimeoutS: 900,
+        cacheDropAfterS: 300,
       }),
     ]);
   });

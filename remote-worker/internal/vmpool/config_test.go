@@ -158,11 +158,13 @@ func TestLeaseDefaults(t *testing.T) {
 
 func TestLeaseConfigRefusesWhatItCannotHonour(t *testing.T) {
 	for name, mut := range map[string]func(*Config){
-		"headroom below 1":      func(c *Config) { c.LeaseHeadroom = 0.5 },
-		"headroom NaN":          func(c *Config) { c.LeaseHeadroom = math.NaN() },
-		"default above ceiling": func(c *Config) { c.LeaseIdleDefault = 2 * time.Hour },
-		"default below floor":   func(c *Config) { c.LeaseIdleDefault = 10 * time.Second },
-		"cache drop above 24 h": func(c *Config) { c.LeaseCacheDropAfter = MaxLeaseCacheDrop + time.Second },
+		"headroom below 1":                   func(c *Config) { c.LeaseHeadroom = 0.5 },
+		"headroom NaN":                       func(c *Config) { c.LeaseHeadroom = math.NaN() },
+		"default above ceiling":              func(c *Config) { c.LeaseIdleDefault = 2 * time.Hour },
+		"default below floor":                func(c *Config) { c.LeaseIdleDefault = 10 * time.Second },
+		"cache drop above 24 h":              func(c *Config) { c.LeaseCacheDropAfter = MaxLeaseCacheDrop + time.Second },
+		"cache drop ceiling below the floor": func(c *Config) { c.LeaseCacheDropCeiling = MinLeaseCacheDrop - time.Second },
+		"cache drop ceiling above 24 h":      func(c *Config) { c.LeaseCacheDropCeiling = MaxLeaseCacheDrop + time.Second },
 	} {
 		c := good()
 		mut(&c)

@@ -210,6 +210,17 @@ func (c Config) leaseIdle(e Exec) time.Duration {
 	return min(max(d, c.LeaseIdleMin), c.LeaseIdleCeiling)
 }
 
+// leaseCacheDrop resolves an Exec's idle page-cache drop delay: 0 takes
+// LeaseCacheDropAfter, and an owner's value is clamped to [MinLeaseCacheDrop,
+// LeaseCacheDropCeiling]. With the worker's drop off (negative), it stays off. Called on a
+// normalized Config.
+func (c Config) leaseCacheDrop(e Exec) time.Duration {
+	if c.LeaseCacheDropAfter < 0 || e.CacheDropAfter == 0 {
+		return c.LeaseCacheDropAfter
+	}
+	return min(max(e.CacheDropAfter, MinLeaseCacheDrop), c.LeaseCacheDropCeiling)
+}
+
 // effectiveModeLocked decides the mode an Exec runs in from its relay-set mode and
 // epoch and the key's stored state (spec §8.2). Caller holds p.mu.
 //
