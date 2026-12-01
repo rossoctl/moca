@@ -30,7 +30,9 @@ type Runner struct {
 // the command, which can carry secrets. It also carries the Exec's start_ms and dur_ms, with the same
 // values as the opt-in exec-timing line, so per-Exec timing needs no SH_EXEC_TIMING, and the
 // guest's own memory peak for the Exec (guest_peak_kb, #1064), 0 when the guest did not measure
-// it. A variable so tests can capture it.
+// it, beside the host side of the same Exec: the VMM process's Private_Dirty at its peak and at
+// the end (priv_dirty_peak_kb / priv_dirty_end_kb, 0 when the VM does not report it). A variable
+// so tests can capture it.
 var execLog = log.Printf
 
 func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, error) {
@@ -75,9 +77,11 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 	if kerr != nil {
 		logKind = s.Kind // an unknown kind is logged as the session spelled it, never as a command
 	}
-	execLog("vmpool: exec req=%d workspace_key=%q kind=%s vm=%s cold=%q exit=%d err=%v start_ms=%d dur_ms=%.1f guest_peak_kb=%d",
+	execLog("vmpool: exec req=%d workspace_key=%q kind=%s vm=%s cold=%q exit=%d err=%v start_ms=%d dur_ms=%.1f"+
+		" guest_peak_kb=%d priv_dirty_peak_kb=%d priv_dirty_end_kb=%d",
 		s.ReqID, s.WorkspaceKey, logKind, ph.VMID, string(ph.Cold), res.ExitCode, err,
-		start.UnixMilli(), float64(dur.Microseconds())/1000, res.GuestPeakKB)
+		start.UnixMilli(), float64(dur.Microseconds())/1000, res.GuestPeakKB,
+		ph.PrivDirtyPeakKB, ph.PrivDirtyEndKB)
 
 	// Report dropped bytes even on a failure path: an aborted exec still delivered
 	// whatever the guest had already sent, and declaring that untruncated is a false

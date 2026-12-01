@@ -466,14 +466,25 @@ than from the profile default. It is `0` for a guest that did not report it (an 
 this field, or one whose `/proc/meminfo` could not be read), which reads as "not measured", not as
 "used nothing". A lease VM reports it per Exec, so a lease's figure is the largest of its Execs':
 
+`priv_dirty_peak_kb` and `priv_dirty_end_kb` are the same Exec from the host's side: the
+`Private_Dirty` of the VM's Firecracker process, sampled once a second while the command ran, at
+its peak and at the last reading as the Exec ended (on the per-Exec path, just before the VMM is
+killed). Private dirty pages rather than RSS because the guest's RAM is an anonymous mapping the
+VMM writes into — those pages are the host's bill for the VM, while RSS also counts the kernel
+image and the snapshot's shared, reclaimable pages. This is the figure `guest_peak_kb` cannot give:
+a guest that has handed pages back through the balloon still costs the host whatever it touched, so
+a template's **host** footprint is set from `priv_dirty_peak_kb` and its **guest** size from
+`guest_peak_kb`. Both are `0` for a VM that does not report them (a CHV VM, or a VM built outside
+the launcher), which again reads as "not measured". Per Exec for a lease VM too:
+
 ```bash
 sudo journalctl -u microvm-worker | grep 'vmpool: exec' | grep "workspace_key=\"$S\""
 sudo ls /srv/workspaces/   # one directory per session
 ```
 
 ```
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112
+vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688 priv_dirty_peak_kb=541696 priv_dirty_end_kb=539904
+vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808
 ```
 
 **A model with a direct Anthropic key:** a host with no gateway can use the public API with

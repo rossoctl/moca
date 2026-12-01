@@ -392,6 +392,13 @@ type Phases struct {
 	// the acquire and is not this Exec's.
 	CPUUser, CPUSys time.Duration
 	CPUMeasured     bool
+
+	// The host side of this Exec's memory, in KiB: the VMM process's Private_Dirty
+	// sampled while the command ran (vmmmem.go, #1064). PrivDirtyPeakKB is what a
+	// template's host footprint has to cover; PrivDirtyEndKB is the last reading, taken
+	// as the Exec ends -- on the per-Exec path, just before the VMM is killed. Both 0
+	// when the VM does not implement vmmMemReporter, which reads as "not measured".
+	PrivDirtyPeakKB, PrivDirtyEndKB int64
 }
 
 // ExecPhased is Exec with instrumentation. Exec delegates to it with a throwaway
@@ -608,6 +615,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	}
 
 	t0 = p.clk.Now()
+	mem := startVMMPeak(vm, vmmMemInterval)
 	res, runErr := vm.Run(runCtx, Command{
 		Command: e.Command,
 		Stdin:   e.Stdin,
@@ -621,6 +629,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)
 	}
+	mem.stampAndStop(ph) // after the Run stamp: the final reading is not Run's time
 
 	if cErr := p.classify(ctx, &timedOut, timeoutS); cErr != nil {
 		return res, cErr
