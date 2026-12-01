@@ -811,6 +811,9 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 		ph.Run = p.clk.Now().Sub(t0)
 	}
 	mem.stampAndStop(ph) // this Exec's host figures, not the lease VM's whole life
+	if runErr != nil {
+		logConsoleTail(rp.key, vm, "lease_run")
+	}
 
 	if runErr == nil && res.Aborted {
 		// An aborted End answers the host's KindAbort and nothing else: one the host did

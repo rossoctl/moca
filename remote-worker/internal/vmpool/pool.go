@@ -604,6 +604,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		}
 	}
 	if resumeErr != nil {
+		logConsoleTail(key, vm, "resume") // a guest that died in the mount says so here
 		if cErr := p.classify(ctx, &timedOut, timeoutS); cErr != nil {
 			return Result{}, cErr
 		}
@@ -626,6 +627,9 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		ph.Run = p.clk.Now().Sub(t0)
 	}
 	mem.stampAndStop(ph) // after the Run stamp: the final reading is not Run's time
+	if runErr != nil {
+		logConsoleTail(key, vm, "run")
+	}
 
 	if cErr := p.classify(ctx, &timedOut, timeoutS); cErr != nil {
 		return res, cErr
