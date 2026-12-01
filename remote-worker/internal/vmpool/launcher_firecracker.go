@@ -1149,6 +1149,17 @@ func (v *firecrackerVM) CgroupCPU() (user, sys time.Duration, ok bool) {
 	return readCgroupCPU(v.cgroups.abs(v.cgroupRel))
 }
 
+// VMMPrivateDirtyKB implements vmmMemReporter (vmmmem.go): the private dirty pages of
+// the jailer process, which execve'd into Firecracker under the same pid, so this is the
+// VM's own host memory and not a parent's. cmd is set once when the VM is built and never
+// reassigned, so no lock. Not measured after the VMM is killed -- the read fails.
+func (v *firecrackerVM) VMMPrivateDirtyKB() (int64, bool) {
+	if v.cmd == nil || v.cmd.Process == nil {
+		return 0, false
+	}
+	return readPrivateDirtyKB(v.cmd.Process.Pid)
+}
+
 // ID is the per-VM id that names the jail and the cgroup (read by vmID for the exec audit line).
 func (v *firecrackerVM) ID() string { return v.id }
 

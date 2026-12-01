@@ -256,9 +256,10 @@ func TestRunnerExecLogCarriesTheExecTimingOfTheOptInLine(t *testing.T) {
 	}
 }
 
-// The always-on line carries the Exec's guest memory peak (#1064), which is what a
-// template's guest size is set from. By value: it is the figure, not a timing.
-func TestRunnerExecLogCarriesTheGuestPeak(t *testing.T) {
+// The always-on line carries the Exec's memory figures (#1064), which is what a template's
+// guest and host sizes are set from: the guest's own peak, and the VMM process's
+// Private_Dirty at its peak and at the end. By value: they are figures, not timings.
+func TestRunnerExecLogCarriesTheMemoryFigures(t *testing.T) {
 	p, lc, _ := testPool(t)
 	lc.setRunFn(func(_ *fakeVM, _ Command, _ Sink) (Result, error) {
 		return Result{GuestPeakKB: 401408}, nil
@@ -276,6 +277,10 @@ func TestRunnerExecLogCarriesTheGuestPeak(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], " guest_peak_kb=401408") {
 		t.Fatalf("exec log %q lacks guest_peak_kb=401408", lines[0])
+	}
+	host := fmt.Sprintf(" priv_dirty_peak_kb=%d priv_dirty_end_kb=%d", fakeVMPrivDirtyKB, fakeVMPrivDirtyKB)
+	if !strings.Contains(lines[0], host) {
+		t.Fatalf("exec log %q lacks%s", lines[0], host)
 	}
 }
 

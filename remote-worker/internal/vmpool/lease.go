@@ -805,10 +805,13 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 	if e.Kind == ExecKindProcessStart {
 		c.MaxProcesses = p.cfg.LeaseMaxProcesses
 	}
+	mem := startVMMPeak(vm, vmmMemInterval)
 	res, runErr := vm.Run(execCtx, c, out)
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)
 	}
+	mem.stampAndStop(ph) // this Exec's host figures, not the lease VM's whole life
+
 	if runErr == nil && res.Aborted {
 		// An aborted End answers the host's KindAbort and nothing else: one the host did
 		// not ask for is a guest off the protocol, failed as a guest error, never a success
