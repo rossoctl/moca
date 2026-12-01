@@ -263,9 +263,9 @@ refusals=(
   'export SBX_LEASE_CACHE_DROP_CEILING_S=060 => SBX_LEASE_CACHE_DROP_CEILING_S must be'
   'export SBX_LEASE_CACHE_DROP_CEILING_S=30m => SBX_LEASE_CACHE_DROP_CEILING_S must be'
   'export SBX_LEASE_CACHE_DROP_CEILING_S=86401 => SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
-  'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
+  'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
   'export SBX_MODES_ALLOWED=lease+processes SBX_IDLE_CEILING_S=2700 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed .* \(3630 s\)'
-  'export SBX_MODES_ALLOWED=per-exec,lease SBX_TOKEN_TTL_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3900 s\) must exceed .* \(5430 s\)'
+  'export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 => SBX_JANITOR_WAIT_MINUTES \(3660 s\) must exceed .* \(5430 s\)'
   'export SBX_WORKSPACE_IMAGE_MB=-1 => SBX_WORKSPACE_IMAGE_MB must be a positive whole number'
   "export SBX_WORKSPACE_IMAGE_MB=2049 => SBX_WORKSPACE_IMAGE_MB \\(2049\\) is larger than the snapshot's 2048 MiB workspace drive .*#907"
   'export SBX_MAX_TOTAL=999999999 SBX_WORKSPACE_IMAGE_MB=999999999 SBX_WORKSPACE_FS_GIB=999999999 => SBX_MAX_TOTAL must be'
@@ -402,7 +402,7 @@ fi
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_LIFETIME_SECONDS)" == 2592000 ]] || fail 'maximum lifetime (30 d)'
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_PER_SUBJECT)" == 3 && "$(cm sbx-settings SH_SANDBOX_MAX_TOTAL)" == 40 ]] || fail 'quotas'
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_INFLIGHT)" == 2 ]] || fail 'in-flight cap'
-[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec ]] || fail 'lease is not off by default (SH_SANDBOX_MODES_ALLOWED)'
+[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease ]] || fail 'level 1 only is not allowed by default (SH_SANDBOX_MODES_ALLOWED, #844)'
 [[ "$(cm sbx-settings SH_SANDBOX_IDLE_CEILING_S)" == 1800 ]] || fail 'idle ceiling default (1800 s)'
 [[ "$(cm sbx-settings SH_SANDBOX_CACHE_DROP_CEILING_S)" == 1800 ]] || fail 'cache drop ceiling default (1800 s)'
 [[ "$(cm sbx-settings SH_SANDBOX_TOKEN_TTL_SECONDS)" == 900 ]] || fail 'token TTL default (15 min)'
@@ -840,7 +840,7 @@ grep -A4 -- '- name: SH_SANDBOX_MODES_ALLOWED$' "$TMP/render.yaml" | grep -q 'na
 grep -A4 -- '- name: SH_SANDBOX_IDLE_CEILING_S$' "$TMP/render.yaml" | grep -q 'name: sbx-settings' ||
   fail 'the control plane does not read SH_SANDBOX_IDLE_CEILING_S from sbx-settings'
 run_setup true || fail 'the run back to the defaults failed'
-[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec ]] || fail 'the run back to the defaults left lease on'
+[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease ]] || fail 'the run back to the defaults did not return to level 1 only (per-exec,lease)'
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle ceiling did not return to 1800'
 render
 [[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the hash did not return with the defaults'
@@ -929,11 +929,12 @@ grep -q 'WARNING: SH_LEASE_IDLE_CEILING_S changes from 1800 to 600' "$TMP/out" |
 run_setup export SBX_ACK_HOSTS=1 || fail 'the run back to the defaults failed'
 pass 'a ceiling change warns and names the hosts to reinstall (with a lifetime change, one line, each host once)'
 
-# 4d. The janitor's wait (spec §8.1, §8.3): default max(60, TTL + 5) minutes, so the default at the
-# longest token lifetime (60 min) is 65 min, not the refused 60; an explicit one must exceed TTL + 30 s.
-run_setup export SBX_TOKEN_TTL_MINUTES=60 || fail 'the default janitor wait was refused at a 60 min token lifetime'
+# 4d. The janitor's wait (spec §8.1, §8.3): per-exec only, default max(60, TTL + 5) minutes, so the
+# default at the longest token lifetime (60 min) is 65 min, not the refused 60; an explicit one must
+# exceed TTL + 30 s. (With a lease mode allowed, the default since #844, 4d' raises it further.)
+run_setup export SBX_MODES_ALLOWED=per-exec SBX_TOKEN_TTL_MINUTES=60 || fail 'the default janitor wait was refused at a 60 min token lifetime'
 grep -qx 'SBX_JANITOR_AGE=3900' "$GEN/janitor/janitor.env" || fail "default wait at TTL 60 is not 65 min: $(cat "$GEN/janitor/janitor.env")"
-run_setup export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 || fail 'a 61 min wait was refused at a 60 min token lifetime'
+run_setup export SBX_MODES_ALLOWED=per-exec SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 || fail 'a 61 min wait was refused at a 60 min token lifetime'
 grep -qx 'SBX_JANITOR_AGE=3660' "$GEN/janitor/janitor.env" || fail 'SBX_JANITOR_WAIT_MINUTES=61 is not 3660 s'
 run_setup export SBX_JANITOR_WAIT_MINUTES=120 || fail 'a 120 min wait was refused'
 grep -qx 'SBX_JANITOR_AGE=7200' "$GEN/janitor/janitor.env" || fail 'SBX_JANITOR_WAIT_MINUTES=120 is not 7200 s'
@@ -943,12 +944,23 @@ pass 'the janitor wait defaults to max(60, TTL + 5) min (65 at TTL 60), and an e
 # minted before a delete keeps a lease live for its lifetime plus 30 s plus the idle timeout, so the
 # wait must exceed all three; the defaults (15 min, 1800 s) pass. Per-exec only, the ceiling is unused.
 run_setup export SBX_MODES_ALLOWED=per-exec,lease || fail 'the default wait was refused with lease allowed at the default ceiling'
+grep -qx 'SBX_JANITOR_AGE=3600' "$GEN/janitor/janitor.env" || fail 'the default wait moved at the default ceiling (60 min already exceeds 2730 s)'
+# Left unset, the wait is raised to the lease bound rather than refused (#844: lease is allowed by
+# default, so an upgrade with a longer token lifetime or ceiling must not stop at this check).
+run_setup true || fail 'the default modes with the default wait failed'
+grep -qx 'SBX_JANITOR_AGE=3600' "$GEN/janitor/janitor.env" || fail 'the default modes moved the default wait'
+run_setup export SBX_IDLE_CEILING_S=3600 || fail 'an unset wait was not raised for a 3600 s ceiling'
+grep -qx 'SBX_JANITOR_AGE=4560' "$GEN/janitor/janitor.env" || fail "an unset wait at a 3600 s ceiling is not 76 min (4560 s > 4530 s): $(cat "$GEN/janitor/janitor.env")"
+grep -q 'SBX_JANITOR_WAIT_MINUTES unset: 76 min' "$TMP/out" || fail "the raise is not logged: $(cat "$TMP/out")"
+run_setup export SBX_TOKEN_TTL_MINUTES=60 || fail 'an unset wait was not raised for a 60 min token lifetime'
+grep -qx 'SBX_JANITOR_AGE=5460' "$GEN/janitor/janitor.env" || fail 'an unset wait at TTL 60 is not 91 min (5460 s > 5430 s)'
 run_setup export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=76 ||
   fail 'a 76 min wait (4560 s > 4530 s) was refused'
 grep -qx 'SBX_JANITOR_AGE=4560' "$GEN/janitor/janitor.env" || fail 'SBX_JANITOR_WAIT_MINUTES=76 is not 4560 s'
-run_setup export SBX_IDLE_CEILING_S=86400 || fail 'the 86400 s ceiling was refused with per-exec only'
+run_setup export SBX_MODES_ALLOWED=per-exec SBX_IDLE_CEILING_S=86400 || fail 'the 86400 s ceiling was refused with per-exec only'
+grep -qx 'SBX_JANITOR_AGE=3600' "$GEN/janitor/janitor.env" || fail 'per-exec only, the ceiling moved the janitor wait'
 run_setup true || fail 'the run back to the defaults failed'
-pass 'the idle ceiling is at most 86400 s, and with a lease mode the janitor wait must exceed TTL + 30 s + the ceiling'
+pass 'the idle ceiling is at most 86400 s; with a lease mode an unset janitor wait is raised past TTL + 30 s + the ceiling, and an explicit one must exceed it'
 
 # 4e. An API CA (SBX_API_CA_FILE) for a Route certificate the host does not trust: bundled, then
 # dropped from the bundle when unset again.
@@ -1369,7 +1381,7 @@ HASH="$({
     'SH_SANDBOX_EXEC_ENDPOINT=sbx-exec.apps.example.invalid:443' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' \
     'SH_SANDBOX_LIFETIME_SECONDS=604800' 'SH_SANDBOX_MAX_LIFETIME_SECONDS=2592000' 'SH_SANDBOX_TOKEN_TTL_SECONDS=900' 'SH_SANDBOX_RETENTION_SECONDS=1209600' \
     'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' 'SH_SANDBOX_MAX_INFLIGHT=2' \
-    'SH_SANDBOX_MODES_ALLOWED=per-exec' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
+    'SH_SANDBOX_MODES_ALLOWED=per-exec,lease' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
   raw_val sbx-exec-tls tls.crt

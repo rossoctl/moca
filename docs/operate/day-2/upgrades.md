@@ -126,6 +126,16 @@ that use a promoted bundle.
 Changes that alter a default or what a re-run of `setup.sh` writes ([change policy](../../reference/change-policy.md),
 rule 5).
 
+- **The sandbox service allows lease mode level 1 by default
+  ([#844](https://github.com/rossoctl/moca/issues/844)).** `deploy/sbx/setup.sh` and the control plane
+  now default `SBX_MODES_ALLOWED` / `SH_SANDBOX_MODES_ALLOWED` to `per-exec,lease` (it was `per-exec`).
+  A deployment that never set it allows owners to pick `lease` after its first `setup.sh` run of this
+  release. That run moves the settings hash, so the control plane rolls once. Sandboxes keep their
+  mode, and a create that names none is still `per-exec`. The lease bound now applies to the janitor's
+  wait. If `SBX_JANITOR_WAIT_MINUTES` is unset, the run raises it to the first whole minute past
+  the token lifetime + 30 s + `SBX_IDLE_CEILING_S` and logs the value. The defaults need no raise.
+  An explicit wait below that bound now stops the run; raise it, or keep the old policy. To keep lease
+  mode off, set `SBX_MODES_ALLOWED=per-exec`.
 - **The sandbox service's release listener is on by default
   ([#879](https://github.com/rossoctl/moca/issues/879)).** `deploy/sbx/setup.sh` now treats an unset
   `SBX_RELEASE_CONTROL` as `1`. A deployment that never set it gets the relay's control listener at

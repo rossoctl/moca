@@ -71,7 +71,7 @@ copy-pasteable commands; §6 is a client choosing between the two sample templat
    its template's golden snapshot, with the sandbox's own `/workspace` attached. Files in
    `/workspace` persist across commands; nothing else does. A lease mode (`sbx create --mode
 lease|lease+processes`, `sbx mode`, `sbx reset`) keeps the guest between commands, where the
-   deployment allows it (`SBX_MODES_ALLOWED`, default `per-exec`) and the snapshot advertises
+   deployment allows it (`SBX_MODES_ALLOWED`, default `per-exec,lease`) and the snapshot advertises
    `lease-v1` (the
    [lease-mode spec](../../../docs/specs/2026-11-08-sbx-lease-mode-design.md)).
 2. **One worker (`microvm-worker`) serves one snapshot.** A template is a name for a worker, so a new

@@ -1,11 +1,13 @@
 # SBX0.3 — Lease mode for `mocactl sbx` sandboxes — Design
 
-Version: 0.5 — November 14, 2026 (draft for review)
-Status: Design. Not approved. Built: plan 1 (guest agent and image, #706), plan 2 (the worker's
+Version: 0.5 — November 14, 2026 (accepted December 1, 2026)
+Status: Accepted (2026-12-01, #844). Built: plan 1 (guest agent and image, #706), plan 2 (the worker's
 leases, #763), plan 3 (the wire: the control plane, the relay and the worker's frames, #802), plan 4
 (the clients: `mocactl sbx`, the MCP server and the static `sbx` client, #808) and plan 5 (level 2,
-tracked processes). Lease mode stays off by default (`SH_SANDBOX_MODES_ALLOWED=per-exec`, §8.1), and
-level 2 stays off until its section of the security review is signed off (§11).
+tracked processes). From v0.12.0 the policy allows level 1 by default
+(`SH_SANDBOX_MODES_ALLOWED=per-exec,lease`, §8.1), after live smoke step 8 and the security review's
+§6 sign-off (§11). A create that names no mode is still `per-exec`. Level 2 stays off until its
+section of the security review is signed off (§11; v0.13.0).
 v0.2 folds in E17a's calibration (§1.1, §17): level 1 is re-scoped (§2), free-page reporting moves
 into v1 (§6, §14), lease VMs get page-cache headroom in their cgroup (§6), and the idle timeout and
 the memory model are set together (§4).

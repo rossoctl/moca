@@ -179,12 +179,12 @@ Rows for the user-scoped credential injection. The live acceptance (plan Task 15
 ## 6. Lease mode, level 1 (SBX0.3): SIGNED OFF
 
 > **Signed off by the security owner on 2026-12-01 (§6.5).** Live smoke step 8 passed on
-> 2026-11-24 (§6.4). The sign-off does not change the policy: `SBX_MODES_ALLOWED` (the control
-> plane's `SH_SANDBOX_MODES_ALLOWED`) still defaults to `per-exec`. Adding `lease` to the default
-> `SBX_MODES_ALLOWED` list is a separate v0.12.0 change (the
-> [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11). It follows the gate
-> re-run at the release commit (§6.2). Level 2 (`lease+processes`) has a section of its own, §7. That
-> section is still a draft, is out of scope here, and stays off.
+> 2026-11-24 (§6.4). From v0.12.0, `SBX_MODES_ALLOWED` (the control plane's
+> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec,lease` (#844), after the gate re-run at the
+> release commit that §6.5 asked for (§6.2) (the
+> [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11). Lease is allowed,
+> not the default mode: a create that names no mode gets `per-exec`. Level 2 (`lease+processes`) has
+> a section of its own, §7. That section is still a draft, is out of scope here, and stays off.
 
 **What level 1 is.** A sandbox in mode `lease` keeps its microVM between Execs of that one sandbox,
 so the guest's tmpfs (`/tmp`, `/var`) and its page cache last until the lease ends. Every process an
