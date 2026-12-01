@@ -878,7 +878,7 @@ step8() {
   N=$((N + 1))
   ttyx "create-lease-$N" "$WORK/bin-a/mocactl" sbx create --template "$TEMPLATE" --name "$RUN-$N-lease" --mode lease --idle-timeout 30 --json
   f="$LOGS/create-lease-$N.out"
-  # 403 mode_not_allowed: the control plane's message for it. Lease is off by default.
+  # 403 mode_not_allowed: the control plane's message for it, on a deployment that lists only per-exec.
   if [[ "$RC" != 0 ]] && grep -q 'is not allowed on this deployment' "$f"; then WHY='lease not allowed'; return 3; fi
   read -r id mode setmode code <<<"$(lease_created "$f")"
   # Recorded before any check: a create that went wrong after the sandbox was made still leaves it

@@ -424,12 +424,12 @@ validate() {
   # a lease still running: its wait must exceed all three (vmpool's retireLeaseState relies on it).
   if [[ "$SBX_MODES_ALLOWED" == *lease* ]]; then
     local lease_live_s=$((TOKEN_TTL_S + 30 + SBX_IDLE_CEILING_S))
-    # Left unset, the wait is raised to outlast the lease rather than refused: lease is allowed by
+    # Left unset or empty, the wait is raised to outlast the lease rather than refused: lease is allowed by
     # default (#844), so an upgrade that kept a longer token lifetime or ceiling must not stop here.
     if [[ -z "$wait_given" ]] && ((JANITOR_AGE_S <= lease_live_s)); then
       SBX_JANITOR_WAIT_MINUTES=$((lease_live_s / 60 + 1))
       JANITOR_AGE_S=$((SBX_JANITOR_WAIT_MINUTES * 60))
-      log "SBX_JANITOR_WAIT_MINUTES unset: $SBX_JANITOR_WAIT_MINUTES min, to outlast a lease (token lifetime + 30 s + SBX_IDLE_CEILING_S = $lease_live_s s)"
+      log "SBX_JANITOR_WAIT_MINUTES unset or empty: $SBX_JANITOR_WAIT_MINUTES min, to outlast a lease (token lifetime + 30 s + SBX_IDLE_CEILING_S = $lease_live_s s); re-run install-host.sh --janitor on every host with the new bundle"
     fi
     ((JANITOR_AGE_S > lease_live_s)) ||
       die "SBX_JANITOR_WAIT_MINUTES ($JANITOR_AGE_S s) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S ($lease_live_s s) when a lease mode is allowed: the janitor would free a workspace under a lease that is still live; raise it to at least $((lease_live_s / 60 + 1)) minutes"

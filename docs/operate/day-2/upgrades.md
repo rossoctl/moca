@@ -133,7 +133,10 @@ rule 5).
   release. That run moves the settings hash, so the control plane rolls once. Sandboxes keep their
   mode, and a create that names none is still `per-exec`. The lease bound now applies to the janitor's
   wait. If `SBX_JANITOR_WAIT_MINUTES` is unset, the run raises it to the first whole minute past
-  the token lifetime + 30 s + `SBX_IDLE_CEILING_S` and logs the value. The defaults need no raise.
+  the token lifetime + 30 s + `SBX_IDLE_CEILING_S` and logs the value. The raise is written to the
+  janitor bundle, and each host keeps its old wait until you re-run `install-host.sh --janitor` with
+  the new bundle. Until then the janitor can free a workspace under a lease that is still live, so
+  re-run it on every host before owners start using lease mode. The defaults need no raise.
   An explicit wait below that bound now stops the run; raise it, or keep the old policy. To keep lease
   mode off, set `SBX_MODES_ALLOWED=per-exec`.
 - **The sandbox service's release listener is on by default

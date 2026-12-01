@@ -951,7 +951,9 @@ run_setup true || fail 'the default modes with the default wait failed'
 grep -qx 'SBX_JANITOR_AGE=3600' "$GEN/janitor/janitor.env" || fail 'the default modes moved the default wait'
 run_setup export SBX_IDLE_CEILING_S=3600 || fail 'an unset wait was not raised for a 3600 s ceiling'
 grep -qx 'SBX_JANITOR_AGE=4560' "$GEN/janitor/janitor.env" || fail "an unset wait at a 3600 s ceiling is not 76 min (4560 s > 4530 s): $(cat "$GEN/janitor/janitor.env")"
-grep -q 'SBX_JANITOR_WAIT_MINUTES unset: 76 min' "$TMP/out" || fail "the raise is not logged: $(cat "$TMP/out")"
+grep -q 'SBX_JANITOR_WAIT_MINUTES unset or empty: 76 min.*re-run install-host.sh --janitor' "$TMP/out" || fail "the raise is not logged with the reinstall step: $(cat "$TMP/out")"
+run_setup export SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES= || fail 'an empty wait was not raised like an unset one'
+grep -qx 'SBX_JANITOR_AGE=4560' "$GEN/janitor/janitor.env" || fail 'an empty wait at a 3600 s ceiling is not 76 min'
 run_setup export SBX_TOKEN_TTL_MINUTES=60 || fail 'an unset wait was not raised for a 60 min token lifetime'
 grep -qx 'SBX_JANITOR_AGE=5460' "$GEN/janitor/janitor.env" || fail 'an unset wait at TTL 60 is not 91 min (5460 s > 5430 s)'
 run_setup export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=76 ||

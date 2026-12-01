@@ -179,11 +179,12 @@ Rows for the user-scoped credential injection. The live acceptance (plan Task 15
 ## 6. Lease mode, level 1 (SBX0.3): SIGNED OFF
 
 > **Signed off by the security owner on 2026-12-01 (§6.5).** Live smoke step 8 passed on
-> 2026-11-24 (§6.4). From v0.12.0, `SBX_MODES_ALLOWED` (the control plane's
-> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec,lease` (#844), after the gate re-run at the
-> release commit that §6.5 asked for (§6.2) (the
-> [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11). Lease is allowed,
-> not the default mode: a create that names no mode gets `per-exec`. Level 2 (`lease+processes`) has
+> 2026-11-24 (§6.4). The change that makes `SBX_MODES_ALLOWED` (the control plane's
+> `SH_SANDBOX_MODES_ALLOWED`) default to `per-exec,lease` (#844; the
+> [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11) is in this
+> document's tree. §6.5's condition is still open: the lease gates must re-run at the v0.12.0
+> release commit, and the run must be recorded in §6.2's table, before a release ships that
+> default. Lease is allowed, not the default mode: a create that names no mode gets `per-exec`. Level 2 (`lease+processes`) has
 > a section of its own, §7. That section is still a draft, is out of scope here, and stays off.
 
 **What level 1 is.** A sandbox in mode `lease` keeps its microVM between Execs of that one sandbox,
@@ -328,8 +329,8 @@ for the wrong reason.
 
 > **Draft: needs the security owner's sign-off.** Nothing in this section is signed off, and §7.6 is
 > empty. Level 2 stays off by default: `SBX_MODES_ALLOWED` (the control plane's
-> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec`, and the change that adds this draft does not
-> change that. The [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11
+> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec,lease` from v0.12.0, which names level 1 only.
+> Listing `lease+processes` needs this section signed off. The [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11
 > allow `lease+processes` only after this section is signed off. This section builds on §6: every
 > level-1 row there holds at level 2 unless §7.1 says otherwise. Level 1 was signed off on
 > 2026-12-01 (§6.5). This sign-off moved to v0.13.0 (decided 2026-12-01), along with the level-2
