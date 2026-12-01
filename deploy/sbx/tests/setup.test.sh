@@ -155,6 +155,9 @@ base_env() {
   export SBX_API_HOST=sbx-api.apps.example.invalid SBX_GITHUB_CLIENT_ID=Iv1.example
   export SBX_ALLOWED_SUBJECTS='github:1,github:2' SBX_ADMIN_SUBJECTS='github:1'
   export SBX_TEMPLATES_FILE="$TMP/templates.json" SBX_WORKSPACE_FS_GIB=200
+  # The relay's control listener is on by default (#879). The golden renders predate it and stay
+  # its off form; test 19 covers the default.
+  export SBX_RELEASE_CONTROL=0
   unset SBX_CLIENTS
 }
 run_setup() { (base_env; "$@"; bash "$SETUP") >"$TMP/out" 2>&1; }
@@ -1819,10 +1822,11 @@ redis_sts "$VK"
 ! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail 'changed something after a failing kubectl get of the redis StatefulSet'
 pass 'refuses to switch an existing non-Valkey redis StatefulSet to Valkey without SBX_REDIS_IMAGE, naming its image; Valkey, a fresh namespace or SBX_REDIS_IMAGE proceed'
 
-# 19. The relay's control listener (#338) behind SBX_RELEASE_CONTROL=1: the release bearer in a
-#     Secret of its own (moca-relay-release), both pods' hashes over it, the component last, and with
-#     the switch off nothing at all changes -- the relay's hash, its Services and NetworkPolicies and
-#     the generated kustomization are today's (14a holds the golden copy; this compares the renders).
+# 19. The relay's control listener (#338), on unless SBX_RELEASE_CONTROL=0 (#879): the release bearer
+#     in a Secret of its own (moca-relay-release), both pods' hashes over it, the component last, and
+#     with the switch at 0 nothing at all changes -- the relay's hash, its Services and NetworkPolicies
+#     and the generated kustomization are the pre-listener ones (14a holds the golden copy; this
+#     compares the renders). base_env sets 0; unset is checked against 1 below.
 # The rendered objects as one JSON array (kubectl label --local is only a YAML-to-JSON converter).
 render_json() { KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json | jq -s . >"$TMP/render.json"; }
 robj() { jq -c --arg k "$1" --arg n "$2" '.[] | select(.kind == $k and .metadata.name == $n)' "$TMP/render.json"; }
@@ -1833,19 +1837,14 @@ relay_objects() {
     (.kind == "NetworkPolicy" and .spec.podSelector.matchLabels.app == "sandbox-relay"))]' "$TMP/render.json"
 }
 reset_state
-run_setup true || fail 'release off (unset) failed'
-cp "$K" "$TMP/release-unset.yaml"
+run_setup true || fail 'release off (SBX_RELEASE_CONTROL=0) failed'
 render; render_json; relay_objects >"$TMP/relay-unset.json"
 relay_off="$(pod_hash sandbox-relay)" cp_off="$(pod_hash moca-control-plane)"
-run_setup export SBX_RELEASE_CONTROL=0 || fail 'SBX_RELEASE_CONTROL=0 failed'
-cmp -s "$TMP/release-unset.yaml" "$K" || fail 'SBX_RELEASE_CONTROL=0 differs from unset'
-render; render_json
-diff <(relay_objects) "$TMP/relay-unset.json" >/dev/null || fail 'SBX_RELEASE_CONTROL=0 changed the relay, its Services or NetworkPolicies'
 [[ ! -e "$MOCK_STATE/secret-moca-relay-release.json" ]] || fail 'release off generated moca-relay-release'
 ! grep -q 'moca-relay-release\|relay-release-control' "$K" "$MOCK_LOG" || fail 'release off touched the release Secret or component'
 ! grep -q 'MOCA_RELAY_CONTROL_ADDR\|SH_RELAY_CONTROL_URL\|sandbox-relay-control\|9445' "$TMP/render.yaml" || fail 'release off renders the control listener'
 [[ "$(pod_hash sandbox-relay)" == "$relay_off" && "$(pod_hash moca-control-plane)" == "$cp_off" ]] || fail 'release off moved a hash'
-pass 'release off (unset or 0): no Secret, no component, the relay, its Services and NetworkPolicies and both hashes as before'
+pass 'release off (0): no Secret, no component, the relay, its Services and NetworkPolicies and both hashes as before'
 
 mu1_before="$(jq -cS '.data' "$MOCK_STATE/secret-moca-mu1.json")"
 run_setup export SBX_RELEASE_CONTROL=1 || fail "release on failed: $(cat "$TMP/out")"
@@ -1876,6 +1875,11 @@ run_setup export SBX_RELEASE_CONTROL=1 || fail 'release re-run failed'
 render
 [[ "$(secret_val moca-relay-release MOCA_RELAY_RELEASE_TOKEN)" == "$rt" ]] || fail 'a re-run rotated the release token'
 [[ "$(pod_hash sandbox-relay)" == "$relay_on" && "$(pod_hash moca-control-plane)" == "$cp_on" ]] || fail 'a re-run moved a hash'
+# The default (#879): unset is on, and renders exactly what 1 does.
+cp "$K" "$TMP/release-on.yaml"
+run_setup unset SBX_RELEASE_CONTROL || fail "release unset failed: $(cat "$TMP/out")"
+cmp -s "$TMP/release-on.yaml" "$K" || fail 'SBX_RELEASE_CONTROL unset differs from 1'
+[[ "$(secret_val moca-relay-release MOCA_RELAY_RELEASE_TOKEN)" == "$rt" ]] || fail 'the unset run rotated the release token'
 # Rotating it (delete the key, re-run) rolls the relay and the control plane, and leaves moca-mu1.
 kubectl patch secret moca-relay-release -n moca-sbx-test --type=merge -p '{"data":{"MOCA_RELAY_RELEASE_TOKEN":null}}' >/dev/null
 mu1_before="$(jq -cS '.data' "$MOCK_STATE/secret-moca-mu1.json")"

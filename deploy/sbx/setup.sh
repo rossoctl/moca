@@ -156,15 +156,17 @@
 #                           (template lifecycle spec §6.1); one bearer each in the Secret
 #                           sbx-template-hosts, and a host-agent bundle each
 #   SBX_WORKSPACE_IMAGE_MB  optional; default 2048 (microvm-worker's SH_WORKSPACE_IMAGE_MB)
-#   SBX_RELEASE_CONTROL     optional; unset, 0 or 1 (#338). 1 turns on the relay's control listener
-#                           (deploy/k8s/base/relay-release-control): the control plane releases an
-#                           ended sandbox's workspace on its worker at its delete and when the janitor's
-#                           sweep first sees it expired, and a deleted session's on combined, instead of
-#                           leaving it to the worker's idle reclaim. Its release-only bearer,
+#   SBX_RELEASE_CONTROL     optional; unset, 0 or 1 (#338). Unset or 1 (the default since #879) turns
+#                           on the relay's control listener (deploy/k8s/base/relay-release-control):
+#                           the control plane releases an ended sandbox's workspace on its worker at
+#                           its delete and when the janitor's sweep first sees it expired, and a
+#                           deleted session's on combined, instead of leaving it to the worker's idle
+#                           reclaim. The release also frees the run's standby VMs and their memory
+#                           booking at once, not at StandbyIdle (#879). Its release-only bearer,
 #                           MOCA_RELAY_RELEASE_TOKEN, is generated once and kept in the Secret
 #                           moca-relay-release, apart from every other Secret, and is in both pods'
-#                           hashes. Unset or 0: no Secret and no listener, and the relay, its hash,
-#                           Services and NetworkPolicies are as before. The control plane's
+#                           hashes. 0: no Secret and no listener, and the relay, its hash, Services
+#                           and NetworkPolicies are as before the listener. The control plane's
 #                           credentials volume names moca-relay-release as an optional source
 #                           (mounted only when the Secret exists) whatever the switch, a one-time
 #                           change that rolls the control plane with the release that brings it.
@@ -517,12 +519,12 @@ validate_store() {
   STORE_HOSTS_JSON="$(jq -nc '[$ARGS.positional[] | {id: .}]' --args $STORE_HOSTS)"
 }
 
-# SBX_RELEASE_CONTROL (#338). Sets RELEASE_ON.
+# SBX_RELEASE_CONTROL (#338): on unless 0 (#879). Sets RELEASE_ON.
 RELEASE_ON=''
 validate_release() {
   case "${SBX_RELEASE_CONTROL:-}" in
-    '' | 0) ;;
-    1) RELEASE_ON=1 ;;
+    0) ;;
+    '' | 1) RELEASE_ON=1 ;;
     *) die 'SBX_RELEASE_CONTROL must be unset, 0 or 1' ;;
   esac
 }
