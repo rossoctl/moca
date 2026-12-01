@@ -719,8 +719,13 @@ The routes, as built (plan 3; `docs/api/openapi.yaml`):
   fields to claims. The worker trusts only relay-set values.
   - A token without the claims (minted before them) reads as `per-exec`, epoch 0, idle 0. A malformed
     claim is refused, never read as the default.
+  - A fourth, optional claim, `cache_drop_s` (the record's `cacheDropS`; 0 = the worker's
+    `SH_LEASE_CACHE_DROP_S`), is set as `Exec.cache_drop_after_s` the same way, and zeroed on the
+    harness path. It is clamped to `SH_SANDBOX_CACHE_DROP_CEILING_S` at mint and again by the worker
+    (`[30 s, SH_LEASE_CACHE_DROP_CEILING_S]`), and ignored by a worker whose drop is off. The set-mode
+    token does not carry it: the drop is armed per Exec.
   - The claim `per-exec` goes out as `SANDBOX_MODE_PER_EXEC` (1). Only the harness path sends
-    `SANDBOX_MODE_UNSPECIFIED` (0): the relay zeroes all four lease fields on an Exec that carries the
+    `SANDBOX_MODE_UNSPECIFIED` (0): the relay zeroes all five lease fields on an Exec that carries the
     harness exec token, because the harness never uses leases. The worker serves both as per-`Exec`.
   - `Exec.keepalive` is the client's own opt-in (§4) and passes through.
   - A mode value a microVM worker does not know is refused as `lease_unsupported`, never served as
