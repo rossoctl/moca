@@ -458,7 +458,13 @@ On a tiered host, an unauthenticated `/turn` like these runs in the default tier
 **The evidence:** one journal line per Exec, always on. It names the session's workspace, the kind,
 the VM that ran it and the Exec's start (`start_ms`, epoch ms) and duration (`dur_ms`), never the
 command. `start_ms` and `dur_ms` have the same values as the opt-in `exec-timing` line
-(`SH_EXEC_TIMING=1`), which adds the phases and the VM's CPU:
+(`SH_EXEC_TIMING=1`), which adds the phases and the VM's CPU.
+
+`guest_peak_kb` is what the guest needed while the command ran — the peak of its
+`MemTotal - MemAvailable`, in KiB — so a template's guest size can be set from its real use rather
+than from the profile default. It is `0` for a guest that did not report it (an agent older than
+this field, or one whose `/proc/meminfo` could not be read), which reads as "not measured", not as
+"used nothing". A lease VM reports it per Exec, so a lease's figure is the largest of its Execs':
 
 ```bash
 sudo journalctl -u microvm-worker | grep 'vmpool: exec' | grep "workspace_key=\"$S\""
@@ -466,8 +472,8 @@ sudo ls /srv/workspaces/   # one directory per session
 ```
 
 ```
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=…
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=…
+vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688
+vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112
 ```
 
 **A model with a direct Anthropic key:** a host with no gateway can use the public API with

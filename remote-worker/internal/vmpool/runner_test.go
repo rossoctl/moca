@@ -256,6 +256,29 @@ func TestRunnerExecLogCarriesTheExecTimingOfTheOptInLine(t *testing.T) {
 	}
 }
 
+// The always-on line carries the Exec's guest memory peak (#1064), which is what a
+// template's guest size is set from. By value: it is the figure, not a timing.
+func TestRunnerExecLogCarriesTheGuestPeak(t *testing.T) {
+	p, lc, _ := testPool(t)
+	lc.setRunFn(func(_ *fakeVM, _ Command, _ Sink) (Result, error) {
+		return Result{GuestPeakKB: 401408}, nil
+	})
+	var lines []string
+	prev := execLog
+	execLog = func(format string, a ...any) { lines = append(lines, fmt.Sprintf(format, a...)) }
+	t.Cleanup(func() { execLog = prev })
+
+	_, _ = Runner{Pool: p}.Run(context.Background(), wexec.Spec{
+		ReqID: 12, Command: "true", WorkspaceKey: "sess-peak",
+	}, newFrameSink())
+	if len(lines) != 1 {
+		t.Fatalf("got %d exec log lines, want 1: %q", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], " guest_peak_kb=401408") {
+		t.Fatalf("exec log %q lacks guest_peak_kb=401408", lines[0])
+	}
+}
+
 func TestRunnerLogsAFailedExecWithoutAVM(t *testing.T) {
 	p, _, _ := testPool(t)
 	var lines []string

@@ -146,12 +146,12 @@ func enableExecControllers(root string) error {
 	return nil
 }
 
-// agentOomScoreAdjPath and memInfoPath are package variables so the lease tests can
+// agentOomScoreAdjPath and dropCachesPath are package variables so the lease tests can
 // point them at scratch files, as userNamespacesSysctl is: the real ones are the test
-// host's.
+// host's. memInfoPath is the same kind of variable, in mempeak.go, which is built
+// everywhere.
 var (
 	agentOomScoreAdjPath = "/proc/self/oom_score_adj"
-	memInfoPath          = "/proc/meminfo"
 	// dropCachesPath is where the idle page-cache drop writes 1 (dropIdleCache).
 	dropCachesPath = "/proc/sys/vm/drop_caches"
 )

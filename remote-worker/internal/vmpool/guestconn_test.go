@@ -299,6 +299,31 @@ func TestRunOverConnSurfacesTeardownFailed(t *testing.T) {
 	}
 }
 
+// #1064: the guest's own memory peak for the Exec reaches the pool's Result, and an
+// agent that did not measure it (no key) is 0 rather than a guessed figure.
+func TestRunOverConnCarriesTheGuestPeak(t *testing.T) {
+	for _, tc := range []struct {
+		name, end string
+		want      int64
+	}{
+		{"measured", `{"exit_code":0,"guest_peak_kb":1234567}`, 1234567},
+		{"an agent that does not measure it", `{"exit_code":0}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := fakeGuest(t, func(rw io.ReadWriteCloser, req ga.Request) {
+				_ = ga.WriteFrame(rw, ga.KindEnd, []byte(tc.end))
+			})
+			res, err := runOverConn(context.Background(), conn, Command{Command: "true", CapBytes: OutputCapBytes}, &capturingSink{}, time.Now())
+			if err != nil {
+				t.Fatalf("runOverConn: %v", err)
+			}
+			if res.GuestPeakKB != tc.want {
+				t.Fatalf("res.GuestPeakKB = %d, want %d", res.GuestPeakKB, tc.want)
+			}
+		})
+	}
+}
+
 func TestSendRequestCarriesTheLeaseFlags(t *testing.T) {
 	var buf bytes.Buffer
 	enc, err := json.Marshal(guestRequest(Command{Command: "true", Lease: true, NormaliseWorkspace: true}, OutputCapBytes, time.Now()))

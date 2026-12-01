@@ -105,6 +105,11 @@ type Result struct {
 	// Aborted is the guest's End.Aborted: a lease command torn down on Command.Abort, its
 	// cgroup empty, so the lease VM is as fit for the next Exec as after an exit.
 	Aborted bool
+	// GuestPeakKB is the guest's End.GuestPeakKB: the peak of `MemTotal - MemAvailable` while
+	// this Exec ran, in KiB, and 0 when the guest did not measure it (#1064). Per Exec, for a
+	// lease VM too, so a lease's figure is the max over its Execs rather than one number for
+	// the VM's whole life.
+	GuestPeakKB int64
 	// ProcessesStopped is the pool's, never a launcher's: the processes_stopped notice of
 	// a lease Exec before which a downgrade's stop ran (execLease). Runner sends it on
 	// that Exec's response, and nothing acknowledges or stores it (ruling P5-R19).
