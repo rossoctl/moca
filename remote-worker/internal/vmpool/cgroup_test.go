@@ -716,6 +716,43 @@ func TestLeaseFootprintExcludesReclaimablePageCache(t *testing.T) {
 	}
 }
 
+// #1048: writeback alone lowers the footprint, with nothing freed and memory.current not
+// moving at all. The pages go from file_dirty, which the footprint charges, to the clean
+// unmapped cache, which it excludes -- so a fall in the footprint is not evidence that
+// anything was returned. TestGateLeaseIdleCacheDrop's control arm judges memory.current
+// for this reason.
+func TestLeaseFootprintFallsOnWritebackAlone(t *testing.T) {
+	const current, file = 1000, 600
+	stat := func(dirty, wb int64) string {
+		return fmt.Sprintf("anon 100\nfile %d\nkernel 7\nshmem 0\nfile_mapped 0\nfile_dirty %d\nfile_writeback %d\nactive_file 1\n",
+			file, dirty, wb)
+	}
+	foot := func(s string) int64 {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "memory.current"), []byte(fmt.Sprintf("%d\n", current)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "memory.stat"), []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readLeaseFootprint(dir)
+		if err != nil {
+			t.Fatalf("readLeaseFootprint: %v", err)
+		}
+		return got
+	}
+	// 80 of the 600 file bytes start dirty and are then written back: the same cgroup, the
+	// same memory.current, nothing freed.
+	before, after := foot(stat(80, 0)), foot(stat(0, 0))
+	if before-after != 80 {
+		t.Fatalf("footprint %d -> %d over writeback alone, want a fall of exactly 80", before, after)
+	}
+	if after != current-file {
+		t.Fatalf("footprint once clean = %d, want %d: the whole file cache is excluded", after, current-file)
+	}
+}
+
 // A memory.stat that cannot be read or lacks a field the subtraction needs is an error,
 // never "nothing reclaimable" or "all of it": the caller keeps its last sample.
 func TestLeaseFootprintRefusesAnIncompleteStat(t *testing.T) {
