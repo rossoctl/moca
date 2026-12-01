@@ -4,7 +4,7 @@
 #
 #   sudo deploy/sbx/template-onboarding/template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker]
 #                                     [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]]
-#                                     [--keep-image] [--force]
+#                                     [--keep-image] [--force] [--allow-in-use]
 #
 # The rule ids below (M3, X1, X5, X10, X12, X16) are governance/GATING-RULES.md's.
 #
@@ -73,6 +73,12 @@
 # rebuilt: the same spec, CA, --vmm and --kernel (its sha256 in the manifest). --force rebuilds it,
 # and is needed after a change to the guest agent's source (--agent), which is not compared.
 #
+# A build that would replace the snapshot of a worker in use is refused (exit 1) before anything is pulled: the
+# worker's unit (sbx-worker@<worker>) is active (or activating, reloading or deactivating), or VMs run in its slice. VMs already running would keep their
+# hardlinks to the old files, but the worker restores every new VM from the snapshot directory by path, so it would
+# boot the new snapshot under its old guest size and cgroup. A new size is a new template id; or retire the old build
+# and let the host agent stop its worker first. --allow-in-use overrides (--force does not: it only rebuilds).
+#
 # It touches nothing else: no worker, no unit, no cluster. Installing the worker is
 # deploy/sbx/install-host.sh, after template-register.sh and setup.sh; it finds the record beside the
 # snapshot and sets the worker's SH_TEMPLATE_RECORD and SANDBOX_TEMPLATE, so the worker checks the
@@ -94,6 +100,9 @@ export SH_VERIFY_CACHE_DIR
 # The two builders, overridable for the tests only.
 : "${SBX_BUILD_ROOTFS:=$REPO_ROOT/deploy/microvm/build-rootfs.sh}"
 : "${SBX_BUILD_SNAPSHOT:=$REPO_ROOT/deploy/microvm/build-snapshot.sh}"
+# Where install-host.sh's workers put their VMs (SH_PARENT_CGROUP=sbx.slice/sbx-<worker>.slice, a pool-N per VM slot),
+# overridable for the tests only.
+: "${SBX_CGROUP_ROOT:=/sys/fs/cgroup}"
 TEMPLATE_ID_RE='^[a-z0-9][a-z0-9-]{0,30}$'
 # install-host.sh's sizing (sbx-worker@.service's standby depth 2, the 1024 MiB reserve, the VMM's
 # 32 MiB per VM), so the record can say what --budget-mb one session needs.
@@ -102,12 +111,12 @@ STANDBY_DEPTH=2 MEMORY_RESERVE_MB=1024 VM_OVERHEAD_MB=32
 log() { printf '==> %s\n' "$*"; }
 die() { echo "deploy/sbx/template-onboarding/template-build.sh: $*" >&2; exit 1; }
 usage() {
-  echo 'usage: template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker|cloud-hypervisor] [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]] [--keep-image] [--force]' >&2
+  echo 'usage: template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker|cloud-hypervisor] [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]] [--keep-image] [--force] [--allow-in-use]' >&2
   exit 2
 }
 spec_error() { echo "deploy/sbx/template-onboarding/template-build.sh: $SPEC: $*" >&2; exit 2; }
 
-SPEC='' KERNEL='' AGENT="$REPO_ROOT/remote-worker" VMM=firecracker REGISTRY='' EGRESS_CA='' KEEP_IMAGE='' FORCE=''
+SPEC='' KERNEL='' AGENT="$REPO_ROOT/remote-worker" VMM=firecracker REGISTRY='' EGRESS_CA='' KEEP_IMAGE='' FORCE='' ALLOW_IN_USE=''
 GATE_RECORD='' GATE_COMMIT=''
 while (($#)); do
   case "$1" in
@@ -120,6 +129,7 @@ while (($#)); do
   --gate-commit) [[ $# -ge 2 && "$2" =~ ^[0-9a-f]{7,40}$ ]] || usage; GATE_COMMIT="$2"; shift 2 ;;
   --keep-image) KEEP_IMAGE=1; shift ;;
   --force) FORCE=1; shift ;;
+  --allow-in-use) ALLOW_IN_USE=1; shift ;;
   -h | --help) usage ;;
   -*) echo "template-build.sh: unknown argument $1" >&2; usage ;;
   *) [[ -z "$SPEC" ]] || usage; SPEC="$1"; shift ;;
@@ -318,6 +328,28 @@ if [[ -z "$FORCE" && -f "$OUT/manifest.json" && -f "$RECORD" ]] &&
   log "already built: snapshot $NAME, record $RECORD (--force rebuilds; it is needed after a guest agent change)"
   exit 0
 fi
+
+# The worker in use (see the header): its unit active, or a VM in any of its pool-N cgroups. A host without systemctl
+# (a test bench) has no unit to ask; the cgroup check still runs.
+# Any unit state but inactive, failed or unknown counts: activating (restoring its first VMs), reloading and
+# deactivating are a worker still holding or about to hold the snapshot.
+in_use='' unit_state=''
+if command -v systemctl >/dev/null; then
+  unit_state="$(systemctl is-active "sbx-worker@$WORKER.service" 2>/dev/null || true)"
+fi
+case "$unit_state" in
+'' | inactive | failed | unknown) ;;
+*) in_use="its unit sbx-worker@$WORKER.service is $unit_state" ;;
+esac
+vms=0
+for procs in "$SBX_CGROUP_ROOT/sbx.slice/sbx-$WORKER.slice"/pool-*/cgroup.procs; do
+  [[ -f "$procs" && -n "$(cat "$procs" 2>/dev/null)" ]] && vms=$((vms + 1))
+done
+((vms == 0)) || in_use="${in_use:+$in_use, and }$vms VM slot(s) in its slice hold a process"
+if [[ -n "$in_use" && -z "$ALLOW_IN_USE" ]]; then
+  die "worker $WORKER is in use ($in_use): rebuilding $NAME would replace the snapshot its next VMs restore from, under its old size. Use a new template id for a new size, or retire the old build and let the host agent stop the worker first; --allow-in-use overrides"
+fi
+[[ -z "$in_use" ]] || log "WARNING: worker $WORKER is in use ($in_use); rebuilding anyway (--allow-in-use)"
 
 mkdir -p "$SBX_SRV/snapshots"
 free_kb="$(df -Pk "$SBX_SRV/snapshots" | awk 'NR == 2 {print $4}')"

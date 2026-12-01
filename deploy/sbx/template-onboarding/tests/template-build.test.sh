@@ -374,3 +374,56 @@ spec
 run --force || fail 'a spec without gate evidence no longer builds'
 jq -e 'has("gate_record") | not' "$SBX_SRV/templates/$NAME.json" >/dev/null || fail 'a record without a gate record names one'
 pass 'a spec without gate evidence builds as before, and its record names no gate record'
+
+# A worker in use: its unit active, or a VM in its slice. A rebuild would replace the snapshot its next VMs restore
+# from by path, so it is refused before anything is pulled; --force does not override, --allow-in-use does.
+cat >"$TMP/bin/systemctl" <<'MOCK'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
+# is-active UNIT: MOCK_UNIT_STATE (default active) for the unit named in MOCK_ACTIVE, else inactive; exit 0 only if active.
+[[ "$1" == is-active ]] || exit 0
+st=inactive
+[[ -n "${MOCK_ACTIVE:-}" && "$2" == "$MOCK_ACTIVE" ]] && st="${MOCK_UNIT_STATE:-active}"
+echo "$st"
+[[ "$st" == active ]]
+MOCK
+chmod +x "$TMP/bin/systemctl"
+export SBX_CGROUP_ROOT="$TMP/cgroup"
+SLICE="$SBX_CGROUP_ROOT/sbx.slice/sbx-$WORKER.slice"
+spec
+in_use() { # in_use WHY [ARGS]: exit 1, saying WHY, before any pull, and no snapshot or record changed
+  local rc=0 before after
+  before="$(cat "$SBX_SRV/templates/$NAME.json")"
+  run --force "${@:2}" || rc=$?
+  [[ "$rc" == 1 ]] && grep -q -- "$1" "$TMP/out" && grep -q -- '--allow-in-use overrides' "$TMP/out" ||
+    fail "not refused ($1): rc $rc"
+  ! grep -qE '^podman|^build-' "$MOCK_LOG" || fail "pulled or built before refusing ($1)"
+  after="$(cat "$SBX_SRV/templates/$NAME.json")"
+  [[ "$before" == "$after" ]] || fail "the record changed on a refusal ($1)"
+}
+run --force || fail "the base build failed: $(cat "$TMP/out")"
+MOCK_ACTIVE="sbx-worker@$WORKER.service" in_use "its unit sbx-worker@$WORKER.service is active"
+for st in activating reloading deactivating; do
+  MOCK_ACTIVE="sbx-worker@$WORKER.service" MOCK_UNIT_STATE=$st in_use "its unit sbx-worker@$WORKER.service is $st"
+done
+MOCK_ACTIVE="sbx-worker@$WORKER.service" MOCK_UNIT_STATE=failed run --force && grep -q build-snapshot "$MOCK_LOG" ||
+  fail "a failed unit was taken as in use: $(cat "$TMP/out")"
+mkdir -p "$SLICE/pool-0" "$SLICE/pool-1"
+printf '4242\n' >"$SLICE/pool-1/cgroup.procs"
+: >"$SLICE/pool-0/cgroup.procs"
+in_use '1 VM slot(s) in its slice hold a process'
+MOCK_ACTIVE="sbx-worker@$WORKER.service" in_use 'is active, and 1 VM slot(s)'
+# --allow-in-use builds anyway, and says so.
+run --force --allow-in-use || fail "--allow-in-use did not build: $(cat "$TMP/out")"
+grep -q build-snapshot "$MOCK_LOG" && grep -q 'WARNING: worker .* is in use' "$TMP/out" ||
+  fail '--allow-in-use did not build, or built without the warning'
+# Empty slots, and another worker's unit or slice, are not this worker in use.
+: >"$SLICE/pool-1/cgroup.procs"
+mkdir -p "$SBX_CGROUP_ROOT/sbx.slice/sbx-sbx_other_aaaaaaaaaaaa.slice/pool-0"
+printf '4343\n' >"$SBX_CGROUP_ROOT/sbx.slice/sbx-sbx_other_aaaaaaaaaaaa.slice/pool-0/cgroup.procs"
+MOCK_ACTIVE='sbx-worker@sbx_other_aaaaaaaaaaaa.service' run --force || fail "an idle worker was refused: $(cat "$TMP/out")"
+grep -q build-snapshot "$MOCK_LOG" && ! grep -q 'in use' "$TMP/out" || fail 'an idle worker was taken as in use'
+# The same spec on the same snapshot is still "already built" while its worker runs: nothing is replaced.
+MOCK_ACTIVE="sbx-worker@$WORKER.service" run || fail "an already-built snapshot was refused while its worker ran: $(cat "$TMP/out")"
+grep -q 'already built' "$TMP/out" || fail 'already built was not answered while the worker ran'
+pass 'refuses to rebuild the snapshot of a worker in use (its unit active, activating, reloading or deactivating, or a VM in its slice) before any pull, even with --force; --allow-in-use overrides with a warning; an idle worker, another worker, or already built are not refused'
