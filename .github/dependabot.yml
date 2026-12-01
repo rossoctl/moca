@@ -42,6 +42,17 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # The image tracks Node's LTS line (node:24-alpine today), not every release.
+      # #1080 bumped it to node:25-alpine, an odd-numbered "Current" line that is
+      # not LTS and is already EOL; the build also failed k8s-kind-e2e because
+      # Node >=25 stopped distributing corepack, which Dockerfile:4 needs to
+      # activate pnpm (exit 127). Minor/patch updates within an LTS line still
+      # arrive normally. Drop this rule when the next even-numbered LTS ships
+      # (e.g. node:28) and open that bump by hand with the corepack fix.
+      - dependency-name: 'node'
+        update-types:
+          - 'version-update:semver-major'
 
   # Go modules were not covered above, so Go advisories reached us only as a red
   # trivy-scan gate and had to be bumped by hand -- CVE-2026-84304 (grpc) in #203.
