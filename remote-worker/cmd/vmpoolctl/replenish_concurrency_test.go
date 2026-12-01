@@ -43,6 +43,7 @@ type countingHooks struct {
 	want     int
 	gate     chan struct{}
 	gateOnce sync.Once
+	giveUp   <-chan struct{}
 }
 
 func (h *countingHooks) RestoreOne(_ context.Context, key string) (vmpool.VM, error) {
@@ -57,13 +58,11 @@ func (h *countingHooks) RestoreOne(_ context.Context, key string) (vmpool.VM, er
 	if reached {
 		h.gateOnce.Do(func() { close(h.gate) })
 	}
-	// Bounded rather than a bare receive. A serial implementation can never reach want, so the
-	// gate never opens and the honest outcome is a failure -- but hanging to the package timeout
-	// reports it as "panic: test timed out" with no mention of concurrency. Waiting a bounded
-	// time lets the assertion below name the actual defect, and it costs a failing run only.
+	// A serial driver never reaches want, so the gate never opens. giveUp lets the assertion
+	// below name that defect rather than the package timeout's panic.
 	select {
 	case <-h.gate:
-	case <-time.After(5 * time.Second):
+	case <-h.giveUp:
 	}
 	h.mu.Lock()
 	h.inFlight--
@@ -78,6 +77,16 @@ func (h *countingHooks) peak() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.maxSeen
+}
+
+// beforeTimeout is closed shortly before the test binary's -timeout, and never without one.
+func beforeTimeout(t *testing.T) <-chan struct{} {
+	c := make(chan struct{})
+	if d, ok := t.Deadline(); ok {
+		tm := time.AfterFunc(time.Until(d)-10*time.Second, func() { close(c) }) // timing: a failing run's report, just inside the package timeout
+		t.Cleanup(func() { tm.Stop() })
+	}
+	return c
 }
 
 func (h *countingHooks) FillStandbys(context.Context, string, int) error { return nil }
@@ -98,7 +107,7 @@ func (v *countingVM) Run(context.Context, vmpool.Command, vmpool.Sink) (vmpool.R
 // per-restore latency reciprocal rather than a supply ceiling.
 func TestModeReplenishOverlapsRestoresAtTheRequestedConcurrency(t *testing.T) {
 	const iterations, concurrency = 12, 4
-	h := &countingHooks{want: concurrency, gate: make(chan struct{})}
+	h := &countingHooks{want: concurrency, gate: make(chan struct{}), giveUp: beforeTimeout(t)}
 
 	var res runResult
 	samples, err := runReplenishMode(h, "run-a", iterations, 0, concurrency, &res)
