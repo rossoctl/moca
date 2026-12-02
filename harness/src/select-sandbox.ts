@@ -18,6 +18,7 @@ import {
   TEMPLATE_LABEL,
   BUILD_LABEL,
   WORKLOAD_LABEL,
+  type AffinityEntry,
   type AffinityStore,
 } from './sandbox-affinity.js';
 
@@ -163,7 +164,7 @@ function sharedAffinity(url: string | undefined): AffinityStore {
   return {
     get: (s) => call((st) => st.get(s)),
     claim: (s, e, ttl) => call((st) => st.claim(s, e, ttl)),
-    replace: (s, e, ttl) => call((st) => st.replace(s, e, ttl)),
+    replace: (s, e, ttl, ab) => call((st) => st.replace(s, e, ttl, ab)),
     detachedSince: (id, now, ttl) => call((st) => st.detachedSince(id, now, ttl)),
   };
 }
@@ -660,7 +661,7 @@ export async function selectPoolSandbox(
 
 /**
  * The body of `selectPoolSandbox`, with `raced` saying whether this is the one permitted re-run
- * after losing a first-turn claim race (spec §4 step 6). Split out so that retry can recurse exactly
+ * after losing the write in step 6 (spec §4). Split out so that retry can recurse exactly
  * once while the exported signature stays unchanged.
  */
 async function select(
@@ -670,6 +671,13 @@ async function select(
   opts: Parameters<typeof selectPoolSandbox>[3],
   deps: SelectDeps,
   raced: boolean,
+  /**
+   * The reset the losing pass already established for this session, carried into the re-run so the
+   * turn still reports it. A loser that converges on the winner's sandbox finds it present and
+   * affine, which on its own looks like "nothing changed" -- but this session's workspace IS gone,
+   * and a turn told otherwise would run against an empty workspace believing it had its own (#447).
+   */
+  carriedReset?: WorkspaceReset,
 ): Promise<SelectedSandbox | null> {
   // Defaults to the session id, which is exactly what every leaf path wants and what this function
   // did before /turn began leasing here — so a caller that passes no holder keeps today's behaviour.
@@ -853,7 +861,46 @@ async function select(
   const { ttlMs: affinityTtlMs, graceMs } = affinityTimings(env);
   const now = (deps.now ?? Date.now)();
   const prior = await affinity.get(sessionId);
-  let reset: WorkspaceReset | undefined;
+  let reset: WorkspaceReset | undefined = carriedReset;
+  /**
+   * Record `entry` after a lease (spec §4 step 6). `abandon` is the sandbox this choice deliberately
+   * leaves -- a fallback's or a cross-tier re-record's `prior.sandboxId` -- or null for a first turn,
+   * which has none. Either way the write keeps another turn's entry when it already names a DIFFERENT
+   * sandbox, and the loser releases its lease and re-runs selection once against the winner: two
+   * concurrent turns of one session must share one workspace, whether they arrived here as first
+   * turns or as fallbacks. The fallback used to overwrite blindly, so the later write won and the
+   * session's next turn could land on a sandbox neither turn reported, losing what the other wrote
+   * with no second reset notice (#447).
+   */
+  const recordChoice = async (
+    got: SelectedSandbox,
+    entry: AffinityEntry,
+    abandon: string | null,
+  ): Promise<SelectedSandbox | null> => {
+    const winner = await remember(
+      () =>
+        abandon === null
+          ? affinity.claim(sessionId, entry, affinityTtlMs)
+          : affinity.replace(sessionId, entry, affinityTtlMs, abandon),
+      sessionId,
+      entry.sandboxId,
+    );
+    // A WRITE that failed is best effort (§5): the turn runs on the sandbox it leased.
+    if (!winner || winner.sandboxId === entry.sandboxId) return got;
+    await got.release().catch(() => {});
+    // And close the channel `take()` opened for it, or this path leaks one per losing write -- #894
+    // one caller up. The `raced` branch below is reached from a 503 the client retries, so it is the
+    // concurrency path that repeats hardest. Nothing is outstanding on it: `take()` neither seeds nor
+    // execs. Best effort, like the release: the loser still has to converge on the winner.
+    await got.transport.close().catch(() => {});
+    if (raced) throw new SandboxAffinityPendingError(winner.sandboxId, 0);
+    // A fallback already established the reset to carry. An affine hit has none of its own, but a
+    // session that had an entry and converges somewhere else has lost that workspace just the same;
+    // only a FIRST turn has nothing to lose, and reports nothing.
+    const onward =
+      reset ?? (prior ? { from: prior.sandboxId, reason: 'detached' as const } : undefined);
+    return select(env, headCwd, sessionId, opts, deps, true, onward);
+  };
   // ANY entry is honoured, whatever tier it was recorded under (spec §4 step 2). Ignoring an entry
   // from another tier would drop every session PR 1 recorded under '' the moment tiers are switched
   // on (or a '' session's default changes), and lose its workspace with no frame, field or log. This
@@ -861,7 +908,9 @@ async function select(
   // followed to a sandbox in it.
   if (prior) {
     if (candidates.includes(prior.sandboxId)) {
-      const got = await take(prior.sandboxId);
+      // No reset of its own: the sandbox is here and holds the workspace. `reset` is set only on a
+      // re-run that converged here after losing step 6's write, and that loss is still news.
+      const got = await take(prior.sandboxId, reset);
       // Saturated means alive and holding the workspace, just busy: wait, never move (spec §0).
       if (!got) {
         throw new SandboxPoolSaturatedError(
@@ -870,17 +919,9 @@ async function select(
         );
       }
       const entry = { sandboxId: prior.sandboxId, tier };
-      // Same tier: refresh. Another tier: re-record under the session's tier with a REPLACE, since a
-      // claim would keep the old entry in force. The workspace is intact either way: no reset.
-      await remember<unknown>(
-        () =>
-          prior.tier === tier
-            ? affinity.claim(sessionId, entry, affinityTtlMs)
-            : affinity.replace(sessionId, entry, affinityTtlMs),
-        sessionId,
-        prior.sandboxId,
-      );
-      return got;
+      // Same tier: refresh. Another tier: re-record under the session's tier, abandoning the entry
+      // we read, since a claim would keep it in force. The workspace is intact either way: no reset.
+      return recordChoice(got, entry, prior.tier === tier ? null : prior.sandboxId);
     }
     // Present but outside this run's workload scope (a session moved between a workload and the
     // shared pool) is the same case as retiered: waiting cannot bring it into scope.
@@ -930,33 +971,17 @@ async function select(
     const got = await take(name, reset);
     if (!got) continue;
     const entry = { sandboxId: name, tier };
-    if (prior) {
-      // A fallback (detached or retiered): deliberately overwrite the abandoned sandbox.
-      await remember(() => affinity.replace(sessionId, entry, affinityTtlMs), sessionId, name);
-      if (reset) {
-        console.warn(
-          `sandbox affinity: session ${forLog(sessionId)} moved from '${forLog(reset.from)}' to '${forLog(name)}' in tier ` +
-            `'${forLog(tier)}' (${reset.reason}); its workspace starts empty`,
-        );
-      }
-      return got;
+    // A fallback (detached or retiered) abandons `prior` deliberately; a first turn has none.
+    const chosen = await recordChoice(got, entry, prior ? prior.sandboxId : null);
+    // Only the turn that kept this sandbox announces the move: a loser converged somewhere else and
+    // never ran here.
+    if (reset && chosen === got) {
+      console.warn(
+        `sandbox affinity: session ${forLog(sessionId)} moved from '${forLog(reset.from)}' to '${forLog(name)}' in tier ` +
+          `'${forLog(tier)}' (${reset.reason}); its workspace starts empty`,
+      );
     }
-    const winner = await remember(
-      () => affinity.claim(sessionId, entry, affinityTtlMs),
-      sessionId,
-      name,
-    );
-    if (!winner || winner.sandboxId === name) return got;
-    // Another first turn of this session claimed a different sandbox between our read and our claim.
-    // Converge on it, once: two concurrent turns of one session must share one workspace.
-    await got.release().catch(() => {});
-    // And close the channel `take()` opened for it, or this path leaks one per losing claim -- #894
-    // one caller up. The `raced` branch below is reached from a 503 the client retries, so it is the
-    // concurrency path that repeats hardest. Nothing is outstanding on it: `take()` neither seeds nor
-    // execs. Best effort, like the release: the loser still has to converge on the winner.
-    await got.transport.close().catch(() => {});
-    if (raced) throw new SandboxAffinityPendingError(winner.sandboxId, 0);
-    return select(env, headCwd, sessionId, opts, deps, true);
+    return chosen;
   }
   throw new SandboxPoolSaturatedError(selector);
 }

@@ -100,11 +100,49 @@ describe('RedisAffinityStore (real Redis)', () => {
     expect(await raw.pTTL(affinityKey(s))).toBeGreaterThan(1_000);
   });
 
-  it('replace overwrites', async () => {
+  it('replace overwrites the sandbox it abandons, and returns the new entry', async () => {
     const s = sid();
     await store.claim(s, { sandboxId: 'a', tier: 't' }, 60_000);
-    await store.replace(s, { sandboxId: 'b', tier: 't' }, 60_000);
+    const won = await store.replace(s, { sandboxId: 'b', tier: 't' }, 60_000, 'a');
+    expect(won).toEqual({ sandboxId: 'b', tier: 't' });
     expect((await store.get(s))?.sandboxId).toBe('b');
+  });
+
+  // #447: two concurrent past-grace turns of one session must not split it. The second replace
+  // abandons a sandbox the entry no longer names, so the first one's choice stands.
+  it('replace keeps an entry naming a sandbox other than the abandoned one', async () => {
+    const s = sid();
+    await store.claim(s, { sandboxId: 'gone', tier: 't' }, 60_000);
+    expect(await store.replace(s, { sandboxId: 'a', tier: 't' }, 60_000, 'gone')).toEqual({
+      sandboxId: 'a',
+      tier: 't',
+    });
+    const lost = await store.replace(s, { sandboxId: 'b', tier: 't' }, 60_000, 'gone');
+    expect(lost).toEqual({ sandboxId: 'a', tier: 't' }); // the winner, to converge on
+    expect((await store.get(s))?.sandboxId).toBe('a');
+  });
+
+  it('replace writes over a corrupt entry and over no entry at all', async () => {
+    const s = sid();
+    if (!raw.isOpen) await raw.connect();
+    await raw.set(affinityKey(s), 'not json', { PX: 60_000 });
+    expect(await store.replace(s, { sandboxId: 'a', tier: 't' }, 60_000, 'gone')).toEqual({
+      sandboxId: 'a',
+      tier: 't',
+    });
+    const fresh = sid(); // no entry: an expired TTL under a fallback
+    expect(await store.replace(fresh, { sandboxId: 'a', tier: 't' }, 60_000, 'gone')).toEqual({
+      sandboxId: 'a',
+      tier: 't',
+    });
+  });
+
+  it('replace refreshes the TTL of an entry it keeps', async () => {
+    const s = sid();
+    await store.claim(s, { sandboxId: 'a', tier: 't' }, 1_000);
+    await store.replace(s, { sandboxId: 'b', tier: 't' }, 60_000, 'gone');
+    if (!raw.isOpen) await raw.connect();
+    expect(await raw.pTTL(affinityKey(s))).toBeGreaterThan(1_000);
   });
 
   // Review Focus 5: a corrupt entry is no affinity, and the next claim repairs it.

@@ -227,7 +227,7 @@ describe('acquireTurnSandbox seeds a templated session (session-templates spec Â
       affinity: {
         get: async () => null,
         claim: async (_s: string, e: { sandboxId: string; tier: string }) => e,
-        replace: async () => {},
+        replace: async (_s: string, e: { sandboxId: string; tier: string }) => e,
         detachedSince: async (_id: string, now: number) => now,
       },
     };
@@ -296,7 +296,7 @@ describe('acquireTurnSandbox seeds a templated session (session-templates spec Â
         affinity: {
           get: async () => null,
           claim: async (_s: string, e: { sandboxId: string; tier: string }) => e,
-          replace: async () => {},
+          replace: async (_s: string, e: { sandboxId: string; tier: string }) => e,
           detachedSince: async (_id: string, now: number) => now,
         },
       },
@@ -575,7 +575,7 @@ describe('the seed origin on the placement', () => {
       affinity: {
         get: async () => null,
         claim: async (_s: string, e: { sandboxId: string; tier: string }) => e,
-        replace: async () => {},
+        replace: async (_s: string, e: { sandboxId: string; tier: string }) => e,
         detachedSince: async (_id: string, now: number) => now,
       },
     };
