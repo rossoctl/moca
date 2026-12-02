@@ -147,6 +147,12 @@ export async function cmdPolicy(c: SbxCtx): Promise<number> {
           : 'owned not set (sbx quota shows the limit in force)') +
         '\n',
     );
+    // Shown only when on: it is why a create or an activate is being refused 503, and an operator
+    // reads it back here after turning it on or off.
+    if (p.maintenance === true)
+      c.io.out(
+        'maintenance ON: new sandboxes and activations are refused; live ones keep running\n',
+      );
     c.io.out(`policy ${sanitizeRemote(v.digest)} (record ${sanitizeRemote(v.record)})\n`);
     return SBX_EXIT.ok;
   } catch (err) {

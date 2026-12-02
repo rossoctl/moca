@@ -379,6 +379,43 @@ describe('activation (§6.2-§6.3)', () => {
     });
   });
 
+  // #1066 step 4: an operator stops new work before a restart. The refusal has to leave no lease
+  // and write no record, so the drain it is for cannot be undone by the attempt that was refused.
+  it('takes no lease, and writes no record, while the policy holds maintenance', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await d.policy!.update((cur) => ({ ...cur, maintenance: true }), 'github:admin');
+    const e = await activate(d, 't1').catch((x) => x);
+    expect(e.code).toBe('maintenance');
+    expect(e.retryAfterS).toBe(30);
+    expect(await readiness(d, 't1')).toBe('inactive');
+    expect((await d.provenance!.chain('template/t1')).map((x) => x.kind)).not.toContain('activate');
+    // A session create takes its first-use lease through the same funnel, so it is refused too: no
+    // path starts a build on a host while an operator drains.
+    await seedCredential(d);
+    const se = await HANDLERS.createSession!(
+      ctx({ principal: alice, body: { sandbox: { template: 't1' } } }),
+      d,
+    ).catch((x) => x);
+    expect(se.code).toBe('maintenance');
+    expect(se.retryAfterS).toBe(30);
+    expect(await readiness(d, 't1')).toBe('inactive');
+    // A release still works with it set, which is what lets an operator drain rather than wait.
+    expect(
+      (
+        await HANDLERS.deactivateTemplate!(
+          ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+          d,
+        )
+      ).status,
+    ).toBe(200);
+    // Cleared, the same call leases as ever.
+    await d.policy!.update((cur) => ({ ...cur, maintenance: false }), 'github:admin');
+    expect((await activate(d, 't1')).status).toBe(200);
+  });
+
   it("keeps a shared build wanted while another subject's lease stands", async () => {
     const d = await setup();
     attachedNow = ['sbx_t1'];

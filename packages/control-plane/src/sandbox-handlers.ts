@@ -1050,6 +1050,29 @@ function policyStore(deps: CpDeps): PolicyStore {
   return deps.policy;
 }
 
+/** The back-off a maintenance refusal asks for: the flag has no end time, so it is a plain retry. */
+const MAINTENANCE_RETRY_S = 30;
+
+/**
+ * Refuses new work while an admin holds the policy's `maintenance` (#1066): a new sandbox and a new
+ * activation lease, which together are everything that puts work on a host, so an operator drains
+ * to 0 live sandboxes (`GET /v1/sandboxes?all=1`) and restarts without a create landing just after
+ * the count. Execs, deletes, releases and every read go on, so nothing already running is
+ * disturbed. A deployment with no policy store (SH_PROVENANCE_DIR unset) has no flag to hold and is
+ * never in maintenance.
+ */
+async function refuseInMaintenance(deps: CpDeps, what: string): Promise<void> {
+  if (!deps.policy) return;
+  if ((await deps.policy.current()).policy.maintenance !== true) return;
+  throw new CpError(
+    'maintenance',
+    `the sandbox service is in maintenance: ${what} until an admin clears it (live sandboxes keep running)`,
+    undefined,
+    undefined,
+    MAINTENANCE_RETRY_S,
+  );
+}
+
 /** `b-` and the same 26 random hex characters a sandbox id takes (sandboxId: a UUID's fixed nibbles dropped). */
 const buildHandle = (raw: string): string => `b-${sandboxId(raw).slice('sbx-'.length)}`;
 
@@ -1726,6 +1749,9 @@ async function takeLease(
   reason: 'owner' | 'first_use',
 ): Promise<{ until: number; host: string | null }> {
   if (!hostManaged(target)) throw deploymentRun(d0.id);
+  // Every lease -- the activate route's, and the one a sandbox or session create takes on first use
+  // (requireActive) -- so maintenance stops a build being started on a host by any path.
+  await refuseInMaintenance(deps, 'no activation is taken');
   const { cat } = writable(deps);
   return activationLock(cat).run('activation', () =>
     takeLeaseLocked(deps, p, d0, target, leaseSeconds, reason),
@@ -3050,6 +3076,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   createSandbox: async (ctx, deps) => {
     const p = requireEnrolled(ctx, deps);
     const { cfg, store } = service(deps);
+    // Before anything is read or written: a create on an already-active build takes no lease, so
+    // this is what maintenance stops (#1066).
+    await refuseInMaintenance(deps, 'no sandbox is created');
     const b = asRecord(ctx.body);
     if (typeof b.template !== 'string')
       throw new CpError('invalid_request', 'template is required');

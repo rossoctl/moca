@@ -19,6 +19,20 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.40.0
+
+An operator can stop new work before a restart
+([#1066](https://github.com/rossoctl/moca/issues/1066)). Additive:
+
+- The policy takes an optional `maintenance` (`PUT /v1/policy`, an admin's, recorded as every
+  policy change is). While true, `POST /v1/sandboxes` and `POST /v1/templates/{id}/activate` — and
+  the activation lease a sandbox or session create takes on first use — answer `503 maintenance`
+  with `Retry-After: 30`. Execs, deletes, lease releases and every read go on, so an operator
+  drains to 0 live sandboxes (`GET /v1/sandboxes?all=1`) and restarts without a create landing
+  just after the count.
+- A deployment with no policy store (`SH_PROVENANCE_DIR` unset) has no flag to hold and is never
+  in maintenance.
+
 ## 1.39.0
 
 Owners choose when an idle lease drops its page cache

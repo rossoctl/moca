@@ -73,6 +73,7 @@ export const CP_ERROR_CODES = [
   'authorization_pending',
   'device_code_expired',
   'identity_provider_misconfigured',
+  'maintenance',
   'redis_unavailable',
   'internal_error',
 ] as const;
@@ -225,6 +226,11 @@ const STATUS: Record<CpErrorCode, number> = {
   // off, unknown client id). Not 401 -- nothing the caller presents can fix it -- and a distinct code
   // so a client tells the user "ask the operator" without string-matching GitHub's text (#405).
   identity_provider_misconfigured: 502,
+  // 503 with a Retry-After: an admin holds the policy's `maintenance`, so a new sandbox and a new
+  // activation lease are refused while an operator drains to 0 and restarts (#1066). Not 409: this
+  // is the deployment being unavailable for new work, not anything about the request, and nothing
+  // the caller sends changes it -- its only move is to retry, as on any 503.
+  maintenance: 503,
   redis_unavailable: 503,
   internal_error: 500,
 };
