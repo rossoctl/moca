@@ -824,6 +824,49 @@ func TestDiagStatsLeaseFieldsOnlyWhenLeasesExist(t *testing.T) {
 	}
 }
 
+// The per-build memory peaks (#1064) are omitempty for the same reason as the lease fields:
+// a worker whose launcher measures neither figure serves exactly the /stats it served
+// before. When they are measured, each max and p95 travels with its sample count, because a
+// p95 over three Execs is not the claim a p95 over thirty thousand is.
+func TestDiagStatsMemoryPeakFieldsOnlyWhenMeasured(t *testing.T) {
+	peakKeys := []string{"guestPeakMaxKB", "guestPeakP95KB", "guestPeakSamples",
+		"privDirtyPeakMaxKB", "privDirtyPeakP95KB", "privDirtySamples"}
+	b, err := json.Marshal(toDiagStats(vmpool.Stats{}, 4))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, k := range peakKeys {
+		if strings.Contains(string(b), `"`+k+`"`) {
+			t.Errorf("an unmeasured /stats carries %q: %s", k, b)
+		}
+	}
+
+	b, err = json.Marshal(toDiagStats(vmpool.Stats{
+		GuestPeakMaxKB: 1234000, GuestPeakP95KB: 1130496, GuestPeakSamples: 395,
+		PrivDirtyPeakMaxKB: 498688, PrivDirtyPeakP95KB: 491520, PrivDirtySamples: 395,
+	}, 4))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got struct {
+		GuestPeakMaxKB     int64  `json:"guestPeakMaxKB"`
+		GuestPeakP95KB     int64  `json:"guestPeakP95KB"`
+		GuestPeakSamples   uint64 `json:"guestPeakSamples"`
+		PrivDirtyPeakMaxKB int64  `json:"privDirtyPeakMaxKB"`
+		PrivDirtyPeakP95KB int64  `json:"privDirtyPeakP95KB"`
+		PrivDirtySamples   uint64 `json:"privDirtySamples"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.GuestPeakMaxKB != 1234000 || got.GuestPeakP95KB != 1130496 || got.GuestPeakSamples != 395 {
+		t.Errorf("guest peaks on the wire = %+v, want 1234000/1130496 over 395 samples", got)
+	}
+	if got.PrivDirtyPeakMaxKB != 498688 || got.PrivDirtyPeakP95KB != 491520 || got.PrivDirtySamples != 395 {
+		t.Errorf("host peaks on the wire = %+v, want 498688/491520 over 395 samples", got)
+	}
+}
+
 // TestSettleSweepWaitsForHeldJailsBeforeTheProbe pins #797's wait between the orphan sweep and
 // Probe: after a sweep that removed anything, the worker asks whether any jail's API socket is
 // still held, with sweptJailWait as the bound, and goes on only when none is.

@@ -74,6 +74,24 @@ type Stats struct {
 	LeaseExecuting      int
 	LeaseCommittedBytes int64
 	LeaseEnds           map[LeaseEndReason]uint64
+
+	// Memory peaks over this worker's Execs (#1064 item 3), which is PER BUILD: a worker
+	// serves exactly one template build, so its whole life is that build and these reset
+	// when it restarts. Guest* is the guest's own MemTotal-MemAvailable peak, the figure a
+	// guest size is set from; PrivDirty* is the VMM's Private_Dirty peak, the figure the
+	// per-VM budget is set from. Both p95s are nearest-rank and rounded up to a 16 MiB
+	// bucket (mempeaks.go), never interpolated.
+	//
+	// READ EACH AGAINST ITS SAMPLE COUNT, which is why the counts are reported: a p95 over
+	// 3 Execs is not the same claim as one over 30,000. The two counts can differ legitimately
+	// -- a launcher without the vmmMemReporter seam measures no host figure while the guest
+	// figure is real -- and 0 samples means NOT MEASURED, not "no memory used".
+	GuestPeakMaxKB     int64
+	GuestPeakP95KB     int64
+	GuestPeakSamples   uint64
+	PrivDirtyPeakMaxKB int64
+	PrivDirtyPeakP95KB int64
+	PrivDirtySamples   uint64
 }
 
 // counters is the mutable half. A mutex over two small maps rather than atomics
@@ -91,6 +109,8 @@ type counters struct {
 	budgetEvictions   uint64
 	leaseEnds         map[LeaseEndReason]uint64
 	releases          map[ReleaseOutcome]uint64
+	guestPeak         memPeaks
+	privDirtyPeak     memPeaks
 }
 
 func newCounters() *counters {
@@ -119,6 +139,16 @@ func (c *counters) timeoutClamped() { c.mu.Lock(); c.timeoutsClamped++; c.mu.Unl
 // leaseEnded is called with pool.mu held (endLeaseLocked), safe for evicted's reason.
 func (c *counters) leaseEnded(r LeaseEndReason) { c.mu.Lock(); c.leaseEnds[r]++; c.mu.Unlock() }
 
+// memPeaked records one Exec's two memory peaks, in KiB. Called once per Exec, from the
+// site that already stamps them onto the Exec's phases. Either figure may be 0, which
+// mempeaks.go drops rather than counting as a sample.
+func (c *counters) memPeaked(guestKB, privDirtyKB int64) {
+	c.mu.Lock()
+	c.guestPeak.add(guestKB)
+	c.privDirtyPeak.add(privDirtyKB)
+	c.mu.Unlock()
+}
+
 // evicted is called with pool.mu HELD (evictForBudgetLocked). Safe, and the only
 // counter that is: counters has its own mutex and never reaches back into the pool, so
 // the two locks are always taken in this order and never the other.
@@ -134,6 +164,8 @@ func (c *counters) snapshot(into *Stats) {
 	into.BarrierUnobserved = c.barrierUnobs
 	into.TimeoutsClamped = c.timeoutsClamped
 	into.BudgetEvictions = c.budgetEvictions
+	into.GuestPeakMaxKB, into.GuestPeakP95KB, into.GuestPeakSamples = c.guestPeak.max, c.guestPeak.p95(), c.guestPeak.n
+	into.PrivDirtyPeakMaxKB, into.PrivDirtyPeakP95KB, into.PrivDirtySamples = c.privDirtyPeak.max, c.privDirtyPeak.p95(), c.privDirtyPeak.n
 	into.ColdAcquires = make(map[ColdCause]uint64, len(c.cold))
 	for k, v := range c.cold {
 		into.ColdAcquires[k] = v

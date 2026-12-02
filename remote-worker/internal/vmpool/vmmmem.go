@@ -113,15 +113,18 @@ func startVMMPeak(vm VM, every time.Duration) *vmmPeak {
 	return p
 }
 
-// stampAndStop ends the sampling and writes the two figures into ph. Nil-safe both ways:
-// a VM without the seam, and a caller that wants no phases, leave them 0.
-func (p *vmmPeak) stampAndStop(ph *Phases) {
+// stampAndStop ends the sampling, writes the two figures into ph, and returns the peak for
+// the per-build accumulator (mempeaks.go), which needs it whether or not the caller wanted
+// phases. Nil-safe both ways: a VM without the seam, and a caller that wants no phases,
+// leave them 0 -- and 0 is "not measured" there too.
+func (p *vmmPeak) stampAndStop(ph *Phases) int64 {
 	if p == nil {
-		return
+		return 0
 	}
 	close(p.stop)
 	<-p.done
 	if ph != nil {
 		ph.PrivDirtyPeakKB, ph.PrivDirtyEndKB = p.peak, p.last
 	}
+	return p.peak
 }
