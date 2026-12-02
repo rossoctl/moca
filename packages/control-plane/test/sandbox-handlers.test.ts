@@ -1240,6 +1240,37 @@ describe('maintenance refuses new sandboxes, and nothing else', () => {
     expect(typeof (await create(d)).id).toBe('string');
   });
 
+  // The route an operator actually uses, end to end: the flag arrives in a `PUT /v1/policy` body,
+  // and it is cleared under the same compare-and-set as every other policy change.
+  it('is set and cleared through PUT /v1/policy, under the digest compare-and-set', async () => {
+    const d = withPolicy();
+    const base = (await d.policy!.current()).policy;
+    const put = (body: unknown, want?: string) =>
+      HANDLERS.putPolicy!(
+        ctx({
+          principal: admin,
+          body,
+          ...(want === undefined ? {} : { query: new URLSearchParams({ expect: want }) }),
+        }),
+        d,
+      );
+    const set = await put({ ...base, maintenance: true });
+    expect(set.status).toBe(200);
+    const e = (await create(d).catch((x: unknown) => x)) as { code: string; retryAfterS?: number };
+    expect(e.code).toBe('maintenance');
+    expect(e.retryAfterS).toBe(30);
+    // A stale digest writes nothing, so a clear built from a policy read before someone else's
+    // write cannot land unseen -- the flag is held until an admin writes the one they read.
+    const stale = (await put({ ...base, maintenance: false }, `sha256:${'0'.repeat(64)}`).catch(
+      (x: unknown) => x,
+    )) as { code: string };
+    expect(stale.code).toBe('policy_changed');
+    expect((await d.policy!.current()).policy.maintenance).toBe(true);
+    const digest = (set.body as { digest: string }).digest;
+    expect((await put({ ...base, maintenance: false }, digest)).status).toBe(200);
+    expect(typeof (await create(d)).id).toBe('string');
+  });
+
   it('is true or false in the policy, and nothing else', () => {
     expect(policyProblems({ ...DEFAULT_POLICY, maintenance: true })).toEqual([]);
     expect(policyProblems({ ...DEFAULT_POLICY, maintenance: 'on' })).toContain(

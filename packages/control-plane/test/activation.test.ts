@@ -392,6 +392,16 @@ describe('activation (§6.2-§6.3)', () => {
     expect(e.retryAfterS).toBe(30);
     expect(await readiness(d, 't1')).toBe('inactive');
     expect((await d.provenance!.chain('template/t1')).map((x) => x.kind)).not.toContain('activate');
+    // A session create takes its first-use lease through the same funnel, so it is refused too: no
+    // path starts a build on a host while an operator drains.
+    await seedCredential(d);
+    const se = await HANDLERS.createSession!(
+      ctx({ principal: alice, body: { sandbox: { template: 't1' } } }),
+      d,
+    ).catch((x) => x);
+    expect(se.code).toBe('maintenance');
+    expect(se.retryAfterS).toBe(30);
+    expect(await readiness(d, 't1')).toBe('inactive');
     // A release still works with it set, which is what lets an operator drain rather than wait.
     expect(
       (
