@@ -174,6 +174,16 @@ case "${1-} ${2-}" in
   else
     ! grep -q workload-sandboxes "$MOCK_STATE/applied-kustomization.yaml" 2>/dev/null || echo deployment.apps/moca-provisioner
   fi ;;
+# The Redis image check reads the StatefulSet from the store, as the Deployment above; a test
+# stages one to stand in for a namespace that already runs Redis.
+"get statefulset")
+  f="$(store "$ns" StatefulSet "$3")"
+  if [[ ! -f "$f" ]]; then
+    [[ " $* " != *" --ignore-not-found "* ]] || exit 0
+    echo "Error from server (NotFound): statefulsets.apps \"$3\" not found" >&2
+    exit 1
+  fi
+  cat "$f" ;;
 # The 0.8 upgrade migration: a trailing dash removes the env entry from the stored Deployment.
 "set env")
   [[ "$3" == deployment/moca-control-plane && "$4" == -c && "$5" == control-plane && "$6" == SH_MODEL_CATALOG_HOSTS- ]] ||
@@ -2382,6 +2392,63 @@ mv "$mu1.rotated" "$mu1"
 (export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target ocp-single --profile harness)
 ! gen | grep -A3 'name: sandbox-relay }' | grep -q 'settings-hash' || fail 'a harness render stamps the relay'
 pass 'the relay is stamped on the combined profile, moves when the signing keyset rotates, and is untouched on harness'
+
+echo "== SH_CREDENTIAL_STORE: the file credential store on ocp-single"
+reset_state
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_CREDENTIAL_STORE=file; expect_ok --target ocp-single)
+grep -q '^  - ../../overlays/ocp-single/file-credentials$' "$MOCK_STATE/applied-kustomization.yaml" ||
+  fail 'SH_CREDENTIAL_STORE=file did not list the file-credentials component'
+[[ "$(jq -r '.data.SH_CREDENTIAL_STORE' "$MOCK_STATE/moca-single__ConfigMap__moca-setup.json")" == file ]] ||
+  fail 'SH_CREDENTIAL_STORE=file is not recorded in moca-setup'
+expect_out 'credentials stored in the kubernetes store are not moved'
+(export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target ocp-single)
+grep -q 'file-credentials' "$MOCK_STATE/applied-kustomization.yaml" || fail 'SH_CREDENTIAL_STORE is not sticky'
+! grep -qF 'are not moved' "$TMP/out" || fail 'a re-run on the same store warned about a switch'
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_CREDENTIAL_STORE=kubernetes; expect_ok --target ocp-single)
+! grep -q 'file-credentials' "$MOCK_STATE/applied-kustomization.yaml" || fail 'SH_CREDENTIAL_STORE=kubernetes did not drop the component'
+expect_out 'credentials stored in the file store are not moved'
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_CREDENTIAL_STORE=file; expect_ok --target ocp-single)
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_CREDENTIAL_STORE=; expect_ok --target ocp-single)
+! grep -q 'file-credentials' "$MOCK_STATE/applied-kustomization.yaml" || fail 'SH_CREDENTIAL_STORE= did not go back to kubernetes'
+pass 'SH_CREDENTIAL_STORE=file lists the component and is sticky; kubernetes or empty drops it; a switch warns'
+
+reset_state
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_CREDENTIAL_STORE=vault; expect_fail --target ocp-single)
+expect_out "SH_CREDENTIAL_STORE='vault' must be kubernetes or file"
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_CREDENTIAL_STORE=file; expect_fail --target kind --skip-build)
+expect_out 'SH_CREDENTIAL_STORE=file needs --target ocp-single'
+[[ ! -f "$MOCK_STATE/applied-kustomization.yaml" ]] || fail 'a refused SH_CREDENTIAL_STORE applied anything'
+pass 'SH_CREDENTIAL_STORE: an unknown store and file off ocp-single are refused before anything is applied'
+
+echo "== SH_REDIS_IMAGE: a namespace that runs Redis, not Valkey (#811 on deploy/k8s)"
+REDIS7='docker.io/redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499'
+stage_redis() {
+  jq -nc --arg i "$1" '{apiVersion: "apps/v1", kind: "StatefulSet", metadata: {name: "redis", namespace: "moca-single"},
+    spec: {template: {spec: {containers: [{name: "redis", image: $i}]}}}}' >"$MOCK_STATE/moca-single__StatefulSet__redis.json"
+}
+reset_state
+stage_redis "$REDIS7"
+(export SH_GITHUB_CLIENT_ID=Iv1.a; expect_fail --target ocp-single)
+expect_out 'StatefulSet redis in moca-single runs docker.io/redis:7-alpine'
+expect_out 'set SH_REDIS_IMAGE'
+[[ ! -f "$MOCK_STATE/applied-kustomization.yaml" ]] || fail 'the Redis refusal applied anything'
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_REDIS_IMAGE="$REDIS7"; expect_ok --target ocp-single)
+grep -A3 '^  - name: docker.io/valkey/valkey$' "$MOCK_STATE/applied-kustomization.yaml" >"$TMP/redis-entry"
+grep -qx '    newName: docker.io/redis' "$TMP/redis-entry" ||
+  fail "SH_REDIS_IMAGE did not rename the Valkey image (the tag must not stay in newName): $(cat "$TMP/redis-entry")"
+grep -qx '    digest: sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499' "$TMP/redis-entry" ||
+  fail 'SH_REDIS_IMAGE did not pin the digest'
+pass 'a namespace running Redis is refused without SH_REDIS_IMAGE, and runs the given image with it'
+
+reset_state
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_REDIS_IMAGE=docker.io/redis:7-alpine; expect_fail --target ocp-single)
+expect_out 'SH_REDIS_IMAGE must be pinned by digest'
+stage_redis 'docker.io/valkey/valkey:9-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b'
+(export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target ocp-single)
+! grep -q '^  - name: docker.io/valkey/valkey$' "$MOCK_STATE/applied-kustomization.yaml" || fail 'a Valkey namespace got an image override'
+rm -f "$MOCK_STATE/moca-single__StatefulSet__redis.json"
+(export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target ocp-single)
+pass 'SH_REDIS_IMAGE must carry a digest; a namespace on Valkey, or with no Redis yet, needs none'
 
 echo "== #440: the bash 3.2 wiring that runs this suite on macOS still exists"
 # Without this, the arrangement is a claim with nothing behind it: a workflow or Makefile edit
