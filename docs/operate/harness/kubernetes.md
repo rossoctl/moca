@@ -757,6 +757,11 @@ kubectl -n <ns> delete statefulset redis && kubectl -n <ns> delete pvc data-redi
 The refusal prints the value to set; when the StatefulSet's image is already digest-pinned, it is
 that image.
 
+A relay running while Redis comes back empty writes the records of the sandboxes attached to it
+again within 30 seconds, so `sh:sandbox:records` fills back up without a restart. A relay image older
+than that refresh (#1105) does not: run `kubectl -n <ns> rollout restart deploy/sandbox-relay` after
+Redis is back.
+
 **`PVC data-redis-0 ... has no StatefulSet redis`.** The StatefulSet was deleted without its claim,
 for example by following only the first half of "start empty" above. The new pod would adopt the
 claim, and nothing records which image wrote it. Set `SH_REDIS_IMAGE` to that image; the refusal
