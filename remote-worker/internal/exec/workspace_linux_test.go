@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -36,26 +37,49 @@ func TestSweepKeepsAnEmptyWorkspaceWithABackgroundChild(t *testing.T) {
 		t.Fatalf("workspace removed under a background child: %v", err)
 	}
 
-	// The child is bash's, not ours, so it cannot be waited for; its pidfd becomes readable
-	// once it has exited, by when it has no cwd (reaped by init, or a zombie).
+	// The child is bash's, not ours, so it cannot be waited for. Its pidfd becomes readable
+	// once it has exited, by when it has no cwd (reaped by init, or a zombie); a host without
+	// pidfd_open (a kernel before 5.3, or a seccomp profile without it) re-reads /proc instead.
 	pidfd, err := unix.PidfdOpen(pid, 0)
-	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
-		t.Skipf("no pidfd_open here (%v): a kernel before 5.3, or a seccomp profile without it", err)
-	}
-	if err != nil {
+	noPidfd := errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM)
+	if err != nil && !noPidfd {
 		t.Fatalf("pidfd_open(%d): %v", pid, err)
 	}
-	defer unix.Close(pidfd)
+	if !noPidfd {
+		defer unix.Close(pidfd)
+	}
 	_ = child.Signal(syscall.SIGKILL)
-	for {
-		if _, err := unix.Poll([]unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}, -1); err != unix.EINTR {
-			if err != nil {
-				t.Fatalf("poll pidfd: %v", err)
+	stop := giveUp(t)
+	reclaimed := func(got []wexec.Reclaimed) bool {
+		return len(got) == 1 && got[0] == (wexec.Reclaimed{Key: "bg", Empty: true})
+	}
+	if noPidfd {
+		for !reclaimed(w.Sweep()) {
+			select {
+			case <-stop:
+				t.Fatalf("Sweep never reclaimed the workspace after its child (pid %d) was killed", pid)
+			case <-time.After(50 * time.Millisecond): // timing: no pidfd, so /proc has no event to wait on
 			}
-			break
+		}
+		return
+	}
+	for exited := false; !exited; {
+		// timing: re-checks the bound; the pidfd's readiness ends the wait
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}, 100)
+		switch {
+		case err == unix.EINTR:
+		case err != nil:
+			t.Fatalf("poll pidfd: %v", err)
+		default:
+			exited = n > 0
+		}
+		select {
+		case <-stop:
+			t.Fatalf("the child (pid %d) did not exit after SIGKILL", pid)
+		default:
 		}
 	}
-	if got := w.Sweep(); len(got) != 1 || got[0] != (wexec.Reclaimed{Key: "bg", Empty: true}) {
+	if got := w.Sweep(); !reclaimed(got) {
 		t.Fatalf("Sweep reclaimed %v after the child exited, want [{bg true}]", got)
 	}
 }

@@ -12,3 +12,8 @@ import (
 func beforeTimeout(t *testing.T) context.Context {
 	return testwait.Context(t)
 }
+
+// giveUp is testwait.BeforeTimeout, for a wait that selects on a channel.
+func giveUp(t *testing.T) <-chan struct{} {
+	return testwait.BeforeTimeout(t)
+}

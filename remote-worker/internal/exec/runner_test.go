@@ -592,7 +592,7 @@ func TestAbortKillsGrandchild(t *testing.T) {
 	// test binary's timeout.
 	select {
 	case <-done:
-	case <-beforeTimeout(t).Done():
+	case <-giveUp(t):
 		t.Fatal("Run did not return after the abort: the drain was not bounded")
 	}
 
