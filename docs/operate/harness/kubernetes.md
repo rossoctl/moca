@@ -739,6 +739,29 @@ PVC with it. The `nonroot-v2` grants are cluster objects:
 The commands here are written for Kind (`--context kind-moca`, as `setup.sh` and `smoke.sh` always
 pin it). On OpenShift, drop `--context kind-moca`.
 
+**`StatefulSet redis ... runs ..., not Valkey`.** The base runs Valkey 9, which cannot read the RDB
+format 12 that Redis 7.4 writes. A namespace installed when the base still ran Redis would
+crash-loop `redis-0`, so `setup.sh` refuses before applying anything. Either keep Redis, by setting
+`SH_REDIS_IMAGE` to the running image pinned by digest on every run, or start Redis empty on
+Valkey. Starting empty loses every session and login:
+
+```bash
+# To keep it: the repository from the StatefulSet, the digest from the pod (imageID is a bare
+# sha256:... on some runtimes), joined as SH_REDIS_IMAGE=<repository>@sha256:<digest>.
+kubectl -n <ns> get statefulset redis -o jsonpath='{.spec.template.spec.containers[0].image}'
+kubectl -n <ns> get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}'
+# Or start empty:
+kubectl -n <ns> delete statefulset redis && kubectl -n <ns> delete pvc data-redis-0
+```
+
+The refusal prints the value to set; when the StatefulSet's image is already digest-pinned, it is
+that image.
+
+**`PVC data-redis-0 ... has no StatefulSet redis`.** The StatefulSet was deleted without its claim,
+for example by following only the first half of "start empty" above. The new pod would adopt the
+claim, and nothing records which image wrote it. Set `SH_REDIS_IMAGE` to that image; the refusal
+names the base's own Valkey, for a claim Valkey wrote. Or delete the claim to start empty.
+
 **Kind on macOS with Podman.** Both workarounds were needed on the Task 16 run (macOS arm64, Podman
 5.7.1 behind the `docker` CLI). Neither is expected on Linux with Docker.
 
@@ -1292,6 +1315,33 @@ Three things this does **not** give you, all dev/test-only by design:
   non-empty. So `push`, `pull` and an Exec disagree about the workspace, and an agent pointed at
   this sandbox sees an empty tree. `login`, `create`, `run`, `ls` and `rm` are unaffected. Only
   reproduced with one worker serving many sandboxes, which is what this component installs.
+
+### 12.7 The file credential store, opt-in (`SH_CREDENTIAL_STORE=file`)
+
+By default the control plane keeps each subject's credentials in a Kubernetes Secret of its own
+(`sh-cred-<hash>`). On a tenant namespace that has costs:
+
+- **A `secrets` ResourceQuota caps the users.** Every subject that has ever stored a credential
+  holds a Secret, and the namespace's other Secrets count too. On a namespace with `secrets: 50`, a
+  50-user test-user run fails at about the 25th user with `503 credential_unavailable` (#854,
+  #1098).
+- **Every read and write forks `kubectl`.** That is about 250 ms on its own and 2–3 s each under 10
+  concurrent requests on the control plane's 0.5-CPU limit.
+
+`SH_CREDENTIAL_STORE=file` keeps each subject's credentials as one file on a 1 GiB RWO PVC
+(`moca-credentials`) instead, under the same envelope encryption (`overlays/ocp-single/file-credentials`).
+The control plane rolls with `Recreate`, since an RWO volume cannot attach to a surge pod. The
+setting is sticky; `SH_CREDENTIAL_STORE=kubernetes` (or empty) switches back. It applies to the
+harness and combined profiles; `--profile sandbox` issues no credentials and has no store, so the
+pair is refused (§12.6).
+
+```bash
+SH_CREDENTIAL_STORE=file ... bash deploy/k8s/setup.sh --target ocp-single
+```
+
+**A switch does not move stored credentials**, and `setup.sh` warns when one happens. Users store
+them again with `mocactl credentials`. The other store is left in place, its Secrets or its PVC,
+so switching back finds what was there.
 
 ## 13. Test users, for unattended multi-user testing (`SH_TEST_USERS`)
 

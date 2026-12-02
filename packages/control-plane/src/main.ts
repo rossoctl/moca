@@ -787,8 +787,10 @@ export type CredentialStoreKind = (typeof CREDENTIAL_STORES)[number];
  *
  *   kubernetes (default) -- per-user Secrets via kubectl (k8s-secret-store.ts). Unchanged, so every
  *                           existing Kubernetes deployment keeps its store without a new setting.
- *   file                 -- one file per subject under SH_CREDENTIAL_DIR (file-store.ts). For a
- *                           single-host trial -- the Docker Compose stack -- on a named volume.
+ *   file                 -- one file per subject under SH_CREDENTIAL_DIR (file-store.ts). The Docker
+ *                           Compose trial, on a named volume, and deploy/k8s --target ocp-single with
+ *                           SH_CREDENTIAL_STORE=file, on an RWO PVC: one writer either way (one
+ *                           replica, rolled with Recreate), which is all file-store.ts supports.
  *   vault                -- HashiCorp Vault KV v2 (vault-store.ts). For a VM deployment with no
  *                           Kubernetes: test, staging, production.
  *

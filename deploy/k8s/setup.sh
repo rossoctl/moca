@@ -60,13 +60,22 @@
 # control plane with the release that brings it);
 # turning it off leaves the Secret, the sandbox-relay-control Service and its two NetworkPolicies,
 # inert, in place; #338),
+# SH_CREDENTIAL_STORE (ocp-single only: kubernetes, the default, keeps one Secret per subject; file
+# keeps each subject's credentials as a file on a PVC, overlays/ocp-single/file-credentials -- no
+# kubectl fork per read and no Secret quota slot per subject (#854, #1098); empty means kubernetes.
+# A switch does not move stored credentials: users store them again, and the other store's Secrets
+# or PVC are left in place, so switching back finds them),
+# SH_REDIS_IMAGE (every target, not sticky: repository[:tag]@sha256:<digest>, the image Redis runs
+# instead of the base's Valkey 9. A namespace whose redis StatefulSet runs another image is refused
+# without it, because Valkey 9 cannot read the RDB format 12 Redis 7.4 writes and redis-0 would
+# crash-loop; set it to the running image, or delete the StatefulSet and its PVC to start empty),
 # SH_SOURCE_ONLY=1 (define the functions and stop, for tests).
 #
 # Idempotent: a re-run converges and never rotates a secret. Inputs are sticky: a re-run keeps every
 # setting, --image, --sandbox-image (ocp), SH_SANDBOX_COUNT, SH_P4_SANDBOX_IDS,
 # SH_SANDBOX_DEFAULT_TIER (not kind), SH_SANDBOX_EGRESS_EXCEPT, SH_MODEL_CATALOG_HOSTS,
 # SH_WORKLOAD_SANDBOXES, SH_WORKLOAD_STORAGE_CLASSES, SH_ASYNC_DRAIN, LEAF_RESULT_TTL_SECONDS,
-# SH_RELAY_RELEASE_CONTROL and, on ocp-single, SH_ROUTE_DOMAIN and
+# SH_RELAY_RELEASE_CONTROL and, on ocp-single, SH_ROUTE_DOMAIN, SH_CREDENTIAL_STORE and
 # --tls-secret it is not given; an
 # explicitly empty variable (SH_ADMIN_SUBJECTS=) clears it. No secret value is ever put on
 # a command line -- values travel through pipes and through the environment of the one jq that
@@ -135,6 +144,12 @@ WORKLOAD_SANDBOXES_GIVEN=''
 # RELEASE_TOKEN_HASH: a digest of moca-relay-release's data, set by ensure_release_secret.
 RELEASE_CONTROL=''
 RELEASE_CONTROL_GIVEN=''
+# SH_CREDENTIAL_STORE (ocp-single): '' (kubernetes) or file. Sticky, resolved in load_setup_inputs;
+# CREDENTIAL_STORE_GIVEN: the variable was set (even to empty).
+CREDENTIAL_STORE=''
+CREDENTIAL_STORE_GIVEN=''
+# SH_REDIS_IMAGE: the image Redis runs instead of the base's Valkey, digest-pinned; '' keeps Valkey.
+REDIS_IMAGE=''
 RELEASE_TOKEN_HASH=''
 # --profile combined (combined control plane spec §3) and --profile sandbox: the two profiles that
 # serve the sandbox service's routes, so `sbx` works against them -- combined serves the harness's
@@ -388,6 +403,18 @@ parse_args() {
   # share it with the supervisor's Secrets: the provisioner's isolation needs the sandbox namespace.
   [[ "$WORKLOAD_SANDBOXES" != 1 || "$TARGET" != ocp-single ]] ||
     die 'SH_WORKLOAD_SANDBOXES=1 needs a separate sandbox namespace: use --target kind, kind-ci or ocp'
+  CREDENTIAL_STORE_GIVEN="${SH_CREDENTIAL_STORE+x}"
+  case "${SH_CREDENTIAL_STORE-}" in
+  '' | kubernetes) CREDENTIAL_STORE='' ;;
+  file) CREDENTIAL_STORE='file' ;;
+  *) die "SH_CREDENTIAL_STORE='$SH_CREDENTIAL_STORE' must be kubernetes or file (or empty: kubernetes)" ;;
+  esac
+  # kind and ocp have the base's dedicated credentials namespace and no Secret quota to run out of.
+  [[ "$CREDENTIAL_STORE" != file || "$TARGET" == ocp-single ]] ||
+    die "SH_CREDENTIAL_STORE=file needs --target ocp-single (got $TARGET)"
+  REDIS_IMAGE="${SH_REDIS_IMAGE-}"
+  [[ -z "$REDIS_IMAGE" || "$REDIS_IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] ||
+    die 'SH_REDIS_IMAGE must be pinned by digest: repository[:tag]@sha256:<64 hex>'
   RELEASE_CONTROL_GIVEN="${SH_RELAY_RELEASE_CONTROL+x}"
   case "${SH_RELAY_RELEASE_CONTROL-}" in
   '' | 1) RELEASE_CONTROL="${SH_RELAY_RELEASE_CONTROL-}" ;;
@@ -753,6 +780,18 @@ load_setup_inputs() {
     die 'moca-setup holds SH_RELAY_RELEASE_CONTROL=1, which --target ocp-single cannot run: re-run with SH_RELAY_RELEASE_CONTROL='
   data="$(jq -nc --argjson d "$data" --arg r "$RELEASE_CONTROL" \
     '($d + {SH_RELAY_RELEASE_CONTROL: $r}) | with_entries(select(.value != ""))')"
+  # The credential store (ocp-single), sticky as the switches above; '' (kubernetes) stores nothing.
+  local was_credential_store
+  was_credential_store="$(cm_value "$json" SH_CREDENTIAL_STORE)"
+  [[ -n "$CREDENTIAL_STORE_GIVEN" ]] || CREDENTIAL_STORE="$was_credential_store"
+  [[ "$CREDENTIAL_STORE" == '' || "$CREDENTIAL_STORE" == file ]] ||
+    die "moca-setup holds SH_CREDENTIAL_STORE='$CREDENTIAL_STORE': re-run with it set to kubernetes or file"
+  [[ "$CREDENTIAL_STORE" != file || "$TARGET" == ocp-single ]] ||
+    die "moca-setup holds SH_CREDENTIAL_STORE=file, which --target $TARGET cannot run: re-run with SH_CREDENTIAL_STORE="
+  [[ "$was_credential_store" == "$CREDENTIAL_STORE" ]] ||
+    log "WARNING: SH_CREDENTIAL_STORE changes to ${CREDENTIAL_STORE:-kubernetes}: credentials stored in the ${was_credential_store:-kubernetes} store are not moved -- users store them again (the old store is left in place, so switching back finds them)"
+  data="$(jq -nc --argjson d "$data" --arg c "$CREDENTIAL_STORE" \
+    '($d + {SH_CREDENTIAL_STORE: $c}) | with_entries(select(.value != ""))')"
   # The extra sandbox egress exceptions apply on every target, Kind too (#446).
   [[ -n "$EGRESS_EXCEPT_GIVEN" ]] || EGRESS_EXCEPT="$(normalize_egress_except "$(cm_value "$json" SH_SANDBOX_EGRESS_EXCEPT)")"
   data="$(jq -nc --argjson d "$data" --arg e "${EGRESS_EXCEPT// /,}" \
@@ -780,6 +819,11 @@ load_setup_inputs() {
     '' | harness | combined | sandbox) ;;
     *) die "moca-setup holds SH_ROUTE_PROFILE='$PROFILE': re-run with --profile harness, combined or sandbox" ;;
     esac
+    # overlays/ocp-single/sandbox deletes the store on purpose (SBX0 §4.1: that profile issues no
+    # credentials), and the file-credentials component would put it back with a PVC and a Recreate
+    # roll it has no use for. Here, after both are resolved, so a stored one of either refuses too.
+    [[ "$CREDENTIAL_STORE" != file || "$PROFILE" != sandbox ]] ||
+      die 'SH_CREDENTIAL_STORE=file does not apply to --profile sandbox: that profile issues no credentials and has no store. Re-run with SH_CREDENTIAL_STORE=, or with --profile harness or combined'
     # A profile SWITCH is the one case the pool count's default (above) cannot see: that default
     # decides a first install only, because a stored value wins -- so a stack installed as combined
     # re-runs as sandbox keeping its stored 2, two pool pods Ready and answering a supervisor this
@@ -1963,7 +2007,10 @@ grant_scc() {
 image_entry() {
   local from="$1" ref="$2" name tag=''
   if [[ "$ref" == *@* ]]; then
-    printf '  - name: %s\n    newName: %s\n    digest: %s\n' "$from" "${ref%@*}" "${ref#*@}"
+    # repo:tag@sha256:... -- the digest pins the image; a tag left in newName renders an invalid ref.
+    name="${ref%@*}"
+    [[ "${name##*/}" != *:* ]] || name="${name%:*}"
+    printf '  - name: %s\n    newName: %s\n    digest: %s\n' "$from" "$name" "${ref#*@}"
     return 0
   fi
   name="$ref"
@@ -2011,6 +2058,8 @@ write_overlay() {
     [[ "$WORKLOAD_SANDBOXES" != 1 || "$TARGET" != ocp ]] || components+=(../../overlays/ocp/workload-sandboxes)
     # The relay's control listener (#338), only with SH_RELAY_RELEASE_CONTROL=1.
     [[ "$RELEASE_CONTROL" != 1 ]] || components+=(../../base/relay-release-control)
+    # The file credential store (SH_CREDENTIAL_STORE=file), ocp-single only.
+    [[ "$CREDENTIAL_STORE" != file ]] || components+=(../../overlays/ocp-single/file-credentials)
     if [[ ${#components[@]} -gt 0 ]]; then
       printf 'components:\n'
       printf '  - %s\n' "${components[@]}"
@@ -2123,10 +2172,12 @@ write_overlay() {
       printf '  - target: { kind: Route, name: moca-control-plane }\n    patch: |-\n      - { op: replace, path: /spec/host, value: %s }\n' "$CP_HOST"
       [[ -z "$P4_IDS" ]] ||
         printf '  - target: { kind: Route, name: moca-relay }\n    patch: |-\n      - { op: replace, path: /spec/host, value: %s }\n' "$RELAY_HOST"
-      if [[ -n "$IMAGE$SANDBOX_IMAGE" ]]; then
+      if [[ -n "$IMAGE$SANDBOX_IMAGE$REDIS_IMAGE" ]]; then
         printf 'images:\n'
         [[ -z "$IMAGE" ]] || image_entry ghcr.io/rossoctl/moca "$IMAGE"
         [[ -z "$SANDBOX_IMAGE" ]] || image_entry ghcr.io/rossoctl/moca-remote-worker "$SANDBOX_IMAGE"
+        # The base names Valkey; an override renames that image, so the StatefulSet is untouched.
+        [[ -z "$REDIS_IMAGE" ]] || image_entry docker.io/valkey/valkey "$REDIS_IMAGE"
       fi
     fi
     if [[ "$TARGET" == ocp-single ]]; then
@@ -2185,19 +2236,24 @@ write_overlay() {
       # overlay builds against the moca-single placeholder, so with the default the env-string
       # patches above are skipped (the overlay already carries the right strings).
       printf 'namespace: %s\n' "$NS"
-      if [[ -n "$IMAGE$SANDBOX_IMAGE" ]]; then
+      if [[ -n "$IMAGE$SANDBOX_IMAGE$REDIS_IMAGE" ]]; then
         printf 'images:\n'
         [[ -z "$IMAGE" ]] || image_entry ghcr.io/rossoctl/moca "$IMAGE"
         [[ -z "$SANDBOX_IMAGE" ]] || image_entry ghcr.io/rossoctl/moca-remote-worker "$SANDBOX_IMAGE"
+        # The base names Valkey; an override renames that image, so the StatefulSet is untouched.
+        [[ -z "$REDIS_IMAGE" ]] || image_entry docker.io/valkey/valkey "$REDIS_IMAGE"
       fi
     fi
     # The component's images are the base's (ghcr.io/rossoctl/...:latest); on kind they become the
     # loaded dev.local tags here, as overlays/kind does for the base. ocp's images: above already
     # covers them.
-    if is_kind && [[ "$WORKLOAD_SANDBOXES" == 1 ]]; then
+    if is_kind && [[ "$WORKLOAD_SANDBOXES" == 1 || -n "$REDIS_IMAGE" ]]; then
       printf 'images:\n'
-      image_entry ghcr.io/rossoctl/moca "$LOCAL_HARNESS"
-      image_entry ghcr.io/rossoctl/moca-remote-worker "$LOCAL_SANDBOX"
+      if [[ "$WORKLOAD_SANDBOXES" == 1 ]]; then
+        image_entry ghcr.io/rossoctl/moca "$LOCAL_HARNESS"
+        image_entry ghcr.io/rossoctl/moca-remote-worker "$LOCAL_SANDBOX"
+      fi
+      [[ -z "$REDIS_IMAGE" ]] || image_entry docker.io/valkey/valkey "$REDIS_IMAGE"
     fi
   } >"$GEN_DIR/kustomization.yaml"
 }
@@ -2353,6 +2409,48 @@ EOF
   fi
 }
 
+# The base's Valkey reference, repository:tag@digest, as base/kustomization.yaml pins it.
+valkey_base_ref() {
+  awk '/name: docker.io\/valkey\/valkey/ { v = 1; next }
+    v && /newTag:/ { tag = $2 } v && /digest:/ { dig = $2; v = 0 }
+    END { if (tag != "" && dig != "") print "docker.io/valkey/valkey:" tag "@" dig }' "$K8S_DIR/base/kustomization.yaml"
+}
+
+# Without SH_REDIS_IMAGE the base runs Valkey 9, which cannot read RDB format 12 (what Redis 7.4
+# writes): a namespace whose redis StatefulSet runs another image would crash-loop redis-0 once
+# switched, and the run would time out in wait_ready with the stack down (#811's deploy/k8s twin).
+# So that is refused, before anything is applied; a fresh namespace (no StatefulSet) and one
+# already on Valkey pass. Mirrors deploy/sbx/setup.sh's check_redis_image.
+check_redis_image() {
+  [[ -z "$REDIS_IMAGE" ]] || return 0
+  local json image repo claim
+  # Captured first (errexit): a failing get must not read as "no StatefulSet".
+  json="$(kc get statefulset redis -n "$NS" --ignore-not-found -o json)"
+  if [[ -z "$json" ]]; then
+    # No StatefulSet is a fresh namespace only if its claim is gone too. One left behind (the
+    # StatefulSet deleted without it, as half of the "start empty" advice below, or an uninstall
+    # that kept the PVC) is adopted by the new pod, and nothing here can tell its data's format.
+    claim="$(kc get pvc data-redis-0 -n "$NS" --ignore-not-found -o name)"
+    [[ -n "$claim" ]] || return 0
+    die "PVC data-redis-0 in $NS has no StatefulSet redis, so the image that wrote its data is unknown, and the new Valkey 9 pod would adopt it: data from Redis 7.4 (RDB format 12) crash-loops redis-0. Either set SH_REDIS_IMAGE to the image that wrote it, digest-pinned, on every run (if it was this script's own Valkey, $(valkey_base_ref)), or start Redis empty: kubectl -n $NS delete pvc data-redis-0 (every session and login is lost)"
+  fi
+  image="$(jq -r '(.spec.template.spec.containers // []) | (map(select(.name == "redis")) + .)[0].image // empty' <<<"$json")"
+  [[ -n "$image" ]] || die "could not read the image of StatefulSet redis in $NS"
+  repo="${image%%@*}"
+  [[ "${repo##*/}" != *:* ]] || repo="${repo%:*}"
+  # Valkey by its last two path segments, not a substring: .../valkey/valkey on any registry, or
+  # Docker Hub's library image (valkey). A look-alike such as notvalkey/valkey is not Valkey.
+  local owner="${repo%/*}"
+  owner="${owner##*/}"
+  [[ "${repo##*/}" != valkey || "$owner" != valkey ]] || return 0
+  # The image to keep, ready to paste when it is already digest-pinned; otherwise assembled from the
+  # repository and the pod's digest (imageID is a bare sha256:... on some runtimes).
+  local keep="SH_REDIS_IMAGE=$image"
+  [[ "$image" == *@sha256:* ]] ||
+    keep="SH_REDIS_IMAGE=$repo@sha256:<digest> (the digest: kubectl -n $NS get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}', its sha256: part)"
+  die "StatefulSet redis in $NS runs $image, not Valkey, and Valkey 9 (the default without SH_REDIS_IMAGE) cannot read the RDB format 12 Redis 7.4 writes: redis-0 would crash-loop. Either keep it, digest-pinned, on every run: $keep; or start Redis empty on Valkey: kubectl -n $NS delete statefulset redis && kubectl -n $NS delete pvc data-redis-0 (every session and login is lost)"
+}
+
 main() {
   parse_args "$@"
   resolve_namespaces
@@ -2360,6 +2458,7 @@ main() {
   ensure_images
   ensure_namespaces
   load_setup_inputs
+  check_redis_image
   ensure_secrets
   [[ "$TARGET" != ocp ]] || route_hosts
   ensure_tls
