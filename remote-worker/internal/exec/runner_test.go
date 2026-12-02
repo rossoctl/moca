@@ -378,6 +378,7 @@ func TestRunReturnsWhenPipeHolderEscapesGroup(t *testing.T) {
 	if err == nil {
 		t.Log("Run returned nil; the point of this test is that it RETURNS")
 	}
+	// timing: a real child; under the 30 s drainCeiling, so the quiet grace ended the drain
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Fatalf("Run took %v: the drain was not bounded", elapsed)
 	}
@@ -422,6 +423,7 @@ for i in range(10):
     time.sleep(0.4)
 `
 	var r recorder
+	// timing: a real child's 0.4 s ticks against the real 2 s drainGrace
 	_, _ = wexec.BashRunner{}.Run(context.Background(), wexec.Spec{
 		ReqID:     40,
 		Command:   py + " -c '" + script + "' & exit 0",
@@ -461,7 +463,7 @@ func TestNonStreamingSmallOutputIsOneChunkPerStream(t *testing.T) {
 // fires mid-drain. The exit code must win over the expired context.
 func TestSlowSinkDoesNotTurnSuccessIntoTimeout(t *testing.T) {
 	slow := sinkFunc(func(pb.Stream, []byte) error {
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(1500 * time.Millisecond) // timing: outlasts the real 1 s timeout_s, so it fires mid-drain
 		return nil
 	})
 	code, err := wexec.BashRunner{}.Run(context.Background(), wexec.Spec{
@@ -486,10 +488,8 @@ func TestStdinRoundTripsThroughBase64(t *testing.T) {
 
 	// Bound the run. If stdin is ever written-but-not-closed, `base64 -d` never
 	// sees EOF — the exact regression this test exists to catch — and without a
-	// deadline that hangs the whole test binary until `go test`'s 10-minute
-	// timeout instead of failing here in seconds.
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	// bound that hangs until `go test`'s timeout instead of failing here by name.
+	ctx := beforeTimeout(t)
 
 	var r recorder
 	code, err := wexec.BashRunner{}.Run(ctx, wexec.Spec{
@@ -516,37 +516,16 @@ func TestStdinRoundTripsThroughBase64(t *testing.T) {
 // A command that reads stdin but is given none must still terminate, or every
 // such exec hangs until the harness deadline.
 func TestNoStdinStillTerminates(t *testing.T) {
-	// Two deliberate choices. The context bounds Run so a regression cannot leak
-	// this goroutine (or its `cat` child) past the test. And the result comes back
-	// over a buffered channel rather than via t.Errorf from inside the goroutine:
-	// calling t after the test has completed panics the entire test binary, which
-	// destroys every other result in the run.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	type result struct {
-		code int32
-		err  error
+	// Bounded, so a regression cannot leak the `cat` child past the test.
+	var r recorder
+	_, err := wexec.BashRunner{}.Run(beforeTimeout(t), wexec.Spec{
+		ReqID: 11, Command: "cat", Streaming: true,
+	}, &r)
+	if errors.Is(err, wexec.ErrTimeout) || errors.Is(err, wexec.ErrAborted) {
+		t.Fatalf("`cat` with no stdin did not terminate on its own (%v): stdin was not closed", err)
 	}
-	done := make(chan result, 1) // buffered: the goroutine never blocks on send
-	go func() {
-		var r recorder
-		code, err := wexec.BashRunner{}.Run(ctx, wexec.Spec{
-			ReqID: 11, Command: "cat", Streaming: true,
-		}, &r)
-		done <- result{code: code, err: err}
-	}()
-
-	select {
-	case got := <-done:
-		if errors.Is(got.err, wexec.ErrTimeout) || errors.Is(got.err, wexec.ErrAborted) {
-			t.Fatalf("`cat` with no stdin did not terminate on its own (%v): stdin was not closed", got.err)
-		}
-		if got.err != nil {
-			t.Fatalf("Run: %v", got.err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("`cat` with no stdin did not terminate within 5s: stdin was not closed")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
 	}
 }
 
@@ -569,6 +548,7 @@ func TestTimeoutKillsChild(t *testing.T) {
 	if code != -1 {
 		t.Errorf("code = %d, want -1", code)
 	}
+	// timing: a real child; well under its own 30 s, so the 1 s timeout_s killed it
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("took %v, want ~1s: the child was not killed at timeout_s", elapsed)
 	}
@@ -576,11 +556,12 @@ func TestTimeoutKillsChild(t *testing.T) {
 
 func TestAbortViaContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	var r recorder
-	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	// Cancelled once the command is running, which its first output says: printed after
+	// sleep starts, so the abort finds the whole group rather than racing bash's fork.
+	started := sinkFunc(func(pb.Stream, []byte) error { cancel(); return nil })
 	_, err := wexec.BashRunner{}.Run(ctx, wexec.Spec{
-		ReqID: 21, Command: "sleep 30", Streaming: true,
-	}, &r)
+		ReqID: 21, Command: "sleep 30 & echo started; wait", Streaming: true,
+	}, started)
 	if !errors.Is(err, wexec.ErrAborted) {
 		t.Fatalf("err = %v, want ErrAborted", err)
 	}
@@ -593,32 +574,31 @@ func TestAbortKillsGrandchild(t *testing.T) {
 	dir := t.TempDir()
 	sentinel := dir + "/ticks"
 	ctx, cancel := context.WithCancel(context.Background())
-	var r recorder
+	// Aborted once the subshell has ticked, which it says on stdout.
+	ticking := sinkFunc(func(pb.Stream, []byte) error { cancel(); return nil })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_, _ = (wexec.BashRunner{}).Run(ctx, wexec.Spec{
 			ReqID: 22,
 			// The subshell outlives `bash -c` unless the whole group is killed.
-			Command:   "( while true; do echo tick >> " + sentinel + "; sleep 0.05; done ) & sleep 30",
+			Command: "( echo tick >> " + sentinel + "; echo ticking; " +
+				"while true; do echo tick >> " + sentinel + "; sleep 0.05; done ) & sleep 30",
 			Streaming: true,
-		}, &r)
+		}, ticking)
 	}()
 
-	// Let it tick, then abort.
-	time.Sleep(500 * time.Millisecond)
-	cancel()
-	// Bounded: if Run ever wedges, fail with a clear message rather than hanging
-	// the test binary until go test's global timeout.
+	// Bounded: if Run ever wedges, fail with a clear message rather than the
+	// test binary's timeout.
 	select {
 	case <-done:
-	case <-time.After(15 * time.Second):
-		t.Fatal("Run did not return within 15s of the abort: the drain was not bounded")
+	case <-giveUp(t):
+		t.Fatal("Run did not return after the abort: the drain was not bounded")
 	}
 
 	// Give any survivor a generous window to keep writing.
 	first := lineCount(t, sentinel)
-	time.Sleep(1 * time.Second)
+	time.Sleep(1 * time.Second) // timing: no growth can only be shown over a window, 20 of the subshell's ticks
 	second := lineCount(t, sentinel)
 	if second != first {
 		t.Fatalf("sentinel grew from %d to %d lines after abort: grandchild survived (Setpgid missing?)", first, second)

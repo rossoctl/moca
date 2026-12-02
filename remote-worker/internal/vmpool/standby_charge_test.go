@@ -210,6 +210,8 @@ func TestEvictionShedsAsMuchDirtyChargeAsAdmissionNeeds(t *testing.T) {
 	case <-entered: // run-z's own Run started: the admission went through
 	case err := <-done:
 		t.Fatalf("new run against a standby-heavy host: %v — eviction must shed enough dirty charge to fund it", err)
+	case <-beforeTimeout(t):
+		t.Fatal("run-z neither reached Run nor returned — admission stuck")
 	}
 	if evicted := p.Stats().BudgetEvictions - before; evicted != 8 {
 		t.Fatalf("BudgetEvictions delta = %d, want 8 — funding one full-price admission from floor-charged standbys takes all of them",
@@ -349,6 +351,8 @@ func TestSequentialWarmAcquiresOnOneRunShedIdleStandbys(t *testing.T) {
 	case <-entered: // the second warm acquire reached Run: the promotion was funded
 	case err := <-done:
 		t.Fatalf("second warm acquire on run-z: %v — the promotion must be funded from other runs' standbys", err)
+	case <-beforeTimeout(t):
+		t.Fatal("second warm acquire neither reached Run nor returned — promotion stuck")
 	}
 	// 2816 - 32 + 288 = 3072 > 2880, short 192 MiB = six floor-charged standbys.
 	if evicted := p.Stats().BudgetEvictions - before; evicted != 6 {
@@ -400,9 +404,21 @@ func TestPromotionEvictionSparesThePromotingRun(t *testing.T) {
 	before := p.Stats().BudgetEvictions
 	runYDestroyed := lc.destroyedFor("run-y") // its priming Exec's destroy, +0 expected
 	// Under the exclusion this Exec is refused before Run and returns at once. A
-	// regression that admitted it parks it in hold's gate until release, which hangs
-	// the test.
-	_, err := p.Exec(context.Background(), "run-y", Exec{Command: "true"}, &capturingSink{})
+	// regression that admitted it reaches Run, parked in hold's gate until release:
+	// its entry is what reports it.
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Exec(context.Background(), "run-y", Exec{Command: "true"}, &capturingSink{})
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-entered:
+		t.Fatal("run-y's warm acquire was admitted instead of refused — it is now parked in hold's gate, which is exactly what spending the promoting run's own standbys would buy")
+	case <-beforeTimeout(t):
+		t.Fatal("run-y's warm acquire neither reached Run nor returned — admission stuck")
+	}
 	if ReasonOf(err) != RefuseMemoryBudget {
 		t.Fatalf("warm acquire fundable only by the promoting run's own standbys: err = %v, want a %s refusal — those standbys are excluded from the victim set",
 			err, RefuseMemoryBudget)

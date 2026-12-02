@@ -218,6 +218,14 @@ func attachOnce(
 // The provisioner re-mints with half the token's lifetime left, so this needs no precision.
 const rotationPoll = 10 * time.Second
 
+// pollEvery is rotateWhenIdle's newTicks for a ticker of period d.
+func pollEvery(d time.Duration) func() (<-chan time.Time, func()) {
+	return func() (<-chan time.Time, func()) {
+		t := time.NewTicker(d)
+		return t.C, t.Stop
+	}
+}
+
 // rotateWhenIdle wraps attach so that, once the token file holds a different token from the one a
 // stream attached with, the stream is ended at the first moment no Exec is in flight (workload
 // sandboxes spec §3.1). The loop then re-dials with the new token, well before the relay's hard
@@ -225,12 +233,13 @@ const rotationPoll = 10 * time.Second
 // on it too.
 //
 // The cancel is on the stream's OWN context, which is what tears a stream down (Serve's
-// precondition); attachOnce's ctx is its parent, so SIGTERM still reaches it.
+// precondition); attachOnce's ctx is its parent, so SIGTERM still reaches it. newTicks gives
+// each stream its polls and their stop (pollEvery in production).
 func rotateWhenIdle(
 	attach func(context.Context) (pb.SandboxWorker_AttachClient, error),
 	token func() (string, error),
 	idle func() bool,
-	every time.Duration,
+	newTicks func() (<-chan time.Time, func()),
 ) func(context.Context) (pb.SandboxWorker_AttachClient, error) {
 	return func(ctx context.Context) (pb.SandboxWorker_AttachClient, error) {
 		var bearer string
@@ -247,14 +256,14 @@ func rotateWhenIdle(
 		}
 		go func() {
 			defer cancel()
-			t := time.NewTicker(every)
-			defer t.Stop()
+			ticks, stop := newTicks()
+			defer stop()
 			rotated := false
 			for {
 				select {
 				case <-st.Context().Done():
 					return
-				case <-t.C:
+				case <-ticks:
 				}
 				if !rotated {
 					next, err := token()
@@ -355,7 +364,7 @@ func main() {
 	attach := func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) }
 	// Only a token file rotates; SANDBOX_TOKEN is read once.
 	if os.Getenv("SANDBOX_TOKEN_FILE") != "" {
-		attach = rotateWhenIdle(attach, token, sess.Idle, rotationPoll)
+		attach = rotateWhenIdle(attach, token, sess.Idle, pollEvery(rotationPoll))
 	}
 
 	backoff := backoffMin
