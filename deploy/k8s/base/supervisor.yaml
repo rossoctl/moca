@@ -71,6 +71,10 @@ spec:
             - { name: SH_TURN_DETACH, value: '1' }
             - { name: SH_TURN_DETACHED_MAX_S, value: '1800' }
             - { name: SH_TURN_LOG_TTL_S, value: '86400' }
+            # Each attach holds a Redis connection, so they are capped per worker and per session
+            # (#478). Raise the per-worker cap with Redis maxclients, not on its own.
+            - { name: SH_TURN_ATTACH_MAX, value: '32' }
+            - { name: SH_TURN_ATTACH_MAX_PER_SESSION, value: '4' }
             - { name: SH_RELAY_ADDR, value: 'sandbox-relay-exec.moca.svc:9444' }
             - name: REDIS_URL
               valueFrom: { secretKeyRef: { name: moca-redis, key: REDIS_URL } }

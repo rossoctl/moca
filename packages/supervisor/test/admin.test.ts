@@ -15,16 +15,18 @@ describe('metricsBody', () => {
     // A 0 here would read as "no lag" and would exonerate the tier that actually saturated.
     expect(body.workers.map((w) => w.loop_lag_p99_ms)).toEqual(['NaN', 'NaN']);
     expect(body.workers.map((w) => w.rss_bytes)).toEqual(['NaN', 'NaN']);
+    expect(body.workers.map((w) => w.attach_readers)).toEqual(['NaN', 'NaN']);
     expect(body.lease_saturation).toBe('NaN');
     expect(body.file_op_p95_ms).toBe('NaN');
   });
 
   it('carries a stats message through to the wire names plan 2 parses', () => {
     const h = ready();
-    h.forked[0]!.stats({ loopLagP99Ms: 4.25, rssBytes: 120_000_000 });
+    h.forked[0]!.stats({ loopLagP99Ms: 4.25, rssBytes: 120_000_000, attachReaders: 3 });
     const body = metricsBody(h.pool, {});
     expect(body.workers[0]!.loop_lag_p99_ms).toBe(4.25);
     expect(body.workers[0]!.rss_bytes).toBe(120_000_000);
+    expect(body.workers[0]!.attach_readers).toBe(3);
     // The worker that said nothing still says nothing. Filling it in from a sibling would
     // average away the very asymmetry that identifies which worker saturated.
     expect(body.workers[1]!.loop_lag_p99_ms).toBe('NaN');
