@@ -2,8 +2,11 @@ import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { statusFor } from '../src/errors.js';
 import { HANDLERS } from '../src/handlers.js';
 import { ProvenanceStore, recordDigest, verifyExport } from '../src/provenance.js';
+import { FilePolicyStore } from '../src/template-policy-store.js';
+import { DEFAULT_POLICY, policyProblems } from '../src/template-policy.js';
 import { isLive } from '../src/sandbox-store.js';
 import { publicKeyFromBase64 } from '../src/token.js';
 import { verifySandboxToken, verifySetModeToken } from '../src/sandbox-token.js';
@@ -1181,5 +1184,66 @@ describe('every link of a sandbox is a record digest (template lifecycle §7.1)'
     expect(
       (await provenance.chain('template/default')).map((r) => [r.body.sandboxId, r.body.state]),
     ).toEqual([[id, 'created']]);
+  });
+});
+
+// #1066 step 4: the flag an operator sets to drain to 0 live sandboxes and restart without a create
+// landing just after the count. Stored in the policy, so setting it is an admin write with a
+// `policy` record, like a quota.
+describe('maintenance refuses new sandboxes, and nothing else', () => {
+  const withPolicy = (): TestDeps => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-sbx-maint-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    return sbxDeps({ provenance, policy: new FilePolicyStore({ dir, provenance }) });
+  };
+  const setFlag = (d: TestDeps, on: boolean) =>
+    d.policy!.update((cur) => ({ ...cur, maintenance: on }), admin.sub);
+
+  it('refuses a create with 503 maintenance and a Retry-After, storing nothing', async () => {
+    const d = withPolicy();
+    await setFlag(d, true);
+    const e = (await create(d).catch((x: unknown) => x)) as {
+      code: string;
+      retryAfterS?: number;
+    };
+    expect(e.code).toBe('maintenance');
+    expect(statusFor('maintenance')).toBe(503);
+    expect(e.retryAfterS).toBe(30);
+    expect(await d.sandboxes!.listByOwner(alice.sub, NOW)).toEqual([]);
+  });
+
+  it('lets Execs, deletes and reads go on: a sandbox created before it keeps working', async () => {
+    const d = withPolicy();
+    const { id } = await create(d);
+    await setFlag(d, true);
+    // The token an Exec presents is still minted: maintenance never touches a live sandbox.
+    expect((await HANDLERS.mintSandboxToken!(on(alice, id), d)).status).toBe(200);
+    expect((await HANDLERS.getSandbox!(on(alice, id), d)).status).toBe(200);
+    expect((await HANDLERS.listSandboxes!(ctx({ principal: alice }), d)).status).toBe(200);
+    expect((await HANDLERS.deleteSandbox!(on(alice, id), d)).status).toBe(200);
+    expect(isLive((await d.sandboxes!.get(id as string, NOW))!, NOW)).toBe(false);
+  });
+
+  it('is off until an admin sets it, and creates again once it is cleared', async () => {
+    const d = withPolicy();
+    expect((await d.policy!.current()).policy.maintenance).toBeUndefined();
+    const first = await create(d);
+    await setFlag(d, true);
+    await setFlag(d, false);
+    const again = await create(d, alice, { template: 'node22' });
+    expect([first.id, again.id].every((x) => typeof x === 'string')).toBe(true);
+  });
+
+  it('a deployment that stores no policy is never in maintenance', async () => {
+    const d = sbxDeps();
+    expect(d.policy).toBeUndefined();
+    expect(typeof (await create(d)).id).toBe('string');
+  });
+
+  it('is true or false in the policy, and nothing else', () => {
+    expect(policyProblems({ ...DEFAULT_POLICY, maintenance: true })).toEqual([]);
+    expect(policyProblems({ ...DEFAULT_POLICY, maintenance: 'on' })).toContain(
+      'maintenance must be true or false',
+    );
   });
 });

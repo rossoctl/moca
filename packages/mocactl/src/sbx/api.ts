@@ -318,6 +318,8 @@ export interface SbxPolicyView {
     quota: SbxQuota;
     /** The per-subject overrides (a quota write reads them, §5.2). */
     quotaBySubject?: Record<string, SbxQuota>;
+    /** Maintenance: new sandboxes and activations are refused (503 `maintenance`). */
+    maintenance?: boolean;
   };
   digest: string;
   record: string;

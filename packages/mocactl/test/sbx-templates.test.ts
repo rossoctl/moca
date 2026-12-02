@@ -1100,6 +1100,13 @@ describe('sbx quota, policy', () => {
     expect(w2.out()).toContain(
       'trusted gate records 0; quota templates 100, builds queued 10, active 8, owned 200\n',
     );
+    // #1066: the maintenance line only while it is set, so a create's 503 has a name here.
+    expect(w.out()).not.toContain('maintenance');
+    const w3 = world({
+      'GET /v1/policy': () => ({ status: 200, body: policyView({ maintenance: true }) }),
+    });
+    expect(await w3.run(['policy'])).toBe(0);
+    expect(w3.out()).toContain('maintenance ON: new sandboxes and activations are refused');
     expect(w.out()).toContain(`policy sha256:${'d'.repeat(64)} (record sha256:${'e'.repeat(64)})`);
     expect(await w.run(['policy', '--json'])).toBe(0);
     expect(JSON.parse(w.out()).digest).toBe(`sha256:${'d'.repeat(64)}`);

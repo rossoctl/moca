@@ -85,6 +85,9 @@ const EXPECTED: Record<CpErrorCode, number> = {
   device_code_expired: 410,
   // 502: GitHub refused the control plane's own OAuth-app configuration; no caller input fixes it.
   identity_provider_misconfigured: 502,
+  // 503 with a Retry-After: the deployment is in maintenance, so a new sandbox and a new activation
+  // are refused while an operator drains to 0 and restarts (#1066); a retry is the only move.
+  maintenance: 503,
   redis_unavailable: 503,
   internal_error: 500,
 };

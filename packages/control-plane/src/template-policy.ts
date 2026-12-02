@@ -80,6 +80,14 @@ export interface Policy {
    * subject not listed has the default. Kept in the policy, so every change is a `policy` record.
    */
   quotaBySubject?: Record<string, Quota>;
+  /**
+   * Maintenance (#1066): while true, a new sandbox and a new activation lease are refused `503
+   * maintenance` with a Retry-After, so an operator drains to 0 live sandboxes and restarts
+   * without a create landing just after the count. Execs, deletes, releases and reads go on, so
+   * nothing already running is disturbed. Absent: false. Kept in the policy, so turning it on and
+   * off is an admin write with a `policy` record naming who, like every other policy change.
+   */
+  maintenance?: boolean;
 }
 
 /**
@@ -782,6 +790,9 @@ export function policyProblems(p: unknown): string[] {
           );
       }
   }
+  const maint = (o as { maintenance?: unknown }).maintenance;
+  if (maint !== undefined && typeof maint !== 'boolean')
+    out.push('maintenance must be true or false');
   return out;
 }
 

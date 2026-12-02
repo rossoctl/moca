@@ -107,6 +107,31 @@ running, and reattach when the relay comes back; Execs running through the old r
 setting (templates, subjects, quotas, lifetimes) rolls the control plane alone, and running Execs
 carry on.
 
+**Maintenance: stopping new work before a restart.** The policy's `maintenance` closes the window
+between reading 0 live sandboxes and restarting, in which a create lands. While it is set, a
+`POST /v1/sandboxes` and an activation (the activate route, and the lease a sandbox or session
+create takes on first use) are refused `503 maintenance` with `Retry-After: 30`; Execs, deletes,
+lease releases and every read go on, so nothing already running is disturbed. It is a policy
+change like any other: admin-only, recorded, and set with the compare-and-set `PUT /v1/policy`
+of [§5](#5-adding-updating-and-removing-a-template):
+
+```bash
+# On: $CP and $HDR as in §5. Clearing it is the same with `maintenance: false`.
+curl -fsS -H @"$HDR" "$CP/v1/policy" > policy.json
+jq '.policy + {maintenance: true}' policy.json > new-policy.json
+curl -sS -o put.json -w '%{http_code}\n' -X PUT -H @"$HDR" -H 'Content-Type: application/json' \
+  --data @new-policy.json "$CP/v1/policy?expect=$(jq -r .digest policy.json)"
+# Then drain: 0 live sandboxes, and the restart cannot race a create.
+curl -fsS -H @"$HDR" "$CP/v1/sandboxes?all=1" | jq '[.sandboxes[] | select(.state == "ready")] | length'
+```
+
+`mocactl sbx policy` prints `maintenance ON` while it is set — read it back there after turning it
+on, and again after clearing it, because nothing else expires the flag: a control-plane restart
+keeps it (it is stored with the policy), and a deployment with no policy store
+(`SH_PROVENANCE_DIR` unset, so no templates are stored) cannot hold it and is never in maintenance.
+It does not stop a template build: a build runs on its host, which a control-plane or relay restart
+does not touch.
+
 **The release listener's optional source.** From the release that adds `SBX_RELEASE_CONTROL`, the
 control plane's credentials volume names `moca-relay-release` as an optional source (mounted only
 when the Secret exists), with the switch on or off. The first `setup.sh` run of that release
@@ -385,6 +410,8 @@ record). What an operator sets there:
   the repository allowlist, take `docker.io` out of `allowedRegistries` first:** an older image
   ignores `allowedRepositories`, so it would admit every Docker Hub repository.
 - **Quotas:** `quota`, and `quotaBySubject` for an override.
+- **Maintenance:** `maintenance`, which refuses new sandboxes and activations
+  ([§2](#2-upgrading)).
 - **What clients see of it:** `mocactl sbx policy`, `mocactl sbx quota` and `mocactl sbx hosts`;
   they create, follow and activate their templates with `mocactl sbx templates`
   ([Make your own templates](../../sandbox/how-to/templates.md)).
