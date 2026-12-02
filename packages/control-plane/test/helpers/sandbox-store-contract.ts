@@ -411,5 +411,55 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       });
       await done();
     });
+    it('claims, replays, conflicts, and releases Idempotency-Keys per owner (#1094)', async () => {
+      const { store, done } = await make();
+      const fp1 = 'fp-payload-1';
+      const fp2 = 'fp-payload-2';
+
+      // Fresh claim succeeds as pending -> concurrent duplicate sees in_flight.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0, 3600)).toEqual({
+        outcome: 'in_flight',
+      });
+      // Different payload while in flight -> conflict.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0, 3600)).toEqual({
+        outcome: 'conflict',
+      });
+      // Scoped per owner: another subject with the same key claims independently.
+      expect(await store.claimIdempotency('github:2', 'req-1', fp2, T0, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+
+      // Completing transitions to replay with the stored sandbox id.
+      await store.completeIdempotency('github:1', 'req-1', fp1, 'sbx-created-1', T0, 3600);
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0 + 10, 3600)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-created-1',
+      });
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0 + 10, 3600)).toEqual({
+        outcome: 'conflict',
+      });
+
+      // Releasing a pending claim lets a subsequent retry re-claim cleanly; releasing a completed
+      // claim is a no-op.
+      await store.releaseIdempotency('github:1', 'req-1', fp1);
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0 + 10, 3600)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-created-1',
+      });
+
+      await store.releaseIdempotency('github:2', 'req-1', fp2);
+      expect(await store.claimIdempotency('github:2', 'req-1', fp2, T0 + 10, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+
+      // Once TTL elapses, the key can be claimed anew even with a new payload.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0 + 3601, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+      await done();
+    });
   });
 }

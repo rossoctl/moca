@@ -1278,3 +1278,173 @@ describe('maintenance refuses new sandboxes, and nothing else', () => {
     );
   });
 });
+
+describe('POST /v1/sandboxes Idempotency-Key (#1094)', () => {
+  it('replays a completed create with Idempotency-Replayed: true without creating a duplicate', async () => {
+    const d = sbxDeps({
+      config: { sandbox: { ...makeDeps().config.sandbox!, maxPerSubject: 1 } },
+    });
+    const first = await HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'create-web-001',
+        body: { template: 'default', name: 'web', labels: { b: '2', a: '1' } },
+      }),
+      d,
+    );
+    expect(first.status).toBe(201);
+    expect(first.headers).toBeUndefined();
+    const firstBody = first.body as Record<string, unknown>;
+
+    // Key-order differences in labels produce the same canonical fingerprint and replay cleanly,
+    // even when maxPerSubject is 1 (no second sandbox is created).
+    const replay = await HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'create-web-001',
+        body: { template: 'default', name: 'web', labels: { a: '1', b: '2' } },
+      }),
+      d,
+    );
+    expect(replay.status).toBe(201);
+    expect(replay.headers).toEqual({ 'Idempotency-Replayed': 'true' });
+    expect(replay.body).toEqual(firstBody);
+    expect(await d.sandboxes!.listByOwner(alice.sub, NOW)).toHaveLength(1);
+  });
+
+  it('scopes Idempotency-Key per owner and refuses payload mismatches with 409 idempotency_conflict', async () => {
+    const d = sbxDeps();
+    const rAlice = await HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'shared-client-key',
+        body: { template: 'default', name: 'alpha' },
+      }),
+      d,
+    );
+    expect(rAlice.status).toBe(201);
+
+    // Same key with a different template or name -> 409 idempotency_conflict.
+    const conflict = (await HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'shared-client-key',
+        body: { template: 'default', name: 'beta' },
+      }),
+      d,
+    ).catch((e: unknown) => e)) as { code?: string };
+    expect(conflict.code).toBe('idempotency_conflict');
+    expect(statusFor('idempotency_conflict')).toBe(409);
+
+    // Another subject using the same key string gets its own independent sandbox.
+    const rBob = await HANDLERS.createSandbox!(
+      ctx({
+        principal: bob,
+        idempotencyKey: 'shared-client-key',
+        body: { template: 'default', name: 'beta' },
+      }),
+      d,
+    );
+    expect(rBob.status).toBe(201);
+    expect((rBob.body as { id: string }).id).not.toBe((rAlice.body as { id: string }).id);
+  });
+
+  it('refuses concurrent duplicate keys in flight with 409 idempotency_in_flight and Retry-After', async () => {
+    let releaseCreate!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseCreate = r;
+    });
+    const d = sbxDeps();
+    const origCreate = d.sandboxes!.create.bind(d.sandboxes);
+    d.sandboxes!.create = async (...args) => {
+      await gate;
+      return origCreate(...args);
+    };
+
+    const p1 = HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'inflight-key-1',
+        body: { template: 'default' },
+      }),
+      d,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const concurrent = (await HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'inflight-key-1',
+        body: { template: 'default' },
+      }),
+      d,
+    ).catch((e: unknown) => e)) as { code?: string; retryAfterS?: number };
+    expect(concurrent.code).toBe('idempotency_in_flight');
+    expect(statusFor('idempotency_in_flight')).toBe(409);
+    expect(concurrent.retryAfterS).toBe(1);
+
+    releaseCreate();
+    const created = await p1;
+    expect(created.status).toBe(201);
+
+    // Subsequent retry now replays the finished sandbox.
+    const replay = await HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'inflight-key-1',
+        body: { template: 'default' },
+      }),
+      d,
+    );
+    expect(replay.headers).toEqual({ 'Idempotency-Replayed': 'true' });
+    expect(replay.body).toEqual(created.body);
+  });
+
+  it('releases the pending claim when creation fails so a retry with the same key can succeed', async () => {
+    const d = sbxDeps({
+      config: { sandbox: { ...makeDeps().config.sandbox!, maxPerSubject: 1 } },
+    });
+    // Fill alice's quota first without an idempotency key.
+    await create(d, alice, { template: 'default' });
+
+    // Attempt with Idempotency-Key fails with quota_exceeded -> claim must be released.
+    const failed = (await HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'retry-after-quota',
+        body: { template: 'default' },
+      }),
+      d,
+    ).catch((e: unknown) => e)) as { code?: string };
+    expect(failed.code).toBe('quota_exceeded');
+
+    // Free up quota by raising maxPerSubject and retry with the exact same Idempotency-Key.
+    d.config.sandbox!.maxPerSubject = 2;
+    const succeeded = await HANDLERS.createSandbox!(
+      ctx({
+        principal: alice,
+        idempotencyKey: 'retry-after-quota',
+        body: { template: 'default' },
+      }),
+      d,
+    );
+    expect(succeeded.status).toBe(201);
+    expect(succeeded.headers).toBeUndefined();
+  });
+
+  it('rejects malformed Idempotency-Key headers with 400 invalid_request', async () => {
+    const d = sbxDeps();
+    for (const bad of ['', '   ', 'has spaces', 'x'.repeat(256)]) {
+      const err = (await HANDLERS.createSandbox!(
+        ctx({
+          principal: alice,
+          idempotencyKey: bad,
+          body: { template: 'default' },
+        }),
+        d,
+      ).catch((e: unknown) => e)) as { code?: string };
+      expect(err.code).toBe('invalid_request');
+    }
+  });
+});

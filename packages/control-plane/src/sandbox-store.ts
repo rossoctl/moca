@@ -100,6 +100,12 @@ export interface SetModeResult {
 export type CreateOutcome = 'ok' | 'quota_subject' | 'quota_total' | 'name_conflict';
 export type DeleteOutcome = 'deleted' | 'already' | 'not_found';
 
+export type IdempotencyClaimResult =
+  | { outcome: 'claimed' }
+  | { outcome: 'in_flight' }
+  | { outcome: 'replay'; sandboxId: string }
+  | { outcome: 'conflict' };
+
 export interface SandboxStore {
   create(rec: SandboxRecord, limits: SandboxLimits, nowS: number): Promise<CreateOutcome>;
   get(id: string, nowS: number): Promise<SandboxRecord | null>;
@@ -148,6 +154,29 @@ export interface SandboxStore {
   claimRelease(id: string, nowS: number, ttlS: number): Promise<boolean>;
   /** Drops a claim (after an unanswered release), so the next sweep may send it at once. */
   unclaimRelease(id: string): Promise<void>;
+  /**
+   * Atomically claims an Idempotency-Key for `owner` (#1094). Returns `claimed` on a fresh or
+   * expired key, `in_flight` when a matching create is still running, `replay` with the created
+   * sandbox id once completed, or `conflict` when reused with a different request fingerprint.
+   */
+  claimIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<IdempotencyClaimResult>;
+  /** Marks a claimed Idempotency-Key completed with its created `sandboxId`. */
+  completeIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    sandboxId: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<void>;
+  /** Releases a `pending` Idempotency-Key claim when creation fails before producing a sandbox. */
+  releaseIdempotency(owner: string, key: string, fingerprint: string): Promise<void>;
 }
 
 /** Live: not deleted and not yet expired. Quotas and name uniqueness count only these. */
@@ -274,6 +303,69 @@ export class MemorySandboxStore implements SandboxStore {
     if (!r || isLive(r, nowS)) return false;
     r.releasedAt ??= nowS;
     return true;
+  }
+  /** Idempotency records keyed by `${owner}\0${key}` (#1094). */
+  private readonly idempotency = new Map<
+    string,
+    { state: 'pending' | 'completed'; fingerprint: string; sandboxId?: string; expiresAt: number }
+  >();
+
+  private purgeIdempotency(nowS: number): void {
+    for (const [k, v] of this.idempotency) {
+      if (nowS >= v.expiresAt) this.idempotency.delete(k);
+    }
+  }
+
+  async claimIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<IdempotencyClaimResult> {
+    this.purgeIdempotency(nowS);
+    const mapKey = `${owner}\0${key}`;
+    const existing = this.idempotency.get(mapKey);
+    if (!existing) {
+      this.idempotency.set(mapKey, {
+        state: 'pending',
+        fingerprint,
+        expiresAt: nowS + ttlS,
+      });
+      return { outcome: 'claimed' };
+    }
+    if (existing.fingerprint !== fingerprint) return { outcome: 'conflict' };
+    if (existing.state === 'completed' && existing.sandboxId !== undefined) {
+      return { outcome: 'replay', sandboxId: existing.sandboxId };
+    }
+    return { outcome: 'in_flight' };
+  }
+
+  async completeIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    sandboxId: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<void> {
+    const mapKey = `${owner}\0${key}`;
+    const existing = this.idempotency.get(mapKey);
+    if (existing && existing.fingerprint !== fingerprint) return;
+    this.idempotency.set(mapKey, {
+      state: 'completed',
+      fingerprint,
+      sandboxId,
+      expiresAt: nowS + ttlS,
+    });
+  }
+
+  async releaseIdempotency(owner: string, key: string, fingerprint: string): Promise<void> {
+    const mapKey = `${owner}\0${key}`;
+    const existing = this.idempotency.get(mapKey);
+    if (existing && existing.state === 'pending' && existing.fingerprint === fingerprint) {
+      this.idempotency.delete(mapKey);
+    }
   }
 }
 

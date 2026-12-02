@@ -478,8 +478,16 @@ export class SandboxApiClient extends ControlPlaneClient {
     });
   }
 
-  async createSandbox(body: SbxSandboxCreate): Promise<SbxCreated> {
-    return withMode(await this.json<WireSandbox<SbxCreated>>('POST', '/v1/sandboxes', { body }));
+  async createSandbox(
+    body: SbxSandboxCreate,
+    opts: { idempotencyKey?: string } = {},
+  ): Promise<SbxCreated> {
+    return withMode(
+      await this.json<WireSandbox<SbxCreated>>('POST', '/v1/sandboxes', {
+        body,
+        headers: opts.idempotencyKey ? { 'Idempotency-Key': opts.idempotencyKey } : undefined,
+      }),
+    );
   }
 
   async listSandboxes(opts: { all?: boolean } = {}): Promise<SbxSandbox[]> {
