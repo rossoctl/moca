@@ -278,3 +278,90 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
     }
   });
 });
+
+describe('relay presence refresh (#1105)', () => {
+  it('re-writes a landed record on the refresh interval, so a Redis that lost it gets it back', async () => {
+    const { store, map } = flakyRecords(0);
+    const t = manualTimers();
+    const relay = createRelay({
+      records: store,
+      validateToken: () => true,
+      timers: t.timers,
+      presenceRefreshMs: 30_000,
+    });
+    const s = fakeAttach();
+    relay.onAttach(s as never);
+    s.emitData(hello('sbx-1'));
+    await t.armed(1);
+    expect(map.has('sbx-1')).toBe(true);
+    expect(t.delays).toEqual([30_000]);
+
+    map.clear(); // Redis restarted empty under the running relay
+    t.fire();
+    await t.armed(2);
+    expect(map.get('sbx-1')).toEqual(expect.objectContaining({ sandboxId: 'sbx-1' }));
+    expect(store.put).toHaveBeenCalledTimes(2);
+    expect(t.pending.size).toBe(1); // and the next refresh is armed
+
+    s.end();
+    expect(t.pending.size).toBe(0); // teardown cancels it
+    expect(map.size).toBe(0);
+  });
+
+  it('a refresh that fails backs off from the base, then returns to the refresh interval', async () => {
+    let fail = false;
+    const map = new Map<string, SandboxRecord>();
+    const store: RecordStore = {
+      put: vi.fn(async (r: SandboxRecord) => {
+        if (fail) throw new Error('redis unreachable');
+        map.set(r.sandboxId, r);
+      }),
+      remove: vi.fn(async (id: string) => void map.delete(id)),
+      list: async () => [...map.values()],
+    };
+    const t = manualTimers();
+    const relay = createRelay({
+      records: store,
+      validateToken: () => true,
+      timers: t.timers,
+      presenceRefreshMs: 30_000,
+    });
+    const s = fakeAttach();
+    relay.onAttach(s as never);
+    s.emitData(hello('sbx-1'));
+    await t.armed(1);
+
+    fail = true;
+    map.clear();
+    t.fire(); // refresh fails
+    await t.armed(2);
+    t.fire(); // retry fails
+    await t.armed(3);
+    fail = false;
+    t.fire(); // retry lands
+    await t.armed(4);
+    expect(map.has('sbx-1')).toBe(true);
+    expect(t.delays).toEqual([30_000, 250, 500, 30_000]);
+
+    // A second failure after recovery starts from the base again.
+    fail = true;
+    t.fire();
+    await t.armed(5);
+    expect(t.delays.at(-1)).toBe(250);
+    s.end();
+    expect(t.pending.size).toBe(0);
+  });
+
+  it('without presenceRefreshMs a landed record is written once and nothing stays armed', async () => {
+    const { store } = flakyRecords(0);
+    const t = manualTimers();
+    const relay = createRelay({ records: store, validateToken: () => true, timers: t.timers });
+    const s = fakeAttach();
+    relay.onAttach(s as never);
+    s.emitData(hello('sbx-1'));
+    await new Promise((r) => setImmediate(r));
+    expect(store.put).toHaveBeenCalledTimes(1);
+    expect(t.pending.size).toBe(0);
+    s.end();
+  });
+});
