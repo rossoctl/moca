@@ -746,9 +746,16 @@ crash-loop `redis-0`, so `setup.sh` refuses before applying anything. Either kee
 Valkey. Starting empty loses every session and login:
 
 ```bash
-kubectl -n <ns> get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}'  # the digest to keep
-kubectl -n <ns> delete statefulset redis && kubectl -n <ns> delete pvc data-redis-0       # or start empty
+# To keep it: the repository from the StatefulSet, the digest from the pod (imageID is a bare
+# sha256:... on some runtimes), joined as SH_REDIS_IMAGE=<repository>@sha256:<digest>.
+kubectl -n <ns> get statefulset redis -o jsonpath='{.spec.template.spec.containers[0].image}'
+kubectl -n <ns> get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}'
+# Or start empty:
+kubectl -n <ns> delete statefulset redis && kubectl -n <ns> delete pvc data-redis-0
 ```
+
+The refusal prints the value to set; when the StatefulSet's image is already digest-pinned, it is
+that image.
 
 **Kind on macOS with Podman.** Both workarounds were needed on the Task 16 run (macOS arm64, Podman
 5.7.1 behind the `docker` CLI). Neither is expected on Linux with Docker.
@@ -1319,7 +1326,9 @@ By default the control plane keeps each subject's credentials in a Kubernetes Se
 `SH_CREDENTIAL_STORE=file` keeps each subject's credentials as one file on a 1 GiB RWO PVC
 (`moca-credentials`) instead, under the same envelope encryption (`overlays/ocp-single/file-credentials`).
 The control plane rolls with `Recreate`, since an RWO volume cannot attach to a surge pod. The
-setting is sticky; `SH_CREDENTIAL_STORE=kubernetes` (or empty) switches back.
+setting is sticky; `SH_CREDENTIAL_STORE=kubernetes` (or empty) switches back. It applies to the
+harness and combined profiles; `--profile sandbox` issues no credentials and has no store, so the
+pair is refused (§12.6).
 
 ```bash
 SH_CREDENTIAL_STORE=file ... bash deploy/k8s/setup.sh --target ocp-single

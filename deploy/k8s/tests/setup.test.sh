@@ -2420,6 +2420,18 @@ expect_out 'SH_CREDENTIAL_STORE=file needs --target ocp-single'
 [[ ! -f "$MOCK_STATE/applied-kustomization.yaml" ]] || fail 'a refused SH_CREDENTIAL_STORE applied anything'
 pass 'SH_CREDENTIAL_STORE: an unknown store and file off ocp-single are refused before anything is applied'
 
+# The sandbox profile deletes the store on purpose (it issues no credentials); the component would
+# put it back with a PVC and a Recreate roll. Refused, whether the profile is given or stored.
+reset_state
+(export SH_ROUTE_DOMAIN=example.test SH_ALLOWED_SUBJECTS=github:1 SH_CREDENTIAL_STORE=file
+  expect_fail --target ocp-single --profile sandbox)
+expect_out 'SH_CREDENTIAL_STORE=file does not apply to --profile sandbox'
+[[ ! -f "$MOCK_STATE/applied-kustomization.yaml" ]] || fail 'file on the sandbox profile applied anything'
+(export SH_ROUTE_DOMAIN=example.test SH_ALLOWED_SUBJECTS=github:1; expect_ok --target ocp-single --profile sandbox)
+(export SH_ROUTE_DOMAIN=example.test SH_ALLOWED_SUBJECTS=github:1 SH_CREDENTIAL_STORE=file; expect_fail --target ocp-single)
+expect_out 'SH_CREDENTIAL_STORE=file does not apply to --profile sandbox'
+pass 'SH_CREDENTIAL_STORE=file is refused on the sandbox profile, given or stored'
+
 echo "== SH_REDIS_IMAGE: a namespace that runs Redis, not Valkey (#811 on deploy/k8s)"
 REDIS7='docker.io/redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499'
 stage_redis() {
@@ -2430,7 +2442,7 @@ reset_state
 stage_redis "$REDIS7"
 (export SH_GITHUB_CLIENT_ID=Iv1.a; expect_fail --target ocp-single)
 expect_out 'StatefulSet redis in moca-single runs docker.io/redis:7-alpine'
-expect_out 'set SH_REDIS_IMAGE'
+expect_out 'Either keep it, digest-pinned, on every run'
 [[ ! -f "$MOCK_STATE/applied-kustomization.yaml" ]] || fail 'the Redis refusal applied anything'
 (export SH_GITHUB_CLIENT_ID=Iv1.a SH_REDIS_IMAGE="$REDIS7"; expect_ok --target ocp-single)
 grep -A3 '^  - name: docker.io/valkey/valkey$' "$MOCK_STATE/applied-kustomization.yaml" >"$TMP/redis-entry"
@@ -2449,6 +2461,26 @@ stage_redis 'docker.io/valkey/valkey:9-alpine@sha256:bf09d58e96d6b4524a15396b65b
 rm -f "$MOCK_STATE/moca-single__StatefulSet__redis.json"
 (export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target ocp-single)
 pass 'SH_REDIS_IMAGE must carry a digest; a namespace on Valkey, or with no Redis yet, needs none'
+
+# The repository is matched by its last two path segments, not a substring: a look-alike is not
+# Valkey, and Docker Hub's library/valkey (`valkey:9`) is.
+for img in quay.io/example/notvalkey/valkey:9 docker.io/valkey/valkey-mirror:9; do
+  reset_state
+  stage_redis "$img"
+  (export SH_GITHUB_CLIENT_ID=Iv1.a; expect_fail --target ocp-single)
+  expect_out "runs $img, not Valkey"
+done
+for img in valkey:9-alpine quay.io/valkey/valkey:9; do
+  reset_state
+  stage_redis "$img"
+  (export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target ocp-single) || fail "$img was not taken as Valkey"
+done
+# A running image already pinned by digest is named whole, ready to paste.
+reset_state
+stage_redis "$REDIS7"
+(export SH_GITHUB_CLIENT_ID=Iv1.a; expect_fail --target ocp-single)
+expect_out "SH_REDIS_IMAGE=$REDIS7"
+pass 'Valkey is matched by repository, not substring; a digest-pinned running image is offered as SH_REDIS_IMAGE'
 
 echo "== #440: the bash 3.2 wiring that runs this suite on macOS still exists"
 # Without this, the arrangement is a claim with nothing behind it: a workflow or Makefile edit

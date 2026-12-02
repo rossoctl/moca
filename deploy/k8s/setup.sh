@@ -819,6 +819,11 @@ load_setup_inputs() {
     '' | harness | combined | sandbox) ;;
     *) die "moca-setup holds SH_ROUTE_PROFILE='$PROFILE': re-run with --profile harness, combined or sandbox" ;;
     esac
+    # overlays/ocp-single/sandbox deletes the store on purpose (SBX0 §4.1: that profile issues no
+    # credentials), and the file-credentials component would put it back with a PVC and a Recreate
+    # roll it has no use for. Here, after both are resolved, so a stored one of either refuses too.
+    [[ "$CREDENTIAL_STORE" != file || "$PROFILE" != sandbox ]] ||
+      die 'SH_CREDENTIAL_STORE=file does not apply to --profile sandbox: that profile issues no credentials and has no store. Re-run with SH_CREDENTIAL_STORE=, or with --profile harness or combined'
     # A profile SWITCH is the one case the pool count's default (above) cannot see: that default
     # decides a first install only, because a stored value wins -- so a stack installed as combined
     # re-runs as sandbox keeping its stored 2, two pool pods Ready and answering a supervisor this
@@ -2419,8 +2424,17 @@ check_redis_image() {
   [[ -n "$image" ]] || die "could not read the image of StatefulSet redis in $NS"
   repo="${image%%@*}"
   [[ "${repo##*/}" != *:* ]] || repo="${repo%:*}"
-  [[ "$repo" != *valkey/valkey* ]] || return 0
-  die "StatefulSet redis in $NS runs $image, not Valkey, and Valkey 9 (the default without SH_REDIS_IMAGE) cannot read the RDB format 12 Redis 7.4 writes: redis-0 would crash-loop. Either set SH_REDIS_IMAGE to that image pinned by digest (repository[:tag]@sha256:<digest>; the running digest: kubectl -n $NS get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}'), or start Redis empty on Valkey: kubectl -n $NS delete statefulset redis && kubectl -n $NS delete pvc data-redis-0 (every session and login is lost)"
+  # Valkey by its last two path segments, not a substring: .../valkey/valkey on any registry, or
+  # Docker Hub's library image (valkey). A look-alike such as notvalkey/valkey is not Valkey.
+  local owner="${repo%/*}"
+  owner="${owner##*/}"
+  [[ "${repo##*/}" != valkey || "$owner" != valkey ]] || return 0
+  # The image to keep, ready to paste when it is already digest-pinned; otherwise assembled from the
+  # repository and the pod's digest (imageID is a bare sha256:... on some runtimes).
+  local keep="SH_REDIS_IMAGE=$image"
+  [[ "$image" == *@sha256:* ]] ||
+    keep="SH_REDIS_IMAGE=$repo@sha256:<digest> (the digest: kubectl -n $NS get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}', its sha256: part)"
+  die "StatefulSet redis in $NS runs $image, not Valkey, and Valkey 9 (the default without SH_REDIS_IMAGE) cannot read the RDB format 12 Redis 7.4 writes: redis-0 would crash-loop. Either keep it, digest-pinned, on every run: $keep; or start Redis empty on Valkey: kubectl -n $NS delete statefulset redis && kubectl -n $NS delete pvc data-redis-0 (every session and login is lost)"
 }
 
 main() {
