@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   canonicalJson,
   ProvenanceStore,
@@ -53,6 +53,42 @@ async function onboard(s: ProvenanceStore): Promise<{ policy: string; head: stri
     body: { policy: policy.digest, outcome: 'registered' },
   });
   return { policy: policy.digest, head: check.digest };
+}
+
+const STREAM = 'template/demo-app';
+
+const sandbox = (s: ProvenanceStore, n: number) =>
+  s.append({
+    stream: STREAM,
+    kind: 'sandbox',
+    subject: 'github:1002',
+    body: { sandboxId: `sbx-${n}` },
+  });
+
+/**
+ * A record on disk at the given place in STREAM, written as `append()` writes one but with no head
+ * move: what a crash between the two writes leaves, plus the temp file a dying head update leaves.
+ */
+function writeOrphan(
+  dir: string,
+  at: { prev: string | null; seq: number; sandboxId?: string },
+): string {
+  const bytes = canonicalJson({
+    schema: 'moca-provenance-record/1',
+    stream: STREAM,
+    seq: at.seq,
+    kind: 'sandbox',
+    prev: at.prev,
+    at: '2026-11-03T20:00:00Z',
+    subject: 'github:1002',
+    body: { sandboxId: at.sandboxId ?? 'sbx-lost' },
+  });
+  writeFileSync(join(dir, 'records', `${sha256Hex(bytes)}.json`), bytes);
+  writeFileSync(
+    `${join(dir, 'heads', `${sha256Hex(STREAM)}.json`)}.00000000-0000-4000-8000-000000000000.tmp`,
+    canonicalJson({ stream: STREAM }),
+  );
+  return `sha256:${sha256Hex(bytes)}`;
 }
 
 describe('canonicalJson', () => {
@@ -257,38 +293,13 @@ const runStore = (dir: string): { status: number | null; out: string } => {
   return { status: r.status, out: `${r.stdout}${r.stderr}` };
 };
 
-describe.skipIf(!havePython)('verify-provenance.py --store', () => {
-  const STREAM = 'template/demo-app';
-  const sandbox = (s: ProvenanceStore, n: number) =>
-    s.append({
-      stream: STREAM,
-      kind: 'sandbox',
-      subject: 'github:1002',
-      body: { sandboxId: `sbx-${n}` },
-    });
-  /** The record a dying writer wrote before its head moved: next seq, prev the current head. */
-  const crashAfterRecordWrite = async (dir: string, s: ProvenanceStore): Promise<string> => {
-    const h = (await s.head(STREAM))!;
-    const record = {
-      schema: 'moca-provenance-record/1',
-      stream: STREAM,
-      seq: h.count + 1,
-      kind: 'sandbox',
-      prev: h.head,
-      at: '2026-11-03T20:00:00Z',
-      subject: 'github:1002',
-      body: { sandboxId: 'sbx-lost' },
-    };
-    const bytes = canonicalJson(record);
-    writeFileSync(join(dir, 'records', `${sha256Hex(bytes)}.json`), bytes);
-    const head = join(dir, 'heads', `${sha256Hex(STREAM)}.json`);
-    writeFileSync(
-      `${head}.00000000-0000-4000-8000-000000000000.tmp`,
-      canonicalJson({ stream: STREAM }),
-    );
-    return `sha256:${sha256Hex(bytes)}`;
-  };
+/** The record a dying writer wrote before its head moved: next seq, prev the current head. */
+const crashAfterRecordWrite = async (dir: string, s: ProvenanceStore): Promise<string> => {
+  const h = (await s.head(STREAM))!;
+  return writeOrphan(dir, { prev: h.head, seq: h.count + 1 });
+};
 
+describe.skipIf(!havePython)('verify-provenance.py --store', () => {
   it('verifies a clean store', async () => {
     const dir = freshDir();
     const s = store(dir);
@@ -304,11 +315,16 @@ describe.skipIf(!havePython)('verify-provenance.py --store', () => {
     const s = store(dir);
     await onboard(s);
     for (let n = 1; n <= 3; n++) await sandbox(s, n);
-    const lost = await crashAfterRecordWrite(dir, s);
-    const kept = await sandbox(store(dir), 4); // the restarted control plane reads the old head
+    // The fork as a restart before reconcile() left it: the crash's record at seq 8, and the
+    // restart's own record at seq 8 on the same prev. reconcile() prevents it being made now, so
+    // the test writes the orphan beside a chain that already holds seq 8.
+    const h = (await s.head(STREAM))!;
+    const kept = await sandbox(s, 4);
     expect(kept.record.seq).toBe(8);
-    // The export is the head chain: it verifies, both ways, with the lost record left out.
-    const doc = JSON.parse(JSON.stringify(await store(dir).export([STREAM])));
+    const lost = writeOrphan(dir, { prev: h.head, seq: 8, sandboxId: 'sbx-lost' });
+    // The export is the head chain: it verifies, both ways, with the lost record left out. Exported
+    // by the open store, since a new one would reconcile and drop the head's leftover temp file.
+    const doc = JSON.parse(JSON.stringify(await s.export([STREAM])));
     expect(verifyExport(doc).ok).toBe(true);
     expect(runVerifier(doc).status).toBe(0);
     // The store shows it.
@@ -928,5 +944,146 @@ describe.skipIf(!havePython)('verify-provenance.py --egress', () => {
       expect(r.out).toContain("the record's sha256 is");
       expect(r.out).toContain('not sha256:<64 hex>');
     }
+  });
+});
+
+// append() writes the record and then moves the head, so a crash between the two leaves the head one
+// record behind. Before reconcile(), the next append took that head's seq and prev and forked the
+// stream, and the crash's record — an event that happened — stayed off every chain and export (#1095).
+describe('ProvenanceStore.reconcile', () => {
+  const headTmps = (dir: string): string[] =>
+    readdirSync(join(dir, 'heads')).filter((f) => f.endsWith('.tmp'));
+  /** Collects the store's warnings for the duration of one call. */
+  const warnings = async (fn: () => Promise<void>): Promise<string> => {
+    const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await fn();
+      return spy.mock.calls.map((c) => c.join(' ')).join('\n');
+    } finally {
+      spy.mockRestore();
+    }
+  };
+
+  it('rolls the head forward over the record a crash left past it, so no seq is reused', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    for (let n = 1; n <= 3; n++) await sandbox(s, n); // 7 records
+    const lost = await crashAfterRecordWrite(dir, s); // seq 8, the head still at 7
+
+    const again = store(dir); // the restarted control plane
+    let next!: Awaited<ReturnType<typeof sandbox>>;
+    const out = await warnings(async () => {
+      next = await sandbox(again, 4);
+    });
+    expect(next.record.seq).toBe(9);
+    expect(next.record.prev).toBe(lost);
+    expect(out).toContain(
+      `rolled its head forward over 1 record(s) a crash left past it (${lost})`,
+    );
+
+    const chain = await again.chain(STREAM);
+    expect(chain.map((r) => r.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(chain[7].body).toEqual({ sandboxId: 'sbx-lost' }); // the crash's record, back on the chain
+    expect(headTmps(dir)).toEqual([]);
+    // The record is in the export too, which is what an auditor verifies.
+    expect(verifyExport(JSON.parse(JSON.stringify(await again.export([STREAM])))).ok).toBe(true);
+  });
+
+  it.skipIf(!havePython)('leaves a store the offline verifier passes', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    await crashAfterRecordWrite(dir, s);
+    await warnings(async () => void (await sandbox(store(dir), 1)));
+    const r = runStore(dir);
+    expect(r.out).toContain(`ok ${STREAM}: 6 records`);
+    expect(r.out).not.toContain('FAIL');
+    expect(r.status).toBe(0);
+  });
+
+  it('rolls forward over a run of records left by repeated crashes', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    const first = await crashAfterRecordWrite(dir, s); // seq 5
+    const second = writeOrphan(dir, { prev: first, seq: 6, sandboxId: 'sbx-lost-2' });
+    const again = store(dir);
+    await warnings(async () => {
+      expect(await again.head(STREAM)).toEqual({ stream: STREAM, head: second, count: 6 });
+    });
+    expect((await again.chain(STREAM)).map((r) => r.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it('builds a head from the records when the crash was on a stream’s first append', async () => {
+    const dir = freshDir();
+    store(dir); // creates the directory tree; no head is written
+    const only = writeOrphan(dir, { prev: null, seq: 1 });
+    const again = store(dir);
+    await warnings(async () => {
+      expect(await again.head(STREAM)).toEqual({ stream: STREAM, head: only, count: 1 });
+    });
+  });
+
+  it('drops a head update’s leftover temp file', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    writeFileSync(`${join(dir, 'heads', `${sha256Hex(STREAM)}.json`)}.abc.tmp`, '{"stream":"x"}');
+    await store(dir).head(STREAM);
+    expect(headTmps(dir)).toEqual([]);
+  });
+
+  it('keeps a fork already on disk as it is, and reports it', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    const h = (await s.head(STREAM))!; // count 4
+    const kept = await sandbox(s, 1); // seq 5, on the chain
+    const lost = writeOrphan(dir, { prev: h.head, seq: 5, sandboxId: 'sbx-lost' });
+
+    const again = store(dir);
+    const out = await warnings(async () => {
+      expect(await again.head(STREAM)).toEqual({ stream: STREAM, head: kept.digest, count: 5 });
+    });
+    expect(out).toContain(
+      `1 record(s) no chain reaches: ${lost} at seq 5, where the chain holds ${kept.digest}`,
+    );
+    expect(out).toContain('Nothing is rewritten');
+    // The store goes on taking appends, from the head it had.
+    expect(
+      (await again.append({ stream: STREAM, kind: 'use', subject: 'policy', body: {} })).record,
+    ).toMatchObject({ seq: 6, prev: kept.digest });
+  });
+
+  it('leaves the head alone when two records claim one place', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    const h = (await s.head(STREAM))!;
+    const a = writeOrphan(dir, { prev: h.head, seq: 5, sandboxId: 'sbx-a' });
+    const b = writeOrphan(dir, { prev: h.head, seq: 5, sandboxId: 'sbx-b' });
+
+    const again = store(dir);
+    const out = await warnings(async () => {
+      expect(await again.head(STREAM)).toEqual(h);
+    });
+    expect(out).toContain('2 records claim seq 5');
+    for (const d of [a, b]) expect(out).toContain(d);
+    expect(out).toContain('Run verify-provenance.py --store to inspect.');
+    expect((await again.chain(STREAM)).map((r) => r.seq)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('leaves a malformed head as it is instead of replacing it from the records', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    const head = join(dir, 'heads', `${sha256Hex(STREAM)}.json`);
+    writeFileSync(head, JSON.stringify({ stream: STREAM, head: [], count: 4 }));
+    const out = await warnings(async () => {
+      await expect(store(dir).head(STREAM)).rejects.toThrow(/is malformed/);
+    });
+    expect(out).toContain(`provenance ${STREAM}: provenance head for ${STREAM} is malformed`);
+    expect(JSON.parse(readFileSync(head, 'utf8')).head).toEqual([]);
   });
 });
