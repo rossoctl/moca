@@ -945,10 +945,13 @@ async function handleAttach(req: IncomingMessage, url: URL, res: ServerResponse)
     first = await withTimeout(gen.next(), registryTimeoutMs());
   } catch (err) {
     if (err instanceof Error && err.name === 'TurnNotFoundError') return turnNotFound(res);
-    // #478: too many attach streams. The process cap is transient ("come back later": 503 with
-    // Retry-After, which mocactl already retries); the per-session cap is this client's own doing,
-    // so 429. Not logged -- the refusal is the defence, and one line per refused attempt would hand
-    // the caller a second amplification.
+    // #478: too many attach streams. The process cap is someone else's load, so "come back later":
+    // 503 with Retry-After, like every other transient harness fault. The per-session cap is this
+    // client's own doing, so 429. Not logged -- the refusal is the defence, and one line per refused
+    // attempt would hand the caller a second amplification.
+    // shortcut: mocactl retries a 0-frame 503 only when it expected no open turn
+    // (session-manager.ts `expectOpen`), so resuming a session whose turn is open shows the error
+    // instead of retrying. Pre-existing for any 503 there; widen that case when it is fixed.
     if (err instanceof Error && err.name === 'AttachLimitError') {
       const session = (err as { scope?: string }).scope === 'session';
       res
