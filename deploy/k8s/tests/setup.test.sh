@@ -174,16 +174,18 @@ case "${1-} ${2-}" in
   else
     ! grep -q workload-sandboxes "$MOCK_STATE/applied-kustomization.yaml" 2>/dev/null || echo deployment.apps/moca-provisioner
   fi ;;
-# The Redis image check reads the StatefulSet from the store, as the Deployment above; a test
-# stages one to stand in for a namespace that already runs Redis.
-"get statefulset")
-  f="$(store "$ns" StatefulSet "$3")"
+# The Redis image check reads the StatefulSet, and without one its claim, from the store, as the
+# Deployment above; a test stages them to stand in for a namespace that already holds Redis data.
+"get statefulset" | "get pvc")
+  kind=StatefulSet
+  [[ "$2" == pvc ]] && kind=PersistentVolumeClaim
+  f="$(store "$ns" "$kind" "$3")"
   if [[ ! -f "$f" ]]; then
     [[ " $* " != *" --ignore-not-found "* ]] || exit 0
-    echo "Error from server (NotFound): statefulsets.apps \"$3\" not found" >&2
+    echo "Error from server (NotFound): $2 \"$3\" not found" >&2
     exit 1
   fi
-  cat "$f" ;;
+  if [[ " $* " == *" -o name "* ]]; then echo "$2/$3"; else cat "$f"; fi ;;
 # The 0.8 upgrade migration: a trailing dash removes the env entry from the stored Deployment.
 "set env")
   [[ "$3" == deployment/moca-control-plane && "$4" == -c && "$5" == control-plane && "$6" == SH_MODEL_CATALOG_HOSTS- ]] ||
@@ -2461,6 +2463,20 @@ stage_redis 'docker.io/valkey/valkey:9-alpine@sha256:bf09d58e96d6b4524a15396b65b
 rm -f "$MOCK_STATE/moca-single__StatefulSet__redis.json"
 (export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target ocp-single)
 pass 'SH_REDIS_IMAGE must carry a digest; a namespace on Valkey, or with no Redis yet, needs none'
+
+# The StatefulSet deleted without its claim (half of the refusal's own "start empty" advice, or an
+# uninstall that kept the PVC): the new pod would adopt data-redis-0 in a format nothing here can
+# tell, so that is refused too, until SH_REDIS_IMAGE names the image that wrote it or the claim goes.
+reset_state
+jq -nc '{apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {name: "data-redis-0", namespace: "moca-single"}}' \
+  >"$MOCK_STATE/moca-single__PersistentVolumeClaim__data-redis-0.json"
+(export SH_GITHUB_CLIENT_ID=Iv1.a; expect_fail --target ocp-single)
+expect_out 'PVC data-redis-0 in moca-single has no StatefulSet redis'
+expect_out 'docker.io/valkey/valkey:9-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b'
+expect_out 'kubectl -n moca-single delete pvc data-redis-0'
+[[ ! -f "$MOCK_STATE/applied-kustomization.yaml" ]] || fail 'the orphaned-claim refusal applied anything'
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_REDIS_IMAGE="$REDIS7"; expect_ok --target ocp-single)
+pass 'a Redis claim left without its StatefulSet is refused until SH_REDIS_IMAGE names its image'
 
 # The repository is matched by its last two path segments, not a substring: a look-alike is not
 # Valkey, and Docker Hub's library/valkey (`valkey:9`) is.

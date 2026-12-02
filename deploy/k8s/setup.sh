@@ -2409,6 +2409,13 @@ EOF
   fi
 }
 
+# The base's Valkey reference, repository:tag@digest, as base/kustomization.yaml pins it.
+valkey_base_ref() {
+  awk '/name: docker.io\/valkey\/valkey/ { v = 1; next }
+    v && /newTag:/ { tag = $2 } v && /digest:/ { dig = $2; v = 0 }
+    END { if (tag != "" && dig != "") print "docker.io/valkey/valkey:" tag "@" dig }' "$K8S_DIR/base/kustomization.yaml"
+}
+
 # Without SH_REDIS_IMAGE the base runs Valkey 9, which cannot read RDB format 12 (what Redis 7.4
 # writes): a namespace whose redis StatefulSet runs another image would crash-loop redis-0 once
 # switched, and the run would time out in wait_ready with the stack down (#811's deploy/k8s twin).
@@ -2416,10 +2423,17 @@ EOF
 # already on Valkey pass. Mirrors deploy/sbx/setup.sh's check_redis_image.
 check_redis_image() {
   [[ -z "$REDIS_IMAGE" ]] || return 0
-  local json image repo
+  local json image repo claim
   # Captured first (errexit): a failing get must not read as "no StatefulSet".
   json="$(kc get statefulset redis -n "$NS" --ignore-not-found -o json)"
-  [[ -n "$json" ]] || return 0
+  if [[ -z "$json" ]]; then
+    # No StatefulSet is a fresh namespace only if its claim is gone too. One left behind (the
+    # StatefulSet deleted without it, as half of the "start empty" advice below, or an uninstall
+    # that kept the PVC) is adopted by the new pod, and nothing here can tell its data's format.
+    claim="$(kc get pvc data-redis-0 -n "$NS" --ignore-not-found -o name)"
+    [[ -n "$claim" ]] || return 0
+    die "PVC data-redis-0 in $NS has no StatefulSet redis, so the image that wrote its data is unknown, and the new Valkey 9 pod would adopt it: data from Redis 7.4 (RDB format 12) crash-loops redis-0. Either set SH_REDIS_IMAGE to the image that wrote it, digest-pinned, on every run (if it was this script's own Valkey, $(valkey_base_ref)), or start Redis empty: kubectl -n $NS delete pvc data-redis-0 (every session and login is lost)"
+  fi
   image="$(jq -r '(.spec.template.spec.containers // []) | (map(select(.name == "redis")) + .)[0].image // empty' <<<"$json")"
   [[ -n "$image" ]] || die "could not read the image of StatefulSet redis in $NS"
   repo="${image%%@*}"

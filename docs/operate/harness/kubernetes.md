@@ -757,6 +757,11 @@ kubectl -n <ns> delete statefulset redis && kubectl -n <ns> delete pvc data-redi
 The refusal prints the value to set; when the StatefulSet's image is already digest-pinned, it is
 that image.
 
+**`PVC data-redis-0 ... has no StatefulSet redis`.** The StatefulSet was deleted without its claim,
+for example by following only the first half of "start empty" above. The new pod would adopt the
+claim, and nothing records which image wrote it. Set `SH_REDIS_IMAGE` to that image; the refusal
+names the base's own Valkey, for a claim Valkey wrote. Or delete the claim to start empty.
+
 **Kind on macOS with Podman.** Both workarounds were needed on the Task 16 run (macOS arm64, Podman
 5.7.1 behind the `docker` CLI). Neither is expected on Linux with Docker.
 
