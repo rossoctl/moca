@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -248,6 +248,145 @@ const runVerifier = (
   const r = spawnSync('python3', [VERIFIER, f, ...args], { encoding: 'utf8' });
   return { status: r.status, out: `${r.stdout}${r.stderr}` };
 };
+
+// --store reads the store's own directory, which is where a fork shows: an export, walked from each head,
+// leaves out a record no chain reaches. The crash is the one append() allows: the record is written, then
+// the process dies before the head moves (a head .tmp left), and a restart appends at the same seq.
+const runStore = (dir: string): { status: number | null; out: string } => {
+  const r = spawnSync('python3', [VERIFIER, '--store', dir], { encoding: 'utf8' });
+  return { status: r.status, out: `${r.stdout}${r.stderr}` };
+};
+
+describe.skipIf(!havePython)('verify-provenance.py --store', () => {
+  const STREAM = 'template/demo-app';
+  const sandbox = (s: ProvenanceStore, n: number) =>
+    s.append({
+      stream: STREAM,
+      kind: 'sandbox',
+      subject: 'github:1002',
+      body: { sandboxId: `sbx-${n}` },
+    });
+  /** The record a dying writer wrote before its head moved: next seq, prev the current head. */
+  const crashAfterRecordWrite = async (dir: string, s: ProvenanceStore): Promise<string> => {
+    const h = (await s.head(STREAM))!;
+    const record = {
+      schema: 'moca-provenance-record/1',
+      stream: STREAM,
+      seq: h.count + 1,
+      kind: 'sandbox',
+      prev: h.head,
+      at: '2026-11-03T20:00:00Z',
+      subject: 'github:1002',
+      body: { sandboxId: 'sbx-lost' },
+    };
+    const bytes = canonicalJson(record);
+    writeFileSync(join(dir, 'records', `${sha256Hex(bytes)}.json`), bytes);
+    const head = join(dir, 'heads', `${sha256Hex(STREAM)}.json`);
+    writeFileSync(
+      `${head}.00000000-0000-4000-8000-000000000000.tmp`,
+      canonicalJson({ stream: STREAM }),
+    );
+    return `sha256:${sha256Hex(bytes)}`;
+  };
+
+  it('verifies a clean store', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    for (let n = 1; n <= 3; n++) await sandbox(s, n);
+    const r = runStore(dir);
+    expect(r.out).toContain(`ok ${STREAM}: 7 records`);
+    expect(r.status).toBe(0);
+  });
+
+  it('reports a fork that an export cannot show: two records at one seq after a crash and a restart', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    for (let n = 1; n <= 3; n++) await sandbox(s, n);
+    const lost = await crashAfterRecordWrite(dir, s);
+    const kept = await sandbox(store(dir), 4); // the restarted control plane reads the old head
+    expect(kept.record.seq).toBe(8);
+    // The export is the head chain: it verifies, both ways, with the lost record left out.
+    const doc = JSON.parse(JSON.stringify(await store(dir).export([STREAM])));
+    expect(verifyExport(doc).ok).toBe(true);
+    expect(runVerifier(doc).status).toBe(0);
+    // The store shows it.
+    const r = runStore(dir);
+    expect(r.out).toContain(
+      `FAIL ${STREAM} seq 8: a fork: ${lost} is not on the chain, whose seq 8 is ${kept.digest}, with the same prev`,
+    );
+    expect(r.out).toMatch(
+      /note heads\/[0-9a-f]{64}\.json\.[0-9a-f-]+\.tmp: left behind by a head update/,
+    );
+    expect(r.out).not.toContain('Traceback');
+    expect(r.status).toBe(1);
+  });
+
+  it('reports the orphan a crash leaves when nothing is appended after it', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    const lost = await crashAfterRecordWrite(dir, s);
+    const r = runStore(dir);
+    expect(r.out).toContain(`FAIL ${STREAM} seq 5: an orphan record ${lost}: no chain reaches it`);
+    expect(r.status).toBe(1);
+  });
+
+  it('notes a write left unfinished in records/ or blobs/, and reads neither as a record or a blob', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    const uuid = '00000000-0000-4000-8000-000000000001';
+    writeFileSync(join(dir, 'records', `${'a'.repeat(64)}.json.${uuid}.tmp`), '{"partial":');
+    writeFileSync(join(dir, 'blobs', `${'b'.repeat(64)}.${uuid}.tmp`), 'partial');
+    const r = runStore(dir);
+    expect(r.out).toContain(
+      `note records/${'a'.repeat(64)}.json.${uuid}.tmp: left behind by a write that didn't finish`,
+    );
+    expect(r.out).toContain(
+      `note blobs/${'b'.repeat(64)}.${uuid}.tmp: left behind by a write that didn't finish`,
+    );
+    expect(r.out).not.toContain('FAIL');
+    expect(r.status).toBe(0);
+  });
+
+  it('notes a store copy with no blobs/ once, instead of failing each gate', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    rmSync(join(dir, 'blobs'), { recursive: true });
+    const r = runStore(dir);
+    expect(r.out).toContain(
+      "note no blobs/ in the store copy: gate records' citations not checked",
+    );
+    expect(r.out).not.toContain('gate cites');
+    expect(r.status).toBe(0);
+    // with blobs/ present but the cited blob missing, the gate still fails
+    const dir2 = freshDir();
+    await onboard(store(dir2));
+    for (const f of readdirSync(join(dir2, 'blobs'))) rmSync(join(dir2, 'blobs', f));
+    const r2 = runStore(dir2);
+    expect(r2.out).toMatch(
+      /FAIL template\/demo-app seq 2: gate cites sha256:[0-9a-f]{64}, not a blob of this export/,
+    );
+    expect(r2.status).toBe(1);
+  });
+
+  it('refuses a record file whose bytes do not match its name', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    const name = readdirSync(join(dir, 'records'))[0]!;
+    writeFileSync(
+      join(dir, 'records', name),
+      `${readFileSync(join(dir, 'records', name), 'utf8')} `,
+    ); // one byte more
+    const r = runStore(dir);
+    expect(r.out).toContain(`FAIL records/${name}: its bytes hash to`);
+    expect(r.status).toBe(1);
+  });
+});
 
 describe.skipIf(!havePython)('verify-provenance.py agrees with verifyExport', () => {
   it('verifies a good export, with non-ASCII text and nesting in bodies', async () => {

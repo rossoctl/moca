@@ -3,6 +3,7 @@
 
     python3 deploy/sbx/template-onboarding/verify-provenance.py EXPORT.json [--head STREAM=sha256:HEX ...]
         [--egress SANDBOX_ID=FILE ...]
+    python3 deploy/sbx/template-onboarding/verify-provenance.py --store DIR [--head ...] [--egress ...]
 
 EXPORT.json is the control plane's provenance export (schema moca-provenance-export/1). Needs only
 Python 3's standard library and the file: no Moca, no cluster, no network. Checks every record's
@@ -21,12 +22,25 @@ incomplete log still counts is the reader's call. Without --egress nothing about
 The rules are the ones packages/control-plane/src/provenance.ts (verifyExport) applies; its test
 runs this script on the same exports so the two cannot drift apart.
 
+An export cannot show a fork. It is built from each stream's head, walked back by `prev`, so a record
+no chain reaches is not in it: a dropped branch leaves an export that verifies. --store DIR reads the
+store itself (the control plane's records/, heads/ and blobs/): it builds the export the head chains
+give and checks it by the same rules, and also checks what only the directory can show:
+  - each record file's name is the sha256 of its bytes, and those bytes are the record's canonical JSON;
+  - every record lies on its stream's chain. One that doesn't is an orphan record, the trace a crash
+    between the record write and the head move leaves (provenance.ts writes the record first); and a
+    fork when the chain holds another record at the same seq, so two records claim one place in the
+    stream (a restart appended past the orphan). Both fail: the orphan holds an event the chain lacks;
+  - a file a write left behind (a *.tmp in records/, heads/ or blobs/) is reported, without failing alone;
+  - a store copy with no blobs/ at all is reported once, and gate records' citations aren't checked there.
+
 Exit: 0 verified; 1 a check failed (each printed); 2 usage or an unreadable file.
 """
 
 import base64
 import hashlib
 import json
+import os
 import re
 import sys
 
@@ -134,6 +148,102 @@ def verify(doc):
     return errors, doc.get("streams", [])
 
 
+def read_store(root):
+    """A store directory (records/, heads/, blobs/) as the export its head chains give, and what only the directory
+    can show: (doc, errors, notes). A record is read from its file and checked against its name; each stream's chain
+    is walked from its head by prev; a record no chain reaches is an orphan, or a fork when its stream's chain holds
+    another record at the same seq."""
+    errors, notes = [], []
+    records = {}
+    rdir, hdir, bdir = (os.path.join(root, d) for d in ("records", "heads", "blobs"))
+    if not os.path.isdir(rdir) or not os.path.isdir(hdir):
+        raise OSError(f"{root} has no records/ and heads/ directory")
+    for name in sorted(os.listdir(rdir)):
+        if name.endswith(".tmp"):          # writeOnce writes <name>.<uuid>.tmp, then links it into place
+            notes.append(f"records/{name}: left behind by a write that didn't finish")
+            continue
+        with open(os.path.join(rdir, name), "rb") as f:
+            raw = f.read()
+        d = "sha256:" + hashlib.sha256(raw).hexdigest()
+        if name != d[len("sha256:"):] + ".json":
+            errors.append(f"records/{name}: its bytes hash to {d}, not its name")
+            continue
+        try:
+            r = json.loads(raw.decode("utf-8"))
+            if canonical(r) != raw.decode("utf-8"):
+                errors.append(f"records/{name}: not the record's canonical JSON")
+                continue
+        except (ValueError, UnicodeDecodeError, RecursionError) as e:
+            errors.append(f"records/{name}: not a record: {e}")
+            continue
+        if not isinstance(r, dict):
+            errors.append(f"records/{name}: not a JSON object")
+            continue
+        records[d] = r
+    heads, chains, reached = [], {}, set()
+    for name in sorted(os.listdir(hdir)):
+        if not name.endswith(".json"):
+            notes.append(f"heads/{name}: left behind by a head update that didn't finish")
+            continue
+        try:
+            with open(os.path.join(hdir, name), encoding="utf-8") as f:
+                h = json.load(f)
+        except (OSError, ValueError) as e:
+            errors.append(f"heads/{name}: not a head: {e}")
+            continue
+        stream = h.get("stream") if isinstance(h, dict) else None
+        if not isinstance(stream, str) or name != hashlib.sha256(stream.encode("utf-8")).hexdigest() + ".json":
+            errors.append(f"heads/{name}: not the head file of the stream it names ({stream!r})")
+            continue
+        chain, at = [], h.get("head")
+        while at is not None:
+            r = records.get(at)
+            if r is None or at in reached:
+                errors.append(f"{stream}: the chain from its head reaches {at}, which is "
+                              f"{'not in records/' if r is None else 'already on a chain'}")
+                break
+            reached.add(at)
+            chain.append((at, r))
+            at = r.get("prev")
+        heads.append(h)
+        chains[stream] = chain[::-1]
+    by_seq = {}
+    for stream, chain in chains.items():
+        for d, r in chain:
+            by_seq[(stream, r.get("seq"))] = d
+    order = lambda x: (str(x[1].get("stream")), (0, x[1]["seq"]) if isinstance(x[1].get("seq"), int) else (1, 0))
+    for d, r in sorted(records.items(), key=order):
+        if d in reached:
+            continue
+        stream, seq = r.get("stream"), r.get("seq")
+        twin = by_seq.get((stream, seq))
+        if twin is not None:
+            same = "the same prev" if records[twin].get("prev") == r.get("prev") else "a different prev"
+            errors.append(f"{stream} seq {seq}: a fork: {d} is not on the chain, whose seq {seq} is {twin}, "
+                          f"with {same}")
+        elif stream in chains:
+            errors.append(f"{stream} seq {seq}: an orphan record {d}: no chain reaches it")
+        else:
+            errors.append(f"records of stream {stream}, which has no head (seq {seq}, {d})")
+    # the blobs the chains' gate records cite, as export() includes them; a store copy with no blobs/ at all
+    # (records and heads only) can't show them, so that check is skipped there, with a note, not failed per gate
+    chained = [r for s in chains for _, r in chains[s]]
+    cited = {(r.get("body") or {}).get("record_sha256") for r in chained if r.get("kind") == "gate"}
+    blobs, no_blobs = [], not os.path.isdir(bdir)
+    if no_blobs:
+        notes.append("no blobs/ in the store copy: gate records' citations not checked")
+    else:
+        for name in sorted(os.listdir(bdir)):
+            if name.endswith(".tmp"):
+                notes.append(f"blobs/{name}: left behind by a write that didn't finish")
+                continue
+            if "sha256:" + name in cited:
+                with open(os.path.join(bdir, name), "rb") as f:
+                    blobs.append({"sha256": "sha256:" + name, "base64": base64.b64encode(f.read()).decode("ascii")})
+    doc = {"schema": EXPORT_SCHEMA, "records": chained, "blobs": blobs, "streams": heads}
+    return doc, errors, notes, no_blobs
+
+
 def check_egress(doc, sandbox_id, data):
     """The --egress check: FILE's sha256 and line count against the newest egress the export names."""
     named = None
@@ -163,7 +273,8 @@ def check_egress(doc, sandbox_id, data):
     return errors, named
 
 
-USAGE = "usage: verify-provenance.py EXPORT.json [--head STREAM=sha256:HEX ...] [--egress SANDBOX_ID=FILE ...]"
+USAGE = ("usage: verify-provenance.py EXPORT.json|--store DIR [--head STREAM=sha256:HEX ...] "
+         "[--egress SANDBOX_ID=FILE ...]")
 
 
 def main(argv):
@@ -176,8 +287,12 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    path, want, egress = argv[0], {}, {}
-    rest = argv[1:]
+    store = argv[0] == "--store"
+    if store and len(argv) < 2:
+        print(USAGE, file=sys.stderr)
+        return 2
+    path, want, egress = argv[1 if store else 0], {}, {}
+    rest = argv[2 if store else 1:]
     while rest:
         if rest[0] not in ("--head", "--egress") or len(rest) < 2 or "=" not in rest[1]:
             print(USAGE, file=sys.stderr)
@@ -198,13 +313,20 @@ def main(argv):
             return 2
         want[stream] = head
         rest = rest[2:]
+    found, notes = [], []
     try:
-        with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
+        if store:
+            doc, found, notes, no_blobs = read_store(path)
+        else:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
     except (OSError, ValueError) as e:
         print(f"verify-provenance.py: cannot read {path}: {e}", file=sys.stderr)
         return 2
     errors, streams = verify(doc)
+    if store and no_blobs:
+        errors = [e for e in errors if not re.search(r": gate cites \S+, not a blob of this export$", e)]
+    errors = found + errors
     heads = {h.get("stream"): h.get("head") for h in streams}
     for stream, head in want.items():
         if heads.get(stream) != head:
@@ -213,6 +335,8 @@ def main(argv):
     for sandbox_id, data in egress.items():
         errs, named[sandbox_id] = check_egress(doc, sandbox_id, data)
         errors.extend(errs)
+    for n in notes:
+        print(f"note {n}")
     for e in errors:
         print(f"FAIL {e}")
     if errors:
