@@ -2,6 +2,7 @@ package vmpool
 
 import (
 	"context"
+	"fmt"
 	"testing"
 )
 
@@ -103,6 +104,28 @@ func TestStatsReportsThePerBuildMemoryPeaks(t *testing.T) {
 	if st.PrivDirtySamples != 3 || st.PrivDirtyPeakMaxKB != fakeVMPrivDirtyKB || st.PrivDirtyPeakP95KB != fakeVMPrivDirtyKB {
 		t.Errorf("host peaks = %d samples, max %d, p95 %d; want 3 and %d twice",
 			st.PrivDirtySamples, st.PrivDirtyPeakMaxKB, st.PrivDirtyPeakP95KB, fakeVMPrivDirtyKB)
+	}
+}
+
+// A FAILED Exec's peaks are recorded too: they are real readings of what this build asked
+// for, and dropping them would hide exactly the Exec that ran the host out of memory. This
+// pins the recording above ExecPhased's `if runErr != nil` return, where moving it below
+// would otherwise be a silent regression.
+func TestStatsRecordsTheMemoryPeaksOfAFailedExec(t *testing.T) {
+	p, lc, _ := testPool(t)
+	lc.setRunFn(func(*fakeVM, Command, Sink) (Result, error) {
+		return Result{GuestPeakKB: 50000}, fmt.Errorf("guest: EOF")
+	})
+	if _, err := p.Exec(context.Background(), "k1", Exec{Command: "true", TimeoutS: 5}, &capturingSink{}); err == nil {
+		t.Fatal("Exec succeeded; want the guest's error")
+	}
+	st := p.Stats()
+	if st.GuestPeakSamples != 1 || st.GuestPeakMaxKB != 50000 {
+		t.Errorf("guest peaks = %d samples, max %d; want 1, 50000 from the failed Exec",
+			st.GuestPeakSamples, st.GuestPeakMaxKB)
+	}
+	if st.PrivDirtySamples != 1 || st.PrivDirtyPeakMaxKB != fakeVMPrivDirtyKB {
+		t.Errorf("host peaks = %d samples, max %d; want 1, %d", st.PrivDirtySamples, st.PrivDirtyPeakMaxKB, fakeVMPrivDirtyKB)
 	}
 }
 

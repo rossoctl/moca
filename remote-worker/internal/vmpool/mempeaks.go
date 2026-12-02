@@ -48,9 +48,10 @@ func (m *memPeaks) add(kb int64) {
 }
 
 // p95 is the upper bound of the bucket the 95th sample falls in, clamped to the observed max.
-// Nearest-rank like vmpoolctl's pct, and rounded UP rather than interpolated: a figure an
-// operator sizes a template from must never understate what the build needed. 0 if nothing
-// was measured, which is the same "not measured" as max.
+// Nearest-rank (rank ceil(0.95n)) and rounded UP rather than interpolated: a figure an
+// operator sizes a template from must never understate what the build needed. Not the same
+// number as vmpoolctl's pct, which rounds an index instead (round(0.95*(n-1))) and so can
+// land one rank lower. 0 if nothing was measured, which is the same "not measured" as max.
 func (m *memPeaks) p95() int64 {
 	if m.n == 0 {
 		return 0
