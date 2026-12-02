@@ -810,7 +810,9 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)
 	}
-	mem.stampAndStop(ph) // this Exec's host figures, not the lease VM's whole life
+	// this Exec's host figures, not the lease VM's whole life -- so a lease's Execs each
+	// contribute one sample, the same unit the per-Exec path contributes.
+	p.counters.memPeaked(res.GuestPeakKB, mem.stampAndStop(ph))
 	if runErr != nil {
 		logConsoleTail(rp.key, vm, "lease_run")
 	}

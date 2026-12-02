@@ -487,6 +487,23 @@ vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="fir
 vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808
 ```
 
+**Per build, without reading every line:** a worker that runs with `SH_DIAG_STATS_ADDR`
+(`deploy/sbx` runbook, "The host sampler") also reports the two figures accumulated over its own
+Execs — `guestPeakMaxKB`, `guestPeakP95KB`, `privDirtyPeakMaxKB`, `privDirtyPeakP95KB` — on
+`/stats`. A worker serves exactly one template build, so these are that build's figures, and they
+reset when it restarts. Read each against its sample count, `guestPeakSamples` and
+`privDirtySamples`: a p95 over three Execs is not the claim a p95 over thirty thousand is, and a
+count of `0` means the figure was not measured, not that nothing was used (the two counts differ
+when one of the two sides does not report — a CHV VM has no host figure, an older guest agent no
+guest one). Every field is absent from `/stats` when its figure was never measured, so a worker
+that reports neither serves exactly the keys it served before. The maxima are exact; the p95s are
+nearest-rank and rounded **up** to a 16 MiB bucket, never interpolated, because a size set from
+one must not come out below what the build needed:
+
+```bash
+curl -sS http://127.0.0.1:9901/stats | jq '{guestPeakMaxKB, guestPeakP95KB, guestPeakSamples, privDirtyPeakMaxKB, privDirtyPeakP95KB, privDirtySamples}'
+```
+
 **When the guest dies:** a failed Exec or resume adds one `vmpool: console` line with the VM's
 serial console — the last 4 KiB, which is where a kernel panic and a guest-agent fatal go
 (`console=ttyS0` in the template's boot args). It names the same `workspace_key`, the VM and the

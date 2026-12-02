@@ -628,7 +628,10 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)
 	}
-	mem.stampAndStop(ph) // after the Run stamp: the final reading is not Run's time
+	// after the Run stamp: the final reading is not Run's time. A failed Exec's peaks are
+	// recorded too -- they are real readings of what this build asked for, and dropping
+	// them would hide exactly the Exec that ran the host out of memory.
+	p.counters.memPeaked(res.GuestPeakKB, mem.stampAndStop(ph))
 	if runErr != nil {
 		logConsoleTail(key, vm, "run")
 	}

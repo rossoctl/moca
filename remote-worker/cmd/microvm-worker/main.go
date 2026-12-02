@@ -737,6 +737,17 @@ type diagStats struct {
 	LeaseExecuting      int               `json:"leaseExecuting,omitempty"`
 	LeaseCommittedBytes int64             `json:"leaseCommittedBytes,omitempty"`
 	LeaseEnds           map[string]uint64 `json:"leaseEnds,omitempty"`
+	// Per-build memory peaks (#1064), omitempty for the same reason as the lease fields: a
+	// worker whose launcher measures neither figure serves exactly the /stats it served
+	// before. A worker serves one template build, so these ARE that build's figures.
+	// The sample counts are part of the reading, not decoration -- a p95 over 3 Execs and
+	// one over 30,000 are different claims, and 0 samples means not measured.
+	GuestPeakMaxKB     int64  `json:"guestPeakMaxKB,omitempty"`
+	GuestPeakP95KB     int64  `json:"guestPeakP95KB,omitempty"`
+	GuestPeakSamples   uint64 `json:"guestPeakSamples,omitempty"`
+	PrivDirtyPeakMaxKB int64  `json:"privDirtyPeakMaxKB,omitempty"`
+	PrivDirtyPeakP95KB int64  `json:"privDirtyPeakP95KB,omitempty"`
+	PrivDirtySamples   uint64 `json:"privDirtySamples,omitempty"`
 	// The relay session's own counters (#705), apart from the pool's: refusals at the
 	// connection's admission limit (MaxConcurrent running + session.QueueCap queued) left no
 	// trace before, so a density run could hit that cap without any figure naming it.
@@ -783,6 +794,12 @@ func toDiagStats(st vmpool.Stats, maxConcurrent int) diagStats {
 		LeaseVMs:              st.LeaseVMs,
 		LeaseExecuting:        st.LeaseExecuting,
 		LeaseCommittedBytes:   st.LeaseCommittedBytes,
+		GuestPeakMaxKB:        st.GuestPeakMaxKB,
+		GuestPeakP95KB:        st.GuestPeakP95KB,
+		GuestPeakSamples:      st.GuestPeakSamples,
+		PrivDirtyPeakMaxKB:    st.PrivDirtyPeakMaxKB,
+		PrivDirtyPeakP95KB:    st.PrivDirtyPeakP95KB,
+		PrivDirtySamples:      st.PrivDirtySamples,
 	}
 	if len(st.LeaseEnds) > 0 {
 		out.LeaseEnds = make(map[string]uint64, len(st.LeaseEnds))
