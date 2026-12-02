@@ -6,7 +6,8 @@ import (
 	"runtime"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // changeCh is closed and replaced on every notifyMutex Unlock, so a wait that took it
@@ -64,16 +65,10 @@ func waitForValue[T comparable](t *testing.T, what string, get func() T, want T)
 	t.Fatalf("%s: woken %d times without reaching %v (last saw %v)", what, maxWakes, want, got)
 }
 
-// beforeTimeout is closed shortly before the test binary's -timeout, and never without one. A
-// wait that only a defect leaves blocked, with no event for that defect, selects on it to
-// report the defect rather than the timeout's panic.
+// beforeTimeout is testwait.BeforeTimeout: a wait that only a defect leaves blocked, with no
+// event for that defect, selects on it to report the defect rather than the timeout's panic.
 func beforeTimeout(t *testing.T) <-chan struct{} {
-	c := make(chan struct{})
-	if d, ok := t.Deadline(); ok {
-		tm := time.AfterFunc(time.Until(d)-10*time.Second, func() { close(c) }) // timing: a failing run's report, just inside the package timeout
-		t.Cleanup(func() { tm.Stop() })
-	}
-	return c
+	return testwait.BeforeTimeout(t)
 }
 
 // waitParked blocks until at least want goroutines are parked in fn (parkedIn), as

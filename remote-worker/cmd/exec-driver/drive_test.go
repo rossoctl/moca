@@ -411,6 +411,7 @@ func TestDriveFailsWhenTheTargetIsUnreachable(t *testing.T) {
 	if err := drive(context.Background(), p); err == nil {
 		t.Fatal("drive accepted a target nothing is listening on")
 	}
+	// timing: drives a real dial; under 30 s shows CallDeadlineS ended it, not the test binary
 	if elapsed := time.Since(start); elapsed > 30*time.Second {
 		t.Fatalf("drive took %s to fail against an unreachable target with no caller-supplied bound: it is hanging instead of using CallDeadlineS to fail fast", elapsed)
 	}

@@ -3,12 +3,14 @@
 package exec_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"syscall"
 	"testing"
-	"time"
+
+	"golang.org/x/sys/unix"
 
 	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
 )
@@ -34,18 +36,26 @@ func TestSweepKeepsAnEmptyWorkspaceWithABackgroundChild(t *testing.T) {
 		t.Fatalf("workspace removed under a background child: %v", err)
 	}
 
+	// The child is bash's, not ours, so it cannot be waited for; its pidfd becomes readable
+	// once it has exited, by when it has no cwd (reaped by init, or a zombie).
+	pidfd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+		t.Skipf("no pidfd_open here (%v): a kernel before 5.3, or a seccomp profile without it", err)
+	}
+	if err != nil {
+		t.Fatalf("pidfd_open(%d): %v", pid, err)
+	}
+	defer unix.Close(pidfd)
 	_ = child.Signal(syscall.SIGKILL)
-	// The child is bash's, not ours, so it cannot be waited for: poll until /proc no
-	// longer shows it in the directory (it is reaped by init, or left a zombie with no cwd).
-	deadline := time.Now().Add(10 * time.Second)
 	for {
-		got := w.Sweep()
-		if len(got) == 1 && got[0] == (wexec.Reclaimed{Key: "bg", Empty: true}) {
-			return
+		if _, err := unix.Poll([]unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}, -1); err != unix.EINTR {
+			if err != nil {
+				t.Fatalf("poll pidfd: %v", err)
+			}
+			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Sweep reclaimed %v after the child was killed, want [{bg true}]", got)
-		}
-		time.Sleep(50 * time.Millisecond)
+	}
+	if got := w.Sweep(); len(got) != 1 || got[0] != (wexec.Reclaimed{Key: "bg", Empty: true}) {
+		t.Fatalf("Sweep reclaimed %v after the child exited, want [{bg true}]", got)
 	}
 }
