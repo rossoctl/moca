@@ -2,6 +2,7 @@ import { seal } from './envelope.js';
 import { CpError } from './errors.js';
 import {
   buildCreateSecretArgs,
+  buildDeleteSecretArgs,
   buildGetSecretArgs,
   buildPatchSecretArgs,
   defaultRunKubectl,
@@ -279,6 +280,38 @@ export class K8sSecretStore implements CredentialStore {
       this.run(buildPatchSecretArgs(secretNameFor(subject), this.namespace), JSON.stringify(patch)),
     );
     this.reads.delete(subject); // a revoke on this replica is immediate, as put()'s is
+    await this.dropIfEmpty(subject);
+  }
+
+  /**
+   * Remove the subject's Secret once its last credential is gone (#1098).
+   *
+   * An emptied Secret still costs one object against a namespace's `secrets` quota, and the name is
+   * derived from the subject -- so every subject that has EVER stored a credential holds a slot for
+   * good, and a full quota refuses the next subject's write with 503 credential_unavailable. That is
+   * what stopped the 26th user of a 50-user run on a namespace with `secrets: 50` (#854). `put`
+   * recreates it (ensureSecret), so nothing else changes.
+   *
+   * Reads the object back rather than trusting the read at the top of delete(): that one may be up
+   * to READ_TTL_MS old and cannot see a credential another replica wrote meanwhile.
+   *
+   * Best effort, and never throws: the credential is already erased by the patch above, so a store
+   * that stops answering here leaves exactly today's behaviour -- an empty Secret -- and not a
+   * delete the caller is told failed and retries.
+   *
+   * shortcut: a put landing between this read and the delete is lost. Closing it needs a
+   * resourceVersion precondition on the delete, which kubectl cannot send; revisit with the external
+   * secret manager (spec §6.6).
+   */
+  private async dropIfEmpty(subject: string): Promise<void> {
+    try {
+      const secret = await this.read(subject);
+      if (!secret || Object.keys(secret.data ?? {}).length > 0) return;
+      await this.run(buildDeleteSecretArgs(secretNameFor(subject), this.namespace));
+      this.reads.delete(subject);
+    } catch {
+      return;
+    }
   }
 }
 
