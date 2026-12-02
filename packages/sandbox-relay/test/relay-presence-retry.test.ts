@@ -288,6 +288,7 @@ describe('relay presence refresh (#1105)', () => {
       validateToken: () => true,
       timers: t.timers,
       presenceRefreshMs: 30_000,
+      random: () => 0,
     });
     const s = fakeAttach();
     relay.onAttach(s as never);
@@ -325,6 +326,7 @@ describe('relay presence refresh (#1105)', () => {
       validateToken: () => true,
       timers: t.timers,
       presenceRefreshMs: 30_000,
+      random: () => 0,
     });
     const s = fakeAttach();
     relay.onAttach(s as never);
@@ -351,6 +353,43 @@ describe('relay presence refresh (#1105)', () => {
     s.end();
     expect(t.pending.size).toBe(0);
   });
+
+  it('each session takes its interval once, up to a tenth below the base, never above', async () => {
+    const { store } = flakyRecords(0);
+    const t = manualTimers();
+    const draws = [0.5, 0.999];
+    const relay = createRelay({
+      records: store,
+      validateToken: () => true,
+      timers: t.timers,
+      presenceRefreshMs: 30_000,
+      random: () => draws.shift() ?? 0,
+    });
+    const s1 = fakeAttach();
+    const s2 = fakeAttach();
+    relay.onAttach(s1 as never);
+    relay.onAttach(s2 as never);
+    s1.emitData(hello('sbx-1'));
+    s2.emitData(hello('sbx-2'));
+    await t.armed(2);
+    expect(t.delays).toEqual([28_500, 27_003]);
+
+    t.fire(); // sbx-1's refresh keeps its own interval: no new draw
+    await t.armed(3);
+    expect(t.delays.at(-1)).toBe(28_500);
+    s1.end();
+    s2.end();
+  });
+
+  it.each([0, -1, 1.5, 2 ** 31, Number.NaN])(
+    'refuses presenceRefreshMs %s, which would put on every turn',
+    (ms) => {
+      const { store } = flakyRecords(0);
+      expect(() =>
+        createRelay({ records: store, validateToken: () => true, presenceRefreshMs: ms }),
+      ).toThrow(RangeError);
+    },
+  );
 
   it('without presenceRefreshMs a landed record is written once and nothing stays armed', async () => {
     const { store } = flakyRecords(0);

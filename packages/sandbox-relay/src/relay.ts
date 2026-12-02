@@ -100,7 +100,10 @@ export interface RelayDeps {
   /**
    * Re-write each attached session's presence record this often once it has landed, so a Redis that
    * lost its data gets them back without a reconnect (#1105). main.ts sets PRESENCE_REFRESH_MS;
-   * absent, a landed record is written once, as before.
+   * absent, a landed record is written once, as before. Each session takes its own interval once,
+   * between PRESENCE_REFRESH_JITTER below this and this. A positive whole number of ms below
+   * setTimeout's ceiling, or createRelay throws: 0 or a value past the ceiling would fire at once,
+   * a put on every turn.
    */
   presenceRefreshMs?: number;
   /** Defaults to the global timers. */
@@ -110,6 +113,8 @@ export interface RelayDeps {
    * is monotonic: a wall clock stepped back must not hold keepalives off. Tests set one.
    */
   now?: () => number;
+  /** In [0, 1): picks each session's refresh jitter. Defaults to Math.random; tests set one. */
+  random?: () => number;
 }
 
 /**
@@ -176,6 +181,13 @@ const PRESENCE_RETRY_MAX_MS = 10_000;
  * Wired by main.ts as RelayDeps.presenceRefreshMs.
  */
 export const PRESENCE_REFRESH_MS = 30_000;
+
+/**
+ * The share of the refresh interval a session may take off it, picked once per session. Sandboxes
+ * that attach together (setup.sh applies a workload's whole set at once) would otherwise refresh
+ * together, a burst of hSets on every period. Only ever shorter, so the interval stays an upper bound.
+ */
+const PRESENCE_REFRESH_JITTER = 0.1;
 
 /**
  * A sandbox id shaped like a workload sandbox's, `w-<32 hex>-<n>` (spec §4.2). With attach keys
@@ -321,6 +333,16 @@ export function createRelay(deps: RelayDeps): Relay {
   const sessions = new Map<string, Parked>();
   const timers = deps.timers ?? defaultTimers;
   const now = deps.now ?? (() => performance.now());
+  const random = deps.random ?? Math.random;
+  const refreshMs = deps.presenceRefreshMs;
+  if (
+    refreshMs !== undefined &&
+    !(Number.isInteger(refreshMs) && refreshMs > 0 && refreshMs <= MAX_TIMER_MS)
+  ) {
+    throw new RangeError(
+      `presenceRefreshMs must be a whole number of ms in 1..${MAX_TIMER_MS}, got ${refreshMs}`,
+    );
+  }
   let draining = false;
   // Execs with a sink registered, over every session: what drain waits for. A counter, not a sum
   // over the session map, because teardown drops a session while its generators are still returning.
@@ -339,7 +361,7 @@ export function createRelay(deps: RelayDeps): Relay {
 
   /**
    * Write presence for `session`, retrying until it lands or that session is torn down, then write it
-   * again every `deps.presenceRefreshMs` (when set) until teardown, so a Redis that lost its data gets it back (#1105).
+   * again about every `deps.presenceRefreshMs` (when set) until teardown, so a Redis that lost its data gets it back (#1105).
    *
    * One put used to be the whole story, so a Redis that was not reachable at attach time -- on
    * Kubernetes, where setup.sh applies every workload at once, Redis routinely comes up after the
@@ -363,6 +385,11 @@ export function createRelay(deps: RelayDeps): Relay {
     let delay = PRESENCE_RETRY_BASE_MS;
     let failures = 0;
     let handle: unknown;
+    // Chosen once, so this session keeps its place in the period.
+    const refresh =
+      refreshMs === undefined
+        ? undefined
+        : Math.max(1, Math.round(refreshMs * (1 - PRESENCE_REFRESH_JITTER * random())));
     const live = () => sessions.get(id) === session;
     const attempt = () => {
       handle = undefined;
@@ -376,9 +403,7 @@ export function createRelay(deps: RelayDeps): Relay {
           }
           failures = 0;
           delay = PRESENCE_RETRY_BASE_MS;
-          if (deps.presenceRefreshMs !== undefined) {
-            handle = timers.setTimeout(attempt, deps.presenceRefreshMs);
-          }
+          if (refresh !== undefined) handle = timers.setTimeout(attempt, refresh);
         },
         (e: unknown) => {
           if (!live()) return;
