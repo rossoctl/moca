@@ -87,7 +87,7 @@ def digest(record):
     return "sha256:" + hashlib.sha256(canonical(record).encode("utf-8")).hexdigest()
 
 
-def verify(doc):
+def verify(doc, check_citations=True):
     errors = []
     if doc.get("schema") != EXPORT_SCHEMA:
         return [f"schema is {doc.get('schema')!r}, want {EXPORT_SCHEMA}"], []
@@ -133,7 +133,7 @@ def verify(doc):
                 p = body.get("policy")
                 if not (isinstance(p, str) and by_digest.get(p, {}).get("kind") == "policy"):
                     errors.append(f"{where}: check cites policy {p}, not a policy record of this export")
-            if kind == "gate":
+            if kind == "gate" and check_citations:
                 g = body.get("record_sha256")
                 if g not in blobs:
                     errors.append(f"{where}: gate cites {g}, not a blob of this export")
@@ -148,11 +148,27 @@ def verify(doc):
     return errors, doc.get("streams", [])
 
 
+def record_shape(r):
+    """Why a parsed record file can't be placed on a chain, or None: its stream, seq and prev must be the kinds the
+    chain walk keys on (anything else is reported, not looked up). The rest is verify()'s, on the chains."""
+    if not isinstance(r, dict):
+        return "not a JSON object"
+    if not isinstance(r.get("stream"), str) or not r["stream"]:
+        return "no stream"
+    if not isinstance(r.get("seq"), int) or isinstance(r.get("seq"), bool) or r["seq"] < 1:
+        return "seq is not an integer of 1 or more"
+    if not (r.get("prev") is None or (isinstance(r.get("prev"), str) and DIGEST_RE.match(r["prev"]))):
+        return "prev is not a sha256 digest or null"
+    return None
+
+
 def read_store(root):
     """A store directory (records/, heads/, blobs/) as the export its head chains give, and what only the directory
-    can show: (doc, errors, notes). A record is read from its file and checked against its name; each stream's chain
-    is walked from its head by prev; a record no chain reaches is an orphan, or a fork when its stream's chain holds
-    another record at the same seq."""
+    can show: (doc, errors, notes, no_blobs). A record is read from its file and checked against its name and shape;
+    each stream's chain is walked from its head by prev; a record no chain reaches is an orphan, or a fork when its
+    stream's chain holds another record at the same seq. A malformed record or head is a finding and is skipped, so
+    it can't stop the run or hide another finding; a stream whose chain walk breaks is one finding, and its records
+    aren't checked further (no cascade)."""
     errors, notes = [], []
     records = {}
     rdir, hdir, bdir = (os.path.join(root, d) for d in ("records", "heads", "blobs"))
@@ -176,11 +192,12 @@ def read_store(root):
         except (ValueError, UnicodeDecodeError, RecursionError) as e:
             errors.append(f"records/{name}: not a record: {e}")
             continue
-        if not isinstance(r, dict):
-            errors.append(f"records/{name}: not a JSON object")
+        bad = record_shape(r)
+        if bad:
+            errors.append(f"records/{name}: not a record: {bad}")
             continue
         records[d] = r
-    heads, chains, reached = [], {}, set()
+    heads, chains, reached, cut = [], {}, set(), set()
     for name in sorted(os.listdir(hdir)):
         if not name.endswith(".json"):
             notes.append(f"heads/{name}: left behind by a head update that didn't finish")
@@ -188,23 +205,35 @@ def read_store(root):
         try:
             with open(os.path.join(hdir, name), encoding="utf-8") as f:
                 h = json.load(f)
-        except (OSError, ValueError) as e:
-            errors.append(f"heads/{name}: not a head: {e}")
+        except (OSError, ValueError, RecursionError) as e:
+            errors.append(f"heads/{name}: not a head: {type(e).__name__}")
             continue
         stream = h.get("stream") if isinstance(h, dict) else None
         if not isinstance(stream, str) or name != hashlib.sha256(stream.encode("utf-8")).hexdigest() + ".json":
-            errors.append(f"heads/{name}: not the head file of the stream it names ({stream!r})")
+            errors.append(f"heads/{name}: not the head file of the stream it names")
+            if isinstance(stream, str):
+                cut.add(stream)            # one finding: its records aren't then each "a stream with no head"
             continue
-        chain, at = [], h.get("head")
+        if not (isinstance(h.get("head"), str) and DIGEST_RE.match(h["head"]) and isinstance(h.get("count"), int)
+                and not isinstance(h.get("count"), bool)):
+            errors.append(f"heads/{name}: {stream}'s head is not a sha256 digest with an integer count")
+            cut.add(stream)
+            continue
+        chain, at, broken = [], h.get("head"), False
         while at is not None:
             r = records.get(at)
             if r is None or at in reached:
                 errors.append(f"{stream}: the chain from its head reaches {at}, which is "
-                              f"{'not in records/' if r is None else 'already on a chain'}")
+                              f"{'not in records/ (or not a record)' if r is None else 'already on a chain'}: "
+                              f"the stream's records aren't checked further")
+                broken = True
                 break
             reached.add(at)
             chain.append((at, r))
             at = r.get("prev")
+        if broken:                       # one finding: its earlier records aren't orphans, nor its seqs gaps
+            cut.add(stream)
+            continue
         heads.append(h)
         chains[stream] = chain[::-1]
     by_seq = {}
@@ -213,7 +242,7 @@ def read_store(root):
             by_seq[(stream, r.get("seq"))] = d
     order = lambda x: (str(x[1].get("stream")), (0, x[1]["seq"]) if isinstance(x[1].get("seq"), int) else (1, 0))
     for d, r in sorted(records.items(), key=order):
-        if d in reached:
+        if d in reached or r["stream"] in cut:
             continue
         stream, seq = r.get("stream"), r.get("seq")
         twin = by_seq.get((stream, seq))
@@ -228,7 +257,8 @@ def read_store(root):
     # the blobs the chains' gate records cite, as export() includes them; a store copy with no blobs/ at all
     # (records and heads only) can't show them, so that check is skipped there, with a note, not failed per gate
     chained = [r for s in chains for _, r in chains[s]]
-    cited = {(r.get("body") or {}).get("record_sha256") for r in chained if r.get("kind") == "gate"}
+    gates = [r.get("body") for r in chained if r.get("kind") == "gate"]
+    cited = {b["record_sha256"] for b in gates if isinstance(b, dict) and isinstance(b.get("record_sha256"), str)}
     blobs, no_blobs = [], not os.path.isdir(bdir)
     if no_blobs:
         notes.append("no blobs/ in the store copy: gate records' citations not checked")
@@ -323,9 +353,7 @@ def main(argv):
     except (OSError, ValueError) as e:
         print(f"verify-provenance.py: cannot read {path}: {e}", file=sys.stderr)
         return 2
-    errors, streams = verify(doc)
-    if store and no_blobs:
-        errors = [e for e in errors if not re.search(r": gate cites \S+, not a blob of this export$", e)]
+    errors, streams = verify(doc, check_citations=not (store and no_blobs))
     errors = found + errors
     heads = {h.get("stream"): h.get("head") for h in streams}
     for stream, head in want.items():

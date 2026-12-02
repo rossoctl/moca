@@ -373,6 +373,78 @@ describe.skipIf(!havePython)('verify-provenance.py --store', () => {
     expect(r2.status).toBe(1);
   });
 
+  it('reports a malformed record or head instead of stopping, and still reports the rest', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    const lost = await crashAfterRecordWrite(dir, s); // a real orphan, which must still be reported
+    const put = (record: object): void => {
+      const bytes = canonicalJson(record);
+      writeFileSync(join(dir, 'records', `${sha256Hex(bytes)}.json`), bytes);
+    };
+    put({
+      schema: 'moca-provenance-record/1',
+      stream: STREAM,
+      seq: [],
+      kind: 'sandbox',
+      prev: null,
+      at: 'x',
+      subject: 's',
+      body: {},
+    });
+    const other = 'template/other';
+    writeFileSync(
+      join(dir, 'heads', `${sha256Hex(other)}.json`),
+      JSON.stringify({ stream: other, head: [], count: 2 }),
+    );
+    const deep = 'template/deep';
+    writeFileSync(
+      join(dir, 'heads', `${sha256Hex(deep)}.json`),
+      `${'['.repeat(20000)}${']'.repeat(20000)}`,
+    );
+    const r = runStore(dir);
+    expect(r.out).not.toContain('Traceback');
+    expect(r.out).toMatch(
+      /FAIL records\/[0-9a-f]{64}\.json: not a record: seq is not an integer of 1 or more/,
+    );
+    expect(r.out).toContain(
+      `FAIL heads/${sha256Hex(other)}.json: ${other}'s head is not a sha256 digest`,
+    );
+    expect(r.out).toContain(`FAIL heads/${sha256Hex(deep)}.json:`);
+    expect(r.out).toContain(`an orphan record ${lost}: no chain reaches it`);
+    expect(r.status).toBe(1);
+  });
+
+  it('reports a malformed head once, not once per record of its stream', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    for (let n = 1; n <= 3; n++) await sandbox(s, n);
+    const head = join(dir, 'heads', `${sha256Hex(STREAM)}.json`);
+    writeFileSync(head, JSON.stringify({ stream: STREAM, head: [], count: 7 }));
+    const r = runStore(dir);
+    const fails = r.out.split('\n').filter((l) => l.startsWith('FAIL'));
+    expect(fails).toEqual([
+      `FAIL heads/${sha256Hex(STREAM)}.json: ${STREAM}'s head is not a sha256 digest with an integer count`,
+    ]);
+    expect(r.status).toBe(1);
+  });
+
+  it('reports a chain broken by a missing record file once, not as a cascade', async () => {
+    const dir = freshDir();
+    const s = store(dir);
+    await onboard(s);
+    for (let n = 1; n <= 3; n++) await sandbox(s, n);
+    const chain = await s.chain(STREAM);
+    rmSync(join(dir, 'records', `${sha256Hex(canonicalJson(chain[2]))}.json`)); // seq 3 of 7
+    const r = runStore(dir);
+    const fails = r.out.split('\n').filter((l) => l.startsWith('FAIL'));
+    expect(fails).toHaveLength(1);
+    expect(fails[0]).toContain(`${STREAM}: the chain from its head reaches`);
+    expect(fails[0]).toContain("the stream's records aren't checked further");
+    expect(r.status).toBe(1);
+  });
+
   it('refuses a record file whose bytes do not match its name', async () => {
     const dir = freshDir();
     const s = store(dir);

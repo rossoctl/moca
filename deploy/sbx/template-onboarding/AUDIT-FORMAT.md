@@ -85,8 +85,9 @@ about it is reported as verified.
 An edit shows at the record after it, as "the record before this one was changed, or the chain is broken here". An
 edit of the last record shows only against an anchor.
 
-A record that repeats the seq of the record before it, with the same `prev`, is a serious "fork": two records claim
-one place in the chain. That's what a writer leaves when it dies after appending a record but before its own state
+A record that repeats the seq of the record before it, with the same `prev` but different bytes, is a serious "fork":
+two records claim one place in the chain. A byte-identical repeat is no fork, since the two don't disagree: it stays
+a duplicate with the same content. That's what a writer leaves when it dies after appending a record but before its own state
 moves, and a restart appends at the same seq again. It is one finding, not also a duplicate or a reordering, and the
 chain goes on from the second record, as the restarted writer's next record does.
 
