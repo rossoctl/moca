@@ -3,9 +3,11 @@ import { EventEmitter } from 'node:events';
 import { createClient } from 'redis';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { detachedKey } from '@moca/harness';
+import { affinityKey } from '@moca/harness/sandbox-affinity';
 import {
   resetSharedStores,
   SandboxAffinityPendingError,
+  SandboxPoolSaturatedError,
   selectPoolSandbox,
   type SelectedSandbox,
 } from '@moca/harness/select-sandbox';
@@ -91,12 +93,12 @@ async function detach(ids: string[]) {
   for (const id of ids) streams.get(id)?.emit('end');
   await present(ids, false);
 }
-const select = (sid: string, tier: string, env = baseEnv) =>
+const select = (sid: string, tier: string, env = baseEnv, cap = 8) =>
   selectPoolSandbox(
     env,
     '/h',
     sid,
-    { cap: 8, ttlMs: 60_000, remoteSandbox: true, tier },
+    { cap, ttlMs: 60_000, remoteSandbox: true, tier },
     {
       makeExecClient: () => ({}) as never,
       makeTransport: () => fakeTransport,
@@ -205,5 +207,45 @@ describe('tiers and affinity end to end (P6.3 spec §8)', () => {
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining(`moved from '${gone}' to '${IDS[MV][1]}'`),
     );
+  });
+
+  // #447 acceptance: two concurrent past-grace turns of one session never end on different
+  // sandboxes. The entry is written straight into Redis so the session's affine sandbox is one
+  // that never attached, and a zero grace makes both turns fall back at once. `cap: 1` is what
+  // makes a split POSSIBLE: whichever turn leases a sandbox fills it, so the other has to pick a
+  // different one, and before the compare-and-set both overwrote the entry with their own choice.
+  it('two concurrent past-grace turns of one session never end on different sandboxes', async () => {
+    await attach(IDS[MV]);
+    const zeroGrace = { ...baseEnv, SH_SANDBOX_AFFINITY_GRACE_SECONDS: '0' } as NodeJS.ProcessEnv;
+    for (let i = 0; i < 10; i++) {
+      const sid = `race-${run}-${i}`;
+      const absent = `x-gone-${run}-${i}`;
+      await raw.set(affinityKey(sid), JSON.stringify({ sandboxId: absent, tier: MV }), {
+        PX: 300_000,
+      });
+      const settled = await Promise.allSettled([
+        select(sid, MV, zeroGrace, 1),
+        select(sid, MV, zeroGrace, 1),
+      ]);
+      const ran = settled.flatMap((r) => (r.status === 'fulfilled' && r.value ? [r.value] : []));
+      // A turn that could not be placed is told to wait for the session's one sandbox, which is the
+      // other legal outcome: refused, never split.
+      for (const r of settled) {
+        if (r.status === 'rejected') {
+          expect(
+            r.reason instanceof SandboxPoolSaturatedError ||
+              r.reason instanceof SandboxAffinityPendingError,
+          ).toBe(true);
+        }
+      }
+      expect(ran.length).toBeGreaterThan(0);
+      expect(new Set(ran.map((r) => r.sandboxId)).size).toBe(1);
+      // And the entry names the sandbox they actually ran on, so the session's NEXT turn goes there.
+      const entry = JSON.parse((await raw.get(affinityKey(sid))) ?? 'null') as {
+        sandboxId: string;
+      };
+      expect(entry.sandboxId).toBe(ran[0].sandboxId);
+      await Promise.all(ran.map((r) => r.release()));
+    }
   });
 });

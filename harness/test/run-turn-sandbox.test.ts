@@ -58,7 +58,7 @@ const poolDeps = (lease: LeaseStore, recs = [record('sandbox-a')]) => ({
   affinity: {
     get: async () => null,
     claim: async (_s: string, e: { sandboxId: string; tier: string }) => e,
-    replace: async () => {},
+    replace: async (_s: string, e: { sandboxId: string; tier: string }) => e,
     detachedSince: async (_id: string, now: number) => now,
   },
   makeExecClient: () => ({}) as never,
@@ -204,7 +204,7 @@ describe('acquireTurnSandbox', () => {
     const affinity = {
       get: async () => ({ sandboxId: 'm-gone', tier: 'microvm' }),
       claim: async (_s: string, e: { sandboxId: string; tier: string }) => e,
-      replace: async () => {},
+      replace: async (_s: string, e: { sandboxId: string; tier: string }) => e,
       detachedSince: async () => 0, // long gone: past any grace
     };
     // The fallback logs one line by design; silenced here so the suite's output stays clean.

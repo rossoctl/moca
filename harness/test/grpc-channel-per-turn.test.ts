@@ -50,7 +50,7 @@ const fakeLeaseStore = (): LeaseStore => ({
 const fakeAffinity = (): AffinityStore => ({
   get: async () => null,
   claim: async (_sessionId, entry) => entry,
-  replace: async () => {},
+  replace: async (_sessionId, entry) => entry,
   detachedSince: async (_sandboxId, nowMs) => nowMs,
 });
 

@@ -39,7 +39,12 @@ function fakeAffinity(init: Record<string, AffinityEntry> = {}) {
   const store: AffinityStore = {
     get: async (s) => entries.get(s) ?? null,
     claim: async (s, e) => entries.get(s) ?? (entries.set(s, e), e),
-    replace: async (s, e) => void entries.set(s, e),
+    replace: async (s, e, _ttl, abandon) => {
+      const cur = entries.get(s);
+      if (cur && cur.sandboxId !== abandon) return cur; // CLAIM_LUA's ARGV[3] compare-and-set
+      entries.set(s, e);
+      return e;
+    },
     detachedSince: async (id, now) => detached.get(id) ?? (detached.set(id, now), now),
   };
   return { store };
