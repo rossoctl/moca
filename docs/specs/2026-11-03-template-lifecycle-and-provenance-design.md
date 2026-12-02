@@ -931,7 +931,11 @@ digest; a verifier older than a kind refuses a store holding one.
   TypeScript; a test runs both on the same exports): every record's digest, each stream's `seq` and
   `prev` chain up to its head and count, record kinds and streams, every blob's sha256, that each `check` cites a policy record and
   each `gate` a blob of the export. An export can only prove itself consistent: `--head` compares a
-  head kept elsewhere, which is what catches an export that dropped its latest records. Exit 0
+  head kept elsewhere, which is what catches an export that dropped its latest records. An export is
+  built from the heads, so it can't show a record no chain reaches: `verify-provenance.py --store DIR`
+  reads the store's directory, checks the export its heads give by the same rules, and fails on an
+  orphan record and on a fork (an orphan at a seq the chain also holds, which a restart after a crash
+  between the record write and the head move leaves). Exit 0
   verified, 1 a check failed (each printed), 2 usage. **Not built yet:** re-running each `check`
   against its policy, and matching a `build` record's manifest hash to a snapshot at hand.
 - **Redaction**, for data that must not be kept:
