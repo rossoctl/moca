@@ -179,7 +179,8 @@ the container's memory limit should raise `maxmemory` with it.
 says so, and `install-host.sh --janitor` with the new janitor bundle after a change to
 `SBX_JANITOR_WAIT_MINUTES`, `SBX_TOKEN_TTL_MINUTES` (its default wait follows the lifetime),
 `SBX_API_HOST` or `SBX_API_CA_FILE`. `status.sh --host` warns when a host's installed janitor wait
-no longer exceeds the token lifetime plus 30 s.
+no longer exceeds the token lifetime plus 30 s, or, when the policy allows a lease mode (the
+default), that plus `SBX_IDLE_CEILING_S`.
 
 **A worker installed before the jail path was keyed by a digest of the id** has its jail at
 `/srv/sbx/jail/<id>`; a reinstall moves it to `/srv/sbx/jail/j<12 hex of the id>`. Re-running
@@ -757,9 +758,10 @@ host sample: {"sampler":"sample",…}
 journal, now; a `host sample error` line before it names each field it could not read. To read it:
 `… | sed -n 's/^host sample: //p' | jq .`.
 
-Pass `--token-ttl-seconds` the cluster's `token lifetime`, or set `SBX_STATUS_HOSTS="<host> …"` (ssh
+Pass `--token-ttl-seconds` the cluster's `token lifetime`, and `--idle-ceiling-seconds` its
+`SBX_IDLE_CEILING_S` when a lease mode is allowed. Or set `SBX_STATUS_HOSTS="<host> …"` (ssh
 targets whose user has passwordless sudo) in `<env file>`, and the cluster-side run reports each
-host too, with every line prefixed `host <host>`. The script is piped over ssh, so the host needs
+host too, passing both values itself, with every line prefixed `host <host>`. The script is piped over ssh, so the host needs
 no checkout for this.
 
 **Reading the audit lines yourself.** The relay writes one JSON line per sandbox Exec to stdout
@@ -1489,7 +1491,8 @@ reason), and 2 on a usage or settings error, before any sandbox is touched. On a
 step 6: step 3 runs a command that is silent for 5 minutes, and step 4 waits for a token to expire
 (one token lifetime plus the 30 s leeway). With step 6 it is closer to 70–90 minutes, because step 6
 waits out the host's own janitor wait (`setup.sh` keeps it at `max(60, SBX_TOKEN_TTL_MINUTES + 5)`
-minutes, so 65 min with 60-minute tokens). Step 8 adds about a minute where lease mode is allowed,
+minutes, raised past token lifetime + 30 s + `SBX_IDLE_CEILING_S` when a lease mode is allowed, so
+91 min with 60-minute tokens and the default ceiling). Step 8 adds about a minute where lease mode is allowed,
 and step 9 a few seconds where `lease+processes` is.
 
 | Variable                                                                 | Default                                      | What it is                                                                                                                                                                                                                                                                                                                                                             |

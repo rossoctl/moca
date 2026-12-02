@@ -5,7 +5,7 @@
 #
 #   deploy/sbx/status.sh [--env-file FILE]                    the cluster side (kubectl)
 #   sudo deploy/sbx/status.sh --host [--token-ttl-seconds N] [--max-lifetime-seconds N]
-#                                                             on a KVM host
+#                                    [--idle-ceiling-seconds N]  on a KVM host
 #
 # The cluster side reads setup.sh's own env file (SBX_NAMESPACE, SBX_WORKERS) and, optionally,
 # SBX_STATUS_HOSTS: ssh targets ([user@]host, whitespace-separated) on which it also runs the host
@@ -35,7 +35,9 @@
 #     exceed --token-ttl-seconds + 30 s (spec §8.1, §8.3). setup.sh refuses such a wait, but only
 #     for the bundle it writes: a host still running an older bundle after SBX_TOKEN_TTL_MINUTES was
 #     raised would free workspaces a valid token can still reach. The cluster side passes the
-#     current lifetime.
+#     current lifetime. With --idle-ceiling-seconds, the wait must exceed that plus the ceiling too:
+#     a lease can stay live that long after a delete. The cluster side passes it when the policy
+#     allows a lease mode (the default since #844), as setup.sh's own bound does.
 #   - worker idle <id>: SH_WORKSPACE_IDLE from each INSTALLED workers/<id>.env, with a WARNING when
 #     it does not exceed --max-lifetime-seconds: a worker whose idle is not above the longest
 #     lifetime a sandbox can have may reclaim a live sandbox's workspace (#770). setup.sh refuses
@@ -54,7 +56,7 @@
 # `unavailable` or `unreachable`); 2 for a usage or settings error.
 set -euo pipefail
 
-USAGE='status.sh [--env-file FILE] | status.sh --host [--token-ttl-seconds N] [--max-lifetime-seconds N]'
+USAGE='status.sh [--env-file FILE] | status.sh --host [--token-ttl-seconds N] [--max-lifetime-seconds N] [--idle-ceiling-seconds N]'
 die() { echo "deploy/sbx/status.sh: $*" >&2; exit 2; }
 say() { printf '%s: %s\n' "$1" "$2"; }
 
@@ -96,7 +98,7 @@ host_disk() {
 }
 
 host_janitor() {
-  local last ttl="$1" env="$SBX_ENV_DIR/janitor.env" age
+  local last ttl="$1" ceil="${2:-}" env="$SBX_ENV_DIR/janitor.env" age
   last="$(journalctl -u sbx-janitor -o cat -n 200 --no-pager </dev/null 2>/dev/null |
     grep -E '^\{"janitor":"(summary|skipped)"' | tail -1)" || last=''
   say 'janitor last run' "${last:-none in the journal}"
@@ -120,6 +122,10 @@ host_janitor() {
     say 'janitor wait' "unreadable (SBX_JANITOR_AGE in $env is not whole seconds)"
   elif [[ -z "$ttl" ]]; then
     say 'janitor wait' "$age s (not checked: the token lifetime is unknown; pass --token-ttl-seconds, or run status.sh from the cluster side)"
+  elif [[ -n "$ceil" ]] && ((age > ttl + 30 + ceil)); then
+    say 'janitor wait' "$age s (outlasts the token lifetime $ttl s + 30 s + the idle ceiling $ceil s)"
+  elif [[ -n "$ceil" ]]; then
+    say 'janitor wait' "$age s; WARNING: not above the token lifetime $ttl s + 30 s + the idle ceiling $ceil s, so the janitor can free a workspace under a lease that is still live: re-run deploy/sbx/setup.sh, then install-host.sh --janitor with the new janitor bundle on this host"
   elif ((age > ttl + 30)); then
     say 'janitor wait' "$age s (outlasts the token lifetime $ttl s + 30 s)"
   else
@@ -172,7 +178,7 @@ host_sample() {
 }
 
 host_main() {
-  local ttl='' max=''
+  local ttl='' max='' ceil=''
   while (($#)); do
     case "$1" in
     --token-ttl-seconds)
@@ -185,6 +191,12 @@ host_main() {
       max="$2"
       shift 2
       ;;
+    --idle-ceiling-seconds)
+      # setup.sh's bounds for SBX_IDLE_CEILING_S; no leading zero (bash would read it as octal).
+      [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]{0,4}$ ]] && (($2 <= 86400)) || die '--idle-ceiling-seconds needs whole seconds, 1-86400'
+      ceil="$2"
+      shift 2
+      ;;
     *) die "unknown argument: $1 (usage: $USAGE)" ;;
     esac
   done
@@ -192,7 +204,7 @@ host_main() {
   export SBX_ENV_DIR SBX_SRV
   host_units
   host_disk
-  host_janitor "$ttl"
+  host_janitor "$ttl" "$ceil"
   host_worker_idle "$max"
   host_sample
 }
@@ -204,8 +216,16 @@ redis() { kubectl exec -n "$NS" statefulset/redis -c redis -- redis-cli "$@" </d
 
 cluster_settings() {
   local json
-  TTL='' MAXLIFE=''
+  TTL='' MAXLIFE='' CEIL=''
   if json="$(kubectl get configmap sbx-settings -n "$NS" -o json </dev/null 2>/dev/null)"; then
+    # The lease bound applies when the policy allows a lease mode. Absent, both keys take the control
+    # plane's defaults: per-exec,lease (#844) and 1800 s.
+    local modes
+    modes="$(printf '%s' "$json" | jq -r '.data.SH_SANDBOX_MODES_ALLOWED // "per-exec,lease"' 2>/dev/null)" || modes=''
+    if [[ ",$modes," == *,lease,* || ",$modes," == *,lease+processes,* ]]; then
+      CEIL="$(printf '%s' "$json" | jq -r '.data.SH_SANDBOX_IDLE_CEILING_S // "1800"' 2>/dev/null)" || CEIL=''
+      [[ "$CEIL" =~ ^[1-9][0-9]{0,4}$ ]] && ((CEIL <= 86400)) || CEIL=''
+    fi
     TTL="$(printf '%s' "$json" | jq -r '.data.SH_SANDBOX_TOKEN_TTL_SECONDS // empty' 2>/dev/null)" || TTL=''
     # The control plane falls back to SH_SANDBOX_LIFETIME_SECONDS when the maximum is unset.
     MAXLIFE="$(printf '%s' "$json" | jq -r '.data.SH_SANDBOX_MAX_LIFETIME_SECONDS // .data.SH_SANDBOX_LIFETIME_SECONDS // empty' 2>/dev/null)" || MAXLIFE=''
@@ -291,6 +311,7 @@ cluster_hosts() {
   remote='sudo -n bash -s -- --host'
   [[ -z "$TTL" ]] || remote+=" --token-ttl-seconds $TTL"
   [[ -z "$MAXLIFE" ]] || remote+=" --max-lifetime-seconds $MAXLIFE"
+  [[ -z "$CEIL" ]] || remote+=" --idle-ceiling-seconds $CEIL"
   err="$(mktemp)"
   for t in $SBX_STATUS_HOSTS; do
     rc=0

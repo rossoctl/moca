@@ -132,7 +132,7 @@ rule 5).
   A deployment that never set it allows owners to pick `lease` after its first `setup.sh` run of this
   release. That run moves the settings hash, so the control plane rolls once. Sandboxes keep their
   mode, and a create that names none is still `per-exec`. The lease bound now applies to the janitor's
-  wait. If `SBX_JANITOR_WAIT_MINUTES` is unset, the run raises it to the first whole minute past
+  wait. If `SBX_JANITOR_WAIT_MINUTES` is unset or empty, the run raises it to the first whole minute past
   the token lifetime + 30 s + `SBX_IDLE_CEILING_S` and logs the value. The raise is written to the
   janitor bundle, and each host keeps its old wait until you re-run `install-host.sh --janitor` with
   the new bundle. Until then the janitor can free a workspace under a lease that is still live, so

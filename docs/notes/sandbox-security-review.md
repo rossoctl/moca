@@ -183,8 +183,8 @@ Rows for the user-scoped credential injection. The live acceptance (plan Task 15
 > `SH_SANDBOX_MODES_ALLOWED`) default to `per-exec,lease` (#844; the
 > [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11) is in this
 > document's tree. §6.5's condition is still open: the lease gates must re-run at the v0.12.0
-> release commit, and the run must be recorded in §6.2's table, before a release ships that
-> default. Lease is allowed, not the default mode: a create that names no mode gets `per-exec`. Level 2 (`lease+processes`) has
+> release commit, and the run must be recorded in §6.2's table, before this change merges or a
+> release ships that default. Lease is allowed, not the default mode: a create that names no mode gets `per-exec`. Level 2 (`lease+processes`) has
 > a section of its own, §7. That section is still a draft, is out of scope here, and stays off.
 
 **What level 1 is.** A sandbox in mode `lease` keeps its microVM between Execs of that one sandbox,
@@ -309,8 +309,9 @@ for the wrong reason.
   against accidents; §3 bounds an agent with local tools, which acts as the user.
 - **The delete residual** (§6.3). Accepted (security owner, 2026-12-01), with the bound §6.3 gives.
   `setup.sh` enforces the janitor wait.
-- **Turning lease on is a separate change** after sign-off: `SBX_MODES_ALLOWED=per-exec,lease` and a
-  re-run of `setup.sh` (`deploy/sbx/README.md`).
+- **Turning lease on was a separate change** after sign-off: `SBX_MODES_ALLOWED=per-exec,lease` and
+  a re-run of `setup.sh` (`deploy/sbx/README.md`). It is now the default (#844), once the gate run of
+  §6.2's condition is recorded. `SBX_MODES_ALLOWED=per-exec` turns it off.
 - **Decided (user, as security owner, 2026-11-24).** v0.12.0 only _allows_ `lease`: a create that
   names no mode still gets `per-exec`, and the terminal rule stays. Lease as the default would need
   a new setting and its own review. Per-`Exec` stays root in v1 (spec §16 item 4). `lease+processes`
