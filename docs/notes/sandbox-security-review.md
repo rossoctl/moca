@@ -252,6 +252,7 @@ candidate:
 | 2026-11-21 | #974's branch (the idle cache drop; has #966, #970)                                                                           | `p7-649208a6`                       | 16 passed, 0 failed            |
 | 2026-11-24 | `main` at `a9a11a22` (has #966, #970, #974, #1026, #1027), SBX0's deployed commit, on SBX0's KVM host                         | `default-main-a9a11a2` (`61cb13a3`) | 16 passed, 0 failed, 0 skipped |
 | 2026-12-02 | `main` at `7005679d`, the v0.12.0 release candidate (has #1048's fix, #1052, #1064, #879, #1090, #857 R5), on SBX0's KVM host | `default-main-7005679` (`bb730c84`) | 16 passed, 0 failed, 0 skipped |
+| 2026-12-02 | `main` at `500bed9e` (adds #1106, #1110 and the worker's test-wait changes under `remote-worker/`), on SBX0's KVM host        | `default-main-500bed9` (`aeec6571`) | 16 passed, 0 failed, 0 skipped |
 
 Plans 3 and 4's worker changes (the lease frames; the expiring deadline, `sandbox_deleted`, the
 status cap and the boot marker) are in every tree. The merged commit `e5ae5151` was not gate-run
@@ -270,6 +271,14 @@ host. SBX0's live worker kept running throughout. With #1048's fix, `TestGateLea
 judges its "drop off" control on `memory.current`, which stayed at 179 MiB over the control's 10 s.
 If `remote-worker/` or `deploy/microvm/` changes before v0.12.0 is tagged, the gates run again at
 the tagged commit and get a row here.
+
+That happened: 18 files under `remote-worker/` changed after `7005679d`. The only non-test code is
+#1106's timer seam in `internal/exec/runner.go` (the lease runner imports the package; there is no
+behaviour change), #1110's conformance header fix, and `cmd/worker/main.go`. So the gates ran again at
+`500bed9e`, against a snapshot built from that tree the same way: deployed rootfs, kernel and egress
+CA, 256 MiB guests, the same three features. 16 passed in 521.9 s, the "drop off" control held
+`memory.current` at 179 MiB over its 10 s, and nothing was left on the host. SBX0's live worker kept
+running throughout. A tag at a later commit with no change under either path keeps this result.
 
 ### 6.3 What level 1 does not claim
 
