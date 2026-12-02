@@ -1278,3 +1278,56 @@ describe('maintenance refuses new sandboxes, and nothing else', () => {
     );
   });
 });
+
+describe('bounded in-flight sandbox creation (#1094)', () => {
+  it('refuses excess concurrent creates with 503 server_busy and Retry-After, then releases slots', async () => {
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let calls = 0;
+    const base = sbxDeps({
+      config: { sandbox: { ...makeDeps().config.sandbox!, maxConcurrentCreates: 2 } },
+    });
+    const origCreate = base.sandboxes!.create.bind(base.sandboxes);
+    base.sandboxes!.create = async (...args) => {
+      if (++calls <= 2) await gate;
+      return origCreate(...args);
+    };
+
+    const p1 = create(base, alice, { template: 'default' });
+    const p2 = create(base, bob, { template: 'default' });
+    // Yield once so p1 and p2 reach store.create and hold both in-flight slots.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const rejected = (await create(base, alice, { template: 'default' }).catch(
+      (e: unknown) => e,
+    )) as { code?: string; retryAfterS?: number };
+    expect(rejected.code).toBe('server_busy');
+    expect(statusFor('server_busy')).toBe(503);
+    expect(rejected.retryAfterS).toBe(1);
+
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(typeof r1.id).toBe('string');
+    expect(typeof r2.id).toBe('string');
+
+    // Slots are released once in-flight requests finish.
+    const r3 = await create(base, alice, { template: 'default' });
+    expect(typeof r3.id).toBe('string');
+  });
+
+  it('releases the in-flight slot even when createSandbox fails', async () => {
+    const base = sbxDeps({
+      config: { sandbox: { ...makeDeps().config.sandbox!, maxConcurrentCreates: 1 } },
+    });
+    const err = (await create(base, alice, { template: 'no-such-template' }).catch(
+      (e: unknown) => e,
+    )) as { code?: string };
+    expect(err.code).toBe('unknown_template');
+
+    const ok = await create(base, alice, { template: 'default' });
+    expect(typeof ok.id).toBe('string');
+  });
+});

@@ -2795,6 +2795,15 @@ function policyWidens(cur: Policy, next: Policy): string[] {
   return out;
 }
 
+/**
+ * Per-store count of in-flight `createSandbox` calls within this process (#1094). A burst of
+ * concurrent creates otherwise piles up policy reads, readiness scans, activation simulations and
+ * store writes in the V8 heap simultaneously; excess requests fail fast with 503 `server_busy`
+ * and `Retry-After: 1` instead of queueing unboundedly in memory.
+ */
+const inFlightCreates = new WeakMap<SandboxStore, number>();
+const CREATE_BUSY_RETRY_S = 1;
+
 export const SANDBOX_HANDLERS: Record<string, Handler> = {
   // The template reads (template lifecycle spec §4), on every route profile (§4.1): on `harness`
   // and `combined` requireReader admits any logged-in subject. The worker id is deployment
@@ -3076,9 +3085,21 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   createSandbox: async (ctx, deps) => {
     const p = requireEnrolled(ctx, deps);
     const { cfg, store } = service(deps);
-    // Before anything is read or written: a create on an already-active build takes no lease, so
-    // this is what maintenance stops (#1066).
-    await refuseInMaintenance(deps, 'no sandbox is created');
+    const activeCreates = inFlightCreates.get(store) ?? 0;
+    if (activeCreates >= cfg.maxConcurrentCreates) {
+      throw new CpError(
+        'server_busy',
+        'too many concurrent sandbox creations are in flight; retry after the wait',
+        undefined,
+        undefined,
+        CREATE_BUSY_RETRY_S,
+      );
+    }
+    inFlightCreates.set(store, activeCreates + 1);
+    try {
+      // Before anything is read or written: a create on an already-active build takes no lease, so
+      // this is what maintenance stops (#1066).
+      await refuseInMaintenance(deps, 'no sandbox is created');
     const b = asRecord(ctx.body);
     if (typeof b.template !== 'string')
       throw new CpError('invalid_request', 'template is required');
@@ -3148,7 +3169,12 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       await rollBackCreate(deps, store, rec, p.sub);
       throw err;
     }
-    return { status: 201, body: sandboxBody(viewOf(rec, now), cfg) };
+      return { status: 201, body: sandboxBody(viewOf(rec, now), cfg) };
+    } finally {
+      const remaining = (inFlightCreates.get(store) ?? 1) - 1;
+      if (remaining <= 0) inFlightCreates.delete(store);
+      else inFlightCreates.set(store, remaining);
+    }
   },
 
   listSandboxes: async (ctx, deps) => {

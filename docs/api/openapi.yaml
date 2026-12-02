@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.40.0
+  version: 1.41.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -164,6 +164,7 @@ components:
             - device_code_expired
             - identity_provider_misconfigured
             - maintenance
+            - server_busy
             - redis_unavailable
             - internal_error
           description: snake_case error code.
@@ -4807,8 +4808,10 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            `redis_unavailable`, or `maintenance` (1.40.0) with Retry-After: the policy's
-            `maintenance` is set, so no sandbox is created until an admin clears it
+            `redis_unavailable`, `maintenance` (1.40.0) with Retry-After: the policy's
+            `maintenance` is set, so no sandbox is created until an admin clears it, or
+            `server_busy` (1.41.0) with Retry-After: too many concurrent sandbox creations are in
+            flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
