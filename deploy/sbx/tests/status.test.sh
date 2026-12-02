@@ -51,7 +51,7 @@ printf 'ssh %s\n' "$*" >>"$MOCK_LOG"
 args=("$@") n=${#args[@]}
 target="${args[$((n - 2))]}" remote="${args[$((n - 1))]}"
 [[ "$target" != "${MOCK_SSH_FAIL:-}" ]] || { echo 'ssh: connect to host: Connection refused' >&2; exit 255; }
-[[ "$remote" =~ ^sudo\ -n\ bash\ -s\ --\ --host(\ --token-ttl-seconds\ [0-9]+)?(\ --max-lifetime-seconds\ [0-9]+)?$ ]] || { echo "mock ssh: unexpected remote command: $remote" >&2; exit 98; }
+[[ "$remote" =~ ^sudo\ -n\ bash\ -s\ --\ --host(\ --token-ttl-seconds\ [0-9]+)?(\ --max-lifetime-seconds\ [0-9]+)?(\ --idle-ceiling-seconds\ [0-9]+)?$ ]] || { echo "mock ssh: unexpected remote command: $remote" >&2; exit 98; }
 exec bash -s -- ${remote#sudo -n bash -s -- }
 MOCK
 cat >"$TMP/bin/systemctl" <<'MOCK'
@@ -92,7 +92,7 @@ MOCK
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
 
-printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900"}}\n' >"$MOCK_DIR/settings.json"
+printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_MODES_ALLOWED":"per-exec"}}\n' >"$MOCK_DIR/settings.json"
 printf 'sbx_default\nsbx_old\n' >"$MOCK_DIR/hkeys"
 # Three Exec lines (ms 10, 20, 900; one error), and what must not count: the relay's non-JSON
 # chatter, a broken line that names the marker, an Abort refusal, an Exec refusal and a busy one.
@@ -278,6 +278,26 @@ has 'janitor last run: none in the journal'
 ! bash "$STATUS" --host --token-ttl-seconds 15m >"$TMP/out" 2>&1 || fail 'accepted a non-numeric lifetime'
 pass 'host: the wait warns at <= ttl + 30 s, notes an unknown lifetime, refuses a leading zero, reports none installed'
 
+# With a lease mode allowed (the default since #844), the wait must also outlast the idle ceiling: a
+# token minted before a delete keeps a lease live for ttl + 30 s + the ceiling (setup.sh's bound).
+printf 'SBX_JANITOR_AGE=2730\n' >"$SBX_ENV_DIR/janitor.env"
+bash "$STATUS" --host --token-ttl-seconds 900 --idle-ceiling-seconds 1800 >"$TMP/out" 2>&1 || fail "exited $?"
+grep -q '^janitor wait: 2730 s; WARNING: not above the token lifetime 900 s + 30 s + the idle ceiling 1800 s' "$TMP/out" ||
+  fail "no lease warning at wait == ttl + 30 + ceiling: $(cat "$TMP/out")"
+grep -q 'under a lease that is still live.*install-host.sh --janitor' "$TMP/out" || fail 'the lease warning does not say why or how to fix it'
+printf 'SBX_JANITOR_AGE=2731\n' >"$SBX_ENV_DIR/janitor.env"
+bash "$STATUS" --host --token-ttl-seconds 900 --idle-ceiling-seconds 1800 >"$TMP/out" 2>&1 || fail "exited $?"
+has 'janitor wait: 2731 s (outlasts the token lifetime 900 s + 30 s + the idle ceiling 1800 s)'
+# Without the ceiling, only the token bound applies, as before.
+bash "$STATUS" --host --token-ttl-seconds 900 >"$TMP/out" 2>&1 || fail "exited $?"
+has 'janitor wait: 2731 s (outlasts the token lifetime 900 s + 30 s)'
+for bad in 30m 0 086400 86401; do
+  rc=0; bash "$STATUS" --host --idle-ceiling-seconds "$bad" >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "--idle-ceiling-seconds $bad exited $rc, not 2"
+done
+rm "$SBX_ENV_DIR/janitor.env"
+pass 'host: with --idle-ceiling-seconds the wait warns at <= ttl + 30 s + the ceiling; a bad ceiling is refused'
+
 # The workers' installed idle must exceed the longest lifetime a sandbox can have (#770): the
 # workspace reclaim would otherwise take a live sandbox's files. 720h is exactly 2592000 s: warns.
 mkdir -p "$SBX_ENV_DIR/workers"
@@ -327,18 +347,18 @@ pass 'cluster: each SBX_STATUS_HOSTS host is reported over ssh with the cluster 
 # The cluster side passes the longest lifetime too: SH_SANDBOX_MAX_LIFETIME_SECONDS, else the
 # control plane's own fallback, SH_SANDBOX_LIFETIME_SECONDS (#770).
 sed -i.bak '$d' "$TMP/sbx.env" && rm -f "$TMP/sbx.env.bak"
-printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_MAX_LIFETIME_SECONDS":"2592000","SH_SANDBOX_LIFETIME_SECONDS":"604800"}}\n' >"$MOCK_DIR/settings.json"
+printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_MAX_LIFETIME_SECONDS":"2592000","SH_SANDBOX_LIFETIME_SECONDS":"604800","SH_SANDBOX_MODES_ALLOWED":"per-exec"}}\n' >"$MOCK_DIR/settings.json"
 : >"$MOCK_LOG"
 bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
 grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --token-ttl-seconds 900 --max-lifetime-seconds 2592000$' "$MOCK_LOG" ||
   fail 'ssh did not pass the maximum lifetime'
-printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_LIFETIME_SECONDS":"604800"}}\n' >"$MOCK_DIR/settings.json"
+printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_LIFETIME_SECONDS":"604800","SH_SANDBOX_MODES_ALLOWED":"per-exec"}}\n' >"$MOCK_DIR/settings.json"
 : >"$MOCK_LOG"
 bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
 grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --token-ttl-seconds 900 --max-lifetime-seconds 604800$' "$MOCK_LOG" ||
   fail 'ssh did not fall back to the default lifetime'
 # The longest lifetime known, the token lifetime not: the host side still runs, with the maximum only.
-printf '{"data":{"SH_SANDBOX_MAX_LIFETIME_SECONDS":"2592000"}}\n' >"$MOCK_DIR/settings.json"
+printf '{"data":{"SH_SANDBOX_MAX_LIFETIME_SECONDS":"2592000","SH_SANDBOX_MODES_ALLOWED":"per-exec"}}\n' >"$MOCK_DIR/settings.json"
 : >"$MOCK_LOG"
 bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
 grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --max-lifetime-seconds 2592000$' "$MOCK_LOG" ||
@@ -347,3 +367,25 @@ grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --max-lifetime-
 grep -q '^host kvm-a.example.invalid janitor wait: .*not checked: the token lifetime is unknown' "$TMP/out" ||
   fail 'the host side with the maximum alone does not note the unknown token lifetime'
 pass 'cluster: the longest lifetime is passed to the host side, falling back to SH_SANDBOX_LIFETIME_SECONDS'
+
+# The idle ceiling goes to the host side only when a lease mode is allowed. An absent
+# SH_SANDBOX_MODES_ALLOWED is the control plane's default, per-exec,lease (#844), and an absent ceiling
+# its 1800 s.
+printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_MODES_ALLOWED":"per-exec,lease","SH_SANDBOX_IDLE_CEILING_S":"3600"}}\n' >"$MOCK_DIR/settings.json"
+: >"$MOCK_LOG"
+bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
+grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --token-ttl-seconds 900 --idle-ceiling-seconds 3600$' "$MOCK_LOG" ||
+  fail "ssh did not pass the idle ceiling with lease allowed: $(cat "$MOCK_LOG")"
+grep -q '^host kvm-a.example.invalid janitor wait: 900 s; WARNING: not above the token lifetime 900 s + 30 s + the idle ceiling 3600 s' "$TMP/out" ||
+  fail 'the lease warning does not reach the cluster-side report'
+printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900"}}\n' >"$MOCK_DIR/settings.json"
+: >"$MOCK_LOG"
+bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
+grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --token-ttl-seconds 900 --idle-ceiling-seconds 1800$' "$MOCK_LOG" ||
+  fail 'an absent policy did not pass the default ceiling (lease is allowed by default)'
+printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_MODES_ALLOWED":"per-exec","SH_SANDBOX_IDLE_CEILING_S":"3600"}}\n' >"$MOCK_DIR/settings.json"
+: >"$MOCK_LOG"
+bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
+grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --token-ttl-seconds 900$' "$MOCK_LOG" ||
+  fail 'per-exec only, the ceiling was passed'
+pass 'cluster: the idle ceiling is passed to the host side when a lease mode is allowed (the default), not with per-exec only'

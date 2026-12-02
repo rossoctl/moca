@@ -179,12 +179,13 @@ Rows for the user-scoped credential injection. The live acceptance (plan Task 15
 ## 6. Lease mode, level 1 (SBX0.3): SIGNED OFF
 
 > **Signed off by the security owner on 2026-12-01 (§6.5).** Live smoke step 8 passed on
-> 2026-11-24 (§6.4). The sign-off does not change the policy: `SBX_MODES_ALLOWED` (the control
-> plane's `SH_SANDBOX_MODES_ALLOWED`) still defaults to `per-exec`. Adding `lease` to the default
-> `SBX_MODES_ALLOWED` list is a separate v0.12.0 change (the
-> [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11). It follows the gate
-> re-run at the release commit (§6.2). Level 2 (`lease+processes`) has a section of its own, §7. That
-> section is still a draft, is out of scope here, and stays off.
+> 2026-11-24 (§6.4). The change that makes `SBX_MODES_ALLOWED` (the control plane's
+> `SH_SANDBOX_MODES_ALLOWED`) default to `per-exec,lease` (#844; the
+> [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11) is in this
+> document's tree. §6.5's condition, a lease-gate run at the v0.12.0 release commit, is met by
+> the 2026-12-02 run at the release candidate `7005679d` (§6.2: 16 passed, 0 failed, 0 skipped).
+> If the worker changes before the tag, the gates run again first. Lease is allowed, not the default mode: a create that names no mode gets `per-exec`. Level 2 (`lease+processes`) has
+> a section of its own, §7. That section is still a draft, is out of scope here, and stays off.
 
 **What level 1 is.** A sandbox in mode `lease` keeps its microVM between Execs of that one sandbox,
 so the guest's tmpfs (`/tmp`, `/var`) and its page cache last until the lease ends. Every process an
@@ -242,13 +243,15 @@ killed and empty, as on a timeout. A guest that does not answer within 8 s still
 (`remote-worker/internal/vmpool/gates_inventory_test.go`). Plan 2's PR (#763) records them passing
 on the KVM rig, at that PR's worker. Since then, `go test -run TestGateLease ./internal/vmpool/`
 has run twice on the E15 metal rig, each time on a pre-merge branch tree with a snapshot built from
-that tree, and once on SBX0's own KVM host at the commit SBX0 now runs:
+that tree, and twice on SBX0's own KVM host: at the commit SBX0 now runs, and at the v0.12.0 release
+candidate:
 
-| Date       | Tree                                                                                                  | Snapshot                            | Result                         |
-| ---------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------- | ------------------------------ |
-| 2026-11-20 | #970's branch (the abort frame)                                                                       | `p6-af456b02`                       | 15 passed, 0 failed            |
-| 2026-11-21 | #974's branch (the idle cache drop; has #966, #970)                                                   | `p7-649208a6`                       | 16 passed, 0 failed            |
-| 2026-11-24 | `main` at `a9a11a22` (has #966, #970, #974, #1026, #1027), SBX0's deployed commit, on SBX0's KVM host | `default-main-a9a11a2` (`61cb13a3`) | 16 passed, 0 failed, 0 skipped |
+| Date       | Tree                                                                                                                          | Snapshot                            | Result                         |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- | ------------------------------ |
+| 2026-11-20 | #970's branch (the abort frame)                                                                                               | `p6-af456b02`                       | 15 passed, 0 failed            |
+| 2026-11-21 | #974's branch (the idle cache drop; has #966, #970)                                                                           | `p7-649208a6`                       | 16 passed, 0 failed            |
+| 2026-11-24 | `main` at `a9a11a22` (has #966, #970, #974, #1026, #1027), SBX0's deployed commit, on SBX0's KVM host                         | `default-main-a9a11a2` (`61cb13a3`) | 16 passed, 0 failed, 0 skipped |
+| 2026-12-02 | `main` at `7005679d`, the v0.12.0 release candidate (has #1048's fix, #1052, #1064, #879, #1090, #857 R5), on SBX0's KVM host | `default-main-7005679` (`bb730c84`) | 16 passed, 0 failed, 0 skipped |
 
 Plans 3 and 4's worker changes (the lease frames; the expiring deadline, `sandbox_deleted`, the
 status cap and the boot marker) are in every tree. The merged commit `e5ae5151` was not gate-run
@@ -258,6 +261,15 @@ same day, with its worker on the snapshot the gates ran against. The sign-off (�
 condition: the gates run again at the v0.12.0 release commit before the default allows `lease`.
 #1048 (the `TestGateLeaseIdleCacheDrop` "drop off" control) is fixed first, so that run cannot pass
 for the wrong reason.
+
+The 2026-12-02 run meets that condition. It ran at `7005679d`, which holds every worker and
+guest-agent change merged for v0.12.0, against a snapshot built from that tree. The snapshot was
+built from the deployed rootfs, kernel and egress CA, with 256 MiB guests, and has `lease-v1`,
+`lease-processes-v1` and `balloon-fpr-v1`. It took 521.8 s and left no cgroup, VM or jail on the
+host. SBX0's live worker kept running throughout. With #1048's fix, `TestGateLeaseIdleCacheDrop`
+judges its "drop off" control on `memory.current`, which stayed at 179 MiB over the control's 10 s.
+If `remote-worker/` or `deploy/microvm/` changes before v0.12.0 is tagged, the gates run again at
+the tagged commit and get a row here.
 
 ### 6.3 What level 1 does not claim
 
@@ -308,8 +320,9 @@ for the wrong reason.
   against accidents; §3 bounds an agent with local tools, which acts as the user.
 - **The delete residual** (§6.3). Accepted (security owner, 2026-12-01), with the bound §6.3 gives.
   `setup.sh` enforces the janitor wait.
-- **Turning lease on is a separate change** after sign-off: `SBX_MODES_ALLOWED=per-exec,lease` and a
-  re-run of `setup.sh` (`deploy/sbx/README.md`).
+- **Turning lease on was a separate change** after sign-off: `SBX_MODES_ALLOWED=per-exec,lease` and
+  a re-run of `setup.sh` (`deploy/sbx/README.md`). It is now the default (#844), once the gate run of
+  §6.2's condition is recorded. `SBX_MODES_ALLOWED=per-exec` turns it off.
 - **Decided (user, as security owner, 2026-11-24).** v0.12.0 only _allows_ `lease`: a create that
   names no mode still gets `per-exec`, and the terminal rule stays. Lease as the default would need
   a new setting and its own review. Per-`Exec` stays root in v1 (spec §16 item 4). `lease+processes`
@@ -328,8 +341,8 @@ for the wrong reason.
 
 > **Draft: needs the security owner's sign-off.** Nothing in this section is signed off, and §7.6 is
 > empty. Level 2 stays off by default: `SBX_MODES_ALLOWED` (the control plane's
-> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec`, and the change that adds this draft does not
-> change that. The [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11
+> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec,lease` from v0.12.0, which names level 1 only.
+> Listing `lease+processes` needs this section signed off. The [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11
 > allow `lease+processes` only after this section is signed off. This section builds on §6: every
 > level-1 row there holds at level 2 unless §7.1 says otherwise. Level 1 was signed off on
 > 2026-12-01 (§6.5). This sign-off moved to v0.13.0 (decided 2026-12-01), along with the level-2

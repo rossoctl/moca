@@ -4711,7 +4711,7 @@ paths:
                   enum: [per-exec, lease, lease+processes]
                   description: |
                     default `per-exec`. A lease mode must be listed in SH_SANDBOX_MODES_ALLOWED
-                    (default `per-exec`: no lease mode), else 403 `mode_not_allowed`; `per-exec`
+                    (default `per-exec,lease` from v0.12.0), else 403 `mode_not_allowed`; `per-exec`
                     always is.
                 idleTimeoutS:
                   type: integer

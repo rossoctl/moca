@@ -1,11 +1,13 @@
 # SBX0.3 — Lease mode for `mocactl sbx` sandboxes — Design
 
-Version: 0.5 — November 14, 2026 (draft for review)
-Status: Design. Not approved. Built: plan 1 (guest agent and image, #706), plan 2 (the worker's
+Version: 0.5 — November 14, 2026 (accepted December 1, 2026)
+Status: Accepted (2026-12-01, #844). Built: plan 1 (guest agent and image, #706), plan 2 (the worker's
 leases, #763), plan 3 (the wire: the control plane, the relay and the worker's frames, #802), plan 4
 (the clients: `mocactl sbx`, the MCP server and the static `sbx` client, #808) and plan 5 (level 2,
-tracked processes). Lease mode stays off by default (`SH_SANDBOX_MODES_ALLOWED=per-exec`, §8.1), and
-level 2 stays off until its section of the security review is signed off (§11).
+tracked processes). From v0.12.0 the policy allows level 1 by default
+(`SH_SANDBOX_MODES_ALLOWED=per-exec,lease`, §8.1), after live smoke step 8 and the security review's
+§6 sign-off (§11). A create that names no mode is still `per-exec`. Level 2 stays off until its
+section of the security review is signed off (§11; v0.13.0).
 v0.2 folds in E17a's calibration (§1.1, §17): level 1 is re-scoped (§2), free-page reporting moves
 into v1 (§6, §14), lease VMs get page-cache headroom in their cgroup (§6), and the idle timeout and
 the memory model are set together (§4).
@@ -666,9 +668,10 @@ be running)`.
   `modeEpoch` (a counter, raised on each change).
 - `POST /v1/sandboxes` accepts `mode` and `idleTimeoutS`. `PUT /v1/sandboxes/{id}/mode` changes
   them. Both need the owner's **user API token**. A sandbox token is never enough. Operator policy
-  (`SH_SANDBOX_MODES_ALLOWED`) decides which modes a user may pick. Its default is `per-exec` until
-  `docs/notes/sandbox-security-review.md` has its lease section (§11) and plan 4's live smoke test passes;
-  then `per-exec,lease`. Level 2 stays off until the security review covers it. The worker has no
+  (`SH_SANDBOX_MODES_ALLOWED`) decides which modes a user may pick. Its default is
+  `per-exec,lease` from v0.12.0 (#844). Plan 4's live smoke test passed, and the security review's
+  lease section (`docs/notes/sandbox-security-review.md` §6, §11 here) was signed off. A create that
+  names no mode is still `per-exec`. Level 2 stays off until the security review's §7 covers it. The worker has no
   opt-in of its own, so this list is the switch.
 - Every change writes an audit record: who, old mode, new mode, epoch.
 
@@ -814,15 +817,18 @@ done with an older `install-host.sh`, leaves the marker, and the next forward in
 (RUNBOOK §2).
 
 **As built (plan 4), the deploy inputs.** `deploy/sbx/setup.sh` takes `SBX_MODES_ALLOWED` (default
-`per-exec`: lease stays off) and `SBX_IDLE_CEILING_S` (default 1800). They become the control
+`per-exec,lease` from v0.12.0, #844; `per-exec` before) and `SBX_IDLE_CEILING_S` (default 1800). They become the control
 plane's `SH_SANDBOX_MODES_ALLOWED` and `SH_SANDBOX_IDLE_CEILING_S`, and the ceiling also goes into
 every worker bundle as `SH_LEASE_IDLE_CEILING_S`, so the control plane and the workers clamp alike.
 The ceiling's minimum there is 300 s, not the control plane's 30, because the worker refuses to boot
 with a ceiling below its 300 s default idle timeout (P4-R19); its maximum is 86400 s. When
 `SBX_MODES_ALLOWED` names a lease mode, the janitor's wait must exceed the token lifetime plus 30 s
-plus the ceiling: a token minted just before a delete reaches the sandbox that long, and each of its
+plus the ceiling. A token minted just before a delete reaches the sandbox that long, and each of its
 Execs restarts the idle clock, so the sandbox's last lease ends before the janitor frees its
-workspace.
+workspace. From v0.12.0, an unset or empty `SBX_JANITOR_WAIT_MINUTES` is raised to the first whole
+minute past that bound, and the raise is logged. An explicit wait that is shorter is still refused
+(#844). The hosts read the wait from the janitor bundle, so a raise takes effect only once
+`install-host.sh --janitor` is re-run with the new bundle.
 
 **As built (plan 5), the level 2→1 downgrade.**
 

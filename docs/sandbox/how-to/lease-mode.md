@@ -7,9 +7,9 @@ sidebar_position: 8
 > **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
 > limits may change.
 
-> **Experimental.** Lease mode is new in v0.11.0 and off unless your deployment's operator turns
-> it on. `lease` may be offered as an experiment; `lease+processes` stays off until its security
-> review is signed off. See [Known limits](#known-limits).
+> **Level 1 allowed by default from v0.12.0.** A deployment allows `lease` unless its operator
+> turns it off; a sandbox still runs `per-exec` until you pick a lease mode. `lease+processes`
+> stays off until its security review is signed off. See [Known limits](#known-limits).
 
 By default a sandbox runs **per-exec**: every command gets a fresh VM, and only `/workspace` carries
 over. A **lease mode** keeps the guest between commands instead, so the page cache stays warm, and
@@ -22,7 +22,7 @@ over. A **lease mode** keeps the guest between commands instead, so the page cac
 | `lease+processes` | as `lease`, plus **tracked processes** you start with `mocactl sbx proc start`, which outlive the command that started them                        |
 
 **The deployment decides which modes you may pick.** `per-exec` is always allowed; a deployment
-allows only `per-exec` unless its operator lists more (`SBX_MODES_ALLOWED`, in
+allows `per-exec` and `lease` unless its operator lists otherwise (`SBX_MODES_ALLOWED`, in
 [the install reference](../../operate/sandbox-service/install.md)). Picking a mode it does not allow is refused (`mode_not_allowed`).
 
 ## Create a sandbox in a lease mode
@@ -110,7 +110,7 @@ mocactl sbx proc stop web                                          # TERM, then 
 
 ## Known limits
 
-Lease mode is experimental in v0.11.0:
+What lease mode does not do yet:
 
 - **Cancelling a running command ends the lease on an older snapshot.** If your operator's golden
   snapshot was built before v0.12.0 and you or your agent abort a command (Ctrl-C), the lease ends

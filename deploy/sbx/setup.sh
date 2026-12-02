@@ -80,10 +80,11 @@
 #   SBX_RETENTION_DAYS      optional; 1-90, default 14: how long a terminated sandbox stays listed
 #   SBX_MAX_PER_SUBJECT, SBX_MAX_TOTAL   optional; live-sandbox quotas, default 3 and 40
 #   SBX_MAX_INFLIGHT        optional; 1-8, default 2: Execs one sandbox may have in flight
-#   SBX_MODES_ALLOWED       optional; default per-exec: the sandbox modes a user may pick, a comma list
-#                           of per-exec, lease and lease+processes (lease-mode spec §8.1). Lease mode
-#                           stays off (per-exec) until the live smoke and the security review's lease
-#                           section (README)
+#   SBX_MODES_ALLOWED       optional; default per-exec,lease: the sandbox modes a user may pick, a
+#                           comma list of per-exec, lease and lease+processes (lease-mode spec §8.1).
+#                           Level 1 is allowed since the security review's §6 sign-off (#844); a
+#                           sandbox is still per-exec unless its owner picks lease. per-exec alone
+#                           turns lease mode off; lease+processes stays off unless listed
 #   SBX_IDLE_CEILING_S      optional; 300-86400, default 1800: the longest lease idle timeout an owner
 #                           may set, in seconds. Also every worker bundle's SH_LEASE_IDLE_CEILING_S, so
 #                           the control plane and the workers clamp alike; at least 300, the worker's
@@ -195,7 +196,9 @@
 #   SBX_JANITOR_WAIT_MINUTES optional; default max(60, SBX_TOKEN_TTL_MINUTES + 5): how long after a
 #                           sandbox ends the host janitor frees its workspace. Must exceed the token
 #                           lifetime plus the relay's 30 s leeway (spec §8.1, §8.3), and, when
-#                           SBX_MODES_ALLOWED names a lease mode, that plus SBX_IDLE_CEILING_S too
+#                           SBX_MODES_ALLOWED names a lease mode (the default), that plus
+#                           SBX_IDLE_CEILING_S too: left unset, it is raised to the first whole
+#                           minute past that bound (#844); set explicitly, a shorter one is refused
 #   SBX_API_CA_FILE         optional; a PEM CA the janitor trusts for the API Route, when that Route's
 #                           certificate (the router's default, say) is not publicly trusted
 #
@@ -372,7 +375,7 @@ validate() {
 
   : "${SBX_LIFETIME_DAYS:=7}" "${SBX_MAX_LIFETIME_DAYS:=30}" "${SBX_MAX_PER_SUBJECT:=3}" "${SBX_MAX_TOTAL:=40}" "${SBX_MAX_INFLIGHT:=2}"
   : "${SBX_WORKSPACE_IMAGE_MB:=2048}" "${SBX_TOKEN_TTL_MINUTES:=15}" "${SBX_RETENTION_DAYS:=14}"
-  : "${SBX_MODES_ALLOWED:=per-exec}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
+  : "${SBX_MODES_ALLOWED:=per-exec,lease}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
   : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}"
   [[ "$SBX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30)$ ]] || die 'SBX_LIFETIME_DAYS must be a whole number of days, 1-30'
   [[ "$SBX_MAX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30|off)$ ]] ||
@@ -388,7 +391,7 @@ validate() {
   # The janitor frees a terminated sandbox's workspace only once its last token has expired: no Exec
   # outlives its token (spec §3.6), so the wait must exceed the lifetime plus the relay's 30 s
   # leeway (§8.1). The default keeps a margin at the longest lifetime (60 min -> 65 min).
-  local wait_default=$((SBX_TOKEN_TTL_MINUTES + 5))
+  local wait_default=$((SBX_TOKEN_TTL_MINUTES + 5)) wait_given="${SBX_JANITOR_WAIT_MINUTES:-}"
   ((wait_default >= 60)) || wait_default=60
   : "${SBX_JANITOR_WAIT_MINUTES:=$wait_default}"
   [[ "$SBX_JANITOR_WAIT_MINUTES" =~ $COUNT6_RE ]] ||
@@ -421,6 +424,13 @@ validate() {
   # a lease still running: its wait must exceed all three (vmpool's retireLeaseState relies on it).
   if [[ "$SBX_MODES_ALLOWED" == *lease* ]]; then
     local lease_live_s=$((TOKEN_TTL_S + 30 + SBX_IDLE_CEILING_S))
+    # Left unset or empty, the wait is raised to outlast the lease rather than refused: lease is allowed by
+    # default (#844), so an upgrade that kept a longer token lifetime or ceiling must not stop here.
+    if [[ -z "$wait_given" ]] && ((JANITOR_AGE_S <= lease_live_s)); then
+      SBX_JANITOR_WAIT_MINUTES=$((lease_live_s / 60 + 1))
+      JANITOR_AGE_S=$((SBX_JANITOR_WAIT_MINUTES * 60))
+      log "SBX_JANITOR_WAIT_MINUTES unset or empty: $SBX_JANITOR_WAIT_MINUTES min, to outlast a lease (token lifetime + 30 s + SBX_IDLE_CEILING_S = $lease_live_s s); re-run install-host.sh --janitor on every host with the new bundle"
+    fi
     ((JANITOR_AGE_S > lease_live_s)) ||
       die "SBX_JANITOR_WAIT_MINUTES ($JANITOR_AGE_S s) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S ($lease_live_s s) when a lease mode is allowed: the janitor would free a workspace under a lease that is still live; raise it to at least $((lease_live_s / 60 + 1)) minutes"
   fi
