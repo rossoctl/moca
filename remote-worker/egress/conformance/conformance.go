@@ -362,11 +362,16 @@ func (g *guest) read(method string) (response, error) {
 	return response{status: resp.StatusCode, header: resp.Header, body: string(b)}, nil
 }
 
-// get sends an absolute-form GET for url with the extra header lines.
+// get sends an absolute-form GET for url with the extra header lines. Host is the URL's
+// authority without userinfo, as a real client sends it (RFC 9110 §7.2); the request target
+// keeps the URL as given, userinfo included.
 func (g *guest) get(url string, extra ...string) (response, error) {
 	host := strings.TrimPrefix(url, "http://")
-	if i := strings.IndexByte(host, '/'); i >= 0 {
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
 		host = host[:i]
+	}
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		host = host[i+1:]
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "GET %s HTTP/1.1\r\nHost: %s\r\n", url, host)
