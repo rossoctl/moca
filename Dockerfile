@@ -32,6 +32,7 @@ RUN pnpm install --frozen-lockfile
 # Copy workspace source
 COPY packages/ ./packages/
 COPY harness/ ./harness/
+COPY scripts/node-heap-entrypoint.sh ./scripts/node-heap-entrypoint.sh
 
 # Build pi-fork (required order per M1 gotcha; uses npm since pi-fork is an npm workspace)
 WORKDIR /app/pi-fork
