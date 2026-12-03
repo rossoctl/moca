@@ -2,11 +2,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cmdSpawn, type SpawnOptions } from '../src/subagent.js';
+import { cmdSpawn, forkEnv, type SpawnOptions } from '../src/subagent.js';
 import { openLedger } from '../src/core/subagent-ledger.js';
 import type { Ledger } from '../src/core/subagent-ledger.js';
 import type { LeafEnvelope } from '../src/transport/leaf-turn.js';
 import { ApiError } from '../src/api/errors.js';
+import type { Paths } from '../src/config.js';
 
 /* --- test harness: minimal Runtime + Io, fake control plane --- */
 
@@ -748,5 +749,18 @@ describe('cmdSpawn --async', () => {
       repoUrl: 'https://example.test/r.git',
       ref: 'main',
     });
+  });
+});
+
+describe('forkEnv', () => {
+  // #404: the worker writes its own ledger lines. Without the name in its environment it resolves
+  // the DEFAULT profile, and its terminal update lands in a ledger nothing reads.
+  it('carries the selected profile into the forked worker', () => {
+    expect(forkEnv({ profile: 'alice' } as Paths).MOCACTL_PROFILE).toBe('alice');
+    expect(forkEnv({ profile: 'alice' } as Paths).PATH).toBe(process.env.PATH);
+  });
+
+  it('adds nothing for the default profile', () => {
+    expect(forkEnv({} as Paths)).toEqual({ ...process.env });
   });
 });

@@ -255,6 +255,22 @@ function unknown(io: Io, command: string, sub: string, text: string): number {
   return 2;
 }
 
+/**
+ * Exit 2 on an unusable profile name, or undefined when the name is fine (#404): `resolvePaths`
+ * throws on one, and a crash on user input is not a usage error. `help` is omitted where the
+ * command is not known yet -- before the `sbx` dispatch -- so the message stands alone.
+ */
+function refuseProfile(env: NodeJS.ProcessEnv, io: Io, help?: string): number | undefined {
+  try {
+    selectedProfile(env);
+    return undefined;
+  } catch (err) {
+    const msg = (err as Error).message;
+    io.err(help === undefined ? `${msg}\n` : `${msg}\n${help}`);
+    return 2;
+  }
+}
+
 export interface InteractiveOptions {
   setup: boolean;
   noAnimation: boolean;
@@ -353,6 +369,11 @@ async function mainWith(
   deps: MainDeps,
   opened: { recorder?: CallRecorder },
 ): Promise<number> {
+  // Every command reaches `resolvePaths`, which throws on an unusable profile name, so the check
+  // runs before the `sbx` dispatch too -- MOCACTL_PROFILE is how `mocactl sbx` picks a profile
+  // (there `--profile` is a template's policy profile), and a stack trace is not a usage message.
+  const badEnvProfile = refuseProfile(env, io);
+  if (badEnvProfile !== undefined) return badEnvProfile;
   // `mocactl sbx` (SBX0) is its own command group with its own flags and its own control plane, so
   // it is dispatched before the global flag table rather than widening it.
   if (argv[0] === 'sbx') {
@@ -381,14 +402,11 @@ async function mainWith(
   }
   const { values, positionals } = parsed;
   // --profile NAME is MOCACTL_PROFILE in flag form, so resolvePaths stays the one place that knows
-  // where a profile's files live (#404). Validated here: an unusable name is a usage error, not a
-  // throw from inside whichever command first resolves a path.
-  if (values.profile !== undefined) env = { ...env, MOCACTL_PROFILE: values.profile };
-  try {
-    selectedProfile(env);
-  } catch (err) {
-    io.err(`${(err as Error).message}\n${help}`);
-    return 2;
+  // where a profile's files live (#404).
+  if (values.profile !== undefined) {
+    env = { ...env, MOCACTL_PROFILE: values.profile };
+    const bad = refuseProfile(env, io, help);
+    if (bad !== undefined) return bad;
   }
   if (values.version) {
     io.out(`CLI version: ${versionLine()}\n`);
@@ -942,6 +960,15 @@ async function mainWith(
         noAnimation: values['no-animation'] === true,
       });
     default:
+      // `sbx` is only a command as argv[0], so `mocactl --profile x sbx ls` lands here: say where
+      // the flag goes instead of letting "unknown command" stand (#404).
+      if (command === 'sbx') {
+        io.err(
+          'flags before `sbx` are not supported: `mocactl sbx COMMAND [flags]`, with ' +
+            'MOCACTL_PROFILE=NAME for a profile\n',
+        );
+        return 2;
+      }
       io.err(`unknown command "${command}"\n${help}`);
       return 2;
   }

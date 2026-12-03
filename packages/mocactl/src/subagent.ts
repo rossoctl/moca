@@ -26,6 +26,7 @@ import {
 } from './core/subagent-ledger.js';
 import type { Io } from './headless.js';
 import type { Runtime } from './runtime.js';
+import type { Paths } from './config.js';
 import { describeWorkloadError } from './workloads.js';
 import { AsyncTurnTransport, viewFromTurnEvent } from './transport/async-turn.js';
 import {
@@ -353,6 +354,15 @@ function envelopeForLedger(opts: SpawnOptions): LedgerEnvelope {
   };
 }
 
+/**
+ * The environment a forked worker runs with. `--profile` is a flag, so the child cannot re-derive
+ * it: without this it would write its ledger lines to the DEFAULT profile, where the terminal
+ * update is an orphan and the real row stays `running` (#404).
+ */
+export function forkEnv(paths: Paths): NodeJS.ProcessEnv {
+  return { ...process.env, ...(paths.profile ? { MOCACTL_PROFILE: paths.profile } : {}) };
+}
+
 /** Fork a detached worker (body: `mocactl __spawn-worker`) holding the sync POST /v1/runs. */
 async function defaultFork(
   sessionId: string,
@@ -368,7 +378,7 @@ async function defaultFork(
   const spawned = spawnChild(process.execPath, [process.argv[1]!, '__spawn-worker'], {
     detached: true,
     stdio: ['pipe', logFd, logFd],
-    env: { ...process.env },
+    env: forkEnv(rt.paths),
   });
   try {
     // ENOENT/EACCES surface as an async 'error' event, not a sync throw — await either event
