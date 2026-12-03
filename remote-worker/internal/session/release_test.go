@@ -26,6 +26,7 @@ func (r *releaseRunner) Release(_ context.Context, key string) (pb.ReleaseOutcom
 	r.rmu.Lock()
 	r.keys = append(r.keys, key)
 	r.rmu.Unlock()
+	session.Changed()
 	return r.outcome, r.err
 }
 

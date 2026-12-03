@@ -217,6 +217,7 @@ func (s *Session) takeLeaseSlot(key string) (release func(), admitted bool) {
 		return nil, false
 	}
 	s.leaseByKey[key]++
+	notifyChanged()
 	return func() {
 		s.leaseMu.Lock()
 		if s.leaseByKey[key]--; s.leaseByKey[key] == 0 {
@@ -224,6 +225,7 @@ func (s *Session) takeLeaseSlot(key string) (release func(), admitted bool) {
 		}
 		s.leaseMu.Unlock()
 		<-s.leaseSlots
+		notifyChanged()
 	}, true
 }
 
@@ -232,7 +234,8 @@ func (s *Session) takeLeaseSlot(key string) (release func(), admitted bool) {
 func (s *Session) takeLeaseStatusSlot() (release func(), admitted bool) {
 	select {
 	case s.leaseStatusSlots <- struct{}{}:
-		return func() { <-s.leaseStatusSlots }, true
+		notifyChanged()
+		return func() { <-s.leaseStatusSlots; notifyChanged() }, true
 	default:
 		return nil, false
 	}

@@ -2,7 +2,6 @@ package session
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -24,6 +23,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // selfSigned returns a server cert for "localhost" and its PEM, as setup.sh's self-signed relay
@@ -73,9 +74,7 @@ func check(t *testing.T, addr string, creds credentials.TransportCredentials) er
 	}
 	defer conn.Close()
 	// Perform a health check RPC to validate the TLS connection works.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+	_, err = healthpb.NewHealthClient(conn).Check(testwait.Context(t), &healthpb.HealthCheckRequest{})
 	return err
 }
 
