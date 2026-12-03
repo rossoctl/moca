@@ -1461,22 +1461,35 @@ func TestUpstream101IsRefused(t *testing.T) {
 	// The upstream holds its end open until the guest has read all it will: the guest's
 	// read must end because the proxy closed it, not because the upstream went away.
 	read := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(read) }) }
 	up := newTCPUpstream(t, func(c net.Conn) {
 		defer c.Close()
 		http.ReadRequest(bufio.NewReader(c))
 		io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nRAWSTREAM")
 		<-read
 	})
+	t.Cleanup(release) // a failing test still lets the upstream go
 	h := newHarness(t, fmt.Sprintf("up.test:%d", up.port), nil)
 	h.res.set("up.test", "127.0.0.1")
 	c := dial(t, h.register("vm-1", "run-a"))
 	io.WriteString(c, fmt.Sprintf("GET http://up.test:%d/ws HTTP/1.1\r\nHost: up.test\r\n"+
 		"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n", up.port))
-	all, _ := io.ReadAll(c)
-	close(read)
-	if strings.Contains(string(all), "RAWSTREAM") || strings.Contains(string(all), " 101 ") {
-		t.Fatalf("101 stream relayed: %q", all)
+	// Read as it arrives: a relayed 101 fails on its first bytes, while the upstream still
+	// holds the stream open, not once a deadline ends the read.
+	var all []byte
+	buf := make([]byte, 4096)
+	for {
+		n, err := c.Read(buf)
+		all = append(all, buf[:n]...)
+		if strings.Contains(string(all), "RAWSTREAM") || strings.Contains(string(all), " 101 ") {
+			t.Fatalf("101 stream relayed: %q", all)
+		}
+		if err != nil {
+			break
+		}
 	}
+	release()
 	resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(string(all))), nil)
 	if err != nil {
 		t.Fatalf("%v: %q", err, all)
