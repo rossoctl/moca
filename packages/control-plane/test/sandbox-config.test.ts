@@ -507,15 +507,14 @@ describe('the sandbox profile deps (SBX0 §4.1)', () => {
 
 describe('SH_SANDBOX_MAX_CONCURRENT_CREATES (#1094)', () => {
   it('defaults to 16, accepts a positive integer, and refuses 0 or non-integers', () => {
-    expect(sandboxConfigFromEnv(VALID).maxConcurrentCreates).toBe(16);
+    expect(configFromEnv(env()).sandbox!.maxConcurrentCreates).toBe(16);
     expect(
-      sandboxConfigFromEnv({ ...VALID, SH_SANDBOX_MAX_CONCURRENT_CREATES: '4' })
-        .maxConcurrentCreates,
+      configFromEnv(env({ SH_SANDBOX_MAX_CONCURRENT_CREATES: '4' })).sandbox!.maxConcurrentCreates,
     ).toBe(4);
     for (const bad of ['0', '-2', 'abc']) {
-      expect(() =>
-        sandboxConfigFromEnv({ ...VALID, SH_SANDBOX_MAX_CONCURRENT_CREATES: bad }),
-      ).toThrow(/SH_SANDBOX_MAX_CONCURRENT_CREATES must be a positive integer/);
+      expect(() => configFromEnv(env({ SH_SANDBOX_MAX_CONCURRENT_CREATES: bad }))).toThrow(
+        /SH_SANDBOX_MAX_CONCURRENT_CREATES must be a positive integer/,
+      );
     }
   });
 });
