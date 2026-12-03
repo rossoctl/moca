@@ -65,6 +65,9 @@ func readMemUsedKB() (int64, bool) {
 	return parseMemUsedKB(b)
 }
 
+// memUsed is what memPeak samples: readMemUsedKB, or a test's feed.
+var memUsed = readMemUsedKB
+
 // memPeak samples the guest's used memory while a command runs and keeps the maximum.
 type memPeak struct {
 	stop chan struct{}
@@ -76,9 +79,9 @@ type memPeak struct {
 func startMemPeak(every time.Duration) *memPeak {
 	p := &memPeak{stop: make(chan struct{}), done: make(chan int64, 1)}
 	go func() {
-		peak, _ := readMemUsedKB()
+		peak, _ := memUsed()
 		sample := func() {
-			if kb, ok := readMemUsedKB(); ok && kb > peak {
+			if kb, ok := memUsed(); ok && kb > peak {
 				peak = kb
 			}
 		}

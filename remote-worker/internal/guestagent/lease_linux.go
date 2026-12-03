@@ -50,7 +50,7 @@ type leaseRuntime struct {
 	// drop is the idle page-cache drop armed by the last lease request (armCacheDrop),
 	// and dropGen the request count it was armed at: a request since then disarms it.
 	// Both under mu. stopped is set by stopLease, after which no drop runs.
-	drop    *time.Timer
+	drop    stopper
 	dropGen uint64
 	stopped atomic.Bool
 }
@@ -210,6 +210,12 @@ func (a *Agent) stopLease() {
 	}
 }
 
+// stopper is the part of a *time.Timer armCacheDrop keeps.
+type stopper interface{ Stop() bool }
+
+// cacheDropTimer arms an idle drop: time.AfterFunc, or a test's own to fire by hand.
+var cacheDropTimer = func(d time.Duration, f func()) stopper { return time.AfterFunc(d, f) }
+
 // armCacheDrop disarms the drop the previous lease request armed and, when the host sent
 // a delay, arms one for this request. Caller holds the lease mutex.
 func (a *Agent) armCacheDrop(afterS uint32) {
@@ -223,7 +229,7 @@ func (a *Agent) armCacheDrop(afterS uint32) {
 		return
 	}
 	gen := l.dropGen
-	l.drop = time.AfterFunc(time.Duration(afterS)*time.Second, func() { a.dropIdleCache(gen) })
+	l.drop = cacheDropTimer(time.Duration(afterS)*time.Second, func() { a.dropIdleCache(gen) })
 }
 
 // dropIdleCache drops the guest's clean page cache (F1 of the E17b report) unless a

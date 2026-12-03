@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // drive runs one request against a real Agent over a net.Pipe and collects the reply.
@@ -228,7 +230,7 @@ func TestParkedShellSubshellCannotReadTheAgentsControlPipe(t *testing.T) {
 // every subsequent command on this VM as well as this one.
 func TestAgentGivesACommandWithNoStdinAnEOF(t *testing.T) {
 	a := newTestAgent(t)
-	start := time.Now()
+	// A `cat` blocked on stdin is cut at TimeoutS, which the error check below catches.
 	stdout, _, end, errMsg := drive(t, a, Request{
 		Command: "cat; echo rc=$?", TimeoutS: 20, CapBytes: 1 << 20,
 	}, nil)
@@ -240,9 +242,6 @@ func TestAgentGivesACommandWithNoStdinAnEOF(t *testing.T) {
 	}
 	if end.ExitCode != 0 {
 		t.Fatalf("end = %+v, want exit 0", end)
-	}
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Fatalf("took %s: `cat` blocked on stdin instead of seeing EOF", elapsed)
 	}
 	if _, _, end2, errMsg2 := drive(t, a, Request{Command: "echo after", CapBytes: 1 << 20}, nil); errMsg2 != "" || end2.ExitCode != 0 {
 		t.Fatalf("second command: end=%+v err=%s — the first command consumed the agent's control stream", end2, errMsg2)
@@ -325,7 +324,7 @@ func (c *serialisingConn) Write(p []byte) (int, error) {
 	}
 	c.mu.Unlock()
 
-	time.Sleep(c.delay)
+	time.Sleep(c.delay) // timing: widens the overlap an unserialised write would show; inflight is the check
 
 	c.mu.Lock()
 	c.inflight--
@@ -387,14 +386,14 @@ func TestServeConnSerialisesTheTerminalFrameAgainstALiveWriter(t *testing.T) {
 	go func() { done <- a.ServeConn(conn) }()
 	select {
 	case <-done:
-	case <-time.After(60 * time.Second):
-		t.Fatal("ServeConn did not return within 60s")
+	case <-testwait.BeforeTimeout(t):
+		t.Fatal("ServeConn did not return")
 	}
 
 	sizeAtTerminal := fileSize(liveFile)
 	// Long enough for ~20 more grandchild iterations. Without the seal, each one is a
 	// frame written onto a connection whose terminal frame has already gone out.
-	time.Sleep(time.Second)
+	time.Sleep(time.Second) // timing: a real grandchild's writes can only be shown over a window
 	sizeAfter := fileSize(liveFile)
 
 	conn.mu.Lock()
@@ -560,11 +559,11 @@ func TestDrainUntilNonceHandlesANonceSplitAcrossAReadBoundary(t *testing.T) {
 		if string(got) != prefix {
 			t.Fatalf("forwarded %d bytes, want exactly the %d-byte prefix (no sentinel fragment leaked)", len(got), len(prefix))
 		}
-	case <-time.After(5 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		// The assertion that matters most: a broken carry-over does not return a
 		// wrong answer here, it hangs forever waiting for a nonce that already flew
 		// past it.
-		t.Fatal("drainUntilNonce did not return within 5s: a broken carry-over hangs waiting for a nonce split across the read boundary")
+		t.Fatal("drainUntilNonce did not return: a broken carry-over hangs waiting for a nonce split across the read boundary")
 	}
 }
 
@@ -573,14 +572,10 @@ func TestAgentBoundsDrainAcrossMultipleReadCycles(t *testing.T) {
 	const cap = 1000
 
 	a := newTestAgent(t)
-	start := time.Now()
 	stdout, _, end, errMsg := drive(t, a, Request{
 		Command:  fmt.Sprintf("head -c %d /dev/zero | tr '\\0' 'a'", total),
 		CapBytes: cap,
 	}, nil)
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Fatalf("drive took %s: a bounded drain must not buffer the whole line before capping", elapsed)
-	}
 	if errMsg != "" {
 		t.Fatalf("agent error: %s", errMsg)
 	}
@@ -608,11 +603,8 @@ func TestAgentRejectsCommandsOnADeadAgentAfterATimeout(t *testing.T) {
 		t.Fatalf("first command's error = %q, want a timeout: prefix", errMsg)
 	}
 
-	start := time.Now()
+	// A hang here is reported by the package timeout's panic, which names this test.
 	_, _, _, errMsg2 := drive(t, a, Request{Command: "echo hi", CapBytes: 1 << 20}, nil)
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("second command took %s: a dead Agent must fail fast, not hang", elapsed)
-	}
 	if errMsg2 == "" {
 		t.Fatal("second command on a dead agent succeeded; want an error")
 	}

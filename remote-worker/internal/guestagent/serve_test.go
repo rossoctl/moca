@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // The agent is PID 1: if Serve returns, main's log.Fatalf exits init and the guest kernel
@@ -93,7 +94,7 @@ func TestServeKeepsServingAfterAnAcceptError(t *testing.T) {
 				if !errors.Is(err, net.ErrClosed) {
 					t.Fatalf("Serve returned %v, want net.ErrClosed", err)
 				}
-			case <-time.After(5 * time.Second):
+			case <-testwait.BeforeTimeout(t):
 				t.Fatal("Serve did not return after its listener closed")
 			}
 		})
