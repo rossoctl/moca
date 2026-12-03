@@ -58,6 +58,9 @@ export function DoctorOverlay({
         <Box key={r.id} flexDirection="column">
           <Text color={r.status === 'pass' ? t.success : t.error}>
             {r.status === 'pass' ? '✓' : '✗'} {r.id} {r.name}
+            {/* As `formatDiagnostics` does: the login check's detail is the subject and profile,
+                so a pass as the wrong identity is visible here too (#404). */}
+            {r.detail ? ` — ${r.detail}` : ''}
           </Text>
           {r.fix ? <Text color={t.warning}> {r.fix}</Text> : null}
         </Box>

@@ -56,11 +56,23 @@ describe('resolvePaths', () => {
     expect(p.subagentsFile).toBe('/s/mocactl/profiles/alice/subagents.jsonl');
   });
 
-  it.each(['', '  ', 'default'])('leaves the default profile where it was (%j)', (name) => {
+  // One directory cannot hold two profiles: macOS and Windows filesystems are case-insensitive, so
+  // `Alice` and `alice` sharing a directory while the CLI called them different logins would be the
+  // wrong-subject failure again (#404 review).
+  it.each(['Alice', 'ALICE'])('folds the profile name %j to lower case', (name) => {
     const p = resolvePaths({ XDG_CONFIG_HOME: '/c', MOCACTL_PROFILE: name }, '/home/u');
-    expect(p.profile).toBeUndefined();
-    expect(p.authFile).toBe('/c/mocactl/auth.json');
+    expect(p.profile).toBe('alice');
+    expect(p.authFile).toBe('/c/mocactl/profiles/alice/auth.json');
   });
+
+  it.each(['', '  ', 'default', 'Default'])(
+    'leaves the default profile where it was (%j)',
+    (name) => {
+      const p = resolvePaths({ XDG_CONFIG_HOME: '/c', MOCACTL_PROFILE: name }, '/home/u');
+      expect(p.profile).toBeUndefined();
+      expect(p.authFile).toBe('/c/mocactl/auth.json');
+    },
+  );
 
   // Falling back to the default profile here would be indistinguishable from a working login as
   // the wrong subject, which is the hazard #404 is about.

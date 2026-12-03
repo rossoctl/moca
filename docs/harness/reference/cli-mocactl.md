@@ -532,9 +532,10 @@ MOCACTL_PROFILE=alice mocactl sbx ls
 ```
 
 A name must be a single path segment of letters, digits, `.`, `-` and `_`, starting with a letter or
-digit; anything else exits 2 rather than falling back to the default profile. Inside
-`mocactl sbx`, use the environment variable: there `--profile` names a template's
-[policy profile](../../sandbox/reference/cli-sbx.md).
+digit; anything else exits 2 rather than falling back to the default profile. Names are lower-cased,
+because macOS and Windows filesystems are case-insensitive and `Alice` and `alice` would otherwise be
+one directory holding two profiles. Inside `mocactl sbx`, use the environment variable: there
+`--profile` names a template's [policy profile](../../sandbox/reference/cli-sbx.md).
 
 `config.json` keys: `controlPlaneUrl`, `harnessUrl`, `theme` (`system` or `dark`), `details`,
 `thinking`, `reducedMotion`, `bell`, `keybinds` (command id to chord), `presets`, `lastUsed`. A field of

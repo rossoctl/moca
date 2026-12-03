@@ -34,14 +34,16 @@ const PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  */
 export function selectedProfile(env: NodeJS.ProcessEnv): string | undefined {
   const name = env.MOCACTL_PROFILE?.trim();
-  if (!name || name === 'default') return undefined;
+  if (!name || name.toLowerCase() === 'default') return undefined;
   if (!PROFILE_RE.test(name)) {
     throw new Error(
       `invalid profile name "${name}" — one segment of letters, digits, dot, dash or underscore, ` +
         'starting with a letter or digit',
     );
   }
-  return name;
+  // Case-folded, because macOS and Windows are not: `Alice` and `alice` are one directory there,
+  // so keeping the case would make one profile look like two and log in as the other subject.
+  return name.toLowerCase();
 }
 
 export function resolvePaths(env: NodeJS.ProcessEnv, home: string): Paths {
