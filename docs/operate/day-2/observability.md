@@ -19,8 +19,8 @@ pulled from the Service.
 
 `/metrics` contains:
 
-- `workers[]`: `id`, `pid`, `inFlight`, `healthy`, `loop_lag_p99_ms`, `rss_bytes` (unmeasurable values appear as the
-  string `"NaN"`);
+- `workers[]`: `id`, `pid`, `inFlight`, `healthy`, `loop_lag_p99_ms`, `rss_bytes`, `attach_readers` (unmeasurable
+  values appear as the string `"NaN"`);
 - `counters`: `restarts`, `handoff_retries`, `handoff_failures`, `over_admission`, `spurious_refusals`,
   `head_truncations`;
 - `lease_saturation` and `file_op_p95_ms` aggregates;

@@ -2,7 +2,13 @@ import { createServer, type RequestListener, type Server } from 'node:http';
 import type { Socket } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { abortDetachedTurns, armRunReaper, handler, subjectCounter } from './server.js';
+import {
+  abortDetachedTurns,
+  armRunReaper,
+  attachReaderCount,
+  handler,
+  subjectCounter,
+} from './server.js';
 // Boot-time validation of the sandbox-discovery enum; see its use below.
 import { resolveDiscoverySource } from '@moca/harness/select-sandbox';
 // ...and of the sandbox tier settings (P6.3), likewise.
@@ -34,6 +40,8 @@ export type WorkerToSupervisor =
       leasesHeld?: number;
       leasePoolSize?: number;
       fileOpP95Ms?: number;
+      /** Attach streams this worker follows, each holding one Redis connection (#478). */
+      attachReaders?: number;
       /** §7's async metrics. Advisory on the same terms as the rest of this row. The two gauge
        * fields are sent by slot 0 only (§9.2). */
       asyncClaims?: number;
@@ -272,6 +280,8 @@ export function startStatsReporter(opts: {
   rss?: () => number;
   /** §7's async metrics, or undefined on a worker that is not draining the queue. */
   asyncStats?: () => AsyncWorkerStats | undefined;
+  /** Attach streams in flight (#478); unset reports none, as on a worker without detachable turns. */
+  attachReaders?: () => number;
 }): () => void {
   const h = opts.lag ? undefined : monitorEventLoopDelay({ resolution: 10 });
   h?.enable();
@@ -287,6 +297,7 @@ export function startStatsReporter(opts: {
       type: 'stats',
       loopLagP99Ms: lag,
       rssBytes: opts.rss ? opts.rss() : process.memoryUsage.rss(),
+      attachReaders: opts.attachReaders?.() ?? 0,
     });
   }, opts.intervalMs);
   timer.unref(); // telemetry must never be the reason a worker refuses to exit
@@ -398,6 +409,7 @@ if (isMainModule) {
     send,
     intervalMs: statsIntervalMs(process.env),
     asyncStats: () => asyncWorker?.stats(),
+    attachReaders: attachReaderCount,
   });
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
   process.on('message', (msg: SupervisorToWorker, handle) => {

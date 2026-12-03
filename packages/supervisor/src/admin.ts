@@ -30,6 +30,8 @@ export interface MetricsBody {
     readonly healthy: boolean;
     readonly loop_lag_p99_ms: number | 'NaN';
     readonly rss_bytes: number | 'NaN';
+    /** Attach streams this worker follows, each holding one Redis connection (#478). */
+    readonly attach_readers: number | 'NaN';
   }[];
   readonly counters: {
     readonly restarts: number;
@@ -74,6 +76,7 @@ export function metricsBody(pool: WorkerPool, env: NodeJS.ProcessEnv): MetricsBo
       healthy: w.healthy,
       loop_lag_p99_ms: num(w.loopLagP99Ms),
       rss_bytes: num(w.rssBytes),
+      attach_readers: num(w.attachReaders),
     })),
     counters: {
       restarts: c.restarts,

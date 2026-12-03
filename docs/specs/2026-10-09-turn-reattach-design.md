@@ -125,6 +125,19 @@ SSE. Header `Last-Event-ID: <turnId>:<entryId>` is optional.
   response.
 - A turn already finished replays to its terminal frame and ends at once.
 - `404 {"error":"turn_not_found"}` when the session has no retained turn.
+- `429 {"error":"attach_limit"}` with `Retry-After` when the session already holds
+  `SH_TURN_ATTACH_MAX_PER_SESSION` attaches on this worker, and `503 {"error":"attach_unavailable"}` with
+  `Retry-After` when the worker already follows `SH_TURN_ATTACH_MAX` (§5.6, #478). Every attach holds
+  its own Redis connection, so without a cap a client could loop attaches and push Redis toward
+  `maxclients`, starving the sessions, leases and control plane sharing it. The refusal is raised
+  before the stream takes anything -- before the first frame and before the reader connection -- so it
+  is a status rather than a response cut short, and it is deliberately not logged: a line per refused
+  attempt would be a second amplification channel.
+- Both counters live in the worker's `TurnRegistry`, so both are per worker process. Under the
+  default `leastInFlight` routing a session's attaches spread over workers, which makes the
+  per-session budget deployment-wide the cap times the worker count; it is the cap it reads as only
+  under `SH_ROUTING_POLICY=stickyBySession`. The per-worker cap is the one that bounds Redis
+  connections, and it holds either way.
 
 Authorization mirrors `GET /runs/status` (`authorizeRunRead`, `turn-auth.ts:282`): verify the session
 token, require `sid` equal to `sessionId`, no credential exchange. While connected, the attach
@@ -248,12 +261,17 @@ stopped"}` and the `EXPIRE`s of `end`. Concurrent attaches therefore write it on
 
 ### 5.6 Configuration
 
-| Variable                      | Default | Meaning                                                                              |
-| ----------------------------- | ------- | ------------------------------------------------------------------------------------ |
-| `SH_TURN_DETACH`              | unset   | `1` honors `detachable`. Set in vm, compose, k8s configs.                            |
-| `SH_TURN_DETACHED_MAX_S`      | 1800    | Unwatched time before a detachable turn is aborted.                                  |
-| `SH_TURN_LOG_TTL_S`           | 86400   | Retention of a finished turn's log and `last` pointer.                               |
-| `SH_TURN_REGISTRY_TIMEOUT_MS` | 5000    | Bound on begin, the first attach read, and cancel; past it, `503 redis_unavailable`. |
+| Variable                         | Default | Meaning                                                                                                                                                        |
+| -------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SH_TURN_DETACH`                 | unset   | `1` honors `detachable`. Set in vm, compose, k8s configs.                                                                                                      |
+| `SH_TURN_DETACHED_MAX_S`         | 1800    | Unwatched time before a detachable turn is aborted.                                                                                                            |
+| `SH_TURN_LOG_TTL_S`              | 86400   | Retention of a finished turn's log and `last` pointer.                                                                                                         |
+| `SH_TURN_REGISTRY_TIMEOUT_MS`    | 5000    | Bound on begin, the first attach read, and cancel; past it, `503 redis_unavailable`.                                                                           |
+| `SH_TURN_ATTACH_MAX`             | 32      | Attach streams one worker follows at once, each holding a Redis connection (§4.2, #478).                                                                       |
+| `SH_TURN_ATTACH_MAX_PER_SESSION` | 4       | Attach streams one session may hold on one worker. Must stay above 1: a client re-attaching before its dropped stream is reaped holds two for a moment (§6.5). |
+
+The worker reports its live attach count in its supervisor `stats` row, surfaced as
+`attach_readers` per worker on the supervisor's `/metrics` (advisory, like the rest of that row).
 
 Wired into `deploy/compose/docker-compose.yml`, `deploy/vm/env/supervisor.env.example`, and
 `deploy/k8s` (`moca-settings`, sticky like the other `SH_*` settings). Not into `deploy/knative`.
@@ -377,16 +395,17 @@ A turn that is not detachable (older harness, Knative) quits as today.
 
 ## 8. Failure modes
 
-| Failure                                  | Behavior                                                                                        |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Redis down when a detachable turn starts | `503` with `Retry-After` before the first frame; `mocactl` already retries on it.               |
-| Redis down mid-turn                      | Log writes fail and are counted (§5.2); lease renewal fails → the owner aborts at lapse (§5.1). |
-| Owner process crashes                    | Lease lapses ≤ 30 s; the next attach writes the synthetic terminal frame (§5.1).                |
-| Worker drains                            | Detached turns aborted at the grace deadline with a terminal frame; attaches reconnect (§5.5).  |
-| Client crashes or loses network          | The turn runs on under the unwatched cap (§5.3); the next resume attaches.                      |
-| Cancel message missed                    | The lease flag aborts the turn at the next renewal, ≤ 10 s (§5.4).                              |
-| Cursor older than the retained stream    | Replay from the first retained entry, `truncated: true` (§4.2).                                 |
-| Log expired (`SH_TURN_LOG_TTL_S`)        | Attach `404`; the transcript and #472 notice remain.                                            |
+| Failure                                  | Behavior                                                                                                                |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Redis down when a detachable turn starts | `503` with `Retry-After` before the first frame; `mocactl` already retries on it.                                       |
+| Redis down mid-turn                      | Log writes fail and are counted (§5.2); lease renewal fails → the owner aborts at lapse (§5.1).                         |
+| Owner process crashes                    | Lease lapses ≤ 30 s; the next attach writes the synthetic terminal frame (§5.1).                                        |
+| Worker drains                            | Detached turns aborted at the grace deadline with a terminal frame; attaches reconnect (§5.5).                          |
+| Client crashes or loses network          | The turn runs on under the unwatched cap (§5.3); the next resume attaches.                                              |
+| Cancel message missed                    | The lease flag aborts the turn at the next renewal, ≤ 10 s (§5.4).                                                      |
+| Cursor older than the retained stream    | Replay from the first retained entry, `truncated: true` (§4.2).                                                         |
+| Log expired (`SH_TURN_LOG_TTL_S`)        | Attach `404`; the transcript and #472 notice remain.                                                                    |
+| Attaches opened in a loop                | Refused at the caps (`429`/`503`, §4.2) before a Redis connection is taken, so the worker's other sessions keep theirs. |
 
 ## 9. Testing
 

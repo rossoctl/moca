@@ -59,6 +59,7 @@ export class FakeWorker extends EventEmitter implements WorkerHandle {
     leasesHeld?: number;
     leasePoolSize?: number;
     fileOpP95Ms?: number;
+    attachReaders?: number;
     asyncClaims?: number;
     asyncReclaims?: number;
     asyncDeadLetters?: number;

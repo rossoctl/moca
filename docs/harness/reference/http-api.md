@@ -153,8 +153,13 @@ frame carries an `id:`; a frame whose log write failed has none.
   retained log the `turn` frame has `truncated: true`. If the cursor is at or past the end of a **finished**
   turn, the stream is a single `turn` frame with `ended: true`; on a running turn it keeps following live
   from the tail. Errors: 400 `sessionId_required`, 401, 404 `turn_not_found`
-  (including when detach is off), 503 `redis_unavailable`. If the owning process is gone the stream
+  (including when detach is off), 429 `attach_limit`, 503 `attach_unavailable`,
+  503 `redis_unavailable`. If the owning process is gone the stream
   ends with an `error` frame, `abortReason: owner_lost`.
+- Each attach holds its own Redis connection, so they are capped, per worker process:
+  `SH_TURN_ATTACH_MAX_PER_SESSION` (default 4) for one session, 429 `attach_limit` over it, and
+  `SH_TURN_ATTACH_MAX` (default 32) in total, 503 `attach_unavailable` over it. Both carry
+  `Retry-After`; retry, or drop to one attach per session.
 - **`POST /v1/turn/cancel`** with `{sessionId, turnId?}` returns 202 `{turnId, outcome}`, where
   `outcome` is `requested` or `ended` (a no-op). 409 `turn_mismatch` if `turnId` names a different turn;
   404 `turn_not_found`.
