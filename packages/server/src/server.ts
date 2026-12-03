@@ -1334,10 +1334,12 @@ async function handleLeafStatus(url: URL, res: ServerResponse): Promise<void> {
 
 // Pre-rename wire paths kept as aliases (issue #37). The public execution route is now the
 // industry-standard "run" noun (`/runs`); the internal `runLeaf`/`LeafEnvelope` vocabulary is
-// unchanged. Aliases warn once per path and are removed in a later release.
+// unchanged. Aliases warn once per path and are removed in a later release. The warning names the
+// CANONICAL /v1 route, not the unversioned alias of it: a caller migrating off a path that will be
+// removed should land on the one new features are added to (#508).
 const DEPRECATED_ROUTE_ALIASES: Record<string, string> = {
-  '/run-leaf': '/runs',
-  '/run-leaf/status': '/runs/status',
+  '/run-leaf': '/v1/runs',
+  '/run-leaf/status': '/v1/runs/status',
 };
 const warnedDeprecatedRoutes = new Set<string>();
 function warnDeprecatedRoute(oldPath: string): void {

@@ -38,8 +38,8 @@ that shipped it ("The data plane's twin … goes to"):
   rather than replaying it; the client sends the create with a new key. During maintenance a retry
   answers `503 maintenance`, as every create does, replay included.
 
-The data plane's twin (`harness-openapi.yaml` 1.10.0) goes to 1.10.0: the whole client surface is
-under `/v1` ([#508](https://github.com/rossoctl/moca/issues/508)). Additive:
+The data plane's twin, [harness-openapi.yaml](harness-openapi.yaml), goes to 1.10.0: the whole
+client surface is under `/v1` ([#508](https://github.com/rossoctl/moca/issues/508)). Additive:
 
 - `GET /v1/runs/status` is the canonical run-status route. `GET /runs/status`, the pre-`/v1` path,
   stays as a supported, frozen alias with no removal date (decision 3) — the same handler, so the
