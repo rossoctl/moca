@@ -1433,6 +1433,58 @@ describe('POST /v1/sandboxes Idempotency-Key (#1094)', () => {
     expect(succeeded.headers).toBeUndefined();
   });
 
+  it('frees a key whose holder died mid-create after the pending grace, not after a day', async () => {
+    let clockMs = NOW_MS;
+    const d = sbxDeps({ now: () => clockMs });
+    const origCreate = d.sandboxes!.create.bind(d.sandboxes);
+    let hang = true;
+    d.sandboxes!.create = async (...args) => {
+      // The first holder never gets past create: the replica died (the exit-139 crash in #1094).
+      if (hang) return new Promise<never>(() => {});
+      return origCreate(...args);
+    };
+    const key = { principal: alice, idempotencyKey: 'lost-answer', body: { template: 'default' } };
+    void HANDLERS.createSandbox!(ctx(key), d);
+    await new Promise((r) => setImmediate(r));
+    hang = false;
+
+    clockMs += 30_000;
+    expect(await HANDLERS.createSandbox!(ctx(key), d).catch((e: unknown) => e)).toMatchObject({
+      code: 'idempotency_in_flight',
+    });
+    clockMs += 31_000;
+    const retried = await HANDLERS.createSandbox!(ctx(key), d);
+    expect(retried.status).toBe(201);
+    expect(retried.headers).toBeUndefined();
+  });
+
+  it('answers 201 when the completion write fails, and does not release the claim', async () => {
+    const d = sbxDeps();
+    d.sandboxes!.completeIdempotency = async () => {
+      throw new Error('redis went away');
+    };
+    const errors: unknown[] = [];
+    const origError = console.error;
+    console.error = (...a: unknown[]) => void errors.push(a);
+    try {
+      const key = {
+        principal: alice,
+        idempotencyKey: 'done-but-unrecorded',
+        body: { template: 'default' },
+      };
+      const first = await HANDLERS.createSandbox!(ctx(key), d);
+      expect(first.status).toBe(201);
+      // The claim is still pending, so a retry is told to wait rather than creating a second.
+      expect(await HANDLERS.createSandbox!(ctx(key), d).catch((e: unknown) => e)).toMatchObject({
+        code: 'idempotency_in_flight',
+      });
+      expect(await d.sandboxes!.listByOwner(alice.sub, NOW)).toHaveLength(1);
+      expect(String(errors[0])).toMatch(/Idempotency-Key failed/);
+    } finally {
+      console.error = origError;
+    }
+  });
+
   it('rejects malformed Idempotency-Key headers with 400 invalid_request', async () => {
     const d = sbxDeps();
     for (const bad of ['', '   ', 'has spaces', 'x'.repeat(256)]) {

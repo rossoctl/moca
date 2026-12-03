@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.40.0
+  version: 1.41.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -4715,7 +4715,9 @@ paths:
             `[A-Za-z0-9._:-]`, #1094). Replaying a completed request within 24 hours returns the
             original `201` sandbox with `Idempotency-Replayed: true`. Reusing the key with a
             different payload answers `409 idempotency_conflict`; an overlapping in-flight create
-            with the same key answers `409 idempotency_in_flight` with `Retry-After: 1`.
+            with the same key answers `409 idempotency_in_flight` with `Retry-After: 1`. An
+            in-flight claim holds the key for at most 60 seconds, so a create whose server died
+            mid-request is retried after that rather than refused for the day.
           schema:
             type: string
             pattern: '^[A-Za-z0-9._:-]{1,255}$'

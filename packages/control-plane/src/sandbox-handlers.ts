@@ -2796,7 +2796,16 @@ function policyWidens(cur: Policy, next: Policy): string[] {
 }
 
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,255}$/;
+/** How long a completed key replays its sandbox. */
 const IDEMPOTENCY_TTL_S = 86_400;
+/**
+ * How long a `pending` claim holds its key (#1094). Only a live process completes or releases a
+ * claim, so a replica that dies mid-create (the exit-139 crash in #1094) leaves the key pending;
+ * with the full TTL every retry would answer `idempotency_in_flight` for a day. Sized above the
+ * slowest create seen under a burst (24 s), not for the day a completed key replays: after it a
+ * stale claim is stepped over and the retry creates. Like CLAIM_GRACE_MS for turns, not a setting.
+ */
+const IDEMPOTENCY_PENDING_TTL_S = 60;
 const IDEMPOTENCY_IN_FLIGHT_RETRY_S = 1;
 
 function parseIdempotencyKey(raw: string | undefined): string | undefined {
@@ -3125,7 +3134,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const idleLifetimeS = parseLifetime(b.idleLifetimeS, cfg);
     const name = (b.name as string | undefined) ?? '';
     const activate = b.activate !== false;
-    const now = seconds(deps);
+    let now = seconds(deps);
 
     let fingerprint: string | undefined;
     if (idempotencyKey !== undefined) {
@@ -3144,7 +3153,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         idempotencyKey,
         fingerprint,
         now,
-        IDEMPOTENCY_TTL_S,
+        IDEMPOTENCY_PENDING_TTL_S,
       );
       if (claim.outcome === 'conflict') {
         throw new CpError(
@@ -3177,8 +3186,13 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       }
     }
 
+    // Set once the record is stored and not rolled back: from then on a sandbox exists, so a
+    // failure must not release the claim -- a retry with the key would create a second one.
+    let stored = false;
     try {
       await requireActive(deps, p, template, activate);
+      // The record's clock reads after activation, as it did before the claim moved ahead of it.
+      now = seconds(deps);
       const id = sandboxId(deps.newId());
       // Create does no I/O to the worker: the first Exec creates the workspace, and wsk being the
       // sandbox's own id is what makes a new sandbox always start empty (spec §5.1).
@@ -3220,6 +3234,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       if (outcome === 'name_conflict') {
         throw new CpError('name_conflict', `you already have a live sandbox named '${rec.name}'`);
       }
+      stored = true;
       await audit(deps, p.sub, id, 'sandbox_created');
       // Its lease (§7.1): the caller's live lease on the build, by the activate record that granted it.
       const lease = liveLeases(template.build, now).find((l) => l.subject === p.sub);
@@ -3230,21 +3245,25 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         await sandboxCreated(deps, rec, p.sub, lease?.record ?? null);
       } catch (err) {
         await rollBackCreate(deps, store, rec, p.sub);
+        stored = false;
         throw err;
       }
       if (idempotencyKey !== undefined && fingerprint !== undefined) {
-        await store.completeIdempotency(
-          p.sub,
-          idempotencyKey,
-          fingerprint,
-          rec.id,
-          now,
-          IDEMPOTENCY_TTL_S,
-        );
+        // The sandbox exists and is recorded, so the answer is 201 even if this write fails: a
+        // lost completion only means a retry after the pending grace creates again, where failing
+        // here would lose this answer -- the very case the key is for.
+        await store
+          .completeIdempotency(p.sub, idempotencyKey, fingerprint, rec.id, now, IDEMPOTENCY_TTL_S)
+          .catch((err: unknown) =>
+            console.error(
+              `[control-plane] recording sandbox ${rec.id} against its Idempotency-Key failed: ` +
+                (err as Error).message,
+            ),
+          );
       }
       return { status: 201, body: sandboxBody(viewOf(rec, now), cfg) };
     } catch (err) {
-      if (idempotencyKey !== undefined && fingerprint !== undefined) {
+      if (!stored && idempotencyKey !== undefined && fingerprint !== undefined) {
         await store.releaseIdempotency(p.sub, idempotencyKey, fingerprint).catch(() => {});
       }
       throw err;

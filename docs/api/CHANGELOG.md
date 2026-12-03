@@ -30,7 +30,8 @@ that shipped it ("The data plane's twin … goes to"):
   without creating a duplicate sandbox or consuming a second quota slot.
 - Reusing an `Idempotency-Key` with a different payload answers `409 idempotency_conflict`;
   concurrent duplicate requests while the first create is still in flight answer
-  `409 idempotency_in_flight` with `Retry-After: 1`.
+  `409 idempotency_in_flight` with `Retry-After: 1`. An in-flight claim holds the key for at most
+  60 seconds, so a create whose control plane died mid-request can be retried after that.
 
 ## 1.40.0
 

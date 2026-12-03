@@ -461,5 +461,29 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       });
       await done();
     });
+    it('steps over a pending claim its holder never finished, but replays a completed one (#1094)', async () => {
+      const { store, done } = await make();
+      // The holder died between claim and complete: nothing ever releases or completes the claim,
+      // so only its own short TTL frees the key.
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0 + 59, 60)).toEqual({
+        outcome: 'in_flight',
+      });
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0 + 60, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      // Completion gives the key its own, longer TTL: it outlives the pending one.
+      expect(await store.claimIdempotency('github:1', 'done', 'fp', T0, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      await store.completeIdempotency('github:1', 'done', 'fp', 'sbx-done', T0 + 5, 86_400);
+      expect(await store.claimIdempotency('github:1', 'done', 'fp', T0 + 3600, 60)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-done',
+      });
+      await done();
+    });
   });
 }

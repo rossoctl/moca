@@ -67,7 +67,10 @@ export class ControlPlaneClient implements ControlPlaneApi {
     for (const [k, v] of Object.entries(opts.query ?? {})) {
       if (v !== undefined) url.searchParams.set(k, String(v));
     }
-    const headers: Record<string, string> = { ...opts.headers, accept: opts.accept ?? 'application/json' };
+    const headers: Record<string, string> = {
+      ...opts.headers,
+      accept: opts.accept ?? 'application/json',
+    };
     if (opts.body !== undefined) headers['content-type'] = 'application/json';
     if (opts.auth !== false) {
       const token = this.getToken();
