@@ -243,6 +243,8 @@ refusals=(
   'export SBX_RETENTION_DAYS=0 => SBX_RETENTION_DAYS must be a whole number of days, 1-90'
   'export SBX_RETENTION_DAYS=91 => SBX_RETENTION_DAYS must be'
   'export SBX_MAX_INFLIGHT=0 => SBX_MAX_INFLIGHT must be 1-8'
+  'export SBX_MAX_CONCURRENT_CREATES=0 => SBX_MAX_CONCURRENT_CREATES must be a positive whole number'
+  'export SBX_MAX_CONCURRENT_CREATES=8x => SBX_MAX_CONCURRENT_CREATES must be'
   'export SBX_MAX_INFLIGHT=9 => SBX_MAX_INFLIGHT must be 1-8'
   'export SBX_MODES_ALLOWED=per-exec,bogus => SBX_MODES_ALLOWED must be a comma list of per-exec, lease and lease\+processes'
   'export SBX_MODES_ALLOWED="per-exec, lease" => SBX_MODES_ALLOWED must be a comma list'
@@ -402,6 +404,7 @@ fi
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_LIFETIME_SECONDS)" == 2592000 ]] || fail 'maximum lifetime (30 d)'
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_PER_SUBJECT)" == 3 && "$(cm sbx-settings SH_SANDBOX_MAX_TOTAL)" == 40 ]] || fail 'quotas'
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_INFLIGHT)" == 2 ]] || fail 'in-flight cap'
+[[ -z "$(cm sbx-settings SH_SANDBOX_MAX_CONCURRENT_CREATES)" ]] || fail 'the create bound is written with SBX_MAX_CONCURRENT_CREATES unset'
 [[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease ]] || fail 'level 1 only is not allowed by default (SH_SANDBOX_MODES_ALLOWED, #844)'
 [[ "$(cm sbx-settings SH_SANDBOX_IDLE_CEILING_S)" == 1800 ]] || fail 'idle ceiling default (1800 s)'
 [[ "$(cm sbx-settings SH_SANDBOX_CACHE_DROP_CEILING_S)" == 1800 ]] || fail 'cache drop ceiling default (1800 s)'
@@ -799,8 +802,10 @@ pass 'with no worker bundles, SBX_LOWER_WORKSPACE_IDLE=1 under a live maximum is
 
 # 4b'. A template, subject or quota change is the control plane's alone: it rolls the control plane
 # and not the relay, so running Execs survive it (docs/operate/sandbox-service/runbook.md §5).
-run_setup export SBX_TEMPLATES_FILE="$TMP/one.json" SBX_ALLOWED_SUBJECTS='github:1' SBX_MAX_PER_SUBJECT=7 ||
+run_setup export SBX_TEMPLATES_FILE="$TMP/one.json" SBX_ALLOWED_SUBJECTS='github:1' SBX_MAX_PER_SUBJECT=7 \
+  SBX_MAX_CONCURRENT_CREATES=32 ||
   fail 'a run with one template, one subject and a new quota failed'
+[[ "$(cm sbx-settings SH_SANDBOX_MAX_CONCURRENT_CREATES)" == 32 ]] || fail 'SBX_MAX_CONCURRENT_CREATES=32 is not written'
 render
 [[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'a template change did not move the control plane hash'
 [[ "$(pod_hash sandbox-relay)" == "$relay_hash" ]] || fail 'a template, subject or quota change moved the relay hash'
