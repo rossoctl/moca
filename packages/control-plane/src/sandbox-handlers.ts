@@ -2808,13 +2808,17 @@ const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,255}$/;
 /** How long a completed key replays its sandbox. */
 const IDEMPOTENCY_TTL_S = 86_400;
 /**
- * How long a `pending` claim holds its key (#1094). Only a live process completes or releases a
- * claim, so a replica that dies mid-create (the exit-139 crash in #1094) leaves the key pending;
- * with the full TTL every retry would answer `idempotency_in_flight` for a day. Sized above the
- * slowest create seen under a burst (24 s), not for the day a completed key replays: after it a
- * stale claim is stepped over and the retry creates. Like CLAIM_GRACE_MS for turns, not a setting.
+ * How long a `pending` claim holds its key past its holder's last heartbeat (#1094). Only a live
+ * process completes or releases a claim, so a replica that dies mid-create (the exit-139 crash in
+ * #1094) leaves the key pending; with the full TTL every retry would answer
+ * `idempotency_in_flight` for a day. A live holder renews the claim every
+ * IDEMPOTENCY_HEARTBEAT_MS for as long as its create runs -- one queued behind the template's
+ * other creates included -- so only a holder that stopped beating loses the key. Like
+ * CLAIM_GRACE_MS for turns, not a setting.
  */
 const IDEMPOTENCY_PENDING_TTL_S = 60;
+/** A third of the pending TTL, so two beats in a row can be lost before the claim lapses. */
+const IDEMPOTENCY_HEARTBEAT_MS = 20_000;
 const IDEMPOTENCY_IN_FLIGHT_RETRY_S = 1;
 
 function parseIdempotencyKey(raw: string | undefined): string | undefined {
@@ -3196,10 +3200,12 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         }
         if (claim.outcome === 'replay') {
           const existing = await store.get(claim.sandboxId, now);
-          if (!existing || existing.owner !== p.sub) {
+          // A replay answers the create it repeats: a sandbox that has since ended (deleted or
+          // expired) is not one, and a 201 naming it would read as a fresh, ready sandbox.
+          if (!existing || existing.owner !== p.sub || !isLive(existing, now)) {
             throw new CpError(
               'idempotency_conflict',
-              'the sandbox created for this Idempotency-Key is no longer retained',
+              'the sandbox created for this Idempotency-Key has ended; send the create with a new key',
             );
           }
           return {
@@ -3210,6 +3216,23 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         }
       }
 
+      // The claim's heartbeat: while this create runs, however long it queues, its key stays
+      // in flight; it stops with the create, so a holder that dies stops renewing (#1094).
+      const heartbeat =
+        idempotencyKey !== undefined && fingerprint !== undefined
+          ? setInterval(() => {
+              void store
+                .refreshIdempotency(
+                  p.sub,
+                  idempotencyKey,
+                  fingerprint,
+                  seconds(deps),
+                  IDEMPOTENCY_PENDING_TTL_S,
+                )
+                .catch(() => {});
+            }, IDEMPOTENCY_HEARTBEAT_MS)
+          : undefined;
+      heartbeat?.unref();
       // Set once the record is stored and not rolled back: from then on a sandbox exists, so a
       // failure must not release the claim -- a retry with the key would create a second one.
       let stored = false;
@@ -3294,6 +3317,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
           await store.releaseIdempotency(p.sub, idempotencyKey, fingerprint).catch(() => {});
         }
         throw err;
+      } finally {
+        clearInterval(heartbeat);
       }
     } finally {
       const remaining = (inFlightCreates.get(store) ?? 1) - 1;

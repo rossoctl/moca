@@ -222,6 +222,19 @@ redis.call('EXPIRE', KEYS[1], math.max(1, ttl))
 return 1
 `;
 
+// KEYS: idem. ARGV: fingerprint, now, ttl. A pending claim's heartbeat (#1094): extends only a live
+// pending claim with this fingerprint, so a completed or re-claimed key is never touched.
+const REFRESH_IDEMPOTENCY = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+if redis.call('HGET', KEYS[1], 'state') ~= 'pending' then return 0 end
+if (redis.call('HGET', KEYS[1], 'fingerprint') or '') ~= ARGV[1] then return 0 end
+local now = tonumber(ARGV[2]); local ttl = tonumber(ARGV[3])
+if now >= tonumber(redis.call('HGET', KEYS[1], 'expiresAt') or '0') then return 0 end
+redis.call('HSET', KEYS[1], 'expiresAt', tostring(now + ttl))
+redis.call('EXPIRE', KEYS[1], math.max(1, ttl))
+return 1
+`;
+
 // KEYS: idem. ARGV: fingerprint.
 const RELEASE_IDEMPOTENCY = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
@@ -469,6 +482,22 @@ export class RedisSandboxStore implements SandboxStore {
         arguments: [fingerprint, sandboxId, String(nowS), String(Math.max(1, Math.ceil(ttlS)))],
       });
     });
+  }
+
+  refreshIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<boolean> {
+    return this.guard(
+      async () =>
+        (await this.redis.eval(REFRESH_IDEMPOTENCY, {
+          keys: [this.idemKey(owner, key)],
+          arguments: [fingerprint, String(nowS), String(Math.max(1, Math.ceil(ttlS)))],
+        })) === 1,
+    );
   }
 
   releaseIdempotency(owner: string, key: string, fingerprint: string): Promise<void> {

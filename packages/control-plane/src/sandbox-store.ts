@@ -177,6 +177,18 @@ export interface SandboxStore {
   ): Promise<void>;
   /** Releases a `pending` Idempotency-Key claim when creation fails before producing a sandbox. */
   releaseIdempotency(owner: string, key: string, fingerprint: string): Promise<void>;
+  /**
+   * Extends a `pending` claim with this `fingerprint` to `nowS + ttlS`: the holder's heartbeat while
+   * its create runs (#1094). Touches nothing else -- a completed, released or re-claimed key stays
+   * as it is -- and answers whether it extended the claim.
+   */
+  refreshIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<boolean>;
 }
 
 /** Live: not deleted and not yet expired. Quotas and name uniqueness count only these. */
@@ -358,6 +370,21 @@ export class MemorySandboxStore implements SandboxStore {
       sandboxId,
       expiresAt: nowS + ttlS,
     });
+  }
+
+  async refreshIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<boolean> {
+    const existing = this.idempotency.get(`${owner}\0${key}`);
+    if (!existing || existing.state !== 'pending' || existing.fingerprint !== fingerprint)
+      return false;
+    if (nowS >= existing.expiresAt) return false;
+    existing.expiresAt = nowS + ttlS;
+    return true;
   }
 
   async releaseIdempotency(owner: string, key: string, fingerprint: string): Promise<void> {

@@ -1,7 +1,7 @@
 import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { statusFor, writeError } from '../src/errors.js';
 import { HANDLERS } from '../src/handlers.js';
 import { ProvenanceStore, recordDigest, verifyExport } from '../src/provenance.js';
@@ -1434,28 +1434,85 @@ describe('POST /v1/sandboxes Idempotency-Key (#1094)', () => {
   });
 
   it('frees a key whose holder died mid-create after the pending grace, not after a day', async () => {
-    let clockMs = NOW_MS;
-    const d = sbxDeps({ now: () => clockMs });
-    const origCreate = d.sandboxes!.create.bind(d.sandboxes);
-    let hang = true;
-    d.sandboxes!.create = async (...args) => {
-      // The first holder never gets past create: the replica died (the exit-139 crash in #1094).
-      if (hang) return new Promise<never>(() => {});
-      return origCreate(...args);
-    };
-    const key = { principal: alice, idempotencyKey: 'lost-answer', body: { template: 'default' } };
-    void HANDLERS.createSandbox!(ctx(key), d);
-    await new Promise((r) => setImmediate(r));
-    hang = false;
+    // A dead holder sends no heartbeat: interval timers are faked and never advanced here.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let clockMs = NOW_MS;
+      const d = sbxDeps({ now: () => clockMs });
+      const origCreate = d.sandboxes!.create.bind(d.sandboxes);
+      let hang = true;
+      d.sandboxes!.create = async (...args) => {
+        // The first holder never gets past create: the replica died (the exit-139 crash in #1094).
+        if (hang) return new Promise<never>(() => {});
+        return origCreate(...args);
+      };
+      const key = {
+        principal: alice,
+        idempotencyKey: 'lost-answer',
+        body: { template: 'default' },
+      };
+      void HANDLERS.createSandbox!(ctx(key), d);
+      await new Promise((r) => setImmediate(r));
+      hang = false;
 
-    clockMs += 30_000;
+      clockMs += 30_000;
+      expect(await HANDLERS.createSandbox!(ctx(key), d).catch((e: unknown) => e)).toMatchObject({
+        code: 'idempotency_in_flight',
+      });
+      clockMs += 31_000;
+      const retried = await HANDLERS.createSandbox!(ctx(key), d);
+      expect(retried.status).toBe(201);
+      expect(retried.headers).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a queued create in flight past the pending grace: its heartbeat renews the claim', async () => {
+    // The reviewer's probe: the first create is still blocked (queued behind the template's other
+    // creates) when the clock passes 60 s; a retry with its key must not create a second sandbox.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let clockMs = NOW_MS;
+      const d = sbxDeps({ now: () => clockMs });
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      let calls = 0;
+      const origCreate = d.sandboxes!.create.bind(d.sandboxes);
+      d.sandboxes!.create = async (...args) => {
+        if (++calls === 1) await held;
+        return origCreate(...args);
+      };
+      const key = { principal: alice, idempotencyKey: 'queued', body: { template: 'default' } };
+      const first = HANDLERS.createSandbox!(ctx(key), d);
+      while (calls < 1) await new Promise((r) => setImmediate(r));
+      // Three minutes in 20 s beats, each with the store's clock moved on with it.
+      for (let i = 0; i < 9; i++) {
+        clockMs += 20_000;
+        await vi.advanceTimersByTimeAsync(20_000);
+      }
+      expect(await HANDLERS.createSandbox!(ctx(key), d).catch((e: unknown) => e)).toMatchObject({
+        code: 'idempotency_in_flight',
+      });
+      release();
+      const done = await first;
+      const replay = await HANDLERS.createSandbox!(ctx(key), d);
+      expect(replay.headers).toEqual({ 'Idempotency-Replayed': 'true' });
+      expect((replay.body as { id: string }).id).toBe((done.body as { id: string }).id);
+      expect(await d.sandboxes!.listByOwner(alice.sub, Math.floor(clockMs / 1000))).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses to replay a sandbox that has since ended, rather than a 201 naming it', async () => {
+    const d = sbxDeps();
+    const key = { principal: alice, idempotencyKey: 'gone-since', body: { template: 'default' } };
+    const first = await HANDLERS.createSandbox!(ctx(key), d);
+    await HANDLERS.deleteSandbox!(on(alice, (first.body as { id: string }).id), d);
     expect(await HANDLERS.createSandbox!(ctx(key), d).catch((e: unknown) => e)).toMatchObject({
-      code: 'idempotency_in_flight',
+      code: 'idempotency_conflict',
     });
-    clockMs += 31_000;
-    const retried = await HANDLERS.createSandbox!(ctx(key), d);
-    expect(retried.status).toBe(201);
-    expect(retried.headers).toBeUndefined();
   });
 
   it('answers 201 when the completion write fails, and does not release the claim', async () => {

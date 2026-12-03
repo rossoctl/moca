@@ -485,5 +485,30 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       });
       await done();
     });
+    it('extends only a live pending claim with its fingerprint: the holder heartbeat (#1094)', async () => {
+      const { store, done } = await make();
+      expect(await store.refreshIdempotency('github:1', 'k', 'fp', T0, 60)).toBe(false); // no claim
+      await store.claimIdempotency('github:1', 'k', 'fp', T0, 60);
+      expect(await store.refreshIdempotency('github:1', 'k', 'other', T0 + 30, 60)).toBe(false);
+      expect(await store.refreshIdempotency('github:1', 'k', 'fp', T0 + 30, 60)).toBe(true);
+      // Renewed at +30, so it holds to +90 rather than the claim's +60.
+      expect(await store.claimIdempotency('github:1', 'k', 'fp', T0 + 75, 60)).toEqual({
+        outcome: 'in_flight',
+      });
+      expect(await store.claimIdempotency('github:1', 'k', 'fp', T0 + 90, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      // A lapsed claim is not brought back, and a completed one is left as it is.
+      await store.claimIdempotency('github:1', 'lapsed', 'fp', T0, 60);
+      expect(await store.refreshIdempotency('github:1', 'lapsed', 'fp', T0 + 60, 60)).toBe(false);
+      await store.claimIdempotency('github:1', 'c', 'fp', T0, 60);
+      await store.completeIdempotency('github:1', 'c', 'fp', 'sbx-c', T0, 86_400);
+      expect(await store.refreshIdempotency('github:1', 'c', 'fp', T0 + 1, 60)).toBe(false);
+      expect(await store.claimIdempotency('github:1', 'c', 'fp', T0 + 3600, 60)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-c',
+      });
+      await done();
+    });
   });
 }
