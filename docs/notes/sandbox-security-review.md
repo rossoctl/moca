@@ -182,9 +182,10 @@ Rows for the user-scoped credential injection. The live acceptance (plan Task 15
 > 2026-11-24 (§6.4). The change that makes `SBX_MODES_ALLOWED` (the control plane's
 > `SH_SANDBOX_MODES_ALLOWED`) default to `per-exec,lease` (#844; the
 > [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11) is in this
-> document's tree. §6.5's condition, a lease-gate run at the v0.12.0 release commit, is met by
-> the 2026-12-02 run at the release candidate `7005679d` (§6.2: 16 passed, 0 failed, 0 skipped).
-> If the worker changes before the tag, the gates run again first. Lease is allowed, not the default mode: a create that names no mode gets `per-exec`. Level 2 (`lease+processes`) has
+> document's tree. §6.5's condition, a lease-gate run at the v0.12.0 release commit (or at a commit after which neither `remote-worker/` nor `deploy/microvm/` changes before the tag), is met by
+> the 2026-12-02 run at `500bed9e` (§6.2: 16 passed, 0 failed, 0 skipped), which re-ran the gates after
+> `remote-worker/` changed past the release candidate `7005679d`. If either path changes again before
+> the tag, the gates run again first. Lease is allowed, not the default mode: a create that names no mode gets `per-exec`. Level 2 (`lease+processes`) has
 > a section of its own, §7. That section is still a draft, is out of scope here, and stays off.
 
 **What level 1 is.** A sandbox in mode `lease` keeps its microVM between Execs of that one sandbox,
@@ -259,7 +260,7 @@ status cap and the boot marker) are in every tree. The merged commit `e5ae5151` 
 itself: E17c measured it (rossoctl/moca-experiments#38) but ran no gate. The 2026-11-24 run is the
 gate run at the deployed commit that this section asked for. SBX0 was upgraded to `main-a9a11a2` the
 same day, with its worker on the snapshot the gates ran against. The sign-off (§6.5) adds one
-condition: the gates run again at the v0.12.0 release commit before the default allows `lease`.
+condition: the gates run again at the v0.12.0 release commit, or at a commit after which neither `remote-worker/` nor `deploy/microvm/` changes before the tag, before the default allows `lease`.
 #1048 (the `TestGateLeaseIdleCacheDrop` "drop off" control) is fixed first, so that run cannot pass
 for the wrong reason.
 
@@ -270,11 +271,13 @@ built from the deployed rootfs, kernel and egress CA, with 256 MiB guests, and h
 host. SBX0's live worker kept running throughout. With #1048's fix, `TestGateLeaseIdleCacheDrop`
 judges its "drop off" control on `memory.current`, which stayed at 179 MiB over the control's 10 s.
 If `remote-worker/` or `deploy/microvm/` changes before v0.12.0 is tagged, the gates run again at
-the tagged commit and get a row here.
+the tagged commit, or at a commit after which neither path changes before the tag, and get a row here.
 
-That happened: 18 files under `remote-worker/` changed after `7005679d`. The only non-test code is
-#1106's timer seam in `internal/exec/runner.go` (the lease runner imports the package; there is no
-behaviour change), #1110's conformance header fix, and `cmd/worker/main.go`. So the gates ran again at
+That happened: 18 files under `remote-worker/` changed after `7005679d`. The only changes outside
+`_test.go` files are #1106's timer seam in `internal/exec/runner.go` (the lease runner imports the
+package; no observable behaviour change: the drain timers now start just after the reads snapshot
+rather than just before it), #1110's conformance header fix, `cmd/worker/main.go`, and the new
+`internal/testwait` package, which only `_test.go` files import. So the gates ran again at
 `500bed9e`, against a snapshot built from that tree the same way: deployed rootfs, kernel and egress
 CA, 256 MiB guests, the same three features. 16 passed in 521.9 s, the "drop off" control held
 `memory.current` at 179 MiB over its 10 s, and nothing was left on the host. SBX0's live worker kept
@@ -339,12 +342,12 @@ running throughout. A tag at a later commit with no change under either path kee
 
 ### 6.5 Security owner sign-off (level 1 only)
 
-| Field    | Entry                                                                                                                                                                                                                                                                                                                                                                        |
-| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Reviewer | Paolo Dettori (security owner)                                                                                                                                                                                                                                                                                                                                               |
-| Date     | 2026-12-01                                                                                                                                                                                                                                                                                                                                                                   |
-| Findings | No open confidentiality finding. The §6.1 bounds are tested. Their KVM gates passed at SBX0's deployed commit `a9a11a22` (§6.2), and live smoke step 8 passed on SBX0 (§6.4). Accepted residuals: the terminal rule and the delete (§6.3). E17c's 3′ refusals and its 5a′ miss are accepted as explained: they are availability limits, and #1005 tracks the refusals (§6.4) |
-| Decision | Level 1 (`lease`) is approved to be allowed in v0.12.0, with owners opting in. It is not the default mode: a create that names no mode gets `per-exec`. Per-`Exec` stays root in v1. Condition: the lease gates re-run at the release commit, after #1048, before the policy allows `lease`. Level 2 is not covered (§7)                                                     |
+| Field    | Entry                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reviewer | Paolo Dettori (security owner)                                                                                                                                                                                                                                                                                                                                                                                              |
+| Date     | 2026-12-01                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Findings | No open confidentiality finding. The §6.1 bounds are tested. Their KVM gates passed at SBX0's deployed commit `a9a11a22` (§6.2), and live smoke step 8 passed on SBX0 (§6.4). Accepted residuals: the terminal rule and the delete (§6.3). E17c's 3′ refusals and its 5a′ miss are accepted as explained: they are availability limits, and #1005 tracks the refusals (§6.4)                                                |
+| Decision | Level 1 (`lease`) is approved to be allowed in v0.12.0, with owners opting in. It is not the default mode: a create that names no mode gets `per-exec`. Per-`Exec` stays root in v1. Condition: the lease gates re-run at the release commit (or at a commit after which neither `remote-worker/` nor `deploy/microvm/` changes before the tag), after #1048, before the policy allows `lease`. Level 2 is not covered (§7) |
 
 ## 7. Lease mode, level 2 (SBX0.3): DRAFT
 
