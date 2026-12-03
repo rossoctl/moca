@@ -15,6 +15,7 @@ import (
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
 	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
 	"github.com/rossoctl/moca/remote-worker/internal/session"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // TestLiveRelayInterop runs a subset of the battery against the REAL TypeScript
@@ -61,6 +62,7 @@ func TestLiveRelayInterop(t *testing.T) {
 		MaxConcurrent: 2,
 	}, wexec.BashRunner{})
 	served := make(chan struct{})
+	joined := joinBound(t)
 	go func() {
 		defer close(served)
 		_ = sess.Serve(ctx, stream)
@@ -73,11 +75,11 @@ func TestLiveRelayInterop(t *testing.T) {
 		cancel()
 		select {
 		case <-served:
-		case <-time.After(serveJoinGrace):
-			t.Errorf("Serve did not return within %v of the attach context being cancelled", serveJoinGrace)
+		case <-joined:
+			t.Errorf("Serve did not return once the attach context was cancelled")
 		}
 	})
-	time.Sleep(500 * time.Millisecond) // let the relay park the stream
+	time.Sleep(500 * time.Millisecond) // timing: the live relay says nothing when it parks the stream
 
 	// 2. Drive execs from the harness-facing side, as a worker: with the exec token.
 	execClient := liveExecClient{c: pb.NewSandboxExecClient(cc), token: execToken}
@@ -133,9 +135,7 @@ type liveExecClient struct {
 // liveExec drives one exec through SandboxExec.Exec and returns the split output.
 func liveExec(t *testing.T, c liveExecClient, sandboxID string, e *pb.Exec) ([]byte, []byte, int32) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+c.token)
+	ctx := metadata.AppendToOutgoingContext(testwait.Context(t), "authorization", "Bearer "+c.token)
 	call, err := c.c.Exec(ctx, &pb.ExecRequest{SandboxId: sandboxID, Exec: e})
 	if err != nil {
 		t.Fatalf("Exec: %v", err)

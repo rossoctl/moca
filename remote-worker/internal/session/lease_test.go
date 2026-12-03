@@ -47,6 +47,7 @@ func (r *leaseRunner) LeaseControl(
 	r.lmu.Lock()
 	r.calls = append(r.calls, leaseCall{key: key, op: op, mode: mode, epoch: epoch})
 	r.lmu.Unlock()
+	session.Changed()
 	if r.release != nil && op != pb.LeaseOp_LEASE_OP_STATUS {
 		<-r.release
 	}
@@ -58,8 +59,9 @@ func (r *leaseRunner) LeaseControl(
 
 func (r *leaseRunner) LeaseKeepalive(key string) {
 	r.lmu.Lock()
-	defer r.lmu.Unlock()
 	r.keepalives = append(r.keepalives, key)
+	r.lmu.Unlock()
+	session.Changed()
 }
 
 func (r *leaseRunner) callCount() int {
@@ -594,6 +596,7 @@ func (r *leaseEventRunner) Run(_ context.Context, _ wexec.Spec, sink wexec.Sink)
 	r.mu.Lock()
 	r.ok, r.err = ok, err
 	r.mu.Unlock()
+	session.Changed()
 	return 0, nil
 }
 
@@ -649,6 +652,7 @@ func (r *abortedLeaseRunner) Run(ctx context.Context, _ wexec.Spec, sink wexec.S
 	r.mu.Lock()
 	r.called, r.leaseErr = true, err
 	r.mu.Unlock()
+	session.Changed()
 	return -1, wexec.ErrAborted
 }
 
@@ -740,7 +744,7 @@ func TestReqIDReusedAcrossLeaseFieldsRunsFresh(t *testing.T) {
 			}
 			st.exec(exec(tc.first))
 			waitFor(t, "first terminal", func() bool { return terminalFor(st.sent(), 61) != nil })
-			settle() // the reused id must reach the cache, not the in-flight slot
+			settle(t, s) // the reused id must reach the cache, not the in-flight slot
 
 			st.exec(exec(tc.second))
 			waitFor(t, "a second run or a cached replay", func() bool {
@@ -787,7 +791,7 @@ func TestRetryDifferingInIdleKeepaliveOrCacheDropIsAnsweredFromCache(t *testing.
 			}
 			st.exec(exec(&pb.Exec{IdleTimeoutS: 1800}))
 			waitFor(t, "first terminal", func() bool { return terminalFor(st.sent(), 62) != nil })
-			settle() // the retry must reach the cache, not the in-flight slot
+			settle(t, s) // the retry must reach the cache, not the in-flight slot
 
 			st.exec(exec(tc.second))
 			waitFor(t, "the cached replay", func() bool {
