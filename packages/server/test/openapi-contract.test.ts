@@ -128,7 +128,8 @@ describe('contract drift — docs/api/harness-openapi.yaml', () => {
       const target = find(r.aliasOf!);
       expect(alias, `${r.method} ${r.path} is undocumented`).toBeTruthy();
       expect(alias?.security).toEqual(target?.security);
-      expect(alias?.parameters?.map((p) => deref(d, p))).toEqual(target?.parameters);
+      const params = (op?: Operation) => op?.parameters?.map((p) => deref(d, p));
+      expect(params(alias)).toEqual(params(target));
       expect(deref(d, alias?.requestBody)).toEqual(target?.requestBody);
       const resolved = Object.fromEntries(
         Object.entries(alias?.responses ?? {}).map(([code, v]) => [code, deref(d, v)]),

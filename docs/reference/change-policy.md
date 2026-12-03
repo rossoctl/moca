@@ -27,7 +27,7 @@ notes. A **Legacy** surface does not change except for security and breakage fix
   prefix is the only version marker on the wire.
 - **Aliases.** `/turn`, `/runs` and `/runs/status` are unprefixed aliases of `/v1/turn`, `/v1/runs` and
   `/v1/runs/status`: client routes, served by the same handler with the same auth, parameters, body and responses, and
-  described in the harness document as aliases of the `/v1` routes (decision 3). New features appear under `/v1` only.
+  described in the harness document as aliases of the `/v1` routes (decisions 3 and 4). New features appear under `/v1` only.
   `/run-leaf` and `/run-leaf/status` are internal, marked `deprecated`, and log a warning once per process.
   `/workloads` is an operator surface, off unless enabled.
 - **`mocactl`.** The version is injected at build time (a release tag, `edge-<sha>`, or `dev`). `--help` is global,
@@ -122,16 +122,16 @@ supported runtime also satisfies the first Stable criterion for the deployment p
 
 ## Decisions (accepted 2026-10-13)
 
-| #   | Question                                                             | Decision                                                                                                                                    | Follow-up                                                 |
-| --- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| 1   | Unit of notice                                                       | The longer of one minor release and the period in rule 2 (releases have come about two weeks apart, so releases alone are too short)        |                                                           |
-| 2   | Deprecation period                                                   | 90 days for the HTTP API and the sandbox wire contract; 30 days for the CLI, configuration and anything else                                |                                                           |
-| 3   | The `/turn` and `/runs` aliases                                      | Keep them indefinitely as supported, frozen aliases of `/v1`; only `/run-leaf` and `/run-leaf/status` (already deprecated) are removed      | [#507](https://github.com/rossoctl/moca/issues/507)       |
-| 4   | `GET /runs/status`                                                   | Add `GET /v1/runs/status` and keep `/runs/status` as an alias, on decision 3's terms: supported and frozen, kept indefinitely                                                                               | Done: [#508](https://github.com/rossoctl/moca/issues/508)       |
+| #   | Question                                                              | Decision                                                                                                                                    | Follow-up                                                 |
+| --- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| 1   | Unit of notice                                                        | The longer of one minor release and the period in rule 2 (releases have come about two weeks apart, so releases alone are too short)        |                                                           |
+| 2   | Deprecation period                                                    | 90 days for the HTTP API and the sandbox wire contract; 30 days for the CLI, configuration and anything else                                |                                                           |
+| 3   | The `/turn` and `/runs` aliases                                       | Keep them indefinitely as supported, frozen aliases of `/v1`; only `/run-leaf` and `/run-leaf/status` (already deprecated) are removed      | [#507](https://github.com/rossoctl/moca/issues/507)       |
+| 4   | `GET /runs/status`                                                    | Add `GET /v1/runs/status` and keep `/runs/status` as an alias, on decision 3's terms: supported and frozen, kept indefinitely               | Done: [#508](https://github.com/rossoctl/moca/issues/508) |
 | 5   | `version` in the OpenAPI files (control plane 1.42.0, harness 1.10.0) | The version of the `/v1` contract: bump the minor for additive changes and the major only with a `/v2`; add a changelog                     | Done: [CHANGELOG.md](../api/CHANGELOG.md)                 |
-| 6   | Stored-data compatibility                                            | Readable by the previous release, no migrations yet; add a schema-version key in Redis before the first change that needs one               | Done: [#509](https://github.com/rossoctl/moca/issues/509) |
-| 7   | Config bundle format                                                 | Carry a format version into the stored bundle, have the harness check it and fail loudly, and require the previous version to stay readable | Done: [#510](https://github.com/rossoctl/moca/issues/510) |
-| 8   | Who approves a breaking change                                       | A breaking change to a Stable surface needs an ADR and sign-off from the owner in `CODEOWNERS` for the affected area                        |                                                           |
+| 6   | Stored-data compatibility                                             | Readable by the previous release, no migrations yet; add a schema-version key in Redis before the first change that needs one               | Done: [#509](https://github.com/rossoctl/moca/issues/509) |
+| 7   | Config bundle format                                                  | Carry a format version into the stored bundle, have the harness check it and fail loudly, and require the previous version to stay readable | Done: [#510](https://github.com/rossoctl/moca/issues/510) |
+| 8   | Who approves a breaking change                                        | A breaking change to a Stable surface needs an ADR and sign-off from the owner in `CODEOWNERS` for the affected area                        |                                                           |
 
 Related, from the upgrade-order discussion: the control plane should not hand a `configRef` to a harness that cannot
 apply it. Every harness since v0.5.0 applies it, so this is closed in favour of decision 7's format-version check

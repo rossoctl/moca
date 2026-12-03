@@ -153,46 +153,58 @@ describe('POST /runs under SH_REQUIRE_AUTH=true (MI1 R7)', () => {
   });
 });
 
-describe('GET /runs/status under SH_REQUIRE_AUTH=true (MI1 R7)', () => {
+// #508: the canonical path and its frozen unversioned alias run one handler, so every rule here
+// must hold on both -- each test drives both rather than leaving the canonical path thinner.
+const STATUS_PATHS = ['/v1/runs/status', '/runs/status'];
+
+describe('GET /v1/runs/status under SH_REQUIRE_AUTH=true (MI1 R7)', () => {
   beforeEach(() => {
     process.env.SH_REQUIRE_AUTH = 'true';
   });
 
   it('refuses a status read with no token', async () => {
-    expect((await call('GET', '/runs/status?sessionId=sid-1')).status).toBe(401);
+    for (const path of STATUS_PATHS) {
+      expect((await call('GET', `${path}?sessionId=sid-1`)).status, path).toBe(401);
+    }
   });
 
   it('refuses a status read that names no session, with or without a token', async () => {
-    for (const path of ['/runs/status', '/runs/status?sessionId=', '/run-leaf/status']) {
+    for (const path of [...STATUS_PATHS, '/v1/runs/status?sessionId=', '/run-leaf/status']) {
       const anonymous = await call('GET', path);
-      expect(anonymous.status).toBe(400);
+      expect(anonymous.status, path).toBe(400);
       expect(anonymous.json.error).toBe('sessionId_required');
       const withToken = await call('GET', path, undefined, tokenFor('sid-1'));
-      expect(withToken.status).toBe(400);
+      expect(withToken.status, path).toBe(400);
       expect(withToken.json.error).toBe('sessionId_required');
     }
   });
 
   it("refuses a valid token reading another session's status", async () => {
-    const r = await call('GET', '/runs/status?sessionId=sid-2', undefined, tokenFor('sid-1'));
-    expect(r.status).toBe(400);
-    expect(r.json.error).toBe('session_mismatch');
+    for (const path of STATUS_PATHS) {
+      const r = await call('GET', `${path}?sessionId=sid-2`, undefined, tokenFor('sid-1'));
+      expect(r.status, path).toBe(400);
+      expect(r.json.error).toBe('session_mismatch');
+    }
   });
 
   it("answers the token's own session", async () => {
-    const r = await call('GET', '/runs/status?sessionId=sid-1', undefined, tokenFor('sid-1'));
-    expect(r.status).toBe(200);
+    for (const path of STATUS_PATHS) {
+      const r = await call('GET', `${path}?sessionId=sid-1`, undefined, tokenFor('sid-1'));
+      expect(r.status, path).toBe(200);
+    }
   });
 
   it('refuses a caller-supplied tenant on an authenticated status read: the token alone scopes it', async () => {
-    const r = await call(
-      'GET',
-      '/runs/status?sessionId=sid-1&tenant=other',
-      undefined,
-      tokenFor('sid-1'),
-    );
-    expect(r.status).toBe(400);
-    expect(r.json.error).toBe('tenant_not_allowed');
+    for (const path of STATUS_PATHS) {
+      const r = await call(
+        'GET',
+        `${path}?sessionId=sid-1&tenant=other`,
+        undefined,
+        tokenFor('sid-1'),
+      );
+      expect(r.status, path).toBe(400);
+      expect(r.json.error).toBe('tenant_not_allowed');
+    }
   });
 });
 

@@ -13,12 +13,12 @@
  * deprecated pre-rename paths (/run-leaf*, issue #37) until they are removed.
  *
  * The unprefixed /turn, /runs and /runs/status are 'client': supported, frozen aliases of /v1/turn,
- * /v1/runs and /v1/runs/status, kept indefinitely (docs/reference/change-policy.md, decision 3;
- * #507). `/runs/status` was the canonical path until #508 put the whole client surface under /v1 —
- * additively, so nothing had to migrate and no notice was owed. They run the same handler as the
- * /v1 route, so the document describes them with that route's contract; new features are added
- * under /v1 only. Each has its own operationId because OpenAPI requires the ids to be unique in a
- * document.
+ * /v1/runs and /v1/runs/status, kept indefinitely (docs/reference/change-policy.md, decisions 3 and
+ * 4; #507, #508). `/runs/status` was the canonical path until #508 put the whole client surface
+ * under /v1 — additively, so nothing had to migrate and no notice was owed. They run the same
+ * handler as the /v1 route, so the document describes them with that route's contract; new
+ * features are added under /v1 only. Each has its own operationId because OpenAPI requires the ids
+ * to be unique in a document.
  */
 
 export type RouteAuth =
