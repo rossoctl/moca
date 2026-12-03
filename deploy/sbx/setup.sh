@@ -80,6 +80,9 @@
 #   SBX_RETENTION_DAYS      optional; 1-90, default 14: how long a terminated sandbox stays listed
 #   SBX_MAX_PER_SUBJECT, SBX_MAX_TOTAL   optional; live-sandbox quotas, default 3 and 40
 #   SBX_MAX_INFLIGHT        optional; 1-8, default 2: Execs one sandbox may have in flight
+#   SBX_MAX_CONCURRENT_CREATES  optional; a positive whole number: sandbox creates one control-plane
+#                           replica runs at once before answering 503 server_busy (#1094). Unset,
+#                           no key is written and the control plane's default (16) applies.
 #   SBX_MODES_ALLOWED       optional; default per-exec,lease: the sandbox modes a user may pick, a
 #                           comma list of per-exec, lease and lease+processes (lease-mode spec §8.1).
 #                           Level 1 is allowed since the security review's §6 sign-off (#844); a
@@ -438,6 +441,8 @@ validate() {
   for v in SBX_MAX_PER_SUBJECT SBX_MAX_TOTAL SBX_WORKSPACE_IMAGE_MB; do
     [[ "${!v:-}" =~ $COUNT6_RE ]] || die "$v must be a positive whole number of at most six digits"
   done
+  [[ -z "${SBX_MAX_CONCURRENT_CREATES:-}" || "$SBX_MAX_CONCURRENT_CREATES" =~ $COUNT6_RE ]] ||
+    die 'SBX_MAX_CONCURRENT_CREATES must be a positive whole number of at most six digits'
   ((SBX_WORKSPACE_IMAGE_MB <= SNAPSHOT_WORKSPACE_MB)) ||
     die "SBX_WORKSPACE_IMAGE_MB ($SBX_WORKSPACE_IMAGE_MB) is larger than the snapshot's $SNAPSHOT_WORKSPACE_MB MiB workspace drive (deploy/microvm/build-snapshot.sh WORKSPACE_IMAGE_BYTES): a restored guest cannot mount the image and the worker never attaches (#907)"
   [[ "${SBX_WORKSPACE_FS_GIB:-}" =~ $COUNT9_RE ]] ||
@@ -1429,6 +1434,10 @@ ensure_settings() {
   # server-side apply removes the key on a re-run that turns enrollment off, so an off run is not
   # sticky.
   [[ -z "$TEST_USERS_ENROLLED" ]] || sbx+=("SH_SANDBOX_TEST_USERS_ENROLLED=true")
+  # Absent unless set: the control plane's default (16), and a default run's ConfigMap and hash are
+  # what they were before the setting existed.
+  [[ -z "${SBX_MAX_CONCURRENT_CREATES:-}" ]] ||
+    sbx+=("SH_SANDBOX_MAX_CONCURRENT_CREATES=$SBX_MAX_CONCURRENT_CREATES")
   # Absent with SBX_MAX_LIFETIME_DAYS=off: idle lifetimes stay off (the absolute lifetime).
   [[ -z "$MAX_LIFETIME_S" ]] || sbx+=("SH_SANDBOX_MAX_LIFETIME_SECONDS=$MAX_LIFETIME_S")
   sbx+=("SH_SANDBOX_TOKEN_TTL_SECONDS=$TOKEN_TTL_S"

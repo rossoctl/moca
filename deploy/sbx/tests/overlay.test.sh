@@ -141,6 +141,9 @@ done
 # The maximum lifetime is optional: a ConfigMap from an older setup.sh still starts the control plane.
 [[ "$(cp_env SH_SANDBOX_MAX_LIFETIME_SECONDS | jq -r '.valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == sbx-settings/SH_SANDBOX_MAX_LIFETIME_SECONDS/true ]] ||
   fail 'SH_SANDBOX_MAX_LIFETIME_SECONDS must be read from sbx-settings, optional'
+# The create bound is optional: setup.sh writes it only when set, else the default (16) applies (#1094).
+[[ "$(cp_env SH_SANDBOX_MAX_CONCURRENT_CREATES | jq -r '.valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == sbx-settings/SH_SANDBOX_MAX_CONCURRENT_CREATES/true ]] ||
+  fail 'SH_SANDBOX_MAX_CONCURRENT_CREATES must be read from sbx-settings, optional'
 # The lease policy keys are optional: absent, the control plane's defaults apply (per-exec,lease, 1800 s).
 for k in SH_SANDBOX_MODES_ALLOWED SH_SANDBOX_IDLE_CEILING_S SH_SANDBOX_CACHE_DROP_CEILING_S; do
   [[ "$(cp_env "$k" | jq -r .valueFrom.configMapKeyRef.optional)" == true ]] ||
