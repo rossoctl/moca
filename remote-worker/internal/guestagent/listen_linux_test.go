@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // requireVsockLoopback skips unless SH_VSOCK=1, following the repo's SH_KVM /
@@ -229,18 +231,18 @@ func TestDialedVsockCloseUnblocksAPendingRead(t *testing.T) {
 		_, err := c.Read(make([]byte, 1))
 		readDone <- err
 	}()
-	time.Sleep(100 * time.Millisecond) // let the Read park
+	time.Sleep(100 * time.Millisecond) // timing: lets the Read park in the kernel, which gives no event for it
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	select {
 	case <-readDone:
-	case <-time.After(2 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("Close did not unblock a pending Read: the dialled fd is in blocking mode")
 	}
 	select {
 	case <-peerClosed:
-	case <-time.After(2 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("the peer never saw EOF: Close did not release the dialled fd")
 	}
 }
@@ -259,7 +261,7 @@ func TestVsockListenerCloseEndsAcceptWithErrClosed(t *testing.T) {
 		_, err := ln.Accept()
 		errc <- err
 	}()
-	time.Sleep(100 * time.Millisecond) // let Accept park on the poller
+	time.Sleep(100 * time.Millisecond) // timing: lets Accept park on the poller, which gives no event for it
 	if err := ln.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -268,7 +270,7 @@ func TestVsockListenerCloseEndsAcceptWithErrClosed(t *testing.T) {
 		if !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("pending Accept after Close: %v, want net.ErrClosed", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("Close did not unblock a pending Accept")
 	}
 	if _, err := ln.Accept(); !errors.Is(err, net.ErrClosed) {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // startForwarder serves a forwarder on tcp 127.0.0.1:0 using the given Dial and
@@ -250,7 +251,7 @@ func TestForwarderKeepsServingAfterATransientAcceptError(t *testing.T) {
 		if !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("Serve returned %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("Serve did not return after listener close")
 	}
 }

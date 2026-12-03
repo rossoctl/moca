@@ -5,7 +5,6 @@ import (
 	"net"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
 )
@@ -60,8 +59,7 @@ func TestListenUnixRoundTrip(t *testing.T) {
 		acceptErrCh <- nil
 	}()
 
-	dialer := net.Dialer{Timeout: 5 * time.Second}
-	client, err := dialer.Dial("unix", sockPath)
+	client, err := net.Dial("unix", sockPath)
 	if err != nil {
 		t.Fatalf("dial %s: %v", sockPath, err)
 	}

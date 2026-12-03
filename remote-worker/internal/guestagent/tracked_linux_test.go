@@ -88,23 +88,18 @@ func procByID(ps []TrackedProcess, id string) (TrackedProcess, bool) {
 	return TrackedProcess{}, false
 }
 
-// waitProcExit polls process_list until id is no longer running.
+// waitProcExit re-reads process_list until id is no longer running.
 func waitProcExit(t *testing.T, a *Agent, id string) TrackedProcess {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		p, ok := procByID(listProcs(t, a), id)
-		if !ok {
+	var p TrackedProcess
+	pollUntil(t, "process "+id+" to stop running", func() bool {
+		var ok bool
+		if p, ok = procByID(listProcs(t, a), id); !ok {
 			t.Fatalf("process %s is not in process_list", id)
 		}
-		if p.State != TrackedRunning {
-			return p
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("process %s still running after 10s", id)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return p.State != TrackedRunning
+	})
+	return p
 }
 
 func procLogs(t *testing.T, a *Agent, args ProcessArgs) (string, string) {
@@ -113,23 +108,20 @@ func procLogs(t *testing.T, a *Agent, args ProcessArgs) (string, string) {
 	return out, errMsg
 }
 
-// waitLog polls process_logs until the process's log contains want.
+// waitLog re-reads process_logs until the process's log contains want. The log fills from
+// the process's pipe on its own goroutine, which an exit does not wait for (children may
+// hold the pipe), so a test reading what an exited process wrote waits for it here.
 func waitLog(t *testing.T, a *Agent, id, want string) string {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		out, errMsg := procLogs(t, a, ProcessArgs{ID: id, Tail: 10000})
-		if errMsg != "" {
+	var out string
+	pollUntil(t, fmt.Sprintf("process %s's log to show %q", id, want), func() bool {
+		var errMsg string
+		if out, errMsg = procLogs(t, a, ProcessArgs{ID: id, Tail: 10000}); errMsg != "" {
 			t.Fatalf("process_logs %s: %s", id, errMsg)
 		}
-		if strings.Contains(out, want) {
-			return out
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("process %s log never showed %q; it is %q", id, want, out)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return strings.Contains(out, want)
+	})
+	return out
 }
 
 func stopProc(t *testing.T, a *Agent, args ProcessArgs) TrackedProcess {
@@ -155,27 +147,6 @@ func pidAlive(pid int) bool {
 	return i >= 0 && !strings.HasPrefix(strings.TrimSpace(string(st[i+1:])), "Z")
 }
 
-// waitPidsGone waits until none of pids is alive.
-func waitPidsGone(t *testing.T, what string, pids ...int) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var alive []int
-		for _, p := range pids {
-			if pidAlive(p) {
-				alive = append(alive, p)
-			}
-		}
-		if len(alive) == 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s: pids %v still alive", what, alive)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
 // pidsOf returns the pids of procsMatching's results.
 func pidsOf(t *testing.T, re *regexp.Regexp, uid int) []int {
 	t.Helper()
@@ -187,18 +158,16 @@ func pidsOf(t *testing.T, re *regexp.Regexp, uid int) []int {
 	return out
 }
 
-// waitPidOf polls until exactly one live process matches re under uid, and returns it.
+// waitPidOf re-reads /proc until exactly one live process matches re under uid, and
+// returns it.
 func waitPidOf(t *testing.T, re *regexp.Regexp, uid int) int {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if ps := pidsOf(t, re, uid); len(ps) == 1 {
-			return ps[0]
-		} else if time.Now().After(deadline) {
-			t.Fatalf("processes matching %s as uid %d: %v, want exactly one", re, uid, ps)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	var ps []int
+	pollUntil(t, fmt.Sprintf("exactly one process matching %s as uid %d", re, uid), func() bool {
+		ps = pidsOf(t, re, uid)
+		return len(ps) == 1
+	})
+	return ps[0]
 }
 
 func cgroupProcs(t *testing.T, dir string) []int {
@@ -409,14 +378,11 @@ func TestExecCannotTouchTrackedProcess(t *testing.T) {
 	}
 	// Still printing, and only what it printed before: three more lines at least.
 	before, _ := procLogs(t, a, ProcessArgs{ID: p.ID, Tail: 100000})
-	after := before
-	for deadline := time.Now().Add(5 * time.Second); strings.Count(after, "\n") < strings.Count(before, "\n")+3; {
-		if time.Now().After(deadline) {
-			t.Fatal("the tracked process stopped printing")
-		}
-		time.Sleep(50 * time.Millisecond)
+	var after string
+	pollUntil(t, "the tracked process to print three more lines", func() bool {
 		after, _ = procLogs(t, a, ProcessArgs{ID: p.ID, Tail: 100000})
-	}
+		return strings.Count(after, "\n") >= strings.Count(before, "\n")+3
+	})
 	for _, line := range strings.Split(strings.TrimSpace(after), "\n") {
 		if line != "v=intact" {
 			t.Fatalf("the tracked process's output changed: %q", line)
@@ -547,6 +513,7 @@ func TestProcessStopTermThenKill(t *testing.T) {
 	waitLog(t, a, stubborn.ID, "ready")
 	start := time.Now()
 	final := stopProc(t, a, ProcessArgs{Name: "stubborn"})
+	// timing: stopCgroups waits out the grace on the wall clock, polling the real cgroup
 	if el := time.Since(start); el < time.Second || el > 4*time.Second {
 		t.Errorf("stopping a TERM-ignoring process took %s, want the 1s grace and then the kill", el)
 	}
@@ -560,6 +527,7 @@ func TestProcessStopTermThenKill(t *testing.T) {
 	if final := stopProc(t, a, ProcessArgs{ID: polite.ID}); final.State != TrackedKilled || final.Code != int(syscall.SIGTERM) {
 		t.Errorf("final state %+v, want killed(15)", final)
 	}
+	// timing: as above; under the grace shows the TERM, not the kill, ended it
 	if el := time.Since(start); el >= time.Second {
 		t.Errorf("stopping a TERM-honouring process took %s, want well under the grace", el)
 	}
@@ -599,9 +567,10 @@ func TestProcessStopRightAfterStartDeliversTheSignal(t *testing.T) {
 	for i := range 5 {
 		p := startProc(t, a, "", `exec sleep 3100`, 0)
 		// Inside the wrapper's sleep, had process_start not waited for the exec.
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond) // timing: lands in the wrapper's real 0.3 s window
 		start := time.Now()
 		final := stopProc(t, a, ProcessArgs{ID: p.ID})
+		// timing: well inside the real grace, so the TERM was delivered, not dropped
 		if el := time.Since(start); final.State != TrackedKilled || final.Code != int(syscall.SIGTERM) || el > 2*time.Second {
 			t.Fatalf("round %d: stop right after start: %+v in %s, want killed(15) well inside the grace", i, final, el)
 		}
@@ -636,6 +605,7 @@ func TestProcessCwdMustStayInWorkspace(t *testing.T) {
 			continue
 		}
 		waitProcExit(t, a, p.ID)
+		waitLog(t, a, p.ID, "\n")
 		if out, _ := procLogs(t, a, ProcessArgs{ID: p.ID}); out != want+"\n" {
 			t.Errorf("cwd %q: pwd %q, want %q", cwd, out, want)
 		}
@@ -670,8 +640,12 @@ func TestProcessCwdParentPermissionsAreEnforced(t *testing.T) {
 		t.Fatalf("process_start in private/sub: %q, want it started and failing as the tracked uid", errMsg)
 	}
 	st := waitProcExit(t, a, refused.ID)
-	out, _ := procLogs(t, a, ProcessArgs{ID: refused.ID})
-	if st.State != TrackedExited || st.Code != 127 || !strings.Contains(out, "cwd: permission denied") || strings.Contains(out, "ran") {
+	if st.State != TrackedExited || st.Code != 127 {
+		logs, _ := procLogs(t, a, ProcessArgs{ID: refused.ID})
+		t.Fatalf("process in private/sub: %+v, log %q; want exited(127), never run", st, logs)
+	}
+	out := waitLog(t, a, refused.ID, "cwd: permission denied")
+	if strings.Contains(out, "ran") {
 		t.Fatalf("process in private/sub: %+v, log %q; want exited(127) with cwd: permission denied, never run", st, out)
 	}
 	// Searchable all the way down, the same directory works.
@@ -683,6 +657,7 @@ func TestProcessCwdParentPermissionsAreEnforced(t *testing.T) {
 		t.Fatalf("process_start in a searchable private/sub: %s", errMsg)
 	}
 	waitProcExit(t, a, ok2.ID)
+	waitLog(t, a, ok2.ID, "\n")
 	if out, _ := procLogs(t, a, ProcessArgs{ID: ok2.ID}); out != sub+"\n" {
 		t.Fatalf("pwd in a searchable private/sub = %q, want %q", out, sub+"\n")
 	}
@@ -729,6 +704,7 @@ func TestProcessLogsAndNames(t *testing.T) {
 		t.Errorf("an unnamed process is named %q, want p%s", p.Name, p.ID)
 	}
 	waitProcExit(t, a, p.ID)
+	waitLog(t, a, p.ID, "oops\n") // its last write
 	if out, errMsg := procLogs(t, a, ProcessArgs{ID: p.ID, Tail: 3}); errMsg != "" || out != "line499\nline500\noops\n" {
 		t.Errorf("tail 3: %q, %q", out, errMsg)
 	}
@@ -918,7 +894,7 @@ func TestProcessCwdSwapAfterTheCheckCannotLeaveTheWorkspace(t *testing.T) {
 		return
 	}
 	waitProcExit(t, a, p.ID)
-	out, _ := procLogs(t, a, ProcessArgs{ID: p.ID})
+	out := waitLog(t, a, p.ID, "\n") // pwd's line
 	if !strings.HasPrefix(out, a.WorkDir()+"/") {
 		t.Fatalf("the process started in %q, outside the workspace %s", out, a.WorkDir())
 	}

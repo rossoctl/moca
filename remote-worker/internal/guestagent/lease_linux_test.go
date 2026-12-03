@@ -19,11 +19,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // The exec identity the lease tests drop to (global constraints: uid and gid 7000).
@@ -467,23 +470,18 @@ func newLeaseAgentWith(t *testing.T, opt func(*LeaseOptions)) (*Agent, string) {
 // after its cgroup.kill, so it retries.
 func removeCgroupTree(t *testing.T, root string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	var err error
+	if !pollFor(t, func() bool {
 		subs, _ := filepath.Glob(filepath.Join(root, "e*"))
 		tracked, _ := filepath.Glob(filepath.Join(root, "tracked", "p[0-9]*"))
 		for _, s := range append(append(subs, tracked...), filepath.Join(root, "tracked")) {
 			_ = os.WriteFile(filepath.Join(s, "cgroup.kill"), []byte("1"), 0)
 			_ = os.Remove(s)
 		}
-		err := os.Remove(root)
-		if err == nil || errors.Is(err, os.ErrNotExist) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Errorf("removing test cgroup %s: %v", root, err)
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+		err = os.Remove(root)
+		return err == nil || errors.Is(err, os.ErrNotExist)
+	}) {
+		t.Errorf("removing test cgroup %s: %v", root, err)
 	}
 }
 
@@ -549,6 +547,7 @@ func TestLeaseEndDoesNotWaitForABackgroundPipeHolder(t *testing.T) {
 	a, _ := newLeaseAgent(t)
 	start := time.Now()
 	out, _, end, errMsg := drive(t, a, leaseReq(`sleep 300 & echo hi`), nil)
+	// timing: a real background job; well under its own 300 s, so End did not wait on it
 	if el := time.Since(start); el > 5*time.Second {
 		t.Fatalf("End took %s: it waited on the background job holding stdout", el)
 	}
@@ -611,18 +610,11 @@ func TestLeaseReapsOrphansAndKeepsTheExitCode(t *testing.T) {
 		}
 	}
 	// The cgroup empties before the last orphans finish reparenting (cgroup_exit runs
-	// before exit_notify), so their SIGCHLD can land just after End: allow the reaper
-	// that moment, but no more.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		z := zombieChildren(t)
-		if len(z) == 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d unreaped zombie children of the test process: %v", len(z), z)
-		}
-		time.Sleep(20 * time.Millisecond)
+	// before exit_notify), so their SIGCHLD can land just after End: the reaper gets that
+	// moment to reap them.
+	var z []string
+	if !pollFor(t, func() bool { z = zombieChildren(t); return len(z) == 0 }) {
+		t.Fatalf("%d unreaped zombie children of the test process: %v", len(z), z)
 	}
 }
 
@@ -1096,29 +1088,24 @@ func TestLeaseConnectionCloseKillsTheExec(t *testing.T) {
 	host, guest := net.Pipe()
 	served := make(chan struct{})
 	go func() { _ = a.ServeConn(guest); close(served) }()
-	if err := WriteJSON(host, KindRequest, leaseReq(`sleep 30 & sleep 30`)); err != nil {
+	if err := WriteJSON(host, KindRequest, leaseReq(`sleep 3600 & sleep 3600`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteFrame(host, KindStdinEOF, nil); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
-	sleeps := regexp.MustCompile(`^sleep 30$`)
-	if n := len(procsMatching(t, sleeps, 7000)); n != 2 {
-		t.Fatalf("%d `sleep 30`s running as 7000 before the close, want 2: the test would prove nothing", n)
-	}
+	sleeps := regexp.MustCompile(`^sleep 3600$`) // outlive any bound: only a kill ends them
+	pollUntil(t, "both `sleep 3600`s running as 7000 before the close", func() bool {
+		return len(procsMatching(t, sleeps, 7000)) == 2
+	})
 	_ = host.Close()
 
-	deadline := time.Now().Add(6 * time.Second)
-	for len(procsMatching(t, sleeps, 7000)) > 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the aborted Exec's processes survived 6 s: %v", procsMatching(t, sleeps, 7000))
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	pollUntil(t, "the aborted Exec's processes to end", func() bool {
+		return len(procsMatching(t, sleeps, 7000)) == 0
+	})
 	select {
 	case <-served:
-	case <-time.After(6 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("ServeConn did not return after the host closed the connection")
 	}
 	if out, _, end, errMsg := drive(t, a, leaseReq(`echo ok`), nil); errMsg != "" || end.ExitCode != 0 || out != "ok\n" {
@@ -1136,22 +1123,30 @@ func TestLeaseAbortFrameKillsTheExecAndAnswersEnd(t *testing.T) {
 	host, guest := net.Pipe()
 	defer host.Close()
 	go func() { _ = a.ServeConn(guest) }()
-	if err := WriteJSON(host, KindRequest, leaseReq(`sleep 30 & sleep 30`)); err != nil {
+	if err := WriteJSON(host, KindRequest, leaseReq(`sleep 3600 & sleep 3600`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteFrame(host, KindStdinEOF, nil); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
-	sleeps := regexp.MustCompile(`^sleep 30$`)
-	if n := len(procsMatching(t, sleeps, 7000)); n != 2 {
-		t.Fatalf("%d `sleep 30`s running as 7000 before the abort, want 2: the test would prove nothing", n)
-	}
+	sleeps := regexp.MustCompile(`^sleep 3600$`)
+	pollUntil(t, "both `sleep 3600`s running as 7000 before the abort", func() bool {
+		return len(procsMatching(t, sleeps, 7000)) == 2
+	})
 	if err := WriteFrame(host, KindAbort, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	_ = host.SetReadDeadline(time.Now().Add(6 * time.Second))
+	// Closed at the bound, so a read that never gets its End fails by name.
+	giveUp, stop := testwait.BeforeTimeout(t), make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		select {
+		case <-giveUp:
+			_ = host.Close()
+		case <-stop:
+		}
+	}()
 	var end End
 	for {
 		k, p, err := ReadFrame(host)
@@ -1189,18 +1184,18 @@ func TestLeaseCloseDoesNotWaitForARunningExec(t *testing.T) {
 	go func() { defer close(done); _, _, _, _ = drive(t, a, req, nil) }()
 	t.Cleanup(func() { <-done })
 	sleeps := regexp.MustCompile(`^sleep 30$`)
-	for deadline := time.Now().Add(2 * time.Second); len(procsMatching(t, sleeps, 7000)) == 0; {
-		if time.Now().After(deadline) {
-			t.Fatal("the Exec never started")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pollUntil(t, "the Exec to start", func() bool { return len(procsMatching(t, sleeps, 7000)) > 0 })
 	closed := make(chan struct{})
 	go func() { _ = a.Close(); close(closed) }()
 	select {
 	case <-closed:
-	case <-time.After(time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("Close blocked on the running lease Exec")
+	}
+	// Close does not kill the Exec, only its timeout does, and that empties the cgroup
+	// before runLease lets go of the mutex: a Close that waited for it finds none.
+	if len(procsMatching(t, sleeps, 7000)) == 0 {
+		t.Fatal("Close returned only once the running lease Exec had ended")
 	}
 }
 
@@ -1470,7 +1465,7 @@ func TestReaperOnExitRunsOutsideTheLock(t *testing.T) {
 	go r.deliver(100, waitStatusExit(0))
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("onExit deadlocked against the reaper's lock")
 	}
 }
@@ -1496,7 +1491,7 @@ func TestReaperTrackedChildIsReapedAfterCancel(t *testing.T) {
 		if !ws.Exited() || ws.ExitStatus() != 7 {
 			t.Fatalf("status %v, want exit 7", ws)
 		}
-	case <-time.After(10 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("the tracked child's exit never reached onExit")
 	}
 }
@@ -1557,46 +1552,93 @@ func scratchDropCaches(t *testing.T) func() string {
 	}
 }
 
+// dropTimer is an idle drop armCacheDrop armed, fired by the test.
+type dropTimer struct {
+	d       time.Duration
+	fire    func()
+	stopped atomic.Bool
+}
+
+func (d *dropTimer) Stop() bool { return !d.stopped.Swap(true) }
+
+// fakeCacheDrops makes armCacheDrop's timers the test's: each one armed is sent on the
+// channel returned, and fires only when the test calls its fire.
+func fakeCacheDrops(t *testing.T) <-chan *dropTimer {
+	t.Helper()
+	armed := make(chan *dropTimer, 8)
+	orig := cacheDropTimer
+	cacheDropTimer = func(d time.Duration, f func()) stopper {
+		dt := &dropTimer{d: d, fire: f}
+		armed <- dt
+		return dt
+	}
+	t.Cleanup(func() { cacheDropTimer = orig })
+	return armed
+}
+
 // F1 of the E17b report: a lease idle for the host's cache_drop_after_s after a request
 // drops the guest's clean page cache (drop_caches 1), once.
 func TestLeaseIdleDropsThePageCacheAfterTheDelay(t *testing.T) {
 	written := scratchDropCaches(t)
+	armed := fakeCacheDrops(t)
 	a, _ := newLeaseAgent(t)
 	req := leaseReq(`true`)
 	req.CacheDropAfterS = 1
 	if _, _, end, errMsg := drive(t, a, req, nil); errMsg != "" || end.ExitCode != 0 {
 		t.Fatalf("end %+v, err %q", end, errMsg)
 	}
+	drop := testwaitRecv(t, armed, "the request to arm a page-cache drop")
+	if drop.d != time.Second {
+		t.Fatalf("drop armed for %v, want the request's cache_drop_after_s, 1 s", drop.d)
+	}
 	if got := written(); got != "" {
 		t.Fatalf("drop_caches written %q at once, want only after the delay", got)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for written() == "" {
-		if time.Now().After(deadline) {
-			t.Fatal("no page-cache drop 5 s after a request with cache_drop_after_s 1")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	drop.fire() // the delay passes with the lease idle
 	if got := written(); got != "1\n" {
 		t.Fatalf("drop_caches written %q, want \"1\\n\" (page cache only)", got)
 	}
 }
 
 // A request before the delay restarts it, and a request without the field disarms it: the
-// drop is of an idle lease's cache, never one a busy lease is using.
+// drop is of an idle lease's cache, never one a busy lease is using. A drop that fires as
+// it is disarmed (Stop too late) does nothing either: it was armed for an older request.
 func TestLeaseRequestBeforeTheDelayDisarmsTheDrop(t *testing.T) {
 	written := scratchDropCaches(t)
+	armed := fakeCacheDrops(t)
 	a, _ := newLeaseAgent(t)
 	req := leaseReq(`true`)
 	req.CacheDropAfterS = 1
 	if _, _, _, errMsg := drive(t, a, req, nil); errMsg != "" {
 		t.Fatal(errMsg)
 	}
+	first := testwaitRecv(t, armed, "the first request to arm a page-cache drop")
 	if _, _, _, errMsg := drive(t, a, leaseReq(`true`), nil); errMsg != "" { // no delay: off
 		t.Fatal(errMsg)
 	}
-	time.Sleep(2500 * time.Millisecond)
+	if !first.stopped.Load() {
+		t.Fatal("a later request without a delay left the earlier drop armed")
+	}
+	select {
+	case d := <-armed:
+		t.Fatalf("a request without cache_drop_after_s armed a drop for %v", d.d)
+	default:
+	}
+	first.fire()
 	if got := written(); got != "" {
-		t.Fatalf("drop_caches written %q after a later request without a delay, want nothing", got)
+		t.Fatalf("drop_caches written %q by a drop a later request disarmed, want nothing", got)
+	}
+}
+
+// testwaitRecv receives from c, or fails naming what did not happen.
+func testwaitRecv[T any](t *testing.T, c <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-testwait.BeforeTimeout(t):
+		t.Fatalf("%s did not happen", what)
+		var zero T
+		return zero
 	}
 }
