@@ -49,24 +49,26 @@ Send `Authorization: Bearer <session token>`. The token is an Ed25519 JWT checke
 
 ## Routes
 
-| Route                                    | Auth          | Purpose                                                                              |
-| ---------------------------------------- | ------------- | ------------------------------------------------------------------------------------ |
-| `GET /health`                            | none          | Liveness: 200 `ok`, header `X-Moca-Version`                                          |
-| `POST /v1/turn` (alias `POST /turn`)     | session token | One interactive turn                                                                 |
-| `GET /v1/turn?sessionId=`                | session token | Attach to a running or finished detachable turn                                      |
-| `POST /v1/turn/cancel`                   | session token | Cancel a detachable turn                                                             |
-| `POST /v1/runs` (alias `POST /runs`)     | session token | Run a leaf to completion                                                             |
-| `GET /runs/status?sessionId=`            | session token | Read a leaf's stored result                                                          |
-| `POST /run-leaf`, `GET /run-leaf/status` | session token | **Deprecated** aliases of `/runs` and `/runs/status`; log a warning once per process |
+| Route                                                       | Auth          | Purpose                                                                                    |
+| ----------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------------------ |
+| `GET /health`                                               | none          | Liveness: 200 `ok`, header `X-Moca-Version`                                                |
+| `POST /v1/turn` (alias `POST /turn`)                        | session token | One interactive turn                                                                       |
+| `GET /v1/turn?sessionId=`                                   | session token | Attach to a running or finished detachable turn                                            |
+| `POST /v1/turn/cancel`                                      | session token | Cancel a detachable turn                                                                   |
+| `POST /v1/runs` (alias `POST /runs`)                        | session token | Run a leaf to completion                                                                   |
+| `GET /v1/runs/status?sessionId=` (alias `GET /runs/status`) | session token | Read a leaf's stored result                                                                |
+| `POST /run-leaf`, `GET /run-leaf/status`                    | session token | **Deprecated** aliases of `/v1/runs` and `/v1/runs/status`; log a warning once per process |
 
-The unprefixed `POST /turn` and `POST /runs` are supported, frozen aliases of the `/v1` routes: the same handler, so
-the same auth, body and responses, with no removal date ([change policy](../../reference/change-policy.md), decision 3). New
-features appear under `/v1` only, so the detachable-turn routes have no unprefixed form; a new client should use
-`/v1`. `docs/api/harness-openapi.yaml` describes both aliases.
+The unprefixed `POST /turn`, `POST /runs` and `GET /runs/status` are supported, frozen aliases of the `/v1` routes: the
+same handler, so the same auth, parameters, body and responses, with no removal date
+([change policy](../../reference/change-policy.md), decision 3). `/runs/status` was the canonical path until
+[#508](https://github.com/rossoctl/moca/issues/508) put the whole client surface under `/v1` — additively, so nothing had
+to migrate. New features appear under `/v1` only, so the detachable-turn routes have no unprefixed form; a new client
+should use `/v1`. `docs/api/harness-openapi.yaml` describes all three aliases.
 
 Matching is by URL and not uniform. `/health`, `/turn`, `/v1/turn` (POST), `/v1/turn/cancel`, `/runs`,
 `/v1/runs` and `/run-leaf` match the exact URL, so a query string defeats them. `GET /v1/turn` requires
-and accepts a query string, `/runs/status` and `/run-leaf/status` match by prefix, and `/workloads`
+and accepts a query string, `/v1/runs/status`, `/runs/status` and `/run-leaf/status` match by prefix, and `/workloads`
 strips the query. Any other path returns an empty 404. The supervisor admin port (`/healthz`, `/readyz`, `/metrics`) is separate
 and loopback by default.
 
@@ -176,7 +178,7 @@ is the leaf result; both are specified in [Leaf envelope and result](leaf-and-en
 - 400 `envelope_invalid` for a body that is not a leaf, solve or prompt envelope; 400 `configRef_invalid`
   for a non-string `configRef`; 400 `configRef_conflict` when an authenticated caller's envelope names
   a `configRef` other than the one its token's session records (including when the session records none).
-- `GET /runs/status?sessionId=ID` returns the stored result: `{status: "queued"}` until one exists
+- `GET /v1/runs/status?sessionId=ID` returns the stored result: `{status: "queued"}` until one exists
   (also for a session that never existed), then the result for that status. 400 `sessionId_required`.
 - An authenticated caller may not pass `tenant` (400 `tenant_not_allowed`).
 - **`async: true` is removed, and stays removed.** It returns 400 `async_removed`: the KEDA drainer
@@ -330,6 +332,6 @@ Note that the same `config_bundle_not_found` is 404 on the control plane and 410
 ## Known gaps
 
 - The supervisor's 429 `overloaded` answer is not in `docs/api/harness-openapi.yaml`.
-- `harness-openapi.yaml` describes `/runs/status` as for an async run; sync runs are stored and
+- `harness-openapi.yaml` describes `/v1/runs/status` as for an async run; sync runs are stored and
   pollable too.
 - `prompt` is only checked for presence; how a non-string behaves is not specified.

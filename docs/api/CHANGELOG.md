@@ -8,6 +8,7 @@ that shipped it ("The data plane's twin … goes to"):
 
 | `harness-openapi.yaml` | Shipped with                   |
 | ---------------------- | ------------------------------ |
+| 1.10.0                 | [1.42.0](#1420)                |
 | 1.9.0                  | [1.38.0](#1380)                |
 | 1.8.0                  | [1.36.0](#1360)                |
 | 1.7.0                  | [1.31.0](#1310)                |
@@ -36,6 +37,13 @@ that shipped it ("The data plane's twin … goes to"):
 - A key whose sandbox has since been deleted or has expired answers `409 idempotency_conflict`
   rather than replaying it; the client sends the create with a new key. During maintenance a retry
   answers `503 maintenance`, as every create does, replay included.
+
+The data plane's twin, [harness-openapi.yaml](harness-openapi.yaml), goes to 1.10.0: the whole
+client surface is under `/v1` ([#508](https://github.com/rossoctl/moca/issues/508)). Additive:
+
+- `GET /v1/runs/status` is the canonical run-status route. `GET /runs/status`, the pre-`/v1` path,
+  stays as a supported, frozen alias with no removal date (decision 3) — the same handler, so the
+  same auth, parameters and responses. Nothing had to migrate.
 
 ## 1.41.0
 

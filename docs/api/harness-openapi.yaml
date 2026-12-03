@@ -8,14 +8,14 @@
 # surface. The handler also serves the workload lifecycle (/workloads — off unless the operator
 # enables it, see docs/harness/how-to/workloads.md) and the deprecated pre-rename paths (/run-leaf,
 # /run-leaf/status) — listed in src/routes.ts as surface: 'internal' and not described here.
-# The unprefixed /turn and /runs ARE described: supported, frozen aliases of /v1/turn and /v1/runs
-# (docs/reference/change-policy.md, decision 3; #507), whose request body and responses are $refs
-# to the /v1 route's, so the two cannot drift apart here. /runs/status has no /v1 form; it is the
-# canonical path.
+# The unprefixed /turn, /runs and /runs/status ARE described: supported, frozen aliases of /v1/turn,
+# /v1/runs and /v1/runs/status (docs/reference/change-policy.md, decision 3; #507), whose parameters,
+# request body and responses are $refs to the /v1 route's, so the two cannot drift apart here.
+# /runs/status was the canonical path until #508 moved the whole client surface under /v1.
 openapi: 3.1.0
 info:
   title: MOCA harness (data plane)
-  version: 1.9.0
+  version: 1.10.0
   description: |
     The agent execution tier: HTTP server and P6 workers that run turns and jobs against sandboxed
     workspaces. It is a separate deployable from the control plane, and a client that knows only
@@ -30,7 +30,7 @@ info:
       * AN AUTHENTICATED CALLER MAY NOT NAME A TENANT. The session token alone scopes the work
         (MI1 R7); tenant remains available only to unauthenticated deployments, where it
         namespaces the session id. Enforced on the two routes that accept a tenant — /v1/runs
-        (body) and /runs/status (query); /v1/turn reads only prompt, sessionId and detachable,
+        (body) and /v1/runs/status (query); /v1/turn reads only prompt, sessionId and detachable,
         so a tenant field there is inert, not refused.
 
     Detachable turns (#471, docs/specs/2026-10-09-turn-reattach-design.md) are a deployment
@@ -607,7 +607,7 @@ paths:
         '501': { $ref: '#/paths/~1v1~1runs/post/responses/501' }
         '503': { $ref: '#/paths/~1v1~1runs/post/responses/503' }
         '500': { $ref: '#/paths/~1v1~1runs/post/responses/500' }
-  /runs/status:
+  /v1/runs/status:
     get:
       operationId: getRunStatus
       summary: Poll a run by session id
@@ -665,6 +665,29 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /runs/status:
+    get:
+      operationId: getRunStatusUnversioned
+      summary: Supported unversioned alias of GET /v1/runs/status
+      description: |
+        The pre-/v1 path of GET /v1/runs/status, kept indefinitely as a supported, frozen alias
+        (docs/reference/change-policy.md, decision 3). It was the canonical path until #508 put
+        the whole client surface under /v1 — an additive change, so nothing had to migrate and no
+        notice was owed. It runs the same handler, so everything GET /v1/runs/status documents
+        holds here: the same session-token and tenant rules, the same parameters, statuses and
+        errors. Frozen means new features are added under /v1 only. A new client should call
+        GET /v1/runs/status.
+      security:
+        - sessionToken: []
+      parameters:
+        - $ref: '#/paths/~1v1~1runs~1status/get/parameters/0'
+        - $ref: '#/paths/~1v1~1runs~1status/get/parameters/1'
+      responses:
+        '200': { $ref: '#/paths/~1v1~1runs~1status/get/responses/200' }
+        '400': { $ref: '#/paths/~1v1~1runs~1status/get/responses/400' }
+        '401': { $ref: '#/paths/~1v1~1runs~1status/get/responses/401' }
+        '503': { $ref: '#/paths/~1v1~1runs~1status/get/responses/503' }
+        '500': { $ref: '#/paths/~1v1~1runs~1status/get/responses/500' }
 components:
   securitySchemes:
     sessionToken:

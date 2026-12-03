@@ -12,11 +12,13 @@
  * served but are not a client contract — the context-service workload lifecycle, and the
  * deprecated pre-rename paths (/run-leaf*, issue #37) until they are removed.
  *
- * The unprefixed /turn and /runs are 'client': supported, frozen aliases of /v1/turn and /v1/runs
- * that are kept indefinitely (docs/reference/change-policy.md, decision 3; #507). They run the
- * same handler as the /v1 route, so the document describes them with that route's contract; new
- * features are added under /v1 only. Each has its own operationId because OpenAPI requires the
- * ids to be unique in a document.
+ * The unprefixed /turn, /runs and /runs/status are 'client': supported, frozen aliases of /v1/turn,
+ * /v1/runs and /v1/runs/status, kept indefinitely (docs/reference/change-policy.md, decisions 3 and
+ * 4; #507, #508). `/runs/status` was the canonical path until #508 put the whole client surface
+ * under /v1 — additively, so nothing had to migrate and no notice was owed. They run the same
+ * handler as the /v1 route, so the document describes them with that route's contract; new
+ * features are added under /v1 only. Each has its own operationId because OpenAPI requires the ids
+ * to be unique in a document.
  */
 
 export type RouteAuth =
@@ -117,7 +119,7 @@ export const ROUTES: RouteSpec[] = [
   },
   {
     method: 'GET',
-    path: '/runs/status',
+    path: '/v1/runs/status',
     operationId: 'getRunStatus',
     auth: 'session',
     surface: 'client',
@@ -125,13 +127,22 @@ export const ROUTES: RouteSpec[] = [
   },
   {
     method: 'GET',
+    path: '/runs/status',
+    operationId: 'getRunStatusUnversioned',
+    auth: 'session',
+    surface: 'client',
+    aliasOf: '/v1/runs/status',
+    summary: 'Supported unversioned alias of GET /v1/runs/status',
+  },
+  {
+    method: 'GET',
     path: '/run-leaf/status',
     operationId: 'getRunStatus',
     auth: 'session',
     surface: 'internal',
-    aliasOf: '/runs/status',
+    aliasOf: '/v1/runs/status',
     deprecated: true,
-    summary: 'Deprecated pre-rename wire path for GET /runs/status',
+    summary: 'Deprecated pre-rename wire path for GET /v1/runs/status',
   },
   // Workload lifecycle: served, but an operator/stack surface rather than a client contract —
   // deliberately outside docs/api/harness-openapi.yaml. Off unless MOCA_CONTEXT_WORKLOADS_ENABLED=1

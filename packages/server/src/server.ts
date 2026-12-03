@@ -1334,10 +1334,12 @@ async function handleLeafStatus(url: URL, res: ServerResponse): Promise<void> {
 
 // Pre-rename wire paths kept as aliases (issue #37). The public execution route is now the
 // industry-standard "run" noun (`/runs`); the internal `runLeaf`/`LeafEnvelope` vocabulary is
-// unchanged. Aliases warn once per path and are removed in a later release.
+// unchanged. Aliases warn once per path and are removed in a later release. The warning names the
+// CANONICAL /v1 route, not the unversioned alias of it: a caller migrating off a path that will be
+// removed should land on the one new features are added to (#508).
 const DEPRECATED_ROUTE_ALIASES: Record<string, string> = {
-  '/run-leaf': '/runs',
-  '/run-leaf/status': '/runs/status',
+  '/run-leaf': '/v1/runs',
+  '/run-leaf/status': '/v1/runs/status',
 };
 const warnedDeprecatedRoutes = new Set<string>();
 function warnDeprecatedRoute(oldPath: string): void {
@@ -1371,10 +1373,13 @@ export function handler(req: IncomingMessage, res: ServerResponse): void {
     return;
   }
 
-  // Run-status endpoint: canonical `/runs/status`, plus the deprecated `/run-leaf/status` alias.
+  // Run-status endpoint: canonical `/v1/runs/status` (#508), the supported unversioned
+  // `/runs/status`, and the deprecated `/run-leaf/status`. Prefix matches: all three take a query.
   if (
     req.method === 'GET' &&
-    (url.startsWith('/runs/status') || url.startsWith('/run-leaf/status'))
+    (url.startsWith('/v1/runs/status') ||
+      url.startsWith('/runs/status') ||
+      url.startsWith('/run-leaf/status'))
   ) {
     if (url.startsWith('/run-leaf/status')) warnDeprecatedRoute('/run-leaf/status');
     // The authorization check runs inside an async function whose promise is caught, like every

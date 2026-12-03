@@ -226,18 +226,20 @@ describe('POST /turn', () => {
   });
 });
 
-describe('GET /runs/status', () => {
-  it('GET /runs/status returns queued when no record exists', async () => {
-    const r = await (await fetch(`${baseUrl}/runs/status?sessionId=run/none`)).json();
+// The canonical /v1 path and its frozen unversioned alias (#508) must answer alike, so both read
+// each record back.
+describe.each(['/v1/runs/status', '/runs/status'])('GET %s', (status) => {
+  it('returns queued when no record exists', async () => {
+    const r = await (await fetch(`${baseUrl}${status}?sessionId=run/none`)).json();
     expect(r).toEqual({ status: 'queued' });
   });
-  it('GET /runs/status returns the record after a sync run', async () => {
+  it('returns the record after a sync run', async () => {
     runLeaf.mockResolvedValue({
       status: 'done',
       verdict: { item_id: 'i1', verdict: 'FLAGGED', reason: 'x' },
     });
     await post('/runs', { sessionId: 'run/i1', item: { item_id: 'i1', file: 'f', pattern: 'p' } });
-    const r = await (await fetch(`${baseUrl}/runs/status?sessionId=run/i1`)).json();
+    const r = await (await fetch(`${baseUrl}${status}?sessionId=run/i1`)).json();
     expect(r).toMatchObject({ status: 'done', verdict: { item_id: 'i1', verdict: 'FLAGGED' } });
   });
 

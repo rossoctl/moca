@@ -73,7 +73,7 @@ The 200 body is a `LeafResult`:
 
 A `failed` result is returned as HTTP 200 on the sync path, not as a 4xx or 5xx, except `saturated`,
 which becomes 503 with `Retry-After`. Every non-saturated outcome is stored at `leaf:result:<id>` with
-a TTL of `LEAF_RESULT_TTL_SECONDS` (default 604800, seven days); the last write wins. `GET /runs/status?sessionId=`
+a TTL of `LEAF_RESULT_TTL_SECONDS` (default 604800, seven days); the last write wins. `GET /v1/runs/status?sessionId=`
 returns a **reduced view** of that record, not the whole result: no `message` on `failed` (the stored
 record keeps none either), no `usage` on `solved` and `responded`, and `paused` repeats `gateId` at the top
 level and inside `gate`. A session with no record yet, or none at all, answers `200 {status: "queued"}`,
@@ -96,7 +96,7 @@ solve leaf asks with `requireApproval: true` on its own envelope. The leaf is to
 `request_approval` once and stop; on a verdict leaf `submit_verdict` is withheld until a decision
 exists (the other two have nothing to withhold). The run then returns
 `{status: "paused", gateId, gate: {summary, proposed_action}}` (also stored, and shown by
-`/runs/status` in its reduced view). There is no `awaiting_approval` status in the current code.
+`/v1/runs/status` in its reduced view). There is no `awaiting_approval` status in the current code.
 
 To resolve it, re-POST the **same envelope** to `/v1/runs` with an inline decision:
 
@@ -169,7 +169,7 @@ records a turn and queues its id. The queue carries a turn id and nothing else �
 credential, no bearer token — and the worker rebuilds the envelope from the record at dequeue. The
 drain loop that does so **runs on P6 today**, opt-in behind `SH_ASYNC_DRAIN` and
 `MOCA_TENANCY=single`; see [dispatch archetypes](../concepts/dispatch-archetypes.md). Its result is
-written per turn and read back with `GET /v1/sessions/{id}/turns/{turnId}`, so `/runs/status` — this
+written per turn and read back with `GET /v1/sessions/{id}/turns/{turnId}`, so `/v1/runs/status` — this
 route's own status endpoint — never reports an async turn: it answers `queued` forever, or returns
 the session's last synchronous result as if it were the answer. Cron still has no P6 equivalent
 ([#536](https://github.com/rossoctl/moca/issues/536)).

@@ -26,6 +26,7 @@ const doc = () => parse(readFileSync(resolve(REPO_ROOT, 'docs/api/harness-openap
 type Operation = {
   operationId?: string;
   security?: { [k: string]: unknown }[];
+  parameters?: unknown[];
   requestBody?: unknown;
   responses?: Record<string, unknown>;
 };
@@ -106,12 +107,16 @@ describe('contract drift — docs/api/harness-openapi.yaml', () => {
   });
 
   it('documents each supported alias with the contract of the route it duplicates', () => {
-    // Change policy decision 3 (#507): /turn and /runs are supported, frozen aliases of /v1, so
-    // they are client surface, and their documented contract IS the canonical route's: the same
-    // auth, request body and responses. Deprecated aliases stay internal until they are removed.
+    // Change policy decision 3 (#507): /turn, /runs and /runs/status are supported, frozen aliases
+    // of /v1, so they are client surface, and their documented contract IS the canonical route's:
+    // the same auth, request body and responses. Deprecated aliases stay internal until removed.
     const d = doc();
     const aliases = ROUTES.filter((r) => r.aliasOf && !r.deprecated);
-    expect(aliases.map((r) => `${r.method} ${r.path}`)).toEqual(['POST /turn', 'POST /runs']);
+    expect(aliases.map((r) => `${r.method} ${r.path}`)).toEqual([
+      'POST /turn',
+      'POST /runs',
+      'GET /runs/status',
+    ]);
     for (const r of aliases) {
       expect(r.surface, `${r.path} is a supported alias`).toBe('client');
       const canonical = ROUTES.find((c) => c.method === r.method && c.path === r.aliasOf);
@@ -123,6 +128,8 @@ describe('contract drift — docs/api/harness-openapi.yaml', () => {
       const target = find(r.aliasOf!);
       expect(alias, `${r.method} ${r.path} is undocumented`).toBeTruthy();
       expect(alias?.security).toEqual(target?.security);
+      const params = (op?: Operation) => op?.parameters?.map((p) => deref(d, p));
+      expect(params(alias)).toEqual(params(target));
       expect(deref(d, alias?.requestBody)).toEqual(target?.requestBody);
       const resolved = Object.fromEntries(
         Object.entries(alias?.responses ?? {}).map(([code, v]) => [code, deref(d, v)]),
@@ -212,10 +219,19 @@ describe('the table matches the handler', () => {
     // A boundary probe only (a bad body, answered before Redis or a sandbox), so it pins that the
     // two paths reach the same handler, not that every outcome matches; each route's tests do that.
     for (const r of ROUTES.filter((x) => x.aliasOf && !x.deprecated)) {
-      for (const body of ['{}', 'not json', '{"sessionId":""}']) {
-        expect(await exchange(r.method, r.path, body), `${r.path} ${body}`).toEqual(
-          await exchange(r.method, r.aliasOf!, body),
-        );
+      // A POST's input is its body; a GET's is its query, and a GET carries no body at all.
+      const probes =
+        r.method === 'POST'
+          ? ['{}', 'not json', '{"sessionId":""}'].map((body) => ({ query: '', body }))
+          : [
+              { query: '', body: undefined },
+              { query: '?sessionId=', body: undefined },
+            ];
+      for (const { query, body } of probes) {
+        expect(
+          await exchange(r.method, r.path + query, body),
+          `${r.path}${query} ${body ?? ''}`,
+        ).toEqual(await exchange(r.method, r.aliasOf! + query, body));
       }
     }
   });
