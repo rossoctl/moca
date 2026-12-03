@@ -30,6 +30,8 @@ export const CP_ERROR_CODES = [
   'sandbox_not_found',
   'sandbox_terminated',
   'name_conflict',
+  'idempotency_conflict',
+  'idempotency_in_flight',
   'quota_exceeded',
   'unknown_template',
   'template_not_found',
@@ -113,6 +115,9 @@ const STATUS: Record<CpErrorCode, number> = {
   sandbox_not_found: 404,
   sandbox_terminated: 409,
   name_conflict: 409,
+  // 409: an Idempotency-Key was reused with a different body or while its first call is still running (#1094).
+  idempotency_conflict: 409,
+  idempotency_in_flight: 409,
   quota_exceeded: 429,
   unknown_template: 400,
   // 404: GET /v1/templates/{id} names no template the caller can see (template lifecycle spec §4).

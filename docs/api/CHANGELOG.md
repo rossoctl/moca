@@ -19,6 +19,24 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.42.0
+
+`POST /v1/sandboxes` accepts an optional `Idempotency-Key` header
+([#1094](https://github.com/rossoctl/moca/issues/1094)). Additive:
+
+- Clients may send `Idempotency-Key` (1–255 ASCII characters matching `[A-Za-z0-9._:-]`) on
+  `POST /v1/sandboxes`. Replaying a completed create for the same subject and request payload
+  within 24 hours returns `201` with the original `Sandbox` and `Idempotency-Replayed: true`
+  without creating a duplicate sandbox or consuming a second quota slot.
+- Reusing an `Idempotency-Key` with a different payload answers `409 idempotency_conflict`;
+  concurrent duplicate requests while the first create is still in flight answer
+  `409 idempotency_in_flight` with `Retry-After: 1` for as long as that create runs, however long
+  it queues. If the control plane serving it dies mid-request, the key is free again within 60
+  seconds, so a retry after that creates.
+- A key whose sandbox has since been deleted or has expired answers `409 idempotency_conflict`
+  rather than replaying it; the client sends the create with a new key. During maintenance a retry
+  answers `503 maintenance`, as every create does, replay included.
+
 ## 1.41.0
 
 The control plane bounds concurrent `POST /v1/sandboxes` requests per replica

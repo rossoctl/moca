@@ -34,6 +34,8 @@ const EXPECTED: Record<CpErrorCode, number> = {
   sandbox_not_found: 404,
   sandbox_terminated: 409,
   name_conflict: 409,
+  idempotency_conflict: 409,
+  idempotency_in_flight: 409,
   quota_exceeded: 429,
   unknown_template: 400,
   template_not_found: 404,

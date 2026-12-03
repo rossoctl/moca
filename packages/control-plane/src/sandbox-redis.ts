@@ -4,6 +4,7 @@ import {
   isSandboxModeName,
   type CreateOutcome,
   type DeleteOutcome,
+  type IdempotencyClaimResult,
   type SandboxLimits,
   type SandboxModeName,
   type SandboxRecord,
@@ -181,6 +182,68 @@ return 0
 // KEYS: claim.
 const UNCLAIM_RELEASE = `redis.call('DEL', KEYS[1]) return 1`;
 
+// KEYS: idem. ARGV: fingerprint, now, ttl.
+// Atomically claims an Idempotency-Key for one owner (#1094). Returns:
+//   'claimed'               -> fresh or expired key claimed as pending
+//   'conflict'              -> key exists (pending or completed) with a different fingerprint
+//   'in_flight'             -> matching pending claim is still active
+//   {'replay', <sandboxId>} -> matching completed record
+const CLAIM_IDEMPOTENCY = `
+local now = tonumber(ARGV[2]); local ttl = tonumber(ARGV[3])
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  local exp = tonumber(redis.call('HGET', KEYS[1], 'expiresAt') or '0')
+  if now >= exp then
+    redis.call('DEL', KEYS[1])
+  else
+    local fp = redis.call('HGET', KEYS[1], 'fingerprint') or ''
+    if fp ~= ARGV[1] then return 'conflict' end
+    local st = redis.call('HGET', KEYS[1], 'state') or 'pending'
+    if st == 'completed' then
+      local sid = redis.call('HGET', KEYS[1], 'sandboxId') or ''
+      if sid ~= '' then return { 'replay', sid } end
+    end
+    return 'in_flight'
+  end
+end
+redis.call('HSET', KEYS[1], 'state', 'pending', 'fingerprint', ARGV[1], 'expiresAt', tostring(now + ttl))
+redis.call('EXPIRE', KEYS[1], math.max(1, ttl))
+return 'claimed'
+`;
+
+// KEYS: idem. ARGV: fingerprint, sandboxId, now, ttl.
+const COMPLETE_IDEMPOTENCY = `
+local now = tonumber(ARGV[3]); local ttl = tonumber(ARGV[4])
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  local fp = redis.call('HGET', KEYS[1], 'fingerprint') or ''
+  if fp ~= '' and fp ~= ARGV[1] then return 0 end
+end
+redis.call('HSET', KEYS[1], 'state', 'completed', 'fingerprint', ARGV[1], 'sandboxId', ARGV[2], 'expiresAt', tostring(now + ttl))
+redis.call('EXPIRE', KEYS[1], math.max(1, ttl))
+return 1
+`;
+
+// KEYS: idem. ARGV: fingerprint, now, ttl. A pending claim's heartbeat (#1094): extends only a live
+// pending claim with this fingerprint, so a completed or re-claimed key is never touched.
+const REFRESH_IDEMPOTENCY = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+if redis.call('HGET', KEYS[1], 'state') ~= 'pending' then return 0 end
+if (redis.call('HGET', KEYS[1], 'fingerprint') or '') ~= ARGV[1] then return 0 end
+local now = tonumber(ARGV[2]); local ttl = tonumber(ARGV[3])
+if now >= tonumber(redis.call('HGET', KEYS[1], 'expiresAt') or '0') then return 0 end
+redis.call('HSET', KEYS[1], 'expiresAt', tostring(now + ttl))
+redis.call('EXPIRE', KEYS[1], math.max(1, ttl))
+return 1
+`;
+
+// KEYS: idem. ARGV: fingerprint.
+const RELEASE_IDEMPOTENCY = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+if redis.call('HGET', KEYS[1], 'state') ~= 'pending' then return 0 end
+if (redis.call('HGET', KEYS[1], 'fingerprint') or '') ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1])
+return 1
+`;
+
 export class RedisSandboxStore implements SandboxStore {
   constructor(
     private readonly redis: SandboxRedisLike,
@@ -193,6 +256,8 @@ export class RedisSandboxStore implements SandboxStore {
   private ownerKey = (subject: string) => `${this.prefix}owner:${subjectHash(subject)}`;
   private nameKey = (subject: string, name: string) =>
     `${this.prefix}name:${subjectHash(subject)}:${name}`;
+  private idemKey = (subject: string, key: string) =>
+    `${this.prefix}idem:${subjectHash(subject)}:${encodeURIComponent(key)}`;
   private get liveKey() {
     return `${this.prefix}live`;
   }
@@ -381,6 +446,67 @@ export class RedisSandboxStore implements SandboxStore {
           }),
         ) === 1,
     );
+  }
+  claimIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<IdempotencyClaimResult> {
+    return this.guard(async () => {
+      const res = await this.redis.eval(CLAIM_IDEMPOTENCY, {
+        keys: [this.idemKey(owner, key)],
+        arguments: [fingerprint, String(nowS), String(Math.max(1, Math.ceil(ttlS)))],
+      });
+      if (Array.isArray(res) && res[0] === 'replay' && typeof res[1] === 'string') {
+        return { outcome: 'replay', sandboxId: res[1] };
+      }
+      if (res === 'conflict') return { outcome: 'conflict' };
+      if (res === 'in_flight') return { outcome: 'in_flight' };
+      return { outcome: 'claimed' };
+    });
+  }
+
+  completeIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    sandboxId: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<void> {
+    return this.guard(async () => {
+      await this.redis.eval(COMPLETE_IDEMPOTENCY, {
+        keys: [this.idemKey(owner, key)],
+        arguments: [fingerprint, sandboxId, String(nowS), String(Math.max(1, Math.ceil(ttlS)))],
+      });
+    });
+  }
+
+  refreshIdempotency(
+    owner: string,
+    key: string,
+    fingerprint: string,
+    nowS: number,
+    ttlS: number,
+  ): Promise<boolean> {
+    return this.guard(
+      async () =>
+        (await this.redis.eval(REFRESH_IDEMPOTENCY, {
+          keys: [this.idemKey(owner, key)],
+          arguments: [fingerprint, String(nowS), String(Math.max(1, Math.ceil(ttlS)))],
+        })) === 1,
+    );
+  }
+
+  releaseIdempotency(owner: string, key: string, fingerprint: string): Promise<void> {
+    return this.guard(async () => {
+      await this.redis.eval(RELEASE_IDEMPOTENCY, {
+        keys: [this.idemKey(owner, key)],
+        arguments: [fingerprint],
+      });
+    });
   }
 }
 

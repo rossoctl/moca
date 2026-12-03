@@ -411,5 +411,104 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       });
       await done();
     });
+    it('claims, replays, conflicts, and releases Idempotency-Keys per owner (#1094)', async () => {
+      const { store, done } = await make();
+      const fp1 = 'fp-payload-1';
+      const fp2 = 'fp-payload-2';
+
+      // Fresh claim succeeds as pending -> concurrent duplicate sees in_flight.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0, 3600)).toEqual({
+        outcome: 'in_flight',
+      });
+      // Different payload while in flight -> conflict.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0, 3600)).toEqual({
+        outcome: 'conflict',
+      });
+      // Scoped per owner: another subject with the same key claims independently.
+      expect(await store.claimIdempotency('github:2', 'req-1', fp2, T0, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+
+      // Completing transitions to replay with the stored sandbox id.
+      await store.completeIdempotency('github:1', 'req-1', fp1, 'sbx-created-1', T0, 3600);
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0 + 10, 3600)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-created-1',
+      });
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0 + 10, 3600)).toEqual({
+        outcome: 'conflict',
+      });
+
+      // Releasing a pending claim lets a subsequent retry re-claim cleanly; releasing a completed
+      // claim is a no-op.
+      await store.releaseIdempotency('github:1', 'req-1', fp1);
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0 + 10, 3600)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-created-1',
+      });
+
+      await store.releaseIdempotency('github:2', 'req-1', fp2);
+      expect(await store.claimIdempotency('github:2', 'req-1', fp2, T0 + 10, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+
+      // Once TTL elapses, the key can be claimed anew even with a new payload.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0 + 3601, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+      await done();
+    });
+    it('steps over a pending claim its holder never finished, but replays a completed one (#1094)', async () => {
+      const { store, done } = await make();
+      // The holder died between claim and complete: nothing ever releases or completes the claim,
+      // so only its own short TTL frees the key.
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0 + 59, 60)).toEqual({
+        outcome: 'in_flight',
+      });
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0 + 60, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      // Completion gives the key its own, longer TTL: it outlives the pending one.
+      expect(await store.claimIdempotency('github:1', 'done', 'fp', T0, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      await store.completeIdempotency('github:1', 'done', 'fp', 'sbx-done', T0 + 5, 86_400);
+      expect(await store.claimIdempotency('github:1', 'done', 'fp', T0 + 3600, 60)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-done',
+      });
+      await done();
+    });
+    it('extends only a live pending claim with its fingerprint: the holder heartbeat (#1094)', async () => {
+      const { store, done } = await make();
+      expect(await store.refreshIdempotency('github:1', 'k', 'fp', T0, 60)).toBe(false); // no claim
+      await store.claimIdempotency('github:1', 'k', 'fp', T0, 60);
+      expect(await store.refreshIdempotency('github:1', 'k', 'other', T0 + 30, 60)).toBe(false);
+      expect(await store.refreshIdempotency('github:1', 'k', 'fp', T0 + 30, 60)).toBe(true);
+      // Renewed at +30, so it holds to +90 rather than the claim's +60.
+      expect(await store.claimIdempotency('github:1', 'k', 'fp', T0 + 75, 60)).toEqual({
+        outcome: 'in_flight',
+      });
+      expect(await store.claimIdempotency('github:1', 'k', 'fp', T0 + 90, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      // A lapsed claim is not brought back, and a completed one is left as it is.
+      await store.claimIdempotency('github:1', 'lapsed', 'fp', T0, 60);
+      expect(await store.refreshIdempotency('github:1', 'lapsed', 'fp', T0 + 60, 60)).toBe(false);
+      await store.claimIdempotency('github:1', 'c', 'fp', T0, 60);
+      await store.completeIdempotency('github:1', 'c', 'fp', 'sbx-c', T0, 86_400);
+      expect(await store.refreshIdempotency('github:1', 'c', 'fp', T0 + 1, 60)).toBe(false);
+      expect(await store.claimIdempotency('github:1', 'c', 'fp', T0 + 3600, 60)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-c',
+      });
+      await done();
+    });
   });
 }

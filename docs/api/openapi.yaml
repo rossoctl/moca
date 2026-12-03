@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.41.0
+  version: 1.42.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -120,6 +120,8 @@ components:
             - sandbox_not_found
             - sandbox_terminated
             - name_conflict
+            - idempotency_conflict
+            - idempotency_in_flight
             - credential_unsafe
             - destination_conflict
             - destination_ambiguous
@@ -4705,6 +4707,25 @@ paths:
         imported from SH_SANDBOX_TEMPLATES (no host holds it: the deployment runs its worker). The `sandbox` record's
         `lease` is the digest of the `activate` record of the caller's live lease on the build.
       security: [{ sessionToken: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: |
+            Optional client-generated idempotency key (1-255 characters matching
+            `[A-Za-z0-9._:-]`, #1094). Replaying a completed request within 24 hours returns the
+            original `201` sandbox with `Idempotency-Replayed: true`. Reusing the key with a
+            different payload answers `409 idempotency_conflict`; an overlapping in-flight create
+            with the same key answers `409 idempotency_in_flight` with `Retry-After: 1` for as
+            long as that create runs, however long it queues. If the control plane serving it
+            dies mid-request, the key is free again within 60 seconds, so a retry after that
+            creates rather than being refused for the day. A key whose sandbox has since been
+            deleted or has expired answers `409 idempotency_conflict`: send the create with a new
+            key. The key is read after the maintenance check, so during maintenance a retry
+            answers `503 maintenance` like any create, replay included.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._:-]{1,255}$'
       requestBody:
         required: true
         content:
@@ -4765,7 +4786,13 @@ paths:
         '201':
           description: |
             the new sandbox, ready: mode epoch 0 for `per-exec`, 1 for a lease mode, which the worker
-            serves per-Exec until the first LeaseControl set_mode (POST .../mode-token mints one)
+            serves per-Exec until the first LeaseControl set_mode (POST .../mode-token mints one).
+            When replayed via `Idempotency-Key`, carries `Idempotency-Replayed: true`.
+          headers:
+            Idempotency-Replayed:
+              description: Present and `true` when this response was replayed from a prior `Idempotency-Key`.
+              required: false
+              schema: { type: string, enum: ['true'] }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Sandbox' }
@@ -4785,6 +4812,7 @@ paths:
         '409':
           description: |
             `name_conflict`: the caller already has a live sandbox with that name;
+            `idempotency_conflict` / `idempotency_in_flight` (1.42.0): `Idempotency-Key` reused with a different payload, or for a sandbox that has since ended (conflict), or while its first create is still running (in flight, Retry-After);
             `template_not_active` (Retry-After), with `readiness`: the build is not active yet, its
             activation started unless `activate: false` (with readiness `unavailable`, `reason` is
             its readinessReason); `no_active_slot` (Retry-After) and
@@ -4809,7 +4837,8 @@ paths:
         '503':
           description: |
             `redis_unavailable`, `maintenance` (1.40.0) with Retry-After: the policy's
-            `maintenance` is set, so no sandbox is created until an admin clears it, or
+            `maintenance` is set, so no sandbox is created until an admin clears it (a replayed
+            `Idempotency-Key` included: the key is read after this check), or
             `server_busy` (1.41.0) with Retry-After: too many concurrent sandbox creations are in
             flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16)
           content:

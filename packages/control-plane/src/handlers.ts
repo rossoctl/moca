@@ -434,6 +434,8 @@ export interface RequestCtx {
    * it (the oidc login start, #716); it is not an identity, so nothing authorizes by it.
    */
   source?: string;
+  /** Optional `Idempotency-Key` request header (#1094). */
+  idempotencyKey?: string;
 }
 
 export type Handler = (
