@@ -19,7 +19,7 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
-## 1.41.0
+## 1.42.0
 
 `POST /v1/sandboxes` accepts an optional `Idempotency-Key` header
 ([#1094](https://github.com/rossoctl/moca/issues/1094)). Additive:
@@ -32,6 +32,16 @@ that shipped it ("The data plane's twin … goes to"):
   concurrent duplicate requests while the first create is still in flight answer
   `409 idempotency_in_flight` with `Retry-After: 1`. An in-flight claim holds the key for at most
   60 seconds, so a create whose control plane died mid-request can be retried after that.
+
+## 1.41.0
+
+The control plane bounds concurrent `POST /v1/sandboxes` requests per replica
+([#1094](https://github.com/rossoctl/moca/issues/1094)). Additive:
+
+- `Error.error` gains `server_busy` (HTTP 503 with `Retry-After`).
+- `POST /v1/sandboxes` answers `503 server_busy` with `Retry-After: 1` when in-flight
+  creations reach `SH_SANDBOX_MAX_CONCURRENT_CREATES` (default 16) instead of queueing unboundedly
+  in memory.
 
 ## 1.40.0
 

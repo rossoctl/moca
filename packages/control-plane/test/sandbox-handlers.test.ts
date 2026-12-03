@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { statusFor } from '../src/errors.js';
+import { statusFor, writeError } from '../src/errors.js';
 import { HANDLERS } from '../src/handlers.js';
 import { ProvenanceStore, recordDigest, verifyExport } from '../src/provenance.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
@@ -1498,5 +1498,94 @@ describe('POST /v1/sandboxes Idempotency-Key (#1094)', () => {
       ).catch((e: unknown) => e)) as { code?: string };
       expect(err.code).toBe('invalid_request');
     }
+  });
+});
+
+describe('bounded in-flight sandbox creation (#1094)', () => {
+  it('refuses excess concurrent creates with 503 server_busy and Retry-After, then releases slots', async () => {
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let calls = 0;
+    const base = sbxDeps({
+      config: { sandbox: { ...makeDeps().config.sandbox!, maxConcurrentCreates: 2 } },
+    });
+    const origCreate = base.sandboxes!.create.bind(base.sandboxes);
+    base.sandboxes!.create = async (...args) => {
+      if (++calls <= 2) await gate;
+      return origCreate(...args);
+    };
+
+    const p1 = create(base, alice, { template: 'default' });
+    const p2 = create(base, bob, { template: 'default' });
+    // Wait until both have reached store.create, so they hold both in-flight slots.
+    while (calls < 2) await new Promise((r) => setImmediate(r));
+
+    const rejected = await create(base, alice, { template: 'default' }).catch((e: unknown) => e);
+    expect(rejected).toMatchObject({ code: 'server_busy', retryAfterS: 1 });
+    // On the wire: a 503 that carries Retry-After.
+    const res = { status: 0, headers: {} as Record<string, string>, body: '' };
+    writeError(
+      {
+        headersSent: false,
+        writeHead: (st: number, h: Record<string, string>) => (
+          (res.status = st),
+          (res.headers = h)
+        ),
+        end: (b: string) => (res.body = b),
+      },
+      rejected,
+    );
+    expect(res.status).toBe(503);
+    expect(res.headers['Retry-After']).toBe('1');
+    expect(JSON.parse(res.body)).toMatchObject({ error: 'server_busy' });
+
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(typeof r1.id).toBe('string');
+    expect(typeof r2.id).toBe('string');
+
+    // Slots are released once in-flight requests finish.
+    const r3 = await create(base, alice, { template: 'default' });
+    expect(typeof r3.id).toBe('string');
+  });
+
+  it('answers maintenance, not server_busy, when a burst fills the slots during maintenance', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-sbx-busy-maint-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    const d = sbxDeps({
+      provenance,
+      policy: new FilePolicyStore({ dir, provenance }),
+      config: { sandbox: { ...makeDeps().config.sandbox!, maxConcurrentCreates: 1 } },
+    });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    const origCreate = d.sandboxes!.create.bind(d.sandboxes);
+    d.sandboxes!.create = async (...args) => {
+      calls++;
+      await held;
+      return origCreate(...args);
+    };
+    const first = create(d);
+    while (calls < 1) await new Promise((r) => setImmediate(r));
+    await d.policy!.update((cur) => ({ ...cur, maintenance: true }), admin.sub);
+    expect(await create(d, bob).catch((e: unknown) => e)).toMatchObject({ code: 'maintenance' });
+    release();
+    await first;
+  });
+
+  it('releases the in-flight slot even when createSandbox fails', async () => {
+    const base = sbxDeps({
+      config: { sandbox: { ...makeDeps().config.sandbox!, maxConcurrentCreates: 1 } },
+    });
+    const err = (await create(base, alice, { template: 'no-such-template' }).catch(
+      (e: unknown) => e,
+    )) as { code?: string };
+    expect(err.code).toBe('unknown_template');
+
+    const ok = await create(base, alice, { template: 'default' });
+    expect(typeof ok.id).toBe('string');
   });
 });

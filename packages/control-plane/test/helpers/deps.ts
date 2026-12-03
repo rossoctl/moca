@@ -109,6 +109,7 @@ export function makeDeps(
       tokenTtlS: 900,
       maxPerSubject: 3,
       maxTotal: 40,
+      maxConcurrentCreates: 16,
       issuer: 'sbx-control-plane',
       execEndpoint: 'sbx-exec.apps.example.invalid:443',
       modesAllowed: new Set(['per-exec', 'lease'] as const),

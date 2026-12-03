@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.41.0
+  version: 1.42.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -166,6 +166,7 @@ components:
             - device_code_expired
             - identity_provider_misconfigured
             - maintenance
+            - server_busy
             - redis_unavailable
             - internal_error
           description: snake_case error code.
@@ -4807,7 +4808,7 @@ paths:
         '409':
           description: |
             `name_conflict`: the caller already has a live sandbox with that name;
-            `idempotency_conflict` / `idempotency_in_flight` (1.41.0): `Idempotency-Key` reused with a different payload or while its first create is still running;
+            `idempotency_conflict` / `idempotency_in_flight` (1.42.0): `Idempotency-Key` reused with a different payload or while its first create is still running;
             `template_not_active` (Retry-After), with `readiness`: the build is not active yet, its
             activation started unless `activate: false` (with readiness `unavailable`, `reason` is
             its readinessReason); `no_active_slot` (Retry-After) and
@@ -4831,8 +4832,10 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            `redis_unavailable`, or `maintenance` (1.40.0) with Retry-After: the policy's
-            `maintenance` is set, so no sandbox is created until an admin clears it
+            `redis_unavailable`, `maintenance` (1.40.0) with Retry-After: the policy's
+            `maintenance` is set, so no sandbox is created until an admin clears it, or
+            `server_busy` (1.41.0) with Retry-After: too many concurrent sandbox creations are in
+            flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

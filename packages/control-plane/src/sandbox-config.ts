@@ -62,6 +62,8 @@ export interface SandboxConfig {
   maxPerSubject: number;
   /** `SH_SANDBOX_MAX_TOTAL`: live sandboxes the deployment may hold. */
   maxTotal: number;
+  /** `SH_SANDBOX_MAX_CONCURRENT_CREATES`: max in-flight POST /v1/sandboxes per replica. */
+  maxConcurrentCreates: number;
   /** `SH_SANDBOX_TOKEN_ISSUER`: the sandbox token's `iss`. */
   issuer: string;
   /** `SH_SANDBOX_EXEC_ENDPOINT`: host:port of the exec Route clients send Exec to. */
@@ -299,6 +301,7 @@ export function sandboxConfigFromEnv(
     tokenTtlS,
     maxPerSubject: positive(env, 'SH_SANDBOX_MAX_PER_SUBJECT', 3),
     maxTotal: positive(env, 'SH_SANDBOX_MAX_TOTAL', 40),
+    maxConcurrentCreates: positive(env, 'SH_SANDBOX_MAX_CONCURRENT_CREATES', 16),
     issuer: env.SH_SANDBOX_TOKEN_ISSUER || DEFAULT_SANDBOX_ISSUER,
     execEndpoint,
     modesAllowed: modesAllowedFromEnv(env),

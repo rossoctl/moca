@@ -2795,6 +2795,15 @@ function policyWidens(cur: Policy, next: Policy): string[] {
   return out;
 }
 
+/**
+ * Per-store count of in-flight `createSandbox` calls within this process (#1094). A burst of
+ * concurrent creates otherwise piles up policy reads, readiness scans, activation simulations and
+ * store writes in the V8 heap simultaneously; excess requests fail fast with 503 `server_busy`
+ * and `Retry-After: 1` instead of queueing unboundedly in memory.
+ */
+const inFlightCreates = new WeakMap<SandboxStore, number>();
+const CREATE_BUSY_RETRY_S = 1;
+
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,255}$/;
 /** How long a completed key replays its sandbox. */
 const IDEMPOTENCY_TTL_S = 86_400;
@@ -3116,157 +3125,180 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const { cfg, store } = service(deps);
     const idempotencyKey = parseIdempotencyKey(ctx.idempotencyKey);
     // Before anything is read or written: a create on an already-active build takes no lease, so
-    // this is what maintenance stops (#1066).
+    // this is what maintenance stops (#1066). It runs ahead of the busy gate, so a burst during
+    // maintenance gets the actionable `maintenance` answer rather than `server_busy`.
     await refuseInMaintenance(deps, 'no sandbox is created');
-    const b = asRecord(ctx.body);
-    if (typeof b.template !== 'string')
-      throw new CpError('invalid_request', 'template is required');
-    if (b.activate !== undefined && typeof b.activate !== 'boolean')
-      throw new CpError('invalid_request', 'activate must be true or false');
-    const template = await resolveForUse(deps, p, b.template);
-    if (b.name !== undefined && (typeof b.name !== 'string' || !NAME_RE.test(b.name))) {
-      throw new CpError('invalid_request', `name must match ${NAME_RE}`);
-    }
-    const labels = parseLabels(b.labels);
-    const mode = b.mode === undefined ? 'per-exec' : parseMode(b.mode, cfg);
-    const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
-    const cacheDropS = parseCacheDrop(b.cacheDropS, cfg);
-    const idleLifetimeS = parseLifetime(b.idleLifetimeS, cfg);
-    const name = (b.name as string | undefined) ?? '';
-    const activate = b.activate !== false;
-    let now = seconds(deps);
-
-    let fingerprint: string | undefined;
-    if (idempotencyKey !== undefined) {
-      fingerprint = sandboxCreateFingerprint({
-        template: b.template,
-        activate,
-        name,
-        labels,
-        mode,
-        idleTimeoutS,
-        cacheDropS,
-        idleLifetimeS,
-      });
-      const claim = await store.claimIdempotency(
-        p.sub,
-        idempotencyKey,
-        fingerprint,
-        now,
-        IDEMPOTENCY_PENDING_TTL_S,
+    // No await between this read and the increment below, so concurrent creates cannot race past
+    // the bound. The gate comes before the Idempotency-Key claim, so a busy answer takes no claim.
+    const activeCreates = inFlightCreates.get(store) ?? 0;
+    if (activeCreates >= cfg.maxConcurrentCreates) {
+      throw new CpError(
+        'server_busy',
+        'too many concurrent sandbox creations are in flight; retry after the wait',
+        undefined,
+        undefined,
+        CREATE_BUSY_RETRY_S,
       );
-      if (claim.outcome === 'conflict') {
-        throw new CpError(
-          'idempotency_conflict',
-          'Idempotency-Key was already used with different request parameters',
-        );
+    }
+    inFlightCreates.set(store, activeCreates + 1);
+    try {
+      const b = asRecord(ctx.body);
+      if (typeof b.template !== 'string')
+        throw new CpError('invalid_request', 'template is required');
+      if (b.activate !== undefined && typeof b.activate !== 'boolean')
+        throw new CpError('invalid_request', 'activate must be true or false');
+      const template = await resolveForUse(deps, p, b.template);
+      if (b.name !== undefined && (typeof b.name !== 'string' || !NAME_RE.test(b.name))) {
+        throw new CpError('invalid_request', `name must match ${NAME_RE}`);
       }
-      if (claim.outcome === 'in_flight') {
-        throw new CpError(
-          'idempotency_in_flight',
-          'a request with this Idempotency-Key is already in progress',
-          undefined,
-          undefined,
-          IDEMPOTENCY_IN_FLIGHT_RETRY_S,
+      const labels = parseLabels(b.labels);
+      const mode = b.mode === undefined ? 'per-exec' : parseMode(b.mode, cfg);
+      const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
+      const cacheDropS = parseCacheDrop(b.cacheDropS, cfg);
+      const idleLifetimeS = parseLifetime(b.idleLifetimeS, cfg);
+      const name = (b.name as string | undefined) ?? '';
+      const activate = b.activate !== false;
+      let now = seconds(deps);
+
+      let fingerprint: string | undefined;
+      if (idempotencyKey !== undefined) {
+        fingerprint = sandboxCreateFingerprint({
+          template: b.template,
+          activate,
+          name,
+          labels,
+          mode,
+          idleTimeoutS,
+          cacheDropS,
+          idleLifetimeS,
+        });
+        const claim = await store.claimIdempotency(
+          p.sub,
+          idempotencyKey,
+          fingerprint,
+          now,
+          IDEMPOTENCY_PENDING_TTL_S,
         );
-      }
-      if (claim.outcome === 'replay') {
-        const existing = await store.get(claim.sandboxId, now);
-        if (!existing || existing.owner !== p.sub) {
+        if (claim.outcome === 'conflict') {
           throw new CpError(
             'idempotency_conflict',
-            'the sandbox created for this Idempotency-Key is no longer retained',
+            'Idempotency-Key was already used with different request parameters',
           );
         }
-        return {
-          status: 201,
-          headers: { 'Idempotency-Replayed': 'true' },
-          body: sandboxBody(viewOf(existing, now), cfg),
-        };
+        if (claim.outcome === 'in_flight') {
+          throw new CpError(
+            'idempotency_in_flight',
+            'a request with this Idempotency-Key is already in progress',
+            undefined,
+            undefined,
+            IDEMPOTENCY_IN_FLIGHT_RETRY_S,
+          );
+        }
+        if (claim.outcome === 'replay') {
+          const existing = await store.get(claim.sandboxId, now);
+          if (!existing || existing.owner !== p.sub) {
+            throw new CpError(
+              'idempotency_conflict',
+              'the sandbox created for this Idempotency-Key is no longer retained',
+            );
+          }
+          return {
+            status: 201,
+            headers: { 'Idempotency-Replayed': 'true' },
+            body: sandboxBody(viewOf(existing, now), cfg),
+          };
+        }
       }
-    }
 
-    // Set once the record is stored and not rolled back: from then on a sandbox exists, so a
-    // failure must not release the claim -- a retry with the key would create a second one.
-    let stored = false;
-    try {
-      await requireActive(deps, p, template, activate);
-      // The record's clock reads after activation, as it did before the claim moved ahead of it.
-      now = seconds(deps);
-      const id = sandboxId(deps.newId());
-      // Create does no I/O to the worker: the first Exec creates the workspace, and wsk being the
-      // sandbox's own id is what makes a new sandbox always start empty (spec §5.1).
-      const rec: SandboxRecord = {
-        id,
-        owner: p.sub,
-        tenant: p.tenant,
-        name,
-        template: template.id,
-        worker: template.worker,
-        buildId: template.buildId,
-        wsk: id,
-        labels,
-        createdAt: now,
-        expiresAt: now + idleLifetimeS,
-        idleLifetimeS,
-        mode,
-        idleTimeoutS,
-        ...(cacheDropS ? { cacheDropS } : {}),
-        // Per-exec is epoch 0, as every sandbox made before modes existed is. A lease mode starts at
-        // 1 (ruling R8): the worker serves every epoch-0 Exec as unversioned per-Exec, so a lease at
-        // 0 could never be served. At 1 it is served per-Exec only until the first set_mode makes
-        // the workspace's epoch known (spec §8.2), which the client sends right after create.
-        modeEpoch: mode === 'per-exec' ? 0 : 1,
-      };
-      const outcome = await createUnlessEnded(deps, template, () =>
-        store.create(
-          rec,
-          { perSubject: cfg.maxPerSubject, total: cfg.maxTotal, retentionS: cfg.retentionS },
-          now,
-        ),
-      );
-      if (outcome === 'quota_subject') {
-        throw new CpError('quota_exceeded', `at most ${cfg.maxPerSubject} live sandboxes per user`);
-      }
-      if (outcome === 'quota_total') {
-        throw new CpError('quota_exceeded', 'the sandbox service is at capacity');
-      }
-      if (outcome === 'name_conflict') {
-        throw new CpError('name_conflict', `you already have a live sandbox named '${rec.name}'`);
-      }
-      stored = true;
-      await audit(deps, p.sub, id, 'sandbox_created');
-      // Its lease (§7.1): the caller's live lease on the build, by the activate record that granted it.
-      const lease = liveLeases(template.build, now).find((l) => l.subject === p.sub);
-      // Every sandbox has its start record (§7.1): one whose record could not be written is undone
-      // before the error answers (500, as a failed append answers on every route), so the client,
-      // which never learned the id, is left nothing to clean up and may simply retry (#806).
+      // Set once the record is stored and not rolled back: from then on a sandbox exists, so a
+      // failure must not release the claim -- a retry with the key would create a second one.
+      let stored = false;
       try {
-        await sandboxCreated(deps, rec, p.sub, lease?.record ?? null);
+        await requireActive(deps, p, template, activate);
+        // The record's clock reads after activation, as it did before the claim moved ahead of it.
+        now = seconds(deps);
+        const id = sandboxId(deps.newId());
+        // Create does no I/O to the worker: the first Exec creates the workspace, and wsk being the
+        // sandbox's own id is what makes a new sandbox always start empty (spec §5.1).
+        const rec: SandboxRecord = {
+          id,
+          owner: p.sub,
+          tenant: p.tenant,
+          name,
+          template: template.id,
+          worker: template.worker,
+          buildId: template.buildId,
+          wsk: id,
+          labels,
+          createdAt: now,
+          expiresAt: now + idleLifetimeS,
+          idleLifetimeS,
+          mode,
+          idleTimeoutS,
+          ...(cacheDropS ? { cacheDropS } : {}),
+          // Per-exec is epoch 0, as every sandbox made before modes existed is. A lease mode starts at
+          // 1 (ruling R8): the worker serves every epoch-0 Exec as unversioned per-Exec, so a lease at
+          // 0 could never be served. At 1 it is served per-Exec only until the first set_mode makes
+          // the workspace's epoch known (spec §8.2), which the client sends right after create.
+          modeEpoch: mode === 'per-exec' ? 0 : 1,
+        };
+        const outcome = await createUnlessEnded(deps, template, () =>
+          store.create(
+            rec,
+            { perSubject: cfg.maxPerSubject, total: cfg.maxTotal, retentionS: cfg.retentionS },
+            now,
+          ),
+        );
+        if (outcome === 'quota_subject') {
+          throw new CpError(
+            'quota_exceeded',
+            `at most ${cfg.maxPerSubject} live sandboxes per user`,
+          );
+        }
+        if (outcome === 'quota_total') {
+          throw new CpError('quota_exceeded', 'the sandbox service is at capacity');
+        }
+        if (outcome === 'name_conflict') {
+          throw new CpError('name_conflict', `you already have a live sandbox named '${rec.name}'`);
+        }
+        stored = true;
+        await audit(deps, p.sub, id, 'sandbox_created');
+        // Its lease (§7.1): the caller's live lease on the build, by the activate record that granted it.
+        const lease = liveLeases(template.build, now).find((l) => l.subject === p.sub);
+        // Every sandbox has its start record (§7.1): one whose record could not be written is undone
+        // before the error answers (500, as a failed append answers on every route), so the client,
+        // which never learned the id, is left nothing to clean up and may simply retry (#806).
+        try {
+          await sandboxCreated(deps, rec, p.sub, lease?.record ?? null);
+        } catch (err) {
+          await rollBackCreate(deps, store, rec, p.sub);
+          stored = false;
+          throw err;
+        }
+        if (idempotencyKey !== undefined && fingerprint !== undefined) {
+          // The sandbox exists and is recorded, so the answer is 201 even if this write fails: a
+          // lost completion only means a retry after the pending grace creates again, where failing
+          // here would lose this answer -- the very case the key is for.
+          await store
+            .completeIdempotency(p.sub, idempotencyKey, fingerprint, rec.id, now, IDEMPOTENCY_TTL_S)
+            .catch((err: unknown) =>
+              console.error(
+                `[control-plane] recording sandbox ${rec.id} against its Idempotency-Key failed: ` +
+                  (err as Error).message,
+              ),
+            );
+        }
+        return { status: 201, body: sandboxBody(viewOf(rec, now), cfg) };
       } catch (err) {
-        await rollBackCreate(deps, store, rec, p.sub);
-        stored = false;
+        if (!stored && idempotencyKey !== undefined && fingerprint !== undefined) {
+          await store.releaseIdempotency(p.sub, idempotencyKey, fingerprint).catch(() => {});
+        }
         throw err;
       }
-      if (idempotencyKey !== undefined && fingerprint !== undefined) {
-        // The sandbox exists and is recorded, so the answer is 201 even if this write fails: a
-        // lost completion only means a retry after the pending grace creates again, where failing
-        // here would lose this answer -- the very case the key is for.
-        await store
-          .completeIdempotency(p.sub, idempotencyKey, fingerprint, rec.id, now, IDEMPOTENCY_TTL_S)
-          .catch((err: unknown) =>
-            console.error(
-              `[control-plane] recording sandbox ${rec.id} against its Idempotency-Key failed: ` +
-                (err as Error).message,
-            ),
-          );
-      }
-      return { status: 201, body: sandboxBody(viewOf(rec, now), cfg) };
-    } catch (err) {
-      if (!stored && idempotencyKey !== undefined && fingerprint !== undefined) {
-        await store.releaseIdempotency(p.sub, idempotencyKey, fingerprint).catch(() => {});
-      }
-      throw err;
+    } finally {
+      const remaining = (inFlightCreates.get(store) ?? 1) - 1;
+      if (remaining <= 0) inFlightCreates.delete(store);
+      else inFlightCreates.set(store, remaining);
     }
   },
 

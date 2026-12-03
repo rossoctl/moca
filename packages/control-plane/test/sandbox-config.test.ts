@@ -164,6 +164,7 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
       tokenTtlS: 900,
       maxPerSubject: 3,
       maxTotal: 40,
+      maxConcurrentCreates: 16,
       issuer: 'sbx-control-plane',
       execEndpoint: 'sbx-exec.apps.example.invalid:443',
     });
@@ -501,5 +502,19 @@ describe('the sandbox profile deps (SBX0 §4.1)', () => {
     ];
     for (const call of calls)
       await expect(call()).rejects.toMatchObject({ code: 'internal_error' });
+  });
+});
+
+describe('SH_SANDBOX_MAX_CONCURRENT_CREATES (#1094)', () => {
+  it('defaults to 16, accepts a positive integer, and refuses 0 or non-integers', () => {
+    expect(configFromEnv(env()).sandbox!.maxConcurrentCreates).toBe(16);
+    expect(
+      configFromEnv(env({ SH_SANDBOX_MAX_CONCURRENT_CREATES: '4' })).sandbox!.maxConcurrentCreates,
+    ).toBe(4);
+    for (const bad of ['0', '-2', 'abc']) {
+      expect(() => configFromEnv(env({ SH_SANDBOX_MAX_CONCURRENT_CREATES: bad }))).toThrow(
+        /SH_SANDBOX_MAX_CONCURRENT_CREATES must be a positive integer/,
+      );
+    }
   });
 });

@@ -76,6 +76,7 @@ export const CP_ERROR_CODES = [
   'device_code_expired',
   'identity_provider_misconfigured',
   'maintenance',
+  'server_busy',
   'redis_unavailable',
   'internal_error',
 ] as const;
@@ -236,6 +237,8 @@ const STATUS: Record<CpErrorCode, number> = {
   // is the deployment being unavailable for new work, not anything about the request, and nothing
   // the caller sends changes it -- its only move is to retry, as on any 503.
   maintenance: 503,
+  // 503 with a Retry-After: too many concurrent sandbox creations are in flight (#1094).
+  server_busy: 503,
   redis_unavailable: 503,
   internal_error: 500,
 };
