@@ -42,6 +42,14 @@ describe('runDiagnostics', () => {
     expect(results[0].fix).toContain('http://cp');
   });
 
+  // #404: with more than one login on the machine, "logged in" has to say WHICH one.
+  it('names the subject, and the profile when one is selected', async () => {
+    const plain = await runDiagnostics(deps());
+    expect(plain[2]).toMatchObject({ id: 3, status: 'pass', detail: 'github:1' });
+    const named = await runDiagnostics(deps({ profile: 'alice' }));
+    expect(named[2]?.detail).toBe('github:1 (profile alice)');
+  });
+
   it('fails the login check without calling /v1/me when there is no cached login', async () => {
     const d = deps({ loggedIn: false });
     const results = await runDiagnostics(d);

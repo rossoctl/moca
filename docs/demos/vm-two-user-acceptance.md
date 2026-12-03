@@ -159,10 +159,10 @@ with hop limit 1**: container sandboxes have open egress in this round (#357).
 
 - An inference credential of your own: a gateway token or an Anthropic API key.
 
-> Trap: to rehearse both users on **one** machine, give each its own `XDG_CONFIG_HOME` (e.g.
-> `export XDG_CONFIG_HOME=/tmp/user1`). `mocactl` caches one identity per config directory, so a
-> second login in the same one replaces the first. Open the tunnel once: a second one fails,
-> because the first already holds the ports.
+> Trap: to rehearse both users on **one** machine, give each its own profile — `mocactl --profile
+user1 login`, then `--profile user1` on every later command (or `export MOCACTL_PROFILE=user1`).
+> `mocactl` caches one identity per profile, so two users sharing one would overwrite each other's
+> `auth.json`. Open the tunnel once: a second one fails, because the first already holds the ports.
 
 ## Act 1 — Each user logs in and runs a turn
 
@@ -446,7 +446,7 @@ Found while preparing this run, checked against `main` @ 6836941. Add what the l
 | --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | 1   | **`/resources` without kubectl.** On a VM, `/v1/sessions/{id}/resources` answers `sandbox.phase: "unknown"`, and `mocactl` never calls the route, so nothing breaks. (`harness.mode` now reports `worker` from the self-reported pod name; resolved with the Knative removal.)                                                         | —                                                                              |
 | 2   | **Token expiry mid-demo.** Session tokens (5 min) re-mint on their own. The API token lasts 15 minutes and `mocactl` renews it by itself for 30 days after last use (90 at most). Only a lapsed refresh token makes the TUI open its login overlay and replay the prompt, and makes headless `mocactl run` say to run `mocactl login`. | Works as designed. A long demo needs no setting.                               |
-| 3   | **One identity per `XDG_CONFIG_HOME`.** Two users on one machine overwrite each other's `auth.json`.                                                                                                                                                                                                                                   | #404: `mocactl --profile`.                                                     |
+| 3   | **One identity per `XDG_CONFIG_HOME`.** Two users on one machine overwrite each other's `auth.json`.                                                                                                                                                                                                                                   | Fixed (#404): `mocactl --profile NAME` / `MOCACTL_PROFILE`.                    |
 | 4   | **Login misconfiguration had no hint.** The login error was GitHub's, verbatim: `device_flow_disabled` (device flow off) or `Not Found` (mistyped client id). It is diagnosable with this page or the QUICKSTART, but not on its own.                                                                                                  | Fixed (#405): mocactl names the operator's fix.                                |
 | 5   | **No headless `sessions` or `credentials` command.** Act 2 lists sessions with `curl`, and credentials can be added only in the TUI.                                                                                                                                                                                                   | Fixed (#406): `mocactl sessions [--json]`, `mocactl credentials add` (2a, 1b). |
 | 6   | **MI1 S2 first-subject pin.** Once it lands, this run under `MOCA_TENANCY=single` refuses user 2 with `403 single_tenant_deployment`.                                                                                                                                                                                                  | Sequenced (#407): run at `v0.5.1` until S5, then on `main` under `multi`.      |

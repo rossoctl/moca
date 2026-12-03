@@ -151,6 +151,8 @@ usage:
   mocactl workloads delete ID [--json]           delete a workload and its context
 flags for every command: --control-plane-url URL
   (the control plane says where the harness is; --harness-url URL overrides that)
+--profile NAME: a second login on this machine, with its own config, auth and transcripts
+  (or MOCACTL_PROFILE=NAME; the default profile is where it has always been)
 --json: print the result as JSON on stdout, for a script
 ```
 
@@ -511,8 +513,28 @@ id, and deletes the session. `--json` is an array of `{id,name,status,fix?,detai
 | ----------------------- | ------------------------------------------------------------------------------------ |
 | `XDG_CONFIG_HOME`       | Default `~/.config`. Holds `mocactl/config.json` and `auth.json` (tokens, mode 0600) |
 | `XDG_STATE_HOME`        | Default `~/.local/state`. Holds `mocactl/transcripts/` and `mocactl/exports/`        |
+| `MOCACTL_PROFILE`       | A second login on this machine; same as `--profile NAME` (see below)                 |
 | `NO_COLOR`              | Any non-empty value turns colour off                                                 |
 | `VISUAL`, then `EDITOR` | External editor for `/editor` and `/export`; `vi` if neither is set                  |
+
+### Profiles
+
+`auth.json` holds one login, so a second `mocactl login` replaces the first. `--profile NAME` (or
+`MOCACTL_PROFILE=NAME`) moves the whole set of files under `mocactl/profiles/NAME/`: its own
+`config.json`, `auth.json`, `sbx-auth.json`, transcripts and exports. The default profile — no flag,
+an empty value, or `NAME=default` — stays exactly where it has always been, so existing logins are
+untouched.
+
+```bash
+mocactl --profile alice login     # ~/.config/mocactl/profiles/alice/auth.json
+mocactl --profile alice doctor    # check 3 names the subject and the profile
+MOCACTL_PROFILE=alice mocactl sbx ls
+```
+
+A name must be a single path segment of letters, digits, `.`, `-` and `_`, starting with a letter or
+digit; anything else exits 2 rather than falling back to the default profile. Inside
+`mocactl sbx`, use the environment variable: there `--profile` names a template's
+[policy profile](../../sandbox/reference/cli-sbx.md).
 
 `config.json` keys: `controlPlaneUrl`, `harnessUrl`, `theme` (`system` or `dark`), `details`,
 `thinking`, `reducedMotion`, `bell`, `keybinds` (command id to chord), `presets`, `lastUsed`. A field of

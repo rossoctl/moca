@@ -41,6 +41,35 @@ describe('resolvePaths', () => {
     expect(p.configDir).toBe('/home/u/.config/mocactl');
     expect(p.stateDir).toBe('/home/u/.local/state/mocactl');
   });
+
+  // #404: a profile is a second login on one machine, so its state moves with its config -- two
+  // identities must not share the transcripts directory or the subagent ledger.
+  it('moves config AND state under profiles/NAME for a named profile', () => {
+    const p = resolvePaths(
+      { XDG_CONFIG_HOME: '/c', XDG_STATE_HOME: '/s', MOCACTL_PROFILE: 'alice' },
+      '/home/u',
+    );
+    expect(p.profile).toBe('alice');
+    expect(p.configFile).toBe('/c/mocactl/profiles/alice/config.json');
+    expect(p.authFile).toBe('/c/mocactl/profiles/alice/auth.json');
+    expect(p.transcriptsDir).toBe('/s/mocactl/profiles/alice/transcripts');
+    expect(p.subagentsFile).toBe('/s/mocactl/profiles/alice/subagents.jsonl');
+  });
+
+  it.each(['', '  ', 'default'])('leaves the default profile where it was (%j)', (name) => {
+    const p = resolvePaths({ XDG_CONFIG_HOME: '/c', MOCACTL_PROFILE: name }, '/home/u');
+    expect(p.profile).toBeUndefined();
+    expect(p.authFile).toBe('/c/mocactl/auth.json');
+  });
+
+  // Falling back to the default profile here would be indistinguishable from a working login as
+  // the wrong subject, which is the hazard #404 is about.
+  it.each(['../other', 'a/b', '.', '..', '-lead', 'has space', 'tab\there'])(
+    'throws on the unusable profile name %j',
+    (name) => {
+      expect(() => resolvePaths({ MOCACTL_PROFILE: name }, '/home/u')).toThrow(/invalid profile/);
+    },
+  );
 });
 
 describe('loadConfig / saveConfig', () => {

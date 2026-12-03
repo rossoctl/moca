@@ -73,6 +73,24 @@ describe('main', () => {
     expect(o.outs.join('')).toContain(SUMMARY);
   });
 
+  // #404: the flag is the env var in flag form, and resolvePaths is the one place that reads it.
+  it('passes --profile to the runtime as MOCACTL_PROFILE', async () => {
+    const o = io();
+    const build = vi.fn(fakeBuild);
+    await main(['--profile', 'alice', 'sessions'], {}, o, { buildRuntime: build });
+    expect((build.mock.calls[0]![1] as NodeJS.ProcessEnv).MOCACTL_PROFILE).toBe('alice');
+  });
+
+  it('refuses an unusable profile name instead of using the default profile', async () => {
+    const o = io();
+    const build = vi.fn(fakeBuild);
+    expect(await main(['--profile', '../other', 'sessions'], {}, o, { buildRuntime: build })).toBe(
+      2,
+    );
+    expect(o.errs.join('\n')).toContain('invalid profile name');
+    expect(build).not.toHaveBeenCalled();
+  });
+
   it('points --setup and --no-animation without harness at mocactl harness', async () => {
     for (const argv of [['--setup'], ['--no-animation'], ['sessions', '--setup']]) {
       const o = io();

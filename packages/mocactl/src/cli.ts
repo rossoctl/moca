@@ -47,6 +47,7 @@ import {
 import { versionLine } from './version.js';
 import { versionReport, type VersionTarget } from './version-report.js';
 import { commandUsage, typedWords } from './core/usage.js';
+import { selectedProfile } from './config.js';
 
 /**
  * Bare `mocactl` and `mocactl --help`: what mocactl is, and its commands one line each. Each
@@ -225,6 +226,8 @@ export const USAGE = `usage:
   mocactl workloads delete ID [--json]           delete a workload and its context
 flags for every command: --control-plane-url URL
   (the control plane says where the harness is; --harness-url URL overrides that)
+--profile NAME: a second login on this machine, with its own config, auth and transcripts
+  (or MOCACTL_PROFILE=NAME; the default profile is where it has always been)
 --json: print the result as JSON on stdout, for a script`;
 
 const CREDENTIAL_FLAGS = ['kind', 'consumer', 'host', 'endpoint'] as const;
@@ -335,6 +338,7 @@ const OPTIONS = {
   mount: { type: 'string' },
   'prompt-file': { type: 'string' },
   record: { type: 'string' },
+  profile: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean', short: 'V' },
 } satisfies ParseArgsConfig['options'];
@@ -376,6 +380,16 @@ async function mainWith(
     return 2;
   }
   const { values, positionals } = parsed;
+  // --profile NAME is MOCACTL_PROFILE in flag form, so resolvePaths stays the one place that knows
+  // where a profile's files live (#404). Validated here: an unusable name is a usage error, not a
+  // throw from inside whichever command first resolves a path.
+  if (values.profile !== undefined) env = { ...env, MOCACTL_PROFILE: values.profile };
+  try {
+    selectedProfile(env);
+  } catch (err) {
+    io.err(`${(err as Error).message}\n${help}`);
+    return 2;
+  }
   if (values.version) {
     io.out(`CLI version: ${versionLine()}\n`);
     // Then each configured control plane's version (public discovery, no login needed): the

@@ -19,14 +19,42 @@ export interface Paths {
   exportsDir: string;
   /** `mocactl spawn` ledger; mode 0600, append-only JSONL. */
   subagentsFile: string;
+  /** The `--profile` / `MOCACTL_PROFILE` name these paths belong to; absent for the default one. */
+  profile?: string;
+}
+
+/** One path segment, so a name cannot reach outside the profiles directory. */
+const PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * The profile `--profile` or `MOCACTL_PROFILE` selects, or undefined for the default one, whose
+ * files stay where they have always been. THROWS on a name that is not a single safe path segment:
+ * falling back to the default profile instead would be indistinguishable from a working login as
+ * the wrong subject, which is the failure #404 is about.
+ */
+export function selectedProfile(env: NodeJS.ProcessEnv): string | undefined {
+  const name = env.MOCACTL_PROFILE?.trim();
+  if (!name || name === 'default') return undefined;
+  if (!PROFILE_RE.test(name)) {
+    throw new Error(
+      `invalid profile name "${name}" — one segment of letters, digits, dot, dash or underscore, ` +
+        'starting with a letter or digit',
+    );
+  }
+  return name;
 }
 
 export function resolvePaths(env: NodeJS.ProcessEnv, home: string): Paths {
-  const configDir = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'mocactl');
-  const stateDir = join(env.XDG_STATE_HOME || join(home, '.local', 'state'), 'mocactl');
+  // A profile moves the STATE too, not just the login: two identities sharing one transcripts
+  // directory and one subagent ledger would list each other's sessions and fail to fetch them.
+  const profile = selectedProfile(env);
+  const own = profile ? join('mocactl', 'profiles', profile) : 'mocactl';
+  const configDir = join(env.XDG_CONFIG_HOME || join(home, '.config'), own);
+  const stateDir = join(env.XDG_STATE_HOME || join(home, '.local', 'state'), own);
   return {
     configDir,
     stateDir,
+    ...(profile ? { profile } : {}),
     configFile: join(configDir, 'config.json'),
     authFile: join(configDir, 'auth.json'),
     transcriptsDir: join(stateDir, 'transcripts'),

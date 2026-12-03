@@ -310,6 +310,7 @@ export async function cmdDoctor(rt: Runtime, io: Io, json: boolean): Promise<num
     harnessOverridden: rt.endpoints.harnessUrl !== undefined,
     loggedIn: apiTokenValid(rt.auth, rt.now()),
     storedLoginUrl: otherControlPlaneLogin(rt),
+    profile: rt.paths.profile,
   });
   io.out((json ? JSON.stringify(results) : formatDiagnostics(results)) + '\n');
   if (!json && rt.auth?.refreshExpiresAt) {
