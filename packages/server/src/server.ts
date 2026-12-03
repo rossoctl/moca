@@ -1174,6 +1174,21 @@ async function handleRunLeafParsed(
     return;
   }
   if (rejectInvalidConfigRef(body, res)) return;
+  // #459: an authenticated run takes its bundle from the credential exchange, not from the body.
+  // A leaf and a /v1/turn turn of one session share the overlay link `/workspace/leaves/<sid>/.sh-config`
+  // (leafConfigDir, repointed with `ln -sfn`), so two digests for one session repoint it under the
+  // other's feet. The exchange's value is the session's own; a body value that disagrees is REFUSED
+  // rather than silently dropped the way /v1/turn drops it, because resolvePromotedConfig is keyed by
+  // digest with no subject scoping -- naming someone else's digest is a cross-tenant read, and #222
+  // showed that silently running with the wrong config is the worse failure. Unauthenticated /runs is
+  // unchanged: it has no exchange to take a value from. `null` is absent here, as it is for
+  // configRefValid and the leaf -- only a value that NAMES a different bundle is a conflict.
+  const named = body.configRef !== undefined && body.configRef !== null;
+  if (auth && named && body.configRef !== auth.configRef) {
+    res.writeHead(400, JSON_HEADERS).end(JSON.stringify({ error: 'configRef_conflict' }));
+    return;
+  }
+  if (auth?.configRef) body = { ...body, configRef: auth.configRef };
   body = await resolveRunWorkload(body, auth, res);
   if (!body) return;
 

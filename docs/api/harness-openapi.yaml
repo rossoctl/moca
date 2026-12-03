@@ -517,7 +517,9 @@ paths:
           description: |
             envelope_invalid (the body matches no run shape) · configRef_invalid (an empty
             configRef is a well-formed envelope making an unsatisfiable request, so the error
-            names the field) · async_removed (async: true — removed with the Knative/KEDA path,
+            names the field) · configRef_conflict (an authenticated caller named a configRef other
+            than its session's: the exchange's value wins and a disagreement is refused, #459) ·
+            async_removed (async: true — removed with the Knative/KEDA path,
             ADR-0041) · tenant_not_allowed (an authenticated caller named a tenant) ·
             session_mismatch · subject_conflict · credential_required · credential_ambiguous ·
             endpoint_unresolved (the control-plane exchange refused the caller's credential or

@@ -36,8 +36,11 @@ for its gate with `item.require_approval`), `tenant`, `configRef`, `problemState
 
 **`configRef`** names a [config bundle](../how-to/promote-claude-workflow.md) (`sha256:` plus 64 lowercase hex
 characters). It applies to **prompt and solve leaves only**; a verdict leaf never reads it and runs without the
-bundle's skills, with no warning. It must be in the envelope: `/runs` does not use the session's bound
-bundle (unlike `/turn`). At request time only a non-blank string is required (`null` counts as absent; a
+bundle's skills, with no warning. An **authenticated** `/runs` takes it from the credential exchange like
+`/turn` does, and refuses an envelope value that disagrees with 400 `configRef_conflict` (#459): a leaf and
+a turn of one session share one config-overlay link, so a session may only ever name one bundle. It must be
+in the envelope only for an unauthenticated `/runs`, which has no exchange to ask.
+At request time only a non-blank string is required (`null` counts as absent; a
 blank or non-string value is 400 `configRef_invalid`); the digest format is checked when the bundle is
 resolved, and a bad digest comes back as a 200 `failed` result with reason `error`, not a 400.
 

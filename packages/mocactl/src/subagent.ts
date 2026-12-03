@@ -323,8 +323,10 @@ async function createSession(cp: ControlPlaneApi, configRef?: string): Promise<S
 
 function buildEnvelope(sessionId: string, opts: SpawnOptions): LeafEnvelope {
   const base: LeafEnvelope = { sessionId, kind: opts.kind };
-  // `/runs` reads configRef from the body (not the session); the harness builds the solve prompt
-  // itself from `problemStatement`.
+  // An unauthenticated `/runs` reads configRef from the body; an authenticated one takes it from the
+  // credential exchange and refuses a body value that disagrees (#459) -- it agrees here because
+  // createSession above recorded this same digest on the session. The harness builds the solve
+  // prompt itself from `problemStatement`.
   if (opts.configRef) base.configRef = opts.configRef;
   if (opts.requireApproval) base.requireApproval = true;
   if (opts.kind === 'prompt') {
