@@ -117,12 +117,6 @@ func (f *fakeStream) Recv() (*pb.ServerFrame, error) {
 	}
 }
 
-// recvEntries reports how many times recvLoop has ENTERED Recv. That count is a
-// synchronisation primitive, not a statistic: recvLoop is a single goroutine
-// running Recv -> dispatch -> Recv, so entering Recv for the (N+1)th time proves
-// dispatch of the Nth frame RETURNED. It turns "has accept finished with the frame
-// I just pushed?" — otherwise only answerable with a sleep — into an observable
-// condition, with no test-only hook in the session itself.
 // parkedSends reports how many Sends have blocked on the gate.
 func (f *fakeStream) parkedSends() int {
 	f.mu.Lock()
@@ -130,6 +124,12 @@ func (f *fakeStream) parkedSends() int {
 	return f.parked
 }
 
+// recvEntries reports how many times recvLoop has ENTERED Recv. That count is a
+// synchronisation primitive, not a statistic: recvLoop is a single goroutine
+// running Recv -> dispatch -> Recv, so entering Recv for the (N+1)th time proves
+// dispatch of the Nth frame RETURNED. It turns "has accept finished with the frame
+// I just pushed?" — otherwise only answerable with a sleep — into an observable
+// condition, with no test-only hook in the session itself.
 func (f *fakeStream) recvEntries() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -772,7 +772,7 @@ func TestAbortWhileQueuedStillEmitsTerminal(t *testing.T) {
 	// session: in production an abort landing as an exec starts legitimately yields
 	// "started, then killed" (End{-1} via ErrAborted), which the wire contract
 	// permits. "Never spawned" is only guaranteed when the abort provably precedes
-	// the dequeue, which is what these two lines establish.
+	// the dequeue, which is what the wait below establishes.
 	// Recv entered a fourth time (after exec 1, exec 2 and the abort): the abort's dispatch,
 	// reg.abort included, returned before the pool frees up.
 	waitFor(t, "recvLoop to dispatch the abort", func() bool { return st.recvEntries() >= 4 })

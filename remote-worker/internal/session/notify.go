@@ -13,21 +13,25 @@ func notifyChanged() {
 	}
 }
 
-// watchedInt64 is an atomic.Int64 whose Add calls stateChanged; only Add does, so a change
-// a test waits on goes through it.
-type watchedInt64 struct{ atomic.Int64 }
+// watchedInt64 is an atomic int64 whose Add calls stateChanged. It has only Load and Add,
+// so no change a test waits on can bypass the call.
+type watchedInt64 struct{ v atomic.Int64 }
+
+func (w *watchedInt64) Load() int64 { return w.v.Load() }
 
 func (w *watchedInt64) Add(d int64) int64 {
-	n := w.Int64.Add(d)
+	n := w.v.Add(d)
 	notifyChanged()
 	return n
 }
 
-// watchedUint64 is an atomic.Uint64 whose Add calls stateChanged; only Add does.
-type watchedUint64 struct{ atomic.Uint64 }
+// watchedUint64 is watchedInt64 for a uint64.
+type watchedUint64 struct{ v atomic.Uint64 }
+
+func (w *watchedUint64) Load() uint64 { return w.v.Load() }
 
 func (w *watchedUint64) Add(d uint64) uint64 {
-	n := w.Uint64.Add(d)
+	n := w.v.Add(d)
 	notifyChanged()
 	return n
 }
