@@ -4,7 +4,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/rossoctl/moca/remote-worker/internal/egress/control"
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 func TestBinaryServesAndShutsDown(t *testing.T) {
@@ -49,6 +49,18 @@ func TestBinaryServesAndShutsDown(t *testing.T) {
 
 	dir := shortdir.New(t, "meg", len("/vm.sock"))
 	sock := filepath.Join(dir, "c.sock")
+	// The binary says READY=1 once its control socket is bound, as systemd's Type=notify has it.
+	notify, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: filepath.Join(dir, "n.sock"), Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer notify.Close()
+	ready := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, _ := notify.Read(buf)
+		ready <- string(buf[:n])
+	}()
 
 	cmd := exec.Command(bin)
 	cmd.Env = []string{
@@ -56,6 +68,7 @@ func TestBinaryServesAndShutsDown(t *testing.T) {
 		"MOCA_EGRESS_PERMIT_CIDRS=127.0.0.1/32",
 		"MOCA_EGRESS_CONTROL_SOCK=" + sock,
 		fmt.Sprintf("MOCA_EGRESS_CONTROL_UIDS=%d", os.Getuid()),
+		"NOTIFY_SOCKET=" + filepath.Join(dir, "n.sock"),
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -69,15 +82,15 @@ func TestBinaryServesAndShutsDown(t *testing.T) {
 	go func() { exited <- cmd.Wait() }()
 	defer cmd.Process.Kill()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(sock); err == nil {
-			break
+	select {
+	case state := <-ready:
+		if state != "READY=1" {
+			t.Fatalf("notify socket got %q, want READY=1", state)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("control socket never appeared")
-		}
-		time.Sleep(20 * time.Millisecond)
+	case err := <-exited:
+		t.Fatalf("exited before READY=1: %v", err)
+	case <-testwait.BeforeTimeout(t):
+		t.Fatal("never sent READY=1: the control socket never came up")
 	}
 
 	vmSock := filepath.Join(dir, "vm.sock")
@@ -89,9 +102,7 @@ func TestBinaryServesAndShutsDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := control.NewClient(sock).Register(ctx, "vm-1", "run-a", nil, f); err != nil {
+	if err := control.NewClient(sock).Register(testwait.Context(t), "vm-1", "run-a", nil, f); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 
@@ -142,7 +153,7 @@ func TestBinaryServesAndShutsDown(t *testing.T) {
 		if !ok {
 			t.Fatal("no tunnel audit line on stdout")
 		}
-	case <-time.After(5 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("timed out waiting for tunnel audit line")
 	}
 
@@ -154,7 +165,7 @@ func TestBinaryServesAndShutsDown(t *testing.T) {
 		if err != nil {
 			t.Fatalf("exit: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("did not exit within 2s of SIGTERM")
+	case <-testwait.BeforeTimeout(t):
+		t.Fatal("did not exit after SIGTERM")
 	}
 }

@@ -11,7 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 func TestRedactPathDropsQueryFragmentUserinfo(t *testing.T) {
@@ -145,7 +146,7 @@ func TestAsyncSinkEmitDoesNotBlockOnAStalledInnerSink(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("Emit blocked on a stalled sink: the proxy's hot path and Unregister would stall with it")
 	}
 
@@ -218,7 +219,7 @@ func TestAsyncSinkEmitAfterCloseDoesNotPanicOrBlock(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("Emit blocked after Close")
 	}
 }

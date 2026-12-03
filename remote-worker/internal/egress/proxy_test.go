@@ -25,6 +25,7 @@ import (
 
 	"github.com/rossoctl/moca/remote-worker/internal/egress/control"
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // recSink records events and their JSON form; safe for concurrent use.
@@ -35,6 +36,7 @@ type recSink struct {
 }
 
 func (s *recSink) Emit(e Event) {
+	defer notifyChanged()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.evs = append(s.evs, e)
@@ -55,20 +57,23 @@ func (s *recSink) jsonText() string {
 	return s.js.String()
 }
 
-// waitEvent polls until an event with the decision appears.
+// waitEvent waits until an event with the decision is recorded.
 func (s *recSink) waitEvent(t *testing.T, decision string) Event {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	giveUp := testwait.BeforeTimeout(t)
+	for {
+		changed := nextChange()
 		for _, e := range s.events() {
 			if e.Decision == decision {
 				return e
 			}
 		}
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case <-changed:
+		case <-giveUp:
+			t.Fatalf("no %q event; have %+v", decision, s.events())
+		}
 	}
-	t.Fatalf("no %q event; have %+v", decision, s.events())
-	return Event{}
 }
 
 // mapResolver answers from a table; fn, when set, overrides it per call.
@@ -229,7 +234,7 @@ func newHarness(t *testing.T, allowList string, mod func(*Config)) *harness {
 		Resolver:              h.res,
 		Credentials:           NoCredentials{},
 		Audit:                 h.sink,
-		DialTimeout:           2 * time.Second,
+		DialTimeout:           time.Hour, // every dial is to a local listener
 	}
 	if mod != nil {
 		mod(&cfg)
@@ -413,10 +418,10 @@ func TestNewProxyEmptyAllowOnlyWithAllowAll(t *testing.T) {
 	res := newResolver()
 	// Every field but the allowlist, in both shapes: NewProxy's other validations must not
 	// shadow the one under test.
-	base := Config{Resolver: res, Credentials: NoCredentials{}, Audit: &recSink{}, DialTimeout: time.Second,
+	base := Config{Resolver: res, Credentials: NoCredentials{}, Audit: &recSink{}, DialTimeout: time.Hour,
 		MaxConnsPerVM: 8, MaxRequestsPerSession: 100}
 	if _, err := NewProxy(Config{AllowAll: true, Resolver: res, Credentials: NoCredentials{}, Audit: &recSink{},
-		DialTimeout: time.Second, MaxConnsPerVM: 8, MaxRequestsPerSession: 100}); err != nil {
+		DialTimeout: time.Hour, MaxConnsPerVM: 8, MaxRequestsPerSession: 100}); err != nil {
 		t.Fatalf("allow-all with no allowlist: %v", err)
 	}
 	if _, err := NewProxy(base); err == nil || err.Error() != "egress: empty allowlist" {
@@ -558,7 +563,7 @@ func (c *fakeClock) advance(d time.Duration) {
 // capRefusalsInFlight reads vm's in-flight refusal count under the proxy lock.
 func (h *harness) capRefusalsInFlight(vmID string) int {
 	h.p.mu.Lock()
-	defer h.p.mu.Unlock()
+	defer h.p.mu.unlockQuiet()
 	b := h.p.vms[vmID]
 	if b == nil {
 		return 0
@@ -577,7 +582,7 @@ func (h *harness) capCharged(vmID string) int {
 		}
 	}
 	h.p.mu.Lock()
-	defer h.p.mu.Unlock()
+	defer h.p.mu.unlockQuiet()
 	if b := h.p.vms[vmID]; b != nil {
 		n += int(b.capSuppressed)
 	}
@@ -588,14 +593,7 @@ func (h *harness) capCharged(vmID string) int {
 // loop charges asynchronously, so totals are only stable once it has caught up.
 func (h *harness) waitCapCharged(t *testing.T, vmID string, want int) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if h.capCharged(vmID) >= want {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("%d of %d refusals charged to %s", h.capCharged(vmID), want, vmID)
+	waitFor(t, fmt.Sprintf("%d refusals charged to %s", want, vmID), func() bool { return h.capCharged(vmID) >= want })
 }
 
 // TestCapRefusalsAreBoundedPerVM is #586's first defect: every refusal used to
@@ -636,11 +634,10 @@ func TestCapRefusalsAreBoundedPerVM(t *testing.T) {
 	// has been charged: the bound must hold as they land, too, not only at
 	// the first one the poll happens to see.
 	if peak == 0 {
-		deadline := time.Now().Add(3 * time.Second)
-		for h.capCharged("vm-1") < offered && time.Now().Before(deadline) {
+		waitFor(t, "every offered refusal charged", func() bool {
 			sample("catch-up")
-			time.Sleep(2 * time.Millisecond)
-		}
+			return h.capCharged("vm-1") >= offered
+		})
 		sample("catch-up")
 	}
 	if peak == 0 {
@@ -665,10 +662,7 @@ func TestCapRefusalPastTheBoundClosesWithoutDraining(t *testing.T) {
 		fmt.Fprintf(c, "CONNECT up.test:%d HTTP/1.1\r\nHost: up.test\r\n\r\n", up.port)
 		held = append(held, c)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for h.capRefusalsInFlight("vm-1") < maxCapRefusalsPerVM && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
+	waitFor(t, "the bound's refusals in flight", func() bool { return h.capRefusalsInFlight("vm-1") >= maxCapRefusalsPerVM })
 	if n := h.capRefusalsInFlight("vm-1"); n != maxCapRefusalsPerVM {
 		t.Fatalf("%d refusals in flight, want the bound %d held", n, maxCapRefusalsPerVM)
 	}
@@ -729,10 +723,7 @@ func TestCapEventsAreCoalescedPerVM(t *testing.T) {
 	// suppressed, so the count is not lost.
 	clk.advance(capEventEvery + time.Millisecond)
 	refuse(1)
-	deadline := time.Now().Add(3 * time.Second)
-	for countDecision(h.sink.events(), DecisionConnCap) < 2 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
+	waitFor(t, "a second conn_cap event", func() bool { return countDecision(h.sink.events(), DecisionConnCap) >= 2 })
 	evs := capEvents(h.sink.events())
 	if len(evs) != 2 {
 		t.Fatalf("%d conn_cap events after a new interval, want 2", len(evs))
@@ -773,20 +764,14 @@ func TestOneVMsRefusalFloodDoesNotSuppressAnotherVMsEvents(t *testing.T) {
 	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: up.test\r\n\r\n", hp)
 	defer c.Close()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		var quietSeen bool
+	waitFor(t, "vm-quiet's refusal recorded while vm-noisy flooded", func() bool {
 		for _, e := range capEvents(h.sink.events()) {
 			if e.VMID == "vm-quiet" {
-				quietSeen = true
+				return true
 			}
 		}
-		if quietSeen {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("vm-quiet's refusal was never recorded while vm-noisy flooded; events: %+v", capEvents(h.sink.events()))
+		return false
+	})
 }
 
 func countDecision(evs []Event, decision string) int {
@@ -840,7 +825,7 @@ func TestUnregisterAbortsInFlightTunnels(t *testing.T) {
 		t.Fatalf("client not closed: %v", err)
 	}
 	h.sink.waitEvent(t, DecisionAborted)
-	time.Sleep(50 * time.Millisecond)
+	waitNoneIn(t, "(*proxyConn).serve") // every event the conn would emit is out
 	for _, e := range h.sink.events() {
 		if e.Decision == DecisionTunnel {
 			t.Fatalf("aborted tunnel also logged as tunnel: %+v", h.sink.events())
@@ -1080,7 +1065,7 @@ func idleHarness(t *testing.T, allowList string, idle, respHeader time.Duration)
 // cap is applied to this map, so it is what "the slot came back" means.
 func (h *harness) connsInFlight(vmID string) int {
 	h.p.mu.Lock()
-	defer h.p.mu.Unlock()
+	defer h.p.mu.unlockQuiet()
 	b := h.p.vms[vmID]
 	if b == nil {
 		return 0
@@ -1090,14 +1075,7 @@ func (h *harness) connsInFlight(vmID string) int {
 
 func (h *harness) waitConnsInFlight(t *testing.T, vmID string, want int) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if h.connsInFlight(vmID) == want {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("%s has %d conns in flight, want %d", vmID, h.connsInFlight(vmID), want)
+	waitFor(t, fmt.Sprintf("%s to have %d conns in flight", vmID, want), func() bool { return h.connsInFlight(vmID) == want })
 }
 
 // TestIdleTunnelIsClosedAndItsSlotFreed is the defect itself: a tunnel where
@@ -1138,7 +1116,7 @@ func TestActiveTunnelSurvivesManyIdlePeriods(t *testing.T) {
 	// no gap long enough to expire it.
 	buf := make([]byte, 4)
 	for i := 0; i < 6; i++ {
-		time.Sleep(idle / 2)
+		time.Sleep(idle / 2) // timing: spaces activity under the real idle bound the test is about
 		if _, err := c.Write([]byte("ping")); err != nil {
 			t.Fatalf("write %d after %v: %v", i, time.Duration(i)*idle/2, err)
 		}
@@ -1166,7 +1144,7 @@ func TestOneWayTunnelDownloadSurvivesASilentGuest(t *testing.T) {
 	up := newTCPUpstream(t, func(c net.Conn) {
 		defer c.Close()
 		for i := 0; i < chunks; i++ {
-			time.Sleep(idle / 2)
+			time.Sleep(idle / 2) // timing: spaces activity under the real idle bound the test is about
 			if _, err := io.WriteString(c, "x"); err != nil {
 				return
 			}
@@ -1206,7 +1184,7 @@ func TestOneWayTunnelUploadSurvivesASilentUpstream(t *testing.T) {
 	connect(t, c, fmt.Sprintf("up.test:%d", up.port))
 
 	for i := 0; i < chunks; i++ {
-		time.Sleep(idle / 2)
+		time.Sleep(idle / 2) // timing: spaces activity under the real idle bound the test is about
 		if _, err := c.Write([]byte("x")); err != nil {
 			t.Fatalf("upload chunk %d after %v: %v", i, time.Duration(i)*idle/2, err)
 		}
@@ -1249,7 +1227,7 @@ func TestForwardSlowUploadSurvivesASilentUpstream(t *testing.T) {
 	}
 	// A byte every half-interval, 4x the bound in total.
 	for i := 0; i < chunks; i++ {
-		time.Sleep(idle / 2)
+		time.Sleep(idle / 2) // timing: spaces activity under the real idle bound the test is about
 		if _, err := c.Write([]byte("x")); err != nil {
 			t.Fatalf("upload chunk %d after %v: %v", i, time.Duration(i)*idle/2, err)
 		}
@@ -1383,7 +1361,7 @@ func TestForwardStalledGuestBodyExpiresWhileUpstreamTalks(t *testing.T) {
 		// 4x the bound in total, so a deadline wrongly refreshed by these reads
 		// would carry the whole exchange through.
 		for i := 0; i < chunks; i++ {
-			time.Sleep(idle / 2)
+			time.Sleep(idle / 2) // timing: spaces activity under the real idle bound the test is about
 			if _, err := io.WriteString(c, "x"); err != nil {
 				return
 			}
@@ -1480,21 +1458,38 @@ func TestNewProxyValidatesConfig(t *testing.T) {
 func TestUpstream101IsRefused(t *testing.T) {
 	// The upstream answers 101 although the proxy stripped Upgrade; the raw
 	// stream after it must never reach the guest.
+	// The upstream holds its end open until the guest has read all it will: the guest's
+	// read must end because the proxy closed it, not because the upstream went away.
+	read := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(read) }) }
 	up := newTCPUpstream(t, func(c net.Conn) {
 		defer c.Close()
 		http.ReadRequest(bufio.NewReader(c))
 		io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nRAWSTREAM")
-		time.Sleep(200 * time.Millisecond)
+		<-read
 	})
+	t.Cleanup(release) // a failing test still lets the upstream go
 	h := newHarness(t, fmt.Sprintf("up.test:%d", up.port), nil)
 	h.res.set("up.test", "127.0.0.1")
 	c := dial(t, h.register("vm-1", "run-a"))
 	io.WriteString(c, fmt.Sprintf("GET http://up.test:%d/ws HTTP/1.1\r\nHost: up.test\r\n"+
 		"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n", up.port))
-	all, _ := io.ReadAll(c)
-	if strings.Contains(string(all), "RAWSTREAM") || strings.Contains(string(all), " 101 ") {
-		t.Fatalf("101 stream relayed: %q", all)
+	// Read as it arrives: a relayed 101 fails on its first bytes, while the upstream still
+	// holds the stream open, not once a deadline ends the read.
+	var all []byte
+	buf := make([]byte, 4096)
+	for {
+		n, err := c.Read(buf)
+		all = append(all, buf[:n]...)
+		if strings.Contains(string(all), "RAWSTREAM") || strings.Contains(string(all), " 101 ") {
+			t.Fatalf("101 stream relayed: %q", all)
+		}
+		if err != nil {
+			break
+		}
 	}
+	release()
 	resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(string(all))), nil)
 	if err != nil {
 		t.Fatalf("%v: %q", err, all)
@@ -1585,7 +1580,7 @@ func TestCloseReturnsWhenAcceptKeepsFailing(t *testing.T) {
 	go func() { done <- h.p.Close() }()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("Close hung: serve spins on a non-ErrClosed accept error")
 	}
 }

@@ -247,7 +247,7 @@ jobs:
           set -u
           log="$RUNNER_TEMP/gates.log"
           rc=0
-          go test -race -v \
+          go test -race -v -timeout 4m \
             -run 'TestGate|TestTheGateInventoryMatchesTheCode|TestTheCIWorkflowsRunTheGates|TestTheSnapshotCredentialScannerFiresOnEveryPattern' \
             ./internal/vmpool/ > "$log" 2>&1 || rc=$?
           passed=$(grep -E '^--- PASS: ' "$log" | awk '{print $3}' | sort -u || true)
@@ -269,11 +269,13 @@ jobs:
           cat "$log"
           exit $rc
 
+      # Each go test here has a -timeout well inside the job's: a wait that only a defect leaves
+      # blocked fails by name just before it (internal/testwait), not as a cancelled job.
       - name: Run the guest agent's lease tests as root (cgroup v2, uid drop, seccomp)
         working-directory: remote-worker
         run: |
           set -o pipefail
-          sudo -E env "PATH=$PATH" GOCACHE="$RUNNER_TEMP/gocache-root" go test -race -v -run 'TestShim|TestSeccomp|TestLease|TestNormalise' ./internal/guestagent/ 2>&1 | tee "$RUNNER_TEMP/lease.log"
+          sudo -E env "PATH=$PATH" GOCACHE="$RUNNER_TEMP/gocache-root" go test -race -v -timeout 4m -run 'TestShim|TestSeccomp|TestLease|TestNormalise' ./internal/guestagent/ 2>&1 | tee "$RUNNER_TEMP/lease.log"
           grep -q '^--- PASS: TestShimDropsToTheExecUserWithNoPrivileges' "$RUNNER_TEMP/lease.log" || { echo '::error title=Lease root tests asserted nothing::'; exit 1; }
 
       # -race needs cgo, and under cgo glibc's setxid broadcast does the shim's
@@ -283,7 +285,7 @@ jobs:
         working-directory: remote-worker
         run: |
           set -o pipefail
-          sudo -E env "PATH=$PATH" CGO_ENABLED=0 GOCACHE="$RUNNER_TEMP/gocache-root-nocgo" go test -v -run 'TestShim' ./internal/guestagent/ 2>&1 | tee "$RUNNER_TEMP/shim-nocgo.log"
+          sudo -E env "PATH=$PATH" CGO_ENABLED=0 GOCACHE="$RUNNER_TEMP/gocache-root-nocgo" go test -v -timeout 2m -run 'TestShim' ./internal/guestagent/ 2>&1 | tee "$RUNNER_TEMP/shim-nocgo.log"
           grep -q '^--- PASS: TestShimDropsToTheExecUserWithNoPrivileges' "$RUNNER_TEMP/shim-nocgo.log" || { echo '::error title=Lease shim tests without cgo asserted nothing::'; exit 1; }
 
   proto:

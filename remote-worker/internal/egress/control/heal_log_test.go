@@ -4,13 +4,11 @@ package control
 
 import (
 	"bytes"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // syncBuffer is a bytes.Buffer safe to share between the log package and the test.
@@ -20,6 +18,7 @@ type syncBuffer struct {
 }
 
 func (s *syncBuffer) Write(p []byte) (int, error) {
+	defer notifyChanged()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.Write(p)
@@ -35,9 +34,7 @@ func (s *syncBuffer) String() string {
 // moca-egress` that is the usual case, and the line is the worker journal's only record that
 // live VMs were re-registered -- the nested-m8i live run found the journal silent.
 func TestHealLogsAFirstTryReconnect(t *testing.T) {
-	var buf syncBuffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	buf := captureLog(t)
 
 	dir := shortDir(t)
 	ctlPath := filepath.Join(dir, "c.sock")
@@ -58,15 +55,11 @@ func TestHealLogsAFirstTryReconnect(t *testing.T) {
 	h2 := newRecorder()
 	s1.Close()
 	startServer(t, ctlPath, []int{os.Getuid()}, h2)
-	recvWithin(t, h2.regs, 2500*time.Millisecond, "the automatic replay")
+	recvNamed(t, h2.regs, "the automatic replay")
 
-	deadline := time.Now().Add(2 * time.Second)
-	for !strings.Contains(buf.String(), "replayed 1 registrations") {
-		if time.Now().After(deadline) {
-			t.Fatalf("no reconnect line after a first-try heal; log was:\n%s", buf.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, "a reconnect line after a first-try heal", func() bool {
+		return strings.Contains(buf.String(), "replayed 1 registrations")
+	})
 	if !strings.Contains(buf.String(), "after 0 failed attempts") {
 		t.Errorf("expected a first-try heal (0 failed attempts); log was:\n%s", buf.String())
 	}

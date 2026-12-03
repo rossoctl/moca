@@ -9,7 +9,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // proxyLike models moca-egress's Handler where it matters here: a second Register for a VM it
@@ -93,7 +94,7 @@ func TestReRegisterRacingADroppedConnectionEndsBound(t *testing.T) {
 	_ = old.Close()
 	select {
 	case <-p.inUnreg:
-	case <-time.After(2 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("dropConn never reached Unregister")
 	}
 
@@ -103,19 +104,23 @@ func TestReRegisterRacingADroppedConnectionEndsBound(t *testing.T) {
 	go func() { regDone <- fresh.Register(ctx(t), "vm-1", "run-a", nil, f) }()
 
 	// Before the fix the re-Register raced past the parked Unregister: the handler still held
-	// vm-1, so it was refused. With the fix it waits for the drop to finish.
-	select {
-	case err := <-regDone:
-		t.Fatalf("re-Register completed while the stale Unregister was still in progress (err=%v)", err)
-	case <-time.After(200 * time.Millisecond):
-	}
+	// vm-1, so it was refused. With the fix it waits for the drop to finish: the server's
+	// register waits for the lock the drop holds.
+	pollUntil(t, "the re-Register to block behind the drop", func() bool {
+		select {
+		case err := <-regDone:
+			t.Fatalf("re-Register completed while the stale Unregister was still in progress (err=%v)", err)
+		default:
+		}
+		return lockingIn("(*Server).register") > 0
+	})
 	open()
 	select {
 	case err := <-regDone:
 		if err != nil {
 			t.Fatalf("re-Register after the drop: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("re-Register never completed after the drop finished")
 	}
 	if !p.isBound("vm-1") {
@@ -154,15 +159,17 @@ func TestRegisterFromASecondConnectionSupersedes(t *testing.T) {
 		if vm != "vm-1" {
 			t.Fatalf("superseded %q", vm)
 		}
-	case <-time.After(2 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("the stale binding was never unregistered")
 	}
 	if !p.isBound("vm-1") {
 		t.Fatal("vm-1 not bound after supersede")
 	}
-	// a's later disconnect must not unbind what b now owns.
+	// a's later disconnect must not unbind what b now owns: once the server is done with a's
+	// connection, it has done all it will for that disconnect.
+	conns := goroutinesIn("(*Server).serveConn")
 	_ = a.Close()
-	time.Sleep(200 * time.Millisecond)
+	pollUntil(t, "the server to finish a's connection", func() bool { return goroutinesIn("(*Server).serveConn") < conns })
 	if !p.isBound("vm-1") {
 		t.Fatal("the superseded connection's disconnect unbound the new owner's VM")
 	}

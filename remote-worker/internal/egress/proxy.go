@@ -98,7 +98,7 @@ type Proxy struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu        sync.Mutex
+	mu        notifyMutex // a test waits on what it guards
 	closed    bool
 	vms       map[string]*vmBinding
 	sessions  map[string]*sessionCount

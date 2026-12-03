@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/rossoctl/moca/remote-worker/egress/conformance"
 	"github.com/rossoctl/moca/remote-worker/internal/egress"
 	"github.com/rossoctl/moca/remote-worker/internal/egress/control"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // inProcessTarget runs moca-egress in this test process: a Proxy and a
@@ -93,9 +93,7 @@ func TestConformance(t *testing.T) {
 		t.Run(tg.name, func(t *testing.T) {
 			for _, c := range conformance.Cases() {
 				t.Run(c.Name, func(t *testing.T) {
-					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-					defer cancel()
-					if err := c.Run(ctx, tg.t); err != nil {
+					if err := c.Run(testwait.Context(t), tg.t); err != nil {
 						t.Fatal(err)
 					}
 				})
