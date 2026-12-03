@@ -65,3 +65,8 @@ spec:
             - name: SH_SANDBOX_MAX_TOTAL
               valueFrom:
                 configMapKeyRef: { name: sbx-settings, key: SH_SANDBOX_MAX_TOTAL, optional: true }
+            # setup.sh writes it only when SBX_MAX_CONCURRENT_CREATES is set (#1094).
+            - name: SH_SANDBOX_MAX_CONCURRENT_CREATES
+              valueFrom:
+                configMapKeyRef:
+                  { name: sbx-settings, key: SH_SANDBOX_MAX_CONCURRENT_CREATES, optional: true }

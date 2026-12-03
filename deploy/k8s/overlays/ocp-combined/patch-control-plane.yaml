@@ -49,6 +49,11 @@ spec:
                 { configMapKeyRef: { name: sbx-settings, key: SH_SANDBOX_MAX_PER_SUBJECT } }
             - name: SH_SANDBOX_MAX_TOTAL
               valueFrom: { configMapKeyRef: { name: sbx-settings, key: SH_SANDBOX_MAX_TOTAL } }
+            # Optional: setup.sh writes it only when SBX_MAX_CONCURRENT_CREATES is set (#1094).
+            - name: SH_SANDBOX_MAX_CONCURRENT_CREATES
+              valueFrom:
+                configMapKeyRef:
+                  { name: sbx-settings, key: SH_SANDBOX_MAX_CONCURRENT_CREATES, optional: true }
           volumeMounts:
             - { name: credential-store, mountPath: /var/lib/moca/credentials }
       volumes:
