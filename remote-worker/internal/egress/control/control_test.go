@@ -7,10 +7,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -20,6 +22,7 @@ import (
 
 	egressv1 "github.com/rossoctl/moca/gen/go/egress/v1"
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -47,6 +50,7 @@ func (r *recorder) Register(vmID, sid string, grant []byte, ln net.Listener) err
 	r.mu.Lock()
 	r.listeners[vmID] = ln
 	r.mu.Unlock()
+	notifyChanged()
 	r.regs <- regCall{vmID, sid, grant, ln}
 	return nil
 }
@@ -56,6 +60,7 @@ func (r *recorder) Unregister(vmID string) error {
 	ln := r.listeners[vmID]
 	delete(r.listeners, vmID)
 	r.mu.Unlock()
+	notifyChanged()
 	if ln != nil && r.closeOnUnregister {
 		_ = ln.Close()
 	}
@@ -98,20 +103,12 @@ func vmListener(t *testing.T, dir, name string) (string, *net.UnixListener, *os.
 
 func ctx(t *testing.T) context.Context {
 	t.Helper()
-	c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	t.Cleanup(cancel)
-	return c
+	return testwait.Context(t)
 }
 
 func recv[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for handler call")
-		panic("unreachable")
-	}
+	return recvNamed(t, ch, "handler call")
 }
 
 func TestRegisterPassesAWorkingListener(t *testing.T) {
@@ -309,16 +306,32 @@ func acceptOne(t *testing.T, ln net.Listener) {
 	r.conn.Close()
 }
 
-// recvWithin is recv with an explicit bound.
-func recvWithin[T any](t *testing.T, ch <-chan T, d time.Duration, what string) T {
+// recvNamed is recv naming what it waits for.
+func recvNamed[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(d):
-		t.Fatalf("timed out after %s waiting for %s", d, what)
+	case <-testwait.BeforeTimeout(t):
+		t.Fatalf("timed out waiting for %s", what)
 		panic("unreachable")
 	}
+}
+
+// captureLog sends the log package's output to a buffer a test can wait on.
+func captureLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return buf
+}
+
+// waitHealFailed waits for the heal loop's first failed redial, which it logs.
+func waitHealFailed(t *testing.T, buf *syncBuffer, ctlPath string) {
+	t.Helper()
+	line := "reconnect to " + ctlPath + " failed"
+	waitFor(t, "a failed redial", func() bool { return strings.Contains(buf.String(), line) })
 }
 
 // A restart (systemctl restart moca-egress) is healed by the client on its own: vmpool may be
@@ -326,6 +339,7 @@ func recvWithin[T any](t *testing.T, ch <-chan T, d time.Duration, what string) 
 func TestClientReplaysWithoutFurtherCallsAfterServerRestart(t *testing.T) {
 	dir := shortDir(t)
 	ctlPath := filepath.Join(dir, "c.sock")
+	logs := captureLog(t)
 	h1 := newRecorder()
 	h1.closeOnUnregister = true // proves the client's dup keeps the socket alive
 	s1 := startServer(t, ctlPath, []int{os.Getuid()}, h1)
@@ -333,12 +347,12 @@ func TestClientReplaysWithoutFurtherCallsAfterServerRestart(t *testing.T) {
 	defer c.Close()
 	restartWithGap(t, dir, ctlPath, c, s1, h1)
 
-	// The new server comes up only after the client has already failed a few redials.
-	time.Sleep(300 * time.Millisecond)
+	// The new server comes up only after the client has already failed a redial.
+	waitHealFailed(t, logs, ctlPath)
 	h2 := newRecorder()
 	startServer(t, ctlPath, []int{os.Getuid()}, h2)
 	// No client call from here on.
-	call := recvWithin(t, h2.regs, 2500*time.Millisecond, "the automatic replay")
+	call := recvNamed(t, h2.regs, "the automatic replay")
 	if call.vmID != "vm-1" || call.sid != "run-a" {
 		t.Fatalf("replayed %q %q", call.vmID, call.sid)
 	}
@@ -366,18 +380,25 @@ func TestClientReplaysRegistrationsAfterServerRestart(t *testing.T) {
 	if call.vmID != "vm-1" || call.sid != "run-a" {
 		t.Fatalf("replayed %q %q", call.vmID, call.sid)
 	}
+	// A replay completes before its connect returns, so once the call is back and no heal loop
+	// is left running, every replay there will be is in regs.
+	waitFor(t, "the heal loop to stop", func() bool {
+		c.mu.Lock()
+		defer c.mu.unlockQuiet()
+		return !c.healing
+	})
 	select {
 	case v := <-h2.regs:
 		t.Fatalf("vm-1 replayed twice (second: %q)", v.vmID)
-	case <-time.After(300 * time.Millisecond):
+	default:
 	}
 	acceptOne(t, call.ln)
 }
 
 // I1: a call whose ctx is already done when it is made is refused before it touches the shared
 // connection, so it costs the other VMs on the host nothing -- vm-1 is never unbound at all.
-// (Cancellation DURING a call, which does drop the connection and relies on the heal loop, is
-// TestCallTimingOutMidFlightHealsTheConnection.)
+// (Cancellation DURING a call, which keeps the connection, is
+// TestCallTimingOutMidFlightKeepsTheConnection.)
 func TestAlreadyCancelledCallNeverTouchesTheConnection(t *testing.T) {
 	dir := shortDir(t)
 	ctlPath := filepath.Join(dir, "c.sock")
@@ -391,6 +412,9 @@ func TestAlreadyCancelledCallNeverTouchesTheConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	recv(t, h.regs)
+	c.mu.Lock()
+	before := c.conn
+	c.mu.Unlock()
 
 	_, _, f2 := vmListener(t, dir, "vm2.sock")
 	cancelled, cancel := context.WithCancel(context.Background())
@@ -399,13 +423,25 @@ func TestAlreadyCancelledCallNeverTouchesTheConnection(t *testing.T) {
 		t.Fatalf("Register with a cancelled ctx = %v, want context.Canceled", err)
 	}
 
-	// Nothing at all reaches the server: no unbind of vm-1, no bind of vm-2.
-	select {
-	case vm := <-h.unregs:
+	// Nothing at all reaches the server: no unbind of vm-1, no bind of vm-2. The connection is
+	// the one before (a drop would unbind vm-1), and the server takes its frames in order, so
+	// a call after it is a barrier: what the cancelled call sent would come first.
+	if err := c.Unregister(ctx(t), "vm-other"); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	same := c.conn == before
+	c.mu.Unlock()
+	if !same {
+		t.Fatal("a call cancelled before it was made dropped the connection")
+	}
+	if vm := recv(t, h.unregs); vm != "vm-other" {
 		t.Fatalf("a call cancelled before it was made unbound %q", vm)
+	}
+	select {
 	case r := <-h.regs:
 		t.Fatalf("a call cancelled before it was made bound %q", r.vmID)
-	case <-time.After(500 * time.Millisecond):
+	default:
 	}
 	h.mu.Lock()
 	ln := h.listeners["vm-1"]
@@ -443,17 +479,14 @@ func TestCallTimingOutMidFlightKeepsTheConnection(t *testing.T) {
 	c.mu.Unlock()
 
 	_, _, f2 := vmListener(t, dir, "vm2.sock")
+	// timing: the deadline the call gives up on; the gated handler holds the reply past it
 	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	wantAbandoned(t, c.Register(short, "vm-2", "s", nil, f2))
 
 	// vm-1 is not collateral damage. This is the whole issue: the drop this replaces unbound
-	// it, and an unbind is what aborts a VM's live connections in the real proxy.
-	select {
-	case vm := <-h.unregs:
-		t.Fatalf("an abandoned call unbound %q", vm)
-	case <-time.After(500 * time.Millisecond):
-	}
+	// it, and an unbind is what aborts a VM's live connections in the real proxy. The
+	// follow-up call below is the barrier that shows none came.
 	c.mu.Lock()
 	same, healing := c.conn == before, c.healing
 	c.mu.Unlock()
@@ -480,6 +513,13 @@ func TestCallTimingOutMidFlightKeepsTheConnection(t *testing.T) {
 	if !same {
 		t.Fatal("the follow-up call redialled")
 	}
+	// The reaper may unbind vm-2 first: the abandoned Register left it an orphan. vm-1 must
+	// not come before the barrier.
+	for vm := recv(t, h.unregs); vm != "vm-other"; vm = recv(t, h.unregs) {
+		if vm != "vm-2" {
+			t.Fatalf("an abandoned call unbound %q", vm)
+		}
+	}
 	// vm-1's listener still serves, so it was never closed -- and with closeOnUnregister set,
 	// closing it is exactly what an unbind would have done.
 	vmConn, err := net.Dial("unix", vm1Path)
@@ -504,6 +544,7 @@ func TestAnOwedReplyIsNotDeliveredToTheNextCall(t *testing.T) {
 	defer c.Close()
 
 	_, _, f1 := vmListener(t, dir, "vm-doomed.sock")
+	// timing: the deadline the call gives up on; the gated handler holds the reply past it
 	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	wantAbandoned(t, c.Register(short, "vm-doomed", "s", nil, f1))
@@ -541,6 +582,7 @@ func TestAnAbandonedRegisterIsReapedFromTheServer(t *testing.T) {
 	recv(t, h.regs)
 
 	_, _, f2 := vmListener(t, dir, "vm2.sock")
+	// timing: the deadline the call gives up on; the gated handler holds the reply past it
 	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	wantAbandoned(t, c.Register(short, "vm-2", "s", nil, f2))
@@ -550,22 +592,61 @@ func TestAnAbandonedRegisterIsReapedFromTheServer(t *testing.T) {
 
 	// Judge by the handler's binding table, not by replaying regs/unregs: those are two
 	// channels, so a select can take them out of order (see recorder.held).
-	deadline := time.Now().Add(3 * time.Second)
-	var held []string
-	for {
-		held = h.held()
-		if len(held) == 1 && held[0] == "vm-1" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the server holds %v, want exactly [vm-1]: vm-2 was never reaped", held)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	// And the reaper stops there rather than going on to unbind vm-1 as well.
-	time.Sleep(300 * time.Millisecond)
-	if held = h.held(); len(held) != 1 || held[0] != "vm-1" {
+	waitFor(t, "the server to hold exactly [vm-1]: vm-2 reaped", func() bool {
+		held := h.held()
+		return len(held) == 1 && held[0] == "vm-1"
+	})
+	// And the reaper stops there rather than going on to unbind vm-1 as well: once it has
+	// stopped, nothing else unbinds.
+	waitFor(t, "the reaper to stop", func() bool {
+		c.mu.Lock()
+		defer c.mu.unlockQuiet()
+		return !c.reaping
+	})
+	if held := h.held(); len(held) != 1 || held[0] != "vm-1" {
 		t.Fatalf("after settling the server holds %v, want exactly [vm-1]", held)
+	}
+}
+
+// Close ends a reaper whose Unregister the server has not answered: the attempt is abandoned
+// rather than waited out, so Close does not hang on a slow server, and the reaper stops.
+func TestCloseAbandonsAReaperMidAttempt(t *testing.T) {
+	dir := shortDir(t)
+	ctlPath := filepath.Join(dir, "c.sock")
+	h := newGatedRecorder(t)
+	h.gateReg("vm-2")
+	h.gateUnreg("vm-2")
+	// Only Close can end the reaper's attempt: one the attempt's own bound ended would pass
+	// unseen, just slower.
+	prev := healAttemptTimeout
+	healAttemptTimeout = time.Hour
+	t.Cleanup(func() { healAttemptTimeout = prev })
+	startServer(t, ctlPath, []int{os.Getuid()}, h)
+	// Before the server's Close, which waits for the parked handler: a defer runs before
+	// every cleanup.
+	defer h.releaseUnreg()
+	c := NewClient(ctlPath)
+	t.Cleanup(func() { _ = c.Close() }) // on a failure too: before healAttemptTimeout is restored
+
+	_, _, f := vmListener(t, dir, "vm2.sock")
+	// timing: the deadline the call gives up on; the gated handler holds the reply past it
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	wantAbandoned(t, c.Register(short, "vm-2", "s", nil, f))
+	h.release()
+	recv(t, h.regs) // bound server-side: an orphan for the reaper
+	pollUntil(t, "the reaper's Unregister to park in the handler", func() bool {
+		return parkedIn("(*gatedRecorder).Unregister") > 0
+	})
+
+	done := make(chan struct{})
+	go func() { _ = c.Close(); close(done) }()
+	recvNamed(t, done, "Close to end the reaper's attempt")
+	c.mu.Lock()
+	reaping := c.reaping
+	c.mu.Unlock()
+	if reaping {
+		t.Fatal("reaper still marked running after Close")
 	}
 }
 
@@ -660,24 +741,19 @@ func wantAbandoned(t *testing.T, err error) {
 	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("call = %v, want it to wrap a deadline error for callers that test for one", err)
 	}
+	if !strings.Contains(err.Error(), "abandoned with its reply pending") {
+		t.Fatalf("call = %q, want its message to say it was abandoned", err)
+	}
 }
 
 // waitOwedDrained waits until the reader has discarded every owed reply.
 func waitOwedDrained(t *testing.T, cc *clientConn) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
+	waitFor(t, "the reader to discard the abandoned call's reply", func() bool {
 		cc.mu.Lock()
-		owed := cc.owed
-		cc.mu.Unlock()
-		if owed == 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("owed is still %d: the reader never discarded the abandoned call's reply", owed)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		defer cc.mu.unlockQuiet()
+		return cc.owed == 0
+	})
 }
 
 // gatedRecorder parks Register for the named VMs until the test releases it, which holds a
@@ -691,6 +767,10 @@ type gatedRecorder struct {
 	gated map[string]bool
 	gate  chan struct{}
 	once  sync.Once
+
+	unregGated map[string]bool // Unregister parks for these until unregGate closes
+	unregGate  chan struct{}
+	unregOnce  sync.Once
 }
 
 // newGatedRecorder releases the gate on cleanup whether or not the test got that far: a
@@ -700,9 +780,30 @@ func newGatedRecorder(t *testing.T) *gatedRecorder {
 	t.Helper()
 	g := &gatedRecorder{
 		recorder: newRecorder(), gated: map[string]bool{}, gate: make(chan struct{}),
+		unregGated: map[string]bool{}, unregGate: make(chan struct{}),
 	}
 	t.Cleanup(g.release)
 	return g
+}
+
+// gateUnreg parks Unregister for vmID. The test must releaseUnreg before the server's Close,
+// which waits for the parked handler: a cleanup registered here would run after it.
+func (g *gatedRecorder) gateUnreg(vmID string) {
+	g.gmu.Lock()
+	defer g.gmu.Unlock()
+	g.unregGated[vmID] = true
+}
+
+func (g *gatedRecorder) releaseUnreg() { g.unregOnce.Do(func() { close(g.unregGate) }) }
+
+func (g *gatedRecorder) Unregister(vmID string) error {
+	g.gmu.Lock()
+	gated := g.unregGated[vmID]
+	g.gmu.Unlock()
+	if gated {
+		<-g.unregGate
+	}
+	return g.recorder.Unregister(vmID)
 }
 
 func (g *gatedRecorder) gateReg(vmID string) {
@@ -729,7 +830,7 @@ func (g *gatedRecorder) Register(vmID, sid string, grant []byte, ln net.Listener
 // held is the set of VMs the handler currently has bound, sorted.
 func (r *recorder) held() []string {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.Unlock() // not a notifyMutex: reading it wakes no wait
 	out := make([]string, 0, len(r.listeners))
 	for vm := range r.listeners {
 		out = append(out, vm)
@@ -738,10 +839,58 @@ func (r *recorder) held() []string {
 	return out
 }
 
+// A replay that fails on the transport is not a verdict: the call fails as a transport fault,
+// not a refusal, and the VM stays live for the next heal rather than being evicted.
+func TestAReplayCutOffByTheServerKeepsTheVM(t *testing.T) {
+	dir := shortDir(t)
+	ctlPath := filepath.Join(dir, "c.sock")
+	h := newRecorder()
+	s := startServer(t, ctlPath, []int{os.Getuid()}, h)
+	c := NewClient(ctlPath)
+	defer c.Close()
+	_, _, f := vmListener(t, dir, "vm.sock")
+	if err := c.Register(ctx(t), "vm-1", "s", nil, f); err != nil {
+		t.Fatal(err)
+	}
+	recv(t, h.regs)
+	s.Close()
+	recv(t, h.unregs)
+
+	// In the server's place, one that hangs up on every connection.
+	_ = os.Remove(ctlPath)
+	ln, err := net.Listen("unix", ctlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			cn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = cn.Close()
+		}
+	}()
+
+	err = c.Unregister(ctx(t), "vm-other")
+	var re *RefusalError
+	if err == nil || errors.As(err, &re) {
+		t.Fatalf("Unregister against a server that hangs up = %v, want a transport fault", err)
+	}
+	c.mu.Lock()
+	_, live := c.live["vm-1"]
+	c.mu.Unlock()
+	if !live {
+		t.Fatal("vm-1 was evicted: a cut-off replay was taken as a refusal")
+	}
+}
+
 // Close stops a heal loop that is retrying against a server that never comes back.
 func TestCloseStopsTheHealLoop(t *testing.T) {
 	dir := shortDir(t)
 	ctlPath := filepath.Join(dir, "c.sock")
+	logs := captureLog(t)
 	h := newRecorder()
 	s := startServer(t, ctlPath, []int{os.Getuid()}, h)
 	c := NewClient(ctlPath)
@@ -752,10 +901,10 @@ func TestCloseStopsTheHealLoop(t *testing.T) {
 	recv(t, h.regs)
 	s.Close()
 	recv(t, h.unregs)
-	time.Sleep(250 * time.Millisecond) // let the loop make an attempt or two
+	waitHealFailed(t, logs, ctlPath) // the loop is retrying
 	done := make(chan struct{})
 	go func() { _ = c.Close(); close(done) }()
-	recvWithin(t, done, 3*time.Second, "Close to stop the heal loop")
+	recvNamed(t, done, "Close to stop the heal loop")
 	c.mu.Lock()
 	healing := c.healing
 	c.mu.Unlock()
@@ -901,16 +1050,12 @@ func TestClientClosesItsDupAfterUnregister(t *testing.T) {
 // the file may remain, but connecting must be refused.
 func assertSocketGone(t *testing.T, path string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	pollUntil(t, "the listening socket to go: an fd leaked", func() bool {
 		conn, err := net.Dial("unix", path)
 		if err != nil {
-			return
+			return true
 		}
 		conn.Close()
-		if time.Now().After(deadline) {
-			t.Fatal("listening socket still alive: an fd leaked")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return false
+	})
 }

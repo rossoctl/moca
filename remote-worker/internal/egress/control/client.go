@@ -27,10 +27,12 @@ const defaultTimeout = 10 * time.Second
 // and replays on its own, starting at healMin and doubling up to healMax. Each attempt is
 // bounded by healAttemptTimeout.
 const (
-	healMin            = 100 * time.Millisecond
-	healMax            = 2 * time.Second
-	healAttemptTimeout = 2 * time.Second
+	healMin = 100 * time.Millisecond
+	healMax = 2 * time.Second
 )
+
+// healAttemptTimeout is a var so a test can take it out of the way.
+var healAttemptTimeout = 2 * time.Second
 
 var errClientClosed = errors.New("egress control: client closed")
 
@@ -51,7 +53,7 @@ type Client struct {
 	stopHeal context.CancelFunc
 	wg       sync.WaitGroup // heal loop and per-connection readers
 
-	mu      sync.Mutex
+	mu      notifyMutex // a test waits on what it guards
 	closed  bool
 	healing bool
 	conn    *clientConn
@@ -85,8 +87,8 @@ type clientConn struct {
 	// mu guards owed and every hand-off to replies. It is the conn's own lock, not
 	// Client.mu, because a call blocks on replies while holding Client.mu: a reader that
 	// needed Client.mu to deliver would deadlock against the call it is delivering to.
-	mu   sync.Mutex
-	owed int // replies whose caller gave up; the reader discards exactly this many
+	mu   notifyMutex // a test waits on what it guards
+	owed int         // replies whose caller gave up; the reader discards exactly this many
 }
 
 // NewClient returns a Client for the control socket at path. It does not dial.

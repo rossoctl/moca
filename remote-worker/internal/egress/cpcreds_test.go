@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 type cpFake struct {
@@ -61,7 +63,7 @@ func (c *clock) add(d time.Duration) {
 func (f *cpFake) client(t *testing.T, clk *clock) *CPCredentials {
 	pool := x509.NewCertPool()
 	pool.AddCert(f.srv.Certificate())
-	o := CPCredentialsOptions{URL: f.srv.URL, Token: "tok", RootCAs: pool, Timeout: 2 * time.Second, NoneTTL: time.Minute}
+	o := CPCredentialsOptions{URL: f.srv.URL, Token: "tok", RootCAs: pool, Timeout: time.Hour, NoneTTL: time.Minute}
 	if clk != nil {
 		o.Now = clk.now
 	}
@@ -221,11 +223,18 @@ func TestLookupOtherStatusesAreErrorsNotCached(t *testing.T) {
 }
 
 func TestLookupErrorNotCachedAndWaitersRetry(t *testing.T) {
-	release := make(chan struct{})
+	release, entered := make(chan struct{}), make(chan struct{}, 1)
 	f := newCPFake(t, func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
 		<-release
 		w.WriteHeader(500)
 	})
+	var once sync.Once
+	rel := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(rel) // before the server's Close, which waits for the held handler
 	c := f.client(t, nil)
 	var wg sync.WaitGroup
 	var errs atomic.Int64
@@ -238,11 +247,16 @@ func TestLookupErrorNotCachedAndWaitersRetry(t *testing.T) {
 			}
 		}()
 	}
-	for f.calls.Load() < 1 {
-		time.Sleep(time.Millisecond)
+	select { // the flight's fetch, held
+	case <-entered:
+	case <-testwait.BeforeTimeout(t):
+		t.Fatal("no fetch reached the control plane")
 	}
-	time.Sleep(100 * time.Millisecond) // let the other 49 queue behind the flight
-	close(release)
+	waitParked(t, "(*CPCredentials).Lookup", 50) // all 50 wait on it
+	if n := f.calls.Load(); n != 1 {
+		t.Fatalf("%d fetches for one key in flight, want 1", n)
+	}
+	rel()
 	wg.Wait()
 	if errs.Load() != 50 || f.calls.Load() != 1 {
 		t.Fatalf("errs = %d, calls = %d", errs.Load(), f.calls.Load())
@@ -257,23 +271,23 @@ func TestLookupErrorNotCachedAndWaitersRetry(t *testing.T) {
 }
 
 func TestLookupTimeout(t *testing.T) {
-	f := newCPFake(t, func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-time.After(2 * time.Second):
-		case <-r.Context().Done():
-		}
-	})
+	// Answers only once the client gives up: only the Timeout ends the lookup.
+	f := newCPFake(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	pool := x509.NewCertPool()
 	pool.AddCert(f.srv.Certificate())
-	c, err := NewCPCredentials(CPCredentialsOptions{URL: f.srv.URL, Token: "t", RootCAs: pool, Timeout: 100 * time.Millisecond})
+	c, err := NewCPCredentials(CPCredentialsOptions{URL: f.srv.URL, Token: "t", RootCAs: pool,
+		Timeout: 100 * time.Millisecond}) // timing: the real bound under test
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	if _, err := c.Lookup(context.Background(), cl1, "x.example"); err == nil {
-		t.Fatal("want error")
-	}
-	if time.Since(start) > time.Second {
+	errc := make(chan error, 1)
+	go func() { _, err := c.Lookup(context.Background(), cl1, "x.example"); errc <- err }()
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("want error")
+		}
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("did not time out")
 	}
 }

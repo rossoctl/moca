@@ -12,6 +12,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // abortedConn returns a proxyConn in the state abort leaves it in between its
@@ -58,7 +60,7 @@ func TestRefuseWritesNothingOnAnAbortedConn(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("refuse blocked on an aborted conn")
 	}
 	if evs := sink.events(); len(evs) != 0 {
@@ -86,7 +88,7 @@ func TestInterceptRefuseWritesNothingOnAnAbortedConn(t *testing.T) {
 		if ok {
 			t.Fatal("icConn.refuse reported true, want false")
 		}
-	case <-time.After(time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("icConn.refuse blocked on an aborted conn")
 	}
 	if evs := sink.events(); len(evs) != 0 {
@@ -135,7 +137,8 @@ func TestInterceptRefuseWriteBoundedByDrainTimeout(t *testing.T) {
 	defer cancel()
 	sink := &recSink{}
 	pc := &proxyConn{p: &Proxy{cfg: Config{Audit: sink}}, c: &boundConn{Conn: server}, ctx: ctx, cancel: cancel}
-	k := &idleClock{read: []net.Conn{server}, write: []net.Conn{server}, idle: time.Minute}
+	// An idle bound no test outlives: a refusal that ends at all ended by the drain deadline.
+	k := &idleClock{read: []net.Conn{server}, write: []net.Conn{server}, idle: time.Hour}
 	gtls := tls.Server(idleConn{Conn: server, k: k}, &tls.Config{
 		Certificates: []tls.Certificate{*leaf}, MinVersion: tls.VersionTLS12,
 		SessionTicketsDisabled: true, // a ticket write would block the handshake on the unread pipe
@@ -153,16 +156,15 @@ func TestInterceptRefuseWriteBoundedByDrainTimeout(t *testing.T) {
 	// The guest now reads nothing, so the refusal's write can only end by a deadline.
 	c := &icConn{pc: pc, t: target{host: "up.example"}, k: k, gtls: gtls}
 	done := make(chan struct{})
-	start := time.Now()
 	go func() {
 		c.refuse(Event{Status: http.StatusBadGateway, Decision: DecisionUpstreamUnreachable}, Event{})
 		close(done)
 	}()
-	// drainTimeout for the write, drainTimeout for the drain, and slack for a loaded machine.
+	// drainTimeout for the write, drainTimeout for the drain, and slack for a loaded machine:
+	// the bound the test names, so it is the assertion.
 	select {
 	case <-done:
-	case <-time.After(4*drainTimeout + time.Second):
-		t.Fatalf("refuse still blocked after %v: the idle refresh overrode the drain deadline",
-			time.Since(start).Round(time.Millisecond))
+	case <-time.After(4*drainTimeout + time.Second): // timing: the drain deadline is the property
+		t.Fatal("refuse still blocked past the drain deadline: the idle refresh overrode it")
 	}
 }

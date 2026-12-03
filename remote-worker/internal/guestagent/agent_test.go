@@ -587,6 +587,58 @@ func TestAgentBoundsDrainAcrossMultipleReadCycles(t *testing.T) {
 	}
 }
 
+// A drain forwards a long line as it reads it, rather than holding the whole line until it or
+// the command ends: the cap applies to what is forwarded, so a buffered line would cost its
+// full size in guest memory. A pipe Write returns only once the drain has read it, so when
+// the second half's Write returns the first half has been forwarded, unless the drain is
+// buffering the line.
+func TestDrainForwardsALongLineAsItReadsIt(t *testing.T) {
+	const nonce = "N0NCE-drain-incremental"
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close() })
+	var mu sync.Mutex
+	forwarded := 0
+	done := make(chan error, 1)
+	go func() {
+		_, err := drainUntilNonce(bufio.NewReader(pr), nonce, func(b []byte) {
+			mu.Lock()
+			forwarded += len(b)
+			mu.Unlock()
+		}, true)
+		done <- err
+	}()
+
+	half := bytes.Repeat([]byte("a"), 2*MaxFrame) // no newline, no nonce: one line still open
+	for range 2 {
+		if _, err := pw.Write(half); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	n := forwarded
+	mu.Unlock()
+	if n < len(half)-len(nonce) {
+		t.Fatalf("forwarded %d bytes of an open %d-byte line, want at least %d: the drain buffers the line", n, 2*len(half), len(half)-len(nonce))
+	}
+
+	if _, err := pw.Write([]byte(nonce + " 0\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("drainUntilNonce: %v", err)
+		}
+	case <-testwait.BeforeTimeout(t):
+		t.Fatal("drainUntilNonce did not return after the sentinel")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if forwarded != 2*len(half) {
+		t.Fatalf("forwarded %d bytes, want the whole %d-byte line", forwarded, 2*len(half))
+	}
+}
+
 // TestAgentReportsATimeoutRatherThanHanging above only checks the FIRST command's
 // error. Nothing drives a second command afterwards, so neither killShell actually
 // running nor ServeConn's dead-check actually gating dispatch is pinned by it —

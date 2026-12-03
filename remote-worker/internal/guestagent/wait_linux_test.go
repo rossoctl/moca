@@ -6,18 +6,23 @@ import (
 	"errors"
 	"runtime"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
-// pollUntil re-checks cond, yielding between checks, until it holds: for an OS change with
-// no event a test can wait on (a /proc entry, a cgroup emptying, the reaper, the agent's own
-// log). It fails naming what did not happen just before the package timeout.
-func pollUntil(t *testing.T, what string, cond func() bool) {
+// pollUntil re-checks cond until it holds: for an OS change with no event a test can wait on
+// (a /proc entry, a cgroup emptying, the reaper, the agent's own log). It fails naming what
+// did not happen just before the package timeout, with what last describes, if given, as
+// last seen.
+func pollUntil(t *testing.T, what string, cond func() bool, last ...func() string) {
 	t.Helper()
 	if !pollFor(t, cond) {
+		if len(last) > 0 {
+			t.Fatalf("%s did not happen; last seen: %s", what, last[0]())
+		}
 		t.Fatalf("%s did not happen", what)
 	}
 }
@@ -27,13 +32,17 @@ func pollUntil(t *testing.T, what string, cond func() bool) {
 func pollFor(t *testing.T, cond func() bool) bool {
 	t.Helper()
 	giveUp := testwait.BeforeTimeout(t)
-	for !cond() {
+	for i := 0; !cond(); i++ {
 		select {
 		case <-giveUp:
 			return false
 		default:
 		}
-		runtime.Gosched() // timing: an OS change with no event to wait on; yields, with no duration
+		if i < 100 {
+			runtime.Gosched() // timing: an OS change with no event to wait on; yields first
+		} else {
+			time.Sleep(time.Millisecond) // timing: then paces the checks, some of which cost a request
+		}
 	}
 	return true
 }

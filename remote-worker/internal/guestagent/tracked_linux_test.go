@@ -98,7 +98,7 @@ func waitProcExit(t *testing.T, a *Agent, id string) TrackedProcess {
 			t.Fatalf("process %s is not in process_list", id)
 		}
 		return p.State != TrackedRunning
-	})
+	}, func() string { return fmt.Sprintf("%+v", p) })
 	return p
 }
 
@@ -120,7 +120,7 @@ func waitLog(t *testing.T, a *Agent, id, want string) string {
 			t.Fatalf("process_logs %s: %s", id, errMsg)
 		}
 		return strings.Contains(out, want)
-	})
+	}, func() string { return fmt.Sprintf("%q", out[max(0, len(out)-2000):]) }) // its tail
 	return out
 }
 
@@ -166,7 +166,7 @@ func waitPidOf(t *testing.T, re *regexp.Regexp, uid int) int {
 	pollUntil(t, fmt.Sprintf("exactly one process matching %s as uid %d", re, uid), func() bool {
 		ps = pidsOf(t, re, uid)
 		return len(ps) == 1
-	})
+	}, func() string { return fmt.Sprintf("%v", ps) })
 	return ps[0]
 }
 

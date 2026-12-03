@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // gateSink records events, and parks the emitter of the first event with the
@@ -42,10 +44,7 @@ func (s *gateSink) Emit(e Event) {
 		return
 	}
 	close(s.reached)
-	select {
-	case <-s.gate:
-	case <-time.After(10 * time.Second): // never wedge the suite
-	}
+	<-s.gate // the test's cleanup opens it, before the harness's p.Close
 }
 
 // TestTunnelSlotIsFreeOnceItsEventAndCloseArrive is #783. With a cap of one,
@@ -62,7 +61,7 @@ func TestTunnelSlotIsFreeOnceItsEventAndCloseArrive(t *testing.T) {
 	sink := newGateSink(DecisionTunnel)
 	h := newHarness(t, target, func(c *Config) {
 		c.MaxConnsPerVM = 1
-		c.IdleTimeout = 200 * time.Millisecond
+		c.IdleTimeout = 200 * time.Millisecond // timing: ends the tunnel, as in connect_tunnel_idle_deadline
 		c.Audit = sink
 	})
 	var openGate sync.Once
@@ -74,7 +73,7 @@ func TestTunnelSlotIsFreeOnceItsEventAndCloseArrive(t *testing.T) {
 	connect(t, c1, target)
 	select {
 	case <-sink.reached:
-	case <-time.After(5 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("no tunnel event after the idle bound")
 	}
 	// The event is out; so is the close.

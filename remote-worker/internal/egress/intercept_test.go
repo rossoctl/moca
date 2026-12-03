@@ -215,7 +215,7 @@ func (e *icEnv) get(g *icGuest, target string, extra ...string) (*http.Response,
 // expectClosed asserts the next read on the guest ends (EOF or an error).
 func (g *icGuest) expectClosed() {
 	g.t.Helper()
-	g.c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	g.c.SetReadDeadline(time.Now().Add(3 * time.Second)) // timing: the bound that fails a conn left open
 	if _, err := g.br.ReadByte(); err == nil {
 		g.t.Fatal("conn still open")
 	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -612,7 +612,7 @@ func TestInterceptStreamsLargeBody(t *testing.T) {
 			select {
 			case <-stop:
 				return
-			case <-time.After(25 * time.Millisecond):
+			case <-time.After(25 * time.Millisecond): // timing: samples the heap while the body streams, a cost over time
 				runtime.ReadMemStats(&m)
 				if m.HeapInuse > peak.Load() {
 					peak.Store(m.HeapInuse)
@@ -659,17 +659,16 @@ func TestInterceptAuditNoValue(t *testing.T) {
 
 func TestInterceptResponseHeaderTimeout(t *testing.T) {
 	e := newICEnv(t, icOpts{mod: func(c *Config) {
-		c.ResponseHeaderTimeout = 300 * time.Millisecond
-		c.IdleTimeout = time.Minute
+		c.ResponseHeaderTimeout = 300 * time.Millisecond // timing: the real bound under test
+		c.IdleTimeout = time.Hour
 	}})
 	release := make(chan struct{})
 	e.up.custom = func(w http.ResponseWriter, r *http.Request) { <-release }
 	t.Cleanup(func() { close(release) }) // runs before the server's Close
 	e.pol.Set(e.cred("gh", "/", authHdr("Bearer R")))
 	g := e.open()
-	start := time.Now()
 	g.raw(e.reqLine("GET", "/hang"))
-	g.c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	g.c.SetReadDeadline(time.Now().Add(5 * time.Second)) // timing: past the 300 ms bound under test
 	resp, err := http.ReadResponse(g.br, nil)
 	if err == nil {
 		io.Copy(io.Discard, resp.Body)
@@ -677,24 +676,17 @@ func TestInterceptResponseHeaderTimeout(t *testing.T) {
 			t.Fatalf("status %d", resp.StatusCode)
 		}
 	}
-	g.expectClosed()
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("took %v to give up on a silent upstream", d)
-	}
+	g.expectClosed() // the upstream is held until cleanup: only the bound ends this
 }
 
 func TestInterceptIdleGuestEnds(t *testing.T) {
-	e := newICEnv(t, icOpts{mod: func(c *Config) { c.IdleTimeout = 300 * time.Millisecond }})
+	e := newICEnv(t, icOpts{mod: func(c *Config) { c.IdleTimeout = 300 * time.Millisecond }}) // timing: the real bound under test
 	e.pol.Set(e.cred("gh", "/", authHdr("Bearer R")))
 	g := e.open()
 	if resp, _ := e.get(g, "/x"); resp.StatusCode != 200 {
 		t.Fatal(resp.StatusCode)
 	}
-	start := time.Now()
-	g.expectClosed()
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("idle conn lived %v", d)
-	}
+	g.expectClosed() // within its 3 s read: only the idle bound closes a quiet conn
 }
 
 func TestInterceptUncoveredKeepsGuestAuthorization(t *testing.T) {

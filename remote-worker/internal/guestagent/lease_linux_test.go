@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1175,27 +1176,58 @@ func TestLeaseAbortFrameKillsTheExecAndAnswersEnd(t *testing.T) {
 }
 
 // Close must not wait for a running lease Exec: it once took the lease mutex, which
-// runLease holds for the Exec's whole run.
+// runLease holds for the Exec's whole run. The Exec has no timeout, so only the host's close
+// of the connection, after Close has returned, ends it.
 func TestLeaseCloseDoesNotWaitForARunningExec(t *testing.T) {
 	a, _ := newLeaseAgent(t)
-	req := leaseReq(`sleep 30`)
-	req.TimeoutS = 3 // ends the Exec on its own once the reaper is stopped
-	done := make(chan struct{})
-	go func() { defer close(done); _, _, _, _ = drive(t, a, req, nil) }()
-	t.Cleanup(func() { <-done })
-	sleeps := regexp.MustCompile(`^sleep 30$`)
-	pollUntil(t, "the Exec to start", func() bool { return len(procsMatching(t, sleeps, 7000)) > 0 })
+	host, guest := net.Pipe()
+	served := make(chan struct{})
+	go func() { _ = a.ServeConn(guest); close(served) }()
+	t.Cleanup(func() { _ = host.Close(); <-served })
+	if err := WriteJSON(host, KindRequest, leaseReq(`sleep 3600`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(host, KindStdinEOF, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The guest's frames, read as they come: an Error or End before the close is a failure.
+	var fmu sync.Mutex
+	var frames []string
+	go func() {
+		for {
+			k, p, err := ReadFrame(host)
+			if err != nil {
+				return
+			}
+			fmu.Lock()
+			frames = append(frames, fmt.Sprintf("%v %q", k, p))
+			fmu.Unlock()
+			if k == KindError || k == KindEnd {
+				return
+			}
+		}
+	}()
+	seen := func() string { fmu.Lock(); defer fmu.Unlock(); return fmt.Sprint(frames) }
+	sleeps := regexp.MustCompile(`^sleep 3600$`)
+	pollUntil(t, "the Exec to start", func() bool {
+		fmu.Lock()
+		n := len(frames)
+		fmu.Unlock()
+		if n > 0 {
+			t.Fatalf("the guest answered before the Exec started: %s", seen())
+		}
+		return len(procsMatching(t, sleeps, 7000)) > 0
+	})
 	closed := make(chan struct{})
 	go func() { _ = a.Close(); close(closed) }()
 	select {
 	case <-closed:
-	case <-testwait.BeforeTimeout(t):
+	case <-testwait.BeforeTimeout(t): // nothing else ends the Exec before the cleanup's close
 		t.Fatal("Close blocked on the running lease Exec")
 	}
-	// Close does not kill the Exec, only its timeout does, and that empties the cgroup
-	// before runLease lets go of the mutex: a Close that waited for it finds none.
+	// Nor does Close end it: it stops the reaper, and only the cleanup's close kills the Exec.
 	if len(procsMatching(t, sleeps, 7000)) == 0 {
-		t.Fatal("Close returned only once the running lease Exec had ended")
+		t.Fatalf("Close ended the running lease Exec; guest frames: %s", seen())
 	}
 }
 
