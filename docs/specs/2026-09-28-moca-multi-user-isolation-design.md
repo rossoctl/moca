@@ -523,6 +523,13 @@ affects only its own session. `MOCA_BUNDLE_MAX_BYTES` keeps the base64 push unde
 message cap (`packages/k8s-sandbox/src/transport.ts:146`), and an oversized bundle fails at promote
 time, not at run time. The injected "Skill files:" line names the session path.
 
+"Once per session" is only true if a session names one digest, and the overlay link
+(`leafConfigDir`, one per session) assumes it. An authenticated `POST /v1/runs` therefore takes
+`configRef` from the credential exchange as `/turn` does, and refuses an envelope value that
+disagrees with 400 `configRef_conflict` ([#459](https://github.com/rossoctl/moca/issues/459)) —
+refused rather than silently dropped the way `/turn` drops it, because the bundle resolve is keyed by
+digest alone, so naming another session's digest would otherwise be a cross-subject read.
+
 **v2, an optimization only (§13):** `vmpool` materializes the bundle host-side from the sandbox grant's
 `cfg`, once per digest, and mounts it **read-only** into the jail. It saves the per-session push but needs
 a second drive in the Firecracker snapshot. Deferred until the push cost is measured.

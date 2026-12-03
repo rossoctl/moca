@@ -68,11 +68,19 @@ starts the session right away.
 
 ## Dispatching a promoted run from an orchestrator
 
-A batch leaf can use the same bundle by adding one field to a prompt leaf:
+**The digest lives on the session.** Create it with the bundle (`POST /v1/sessions` with
+`configRef`, which is what `mocactl subagent spawn --config DIGEST` does), and an authenticated
+`POST /v1/runs` picks it up from the credential exchange — the body needs no `configRef` at all:
 
 ```json
-{ "sessionId": "run-1/item-1", "kind": "prompt", "prompt": "…", "configRef": "sha256:…" }
+{ "sessionId": "run-1/item-1", "kind": "prompt", "prompt": "…" }
 ```
+
+The body field is how an **unauthenticated** `/v1/runs` names a bundle, since it has no exchange to
+ask. An authenticated caller may still send it, but it must match what its session records —
+anything else is 400 `configRef_conflict`, including a digest on a session that records none
+([#459](https://github.com/rossoctl/moca/issues/459)). One session may only ever name one bundle:
+a leaf and a `/v1/turn` turn of that session share one config-overlay link.
 
 Memory in a promoted run is read-only
 ([ADR-0031](../../adrs/0031-promoted-memory-read-only.md)). MCP servers and subagents are not promoted;

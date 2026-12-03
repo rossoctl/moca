@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // fakeMemUsed writes a /proc/meminfo with these KiB figures and points memInfoPath at it,
@@ -52,15 +54,42 @@ func TestParseMemUsedKB(t *testing.T) {
 }
 
 func TestMemPeakKeepsTheMaximumAcrossSamples(t *testing.T) {
-	path := fakeMemUsed(t, 1000, 900) // 100 used
-	p := startMemPeak(time.Millisecond)
+	// Each reading is one sample's, the last one again once feed is closed: a send returns
+	// only once a sample has taken it.
+	feed, done := make(chan int64), make(chan struct{})
+	var last int64
+	prev := memUsed
+	memUsed = func() (int64, bool) {
+		select {
+		case kb, ok := <-feed:
+			if ok {
+				last = kb
+			}
+		case <-done: // the test failed before closing feed
+		}
+		return last, true
+	}
+	t.Cleanup(func() { memUsed = prev })
+	p := startMemPeak(time.Millisecond) // timing: paces the samples; the feed orders them
+	stopped := false
+	t.Cleanup(func() { // before memUsed is restored: no sample reads it after
+		if !stopped {
+			close(done)
+			p.stopAndPeak()
+		}
+	})
 	// The used figure rises to 600 and falls back before the stop: a sampler that read
 	// only at the end, or only at the start, would report 400 or 100.
-	time.Sleep(5 * time.Millisecond)
-	writeMeminfo(t, path, 1000, 400)
-	time.Sleep(20 * time.Millisecond)
-	writeMeminfo(t, path, 1000, 600)
-	time.Sleep(5 * time.Millisecond)
+	giveUp := testwait.BeforeTimeout(t)
+	for i, kb := range []int64{100, 600, 400} {
+		select {
+		case feed <- kb:
+		case <-giveUp:
+			t.Fatalf("the sampler took %d readings while the command ran: it does not sample on each tick", i)
+		}
+	}
+	close(feed)
+	stopped = true
 	if got := p.stopAndPeak(); got != 600 {
 		t.Fatalf("peak = %d, want the 600 KiB mid-command high-water mark", got)
 	}

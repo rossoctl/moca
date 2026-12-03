@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import http from 'node:http';
+import { generateKeyPairSync } from 'node:crypto';
+import { keyIdFor, makeSigner, publicKeyToBase64 } from '@moca/control-plane';
 
 // Keep the result store hermetic — no live Redis in unit tests. `resultSet` records every
 // `leaf:result:` write so tests can assert whether a result record was persisted (it must NOT be
@@ -64,10 +67,10 @@ beforeEach(() => {
   memOf().clear();
 });
 
-async function post(path: string, body: unknown) {
+async function post(path: string, body: unknown, headers: Record<string, string> = {}) {
   const res = await fetch(base + path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
   return { status: res.status, headers: res.headers, json: await res.json().catch(() => ({})) };
@@ -181,6 +184,126 @@ describe('POST /runs', () => {
       expect.not.objectContaining({ sandboxPoolSelector: expect.anything() }),
       expect.any(Object),
     );
+  });
+});
+
+// #459: a leaf and a /v1/turn turn of one session share the overlay link leafConfigDir(sid), so one
+// session may only ever name one bundle. An authenticated run takes it from the credential exchange.
+describe('POST /runs configRef with a token (#459)', () => {
+  const digest = 'sha256:' + 'e'.repeat(64);
+  const other = 'sha256:' + 'f'.repeat(64);
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const signer = makeSigner(privateKey.export({ format: 'pem', type: 'pkcs8' }).toString());
+  const token = signer.mint({
+    sub: 'github:1234',
+    tenant: 'github:1234',
+    roles: [],
+    scope: ['turn:write'],
+    sid: 'sid-1',
+    ttlSeconds: 300,
+  });
+  const auth = { Authorization: `Bearer ${token}` };
+  const envelope = (extra: Record<string, unknown> = {}) => ({
+    sessionId: 'sid-1',
+    kind: 'prompt',
+    prompt: 'Write the ship note.',
+    ...extra,
+  });
+  let cp: http.Server;
+  let exchangeConfigRef: string | undefined;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(async () => {
+    for (const k of ['SH_SESSION_TOKEN_PUBLIC_KEYS', 'SH_CONTROL_PLANE_URL', 'SH_EXCHANGE_TOKEN']) {
+      saved[k] = process.env[k];
+    }
+    exchangeConfigRef = undefined;
+    cp = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          mode: 'direct',
+          anthropicAuthToken: 'sk-alice', // notsecret
+          anthropicBaseUrl: 'https://litellm.internal/v1',
+          sessionId: 'sid-1',
+          subject: 'github:1234',
+          ...(exchangeConfigRef ? { configRef: exchangeConfigRef } : {}),
+        }),
+      );
+    });
+    await new Promise<void>((r) => cp.listen(0, () => r()));
+    process.env.SH_SESSION_TOKEN_PUBLIC_KEYS = `${keyIdFor(publicKey)}:${publicKeyToBase64(publicKey)}`;
+    process.env.SH_CONTROL_PLANE_URL = `http://127.0.0.1:${(cp.address() as { port: number }).port}`;
+    process.env.SH_EXCHANGE_TOKEN = 'shared-abc'; // notsecret
+    runLeaf.mockResolvedValue({ status: 'done', response: 'ok' });
+    server = startServer(0);
+    base = `http://127.0.0.1:${server.address().port}`;
+  });
+  afterEach(() => {
+    server.close();
+    cp.close();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const refSeen = () => runLeaf.mock.calls[0]![0]!.configRef;
+
+  it("takes the exchange's configRef when the body names none", async () => {
+    exchangeConfigRef = digest;
+    const r = await post('/runs', envelope(), auth);
+    expect(r.status).toBe(200);
+    expect(refSeen()).toBe(digest);
+  });
+
+  it('accepts a body configRef that agrees with the exchange', async () => {
+    exchangeConfigRef = digest;
+    const r = await post('/runs', envelope({ configRef: digest }), auth);
+    expect(r.status).toBe(200);
+    expect(refSeen()).toBe(digest);
+  });
+
+  it('400s configRef_conflict on a body configRef that disagrees, without running the leaf', async () => {
+    // Refused, not silently overridden: resolvePromotedConfig is keyed by digest with no subject
+    // scoping, so naming another session's bundle would otherwise be a cross-tenant read.
+    exchangeConfigRef = digest;
+    const r = await post('/runs', envelope({ configRef: other }), auth);
+    expect(r.status).toBe(400);
+    expect(r.json).toEqual({ error: 'configRef_conflict' });
+    expect(runLeaf).not.toHaveBeenCalled();
+  });
+
+  it('accepts a padded body configRef: it names the same bundle', async () => {
+    // configRefValid takes any non-blank string, so whitespace around the session's own digest is a
+    // real copy-paste shape. It is not another bundle, and the exact value is what reaches the leaf.
+    exchangeConfigRef = digest;
+    const r = await post('/runs', envelope({ configRef: `  ${digest}  ` }), auth);
+    expect(r.status).toBe(200);
+    expect(refSeen()).toBe(digest);
+  });
+
+  it('treats a null body configRef as absent, not as a conflict', async () => {
+    // `null` counts as absent for configRefValid and for the leaf; it must not become a 400 here.
+    exchangeConfigRef = digest;
+    const r = await post('/runs', envelope({ configRef: null }), auth);
+    expect(r.status).toBe(200);
+    expect(refSeen()).toBe(digest);
+  });
+
+  it('400s configRef_conflict when the exchange returns no bundle at all', async () => {
+    const r = await post('/runs', envelope({ configRef: digest }), auth);
+    expect(r.status).toBe(400);
+    expect(r.json).toEqual({ error: 'configRef_conflict' });
+    expect(runLeaf).not.toHaveBeenCalled();
+  });
+
+  it('leaves an unauthenticated run reading its configRef from the body', async () => {
+    // SH_REQUIRE_AUTH is off here and there is no exchange to ask, so the operator-facing route
+    // keeps today's behaviour rather than losing the only way it can name a bundle.
+    const r = await post('/runs', envelope({ configRef: digest }));
+    expect(r.status).toBe(200);
+    expect(refSeen()).toBe(digest);
   });
 });
 

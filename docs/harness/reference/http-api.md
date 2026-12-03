@@ -39,8 +39,10 @@ Send `Authorization: Bearer <session token>`. The token is an Ed25519 JWT checke
   subject gives 400 `subject_conflict`.
 - For authenticated turns the harness exchanges the token with the control plane for the user's
   inference credential, the config bundle (`configRef`) and the sandbox tier. On `/turn` these always
-  come from the control plane, never from the request. `/v1/runs` is different: it does not inherit the
-  session's bundle, and a leaf takes its `configRef` from the envelope (see
+  come from the control plane, never from the request. An authenticated `/v1/runs` takes `configRef`
+  from the exchange too, and refuses an envelope value that disagrees with 400 `configRef_conflict`
+  (#459) — a leaf and a turn of one session share one overlay link, so a session may only ever name
+  one bundle. Only an _unauthenticated_ `/v1/runs` reads it from the envelope (see
   [Leaf envelope and result](leaf-and-envelope.md#request)).
 - An unreachable control plane fails the turn with 503 `credential_unavailable`; it never falls back
   to the environment.
@@ -172,7 +174,8 @@ Runs one leaf to completion and returns its result. The request is the leaf enve
 is the leaf result; both are specified in [Leaf envelope and result](leaf-and-envelope.md).
 
 - 400 `envelope_invalid` for a body that is not a leaf, solve or prompt envelope; 400 `configRef_invalid`
-  for a non-string `configRef`.
+  for a non-string `configRef`; 400 `configRef_conflict` when an authenticated caller's envelope names
+  a `configRef` other than the one its token's session records (including when the session records none).
 - `GET /runs/status?sessionId=ID` returns the stored result: `{status: "queued"}` until one exists
   (also for a session that never existed), then the result for that status. 400 `sessionId_required`.
 - An authenticated caller may not pass `tenant` (400 `tenant_not_allowed`).
