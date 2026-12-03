@@ -274,6 +274,15 @@ describe('POST /runs configRef with a token (#459)', () => {
     expect(runLeaf).not.toHaveBeenCalled();
   });
 
+  it('accepts a padded body configRef: it names the same bundle', async () => {
+    // configRefValid takes any non-blank string, so whitespace around the session's own digest is a
+    // real copy-paste shape. It is not another bundle, and the exact value is what reaches the leaf.
+    exchangeConfigRef = digest;
+    const r = await post('/runs', envelope({ configRef: `  ${digest}  ` }), auth);
+    expect(r.status).toBe(200);
+    expect(refSeen()).toBe(digest);
+  });
+
   it('treats a null body configRef as absent, not as a conflict', async () => {
     // `null` counts as absent for configRefValid and for the leaf; it must not become a 400 here.
     exchangeConfigRef = digest;

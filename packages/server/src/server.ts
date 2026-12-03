@@ -1182,9 +1182,11 @@ async function handleRunLeafParsed(
   // digest with no subject scoping -- naming someone else's digest is a cross-tenant read, and #222
   // showed that silently running with the wrong config is the worse failure. Unauthenticated /runs is
   // unchanged: it has no exchange to take a value from. `null` is absent here, as it is for
-  // configRefValid and the leaf -- only a value that NAMES a different bundle is a conflict.
+  // configRefValid and the leaf -- only a value that NAMES a different bundle is a conflict, and
+  // configRefValid accepts any non-blank string, so the comparison trims: a padded copy-paste of the
+  // session's own digest is the same bundle, and the override below replaces it with the exact value.
   const named = body.configRef !== undefined && body.configRef !== null;
-  if (auth && named && body.configRef !== auth.configRef) {
+  if (auth && named && body.configRef.trim() !== auth.configRef) {
     res.writeHead(400, JSON_HEADERS).end(JSON.stringify({ error: 'configRef_conflict' }));
     return;
   }

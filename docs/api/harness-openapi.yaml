@@ -995,7 +995,11 @@ components:
           description: Unauthenticated deployments only; namespaces the session id.
         configRef:
           type: string
-          description: Digest of a promoted Claude Code config bundle (sha256:…). Absent ⇒ none.
+          description: >-
+            Digest of a promoted Claude Code config bundle (sha256:…). How an UNAUTHENTICATED run
+            names a bundle; absent ⇒ none. An authenticated run takes the digest from its session's
+            credential exchange, so this field is unnecessary there and must match the session's
+            value if sent — anything else is 400 configRef_conflict (#459).
         repoUrl: { type: string, description: Git remote to converge the sandbox repo copy from. }
         ref: { type: string, description: Commit/branch/tag the leaf's worktree is pinned to. }
         workspaceRef:
