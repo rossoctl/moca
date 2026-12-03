@@ -3,6 +3,8 @@ import { createClient } from 'redis';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   activeKey,
+  type AttachCaps,
+  attachCaps,
   eventsKey,
   lastKey,
   parseEventId,
@@ -17,11 +19,12 @@ const T = { leaseMs: 300, renewMs: 100, detachedMaxMs: 60_000, logTtlS: 60, maxL
 const redis = createClient({ url: URL });
 await redis.connect();
 const regs: TurnRegistry[] = [];
-const reg = (timings: Partial<typeof T> = {}) => {
+const reg = (timings: Partial<typeof T> = {}, attach: Partial<AttachCaps> = {}) => {
   const r = new TurnRegistry({
     url: URL,
     ownerId: `a-${regs.length}`,
     timings: { ...T, ...timings },
+    attach,
   });
   regs.push(r);
   return r;
@@ -309,5 +312,103 @@ describe('attach', () => {
     expect(got[0]!.id).toBe(first);
     const trimmed = await collect(reg().attach(s, `${turn.turnId}:0-1`));
     expect(trimmed[0]!.id).toBe(`${turn.turnId}:0-1`);
+  });
+});
+
+/**
+ * The attach-reader caps (#478). Each attach holds its own Redis connection, so an authenticated
+ * client opening streams in a loop could push Redis toward `maxclients` and starve the sessions,
+ * leases and control plane that share it.
+ */
+describe('attach caps', () => {
+  /** An attach following a live turn: resolved once its turn frame arrived, so the slot is held. */
+  async function follow(r: TurnRegistry, s: string) {
+    const gen = r.attach(s, undefined);
+    const got: LoggedFrame[] = [];
+    const reading = (async () => {
+      for await (const f of gen) got.push(f);
+    })();
+    await expect.poll(() => got.length).toBe(1);
+    return { got, reading };
+  }
+
+  it('refuses the attach past the process cap, and admits one again when a stream ends', async () => {
+    const owner = reg();
+    const [a, b, c] = [sid(), sid(), sid()];
+    const turns = await Promise.all([owner.begin(a), owner.begin(b), owner.begin(c)]);
+    const follower = reg({}, { perProcess: 2 });
+    const first = await follow(follower, a);
+    const second = await follow(follower, b);
+    expect(follower.attachReaders()).toBe(2);
+    await expect(follower.attach(c, undefined).next()).rejects.toMatchObject({
+      name: 'AttachLimitError',
+      scope: 'process',
+      max: 2,
+    });
+    expect(follower.attachReaders()).toBe(2); // the refused attach took nothing
+    await turns[0]!.end(done(a));
+    await first.reading;
+    expect(follower.attachReaders()).toBe(1);
+    const third = await follow(follower, c); // the freed slot is reusable
+    expect(follower.attachReaders()).toBe(2);
+    await Promise.all([turns[1]!.end(done(b)), turns[2]!.end(done(c))]);
+    await Promise.all([second.reading, third.reading]);
+    expect(follower.attachReaders()).toBe(0);
+  });
+
+  it('caps one session on its own, leaving the rest of the process budget free', async () => {
+    const owner = reg();
+    const [a, b] = [sid(), sid()];
+    const turns = await Promise.all([owner.begin(a), owner.begin(b)]);
+    const follower = reg({}, { perProcess: 8, perSession: 1 });
+    const held = await follow(follower, a);
+    await expect(follower.attach(a, undefined).next()).rejects.toMatchObject({
+      name: 'AttachLimitError',
+      scope: 'session',
+      max: 1,
+    });
+    // Another session still attaches: one session cannot spend the whole process budget.
+    const other = await follow(follower, b);
+    expect(follower.attachReaders()).toBe(2);
+    await Promise.all([turns[0]!.end(done(a)), turns[1]!.end(done(b))]);
+    await Promise.all([held.reading, other.reading]);
+    // ...and the session's own slot came back, so its next attach is not refused for ever.
+    expect(follower.attachReaders()).toBe(0);
+    expect(types(await collect(follower.attach(a, undefined)))).toEqual(['turn', 'done']);
+  });
+
+  it('readers return to zero after a stream aborts, and after close()', async () => {
+    const owner = reg();
+    const s = sid();
+    await owner.begin(s);
+    const follower = reg({ renewMs: 2000 }, { perProcess: 1 });
+    const ac = new AbortController();
+    const gen = follower.attach(s, undefined, ac.signal);
+    await gen.next();
+    const pending = gen.next(); // blocked in XREAD
+    ac.abort();
+    await expect(pending).resolves.toMatchObject({ done: true });
+    expect(follower.attachReaders()).toBe(0);
+    // Not merely decremented: the slot is usable again, which the cap of 1 proves.
+    const closing = reg({ renewMs: 2000 }, { perProcess: 1 });
+    const g2 = closing.attach(s, undefined);
+    await g2.next();
+    const p2 = g2.next();
+    await closing.close();
+    await expect(p2).resolves.toMatchObject({ done: true });
+    expect(closing.attachReaders()).toBe(0);
+  });
+
+  it('reads the caps from the environment, and falls back on a bad value', async () => {
+    expect(attachCaps({})).toEqual({ perProcess: 32, perSession: 4 });
+    expect(attachCaps({ SH_TURN_ATTACH_MAX: '2', SH_TURN_ATTACH_MAX_PER_SESSION: '1' })).toEqual({
+      perProcess: 2,
+      perSession: 1,
+    });
+    // Blank (compose's passthrough), zero and junk all mean the default: a cap of 0 would refuse
+    // every attach, which is a worse failure than an uncapped one.
+    for (const bad of ['', '0', '-1', 'many', '1.5']) {
+      expect(attachCaps({ SH_TURN_ATTACH_MAX: bad }).perProcess).toBe(32);
+    }
   });
 });

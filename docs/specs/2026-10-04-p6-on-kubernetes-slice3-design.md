@@ -210,7 +210,8 @@ tiers`), and `''` is stored.
   - `get` — the session's entry, or none (a corrupt value reads as none, and is logged);
   - `claim` — set the entry unless a valid one exists, refresh the TTL either way, and return the
     entry in force;
-  - `replace` — overwrite the entry;
+  - `replace` — compare-and-set: write the entry unless a valid one names a sandbox other than the
+    one this choice abandons, refresh the TTL either way, and return the entry in force;
   - `detachedSince` — the relay's detach mark for a sandbox, or else now, written so the grace clock
     starts at the first turn that noticed. A mark that is not an integer, or is in the future, is
     replaced by now.
@@ -252,20 +253,27 @@ The inputs gain `opts.tier?: string`. The no-selector path, the pods path, the l
 5. **No affinity, or the fallback:** today's least-loaded loop over the filtered set. If the set is
    empty, throw `SandboxPoolEmptyError`, its message naming the tier; if every sandbox is full,
    throw `SandboxPoolSaturatedError`.
-6. **After a successful lease:**
-   - **Without a prior entry:** `claim({sandboxId, tier})`. If another turn of the same session
-     won the write and chose a **different** sandbox, release this lease and re-run from step 2 against
-     the winner's entry, **once**. A second disagreement throws `SandboxAffinityPendingError`.
+6. **After a successful lease,** record the choice and honour the entry in force. In every case, if
+   that entry names a **different** sandbox — another turn of the same session wrote it first —
+   release this lease, close the channel opened for it, and re-run from step 2 against the winner,
+   **once**; a second disagreement throws `SandboxAffinityPendingError`.
+   - **Without a prior entry:** `claim({sandboxId, tier})`, which keeps any valid entry.
    - **With a prior entry for this sandbox:** `claim` it, which refreshes the TTL; if the entry was
-     recorded under another tier, `replace` it with `{sandboxId, opts.tier}` instead.
-   - **After a fallback:** overwrite the entry with the new sandbox (`replace`).
+     recorded under another tier, `replace` it with `{sandboxId, opts.tier}`, abandoning the entry's
+     sandbox.
+   - **After a fallback:** `replace` the entry with the new sandbox, abandoning the one step 4 found
+     gone. The compare-and-set keeps a concurrent turn's entry when it already names some other
+     sandbox, so the two converge instead of overwriting each other.
+   - A turn that converges carries the reset it had already established, or — for a prior entry it is
+     leaving behind — `{from: <prior id>, reason: 'detached'}`: it reports an empty workspace, because
+     this session's workspace is on neither sandbox. Only a first turn has nothing to report.
+   - A failed write is best effort (§5): the turn runs on the sandbox it leased.
    - `SelectedSandbox` gains `sandboxId`, `tier` and `workspaceReset?`, for §6.
 
-Concurrent **first** turns of one session converge on one sandbox (step 6 closes their race), and
-concurrent turns that find their affine sandbox present all take it. Two concurrent turns that both
-find the affine sandbox gone past the grace may each pick and `replace` a different sandbox, the
-later write winning; the workspace was already reset, so nothing more is lost, but the session's
-next turn may not be on the sandbox either of them reported. Closing that race is a follow-up.
+Concurrent turns of one session converge on one sandbox, whether they arrive at step 6 as first
+turns, as fallbacks or as a cross-tier re-record: the write in step 6 is the single point where they
+agree, and the loser re-runs against the winner or is told to wait (#447). The only turn that runs is
+one whose sandbox the entry names, so the session's next turn lands where the last one ran.
 
 ## 5. Failure modes
 
@@ -362,7 +370,8 @@ would exclude it.
 - **Harness, unit.** A table test over `selectPoolSandbox` with fake record, lease and affinity
   stores, one case per row of §5 and per step of §4: tier filtering, unlabelled exclusion, affine
   saturated, affine absent within and past the grace, the harness-started grace clock, the
-  first-turn `claim` race (win, lose-and-converge, lose twice), a failed affinity write, a failed
+  step-6 write race on both the `claim` and the `replace` path (win, lose-and-converge, lose twice,
+  and a converged loser still reporting its reset), a failed affinity write, a failed
   affinity read, no tiers declared.
 - **Relay, unit.** The detach key is written on teardown with a plain `SET` (overwriting any earlier
   mark), and deleted on Hello before the presence put. Its failures are logged and change nothing

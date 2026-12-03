@@ -107,7 +107,7 @@ const fakeRecords = (recs: SandboxRecord[]): RecordStore => ({
 const noAffinity = {
   get: async () => null,
   claim: async (_s: string, e: { sandboxId: string; tier: string }) => e,
-  replace: async () => {},
+  replace: async (_s: string, e: { sandboxId: string; tier: string }) => e,
   detachedSince: async (_id: string, now: number) => now,
 };
 const fakeExecClient: ExecClientLike = {

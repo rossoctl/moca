@@ -59,9 +59,14 @@ export function fakeAffinity(
       entries.set(s, e);
       return e;
     },
-    replace: async (s, e) => {
+    replace: async (s, e, _ttl, abandon) => {
       calls.push(`replace:${s}:${e.sandboxId}`);
+      // Mirrors CLAIM_LUA's ARGV[3] compare-and-set: an entry naming some OTHER sandbox stands (a
+      // concurrent turn of this session moved it), one naming the abandoned sandbox is overwritten.
+      const cur = entries.get(s);
+      if (cur && cur.sandboxId !== abandon) return cur;
       entries.set(s, e);
+      return e;
     },
     detachedSince: async (id, now) => {
       calls.push(`detachedSince:${id}`);
@@ -516,6 +521,90 @@ describe('selectPoolSandbox: affinity (P6.3 spec §4 steps 2–6, §5)', () => {
     // Each losing pass gave its lease back, and there were exactly two passes.
     expect(released).toEqual(['m-0', 'm-0']);
     expect(claims).toBe(2);
+  });
+
+  // #447: the fallback write is a compare-and-set, so two concurrent past-grace turns of one
+  // session cannot split it. Before, both overwrote the entry and the later write won: the session's
+  // next turn went to one of the two sandboxes and whatever the other turn wrote was unreachable.
+  it('a past-grace fallback that loses the write joins the winner, and still reports the reset', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { lease, released } = fakeLease({ 'm-1': 1 }); // m-0 is the idler, so this turn picks it
+    const aff = fakeAffinity(
+      { s: { sandboxId: 'm-gone', tier: 'microvm' } },
+      { 'm-gone': NOW - 61_000 },
+    );
+    // Another past-grace turn of this session falls back to m-1 between our read and our write.
+    const real = aff.store.replace;
+    aff.store.replace = async (s, e, ttl, abandon) => {
+      aff.entries.set(s, { sandboxId: 'm-1', tier: 'microvm' });
+      return real(s, e, ttl, abandon);
+    };
+    const sel = await selectPoolSandbox(
+      tiered,
+      '/h',
+      's',
+      opts({ tier: 'microvm' }),
+      deps([m('m-0'), m('m-1')], lease, { affinity: aff.store, ...at }),
+    );
+    expect(sel?.sandboxId).toBe('m-1');
+    expect(released).toEqual(['m-0']);
+    expect(aff.entries.get('s')).toEqual({ sandboxId: 'm-1', tier: 'microvm' });
+    // The loser converged on a sandbox that is present and affine, which on its own reads as
+    // "nothing changed" -- but this session's workspace is gone, so the reset is carried over.
+    expect(sel?.workspaceReset).toEqual({ from: 'm-gone', reason: 'detached' });
+    // And it never announced a move to the sandbox it gave up.
+    expect(warn.mock.calls.some((c) => String(c[0]).includes("to 'm-0'"))).toBe(false);
+    warn.mockRestore();
+  });
+
+  it('a fallback that loses the write twice is pending, never a third attempt', async () => {
+    const { lease, released } = fakeLease();
+    const aff = fakeAffinity(
+      { s: { sandboxId: 'm-gone', tier: 'microvm' } },
+      { 'm-gone': NOW - 61_000 },
+    );
+    let writes = 0;
+    aff.store.replace = async () => {
+      writes++;
+      return { sandboxId: 'm-9', tier: 'microvm' }; // the winner's entry never becomes visible
+    };
+    const err = await selectPoolSandbox(
+      tiered,
+      '/h',
+      's',
+      opts({ tier: 'microvm' }),
+      deps([m('m-0')], lease, { affinity: aff.store, ...at }),
+    ).catch((e) => e);
+    expect(err).toBeInstanceOf(SandboxAffinityPendingError);
+    expect((err as SandboxAffinityPendingError).retryInMs).toBe(0);
+    // Each losing pass gave its lease back, and there were exactly two passes.
+    expect(released).toEqual(['m-0', 'm-0']);
+    expect(writes).toBe(2);
+  });
+
+  it('a cross-tier re-record that loses the write converges on the winner', async () => {
+    const { lease, released } = fakeLease();
+    const aff = fakeAffinity({ s: { sandboxId: 'c-0', tier: '' } });
+    const real = aff.store.replace;
+    aff.store.replace = async (s, e, ttl, abandon) => {
+      aff.entries.set(s, { sandboxId: 'c-1', tier: 'container' });
+      return real(s, e, ttl, abandon);
+    };
+    const sel = await selectPoolSandbox(
+      tiered,
+      '/h',
+      's',
+      opts({ tier: 'container' }),
+      deps([rec('c-0', 'container'), rec('c-1', 'container')], lease, {
+        affinity: aff.store,
+        ...at,
+      }),
+    );
+    // c-0 was present and leasable, but another turn of this session had already recorded c-1:
+    // following our own write would have put the two turns on different workspaces.
+    expect(sel?.sandboxId).toBe('c-1');
+    expect(released).toEqual(['c-0']);
+    expect(sel?.workspaceReset).toEqual({ from: 'c-0', reason: 'detached' });
   });
 
   it('a failed affinity READ fails the turn, and takes no lease (§5)', async () => {

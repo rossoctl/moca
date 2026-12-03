@@ -913,8 +913,15 @@ digest; a verifier older than a kind refuses a store holding one.
   its digest (`records/`), a head per stream (`heads/`: the latest record's digest and the count), and
   the documents records cite, such as gate records, byte for byte under their sha256 (`blobs/`). A
   record is written (exclusive create, fsync) before its stream's head moves (write-temp, fsync,
-  rename), so a crash leaves an orphan record, never a head naming a missing one. Appends to one stream
-  are serialized; one control-plane process per directory, as for the file credential store. The
+  rename), so a crash leaves an orphan record, never a head naming a missing one. Before its first
+  head read, the store **reconciles**: it rolls each head forward over the record a crash left past
+  it (the one whose `seq` is one more than the head's count and whose `prev` is its digest, repeated
+  while one exists) and drops a head write's leftover temp file, so the crash loses nothing and the
+  next append cannot reuse that seq. A fork **already** on disk — an orphan at a seq the chain also
+  holds, which a restart left before reconciliation existed — is kept exactly as it is, append-only,
+  and logged with the orphan's and the chain record's digests; so is a place two records claim, where
+  the head stays put. `verify-provenance.py --store` is the way to inspect either. Appends to one
+  stream are serialized; one control-plane process per directory, as for the file credential store. The
   directory is checked writable at start, so a missing or read-only volume fails the start, not the
   first write. Built: `packages/control-plane/src/provenance.ts` (`ProvenanceStore`).
 - **Digests, not signatures**: a record (`moca-provenance-record/1`, with the fields schema, stream,
@@ -931,7 +938,11 @@ digest; a verifier older than a kind refuses a store holding one.
   TypeScript; a test runs both on the same exports): every record's digest, each stream's `seq` and
   `prev` chain up to its head and count, record kinds and streams, every blob's sha256, that each `check` cites a policy record and
   each `gate` a blob of the export. An export can only prove itself consistent: `--head` compares a
-  head kept elsewhere, which is what catches an export that dropped its latest records. Exit 0
+  head kept elsewhere, which is what catches an export that dropped its latest records. An export is
+  built from the heads, so it can't show a record no chain reaches: `verify-provenance.py --store DIR`
+  reads the store's directory, checks the export its heads give by the same rules, and fails on an
+  orphan record and on a fork (an orphan at a seq the chain also holds, which a restart after a crash
+  between the record write and the head move leaves). Exit 0
   verified, 1 a check failed (each printed), 2 usage. **Not built yet:** re-running each `check`
   against its policy, and matching a `build` record's manifest hash to a snapshot at hand.
 - **Redaction**, for data that must not be kept:

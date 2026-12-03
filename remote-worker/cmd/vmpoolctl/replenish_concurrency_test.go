@@ -8,8 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 	"github.com/rossoctl/moca/remote-worker/internal/vmpool"
 )
 
@@ -79,14 +79,9 @@ func (h *countingHooks) peak() int {
 	return h.maxSeen
 }
 
-// beforeTimeout is closed shortly before the test binary's -timeout, and never without one.
+// beforeTimeout is testwait.BeforeTimeout.
 func beforeTimeout(t *testing.T) <-chan struct{} {
-	c := make(chan struct{})
-	if d, ok := t.Deadline(); ok {
-		tm := time.AfterFunc(time.Until(d)-10*time.Second, func() { close(c) }) // timing: a failing run's report, just inside the package timeout
-		t.Cleanup(func() { tm.Stop() })
-	}
-	return c
+	return testwait.BeforeTimeout(t)
 }
 
 func (h *countingHooks) FillStandbys(context.Context, string, int) error { return nil }

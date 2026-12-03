@@ -1,0 +1,8 @@
+# The control plane's file credential store (SH_CREDENTIAL_STORE=file). Left in place when the
+# store is switched back to kubernetes, so switching to file again finds the stored credentials.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: moca-credentials, namespace: moca-single }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }

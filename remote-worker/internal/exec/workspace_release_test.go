@@ -72,17 +72,10 @@ func TestReleaseDuringARunningExecRemovesTheWorkspaceWhenItReturns(t *testing.T)
 	if err := <-done; err != nil {
 		t.Fatalf("the running Exec failed after a Release: %v", err)
 	}
-	// Detached when the command returned (the key's path is free at once), the tree
+	// Detached when the command returned, so the key's path is free at once; the tree is
 	// removed off the Exec's goroutine.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s still exists 10s after the Exec returned", dir)
-		}
-		time.Sleep(5 * time.Millisecond)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("%s still exists once the Exec returned (%v): the release did not detach it", dir, err)
 	}
 	if _, err := w.Run(context.Background(), wexec.Spec{Command: "true", WorkspaceKey: "sess-a"}, &recorder{}); err == nil {
 		t.Fatal("an Exec after the release was accepted")

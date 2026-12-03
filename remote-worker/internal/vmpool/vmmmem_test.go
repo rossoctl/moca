@@ -90,16 +90,35 @@ type procVM struct {
 
 func (v *procVM) VMMPrivateDirtyKB() (int64, bool) { return readPrivateDirtyKB(v.pid) }
 
+// feedVM reports the readings sent on kb, one per sample, and the last one again once kb
+// is closed: a send returns only once a sample has taken it.
+type feedVM struct {
+	fakeVM
+	kb   chan int64
+	last int64
+}
+
+func (v *feedVM) VMMPrivateDirtyKB() (int64, bool) {
+	if kb, ok := <-v.kb; ok {
+		v.last = kb
+	}
+	return v.last, true
+}
+
 func TestVMMPeakKeepsTheMaximumAndTheLastReading(t *testing.T) {
-	path := fakeVMMProcess(t, 77, 100)
-	p := startVMMPeak(&procVM{pid: 77}, time.Millisecond)
+	vm := &feedVM{kb: make(chan int64)}
+	p := startVMMPeak(vm, time.Millisecond) // timing: paces the samples; the feed orders them
 	// The VMM's cost rises to 900 and falls back before the Exec ends: the peak is what a
 	// template must cover, the last reading is what the VM settled at.
-	time.Sleep(5 * time.Millisecond)
-	writeRollup(t, path, 900)
-	time.Sleep(20 * time.Millisecond)
-	writeRollup(t, path, 400)
-	time.Sleep(20 * time.Millisecond)
+	giveUp := beforeTimeout(t)
+	for i, kb := range []int64{100, 900, 400} {
+		select {
+		case vm.kb <- kb:
+		case <-giveUp:
+			t.Fatalf("the sampler took %d readings while the Exec ran: it does not sample on each tick", i)
+		}
+	}
+	close(vm.kb)
 	var ph Phases
 	p.stampAndStop(&ph)
 	if ph.PrivDirtyPeakKB != 900 {

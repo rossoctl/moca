@@ -104,6 +104,41 @@ export class TurnRegistryUnavailableError extends Error {
     this.name = 'TurnRegistryUnavailableError';
   }
 }
+/** Too many attach streams open at once, per worker process or per session (#478). */
+export class AttachLimitError extends Error {
+  constructor(
+    readonly scope: 'process' | 'session',
+    readonly max: number,
+  ) {
+    super(
+      scope === 'process'
+        ? `this worker already follows ${max} attach streams`
+        : `this session already has ${max} attach streams`,
+    );
+    this.name = 'AttachLimitError';
+  }
+}
+
+export interface AttachCaps {
+  perProcess: number;
+  perSession: number;
+}
+
+/**
+ * How many attach streams one worker follows at once, in total and for one session (#478). Each
+ * attach holds its own Redis connection (see `attach`), so without a cap an authenticated client can
+ * open streams in a loop and push Redis toward `maxclients`, starving everything that shares it:
+ * sessions, leases, the control plane.
+ *
+ * The per-session cap must stay above 1: a client that loses its stream re-attaches before the
+ * dropped one is always reaped, so the two overlap in normal use (§6.5).
+ */
+export function attachCaps(env: NodeJS.ProcessEnv = process.env): AttachCaps {
+  return {
+    perProcess: positiveInt(env, 'SH_TURN_ATTACH_MAX', 32),
+    perSession: positiveInt(env, 'SH_TURN_ATTACH_MAX_PER_SESSION', 4),
+  };
+}
 
 /**
  * Bound a registry call: node-redis has no command timeout, so against a blackholed Redis (socket
@@ -440,6 +475,9 @@ export class TurnRegistry {
   private subClient?: RedisClientType;
   private readonly live = new Map<string, ActiveTurn>();
   private readonly readers = new Set<RedisClientType>();
+  readonly attachLimits: AttachCaps;
+  private attachInFlight = 0;
+  private readonly attachPerSession = new Map<string, number>();
 
   /**
    * `maxReconnectAttempts` is a seam for tests, not a knob anyone is expected to set -- the same one
@@ -449,12 +487,14 @@ export class TurnRegistry {
     url?: string;
     ownerId: string;
     timings?: Partial<TurnRegistryTimings>;
+    attach?: Partial<AttachCaps>;
     now?: () => number;
     maxReconnectAttempts?: number;
   }) {
     this.url = opts.url ?? process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
     this.ownerId = opts.ownerId;
     this.timings = { ...turnRegistryTimings(), ...opts.timings };
+    this.attachLimits = { ...attachCaps(), ...opts.attach };
     this.now = opts.now ?? Date.now;
     this.client = createClient(
       resilientClientOptions(this.url, opts.maxReconnectAttempts),
@@ -597,12 +637,56 @@ export class TurnRegistry {
     return { turnId: r[1]!, outcome: r[0] as 'requested' | 'ended' };
   }
 
+  /** Attach streams this worker follows right now, for the advisory `stats` row (#478). */
+  attachReaders(): number {
+    return this.attachInFlight;
+  }
+
+  /**
+   * Take one of the attach slots, or throw AttachLimitError (#478). Counted from here -- before the
+   * first frame, and before the reader connection the stream will take -- so a refusal still reaches
+   * the route as a status code rather than as an abrupt end to a response already streaming.
+   */
+  private reserveAttach(sessionId: string): () => void {
+    const { perProcess, perSession } = this.attachLimits;
+    if (this.attachInFlight >= perProcess) throw new AttachLimitError('process', perProcess);
+    const own = this.attachPerSession.get(sessionId) ?? 0;
+    if (own >= perSession) throw new AttachLimitError('session', perSession);
+    this.attachInFlight += 1;
+    this.attachPerSession.set(sessionId, own + 1);
+    let released = false;
+    return () => {
+      if (released) return; // a generator's finally can run twice (return() after it already ended)
+      released = true;
+      this.attachInFlight -= 1;
+      const left = (this.attachPerSession.get(sessionId) ?? 1) - 1;
+      // Deleted at zero, or the map keeps one entry per session the worker ever served.
+      if (left > 0) this.attachPerSession.set(sessionId, left);
+      else this.attachPerSession.delete(sessionId);
+    };
+  }
+
   /**
    * Replay the session's current (or last retained) turn after `cursor`, then follow it live to
    * its terminal frame (§4.2). A cursor naming another turn, or none, replays from the start. Each
    * attach holds its own connection: XREAD BLOCK would stall every other command on a shared one.
+   * That connection is what `attachCaps` bounds (#478); past the cap this throws AttachLimitError
+   * on the first `next()`, having taken nothing.
    */
   async *attach(
+    sessionId: string,
+    cursor: string | undefined,
+    signal?: AbortSignal,
+  ): AsyncGenerator<LoggedFrame> {
+    const release = this.reserveAttach(sessionId);
+    try {
+      yield* this.attachStream(sessionId, cursor, signal);
+    } finally {
+      release();
+    }
+  }
+
+  private async *attachStream(
     sessionId: string,
     cursor: string | undefined,
     signal?: AbortSignal,

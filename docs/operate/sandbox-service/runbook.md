@@ -2003,7 +2003,14 @@ complete.
   records, snapshot manifests).
 
 A record is written before its stream's head moves, so a crash leaves an orphan record, never a
-head naming a missing one. A record (`moca-provenance-record/1`) is `{schema, stream, seq, kind,
+head naming a missing one. The control plane rolls each head forward over such a record at its
+first read after a restart, and drops the leftover `heads/*.tmp`, so the crash loses nothing; it
+logs `provenance <stream>: rolled its head forward over N record(s)` when it does. What it will
+**not** do is pick a side: a fork already on disk (an orphan at a seq the chain also holds, from a
+restart before this existed) or two records claiming one place are left untouched and logged as
+`N record(s) no chain reaches` or `N records claim seq M`. Run
+`python3 deploy/sbx/template-onboarding/verify-provenance.py --store <SH_PROVENANCE_DIR>` on a copy
+to see both digests before deciding anything. A record (`moca-provenance-record/1`) is `{schema, stream, seq, kind,
 prev, at, subject, body}`: `prev` is the previous record's digest (null at `seq` 1), `at` is UTC in
 whole seconds, and `subject` is who wrote it: a subject, `policy` (an automatic decision),
 `host:<id>` or `janitor`.

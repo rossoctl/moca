@@ -38,6 +38,8 @@ export type WorkerToSupervisor =
       asyncDeferredSubject?: number;
       asyncQueueDepth?: number;
       asyncOldestAgeMs?: number;
+      /** Attach streams the worker follows, each holding one Redis connection (#478). */
+      attachReaders?: number;
     };
 
 /**
@@ -54,6 +56,7 @@ export interface WorkerTelemetry {
   readonly healthy: boolean;
   readonly loopLagP99Ms: number;
   readonly rssBytes: number;
+  readonly attachReaders: number;
 }
 
 /** Pool-wide rollup of telemetry not carried per-worker, for `/metrics`'s top-level fields. */
@@ -137,6 +140,7 @@ interface Slot {
   asyncDeferredSubject: number;
   asyncQueueDepth: number;
   asyncOldestAgeMs: number;
+  attachReaders: number;
 }
 
 export class WorkerPool {
@@ -195,6 +199,7 @@ export class WorkerPool {
       healthy: s.healthy,
       loopLagP99Ms: s.loopLagP99Ms,
       rssBytes: s.rssBytes,
+      attachReaders: s.attachReaders,
     }));
   }
 
@@ -395,6 +400,7 @@ export class WorkerPool {
       asyncDeferredSubject: NaN,
       asyncQueueDepth: NaN,
       asyncOldestAgeMs: NaN,
+      attachReaders: NaN,
     };
     this.slots[id] = slot;
 
@@ -444,6 +450,7 @@ export class WorkerPool {
         if (msg.leasesHeld !== undefined) slot.leasesHeld = msg.leasesHeld;
         if (msg.leasePoolSize !== undefined) slot.leasePoolSize = msg.leasePoolSize;
         if (msg.fileOpP95Ms !== undefined) slot.fileOpP95Ms = msg.fileOpP95Ms;
+        if (msg.attachReaders !== undefined) slot.attachReaders = msg.attachReaders;
         if (msg.asyncClaims !== undefined) slot.asyncClaims = msg.asyncClaims;
         if (msg.asyncReclaims !== undefined) slot.asyncReclaims = msg.asyncReclaims;
         if (msg.asyncDeadLetters !== undefined) slot.asyncDeadLetters = msg.asyncDeadLetters;

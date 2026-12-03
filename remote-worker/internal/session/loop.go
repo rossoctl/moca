@@ -115,11 +115,16 @@ type Session struct {
 	cache  *Cache
 	// inflight counts admitted Execs whose terminal frame has not been sent, across every
 	// connection, so main.go can rotate its attach token at an idle moment (Idle).
-	inflight atomic.Int64
+	inflight watchedInt64
 	// unsent counts frames put on a connection's outbound queue that its sender has not yet
 	// handed to Send. An Exec's terminal frame is queued before inflight drops, so Idle reads
 	// inflight first and then this: a terminal frame still behind chunks keeps the session busy.
-	unsent atomic.Int64
+	unsent watchedInt64
+	// slotsHeld counts exec slots in every connection's registry: freed once the exec's
+	// terminal frame is queued (execRegistry.finish), or at a queue-full refusal (remove).
+	slotsHeld watchedInt64
+	// now is time.Now; a test sets its own to drive WedgeAfter.
+	now func() time.Time
 	// leaseSlots holds one token per mutating LeaseControl call running, across every
 	// connection, and leaseByKey counts them per workspace key (under leaseMu): see
 	// leaseControlCap and takeLeaseSlot. leaseStatusSlots holds one per status call running
@@ -134,8 +139,8 @@ type Session struct {
 	// Counters for Stats (#705), across every connection.
 	queueFullRefusals atomic.Uint64
 	deferredFrames    atomic.Uint64
-	deferredNow       atomic.Int64
-	wedgedConns       atomic.Uint64
+	deferredNow       watchedInt64
+	wedgedConns       watchedUint64
 	// refusalLog rate-limits the "busy: queue full" log line (see logRefusal).
 	refusalLog struct {
 		mu         sync.Mutex
@@ -209,6 +214,7 @@ func New(cfg Config, r wexec.Runner) *Session {
 		leaseStatusSlots: make(chan struct{}, leaseStatusCap),
 		leaseByKey:       map[string]int{},
 		releaseSlots:     make(chan struct{}, releaseCap),
+		now:              time.Now,
 	}
 }
 
@@ -247,10 +253,11 @@ type slot struct {
 type execRegistry struct {
 	mu       sync.Mutex
 	inflight map[uint64]*slot
+	held     *watchedInt64 // the session's slotsHeld
 }
 
-func newExecRegistry() *execRegistry {
-	return &execRegistry{inflight: map[uint64]*slot{}}
+func newExecRegistry(held *watchedInt64) *execRegistry {
+	return &execRegistry{inflight: map[uint64]*slot{}, held: held}
 }
 
 // abort cancels an exec but deliberately LEAVES it in the map. A queued exec must
@@ -274,6 +281,7 @@ func (r *execRegistry) finish(reqID uint64) {
 	if sl, ok := r.inflight[reqID]; ok {
 		sl.cancel()
 		delete(r.inflight, reqID)
+		r.held.Add(-1)
 	}
 }
 
@@ -284,7 +292,10 @@ func (r *execRegistry) finish(reqID uint64) {
 func (r *execRegistry) remove(reqID uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.inflight, reqID)
+	if _, ok := r.inflight[reqID]; ok {
+		delete(r.inflight, reqID)
+		r.held.Add(-1)
+	}
 }
 
 // slotFor returns the slot occupying reqID, or nil. The result is safe to use after
@@ -322,6 +333,9 @@ func (r *execRegistry) claim(reqID uint64, decide func(running *slot) (claimOutc
 	defer r.mu.Unlock()
 	outcome, sl := decide(r.inflight[reqID])
 	if sl != nil {
+		if _, held := r.inflight[reqID]; !held {
+			r.held.Add(1)
+		}
 		r.inflight[reqID] = sl
 	}
 	return outcome
@@ -483,7 +497,7 @@ func (s *Session) Serve(ctx context.Context, st Stream) error {
 				s.unsent.Add(-1)
 				continue
 			}
-			sendingSince.Store(time.Now().UnixNano())
+			sendingSince.Store(s.now().UnixNano())
 			err := st.Send(of.frame)
 			sendingSince.Store(0)
 			if err != nil {
@@ -605,7 +619,7 @@ func (s *Session) Serve(ctx context.Context, st Stream) error {
 		trySend:  trySend,
 		sendLate: func(f *pb.WorkerFrame) bool { return gate.send(enqueue, f) },
 		queue:    make(chan *pb.Exec, QueueCap),
-		reg:      newExecRegistry(),
+		reg:      newExecRegistry(&s.slotsHeld),
 	}
 
 	for i := 0; i < s.cfg.MaxConcurrent; i++ {
@@ -854,7 +868,7 @@ func (s *Session) offerTerminal(q *deferQueue, outbound chan<- outFrame, sending
 			s.unsent.Add(-1)
 		}
 	}
-	if since := sendingSince.Load(); since != 0 && time.Since(time.Unix(0, since)) >= wedgeAfter {
+	if since := sendingSince.Load(); since != 0 && s.now().Sub(time.Unix(0, since)) >= wedgeAfter {
 		s.wedgedConns.Add(1)
 		log.Printf("session: WARNING one Send has been blocked for over %s with %d terminal frames "+
 			"waiting behind the reserve, so the terminal frame for %s cannot be delivered; treating "+
@@ -993,7 +1007,9 @@ func (f *frameSink) Dropped(stream pb.Stream, n int) {
 // so a lease event the aborted Exec reports can still be queued (see frameSink.Lease).
 func (s *Session) runOne(ctx context.Context, connDone <-chan struct{}, send func(*pb.WorkerFrame) bool, e *pb.Exec) {
 	reqID := e.GetReqId()
-	if ctx.Err() != nil {
+	// connDone as well as ctx: a connection's end closes connDone before it cancels each
+	// exec's ctx in turn, so an exec dequeued in between would see a live ctx.
+	if ctx.Err() != nil || isClosed(connDone) {
 		// Aborted while queued: never spawn bash, but still owe a terminal frame.
 		// Never truncated — nothing ran, so there was no output to cut.
 		send(endFrame(reqID, -1, false))
@@ -1062,6 +1078,16 @@ func endFrame(reqID uint64, code int32, truncated bool) *pb.WorkerFrame {
 	return &pb.WorkerFrame{Msg: &pb.WorkerFrame_End{End: &pb.End{
 		ReqId: reqID, ExitCode: code, Truncated: truncated,
 	}}}
+}
+
+// isClosed reports whether c is closed, without blocking.
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
 }
 
 func errFrame(reqID uint64, msg string) *pb.WorkerFrame {

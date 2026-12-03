@@ -91,6 +91,9 @@ services:
       SH_TURN_DETACH: ${SH_TURN_DETACH:-1}
       SH_TURN_DETACHED_MAX_S: ${SH_TURN_DETACHED_MAX_S:-}
       SH_TURN_LOG_TTL_S: ${SH_TURN_LOG_TTL_S:-}
+      # Each attach holds a Redis connection, so they are capped per worker and per session (#478).
+      SH_TURN_ATTACH_MAX: ${SH_TURN_ATTACH_MAX:-}
+      SH_TURN_ATTACH_MAX_PER_SESSION: ${SH_TURN_ATTACH_MAX_PER_SESSION:-}
       SH_RELAY_ADDR: sandbox-relay:${MOCA_RELAY_EXEC_PORT:-9444}
       MOCA_RELAY_EXEC_TOKEN: ${MOCA_RELAY_EXEC_TOKEN:?MOCA_RELAY_EXEC_TOKEN is required -- set it in .env (install.sh generates one)}
       REDIS_URL: redis://redis:6379

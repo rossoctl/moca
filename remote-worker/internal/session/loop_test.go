@@ -3,14 +3,17 @@ package session_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
 	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
 	"github.com/rossoctl/moca/remote-worker/internal/session"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // fakeStream is a Stream whose Recv is scripted and whose Sends are recorded.
@@ -38,6 +41,9 @@ type fakeStream struct {
 	gateAfter int
 	gate      chan struct{}
 	gateOnce  sync.Once
+	// parked counts Sends that have blocked on the gate, so a test knows the sender is
+	// inside Send.
+	parked int
 }
 
 func newFakeStream() *fakeStream {
@@ -49,6 +55,7 @@ func (f *fakeStream) Send(fr *pb.WorkerFrame) error {
 	f.sendCalls++
 	if f.failAfter > 0 && f.sendCalls > f.failAfter {
 		f.mu.Unlock()
+		session.Changed()
 		return errors.New("stream gone")
 	}
 	// Keyed on the gate's existence, not on gateAfter > 0: gateAfter == 0 is the
@@ -56,16 +63,22 @@ func (f *fakeStream) Send(fr *pb.WorkerFrame) error {
 	// disable exactly that, leaving a test green because it never gated anything.
 	gate, gated := f.gate, f.gate != nil && f.sendCalls > f.gateAfter
 	f.mu.Unlock()
+	session.Changed()
 
 	if gated {
 		// Deliberately NOT holding mu across the block: sent() takes it, and a test
 		// has to be able to inspect the wire while a Send is parked here.
+		f.mu.Lock()
+		f.parked++
+		f.mu.Unlock()
+		session.Changed()
 		<-gate
 	}
 
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.out = append(f.out, fr)
+	f.mu.Unlock()
+	session.Changed()
 	return nil
 }
 
@@ -94,12 +107,21 @@ func (f *fakeStream) Recv() (*pb.ServerFrame, error) {
 	f.mu.Lock()
 	f.recvCalls++
 	f.mu.Unlock()
+	session.Changed()
 	select {
 	case fr := <-f.in:
+		session.Changed() // pending fell
 		return fr, nil
 	case <-f.done:
 		return nil, errors.New("stream closed")
 	}
+}
+
+// parkedSends reports how many Sends have blocked on the gate.
+func (f *fakeStream) parkedSends() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.parked
 }
 
 // recvEntries reports how many times recvLoop has ENTERED Recv. That count is a
@@ -129,12 +151,11 @@ type serveResult struct {
 	err  error
 }
 
-// serveJoinGrace bounds how long a test waits for Serve to return once its stream
-// has closed. Teardown is a cancel, a channel close and two WaitGroups; whole
-// seconds are already an enormous margin, and the point of the bound is to fail
-// with a clear message instead of hanging the binary until go test's global
+// joinBound bounds how long a test waits for Serve to return once its stream has
+// closed: shortly before the test binary's -timeout, so a wedged teardown fails with a
+// clear message instead of hanging the binary until go test's global
 // timeout.
-const serveJoinGrace = 5 * time.Second
+func joinBound(t *testing.T) <-chan struct{} { return testwait.BeforeTimeout(t) }
 
 // serve starts Serve on its own goroutine and — the part that matters — registers
 // the cleanup that JOINS it.
@@ -152,6 +173,7 @@ const serveJoinGrace = 5 * time.Second
 func serve(t *testing.T, s *session.Session, st *fakeStream) *serveResult {
 	t.Helper()
 	sv := &serveResult{done: make(chan struct{})}
+	joined := joinBound(t)
 	go func() {
 		defer close(sv.done)
 		sv.err = s.Serve(context.Background(), st)
@@ -160,13 +182,13 @@ func serve(t *testing.T, s *session.Session, st *fakeStream) *serveResult {
 		st.close()
 		select {
 		case <-sv.done:
-		case <-time.After(serveJoinGrace):
+		case <-joined:
 			// Errorf, not Fatalf: FailNow from a cleanup function would skip the
 			// remaining cleanups, and the leaked goroutine is worth reporting
 			// alongside whatever else the test found, not instead of it.
-			t.Errorf("Serve did not return within %v of the stream closing: teardown is wedged "+
-				"(a producer still enqueuing, or a WaitGroup that never reaches zero) and its "+
-				"goroutine has leaked", serveJoinGrace)
+			t.Errorf("Serve did not return once the stream closed: teardown is wedged " +
+				"(a producer still enqueuing, or a WaitGroup that never reaches zero) and its " +
+				"goroutine has leaked")
 		}
 	})
 	return sv
@@ -179,35 +201,41 @@ func (sv *serveResult) wait(t *testing.T, why string) error {
 	select {
 	case <-sv.done:
 		return sv.err
-	case <-time.After(serveJoinGrace):
-		t.Fatalf("Serve did not return within %v %s", serveJoinGrace, why)
+	case <-joinBound(t):
+		t.Fatalf("Serve did not return %s", why)
 		return nil
 	}
 }
 
-// waitFor polls until cond holds or the deadline passes — no sleep-and-hope.
+// waitFor blocks until cond holds, rechecking it after each change to the session's
+// watched state or a fake's (session.Changed). cond must only read.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	giveUp := testwait.BeforeTimeout(t)
+	for {
+		changed := session.NextChange()
 		if cond() {
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case <-changed:
+		case <-giveUp:
+			t.Fatalf("timed out waiting for %s", what)
+		}
 	}
-	t.Fatalf("timed out waiting for %s", what)
 }
 
-// settle gives a pool goroutine room to release its in-flight slot after its
-// terminal frame has already been observed on the wire. runOne enqueues that frame
-// on the buffered outbound channel BEFORE it returns, and only then does finish()
-// delete the slot — so seeing the frame does not by itself prove the slot is gone.
-// accept deliberately consults in-flight AHEAD of the cache (that ordering is what
-// stops a duplicate arriving mid-send from being answered twice), which means a
-// redelivery sent the instant the frame appears could be coalesced instead of
-// reaching the cache. The real work in between is a map delete under a mutex;
-// 50ms is a very wide margin for it.
-func settle() { time.Sleep(50 * time.Millisecond) }
+// settle waits for s to free every exec slot, after a terminal frame has been observed on
+// the wire. runOne enqueues that frame on the buffered outbound channel BEFORE it returns,
+// and only then does finish() delete the slot -- so seeing the frame does not by itself
+// prove the slot is gone. accept deliberately consults in-flight AHEAD of the cache (that
+// ordering is what stops a duplicate arriving mid-send from being answered twice), which
+// means a redelivery sent the instant the frame appears could be coalesced instead of
+// reaching the cache.
+func settle(t *testing.T, s *session.Session) {
+	t.Helper()
+	waitFor(t, "every exec slot to be freed", func() bool { return session.SlotsHeld(s) == 0 })
+}
 
 // scriptedRunner returns a fixed outcome and records the specs it received.
 type scriptedRunner struct {
@@ -220,6 +248,8 @@ type scriptedRunner struct {
 	// chunks, when > 0, makes Run emit that many stdout chunks via sink before
 	// any block/ctx handling — used to drive more Sends than outbound can buffer.
 	chunks int
+	// chunkGate, when non-nil, holds each chunk until it is closed (or ctx ends).
+	chunkGate chan struct{}
 	// dropBytes, when > 0, makes Run report that many dropped bytes to the sink,
 	// standing in for the real runner hitting BufferCap (#189). dropStream picks the
 	// stream to report them against; the zero value means stdout, matching the
@@ -239,18 +269,28 @@ func (r *scriptedRunner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink)
 	r.mu.Lock()
 	r.specs = append(r.specs, s)
 	r.mu.Unlock()
+	session.Changed()
 	defer func() {
 		r.mu.Lock()
 		r.finished++
 		r.mu.Unlock()
+		session.Changed()
 	}()
 	for i := 0; i < r.chunks; i++ {
+		if r.chunkGate != nil {
+			select {
+			case <-r.chunkGate:
+			case <-ctx.Done():
+				return -1, wexec.ErrAborted
+			}
+		}
 		if err := sink.Chunk(pb.Stream_STREAM_STDOUT, []byte("x")); err != nil {
 			return -1, err
 		}
 		r.mu.Lock()
 		r.delivered++
 		r.mu.Unlock()
+		session.Changed()
 	}
 	if r.dropBytes > 0 {
 		which := r.dropStream
@@ -285,6 +325,57 @@ func (r *scriptedRunner) runsFinished() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.finished
+}
+
+// waitParked waits for a producer to park inside frameSink.Chunk, waiting for room, and for
+// ready to hold.
+func waitParked(t *testing.T, what string, ready func() bool) {
+	t.Helper()
+	giveUp := testwait.BeforeTimeout(t)
+	buf := make([]byte, 1<<20)
+	for {
+		var parked int
+		if parked, buf = parkedInChunk(buf); parked > 0 && ready() {
+			return
+		}
+		select {
+		case <-giveUp:
+			t.Fatalf("%s did not happen", what)
+		default:
+		}
+		runtime.Gosched() // timing: parking has no event to wait on; yields, with no duration
+	}
+}
+
+// waitSaturated waits for outbound to be full of chunks behind the parked sender: r's
+// producer parked (waitParked) once at least QueueCap+1 chunks were accepted (the parked
+// sender holds one). It can park on the way, on a chunk slot the sender is about to give
+// back, so the count is part of the wait.
+func waitSaturated(t *testing.T, r *scriptedRunner, what string) {
+	t.Helper()
+	waitParked(t, what, func() bool { return r.chunksDelivered() >= session.QueueCap+1 })
+}
+
+// parkedInChunk counts goroutines blocked in a select or a channel send inside
+// frameSink.Chunk, reading the stacks into buf (grown if needed, and returned).
+func parkedInChunk(buf []byte) (int, []byte) {
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	parked := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		header, _, _ := strings.Cut(g, "\n")
+		if (strings.Contains(header, "[select") || strings.Contains(header, "[chan send")) &&
+			strings.Contains(g, "session.(*frameSink).Chunk(") {
+			parked++
+		}
+	}
+	return parked, buf[:cap(buf)]
 }
 
 func testConfig() session.Config {
@@ -565,7 +656,7 @@ func TestRedeliveredReqIDReEmitsWithoutRerunning(t *testing.T) {
 	if r.count() != 1 {
 		t.Fatalf("runner calls = %d, want 1", r.count())
 	}
-	settle() // the redelivery must reach the cache, not the in-flight slot
+	settle(t, s) // the redelivery must reach the cache, not the in-flight slot
 
 	st.exec(&pb.Exec{ReqId: 9, Command: "echo x >> log", Streaming: true})
 	waitFor(t, "second terminal", func() bool {
@@ -593,7 +684,7 @@ func TestCollidingReqIDRunsFresh(t *testing.T) {
 
 	st.exec(&pb.Exec{ReqId: 5, Command: "rm -rf /b", Streaming: true})
 	waitFor(t, "first terminal", func() bool { return terminalFor(st.sent(), 5) != nil })
-	settle() // the colliding id must reach the cache, not the in-flight slot
+	settle(t, s) // the colliding id must reach the cache, not the in-flight slot
 
 	st.exec(&pb.Exec{ReqId: 5, Command: "cat /a", Streaming: true})
 	waitFor(t, "second run", func() bool { return r.count() >= 2 })
@@ -681,9 +772,10 @@ func TestAbortWhileQueuedStillEmitsTerminal(t *testing.T) {
 	// session: in production an abort landing as an exec starts legitimately yields
 	// "started, then killed" (End{-1} via ErrAborted), which the wire contract
 	// permits. "Never spawned" is only guaranteed when the abort provably precedes
-	// the dequeue, which is what these two lines establish.
-	waitFor(t, "the abort frame to be delivered", func() bool { return st.pending() == 0 })
-	time.Sleep(50 * time.Millisecond) // let recvLoop's reg.abort land before the pool frees up
+	// the dequeue, which is what the wait below establishes.
+	// Recv entered a fourth time (after exec 1, exec 2 and the abort): the abort's dispatch,
+	// reg.abort included, returned before the pool frees up.
+	waitFor(t, "recvLoop to dispatch the abort", func() bool { return st.recvEntries() >= 4 })
 	close(r.block)
 
 	waitFor(t, "a terminal frame for the queued exec", func() bool {
@@ -709,8 +801,10 @@ func TestAbortUnknownReqIDIsNoOp(t *testing.T) {
 	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
 
 	st.abort(999)
-	// Give the loop room to (incorrectly) emit something.
-	time.Sleep(100 * time.Millisecond)
+	// A marker Exec after it: anything the abort (incorrectly) emitted is queued ahead of
+	// the marker's terminal frame, as outbound is FIFO.
+	st.exec(&pb.Exec{ReqId: 1000, Command: "true", Streaming: true})
+	waitFor(t, "the marker's terminal frame", func() bool { return terminalFor(st.sent(), 1000) != nil })
 	if got := terminalFor(st.sent(), 999); got != nil {
 		t.Errorf("sent %+v for an unknown req_id, want nothing", got)
 	}
@@ -796,20 +890,7 @@ func TestBusyRefusalSurvivesAChunkBacklog(t *testing.T) {
 
 	// Occupy the only worker with an exec whose output floods outbound.
 	st.exec(&pb.Exec{ReqId: 1, Command: "yes", Streaming: true})
-	// Saturation needs BOTH conditions. "Unchanged between two polls" alone fires on
-	// a scheduling hiccup — the producer simply not having run for 5ms — which left
-	// this test green against the unfixed code because outbound still had room. The
-	// floor is what makes it real: the sender is parked holding one frame, so the
-	// channel cannot be full until QueueCap+1 chunks have been accepted.
-	saturated := -1
-	waitFor(t, "outbound to saturate (chunk delivery to stall at a full buffer)", func() bool {
-		n := r.chunksDelivered()
-		if n >= session.QueueCap+1 && n == saturated {
-			return true
-		}
-		saturated = n
-		return false
-	})
+	waitSaturated(t, r, "outbound to saturate (chunk delivery to stall at a full buffer)")
 
 	// 1 running + QueueCap queued + 2 too many, so at least one exec is refused.
 	pushed := 1 // the chunk-flooding exec above
@@ -895,15 +976,7 @@ func TestBlockedSendDoesNotWedgeProducers(t *testing.T) {
 	defer close(r.block)
 
 	st.exec(&pb.Exec{ReqId: 1, Command: "yes", Streaming: true})
-	saturated := -1
-	waitFor(t, "the producer to park on a full outbound", func() bool {
-		n := r.chunksDelivered()
-		if n >= session.QueueCap+1 && n == saturated {
-			return true
-		}
-		saturated = n
-		return false
-	})
+	waitSaturated(t, r, "the producer to park on a full outbound")
 	if r.runsFinished() != 0 {
 		t.Fatalf("runner already returned (%d): it never parked, so this proves nothing", r.runsFinished())
 	}
@@ -914,6 +987,52 @@ func TestBlockedSendDoesNotWedgeProducers(t *testing.T) {
 	waitFor(t, "the parked producer to be released by the dying connection", func() bool {
 		return r.runsFinished() == 1
 	})
+}
+
+// A producer holding a chunk slot can still find outbound full: refusals are bounded only by
+// its capacity, so a burst of them fills it while few chunks are resident. That producer, and
+// the drainer holding a deferred refusal, both wait on outbound; when the connection ends
+// each must give up and hand back what it counted, or Idle stays false and the worker never
+// rotates its token. Nor may an Exec still queued then start: its ctx is cancelled after the
+// connection's own, so it checks both.
+func TestWaitersOnAFullOutboundAreReleasedWhenTheConnectionEnds(t *testing.T) {
+	st := newFakeStream()
+	chunk := make(chan struct{})
+	r := &scriptedRunner{chunks: 1, chunkGate: chunk, block: make(chan struct{})}
+	cfg := testConfig()
+	cfg.MaxConcurrent = 1
+	cfg.Heartbeat = time.Hour
+	cfg.WedgeAfter = time.Hour // only the connection's end may release them
+	s := session.New(cfg, r)
+	sv := serve(t, s, st)
+	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
+
+	st.gateSendAfter(0)
+	t.Cleanup(st.releaseGate)
+	defer close(r.block)
+
+	st.exec(&pb.Exec{ReqId: 1, Command: "yes", Streaming: true}) // held before its one chunk
+	waitFor(t, "the running exec to start", func() bool { return r.count() == 1 })
+	// QueueCap queued, then refusals: the parked sender holds one, outbound takes the next
+	// QueueCap+TerminalReserve, and the one after is deferred -- so outbound is full.
+	last := uint64(1 + session.QueueCap + 1 + session.QueueCap + session.TerminalReserve + 1)
+	pushExecs(st, 2, last)
+	waitFor(t, "a refusal deferred behind the full outbound", func() bool { return s.Stats().DeferredNow > 0 })
+
+	close(chunk) // the chunk takes a free chunk slot and waits on the full outbound
+	waitParked(t, "the producer to wait on the full outbound", func() bool { return true })
+	st.close() // the connection ends; Send stays parked
+	waitFor(t, "the waiting producer to be released by the connection's end", func() bool {
+		return r.runsFinished() >= 1
+	})
+	st.releaseGate() // let teardown join the parked sender
+	sv.wait(t, "of the stream closing")
+	if n := r.count(); n != 1 {
+		t.Errorf("%d Execs ran, want 1: a queued Exec started after the connection ended", n)
+	}
+	if !s.Idle() {
+		t.Errorf("Idle() = false once the connection ended: a frame the waiters dropped is still counted as unsent")
+	}
 }
 
 // The reserve is a probability argument, not a proof — a burst larger than
@@ -936,8 +1055,11 @@ func TestExhaustedReserveEndsTheSession(t *testing.T) {
 	cfg := testConfig()
 	cfg.MaxConcurrent = 1
 	cfg.Heartbeat = time.Hour
-	cfg.WedgeAfter = 100 * time.Millisecond // the parked Send outlasts this
+	cfg.WedgeAfter = 100 * time.Millisecond // the parked Send outlasts this, on clock
 	s := session.New(cfg, r)
+	var clock atomic.Int64 // UnixNano; WedgeAfter is measured on it
+	clock.Store(time.Unix(1_700_000_000, 0).UnixNano())
+	session.SetNow(s, func() time.Time { return time.Unix(0, clock.Load()) })
 	sv := serve(t, s, st)
 	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
 
@@ -946,15 +1068,11 @@ func TestExhaustedReserveEndsTheSession(t *testing.T) {
 	defer close(r.block)
 
 	st.exec(&pb.Exec{ReqId: 1, Command: "yes", Streaming: true})
-	saturated := -1
-	waitFor(t, "outbound to saturate", func() bool {
-		n := r.chunksDelivered()
-		if n >= session.QueueCap+1 && n == saturated {
-			return true
-		}
-		saturated = n
-		return false
-	})
+	waitSaturated(t, r, "outbound to saturate")
+	// Inside Send, the sender has stamped sendingSince; advanced before that, the stamp would
+	// take the advanced clock and the Send would never have lasted WedgeAfter.
+	waitFor(t, "the sender to park inside Send", func() bool { return st.parkedSends() >= 1 })
+	clock.Add(int64(cfg.WedgeAfter)) // the parked Send has now been blocked for WedgeAfter
 
 	// 1 running + QueueCap queued, then comfortably more refusals than the reserve
 	// can hold, so exhaustion is reached rather than approached.
@@ -965,10 +1083,10 @@ func TestExhaustedReserveEndsTheSession(t *testing.T) {
 	// deadlocked the test against its own fix — it never reached releaseGate, so the
 	// parked sender was never freed and teardown could not join it.
 	//
-	// Paced, and long: the refusals past the reserve are deferred now (#705), and only one
-	// that arrives after the parked Send has outlasted WedgeAfter ends the connection.
+	// The refusals past the reserve are deferred now (#705); one that arrives once the parked
+	// Send has outlasted WedgeAfter ends the connection, which the clock above makes all of them.
 	go func() {
-		last := uint64(session.QueueCap + 2*session.TerminalReserve + 4 + 2000)
+		last := uint64(session.QueueCap + 2*session.TerminalReserve + 4)
 		for i := uint64(2); i <= last; i++ {
 			select {
 			case st.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Exec{Exec: &pb.Exec{
@@ -976,9 +1094,6 @@ func TestExhaustedReserveEndsTheSession(t *testing.T) {
 			}}}:
 			case <-st.done:
 				return // the stream is gone; stop pushing
-			}
-			if i > uint64(session.QueueCap+2*session.TerminalReserve+4) {
-				time.Sleep(time.Millisecond)
 			}
 		}
 	}()
@@ -1104,7 +1219,9 @@ func TestDuplicateInFlightIsCoalesced(t *testing.T) {
 	waitFor(t, "the runner to start", func() bool { return r.count() == 1 })
 	st.exec(&pb.Exec{ReqId: 5, Command: "sleep 1", Streaming: true}) // duplicate, still in flight
 
-	time.Sleep(200 * time.Millisecond) // let the duplicate be (incorrectly) refused
+	// Recv entered a third time: accept has dispatched the duplicate, and any refusal it
+	// (incorrectly) sent is already queued.
+	waitFor(t, "accept to dispatch the duplicate", func() bool { return st.recvEntries() >= 3 })
 	close(r.block)
 
 	waitFor(t, "the original's terminal frame", func() bool { return terminalFor(st.sent(), 5) != nil })
@@ -1188,7 +1305,7 @@ func TestSignalledExitIsNotCached(t *testing.T) {
 	if got := terminalFor(st.sent(), 11).GetEnd(); got == nil || got.GetExitCode() != -1 {
 		t.Fatalf("terminal = %+v, want End{exit_code:-1}", terminalFor(st.sent(), 11))
 	}
-	settle() // the redelivery must reach the cache lookup, not the in-flight slot
+	settle(t, s) // the redelivery must reach the cache lookup, not the in-flight slot
 
 	st.exec(oomed())
 	waitFor(t, "the redelivery to re-run", func() bool { return r.count() >= 2 })
@@ -1231,8 +1348,7 @@ func TestIdleWaitsForTheTerminalFrameToBeSent(t *testing.T) {
 	t.Cleanup(st.releaseGate)
 	st.exec(&pb.Exec{ReqId: 1, Command: "echo", Streaming: true})
 	waitFor(t, "the exec to run", func() bool { return r.count() == 1 })
-	// Long enough for runOne to return and queue its terminal frame.
-	time.Sleep(100 * time.Millisecond)
+	waitFor(t, "runOne to return, its terminal frame queued", func() bool { return session.InFlight(s) == 0 })
 	if terminalFor(st.sent(), 1) != nil {
 		t.Fatal("the terminal frame was sent through a parked Send")
 	}

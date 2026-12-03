@@ -1,0 +1,20 @@
+# The file store's env and volume. restricted-v2 assigns the pod an fsGroup, so the claim is
+# writable by the assigned UID without one here (patch-strip-uids.yaml removed every explicit one).
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: moca-control-plane, namespace: moca-single }
+spec:
+  # An RWO volume cannot attach to the surge pod of a rolling update on a multi-node cluster.
+  strategy: { type: Recreate, rollingUpdate: null }
+  template:
+    spec:
+      containers:
+        - name: control-plane
+          env:
+            - { name: SH_CREDENTIAL_STORE, value: file }
+            - { name: SH_CREDENTIAL_DIR, value: /var/lib/moca/credentials }
+          volumeMounts:
+            - { name: credential-store, mountPath: /var/lib/moca/credentials }
+      volumes:
+        - name: credential-store
+          persistentVolumeClaim: { claimName: moca-credentials }

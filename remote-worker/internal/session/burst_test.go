@@ -11,8 +11,8 @@ import (
 
 // pushExecs feeds Execs from first to last into the fake stream from a goroutine, stopping
 // early if the stream closes. A goroutine because a session that ends stops reading Recv, and
-// the fake's channel would then block the test itself; gap paces the pushes when non-zero.
-func pushExecs(st *fakeStream, first, last uint64, gap time.Duration) {
+// the fake's channel would then block the test itself.
+func pushExecs(st *fakeStream, first, last uint64) {
 	go func() {
 		for i := first; i <= last; i++ {
 			select {
@@ -21,9 +21,6 @@ func pushExecs(st *fakeStream, first, last uint64, gap time.Duration) {
 			}}}:
 			case <-st.done:
 				return
-			}
-			if gap > 0 {
-				time.Sleep(gap)
 			}
 		}
 	}()
@@ -76,7 +73,7 @@ func TestRefusalBurstBeyondTheReserveKeepsTheConnection(t *testing.T) {
 	// many times over whatever the buffer holds.
 	burst := 2 * (session.QueueCap + session.TerminalReserve)
 	last := queuedLast + uint64(burst)
-	pushExecs(st, 2, last, 0)
+	pushExecs(st, 2, last)
 	pushed := int(last)
 
 	// Every Exec accepted, the connection still up: recvLoop has re-entered Recv after the
@@ -163,7 +160,7 @@ func TestDeferredCapEndsTheSession(t *testing.T) {
 	waitFor(t, "the running exec to start", func() bool { return r.count() == 1 })
 	// Admission limit, the whole buffer and its in-hand frame, the cap, and some to spare.
 	last := uint64(1 + session.QueueCap + session.QueueCap + session.TerminalReserve + 1 + session.DeferredCap + 8)
-	pushExecs(st, 2, last, 0)
+	pushExecs(st, 2, last)
 
 	waitFor(t, "the session to give up at the deferred cap", func() bool {
 		return s.Stats().WedgedConnections == 1

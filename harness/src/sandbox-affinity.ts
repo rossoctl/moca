@@ -119,8 +119,20 @@ export interface AffinityStore {
    * in force. Two first turns of one session race here; the loser converges on the winner (§4 step 6).
    */
   claim(sessionId: string, entry: AffinityEntry, ttlMs: number): Promise<AffinityEntry>;
-  /** Overwrite: used after a fallback, when the old sandbox is deliberately abandoned. */
-  replace(sessionId: string, entry: AffinityEntry, ttlMs: number): Promise<void>;
+  /**
+   * Compare-and-set, for a fallback or a cross-tier re-record: write the entry unless a valid one
+   * names a sandbox other than `abandon`, and return the entry now in force. Two concurrent
+   * past-grace turns of one session race here exactly as two first turns race in `claim`, and the
+   * loser converges the same way. A plain overwrite let the later write win, so the session's next
+   * turn could land on a sandbox neither turn reported, losing what the other one wrote with no
+   * second reset notice (#447).
+   */
+  replace(
+    sessionId: string,
+    entry: AffinityEntry,
+    ttlMs: number,
+    abandon: string,
+  ): Promise<AffinityEntry>;
   /**
    * When `sandboxId` was first seen gone: the relay's mark, or -- when there is none, it is not an
    * integer, or it is after `nowMs` -- `nowMs`, written so the grace clock starts at the first turn
@@ -143,15 +155,20 @@ function parseEntry(raw: string | null): AffinityEntry | null | 'corrupt' {
 }
 
 /**
- * KEYS[1]=affinityKey ARGV=[json, ttlMs]. Keeps a VALID existing entry (refreshing its TTL), else
- * writes ours; returns the entry in force. Validity is checked in Lua so a corrupt value is repaired
- * atomically rather than by a racy GET-then-SET.
+ * KEYS[1]=affinityKey ARGV=[json, ttlMs, abandon]. Keeps a VALID existing entry (refreshing its
+ * TTL), else writes ours; returns the entry in force. Validity is checked in Lua so a corrupt value
+ * is repaired atomically rather than by a racy GET-then-SET.
+ *
+ * ARGV[3] is the sandbox the caller is deliberately abandoning, and an entry still naming it is NOT
+ * kept: that is `replace`'s compare-and-set. `claim` passes '', which no valid entry can equal
+ * (`sandboxId ~= ''` is part of validity), so it keeps every valid entry as it always did.
  */
 export const CLAIM_LUA = `
 local v = redis.call('GET', KEYS[1])
 if v then
   local ok, d = pcall(cjson.decode, v)
-  if ok and type(d) == 'table' and type(d.sandboxId) == 'string' and d.sandboxId ~= '' and type(d.tier) == 'string' then
+  if ok and type(d) == 'table' and type(d.sandboxId) == 'string' and d.sandboxId ~= ''
+     and type(d.tier) == 'string' and d.sandboxId ~= ARGV[3] then
     redis.call('PEXPIRE', KEYS[1], ARGV[2])
     return v
   end
@@ -200,18 +217,30 @@ export class RedisAffinityStore implements AffinityStore {
     }
     return parsed;
   }
-  async claim(sessionId: string, entry: AffinityEntry, ttlMs: number): Promise<AffinityEntry> {
+  private async record(
+    sessionId: string,
+    entry: AffinityEntry,
+    ttlMs: number,
+    abandon: string,
+  ): Promise<AffinityEntry> {
     await this.ready;
     const res = await this.client.eval(CLAIM_LUA, {
       keys: [affinityKey(sessionId)],
-      arguments: [JSON.stringify(entry), String(ttlMs)],
+      arguments: [JSON.stringify(entry), String(ttlMs), abandon],
     });
     const parsed = parseEntry(String(res));
     return parsed && parsed !== 'corrupt' ? parsed : entry;
   }
-  async replace(sessionId: string, entry: AffinityEntry, ttlMs: number): Promise<void> {
-    await this.ready;
-    await this.client.set(affinityKey(sessionId), JSON.stringify(entry), { PX: ttlMs });
+  claim(sessionId: string, entry: AffinityEntry, ttlMs: number): Promise<AffinityEntry> {
+    return this.record(sessionId, entry, ttlMs, '');
+  }
+  replace(
+    sessionId: string,
+    entry: AffinityEntry,
+    ttlMs: number,
+    abandon: string,
+  ): Promise<AffinityEntry> {
+    return this.record(sessionId, entry, ttlMs, abandon);
   }
   async detachedSince(sandboxId: string, nowMs: number, ttlMs: number): Promise<number> {
     await this.ready;
