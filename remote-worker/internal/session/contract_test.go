@@ -78,6 +78,7 @@ func (h *harness) attachCancellable(t *testing.T) (*relaytest.Conn, context.Canc
 	}
 	served := make(chan error, 1)
 	done := make(chan struct{})
+	joined := joinBound(t)
 	go func() {
 		defer close(done)
 		served <- h.sess.Serve(ctx, stream)
@@ -93,9 +94,9 @@ func (h *harness) attachCancellable(t *testing.T) (*relaytest.Conn, context.Canc
 		// unconditionally by the goroutine itself.
 		select {
 		case <-done:
-		case <-time.After(serveJoinGrace):
-			t.Errorf("Serve did not return within %v of the attach context being cancelled: "+
-				"teardown is wedged and its goroutine has leaked", serveJoinGrace)
+		case <-joined:
+			t.Errorf("Serve did not return once the attach context was cancelled: " +
+				"teardown is wedged and its goroutine has leaked")
 		}
 	})
 	return h.relay.WaitAttach(t), cancel, served
@@ -297,7 +298,7 @@ func TestContractAbortMidStream(t *testing.T) {
 
 	// The whole group must be gone: the sentinel stops growing.
 	before := countLines(t, sentinel)
-	time.Sleep(time.Second)
+	time.Sleep(time.Second) // timing: no growth can only be shown over a window, 20 of the emitter's ticks
 	if after := countLines(t, sentinel); after != before {
 		t.Errorf("sentinel grew %d → %d after abort: the process group survived", before, after)
 	}
@@ -320,6 +321,7 @@ func TestContractTimeout(t *testing.T) {
 	if got.GetMessage() != "timeout:1" {
 		t.Errorf("message = %q, want %q", got.GetMessage(), "timeout:1")
 	}
+	// timing: a real child; well under its own 30 s, so the 1 s timeout_s killed it
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Errorf("took %v: the child was not killed at timeout_s", elapsed)
 	}
@@ -397,7 +399,7 @@ func TestContractReconnectDedupHonorsLargerTimeout(t *testing.T) {
 	start := time.Now()
 	second.SendExec(t, &pb.Exec{ReqId: 8, Command: "sleep 3", TimeoutS: 10, Streaming: true})
 	_, _, redelivered := second.Collect(t, 8)
-	elapsed := time.Since(start)
+	elapsed := time.Since(start) // timing: a real 3 s sleep, run rather than answered from the cache
 
 	if e := redelivered.GetError(); e != nil {
 		t.Fatalf("redelivered terminal = ExecError{%q}, want it to run fresh and succeed: "+
@@ -553,8 +555,8 @@ func TestContractAcceptsAnOversizedWritePayload(t *testing.T) {
 // actually does the work — recvLoop has no select on ctx, so cancellation reaches
 // it only by tearing the stream down. That identity between "Serve's ctx" and "the
 // stream's ctx" is the precondition documented on Serve, and it is what this test
-// pins: create the stream from a context nothing cancels and this hangs for its
-// full 5s, which is precisely how the production shutdown hang would present.
+// pins: create the stream from a context nothing cancels and this hangs to its
+// bound, which is precisely how the production shutdown hang would present.
 func TestContractServeReturnsOnContextCancel(t *testing.T) {
 	h := newHarness(t)
 	_, cancel, served := h.attachCancellable(t)
@@ -562,8 +564,8 @@ func TestContractServeReturnsOnContextCancel(t *testing.T) {
 	cancel()
 	select {
 	case <-served:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Serve did not return within 5s of cancelling the stream's context: shutdown hangs")
+	case <-joinBound(t):
+		t.Fatal("Serve did not return once the stream's context was cancelled: shutdown hangs")
 	}
 }
 

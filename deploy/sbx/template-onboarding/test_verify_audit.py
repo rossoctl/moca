@@ -341,6 +341,24 @@ class Cases(unittest.TestCase):
         # no split; the chain still sees the line's seq 7, so the stream's real seq 1 is out of order
         self.assertEqual(cases_of(found), [("malformed record", "serious"), ("reordering", "serious")])
 
+    def test_fork(self):
+        # a restart appends at the seq a dying writer already used, with the same prev: one "fork" finding, and the
+        # chain goes on from the second record
+        segs = json.loads(json.dumps(self.segs))
+        last = segs[1][-1]
+        again = json.loads(json.dumps(last))
+        again["at"] = "2026-01-01T00:00:59Z"                               # written later, by the restart
+        nxt = record(last["seq"] + 1, va.digest(again), "entry",
+                     {"source_stream": STREAM, "source_id": "1700000000000-9", "entry": {"i": 9}})
+        segs[1] += [again, nxt]
+        self.assertEqual(cases_of(va.verify([write(segs)], {})), [("fork", "serious")])
+        # a byte-identical repeat of the last record is no fork: it stays what it was (a duplicate, and its seq)
+        segs = json.loads(json.dumps(self.segs))
+        segs[1].append(json.loads(json.dumps(segs[1][-1])))
+        found = cases_of(va.verify([write(segs)], {}))
+        self.assertNotIn(("fork", "serious"), found)
+        self.assertIn(("duplicate, same content", "benign"), found)
+
     def test_deeply_nested_fields_are_printed(self):
         # a field nested too deeply to repr() or dump must not end the run, in text or --json output
         base = va.canonical(self.segs[0][0])

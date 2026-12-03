@@ -74,16 +74,22 @@ record` finding, and the rest are still checked:
 
 The stream steps past such a line when its `seq` and digest can be read, so an intact record after it isn't reported
 too. A line whose content was changed as well still breaks the chain: the record after it then shows "edited record"
-too. Which stream holds a file, whether a seal is its file's last record, and whether a new file starts right after
-a seal are judged from checked records, and from a skipped line only when it continues the stream of its file's
-last checked record. So a skipped line can neither hide a segment split nor report one, and after a malformed seal
-its segment's placement is checked only at the next file. A finding's `seq` is the line's own
+too. Which stream holds a file, and whether a seal is its file's last record, are judged from checked records
+only. Whether a new file starts right after a seal is judged from checked records too, and from a skipped line only
+when it continues the stream of its file's last checked record. So a skipped line can neither hide a segment split
+nor report one, and after a malformed seal its segment's placement is checked only at the next file. A finding's `seq` is the line's own
 when it is an integer, and null otherwise. A torn last line that parses as something other than an object is reported
 once, as torn. An unknown `schema` is a `stop`: that stream isn't checked further, nor against its anchor, and nothing
 about it is reported as verified.
 
 An edit shows at the record after it, as "the record before this one was changed, or the chain is broken here". An
 edit of the last record shows only against an anchor.
+
+A record that repeats the seq of the record before it, with the same `prev` but different bytes, is a serious "fork":
+two records claim one place in the chain. A byte-identical repeat is no fork, since the two don't disagree: it stays
+a duplicate with the same content. That's what a writer leaves when it dies after appending a record but before its own state
+moves, and a restart appends at the same seq again. It is one finding, not also a duplicate or a reordering, and the
+chain goes on from the second record, as the restarted writer's next record does.
 
 Against an anchor (`--head`):
 

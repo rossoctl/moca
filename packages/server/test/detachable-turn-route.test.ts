@@ -52,6 +52,8 @@ beforeEach(async () => {
     'ANTHROPIC_BASE_URL',
     'REDIS_URL',
     'SH_TURN_DETACH',
+    'SH_TURN_ATTACH_MAX',
+    'SH_TURN_ATTACH_MAX_PER_SESSION',
   ]) {
     saved[k] = process.env[k];
     delete process.env[k];
@@ -577,6 +579,81 @@ describe('GET /v1/turn (attach), following a running turn', () => {
     expect(JSON.parse(res.raw).error).toBe('redis_unavailable');
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('kaput'));
     warn.mockRestore();
+  });
+});
+
+describe('GET /v1/turn (attach), the reader caps', () => {
+  /** Start a turn that stays running until the returned `release` is called. */
+  async function runningTurn(auth: Record<string, string>) {
+    let release!: () => void;
+    vi.mocked(executeTurn).mockImplementationOnce(async (input: any) => {
+      input.onEvent?.({ type: 'text', delta: 'one' });
+      await new Promise<void>((r) => (release = r));
+      return { sessionId, response: 'one', stopReason: 'stop' };
+    });
+    const turn = sse({ sessionId, prompt: 'p', detachable: true }, auth);
+    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
+    return { turn, release: () => release() };
+  }
+
+  /** An attach held open: `first` resolves on its first frame, `done` when the server ends it. */
+  function attachOpen(auth: Record<string, string>, sid: string) {
+    let sawFrame!: () => void;
+    const first = new Promise<void>((r) => (sawFrame = r));
+    const done = new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        new URL(`/v1/turn?sessionId=${sid}`, base),
+        { method: 'GET', headers: auth },
+        (res) => {
+          res.on('data', () => sawFrame());
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    return { first, done };
+  }
+
+  it('503 attach_unavailable past the process cap, and a slot frees when a stream ends', async () => {
+    process.env.SH_TURN_ATTACH_MAX = '1';
+    await resetTurnRegistryForTests(); // the caps are read when the registry is built
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const auth = { Authorization: `Bearer ${mint(sessionId)}` };
+    const { turn, release } = await runningTurn(auth);
+    const held = attachOpen(auth, sessionId);
+    await held.first;
+    const refused = await get(`/v1/turn?sessionId=${sessionId}`, auth);
+    expect(refused.status).toBe(503);
+    expect(JSON.parse(refused.raw)).toEqual({ error: 'attach_unavailable' });
+    expect(refused.headers['retry-after']).toMatch(/^\d+$/);
+    // A refusal logs nothing: one line per refused attempt is a second amplification channel.
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+    release();
+    await Promise.all([turn, held.done]);
+    expect((await get(`/v1/turn?sessionId=${sessionId}`, auth)).status).toBe(200);
+  });
+
+  it('429 attach_limit past the per-session cap, with the rest of the process budget free', async () => {
+    process.env.SH_TURN_ATTACH_MAX_PER_SESSION = '1';
+    await resetTurnRegistryForTests();
+    const auth = { Authorization: `Bearer ${mint(sessionId)}` };
+    const { turn, release } = await runningTurn(auth);
+    const held = attachOpen(auth, sessionId);
+    await held.first;
+    const refused = await get(`/v1/turn?sessionId=${sessionId}`, auth);
+    expect(refused.status).toBe(429);
+    expect(JSON.parse(refused.raw)).toEqual({ error: 'attach_limit' });
+    expect(refused.headers['retry-after']).toMatch(/^\d+$/);
+    // Another session is not refused: 404 is this far past the cap check, with no turn to follow.
+    const other = `sid-${randomUUID()}`;
+    const free = await get(`/v1/turn?sessionId=${other}`, {
+      Authorization: `Bearer ${mint(other)}`,
+    });
+    expect(free.status).toBe(404);
+    release();
+    await Promise.all([turn, held.done]);
   });
 });
 

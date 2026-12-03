@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, mkdirSync } from 'node:fs';
-import { link, open as openFile, readFile, rename, unlink } from 'node:fs/promises';
+import { link, open as openFile, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SubjectQueue } from './subject-document.js';
 
@@ -19,8 +19,12 @@ import { SubjectQueue } from './subject-document.js';
  *   heads/<hex>.json     per stream: {stream, head, count}; <hex> is the sha256 of the stream name
  *   blobs/<hex>          documents a record cites by sha256 (a gate record), byte for byte
  * A record is written before its stream's head moves, so a crash between the two leaves an
- * orphan record no chain reaches, never a head naming a missing record. One control-plane
- * process per directory, as for the file credential store.
+ * orphan record no chain reaches, never a head naming a missing record. `reconcile()`, run once
+ * before the first head read, rolls each head forward over such a record, so the crash loses
+ * nothing and the next append cannot reuse its seq. A fork already on disk (a restart that
+ * appended at the orphan's seq before this existed) is kept as it is, append-only, and reported:
+ * `verify-provenance.py --store` names both records. One control-plane process per directory, as
+ * for the file credential store.
  */
 
 export const RECORD_SCHEMA = 'moca-provenance-record/1';
@@ -174,6 +178,8 @@ export class ProvenanceStore {
   private readonly dir: string;
   private readonly now: () => number;
   private readonly queue = new SubjectQueue();
+  /** `reconcile()`, started by the first head read and awaited by every later one. */
+  private reconciled?: Promise<void>;
 
   /**
    * Creates the directory tree (0700) and checks it is writable NOW, so a missing or read-only
@@ -194,6 +200,17 @@ export class ProvenanceStore {
 
   async head(stream: string): Promise<StreamHead | null> {
     checkStream(stream);
+    // Cleared on failure, so an I/O error on the scan doesn't leave every later read refusing.
+    this.reconciled ??= this.reconcile().catch((err) => {
+      this.reconciled = undefined;
+      throw err;
+    });
+    await this.reconciled;
+    return this.readHead(stream);
+  }
+
+  /** The head as it is on disk. Null when the stream has none; throws when it is malformed. */
+  private async readHead(stream: string): Promise<StreamHead | null> {
     let raw: string;
     try {
       raw = await readFile(this.headPath(stream), 'utf8');
@@ -211,6 +228,101 @@ export class ProvenanceStore {
       throw new Error(`provenance head for ${stream} is malformed`);
     }
     return h;
+  }
+
+  /**
+   * Rolls every stream's head forward over the records a crash left past it, and drops a head
+   * write's leftover temp file. Run once per process, before the first head read.
+   *
+   * `append()` writes the record (exclusive create, fsync) and then moves the head, so a crash
+   * between the two leaves a head one record behind. Without this the next append would take that
+   * head's seq and prev, put a second record at the same seq, and the crash's record — an event
+   * that happened — would be on no chain and in no export (#1095).
+   *
+   * Only a record that extends the head is adopted: `seq` one past its count, `prev` its digest.
+   * Where two records claim one place, or the head has already moved past an orphan (a fork a
+   * restart left before this existed), nothing is rewritten and the finding is logged, with
+   * `verify-provenance.py --store` as the way to inspect it.
+   *
+   * shortcut: reads every file in `records/` once per process to find those records, which costs
+   * nothing against a store holding one record per lifecycle event; index records by (stream, seq)
+   * on disk if a store ever grows to where that scan is noticeable.
+   */
+  async reconcile(): Promise<void> {
+    const byStream = new Map<string, { digest: string; record: ProvenanceRecord }[]>();
+    for (const f of await readdir(join(this.dir, 'records'))) {
+      if (!/^[0-9a-f]{64}\.json$/.test(f)) continue; // a *.tmp, or not a record file at all
+      const raw = await readFile(join(this.dir, 'records', f), 'utf8');
+      // A file whose bytes don't hash to its name, or that isn't a record, is the verifier's to
+      // report: never a candidate here, and never a reason to fail the start.
+      const hex = sha256Hex(raw);
+      if (hex !== f.slice(0, 64)) continue;
+      let record: ProvenanceRecord;
+      try {
+        record = JSON.parse(raw) as ProvenanceRecord;
+      } catch {
+        continue;
+      }
+      if (!record || typeof record.stream !== 'string' || !STREAM_RE.test(record.stream)) continue;
+      if (!Number.isSafeInteger(record.seq) || record.seq < 1) continue;
+      if (record.prev !== null && !(typeof record.prev === 'string' && DIGEST_RE.test(record.prev)))
+        continue;
+      const list = byStream.get(record.stream);
+      if (list) list.push({ digest: `sha256:${hex}`, record });
+      else byStream.set(record.stream, [{ digest: `sha256:${hex}`, record }]);
+    }
+
+    for (const [stream, all] of byStream) {
+      let h: StreamHead | null;
+      try {
+        h = await this.readHead(stream);
+      } catch (err) {
+        // A malformed head names no record to extend; replacing it would hide what it holds.
+        console.warn(
+          `[control-plane] provenance ${stream}: ${(err as Error).message}, left as it is`,
+        );
+        continue;
+      }
+      const rolled: string[] = [];
+      for (;;) {
+        const seq = (h?.count ?? 0) + 1;
+        const prev = h?.head ?? null;
+        const next = all.filter((x) => x.record.seq === seq && x.record.prev === prev);
+        if (next.length !== 1) {
+          if (next.length > 1) {
+            console.warn(
+              `[control-plane] provenance ${stream}: ${next.length} records claim seq ${seq} ` +
+                `(${next.map((x) => x.digest).join(', ')}): the head stays at ${h?.count ?? 0}. ` +
+                'Run verify-provenance.py --store to inspect.',
+            );
+          }
+          break;
+        }
+        h = { stream, head: next[0].digest, count: seq };
+        await writeReplace(this.headPath(stream), canonicalJson(h));
+        rolled.push(next[0].digest);
+      }
+      if (rolled.length) {
+        console.warn(
+          `[control-plane] provenance ${stream}: rolled its head forward over ${rolled.length} ` +
+            `record(s) a crash left past it (${rolled.join(', ')}), now at seq ${h!.count}`,
+        );
+      }
+      const unreachable = orphansOf(all, h);
+      if (unreachable.length) {
+        console.warn(
+          `[control-plane] provenance ${stream}: ${unreachable.length} record(s) no chain ` +
+            `reaches: ${unreachable.join('; ')}. Nothing is rewritten; run ` +
+            'verify-provenance.py --store to inspect.',
+        );
+      }
+    }
+
+    // A head update that died between its write and its rename. Safe to drop here: every head
+    // write of this process happens after reconcile, which every head read awaits.
+    for (const f of await readdir(join(this.dir, 'heads'))) {
+      if (f.endsWith('.tmp')) await unlink(join(this.dir, 'heads', f)).catch(() => undefined);
+    }
   }
 
   /** Appends one record to its stream and returns it with its digest. */
@@ -335,6 +447,33 @@ export class ProvenanceStore {
       blobs,
     };
   }
+}
+
+/**
+ * One line per record of `all` that the chain from `head` does not reach, naming the record the
+ * chain holds at the same seq where there is one: that pair is the fork. Walks `prev` over the
+ * records in hand, stopping on a digest already seen so a cycle cannot loop.
+ */
+function orphansOf(
+  all: { digest: string; record: ProvenanceRecord }[],
+  head: StreamHead | null,
+): string[] {
+  const byDigest = new Map(all.map((x) => [x.digest, x.record]));
+  const reachable = new Set<string>();
+  let at: string | null = head?.head ?? null;
+  while (at && !reachable.has(at)) {
+    reachable.add(at);
+    at = byDigest.get(at)?.prev ?? null;
+  }
+  const onChain = new Map<number, string>();
+  for (const x of all) if (reachable.has(x.digest)) onChain.set(x.record.seq, x.digest);
+  return all
+    .filter((x) => !reachable.has(x.digest))
+    .map((x) => {
+      const kept = onChain.get(x.record.seq);
+      const where = `${x.digest} at seq ${x.record.seq}`;
+      return kept ? `${where}, where the chain holds ${kept}` : where;
+    });
 }
 
 function checkStream(stream: string): void {

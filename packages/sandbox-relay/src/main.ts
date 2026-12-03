@@ -44,6 +44,7 @@ import {
 } from '@moca/control-plane';
 import {
   createRelay,
+  PRESENCE_REFRESH_MS,
   type Relay,
   type RelayDeps,
   type AttachStream,
@@ -777,6 +778,7 @@ export async function startRelay(
       return {
         records,
         detach: detachMarks(records, env),
+        presenceRefreshMs: PRESENCE_REFRESH_MS,
         validateToken: makeDefaultValidateToken(env, {
           ...(release ? { releaseToken: release.token } : {}),
         }),

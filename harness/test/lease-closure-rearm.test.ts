@@ -102,7 +102,7 @@ describe('a lease handle held as a closure recovers from a dropped shared store'
     affinity: {
       get: async () => null,
       claim: async (_s: string, e: { sandboxId: string; tier: string }) => e,
-      replace: async () => {},
+      replace: async (_s: string, e: { sandboxId: string; tier: string }) => e,
       detachedSince: async (_id: string, now: number) => now,
     },
     makeExecClient: () => ({}) as never,

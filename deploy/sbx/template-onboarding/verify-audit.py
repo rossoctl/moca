@@ -90,7 +90,7 @@ def step_past(state, r, f=None, file_last=None):
         return
     st = state.setdefault(r["stream"], {"prev": None, "seq": 0, "ids": {}, "first": None, "sealed_id": None,
                                         "last_id": None})
-    st["prev"], st["seq"] = d, r["seq"]
+    st["prev"], st["seq"], st["last_prev"] = d, r["seq"], r.get("prev")
     if st["first"] is None:
         st["first"] = r["seq"]
     if f is not None and (file_last or {}).get(f, (None,))[0] == r["stream"]:
@@ -241,7 +241,15 @@ def verify(paths, heads=None):
             add(f, n, r.get("seq"), "edited record", "serious", "the line isn't the record's canonical form")
         st = state.setdefault(r["stream"], {"prev": None, "seq": 0, "ids": {}, "first": None, "sealed_id": None,
                                             "last_id": None})
-        if r["kind"] == "entry":
+        # a fork: the record before this one's seq again, with the same prev, so two records claim one place in
+        # the chain (a writer that died after appending, and its restart appending at the same seq). One finding;
+        # the chain then goes on from this record, as the restarted writer's next record does
+        # (a byte-identical repeat of that record is no fork: the two don't disagree)
+        fork = st["seq"] > 0 and r["seq"] == st["seq"] and r["prev"] == st.get("last_prev") and d != st["prev"]
+        if fork:
+            add(f, n, r["seq"], "fork", "serious",
+                f"seq {r['seq']} again, with the same prev as the record before it: two records claim one place")
+        if r["kind"] == "entry" and not fork:
             sid = (r.get("body") or {}).get("source_id")
             if sid in st["ids"]:
                 same = st["ids"][sid] == digest(dict(r, seq=0, prev=None, at=None))
@@ -259,7 +267,9 @@ def verify(paths, heads=None):
             st["ids"][sid] = digest(dict(r, seq=0, prev=None, at=None))
             if st["last_id"] is None or redis_id(sid) > redis_id(st["last_id"]):
                 st["last_id"] = sid
-        if r["seq"] != st["seq"] + 1:
+        if fork:
+            pass
+        elif r["seq"] != st["seq"] + 1:
             case = "gap" if r["seq"] > st["seq"] + 1 else "reordering"
             add(f, n, r["seq"], case, "serious", f"expected seq {st['seq'] + 1}")
         elif r["prev"] != st["prev"]:
@@ -294,7 +304,7 @@ def verify(paths, heads=None):
                 f"the file starts at seq {r['seq']}, but the record before it in {st['file']} is not a seal")
         st["file"], st["kind"] = f, r["kind"]
         file_last[f] = (r["stream"], r["kind"])
-        st["prev"], st["seq"] = d, r["seq"]
+        st["prev"], st["seq"], st["last_prev"] = d, r["seq"], r["prev"]
         if r["seq"] == anchor_count.get(r["stream"]):     # only the anchors' positions are kept, so memory stays flat
             st["at_anchor"] = d
     for stream, (head, count) in (heads or {}).items():

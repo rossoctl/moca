@@ -5,6 +5,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -12,7 +13,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // The Linux scan sees a real background child's cwd, which is what keeps an empty
@@ -209,7 +209,7 @@ func TestProcCwdsFailsOnASameUIDNonDumpableProcess(t *testing.T) {
 			os.Exit(3)
 		}
 		fmt.Println("ready")
-		time.Sleep(30 * time.Second)
+		_, _ = io.Copy(io.Discard, os.Stdin) // held open by the test until it kills this helper
 		os.Exit(0)
 	}
 	if os.Geteuid() == 0 {
@@ -224,6 +224,9 @@ func TestProcCwdsFailsOnASameUIDNonDumpableProcess(t *testing.T) {
 	child.Env = append(os.Environ(), "MOCA_TEST_NONDUMPABLE_HELPER=1")
 	out, err := child.StdoutPipe()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := child.StdinPipe(); err != nil { // never written or closed: the helper waits on it
 		t.Fatal(err)
 	}
 	if err := child.Start(); err != nil {

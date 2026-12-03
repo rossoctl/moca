@@ -42,7 +42,7 @@ interface (`src/credential-store.ts`) and keep its invariants:
 | Value                  | Store                                                                           | For                                       |
 | ---------------------- | ------------------------------------------------------------------------------- | ----------------------------------------- |
 | `kubernetes` (default) | one Secret per subject in `SH_CREDENTIAL_NAMESPACE` (`src/k8s-secret-store.ts`) | Kubernetes / OpenShift                    |
-| `file`                 | one 0600 JSON file per subject in `SH_CREDENTIAL_DIR` (`src/file-store.ts`)     | a single-host trial (`deploy/compose`)    |
+| `file`                 | one 0600 JSON file per subject in `SH_CREDENTIAL_DIR` (`src/file-store.ts`)     | `deploy/compose`, `deploy/k8s` ocp-single |
 | `vault`                | HashiCorp Vault KV v2 (`src/vault-store.ts`)                                    | VM deployments: test, staging, production |
 
 An unknown value fails startup; it never falls back to the default.
@@ -51,7 +51,9 @@ An unknown value fails startup; it never falls back to the default.
 
 `SH_CREDENTIAL_DIR` is created 0700 if missing, and must be writable at startup. Writes go to a
 temp file, are fsynced, then renamed into place. Writes for one subject are serialized within the
-process. Two control-plane processes sharing one directory are **not** supported.
+process. Two control-plane processes sharing one directory are **not** supported: `deploy/k8s`'s
+`SH_CREDENTIAL_STORE=file` (`--target ocp-single`) meets that with one replica on an RWO volume and
+a `Recreate` rollout, so the old pod is gone before the new one mounts it.
 
 ### `vault`
 

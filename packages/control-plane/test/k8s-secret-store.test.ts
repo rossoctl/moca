@@ -277,6 +277,40 @@ describe('K8sSecretStore', () => {
     expect([...cluster.secrets.values()][0]!.data.a).toBeUndefined();
   });
 
+  it('deletes the Secret itself once the subject`s last credential is gone', async () => {
+    await store.put(ALICE, cred('a'));
+    await store.put(ALICE, cred('b'));
+    await store.delete(ALICE, 'a');
+    expect(cluster.secrets.has(secretNameFor(ALICE))).toBe(true); // 'b' still lives in it
+    await store.delete(ALICE, 'b');
+    // An emptied Secret costs one object against a namespace's `secrets` quota, and its name comes
+    // from the subject -- so keeping it holds a slot for good and eventually refuses the next
+    // subject's first write (#1098, the 26th user of a 50-user run on `secrets: 50`).
+    expect(cluster.secrets.has(secretNameFor(ALICE))).toBe(false);
+    expect(await store.list(ALICE)).toEqual([]);
+    // And the subject stores one again straight away: put recreates the object.
+    await store.put(ALICE, cred('c'));
+    expect((await store.get(ALICE, 'c'))?.secret.token).toBe('ghp-fake'); // notsecret
+  });
+
+  it('keeps the delete done when the Secret itself cannot be removed', async () => {
+    // Best effort by design: the patch has already erased the value, so a store that stops
+    // answering (or a Role without `delete`) must leave today's behaviour -- an empty Secret --
+    // and not turn a completed delete into a 503 the caller retries.
+    const s = new K8sSecretStore({
+      namespace: NS,
+      keks: [KEK],
+      run: async (args, stdin) => {
+        if (args[0] === 'delete') throw new Error('secrets "sh-cred-x" is forbidden');
+        return cluster.run(args, stdin);
+      },
+    });
+    await s.put(ALICE, cred('a'));
+    await expect(s.delete(ALICE, 'a')).resolves.toBeUndefined();
+    expect(await s.get(ALICE, 'a')).toBeNull();
+    expect(cluster.secrets.get(secretNameFor(ALICE))!.data).toEqual({});
+  });
+
   it('never lists Secrets to answer list(), only gets one by name', async () => {
     await store.put(ALICE, cred('a'));
     await store.list(ALICE);

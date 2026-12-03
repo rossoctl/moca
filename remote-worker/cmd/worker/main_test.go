@@ -18,6 +18,7 @@ import (
 	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
 	"github.com/rossoctl/moca/remote-worker/internal/relaytest"
 	"github.com/rossoctl/moca/remote-worker/internal/session"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 func TestEnvIntFallsBackOnGarbage(t *testing.T) {
@@ -335,8 +336,45 @@ func TestAttachOnceTearsTheStreamDownWhenServeEndsItself(t *testing.T) {
 	}
 	select {
 	case <-c.Gone():
-	case <-time.After(5 * time.Second):
+	case <-beforeTimeout(t):
 		t.Fatal("the relay's stream is still open after attachOnce returned: it refuses the re-dial")
+	}
+}
+
+// beforeTimeout is testwait.BeforeTimeout: a wait that only a defect leaves blocked selects on
+// it to name the defect.
+func beforeTimeout(t *testing.T) <-chan struct{} {
+	return testwait.BeforeTimeout(t)
+}
+
+// polls is rotateWhenIdle's newTicks for a test: each poll is a send on c, which returns once
+// the loop has taken it.
+type polls struct{ c chan time.Time }
+
+func newPolls() *polls { return &polls{c: make(chan time.Time)} }
+
+func (p *polls) ticks() (<-chan time.Time, func()) { return p.c, func() {} }
+
+// poll delivers one poll and then another, so the first has been handled when it returns,
+// failing with why if the stream ends instead.
+func (p *polls) poll(t *testing.T, st pb.SandboxWorker_AttachClient, why string) {
+	t.Helper()
+	for range 2 {
+		select {
+		case p.c <- time.Time{}:
+		case <-st.Context().Done():
+			t.Fatal(why)
+		}
+	}
+}
+
+// ended waits for st to end, failing with why if it does not.
+func ended(t *testing.T, st pb.SandboxWorker_AttachClient, why string) {
+	t.Helper()
+	select {
+	case <-st.Context().Done():
+	case <-beforeTimeout(t):
+		t.Fatal(why)
 	}
 }
 
@@ -360,55 +398,65 @@ func fakeAttach(c context.Context) (pb.SandboxWorker_AttachClient, error) {
 // A rotated token file ends the stream only once no Exec is in flight (spec §3.1).
 func TestRotateWhenIdleWaitsForIdleThenEndsTheStream(t *testing.T) {
 	var mu sync.Mutex
-	current, idle := "old", false
+	current, idle := "old", true
 	token := func() (string, error) { mu.Lock(); defer mu.Unlock(); return current, nil }
 	isIdle := func() bool { mu.Lock(); defer mu.Unlock(); return idle }
-	st, err := rotateWhenIdle(fakeAttach, token, isIdle, 5*time.Millisecond)(attachWith("old"))
+	p := newPolls()
+	st, err := rotateWhenIdle(fakeAttach, token, isIdle, p.ticks)(attachWith("old"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(30 * time.Millisecond)
-	if st.Context().Err() != nil {
-		t.Fatal("the stream ended while the token was unchanged")
-	}
+	// Idle, but the token is the one the stream attached with: nothing to reconnect for.
+	p.poll(t, st, "the stream ended at an idle moment while the token was unchanged")
 	mu.Lock()
-	current = "new"
+	current, idle = "new", false
 	mu.Unlock()
-	time.Sleep(30 * time.Millisecond)
-	if st.Context().Err() != nil {
-		t.Fatal("the stream ended with an Exec in flight")
-	}
+	p.poll(t, st, "the stream ended with an Exec in flight")
 	mu.Lock()
 	idle = true
 	mu.Unlock()
 	select {
-	case <-st.Context().Done():
-	case <-time.After(time.Second):
-		t.Fatal("a rotated token at an idle moment did not end the stream")
+	case p.c <- time.Time{}:
+	case <-st.Context().Done(): // a poll already in hand saw the idle moment
+	case <-beforeTimeout(t):
+		t.Fatal("the rotation loop stopped polling without ending the stream")
+	}
+	ended(t, st, "a rotated token at an idle moment did not end the stream")
+}
+
+// Each stream polls on a ticker of its own: two streams never share one, so one stream's
+// end, which stops its ticker, does not stop the other's polls.
+func TestPollEveryGivesEachStreamItsOwnTicker(t *testing.T) {
+	newTicks := pollEvery(time.Millisecond) // timing: a real ticker, to show the other still ticks
+	a, stopA := newTicks()
+	b, stopB := newTicks()
+	defer stopB()
+	if a == nil || b == nil || a == b {
+		t.Fatalf("pollEvery gave tickers %v and %v, want two distinct ones", a, b)
+	}
+	stopA()
+	select {
+	case <-b:
+	case <-beforeTimeout(t):
+		t.Fatal("a stream's ticker stopped when another stream's was")
 	}
 }
 
 // An unreadable file keeps the stream: the redial would fail on it too.
 func TestRotateWhenIdleKeepsTheStreamOnAnUnreadableFile(t *testing.T) {
 	token := func() (string, error) { return "", errors.New("gone") }
-	st, _ := rotateWhenIdle(fakeAttach, token, func() bool { return true }, 5*time.Millisecond)(attachWith("old"))
-	time.Sleep(30 * time.Millisecond)
-	if st.Context().Err() != nil {
-		t.Error("an unreadable token file ended the stream")
-	}
+	p := newPolls()
+	st, _ := rotateWhenIdle(fakeAttach, token, func() bool { return true }, p.ticks)(attachWith("old"))
+	p.poll(t, st, "an unreadable token file ended the stream")
 }
 
 // The parent's cancel (SIGTERM) still reaches the stream.
 func TestRotateWhenIdleStreamFollowsItsParent(t *testing.T) {
 	parent, cancel := context.WithCancel(attachWith("old"))
 	st, _ := rotateWhenIdle(fakeAttach, func() (string, error) { return "old", nil },
-		func() bool { return true }, time.Hour)(parent)
+		func() bool { return true }, newPolls().ticks)(parent) // never polled
 	cancel()
-	select {
-	case <-st.Context().Done():
-	case <-time.After(time.Second):
-		t.Fatal("cancelling the parent did not end the stream")
-	}
+	ended(t, st, "cancelling the parent did not end the stream")
 }
 
 // Ruling P5-R37: the container tier has no lease mode, so its Hello never advertises the

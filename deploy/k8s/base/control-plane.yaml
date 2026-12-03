@@ -46,8 +46,16 @@ spec:
         - name: control-plane
           image: moca-harness
           workingDir: /app/packages/control-plane
-          command: [node, --import, tsx, src/main.ts]
+          command: [/app/scripts/node-heap-entrypoint.sh, node, --import, tsx, src/main.ts]
           env:
+            # Expose the container memory limit (MiB) so node-heap-entrypoint.sh sets
+            # --max-old-space-size to ~75% of the limit unless overridden (#1094).
+            - name: CONTAINER_MEMORY_LIMIT_MI
+              valueFrom:
+                resourceFieldRef:
+                  containerName: control-plane
+                  resource: limits.memory
+                  divisor: 1Mi
             - { name: HOME, value: /tmp }
             - { name: SH_CONTROL_PLANE_PORT, value: '8080' }
             # The client address for the per-source bound on login starts (#716). On OpenShift the

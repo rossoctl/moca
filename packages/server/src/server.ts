@@ -144,6 +144,12 @@ export async function resetTurnRegistryForTests(): Promise<void> {
   registry = undefined;
   await r?.close();
 }
+/**
+ * Attach streams this worker follows (#478), for the advisory `stats` row. Reads the memo rather
+ * than `turnRegistry()`: the stats timer must not be what opens a Redis connection on a worker that
+ * has served no turn.
+ */
+export const attachReaderCount = (): number => registry?.attachReaders() ?? 0;
 /** Worker exit (§5.5): end every detached turn with a terminal frame before the process goes. */
 export async function abortDetachedTurns(reason: 'restarting'): Promise<void> {
   await registry?.abortAll(reason);
@@ -939,6 +945,20 @@ async function handleAttach(req: IncomingMessage, url: URL, res: ServerResponse)
     first = await withTimeout(gen.next(), registryTimeoutMs());
   } catch (err) {
     if (err instanceof Error && err.name === 'TurnNotFoundError') return turnNotFound(res);
+    // #478: too many attach streams. The process cap is someone else's load, so "come back later":
+    // 503 with Retry-After, like every other transient harness fault. The per-session cap is this
+    // client's own doing, so 429. Not logged -- the refusal is the defence, and one line per refused
+    // attempt would hand the caller a second amplification.
+    // shortcut: mocactl retries a 0-frame 503 only when it expected no open turn
+    // (session-manager.ts `expectOpen`), so resuming a session whose turn is open shows the error
+    // instead of retrying. Pre-existing for any 503 there; widen that case when it is fixed.
+    if (err instanceof Error && err.name === 'AttachLimitError') {
+      const session = (err as { scope?: string }).scope === 'session';
+      res
+        .writeHead(session ? 429 : 503, retryHeaders())
+        .end(JSON.stringify({ error: session ? 'attach_limit' : 'attach_unavailable' }));
+      return;
+    }
     if (!ac.signal.aborted) logTurnRouteError('attach', sessionId, err);
     // A timed-out read is still pending: once it lands, stop following and close its connection
     // (return() queues behind the pending next()).

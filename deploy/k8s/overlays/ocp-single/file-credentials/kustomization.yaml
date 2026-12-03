@@ -1,0 +1,21 @@
+# ocp-single's file credential store (SH_CREDENTIAL_STORE=file): the control plane keeps each
+# subject's credentials as a file on a PVC (file-store.ts) instead of one Kubernetes Secret per
+# subject. A Component, not files in the parent overlay: setup.sh's generated overlay lists it only
+# with SH_CREDENTIAL_STORE=file, so a stack without it renders byte-for-byte as before.
+#
+# Why a stack wants it: the Kubernetes store forks kubectl for every read and write, and holds one
+# Secret per subject that has ever stored a credential -- on a tenant namespace with a `secrets`
+# ResourceQuota (moca-ns: 50) that caps the users the stack can serve (#854, #1098).
+#   pvc.yaml                    the store's volume, 1 GiB RWO
+#   patch-control-plane.yaml    Recreate (an RWO volume cannot attach to a surge pod), the store env
+#                               and the PVC mount
+# SH_CREDENTIAL_NAMESPACE, the credentials Role and the service account token stay: the file store
+# ignores the first, and the control plane still reads the namespace's Secrets for its own keys.
+# Every file declares `namespace: moca-single`, the placeholder the generated overlay rewrites to
+# SH_SINGLE_NAMESPACE, exactly as ../routes does.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - pvc.yaml
+patches:
+  - path: patch-control-plane.yaml
