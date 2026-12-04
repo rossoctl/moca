@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, onTestFinished } from 'vitest';
 import { ControlPlaneClient } from '../src/api/control-plane.js';
 import { DiscoveringHarness, discoverHarnessUrl } from '../src/api/discovery.js';
 import { collectBannerInfo, displayCwd } from '../src/core/banner.js';
 import { VERSION } from '../src/version.js';
+import { until } from './helpers/until.js';
 
 describe('displayCwd', () => {
   it('folds the home directory to ~', () => {
@@ -70,7 +71,7 @@ describe('collectBannerInfo', () => {
     const never = () => new Promise<never>(() => {});
     const info = await collectBannerInfo(
       { cp: { discovery: never }, harness: { health: never } },
-      { ...base, timeoutMs: 20 },
+      { ...base, timeoutMs: 0 }, // the wait it stops, spent at once
     );
     expect(info.cpVersion).toBeUndefined();
     expect(info.harnessVersion).toBeUndefined();
@@ -130,7 +131,7 @@ describe('collectBannerInfo', () => {
     };
     const info = await collectBannerInfo(
       { cp: { discovery: hang }, harness: { health: hang } },
-      { ...base, timeoutMs: 20 },
+      { ...base, timeoutMs: 0 }, // the wait it stops, spent at once
     );
     expect(info.cpVersion).toBeUndefined();
     expect(info.harnessVersion).toBeUndefined();
@@ -179,7 +180,13 @@ describe('collectBannerInfo', () => {
       (signal) => discoverHarnessUrl(cp, { signal }),
       fetchImpl,
     );
-    const info = await collectBannerInfo({ cp, harness }, { ...base, timeoutMs: 20 });
+    // The banner's timeout on a clock the test moves, once both discovery reads are in flight.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); // until still turns the loop
+    onTestFinished(() => void vi.useRealTimers());
+    const pending = collectBannerInfo({ cp, harness }, { ...base, timeoutMs: 20 }); // timing: a fake timer's, advanced below
+    await until(() => signals.length >= 2);
+    vi.advanceTimersByTime(20);
+    const info = await pending;
     expect(info.cpVersion).toBeUndefined();
     expect(info.harnessVersion).toBeUndefined();
     expect(signals.length).toBeGreaterThanOrEqual(2); // the banner's own read + health's

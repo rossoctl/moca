@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api/errors.js';
 import { OnboardingOverlay } from '../src/views/overlays/Onboarding.js';
 import { credential, fakeControlPlane, fakeHarness } from './helpers/fakes.js';
-import { KEY, inputReady, tick, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
 import { until } from './helpers/until.js';
 
 const waitForAbort = (_ms: number, signal?: AbortSignal) =>
@@ -117,9 +117,8 @@ describe('OnboardingOverlay', () => {
     for (let i = 0; i < 20; i++) stdin.write(KEY.backspace);
     stdin.write('not a url');
     stdin.write(KEY.enter);
-    await tick();
+    await until(() => (lastFrame() ?? '').includes('must be an http(s) URL'), lastFrame);
     expect(connect).not.toHaveBeenCalled();
-    expect(lastFrame()).toContain('must be an http(s) URL');
   });
 
   it('goes to login when there is no valid login', async () => {

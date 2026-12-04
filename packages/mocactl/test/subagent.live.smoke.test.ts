@@ -70,7 +70,7 @@ describe.skipIf(!live)('mocactl subagent live smoke (MOCACTL_LIVE_SMOKE=1)', () 
     // Poll `mocactl subagents --tag <tag>` until both are terminal (done | failed | unknown).
     // Each spawn has its own 10-minute budget on the harness side; 3 minutes here is a client
     // bound, not a server one.
-    const deadline = Date.now() + 180_000;
+    const deadline = Date.now() + 180_000; // timing: a live harness's subagents have no event to wait on
     let final: { subagents: Array<{ sessionId: string; state: string }> } = { subagents: [] };
     while (Date.now() < deadline) {
       const r = run(['subagents', '--tag', tag, '--json'], 15_000);
@@ -78,7 +78,7 @@ describe.skipIf(!live)('mocactl subagent live smoke (MOCACTL_LIVE_SMOKE=1)', () 
       final = JSON.parse(r.stdout);
       if (final.subagents.length === 2 && final.subagents.every((s) => s.state !== 'running'))
         break;
-      await new Promise((res) => setTimeout(res, 2000));
+      await new Promise((res) => setTimeout(res, 2000)); // timing: paces the polls of the live harness
     }
     expect(final.subagents.map((s) => s.sessionId).sort()).toEqual(
       [a.sessionId, b.sessionId].sort(),

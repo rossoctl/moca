@@ -37,3 +37,22 @@ export async function until(
   if (ended) throw at;
   waiting = false;
 }
+
+/** One event-loop turn: what a key's handler, or the promise chain it starts, sets off has run by
+ * then. */
+export const nextTurn = () => new Promise<void>((r) => setImmediate(r));
+
+/** A rendered Ink tree's input and output, as ink-testing-library's `render` returns them. */
+export type Rendered = {
+  stdin: { write: (s: string) => void };
+  frames: string[];
+  lastFrame: () => string | undefined;
+};
+
+/** Writes `key` and waits for the frame it draws: the next key is otherwise handled against the
+ * state from before this one. Only for a key that changes the view. */
+export async function typed(r: Rendered, key: string): Promise<void> {
+  const n = r.frames.length;
+  r.stdin.write(key);
+  await until(() => r.frames.length > n, r.lastFrame);
+}

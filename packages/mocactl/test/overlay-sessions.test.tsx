@@ -7,7 +7,7 @@ import type { SessionSummary } from '../src/api/types.js';
 import { TranscriptStore } from '../src/core/transcripts.js';
 import { SessionsOverlay, sessionTitle } from '../src/views/overlays/Sessions.js';
 import { fakeControlPlane } from './helpers/fakes.js';
-import { KEY, inputReady, tick, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
 import { until } from './helpers/until.js';
 
 const NOW = Date.UTC(2026, 8, 25, 12, 0);
@@ -199,7 +199,7 @@ describe('SessionsOverlay', () => {
     // Same List instance as above (cursor move only, no unmount/remount), so its useInput
     // listener is still the one already confirmed attached — no need to recheck inputReady.
     stdin.write(KEY.enter);
-    await tick();
+    await until(() => onResume.mock.calls.length > 0, lastFrame);
     // With its bundle digest and model, so the status line can show them once attached.
     expect(onResume).toHaveBeenCalledWith(
       'bbbbbbbb-2',
@@ -256,9 +256,13 @@ describe('SessionsOverlay', () => {
     for (let i = 0; i < 30; i++) stdin.write(KEY.backspace);
     stdin.write('Payments');
     stdin.write(KEY.enter);
-    await tick();
-    expect(transcripts.load('aaaaaaaa-1')?.title).toBe('Payments');
-    expect(lastFrame()).toContain('Payments');
+    await until(
+      () =>
+        transcripts.load('aaaaaaaa-1')?.title === 'Payments' &&
+        (lastFrame() ?? '').includes('Payments') &&
+        !(lastFrame() ?? '').includes('Rename session'), // back on the list, not the form
+      lastFrame,
+    );
   });
 
   it('starts a new session on n', async () => {

@@ -6,7 +6,7 @@ import { DoctorOverlay } from '../src/views/overlays/Doctor.js';
 import { HelpOverlay } from '../src/views/overlays/Help.js';
 import { LeaveTurnOverlay } from '../src/views/overlays/LeaveTurn.js';
 import { PaletteOverlay } from '../src/views/overlays/Palette.js';
-import { KEY, inputReady, tick, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
 import { until } from './helpers/until.js';
 
 const host = () =>
@@ -149,7 +149,7 @@ describe('LeaveTurnOverlay', () => {
         lastFrame,
       );
       stdin.write(key);
-      await tick();
+      await until(() => got.length > 0);
       expect(got).toEqual([expected]);
       unmount();
     }

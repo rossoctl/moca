@@ -4,8 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CredentialDescriptor } from '../src/api/types.js';
 import { NewSessionOverlay } from '../src/views/overlays/NewSession.js';
 import { credential, fakeControlPlane } from './helpers/fakes.js';
-import { KEY, inputReady, tick, withTheme } from './helpers/ink.js';
-import { until } from './helpers/until.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
+import { until, nextTurn } from './helpers/until.js';
 
 const cpWith = (...names: string[]) =>
   fakeControlPlane({ listCredentials: async () => names.map((n) => credential(n)) });
@@ -34,8 +34,7 @@ describe('NewSessionOverlay', () => {
     const { lastFrame } = setup(cpWith('a', 'b'), {
       bundle: { digest: 'sha256:' + 'a'.repeat(64), skills: 2, dropped: 1 },
     });
-    await tick();
-    expect(lastFrame()).toContain('config bundle sha256:aaaaaaaaaaaa');
+    await until(() => (lastFrame() ?? '').includes('config bundle sha256:aaaaaaaaaaaa'), lastFrame);
     expect(lastFrame()).toContain('2 skills, 1 dropped');
   });
 
@@ -141,11 +140,11 @@ describe('NewSessionOverlay', () => {
         }),
     });
     const { unmount, onCreate } = setup(cp);
-    await tick();
-    expect(resolveList).toBeDefined();
+    await until(() => resolveList !== undefined);
     unmount();
     resolveList!([credential('a')]);
-    await tick();
+    // What the resolved listing sets off runs as microtasks, all of them before the next turn.
+    await nextTurn();
     expect(onCreate).not.toHaveBeenCalled();
   });
 });

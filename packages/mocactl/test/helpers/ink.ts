@@ -2,8 +2,6 @@ import { createElement, type ReactNode } from 'react';
 import { ThemeProvider } from '../../src/theme/context.js';
 import { resolveTheme, type Theme } from '../../src/theme/tokens.js';
 
-export const tick = (ms = 30) => new Promise<void>((r) => setTimeout(r, ms));
-
 /**
  * True once Ink has actually subscribed to `stdin`'s `'readable'` event — i.e. once some
  * mounted `useInput` consumer's effect has run and a `stdin.write(...)` will be delivered

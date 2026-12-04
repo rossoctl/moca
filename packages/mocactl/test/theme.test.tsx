@@ -1,8 +1,10 @@
 import { render } from 'ink-testing-library';
-import { describe, expect, it } from 'vitest';
+import { useEffect } from 'react';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DARK_TOKENS, SYSTEM_TOKENS, resolveTheme, toChalk } from '../src/theme/tokens.js';
-import { Spinner } from '../src/views/Spinner.js';
-import { tick, withTheme } from './helpers/ink.js';
+import { SPINNER_FRAME_MS, Spinner } from '../src/views/Spinner.js';
+import { withTheme } from './helpers/ink.js';
+import { until } from './helpers/until.js';
 
 describe('resolveTheme', () => {
   it('maps the system theme onto ANSI colour names and leaves text to the terminal', () => {
@@ -38,22 +40,46 @@ describe('toChalk', () => {
   });
 });
 
+/** Its effect runs in the same commit as its siblings', so once it has, the Spinner's has too. */
+function EffectsRan({ done }: { done: () => void }) {
+  useEffect(done, [done]);
+  return null;
+}
+
+/** The Spinner under a fake interval clock, once its mount effect has run. */
+async function spinner(theme?: ReturnType<typeof resolveTheme>) {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  onTestFinished(() => void vi.useRealTimers());
+  let ran = false;
+  const r = render(
+    withTheme(
+      <>
+        <Spinner label="waiting" />
+        <EffectsRan done={() => (ran = true)} />
+      </>,
+      theme,
+    ),
+  );
+  await until(() => ran);
+  return r;
+}
+
 describe('Spinner', () => {
   it('renders a static ellipsis with reduced motion', async () => {
-    const { lastFrame } = render(withTheme(<Spinner label="waiting" />));
+    const { lastFrame } = await spinner();
     const first = lastFrame();
-    await tick(200);
-    expect(lastFrame()).toBe(first);
     expect(first).toBe('… waiting');
+    expect(vi.getTimerCount()).toBe(0); // nothing to animate it
+    vi.advanceTimersByTime(3_600_000);
+    expect(lastFrame()).toBe(first);
   });
 
   it('animates otherwise', async () => {
-    const { lastFrame, unmount } = render(
-      withTheme(<Spinner />, resolveTheme('system', {}, false)),
-    );
+    const { lastFrame, unmount } = await spinner(resolveTheme('system', {}, false));
     const first = lastFrame();
-    await tick(200);
-    expect(lastFrame()).not.toBe(first);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(SPINNER_FRAME_MS); // one frame of the spinner's interval
+    await until(() => lastFrame() !== first, lastFrame);
     unmount();
   });
 });

@@ -3,13 +3,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api/errors.js';
 import { CredentialsOverlay } from '../src/views/overlays/Credentials.js';
 import { credential, fakeControlPlane } from './helpers/fakes.js';
-import { KEY, inputReady, tick, withTheme } from './helpers/ink.js';
-import { until } from './helpers/until.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
+import { type Rendered, typed, until } from './helpers/until.js';
 
-async function type(stdin: { write: (s: string) => void }, ...chunks: string[]) {
-  for (const c of chunks) {
-    stdin.write(c);
-    await tick();
+// Each chunk but the last repaints the form (a character, or the focus moving on): wait for
+// that frame before the next, which is otherwise handled against the state from before it. The
+// last, the submitting Enter, is waited on by its outcome.
+async function type(r: Rendered, ...chunks: string[]) {
+  for (const [i, c] of chunks.entries()) {
+    if (i < chunks.length - 1) await typed(r, c);
+    else r.stdin.write(c);
   }
 }
 
@@ -55,7 +58,7 @@ describe('CredentialsOverlay', () => {
     const put = vi.fn(async () => undefined);
     const onChanged = vi.fn();
     const cp = fakeControlPlane({ putCredential: put });
-    const { stdin, lastFrame } = render(
+    const { stdin, lastFrame, frames } = render(
       withTheme(<CredentialsOverlay cp={cp} onChanged={onChanged} onCancel={vi.fn()} />),
     );
     // Initial SelectList mounts once listCredentials() resolves; wait for its content and for
@@ -74,7 +77,7 @@ describe('CredentialsOverlay', () => {
     // name, kind (default), consumer (default), hosts (required — must type one), endpoint
     // (skip), token
     await type(
-      stdin,
+      { stdin, frames, lastFrame },
       'mine',
       KEY.enter,
       KEY.enter,
@@ -108,7 +111,7 @@ describe('CredentialsOverlay', () => {
         );
       },
     });
-    const { stdin, lastFrame } = render(
+    const { stdin, lastFrame, frames } = render(
       withTheme(<CredentialsOverlay cp={cp} startInAdd onCancel={vi.fn()} />),
     );
     // startInAdd renders the Form on the very first commit, but its useInput still attaches on
@@ -118,7 +121,7 @@ describe('CredentialsOverlay', () => {
       lastFrame,
     );
     await type(
-      stdin,
+      { stdin, frames, lastFrame },
       'mine',
       KEY.enter,
       KEY.enter,

@@ -3,8 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api/errors.js';
 import { LoginOverlay } from '../src/views/overlays/Login.js';
 import { fakeControlPlane } from './helpers/fakes.js';
-import { KEY, inputReady, tick, withTheme } from './helpers/ink.js';
-import { until } from './helpers/until.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
+import { until, nextTurn } from './helpers/until.js';
 
 // The overlay's text wraps inside its border: one line of words to look for a sentence in.
 const flat = (frame: string | undefined) => (frame ?? '').replace(/[│\s]+/g, ' ');
@@ -58,7 +58,8 @@ describe('LoginOverlay', () => {
     );
     await until(() => (lastFrame() ?? '').includes('ABCD-1234') && inputReady(stdin), lastFrame);
     stdin.write(KEY.ctrl('c'));
-    await tick(50);
+    // A key's handler runs within the turn it is written in: one turn later, a copy would be done.
+    await nextTurn();
     expect(copy).not.toHaveBeenCalled();
     expect(lastFrame()).not.toContain('code copied');
   });
@@ -229,7 +230,7 @@ describe('LoginOverlay', () => {
     // ticks later, and an emit before that is dropped for good rather than queued.
     await until(() => inputReady(stdin));
     stdin.write(KEY.escape);
-    await tick(80);
+    await until(() => onCancel.mock.calls.length > 0);
     expect(onCancel).toHaveBeenCalled();
   });
 });
