@@ -318,8 +318,10 @@ templates: what a sandbox is created from:
   mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
                                                  their readiness and tags
   mocactl sbx quota [--json]                     your template quotas and use, and your live-sandbox cap
-  mocactl sbx policy [--json]                    the deployment's template policy: profiles (envelope,
-                                                 egress, rules), allowed registries, quotas, digest
+  mocactl sbx policy [--verbose] [--json]        the deployment's template policy: profiles (size,
+                                                 egress, gate record, rules), what each rule means,
+                                                 image registries, quotas; --verbose adds its digest
+                                                 and provenance record
   mocactl sbx hosts [--json]                     per KVM host: active slots, start line, memory
                                                  headroom and floor, idle grace, disk
   mocactl sbx templates create --spec F [--spec F ...] [--id ID] [--image REF] [--profile P]
@@ -980,6 +982,7 @@ const SBX_OPTIONS = {
   json: { type: 'boolean' },
   ndjson: { type: 'boolean' },
   verify: { type: 'boolean' },
+  verbose: { type: 'boolean' },
   sandbox: { type: 'string' },
   timeout: { type: 'string' },
   lease: { type: 'string' },
@@ -1097,6 +1100,10 @@ async function sbxMainWith(
   }
   if (values.sandbox !== undefined && !TAKES_SANDBOX_FLAG.has(command)) {
     io.err(`sbx: --sandbox does not apply to ${command}\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.verbose && command !== 'policy') {
+    io.err(`sbx: --verbose only applies to policy\n${usage}`);
     return SBX_EXIT.usage;
   }
   if ((values.ndjson || values.verify) && command !== 'egress') {
@@ -1742,7 +1749,7 @@ async function sbxMainWith(
     case 'quota':
       return cmdQuota(ctx);
     case 'policy':
-      return cmdPolicy(ctx);
+      return cmdPolicy(ctx, { verbose: values.verbose === true });
     case 'templates':
       if (arg === 'create' || arg === 'build') {
         if (values['dry-run']) return cmdDryRun(ctx, createInputs!);

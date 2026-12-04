@@ -474,6 +474,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
       'profiles',
       'defaultProfile',
       'allowedRegistries',
+      'allowedRepositories',
       'trustedGateRecords',
       'quota',
       // `sbx policy` prints `maintenance ON` while it is set, so a create's 503 has a name (#1066).
@@ -481,7 +482,8 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     ])
       expect(Object.keys(p.properties)).toContain(f);
     const profile = p.properties.profiles.additionalProperties;
-    for (const f of ['requires', 'envelope']) expect(Object.keys(profile.properties)).toContain(f);
+    for (const f of ['requires', 'envelope', 'selfAttest', 'selfAttestEgress'])
+      expect(Object.keys(profile.properties)).toContain(f);
     const env = profile.properties.envelope;
     for (const f of ['maxGuestMb', 'maxVcpus', 'maxWorkspaceMb', 'exact'])
       expect(Object.keys(env.properties)).toContain(f);
