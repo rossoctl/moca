@@ -192,6 +192,7 @@ export function AppOverlay({
               controlPlaneUrl: rt.endpoints.controlPlaneUrl!,
               harnessOverridden: rt.endpoints.harnessUrl !== undefined,
               loggedIn: apiTokenValid(rt.auth, rt.now()),
+              profile: rt.paths.profile,
             });
           }}
           onClose={close}

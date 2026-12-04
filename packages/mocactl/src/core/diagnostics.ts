@@ -24,6 +24,8 @@ export interface DiagnosticsDeps {
    * login at all, or when the one on disk is for this control plane.
    */
   storedLoginUrl?: string;
+  /** The `--profile` / `MOCACTL_PROFILE` whose auth.json this run reads; absent for the default. */
+  profile?: string;
 }
 
 export const DIAGNOSTIC_NAMES = [
@@ -66,7 +68,11 @@ export async function runDiagnostics(deps: DiagnosticsDeps): Promise<CheckResult
               : 'no cached login',
           );
         }
-        await deps.cp.me();
+        // WHO, and out of which profile: with more than one login on the machine, a check that
+        // only says "logged in" passes just as happily when it is the wrong subject (#404).
+        const me = await deps.cp.me();
+        const who = sanitizeRemote(me.subject);
+        return deps.profile ? `${who} (profile ${deps.profile})` : who;
       },
       fix: deps.storedLoginUrl
         ? `auth.json holds a login for ${sanitizeRemote(deps.storedLoginUrl)}, but this run targets ` +

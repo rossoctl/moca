@@ -73,6 +73,46 @@ describe('main', () => {
     expect(o.outs.join('')).toContain(SUMMARY);
   });
 
+  // #404: the flag is the env var in flag form, and resolvePaths is the one place that reads it.
+  it('passes --profile to the runtime as MOCACTL_PROFILE', async () => {
+    const o = io();
+    const build = vi.fn(fakeBuild);
+    await main(['--profile', 'alice', 'sessions'], {}, o, { buildRuntime: build });
+    expect((build.mock.calls[0]![1] as NodeJS.ProcessEnv).MOCACTL_PROFILE).toBe('alice');
+  });
+
+  it('refuses an unusable profile name instead of using the default profile', async () => {
+    const o = io();
+    const build = vi.fn(fakeBuild);
+    expect(await main(['--profile', '../other', 'sessions'], {}, o, { buildRuntime: build })).toBe(
+      2,
+    );
+    expect(o.errs.join('\n')).toContain('invalid profile name');
+    expect(build).not.toHaveBeenCalled();
+  });
+
+  // `mocactl sbx` is dispatched before the flag table, and MOCACTL_PROFILE is how it picks a
+  // profile, so the name has to be refused before that -- resolvePaths would throw inside it.
+  it('refuses an unusable MOCACTL_PROFILE before the sbx dispatch', async () => {
+    for (const argv of [['sbx', 'ls'], ['sessions'], []]) {
+      const o = io();
+      const build = vi.fn(fakeBuild);
+      expect(await main(argv, { MOCACTL_PROFILE: '../bad' }, o, { buildRuntime: build })).toBe(2);
+      expect(o.errs.join('\n')).toContain('invalid profile name "../bad"');
+      expect(o.outs).toEqual([]);
+      expect(build).not.toHaveBeenCalled();
+    }
+  });
+
+  it('says where the flag goes when sbx follows a global flag', async () => {
+    const o = io();
+    expect(
+      await main(['--profile', 'alice', 'sbx', 'ls'], {}, o, { buildRuntime: fakeBuild }),
+    ).toBe(2);
+    expect(o.errs.join('\n')).toContain('flags before `sbx` are not supported');
+    expect(o.errs.join('\n')).toContain('MOCACTL_PROFILE=NAME');
+  });
+
   it('points --setup and --no-animation without harness at mocactl harness', async () => {
     for (const argv of [['--setup'], ['--no-animation'], ['sessions', '--setup']]) {
       const o = io();

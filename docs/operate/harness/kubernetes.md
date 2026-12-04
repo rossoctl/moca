@@ -1435,7 +1435,8 @@ export MOCA_TEST_USER_SECRET=<the secret>
 
 Each user gets its own `XDG_CONFIG_HOME`, because `mocactl` keeps one login in one `auth.json`
 (`packages/mocactl/src/config.ts`): a second `login` in the same directory overwrites the first, so
-one process in one directory cannot hold ten logins. That is also what makes `--jobs` safe.
+one process in one directory cannot hold ten logins (`mocactl --profile NAME` is the other way to
+separate them, one directory per profile). That is also what makes `--jobs` safe.
 
 The operator's check, that each turn spent its own user's credential — the audit records credential
 **names**, never values:

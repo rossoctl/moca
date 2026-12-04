@@ -293,7 +293,10 @@ A `+PONG` means 0c does not apply to this account: stop and fix it.
 > export XDG_CONFIG_HOME=/tmp/user2 SH_CONTROL_PLANE_URL=http://127.0.0.1:8090
 > ```
 >
-> `mocactl` keeps one identity per config directory (#404).
+> `mocactl --profile user2` (or `MOCACTL_PROFILE=user2`) does the same thing without the
+> `XDG_CONFIG_HOME` export — a profile is its own config, auth and transcripts under
+> `mocactl/profiles/user2/`. It still needs the URL on the first login, for the same reason: see
+> [Profiles](../harness/reference/cli-mocactl.md#profiles).
 
 ### 1b. Log in
 

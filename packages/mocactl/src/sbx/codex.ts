@@ -30,11 +30,17 @@ import { SERVER } from './agent-config.js';
  * `env_vars` (#639 review). Claude Code and OpenCode pass everything, so this is new with Codex.
  *
  * Without these the server would read a different login and target a different control plane than
- * the launcher did: `MOCACTL_SBX_URL` for the control plane, and the XDG pair because
- * `sbx-auth.json` and the flight recorder live under them. A name that is unset is skipped by
- * Codex, so listing all three is safe.
+ * the launcher did: `MOCACTL_SBX_URL` for the control plane, the XDG pair because `sbx-auth.json`
+ * and the flight recorder live under them, and `MOCACTL_PROFILE` because it moves those same files
+ * into a profile directory (#404) — without it the server falls back to the default profile's
+ * login. A name that is unset is skipped by Codex, so listing all four is safe.
  */
-export const FORWARDED_ENV = ['MOCACTL_SBX_URL', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'] as const;
+export const FORWARDED_ENV = [
+  'MOCACTL_SBX_URL',
+  'XDG_CONFIG_HOME',
+  'XDG_STATE_HOME',
+  'MOCACTL_PROFILE',
+] as const;
 
 /**
  * The `-c` override that registers this sandbox's MCP server, as TOML (the value `-c` parses).

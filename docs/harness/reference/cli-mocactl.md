@@ -151,6 +151,8 @@ usage:
   mocactl workloads delete ID [--json]           delete a workload and its context
 flags for every command: --control-plane-url URL
   (the control plane says where the harness is; --harness-url URL overrides that)
+--profile NAME: a second login on this machine, with its own config, auth and transcripts
+  (or MOCACTL_PROFILE=NAME; the default profile is where it has always been)
 --json: print the result as JSON on stdout, for a script
 ```
 
@@ -511,8 +513,37 @@ id, and deletes the session. `--json` is an array of `{id,name,status,fix?,detai
 | ----------------------- | ------------------------------------------------------------------------------------ |
 | `XDG_CONFIG_HOME`       | Default `~/.config`. Holds `mocactl/config.json` and `auth.json` (tokens, mode 0600) |
 | `XDG_STATE_HOME`        | Default `~/.local/state`. Holds `mocactl/transcripts/` and `mocactl/exports/`        |
+| `MOCACTL_PROFILE`       | A second login on this machine; same as `--profile NAME` (see below)                 |
 | `NO_COLOR`              | Any non-empty value turns colour off                                                 |
 | `VISUAL`, then `EDITOR` | External editor for `/editor` and `/export`; `vi` if neither is set                  |
+
+### Profiles
+
+`auth.json` holds one login, so a second `mocactl login` replaces the first. `--profile NAME` (or
+`MOCACTL_PROFILE=NAME`) moves the whole set of files under `mocactl/profiles/NAME/`: its own
+`config.json`, `auth.json`, `sbx-auth.json`, transcripts and exports. The default profile — no flag,
+an empty value, or `NAME=default` — stays exactly where it has always been, so existing logins are
+untouched.
+
+```bash
+# The URL on the first login only: a new profile has no config.json yet.
+mocactl --profile alice login --control-plane-url http://cp.example:8090
+mocactl --profile alice doctor    # check 3 names the subject and the profile
+MOCACTL_PROFILE=alice mocactl sbx ls
+```
+
+A new profile starts with no `config.json`, so its **first** login needs the control-plane URL —
+`mocactl --profile alice login --control-plane-url http://cp.example:8090`, or
+`SH_CONTROL_PLANE_URL` in the environment. Without it that first command stops with
+`missing control-plane URL` even when the default profile has a URL saved: each profile reads only
+its own config. Afterwards the URL is in the profile's `config.json` like any other.
+
+A name must be a single path segment of ASCII letters, digits, `.`, `-` and `_`, starting with a
+letter or digit; anything else exits 2 rather than falling back to the default profile. Names are
+lower-cased and lose any trailing dot, because the filesystem does the same: macOS and Windows
+resolve directories case-insensitively and Windows ignores a trailing dot, so `Alice`, `alice` and
+`alice.` are one profile rather than three. Inside `mocactl sbx`, use the environment variable: there
+`--profile` names a template's [policy profile](../../sandbox/reference/cli-sbx.md).
 
 `config.json` keys: `controlPlaneUrl`, `harnessUrl`, `theme` (`system` or `dark`), `details`,
 `thinking`, `reducedMotion`, `bell`, `keybinds` (command id to chord), `presets`, `lastUsed`. A field of

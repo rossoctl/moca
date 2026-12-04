@@ -2,11 +2,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cmdSpawn, type SpawnOptions } from '../src/subagent.js';
+import { cmdSpawn, forkEnv, type SpawnOptions } from '../src/subagent.js';
 import { openLedger } from '../src/core/subagent-ledger.js';
 import type { Ledger } from '../src/core/subagent-ledger.js';
 import type { LeafEnvelope } from '../src/transport/leaf-turn.js';
 import { ApiError } from '../src/api/errors.js';
+import { selectedProfile, type Paths } from '../src/config.js';
 
 /* --- test harness: minimal Runtime + Io, fake control plane --- */
 
@@ -748,5 +749,28 @@ describe('cmdSpawn --async', () => {
       repoUrl: 'https://example.test/r.git',
       ref: 'main',
     });
+  });
+});
+
+describe('forkEnv', () => {
+  // `unstubEnvs` is not set in vitest.config.ts, so a stub would leak into the next file.
+  afterEach(() => vi.unstubAllEnvs());
+
+  // #404: the worker writes its own ledger lines. Without the name in its environment it resolves
+  // the DEFAULT profile, and its terminal update lands in a ledger nothing reads.
+  it('carries the selected profile into the forked worker', () => {
+    expect(forkEnv({ profile: 'alice' } as Paths).MOCACTL_PROFILE).toBe('alice');
+    expect(forkEnv({ profile: 'alice' } as Paths).PATH).toBe(process.env.PATH);
+  });
+
+  // `--profile default` on a shell with MOCACTL_PROFILE exported: the flag is applied to a local
+  // copy of the environment, so leaving the variable alone would run the parent on the default
+  // profile and the worker on the exported one -- the orphaned row again, by the other route.
+  it('names the default profile explicitly, overriding an inherited value', () => {
+    vi.stubEnv('MOCACTL_PROFILE', 'alice');
+    const env = forkEnv({} as Paths);
+    expect(env.MOCACTL_PROFILE).toBe('default');
+    expect(selectedProfile(env)).toBeUndefined();
+    expect(env.PATH).toBe(process.env.PATH);
   });
 });

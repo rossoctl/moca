@@ -99,10 +99,17 @@ describe('mocactl sbx codex (#593)', () => {
   it('asks codex to forward the environment the mcp server needs, since codex passes none', () => {
     // Codex gives a stdio server only its own allowlist, so without env_vars the server would
     // read a different login and target a different control plane than the launcher (#639 review).
-    expect(FORWARDED_ENV).toEqual(['MOCACTL_SBX_URL', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME']);
+    // MOCACTL_PROFILE is in the list because it moves `sbx-auth.json` too: without it the nested
+    // server reads the default profile's login while the launcher used the named one (#404).
+    expect(FORWARDED_ENV).toEqual([
+      'MOCACTL_SBX_URL',
+      'XDG_CONFIG_HOME',
+      'XDG_STATE_HOME',
+      'MOCACTL_PROFILE',
+    ]);
     for (const name of FORWARDED_ENV) expect(serverOverride()).toContain(`"${name}"`);
     expect(serverOverride()).toContain(
-      'env_vars=["MOCACTL_SBX_URL","XDG_CONFIG_HOME","XDG_STATE_HOME"]',
+      'env_vars=["MOCACTL_SBX_URL","XDG_CONFIG_HOME","XDG_STATE_HOME","MOCACTL_PROFILE"]',
     );
   });
 
