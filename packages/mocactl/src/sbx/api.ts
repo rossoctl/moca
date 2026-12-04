@@ -299,6 +299,10 @@ export interface SbxQuotaView {
 /** A policy profile (openapi Policy.profiles). */
 interface SbxProfile {
   requires: string[];
+  /** A gate record the policy does not trust passes for its submitter's own, private templates. */
+  selfAttest?: boolean;
+  /** On a self-attested record: whether spec.egress may be true. */
+  selfAttestEgress?: boolean;
   envelope: {
     maxGuestMb: number;
     maxVcpus: number;
@@ -314,6 +318,8 @@ export interface SbxPolicyView {
     profiles: Record<string, SbxProfile>;
     defaultProfile: string;
     allowedRegistries: string[];
+    /** Per registry (`<default>` too), the only repositories it admits; absent, every one. */
+    allowedRepositories?: Record<string, string[]>;
     trustedGateRecords: string[];
     quota: SbxQuota;
     /** The per-subject overrides (a quota write reads them, §5.2). */

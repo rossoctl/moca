@@ -19,9 +19,10 @@ admits or refuses each create; the rules it names are in
 below takes `--json` (the API's answer, never a token).
 
 **What you may do.** `mocactl sbx quota` shows your template quotas and use, and your live-sandbox
-cap; `mocactl sbx policy` the profiles a create can name, each with its size envelope, egress and
-rules, the registries an image may come from, and the policy's digest; `mocactl sbx hosts` each
-KVM host's active slots, start line and memory.
+cap; `mocactl sbx policy` the profiles a create can name, as a table of each one's size envelope,
+egress, gate record and rules (each rule explained beneath it), and the registries an image may
+come from (`--verbose` adds the policy's digest); `mocactl sbx hosts` each KVM host's active slots,
+start line and memory.
 
 **Create, and follow the build:**
 

@@ -116,8 +116,133 @@ export async function cmdQuota(c: SbxCtx): Promise<number> {
   }
 }
 
-/** `sbx policy`: each profile (envelope, egress, rules), the allowed registries, the policy's digest. */
-export async function cmdPolicy(c: SbxCtx): Promise<number> {
+/**
+ * What each rule a profile can require means, in one line (the control plane's PROFILE_RULES;
+ * deploy/sbx/template-onboarding/governance/GATING-RULES.md defines them in full). Kept here until
+ * GET /v1/policy serves them (#1131); a rule this table does not have is listed without a meaning.
+ */
+const RULE_SUMMARIES: Record<string, string> = {
+  X1: 'the image passed its gate in full',
+  X10: "the spec names the image's gate record (source_record_digest)",
+  X11: 'no network (egress false)',
+  X12: 'git commits stay refused in the guest',
+  X14: "the probe's expected output was measured on this image",
+  X15: "size exactly the profile's",
+};
+
+type SbxPolicy = SbxPolicyView['policy'];
+type SbxPolicyProfile = SbxPolicy['profiles'][string];
+
+/**
+ * A server value as one line of text safe to print in a padded column (a number the server sent as
+ * anything else, too). sanitizeRemote keeps `\n` and `\t`, which suit free text; in a cell, a
+ * newline would forge an output line and a tab would break the alignment, so each run of them is
+ * one space here.
+ */
+const cell = (v: unknown) => sanitizeRemote(String(v)).replace(/[\n\t]+/g, ' ');
+
+/** An envelope limit: `= N` where the profile pins the size exactly, else `<= N`. */
+const limit = (max: number, exact: number | undefined) =>
+  exact !== undefined ? `= ${cell(exact)}` : `<= ${cell(max)}`;
+
+/**
+ * Whether a template on the profile may have egress: never under X11; on a self-attested profile
+ * that does not allow it, only with a gate record an admin trusts (X1.self.egress).
+ */
+const profileEgress = (pr: SbxPolicyProfile) =>
+  pr.requires.includes('X11')
+    ? 'no'
+    : pr.selfAttest === true && pr.selfAttestEgress !== true
+      ? 'trusted record only'
+      : 'allowed';
+
+/** The gate record a create on the profile needs: none, one an admin trusts, or the creator's own. */
+const profileGate = (pr: SbxPolicyProfile) =>
+  !pr.requires.includes('X1')
+    ? 'none'
+    : pr.selfAttest === true
+      ? 'own ok (private)'
+      : 'admin-trusted';
+
+/** The profiles, the default one marked, as a table. */
+function profileTable(p: SbxPolicy): string {
+  const rows = Object.entries(p.profiles)
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([name, pr]) => {
+      const e = pr.envelope;
+      return [
+        `${cell(name)}${name === p.defaultProfile ? ' (default)' : ''}`,
+        limit(e.maxGuestMb, e.exact?.guestMb),
+        limit(e.maxVcpus, e.exact?.vcpus),
+        limit(e.maxWorkspaceMb, undefined),
+        profileEgress(pr),
+        profileGate(pr),
+        pr.requires.map(cell).join(' ') || '-',
+      ];
+    });
+  return columns(
+    ['PROFILE', 'GUEST MiB', 'VCPUS', 'WORKSPACE MiB', 'EGRESS', 'GATE RECORD', 'REQUIRES'],
+    rows,
+  );
+}
+
+/** One line per rule any profile requires, X1 before X10: its id and what it means. */
+function ruleLegend(p: SbxPolicy): string {
+  const ids = [...new Set(Object.values(p.profiles).flatMap((pr) => pr.requires))].sort((a, b) =>
+    a.localeCompare(b, 'en', { numeric: true }),
+  );
+  const width = Math.max(0, ...ids.map((id) => cell(id).length));
+  return ids
+    .map((id) => {
+      const what = Object.hasOwn(RULE_SUMMARIES, id)
+        ? RULE_SUMMARIES[id]
+        : 'not described by this mocactl';
+      return `${cell(id).padEnd(width)}  ${what}\n`;
+    })
+    .join('');
+}
+
+/**
+ * Where a template's image may come from. `<default>` (a reference with no registry host) is the
+ * build host's own registry, SBX_REGISTRY, which the control plane never names; every other
+ * entry is a registry host, with the repositories it is narrowed to, if any. Hosts compare
+ * case-insensitively, and a key in any case adds its repositories, as the control plane's check does.
+ */
+function registryLines(p: SbxPolicy): string {
+  const allowed = [...new Set(p.allowedRegistries.map((r) => r.toLowerCase()))];
+  // No registry at all (a valid, locked-down policy): every image is refused (rule registry), so
+  // one line says so, not a line per kind of image that would each suggest a way in.
+  if (allowed.length === 0) return 'Images\n  not allowed: the policy lists no registries\n';
+  const only = (reg: string) => {
+    const repos = Object.entries(p.allowedRepositories ?? {})
+      .filter(([k]) => k.toLowerCase() === reg)
+      .flatMap(([, l]) => l);
+    return repos.length > 0 ? `only ${repos.map(cell).join(', ')}` : undefined;
+  };
+  const def = only('<default>');
+  const rows: [string, string][] = [
+    [
+      'without a registry host',
+      allowed.includes('<default>')
+        ? "team/image@sha256:...  pulled from the build host's own registry (set by the operator)" +
+          (def ? `; ${def}` : '')
+        : 'not allowed: name the registry host',
+    ],
+  ];
+  const hosts = allowed.filter((r) => r !== '<default>');
+  if (hosts.length === 0)
+    rows.push(['other registries', 'no explicit container registries allowed']);
+  for (const h of hosts) rows.push([cell(h), only(h) ?? 'every repository']);
+  const width = Math.max(...rows.map(([k]) => k.length));
+  return 'Images\n' + rows.map(([k, v]) => `  ${k.padEnd(width)}  ${v}\n`).join('');
+}
+
+/**
+ * `sbx policy`: the profiles as a table, what the rules they require mean, where an image may come
+ * from, the default quota and the trusted gate records; `--verbose` adds the policy's digest (an
+ * admin's compare-and-set reads it) and its provenance record.
+ */
+export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Promise<number> {
   try {
     const v = await c.api.getPolicy();
     if (c.json) {
@@ -125,35 +250,38 @@ export async function cmdPolicy(c: SbxCtx): Promise<number> {
       return SBX_EXIT.ok;
     }
     const p = v.policy;
-    for (const [name, pr] of Object.entries(p.profiles).sort(([a], [b]) => (a < b ? -1 : 1))) {
-      const e = pr.envelope;
-      c.io.out(
-        `${sanitizeRemote(name).padEnd(16)}${name === p.defaultProfile ? ' (default)' : ''} ` +
-          `guest <= ${e.maxGuestMb} MiB, vcpus <= ${e.maxVcpus}, workspace <= ${e.maxWorkspaceMb} MiB` +
-          (e.exact ? ` (exactly ${e.exact.guestMb} MiB, ${e.exact.vcpus} vCPUs)` : '') +
-          `; ${pr.requires.includes('X11') ? 'no egress' : 'egress allowed'}` +
-          `; requires ${pr.requires.length ? pr.requires.map(sanitizeRemote).join(' ') : 'nothing'}\n`,
-      );
-    }
-    c.io.out(`registries ${p.allowedRegistries.map(sanitizeRemote).join(', ') || 'none'}\n`);
-    // A policy that sets no owned still has one in force (the control plane's built-in default,
-    // where it has the counter); this names no number for it, as an older control plane has none,
-    // and points to `sbx quota`, which shows the limit that applies.
-    c.io.out(
-      `trusted gate records ${p.trustedGateRecords.length}; quota templates ${p.quota.templates}, ` +
-        `builds queued ${p.quota.buildsQueued}, active ${p.quota.active}, ` +
-        (p.quota.owned !== undefined
-          ? `owned ${p.quota.owned}`
-          : 'owned not set (sbx quota shows the limit in force)') +
-        '\n',
-    );
-    // Shown only when on: it is why a create or an activate is being refused 503, and an operator
-    // reads it back here after turning it on or off.
+    // Shown only when on, and first: it is why a create or an activate is being refused 503, and
+    // an operator reads it back here after turning it on or off.
     if (p.maintenance === true)
       c.io.out(
-        'maintenance ON: new sandboxes and activations are refused; live ones keep running\n',
+        'maintenance ON: new sandboxes and activations are refused; live ones keep running\n\n',
       );
-    c.io.out(`policy ${sanitizeRemote(v.digest)} (record ${sanitizeRemote(v.record)})\n`);
+    c.io.out(profileTable(p));
+    const legend = ruleLegend(p);
+    if (legend) c.io.out('\n' + legend);
+    c.io.out('\n' + registryLines(p) + '\n');
+    const q = p.quota;
+    // A policy that sets no owned still has one in force (the control plane's built-in default,
+    // where it has the counter); this names no number for it, as an older control plane has none,
+    // and points to `sbx quota`, which shows the limits that apply to the caller.
+    const facts: [string, string][] = [
+      [
+        'Default quota per user',
+        `templates ${cell(q.templates)}, builds queued ${cell(q.buildsQueued)}, ` +
+          `active ${cell(q.active)}, ` +
+          (q.owned !== undefined ? `owned ${cell(q.owned)}` : 'owned not set') +
+          '; sbx quota shows yours',
+      ],
+      ['Trusted gate records', cell(p.trustedGateRecords.length)],
+      ...(opts.verbose
+        ? ([
+            ['Policy digest', cell(v.digest)],
+            ['Policy record', cell(v.record)],
+          ] as [string, string][])
+        : []),
+    ];
+    const width = Math.max(...facts.map(([k]) => k.length));
+    c.io.out(facts.map(([k, val]) => `${k.padEnd(width)}  ${val}\n`).join(''));
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);

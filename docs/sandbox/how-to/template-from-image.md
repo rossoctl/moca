@@ -29,9 +29,10 @@ What a template, a build and a tag are is in
   mocactl sbx policy
   ```
 
-  The `registries` line lists them. `<default>` is your operator's own registry: an image written
-  with no registry host (`team/image@sha256:…`) is pulled from it. Write a Docker Hub image with its
-  host, `docker.io/library/python@sha256:…`. Only listed registries are accepted (rule `registry`).
+  The `Images` section lists them. `without a registry host` is your operator's own registry: an
+  image written with no registry host (`team/image@sha256:…`) is pulled from it. Write a Docker Hub
+  image with its host, `docker.io/library/python@sha256:…`. Only listed registries are accepted
+  (rule `registry`).
   A registry may also admit only some repositories (rule `registry.repository`); ask an admin if
   yours is not among them.
 
