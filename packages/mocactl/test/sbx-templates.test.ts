@@ -1185,6 +1185,48 @@ describe('sbx quota, policy', () => {
       '\nImages\n  not allowed: the policy lists no registries\n\nDefault quota per user',
     );
   });
+
+  it("policy: the build host's registry narrowed to some repositories, by a key in any case", async () => {
+    const w = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({
+          allowedRegistries: ['<default>'],
+          // Every key naming the registry, in any case, adds its list, as the control plane reads it.
+          allowedRepositories: { '<default>': ['team/*'], '<DEFAULT>': ['other/tool'] },
+        }),
+      }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    expect(w.out()).toContain(
+      'Images\n' +
+        "  without a registry host  team/image@sha256:...  pulled from the build host's own registry (set by the operator); only team/*, other/tool\n" +
+        '  other registries         no explicit container registries allowed\n',
+    );
+  });
+
+  it('policy: a newline or tab in a server value stays inside its cell', async () => {
+    const envelope = { maxGuestMb: 1024, maxVcpus: 1, maxWorkspaceMb: 1024 };
+    const w = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({
+          profiles: { 'evil\nforged-profile': { requires: ['X1\n\tforged-rule'], envelope } },
+          defaultProfile: 'evil\nforged-profile',
+          allowedRegistries: ['<default>', 'reg\tistry.example.com'],
+          allowedRepositories: { 'reg\tistry.example.com': ['team/a\nforged-repo'] },
+        }),
+      }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    const out = w.out();
+    // No value starts a line of its own, so none can pass for a row, a rule or a registry.
+    expect(out).not.toMatch(/^\s*forged/m);
+    expect(out).not.toContain('\t');
+    expect(out).toMatch(/^evil forged-profile \(default\) +<= 1024 .* X1 forged-rule$/m);
+    expect(out).toContain('X1 forged-rule  not described by this mocactl\n');
+    expect(out).toMatch(/^ {2}reg istry\.example\.com +only team\/a forged-repo$/m);
+  });
 });
 
 describe('templates create, build, follow, cancel', () => {

@@ -133,12 +133,17 @@ const RULE_SUMMARIES: Record<string, string> = {
 type SbxPolicy = SbxPolicyView['policy'];
 type SbxPolicyProfile = SbxPolicy['profiles'][string];
 
-/** A server value as text safe to print (a number the server sent as anything else, too). */
-const txt = (v: unknown) => sanitizeRemote(String(v));
+/**
+ * A server value as one line of text safe to print in a padded column (a number the server sent as
+ * anything else, too). sanitizeRemote keeps `\n` and `\t`, which suit free text; in a cell, a
+ * newline would forge an output line and a tab would break the alignment, so each run of them is
+ * one space here.
+ */
+const cell = (v: unknown) => sanitizeRemote(String(v)).replace(/[\n\t]+/g, ' ');
 
 /** An envelope limit: `= N` where the profile pins the size exactly, else `<= N`. */
 const limit = (max: number, exact: number | undefined) =>
-  exact !== undefined ? `= ${txt(exact)}` : `<= ${txt(max)}`;
+  exact !== undefined ? `= ${cell(exact)}` : `<= ${cell(max)}`;
 
 /**
  * Whether a template on the profile may have egress: never under X11; on a self-attested profile
@@ -166,13 +171,13 @@ function profileTable(p: SbxPolicy): string {
     .map(([name, pr]) => {
       const e = pr.envelope;
       return [
-        `${txt(name)}${name === p.defaultProfile ? ' (default)' : ''}`,
+        `${cell(name)}${name === p.defaultProfile ? ' (default)' : ''}`,
         limit(e.maxGuestMb, e.exact?.guestMb),
         limit(e.maxVcpus, e.exact?.vcpus),
         limit(e.maxWorkspaceMb, undefined),
         profileEgress(pr),
         profileGate(pr),
-        pr.requires.map(txt).join(' ') || '-',
+        pr.requires.map(cell).join(' ') || '-',
       ];
     });
   return columns(
@@ -186,13 +191,13 @@ function ruleLegend(p: SbxPolicy): string {
   const ids = [...new Set(Object.values(p.profiles).flatMap((pr) => pr.requires))].sort((a, b) =>
     a.localeCompare(b, 'en', { numeric: true }),
   );
-  const width = Math.max(0, ...ids.map((id) => txt(id).length));
+  const width = Math.max(0, ...ids.map((id) => cell(id).length));
   return ids
     .map((id) => {
       const what = Object.hasOwn(RULE_SUMMARIES, id)
         ? RULE_SUMMARIES[id]
         : 'not described by this mocactl';
-      return `${txt(id).padEnd(width)}  ${what}\n`;
+      return `${cell(id).padEnd(width)}  ${what}\n`;
     })
     .join('');
 }
@@ -212,7 +217,7 @@ function registryLines(p: SbxPolicy): string {
     const repos = Object.entries(p.allowedRepositories ?? {})
       .filter(([k]) => k.toLowerCase() === reg)
       .flatMap(([, l]) => l);
-    return repos.length > 0 ? `only ${repos.map(txt).join(', ')}` : undefined;
+    return repos.length > 0 ? `only ${repos.map(cell).join(', ')}` : undefined;
   };
   const def = only('<default>');
   const rows: [string, string][] = [
@@ -227,7 +232,7 @@ function registryLines(p: SbxPolicy): string {
   const hosts = allowed.filter((r) => r !== '<default>');
   if (hosts.length === 0)
     rows.push(['other registries', 'no explicit container registries allowed']);
-  for (const h of hosts) rows.push([txt(h), only(h) ?? 'every repository']);
+  for (const h of hosts) rows.push([cell(h), only(h) ?? 'every repository']);
   const width = Math.max(...rows.map(([k]) => k.length));
   return 'Images\n' + rows.map(([k, v]) => `  ${k.padEnd(width)}  ${v}\n`).join('');
 }
@@ -262,16 +267,16 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
     const facts: [string, string][] = [
       [
         'Default quota per user',
-        `templates ${txt(q.templates)}, builds queued ${txt(q.buildsQueued)}, ` +
-          `active ${txt(q.active)}, ` +
-          (q.owned !== undefined ? `owned ${txt(q.owned)}` : 'owned not set') +
+        `templates ${cell(q.templates)}, builds queued ${cell(q.buildsQueued)}, ` +
+          `active ${cell(q.active)}, ` +
+          (q.owned !== undefined ? `owned ${cell(q.owned)}` : 'owned not set') +
           '; sbx quota shows yours',
       ],
-      ['Trusted gate records', txt(p.trustedGateRecords.length)],
+      ['Trusted gate records', cell(p.trustedGateRecords.length)],
       ...(opts.verbose
         ? ([
-            ['Policy digest', txt(v.digest)],
-            ['Policy record', txt(v.record)],
+            ['Policy digest', cell(v.digest)],
+            ['Policy record', cell(v.record)],
           ] as [string, string][])
         : []),
     ];
