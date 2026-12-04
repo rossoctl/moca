@@ -1024,6 +1024,85 @@ describe('agent configuration (SBX0 §6.3)', () => {
     expect(checkAgentConfig(d)).toEqual([]);
   });
 
+  // OpenCode resolves each list last match wins (#1127 review): a config that resolves to deny
+  // is not refused.
+  it.each([
+    [
+      'a V2 allow taken back by a later deny',
+      {
+        permissions: [
+          { action: 'execute', resource: '*', effect: 'allow' },
+          { action: 'execute', resource: '*', effect: 'deny' },
+        ],
+      },
+    ],
+    [
+      "an agent's tools entry replaced by its permission",
+      { agent: { build: { tools: { execute: true }, permission: { execute: 'deny' } } } },
+    ],
+    [
+      'the same, permission written first',
+      { mode: { build: { permission: { execute: 'deny' }, tools: { execute: true } } } },
+    ],
+    [
+      "an agent's tools taken back by a bare deny",
+      { agent: { build: { tools: { webfetch: true }, permission: 'deny' } } },
+    ],
+    [
+      'a V1 granular allow taken back by a later deny over everything',
+      { permission: { edit: { 'docs/*': 'allow', '*': 'deny' } } },
+    ],
+    // V2 rules come after the V1 ones: only OpenCode 2.x reads a config with them (1.x refuses it).
+    [
+      'a V1 allow taken back by a later V2 deny',
+      {
+        permissions: [{ action: 'execute', resource: '*', effect: 'deny' }],
+        permission: { execute: 'allow' },
+      },
+    ],
+    // V2 renames only the media tools: `bash` there names no tool.
+    [
+      'a V2 rule for the 1.x name bash',
+      { permissions: [{ action: 'bash', resource: '*', effect: 'allow' }] },
+    ],
+  ])('accepts %s', (_what, body) => {
+    const d = dir();
+    writeFileSync(join(d, 'opencode.json'), JSON.stringify(body));
+    writeAgentConfig(d);
+    expect(checkAgentConfig(d)).toEqual([]);
+  });
+
+  it.each([
+    // A narrow deny never takes back an allow, as OpenCode's own whole-action check.
+    [
+      {
+        permissions: [
+          { action: 'execute', resource: '*', effect: 'allow' },
+          { action: 'execute', resource: 'x', effect: 'deny' },
+        ],
+      },
+      'permissions.0',
+    ],
+    [
+      {
+        permissions: [
+          { action: 'execute', resource: '*', effect: 'deny' },
+          { action: 'execute', resource: 'x', effect: 'allow' },
+        ],
+      },
+      'permissions.1',
+    ],
+    // An agent's later permission switches its tools entry back on.
+    [
+      { agent: { build: { tools: { execute: false }, permission: { execute: 'ask' } } } },
+      'agent.build.permission.execute',
+    ],
+  ])('still refuses an ordering that leaves a tool on: %j names %s', (body, key) => {
+    const d = dir();
+    writeFileSync(join(d, 'opencode.json'), JSON.stringify(body));
+    expect(conflictOf(() => writeAgentConfig(d, { dryRun: true })).key).toBe(key);
+  });
+
   it('a repository configured before #1126 gets execute switched off by a re-run of up', () => {
     const d = dir();
     writeAgentConfig(d);
