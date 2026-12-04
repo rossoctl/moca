@@ -845,12 +845,17 @@ function opencodeFile(root: string, hint = WRITE_HINT): string {
 const OPENCODE_TOOLS: readonly string[] = OPENCODE_OFF;
 /**
  * The action OpenCode checks for a tool or V1 key, as its config migration names it: `edit`
- * covers every file modification, and `bash` and `task` are now `shell` and `subagent`.
+ * covers every file modification, `bash` and `task` are now `shell` and `subagent`, and the
+ * media tools dropped their `experimental_` names (also in V2 rules).
  */
+const RENAMED: Readonly<Record<string, string>> = Object.freeze({
+  bash: 'shell',
+  task: 'subagent',
+  experimental_image_generate: 'generate_image',
+  experimental_video_generate: 'generate_video',
+});
 const actionOf = (t: string) =>
-  ['write', 'patch', 'apply_patch'].includes(t)
-    ? 'edit'
-    : (({ bash: 'shell', task: 'subagent' } as Record<string, string>)[t] ?? t);
+  ['write', 'patch', 'apply_patch'].includes(t) ? 'edit' : (RENAMED[t] ?? t);
 /** An OpenCode tool or permission key, which may hold `*` and `?` wildcards. */
 const globMatch = (pattern: string, name: string) =>
   new RegExp(
@@ -873,11 +878,13 @@ const coversTool = (key: string, t: string) =>
  * - `permission`, or an agent's: for each local tool, the last key matching it (OpenCode's last
  *   matching rule wins) when it is not `deny` (a granular rule set counts as `deny` only if every
  *   rule in it is); a bare string for the whole of `permission` that is not `deny`;
- * - `agent.<name>.tools.<pattern>` not `false` for a pattern matching a local tool;
+ * - `agent.<name>.tools.<pattern>`, or `mode.<name>`'s, not `false` for a pattern matching a
+ *   local tool;
  * - in V2 `permissions`, or an agent's under `agents`, a rule whose action covers a local tool and
  *   whose effect is not `deny`: OpenCode puts these rules after the V1 ones and the last match
  *   wins, so it re-enables the tool at least for its resource (#1126).
- * Keys match a tool by OpenCode's action names too: `shell` covers `bash`, `subagent` `task`.
+ * Keys match a tool by OpenCode's action names too: `shell` covers `bash`, `subagent` `task`,
+ * `experimental_image_generate` `generate_image`.
  * In document order, each key once. Unknown value shapes count as re-enabling: erring wide only
  * stops `up` and names the key.
  */
@@ -932,12 +939,13 @@ function opencodeReenables(data: Json | undefined): string[] {
       for (const [name, a] of Object.entries(v)) {
         if (isObj(a)) rules(`agents.${name}.permissions`, a.permissions);
       }
-    } else if (k === 'agent' && isObj(v)) {
+    } else if ((k === 'agent' || k === 'mode') && isObj(v)) {
+      // `mode.<name>` is the older spelling of a primary agent, which OpenCode still migrates.
       for (const [name, a] of Object.entries(v)) {
         if (!isObj(a)) continue;
         for (const [ak, av] of Object.entries(a)) {
-          if (ak === 'tools') tools(`agent.${name}.tools`, av, true);
-          else if (ak === 'permission') permission(`agent.${name}.permission`, av);
+          if (ak === 'tools') tools(`${k}.${name}.tools`, av, true);
+          else if (ak === 'permission') permission(`${k}.${name}.permission`, av);
         }
       }
     }

@@ -943,6 +943,21 @@ describe('agent configuration (SBX0 §6.3)', () => {
     [{ tools: { shell: true } }, 'tools.shell'],
     [{ permission: { shell: 'allow' } }, 'permission.shell'],
     [{ agent: { build: { tools: { subagent: true } } } }, 'agent.build.tools.subagent'],
+    // The media tools' old names, which OpenCode migrates onto the new ones (#1127 review).
+    [{ tools: { experimental_image_generate: true } }, 'tools.experimental_image_generate'],
+    [
+      { permission: { experimental_video_generate: 'allow' } },
+      'permission.experimental_video_generate',
+    ],
+    [
+      {
+        permissions: [{ action: 'experimental_image_generate', resource: '*', effect: 'allow' }],
+      },
+      'permissions.0',
+    ],
+    // `mode.<name>` is a V1 agent too (#1127 review).
+    [{ mode: { build: { permission: { execute: 'allow' } } } }, 'mode.build.permission.execute'],
+    [{ mode: { build: { tools: { execute: true } } } }, 'mode.build.tools.execute'],
     // V2 rules come after the V1 keys, and OpenCode's last matching rule wins (#1126).
     [{ permissions: [{ action: 'execute', resource: '*', effect: 'allow' }] }, 'permissions.0'],
     [
