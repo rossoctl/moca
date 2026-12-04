@@ -574,6 +574,9 @@ func TestInterceptExpectContinue(t *testing.T) {
 type genBody struct {
 	left int64
 	n    *atomic.Int64
+	// every, when set, is called in each Read that crosses a multiple of `each` bytes.
+	each  int64
+	every func()
 }
 
 func (g *genBody) Read(p []byte) (int, error) {
@@ -584,7 +587,10 @@ func (g *genBody) Read(p []byte) (int, error) {
 		p = p[:g.left]
 	}
 	g.left -= int64(len(p))
-	g.n.Add(int64(len(p)))
+	n := g.n.Add(int64(len(p)))
+	if g.every != nil && n/g.each != (n-int64(len(p)))/g.each {
+		g.every()
+	}
 	return len(p), nil
 }
 
@@ -599,46 +605,39 @@ func TestInterceptStreamsLargeBody(t *testing.T) {
 	e.pol.Set(e.cred("gh", "/", authHdr("Bearer R")))
 	g := e.open()
 
-	runtime.GC()
-	var base runtime.MemStats
-	runtime.ReadMemStats(&base)
-	var peak atomic.Uint64
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	// The live heap, after a GC: what the stream retains, not the garbage it leaves between
+	// GCs, whose amount follows the rest of the heap (a -race run, earlier tests).
+	live := func() uint64 {
+		runtime.GC()
 		var m runtime.MemStats
-		for {
-			select {
-			case <-stop:
-				return
-			case <-time.After(25 * time.Millisecond): // timing: samples the heap while the body streams, a cost over time
-				runtime.ReadMemStats(&m)
-				if m.HeapInuse > peak.Load() {
-					peak.Store(m.HeapInuse)
-				}
-			}
-		}
-	}()
-
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	base := live()
+	var peak uint64
+	// Sampled as the body goes out, every 2 MiB: a proxy holding the body grows with it.
+	const each = 2 << 20
+	samples := 0
 	var sent atomic.Int64
+	gen := &genBody{left: size, n: &sent, each: each, every: func() { samples++; peak = max(peak, live()) }}
 	req, _ := http.NewRequest("POST", fmt.Sprintf("https://up.test:%d/big", e.up.port),
-		countingBody{ReadCloser: io.NopCloser(&genBody{left: size, n: &sent}), n: new(atomic.Int64)})
+		countingBody{ReadCloser: io.NopCloser(gen), n: new(atomic.Int64)})
 	req.ContentLength = -1 // chunked
 	if err := req.Write(g.tc); err != nil {
 		t.Fatal(err)
 	}
 	resp, body := g.readResp()
-	close(stop)
-	<-done
 	if resp.StatusCode != 200 || body != fmt.Sprint(size) {
 		t.Fatalf("%d %q", resp.StatusCode, body)
 	}
 	if sent.Load() != size || got.Load() != size {
 		t.Fatalf("sent %d, upstream received %d", sent.Load(), got.Load())
 	}
-	if grow := int64(peak.Load()) - int64(base.HeapInuse); grow > 16<<20 {
-		t.Fatalf("heap grew %d MiB while streaming", grow>>20)
+	if samples != size/each {
+		t.Fatalf("sampled the heap %d times, want %d: the check measured nothing", samples, size/each)
+	}
+	if grow := int64(peak) - int64(base); grow > 16<<20 {
+		t.Fatalf("live heap grew %d MiB while streaming %d MiB", grow>>20, size>>20)
 	}
 }
 

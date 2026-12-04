@@ -1,18 +1,17 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net"
 	"strings"
 	"testing"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // startResponder serves the real responder on an ephemeral loopback port and returns a
@@ -42,8 +41,7 @@ func startResponder(t *testing.T) pb.SandboxExecClient {
 // exercise the same client path the real arms do.
 func TestExecSendsOneEndCarryingTheRequestsReqID(t *testing.T) {
 	client := startResponder(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testwait.Context(t)
 
 	stream, err := client.Exec(ctx, &pb.ExecRequest{
 		SandboxId: "e11-driver-control",
@@ -77,8 +75,7 @@ func TestExecSendsOneEndCarryingTheRequestsReqID(t *testing.T) {
 // string interpolation, so a malformed one is reachable.
 func TestExecWithNoExecSubMessageStillEnds(t *testing.T) {
 	client := startResponder(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testwait.Context(t)
 
 	stream, err := client.Exec(ctx, &pb.ExecRequest{SandboxId: "e11-driver-control"})
 	if err != nil {
@@ -95,8 +92,7 @@ func TestExecWithNoExecSubMessageStillEnds(t *testing.T) {
 
 func TestAbortReturnsAnEmptyResponse(t *testing.T) {
 	client := startResponder(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := testwait.Context(t)
 
 	if _, err := client.Abort(ctx, &pb.AbortRequest{SandboxId: "e11-driver-control", ReqId: 1}); err != nil {
 		t.Fatalf("Abort: %v", err)

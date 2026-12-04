@@ -146,6 +146,7 @@ describe('sandbox tools (SBX0 §6.4)', () => {
 
     it("honours timeout; a timeout is Pi's 'Command timed out after N seconds'", async () => {
       const s = scripted(res({ exitCode: -1, timedOutS: 5, stdout: Buffer.from('partial\n') }));
+      // timing: a value the scripted exec only records; no timer runs
       const r = await t(remote(), 'bash').run({ command: 'sleep 999', timeout: 5 }, s.exec);
       expect(s.sent[0]!.timeoutS).toBe(5);
       expect(r.isError).toBe(true);
@@ -157,11 +158,12 @@ describe('sandbox tools (SBX0 §6.4)', () => {
         res({ exitCode: -1, timedOutS: 840, capped: true }),
         res({ stdout: Buffer.from('done\n'), capped: true }),
       );
+      // timing: values the scripted exec only records; no timer runs
       const timedOut = await t(remote(), 'bash').run({ command: 'x', timeout: 3600 }, s.exec);
       expect(txt(timedOut)).toBe(
         "Command timed out after 840 seconds (timeout capped at 840s, the sandbox token's lifetime)",
       );
-      const finished = await t(remote(), 'bash').run({ command: 'x', timeout: 3600 }, s.exec);
+      const finished = await t(remote(), 'bash').run({ command: 'x', timeout: 3600 }, s.exec); // timing: as above
       expect(finished.isError).toBeUndefined();
       expect(txt(finished)).toBe(
         "done\n\n\n[timeout capped below the requested 3600s, the sandbox token's lifetime]",

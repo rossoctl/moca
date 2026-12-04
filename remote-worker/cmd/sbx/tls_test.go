@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +10,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // selfIssued returns a CA's PEM and a server certificate for 127.0.0.1 signed by it: the shape of SBX0's exec
@@ -89,9 +90,7 @@ func overTLS(t *testing.T, c config) (string, error) {
 		return "", err
 	}
 	defer conn.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	r, err := execOnce(ctx, pb.NewSandboxExecClient(conn), c, reqID(), "true", nil)
+	r, err := execOnce(testwait.Context(t), pb.NewSandboxExecClient(conn), c, reqID(), "true", nil)
 	return string(r.stdout), err
 }
 
@@ -108,16 +107,17 @@ func TestTLSWithoutTheCAIsRefused(t *testing.T) {
 	// the system roots alone do not trust a self-issued certificate: the dial must fail, never fall back
 	_, cert := selfIssued(t)
 	addr := serveTLS(t, cert)
-	if _, err := overTLS(t, config{addr: addr, tls: true}); err == nil {
-		t.Fatal("a self-issued certificate was accepted without SBX_CA_FILE")
+	// UNAVAILABLE is the refused handshake; a dial that hung would end CANCELED.
+	if _, err := overTLS(t, config{addr: addr, tls: true}); err == nil || !strings.Contains(err.Error(), "UNAVAILABLE") {
+		t.Fatalf("a self-issued certificate without SBX_CA_FILE: %v, want the dial refused", err)
 	}
 }
 
 func TestPlaintextCannotTalkToTLS(t *testing.T) {
 	_, cert := selfIssued(t)
 	addr := serveTLS(t, cert)
-	if _, err := overTLS(t, config{addr: addr}); err == nil {
-		t.Fatal("a plaintext dial reached a TLS server")
+	if _, err := overTLS(t, config{addr: addr}); err == nil || !strings.Contains(err.Error(), "UNAVAILABLE") {
+		t.Fatalf("a plaintext dial to a TLS server: %v, want it refused", err)
 	}
 }
 

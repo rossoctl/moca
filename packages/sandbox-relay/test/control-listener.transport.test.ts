@@ -296,7 +296,7 @@ describe("control listener: the worker's answer (#338)", () => {
 
   it("answers 504 at the relay's timeout when the worker never answers", async () => {
     const t = manualTimers();
-    const r = await controlRelay({ timeoutMs: 200, timers: t.timers });
+    const r = await controlRelay({ timeoutMs: 200, timers: t.timers }); // timing: a manual timer's value, fired below
     const w = await releaseWorker(r.attach); // records the release, never answers it
     const answer = post(r.control!, REQ);
     await w.untilLength(w.releases, 1);

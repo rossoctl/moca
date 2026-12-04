@@ -163,8 +163,9 @@ function exec(addr: string, sandboxId: string) {
 }
 
 /** grpc-js's own "keepalive off" value (KEEPALIVE_MAX_TIME_MS in its server.ts). */
+// timing: grpc-js's own keepalive pings over real sockets are what these tests exercise
 const KEEPALIVE_OFF = { timeMs: 2 ** 31 - 1, timeoutMs: 2_000 };
-const KEEPALIVE_ON = { timeMs: 250, timeoutMs: 2_000 };
+const KEEPALIVE_ON = { timeMs: 250, timeoutMs: 2_000 }; // timing: as above
 
 /**
  * One Exec whose command stays silent until `answer()`, with the worker attached through one ping
