@@ -139,6 +139,9 @@ describe('WorkerPool hand-off', () => {
     expect(h.pool.counters.handoffRetries).toBe(1);
     // The failed attempt must not leave a phantom turn on worker 0's estimate.
     expect(h.pool.views()[0]!.inFlight).toBe(0);
+    // One connection, one hand-off: #430's L4 check compares this delta with the client
+    // connections opened, so counting the attempt as well would read as a router that split one.
+    expect(h.pool.counters.handoffs).toBe(1);
   });
 
   it('retries when send() THROWS, the other real failure signal', () => {
@@ -180,6 +183,8 @@ describe('WorkerPool hand-off', () => {
     expect(h.pool.handOff(0, sock)).toBeUndefined();
     expect(h.pool.counters.handoffFailures).toBe(1);
     expect(h.logs.some((l) => l.event === 'handoff_failed')).toBe(true);
+    // A refused connection reached no worker, so it is not a hand-off: still the two above (#430).
+    expect(h.pool.counters.handoffs).toBe(2);
 
     const written = vi
       .mocked(sock.end)

@@ -21,8 +21,9 @@ pulled from the Service.
 
 - `workers[]`: `id`, `pid`, `inFlight`, `healthy`, `loop_lag_p99_ms`, `rss_bytes`, `attach_readers` (unmeasurable
   values appear as the string `"NaN"`);
-- `counters`: `restarts`, `handoff_retries`, `handoff_failures`, `over_admission`, `spurious_refusals`,
-  `head_truncations`;
+- `counters`: `restarts`, `handoffs` (connections handed to a worker, one per connection served, whatever the
+  retries — its delta is what a 1:1 check in front of the supervisor compares against), `handoff_retries`,
+  `handoff_failures`, `over_admission`, `spurious_refusals`, `head_truncations`;
 - `lease_saturation` and `file_op_p95_ms` aggregates;
 - `env`: the allowlisted settings `PORT`, `SH_WORKERS`, `SH_TURNS_PER_WORKER`, `SH_ROUTING_POLICY`,
   `SH_SANDBOX_DISCOVERY`, `SH_REMOTE_SANDBOX`, `SH_PERSISTENT_EXEC`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`.
