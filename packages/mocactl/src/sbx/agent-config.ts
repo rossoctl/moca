@@ -120,6 +120,21 @@ export const OPENCODE_OFF: readonly string[] = Object.freeze([
   // Loads SKILL.md files from the laptop's skill directories (~/.claude/skills and others) into the
   // session: laptop content the sandboxed agent should not see, as in a benchmark run.
   'skill',
+  // Code Mode: runs JavaScript in the local OpenCode process, whose runtime has `fetch()`, so a
+  // web request from the laptop with webfetch and websearch off (#1126). OpenCode migrates
+  // `tools.<t>: false` to a deny rule with resource `*`, the one that removes Code Mode.
+  'execute',
+  // Drive a browser, and save generated media into the repository, on the laptop (#1126).
+  'browser',
+  'generate_image',
+  'generate_video',
+  // Create, list and remove git worktrees of the laptop's repository: worktree_create has no
+  // permission of its own, so nothing else gates it (#1126).
+  'opencode_worktree_create',
+  'opencode_worktree_list',
+  'opencode_worktree_remove',
+  // Not here: `shell` and `subagent`, the current names of `bash` and `task`. OpenCode maps the
+  // old names onto them, in `tools` and `permission` alike.
 ]);
 /** Pi's built-ins that act on the laptop (pi 1.5.0's list): switched off by the `defaultTools` modifiers below. */
 export const PI_TOOLS: readonly string[] = Object.freeze([
@@ -828,8 +843,14 @@ function opencodeFile(root: string, hint = WRITE_HINT): string {
 
 /** The OpenCode tools every check covers: the exact `tools` keys and the overrides alike. */
 const OPENCODE_TOOLS: readonly string[] = OPENCODE_OFF;
-/** The `permission` key that gates a tool: `edit` covers every file modification. */
-const permissionOf = (t: string) => (['write', 'patch', 'apply_patch'].includes(t) ? 'edit' : t);
+/**
+ * The action OpenCode checks for a tool or V1 key, as its config migration names it: `edit`
+ * covers every file modification, and `bash` and `task` are now `shell` and `subagent`.
+ */
+const actionOf = (t: string) =>
+  ['write', 'patch', 'apply_patch'].includes(t)
+    ? 'edit'
+    : (({ bash: 'shell', task: 'subagent' } as Record<string, string>)[t] ?? t);
 /** An OpenCode tool or permission key, which may hold `*` and `?` wildcards. */
 const globMatch = (pattern: string, name: string) =>
   new RegExp(
@@ -842,6 +863,9 @@ const globMatch = (pattern: string, name: string) =>
         .join('') +
       '$',
   ).test(name);
+/** Whether a `tools` or `permission` key, or a V2 rule's action, covers the local tool `t`. */
+const coversTool = (key: string, t: string) =>
+  globMatch(key, t) || globMatch(key, actionOf(t)) || actionOf(key) === actionOf(t);
 
 /**
  * Where an OpenCode config switches a local tool back on, as `key`s naming each place (review I2):
@@ -849,7 +873,11 @@ const globMatch = (pattern: string, name: string) =>
  * - `permission`, or an agent's: for each local tool, the last key matching it (OpenCode's last
  *   matching rule wins) when it is not `deny` (a granular rule set counts as `deny` only if every
  *   rule in it is); a bare string for the whole of `permission` that is not `deny`;
- * - `agent.<name>.tools.<pattern>` not `false` for a pattern matching a local tool.
+ * - `agent.<name>.tools.<pattern>` not `false` for a pattern matching a local tool;
+ * - in V2 `permissions`, or an agent's under `agents`, a rule whose action covers a local tool and
+ *   whose effect is not `deny`: OpenCode puts these rules after the V1 ones and the last match
+ *   wins, so it re-enables the tool at least for its resource (#1126).
+ * Keys match a tool by OpenCode's action names too: `shell` covers `bash`, `subagent` `task`.
  * In document order, each key once. Unknown value shapes count as re-enabling: erring wide only
  * stops `up` and names the key.
  */
@@ -865,7 +893,7 @@ function opencodeReenables(data: Json | undefined): string[] {
     if (!isObj(v)) return;
     for (const [k, x] of Object.entries(v)) {
       if (!exactToo && OPENCODE_TOOLS.includes(k)) continue;
-      if (x !== false && OPENCODE_TOOLS.some((t) => globMatch(k, t))) add(`${prefix}.${k}`);
+      if (x !== false && OPENCODE_TOOLS.some((t) => coversTool(k, t))) add(`${prefix}.${k}`);
     }
   };
   const permission = (prefix: string, v: unknown) => {
@@ -876,15 +904,35 @@ function opencodeReenables(data: Json | undefined): string[] {
     }
     const keys = Object.keys(v);
     for (const t of OPENCODE_TOOLS) {
-      const names = [t, permissionOf(t)];
-      const last = [...keys].reverse().find((k) => names.some((n) => globMatch(k, n)));
+      const last = [...keys].reverse().find((k) => coversTool(k, t));
       if (last !== undefined && !denies(v[last])) add(`${prefix}.${last}`);
     }
+  };
+  const rules = (prefix: string, v: unknown) => {
+    if (v === undefined) return;
+    if (!Array.isArray(v)) {
+      add(prefix);
+      return;
+    }
+    v.forEach((r, i) => {
+      const action = isObj(r) ? r.action : undefined;
+      if (
+        typeof action !== 'string' ||
+        (r.effect !== 'deny' && OPENCODE_TOOLS.some((t) => coversTool(action, t)))
+      ) {
+        add(`${prefix}.${i}`);
+      }
+    });
   };
   for (const [k, v] of Object.entries(data ?? {})) {
     if (k === 'tools') tools('tools', v, false);
     else if (k === 'permission') permission('permission', v);
-    else if (k === 'agent' && isObj(v)) {
+    else if (k === 'permissions') rules('permissions', v);
+    else if (k === 'agents' && isObj(v)) {
+      for (const [name, a] of Object.entries(v)) {
+        if (isObj(a)) rules(`agents.${name}.permissions`, a.permissions);
+      }
+    } else if (k === 'agent' && isObj(v)) {
       for (const [name, a] of Object.entries(v)) {
         if (!isObj(a)) continue;
         for (const [ak, av] of Object.entries(a)) {
