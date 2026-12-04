@@ -590,7 +590,13 @@ Every curated template ships `tar` and `git` (§8.2).
 - **OpenCode:** `opencode.json` gets `mcp.sandbox = { "type": "local", "command": ["mocactl", "sbx", "mcp"], "enabled": true }`,
   and `tools` set to `false` for `bash`, `read`, `edit`, `write`, `patch`, `apply_patch`
   (`patch`'s newer name), `glob`, `grep`, `list`, `lsp`, `webfetch`, `websearch`, `task`,
-  older versions' `multiedit`, and `skill` (it reads the laptop's SKILL.md files into the session).
+  older versions' `multiedit`, `skill` (it reads the laptop's SKILL.md files into the session),
+  `execute` (Code Mode: JavaScript in the local process, with `fetch()`), `browser`,
+  `generate_image`, `generate_video`, and `opencode_worktree_create`, `_list` and `_remove`
+  (#1126). OpenCode migrates each `false` to a deny rule with resource `*`, and maps `bash`,
+  `task` and the `experimental_` media names onto their current names (`shell`, `subagent`,
+  `generate_image`, `generate_video`). `up` refuses, and `sbx doctor` fails, a `tools`,
+  `permission` or V2 `permissions` entry (an agent's or a `mode`'s too) that switches one back on.
 - **IBM Bob:** both `.bob/mcp.json` and `.bob/settings.json` get
   `mcpServers.sandbox = { "command": "mocactl", "args": ["sbx", "mcp"] }`, the same entry
   `.mcp.json` holds. Which one Bob reads depends on its version — 2.0.9 reads `.bob/mcp.json`,

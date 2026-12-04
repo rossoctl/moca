@@ -120,6 +120,21 @@ export const OPENCODE_OFF: readonly string[] = Object.freeze([
   // Loads SKILL.md files from the laptop's skill directories (~/.claude/skills and others) into the
   // session: laptop content the sandboxed agent should not see, as in a benchmark run.
   'skill',
+  // Code Mode: runs JavaScript in the local OpenCode process, whose runtime has `fetch()`, so a
+  // web request from the laptop with webfetch and websearch off (#1126). OpenCode migrates
+  // `tools.<t>: false` to a deny rule with resource `*`, the one that removes Code Mode.
+  'execute',
+  // Drive a browser, and save generated media into the repository, on the laptop (#1126).
+  'browser',
+  'generate_image',
+  'generate_video',
+  // Create, list and remove git worktrees of the laptop's repository: worktree_create has no
+  // permission of its own, so nothing else gates it (#1126).
+  'opencode_worktree_create',
+  'opencode_worktree_list',
+  'opencode_worktree_remove',
+  // Not here: `shell` and `subagent`, the current names of `bash` and `task`. OpenCode maps the
+  // old names onto them, in `tools` and `permission` alike.
 ]);
 /** Pi's built-ins that act on the laptop (pi 1.5.0's list): switched off by the `defaultTools` modifiers below. */
 export const PI_TOOLS: readonly string[] = Object.freeze([
@@ -828,8 +843,21 @@ function opencodeFile(root: string, hint = WRITE_HINT): string {
 
 /** The OpenCode tools every check covers: the exact `tools` keys and the overrides alike. */
 const OPENCODE_TOOLS: readonly string[] = OPENCODE_OFF;
-/** The `permission` key that gates a tool: `edit` covers every file modification. */
-const permissionOf = (t: string) => (['write', 'patch', 'apply_patch'].includes(t) ? 'edit' : t);
+/**
+ * The action OpenCode checks for a tool or V1 key, as its config migration names it: `edit`
+ * covers every file modification, `bash` and `task` are now `shell` and `subagent`, and the
+ * media tools dropped their `experimental_` names.
+ */
+const RENAMED: Readonly<Record<string, string>> = Object.freeze({
+  bash: 'shell',
+  task: 'subagent',
+  experimental_image_generate: 'generate_image',
+  experimental_video_generate: 'generate_video',
+});
+const actionOf = (t: string) =>
+  ['write', 'patch', 'apply_patch'].includes(t) ? 'edit' : (RENAMED[t] ?? t);
+/** A V2 rule's action: OpenCode renames only the media tools there, so `bash` stays `bash`. */
+const v2ActionOf = (a: string) => (a.startsWith('experimental_') ? (RENAMED[a] ?? a) : a);
 /** An OpenCode tool or permission key, which may hold `*` and `?` wildcards. */
 const globMatch = (pattern: string, name: string) =>
   new RegExp(
@@ -842,59 +870,171 @@ const globMatch = (pattern: string, name: string) =>
         .join('') +
       '$',
   ).test(name);
+/**
+ * Whether a V1 `tools` or `permission` key covers the local tool `t`: by the name OpenCode 1.x
+ * reads it under, or by the action 2.x migrates it to.
+ */
+const coversTool = (key: string, t: string) =>
+  globMatch(key, t) || globMatch(actionOf(key), actionOf(t));
+/** A resource pattern every resource matches: such a rule replaces what earlier ones allowed. */
+const universal = (r: string) => /^\*+(?: \*)?$/.test(r);
+
+/** One rule of an OpenCode policy: `key` names where it is written, for the message. */
+interface OcRule {
+  key: string;
+  covers: (t: string) => boolean;
+  resource: string;
+  deny: boolean;
+}
+
+/**
+ * The key in `rules`, an ordered list OpenCode resolves last match wins, that leaves the local
+ * tool `t` reachable: the last rule other than `deny` that no later deny over every resource
+ * takes back. As OpenCode's own whole-action check (`isActionDenied`): a narrow deny never
+ * takes back an allow.
+ */
+function reenablesIn(rules: readonly OcRule[], t: string): string | undefined {
+  let left: string | undefined;
+  for (const r of rules) {
+    if (!r.covers(t)) continue;
+    if (!r.deny) left = r.key;
+    else if (universal(r.resource)) left = undefined;
+  }
+  return left;
+}
 
 /**
  * Where an OpenCode config switches a local tool back on, as `key`s naming each place (review I2):
  * - a `tools` wildcard set to anything but `false` (the exact keys are `up`'s own, checked apart);
- * - `permission`, or an agent's: for each local tool, the last key matching it (OpenCode's last
- *   matching rule wins) when it is not `deny` (a granular rule set counts as `deny` only if every
- *   rule in it is); a bare string for the whole of `permission` that is not `deny`;
- * - `agent.<name>.tools.<pattern>` not `false` for a pattern matching a local tool.
+ * - `permission`: a key covering a local tool that its resolution leaves on (reenablesIn); a
+ *   bare string for the whole of `permission` that is not `deny`;
+ * - `agent.<name>`, or `mode.<name>` (its older spelling): its `tools` and `permission` merged
+ *   by key, the later `permission` replacing the `tools` entry in place as OpenCode does, then
+ *   resolved as `permission` is;
+ * - V2 `permissions`, resolved after `permission` as one list (OpenCode 1.x refuses a config with
+ *   V2 rules, so only 2.x reads one, and it puts them after the V1 ones); an agent's under
+ *   `agents`, resolved the same way (#1126).
+ * An agent's rules are resolved apart from the top-level ones: they apply to that agent only, so
+ * a deny there takes nothing back for the others. Keys match a tool by the names OpenCode reads
+ * them under (coversTool, v2ActionOf).
  * In document order, each key once. Unknown value shapes count as re-enabling: erring wide only
  * stops `up` and names the key.
  */
 function opencodeReenables(data: Json | undefined): string[] {
   const out: string[] = [];
+  const seen = new Map<string, number>();
+  const note = (k: string) => {
+    if (!seen.has(k)) seen.set(k, seen.size);
+  };
   const add = (k: string) => {
+    note(k);
     if (!out.includes(k)) out.push(k);
   };
-  const denies = (v: unknown) =>
-    v === 'deny' ||
-    (isObj(v) && Object.keys(v).length > 0 && Object.values(v).every((x) => x === 'deny'));
-  const tools = (prefix: string, v: unknown, exactToo: boolean) => {
+  const resolve = (rules: readonly OcRule[]) => {
+    for (const t of OPENCODE_TOOLS) {
+      const k = reenablesIn(rules, t);
+      if (k !== undefined) add(k);
+    }
+  };
+  /** A V1 key's rules: a bare effect, or a granular `{ resource: effect }` set. */
+  const v1Rules = (key: string, name: string, v: unknown): OcRule[] => {
+    note(key);
+    const covers = (t: string) => coversTool(name, t);
+    if (typeof v === 'string') return [{ key, covers, resource: '*', deny: v === 'deny' }];
+    if (isObj(v) && Object.keys(v).length > 0) {
+      return Object.entries(v).map(([resource, e]) => ({
+        key,
+        covers,
+        resource,
+        deny: e === 'deny',
+      }));
+    }
+    add(key);
+    return [];
+  };
+  const tools = (prefix: string, v: unknown) => {
     if (!isObj(v)) return;
     for (const [k, x] of Object.entries(v)) {
-      if (!exactToo && OPENCODE_TOOLS.includes(k)) continue;
-      if (x !== false && OPENCODE_TOOLS.some((t) => globMatch(k, t))) add(`${prefix}.${k}`);
+      if (OPENCODE_TOOLS.includes(k)) continue;
+      if (x !== false && OPENCODE_TOOLS.some((t) => coversTool(k, t))) add(`${prefix}.${k}`);
     }
   };
-  const permission = (prefix: string, v: unknown) => {
-    if (v === undefined) return;
+  const permission = (prefix: string, v: unknown): OcRule[] => {
+    if (v === undefined) return [];
     if (!isObj(v)) {
       if (v !== 'deny') add(prefix);
-      return;
+      return [];
     }
-    const keys = Object.keys(v);
-    for (const t of OPENCODE_TOOLS) {
-      const names = [t, permissionOf(t)];
-      const last = [...keys].reverse().find((k) => names.some((n) => globMatch(k, n)));
-      if (last !== undefined && !denies(v[last])) add(`${prefix}.${last}`);
-    }
+    return Object.entries(v).flatMap(([k, x]) => v1Rules(`${prefix}.${k}`, k, x));
   };
+  const agent = (prefix: string, a: Json) => {
+    // OpenCode's V1 agent: one entry per key, `tools` first (write and patch as edit), and a
+    // `permission` key replacing it in place.
+    const merged = new Map<string, OcRule[]>();
+    if (isObj(a.tools)) {
+      for (const [k, x] of Object.entries(a.tools)) {
+        const key = `${prefix}.tools.${k}`;
+        note(key);
+        const name = k === 'write' || k === 'patch' ? 'edit' : k;
+        merged.set(name, [
+          { key, covers: (t) => coversTool(k, t), resource: '*', deny: x === false },
+        ]);
+      }
+    }
+    const p = a.permission;
+    // A bare string is the whole of `permission`: a `*` entry after the tools.
+    if (typeof p === 'string') merged.set('*', v1Rules(`${prefix}.permission`, '*', p));
+    else if (isObj(p)) {
+      for (const [k, x] of Object.entries(p)) {
+        merged.set(k, v1Rules(`${prefix}.permission.${k}`, k, x));
+      }
+    } else if (p !== undefined) add(`${prefix}.permission`);
+    resolve([...merged.values()].flat());
+  };
+  const rules = (prefix: string, v: unknown): OcRule[] => {
+    if (v === undefined) return [];
+    if (!Array.isArray(v)) {
+      add(prefix);
+      return [];
+    }
+    const list: OcRule[] = [];
+    v.forEach((r, i) => {
+      const key = `${prefix}.${i}`;
+      note(key);
+      if (!isObj(r) || typeof r.action !== 'string' || typeof r.resource !== 'string') {
+        add(key);
+        return;
+      }
+      const action = v2ActionOf(r.action);
+      list.push({
+        key,
+        covers: (t) => globMatch(action, actionOf(t)),
+        resource: r.resource,
+        deny: r.effect === 'deny',
+      });
+    });
+    return list;
+  };
+  // The top-level V1 `permission` and V2 `permissions` are one list, V1 first, whatever the
+  // document order.
+  let v1: OcRule[] = [];
+  let v2: OcRule[] = [];
   for (const [k, v] of Object.entries(data ?? {})) {
-    if (k === 'tools') tools('tools', v, false);
-    else if (k === 'permission') permission('permission', v);
-    else if (k === 'agent' && isObj(v)) {
+    if (k === 'tools') tools('tools', v);
+    else if (k === 'permission') v1 = permission('permission', v);
+    else if (k === 'permissions') v2 = rules('permissions', v);
+    else if (k === 'agents' && isObj(v)) {
       for (const [name, a] of Object.entries(v)) {
-        if (!isObj(a)) continue;
-        for (const [ak, av] of Object.entries(a)) {
-          if (ak === 'tools') tools(`agent.${name}.tools`, av, true);
-          else if (ak === 'permission') permission(`agent.${name}.permission`, av);
-        }
+        if (isObj(a)) resolve(rules(`agents.${name}.permissions`, a.permissions));
+      }
+    } else if ((k === 'agent' || k === 'mode') && isObj(v)) {
+      for (const [name, a] of Object.entries(v)) {
+        if (isObj(a)) agent(`${k}.${name}`, a);
       }
     }
   }
-  return out;
+  resolve([...v1, ...v2]);
+  return out.sort((a, b) => seen.get(a)! - seen.get(b)!);
 }
 
 /** `disabledMcpjsonServers` naming the sandbox in a settings file: Claude Code then rejects it. */
