@@ -1,7 +1,8 @@
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
 import { Form, type FormField } from '../src/views/Form.js';
-import { KEY, inputReady, tick, waitFor, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, tick, withTheme } from './helpers/ink.js';
+import { until } from './helpers/until.js';
 
 const fields: FormField[] = [
   { key: 'name', label: 'Name' },
@@ -40,7 +41,7 @@ describe('Form', () => {
     const { stdin } = render(
       withTheme(<Form title="Add" fields={[fields[0]]} onSubmit={onSubmit} onCancel={vi.fn()} />),
     );
-    await waitFor(() => inputReady(stdin));
+    await until(() => inputReady(stdin));
     stdin.write('litellm\r');
     await tick();
     expect(onSubmit).toHaveBeenCalledWith({ name: 'litellm' });

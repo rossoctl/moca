@@ -7,6 +7,7 @@ import { main } from '../src/cli.js';
 import { resolvePaths, saveAuth } from '../src/config.js';
 import type { Io } from '../src/headless.js';
 import { openCallRecord, RUN_LENGTH_FIELDS } from '../src/sbx/call-record.js';
+import { until } from './helpers/until.js';
 
 // `mocactl run --record F`: the real runtime and clients over a fake control plane and a fake SSE
 // harness (the harness discovered, under a path prefix), every planted secret and text grepped for.
@@ -142,11 +143,6 @@ function clean(f: string) {
   ])
     expect(text).not.toContain(v);
 }
-
-const until = async (ok: () => boolean) => {
-  for (let i = 0; i < 400 && !ok(); i++) await new Promise((r) => setTimeout(r, 5));
-  expect(ok()).toBe(true);
-};
 
 describe('mocactl run --record F', () => {
   it('records each attempt to both endpoints, keeps the stream live, and ends it with its digest', async () => {

@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api/errors.js';
 import { CredentialsOverlay } from '../src/views/overlays/Credentials.js';
 import { credential, fakeControlPlane } from './helpers/fakes.js';
-import { KEY, inputReady, tick, waitFor, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, tick, withTheme } from './helpers/ink.js';
+import { until } from './helpers/until.js';
 
 async function type(stdin: { write: (s: string) => void }, ...chunks: string[]) {
   for (const c of chunks) {
@@ -16,7 +17,7 @@ describe('CredentialsOverlay', () => {
   it('lists credential metadata, never values', async () => {
     const cp = fakeControlPlane({ listCredentials: async () => [credential('anthropic')] });
     const { lastFrame } = render(withTheme(<CredentialsOverlay cp={cp} onCancel={vi.fn()} />));
-    await waitFor(() => (lastFrame() ?? '').includes('anthropic'), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('anthropic'), lastFrame);
     expect(lastFrame()).toContain('anthropic');
     expect(lastFrame()).toContain('bearer · inference · https://anthropic.example/v1');
   });
@@ -28,7 +29,7 @@ describe('CredentialsOverlay', () => {
       ],
     });
     const { lastFrame } = render(withTheme(<CredentialsOverlay cp={cp} onCancel={vi.fn()} />));
-    await waitFor(() => (lastFrame() ?? '').includes('evil'), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('evil'), lastFrame);
     expect(lastFrame()).not.toMatch(/\u001b\]|\u001b\[8m|\u0007|c2VjcmV0/);
     expect(lastFrame()).toContain('https://x.example');
   });
@@ -44,7 +45,7 @@ describe('CredentialsOverlay', () => {
     const { lastFrame } = render(
       withTheme(<CredentialsOverlay cp={cp} onCancel={vi.fn()} onError={onError} />),
     );
-    await waitFor(() => onError.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onError.mock.calls.length > 0, lastFrame);
     expect(onError).toHaveBeenCalledWith(expired);
     expect(onError).toHaveBeenCalledTimes(1);
     expect(lastFrame()).not.toContain('login has expired');
@@ -59,17 +60,15 @@ describe('CredentialsOverlay', () => {
     );
     // Initial SelectList mounts once listCredentials() resolves; wait for its content and for
     // useInput to attach before the first write (see test/helpers/ink.ts).
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('no credentials yet') && inputReady(stdin),
-      1000,
       lastFrame,
     );
     stdin.write('a');
     // 'a' swaps the list for a freshly-mounted Form; wait for its heading and its own
     // useInput attach before typing into it.
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('Add credential') && inputReady(stdin),
-      1000,
       lastFrame,
     );
     // name, kind (default), consumer (default), hosts (required — must type one), endpoint
@@ -86,7 +85,7 @@ describe('CredentialsOverlay', () => {
       'sk-1',
       KEY.enter,
     );
-    await waitFor(() => (lastFrame() ?? '').includes('Credentials'), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('Credentials'), lastFrame);
     expect(put).toHaveBeenCalledWith('mine', {
       kind: 'bearer',
       consumer: 'inference',
@@ -114,9 +113,8 @@ describe('CredentialsOverlay', () => {
     );
     // startInAdd renders the Form on the very first commit, but its useInput still attaches on
     // its own effect-flush schedule.
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('Add credential') && inputReady(stdin),
-      1000,
       lastFrame,
     );
     await type(
@@ -131,9 +129,8 @@ describe('CredentialsOverlay', () => {
       'x',
       KEY.enter,
     );
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes("kind 'bearer' requires secret fields: token"),
-      1000,
       lastFrame,
     );
     expect(lastFrame()).toContain("kind 'bearer' requires secret fields: token");
@@ -151,17 +148,16 @@ describe('CredentialsOverlay', () => {
     const { stdin, lastFrame } = render(
       withTheme(<CredentialsOverlay cp={cp} onCancel={vi.fn()} />),
     );
-    await waitFor(() => (lastFrame() ?? '').includes('old') && inputReady(stdin), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('old') && inputReady(stdin), lastFrame);
     stdin.write('d');
     // 'd' swaps the list for a freshly-mounted Confirm; wait for its prompt and its own
     // useInput attach before writing 'y'.
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('Delete credential "old"?') && inputReady(stdin),
-      1000,
       lastFrame,
     );
     stdin.write('y');
-    await waitFor(() => del.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => del.mock.calls.length > 0, lastFrame);
     expect(del).toHaveBeenCalledWith('old');
     expect(del).toHaveBeenCalledTimes(1);
   });
@@ -174,11 +170,10 @@ describe('CredentialsOverlay', () => {
     const { stdin, lastFrame } = render(
       withTheme(<CredentialsOverlay cp={cp} onCancel={vi.fn()} />),
     );
-    await waitFor(() => (lastFrame() ?? '').includes('evil') && inputReady(stdin), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('evil') && inputReady(stdin), lastFrame);
     stdin.write('d');
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('Delete credential') && inputReady(stdin),
-      1000,
       lastFrame,
     );
     expect(lastFrame()).not.toMatch(/\u001b|\u0007/);
@@ -195,9 +190,8 @@ describe('CredentialsOverlay', () => {
         />,
       ),
     );
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('add an inference credential to start'),
-      1000,
       lastFrame,
     );
     expect(lastFrame()).toContain('add an inference credential to start');

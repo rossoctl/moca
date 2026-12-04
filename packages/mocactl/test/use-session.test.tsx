@@ -11,7 +11,8 @@ import {
 } from '../src/render/blocks.js';
 import { COALESCE_MS, useSession, type SessionView } from '../src/views/useSession.js';
 import { doneFrame, fakeControlPlane, fakeHarness, type HarnessStep } from './helpers/fakes.js';
-import { tick, waitFor } from './helpers/ink.js';
+import { tick } from './helpers/ink.js';
+import { until } from './helpers/until.js';
 
 let clock = 0;
 const now = () => clock;
@@ -60,7 +61,7 @@ describe('useSession', () => {
     expect(view.current.turn.phase).toBe('waiting');
     clock += 1500;
     resolveWait();
-    await waitFor(() => view.current.turn.phase === 'idle');
+    await until(() => view.current.turn.phase === 'idle');
     const blocks = view.current.state.blocks;
     expect(blocks.map((b) => b.kind)).toEqual(['user', 'assistant', 'turn-end']);
     expect((blocks[1] as { text: string }).text).toBe('0123456789'.repeat(5));
@@ -126,7 +127,7 @@ describe('useSession', () => {
   it('marks a prompt submitted mid-turn as queued, then sends it after a cancel', async () => {
     const view = await mount([{ frames: [{ type: 'text', delta: 'working' }], hang: true }]);
     view.current.submit('a');
-    await waitFor(() => view.current.turn.phase === 'streaming');
+    await until(() => view.current.turn.phase === 'streaming');
     view.current.submit('b');
     await tick();
     expect(view.current.state.blocks.at(-1)).toMatchObject({
@@ -136,7 +137,7 @@ describe('useSession', () => {
     });
     expect(view.current.turn.queued).toBe(1);
     view.current.cancel();
-    await waitFor(() => kindsOf(view).includes('end:done'));
+    await until(() => kindsOf(view).includes('end:done'));
     expect(kindsOf(view)).toEqual(['user', 'assistant', 'end:cancelled', 'user', 'end:done']);
     expect(view.current.state.blocks[3]).toMatchObject({ queued: false });
   });
@@ -148,9 +149,9 @@ describe('useSession', () => {
       { frames: [{ type: 'text', delta: 'ok' }, doneFrame()] },
     ]);
     view.current.submit('a');
-    await waitFor(() => kindsOf(view).includes('end:error'));
+    await until(() => kindsOf(view).includes('end:error'));
     view.current.resend('a');
-    await waitFor(() => kindsOf(view).includes('end:done'));
+    await until(() => kindsOf(view).includes('end:done'));
     expect(kindsOf(view)).toEqual(['user', 'end:error', 'assistant', 'end:done']);
   });
 
@@ -162,7 +163,7 @@ describe('useSession', () => {
     await tick();
     view.current.clearQueue();
     view.current.cancel();
-    await waitFor(() => kindsOf(view).includes('end:cancelled'));
+    await until(() => kindsOf(view).includes('end:cancelled'));
     expect(
       view.current.state.blocks
         .filter((b) => b.kind === 'user')
@@ -176,7 +177,7 @@ describe('useSession', () => {
       { error: new ApiError('harness', 0, 'network_error', 'ECONNRESET') },
     ]);
     view.current.submit('a');
-    await waitFor(() => kindsOf(view).includes('end:error'));
+    await until(() => kindsOf(view).includes('end:error'));
     expect(view.current.state.blocks.at(-1)).toMatchObject({
       kind: 'turn-end',
       outcome: 'error',
@@ -204,7 +205,7 @@ describe('useSession on resume', () => {
     render(<Probe s={session} />);
     await tick();
     session.attachExisting({ expectOpen: true });
-    await waitFor(() => view.current!.state.blocks.length === 1);
+    await until(() => view.current!.state.blocks.length === 1);
     expect(view.current!.state.blocks[0]).toMatchObject({
       kind: 'notice',
       text: INTERRUPTED_TURN_NOTICE,
@@ -261,7 +262,7 @@ describe('useSession on resume', () => {
     session.attachExisting({ expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).length === kinds.length);
+    await until(() => kindsOf(v).length === kinds.length);
     expect(kindsOf(v)).toEqual(kinds);
     expect(v.current.state.blocks[2]).toMatchObject({
       result: { isError: true, preview: 'interrupted' },
@@ -301,7 +302,7 @@ describe('useSession on resume', () => {
     session.attachExisting({ lastEventId: 't1:4-0', expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).includes('end:done'));
+    await until(() => kindsOf(v).includes('end:done'));
     expect(kindsOf(v)).toEqual([
       'user',
       'assistant',
@@ -355,7 +356,7 @@ describe('useSession on resume', () => {
     session.attachExisting({ lastEventId: 't1:4-0', expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).includes('end:done'));
+    await until(() => kindsOf(v).includes('end:done'));
     expect(kindsOf(v)).toEqual(['user', 'assistant', 'tool', 'assistant', 'end:done']);
     expect(v.current.state.blocks.some((b) => b.kind === 'notice')).toBe(false);
     expect(v.current.state.blocks[2]).toMatchObject({
@@ -406,7 +407,7 @@ describe('useSession on resume', () => {
     session.attachExisting({ lastEventId: 't1:4-0', expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).includes(end));
+    await until(() => kindsOf(v).includes(end));
     // Both tools of the turn are settled: the one the transcript held and the one the catch-up
     // opened before the terminal cut it off.
     const tools = v.current.state.blocks.filter((b) => b.kind === 'tool');
@@ -452,10 +453,10 @@ describe('useSession on resume', () => {
     session.attachExisting({ expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).includes('notice'));
+    await until(() => kindsOf(v).includes('notice'));
     v.current.submit('go on');
     await session.idle();
-    await waitFor(() => kindsOf(v).includes('end:done'));
+    await until(() => kindsOf(v).includes('end:done'));
     expect(kindsOf(v)).toEqual([
       'user',
       'assistant',
@@ -490,9 +491,9 @@ describe('useSession on resume', () => {
       },
     ]);
     view.current.submit('first');
-    await waitFor(() => kindsOf(view).includes('end:error'));
+    await until(() => kindsOf(view).includes('end:error'));
     view.current.submit('second');
-    await waitFor(() => kindsOf(view).includes('end:done'));
+    await until(() => kindsOf(view).includes('end:done'));
     expect(kindsOf(view)).toEqual([
       'user',
       'assistant',
@@ -535,7 +536,7 @@ describe('useSession on resume', () => {
     view.current!.submit('go');
     await tick(5);
     view.current!.cancel();
-    await waitFor(() => view.current!.state.blocks.some((b) => b.kind === 'notice'));
+    await until(() => view.current!.state.blocks.some((b) => b.kind === 'notice'));
     expect(view.current!.state.blocks.find((b) => b.kind === 'notice')).toMatchObject({
       text: "couldn't cancel — the turn keeps running",
       tone: 'error',

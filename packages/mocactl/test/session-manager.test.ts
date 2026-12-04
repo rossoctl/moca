@@ -14,6 +14,7 @@ import {
 import { TranscriptStore } from '../src/core/transcripts.js';
 import { lastTurnState } from '../src/render/blocks.js';
 import { doneFrame, fakeControlPlane, fakeHarness, type HarnessStep } from './helpers/fakes.js';
+import { until } from './helpers/until.js';
 
 const NOW = 1_000_000_000; // ms
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -899,7 +900,7 @@ describe('detachable turns', () => {
         [{ frames: [turnF, text('theirs')], ids: ['t1:1-0', 't1:2-0'], hang: true }],
       );
       s.session.submit('MINE');
-      await expect.poll(() => s.session.pendingConflictPrompt).toBe('MINE');
+      await until(() => s.session.pendingConflictPrompt === 'MINE');
       return { ...s, transcripts };
     };
     const kinds = (t: ReturnType<TranscriptStore['load']>) =>

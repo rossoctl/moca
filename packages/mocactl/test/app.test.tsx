@@ -13,7 +13,8 @@ import { describeError } from '../src/core/messages.js';
 import type { Runtime } from '../src/runtime.js';
 import { json } from './helpers/fake-fetch.js';
 import { credential, doneFrame, fakeControlPlane, fakeHarness } from './helpers/fakes.js';
-import { KEY, inputReady, tick, waitFor } from './helpers/ink.js';
+import { KEY, inputReady, tick } from './helpers/ink.js';
+import { until as untilHolds } from './helpers/until.js';
 import { fakeOs, testRuntime } from './helpers/runtime.js';
 
 const opts = { setup: false, noAnimation: true };
@@ -70,7 +71,7 @@ function mountInteractive(rt: Runtime) {
   });
   onTestFinished(() => instance.unmount());
   const all = () => stdout.frames.join('');
-  const until = (cond: () => boolean) => waitFor(cond, 1500, () => all().slice(-2000));
+  const until = (cond: () => boolean) => untilHolds(cond, () => all().slice(-2000));
   const resize = (columns: number) => {
     stdout.columns = columns;
     stdout.emit('resize');
@@ -110,7 +111,7 @@ function mount(rt: Runtime, over: Partial<typeof opts> = {}) {
   const r = render(<App rt={rt} opts={{ ...opts, ...over }} env={{}} os={os} write={write} />);
   const all = () => r.frames.join('\n');
   const frame = () => r.lastFrame() ?? '';
-  const until = (cond: () => boolean, ms = 1500) => waitFor(cond, ms, r.lastFrame);
+  const until = (cond: () => boolean) => untilHolds(cond, r.lastFrame);
   // The chat input is ready once its placeholder is painted and Ink is listening to stdin.
   const ready = () => until(() => inputReady(r.stdin) && frame().includes('type a message'));
   return { ...r, write, os, all, frame, until, ready };
@@ -640,6 +641,7 @@ describe('App', () => {
 
   it('a second Esc within a second clears the queue before the next prompt is sent', async () => {
     const rt = testRuntime({
+      cancelPauseMs: 3_600_000, // the window the second Esc lands in, however slow the run
       harness: fakeHarness([
         { frames: [{ type: 'text', delta: 'first' }], hang: true },
         { frames: [{ type: 'text', delta: 'second' }], hang: true },

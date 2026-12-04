@@ -19,6 +19,7 @@ import {
 } from '../src/core/session-manager.js';
 import { TranscriptStore } from '../src/core/transcripts.js';
 import { doneFrame, fakeControlPlane, fakeHarness, type HarnessStep } from './helpers/fakes.js';
+import { until } from './helpers/until.js';
 
 const NOW = 1_000_000_000; // ms
 
@@ -383,7 +384,8 @@ describe('I2: Esc before the turn frame', () => {
     s.submit('b');
     await tick();
     s.cancel();
-    await expect.poll(() => harness.cancels.length).toBe(1);
+    await until(() => harness.cancels.length >= 1);
+    expect(harness.cancels).toHaveLength(1);
     await new Promise((r) => setTimeout(r, 30));
     expect(harness.turns.map((t) => t.prompt)).toEqual(['a']);
     g.open();
@@ -403,7 +405,8 @@ describe('I2: Esc before the turn frame', () => {
     s.submit('a');
     await tick();
     s.cancel();
-    await expect.poll(() => harness.cancels.length).toBe(1);
+    await until(() => harness.cancels.length >= 1);
+    expect(harness.cancels).toHaveLength(1);
     await s.idle(); // 'a' ended cancelled; its cancel is still out
     s.submit('b');
     await new Promise((r) => setTimeout(r, 30));
@@ -458,7 +461,7 @@ describe("I3: Esc during a 409's attach", () => {
       { frames: [turnF('other')], ids: ['other:1-0'], hang: true },
     ]);
     s.submit('mine');
-    await expect.poll(() => s.runningDetachable && harness.attaches.length === 1).toBe(true);
+    await until(() => s.runningDetachable && harness.attaches.length === 1);
     s.cancel();
     await s.idle();
     expect(harness.cancels).toEqual([]);
@@ -471,7 +474,7 @@ describe("I3: Esc during a 409's attach", () => {
       { frames: [turnF('other')], ids: ['other:1-0'], hang: true },
     ]);
     s.submit('mine');
-    await expect.poll(() => s.runningDetachable && harness.attaches.length === 1).toBe(true);
+    await until(() => s.runningDetachable && harness.attaches.length === 1);
     expect(await s.cancelRemote()).toBe(true);
     await s.idle();
     expect(harness.cancels).toEqual([]);

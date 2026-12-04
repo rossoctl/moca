@@ -2,7 +2,8 @@ import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api/errors.js';
 import { ModelOverlay } from '../src/views/overlays/Model.js';
-import { KEY, inputReady, waitFor, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
+import { until } from './helpers/until.js';
 
 const list = async () => ({
   credential: 'litellm-prod',
@@ -22,11 +23,7 @@ describe('ModelOverlay', () => {
         />,
       ),
     );
-    await waitFor(
-      () => (lastFrame() ?? '').includes('granite') && inputReady(stdin),
-      1000,
-      lastFrame,
-    );
+    await until(() => (lastFrame() ?? '').includes('granite') && inputReady(stdin), lastFrame);
     expect(lastFrame()).toContain('deployment default');
     expect(lastFrame()).toContain('claude-opus-4-8');
     expect(lastFrame()).toMatch(/granite-4\.1-8b.*current/);
@@ -51,7 +48,7 @@ describe('ModelOverlay', () => {
         />,
       ),
     );
-    await waitFor(() => (lastFrame() ?? '').includes('big') && inputReady(stdin), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('big') && inputReady(stdin), lastFrame);
     expect(lastFrame()).toMatch(/tiny\s+400 ctx/);
     expect(lastFrame()).toMatch(/big\s+131k ctx/);
     expect(lastFrame()).not.toContain('0k ctx');
@@ -70,13 +67,9 @@ describe('ModelOverlay', () => {
         />,
       ),
     );
-    await waitFor(
-      () => (lastFrame() ?? '').includes('granite') && inputReady(stdin),
-      1000,
-      lastFrame,
-    );
+    await until(() => (lastFrame() ?? '').includes('granite') && inputReady(stdin), lastFrame);
     stdin.write(KEY.enter);
-    await waitFor(() => onSelect.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onSelect.mock.calls.length > 0, lastFrame);
     expect(onSelect).toHaveBeenCalledWith(null);
   });
 
@@ -94,7 +87,7 @@ describe('ModelOverlay', () => {
         />,
       ),
     );
-    await waitFor(() => (lastFrame() ?? '').includes('could not list'), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('could not list'), lastFrame);
     expect(lastFrame()).toContain('/model <id>');
   });
 
@@ -112,7 +105,7 @@ describe('ModelOverlay', () => {
         />,
       ),
     );
-    await waitFor(() => (lastFrame() ?? '').includes('does not support'), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('does not support'), lastFrame);
     expect(lastFrame()).toContain('this control plane does not support switching models');
     expect(lastFrame()).not.toContain('/model <id>');
   });
@@ -131,7 +124,7 @@ describe('ModelOverlay', () => {
         />,
       ),
     );
-    await waitFor(() => (lastFrame() ?? '').includes('no longer exists'), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('no longer exists'), lastFrame);
     expect(lastFrame()).not.toContain('does not support');
   });
 
@@ -148,15 +141,11 @@ describe('ModelOverlay', () => {
         />,
       ),
     );
-    await waitFor(
-      () => (lastFrame() ?? '').includes('granite') && inputReady(stdin),
-      1000,
-      lastFrame,
-    );
+    await until(() => (lastFrame() ?? '').includes('granite') && inputReady(stdin), lastFrame);
     expect(lastFrame()).toMatch(/retired-model-1 \(not listed\).*current/);
     // One Enter keeps the current model rather than resetting it to the deployment default.
     stdin.write(KEY.enter);
-    await waitFor(() => onSelect.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onSelect.mock.calls.length > 0, lastFrame);
     expect(onSelect).toHaveBeenCalledWith('retired-model-1');
   });
 });
