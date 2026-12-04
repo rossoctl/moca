@@ -680,7 +680,9 @@ kubectl -n moca exec deploy/moca-supervisor -c supervisor -- wget -qO- 127.0.0.1
 
 Look for: `handoffs` minus the baseline equal to the connections the clients opened. `handoffs`
 counts the connections handed to a worker — one per connection served, whatever the retries — so a
-router that pooled hands the supervisor fewer than its clients opened. The comparison holds only
+router that pooled hands the supervisor fewer than its clients opened. Stop any `port-forward` to
+the supervisor first: it is served on 8080 too, so each of its client connections is a hand-off and
+counts here as well. The comparison holds only
 where nothing was refused: a 429 serves a client connection without a hand-off, and the client sees
 it, so check the acts' output for one (`handoff_failures` counts the restart-window kind, which the
 acts should not reach at all). `over_admission` is not a pooling signal on its own: in the Kind
