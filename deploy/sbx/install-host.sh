@@ -831,8 +831,11 @@ clear_boot_marker() {
 # The record must name this worker: a bundle of another worker is refused here, before anything is
 # written, rather than left to crash-loop. No record (a snapshot built without template-build.sh):
 # no check, as before. Sets W_RECORD and W_TEMPLATE (empty without a record).
+# A record whose spec has egress false (a template with no network, e.g. a benchmark's, X11) needs
+# --no-egress: without it the worker would get this host's egress allowlist (M15). A record with
+# egress true installed with --no-egress is allowed (its sandboxes have no network) and logged.
 check_template_record() {
-  local rec="$SBX_SRV/templates/$SNAPSHOT.json" tid worker
+  local rec="$SBX_SRV/templates/$SNAPSHOT.json" tid worker egress
   W_RECORD='' W_TEMPLATE=''
   [[ -e "$rec" ]] || return 0
   command -v jq >/dev/null || die "needs jq on PATH to read the template record $rec"
@@ -842,6 +845,12 @@ check_template_record() {
   [[ "$tid" =~ ^[A-Za-z0-9._-]+$ ]] || die "$rec has no valid template id"
   [[ "$worker" == "$1" ]] ||
     die "the template record $rec is for worker ${worker:-<none>}, not this bundle's $1: pass the bundle of $worker, or the snapshot of $1"
+  # `has` rather than `//`: jq's `//` treats false as absent.
+  egress="$(jq -r 'if has("egress") then (.egress | tostring) else "" end' "$rec")"
+  [[ "$egress" != false || -n "$NO_EGRESS" ]] ||
+    die "the template record $rec has egress false (no network): install it with --no-egress, or the worker gets this host's egress allowlist"
+  [[ "$egress" != true || -z "$NO_EGRESS" ]] ||
+    log "template $tid has egress true, but --no-egress installs it without guest egress: its sandboxes have no network"
   W_RECORD="$rec" W_TEMPLATE="$tid"
 }
 

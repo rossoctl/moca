@@ -203,6 +203,23 @@ rm -rf "$SBX_SRV/templates" "$SBX_SRV/snapshots/py-tools-0123456789ab"
 cat "$TMP/mock.kept" >"$MOCK_LOG"
 pass "a snapshot's template record is wired into the worker env (SH_TEMPLATE_RECORD, SANDBOX_TEMPLATE); another worker's is refused"
 
+# A record with egress false (a template with no network, X11) must be installed with --no-egress
+# (M15): without it the worker would get the host's egress allowlist. Refused before anything is
+# written. With --no-egress it installs, with no egress socket in its env.
+cp "$MOCK_LOG" "$TMP/mock.kept"; : >"$MOCK_LOG"
+snap nonet-0123456789ab && mkdir -p "$SBX_SRV/templates"
+printf '{"schema":"moca-sbx-template/1","id":"nonet","worker":"sbx_nonet_0123456789ab","snapshot":"nonet-0123456789ab","egress":false}\n' \
+  >"$SBX_SRV/templates/nonet-0123456789ab.json"
+! bash "$INSTALL" "$(bundle sbx_nonet_0123456789ab)" --snapshot nonet-0123456789ab >"$TMP/out" 2>&1 || fail 'installed an egress-false template without --no-egress'
+grep -q 'has egress false (no network): install it with --no-egress' "$TMP/out" || fail 'the egress refusal does not say why'
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_nonet_0123456789ab.env" ]] && ! grep -q systemctl "$MOCK_LOG" || fail 'wrote or touched systemd before refusing the egress mismatch'
+bash "$INSTALL" "$(bundle sbx_nonet_0123456789ab)" --snapshot nonet-0123456789ab --no-egress >"$TMP/out" 2>&1 || fail "install the egress-false template with --no-egress: $(cat "$TMP/out")"
+! grep -q '^MOCA_EGRESS_CONTROL_SOCK=' "$SBX_ENV_DIR/workers/sbx_nonet_0123456789ab.env" || fail 'an egress-false worker got the egress control socket'
+bash "$INSTALL" --uninstall sbx_nonet_0123456789ab >"$TMP/out" 2>&1 || fail 'uninstall the egress-false worker'
+rm -rf "$SBX_SRV/templates" "$SBX_SRV/snapshots/nonet-0123456789ab"
+cat "$TMP/mock.kept" >"$MOCK_LOG"
+pass "a template record with egress false needs --no-egress (M15): refused without it, installed with it and no egress socket"
+
 # A worker installed before the digest-keyed jail had $SBX_SRV/jail/<id>. A reinstall and an uninstall
 # remove that worker's own old jail (its hard-linked files stay) and say so; another worker's is kept.
 legacy_jail() { # legacy_jail ID: an old jail with a VM chroot holding a hard link to a workspace file
