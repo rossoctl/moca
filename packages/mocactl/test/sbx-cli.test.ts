@@ -2007,7 +2007,11 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       }),
     ).toBe(0);
     expect(
-      await sbxMain(['token'], env, io, { home, fetchImpl: cp.fetchImpl, cwd: tmpdir() }),
+      await sbxMain(['token'], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+        cwd: mkdtempSync(join(tmpdir(), 'sbx-nobind-')),
+      }),
     ).toBe(2);
   });
 

@@ -525,7 +525,12 @@ describe('mocactl sbx run (SBX0 §6.1, §6.5)', () => {
 
   it('needs a sandbox: --sandbox or a .sbx/sandbox.json (exit 2)', async () => {
     const { home, env, io } = setup();
-    expect(await sbxMain(['run', '--', 'ls'], env, io, { home, cwd: tmpdir() })).toBe(2);
+    expect(
+      await sbxMain(['run', '--', 'ls'], env, io, {
+        home,
+        cwd: mkdtempSync(join(tmpdir(), 'sbx-nobind-')),
+      }),
+    ).toBe(2);
     expect(io.errs.join('\n')).toMatch(/--sandbox SANDBOX/);
   });
 
@@ -911,7 +916,7 @@ describe('mocactl sbx put --fromfile FILE (#1140)', () => {
   it('refuses a FILE that is missing or not a regular file, before any request (exit 2)', async () => {
     const { home, env, io } = setup();
     const cp = mint();
-    for (const f of ['/nonexistent/input.bin', tmpdir()]) {
+    for (const f of ['/nonexistent/input.bin', mkdtempSync(join(tmpdir(), 'sbx-put-dir-'))]) {
       expect(
         await sbxMain(['put', 'a', '--sandbox', SBX, '--fromfile', f], env, io, {
           home,
