@@ -248,7 +248,7 @@ describe('the relay bootstrap', () => {
   it('turns a boot refusal into a one-line error and exit 1, not an unhandled rejection', () => {
     const r = spawnSync(TSX, [MAIN], {
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: 20_000, // timing: spawnSync blocks the event loop, so only this ends a hung child
       env: {
         PATH: process.env.PATH,
         HOME: process.env.HOME,

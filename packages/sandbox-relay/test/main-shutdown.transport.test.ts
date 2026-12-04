@@ -204,7 +204,7 @@ describe('installShutdownSignals', () => {
     const shutdown = vi.fn(() => new Promise<void>((r) => (finish = r)));
     const { exit, exited } = exitSpy();
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    installShutdownSignals(shutdown, { proc: p, exit, deadlineMs: 1000 });
+    installShutdownSignals(shutdown, { proc: p, exit, deadlineMs: 3_600_000 }); // never reached
     p.emit('SIGTERM');
     p.emit('SIGTERM');
     expect(shutdown).toHaveBeenCalledTimes(1);
@@ -221,7 +221,7 @@ describe('installShutdownSignals', () => {
     const p = proc();
     const { exit, exited } = exitSpy();
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    installShutdownSignals(async () => {}, { proc: p, exit, deadlineMs: 1000 });
+    installShutdownSignals(async () => {}, { proc: p, exit, deadlineMs: 3_600_000 }); // never reached
     p.emit('SIGINT');
     expect(await exited).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
@@ -234,7 +234,7 @@ describe('installShutdownSignals', () => {
     const { exit, exited } = exitSpy();
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
-    installShutdownSignals(() => new Promise(() => {}), { proc: p, exit, deadlineMs: 20 });
+    installShutdownSignals(() => new Promise(() => {}), { proc: p, exit, deadlineMs: 20 }); // timing: a fake timer's deadline
     p.emit('SIGTERM');
     vi.advanceTimersByTime(19);
     expect(exit).not.toHaveBeenCalled();

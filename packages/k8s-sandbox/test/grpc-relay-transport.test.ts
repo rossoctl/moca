@@ -124,15 +124,20 @@ describe('GrpcRelayTransport extra semantics', () => {
   it('sends the shared ceiling as timeout_s when the caller names no timeout', async () => {
     const { client, timeoutS } = manualClient();
     const t = GrpcRelayTransport('sbx-1', client as never);
-    void t.exec('sleep 999').catch(() => {});
+    const ac = new AbortController(); // ends the exec, and its deadline timer, once checked
+    void t.exec('sleep 999', { signal: ac.signal }).catch(() => {});
     expect(timeoutS()).toBe(DEFAULT_EXEC_TIMEOUT_S);
+    ac.abort();
   });
 
   it("sends the caller's own timeout_s verbatim when one is given", async () => {
     const { client, timeoutS } = manualClient();
     const t = GrpcRelayTransport('sbx-1', client as never);
-    void t.exec('sleep 999', { timeout: 7 }).catch(() => {});
-    expect(timeoutS()).toBe(7);
+    const ac = new AbortController(); // ends the exec, and its timer, once checked
+    // timing: seconds, not the 1800 s default; the abort below clears its timer
+    void t.exec('sleep 999', { timeout: 3600, signal: ac.signal }).catch(() => {});
+    expect(timeoutS()).toBe(3600);
+    ac.abort();
   });
 
   it('sends 0 for an explicit timeout: 0, so unbounded stays unbounded on both ends', async () => {
@@ -200,7 +205,7 @@ describe('GrpcRelayTransport extra semantics', () => {
   it('harness deadline fires independently of worker timeout_s', async () => {
     vi.useFakeTimers();
     const { client } = manualClient();
-    const t = GrpcRelayTransport('sbx-1', client as never, { deadlineMs: 500 });
+    const t = GrpcRelayTransport('sbx-1', client as never, { deadlineMs: 500 }); // timing: a fake timer's deadline
     const p = t.exec('sleep 999'); // no exec opts.timeout ⇒ deadlineMs governs
     const assertion = expect(p).rejects.toThrow(/^timeout:/);
     await vi.advanceTimersByTimeAsync(500);

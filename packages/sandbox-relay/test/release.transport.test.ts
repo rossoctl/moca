@@ -23,7 +23,7 @@ import {
 afterEach(closeAll);
 
 /** The release timeout, which the tests that reach it fire through manualTimers. */
-const SHORT = { releaseTimeoutMs: 300 };
+const SHORT = { releaseTimeoutMs: 300 }; // timing: a manual timer's value
 /** A release timeout out of play: the tests that use it end every release themselves. */
 const LONG = { releaseTimeoutMs: 3_600_000 };
 const CAPS = [RELEASE_CAPABILITY];
