@@ -166,6 +166,12 @@ export interface HostState {
    * which is a grace of 0 (off).
    */
   idleGraceSeconds?: number;
+  /**
+   * sha256 of this host's `SBX_REGISTRY`, lower-cased (registryHash): the deployment's own
+   * registry, which a create may write its image with (normalizeOwnRegistry, #1141). Absent from a
+   * host with no registry configured, and from an older agent.
+   */
+  registrySha256?: string;
 }
 
 /** In-memory host state; the inventory is re-sent on every poll, so a restart loses nothing durable. */
@@ -298,6 +304,19 @@ export function freshHosts(deps: CpDeps): [string, HostState][] {
   const nowS = seconds(deps);
   return (deps.hosts?.all() ?? []).filter(([, h]) => nowS - h.at <= HOST_STALE_S);
 }
+
+/**
+ * The hashes of the registries the hosts call their own (`registrySha256`), for
+ * normalizeOwnRegistry at create (#1141). Every host that ever reported one, not freshHosts: a
+ * host's registry is its installed configuration, and it does not stop being the deployment's
+ * while the host is silent -- the image a user writes is admitted or refused the same either way.
+ */
+export const ownRegistryHashes = (deps: CpDeps): Set<string> =>
+  new Set(
+    (deps.hosts?.all() ?? [])
+      .map(([, h]) => h.registrySha256)
+      .filter((h): h is string => h !== undefined),
+  );
 
 /**
  * Whether a fresh host's last inventory (freshHosts) holds this snapshot, by its manifest hash:
@@ -776,6 +795,13 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);
     const grace = parseIdleGrace(l);
+    // The hash of the host's own registry, never its name (#1141): a value that is not one is
+    // dropped, so a malformed report leaves the deployment with no own registry rather than one
+    // no image can match.
+    const reg =
+      typeof b.registrySha256 === 'string' && /^[0-9a-f]{64}$/.test(b.registrySha256)
+        ? b.registrySha256
+        : undefined;
     // A host's unrepeated refusals outlive its inventories (each poll replaces the rest).
     const refused = deps.hosts?.get(host)?.refused ?? {};
     deps.hosts?.set(host, {
@@ -787,6 +813,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       ...(memory ? { memory } : {}),
       ...(start ? { start } : {}),
       ...(grace !== undefined ? { idleGraceSeconds: grace } : {}),
+      ...(reg ? { registrySha256: reg } : {}),
     });
     return { status: 200, body: { host, holds: Object.keys(holds).length } };
   },
