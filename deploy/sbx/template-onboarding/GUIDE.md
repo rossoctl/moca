@@ -700,7 +700,8 @@ template-build: the probe passed
 ```
 
 Then §4.3 and §4.4 with that record, and **`--no-egress` with `--budget-mb 13408`**: a 4 GiB guest
-needs (4096 + 32) × 3 + 1024 MiB for one session at standby depth 2.
+needs (4096 + 32) × 3 + 1024 MiB for one session at standby depth 2. Without `--budget-mb`,
+`install-host.sh` takes that minimum itself and says so.
 
 ### 5.3 A client: seed first
 

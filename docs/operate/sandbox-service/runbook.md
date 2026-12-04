@@ -57,9 +57,10 @@ gitignored).
 
    It waits up to 120 s for the worker's attach to hold (`SBX_ATTACH_TIMEOUT`). The worker's guest
    RAM (`SH_GUEST_RAM_MB`) is taken from the snapshot's `manifest.json` (`guest_ram_mb`), never set
-   by hand: a snapshot without it is refused. `--budget-mb` (default 8192) must hold at least one
-   session, (guest RAM + 32) × 3 + 1024 MiB at the unit's standby depth of 2: 13408 MiB for a
-   4096 MiB guest. A smaller budget is refused, naming the minimum. The worker runs
+   by hand: a snapshot without it is refused. `--budget-mb` must hold at least one session,
+   (guest RAM + 32) × 3 + 1024 MiB at the unit's standby depth of 2: 13408 MiB for a 4096 MiB
+   guest. Without `--budget-mb` the budget is 8192 MiB, or that minimum when it is larger, and the
+   install says which; an explicit smaller budget is refused, naming the minimum. The worker runs
    `SBX_WORKER_BIN` (default `/usr/local/libexec/sbx/microvm-worker`, [README](install.md#2-kvm-host-side)).
    When `<image>` was built by `deploy/sbx/template-onboarding/template-build.sh`, its template record
    (`/srv/sbx/templates/<image>.json`) is wired into the worker env (`SH_TEMPLATE_RECORD`,
@@ -360,8 +361,8 @@ on for its whole life, whatever later happens to its template's entry.
    plane but not the relay (§2), so running `Exec`s on every template carry on.
 5. Install the worker with that bundle and `--snapshot <image>` (§1 step 5). A new worker's token
    reaches the relay when the kubelet syncs the Secret, about a minute, so its first attaches may be
-   refused; `install-host.sh` waits. Pass `--budget-mb` for a guest larger than 256 MiB (§1 step 5,
-   and §9 for concurrent use).
+   refused; `install-host.sh` waits. Without `--budget-mb` the worker gets one session's worth at
+   least (§1 step 5); pass it to size the worker for concurrent use (§9).
 6. Check it with `deploy/sbx/templates-check.sh` (§14).
 
 **Updating a template** (a new image or snapshot) is versioned: never re-point a worker that serves
