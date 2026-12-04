@@ -65,4 +65,10 @@ sidebar_position: 5
   mocactl sbx put data/fixture.json < fixture.json
   ```
 
-  `put` writes only under `/workspace` (a relative path is taken from there).
+  `put` writes only under `/workspace` (a relative path is taken from there). Stdin carries at
+  most 14 MiB; for a larger file, name it with `--fromfile` instead of redirecting it, and `put`
+  sends it in 14 MiB parts, writing the target only once every part has arrived:
+
+  ```bash
+  mocactl sbx put data/archive.bin --fromfile ./archive.bin
+  ```

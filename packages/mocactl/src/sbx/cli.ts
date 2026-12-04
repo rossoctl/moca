@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { randomUUID } from 'node:crypto';
@@ -67,6 +68,7 @@ import {
   cmdRun,
   parseTimeout,
   workspacePath,
+  type PutFile,
   type RunRetry,
 } from './run.js';
 import { PushError, repoRoot } from './push.js';
@@ -197,9 +199,11 @@ a repository's sandbox, in the order you use it:
                                                  interrupted; --timeout: S seconds, by default and
                                                  at most the sandbox token's lifetime minus 60 s;
                                                  --sandbox: the sandbox to run it in)
-  mocactl sbx put PATH [--sandbox SANDBOX]       write stdin to PATH under /workspace
-                                                 (a refusal before start: retried, 75, as run's;
-                                                 --sandbox: the sandbox to write to)
+  mocactl sbx put PATH [--sandbox SANDBOX] [--fromfile FILE]   write stdin (or FILE) to PATH under /workspace
+                                                 (stdin: at most 14 MiB; --fromfile: a local file of
+                                                 any size, sent in 14 MiB parts and written to PATH
+                                                 whole; a refusal before start: retried, 75, as
+                                                 run's; --sandbox: the sandbox to write to)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
                                                  FILE (--apply: apply it here, then advance the
                                                  sandbox's baseline)
@@ -574,6 +578,8 @@ export interface SbxDeps {
   readStdin?: () => Promise<string>;
   /** All of stdin, byte for byte: `put`'s content. */
   readStdinBytes?: (limit?: number) => Promise<Buffer>;
+  /** The most one of `put --fromfile`'s Execs carries (default MAX_STDIN_BYTES; tests make it small). */
+  putPartBytes?: number;
   /** The gRPC connection (tests pass a fake). */
   execFactory?: ExecFactory;
   /**
@@ -862,6 +868,7 @@ const SYNC_FLAGS: [
     | 'idle-timeout'
     | 'cache-drop'
     | 'lifetime'
+    | 'fromfile'
   ),
   string[],
 ][] = [
@@ -882,6 +889,7 @@ const SYNC_FLAGS: [
   ['no-browser', ['login']],
   ['test-user', ['login']],
   ['renew-every', ['token']],
+  ['fromfile', ['put']],
 ];
 
 /** A whole number of seconds, at least 1, for `flag`; null (after saying why) when malformed. */
@@ -985,6 +993,7 @@ const SBX_OPTIONS = {
   verify: { type: 'boolean' },
   verbose: { type: 'boolean' },
   sandbox: { type: 'string' },
+  fromfile: { type: 'string' },
   timeout: { type: 'string' },
   lease: { type: 'string' },
   wait: { type: 'boolean' },
@@ -1590,7 +1599,7 @@ async function sbxMainWith(
       return SBX_EXIT.usage;
     }
   }
-  let content: Buffer | undefined;
+  let content: Buffer | PutFile | undefined;
   let target: string | undefined;
   if (command === 'put') {
     target = workspacePath(arg!);
@@ -1598,8 +1607,29 @@ async function sbxMainWith(
       io.err(`sbx: put writes under ${WORKSPACE}; '${arg}' is not under it`);
       return SBX_EXIT.usage;
     }
+  }
+  if (command === 'put' && values.fromfile !== undefined) {
+    // A local file is read as it is sent, in parts: it has no size cap, and stdin is not read.
+    const from = resolve(cwd, values.fromfile);
+    let st;
+    try {
+      st = statSync(from);
+    } catch (err) {
+      const why = (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'no such file' : String(err);
+      io.err(`sbx: --fromfile: cannot read '${values.fromfile}': ${why}`);
+      return SBX_EXIT.usage;
+    }
+    if (!st.isFile()) {
+      io.err(`sbx: --fromfile: '${values.fromfile}' is not a regular file`);
+      return SBX_EXIT.usage;
+    }
+    content = { path: from, size: st.size };
+  } else if (command === 'put') {
     if (deps.stdinIsTTY === true || !deps.readStdinBytes) {
-      io.err('sbx: put writes its stdin: pipe or redirect the content (sbx put PATH < FILE)');
+      io.err(
+        'sbx: put writes its stdin: pipe or redirect the content (sbx put PATH < FILE), ' +
+          'or name a local file (sbx put PATH --fromfile FILE)',
+      );
       return SBX_EXIT.usage;
     }
     // One byte past the cap is enough to refuse: a huge stdin is never held in full.
@@ -1607,7 +1637,7 @@ async function sbxMainWith(
     if (content.length > MAX_STDIN_BYTES) {
       io.err(
         `sbx: stdin is ${mib(content.length)}, over the ${mib(MAX_STDIN_BYTES)} one Exec can carry; ` +
-          'put it in parts, or use `mocactl sbx push`',
+          'name the file instead (`mocactl sbx put PATH --fromfile FILE`), which sends it in parts',
       );
       return SBX_EXIT.usage;
     }
@@ -1872,7 +1902,15 @@ async function sbxMainWith(
     case 'run':
       return cmdRun(ctx, id!, script!, timeout, deps.execFactory, runRetry(env, deps, ctx));
     case 'put':
-      return cmdPut(ctx, id!, target!, content!, deps.execFactory, runRetry(env, deps, ctx));
+      return cmdPut(
+        ctx,
+        id!,
+        target!,
+        content!,
+        deps.execFactory,
+        runRetry(env, deps, ctx),
+        deps.putPartBytes,
+      );
     case 'mcp':
       return cmdMcp(ctx, id!, deps.mcpTransport, deps.execFactory);
     case 'claude':

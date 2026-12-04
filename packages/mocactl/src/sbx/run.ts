@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { posix } from 'node:path';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
@@ -8,6 +10,8 @@ import {
   TOKEN_MARGIN_S,
   type Exec,
   type ExecResult,
+  MAX_STDIN_BYTES,
+  q,
   WORKSPACE,
   writeFileCommand,
 } from '@moca/sandbox-client';
@@ -25,7 +29,7 @@ import {
 import { serveSbxMcp, stdioTransport } from './mcp.js';
 import { noticingExec, printNotices } from './notices.js';
 
-/** `put`'s timeout: a write of at most 14 MiB, well inside any token's life (no extra mint). */
+/** `put`'s timeout, per Exec: a write of at most 14 MiB, well inside any token's life (no extra mint). */
 const PUT_TIMEOUT_S = 120;
 
 /**
@@ -229,46 +233,142 @@ export function workspacePath(path: string): string | undefined {
   return p.startsWith(`${WORKSPACE}/`) ? p : undefined;
 }
 
+/** `put --fromfile FILE`: a local file, read as it is sent. */
+export interface PutFile {
+  path: string;
+  size: number;
+}
+
+/** FILE could not be read as it was when put started. */
+class PutFileError extends Error {}
+
+/** The local file in pieces of at most `max` bytes; PutFileError if it changed while it was read. */
+function* filePieces(f: PutFile, max: number): Generator<Buffer> {
+  let fd: number;
+  try {
+    fd = openSync(f.path, 'r');
+  } catch (err) {
+    throw new PutFileError(`cannot read ${f.path}: ${(err as Error).message}`);
+  }
+  try {
+    for (let off = 0; off < f.size;) {
+      const buf = Buffer.allocUnsafe(Math.min(max, f.size - off));
+      for (let got = 0; got < buf.length;) {
+        const k = readSync(fd, buf, got, buf.length - got, off + got);
+        if (k === 0) throw new PutFileError(`${f.path} changed while it was read`);
+        got += k;
+      }
+      // Before each piece is sent, so a file that grew is refused before the last part lands.
+      if (fstatSync(fd).size !== f.size) {
+        throw new PutFileError(`${f.path} changed while it was read`);
+      }
+      off += buf.length;
+      yield buf;
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
- * `mocactl sbx put PATH` (SBX0 §6.1): stdin, byte for byte, written atomically (`writeFileCommand`).
- * A refusal before start is retried as `run`'s (the write is atomic and did not start), and exits 75
- * when every try was refused.
+ * `mocactl sbx put PATH` (SBX0 §6.1): stdin (or `--fromfile FILE`), byte for byte, written atomically
+ * (`writeFileCommand`). Content over what one Exec carries (only from a file) goes in parts: each
+ * appended to a hidden staging file beside PATH, the last one moved into place with the same atomic
+ * write, so PATH is never seen half-written. A refusal before start is retried as `run`'s (nothing
+ * of that part ran), and exits 75 when every try was refused.
  */
 export async function cmdPut(
   c: SbxCtx,
   id: string,
   /** Already resolved by `workspacePath`. */
   target: string,
-  content: Buffer,
+  content: Buffer | PutFile,
   factory?: ExecFactory,
   retry: RunRetry = { retries: 0, sleep: async () => {} },
+  /** The most one Exec carries (tests make it small). */
+  maxPart: number = MAX_STDIN_BYTES,
 ): Promise<number> {
+  const size = Buffer.isBuffer(content) ? content.length : content.size;
+  const parts = Math.max(1, Math.ceil(size / maxPart));
   let x;
   try {
     x = await openExec(c, id, factory);
   } catch (err) {
     return execFailed(c, err);
   }
-  try {
-    const r = await execRetrying(
+  const exec = { exec: noticingExec(c, id, x.exec) };
+  const capS = x.lifetimeS - TOKEN_MARGIN_S > 0 ? x.lifetimeS - TOKEN_MARGIN_S : undefined;
+  const send = (command: string, stdin: Buffer) =>
+    execRetrying(
       c,
-      { exec: noticingExec(c, id, x.exec) },
-      writeFileCommand(target),
-      { stdin: content, timeoutS: PUT_TIMEOUT_S, signal: c.signal },
+      exec,
+      command,
+      { stdin, timeoutS: PUT_TIMEOUT_S, signal: c.signal },
       retry,
-      x.lifetimeS - TOKEN_MARGIN_S > 0 ? x.lifetimeS - TOKEN_MARGIN_S : undefined,
+      capS,
     );
-    if (typeof r === 'number') return r;
-    if (r.exitCode !== 0) {
-      c.io.err(
-        `sbx: put failed: ${sanitizeRemote(r.stderr.toString().trim()) || `exit ${r.exitCode}`}`,
-      );
-      return SBX_EXIT.failed;
+  // A staging file beside the target, so the final move stays on one filesystem.
+  const staged = posix.join(
+    posix.dirname(target),
+    `.sbx-put-${randomBytes(6).toString('hex')}.part`,
+  );
+  let stagedWritten = false;
+  try {
+    let part = 0;
+    let off = 0;
+    const pieces = Buffer.isBuffer(content)
+      ? [content]
+      : size === 0
+        ? [Buffer.alloc(0)]
+        : filePieces(content, maxPart);
+    for (const piece of pieces) {
+      part++;
+      const last = part === parts;
+      let command: string;
+      if (parts === 1) {
+        command = writeFileCommand(target);
+      } else {
+        c.io.err(`sbx: put ${target}: part ${part} of ${parts}`);
+        // Each later part checks the staging file holds exactly what was sent before it.
+        const have =
+          part === 1
+            ? `mkdir -p -- ${q(posix.dirname(target))} && `
+            : `[ -f ${q(staged)} ] && [ $(wc -c < ${q(staged)}) -eq ${off} ] || ` +
+              `{ echo ${q(`${target}: the staged parts are not as sent`)} >&2; exit 1; }; `;
+        // The last part completes the staging file, checks its size, and writes it to the target
+        // with the same atomic write a one-part put uses.
+        command = last
+          ? `${have}{ cat >> ${q(staged)} && [ $(wc -c < ${q(staged)}) -eq ${size} ]; } || ` +
+            `{ rm -f -- ${q(staged)}; echo ${q(`${target}: the staged parts are not as sent`)} >&2; exit 1; }; ` +
+            `( ${writeFileCommand(target)} ) < ${q(staged)}; r=$?; rm -f -- ${q(staged)}; exit $r`
+          : `${have}cat ${part === 1 ? '>' : '>>'} ${q(staged)}`;
+      }
+      stagedWritten ||= parts > 1;
+      const r = await send(command, piece);
+      if (typeof r === 'number') return r;
+      if (r.exitCode !== 0) {
+        c.io.err(
+          `sbx: put failed${parts > 1 ? ` (part ${part} of ${parts})` : ''}: ` +
+            `${sanitizeRemote(r.stderr.toString().trim()) || `exit ${r.exitCode}`}`,
+        );
+        return SBX_EXIT.failed;
+      }
+      // The last part removed the staging file itself.
+      if (last) stagedWritten = false;
+      off += piece.length;
     }
     return SBX_EXIT.ok;
   } catch (err) {
+    if (err instanceof PutFileError) {
+      c.io.err(`sbx: put failed: ${err.message}; nothing was written to ${target}`);
+      return SBX_EXIT.failed;
+    }
     return execFailed(c, err);
   } finally {
+    // Best effort: a put cut short leaves no staging file behind.
+    if (stagedWritten && !c.signal?.aborted) {
+      await x.exec(`rm -f -- ${q(staged)}`, { timeoutS: PUT_TIMEOUT_S }).catch(() => undefined);
+    }
     x.close();
   }
 }
