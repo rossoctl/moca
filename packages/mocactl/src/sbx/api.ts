@@ -6,12 +6,19 @@ export interface SbxTemplate {
   id: string;
   description: string;
   tools: string[];
+  /**
+   * How far the template is from usable (template lifecycle spec §3.3): `registered` once any build
+   * is, else its newest build's status; absent from an older control plane.
+   */
+  onboarding?: string | null;
   /** The default build's readiness (template lifecycle spec §3.3); absent from an older control plane. */
   readiness?: string | null;
   /** Why the default build is `unavailable` (template lifecycle spec §6.2); only then. */
   readinessReason?: SbxReadinessReason;
   /** tag -> build id; absent from an older control plane. */
   tags?: Record<string, string>;
+  /** Its builds, each with its status and, for one that ended badly, why; absent from an older one. */
+  builds?: SbxBuild[];
 }
 
 export interface SbxSandbox {

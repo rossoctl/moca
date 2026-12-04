@@ -761,13 +761,18 @@ mocactl sbx templates ls
 ```
 
 ```
-ID                   READINESS  TAGS     DESCRIPTION
-default              active     default  Moca's sandbox image: bash, git, Python 3, ripgrep
-django-django-11133  active     default  SWE-bench django__django-11133 (lite) at its baseline bc348023edb4; seed with: cp -a /opt/testbed-src/. /workspace/
+ID                   ONBOARDING  READINESS  TAGS     DESCRIPTION
+default              registered  active     default  Moca's sandbox image: bash, git, Python 3, ripgrep
+django-django-11133  registered  active     default  SWE-bench django__django-11133 (lite) at its baseline bc348023edb4; seed with: cp -a /opt/testbed-src/. /workspace/
 ```
 
-(A control plane without the template store sends no readiness or tags, and the table is just
-`ID` and `DESCRIPTION`.)
+`ONBOARDING` is how far a template is from usable (`queued`, `building`, `probing`, `registered`,
+`failed`, `rejected`); `READINESS` is `-` until a build is registered. Under the table, a template
+whose build failed or was rejected gets one line naming the step or the rule it ended at, and
+`mocactl sbx templates show ID` prints the reason.
+
+(A control plane without the template store sends no onboarding, readiness or tags, and the table
+is just `ID` and `DESCRIPTION`.)
 
 (A `default` built from an older sample still shows its earlier spelling, "MOCA's": its
 description is part of its record.)

@@ -316,7 +316,8 @@ the credentials the host swaps in:
 
 templates: what a sandbox is created from:
   mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
-                                                 their readiness and tags
+                                                 their onboarding state, readiness and tags, and
+                                                 where a failed or rejected build ended
   mocactl sbx quota [--json]                     your template quotas and use, and your live-sandbox cap
   mocactl sbx policy [--json]                    the deployment's template policy: profiles (envelope,
                                                  egress, rules), allowed registries, quotas, digest
