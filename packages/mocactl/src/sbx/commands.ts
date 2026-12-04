@@ -17,6 +17,7 @@ import type {
   SbxSandbox,
   SbxSandboxCreate,
   SbxSubject,
+  SbxTemplate,
 } from './api.js';
 import { openExec, sandboxFailureText, type ExecFactory } from './exec.js';
 import {
@@ -409,6 +410,32 @@ export function columns(header: string[], rows: string[][]): string {
   return [header, ...rows].map(line).join('');
 }
 
+/**
+ * For a template no build of which is usable because its newest one ended badly (onboarding
+ * `failed` or `rejected`): one line naming where it ended (the step a build host reported, or the
+ * policy rule) and the command that says why. A cancel is recorded as `failed` with step
+ * `cancelled` (sandbox-handlers.ts cancelBuild), which is no step a build reached: that line says
+ * `build cancelled`, as `templates follow` says `was cancelled`. Undefined for any other template.
+ */
+function endedHint(t: SbxTemplate): string | undefined {
+  if (t.onboarding !== 'failed' && t.onboarding !== 'rejected') return undefined;
+  // The template's onboarding is its newest build's status (no build is registered).
+  const newest = (t.builds ?? []).reduce<NonNullable<SbxTemplate['builds']>[number] | undefined>(
+    (a, b) => (a && a.createdAt >= b.createdAt ? a : b),
+    undefined,
+  );
+  const r = newest?.reason;
+  const id = sanitizeRemote(t.id);
+  const show = `(mocactl sbx templates show ${id})`;
+  if (t.onboarding === 'failed' && r?.step === 'cancelled') return `${id}: build cancelled ${show}`;
+  const where = r?.rule
+    ? ` by rule ${sanitizeRemote(r.rule)}`
+    : r?.step
+      ? ` at ${sanitizeRemote(r.step)}`
+      : '';
+  return `${id}: build ${t.onboarding}${where} ${show}`;
+}
+
 export async function cmdTemplates(c: SbxCtx): Promise<number> {
   try {
     const ts = await c.api.listTemplates();
@@ -418,12 +445,18 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
     }
     // No header for an empty list, so "nothing" stays empty output.
     if (ts.length === 0) return SBX_EXIT.ok;
-    // READINESS and TAGS (template lifecycle spec §4) when the control plane sends them; an older
-    // one sends neither, and the table is ID and DESCRIPTION. DESCRIPTION, free text, comes last.
-    const withReadiness = ts.some((t) => typeof t.readiness === 'string');
+    // ONBOARDING, READINESS and TAGS (template lifecycle spec §3.3, §4) when the control plane
+    // sends them; an older one sends none, and the table is ID and DESCRIPTION. DESCRIPTION, free
+    // text, comes last. The two states stay two columns: readiness is null until a build is
+    // registered, and onboarding is what says a build is queued, building or failed. A column is
+    // kept while the field is sent, even null in every row: a list of failed templates still
+    // shows READINESS `-`, not a table that lost the column.
+    const withOnboarding = ts.some((t) => t.onboarding !== undefined);
+    const withReadiness = ts.some((t) => t.readiness !== undefined);
     const withTags = ts.some((t) => t.tags !== undefined);
     const header = [
       'ID',
+      ...(withOnboarding ? ['ONBOARDING'] : []),
       ...(withReadiness ? ['READINESS'] : []),
       ...(withTags ? ['TAGS'] : []),
       'DESCRIPTION',
@@ -431,6 +464,7 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
     const rows = ts.map((t) =>
       [
         t.id,
+        ...(withOnboarding ? [typeof t.onboarding === 'string' ? t.onboarding : '-'] : []),
         ...(withReadiness ? [typeof t.readiness === 'string' ? t.readiness : '-'] : []),
         ...(withTags
           ? [
@@ -443,6 +477,8 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
       ].map(sanitizeRemote),
     );
     c.io.out(columns(header, rows));
+    const hints = ts.map(endedHint).filter((h): h is string => h !== undefined);
+    if (hints.length) c.io.out('\n' + hints.map((h) => h + '\n').join(''));
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);

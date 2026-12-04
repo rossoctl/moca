@@ -121,10 +121,89 @@ describe('sbx templates: readiness and tags', () => {
       }),
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
-    expect(w.out()).toContain(
-      'ID         READINESS  TAGS            DESCRIPTION\n' +
-        'my-python  active     default,stable  Python 3.12\n' +
-        'node22     unknown    default         Node 22\n',
+    expect(w.out()).toBe(
+      'ID         ONBOARDING  READINESS  TAGS            DESCRIPTION\n' +
+        'my-python  registered  active     default,stable  Python 3.12\n' +
+        'node22     registered  unknown    default         Node 22\n',
+    );
+  });
+
+  it('shows a template not yet usable by its onboarding, and why one that ended badly did', async () => {
+    const ended = { readiness: null, tags: {} };
+    const w = world({
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: {
+          templates: [
+            template({
+              id: 'mrw-2g',
+              description: 'Remote worker, 2 GiB',
+              onboarding: 'failed',
+              ...ended,
+              // Oldest first, so the hint is seen to follow createdAt, not the list's order.
+              builds: [
+                build({
+                  status: 'failed',
+                  readiness: null,
+                  createdAt: 1_800_000_000,
+                  reason: { message: 'pull_failed: could not pull', step: 'pull' },
+                }),
+                build({
+                  status: 'failed',
+                  readiness: null,
+                  createdAt: 1_800_000_100,
+                  reason: { message: 'build_failed: guest agent never reachable', step: 'build' },
+                }),
+              ],
+            }),
+            template({
+              id: 'strict',
+              onboarding: 'rejected',
+              ...ended,
+              builds: [
+                build({
+                  status: 'rejected',
+                  readiness: null,
+                  reason: { message: 'not a trusted gate record', rule: 'X1.trusted' },
+                }),
+              ],
+            }),
+            // Cancelled by its owner: failed, with the reason the control plane records for a
+            // cancel (step `cancelled`, which names no step a build reached).
+            template({
+              id: 'gone',
+              onboarding: 'failed',
+              ...ended,
+              builds: [
+                build({
+                  status: 'failed',
+                  readiness: null,
+                  reason: { message: 'cancelled by github:1', step: 'cancelled' },
+                }),
+              ],
+            }),
+            template({
+              id: 'slow',
+              onboarding: 'building',
+              ...ended,
+              builds: [build({ status: 'building', readiness: null })],
+            }),
+          ],
+          hosts: [],
+        },
+      }),
+    });
+    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(w.out()).toBe(
+      'ID      ONBOARDING  READINESS  TAGS  DESCRIPTION\n' +
+        'mrw-2g  failed      -          -     Remote worker, 2 GiB\n' +
+        'strict  rejected    -          -     Python 3.12\n' +
+        'gone    failed      -          -     Python 3.12\n' +
+        'slow    building    -          -     Python 3.12\n' +
+        '\n' +
+        'mrw-2g: build failed at build (mocactl sbx templates show mrw-2g)\n' +
+        'strict: build rejected by rule X1.trusted (mocactl sbx templates show strict)\n' +
+        'gone: build cancelled (mocactl sbx templates show gone)\n',
     );
   });
 
@@ -143,9 +222,9 @@ describe('sbx templates: readiness and tags', () => {
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
     expect(w.out()).toBe(
-      'ID                         READINESS  TAGS     DESCRIPTION\n' +
-        'my-python                  inactive   -        Python 3.12\n' +
-        'a-much-longer-template-id  -          default  Python 3.12\n',
+      'ID                         ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
+        'my-python                  registered  inactive   -        Python 3.12\n' +
+        'a-much-longer-template-id  registered  -          default  Python 3.12\n',
     );
     const empty = world({
       'GET /v1/templates': () => ({ status: 200, body: { templates: [], hosts: [] } }),
