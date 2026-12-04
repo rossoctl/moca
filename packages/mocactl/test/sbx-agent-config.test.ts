@@ -94,6 +94,9 @@ describe('agent configuration (SBX0 §6.3)', () => {
       enabled: true,
     });
     for (const t of OPENCODE_OFF) expect(o.tools[t]).toBe(false);
+    // #1126: `tools` is deprecated in OpenCode's schema, and a permission deny is the shape its
+    // docs name for removing Code Mode, so `execute` is denied in both places.
+    expect(o.permission.execute).toBe('deny');
     // IBM Bob reads .bob/settings.json from the repository, so up merges into it as into the
     // others. It has no deny list to write: its local tools stay available (#593's lesson).
     expect(json(d, '.bob/settings.json').mcpServers.sandbox).toEqual({
@@ -477,6 +480,14 @@ describe('agent configuration (SBX0 §6.3)', () => {
       'multiedit',
       // Reads the laptop's SKILL.md files into the session (found by running OpenCode 1.18.35).
       'skill',
+      // #1126. `execute` is Code Mode, whose JavaScript runtime provides `fetch()`; `shell` and
+      // `subagent` are current OpenCode's names for `bash` and `task` above, so the old names
+      // alone left a local shell and local subagents running.
+      'execute',
+      'shell',
+      'subagent',
+      'browser',
+      'generate_image',
     ]);
     // A `-name` modifier per built-in, alphabetical, and nothing else: the list must stay a list
     // of modifiers only, or a global `defaultTools` would survive it (PI_OFF's comment).
@@ -1522,7 +1533,9 @@ describe('agent configuration (SBX0 §6.3)', () => {
         o.permission = { edit: 'allow' };
         writeFileSync(join(d, 'opencode.json'), JSON.stringify(o));
       },
-      /OpenCode: opencode\.json re-enables local built-in tools: agent\.build\.tools\.bash, permission\.edit/,
+      // `permission` comes first because `up` already wrote the Code Mode deny into it (#1126),
+      // so replacing it here keeps its place in the file; `agent` is appended after.
+      /OpenCode: opencode\.json re-enables local built-in tools: permission\.edit, agent\.build\.tools\.bash/,
     ],
     [
       'no configuration at all',
@@ -1536,6 +1549,110 @@ describe('agent configuration (SBX0 §6.3)', () => {
     writeAgentConfig(d);
     spoil(d);
     expect(checkAgentConfig(d).join('\n')).toMatch(re);
+  });
+
+  // #1126: Code Mode's `execute` runs JavaScript in the local OpenCode process and its runtime
+  // provides `fetch()`, so the agent reaches the network from the laptop with webfetch and
+  // websearch both off. There is nothing to route to the sandbox: it serves no fetch tool.
+  describe('OpenCode Code Mode (#1126)', () => {
+    it('denies execute in both shapes, and takes both back on rm', () => {
+      const d = dir();
+      const before = '{\n  "model": "x"\n}\n';
+      writeFileSync(join(d, 'opencode.json'), before);
+      writeAgentConfig(d);
+      const o = json(d, 'opencode.json');
+      expect(o.tools.execute).toBe(false);
+      expect(o.permission.execute).toBe('deny');
+      expect(checkAgentConfig(d)).toEqual([]);
+      removeAgentConfig(d);
+      expect(text(d, 'opencode.json')).toBe(before);
+    });
+
+    // The names current OpenCode uses for the tools the old list called `bash` and `task`: without
+    // them `up` left a local shell and local subagents running on a current install.
+    it.each(['shell', 'subagent', 'browser', 'generate_image'])(
+      'switches off the renamed local tool %s',
+      (t) => {
+        const d = dir();
+        writeAgentConfig(d);
+        expect(json(d, 'opencode.json').tools[t]).toBe(false);
+      },
+    );
+
+    it.each([
+      [{ tools: { execute: true } }, 'tools.execute'],
+      [{ permission: { execute: 'allow' } }, 'permission.execute'],
+      [{ permission: { execute: 'ask' } }, 'permission.execute'],
+      // The ruleset that replaces `permission` in current OpenCode. The resource is not read: an
+      // allow for any resource at all is enough to run the tool on this machine.
+      [{ permissions: [{ action: 'execute', resource: '*', effect: 'allow' }] }, 'permissions[0]'],
+      [{ permissions: [{ action: 'execute', resource: 'x', effect: 'ask' }] }, 'permissions[0]'],
+      [{ permissions: [{ action: '*', resource: '*', effect: 'allow' }] }, 'permissions[0]'],
+      // Last match wins, so a deny followed by an allow is an allow.
+      [
+        {
+          permissions: [
+            { action: 'execute', resource: '*', effect: 'deny' },
+            { action: 'exec*', resource: '*', effect: 'allow' },
+          ],
+        },
+        'permissions[1]',
+      ],
+      [{ permissions: 'allow' }, 'permissions'],
+      // Both spellings of the agent map, and an agent's own ruleset.
+      [
+        {
+          agents: { build: { permissions: [{ action: 'shell', resource: '*', effect: 'allow' }] } },
+        },
+        'agents.build.permissions[0]',
+      ],
+      [
+        {
+          agent: { build: { permissions: [{ action: 'execute', resource: '*', effect: 'ask' }] } },
+        },
+        'agent.build.permissions[0]',
+      ],
+    ])('refuses %j, naming %s', (body, key) => {
+      const d = dir();
+      writeFileSync(join(d, 'opencode.json'), JSON.stringify(body));
+      expect(conflictOf(() => writeAgentConfig(d, { dryRun: true })).key).toBe(key);
+    });
+
+    // A deny of everything already covers Code Mode, and `permission` may be a bare string, so
+    // `up` must neither refuse it nor try to write a key inside it.
+    it('leaves a whole-config permission deny alone', () => {
+      const d = dir();
+      const before = '{\n  "permission": "deny"\n}\n';
+      writeFileSync(join(d, 'opencode.json'), before);
+      writeAgentConfig(d);
+      const o = json(d, 'opencode.json');
+      expect(o.permission).toBe('deny');
+      expect(checkAgentConfig(d)).toEqual([]);
+      removeAgentConfig(d);
+      expect(text(d, 'opencode.json')).toBe(before);
+    });
+
+    it.each([
+      [
+        'the permission deny deleted by hand',
+        (o: Record<string, Record<string, unknown>>) => delete o.permission!.execute,
+        /OpenCode: opencode\.json does not deny Code Mode/,
+      ],
+      [
+        'a ruleset that allows it',
+        (o: Record<string, unknown>) => {
+          o.permissions = [{ action: 'execute', resource: '*', effect: 'allow' }];
+        },
+        /OpenCode: opencode\.json re-enables local built-in tools: permissions\[0\]/,
+      ],
+    ])('doctor finds %s', (_what, spoil, re) => {
+      const d = dir();
+      writeAgentConfig(d);
+      const o = json(d, 'opencode.json');
+      spoil(o);
+      writeFileSync(join(d, 'opencode.json'), JSON.stringify(o));
+      expect(checkAgentConfig(d).join('\n')).toMatch(re);
+    });
   });
 
   // #577: the toolless state `up` refuses to create, which a user reaches by pressing Enter at

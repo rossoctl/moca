@@ -590,7 +590,19 @@ Every curated template ships `tar` and `git` (§8.2).
 - **OpenCode:** `opencode.json` gets `mcp.sandbox = { "type": "local", "command": ["mocactl", "sbx", "mcp"], "enabled": true }`,
   and `tools` set to `false` for `bash`, `read`, `edit`, `write`, `patch`, `apply_patch`
   (`patch`'s newer name), `glob`, `grep`, `list`, `lsp`, `webfetch`, `websearch`, `task`,
-  older versions' `multiedit`, and `skill` (it reads the laptop's SKILL.md files into the session).
+  older versions' `multiedit`, `skill` (it reads the laptop's SKILL.md files into the session),
+  `execute`, `shell`, `subagent`, `browser` and `generate_image`. The last five are #1126:
+  `execute` is Code Mode, whose JavaScript runtime provides `fetch()`, so the agent reaches the
+  network from the laptop with `webfetch` and `websearch` both off; `shell` and `subagent` are
+  current OpenCode's names for `bash` and `task`, so the old names alone left a local shell and
+  local subagents running; `browser` is the desktop app's browser and `generate_image` writes an
+  image to the laptop. Code Mode also gets `permission.execute = "deny"`, the shape OpenCode's
+  docs name for removing it, because `tools` is deprecated in OpenCode's schema. `up` writes the
+  older `permission` key rather than the current `permissions` ruleset: the root config is
+  `additionalProperties: false` and `up` cannot tell which OpenCode is installed, so a
+  `permissions` array would be rejected whole by a version whose schema predates it — taking
+  every other deny in the file with it. `sbx doctor` reads all three shapes, `permissions`
+  included, so a rule that allows a local tool is reported wherever it is written.
 - **IBM Bob:** both `.bob/mcp.json` and `.bob/settings.json` get
   `mcpServers.sandbox = { "command": "mocactl", "args": ["sbx", "mcp"] }`, the same entry
   `.mcp.json` holds. Which one Bob reads depends on its version — 2.0.9 reads `.bob/mcp.json`,

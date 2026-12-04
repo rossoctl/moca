@@ -120,7 +120,40 @@ export const OPENCODE_OFF: readonly string[] = Object.freeze([
   // Loads SKILL.md files from the laptop's skill directories (~/.claude/skills and others) into the
   // session: laptop content the sandboxed agent should not see, as in a benchmark run.
   'skill',
+  // Code Mode: runs JavaScript inside the local OpenCode process, and its runtime provides
+  // `fetch()`, so the agent reaches the network from the laptop even with webfetch and websearch
+  // off. There is nothing to route to the sandbox -- the sandbox MCP server serves no fetch, and
+  // the default guest has no network -- so this has to be denied locally (#1126).
+  'execute',
+  // Current OpenCode's names for `bash` and `task` above ("In V2, use `permissions`, `shell` and
+  // `subagent` instead of `permission`, `bash` and `task`"). Both spellings are listed because
+  // `up` cannot tell which version is installed, and switching off a tool a version lacks is
+  // harmless. Without these, a local shell and local subagents survive `up` on current OpenCode.
+  'shell',
+  'subagent',
+  // The browser the OpenCode desktop app attaches: a local browsing capability, like webfetch.
+  'browser',
+  // Calls out to an image model and lands the file on the laptop. Experimental, and present only
+  // with an image-capable provider, so it may be absent -- harmless either way.
+  'generate_image',
 ]);
+
+/**
+ * Code Mode's tool, denied twice: `tools.execute: false` above, and `permission.execute: "deny"`,
+ * which is the shape OpenCode's docs name for removing Code Mode ("Denying `execute` with resource
+ * `*` removes Code Mode").
+ *
+ * The V1 `permission` key, not the current `permissions` ruleset: both are in today's schema, so
+ * both validate, but the root config is `additionalProperties: false` and `up` cannot tell which
+ * OpenCode is installed. A `permissions` array would be rejected whole by a version whose schema
+ * predates it, taking every other deny in the file down with it, while `permission` is the older
+ * key and is still read (the newer schema carries it, deprecated).
+ *
+ * shortcut: both keys are deprecated, so a version that drops them switches nothing off and the
+ * `sbx up` guarantee goes with it. Upgrade to `permissions` once `sbx` knows the OpenCode version,
+ * the way it knows Claude Code's (`CLAUDE_MIN_VERSION`).
+ */
+const OPENCODE_CODE_MODE = 'execute';
 /** Pi's built-ins that act on the laptop (pi 1.5.0's list): switched off by the `defaultTools` modifiers below. */
 export const PI_TOOLS: readonly string[] = Object.freeze([
   'read',
@@ -849,7 +882,10 @@ const globMatch = (pattern: string, name: string) =>
  * - `permission`, or an agent's: for each local tool, the last key matching it (OpenCode's last
  *   matching rule wins) when it is not `deny` (a granular rule set counts as `deny` only if every
  *   rule in it is); a bare string for the whole of `permission` that is not `deny`;
+ * - `permissions`, or an agent's: the ordered ruleset that replaces `permission` in current
+ *   OpenCode, as `permissions[<index>]` naming the last rule matching a local tool (#1126);
  * - `agent.<name>.tools.<pattern>` not `false` for a pattern matching a local tool.
+ * Both spellings of the agent map are read: the legacy `agent` and current `agents`.
  * In document order, each key once. Unknown value shapes count as re-enabling: erring wide only
  * stops `up` and names the key.
  */
@@ -868,6 +904,30 @@ function opencodeReenables(data: Json | undefined): string[] {
       if (x !== false && OPENCODE_TOOLS.some((t) => globMatch(k, t))) add(`${prefix}.${k}`);
     }
   };
+  /**
+   * Current OpenCode's ordered ruleset, which replaces `permission`: rules carry an `action`, and
+   * the last one matching an action wins. Anything but `deny` leaves the local tool reachable. The
+   * `resource` is not read -- an `allow` for any resource at all is enough to run the tool on this
+   * machine, and erring wide only stops `up` and names the rule (#1126).
+   */
+  const ruleset = (prefix: string, v: unknown) => {
+    if (v === undefined) return;
+    if (!Array.isArray(v)) {
+      add(prefix);
+      return;
+    }
+    for (const t of OPENCODE_TOOLS) {
+      const names = [t, permissionOf(t)];
+      let last: number | undefined;
+      for (const [i, r] of v.entries()) {
+        const action = isObj(r) ? r.action : undefined;
+        if (typeof action === 'string' && names.some((n) => globMatch(action, n))) last = i;
+      }
+      if (last === undefined) continue;
+      const rule = v[last];
+      if (!isObj(rule) || rule.effect !== 'deny') add(`${prefix}[${last}]`);
+    }
+  };
   const permission = (prefix: string, v: unknown) => {
     if (v === undefined) return;
     if (!isObj(v)) {
@@ -884,12 +944,14 @@ function opencodeReenables(data: Json | undefined): string[] {
   for (const [k, v] of Object.entries(data ?? {})) {
     if (k === 'tools') tools('tools', v, false);
     else if (k === 'permission') permission('permission', v);
-    else if (k === 'agent' && isObj(v)) {
+    else if (k === 'permissions') ruleset('permissions', v);
+    else if ((k === 'agent' || k === 'agents') && isObj(v)) {
       for (const [name, a] of Object.entries(v)) {
         if (!isObj(a)) continue;
         for (const [ak, av] of Object.entries(a)) {
-          if (ak === 'tools') tools(`agent.${name}.tools`, av, true);
-          else if (ak === 'permission') permission(`agent.${name}.permission`, av);
+          if (ak === 'tools') tools(`${k}.${name}.tools`, av, true);
+          else if (ak === 'permission') permission(`${k}.${name}.permission`, av);
+          else if (ak === 'permissions') ruleset(`${k}.${name}.permissions`, av);
         }
       }
     }
@@ -1331,6 +1393,17 @@ export function writeAgentConfig(
   for (const t of OPENCODE_OFF) {
     if (at(oc.data, ['tools', t]) === undefined) setKey(oc, ['tools', t], false, recs);
   }
+  // `tools` is deprecated in OpenCode's schema, and the deny its docs name for Code Mode is a
+  // permission one, so the `execute` entry above is backed by a rule here. A whole-config
+  // `permission` string is left alone: `"deny"` already covers Code Mode, and anything else was
+  // refused as a re-enable above.
+  const ocPerm = at(oc.data, ['permission']);
+  if (
+    (ocPerm === undefined || isObj(ocPerm)) &&
+    at(oc.data, ['permission', OPENCODE_CODE_MODE]) === undefined
+  ) {
+    setKey(oc, ['permission', OPENCODE_CODE_MODE], 'deny', recs);
+  }
 
   const writes: { t: Target; body: string }[] = [];
   // Once per real file, as the Markdown loop above: Bob's two filenames hold the same entry, so a
@@ -1647,6 +1720,15 @@ export function checkAgentConfig(root: string, mode?: SandboxModeName): string[]
   const on = OPENCODE_OFF.filter((t) => at(oc, ['tools', t]) !== false);
   if (on.length) {
     problems.push(`OpenCode: local built-in tools not disabled in ${ocFile}: ${on.join(', ')}`);
+  }
+  // The permission half of the Code Mode deny (#1126), which `tools` alone may not carry. A
+  // whole-config `permission: "deny"` covers it; a re-enabling one is reported by the check below.
+  const ocPerm = at(oc, ['permission']);
+  if (ocPerm !== 'deny' && at(oc, ['permission', OPENCODE_CODE_MODE]) !== 'deny') {
+    problems.push(
+      `OpenCode: ${ocFile} does not deny Code Mode: set permission.${OPENCODE_CODE_MODE} to ` +
+        '"deny", or run `mocactl sbx up`, or its JavaScript runtime gives the agent a local fetch()',
+    );
   }
   const back = opencodeReenables(oc);
   if (back.length) {
