@@ -168,12 +168,19 @@ describe('sbx templates: readiness and tags', () => {
                 }),
               ],
             }),
-            // Cancelled by its owner: failed, with no step or rule to name.
+            // Cancelled by its owner: failed, with the reason the control plane records for a
+            // cancel (step `cancelled`, which names no step a build reached).
             template({
               id: 'gone',
               onboarding: 'failed',
               ...ended,
-              builds: [build({ status: 'failed', readiness: null, reason: null })],
+              builds: [
+                build({
+                  status: 'failed',
+                  readiness: null,
+                  reason: { message: 'cancelled by github:1', step: 'cancelled' },
+                }),
+              ],
             }),
             template({
               id: 'slow',
@@ -196,7 +203,7 @@ describe('sbx templates: readiness and tags', () => {
         '\n' +
         'mrw-2g: build failed at build (mocactl sbx templates show mrw-2g)\n' +
         'strict: build rejected by rule X1.trusted (mocactl sbx templates show strict)\n' +
-        'gone: build failed (mocactl sbx templates show gone)\n',
+        'gone: build cancelled (mocactl sbx templates show gone)\n',
     );
   });
 

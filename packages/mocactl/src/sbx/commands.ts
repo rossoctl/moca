@@ -413,7 +413,9 @@ export function columns(header: string[], rows: string[][]): string {
 /**
  * For a template no build of which is usable because its newest one ended badly (onboarding
  * `failed` or `rejected`): one line naming where it ended (the step a build host reported, or the
- * policy rule) and the command that says why. Undefined for any other template.
+ * policy rule) and the command that says why. A cancel is recorded as `failed` with step
+ * `cancelled` (sandbox-handlers.ts cancelBuild), which is no step a build reached: that line says
+ * `build cancelled`, as `templates follow` says `was cancelled`. Undefined for any other template.
  */
 function endedHint(t: SbxTemplate): string | undefined {
   if (t.onboarding !== 'failed' && t.onboarding !== 'rejected') return undefined;
@@ -423,13 +425,15 @@ function endedHint(t: SbxTemplate): string | undefined {
     undefined,
   );
   const r = newest?.reason;
+  const id = sanitizeRemote(t.id);
+  const show = `(mocactl sbx templates show ${id})`;
+  if (t.onboarding === 'failed' && r?.step === 'cancelled') return `${id}: build cancelled ${show}`;
   const where = r?.rule
     ? ` by rule ${sanitizeRemote(r.rule)}`
     : r?.step
       ? ` at ${sanitizeRemote(r.step)}`
       : '';
-  const id = sanitizeRemote(t.id);
-  return `${id}: build ${t.onboarding}${where} (mocactl sbx templates show ${id})`;
+  return `${id}: build ${t.onboarding}${where} ${show}`;
 }
 
 export async function cmdTemplates(c: SbxCtx): Promise<number> {

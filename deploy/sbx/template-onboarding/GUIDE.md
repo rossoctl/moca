@@ -768,8 +768,9 @@ django-django-11133  registered  active     default  SWE-bench django__django-11
 
 `ONBOARDING` is how far a template is from usable (`queued`, `building`, `probing`, `registered`,
 `failed`, `rejected`); `READINESS` is `-` until a build is registered. Under the table, a template
-whose build failed or was rejected gets one line naming the step or the rule it ended at, and
-`mocactl sbx templates show ID` prints the reason.
+whose build failed or was rejected gets one line naming the step or the rule it ended at (or
+`build cancelled`, for a build its owner cancelled), and `mocactl sbx templates show ID` prints the
+reason.
 
 (A control plane without the template store sends no onboarding, readiness or tags, and the table
 is just `ID` and `DESCRIPTION`.)
