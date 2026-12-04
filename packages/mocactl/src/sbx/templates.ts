@@ -205,6 +205,9 @@ function ruleLegend(p: SbxPolicy): string {
  */
 function registryLines(p: SbxPolicy): string {
   const allowed = [...new Set(p.allowedRegistries.map((r) => r.toLowerCase()))];
+  // No registry at all (a valid, locked-down policy): every image is refused (rule registry), so
+  // one line says so, not a line per kind of image that would each suggest a way in.
+  if (allowed.length === 0) return 'Images\n  not allowed: the policy lists no registries\n';
   const only = (reg: string) => {
     const repos = Object.entries(p.allowedRepositories ?? {})
       .filter(([k]) => k.toLowerCase() === reg)

@@ -1171,6 +1171,20 @@ describe('sbx quota, policy', () => {
         '  docker.io                only library/python, library/*\n',
     );
   });
+
+  it('policy: no registry at all is one line, refusing every image', async () => {
+    const w = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({ allowedRegistries: [] }),
+      }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    // Not "name the registry host" beside "no explicit registries": naming one admits nothing.
+    expect(w.out()).toContain(
+      '\nImages\n  not allowed: the policy lists no registries\n\nDefault quota per user',
+    );
+  });
 });
 
 describe('templates create, build, follow, cancel', () => {
