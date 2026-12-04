@@ -41,6 +41,7 @@ describe('DoctorOverlay', () => {
         id: 2,
         name: 'control plane ready',
         status: 'fail' as const,
+        detail: 'ECONNREFUSED 127.0.0.1:6379',
         fix: 'the control plane is up but its session store (Redis) is down',
       },
     ]);
@@ -55,7 +56,10 @@ describe('DoctorOverlay', () => {
     // The detail too, as `formatDiagnostics` prints it: it is how /doctor names the logged-in
     // subject and the profile, so the wrong one is visible in the TUI as well (#404).
     expect(lastFrame()).toContain('✓ 1 control plane reachable — github:1 (profile alice)');
+    // On a failure the row stays one actionable line: `detail` is the raw error and `fix` already
+    // says it in words the reader can act on, as `formatDiagnostics` has it.
     expect(lastFrame()).toContain('✗ 2 control plane ready');
+    expect(lastFrame()).not.toContain('ECONNREFUSED');
     expect(lastFrame()).toContain('session store (Redis) is down');
     stdin.write('r');
     await waitFor(() => run.mock.calls.length >= 2, 1000, lastFrame);

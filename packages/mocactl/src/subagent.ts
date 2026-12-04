@@ -356,11 +356,16 @@ function envelopeForLedger(opts: SpawnOptions): LedgerEnvelope {
 
 /**
  * The environment a forked worker runs with. `--profile` is a flag, so the child cannot re-derive
- * it: without this it would write its ledger lines to the DEFAULT profile, where the terminal
+ * it: without this it would write its ledger lines to a DIFFERENT profile, where the terminal
  * update is an orphan and the real row stays `running` (#404).
+ *
+ * Always set, never conditional: the flag is applied to a local copy of the environment, so with
+ * `MOCACTL_PROFILE` exported `mocactl --profile default spawn` runs the parent on the default
+ * profile and would otherwise hand the child the exported name. `'default'` is how the child is
+ * told the default profile explicitly (`selectedProfile` maps it back to none).
  */
 export function forkEnv(paths: Paths): NodeJS.ProcessEnv {
-  return { ...process.env, ...(paths.profile ? { MOCACTL_PROFILE: paths.profile } : {}) };
+  return { ...process.env, MOCACTL_PROFILE: paths.profile ?? 'default' };
 }
 
 /** Fork a detached worker (body: `mocactl __spawn-worker`) holding the sync POST /v1/runs. */

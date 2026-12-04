@@ -526,15 +526,23 @@ an empty value, or `NAME=default` — stays exactly where it has always been, so
 untouched.
 
 ```bash
-mocactl --profile alice login     # ~/.config/mocactl/profiles/alice/auth.json
+# The URL on the first login only: a new profile has no config.json yet.
+mocactl --profile alice login --control-plane-url http://cp.example:8090
 mocactl --profile alice doctor    # check 3 names the subject and the profile
 MOCACTL_PROFILE=alice mocactl sbx ls
 ```
 
-A name must be a single path segment of letters, digits, `.`, `-` and `_`, starting with a letter or
-digit; anything else exits 2 rather than falling back to the default profile. Names are lower-cased,
-because macOS and Windows filesystems are case-insensitive and `Alice` and `alice` would otherwise be
-one directory holding two profiles. Inside `mocactl sbx`, use the environment variable: there
+A new profile starts with no `config.json`, so its **first** login needs the control-plane URL —
+`mocactl --profile alice login --control-plane-url http://cp.example:8090`, or
+`SH_CONTROL_PLANE_URL` in the environment. Without it that first command stops with
+`missing control-plane URL` even when the default profile has a URL saved: each profile reads only
+its own config. Afterwards the URL is in the profile's `config.json` like any other.
+
+A name must be a single path segment of ASCII letters, digits, `.`, `-` and `_`, starting with a
+letter or digit; anything else exits 2 rather than falling back to the default profile. Names are
+lower-cased and lose any trailing dot, because the filesystem does the same: macOS and Windows
+resolve directories case-insensitively and Windows ignores a trailing dot, so `Alice`, `alice` and
+`alice.` are one profile rather than three. Inside `mocactl sbx`, use the environment variable: there
 `--profile` names a template's [policy profile](../../sandbox/reference/cli-sbx.md).
 
 `config.json` keys: `controlPlaneUrl`, `harnessUrl`, `theme` (`system` or `dark`), `details`,

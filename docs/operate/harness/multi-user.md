@@ -104,7 +104,8 @@ mocactl run "hello, reply with one short sentence"       # prints "session <id>"
 mocactl run "what did I just say?" --session <id>
 ```
 
-Each `XDG_CONFIG_HOME` holds one identity. See the [`mocactl` reference](../../harness/reference/cli-mocactl.md) for flags.
+Each `XDG_CONFIG_HOME` holds one identity, and so does each `--profile NAME` within one of them. See
+the [`mocactl` reference](../../harness/reference/cli-mocactl.md#profiles) for flags.
 
 ### Optional: an operator fallback key
 

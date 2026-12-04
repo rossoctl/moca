@@ -59,13 +59,14 @@ describe('resolvePaths', () => {
   // One directory cannot hold two profiles: macOS and Windows filesystems are case-insensitive, so
   // `Alice` and `alice` sharing a directory while the CLI called them different logins would be the
   // wrong-subject failure again (#404 review).
-  it.each(['Alice', 'ALICE'])('folds the profile name %j to lower case', (name) => {
+  // Windows ignores a trailing dot, so `alice.` resolves to the same directory as `alice`.
+  it.each(['Alice', 'ALICE', 'alice.', 'Alice..'])('normalizes the profile name %j', (name) => {
     const p = resolvePaths({ XDG_CONFIG_HOME: '/c', MOCACTL_PROFILE: name }, '/home/u');
     expect(p.profile).toBe('alice');
     expect(p.authFile).toBe('/c/mocactl/profiles/alice/auth.json');
   });
 
-  it.each(['', '  ', 'default', 'Default'])(
+  it.each(['', '  ', 'default', 'Default', 'default.'])(
     'leaves the default profile where it was (%j)',
     (name) => {
       const p = resolvePaths({ XDG_CONFIG_HOME: '/c', MOCACTL_PROFILE: name }, '/home/u');
@@ -76,7 +77,7 @@ describe('resolvePaths', () => {
 
   // Falling back to the default profile here would be indistinguishable from a working login as
   // the wrong subject, which is the hazard #404 is about.
-  it.each(['../other', 'a/b', '.', '..', '-lead', 'has space', 'tab\there'])(
+  it.each(['../other', 'a/b', '.', '..', '-lead', 'has space', 'tab\there', 'żaneta'])(
     'throws on the unusable profile name %j',
     (name) => {
       expect(() => resolvePaths({ MOCACTL_PROFILE: name }, '/home/u')).toThrow(/invalid profile/);

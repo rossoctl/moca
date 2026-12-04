@@ -7,7 +7,7 @@ import { openLedger } from '../src/core/subagent-ledger.js';
 import type { Ledger } from '../src/core/subagent-ledger.js';
 import type { LeafEnvelope } from '../src/transport/leaf-turn.js';
 import { ApiError } from '../src/api/errors.js';
-import type { Paths } from '../src/config.js';
+import { selectedProfile, type Paths } from '../src/config.js';
 
 /* --- test harness: minimal Runtime + Io, fake control plane --- */
 
@@ -753,6 +753,9 @@ describe('cmdSpawn --async', () => {
 });
 
 describe('forkEnv', () => {
+  // `unstubEnvs` is not set in vitest.config.ts, so a stub would leak into the next file.
+  afterEach(() => vi.unstubAllEnvs());
+
   // #404: the worker writes its own ledger lines. Without the name in its environment it resolves
   // the DEFAULT profile, and its terminal update lands in a ledger nothing reads.
   it('carries the selected profile into the forked worker', () => {
@@ -760,7 +763,14 @@ describe('forkEnv', () => {
     expect(forkEnv({ profile: 'alice' } as Paths).PATH).toBe(process.env.PATH);
   });
 
-  it('adds nothing for the default profile', () => {
-    expect(forkEnv({} as Paths)).toEqual({ ...process.env });
+  // `--profile default` on a shell with MOCACTL_PROFILE exported: the flag is applied to a local
+  // copy of the environment, so leaving the variable alone would run the parent on the default
+  // profile and the worker on the exported one -- the orphaned row again, by the other route.
+  it('names the default profile explicitly, overriding an inherited value', () => {
+    vi.stubEnv('MOCACTL_PROFILE', 'alice');
+    const env = forkEnv({} as Paths);
+    expect(env.MOCACTL_PROFILE).toBe('default');
+    expect(selectedProfile(env)).toBeUndefined();
+    expect(env.PATH).toBe(process.env.PATH);
   });
 });

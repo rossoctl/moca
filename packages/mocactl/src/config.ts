@@ -23,7 +23,11 @@ export interface Paths {
   profile?: string;
 }
 
-/** One path segment, so a name cannot reach outside the profiles directory. */
+/**
+ * One path segment, so a name cannot reach outside the profiles directory. ASCII only, on purpose:
+ * macOS stores NFD and Windows case-folds beyond ASCII, so two spellings of one non-ASCII name
+ * would be one directory.
+ */
 const PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /**
@@ -33,17 +37,21 @@ const PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  * the wrong subject, which is the failure #404 is about.
  */
 export function selectedProfile(env: NodeJS.ProcessEnv): string | undefined {
-  const name = env.MOCACTL_PROFILE?.trim();
-  if (!name || name.toLowerCase() === 'default') return undefined;
-  if (!PROFILE_RE.test(name)) {
+  const typed = env.MOCACTL_PROFILE?.trim();
+  if (!typed) return undefined;
+  if (!PROFILE_RE.test(typed)) {
     throw new Error(
-      `invalid profile name "${name}" — one segment of letters, digits, dot, dash or underscore, ` +
-        'starting with a letter or digit',
+      `invalid profile name "${typed}" — one segment of ASCII letters, digits, dot, dash or ` +
+        'underscore, starting with a letter or digit',
     );
   }
-  // Case-folded, because macOS and Windows are not: `Alice` and `alice` are one directory there,
-  // so keeping the case would make one profile look like two and log in as the other subject.
-  return name.toLowerCase();
+  // Folded, and trailing dots dropped, because the filesystem does the same: macOS and Windows
+  // resolve directories case-insensitively and Windows also ignores a trailing dot, so `Alice`,
+  // `alice` and `alice.` are one directory. Treating them as separate profiles would be the
+  // wrong-subject login #404 is about. Validation runs on what was typed, so the error quotes it,
+  // and the regex's leading alphanumeric means normalizing can never empty the name.
+  const name = typed.replace(/\.+$/, '').toLowerCase();
+  return name === 'default' ? undefined : name;
 }
 
 export function resolvePaths(env: NodeJS.ProcessEnv, home: string): Paths {
