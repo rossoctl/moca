@@ -269,8 +269,10 @@ install refuses without it, unless `--no-egress`) and outbound TCP 443 to the at
     ssh <host> sudo <checkout>/deploy/sbx/install-host.sh sbx-<id> --snapshot <image> [--budget-mb N]
     ssh <host> rm -r sbx-<id>
 
-The worker's guest RAM comes from the snapshot's `manifest.json`, and `--budget-mb` (default 8192)
-must hold one session of it: (guest RAM + 32) × 3 + 1024 MiB, 13408 for a 4096 MiB guest. The sandbox service's
+The worker's guest RAM comes from the snapshot's `manifest.json`, and `--budget-mb` must hold one
+session of it: (guest RAM + 32) × 3 + 1024 MiB, 13408 for a 4096 MiB guest. Without `--budget-mb`
+the budget is 8192 MiB, or that minimum when it is larger, and the install says which; an explicit
+smaller one is refused. The sandbox service's
 workers run their own `microvm-worker` build, `SBX_WORKER_BIN` (default
 `/usr/local/libexec/sbx/microvm-worker`, built from the same tree:
 `CGO_ENABLED=0 go build -o /usr/local/libexec/sbx/microvm-worker ./remote-worker/cmd/microvm-worker`),

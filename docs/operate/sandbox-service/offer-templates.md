@@ -43,8 +43,8 @@ run, always on. The short version, from a container image:
 3. Re-run `setup.sh`: it mints the worker's relay token and writes its bundle. It rolls the control
    plane, not the relay.
 4. On the KVM host, `install-host.sh BUNDLE --snapshot <snapshot>` installs the worker, which
-   attaches to the relay (`--budget-mb N` for a guest larger than 256 MiB, `--no-egress` for a
-   template with no network).
+   attaches to the relay (`--budget-mb N` to size it for concurrent use, one session's worth at
+   least without it; `--no-egress` for a template with no network).
 5. Check it with `deploy/sbx/templates-check.sh`
    ([the runbook's §14](runbook.md#14-checking-the-templates)).
 

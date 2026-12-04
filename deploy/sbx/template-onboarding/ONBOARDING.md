@@ -182,8 +182,9 @@ sudo deploy/sbx/install-host.sh <bundle> --snapshot <snapshot> --budget-mb <at l
 
 `template-build.sh` and `template-register.sh` both print this line with the record's values.
 `--no-egress` follows the spec's `egress: false`. The worker reads its guest RAM from the
-snapshot's manifest. A budget below one session is refused. Each extra 13408 MiB holds one more
-4 GiB session warm.
+snapshot's manifest. Without `--budget-mb` the budget is 8192 MiB, or `min_budget_mb` when that is
+larger, and the install says which; an explicit budget below one session is refused. Each extra
+13408 MiB holds one more 4 GiB session warm.
 
 **Size `--budget-mb` for the commands run at once on this template**, not for one session: a
 running VM is charged its full guest size, so the minimum fits about two at once, and a third is

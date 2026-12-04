@@ -1072,6 +1072,26 @@ for case in field file; do
 done
 pass "the worker's SH_GUEST_RAM_MB is its snapshot's guest_ram_mb; a manifest without it, or a budget below one session, is refused"
 
+# Without --budget-mb the budget is the larger of the 8192 default and one session's minimum, and the
+# install says which: a 3072 MiB guest gets (3072 + 32) x 3 + 1024 = 10336, a 2048 MiB guest 8192 as
+# before. An explicit --budget-mb is never raised: one below the minimum is refused as above.
+snap mid 3072
+bash "$INSTALL" "$(bundle sbx_mid)" --snapshot mid >"$TMP/out" 2>&1 || fail 'a 3072 MiB snapshot without --budget-mb was refused'
+grep -qx 'SH_MAX_COMMITTED_MB=10336' "$SBX_ENV_DIR/workers/sbx_mid.env" || fail 'the 3072 MiB worker budget is not the 10336 MiB minimum'
+grep -qxF -- '==> --budget-mb not given: using 10336 MiB, the minimum for one session of guest 3072 MiB (default 8192)' "$TMP/out" ||
+  fail 'the install does not say which budget it chose'
+snap two 2048
+bash "$INSTALL" "$(bundle sbx_two)" --snapshot two >"$TMP/out" 2>&1 || fail 'install a 2048 MiB snapshot without --budget-mb'
+grep -qx 'SH_MAX_COMMITTED_MB=8192' "$SBX_ENV_DIR/workers/sbx_two.env" || fail 'the 2048 MiB worker budget is not the 8192 default'
+! grep -q 'budget-mb not given' "$TMP/out" || fail 'the default 8192 budget was reported as chosen'
+for w in sbx_mid sbx_two; do bash "$INSTALL" --uninstall "$w" >"$TMP/out" 2>&1 || fail "uninstall $w"; done
+: >"$MOCK_LOG"
+! bash "$INSTALL" "$(bundle sbx_mid)" --snapshot mid --budget-mb 8192 >"$TMP/out" 2>&1 || fail 'raised an explicit --budget-mb 8192 for a 3072 MiB guest'
+grep -qF -- '--budget-mb 8192 cannot hold one session of snapshot mid (guest 3072 MiB): it needs at least 10336 MiB' "$TMP/out" ||
+  fail 'the explicit budget refusal does not name the 10336 MiB need'
+! grep -q systemctl "$MOCK_LOG" || fail 'touched systemd before refusing an explicit small budget'
+pass 'without --budget-mb the budget is max(8192, one session) and the install says so; an explicit one too small is refused, never raised'
+
 # SBX_WORKER_BIN: the unit runs that binary (never deploy/microvm's /usr/local/bin/microvm-worker),
 # and a missing one is refused before systemd is touched.
 bash "$INSTALL" "$(bundle sbx_bin)" --snapshot default >"$TMP/out" 2>&1 || fail 'install with SBX_WORKER_BIN'
