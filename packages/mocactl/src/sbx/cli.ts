@@ -83,6 +83,7 @@ import {
   cmdDeactivate,
   cmdDryRun,
   cmdFollowTemplate,
+  cmdPromote,
   cmdHosts,
   cmdPolicy,
   cmdQuota,
@@ -320,8 +321,9 @@ the credentials the host swaps in:
 
 templates: what a sandbox is created from:
   mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
-                                                 their onboarding state, readiness and tags, and
-                                                 where a failed or rejected build ended
+                                                 their kind (built-in, system or personal),
+                                                 onboarding state, readiness and tags, and where a
+                                                 failed or rejected build ended
   mocactl sbx quota [--json]                     your template quotas and use, your memory
                                                  allowance (what it is charged with, if one
                                                  applies), and your live-sandbox cap
@@ -417,6 +419,12 @@ admins only:
   mocactl sbx templates transfer ID SUBJECT [--json]
                                                  make SUBJECT (github:<id> or oidc:<sub>) its owner
                                                  (admins only)
+  mocactl sbx templates promote ID [--demote] [--json]
+                                                 make a shareable template system-wide (its builds
+                                                 charged to nobody, a new build not gated by its
+                                                 owner's allowance), or, with --demote, personal
+                                                 again; its owner keeps every owner action (admins
+                                                 only)
   mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the
@@ -808,7 +816,7 @@ const OWN_LOGIN = new Set(['login', 'logout', 'doctor']);
  */
 const NO_RECORD = new Set(['token', 'login', 'logout', 'credentials']);
 /** The `templates` owner's and admin's subcommands (lifecycle spec §5.1-§5.2). */
-const TEMPLATE_ADMIN_SUBS = ['tag', 'untag', 'edit', 'transfer'];
+const TEMPLATE_ADMIN_SUBS = ['tag', 'untag', 'edit', 'transfer', 'promote'];
 /** The `templates` subcommands; their arguments are checked one by one in sbxMain (`quota`: one
  * TARGET). */
 const TEMPLATE_SUBS = [
@@ -835,6 +843,7 @@ const TEMPLATE_ONE_ID = [
   'deactivate',
   'retire',
   'quota',
+  'promote',
 ];
 /** The `templates` subcommands that take --build, and those that take --timeout (a wait; activate's
  * and retire's only with --wait). */
@@ -1015,6 +1024,7 @@ const SBX_OPTIONS = {
   clear: { type: 'boolean' },
   'memory-mib': { type: 'string' },
   'stop-now': { type: 'boolean' },
+  demote: { type: 'boolean' },
   force: { type: 'boolean' },
   'include-secrets': { type: 'boolean' },
   'max-push': { type: 'string' },
@@ -1246,6 +1256,10 @@ async function sbxMainWith(
       }
       quotaBody = q;
     }
+  }
+  if (values.demote !== undefined && !(command === 'templates' && arg === 'promote')) {
+    io.err(`sbx: --demote only applies to templates promote\n${usage}`);
+    return SBX_EXIT.usage;
   }
   if (values['stop-now'] !== undefined && !(command === 'templates' && arg === 'deactivate')) {
     io.err(`sbx: --stop-now only applies to templates deactivate\n${usage}`);
@@ -1830,6 +1844,7 @@ async function sbxMainWith(
           ...(values.description !== undefined ? { description: values.description } : {}),
         });
       if (arg === 'transfer') return cmdTransferTemplate(ctx, extra[0]!, extra[1]!);
+      if (arg === 'promote') return cmdPromote(ctx, extra[0]!, values.demote === true);
       if (arg === 'activate')
         return cmdActivate(ctx, extra[0]!, {
           ...(values.build !== undefined ? { build: values.build } : {}),

@@ -122,9 +122,9 @@ describe('sbx templates: readiness and tags', () => {
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
     expect(w.out()).toBe(
-      'ID         ONBOARDING  READINESS  TAGS            DESCRIPTION\n' +
-        'my-python  registered  active     default,stable  Python 3.12\n' +
-        'node22     registered  unknown    default         Node 22\n',
+      'ID         KIND      ONBOARDING  READINESS  TAGS            DESCRIPTION\n' +
+        'my-python  personal  registered  active     default,stable  Python 3.12\n' +
+        'node22     personal  registered  unknown    default         Node 22\n',
     );
   });
 
@@ -195,11 +195,11 @@ describe('sbx templates: readiness and tags', () => {
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
     expect(w.out()).toBe(
-      'ID      ONBOARDING  READINESS  TAGS  DESCRIPTION\n' +
-        'mrw-2g  failed      -          -     Remote worker, 2 GiB\n' +
-        'strict  rejected    -          -     Python 3.12\n' +
-        'gone    failed      -          -     Python 3.12\n' +
-        'slow    building    -          -     Python 3.12\n' +
+      'ID      KIND      ONBOARDING  READINESS  TAGS  DESCRIPTION\n' +
+        'mrw-2g  personal  failed      -          -     Remote worker, 2 GiB\n' +
+        'strict  personal  rejected    -          -     Python 3.12\n' +
+        'gone    personal  failed      -          -     Python 3.12\n' +
+        'slow    personal  building    -          -     Python 3.12\n' +
         '\n' +
         'mrw-2g: build failed at build (mocactl sbx templates show mrw-2g)\n' +
         'strict: build rejected by rule X1.trusted (mocactl sbx templates show strict)\n' +
@@ -222,9 +222,9 @@ describe('sbx templates: readiness and tags', () => {
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
     expect(w.out()).toBe(
-      'ID                         ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
-        'my-python                  registered  inactive   -        Python 3.12\n' +
-        'a-much-longer-template-id  registered  -          default  Python 3.12\n',
+      'ID                         KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
+        'my-python                  personal  registered  inactive   -        Python 3.12\n' +
+        'a-much-longer-template-id  personal  registered  -          default  Python 3.12\n',
     );
     const empty = world({
       'GET /v1/templates': () => ({ status: 200, body: { templates: [], hosts: [] } }),
@@ -2124,5 +2124,96 @@ describe('templates create --dry-run', () => {
 describe('retire --wait default', () => {
   it("outlasts the 600 s a host keeps shipping an ended sandbox's egress before the removal", () => {
     expect(RETIRE_TIMEOUT_S).toBeGreaterThan(600);
+  });
+});
+
+describe('sbx templates promote and the kind in templates ls (self-serve §6.1)', () => {
+  const RECORD = `sha256:${'e'.repeat(64)}`;
+  const answer = (systemWide: boolean, record: string | null = RECORD) => ({
+    status: 200,
+    body: { templateId: 'my-python', systemWide, subject: 'github:1', record },
+  });
+
+  it('templates promote ID posts promote; --demote posts demote', async () => {
+    const w = world({
+      'POST /v1/templates/my-python/promote': () => answer(true),
+      'POST /v1/templates/my-python/demote': () => answer(false),
+    });
+    expect(await w.run(['templates', 'promote', 'my-python'])).toBe(0);
+    expect(w.cp.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/v1/templates/my-python/promote',
+    });
+    expect(w.out()).toBe('my-python: system-wide\n');
+    expect(await w.run(['templates', 'promote', 'my-python', '--demote'])).toBe(0);
+    expect(w.cp.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/v1/templates/my-python/demote',
+    });
+    expect(w.out()).toBe('my-python: personal\n');
+    expect(await w.run(['templates', 'promote', 'my-python', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toEqual(answer(true).body);
+  });
+
+  it('says (no change) for record null', async () => {
+    const w = world({
+      'POST /v1/templates/my-python/promote': () => answer(true, null),
+      'POST /v1/templates/my-python/demote': () => answer(false, null),
+    });
+    expect(await w.run(['templates', 'promote', 'my-python'])).toBe(0);
+    expect(w.out()).toBe('my-python: system-wide (no change)\n');
+    expect(await w.run(['templates', 'promote', 'my-python', '--demote'])).toBe(0);
+    expect(w.out()).toBe('my-python: personal (no change)\n');
+  });
+
+  it('fails a refused promotion, naming the refusal', async () => {
+    const w = world({
+      'POST /v1/templates/my-python/promote': () => ({
+        status: 409,
+        body: { error: 'not_shareable', message: 'a build of my-python is self-attested' },
+      }),
+    });
+    expect(await w.run(['templates', 'promote', 'my-python'])).toBe(1);
+    expect(w.err()).toContain('a build of my-python is self-attested');
+    expect(w.out()).toBe('');
+  });
+
+  it('--demote only applies to templates promote', async () => {
+    const w = world({});
+    expect(await w.run(['templates', 'show', 'my-python', '--demote'])).toBe(2);
+    expect(w.err()).toContain('--demote only applies to templates promote');
+    expect(await w.run(['ls', '--demote'])).toBe(2);
+    expect(await w.run(['templates', 'promote'])).toBe(2);
+    expect(w.err()).toContain('templates promote takes one template ID');
+    expect(await w.run(['templates', 'promote', 'a', 'b'])).toBe(2);
+    expect(w.cp.calls).toEqual([]);
+  });
+
+  it("ls shows built-in, system and personal, and personal for an older control plane's owned template", async () => {
+    const w = world({
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: {
+          templates: [
+            template({ id: 'node22', owner: null, kind: 'built-in', systemWide: false }),
+            template({ id: 'shared', kind: 'system', systemWide: true }),
+            template({ id: 'mine', kind: 'personal', systemWide: false }),
+            // An older control plane: no kind; owner null is built-in, an owner personal.
+            template({ id: 'old-own' }),
+            template({ id: 'old-decl', owner: null }),
+          ],
+          hosts: [],
+        },
+      }),
+    });
+    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(w.out()).toBe(
+      'ID        KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
+        'node22    built-in  registered  inactive   default  Python 3.12\n' +
+        'shared    system    registered  inactive   default  Python 3.12\n' +
+        'mine      personal  registered  inactive   default  Python 3.12\n' +
+        'old-own   personal  registered  inactive   default  Python 3.12\n' +
+        'old-decl  built-in  registered  inactive   default  Python 3.12\n',
+    );
   });
 });

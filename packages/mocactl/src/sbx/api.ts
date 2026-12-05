@@ -19,6 +19,21 @@ export interface SbxTemplate {
   tags?: Record<string, string>;
   /** Its builds, each with its status and, for one that ended badly, why; absent from an older one. */
   builds?: SbxBuild[];
+  /** Its owner's subject; null for a declared (built-in) template; absent from an older one. */
+  owner?: string | null;
+  /** Promoted by an admin to system-wide (self-serve spec §6.1); absent from an older one. */
+  systemWide?: boolean;
+  /** `built-in` (owner null), `system` (promoted) or `personal`; absent from an older one. */
+  kind?: 'built-in' | 'system' | 'personal';
+}
+
+/** The answer to a promote or a demote (self-serve spec §6.1). */
+export interface SbxPromoted {
+  templateId: string;
+  systemWide: boolean;
+  subject: string;
+  /** The `promote` provenance record; null when nothing changed. */
+  record: string | null;
 }
 
 export interface SbxSandbox {
@@ -429,6 +444,19 @@ export class SandboxApiClient extends ControlPlaneClient {
     owner: string,
   ): Promise<{ templateId: string; owner: string; before: string | null; record: string | null }> {
     return this.json('PUT', `/v1/templates/${encodeURIComponent(id)}/owner`, { body: { owner } });
+  }
+
+  /**
+   * Promote a template to system-wide (self-serve spec §6.1; admins): `POST
+   * /v1/templates/{id}/promote`. `record` is null when it already was.
+   */
+  promoteTemplate(id: string): Promise<SbxPromoted> {
+    return this.json('POST', `/v1/templates/${encodeURIComponent(id)}/promote`);
+  }
+
+  /** Demote a system-wide template to personal again (§6.1; admins); `record` null: it was not. */
+  demoteTemplate(id: string): Promise<SbxPromoted> {
+    return this.json('POST', `/v1/templates/${encodeURIComponent(id)}/demote`);
   }
 
   /** Take or renew the caller's activation lease on a build (`POST /v1/templates/{id}/activate`). */

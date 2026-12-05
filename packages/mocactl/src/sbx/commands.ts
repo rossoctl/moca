@@ -436,6 +436,10 @@ function endedHint(t: SbxTemplate): string | undefined {
   return `${id}: build ${t.onboarding}${where} ${show}`;
 }
 
+/** A template's kind: the control plane's, else (an older one) built-in for owner null, or personal. */
+const templateKind = (t: SbxTemplate): string =>
+  t.kind ?? (t.owner === null || t.owner === undefined ? 'built-in' : 'personal');
+
 export async function cmdTemplates(c: SbxCtx): Promise<number> {
   try {
     const ts = await c.api.listTemplates();
@@ -451,11 +455,16 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
     // registered, and onboarding is what says a build is queued, building or failed. A column is
     // kept while the field is sent, even null in every row: a list of failed templates still
     // shows READINESS `-`, not a table that lost the column.
+    // KIND (self-serve spec §6.1) after the id: the control plane's, or, from one that sends no
+    // kind, built-in for owner null and personal for an owned one. Left out when no row says
+    // either (a control plane older than owners).
+    const withKind = ts.some((t) => t.kind !== undefined || t.owner !== undefined);
     const withOnboarding = ts.some((t) => t.onboarding !== undefined);
     const withReadiness = ts.some((t) => t.readiness !== undefined);
     const withTags = ts.some((t) => t.tags !== undefined);
     const header = [
       'ID',
+      ...(withKind ? ['KIND'] : []),
       ...(withOnboarding ? ['ONBOARDING'] : []),
       ...(withReadiness ? ['READINESS'] : []),
       ...(withTags ? ['TAGS'] : []),
@@ -464,6 +473,7 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
     const rows = ts.map((t) =>
       [
         t.id,
+        ...(withKind ? [templateKind(t)] : []),
         ...(withOnboarding ? [typeof t.onboarding === 'string' ? t.onboarding : '-'] : []),
         ...(withReadiness ? [typeof t.readiness === 'string' ? t.readiness : '-'] : []),
         ...(withTags

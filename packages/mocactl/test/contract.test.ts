@@ -206,6 +206,17 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
     reads: ['templateId', 'owner', 'before', 'record'],
     sends: ['owner'],
   },
+  // `sbx templates promote [--demote]` (self-serve templates §6.1).
+  {
+    method: 'post',
+    path: '/v1/templates/{id}/promote',
+    reads: ['templateId', 'systemWide', 'record'],
+  },
+  {
+    method: 'post',
+    path: '/v1/templates/{id}/demote',
+    reads: ['templateId', 'systemWide', 'record'],
+  },
   // `sbx templates activate` and `deactivate` (template lifecycle spec §6.3).
   {
     method: 'post',
@@ -492,7 +503,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 33 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 35 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -512,6 +523,8 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.removeTemplateTag('TID', 'TAG');
     await c.updateTemplate('TID', { visibility: 'private' });
     await c.transferTemplateOwner('TID', 'github:1');
+    await c.promoteTemplate('TID');
+    await c.demoteTemplate('TID');
     await c.activateTemplate('TID', {});
     await c.deactivateTemplate('TID');
     await c.retireTemplate('TID');
@@ -561,6 +574,8 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'removeTemplateTag',
         'updateTemplate',
         'transferTemplateOwner',
+        'promoteTemplate',
+        'demoteTemplate',
         'activateTemplate',
         'deactivateTemplate',
         'retireTemplate',
