@@ -9,7 +9,7 @@
 #
 # It installs no worker: a registered build's worker is installed by an operator (install-host.sh,
 # from the template record template-build.sh wrote, with its relay token from setup.sh). A wanted
-# build whose worker is not installed is reported `refused`, never installed here.
+# build whose worker is not installed is reported `refused` (with why and a code), never installed here.
 #
 # Egress credentials (#923): on a host where install-host.sh --egress turned them on (its drop-in
 # exists), a claimed spec with egress true is built with --egress-ca and the host's CA, so the
@@ -27,7 +27,7 @@
 # `stop` the ones it holds with no lease and no live sandbox (or that another host is placed on). The
 # agent stops each `stop` worker whose unit is active, then starts each `run` worker whose
 # sbx-worker@<id> unit is installed and not active, reporting each start (`attached`), refusal
-# (`refused`, with why) and stop (`detached`) to POST /v1/hosts/<id>/workers/report. `remove` lists
+# (`refused`, with why and a code) and stop (`detached`) to POST /v1/hosts/<id>/workers/report. `remove` lists
 # the retired builds it holds with no live sandbox (each also in `stop`, so a running worker is
 # stopped first): see removal(), reported `removed`. Readiness is the relay's attached record, never
 # these reports. A
@@ -367,7 +367,8 @@ memory_report() {
 # The snapshots this host holds, by manifest hash, as template-build.sh's records name them, each
 # with whether its worker's unit is running (the control plane counts running workers against
 # SBX_ACTIVE_LIMIT and keeps a running build on this host); its limits, with its start limit,
-# measured start time and idle grace; and its memory.
+# measured start time and idle grace; and its memory. agentInstall is false: this agent installs
+# nothing yet; SBX_AGENT_INSTALL sets it once it can (template auto-install step 7).
 inventory() {
   local f w r out="$WORK/inventory.json" mem='{}' secs
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
@@ -381,7 +382,7 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d%s}}' \
+    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":false%s}}' \
       "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "${secs:+,\"startSeconds\":$secs}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
@@ -520,8 +521,11 @@ build_one() { # build_one JOB_JSON
   say "{\"agent\":\"reported\",\"build\":\"$handle\",\"outcome\":$(jq -c . <<<"$out")}"
 }
 
-worker_report() { # worker_report BUILD_ID EVENT [REASON]
-  jq -cn --arg b "$1" --arg e "$2" --arg r "${3:-}" '{buildId: $b, event: $e} + (if $r == "" then {} else {reason: $r} end)' \
+# A refusal's CODE is one a control plane can branch on: not_installed, memfile_mismatch or
+# start_failed here (an older control plane ignores it).
+worker_report() { # worker_report BUILD_ID EVENT [REASON] [CODE]
+  jq -cn --arg b "$1" --arg e "$2" --arg r "${3:-}" --arg c "${4:-}" \
+    '{buildId: $b, event: $e} + (if $r == "" then {} else {reason: $r} end) + (if $c == "" then {} else {code: $c} end)' \
     >"$WORK/worker.json"
   api POST "/v1/hosts/$SBX_HOST_ID/workers/report" "$WORK/worker.json" >/dev/null || error "worker report for $1 failed"
 }
@@ -663,7 +667,7 @@ activation() {
       continue
     fi
     if [[ ! -f "$SBX_ENV_DIR/workers/$w.env" ]]; then
-      worker_report "$b" refused 'worker not installed on this host (install-host.sh with its setup.sh bundle)'
+      worker_report "$b" refused 'worker not installed on this host (install-host.sh with its setup.sh bundle)' not_installed
       say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"not installed\"}"
       continue
     fi
@@ -671,7 +675,7 @@ activation() {
     # A build whose memory file does not match its guest size (memory_report) is never started here,
     # whatever the control plane asks (one older than openapi 1.12.0 does not read memfileMismatch).
     if [[ -s "$WORK/memfile-mismatch" ]] && grep -qxF -- "$b" "$WORK/memfile-mismatch"; then
-      worker_report "$b" refused 'memfile mismatch: its memory file is not guest_ram_mb x 1 MiB on this host'
+      worker_report "$b" refused 'memfile mismatch: its memory file is not guest_ram_mb x 1 MiB on this host' memfile_mismatch
       say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"memfile mismatch\"}"
       continue
     fi
@@ -686,7 +690,7 @@ activation() {
       STARTED=$((STARTED + 1)); worker_report "$b" attached; say "{\"agent\":\"started\",\"worker\":\"$w\"}"
       [[ ! "$b" =~ $BUILD_ID_RE ]] || start_record "$w" "$b" "$now"
     else
-      worker_report "$b" refused "systemctl start $unit failed"; error "start $unit failed"
+      worker_report "$b" refused "systemctl start $unit failed" start_failed; error "start $unit failed"
     fi
   done <"$WORK/run.tsv"
   if ((queued > 0)); then
