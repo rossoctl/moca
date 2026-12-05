@@ -343,6 +343,151 @@ describe('the host agent flow (§6.1, §8.2)', () => {
     expect((await createAgain(d)).body).toMatchObject({ reused: true, buildId: HASH });
   });
 
+  describe('with worker tokens on, a build-tag rebuild (self-serve templates §3.3)', () => {
+    const HASH_2 = `sha256:${'9'.repeat(64)}`;
+    /** b1 registered with its handle-based worker, held by host-1, leased, and tagged `stable`. */
+    async function registeredB1() {
+      const d = await setup();
+      d.config.workerTokens = true;
+      const b1 = await claimAndBuild(d);
+      const r = (
+        await HANDLERS.hostBuildReport!(
+          asHost(
+            'host-1',
+            { build: b1 },
+            { event: 'built', ...records({ t: { worker: workerIdOf(ID, b1) } }) },
+          ),
+          d,
+        )
+      ).body as Body;
+      expect(r).toEqual({ status: 'registered', buildId: HASH });
+      await inventory(d, 'host-1', [HASH]);
+      await HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id: ID }, body: {} }), d);
+      await HANDLERS.moveTemplateTags!(
+        ctx({ principal: alice, params: { id: ID }, body: { tags: ['stable'], build: HASH } }),
+        d,
+      );
+      // Handles are random: the rebuild's differs from b1's in its first 12 hex, as a real one does.
+      d.newId = () => `abcdef012345${'0'.repeat(20)}`;
+      return { d, b1 };
+    }
+    /** The rebuild's built report: its own worker and snapshot, so a new manifest hash. */
+    const reportB2 = async (d: TestDeps, b2: string) =>
+      (
+        await HANDLERS.hostBuildReport!(
+          asHost(
+            'host-1',
+            { build: b2 },
+            {
+              event: 'built',
+              ...records({
+                t: { worker: workerIdOf(ID, b2), manifest_hash: HASH_2 },
+                s: { hash: HASH_2 },
+              }),
+            },
+          ),
+          d,
+        )
+      ).body as Body;
+
+    it('supersedes the build it rebuilds by rebuildOf, its leases and tags moving to the new id', async () => {
+      const { d, b1 } = await registeredB1();
+      const lease = (await d.templates!.get(ID))!.builds[0]!.leases![0]!;
+      // Dropped from every inventory: the same inputs are admitted as a rebuild of b1.
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      const b2 = await claimAndBuild(d);
+      const y = (await d.templates!.get(ID))!.builds.find((x) => x.handle === b2)!;
+      expect(y).toMatchObject({ rebuildOf: b1 });
+      expect(y.claim?.held).toBeUndefined();
+      expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+      const t = (await d.templates!.get(ID))!;
+      const old = t.builds.find((x) => x.handle === b1)!;
+      const neu = t.builds.find((x) => x.handle === b2)!;
+      expect(old).toMatchObject({ status: 'retired', leases: [], buildId: HASH });
+      expect(old.reason).toEqual({
+        message: `superseded by build ${b2}: rebuilt, held by no other host`,
+        step: 'superseded',
+      });
+      expect(neu).toMatchObject({ status: 'registered', buildId: HASH_2 });
+      expect(neu.leases).toEqual([lease]);
+      expect(neu.leases![0]!.since).toBe(lease.since);
+      expect(t.tags).toEqual({ default: HASH_2, stable: HASH_2 });
+      const chain = await d.provenance!.chain(`template/${ID}`);
+      expect(chain.slice(-5).map((x) => x.kind)).toEqual([
+        'build',
+        'check',
+        'retire',
+        'tag',
+        'tag',
+      ]);
+      expect((chain.at(-4)!.body as Body).results.find((x: Body) => x.rule === 'T.unique')).toEqual(
+        {
+          rule: 'T.unique',
+          passed: true,
+          message: `supersedes registered build ${b1}, whose snapshot no other host holds`,
+        },
+      );
+      expect(chain.at(-3)).toMatchObject({
+        subject: 'policy',
+        body: {
+          build: b1,
+          buildId: HASH,
+          from: 'registered',
+          supersededBy: b2,
+          leasesMoved: 1,
+          tags: ['default', 'stable'],
+        },
+      });
+      expect(chain.slice(-2).map((x) => [x.subject, x.body])).toEqual([
+        ['policy', { tag: 'default', buildId: HASH_2, before: HASH }],
+        ['policy', { tag: 'stable', buildId: HASH_2, before: HASH }],
+      ]);
+      const exp = JSON.parse(JSON.stringify(await d.provenance!.export([`template/${ID}`])));
+      expect(verifyExport(exp)).toMatchObject({ ok: true });
+    });
+
+    it.each([
+      ['another host', 'host-2'],
+      ['the reporting host', 'host-1'],
+    ])(
+      'does not supersede when a fresh host still holds the old snapshot (%s)',
+      async (_n, holder) => {
+        const { d, b1 } = await registeredB1();
+        await inventory(d, 'host-1', []);
+        expect((await createAgain(d)).status).toBe(202);
+        const b2 = await claimAndBuild(d);
+        // Reported after the claim: the reporting host's inventory no longer stands in for the
+        // new snapshot, whose hash differs.
+        await inventory(d, holder, [HASH]);
+        expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+        const t = (await d.templates!.get(ID))!;
+        expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'registered' });
+        expect(t.builds.find((x) => x.handle === b1)!.leases).toHaveLength(1);
+        expect(t.tags).toEqual({ default: HASH, stable: HASH });
+        const kinds = (await d.provenance!.chain(`template/${ID}`)).map((x) => x.kind);
+        expect(kinds).not.toContain('retire');
+      },
+    );
+
+    it('does not supersede when the claiming host held it at the claim', async () => {
+      const { d, b1 } = await registeredB1();
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      await inventory(d, 'host-1', [HASH]);
+      const b2 = await claimAndBuild(d);
+      expect(
+        (await d.templates!.get(ID))!.builds.find((x) => x.handle === b2)!.claim,
+      ).toMatchObject({ held: true });
+      // It holds HASH no more by the report: only the claim's `held` keeps b1.
+      await inventory(d, 'host-1', []);
+      expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+      const t = (await d.templates!.get(ID))!;
+      expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'registered' });
+      expect(t.tags).toEqual({ default: HASH, stable: HASH });
+    });
+  });
+
   it('addresses the build that took a superseded build id over: activate and reject by that id', async () => {
     const d = await setup();
     const first = await claimAndBuild(d);

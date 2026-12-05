@@ -1146,16 +1146,29 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         c.builds.filter((x) => x !== y),
         manifestHash,
       );
-      const supersedes =
-        twin?.status === 'registered' &&
-        y.rebuildOf !== undefined &&
-        y.rebuildOf === (twin.handle ?? twin.buildId) &&
-        y.claim?.held !== true &&
-        !heldFreshElsewhere(deps, manifestHash, host)
+      // With worker tokens on, each build's name (so its manifest hash) is its own (self-serve
+      // templates §3.3): a rebuild supersedes the build its `rebuildOf` names, by that link, on the
+      // same conditions otherwise. No fresh host may hold the old snapshot, this one included: the
+      // hashes differ, so this host's inventory no longer stands in for the new snapshot. The tags
+      // naming the old id then move to the new one (below).
+      const byLink = deps.config.workerTokens === true;
+      const old = byLink
+        ? c.builds.find((x) => x !== y && (x.handle ?? x.buildId) === y.rebuildOf)
+        : undefined;
+      const supersedes = byLink
+        ? old?.status === 'registered' && y.claim?.held !== true && !heldFresh(deps, old.buildId)
+          ? old
+          : undefined
+        : twin?.status === 'registered' &&
+            y.rebuildOf !== undefined &&
+            y.rebuildOf === (twin.handle ?? twin.buildId) &&
+            y.claim?.held !== true &&
+            !heldFreshElsewhere(deps, manifestHash, host)
           ? twin
           : undefined;
       results.push(
-        supersedes
+        // By the link, a build of this one's hash besides is still a T.unique clash.
+        supersedes && (!byLink || twin === undefined)
           ? {
               rule: 'T.unique',
               passed: true,
@@ -1199,7 +1212,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
               status: 'retired' as const,
               leases: [],
               reason: {
-                message: `superseded by build ${build.handle}: the same snapshot built again, held by no other host`,
+                message: `superseded by build ${build.handle}: ${byLink ? 'rebuilt' : 'the same snapshot built again'}, held by no other host`,
                 step: 'superseded',
               },
             }
@@ -1216,7 +1229,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
           subject: 'policy',
           body: {
             build: supersedes!.handle ?? supersedes!.buildId,
-            buildId: manifestHash,
+            buildId: supersedes!.buildId,
             buildRecord: await buildRecordOf(prov, doc.id, supersedes!),
             from: 'registered',
             reason: superseded.reason.message,
@@ -1224,11 +1237,37 @@ export const HOST_HANDLERS: Record<string, Handler> = {
             supersededByRecord: recordDigest(buildRec.record),
             leasesMoved: moved.length,
             tags: Object.entries(c.tags)
-              .filter(([, id]) => id === manifestHash)
+              .filter(([, id]) => id === supersedes!.buildId)
               .map(([tag]) => tag)
               .sort(),
           },
         });
+      }
+      // By the link, the superseded build keeps its own id, so the tags naming it move to this
+      // build's: a `tag` record by the policy for each, after the retire that moves them.
+      let tags = c.tags;
+      let tagsMeta = c.tagsMeta;
+      if (superseded && byLink) {
+        const from = supersedes!.buildId;
+        const moving = Object.entries(c.tags)
+          .filter(([, id]) => id === from)
+          .map(([tag]) => tag)
+          .sort();
+        if (moving.length > 0) {
+          tags = { ...c.tags };
+          tagsMeta = { ...(c.tagsMeta ?? {}) };
+          for (const tag of moving) {
+            await prov.append({
+              stream,
+              kind: 'tag',
+              subject: 'policy',
+              body: { tag, buildId: manifestHash, before: from },
+            });
+            tags[tag] = manifestHash;
+            tagsMeta[tag] = { at: nowS, by: null };
+          }
+          retook = true;
+        }
       }
       const next = failed
         ? patched(c, y, {
@@ -1237,6 +1276,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
           })
         : {
             ...c,
+            ...(tags !== c.tags ? { tags, tagsMeta } : {}),
             builds: c.builds.map((x) =>
               x === y
                 ? {
@@ -1255,10 +1295,11 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // A first registered build of a template takes `default` (§3.2); later ones are tagged by the
       // owner. So does a build registering while `default` names an ended build (retired or
       // rejected, or none at all), so a bare id resolves again (#909): a `tag` record, as a retire's
-      // move writes. A superseding rebuild keeps the twin's id, so its tags already follow.
+      // move writes. A superseding rebuild keeps the twin's id, so its tags already follow; one by
+      // the link has moved them above (`tags`).
       if (failed) return next;
-      const def = Object.hasOwn(c.tags, 'default') ? c.tags.default : undefined;
-      if (def === undefined) return { ...next, tags: { ...c.tags, default: manifestHash } };
+      const def = Object.hasOwn(tags, 'default') ? tags.default : undefined;
+      if (def === undefined) return { ...next, tags: { ...tags, default: manifestHash } };
       const named = buildById(c.builds, def);
       if (
         def === manifestHash ||
@@ -1274,8 +1315,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       retook = true;
       return {
         ...next,
-        tags: { ...c.tags, default: manifestHash },
-        tagsMeta: { ...(c.tagsMeta ?? {}), default: { at: seconds(deps), by: null } },
+        tags: { ...tags, default: manifestHash },
+        tagsMeta: { ...(tagsMeta ?? {}), default: { at: seconds(deps), by: null } },
       };
     });
     if (retook)
