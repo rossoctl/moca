@@ -93,12 +93,44 @@ export interface Policy {
 /**
  * The quota that applies to a subject (§6.2), each counter its override's, else the default's.
  * An override always holds templates, buildsQueued and active; its owned is optional, so owned is
- * the override's, else the default's, else DEFAULT_OWNED. The answer always holds owned.
+ * the override's, else the default's, else DEFAULT_OWNED. The answer always holds owned. memoryMib
+ * falls back the same way (the override's, else the default's), and is absent when neither sets
+ * it: what that means is memoryFor's.
  */
 export const quotaFor = (pol: Policy, subject: string): Quota & { owned: number } => {
   const over = pol.quotaBySubject?.[subject];
-  return { ...(over ?? pol.quota), owned: over?.owned ?? ownedLimit(pol.quota) };
+  const { memoryMib: _m, ...counters } = over ?? pol.quota;
+  const memoryMib = over?.memoryMib ?? pol.quota.memoryMib;
+  return {
+    ...counters,
+    owned: over?.owned ?? ownedLimit(pol.quota),
+    ...(memoryMib !== undefined ? { memoryMib } : {}),
+  };
 };
+
+/** A subject's memory allowance in force (§5.1), and where it comes from. */
+export interface MemoryAllowance {
+  limitMib: number;
+  /** 'unset': no memoryMib in the override or the default, read as 0 with auto-install on. */
+  source: 'subject' | 'default' | 'unset';
+}
+
+/**
+ * The allowance in force for `subject` (§5.1): its override's memoryMib, else the default's. With
+ * neither, 0 ('unset', not enabled) when auto-install is on (SH_WORKER_TOKENS), and null when it is
+ * off: no allowance rule applies, and `active` counts as it always has.
+ */
+export function memoryFor(
+  pol: Policy,
+  subject: string,
+  autoInstall: boolean,
+): MemoryAllowance | null {
+  const own = pol.quotaBySubject?.[subject]?.memoryMib;
+  if (own !== undefined) return { limitMib: own, source: 'subject' };
+  if (pol.quota.memoryMib !== undefined)
+    return { limitMib: pol.quota.memoryMib, source: 'default' };
+  return autoInstall ? { limitMib: 0, source: 'unset' } : null;
+}
 
 /** Where a subject's owned quota comes from: its override, else the deployment default. */
 export const ownedSource = (pol: Policy, subject: string): 'subject' | 'default' =>
@@ -118,10 +150,16 @@ export interface Quota {
    * only. Optional: a default without it gets DEFAULT_OWNED, an override without it the default's.
    */
   owned?: number;
+  /**
+   * The memory allowance (§5.1), MiB: what the active builds of the templates a subject owns may
+   * hold at once, each at costMib, whoever uses them. 0: the subject may not create templates.
+   * Optional: an override without it gets the default's; with neither, memoryFor says what holds.
+   */
+  memoryMib?: number;
 }
 
-/** The counters a quota holds; `owned` is optional. */
-export const QUOTA_KEYS = ['templates', 'buildsQueued', 'active', 'owned'] as const;
+/** The counters a quota holds; `owned` and `memoryMib` are optional. */
+export const QUOTA_KEYS = ['templates', 'buildsQueued', 'active', 'owned', 'memoryMib'] as const;
 
 /** The `owned` quota of a policy that does not set one. */
 export const DEFAULT_OWNED = 200;
@@ -769,6 +807,8 @@ export function policyProblems(p: unknown): string[] {
   if (!quotaOk(q)) out.push('quota must hold whole numbers templates, buildsQueued, active');
   else if (q?.owned !== undefined && !(int(q.owned) && q.owned >= 0))
     out.push('quota.owned, when set, must be a whole number');
+  if (q && q.memoryMib !== undefined && !(int(q.memoryMib) && q.memoryMib >= 0))
+    out.push('quota.memoryMib, when set, must be a whole number');
   const by = (o as { quotaBySubject?: unknown }).quotaBySubject;
   if (by !== undefined) {
     if (typeof by !== 'object' || by === null || Array.isArray(by))
@@ -777,16 +817,17 @@ export function policyProblems(p: unknown): string[] {
       for (const [s, v] of Object.entries(by as Record<string, unknown>)) {
         if (!MEMBER_SUBJECT_RE.test(s))
           out.push(`quotaBySubject: ${s} is not a subject (${MEMBER_SUBJECT_FORMS})`);
-        // An override holds the four counters alone (#748), owned optional: nothing else is kept
-        // in the policy.
+        // An override holds the counters alone (#748), owned and memoryMib optional: nothing else
+        // is kept in the policy.
         const ov = v as Partial<Quota> | undefined;
         if (
           !quotaOk(v) ||
           (ov?.owned !== undefined && !(int(ov.owned) && ov.owned >= 0)) ||
+          (ov?.memoryMib !== undefined && !(int(ov.memoryMib) && ov.memoryMib >= 0)) ||
           Object.keys(v as object).some((k) => !(QUOTA_KEYS as readonly string[]).includes(k))
         )
           out.push(
-            `quotaBySubject.${s} must hold whole numbers templates, buildsQueued, active, optionally owned, and nothing else`,
+            `quotaBySubject.${s} must hold whole numbers templates, buildsQueued, active, optionally owned, memoryMib, and nothing else`,
           );
       }
   }
