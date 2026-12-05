@@ -42,10 +42,11 @@ cat >"$TMP/bin/build-snapshot" <<'MOCK'
 printf 'build-snapshot\n' >>"$MOCK_LOG"
 printf '%s\n' "$@" >"$MOCK_STATE/snapshot-args"
 printf '%s\n' "${SH_VERIFY_CACHE_DIR:-}" >"$MOCK_STATE/snapshot-cache-dir"
-out='' ca='' vmm='' ksha=''
+out='' ca='' vmm='' ksha='' ws=2048
 while (($#)); do
   case "$1" in
   --out) out="$2"; shift 2 ;;
+  --workspace-mb) ws="$2"; shift 2 ;;
   --vmm) vmm="$2"; shift 2 ;;
   --kernel) ksha="sha256:$({ sha256sum "$2" 2>/dev/null || shasum -a 256 "$2"; } | cut -d' ' -f1)"; shift 2 ;;
   --verify-command) printf '%s' "$2" >"$MOCK_STATE/verify-command"; shift 2 ;;
@@ -55,9 +56,10 @@ while (($#)); do
 done
 [[ -z "${MOCK_SNAPSHOT_FAIL:-}" ]] || { echo 'build-snapshot.sh: the fresh snapshot restored but the --verify-command exited 91' >&2; exit 1; }
 mkdir -p "$out"
-jq -n --arg h "${MOCK_HASH:-h1}" --arg ca "$ca" --arg vmm "$vmm" --arg k "$ksha" \
+jq -n --arg h "${MOCK_HASH:-h1}" --arg ca "$ca" --arg vmm "$vmm" --arg k "$ksha" --argjson ws "$ws" \
   '{hash: $h, built_at: "2026-10-30T00:00:00Z", guest_ram_mb: 4096, vmm: $vmm, kernel_sha256: $k}
-  + (if $ca == "" then {} else {egress_ca_sha256: $ca} end)' >"$out/manifest.json"
+  + (if $ca == "" then {} else {egress_ca_sha256: $ca} end)
+  + (if $vmm == "firecracker" and (env.MOCK_NO_WS // "") == "" then {workspace_mb: $ws} else {} end)' >"$out/manifest.json"
 MOCK
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH" SBX_SRV="$TMP/srv" SBX_SKIP_ROOT_CHECK=1
@@ -219,6 +221,54 @@ spec ".etc_hosts_sha256 = \"$HOSTS_SHA0\""; run || fail 'the same etc_hosts_sha2
 grep -q 'already built' "$TMP/out" || fail 'the same etc_hosts_sha256 was rebuilt'
 grep -q 'needed after a guest agent change' "$TMP/out" || fail 'already built does not say --force is needed after an agent change'
 pass 'already built only with the same --vmm, --kernel, guest_home, skip_git_identity_check and etc_hosts_sha256; says --force is needed after an agent change'
+
+# 4b2. --workspace-mb (#907): forwarded to build-snapshot.sh only when given, validated before anything
+# runs, refused with cloud-hypervisor, and part of "already built" (a snapshot at another size is rebuilt;
+# one built before the manifest recorded the size reads as 2048).
+spec
+for bad in 0 255 65537 4g ''; do
+  rc=0; run --force --workspace-mb "$bad" || rc=$?
+  [[ "$rc" == 2 && ! -s "$MOCK_LOG" ]] || fail "--workspace-mb '$bad' was not refused before anything ran (exit $rc)"
+done
+rc=0; run --force --vmm cloud-hypervisor --workspace-mb 4096 || rc=$?
+[[ "$rc" == 2 && ! -s "$MOCK_LOG" ]] || fail "--workspace-mb with cloud-hypervisor was not refused (exit $rc)"
+run --force || fail 'the default-size build failed'
+! grep -qx -- --workspace-mb "$MOCK_STATE/snapshot-args" || fail 'a build without --workspace-mb passed one to build-snapshot.sh'
+rebuilt 'a 4096 MiB workspace drive' --workspace-mb 4096
+grep -A1 -x -- --workspace-mb "$MOCK_STATE/snapshot-args" | tail -1 | grep -qx 4096 || fail "--workspace-mb 4096 was not forwarded: $(cat "$MOCK_STATE/snapshot-args")"
+run --workspace-mb 4096 || fail 'the same --workspace-mb re-run failed'
+grep -q 'already built' "$TMP/out" || fail 'the same --workspace-mb was rebuilt'
+rebuilt 'back to the default drive'
+run --workspace-mb 2048 || fail 'an explicit default --workspace-mb re-run failed'
+grep -q 'already built' "$TMP/out" || fail '--workspace-mb 2048 rebuilt a default-size snapshot'
+MOCK_NO_WS=1 run --force || fail 'the build of a manifest without workspace_mb failed'
+run || fail 'the re-run on a manifest without workspace_mb failed'
+grep -q 'already built' "$TMP/out" || fail 'a snapshot without workspace_mb was not read as the 2048 default'
+rebuilt 'a 4096 MiB drive over a snapshot without workspace_mb' --workspace-mb 4096
+pass '--workspace-mb is validated before anything runs, refused with cloud-hypervisor, forwarded only when given, and a different drive size rebuilds'
+
+# 4b3. The spec's workspace_mb (the field the control plane's policy bounds by maxWorkspaceMb) sizes the
+# drive as --workspace-mb does: validated with the spec, Firecracker only, agreeing with the option.
+for bad in 0 255 65537 '"4g"'; do
+  spec ".workspace_mb = $bad"; rc=0; run --force || rc=$?
+  [[ "$rc" == 2 && ! -s "$MOCK_LOG" ]] || fail "spec workspace_mb $bad was not refused before anything ran (exit $rc)"
+done
+spec '.workspace_mb = 4096'
+rc=0; run --force --vmm cloud-hypervisor || rc=$?
+[[ "$rc" == 2 && ! -s "$MOCK_LOG" ]] || fail "spec workspace_mb with cloud-hypervisor was not refused (exit $rc)"
+rc=0; run --force --workspace-mb 8192 || rc=$?
+[[ "$rc" == 2 && ! -s "$MOCK_LOG" ]] || fail "spec workspace_mb 4096 with --workspace-mb 8192 was not refused (exit $rc)"
+grep -q 'differ' "$TMP/out" || fail "the workspace_mb/--workspace-mb refusal does not say they differ: $(cat "$TMP/out")"
+run --force || fail 'the spec workspace_mb 4096 build failed'
+grep -A1 -x -- --workspace-mb "$MOCK_STATE/snapshot-args" | tail -1 | grep -qx 4096 || fail "spec workspace_mb 4096 was not forwarded: $(cat "$MOCK_STATE/snapshot-args")"
+[[ "$(jq -r .workspace_mb "$TMP/srv/snapshots/"*/manifest.json | sort -u)" == 4096 ]] || fail 'the manifest does not record the spec workspace_mb 4096'
+run || fail 'the same spec workspace_mb re-run failed'
+grep -q 'already built' "$TMP/out" || fail 'the same spec workspace_mb was rebuilt'
+run --workspace-mb 4096 || fail 'spec workspace_mb 4096 with the same --workspace-mb failed'
+grep -q 'already built' "$TMP/out" || fail 'spec workspace_mb with the same --workspace-mb was rebuilt'
+spec
+rebuilt 'the default drive after the spec drops workspace_mb'
+pass "the spec's workspace_mb sizes the drive as --workspace-mb does: validated with the spec, Firecracker only, refused when the option differs, forwarded, recorded, and part of already built"
 
 # 4c. A failed pull stops the build there, naming the image, not later at the digest check.
 spec
