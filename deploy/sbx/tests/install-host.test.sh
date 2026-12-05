@@ -1435,6 +1435,69 @@ bash "$INSTALL" --uninstall $U2 --keep-shared >"$TMP/out" 2>&1 || fail "uninstal
 [[ "$(grep -- "$W" "$SBX_ENV_DIR/manifest")" == "$wlines" && -f "$SBX_ENV_DIR/workers/$W.token" ]] || fail "the uninstall of $U2 touched $W"
 pass '--uninstall removes the token file and both agent lines'
 
+# A failed restart under --agent rolls back everything of this worker, and keeps the shared moca-egress.
+RB=sbx_rb_0123456789ab; snap rb-0123456789ab; arecord rb-0123456789ab $RB; atoken $RB
+rc=0; MOCK_SYSTEMCTL_FAIL="restart sbx-worker@$RB.service" bash "$INSTALL" --agent "$(abundle)" \
+  --token-file "$SBX_ENV_DIR/workers/$RB.token" --snapshot rb-0123456789ab --no-wait >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "a failed restart exited $rc"
+agent_left() { # agent_left ID: fail if anything of ID's install is left (files, enabled unit, manifest lines)
+  local f
+  for f in "$SBX_ENV_DIR/workers/$1.env" "$SBX_ENV_DIR/workers/$1.token" "$SBX_ENV_DIR/workers/$1-relay-ca.crt" \
+    "$SBX_UNIT_DIR/sbx-$1.slice" "$SBX_UNIT_DIR/sbx-worker@$1.service.d/egress.conf" "$MOCK_ENABLED_DIR/sbx-worker@$1.service"; do
+    [[ ! -e "$f" ]] || fail "left $f"
+  done
+  ! grep -q -- "$1" "$SBX_ENV_DIR/manifest" || fail "left manifest lines: $(grep -- "$1" "$SBX_ENV_DIR/manifest")"
+}
+agent_left $RB
+[[ -f "$SBX_UNIT_DIR/moca-egress.service" ]] && grep -q '^egress unit ' "$SBX_ENV_DIR/manifest" || fail 'the rollback took the shared moca-egress'
+[[ -f "$SBX_UNIT_DIR/sbx-worker@.service" && -f "$SBX_UNIT_DIR/sbx.slice" ]] && grep -q '^unit ' "$SBX_ENV_DIR/manifest" || fail 'the rollback took the shared units'
+[[ -d "$SBX_SRV/workspaces/$RB" ]] || fail 'the rollback removed the workspace root'
+grep -qx "deploy/sbx/install-host.sh: the install of $RB failed; everything it wrote for $RB is removed (shared units kept)" <(tail -n 1 "$TMP/out") ||
+  fail 'the rollback is not said on the last line'
+grep '^deploy/sbx/install-host.sh: ' "$TMP/out" | tail -n 2 | head -n 1 | grep -q "sbx-worker@$RB failed to start" ||
+  fail "the reason is not the script's error line before the rollback's"
+grep -q "systemctl daemon-reload" <(tail -n 3 "$MOCK_LOG") || fail 'no daemon-reload after the rollback'
+grep -qx "systemctl stop sbx-worker@$RB.service" "$MOCK_LOG" || fail 'the rollback did not stop the half-started unit'
+pass 'a failed systemctl restart under --agent leaves no env, token, CA copy, slice, drop-in, enabled unit or manifest line, and keeps moca-egress'
+
+# A failed daemon-reload (the first systemctl call, on a fresh host with no egress, read-ahead or
+# sampler) rolls back too, though the rollback's own daemon-reload fails as well.
+DR=sbx_dr_0123456789ab; snap dr-0123456789ab; arecord dr-0123456789ab $DR false
+SBX_ENV_DIR="$TMP/etc-dr" atoken $DR
+: >"$MOCK_LOG"; rc=0
+SBX_ENV_DIR="$TMP/etc-dr" SBX_UNIT_DIR="$TMP/units-dr" SBX_READ_AHEAD_KB=0 SBX_SAMPLER_INTERVAL_S=0 MOCK_SYSTEMCTL_FAIL=daemon-reload \
+  bash "$INSTALL" --agent "$(abundle)" --token-file "$TMP/etc-dr/workers/$DR.token" --snapshot dr-0123456789ab --no-wait --no-egress >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "a failed daemon-reload exited $rc"
+[[ "$(grep -c '^systemctl daemon-reload$' "$MOCK_LOG")" == 2 ]] && grep -q 'systemctl daemon-reload' <(tail -n 1 "$MOCK_LOG") ||
+  fail "the install's daemon-reload was not the first, or the rollback did not end with one: $(cat "$MOCK_LOG")"
+SBX_ENV_DIR="$TMP/etc-dr" SBX_UNIT_DIR="$TMP/units-dr" agent_left $DR
+grep -q "everything it wrote for $DR is removed" "$TMP/out" || fail 'the rollback after a failed daemon-reload is not said'
+rm -rf "$TMP/etc-dr" "$TMP/units-dr"
+pass 'a failed daemon-reload rolls back too, its own failed daemon-reload notwithstanding'
+
+# A failed re-install of a worker that was running: rolled back to nothing, so the agent reads it as
+# not installed and retries. The other agent worker's lines are untouched.
+RI=sbx_ri_0123456789ab; snap ri-0123456789ab; arecord ri-0123456789ab $RI; atoken $RI
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$RI.token" --snapshot ri-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
+  fail "--agent install of $RI: $(cat "$TMP/out")"
+grep -q "^agent-installed $RI " "$SBX_ENV_DIR/manifest" || fail 'the first install was not recorded'
+wlines="$(grep -- "$W" "$SBX_ENV_DIR/manifest")"
+rc=0; MOCK_SYSTEMCTL_FAIL="restart sbx-worker@$RI.service" bash "$INSTALL" --agent "$(abundle)" \
+  --token-file "$SBX_ENV_DIR/workers/$RI.token" --snapshot ri-0123456789ab --no-wait >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "a failed re-install exited $rc"
+! grep -q "^agent-installing $RI\$\|^agent-installed $RI " "$SBX_ENV_DIR/manifest" || fail 'a failed re-install left an agent line'
+agent_left $RI
+[[ "$(grep -- "$W" "$SBX_ENV_DIR/manifest")" == "$wlines" && -f "$SBX_ENV_DIR/workers/$W.env" ]] || fail "the rollback of $RI touched $W"
+pass 'a failed re-install leaves neither agent line, nor anything else of the worker; another agent worker is untouched'
+
+# An operator's install that fails is not rolled back: today's behaviour.
+rc=0; MOCK_SYSTEMCTL_FAIL='restart sbx-worker@sbx_opf.service' bash "$INSTALL" "$(bundle sbx_opf)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+((rc != 0)) || fail 'a failed operator restart succeeded'
+[[ -f "$SBX_ENV_DIR/workers/sbx_opf.env" ]] && grep -q '^worker sbx-worker@sbx_opf ' "$SBX_ENV_DIR/manifest" || fail 'an operator install was rolled back'
+! grep -q 'everything it wrote' "$TMP/out" || fail 'an operator install says it rolled back'
+bash "$INSTALL" --uninstall sbx_opf >"$TMP/out" 2>&1 || fail 'uninstall sbx_opf'
+pass 'an operator install that fails is not rolled back'
+
 # The host is empty again for the blocks below.
 bash "$INSTALL" --uninstall $W >"$TMP/out" 2>&1 || fail "uninstall $W"
 [[ ! -s "$EM" ]] || fail "manifest not empty at the end of the agent block: $(cat "$EM")"

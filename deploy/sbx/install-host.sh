@@ -199,7 +199,7 @@ die() { echo "deploy/sbx/install-host.sh: $*" >&2; exit 1; }
 env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-; }
 
 BUNDLE='' SNAPSHOT='' BUDGET_MB="$DEFAULT_BUDGET_MB" BUDGET_GIVEN='' FORCE='' UNINSTALL='' KEEP_SHARED='' JANITOR='' UNINSTALL_JANITOR='' NO_EGRESS='' EGRESS_BUNDLE='' UNINSTALL_EGRESS='' EGRESS_CA_OUT=''
-AGENT_DIR='' TOKEN_FILE='' NO_WAIT=''
+AGENT_DIR='' TOKEN_FILE='' NO_WAIT='' AGENT_ENABLED='' AGENT_ROLLBACK_ID=''
 parse_args() {
   while (($#)); do
     case "$1" in
@@ -988,6 +988,10 @@ install_worker() {
     # loses power) reads as not installed.
     [[ ! -f "$SBX_ENV_DIR/manifest" ]] || drop_manifest_lines -e "agent-installed $id "
     record "agent-installing $id"
+    # From here a failed exit rolls back what this install wrote (agent_rollback). The id goes in a
+    # global: the trap runs after install_worker's locals are gone.
+    AGENT_ENABLED='' AGENT_ROLLBACK_ID="$id"
+    trap 'agent_rollback "$AGENT_ROLLBACK_ID" $?' EXIT
   fi
   if [[ -f "$ca_src" ]]; then
     grep -q -- '-----BEGIN CERTIFICATE-----' "$ca_src" || die "$ca_src holds no PEM certificate"
@@ -1035,7 +1039,7 @@ install_worker() {
     chmod 0644 "$dropin_dir/egress.conf"
   fi
   record "worker sbx-worker@$id $SBX_ENV_DIR/workers/$id.env $SBX_UNIT_DIR/sbx-$id.slice"
-  systemctl daemon-reload
+  systemctl daemon-reload || die "systemctl daemon-reload failed before starting sbx-worker@$id"
   # enable (or disable, with SBX_WORKER_AT_BOOT=0), then exactly one restart: a first install starts
   # the unit, a re-install picks up the new env file once (enable --now followed by restart would start
   # a fresh unit twice). disable is what makes a re-install with 0 undo an earlier install's enable.
@@ -1046,6 +1050,8 @@ install_worker() {
     log "sbx-worker@$id is not enabled for boot (--agent): the host agent starts it"
   elif [[ "$SBX_WORKER_AT_BOOT" == 1 ]]; then
     systemctl enable "sbx-worker@$id.service"
+    # The rollback disables the unit only if this ran (an --agent install never gets here today).
+    AGENT_ENABLED=1
   else
     systemctl disable "sbx-worker@$id.service"
   fi
@@ -1053,8 +1059,11 @@ install_worker() {
   # restart with "start request repeated too quickly" until reset; a re-run after the fix is how an
   # operator brings it back (as deploy/microvm/setup-microvm.sh does).
   systemctl reset-failed "sbx-worker@$id.service" || true
-  systemctl restart "sbx-worker@$id.service"
-  [[ -z "$AGENT_DIR" ]] || record "agent-installed $id $W_DEFAULTS_SHA"
+  systemctl restart "sbx-worker@$id.service" || die "sbx-worker@$id failed to start; the reason is in: journalctl -u sbx-worker@$id"
+  if [[ -n "$AGENT_DIR" ]]; then
+    record "agent-installed $id $W_DEFAULTS_SHA"
+    trap - EXIT
+  fi
   remove_legacy_jail "$id"
   if [[ -n "$NO_WAIT" ]]; then
     log "sbx-worker@$id started; not waiting for it to attach (--no-wait)"
@@ -1272,9 +1281,28 @@ uninstall_janitor() {
   log "the janitor is removed; workspace data under $SBX_SRV/workspaces is left in place"
 }
 
-uninstall_worker() {
+# agent_rollback ID RC: the EXIT trap of an --agent install (see the header). On a failed exit it
+# removes what the install wrote for ID, the worker's own part of --uninstall --keep-shared, and exits
+# RC. Every step is best effort: a rollback that stops half way would leave the files it was meant to
+# remove. Never touches the shared units, moca-egress, the workspace root or the jail.
+agent_rollback() {
+  local id="$1" rc="$2"
+  ((rc == 0)) && return 0
+  set +e
+  trap - EXIT
+  [[ -z "$AGENT_ENABLED" ]] || systemctl disable "sbx-worker@$id.service" || true
+  # A half-started unit must not outlive its env file.
+  systemctl stop "sbx-worker@$id.service" || true
+  systemctl reset-failed "sbx-worker@$id.service" || true
+  remove_worker_files "$id"
+  systemctl daemon-reload || true
+  echo "deploy/sbx/install-host.sh: the install of $id failed; everything it wrote for $id is removed (shared units kept)" >&2
+  exit "$rc"
+}
+
+# remove_worker_files ID: the worker's own files and manifest lines, for --uninstall and agent_rollback.
+remove_worker_files() {
   local id="$1"
-  valid_id "$id" || die "not a worker id: $id"
   systemctl disable --now "sbx-worker@$id.service" || true
   # A stop that hit TimeoutStopSec can leave the worker's VMs in its slice; stopping the slice ends them.
   systemctl stop "sbx-$id.slice" || true
@@ -1290,6 +1318,12 @@ uninstall_worker() {
     drop_manifest_lines -e "worker sbx-worker@$id " -e "/$id-relay-ca.crt" -e "agent-installed $id "
     drop_manifest_lines -x -e "agent-installing $id"
   fi
+}
+
+uninstall_worker() {
+  local id="$1"
+  valid_id "$id" || die "not a worker id: $id"
+  remove_worker_files "$id"
   log "removed sbx-worker@$id"
   remove_legacy_jail "$id"
   if [[ -n "$KEEP_SHARED" ]]; then
