@@ -4,7 +4,7 @@
 #
 #   sudo deploy/sbx/template-onboarding/template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker]
 #                                     [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]]
-#                                     [--keep-image] [--force] [--allow-in-use]
+#                                     [--keep-image] [--force] [--allow-in-use] [--build-tag HEX12]
 #
 # The rule ids below (M3, X1, X5, X10, X12, X16) are governance/GATING-RULES.md's.
 #
@@ -73,6 +73,12 @@
 # rebuilt: the same spec, CA, --vmm and --kernel (its sha256 in the manifest). --force rebuilds it,
 # and is needed after a change to the guest agent's source (--agent), which is not compared.
 #
+# --build-tag HEX12 (12 lowercase hex) takes the place of the digest's 12 hex in both names: the
+# snapshot is <id>-<HEX12> and the worker sbx_<id with - as _>_<HEX12>, so the names are per build,
+# not per image (self-serve templates design §3.3). The host agent passes it for a store build, once
+# auto-install is on; an operator never needs to. "Already built" then means the same build (the
+# same tag) again: two tags of one image are two snapshots, two records and two workers.
+#
 # A build that would replace the snapshot of a worker in use is refused (exit 1) before anything is pulled: the
 # worker's unit (sbx-worker@<worker>) is active (or activating, reloading or deactivating), or VMs run in its slice. VMs already running would keep their
 # hardlinks to the old files, but the worker restores every new VM from the snapshot directory by path, so it would
@@ -111,13 +117,13 @@ STANDBY_DEPTH=2 MEMORY_RESERVE_MB=1024 VM_OVERHEAD_MB=32
 log() { printf '==> %s\n' "$*"; }
 die() { echo "deploy/sbx/template-onboarding/template-build.sh: $*" >&2; exit 1; }
 usage() {
-  echo 'usage: template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker|cloud-hypervisor] [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]] [--keep-image] [--force] [--allow-in-use]' >&2
+  echo 'usage: template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker|cloud-hypervisor] [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]] [--keep-image] [--force] [--allow-in-use] [--build-tag HEX12]' >&2
   exit 2
 }
 spec_error() { echo "deploy/sbx/template-onboarding/template-build.sh: $SPEC: $*" >&2; exit 2; }
 
 SPEC='' KERNEL='' AGENT="$REPO_ROOT/remote-worker" VMM=firecracker REGISTRY='' EGRESS_CA='' KEEP_IMAGE='' FORCE='' ALLOW_IN_USE=''
-GATE_RECORD='' GATE_COMMIT=''
+GATE_RECORD='' GATE_COMMIT='' BUILD_TAG=''
 while (($#)); do
   case "$1" in
   --kernel) [[ $# -ge 2 ]] || usage; KERNEL="$2"; shift 2 ;;
@@ -130,6 +136,7 @@ while (($#)); do
   --keep-image) KEEP_IMAGE=1; shift ;;
   --force) FORCE=1; shift ;;
   --allow-in-use) ALLOW_IN_USE=1; shift ;;
+  --build-tag) [[ $# -ge 2 && "$2" =~ ^[0-9a-f]{12}$ ]] || { echo 'template-build.sh: --build-tag must be 12 lowercase hex' >&2; usage; }; BUILD_TAG="$2"; shift 2 ;;
   -h | --help) usage ;;
   -*) echo "template-build.sh: unknown argument $1" >&2; usage ;;
   *) [[ -z "$SPEC" ]] || usage; SPEC="$1"; shift ;;
@@ -224,7 +231,7 @@ if [[ -n "$GATE_RECORD" ]]; then
     "$GATE_RECORD")"
 fi
 
-TAG12="${DIGEST#sha256:}"; TAG12="${TAG12:0:12}"
+TAG12="${DIGEST#sha256:}"; TAG12="${BUILD_TAG:-${TAG12:0:12}}"
 NAME="$ID-$TAG12"
 WORKER="sbx_${ID//-/_}_$TAG12"
 OUT="$SBX_SRV/snapshots/$NAME"
