@@ -318,6 +318,16 @@ const UNAVAILABLE: Record<SbxReadinessReason, string> = {
 const CANNOT_START: ReadonlySet<SbxReadinessReason> = new Set(['not_installed', 'start_failed']);
 
 /**
+ * The reasons `templates show` also says in a sentence on the template (`why`; spec §4.3): the
+ * worker's host can't start it as things stand. A build's row keeps the code only.
+ */
+const SAY_WHY: ReadonlySet<SbxReadinessReason> = new Set([
+  'not_installed',
+  'start_failed',
+  'install_failed',
+]);
+
+/**
  * A build's readiness, with its capacity when it is active (`active (capacity 3, in use 1)`: the
  * sandboxes its worker advertises it can hold, and its live ones now), why
  * it is unavailable (`unavailable (memory)`), its place in its host's start line (`activating
@@ -381,8 +391,9 @@ function buildTable(bs: SbxBuild[]): string {
 }
 
 /**
- * `templates show ID [--build B]`: a template's fields, one labelled line each, then a table of its
- * builds (newest first); or, with --build, that build's row alone.
+ * `templates show ID [--build B]`: a template's fields, one labelled line each (with `why`, a
+ * sentence, for a worker its host can't start: SAY_WHY), then a table of its builds (newest first);
+ * or, with --build, that build's row alone.
  */
 export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Promise<number> {
   try {
@@ -412,6 +423,9 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
               }),
             ] as [string, string],
           ]
+        : []),
+      ...(t.readiness === 'unavailable' && t.readinessReason && SAY_WHY.has(t.readinessReason)
+        ? [['why', UNAVAILABLE[t.readinessReason]] as [string, string]]
         : []),
     ];
     const width = Math.max(...fields.map(([k]) => k.length));

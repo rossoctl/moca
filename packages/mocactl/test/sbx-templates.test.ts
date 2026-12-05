@@ -289,11 +289,20 @@ describe('templates show', () => {
     });
     expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
     expect(w.out()).toContain('readiness   unavailable (memory)\n');
+    expect(w.out()).not.toContain('why ');
     expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (memory)  default\n`);
   });
 
-  it('names not_installed, start_failed and install_failed', async () => {
-    for (const reason of ['not_installed', 'start_failed', 'install_failed']) {
+  it('names not_installed, start_failed and install_failed, saying why in a sentence on the template', async () => {
+    const why = {
+      not_installed:
+        'unavailable: its worker is not installed on its host (an operator installs it)',
+      start_failed:
+        'unavailable: its worker failed to start on its host (an operator must look at the host)',
+      install_failed:
+        'unavailable: installing its worker failed; the host tries again every 5 minutes',
+    };
+    for (const [reason, sentence] of Object.entries(why)) {
       const w = world({
         'GET /v1/templates/my-python': () => ({
           status: 200,
@@ -305,8 +314,10 @@ describe('templates show', () => {
         }),
       });
       expect(await w.run(['templates', 'show', 'my-python']), reason).toBe(0);
-      expect(w.out()).toContain(`readiness   unavailable (${reason})\n`);
+      expect(w.out()).toContain(`readiness   unavailable (${reason})\nwhy         ${sentence}\n`);
+      // A build's row keeps the code only.
       expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (${reason})  default\n`);
+      expect(w.out().match(/its worker|installing its worker/g), reason).toHaveLength(1);
     }
   });
 

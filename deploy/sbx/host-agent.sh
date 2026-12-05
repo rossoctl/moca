@@ -29,8 +29,8 @@
 # sbx-worker@<id> unit is installed and not active, reporting each start (`attached`), refusal
 # (`refused`, with why and a code) and stop (`detached`) to POST /v1/hosts/<id>/workers/report. `remove` lists
 # the retired builds it holds with no live sandbox (each also in `stop`, so a running worker is
-# stopped first): see removal(), reported `removed`. Readiness is the relay's attached record, never
-# these reports. A
+# stopped first): see removal(), reported `removed`. Readiness is the relay's attached record; a
+# refusal with a code can make a placed build read unavailable. A
 # lock ($SBX_SRV/.activation.lock, flock) keeps a build poll and a --wanted-only run from applying
 # the wanted state at once: the one that does not get it skips, saying so.
 #
@@ -608,7 +608,8 @@ start_record() { # start_record WORKER BUILD NOW
 }
 
 # Start what is wanted and installed; stop what is not wanted (the control plane leaves out a worker
-# with live sandboxes). Readiness is the relay's attached record, never this report. Under a lock, so
+# with live sandboxes). Readiness is the relay's attached record; a refusal with a code can make a
+# placed build read unavailable. Under a lock, so
 # the build poll's pass and the --wanted-only one never start or stop the same worker at once; the
 # one that does not get it skips (the other is applying the same wanted state). At most
 # SBX_START_CONCURRENCY workers are starting at once (the start limit, see the header); a start is
