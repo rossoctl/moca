@@ -935,6 +935,119 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     expect(b).not.toHaveProperty('readinessReason');
   });
 
+  /** A report of a new event (installed, install_failed) for t1 by host-1. */
+  const report = (d: TestDeps, event: string, extra: Record<string, unknown> = {}) =>
+    HANDLERS.hostWorkerReport!(asHost('host-1', {}, { buildId: hash('1'), event, ...extra }), d);
+  const lastRecord = async (d: TestDeps) => (await d.provenance!.chain('template/t1')).at(-1)!;
+
+  it('records installed and clears a stored refusal', async () => {
+    const d = await leased();
+    await refuse(d, 'not_installed');
+    expect((await build(d)).readiness).toBe('unavailable');
+    const st = d.hosts!.get('host-1')!;
+    // What the host runs is left as it was: `attached` follows once the installed unit attaches.
+    st.running = [hash('1')];
+    expect((await report(d, 'installed')).body).toEqual({ recorded: 'installed' });
+    expect(st.refused![hash('1')]).toBeUndefined();
+    expect(st.running).toEqual([hash('1')]);
+    expect(await lastRecord(d)).toMatchObject({
+      kind: 'activate',
+      subject: 'host:host-1',
+      body: { buildId: hash('1'), event: 'installed' },
+    });
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+  });
+
+  it('reads install_failed from the report, and refuses the mint with Retry-After to the next attempt', async () => {
+    const d = await leased();
+    // A sandbox on t1, created while its worker was attached; then the worker is gone.
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    attachedNow = [];
+    const t = Math.floor(now / 1000);
+    expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
+      recorded: 'install_failed',
+    });
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toEqual({
+      reason: 'curl: (22) 503',
+      code: 'install_failed',
+      at: t,
+    });
+    expect(await lastRecord(d)).toMatchObject({
+      kind: 'activate',
+      subject: 'host:host-1',
+      body: {
+        buildId: hash('1'),
+        event: 'install_failed',
+        reason: 'curl: (22) 503',
+        code: 'install_failed',
+      },
+    });
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'install_failed',
+    });
+    now += 100_000;
+    const e = await HANDLERS.mintSandboxToken!(
+      ctx({ principal: alice, params: { id }, body: {} }),
+      d,
+    ).catch((x: unknown) => x as { code: string; message: string; retryAfterS?: number });
+    expect(e).toMatchObject({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start yet: installing its worker on host host-1 failed (curl: (22) 503); the host tries again in 200 s`,
+      retryAfterS: 200,
+    });
+  });
+
+  it('records a repeated install_failed once', async () => {
+    const d = await leased();
+    const len = async () => (await d.provenance!.chain('template/t1')).length;
+    await report(d, 'install_failed', { reason: 'curl: (22) 503' });
+    const after = await len();
+    now += 300_000;
+    expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
+      recorded: null,
+    });
+    expect(await len()).toBe(after);
+    // The repeat moves the refusal's time, so the mint's Retry-After counts from the last attempt.
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]!.at).toBe(Math.floor(now / 1000));
+    // Another reason is a new failure: recorded.
+    expect((await report(d, 'install_failed', { reason: 'install-host.sh: exit 1' })).body).toEqual(
+      { recorded: 'install_failed' },
+    );
+    expect(await len()).toBe(after + 1);
+  });
+
+  it('refuses install_failed with no reason', async () => {
+    const d = await leased();
+    const before = (await d.provenance!.chain('template/t1')).length;
+    for (const extra of [{}, { reason: '' }, { reason: 7 }])
+      expect(
+        await report(d, 'install_failed', extra).then(
+          () => 'none',
+          (e: { code: string }) => e.code,
+        ),
+        JSON.stringify(extra),
+      ).toBe('invalid_request');
+    expect(d.hosts!.get('host-1')!.refused?.[hash('1')]).toBeUndefined();
+    expect((await d.provenance!.chain('template/t1')).length).toBe(before);
+  });
+
+  it('lists the six events when refusing an unknown one', async () => {
+    const d = await leased();
+    const e = await report(d, 'started').catch(
+      (x: unknown) => x as { code: string; message: string },
+    );
+    expect(e).toMatchObject({
+      code: 'invalid_request',
+      message: 'event must be attached, refused, installed, install_failed, detached or removed',
+    });
+  });
+
   it('place() notes install_failed with its host, detail and time', () => {
     const doc: TemplateDoc = {
       schema: 'moca-template/1',
@@ -1203,13 +1316,18 @@ describe('activation on first use (§6.4)', () => {
       readiness: 'activating',
       retryAfterS: 30,
     });
-    // The install failed: refused at once, with the time to the agent's next attempt.
+    // The install failed (the host's report): refused at once, with the time to the agent's next
+    // attempt.
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        { buildId: hash('1'), event: 'install_failed', reason: 'curl: (22) 503' },
+      ),
+      d,
+    );
+    now += 100_000;
     const nowSec = Math.floor(now / 1000);
-    d.hosts!.get('host-1')!.refused![hash('1')] = {
-      reason: 'curl: (22) 503',
-      code: 'install_failed',
-      at: nowSec - 100,
-    };
     expect(await refusedWhy(() => createSandbox(d, { template: 't1' }))).toEqual({
       code: 'template_unavailable',
       message: `template 't1' build ${hash('1')} cannot start yet: installing its worker on host host-1 failed (curl: (22) 503); the host tries again in 200 s`,

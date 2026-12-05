@@ -61,8 +61,8 @@ import {
  *                                            those kept in its idle grace (`graced`), and the
  *                                            retired ones it should remove (worker and snapshot,
  *                                            no live sandbox)
- *   POST /v1/hosts/{host}/workers/report     {buildId, event: attached | refused | detached |
- *                                            removed, reason?, code?}
+ *   POST /v1/hosts/{host}/workers/report     {buildId, event: attached | refused | installed |
+ *                                            install_failed | detached | removed, reason?, code?}
  *   POST /v1/hosts/{host}/egress             {events, cursor}: the egress proxy's audit events, as it
  *                                            wrote them, into each sandbox's egress log
  *   POST /v1/hosts/{host}/workers/{worker}/token  a worker token (self-serve templates §3.2) for
@@ -705,7 +705,10 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    * installed, or the start failed, and from a newer agent a machine-readable `code`, one of
    * REPORT_CODES; another code is dropped and the report still taken) or stopped (`detached`), for
    * a registered build this host
-   * holds (`detached` also for a retired or admin-rejected one, whose worker `stop` lists): an
+   * holds (`detached` also for a retired or admin-rejected one, whose worker `stop` lists). From an
+   * agent that installs workers (self-serve templates §4.3): `installed`, which clears the host's
+   * stored refusal as `attached` does, or `install_failed` with a required reason, stored as a
+   * refusal with code `install_failed` and repeated as one. Each is an
    * `activate` or `deactivate` record by the host, except a refusal repeating the host's last one
    * for a build still in its `run` (answered `recorded: null`). Or a retired build's worker and
    * snapshot removed from the host (`removed`, §6.1 step 7; not taken for an admin-rejected build,
@@ -722,11 +725,20 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     if (
       event !== 'attached' &&
       event !== 'refused' &&
+      event !== 'installed' &&
+      event !== 'install_failed' &&
       event !== 'detached' &&
       event !== 'removed'
     ) {
-      throw new CpError('invalid_request', 'event must be attached, refused, detached or removed');
+      throw new CpError(
+        'invalid_request',
+        'event must be attached, refused, installed, install_failed, detached or removed',
+      );
     }
+    // A failed install says why (install-host.sh's last error line): the reason is what readiness
+    // and the mint pass on, and what a repeat is judged by.
+    if (event === 'install_failed' && (typeof b.reason !== 'string' || b.reason === ''))
+      throw new CpError('invalid_request', 'an install_failed report carries a reason');
     const buildId = typeof b.buildId === 'string' ? b.buildId : '';
     // A retired build's worker is stopped (§5.1), so `detached` is taken for one too, and for a
     // build an admin rejected after the fact (§5.2), whose worker is stopped as a retired one's.
@@ -762,26 +774,35 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const reason = typeof b.reason === 'string' ? b.reason.slice(0, 1024) : undefined;
     // A code is kept for a refusal only, and only one this control plane knows (§4.3); an
     // unknown one is dropped, so a newer agent's report still lands.
+    // An install_failed is stored as a refusal with its own code (§4.3).
     const code: ReportCode | undefined =
-      event === 'refused' &&
-      typeof b.code === 'string' &&
-      (REPORT_CODES as readonly string[]).includes(b.code)
-        ? (b.code as ReportCode)
-        : undefined;
+      event === 'install_failed'
+        ? 'install_failed'
+        : event === 'refused' &&
+            typeof b.code === 'string' &&
+            (REPORT_CODES as readonly string[]).includes(b.code)
+          ? (b.code as ReportCode)
+          : undefined;
     const nowS = seconds(deps);
     // What the host runs, as placement counts it, without waiting for its next inventory: started
     // (attached) runs; stopped (detached) and not started (refused) do not.
     const st = deps.hosts!.get(host)!;
-    const others = st.running.filter((x) => x !== buildId);
-    st.running = event === 'attached' ? [...others, buildId] : others;
+    // An install changes nothing of what runs: `attached` follows when the unit starts (installed),
+    // and a failed install started nothing.
+    if (event !== 'installed' && event !== 'install_failed') {
+      const others = st.running.filter((x) => x !== buildId);
+      st.running = event === 'attached' ? [...others, buildId] : others;
+    }
     // The memory report's runningWorkers stay as the inventory said: they are what its MemAvailable
     // reflects. A worker started since is pending on that side until the next inventory (place()).
     // A refusal the same as this host's last one for a build it is still asked to run (the agent
     // retries every 15 s: a worker not installed, a unit whose start keeps failing) is not appended
     // again: the template's stream is append-only provenance, and would grow by one record a poll.
     // A repeat is judged by reason and code; its time moves, so the refusal's age stays current.
+    // An install_failed is stored and repeated as a refusal is; `installed` is progress, and
+    // clears it as `attached` does.
     st.refused ??= {};
-    if (event === 'refused') {
+    if (event === 'refused' || event === 'install_failed') {
       const prev = st.refused[buildId];
       if (prev && prev.reason === (reason ?? '') && prev.code === code) {
         prev.at = nowS;
