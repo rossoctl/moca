@@ -117,7 +117,9 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
   `SH_SANDBOX_TEMPLATES` takes no lease (`400 invalid_request`).
 - **A worker its host can't start** does not refuse the activation: the lease is taken, and the
   build reads `unavailable` with `readinessReason` `not_installed`, `start_failed` or
-  `install_failed` from its host's last report. A use of that build is refused at once (below).
+  `install_failed` from its host's last report (`install_failed` only where the host agent
+  installs workers itself, with template auto-install). A use of that build is refused at once
+  (below).
   `mocactl sbx templates activate --wait` stops on `not_installed` and `start_failed` (exit 1)
   and keeps waiting on `install_failed`, which the host retries.
 - **`stopNow: true`** skips the host's idle grace once no lease is left.

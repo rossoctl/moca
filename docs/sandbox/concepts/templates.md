@@ -151,7 +151,8 @@ stateDiagram-v2
   report says its worker won't start without someone acting: `not_installed` (the worker is not
   installed on the host; an operator installs it), `start_failed` (its start failed; an operator
   must look at the host) or `install_failed` (the host's install of it failed; the host tries
-  again every 5 minutes). A token mint or a create on such a build is refused at once
+  again every 5 minutes; only where the host agent installs workers itself, with template
+  auto-install). A token mint or a create on such a build is refused at once
   (`409 template_unavailable`) rather than waited for, and takes no lease. Once the worker starts
   and attaches, the build is `active`.
   How hosts are sized, paced and filled is in

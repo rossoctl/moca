@@ -760,11 +760,13 @@ components:
         without someone acting. `not_installed` the worker is not installed on that host and the
         host does not install it itself (an operator installs it); `start_failed` its start
         failed (an operator must look at the host); `install_failed` the host's install of it
-        failed (the host tries again 5 minutes after). These come from the report's `code`
+        failed (the host tries again 5 minutes after; it appears only where the host agent
+        installs workers itself, with template auto-install). These come from the report's `code`
         (hostWorkerReport), so a report from an older agent, with no code, gives none, and apply
         whether template auto-install is on or off. A report from another host that holds the
-        build does not count. The worker's `attached` report clears the reason, and an attached
-        worker is `active` whatever its host reported
+        build does not count. The worker's `attached` report clears the reason, as does an
+        inventory listing the build running, and an attached worker is `active` whatever its host
+        reported
     TemplateBuild:
       type: object
       description: One build of a template, an immutable snapshot (template lifecycle spec §3.2, §3.3)

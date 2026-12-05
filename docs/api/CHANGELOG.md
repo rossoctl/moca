@@ -30,9 +30,10 @@ Additive:
 - `ReadinessReason` gains `not_installed`, `start_failed` and `install_failed`. A build placed on a
   host, its worker not attached, reads `unavailable` with one of these when that host's last
   `refused` report says its worker won't start without someone acting: not installed (and the host
-  does not install it itself), its start failed, or its install failed. They apply whether
-  template auto-install is on or off; only the host the build is placed on counts, and the
-  worker's `attached` report clears them. Before, such a build read `activating` until someone
+  does not install it itself), its start failed, or its install failed (`install_failed` appears
+  only where the host agent installs workers itself, with template auto-install). They apply
+  whether template auto-install is on or off; only the host the build is placed on counts, and the
+  worker's `attached` report, or an inventory listing the build running, clears them. Before, such a build read `activating` until someone
   noticed.
 - `POST /v1/hosts/{host}/workers/report` takes an optional `code` on `refused`: `not_installed`,
   `no_record`, `memfile_mismatch`, `start_failed`, `install_failed`, `worker_tokens_off` or `busy`.
