@@ -336,8 +336,11 @@ describe('planPreemption', () => {
     expect(reg.askedFor('w_b')).toBeUndefined();
     reg.markSessionUse(hash('a'), 'w_a', 100);
     expect([...reg.preemptInputs(40).sessionWorkers]).toEqual(['w_a']);
-    // Marks past their window are dropped.
-    const later = reg.preemptInputs(20 + PREEMPT_FLAP_S + 1);
-    expect([later.preemptedAt.has('w_a'), later.busyUntil.has('w_b')]).toEqual([false, false]);
+    // Marks past their window are dropped; a preemption mark once its worker started again.
+    let later = reg.preemptInputs(20 + PREEMPT_FLAP_S + 1);
+    expect([later.preemptedAt.has('w_a'), later.busyUntil.has('w_b')]).toEqual([true, false]);
+    reg.markAttached('w_a', 30);
+    later = reg.preemptInputs(20 + PREEMPT_FLAP_S + 1);
+    expect(later.preemptedAt.has('w_a')).toBe(false);
   });
 });

@@ -244,10 +244,15 @@ export class HostRegistry {
   private readonly preemptedAt = new Map<string, number>();
   private readonly busyUntil = new Map<string, number>();
   private readonly asked = new Map<string, { for: string; host: string; at: number }>();
-  /** What planPreemption reads now; the marks past their window are dropped. */
+  /**
+   * What planPreemption reads now; the marks past their window are dropped. A preemption mark is
+   * kept, past its window, until its worker attaches again: until then its build reads
+   * `preempted` (readinessReasonOf, self-serve templates §7.3).
+   */
   preemptInputs(nowS: number): PreemptInputs {
     for (const [w, t] of this.preemptedAt)
-      if (nowS - t >= PREEMPT_FLAP_S) this.preemptedAt.delete(w);
+      if (nowS - t >= PREEMPT_FLAP_S && (this.startedAt.get(w) ?? -Infinity) > t)
+        this.preemptedAt.delete(w);
     for (const [w, t] of this.busyUntil) if (t <= nowS) this.busyUntil.delete(w);
     return {
       sessionWorkers: new Set(this.sessionWorkers(nowS)),

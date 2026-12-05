@@ -48,6 +48,7 @@ import {
 } from './activation.js';
 import { activationLock } from './activation-lock.js';
 import { busyWorkers, freshHosts, heldFresh, hostViewsOf, liveSnapshots } from './host-handlers.js';
+import { planPreemption, type PreemptInputs } from './preemption.js';
 import { SubjectQueue } from './subject-document.js';
 import {
   checkCreate,
@@ -769,8 +770,13 @@ interface ReadinessFacts {
    * per-worker time would report another build's use.
    */
   lastUsed: { byBuild: Map<string, number>; byWorker: Map<string, number> } | null;
-  /** Where wanted builds are placed (§6.2), when any host agent has reported; else null. */
+  /**
+   * Where wanted builds are placed (§6.2), when any host agent has reported; else null. With
+   * preemption's plan (`waiting`, `preempt`) filled in (self-serve templates §7.2).
+   */
   placement: Placement | null;
+  /** The host registry's preemption marks the plan read (readinessReasonOf's `preempted`). */
+  preempt: PreemptInputs | undefined;
   /**
    * The hosts' start lines (§6.5): placed, wanted builds not attached, per host that reports its
    * startConcurrency; null without placement or presence.
@@ -808,6 +814,8 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
   const all = docs ?? (await catalog(deps).list());
   const shared = liveSnapshots(all);
   const placement = hosts.length > 0 ? place(all, hosts, nowS, busy) : null;
+  const preempt = placement ? deps.hosts!.preemptInputs(nowS) : undefined;
+  if (placement) planPreemption(all, hosts, placement, nowS, preempt!);
   // Fresh hosts only for placement (HOST_STALE_S); every reported host for `heldBy`.
   const holders = viewsOrNull(
     deps,
@@ -834,6 +842,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       inUse: null,
       lastUsed: null,
       placement,
+      preempt,
       queue,
       hosts,
       holders,
@@ -850,7 +859,19 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     const [m, k] = r.buildId ? [lastUsed.byBuild, r.buildId] : [lastUsed.byWorker, r.worker];
     m.set(k, Math.max(m.get(k) ?? 0, r.createdAt));
   }
-  return { attached, inUse, lastUsed, placement, queue, hosts, holders, shared, nowS, trusted };
+  return {
+    attached,
+    inUse,
+    lastUsed,
+    placement,
+    preempt,
+    queue,
+    hosts,
+    holders,
+    shared,
+    nowS,
+    trusted,
+  };
 }
 
 /**
@@ -879,9 +900,12 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
       : b.status !== 'registered'
         ? null
         : readinessOf(b, f.nowS, f.placement, f.attached);
-  const readinessReason = readinessReasonOf(b, readiness, f.placement);
+  const readinessReason = readinessReasonOf(b, readiness, f.placement, f.preempt);
   // Waiting for a start slot on its host (§6.5): present only on an `activating` build.
   const line = readiness === 'activating' ? f.queue?.byBuild.get(b.buildId) : undefined;
+  // A system-wide build waiting for room preemption is making (self-serve templates §7.1): a
+  // queued start, with no place in a start line yet.
+  const waiting = readiness === 'activating' && f.placement?.waiting.has(b.buildId) === true;
   // In its host's idle grace (§6.5): no lease, its worker kept running until gracedUntil.
   const grace = b.status === 'registered' ? f.placement?.graced.get(b.buildId) : undefined;
   return {
@@ -892,7 +916,11 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     // Why an `unavailable` build is: not placed, or placed with a worker its host can't start
     // (self-serve templates §4.3). Present only then.
     ...(readinessReason ? { readinessReason } : {}),
-    ...(line ? { queued: line.queued, queuePosition: line.position } : {}),
+    ...(line
+      ? { queued: line.queued, queuePosition: line.position }
+      : waiting
+        ? { queued: true }
+        : {}),
     ...(grace ? { graced: true, gracedUntil: grace.until } : {}),
     // For an active build; and for a retired one whose worker still holds a presence record (it
     // runs until its host stops it), so a client sees the stop. For a retired build whose
@@ -1769,7 +1797,14 @@ async function activate(ctx: RequestCtx, deps: CpDeps) {
   const r = await takeLease(deps, p, d0, target, b.leaseSeconds, 'owner');
   return {
     status: 200,
-    body: { templateId: d0.id, buildId: target.buildId, leaseUntil: r.until, host: r.host },
+    body: {
+      templateId: d0.id,
+      buildId: target.buildId,
+      leaseUntil: r.until,
+      host: r.host,
+      // Kept while room is made for it (self-serve templates §7.1): a queued start.
+      ...(r.queued ? { readiness: 'activating', queued: true } : {}),
+    },
   };
 }
 
@@ -1811,7 +1846,7 @@ async function takeLease(
   target: TemplateBuild,
   leaseSeconds: unknown,
   reason: 'owner' | 'first_use',
-): Promise<{ until: number; host: string | null }> {
+): Promise<{ until: number; host: string | null; queued?: true }> {
   if (!hostManaged(target)) throw deploymentRun(d0.id);
   // Every lease -- the activate route's, and the one a sandbox or session create takes on first use
   // (requireActive) -- so maintenance stops a build being started on a host by any path.
@@ -1830,7 +1865,7 @@ async function takeLeaseLocked(
   target: TemplateBuild,
   leaseSeconds: unknown,
   reason: 'owner' | 'first_use',
-): Promise<{ until: number; host: string | null }> {
+): Promise<{ until: number; host: string | null; queued?: true }> {
   const { cat, policy, prov } = writable(deps);
   const nowS = seconds(deps);
   const DAY = 86_400;
@@ -1951,8 +1986,15 @@ async function takeLeaseLocked(
   // seconds) by buildId, so a lease taken in the same second as a placed one could otherwise sort
   // ahead of it and push it off its host. Such a lease waits, as one that does not fit.
   const before = place(docs, hosts, nowS, busy);
+  // A system-wide lease (self-serve templates §7.1) takes a placed personal build's place, which
+  // only a personal build not started yet can lose (a running one is sticky), and is kept when it
+  // doesn't fit while preemption can make room for it. A personal lease never displaces anything.
+  const systemWide = !isPersonal(mineNow!);
+  const personalIds = new Set(
+    docs.filter(isPersonal).flatMap((d) => d.builds.map((x) => x.buildId)),
+  );
   const displaced = [...before.placed.keys()].find(
-    (x) => x !== target.buildId && !pl.placed.has(x),
+    (x) => x !== target.buildId && !pl.placed.has(x) && !(systemWide && personalIds.has(x)),
   );
   const displaces = displaced !== undefined;
   // Displacing, the refusal's reason is the displaced build's: what would push it off.
@@ -1970,7 +2012,14 @@ async function takeLeaseLocked(
       reason: 'memfile_mismatch',
     });
   }
-  if (why === 'no_slot' || why === 'memory' || displaces) {
+  // Kept while room is made: a system-wide build that doesn't fit, which stopping idle personal
+  // workers on its holders would let fit (planPreemption's `waiting`). Placed later, by itself.
+  let queued = false;
+  if (systemWide && !displaces && (why === 'no_slot' || why === 'memory')) {
+    planPreemption(trial, hosts, pl, nowS, deps.hosts!.preemptInputs(nowS));
+    queued = pl.waiting.has(target.buildId);
+  }
+  if (!queued && (why === 'no_slot' || why === 'memory' || displaces)) {
     // Retry-After: the soonest a slot (or the memory) on one of this build's holders can free, that
     // is the soonest another build placed on one of them loses its last live lease. Other hosts'
     // builds, and other subjects' leases on a build that stays leased, free nothing here. 60 s when
@@ -2020,7 +2069,7 @@ async function takeLeaseLocked(
       builds: cur!.builds.map((x) => (x === into ? withLease(x, rec.digest) : x)),
     };
   });
-  return { until: nowS + want, host };
+  return { until: nowS + want, host, ...(queued ? { queued: true as const } : {}) };
 }
 
 /**

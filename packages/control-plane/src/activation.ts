@@ -1,4 +1,4 @@
-import type { Ask } from './preemption.js';
+import type { Ask, PreemptInputs } from './preemption.js';
 import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 
 /**
@@ -134,8 +134,13 @@ export interface WorkerFailure {
   at: number;
 }
 
-/** Why an `unavailable` build is: placement's reason, or its placing host's failure. */
-export type ReadinessReason = Unplaced | 'not_installed' | 'start_failed' | 'install_failed';
+/**
+ * Why an `unavailable` build is: placement's reason, its placing host's failure, or `preempted`: a
+ * personal build whose worker preemption stopped to make room for a system-wide one, wanted still
+ * and waiting for room (self-serve templates §7.3).
+ */
+export type ReadinessReason =
+  Unplaced | 'not_installed' | 'start_failed' | 'install_failed' | 'preempted';
 
 /** The agent retries a failed install no sooner than this (§4.1). */
 export const INSTALL_RETRY_S = 300;
@@ -685,7 +690,8 @@ export function chargedTo(
  * a deployment where no host agent has reported: readiness is then the worker's presence alone, as
  * it always is for a build no host can hold (hostManaged). A wanted build is `unavailable` when it
  * is not placed, or when it is placed with a worker its host can't start (Placement.failed); an
- * attached worker is `active` whatever its host said.
+ * attached worker is `active` whatever its host said. A system-wide build unplaced but in
+ * `p.waiting` (preemption is making room for it, self-serve templates §7.1) is `activating`.
  */
 export function readinessOf(
   build: TemplateBuild,
@@ -698,6 +704,7 @@ export function readinessOf(
   const wanted = liveLeases(build, nowS).length > 0;
   if (!p || !hostManaged(build)) return isAttached ? 'active' : 'inactive';
   if (wanted) {
+    if (p.waiting.has(build.buildId)) return isAttached ? 'active' : 'activating';
     if (p.unplaced.has(build.buildId)) return isAttached ? 'active' : 'unavailable';
     if (!isAttached && p.failed.has(build.buildId)) return 'unavailable';
     return isAttached ? 'active' : 'activating';
@@ -707,15 +714,24 @@ export function readinessOf(
 
 /**
  * Why an `unavailable` build is: placement's reason, else its placing host's failure; null for
- * any other readiness.
+ * any other readiness. With the host registry's preemption marks (`inp`), a build unplaced for
+ * memory or a slot whose worker preemption stopped, and that has not attached since, is
+ * `preempted` (self-serve templates §7.3): only a personal worker is ever preempted.
  */
 export function readinessReasonOf(
   build: TemplateBuild,
   readiness: string | null,
   p: Placement | null,
+  inp?: PreemptInputs,
 ): ReadinessReason | null {
   if (readiness !== 'unavailable' || !p) return null;
-  return p.unplaced.get(build.buildId) ?? p.failed.get(build.buildId)?.reason ?? null;
+  const why = p.unplaced.get(build.buildId);
+  if ((why === 'memory' || why === 'no_slot') && inp && build.worker !== '') {
+    const stopped = inp.preemptedAt.get(build.worker);
+    if (stopped !== undefined && (inp.startedAt.get(build.worker) ?? -Infinity) <= stopped)
+      return 'preempted';
+  }
+  return why ?? p.failed.get(build.buildId)?.reason ?? null;
 }
 
 /** A build's place in its host's start line. */

@@ -5565,4 +5565,204 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
   });
 });
 
+describe('system-wide first (self-serve templates §7)', () => {
+  const promote = (d: TestDeps, id: string) =>
+    HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id } }), d);
+  const buildOf = async (d: TestDeps, id: string) =>
+    ((await HANDLERS.getTemplate!(ctx({ principal: alice, params: { id } }), d)).body as Body)
+      .builds[0] as Body;
+  const leasesOf = async (d: TestDeps, id: string) =>
+    ((await d.templates!.get(id))!.builds[0]!.leases ?? []).filter(
+      (l) => l.until > Math.floor(now / 1000),
+    );
+  const refusal = async (f: () => Promise<unknown>) => {
+    try {
+      await f();
+    } catch (e) {
+      const x = e as { code: string; extra?: Record<string, string>; retryAfterS?: number };
+      return {
+        code: x.code,
+        readiness: x.extra?.readiness,
+        reason: x.extra?.reason,
+        retryAfterS: x.retryAfterS,
+      };
+    }
+    return { code: 'none' };
+  };
+  const nowS = () => Math.floor(now / 1000);
+  const wanted = async (d: TestDeps, host = 'host-1') =>
+    (await HANDLERS.hostWanted!(asHost(host), d)).body as Body;
+  const report = (d: TestDeps, body: Record<string, unknown>, host = 'host-1') =>
+    HANDLERS.hostWorkerReport!(asHost(host, {}, body), d);
+  /**
+   * alice's personal t1, leased and running on host-1 (one slot, no memory figures), and t2, held
+   * there too and promoted to system-wide, not leased; `t3` too when asked (personal, held).
+   */
+  async function full(o: { t3?: boolean; t1SystemWide?: boolean } = {}): Promise<TestDeps> {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    if (o.t3) await registered(d, 't3', hash('3'), 'sbx_t3');
+    const holds: Record<string, string> = { [hash('1')]: 't1', [hash('2')]: 't2' };
+    if (o.t3) holds[hash('3')] = 't3';
+    await inventory(d, 'host-1', holds, 1, [hash('1')]);
+    expect((await promote(d, 't2')).status).toBe(200);
+    if (o.t1SystemWide) expect((await promote(d, 't1')).status).toBe(200);
+    expect((await activate(d, 't1')).status).toBe(200);
+    await report(d, { buildId: hash('1'), event: 'attached' });
+    attachedNow = ['sbx_t1'];
+    now += 1000;
+    return d;
+  }
+
+  it("keeps a system-wide lease that doesn't fit and answers activating, queued", async () => {
+    const d = await full();
+    const r = await activate(d, 't2');
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({
+      templateId: 't2',
+      buildId: hash('2'),
+      host: null,
+      readiness: 'activating',
+      queued: true,
+    });
+    // The lease is kept, with its record.
+    expect((await leasesOf(d, 't2')).map((l) => l.subject)).toEqual([alice.sub]);
+    const rec = (await d.provenance!.chain('template/t2')).at(-1)!;
+    expect(rec).toMatchObject({ kind: 'activate', body: { buildId: hash('2') } });
+    expect(rec.body).not.toHaveProperty('host');
+    const b = await buildOf(d, 't2');
+    expect(b).toMatchObject({ readiness: 'activating', queued: true });
+    expect(b).not.toHaveProperty('queuePosition');
+    expect(b).not.toHaveProperty('readinessReason');
+    // t1 keeps its place, and is active.
+    expect(await buildOf(d, 't1')).toMatchObject({ readiness: 'active' });
+  });
+
+  it('first use of it answers 409 template_not_active with Retry-After', async () => {
+    const d = await full();
+    expect(
+      await refusal(() =>
+        HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't2' } }), d),
+      ),
+    ).toEqual({
+      code: 'template_not_active',
+      readiness: 'activating',
+      reason: undefined,
+      retryAfterS: 30,
+    });
+    expect((await leasesOf(d, 't2')).map((l) => l.subject)).toEqual([bob.sub]);
+    expect((await d.provenance!.chain('template/t2')).at(-1)).toMatchObject({
+      kind: 'activate',
+      body: { reason: 'first_use' },
+    });
+    // The retry waits again, with no second lease.
+    expect(
+      (
+        await refusal(() =>
+          HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't2' } }), d),
+        )
+      ).code,
+    ).toBe('template_not_active');
+    expect(await leasesOf(d, 't2')).toHaveLength(1);
+  });
+
+  it("still refuses a personal lease that doesn't fit (no_active_slot), keeping none", async () => {
+    const d = await full({ t3: true });
+    expect(await refusal(() => activate(d, 't3'))).toMatchObject({
+      code: 'no_active_slot',
+      readiness: 'unavailable',
+    });
+    expect(await leasesOf(d, 't3')).toEqual([]);
+    // First use too.
+    expect(
+      (
+        await refusal(() =>
+          HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't3' } }), d),
+        )
+      ).code,
+    ).toBe('no_active_slot');
+    expect(await leasesOf(d, 't3')).toEqual([]);
+  });
+
+  it('refuses a system-wide lease no preemption could fit (no_active_slot)', async () => {
+    // t1 is system-wide: never a candidate.
+    const d = await full({ t1SystemWide: true });
+    expect(await refusal(() => activate(d, 't2'))).toMatchObject({
+      code: 'no_active_slot',
+      readiness: 'unavailable',
+    });
+    expect(await leasesOf(d, 't2')).toEqual([]);
+    // Nor when the only personal worker is held by a session's turn.
+    const d2 = await full();
+    d2.hosts!.markSessionUse(hash('1'), 'sbx_t1', nowS() + 600);
+    expect((await refusal(() => activate(d2, 't2'))).code).toBe('no_active_slot');
+    expect(await leasesOf(d2, 't2')).toEqual([]);
+  });
+
+  it("a system-wide lease takes a placed-but-not-started personal build's place", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1);
+    await promote(d, 't2');
+    expect((await activate(d, 't1')).body).toMatchObject({ host: 'host-1' });
+    now += 1000;
+    const r = await activate(d, 't2');
+    expect(r.body).toMatchObject({ host: 'host-1' });
+    expect(r.body).not.toHaveProperty('queued');
+    expect((await wanted(d)).run.map((e: Body) => e.template)).toEqual(['t2']);
+    expect(await buildOf(d, 't2')).toMatchObject({ readiness: 'activating' });
+    expect(await buildOf(d, 't1')).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'no_slot',
+    });
+    // t1 keeps its lease: it is placed again when room appears.
+    expect(await leasesOf(d, 't1')).toHaveLength(1);
+  });
+
+  it('a preempted personal build reads unavailable, preempted, and keeps its leases and charge', async () => {
+    const d = await full();
+    await d.policy!.update(
+      (cur) => ({ ...cur, quota: { ...cur.quota, memoryMib: 100_000 } }),
+      'github:admin',
+    );
+    await activate(d, 't2');
+    // The host stops t1 for preemption.
+    d.hosts!.markPreempted('sbx_t1', nowS());
+    await report(d, { buildId: hash('1'), event: 'detached', reason: 'preempted' });
+    attachedNow = [];
+    expect(await buildOf(d, 't2')).toMatchObject({ readiness: 'activating' });
+    expect(await buildOf(d, 't1')).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'preempted',
+    });
+    expect(await leasesOf(d, 't1')).toHaveLength(1);
+    const q = ((await HANDLERS.getQuota!(ctx({ principal: alice }), d)).body as Body).memory;
+    expect(q.charged.map((c: Body) => c.template)).toEqual(['t1']);
+    // Past the no-flapping window, still preempted until it attaches again.
+    now += 700_000;
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1, [hash('2')]);
+    expect(await buildOf(d, 't1')).toMatchObject({ readinessReason: 'preempted' });
+  });
+
+  it('a preempted build is placed again on another holder with room', async () => {
+    const d = await full();
+    await inventory(d, 'host-2', { [hash('1')]: 't1' }, 1);
+    await activate(d, 't2');
+    expect(await buildOf(d, 't2')).toMatchObject({ readiness: 'activating', queued: true });
+    d.hosts!.markPreempted('sbx_t1', nowS());
+    await report(d, { buildId: hash('1'), event: 'detached', reason: 'preempted' });
+    attachedNow = [];
+    // t2 takes host-1's slot; t1 goes to host-2, after it.
+    expect((await wanted(d, 'host-1')).run.map((e: Body) => e.template)).toEqual(['t2']);
+    expect((await wanted(d, 'host-2')).run.map((e: Body) => e.template)).toEqual(['t1']);
+    const b = await buildOf(d, 't1');
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+  });
+});
+
 void sha256Hex;
