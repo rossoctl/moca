@@ -128,7 +128,10 @@
 #                            its --uninstall (the units set it to /srv/sbx/src/..., as SBX_TEMPLATE_BUILD)
 #   SBX_REGISTRY             optional; template-build.sh --registry. With it set, no build is claimed
 #                            until REGISTRY_AUTH_FILE (default /run/containers/0/auth.json) holds a
-#                            login for it
+#                            login for it. Its sha256 (lower-cased) goes in the inventory as
+#                            registrySha256, never its name: the control plane then recognises an
+#                            image written with this registry's host as one of its own and stores
+#                            it without the host, which is the only form a record may carry (#1141)
 #   SBX_SYS_ROOT             default /: where /proc and /sys/fs/cgroup are read from (a test seam)
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
@@ -369,9 +372,14 @@ memory_report() {
 # SBX_ACTIVE_LIMIT and keeps a running build on this host); its limits, with its start limit,
 # measured start time and idle grace; and its memory.
 inventory() {
-  local f w r out="$WORK/inventory.json" mem='{}' secs
+  local f w r out="$WORK/inventory.json" mem='{}' secs reg=''
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
   secs="$(start_seconds)"
+  # The hash of this host's registry, not its name: enough for the control plane to recognise an
+  # image written with it (#1141), and it carries no account id, so the rule that the registry
+  # name never leaves the host still holds.
+  [[ -z "${SBX_REGISTRY:-}" ]] ||
+    reg="$(printf '%s' "$SBX_REGISTRY" | tr '[:upper:]' '[:lower:]' | sha256sum | cut -d' ' -f1)"
   {
     printf '{"holds":['
     local sep=''
@@ -381,9 +389,10 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d%s}}' \
+    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d%s}%s}' \
       "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
-      "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "${secs:+,\"startSeconds\":$secs}"
+      "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "${secs:+,\"startSeconds\":$secs}" \
+      "${reg:+,\"registrySha256\":\"$reg\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null
 }

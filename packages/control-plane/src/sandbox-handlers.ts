@@ -40,11 +40,19 @@ import {
   type StartQueue,
 } from './activation.js';
 import { activationLock } from './activation-lock.js';
-import { busyWorkers, freshHosts, heldFresh, hostViewsOf, liveSnapshots } from './host-handlers.js';
+import {
+  busyWorkers,
+  freshHosts,
+  heldFresh,
+  hostViewsOf,
+  liveSnapshots,
+  ownRegistryHashes,
+} from './host-handlers.js';
 import { SubjectQueue } from './subject-document.js';
 import {
   checkCreate,
   DEFAULT_GATE_RECORD_SCHEMA,
+  normalizeOwnRegistry,
   normalizeSpec,
   ownedSource,
   policyDigest,
@@ -1218,11 +1226,23 @@ async function admitBuild(
           ),
         ]
       : [];
+  // The deployment's own registry host, written out, is the same image as one with no host at all,
+  // and only the host-less form can be stored: the agent refuses to send a template record naming
+  // its registry (`leak_refused`), so an admitted create would build and fail at the report. It is
+  // dropped here, before the policy reads the image and before anything keeps it (#1141). The
+  // spec's own copy too (M7.spec_image compares them, and the build host writes the spec's into
+  // the template record), so the two forms are one create however the user writes them.
+  const own = ownRegistryHashes(deps);
+  const image = typeof b.image === 'string' ? normalizeOwnRegistry(b.image, own) : '';
+  const asked =
+    typeof spec.image === 'string'
+      ? { ...spec, image: normalizeOwnRegistry(spec.image, own) }
+      : spec;
   const result = checkCreate(
     {
       id,
-      image: typeof b.image === 'string' ? b.image : '',
-      spec,
+      image,
+      spec: asked,
       ...(typeof b.profile === 'string' ? { profile: b.profile } : {}),
       ...(gateRecordBytes ? { gateRecordBytes } : {}),
       ...(attester ? { subject: attester } : {}),
@@ -1278,8 +1298,8 @@ async function admitBuild(
     );
   const now = seconds(deps);
   const handle = buildHandle(deps.newId());
-  const built = normalizeSpec(spec);
-  const want = reuseKey(b.image as string, built, result.profile, result.gateRecordSha256);
+  const built = normalizeSpec(asked);
+  const want = reuseKey(image, built, result.profile, result.gateRecordSha256);
   let reused: TemplateBuild | undefined;
   // The quota is the template's owner's: an admin adding a build to another's template uses the
   // owner's buildsQueued, not its own. The owner's lock is held around the check and the write
@@ -1372,7 +1392,7 @@ async function admitBuild(
             kind: 'create',
             subject: p.sub,
             body: {
-              image: b.image as string,
+              image,
               // A round trip through JSON: what the client sent, as the wire carries it (no
               // undefined), with the guest size under the key the build reads (normalizeSpec).
               spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
@@ -1416,7 +1436,7 @@ async function admitBuild(
             queuedAtMs: deps.now(),
             provenance: created.digest,
             request: {
-              image: b.image as string,
+              image,
               spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
               ...(result.gateRecordSha256 ? { gateRecordSha256: result.gateRecordSha256 } : {}),
             },

@@ -310,6 +310,37 @@ export function registryOf(image: string): string {
   return r === 'index.docker.io' ? 'docker.io' : r;
 }
 
+/**
+ * sha256 of a registry host, lower-cased: what a build host reports for its `SBX_REGISTRY` in its
+ * inventory instead of the name (#1141), so the control plane can recognise its own registry
+ * without ever holding it. A hash confirms a name the control plane already has -- the one in the
+ * image a user is creating -- and carries none, so a private registry whose host names a cloud
+ * account still never reaches the control plane, its clients or its provenance.
+ */
+export const registryHash = (host: string): string =>
+  createHash('sha256').update(host.toLowerCase()).digest('hex');
+
+/**
+ * The image with the deployment's own registry host removed, when a build host reported that
+ * registry's hash (ownRegistryHashes): `ghcr.io/team/x@sha256:...` and `team/x@sha256:...` are the
+ * same image on a deployment whose hosts pull from `ghcr.io`, and the policy calls that registry
+ * `<default>` -- an image with no host. Only the host-less form can be stored: the agent refuses
+ * to send a template record that names its registry (`leak_refused`), so a create admitted with
+ * the host would build and then fail at the report (#1141).
+ *
+ * shortcut: the host is compared as written, so `index.docker.io` and `docker.io` hash apart. A
+ * deployment whose `SBX_REGISTRY` is one of those two and whose users write the other gets the old
+ * refusal, with the hint; normalise both to `docker.io` here if that ever comes up.
+ */
+export function normalizeOwnRegistry(
+  image: string,
+  ownRegistryHashes: ReadonlySet<string>,
+): string {
+  const host = registryHostOf(image);
+  if (host === '<default>' || !ownRegistryHashes.has(registryHash(host))) return image;
+  return image.slice(host.length + 1);
+}
+
 function registryHostOf(image: string): string {
   const first = image.split('/')[0] ?? '';
   return image.includes('/') &&
@@ -399,10 +430,20 @@ export function checkCreate(
     'image must be pinned by digest, [host[:port]/]path@sha256:<64 hex> (lowercase path, no tag)',
   );
   const allowed = policy.allowedRegistries.map((r) => r.toLowerCase());
+  // A deployment's own registry is `<default>` here, and its name is a build-host setting the
+  // control plane may not know (SBX_REGISTRY, normalizeOwnRegistry), so an image written with that
+  // host is refused as a registry nobody allowed. The hint names the one fix a user has, instead
+  // of sending them to an admin to allow a registry that would not help (#1141).
+  const ownHint =
+    allowed.includes('<default>') && pinned && registryOf(input.image) !== '<default>'
+      ? ". If this is your deployment's own registry, write the image without its host: " +
+        // The host is everything before the first `/`, so the rest is the image a user can retry.
+        input.image.slice(input.image.indexOf('/') + 1)
+      : '';
   rule(
     'registry',
     pinned && allowed.includes(registryOf(input.image)),
-    `image registry ${pinned ? registryOf(input.image) : '?'} is not allowed (policy allowedRegistries)`,
+    `image registry ${pinned ? registryOf(input.image) : '?'} is not allowed (policy allowedRegistries)${ownHint}`,
   );
   if (pinned) {
     const reg = registryOf(input.image);
