@@ -148,8 +148,8 @@ template's registered default build and every build of the owner's personal temp
   `install_failed` from its host's last report (`install_failed` only where the host agent
   installs workers itself, with template auto-install). A use of that build is refused at once
   (below).
-  `mocactl sbx templates activate --wait` stops on `not_installed` and `start_failed` (exit 1)
-  and keeps waiting on `install_failed`, which the host retries.
+  `mocactl sbx templates activate --wait` stops on `not_installed`, `start_failed` and
+  `memfile_mismatch` (exit 1) and keeps waiting on `install_failed`, which the host retries.
 - **The memory allowance.** A build of a template with an owner is charged to the owner's memory
   allowance, whoever activates it. When the owner has one, an activation over it is refused
   `429 quota_exceeded` with `quota: memory` and the fields `owner`, `limitMib`, `usedMib`,

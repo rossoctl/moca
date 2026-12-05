@@ -26,6 +26,7 @@ import {
   type SandboxConfig,
 } from './sandbox-config.js';
 import {
+  alreadyCharged,
   chargeable,
   chargedTo,
   costMib,
@@ -1233,17 +1234,21 @@ async function admitBuild(
   // template with no owner (declared or imported) is never gated for an admin. A caller who is
   // neither the owner nor an admin is judged himself, so the gate is never an existence oracle for
   // a private template: the checks below answer for one he may not see.
-  const current = existing ? await cat.get(id) : null;
-  const owner = current && (current.owner === p.sub || isAdmin(p)) ? current.owner : p.sub;
+  // The gate's owner is judged again inside the write: a transfer that lands in between makes the
+  // write throw OWNER_MOVED, and the create comes back through the gate under the new owner.
+  const judgedOwner = (cur: TemplateDoc | null | undefined): string | null =>
+    cur && (cur.owner === p.sub || isAdmin(p)) ? cur.owner : p.sub;
   // A new build of a system-wide template is charged to nobody, so it is not gated (§5.1, §6.2),
   // on either create route (POST /v1/templates on an existing id included). A system-wide template
-  // is deployment-visible, so skipping is no existence oracle either.
-  const stored = existing ? current : TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
-  if (
-    stored?.systemWide !== true &&
-    owner !== null &&
-    memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib === 0
-  ) {
+  // is deployment-visible, so skipping is no existence oracle either. `stored` is the template as
+  // read for this attempt; a promote or demote before the write throws GATE_MOVED there.
+  const gate = async (owner: string | null, stored: TemplateDoc | null): Promise<void> => {
+    if (
+      stored?.systemWide === true ||
+      owner === null ||
+      memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib !== 0
+    )
+      return;
     // No stream is written for a refused create: one audit line, as a policy refusal on a new id.
     if (TEMPLATE_ID_RE.test(id))
       await auditBestEffort(deps, 'template_create_refused', id, {
@@ -1259,7 +1264,11 @@ async function admitBuild(
         ? "making templates isn't enabled for you on this deployment; ask an admin"
         : `making templates isn't enabled for ${owner} on this deployment; ask an admin to give them a memory allowance`,
     );
-  }
+  };
+  const current = existing ? await cat.get(id) : null;
+  let stored = existing ? current : TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
+  let gateOwner = judgedOwner(current);
+  await gate(gateOwner, stored);
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
@@ -1378,6 +1387,8 @@ async function admitBuild(
           }
           // The owner charged is the one read before the lock; a transfer meanwhile runs it again.
           if ((cur?.owner ?? p.sub) !== charged) throw OWNER_MOVED;
+          // The gate judged the owner read before the write; a transfer since judges it again.
+          if (judgedOwner(cur) !== gateOwner) throw OWNER_MOVED;
           // The create gate was judged on `stored`: skipped for a system-wide template. A promote
           // or demote meanwhile runs the admission again through the gate.
           if ((cur?.systemWide === true) !== (stored?.systemWide === true)) throw GATE_MOVED;
@@ -1523,6 +1534,10 @@ async function admitBuild(
       if (err !== OWNER_MOVED) throw err;
       if (attempt >= 3)
         throw new CpError('internal_error', "the template's owner kept changing; retry the create");
+      const again = TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
+      stored = again;
+      gateOwner = judgedOwner(existing ? again : null);
+      await gate(gateOwner, stored);
     }
   }
   if (reused) {
@@ -1895,7 +1910,7 @@ async function takeLeaseLocked(
     });
   // A graced worker gives its slot up to this lease (it is not `placed`, so never "displaced"
   // below); the workers with a live sandbox drain, keep their slot, and are never graced. Also what
-  // the memory allowance counts as charged (chargeable).
+  // the memory allowance counts as charged (chargeable, alreadyCharged).
   const busy = await busyWorkers(deps, nowS);
   const autoInstall = deps.config.workerTokens === true;
   // One rule per lease (self-serve templates §5.2): the owner's memory allowance when the owner's
@@ -1905,7 +1920,7 @@ async function takeLeaseLocked(
   const allowance = owner ? memoryFor(pol, owner, autoInstall) : null;
   if (owner && allowance) {
     // A lease on a build already charged adds nothing: never refused, even over the allowance.
-    if (!chargeable(fresh, nowS, hosts, busy)) {
+    if (!alreadyCharged(fresh, docs, owner, nowS, hosts, busy)) {
       const heldBy = chargedTo(docs, owner, nowS, hosts, busy);
       const used = heldBy.reduce((n, x) => n + x.costMib, 0);
       const cost = costMib(fresh);
@@ -2475,7 +2490,7 @@ function goneOf(
  * 409 template_unavailable for a build whose worker won't start without someone acting
  * (self-serve templates §7.4): `readiness: unavailable` and the reason; for `install_failed`,
  * Retry-After to the agent's next attempt (INSTALL_RETRY_S after the failed one, at least 1 s).
- * The host's `detail` is passed through as it sent it (its agent redacts it).
+ * The host's `detail` is its report's reason as sent (host-agent.sh's worker_report redacts it).
  */
 function workerGone(id: string, buildId: string, f: WorkerFailure, nowS: number): CpError {
   const retryAfter =

@@ -4728,10 +4728,10 @@ paths:
         why, kept in its `activate` record. The control plane keeps the host's last refusal for
         each build it is asked to run, and a code that says the worker won't start without
         someone acting gives the build, while placed on this host and not attached, readiness
-        `unavailable` with its readinessReason: `not_installed` (and `worker_tokens_off`) read
-        `not_installed`, unless the host installs a missing worker itself; `start_failed` and
-        `no_record` read `start_failed`; `install_failed` and `memfile_mismatch` read themselves;
-        `busy` reads none. A report with no code (an older agent) gives no reason, as before. Any
+        `unavailable` with its readinessReason: `not_installed` reads `not_installed` unless the
+        host installs a missing worker itself; `worker_tokens_off` always reads `not_installed`;
+        `start_failed` and `no_record` read `start_failed`; `install_failed` and
+        `memfile_mismatch` read themselves; `busy` reads none. A report with no code (an older agent) gives no reason, as before. Any
         other report for the build (`attached` first) clears the refusal.
 
         `installed` and `install_failed` (1.44.0, self-serve templates design §4.3) come from an
@@ -4825,7 +4825,8 @@ paths:
         image-digest worker id gets none. The calling host is the one that built it (the build's
         claim, the control plane's own record: listing another host's build in an inventory gets
         nothing). And the host still holds it: its last inventory lists it, or it reported the
-        build `built` after that inventory. A host that has sent no inventory since the control
+        build `built` after that inventory (times are whole seconds: a build reported built in the
+        same second as the last inventory counts as built after it). A host that has sent no inventory since the control
         plane started counts as not holding it, until its next inventory.
 
         A refusal issues nothing. An issue writes an audit line, `worker_token_issued`, with the

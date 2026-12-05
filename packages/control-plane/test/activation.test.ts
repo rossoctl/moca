@@ -1123,13 +1123,24 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     const len = async () => (await d.provenance!.chain('template/t1')).length;
     await report(d, 'install_failed', { reason: 'curl: (22) 503' });
     const after = await len();
-    now += 300_000;
+    const failedAt = Math.floor(now / 1000);
+    const at = () => d.hosts!.get('host-1')!.refused![hash('1')]!.at;
+    // A repeat within the agent's retry interval (it reports every 15 s) keeps the failed
+    // attempt's time, so the mint's Retry-After counts down to the next attempt.
+    for (const step of [15_000, 15_000]) {
+      now += step;
+      expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
+        recorded: null,
+      });
+      expect(at()).toBe(failedAt);
+    }
+    // One INSTALL_RETRY_S after the failure is the next attempt's: its time moves, still no record.
+    now += 270_000;
     expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
       recorded: null,
     });
     expect(await len()).toBe(after);
-    // The repeat moves the refusal's time, so the mint's Retry-After counts from the last attempt.
-    expect(d.hosts!.get('host-1')!.refused![hash('1')]!.at).toBe(Math.floor(now / 1000));
+    expect(at()).toBe(Math.floor(now / 1000));
     // Another reason is a new failure: recorded.
     expect((await report(d, 'install_failed', { reason: 'install-host.sh: exit 1' })).body).toEqual(
       { recorded: 'install_failed' },
@@ -2127,6 +2138,30 @@ describe("the token mint on a worker that won't come back (§7.4)", () => {
     // Past its retry time (the agent is late): at least 1 s.
     d.hosts!.get('host-1')!.refused![hash('1')]!.at = nowS() - 400;
     expect((await refusal(() => mint(d, id))).retryAfterS).toBe(1);
+  });
+
+  it("counts install_failed's Retry-After down from the failed attempt across repeated reports", async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(300);
+    // The agent repeats the same refusal every 15 s until its next attempt: the time stays the
+    // failed attempt's, so Retry-After counts down.
+    now += 15_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(285);
+    now += 15_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    const w = writeOf(await mint(d, id).catch((x) => x));
+    expect(w.headers['Retry-After']).toBe('270');
+    // The next attempt fails too (INSTALL_RETRY_S after the first): a new failure, counted afresh.
+    now += 270_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(300);
+    // Other codes keep moving the time as now (the refusal's age stays current).
+    await refuse(d, 'start_failed', 'systemctl start failed');
+    now += 15_000;
+    await refuse(d, 'start_failed', 'systemctl start failed');
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]!.at).toBe(nowS());
   });
 
   it('mints as today for a worker expected back: activating, not_held, inactive', async () => {
@@ -5281,6 +5316,108 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
       usedMib: 2 * c,
       limitMib: c,
     });
+  });
+
+  it('charges one worker once, whichever of its builds hold it', async () => {
+    const d = await three();
+    // A second build of t1 from the same image: the same worker, sbx_t1.
+    await registered(d, 't1', hash('4'), 'sbx_t1', alice, { another: true, vcpus: 4 });
+    const holds = { [hash('1')]: 't1', [hash('4')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' };
+    await inventory(d, 'host-1', holds, 8);
+    const t1 = (await d.templates!.get('t1'))!;
+    expect(t1.builds.filter((b) => b.status === 'registered').map((b) => b.worker)).toEqual([
+      'sbx_t1',
+      'sbx_t1',
+    ]);
+    const c = costMib(t1.builds[0]!);
+    await allow(d, { [alice.sub]: c });
+    // Only build 1 is leased, its worker not started yet: a lease on build 2 is the same worker,
+    // already charged, so it is never refused.
+    expect((await activate(d, 't1', alice, { build: hash('1') })).status).toBe(200);
+    expect((await activate(d, 't1', bob, { build: hash('4') })).status).toBe(200);
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    await allow(d, { [alice.sub]: 2 * c });
+    // Build 2's lease ends; build 1's stays and the worker runs: both builds are chargeable, one
+    // worker is charged once, at the leased build.
+    await HANDLERS.deactivateTemplate!(ctx({ principal: bob, params: { id: 't1' }, body: {} }), d);
+    const leases = (id: string) =>
+      d.templates!.get('t1').then((t) => t!.builds.find((b) => b.buildId === id)!.leases ?? []);
+    expect(await leases(hash('4'))).toEqual([]);
+    expect(await leases(hash('1'))).toHaveLength(1);
+    await inventory(d, 'host-1', holds, 8, [], { runningWorkers: ['sbx_t1'] });
+    expect(await quotaOf(d)).toEqual({
+      limitMib: 2 * c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    // An activation that fits is admitted.
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).usedMib).toBe(2 * c);
+  });
+
+  it("charges the owner for a non-owner's first use", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c, [bob.sub]: 100_000 });
+    // bob's sandbox create on alice's t1 takes a lease (first use): bob's, charged to alice.
+    const first = await refusal(() =>
+      HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't1' } }), d),
+    );
+    expect(first).toMatchObject({ code: 'template_not_active' });
+    const t1 = (await d.templates!.get('t1'))!.builds[0]!;
+    expect((t1.leases ?? []).map((l) => l.subject)).toEqual([bob.sub]);
+    expect(await quotaOf(d)).toEqual({
+      limitMib: c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    expect(await quotaOf(d, bob)).toMatchObject({ usedMib: 0, charged: [] });
+    // alice's allowance is full: bob's first use of her t2 is refused on it.
+    const e = await refusal(() =>
+      HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't2' } }), d),
+    );
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'memory', owner: alice.sub, usedMib: c, limitMib: c },
+    });
+    expect((await d.templates!.get('t2'))!.builds[0]!.leases ?? []).toEqual([]);
+  });
+
+  it('releases the charge when its lease expires', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await activate(d, 't1', alice, { leaseSeconds: 60 });
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    expect((await refusal(() => activate(d, 't2', alice)))?.code).toBe('quota_exceeded');
+    // No deactivate: the lease runs out, and nothing else holds the worker.
+    now += 61_000;
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' }, 8);
+    expect(await quotaOf(d)).toMatchObject({ usedMib: 0, charged: [] });
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).charged).toEqual([
+      { template: 't2', buildId: hash('2'), costMib: c },
+    ]);
+  });
+
+  it('recomputes the same charge after a control-plane restart', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 3 * c });
+    await activate(d, 't1', alice);
+    // t2's worker runs with no lease: charged through its host's report alone.
+    const holds = { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' };
+    await inventory(d, 'host-1', holds, 8, [hash('2')]);
+    const before = await quotaOf(d);
+    expect(before.usedMib).toBe(2 * c);
+    // A restart: the host registry is memory only, so it starts empty; the leases are stored.
+    d.hosts = new HostRegistry();
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    // The host's next inventory re-sends what it runs: the same charge.
+    await inventory(d, 'host-1', holds, 8, [hash('2')]);
+    expect(await quotaOf(d)).toEqual(before);
   });
 
   it('counts a draining worker with no lease', async () => {

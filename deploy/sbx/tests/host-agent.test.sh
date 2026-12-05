@@ -1094,4 +1094,25 @@ wo || fail 'a wanted state without remove failed'
 grep -q '"removed":0,"errors":0' "$TMP/out" || fail 'a wanted state without remove (an older control plane) is not taken'
 pass 'removes a retired build only when named and matched by its own record, never a running worker or a bad snapshot name; a failed uninstall or delete keeps the record and is not reported'
 
+# 28. A worker report's reason leaves the host redacted, as a failed build's does (every event): the
+#     control plane keeps it, readable by clients and append-only in provenance. The agent's own
+#     functions, run alone, with the API call stubbed to keep what it would send.
+(
+  WORK="$TMP/wr" SBX_HOST_ID=host-1; export SBX_REGISTRY=reg.internal
+  mkdir -p "$WORK"
+  api() { cp "$3" "$WORK/sent.json"; }
+  error() { echo "error: $*" >&2; }
+  eval "$(sed -n -e '/^redact() {/,/^}/p' -e '/^worker_report() {/,/^}/p' "$A")"
+  declare -F redact worker_report >/dev/null || fail 'redact or worker_report not found in the agent'
+  worker_report sha256:3 refused 'pull https://quay.io/acme/moca-microvm failed; reg.internal/x unreachable at 10.0.0.7' start_failed
+  ! grep -qE 'quay\.io|reg\.internal|10\.0\.0\.7|https?://' "$WORK/sent.json" || fail "a worker report's reason left the host unredacted: $(cat "$WORK/sent.json")"
+  jq -e '.event == "refused" and .code == "start_failed" and (.reason | test("<url>")) and (.reason | test("<registry>")) and (.reason | test("<ip>"))' \
+    "$WORK/sent.json" >/dev/null || fail "the redacted reason is not marked: $(cat "$WORK/sent.json")"
+  worker_report sha256:3 detached 'stopped for reg.internal'
+  jq -e '.event == "detached" and .reason == "stopped for <registry>"' "$WORK/sent.json" >/dev/null || fail "a non-refusal's reason is not redacted: $(cat "$WORK/sent.json")"
+  worker_report sha256:3 attached
+  jq -e '. == {buildId: "sha256:3", event: "attached"}' "$WORK/sent.json" >/dev/null || fail "a report with no reason gained one: $(cat "$WORK/sent.json")"
+) || exit 1
+pass "a worker report's reason is redacted (registry, URL, IP) for every event; none is added when there is none"
+
 echo 'all host-agent.sh tests passed'

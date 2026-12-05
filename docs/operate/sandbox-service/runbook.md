@@ -2017,11 +2017,17 @@ template-worker shape (`sbx_<id>_<12 hex>`) with no static token, and only with 
 running worker. A worker that has a static token (its file in `SH_RELAY_TOKEN_DIR`, or
 `SH_RELAY_TOKEN_<id>`) is still admitted only by that token, and with worker tokens on
 `SH_RELAY_TOKEN` no longer admits any id of that shape. A refused attach logs a fixed reason,
-never the token, as `attach refused for <worker>: <reason>`. The two an operator may see are
-`a static token exists for this worker` (the worker presented a token the static one does not
-match, and has a static token, or an unreadable token file: an operator's worker, fix its token
-file or `SH_RELAY_TOKEN_<id>`) and `token is for another worker` (a worker token issued for
-another worker id: the worker's token file holds the wrong worker's token).
+never the token, as `attach refused for <worker>: <reason>`; the reason is any of the worker-token
+verifier's fixed messages. Common ones: `a static token exists for this worker` (the worker
+presented a token the static one does not match, and has a static token, or an unreadable token
+file: an operator's worker, fix its token file or `SH_RELAY_TOKEN_<id>`); `token is for another
+worker` (a worker token issued for another worker id: the worker's token file holds the wrong
+worker's token); `token expired` (the token's TTL, `SH_WORKER_TOKEN_TTL_SECONDS`, ran out before
+the worker attached: the worker needs a newly issued one); `unknown token key id` or `bad token
+signature` (the relay's `SH_SANDBOX_TOKEN_PUBLIC_KEYS` lacks the control plane's current signing
+key, or the token was altered); `wrong token issuer` (the relay and the control plane name
+different issuers); and `malformed token`, `unsupported alg`, `wrong token typ (want ...)` or
+`wrong token audience` (the file does not hold a worker token at all).
 
 Known limits: a claimed build is not re-queued if the agent dies mid-build (cancel it, `POST
 /v1/templates/{id}/builds/{build}/cancel`, and create it again); one poll builds up to

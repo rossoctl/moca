@@ -171,8 +171,8 @@ Additive:
   cannot be read, or on any other readiness, answers as before.
 - `POST /v1/sandboxes` and `POST /v1/sessions` (a session's sandbox template) refuse such a build
   at once with the same `409 template_unavailable` and reasons, and take no lease. Before, they
-  took one and answered `409 template_not_active` with Retry-After, so a client waited for a
-  worker that would not start.
+  took one (an activating build) and answered `409 template_not_active` with Retry-After, so a
+  client waited for a worker that would not start.
 
 ## 1.42.0
 
