@@ -1014,6 +1014,7 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
     await setQuota(d, alice.sub, { memoryMib: 0 });
     expect((await create(d, body({ spec: { ...spec, description: 'again' } }))).status).toBe(202);
+    expect((await d.templates!.get(ID))!.builds).toHaveLength(2);
     expect(audited(d)).toEqual([]);
   });
 
