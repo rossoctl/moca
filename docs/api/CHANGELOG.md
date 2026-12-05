@@ -39,9 +39,9 @@ an `active` slot. With it on, a missing `memoryMib` reads as 0. Additive, but fo
   the first check, judges the owner (an admin adding a build to another subject's template is
   gated by that owner's allowance, and the message names the owner; a caller who is neither the
   owner nor an admin is judged on their own allowance, so the gate never reveals a private
-  template), and writes an audit-log line, no record. A declared or
-  imported template (no owner) is never gated. The `Error` code enum gains
-  `templates_not_enabled` (403).
+  template), and writes an audit-log line, no record. A declared or imported template (no owner)
+  is never gated for an admin; anyone else, who can't write it, is judged on their own allowance.
+  The `Error` code enum gains `templates_not_enabled` (403).
 - `POST /v1/templates/{id}/activate`: a personal template's builds are charged to its owner,
   whoever uses them, at `costMib` (the guest RAM plus 128 MiB), while anyone holds a live lease on
   one or its worker runs or is busy on a fresh host. When the owner has an allowance rule, an

@@ -201,8 +201,8 @@ quota). It bounds the memory that the active builds of the templates you own may
   (`mocactl sbx templates deactivate ID --all`).
 - **Built-in templates cost nothing.** Templates with no owner (declared, or the deployment's own)
   are charged to nobody, and their activation checks no quota; the templates imported from
-  `SH_SANDBOX_TEMPLATES` take no activation at all. An admin can make a template system-wide (coming with promotion), which then costs
-  nobody's allowance either.
+  `SH_SANDBOX_TEMPLATES` take no activation at all. An admin can make a template system-wide
+  (coming with promotion), which then costs nobody's allowance either.
 - **0 means creation is off.** With an allowance of 0, a template create, or a new build of one you
   own, is refused `403 templates_not_enabled`. Everything else stays open: you can still use the
   templates you can see.
