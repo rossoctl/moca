@@ -2222,39 +2222,43 @@ async function retireBuilds(
 }
 
 /**
- * A quota write's body (§5.2): exactly `templates`, `buildsQueued` and `active`, and `owned` when
- * given, returned as a new object of those, so nothing else the request carried reaches the
- * policy. Their values are policyProblems' to judge.
+ * A quota write's body (§5.1, §5.2): any of `templates`, `buildsQueued`, `active`, `owned` and
+ * `memoryMib`, at least one, returned as a new object of those given, so nothing else the request
+ * carried reaches the policy. A counter left out is putQuota's to fill; the values are
+ * policyProblems' to judge.
  */
-function quotaBody(v: unknown): Policy['quota'] {
+function quotaBody(v: unknown): Partial<Policy['quota']> {
   if (typeof v !== 'object' || v === null || Array.isArray(v))
-    throw new CpError(
-      'invalid_request',
-      'a quota is an object: templates, buildsQueued, active, optionally owned',
-    );
+    throw new CpError('invalid_request', `a quota is an object of any of ${QUOTA_KEYS.join(', ')}`);
   const extra = Object.keys(v).filter((k) => !(QUOTA_KEYS as readonly string[]).includes(k));
   if (extra.length > 0)
     throw new CpError(
       'invalid_request',
-      `a quota holds only templates, buildsQueued, active, owned (not ${extra.join(', ')})`,
+      `a quota holds only ${QUOTA_KEYS.join(', ')} (not ${extra.join(', ')})`,
     );
   const o = v as Record<string, unknown>;
-  return {
-    templates: o.templates,
-    buildsQueued: o.buildsQueued,
-    active: o.active,
-    ...(o.owned !== undefined ? { owned: o.owned } : {}),
-  } as Policy['quota'];
+  const out: Record<string, unknown> = {};
+  for (const k of QUOTA_KEYS) if (o[k] !== undefined) out[k] = o[k];
+  if (Object.keys(out).length === 0)
+    throw new CpError(
+      'invalid_request',
+      `a quota write names at least one of ${QUOTA_KEYS.join(', ')}`,
+    );
+  return out as Partial<Policy['quota']>;
 }
 
-/** Whether two quotas (or two absent overrides, null) hold the same four counters, owned unset alike. */
+/**
+ * Whether two quotas (or two absent overrides, null) hold the same counters, owned and memoryMib
+ * unset alike.
+ */
 const sameQuota = (a: Policy['quota'] | null, b: Policy['quota'] | null): boolean =>
   a === null || b === null
     ? a === b
     : a.templates === b.templates &&
       a.buildsQueued === b.buildsQueued &&
       a.active === b.active &&
-      a.owned === b.owned;
+      a.owned === b.owned &&
+      a.memoryMib === b.memoryMib;
 
 /** POST /v1/templates/{id}/retire (§5.1): every build of the template not yet retired. */
 async function retireTemplate(ctx: RequestCtx, deps: CpDeps) {
@@ -3106,8 +3110,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       );
     if (isDefault && ctx.body === null)
       throw new CpError('invalid_request', 'the default quota is set, never removed');
-    // Stored as the four counters alone: a key beyond them is refused, never kept in the policy.
-    // A body without owned leaves the target's owned as it is.
+    // Stored as the counters alone: a key beyond them is refused, never kept in the policy. A
+    // body may name only some (§5.1); change fills the others.
     const body = ctx.body === null ? null : quotaBody(ctx.body);
     // A compare-and-set (`?expect=`, JSON: the quota the client read, null for no override): the
     // write is made only if the target's quota is that value now, else 409 quota_changed with
@@ -3121,14 +3125,14 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       } catch {
         throw new CpError('invalid_request', 'expect must be a quota, or null, as JSON');
       }
-      expected = v === null ? null : quotaBody(v);
+      // Still a full quota, as read: the three counters, owned and memoryMib when set.
+      expected = v === null ? null : (quotaBody(v) as Policy['quota']);
+      const whole = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
       if (
         expected !== null &&
-        (![expected.templates, expected.buildsQueued, expected.active].every(
-          (n) => Number.isSafeInteger(n) && n >= 0,
-        ) ||
-          (expected.owned !== undefined &&
-            !(Number.isSafeInteger(expected.owned) && expected.owned >= 0)))
+        (![expected.templates, expected.buildsQueued, expected.active].every(whole) ||
+          (expected.owned !== undefined && !whole(expected.owned)) ||
+          (expected.memoryMib !== undefined && !whole(expected.memoryMib)))
       )
         throw new CpError('invalid_request', 'expect must hold whole numbers, as a quota does');
     }
@@ -3138,20 +3142,33 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     let next!: Policy;
     const change = (cur: Policy): Policy => {
       next = { ...cur, quotaBySubject: { ...(cur.quotaBySubject ?? {}) } };
-      // A body without owned keeps the target's owned, if it has one.
-      const keepOwned = (q: Policy['quota'], old: Policy['quota'] | undefined): Policy['quota'] =>
-        q.owned === undefined && old?.owned !== undefined ? { ...q, owned: old.owned } : q;
+      // A counter the body leaves out (§5.1): templates, buildsQueued and active keep the target's
+      // override's, else, for a subject with no override yet, the default's. owned and memoryMib
+      // keep the target's own only, so a new override never copies the default's: they go on
+      // falling back to it.
+      const target = isDefault ? cur.quota : cur.quotaBySubject?.[subject];
+      const fill = (b: Partial<Policy['quota']>): Policy['quota'] => {
+        const base = target ?? cur.quota;
+        // Given means present, a bad value (null too) included: policyProblems refuses it.
+        const or = <K extends keyof Policy['quota']>(k: K, from: Partial<Policy['quota']> = {}) =>
+          k in b ? b[k] : from[k];
+        const owned = or('owned', target);
+        const memoryMib = or('memoryMib', target);
+        return {
+          templates: or('templates', base) as number,
+          buildsQueued: or('buildsQueued', base) as number,
+          active: or('active', base) as number,
+          ...(owned !== undefined ? { owned } : {}),
+          ...(memoryMib !== undefined ? { memoryMib } : {}),
+        };
+      };
       if (isDefault) {
         before = cur.quota;
-        next.quota = keepOwned(body as Policy['quota'], cur.quota);
+        next.quota = fill(body!);
       } else {
-        before = cur.quotaBySubject?.[subject] ?? null;
+        before = target ?? null;
         if (body === null) delete next.quotaBySubject![subject];
-        else
-          next.quotaBySubject![subject] = keepOwned(
-            body as Policy['quota'],
-            cur.quotaBySubject?.[subject],
-          );
+        else next.quotaBySubject![subject] = fill(body);
       }
       if (expected !== undefined && !sameQuota(before as Policy['quota'] | null, expected))
         throw new CpError(

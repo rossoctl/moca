@@ -67,3 +67,142 @@ describe('policyProblems: quota.memoryMib (§5.1)', () => {
     ).toEqual([]);
   });
 });
+
+describe('PUT /v1/quota/*: a partial body (§5.1)', () => {
+  let seq = 0;
+  const setup = async (quota: Partial<Policy['quota']> = {}): Promise<TestDeps> => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-mem-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    const d = makeDeps({
+      newId: () => `${(++seq).toString(16).padStart(26, '0')}000000`,
+      templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
+      provenance,
+      policy: new FilePolicyStore({ dir, provenance }),
+      config: { routeProfile: 'sandbox' },
+    });
+    await d.policy!.set(pol(quota), admin.sub);
+    return d;
+  };
+  const putQuota = (d: TestDeps, subject: string, body: unknown, expect?: unknown) =>
+    HANDLERS.putQuota!(
+      ctx({
+        principal: admin,
+        params: { subject },
+        body,
+        ...(expect !== undefined
+          ? { query: new URLSearchParams({ expect: JSON.stringify(expect) }) }
+          : {}),
+      }),
+      d,
+    );
+  type Body = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const records = async (d: TestDeps) => (await d.provenance!.chain('policy')).length;
+  const stored = async (d: TestDeps) => (await d.policy!.current()).policy;
+
+  it("a write with only memoryMib keeps an override's counters", async () => {
+    const d = await setup();
+    await putQuota(d, alice.sub, { ...Q, owned: 7 });
+    const n = await records(d);
+    const r = (await putQuota(d, alice.sub, { memoryMib: 4096 })).body as Body;
+    expect(r).toMatchObject({
+      before: { ...Q, owned: 7 },
+      quota: { ...Q, owned: 7, memoryMib: 4096 },
+    });
+    expect((await stored(d)).quotaBySubject![alice.sub]).toEqual({
+      ...Q,
+      owned: 7,
+      memoryMib: 4096,
+    });
+    expect(await records(d)).toBe(n + 1);
+    // And a write without memoryMib keeps the override's.
+    await putQuota(d, alice.sub, { active: 3 });
+    expect((await stored(d)).quotaBySubject![alice.sub]).toEqual({
+      ...Q,
+      active: 3,
+      owned: 7,
+      memoryMib: 4096,
+    });
+    expect(await records(d)).toBe(n + 2);
+  });
+
+  it("a write with only memoryMib for a new override copies the default's three counters, not owned", async () => {
+    const d = await setup({
+      templates: 50,
+      buildsQueued: 4,
+      active: 6,
+      owned: 30,
+      memoryMib: 1024,
+    });
+    const n = await records(d);
+    const r = (await putQuota(d, alice.sub, { memoryMib: 4096 })).body as Body;
+    expect(r.before).toBeNull();
+    expect((await stored(d)).quotaBySubject![alice.sub]).toEqual({
+      templates: 50,
+      buildsQueued: 4,
+      active: 6,
+      memoryMib: 4096,
+    });
+    expect(await records(d)).toBe(n + 1);
+    // owned stays the default's, read through: not copied.
+    const q = (await HANDLERS.getQuota!(ctx({ principal: alice }), d)).body as Body;
+    expect(q).toMatchObject({ ownedSource: 'default', owned: { limit: 30 } });
+  });
+
+  it("a write with only memoryMib to the default keeps the default's counters", async () => {
+    const d = await setup({ owned: 30 });
+    const before = (await stored(d)).quota;
+    const n = await records(d);
+    const r = (await putQuota(d, 'default', { memoryMib: 2048 })).body as Body;
+    expect(r).toMatchObject({ target: 'default', before });
+    expect((await stored(d)).quota).toEqual({ ...before, memoryMib: 2048 });
+    expect(await records(d)).toBe(n + 1);
+    // A later write without memoryMib keeps it.
+    await putQuota(d, 'default', { active: 2 });
+    expect((await stored(d)).quota).toEqual({ ...before, active: 2, memoryMib: 2048 });
+  });
+
+  it('an empty body is refused', async () => {
+    const d = await setup();
+    const n = await records(d);
+    expect(await codeOf(() => putQuota(d, alice.sub, {}))).toBe('invalid_request');
+    expect(await codeOf(() => putQuota(d, 'default', {}))).toBe('invalid_request');
+    // A bad memoryMib too, by this route; nothing is written.
+    for (const memoryMib of [-1, 1.5, '4', null])
+      expect(await codeOf(() => putQuota(d, alice.sub, { memoryMib }))).toBe('invalid_request');
+    expect(await records(d)).toBe(n);
+  });
+
+  it('expect still guards a partial write', async () => {
+    const d = await setup();
+    // No override yet: null is the value expected, and a partial write is taken.
+    expect((await putQuota(d, alice.sub, { memoryMib: 4096 }, null)).status).toBe(200);
+    const now = (await stored(d)).quotaBySubject![alice.sub]!;
+    const n = await records(d);
+    // A stale expect (another admin's write came in between): quota_changed, nothing written.
+    expect(await codeOf(() => putQuota(d, alice.sub, { memoryMib: 8192 }, null))).toBe(
+      'quota_changed',
+    );
+    expect(
+      await codeOf(() => putQuota(d, alice.sub, { memoryMib: 8192 }, { ...now, memoryMib: 2048 })),
+    ).toBe('quota_changed');
+    const { memoryMib: _m, ...noMem } = now;
+    expect(await codeOf(() => putQuota(d, alice.sub, { memoryMib: 8192 }, noMem))).toBe(
+      'quota_changed',
+    );
+    expect(await records(d)).toBe(n);
+    expect((await stored(d)).quotaBySubject![alice.sub]).toEqual(now);
+    // expect is still a full quota: a partial one, or a bad memoryMib in it, is refused.
+    expect(
+      await codeOf(() => putQuota(d, alice.sub, { memoryMib: 8192 }, { memoryMib: 4096 })),
+    ).toBe('invalid_request');
+    expect(
+      await codeOf(() => putQuota(d, alice.sub, { memoryMib: 8192 }, { ...now, memoryMib: -1 })),
+    ).toBe('invalid_request');
+    // The value now is taken: one more policy record.
+    expect(((await putQuota(d, alice.sub, { memoryMib: 8192 }, now)).body as Body).quota).toEqual({
+      ...now,
+      memoryMib: 8192,
+    });
+    expect(await records(d)).toBe(n + 1);
+  });
+});

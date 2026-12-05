@@ -3663,7 +3663,8 @@ describe('admin quotas (§5.2)', () => {
     expect(await refusal(() => putQuota(d, alice.sub, { ...q, templates: -1 }))).toBe(
       'invalid_request',
     );
-    expect(await refusal(() => putQuota(d, alice.sub, { templates: 1 }))).toBe('invalid_request');
+    // A partial body is a write (§5.1); an empty one is not.
+    expect(await refusal(() => putQuota(d, alice.sub, {}))).toBe('invalid_request');
     expect(await refusal(() => putQuota(d, 'default', null))).toBe('invalid_request');
     expect(await refusal(() => putQuota(d, alice.sub, [1, 1, 1]))).toBe('invalid_request');
   });
