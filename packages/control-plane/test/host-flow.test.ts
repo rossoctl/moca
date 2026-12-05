@@ -429,7 +429,7 @@ describe('the host agent flow (§6.1, §8.2)', () => {
         {
           rule: 'T.unique',
           passed: true,
-          message: `supersedes registered build ${b1}, whose snapshot no other host holds`,
+          message: `supersedes registered build ${b1}, whose snapshot no fresh host holds`,
         },
       );
       expect(chain.at(-3)).toMatchObject({

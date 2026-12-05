@@ -4247,12 +4247,17 @@ paths:
         a declared template's worker. With the feature off, neither runs. With it on, a build with
         `rebuildOf` (a `--build-tag` rebuild, whose manifest hash is always new) supersedes the
         build its `rebuildOf` names, by that link, when that build is still registered, the host
-        that claimed the rebuild did not already hold the rebuild's snapshot, and no fresh host,
-        this one included, holds the old build's snapshot; another build of this one's manifest
-        hash is still a `T.unique` clash. The old build is retired (`reason.step: superseded`), its
-        live leases move to the new build, and each tag that named it moves too, with a `tag`
-        record by `policy` (`{tag, buildId, before}`). With the feature off, a rebuild supersedes
-        only a build of the same manifest hash, as before.
+        that claimed the rebuild did not already hold the old build's snapshot when it claimed the
+        rebuild, and no fresh host, this one included, holds the old build's snapshot; another
+        build of this one's manifest hash is still a `T.unique` clash. The old build is retired
+        (`reason.step: superseded`), its live leases move to the new build, and each tag that
+        named it moves too, with a `tag` record by `policy` (`{tag, buildId, before}`). A rebuild
+        whose old build is still registered but cannot be superseded (the claiming host held the
+        old build's snapshot at the claim, or a fresh host still holds it, so the old build is
+        usable there) is no rebuild: it is rejected, rule `T.unique`, naming the old build, which
+        stays registered with its leases and tags. A rebuild whose old build is no longer
+        registered (retired, say) supersedes nothing and registers as a new build. With the
+        feature off, a rebuild supersedes only a build of the same manifest hash, as before.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }

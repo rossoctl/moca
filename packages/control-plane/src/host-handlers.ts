@@ -1171,7 +1171,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // templates §3.3): a rebuild supersedes the build its `rebuildOf` names, by that link, on the
       // same conditions otherwise. No fresh host may hold the old snapshot, this one included: the
       // hashes differ, so this host's inventory no longer stands in for the new snapshot. The tags
-      // naming the old id then move to the new one (below).
+      // naming the old id then move to the new one (below). A rebuild of a still-registered build
+      // that fails those conditions is rejected (`unsuperseded`), never registered beside it.
       const byLink = deps.config.workerTokens === true;
       const old = byLink
         ? c.builds.find((x) => x !== y && (x.handle ?? x.buildId) === y.rebuildOf)
@@ -1204,7 +1205,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
           ? {
               rule: 'T.unique',
               passed: true,
-              message: `supersedes registered build ${supersedes.handle ?? supersedes.buildId}, whose snapshot no other host holds`,
+              // By the link no fresh host may hold it, this one included (heldFresh).
+              message: `supersedes registered build ${supersedes.handle ?? supersedes.buildId}, whose snapshot ${byLink ? 'no fresh host' : 'no other host'} holds`,
             }
           : twin
             ? {
@@ -1252,8 +1254,11 @@ export const HOST_HANDLERS: Record<string, Handler> = {
             }
           : undefined;
       // The twin's live leases move to this build, as its tags do: each holder's activation (and
-      // the worker it keeps running) carries on, on the build that now has the id. Each lease keeps
-      // its `since` and the `activate` record it cites.
+      // the worker it keeps running) carries on, on the build that now has the id. By the link the
+      // new build has its own id and worker instead: a moved lease makes it the wanted build, so
+      // each holder's activation carries on, on the new build and the worker placement starts for
+      // it (the old build, retired, is wanted no more). Each lease keeps its `since` and the
+      // `activate` record it cites.
       const nowS = seconds(deps);
       const moved = superseded ? (supersedes!.leases ?? []).filter((l) => l.until > nowS) : [];
       if (superseded) {
