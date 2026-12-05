@@ -1015,10 +1015,13 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     // `attached`, its next inventory lists the build running.
     await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [hash('1')]);
     expect(d.hosts!.get('host-1')!.refused![hash('1')]).toBeUndefined();
-    // Unattached (a relay restart, a reconnect): activating, not unavailable, and a token.
+    // Unattached (a relay restart, a reconnect): activating, not unavailable, and a wait for the
+    // worker (§7.4), not a refusal; a token once it attaches.
     const b = await build(d);
     expect(b.readiness).toBe('activating');
     expect(b).not.toHaveProperty('readinessReason');
+    expect(await mint().catch((e: { code: string }) => e.code)).toBe('template_not_active');
+    attachedNow = ['sbx_t1'];
     const m = await mint();
     expect(m.status).toBe(200);
     expect((m.body as Body).token).toEqual(expect.any(String));
@@ -1985,7 +1988,7 @@ describe('activation on first use (§6.4)', () => {
   });
 });
 
-describe("the token mint on a worker that won't come back (§7.4)", () => {
+describe('the token mint on a worker that is not attached (§7.4)', () => {
   const mint = (d: TestDeps, id: string, body: Record<string, unknown> = {}) =>
     HANDLERS.mintSandboxToken!(ctx({ principal: alice, params: { id }, body }), d);
   const refusal = async (f: () => Promise<unknown>) => {
@@ -2103,7 +2106,7 @@ describe("the token mint on a worker that won't come back (§7.4)", () => {
       asHost('host-1', {}, { buildId: hash('1'), event: 'detached' }),
       d,
     );
-    expect(await refusal(() => mint(d, id))).toEqual({ code: 'none' });
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
     await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [], { memfileMismatch: [hash('1')] });
     expect(await refusal(() => mint(d, id))).toEqual(mismatch);
   });
@@ -2131,32 +2134,199 @@ describe("the token mint on a worker that won't come back (§7.4)", () => {
     expect((await refusal(() => mint(d, id))).retryAfterS).toBe(1);
   });
 
-  it('mints as today for a worker expected back: activating, not_held, inactive', async () => {
+  it('answers a wait for a worker expected back: activating, not_held, inactive', async () => {
     const { d, id } = await stopped();
-    // Activating, no refusal: a token.
-    expect((await mint(d, id)).status).toBe(200);
+    const wait = async () => (await refusal(() => mint(d, id))).code;
+    // Activating, no refusal: a wait.
+    expect(await wait()).toBe('template_not_active');
     // An older agent's refusal (no code), and a busy one: still activating.
     await HANDLERS.hostWorkerReport!(
       asHost('host-1', {}, { buildId: hash('1'), event: 'refused', reason: 'not installed' }),
       d,
     );
-    expect((await mint(d, id)).status).toBe(200);
+    expect(await wait()).toBe('template_not_active');
     await refuse(d, 'busy', 'start limit reached');
-    expect((await mint(d, id)).status).toBe(200);
-    // not_held is never refused, whatever the host last said.
+    expect(await wait()).toBe('template_not_active');
+    // not_held is never refused, whatever the host last said: a wait.
     await refuse(d, 'not_installed');
-    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+    expect(await wait()).toBe('template_unavailable');
     await inventory(d, 'host-1', {}, 2);
-    expect((await mint(d, id)).status).toBe(200);
-    // Inactive (no lease left): a token.
+    expect(await wait()).toBe('template_not_active');
+    // Inactive (no lease left): a wait, with a lease taken.
     await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
-    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+    expect(await wait()).toBe('template_unavailable');
     await HANDLERS.deactivateTemplate!(
       ctx({ principal: alice, params: { id: 't1' }, body: {} }),
       d,
     );
     expect(await readiness(d, 't1')).toBe('inactive');
+    expect(await wait()).toBe('template_not_active');
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toHaveLength(1);
+  });
+
+  it('waits for a worker expected back: a first-use lease, 409 template_not_active with Retry-After', async () => {
+    const { d, id } = await stopped();
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    const rec = await d.sandboxes!.get(id, nowS());
+    expect(await refusal(() => mint(d, id))).toEqual({
+      code: 'template_not_active',
+      message: "template 't1' is activating; its activation has started: retry after the wait",
+      readiness: 'activating',
+      reason: undefined,
+      retryAfterS: 30,
+    });
+    const live = (await leasesOf(d)).filter((l) => l.until > nowS());
+    expect(live.map((l) => l.subject)).toEqual([alice.sub]);
+    expect((await d.provenance!.chain('template/t1')).at(-1)).toMatchObject({
+      kind: 'activate',
+      subject: alice.sub,
+      body: { buildId: hash('1'), reason: 'first_use' },
+    });
+    // The host is asked to run it; the sandbox record is as it was (no token, no slide).
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
+    // On the wire: 409, Retry-After, readiness.
+    const w = writeOf(await mint(d, id).catch((x) => x));
+    expect(w.status).toBe(409);
+    expect(w.headers['Retry-After']).toBe('30');
+    expect(w.json).toMatchObject({ error: 'template_not_active', readiness: 'activating' });
+    // Once its worker attaches: a token.
+    attachedNow = ['sbx_t1'];
     expect((await mint(d, id)).status).toBe(200);
+  });
+
+  it("a retry with the caller's lease takes no second lease and writes no record", async () => {
+    const { d, id } = await stopped();
+    const leases = await leasesOf(d);
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    for (let i = 0; i < 3; i++) {
+      now += 5_000;
+      expect(await refusal(() => mint(d, id))).toMatchObject({
+        code: 'template_not_active',
+        readiness: 'activating',
+        retryAfterS: 30,
+      });
+    }
+    expect(await leasesOf(d)).toEqual(leases);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+  });
+
+  it('not_held right after a build is a wait, not a refusal', async () => {
+    const { d, id } = await stopped();
+    // The host's next inventory has not listed the snapshot yet.
+    await inventory(d, 'host-1', {}, 2);
+    expect(await refusal(() => mint(d, id))).toMatchObject({
+      code: 'template_not_active',
+      readiness: 'unavailable',
+    });
+    // Without a lease too: a wait, and no lease taken (none could be placed yet).
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toEqual([]);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+    // Listed again: the wait takes its lease.
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toHaveLength(1);
+  });
+
+  it('a preempted personal build waiting for room: 409 no_active_slot with Retry-After', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1, [hash('1')]);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    await activate(d, 't1');
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    // bob's system-wide t2 waits; t1's worker is asked, drains and is stopped.
+    expect((await activate(d, 't2', bob)).body).toMatchObject({ queued: true });
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).preempt).toHaveLength(
+      1,
+    );
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'detached', reason: 'preempted' }),
+      d,
+    );
+    attachedNow = [];
+    // With alice's lease standing: a wait, readiness unavailable (preempted).
+    expect(await refusal(() => mint(d, id))).toMatchObject({
+      code: 'template_not_active',
+      readiness: 'unavailable',
+    });
+    // Her own lease gone: the first-use lease is refused, as any personal lease that can't be placed.
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    const t2Until = (await d.templates!.get('t2'))!.builds[0]!.leases![0]!.until;
+    expect(await refusal(() => mint(d, id))).toMatchObject({
+      code: 'no_active_slot',
+      readiness: 'unavailable',
+      retryAfterS: t2Until - nowS(),
+    });
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toEqual([]);
+  });
+
+  it('the lease it takes is charged to the owner, and refused over the allowance', async () => {
+    const { d, id } = await stopped();
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 2);
+    const c = costMib((await d.templates!.get('t1'))!.builds[0]!);
+    const setQuota = (q: Record<string, number>) =>
+      d.policy!.update(
+        (cur) => ({
+          ...cur,
+          quotaBySubject: {
+            ...cur.quotaBySubject,
+            [alice.sub]: { templates: 100, buildsQueued: 10, active: 8, ...q },
+          },
+        }),
+        'github:admin',
+      );
+    const quota = async () =>
+      ((await HANDLERS.getQuota!(ctx({ principal: alice }), d)).body as Body).memory;
+    const deactivate = (tid: string) =>
+      HANDLERS.deactivateTemplate!(ctx({ principal: alice, params: { id: tid }, body: {} }), d);
+    // The memory allowance: the build is charged to its owner while its lease stands (and while
+    // the sandbox is live, which already charges it, so the lease adds nothing and is never
+    // refused for it, even with the owner over the allowance).
+    await setQuota({ memoryMib: 2 * c });
+    await deactivate('t1');
+    expect((await activate(d, 't2')).status).toBe(200);
+    await setQuota({ memoryMib: c });
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toHaveLength(1);
+    expect(await quota()).toMatchObject({
+      usedMib: 2 * c,
+      charged: [
+        { template: 't1', buildId: hash('1'), costMib: c },
+        { template: 't2', buildId: hash('2'), costMib: c },
+      ],
+    });
+    // takeLease's quota refusals pass through: with no memory rule, the `active` quota, full
+    // with t2's lease: no lease kept, no token.
+    await d.policy!.update(
+      (cur) => ({
+        ...cur,
+        quota: { ...cur.quota, active: 1 },
+        quotaBySubject: {},
+      }),
+      'github:admin',
+    );
+    await deactivate('t1');
+    expect(await refusal(() => mint(d, id))).toMatchObject({ code: 'quota_exceeded' });
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toEqual([]);
   });
 
   it('mints as today when the worker is attached, without reading the catalog', async () => {

@@ -2534,23 +2534,103 @@ function workerGone(id: string, buildId: string, f: WorkerFailure, nowS: number)
  * (not imported); its readiness has a failure (goneOf). Writes nothing.
  */
 async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number): Promise<void> {
-  if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return;
-  if (!rec.buildId) return;
-  if (!deps.presence) return;
-  let listed: { sandboxId: string }[];
-  try {
-    listed = await deps.presence.list();
-  } catch {
-    return;
-  }
-  if (listed.some((r) => r.sandboxId === rec.worker)) return;
-  const doc = await catalog(deps).get(rec.template);
-  const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
-  if (!doc || !build || build.status !== 'registered' || !hostManaged(build)) return;
+  const t = await unattachedBuild(deps, rec);
+  if (!t) return;
+  const { doc, build } = t;
   const facts = await readinessFacts(deps);
   const readiness = readinessOf(build, facts.nowS, facts.placement, facts.attached);
   const gone = goneOf(build, readiness, facts.placement, facts.nowS);
   if (gone) throw workerGone(doc.id, build.buildId, gone, nowS);
+}
+
+/**
+ * The token mint's sandbox build, when the mint is gated at all (self-serve templates §7.4): the
+ * deployment has template hosts (configured, or reported), the record names its build, the relay's
+ * presence can be read and does not list the record's worker, and that build is registered and a
+ * host's (not imported). Else null: the mint goes on as today. Cheapest first, so an attached
+ * worker's mint costs one presence read and no catalog read.
+ */
+async function unattachedBuild(
+  deps: CpDeps,
+  rec: SandboxRecord,
+): Promise<{ doc: TemplateDoc; build: TemplateBuild } | null> {
+  if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return null;
+  if (!rec.buildId) return null;
+  if (!deps.presence) return null;
+  let listed: { sandboxId: string }[];
+  try {
+    listed = await deps.presence.list();
+  } catch {
+    return null;
+  }
+  if (listed.some((r) => r.sandboxId === rec.worker)) return null;
+  const doc = await catalog(deps).get(rec.template);
+  const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
+  if (!doc || !build || build.status !== 'registered' || !hostManaged(build)) return null;
+  return { doc, build };
+}
+
+/**
+ * The token mint's wait for a worker expected back (self-serve templates §7.4): on a sandbox whose
+ * build is host-managed and whose worker is not attached (unattachedBuild), and which
+ * refuseWorkerGone did not refuse, no token: the caller's lease is taken as on first use
+ * (`reason: first_use`, takeLease's refusals and charge: `no_active_slot` with Retry-After for a
+ * personal build that can't be placed, `quota_exceeded` over the owner's allowance), so the host
+ * starts the worker, and the mint answers `409 template_not_active` with the readiness and
+ * Retry-After (firstUseWait). A caller already holding a live lease on the build is only answered
+ * the wait (no renewal, no record). A build no fresh host holds (`not_held`, right after a build,
+ * until the next inventory lists the snapshot) is a wait too, with no lease taken: none could be
+ * placed yet. Presence unreadable: unattachedBuild returns null, and the mint goes on as today.
+ */
+async function waitForWorker(
+  deps: CpDeps,
+  p: TokenClaims,
+  rec: SandboxRecord,
+  nowS: number,
+): Promise<void> {
+  const t = await unattachedBuild(deps, rec);
+  if (!t) return;
+  let facts = await readinessFacts(deps);
+  let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
+  // Attached since the presence read, or presence unreadable now: as today.
+  if (now === 'active' || now === 'unknown') return;
+  const leased = liveLeases(t.build, nowS).some((l) => l.subject === p.sub);
+  // No fresh host holds its snapshot (placement's `not_held`, whether or not it is wanted).
+  const notHeld =
+    facts.placement !== null && !facts.hosts.some((h) => h.holds[t.build.buildId] !== undefined);
+  let started = false;
+  if (!leased && !notHeld) {
+    await takeLease(deps, p, t.doc, t.build, undefined, 'first_use');
+    // Placed, or kept waiting for room: its start line is read after the lease (§6.5).
+    now = 'activating';
+    started = true;
+    facts = await readinessFacts(deps);
+  }
+  const reason = readinessReasonOf(t.build, now, facts.placement, facts.preempt);
+  throw new CpError(
+    'template_not_active',
+    started
+      ? `template '${t.doc.id}' is ${now}; its activation has started: retry after the wait`
+      : `template '${t.doc.id}' is ${now}: retry after the wait`,
+    undefined,
+    { readiness: now, ...(reason ? { reason } : {}) },
+    now === 'activating' ? firstUseWait(facts, t.build) : FIRST_USE_RETRY_S,
+  );
+}
+
+/**
+ * Retry-After for a build `activating` (§6.5): on a host whose agent reports its start limit and
+ * time, the wait its place in the host's start line implies; else FIRST_USE_RETRY_S.
+ */
+function firstUseWait(facts: ReadinessFacts, build: TemplateBuild): number {
+  const line = facts.queue?.byBuild.get(build.buildId);
+  const estimate = line
+    ? startRetryAfterS(
+        line,
+        facts.hosts.find((h) => h.id === line.host),
+      )
+    : null;
+  return estimate ?? FIRST_USE_RETRY_S;
 }
 
 /**
@@ -2624,15 +2704,6 @@ export async function requireActive(
     // The lease may have placed it just now: its start line is read after it (§6.5).
     if (readiness !== 'activating') facts = await readinessFacts(deps);
   }
-  // On a host whose agent reports its start limit and time, the wait its place in the host's
-  // start line implies (§6.5); else FIRST_USE_RETRY_S, as before.
-  const line = now === 'activating' ? facts.queue?.byBuild.get(t.build.buildId) : undefined;
-  const estimate = line
-    ? startRetryAfterS(
-        line,
-        facts.hosts.find((h) => h.id === line.host),
-      )
-    : null;
   throw new CpError(
     'template_not_active',
     started
@@ -2647,7 +2718,9 @@ export async function requireActive(
         ? { reason: facts.placement.unplaced.get(t.build.buildId)! }
         : {}),
     },
-    estimate ?? FIRST_USE_RETRY_S,
+    // On a host whose agent reports its start limit and time, the wait its place in the host's
+    // start line implies (§6.5); else FIRST_USE_RETRY_S, as before.
+    now === 'activating' ? firstUseWait(facts, t.build) : FIRST_USE_RETRY_S,
   );
 }
 
@@ -3831,6 +3904,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     requireLive(read, now);
     // A worker that won't come back without someone acting: refused before any write (§7.4).
     await refuseWorkerGone(deps, read, now);
+    // One expected back (preempted, a host restart, a stop after its leases ended): a wait, its
+    // lease taken as on first use, and no token for an Exec the relay could not route (§7.4).
+    await waitForWorker(deps, ctx.principal!, read, now);
     let rec = await underPolicy(deps, ctx.principal!.sub, read, now);
     if (activity) rec = await extend(deps, rec, now);
     const { token, exp } = mintSandboxToken(deps.signer, {
