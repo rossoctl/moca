@@ -195,10 +195,8 @@ describe('toCachedAuth carries the refresh pair (B14)', () => {
 describe('sleep', () => {
   it('resolves early when aborted', async () => {
     const ac = new AbortController();
-    const started = Date.now();
-    const p = sleep(10_000, ac.signal);
+    const p = sleep(3_600_000, ac.signal); // timing: the sleep under test; only the abort can end it
     ac.abort();
-    await p;
-    expect(Date.now() - started).toBeLessThan(1000);
+    await p; // an abort that did not end it leaves this to the test timeout
   });
 });

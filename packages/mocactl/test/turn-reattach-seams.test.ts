@@ -3,7 +3,7 @@
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, onTestFinished } from 'vitest';
 import { DiscoveringHarness } from '../src/api/discovery.js';
 import { ApiError } from '../src/api/errors.js';
 import type { TurnFrame } from '../src/api/frames.js';
@@ -19,6 +19,7 @@ import {
 } from '../src/core/session-manager.js';
 import { TranscriptStore } from '../src/core/transcripts.js';
 import { doneFrame, fakeControlPlane, fakeHarness, type HarnessStep } from './helpers/fakes.js';
+import { until, nextTurn } from './helpers/until.js';
 
 const NOW = 1_000_000_000; // ms
 
@@ -58,12 +59,10 @@ describe('C1: resume after a finished turn', () => {
       calls++;
       return sse(body);
     }) as unknown as typeof fetch);
-    const t0 = Date.now();
     s.attachExisting({ lastEventId: 't1:5-0', expectOpen: false });
     await s.idle();
-    expect(Date.now() - t0).toBeLessThan(500);
     expect(calls).toBe(1);
-    expect(slept).toEqual([]);
+    expect(slept).toEqual([]); // no backoff: every attach wait goes through sleep
     expect(events).toContainEqual({ kind: 'attach-none', missed: false });
     expect(ends()).toEqual([]);
     expect(s.runningDetachable).toBe(false);
@@ -111,7 +110,10 @@ const cancelledF: TurnFrame = {
   abortReason: 'cancelled',
   errorMessage: 'cancelled',
 };
-const tick = () => new Promise((r) => setTimeout(r, 0));
+/** One turn of the event loop: what the session does at once, or on microtasks, is done by then. */
+/** How many turn frames the session has handled: each sets the turn it is live on. */
+const turnFrames = (events: SessionEvent[]) =>
+  events.filter((e) => e.kind === 'frame' && e.frame.type === 'turn').length;
 const gate = () => {
   let open!: () => void;
   const opened = new Promise<void>((r) => (open = r));
@@ -152,7 +154,7 @@ describe('I2: Esc before the turn frame', () => {
     const g = gate();
     const { session: s } = faked([{ wait: g.wait, frames: [turnF(), doneFrame()] }]);
     s.submit('go');
-    await tick();
+    await until(() => s.runningDetachable); // pending from the request, before any frame
     expect(s.runningDetachable).toBe(true);
     g.open();
     await s.idle();
@@ -171,14 +173,14 @@ describe('I2: Esc before the turn frame', () => {
       [{ frames: [turnF(), cancelledF], ids: ['t1:1-0', 't1:2-0'] }],
     );
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     s.cancel();
-    await tick();
+    await nextTurn(); // an abort or a cancel at Esc would be in by now
     expect(harness.turns[0]!.signal!.aborted).toBe(false); // still reading
     expect(harness.cancels).toEqual([]);
     g.open();
     await s.idle();
-    await tick();
+    await until(() => harness.cancels.length >= 1);
     expect(harness.cancels.map((c) => c.turnId)).toEqual(['t1']);
     expect(ends()).toEqual([{ kind: 'turn-end', outcome: 'cancelled' }]);
   });
@@ -191,7 +193,7 @@ describe('I2: Esc before the turn frame', () => {
       ends,
     } = faked([{ wait: g.wait, frames: [text('a'), doneFrame()] }]);
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     s.cancel();
     g.open();
     await s.idle();
@@ -204,13 +206,18 @@ describe('I2: Esc before the turn frame', () => {
   // detachable request detaches the turn rather than cancelling it. So the deadline aborts the
   // fetch AND cancels the session's running turn on the server, by session (no turnId yet).
   it('Esc with no frame for the deadline: the fetch is aborted, not before, then a turnId-less cancel', async () => {
-    const { session: s, harness, ends } = faked([{ hang: true }], { pendingCancelMs: 60 });
+    // The deadline on a clock the test moves; until still turns the real event loop.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const { session: s, harness, ends } = faked([{ hang: true }], { pendingCancelMs: 60 }); // timing: a fake timer's, advanced below
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     s.cancel();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(harness.turns[0]!.signal!.aborted).toBe(false);
+    vi.advanceTimersByTime(59);
+    await nextTurn();
+    expect(harness.turns[0]!.signal!.aborted).toBe(false); // not before the deadline
     expect(harness.cancels).toEqual([]);
+    vi.advanceTimersByTime(1);
     await s.idle();
     expect(harness.turns[0]!.signal!.aborted).toBe(true);
     expect(harness.cancels).toHaveLength(1);
@@ -228,7 +235,7 @@ describe('I2: Esc before the turn frame', () => {
       harness,
       events,
     } = faked([{ hang: true }], {
-      pendingCancelMs: 10,
+      pendingCancelMs: 0,
       sleep: async (ms) => void slept.push(ms),
     });
     let calls = 0;
@@ -237,7 +244,7 @@ describe('I2: Esc before the turn frame', () => {
       if (++calls < 3) throw notFound();
     };
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     expect(await s.cancelRemote()).toBe(true);
     await s.idle();
     expect(harness.cancels).toHaveLength(3);
@@ -248,13 +255,13 @@ describe('I2: Esc before the turn frame', () => {
   // No turn holds the session: on Knative or an older harness the abort stopped it; on P6 the
   // request was aborted before begin(). Nothing is left to cancel, so no "couldn't cancel".
   it('when every try finds no turn (an old or Knative harness), it resolves true with no notice', async () => {
-    const { session: s, harness, events } = faked([{ hang: true }], { pendingCancelMs: 10 });
+    const { session: s, harness, events } = faked([{ hang: true }], { pendingCancelMs: 0 });
     harness.cancelTurn = async (args) => {
       harness.cancels.push(args);
       throw notFound();
     };
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     expect(await s.cancelRemote()).toBe(true);
     await s.idle();
     expect(harness.cancels).toHaveLength(BLIND_CANCEL_TRIES);
@@ -263,7 +270,7 @@ describe('I2: Esc before the turn frame', () => {
 
   // An older harness has no cancel route and answers a bare 404, through the real client.
   it('an older harness answering a bare 404 on every try: true, with no notice', async () => {
-    const { session: s, harness, events } = faked([{ hang: true }], { pendingCancelMs: 10 });
+    const { session: s, harness, events } = faked([{ hang: true }], { pendingCancelMs: 0 });
     const old = new HarnessClient(
       'http://h',
       (async () => new Response('404 page not found', { status: 404 })) as unknown as typeof fetch,
@@ -273,7 +280,7 @@ describe('I2: Esc before the turn frame', () => {
       return old.cancelTurn(args);
     };
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     expect(await s.cancelRemote()).toBe(true);
     await s.idle();
     expect(harness.cancels).toHaveLength(BLIND_CANCEL_TRIES);
@@ -283,7 +290,7 @@ describe('I2: Esc before the turn frame', () => {
   // The server says when the turn it named had already ended: that is retried, whatever this
   // client last saw (here it saw no turn at all, so the lastTurnId fallback would not catch it).
   it("a 202 with outcome 'ended' is retried until one is 'requested'", async () => {
-    const { session: s, harness, events } = faked([{ hang: true }], { pendingCancelMs: 10 });
+    const { session: s, harness, events } = faked([{ hang: true }], { pendingCancelMs: 0 });
     const answers = [
       { turnId: 'tx', outcome: 'ended' as const },
       { turnId: 't1', outcome: 'requested' as const },
@@ -293,7 +300,7 @@ describe('I2: Esc before the turn frame', () => {
       return answers.shift();
     };
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     expect(await s.cancelRemote()).toBe(true);
     await s.idle();
     expect(harness.cancels).toHaveLength(2);
@@ -308,7 +315,7 @@ describe('I2: Esc before the turn frame', () => {
       harness,
       events,
     } = faked([{ frames: [turnF('t0'), doneFrame()], ids: ['t0:1-0', 't0:2-0'] }, { hang: true }], {
-      pendingCancelMs: 10,
+      pendingCancelMs: 0,
     });
     const answers = ['t0', 't1'];
     harness.cancelTurn = async (args) => {
@@ -318,7 +325,7 @@ describe('I2: Esc before the turn frame', () => {
     s.submit('first');
     await s.idle();
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 2);
     expect(await s.cancelRemote()).toBe(true);
     await s.idle();
     expect(harness.cancels).toHaveLength(2);
@@ -331,7 +338,7 @@ describe('I2: Esc before the turn frame', () => {
       harness,
       events,
     } = faked([{ frames: [turnF('t0'), doneFrame()], ids: ['t0:1-0', 't0:2-0'] }, { hang: true }], {
-      pendingCancelMs: 10,
+      pendingCancelMs: 0,
     });
     harness.cancelTurn = async (args) => {
       harness.cancels.push(args);
@@ -340,7 +347,7 @@ describe('I2: Esc before the turn frame', () => {
     s.submit('first');
     await s.idle();
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 2);
     expect(await s.cancelRemote()).toBe(true);
     await s.idle();
     expect(harness.cancels).toHaveLength(BLIND_CANCEL_TRIES);
@@ -353,13 +360,13 @@ describe('I2: Esc before the turn frame', () => {
   });
 
   it("a cancel failure other than turn_not_found is not retried, and says it couldn't cancel", async () => {
-    const { session: s, harness, events } = faked([{ hang: true }], { pendingCancelMs: 10 });
+    const { session: s, harness, events } = faked([{ hang: true }], { pendingCancelMs: 0 });
     harness.cancelTurn = async (args) => {
       harness.cancels.push(args);
       throw new ApiError('harness', 0, 'network_error', 'down');
     };
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     expect(await s.cancelRemote()).toBe(false);
     await s.idle();
     expect(harness.cancels).toHaveLength(1);
@@ -372,8 +379,12 @@ describe('I2: Esc before the turn frame', () => {
 
   it('the next queued prompt waits for the turnId-less cancel to settle, so it cannot hit it', async () => {
     const g = gate();
-    const { session: s, harness } = faked([{ hang: true }, { frames: [doneFrame()] }], {
-      pendingCancelMs: 10,
+    const {
+      session: s,
+      harness,
+      ends,
+    } = faked([{ hang: true }, { frames: [doneFrame()] }], {
+      pendingCancelMs: 0,
     });
     harness.cancelTurn = async (args) => {
       harness.cancels.push(args);
@@ -381,10 +392,12 @@ describe('I2: Esc before the turn frame', () => {
     };
     s.submit('a');
     s.submit('b');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     s.cancel();
-    await expect.poll(() => harness.cancels.length).toBe(1);
-    await new Promise((r) => setTimeout(r, 30));
+    await until(() => harness.cancels.length >= 1);
+    expect(harness.cancels).toHaveLength(1);
+    await until(() => ends().length >= 1); // 'a' was aborted; its cancel is still out
+    await nextTurn(); // a 'b' sent without waiting for that cancel would be in by now
     expect(harness.turns.map((t) => t.prompt)).toEqual(['a']);
     g.open();
     await s.idle();
@@ -394,19 +407,20 @@ describe('I2: Esc before the turn frame', () => {
   it('a prompt submitted after the cancelled turn ended also waits for that cancel', async () => {
     const g = gate();
     const { session: s, harness } = faked([{ hang: true }, { frames: [doneFrame()] }], {
-      pendingCancelMs: 10,
+      pendingCancelMs: 0,
     });
     harness.cancelTurn = async (args) => {
       harness.cancels.push(args);
       await g.wait();
     };
     s.submit('a');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     s.cancel();
-    await expect.poll(() => harness.cancels.length).toBe(1);
+    await until(() => harness.cancels.length >= 1);
+    expect(harness.cancels).toHaveLength(1);
     await s.idle(); // 'a' ended cancelled; its cancel is still out
     s.submit('b');
-    await new Promise((r) => setTimeout(r, 30));
+    await nextTurn(); // a 'b' sent without waiting for that cancel would be in by now
     expect(harness.turns.map((t) => t.prompt)).toEqual(['a']);
     g.open();
     await s.idle();
@@ -423,7 +437,7 @@ describe('I2: Esc before the turn frame', () => {
       { wait: g.wait, frames: [turnF()], ids: ['t1:1-0'], hang: true },
     ]);
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     const cancelled = s.cancelRemote();
     g.open();
     expect(await cancelled).toBe(true);
@@ -437,7 +451,7 @@ describe('I2: Esc before the turn frame', () => {
     const refused = new ApiError('harness', 400, 'bad_request', 'no');
     const { session: s, harness, ends } = faked([{ wait: g.wait, error: refused }]);
     s.submit('go');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     s.cancel();
     g.open();
     await s.idle();
@@ -458,7 +472,7 @@ describe("I3: Esc during a 409's attach", () => {
       { frames: [turnF('other')], ids: ['other:1-0'], hang: true },
     ]);
     s.submit('mine');
-    await expect.poll(() => s.runningDetachable && harness.attaches.length === 1).toBe(true);
+    await until(() => s.runningDetachable && harness.attaches.length === 1);
     s.cancel();
     await s.idle();
     expect(harness.cancels).toEqual([]);
@@ -471,7 +485,7 @@ describe("I3: Esc during a 409's attach", () => {
       { frames: [turnF('other')], ids: ['other:1-0'], hang: true },
     ]);
     s.submit('mine');
-    await expect.poll(() => s.runningDetachable && harness.attaches.length === 1).toBe(true);
+    await until(() => s.runningDetachable && harness.attaches.length === 1);
     expect(await s.cancelRemote()).toBe(true);
     await s.idle();
     expect(harness.cancels).toEqual([]);
@@ -502,8 +516,12 @@ describe('M2: a failed resume attach when nothing was running', () => {
 
 describe('M4: the cancel bound aborts the request', () => {
   it('cancelRemote aborts the cancel call it gave up on', async () => {
-    const { session: s, harness } = faked([{ frames: [turnF()], ids: ['t1:1-0'], hang: true }], {
-      cancelTimeoutMs: 20,
+    const {
+      session: s,
+      harness,
+      events,
+    } = faked([{ frames: [turnF()], ids: ['t1:1-0'], hang: true }], {
+      cancelTimeoutMs: 0, // the bound under test, spent at once
     });
     let signal: AbortSignal | undefined;
     harness.cancelTurn = (args) => {
@@ -511,7 +529,7 @@ describe('M4: the cancel bound aborts the request', () => {
       return new Promise<void>(() => undefined);
     };
     s.submit('go');
-    await tick();
+    await until(() => turnFrames(events) >= 1); // the turn is known by its id
     expect(await s.cancelRemote()).toBe(false);
     expect(signal?.aborted).toBe(true);
     s.detach();
@@ -537,7 +555,11 @@ describe('M4: the cancel bound aborts the request', () => {
 
 describe('ledger minors', () => {
   it("a cancel still in flight for turn A does not stand in for turn B's", async () => {
-    const { session: s, harness } = faked([
+    const {
+      session: s,
+      harness,
+      events,
+    } = faked([
       { frames: [turnF('tA')], ids: ['tA:1-0'], hang: true },
       { frames: [turnF('tB')], ids: ['tB:1-0'], hang: true },
     ]);
@@ -547,15 +569,15 @@ describe('ledger minors', () => {
       return new Promise<void>(() => undefined); // never answers within the window
     };
     s.submit('a');
-    await tick();
+    await until(() => turnFrames(events) >= 1);
     void s.cancelRemote();
-    await tick();
+    await until(() => sent.length >= 1);
     s.detach(); // A ends while its cancel is in flight
     await s.idle();
     s.submit('b');
-    await tick();
+    await until(() => turnFrames(events) >= 2);
     s.cancel();
-    await tick();
+    await until(() => sent.length >= 2);
     expect(sent).toEqual(['tA', 'tB']);
     s.detach();
     await s.idle();

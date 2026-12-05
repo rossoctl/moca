@@ -17,6 +17,7 @@ import {
   type Io,
 } from '../src/headless.js';
 import { credential, fakeControlPlane } from './helpers/fakes.js';
+import { until } from './helpers/until.js';
 import { testRuntime } from './helpers/runtime.js';
 
 function io(): Io & { stdout: string; stderr: string[] } {
@@ -417,7 +418,7 @@ describe('cmdCredentialAdd', () => {
     const o = io();
     const opts = adding({ signal: ac.signal, readStdin: () => new Promise<string>(() => {}) });
     const pending = cmdCredentialAdd(rt, o, opts);
-    await vi.waitFor(() => expect(o.stderr).toContain('reading the secret from stdin…'));
+    await until(() => o.stderr.includes('reading the secret from stdin…'));
     ac.abort();
     expect(await pending).toBe(130);
     expect(puts).toEqual([]);

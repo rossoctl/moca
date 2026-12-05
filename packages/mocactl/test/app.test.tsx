@@ -13,10 +13,33 @@ import { describeError } from '../src/core/messages.js';
 import type { Runtime } from '../src/runtime.js';
 import { json } from './helpers/fake-fetch.js';
 import { credential, doneFrame, fakeControlPlane, fakeHarness } from './helpers/fakes.js';
-import { KEY, inputReady, tick, waitFor } from './helpers/ink.js';
+import { KEY, inputReady } from './helpers/ink.js';
+import { until as untilHolds, nextTurn } from './helpers/until.js';
 import { fakeOs, testRuntime } from './helpers/runtime.js';
 
 const opts = { setup: false, noAnimation: true };
+
+/** One event-loop turn: the microtasks and the scheduler task a render queued run before it ends. */
+
+/**
+ * A mounted App's frame count and wait, by its stdin, so `send` and `press` can tell when a key
+ * has been taken and drawn.
+ */
+const mounted = new WeakMap<
+  object,
+  { frames: () => number; until: (c: () => boolean) => Promise<void> }
+>();
+
+/**
+ * Waits for `cond`, then one more turn: a frame is drawn at React's commit, and the passive effects
+ * that commit queued run in the scheduler task after it -- for a view just mounted, Ink's useInput
+ * subscribing the handler that will read the next key. So a key written once this resolves reaches
+ * the view drawn.
+ */
+async function settled(cond: () => boolean, lastFrame: () => string | undefined) {
+  await untilHolds(cond, lastFrame);
+  await nextTurn();
+}
 
 /**
  * ink-testing-library's stdout is not a TTY, so Ink is never interactive under it and
@@ -70,11 +93,12 @@ function mountInteractive(rt: Runtime) {
   });
   onTestFinished(() => instance.unmount());
   const all = () => stdout.frames.join('');
-  const until = (cond: () => boolean) => waitFor(cond, 1500, () => all().slice(-2000));
+  const until = (cond: () => boolean) => settled(cond, () => all().slice(-2000));
   const resize = (columns: number) => {
     stdout.columns = columns;
     stdout.emit('resize');
   };
+  mounted.set(stdin, { frames: () => stdout.frames.length, until });
   return { stdin, os, write, rawMode, all, until, resize };
 }
 
@@ -110,17 +134,28 @@ function mount(rt: Runtime, over: Partial<typeof opts> = {}) {
   const r = render(<App rt={rt} opts={{ ...opts, ...over }} env={{}} os={os} write={write} />);
   const all = () => r.frames.join('\n');
   const frame = () => r.lastFrame() ?? '';
-  const until = (cond: () => boolean, ms = 1500) => waitFor(cond, ms, r.lastFrame);
+  const until = (cond: () => boolean) => settled(cond, r.lastFrame);
   // The chat input is ready once its placeholder is painted and Ink is listening to stdin.
   const ready = () => until(() => inputReady(r.stdin) && frame().includes('type a message'));
+  mounted.set(r.stdin, { frames: () => r.frames.length, until });
   return { ...r, write, os, all, frame, until, ready };
 }
 
+/**
+ * Writes `s` and waits for the frame it draws. Ink handles a key as it is written, so any frame
+ * after it shows the key's effect; a key that draws nothing would wait out the test's timeout.
+ */
+async function press(stdin: { write: (s: string) => void }, s: string) {
+  const m = mounted.get(stdin)!;
+  const before = m.frames();
+  stdin.write(s);
+  await m.until(() => m.frames() > before);
+}
+
+/** Types `text` into the chat input and submits it, each step once drawn (see `press`). */
 async function send(stdin: { write: (s: string) => void }, text: string) {
-  stdin.write(text);
-  await tick();
-  stdin.write(KEY.enter);
-  await tick();
+  await press(stdin, text);
+  await press(stdin, KEY.enter);
 }
 
 describe('initialOverlay', () => {
@@ -154,8 +189,7 @@ describe('App', () => {
     saveAuth(rt.paths, { ...rt.auth!, controlPlaneUrl: 'http://cp2' });
     const { stdin, frame, until } = mount(rt);
     await until(() => inputReady(stdin) && frame().includes('Server URL'));
-    stdin.write('http://cp2');
-    await tick();
+    await press(stdin, 'http://cp2');
     stdin.write(KEY.enter);
     await until(() => frame().includes('New session'));
     // Only the URL the user gave is saved: the harness is the control plane's to advertise, so a
@@ -220,8 +254,7 @@ describe('App', () => {
     });
     const { stdin, frame, until } = mount(rt);
     await until(() => inputReady(stdin) && frame().includes('Server URL'));
-    stdin.write('http://cp2/');
-    await tick();
+    await press(stdin, 'http://cp2/');
     stdin.write(KEY.enter);
     await until(() => frame().includes('New session'));
     expect(loadConfig(rt.paths).config.controlPlaneUrl).toBe('http://cp2');
@@ -313,7 +346,6 @@ describe('App', () => {
     await until(() => created.length === 1);
     expect(created[0]!.configRef).toMatch(/^sha256:/);
     await until(() => !frame().includes('New session'));
-    await tick();
     await send(stdin, '/new');
     await until(() => created.length === 2);
     expect(created[1]!.configRef).toBeUndefined();
@@ -341,7 +373,6 @@ describe('App', () => {
     // Its own status-line field, which the toast's `config bundle …` cannot satisfy.
     expect(frame()).toContain(`s-1 · model default · bundle ${short} · idle`);
     // The next session has no bundle, and nothing claims it does.
-    await tick();
     await send(stdin, '/new');
     await until(() => created.length === 2);
     await until(() => !frame().includes('New session'));
@@ -369,11 +400,9 @@ describe('App', () => {
     });
     const { stdin, frame, until, ready } = mount(rt);
     await ready();
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     await until(() => inputReady(stdin) && frame().includes('remote-1'));
-    await tick();
     stdin.write(KEY.enter);
     await until(() => !frame().includes('Sessions'));
     await until(() => frame().includes('remote-1 · model granite-4.1-8b · bundle ab12cd34 · idle'));
@@ -396,11 +425,9 @@ describe('App', () => {
     await ready();
     await send(stdin, '/new');
     await until(() => !frame().includes('New session') && frame().includes('s-1 · model default'));
-    await tick();
     await send(stdin, '/model granite-4.1-8b');
     await until(() => frame().includes('s-1 · model granite-4.1-8b · idle'));
     expect(all()).toContain('model: granite-4.1-8b — from the next turn');
-    await tick();
     await send(stdin, '/model default');
     await until(() => frame().includes('s-1 · model default · idle'));
     expect(all()).toContain('model: the deployment default — from the next turn');
@@ -434,11 +461,9 @@ describe('App', () => {
     await ready();
     await send(stdin, '/new');
     await until(() => frame().includes('deployment default'));
-    await tick();
     stdin.write(KEY.enter);
     await until(() => !frame().includes('New session') && frame().includes('s-1 · model default'));
     expect(created).toEqual([{ credentials: { inference: 'anthropic' } }]);
-    await tick();
     await send(stdin, '/model');
     await until(() => frame().includes('granite-4.1-8b'));
     expect(frame()).not.toContain('(not listed)');
@@ -465,12 +490,9 @@ describe('App', () => {
     await ready();
     await send(stdin, '/new');
     await until(() => !frame().includes('New session') && frame().includes('s-1 · model default'));
-    await tick();
     await send(stdin, '/model');
     await until(() => frame().includes('deployment default'));
-    await tick();
-    stdin.write(KEY.down);
-    await tick();
+    await press(stdin, KEY.down);
     stdin.write(KEY.enter);
     await until(() => set.length > 0);
     expect(set).toEqual([['s-1', 'default']]);
@@ -490,7 +512,6 @@ describe('App', () => {
     await ready();
     await send(stdin, '/new');
     await until(() => !frame().includes('New session') && frame().includes('s-1 · model default'));
-    await tick();
     await send(stdin, '/model granite-4.1-8b');
     await until(() => all().includes('does not support'));
     expect(all()).toContain('this control plane does not support switching models');
@@ -534,17 +555,14 @@ describe('App', () => {
     await ready();
     await send(stdin, `/promote ${dir}`);
     await until(() => frame().includes('config bundle sha256:') && frame().includes('Inference'));
-    await tick();
     stdin.write(KEY.escape);
     await until(() => !frame().includes('New session'));
-    await tick();
     await send(stdin, '/promote --clear');
     await until(() => frame().includes('config bundle dropped'));
     expect(created).toHaveLength(0);
     await send(stdin, '/new');
     await until(() => frame().includes('Inference'));
     expect(frame()).not.toContain('config bundle sha256:');
-    await tick();
     stdin.write(KEY.enter);
     await until(() => created.length === 1);
     expect(created[0]!.configRef).toBeUndefined();
@@ -571,7 +589,6 @@ describe('App', () => {
     await until(() => all().includes('Log in'));
     await until(() => all().includes('your login expired — log in, then run /promote again'));
     await until(() => rt.auth?.apiToken === 'a2' && !frame().includes('Log in'));
-    await tick();
     expect(frame()).not.toContain('New session');
     expect(all()).not.toContain('config bundle sha256:');
     expect(cp.calls).toContain('putConfigBundle');
@@ -620,8 +637,7 @@ describe('App', () => {
   it('opens the sessions overlay with the ctrl+x l leader chord', async () => {
     const { stdin, frame, until, ready } = mount(testRuntime());
     await ready();
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     await until(() => frame().includes('Sessions'));
   });
@@ -640,6 +656,7 @@ describe('App', () => {
 
   it('a second Esc within a second clears the queue before the next prompt is sent', async () => {
     const rt = testRuntime({
+      cancelPauseMs: 3_600_000, // the window the second Esc lands in, however slow the run
       harness: fakeHarness([
         { frames: [{ type: 'text', delta: 'first' }], hang: true },
         { frames: [{ type: 'text', delta: 'second' }], hang: true },
@@ -680,11 +697,9 @@ describe('App', () => {
     });
     const { stdin, all, write, frame, until, ready } = mount(testRuntime({ cp }));
     await ready();
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     await until(() => inputReady(stdin) && frame().includes('remote-1'));
-    await tick();
     stdin.write(KEY.enter);
     await until(() => all().includes("isn't available on this device"));
     expect(write).toHaveBeenCalledWith(CLEAR_SCREEN);
@@ -699,8 +714,7 @@ describe('App', () => {
     });
     const { stdin, frame, until, ready } = mount(testRuntime({ cp }));
     await ready();
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     await until(() => frame().includes('control plane is unavailable'));
     stdin.write(KEY.escape);
@@ -787,8 +801,7 @@ describe('App', () => {
     rt = testRuntime({ cp });
     const { stdin, all, frame, until, ready } = mount(rt);
     await ready();
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     // Login is transient here (the fake approves on the first poll): check every frame, not the last.
     await until(() => all().includes('Log in'));
@@ -865,8 +878,7 @@ describe('App', () => {
     await send(stdin, 'slow one');
     await until(() => frame().includes('waiting for harness'));
     clock += 11_000;
-    stdin.write('x'); // typing, not submitting, still counts as input activity
-    await tick();
+    await press(stdin, 'x'); // typing, not submitting, still counts as input activity
     release();
     await until(() => frame().includes('idle'));
     expect(write.mock.calls.some(([s]) => s === '\u0007')).toBe(false);
@@ -943,17 +955,15 @@ describe('App', () => {
     await until(() => all().includes('thinking hard'));
     await send(stdin, 'queued');
     await until(() => frame().includes('queued: 1'));
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     await until(() => inputReady(stdin) && frame().includes('remote-1'));
-    await tick();
     stdin.write(KEY.enter);
     await until(() => all().includes("isn't available on this device"));
     await until(() => harness.turns[0].signal?.aborted === true && firstStreamDone);
     // From there to a (wrong) next POST is microtasks only: the cancelled turn-end, the drain loop
     // re-checking its queue, and streamTurn. One macrotask flushes them all, so it is not a race.
-    await tick(0);
+    await nextTurn();
     expect(harness.turns).toHaveLength(1);
     expect(all()).not.toContain('must never run');
   });
@@ -975,7 +985,6 @@ describe('App', () => {
     clock += 11_000;
     release();
     await until(() => all().includes('cancelled'));
-    await tick();
     expect(write.mock.calls.some(([s]) => s === '\u0007')).toBe(false);
   });
 
@@ -984,12 +993,10 @@ describe('App', () => {
     const original = { cp: rt.cp, harness: rt.harness, endpoints: rt.endpoints };
     const { stdin, frame, until } = mount(rt, { setup: true });
     await until(() => inputReady(stdin) && frame().includes('Server URL'));
-    stdin.write('2'); // http://cp -> http://cp2
-    await tick();
+    await press(stdin, '2'); // http://cp -> http://cp2
     stdin.write(KEY.enter);
     await until(() => frame().includes('connecting'));
     expect(rt.endpoints.controlPlaneUrl).toBe('http://cp2'); // applied in memory for the probe
-    await tick();
     stdin.write(KEY.escape);
     await until(
       () => !frame().includes('Welcome to mocactl') && frame().includes('type a message'),
@@ -1008,11 +1015,9 @@ describe('App', () => {
     });
     const { stdin, frame, until } = mount(rt);
     await until(() => inputReady(stdin) && frame().includes('Server URL'));
-    stdin.write('http://cp2');
-    await tick();
+    await press(stdin, 'http://cp2');
     stdin.write(KEY.enter);
     await until(() => frame().includes('connecting'));
-    await tick();
     stdin.write(KEY.escape);
     // Exiting unmounts Ink, which stops listening to stdin.
     await until(() => !inputReady(stdin));
@@ -1030,8 +1035,7 @@ describe('App', () => {
     });
     const { stdin, frame, until } = mount(rt);
     await until(() => inputReady(stdin) && frame().includes('Server URL'));
-    stdin.write('http://cp2');
-    await tick();
+    await press(stdin, 'http://cp2');
     stdin.write(KEY.enter);
     await until(() => frame().includes('harness:'));
     expect(frame()).toContain('Welcome to mocactl');
@@ -1067,19 +1071,31 @@ describe('App', () => {
     write.mockClear();
     const printed = all().length;
     // A drag fires a burst of resizes; each one inside the settle window restarts it, so only the
-    // settled width is redrawn, and only once.
-    resize(80);
-    await tick(RESIZE_SETTLE_MS / 2);
-    resize(70);
-    await tick(RESIZE_SETTLE_MS / 2);
+    // settled width is redrawn, and only once. The settle window is a setTimeout: faked here, and
+    // only it (React schedules on a real setImmediate), so the window is stepped through, not
+    // waited out. Each resize is applied first: its render, then the effect that re-arms the window,
+    // each a scheduler task, so two turns.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const applied = async (columns: number) => {
+      resize(columns);
+      await nextTurn();
+      await nextTurn();
+    };
+    await applied(80);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS / 2);
+    await applied(70);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS / 2);
     expect(write).not.toHaveBeenCalledWith(CLEAR_SCREEN);
-    resize(60);
-    await tick(RESIZE_SETTLE_MS / 2);
+    await applied(60);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS - 1);
     expect(write).not.toHaveBeenCalledWith(CLEAR_SCREEN);
-    await until(() => write.mock.calls.length > 0);
-    await tick(RESIZE_SETTLE_MS * 2);
+    await vi.advanceTimersByTimeAsync(1); // the settle window since the last resize is up
     expect(write.mock.calls).toEqual([[CLEAR_SCREEN]]);
-    expect(all().slice(printed)).toContain('› hi');
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS * 2);
+    expect(write.mock.calls).toEqual([[CLEAR_SCREEN]]);
+    vi.useRealTimers();
+    await until(() => all().slice(printed).includes('› hi'));
   });
 
   it('exports the transcript and opens it with the terminal handed over', async () => {
@@ -1140,7 +1156,6 @@ describe('leaving a running detachable turn', () => {
     await until(() => all().includes('working'));
     stdin.write(KEY.ctrl('c'));
     await until(() => inputReady(stdin) && frame().includes('a turn is running'));
-    await tick(); // inputReady is Ink's stdin listener; the question's own useInput may lag a tick
     stdin.write('k');
     await until(() => !inputReady(stdin));
     expect(harness.cancels).toEqual([]);
@@ -1155,7 +1170,6 @@ describe('leaving a running detachable turn', () => {
     await until(() => all().includes('working'));
     stdin.write(KEY.ctrl('c'));
     await until(() => inputReady(stdin) && frame().includes('a turn is running'));
-    await tick(); // inputReady is Ink's stdin listener; the question's own useInput may lag a tick
     stdin.write('c');
     await until(() => !inputReady(stdin));
     expect(harness.cancels).toMatchObject([{ turnId: 't1' }]);
@@ -1182,7 +1196,6 @@ describe('leaving a running detachable turn', () => {
     await until(() => all().includes('working'));
     stdin.write(KEY.ctrl('c'));
     await until(() => inputReady(stdin) && frame().includes('a turn is running'));
-    await tick(); // inputReady is Ink's stdin listener; the question's own useInput may lag a tick
     stdin.write('c');
     await until(
       () => frame().includes("couldn't cancel") && !frame().includes('a turn is running'),
@@ -1202,7 +1215,6 @@ describe('leaving a running detachable turn', () => {
     await until(() => inputReady(stdin) && frame().includes('Help'));
     stdin.write(KEY.ctrl('c'));
     await until(() => inputReady(stdin) && frame().includes('a turn is running'));
-    await tick(); // inputReady is Ink's stdin listener; the question's own useInput may lag a tick
     stdin.write('k');
     await until(() => !inputReady(stdin));
     expect(harness.cancels).toEqual([]);
@@ -1228,7 +1240,6 @@ describe('leaving a running detachable turn', () => {
     await send(stdin, '/new'); // one credential: New Session creates at once, and meets the question
     await until(() => inputReady(stdin) && frame().includes('a turn is running'));
     expect(creates).toBe(1);
-    await tick(); // the question mounted just now: let its useInput subscribe (test/helpers/ink.ts)
     stdin.write('k');
     await until(() => frame().includes(describeError(err)));
     expect(creates).toBe(2);
@@ -1267,13 +1278,13 @@ describe('leaving a running detachable turn', () => {
     await until(() => all().includes('working'));
     stdin.write(KEY.ctrl('c'));
     await until(() => inputReady(stdin) && frame().includes('a turn is running'));
-    await tick(); // inputReady is Ink's stdin listener; the question's own useInput may lag a tick
     stdin.write('c');
     await until(() => cancels.length === 1);
     stdin.write(KEY.escape);
     await until(() => inputReady(stdin) && !frame().includes('a turn is running'));
     release(true);
-    await tick(100);
+    // The cancel's answer reaches the overlay on microtasks alone: one turn runs them all.
+    await nextTurn();
     expect(inputReady(stdin)).toBe(true); // stayed: the leave action did not run
     expect(frame()).toContain('type a message');
   });
@@ -1286,7 +1297,6 @@ describe('leaving a running detachable turn', () => {
     await until(() => all().includes('working'));
     stdin.write(KEY.ctrl('c'));
     await until(() => inputReady(stdin) && frame().includes('a turn is running'));
-    await tick(); // inputReady is Ink's stdin listener; the question's own useInput may lag a tick
     stdin.write('c');
     await until(() => cancels.length === 1);
     stdin.write(KEY.escape);
@@ -1295,7 +1305,6 @@ describe('leaving a running detachable turn', () => {
     await until(() => frame().includes('Help'));
     release(false);
     await until(() => all().includes("couldn't cancel"));
-    await tick(50);
     expect(frame()).toContain('Help');
   });
 
@@ -1371,12 +1380,10 @@ describe('leaving a running detachable turn', () => {
     rt.transcripts!.flush('remote-1');
     const { stdin, all, frame, until, ready } = mount(rt);
     await ready();
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     // With local history the list shows the transcript's title, not the id.
     await until(() => inputReady(stdin) && frame().includes('local history'));
-    await tick();
     stdin.write(KEY.enter);
     await until(() => all().includes('the rest'));
     const harness = rt.harness as unknown as { attaches: Array<{ lastEventId?: string }> };
@@ -1411,11 +1418,9 @@ describe('leaving a running detachable turn', () => {
     rt.transcripts!.flush('remote-1');
     const { stdin, all, frame, until, ready } = mount(rt);
     await ready();
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     await until(() => inputReady(stdin) && frame().includes('local history'));
-    await tick();
     stdin.write(KEY.enter);
     await until(() => all().includes('THEIR REPLY'));
     // Our half stands on its own, and the notice separates it from the turn that followed.
@@ -1456,7 +1461,6 @@ describe('leaving a running detachable turn', () => {
     first.stdin.write(KEY.ctrl('c'));
     await first.until(() => inputReady(first.stdin) && first.frame().includes('a turn is running'));
     expect(first.frame()).toContain('will not be sent');
-    await tick(); // inputReady is Ink's stdin listener; the question's own useInput may lag a tick
     first.stdin.write('k');
     await first.until(() => !inputReady(first.stdin));
     first.unmount();
@@ -1465,11 +1469,9 @@ describe('leaving a running detachable turn', () => {
     harness.attachQueuePush({ frames: [doneFrame('s-new')] });
     const { stdin, frame, until, ready } = mount(rt);
     await ready();
-    stdin.write(KEY.ctrl('x'));
-    await tick();
+    await press(stdin, KEY.ctrl('x'));
     stdin.write('l');
     await until(() => inputReady(stdin) && frame().includes('s-new'));
-    await tick();
     stdin.write(KEY.enter);
     await until(() => frame().includes('was not sent'));
     // Pre-filled, not sent: the words are back in the input box (hence its own placeholder is

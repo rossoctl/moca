@@ -22,6 +22,7 @@ import type { ControlPlaneApi } from '../src/api/types.js';
 import { toolSummary } from '../src/render/tools.js';
 import { testRuntime } from './helpers/runtime.js';
 import { credential, doneFrame, fakeControlPlane, fakeHarness } from './helpers/fakes.js';
+import { until } from './helpers/until.js';
 
 function io(): Io & { stdout: string; stderr: string[] } {
   const o = {
@@ -514,9 +515,11 @@ describe('cmdRun', () => {
 
   it('exits 130 when cancelled', async () => {
     const ac = new AbortController();
-    const rt = runtime({ harness: fakeHarness([{ hang: true }]) });
+    const harness = fakeHarness([{ hang: true }]);
+    const rt = runtime({ harness });
     const p = cmdRun(rt, io(), { prompt: 'hi', options: {}, json: false, signal: ac.signal });
-    setTimeout(() => ac.abort(), 10);
+    await until(() => harness.turns.length === 1); // cancelled mid-turn
+    ac.abort();
     expect(await p).toBe(130);
   });
 

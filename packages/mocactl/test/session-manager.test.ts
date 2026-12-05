@@ -1,7 +1,7 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, onTestFinished } from 'vitest';
 import { ApiError } from '../src/api/errors.js';
 import type { TurnFrame } from '../src/api/frames.js';
 import {
@@ -14,9 +14,9 @@ import {
 import { TranscriptStore } from '../src/core/transcripts.js';
 import { lastTurnState } from '../src/render/blocks.js';
 import { doneFrame, fakeControlPlane, fakeHarness, type HarnessStep } from './helpers/fakes.js';
+import { until, nextTurn } from './helpers/until.js';
 
 const NOW = 1_000_000_000; // ms
-const tick = () => new Promise((r) => setTimeout(r, 0));
 
 function setup(
   steps: HarnessStep[],
@@ -84,12 +84,12 @@ describe('ActiveSession', () => {
   });
 
   it('queues a prompt submitted while a turn is streaming; cancel moves on to it', async () => {
-    const { session, ends } = await started(
+    const { session, harness, ends } = await started(
       [{ frames: [{ type: 'text', delta: 'x' }], hang: true }],
-      { cancelPauseMs: 5 },
+      { cancelPauseMs: 0 }, // no double-Esc pause: the cancel moves straight on
     );
     session.submit('a');
-    await tick();
+    await until(() => harness.turns.length >= 1); // 'a' is streaming
     session.submit('b');
     expect(session.busy).toBe(true);
     expect(session.queued).toBe(1);
@@ -101,7 +101,7 @@ describe('ActiveSession', () => {
   it('clearQueue drops waiting prompts', async () => {
     const { session, harness } = await started([{ hang: true }]);
     session.submit('a');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     session.submit('b');
     session.clearQueue();
     session.cancel();
@@ -110,37 +110,45 @@ describe('ActiveSession', () => {
   });
 
   it('after a cancel, waits before sending the next queued prompt, so a clearQueue drops it', async () => {
-    const { session, harness, ends } = await started([{ hang: true }], { cancelPauseMs: 10_000 });
+    // An hour's pause: only clearQueue below can end it.
+    const { session, harness, ends } = await started([{ hang: true }], {
+      cancelPauseMs: 3_600_000,
+    });
     session.submit('a');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     session.submit('b');
     session.cancel();
-    await tick();
-    await tick();
+    await until(() => ends().length >= 1); // 'a' ended; 'b' now waits out the pause
     expect(ends().map((e) => (e as { outcome: string }).outcome)).toEqual(['cancelled']);
     expect(harness.turns.map((t) => t.prompt)).toEqual(['a']); // 'b' is waiting, not sent
     expect(session.queued).toBe(1);
     session.clearQueue(); // the second Esc, within the window
-    await session.idle(); // ends the pause at once: no 10 s wait
+    await session.idle(); // ends the pause at once: no hour's wait
     expect(harness.turns.map((t) => t.prompt)).toEqual(['a']);
   });
 
   it('after a cancel, sends the next queued prompt once the pause has passed', async () => {
-    const { session, harness, ends } = await started([{ hang: true }], { cancelPauseMs: 30 });
+    // The pause on a clock the test moves; until still turns the real event loop.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const { session, harness, ends } = await started([{ hang: true }], { cancelPauseMs: 30 }); // timing: a fake timer's, advanced below
     session.submit('a');
-    await tick();
+    await until(() => harness.turns.length >= 1);
     session.submit('b');
-    const cancelledAt = Date.now();
     session.cancel();
+    await until(() => ends().length >= 1);
+    vi.advanceTimersByTime(29);
+    await nextTurn();
+    expect(harness.turns.map((t) => t.prompt)).toEqual(['a']); // still inside the pause
+    vi.advanceTimersByTime(1);
     await session.idle();
-    expect(Date.now() - cancelledAt).toBeGreaterThanOrEqual(25);
     expect(harness.turns.map((t) => t.prompt)).toEqual(['a', 'b']);
     expect(ends().map((e) => (e as { outcome: string }).outcome)).toEqual(['cancelled', 'done']);
   });
 
   it('does not pause after a turn that finished normally', async () => {
     const { session, harness } = await started([{ frames: [doneFrame()] }], {
-      cancelPauseMs: 10_000,
+      cancelPauseMs: 3_600_000, // a pause taken would hold 'b' to the test's timeout
     });
     session.submit('a');
     session.submit('b');
@@ -233,7 +241,7 @@ describe('ActiveSession', () => {
         { error: harnessError(503, 'sandbox_unavailable', 5) },
         { frames: [doneFrame()] },
       ],
-      { maxCapacityWaitMs: 10_000 },
+      { maxCapacityWaitMs: 10_000 }, // timing: a budget the recorded sleeps spend; no timer runs
     );
     session.submit('p');
     await session.idle();
@@ -249,12 +257,12 @@ describe('ActiveSession', () => {
   it('cancel during a Retry-After wait ends the turn as cancelled', async () => {
     const waitForAbort = (_ms: number, signal?: AbortSignal) =>
       new Promise<void>((r) => signal?.addEventListener('abort', () => r(), { once: true }));
-    const { session, ends } = await started([{ error: harnessError(503, 'saturated', 60) }], {
-      sleep: waitForAbort,
-    });
+    const { session, events, ends } = await started(
+      [{ error: harnessError(503, 'saturated', 60) }],
+      { sleep: waitForAbort },
+    );
     session.submit('p');
-    await tick();
-    await tick();
+    await until(() => events.some((e) => e.kind === 'retrying')); // in its Retry-After wait
     session.cancel();
     await session.idle();
     expect(ends()).toEqual([{ kind: 'turn-end', outcome: 'cancelled' }]);
@@ -669,9 +677,9 @@ describe('detachable turns', () => {
       frames: [cancelledF],
     });
     session.submit('go');
-    await tick();
+    await until(() => session.runningDetachable); // the turn is running
     session.cancel();
-    await tick();
+    await until(() => harness.cancels.length > 0);
     expect(harness.cancels).toEqual([
       { sessionId: 's1', turnId: 't1', token: expect.any(String), signal: expect.any(AbortSignal) },
     ]);
@@ -689,7 +697,7 @@ describe('detachable turns', () => {
       throw new ApiError('harness', 0, 'network_error', 'down');
     };
     session.submit('go');
-    await tick();
+    await until(() => session.runningDetachable);
     expect(await session.cancelRemote()).toBe(false);
     expect(events).toContainEqual(COULD_NOT_CANCEL);
     expect(session.runningDetachable).toBe(true);
@@ -700,14 +708,13 @@ describe('detachable turns', () => {
   it('a cancel the server never answers fails within the bound', async () => {
     const { session, harness, events } = await started(
       [{ frames: [turnF], ids: ['t1:1-0'], hang: true }],
-      { detachable: true, cancelTimeoutMs: 20 },
+      { detachable: true, cancelTimeoutMs: 0 }, // the bound under test, spent at once
     );
     harness.cancelTurn = () => new Promise<void>(() => undefined);
     session.submit('go');
-    await tick();
-    const startedAt = Date.now();
+    await until(() => session.runningDetachable);
+    // A cancel the bound did not end would hang this to the test timeout.
     expect(await session.cancelRemote()).toBe(false);
-    expect(Date.now() - startedAt).toBeLessThan(1000);
     expect(events).toContainEqual(COULD_NOT_CANCEL);
     expect(session.runningDetachable).toBe(true);
     session.detach();
@@ -715,14 +722,13 @@ describe('detachable turns', () => {
   });
 
   it('a server-cancelled turn still holds the next queued prompt for the double-Esc pause', async () => {
-    const { session, harness } = await started(
+    const { session, harness, events } = await started(
       [{ frames: [turnF, cancelledF], ids: ['t1:1-0', 't1:2-0'] }],
-      { detachable: true, cancelPauseMs: 10_000 },
+      { detachable: true, cancelPauseMs: 3_600_000 }, // only clearQueue below ends the pause
     );
     session.submit('a');
     session.submit('b');
-    await tick();
-    await tick();
+    await until(() => events.some((e) => e.kind === 'turn-end')); // 'a' was cancelled
     expect(harness.turns.map((t) => t.prompt)).toEqual(['a']); // 'b' waits out the pause
     session.clearQueue();
     await session.idle();
@@ -768,8 +774,7 @@ describe('detachable turns', () => {
       ],
     );
     session.attachExisting({ expectOpen: true });
-    await tick();
-    expect(slept).toBeDefined();
+    await until(() => slept !== undefined); // the first re-attach backoff has begun
     session.detach();
     await session.idle();
     expect(ends()).toEqual([{ kind: 'turn-end', outcome: 'cancelled' }]);
@@ -899,7 +904,7 @@ describe('detachable turns', () => {
         [{ frames: [turnF, text('theirs')], ids: ['t1:1-0', 't1:2-0'], hang: true }],
       );
       s.session.submit('MINE');
-      await expect.poll(() => s.session.pendingConflictPrompt).toBe('MINE');
+      await until(() => s.session.pendingConflictPrompt === 'MINE');
       return { ...s, transcripts };
     };
     const kinds = (t: ReturnType<TranscriptStore['load']>) =>
@@ -1029,18 +1034,21 @@ describe('detachable turns', () => {
       return new Promise<void>((r) => (answer = r));
     };
     session.submit('go');
-    await tick();
+    await until(() => session.runningDetachable);
     const first = session.cancelRemote();
     session.cancel();
     const second = session.cancelRemote();
-    await tick();
+    await until(() => calls > 0);
+    // A second call, had either made one, would follow the same awaits as the first: one more
+    // turn of the loop and it would be in.
+    await nextTurn();
     expect(calls).toBe(1);
     answer();
     expect(await first).toBe(true);
     expect(await second).toBe(true);
     // Once settled, a later cancel is sent afresh.
     void session.cancelRemote();
-    await tick();
+    await until(() => calls >= 2);
     expect(calls).toBe(2);
     answer();
     session.detach();
@@ -1052,7 +1060,7 @@ describe('detachable turns', () => {
       detachable: true,
     });
     session.submit('go');
-    await tick();
+    await until(() => session.runningDetachable);
     session.detach();
     await session.idle();
     expect(harness.cancels).toEqual([]);

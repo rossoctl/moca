@@ -1,5 +1,6 @@
 import { render } from 'ink-testing-library';
 import { Text } from 'ink';
+import { useEffect, type ReactElement } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api/errors.js';
 import { SessionManager, type ActiveSession } from '../src/core/session-manager.js';
@@ -11,10 +12,29 @@ import {
 } from '../src/render/blocks.js';
 import { COALESCE_MS, useSession, type SessionView } from '../src/views/useSession.js';
 import { doneFrame, fakeControlPlane, fakeHarness, type HarnessStep } from './helpers/fakes.js';
-import { tick, waitFor } from './helpers/ink.js';
+import { until } from './helpers/until.js';
 
 let clock = 0;
 const now = () => clock;
+
+/** Its effect runs in the same commit as its siblings', after theirs. */
+function EffectsRan({ done }: { done: () => void }) {
+  useEffect(done, [done]);
+  return null;
+}
+
+/** Renders `node` and resolves once its mount effects (the hook's subscriptions) have run. */
+async function renderMounted(node: ReactElement) {
+  let ran = false;
+  const r = render(
+    <>
+      {node}
+      <EffectsRan done={() => (ran = true)} />
+    </>,
+  );
+  await until(() => ran);
+  return r;
+}
 
 async function mount(steps: HarnessStep[]) {
   clock = 0; // isolate each test's TTFT/retry-timing math from whatever a prior test left it at
@@ -31,8 +51,7 @@ async function mount(steps: HarnessStep[]) {
     view.current = useSession(s, { initial: EMPTY_BLOCKS, now });
     return <Text>{view.current.turn.phase}</Text>;
   }
-  render(<Probe s={session} />);
-  await tick();
+  await renderMounted(<Probe s={session} />);
   return view as { current: SessionView };
 }
 
@@ -52,15 +71,19 @@ describe('useSession', () => {
     // "defined".
     let resolveWait!: () => void;
     const waited = new Promise<void>((r) => (resolveWait = r));
+    let blocked = false;
     const view = await mount([
-      { wait: () => waited, frames: [...deltas, { ...doneFrame(), usage }] },
+      {
+        wait: () => ((blocked = true), waited),
+        frames: [...deltas, { ...doneFrame(), usage }],
+      },
     ]);
     view.current.submit('hi');
-    await tick(5); // turn-start has fired; the stream is blocked on `waited`, before any frame
-    expect(view.current.turn.phase).toBe('waiting');
+    // turn-start has fired; the stream is blocked on `waited`, before any frame
+    await until(() => blocked && view.current.turn.phase === 'waiting');
     clock += 1500;
     resolveWait();
-    await waitFor(() => view.current.turn.phase === 'idle');
+    await until(() => view.current.turn.phase === 'idle');
     const blocks = view.current.state.blocks;
     expect(blocks.map((b) => b.kind)).toEqual(['user', 'assistant', 'turn-end']);
     expect((blocks[1] as { text: string }).text).toBe('0123456789'.repeat(5));
@@ -75,7 +98,7 @@ describe('useSession', () => {
     // the hook's real setInterval(flush, COALESCE_MS) against this test's own real-timer wait —
     // under full-suite load that race flaked (both are real macrotask timers, and scheduling
     // jitter can perturb their relative firing order). Enabled BEFORE mounting — not via the
-    // shared mount() helper, whose own setup awaits a real tick() that would hang once faked —
+    // shared mount() helper, whose setup waits on the event loop (until), which faked timers stall —
     // so the effect's setInterval call itself is captured as a fake timer from the start.
     vi.useFakeTimers();
     try {
@@ -126,9 +149,9 @@ describe('useSession', () => {
   it('marks a prompt submitted mid-turn as queued, then sends it after a cancel', async () => {
     const view = await mount([{ frames: [{ type: 'text', delta: 'working' }], hang: true }]);
     view.current.submit('a');
-    await waitFor(() => view.current.turn.phase === 'streaming');
+    await until(() => view.current.turn.phase === 'streaming');
     view.current.submit('b');
-    await tick();
+    await until(() => view.current.turn.queued === 1);
     expect(view.current.state.blocks.at(-1)).toMatchObject({
       kind: 'user',
       text: 'b',
@@ -136,7 +159,7 @@ describe('useSession', () => {
     });
     expect(view.current.turn.queued).toBe(1);
     view.current.cancel();
-    await waitFor(() => kindsOf(view).includes('end:done'));
+    await until(() => kindsOf(view).includes('end:done'));
     expect(kindsOf(view)).toEqual(['user', 'assistant', 'end:cancelled', 'user', 'end:done']);
     expect(view.current.state.blocks[3]).toMatchObject({ queued: false });
   });
@@ -148,21 +171,21 @@ describe('useSession', () => {
       { frames: [{ type: 'text', delta: 'ok' }, doneFrame()] },
     ]);
     view.current.submit('a');
-    await waitFor(() => kindsOf(view).includes('end:error'));
+    await until(() => kindsOf(view).includes('end:error'));
     view.current.resend('a');
-    await waitFor(() => kindsOf(view).includes('end:done'));
+    await until(() => kindsOf(view).includes('end:done'));
     expect(kindsOf(view)).toEqual(['user', 'end:error', 'assistant', 'end:done']);
   });
 
   it('clearQueue drops queued prompts from the transcript', async () => {
     const view = await mount([{ hang: true }]);
     view.current.submit('a');
-    await tick();
+    await until(() => view.current.turn.phase !== 'idle');
     view.current.submit('b');
-    await tick();
+    await until(() => view.current.turn.queued === 1);
     view.current.clearQueue();
     view.current.cancel();
-    await waitFor(() => kindsOf(view).includes('end:cancelled'));
+    await until(() => kindsOf(view).includes('end:cancelled'));
     expect(
       view.current.state.blocks
         .filter((b) => b.kind === 'user')
@@ -176,7 +199,7 @@ describe('useSession', () => {
       { error: new ApiError('harness', 0, 'network_error', 'ECONNRESET') },
     ]);
     view.current.submit('a');
-    await waitFor(() => kindsOf(view).includes('end:error'));
+    await until(() => kindsOf(view).includes('end:error'));
     expect(view.current.state.blocks.at(-1)).toMatchObject({
       kind: 'turn-end',
       outcome: 'error',
@@ -201,10 +224,9 @@ describe('useSession on resume', () => {
       view.current = useSession(s, { initial: EMPTY_BLOCKS, now });
       return <Text>{view.current.turn.phase}</Text>;
     }
-    render(<Probe s={session} />);
-    await tick();
+    await renderMounted(<Probe s={session} />);
     session.attachExisting({ expectOpen: true });
-    await waitFor(() => view.current!.state.blocks.length === 1);
+    await until(() => view.current!.state.blocks.length === 1);
     expect(view.current!.state.blocks[0]).toMatchObject({
       kind: 'notice',
       text: INTERRUPTED_TURN_NOTICE,
@@ -255,13 +277,12 @@ describe('useSession on resume', () => {
       view.current = useSession(s, { initial, now });
       return <Text>{view.current.turn.phase}</Text>;
     }
-    render(<Probe s={session} />);
-    await tick();
+    await renderMounted(<Probe s={session} />);
     expect(view.current!.state.blocks[3]).toMatchObject({ kind: 'assistant', final: false });
     session.attachExisting({ expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).length === kinds.length);
+    await until(() => kindsOf(v).length === kinds.length);
     expect(kindsOf(v)).toEqual(kinds);
     expect(v.current.state.blocks[2]).toMatchObject({
       result: { isError: true, preview: 'interrupted' },
@@ -296,12 +317,11 @@ describe('useSession on resume', () => {
       view.current = useSession(s, { initial, now, openTurnId: 't1' });
       return <Text>{view.current.turn.phase}</Text>;
     }
-    render(<Probe s={session} />);
-    await tick();
+    await renderMounted(<Probe s={session} />);
     session.attachExisting({ lastEventId: 't1:4-0', expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).includes('end:done'));
+    await until(() => kindsOf(v).includes('end:done'));
     expect(kindsOf(v)).toEqual([
       'user',
       'assistant',
@@ -350,12 +370,11 @@ describe('useSession on resume', () => {
       view.current = useSession(s, { initial, now, openTurnId: 't1' });
       return <Text>{view.current.turn.phase}</Text>;
     }
-    render(<Probe s={session} />);
-    await tick();
+    await renderMounted(<Probe s={session} />);
     session.attachExisting({ lastEventId: 't1:4-0', expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).includes('end:done'));
+    await until(() => kindsOf(v).includes('end:done'));
     expect(kindsOf(v)).toEqual(['user', 'assistant', 'tool', 'assistant', 'end:done']);
     expect(v.current.state.blocks.some((b) => b.kind === 'notice')).toBe(false);
     expect(v.current.state.blocks[2]).toMatchObject({
@@ -401,12 +420,11 @@ describe('useSession on resume', () => {
       view.current = useSession(s, { initial, now, openTurnId: 't1' });
       return <Text>{view.current.turn.phase}</Text>;
     }
-    render(<Probe s={session} />);
-    await tick();
+    await renderMounted(<Probe s={session} />);
     session.attachExisting({ lastEventId: 't1:4-0', expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).includes(end));
+    await until(() => kindsOf(v).includes(end));
     // Both tools of the turn are settled: the one the transcript held and the one the catch-up
     // opened before the terminal cut it off.
     const tools = v.current.state.blocks.filter((b) => b.kind === 'tool');
@@ -447,15 +465,14 @@ describe('useSession on resume', () => {
       view.current = useSession(s, { initial, now, openTurnId: 't1' });
       return <Text>{view.current.turn.phase}</Text>;
     }
-    render(<Probe s={session} />);
-    await tick();
+    await renderMounted(<Probe s={session} />);
     session.attachExisting({ expectOpen: true });
     await session.idle();
     const v = view as { current: SessionView };
-    await waitFor(() => kindsOf(v).includes('notice'));
+    await until(() => kindsOf(v).includes('notice'));
     v.current.submit('go on');
     await session.idle();
-    await waitFor(() => kindsOf(v).includes('end:done'));
+    await until(() => kindsOf(v).includes('end:done'));
     expect(kindsOf(v)).toEqual([
       'user',
       'assistant',
@@ -490,9 +507,9 @@ describe('useSession on resume', () => {
       },
     ]);
     view.current.submit('first');
-    await waitFor(() => kindsOf(view).includes('end:error'));
+    await until(() => kindsOf(view).includes('end:error'));
     view.current.submit('second');
-    await waitFor(() => kindsOf(view).includes('end:done'));
+    await until(() => kindsOf(view).includes('end:done'));
     expect(kindsOf(view)).toEqual([
       'user',
       'assistant',
@@ -516,6 +533,15 @@ describe('useSession on resume', () => {
     harness.cancelTurn = async () => {
       throw new ApiError('harness', 0, 'network_error', 'down');
     };
+    // Counts each frame once its consumer has handled it and asked for the next.
+    let handled = 0;
+    const stream = harness.streamTurn.bind(harness);
+    harness.streamTurn = async function* (args) {
+      for await (const f of stream(args)) {
+        yield f;
+        handled++;
+      }
+    };
     const manager = new SessionManager({
       cp: fakeControlPlane(),
       harness,
@@ -530,12 +556,11 @@ describe('useSession on resume', () => {
       view.current = useSession(s, { initial: EMPTY_BLOCKS, now });
       return <Text>{view.current.turn.phase}</Text>;
     }
-    render(<Probe s={session} />);
-    await tick();
+    await renderMounted(<Probe s={session} />);
     view.current!.submit('go');
-    await tick(5);
+    await until(() => handled === 1); // the session has the turn's id, so the cancel goes to the server
     view.current!.cancel();
-    await waitFor(() => view.current!.state.blocks.some((b) => b.kind === 'notice'));
+    await until(() => view.current!.state.blocks.some((b) => b.kind === 'notice'));
     expect(view.current!.state.blocks.find((b) => b.kind === 'notice')).toMatchObject({
       text: "couldn't cancel — the turn keeps running",
       tone: 'error',
