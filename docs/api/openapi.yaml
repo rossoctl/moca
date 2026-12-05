@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.47.0
+  version: 1.48.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -802,7 +802,16 @@ components:
     ReadinessReason:
       type: string
       enum:
-        [not_held, no_slot, memory, memfile_mismatch, not_installed, start_failed, install_failed]
+        [
+          not_held,
+          no_slot,
+          memory,
+          memfile_mismatch,
+          not_installed,
+          start_failed,
+          install_failed,
+          preempted,
+        ]
       description: |
         present only with readiness `unavailable` (1.12.0): why placement left the build waiting,
         or (1.43.0) why its host can't start its worker. `not_held` no host holds its snapshot;
@@ -825,6 +834,14 @@ components:
         build does not count. The worker's `attached` report clears the reason, as does an
         inventory listing the build running, and an attached worker is `active` whatever its host
         reported
+
+        `preempted` (1.48.0, self-serve templates design §7.3): a personal build, still leased,
+        whose worker its host stopped to make room for a system-wide build (the worker was idle:
+        no running command, no lease-mode VM), and which no holder has room for now (it would
+        otherwise read `memory` or `no_slot`). It reads so until its worker attaches again: it is
+        placed again, after the system-wide builds, as soon as a holder has room, and a sandbox on
+        it waits at its next token mint (mintSandboxToken). Its owner's charge stays while its
+        leases stand. Only a personal build is ever preempted
     TemplateBuild:
       type: object
       description: One build of a template, an immutable snapshot (template lifecycle spec §3.2, §3.3)
@@ -856,7 +873,11 @@ components:
             attached; `unavailable` leased, but no host that reports holds it, every holder is at
             its active limit, none has the memory for its worker, or every holder reports its
             memory file wrong, or (1.43.0) it is placed and its host can't start its worker: not
-            installed, its start failed, or its install failed (`readinessReason` says which); `unknown` the relay's presence could
+            installed, its start failed, or its install failed (`readinessReason` says which), or
+            (1.48.0) its worker was stopped to make room for a system-wide build
+            (`readinessReason: preempted`). A system-wide build that fits no holder, but that
+            stopping idle personal workers on one of its holders would let fit, reads `activating`
+            (1.48.0) and `queued`, not `unavailable`, while room is made; `unknown` the relay's presence could
             not be read; `retired` for a retired build (§5.1); null for any other build that is not
             registered. Before any host agent reports, readiness is the presence alone (`active` or
             `inactive`)
@@ -869,13 +890,21 @@ components:
             whose agent reports its start limit: true while the build waits for a start slot (its
             place in the host's start line is beyond the host's startConcurrency), false once its
             worker is starting. A queued build stays `activating` longer than before: poll with a
-            timeout sized for the host's whole start line
+            timeout sized for the host's whole start line.
+
+            1.48.0 (self-serve templates design §7.1): also true, with no `queuePosition`, for a
+            system-wide build waiting for room: it fits no holder now, and its holder's agent is
+            asked to stop idle personal workers for it (hostWanted `preempt`). It has no place in a
+            start line until that room shows; it is then placed, and starts as any other build.
+            Such a build is placed before every personal one
         queuePosition:
           type: integer
           minimum: 1
           description: |
             1.13.0, with `queued`: the build's 1-based place among its host's placed, wanted builds
-            not attached yet, first leased first; the first startConcurrency are starting
+            not attached yet, first leased first (1.48.0: system-wide builds before personal ones);
+            the first startConcurrency are starting. Absent for a system-wide build waiting for
+            room (`queued: true` alone)
         graced:
           type: boolean
           enum: [true]
@@ -3919,6 +3948,20 @@ paths:
         `429 quota_exceeded` with `quota: active` or `quota: memory`, `410 template_retired` (the
         build is retired, §5.1). Needs SH_PROVENANCE_DIR.
 
+        Priority (1.48.0, self-serve templates design §7.1): placement puts system-wide builds
+        (owned and `systemWide`, and built-in ones) before personal ones, each class in lease
+        order, so a personal build placed but not yet started may lose its place to a system-wide
+        one leased later; a running one keeps it unless preempted. A personal lease never
+        displaces anything, first use included: where it doesn't fit it is refused
+        `409 no_active_slot` as before. A system-wide lease that doesn't fit (memory or the active
+        limit), or that would displace only personal builds, is kept when stopping idle personal
+        workers on one of its holders would let it fit: the answer is `200` with `host: null`,
+        `readiness: activating` and `queued: true`, and the holder's agent is asked to make room
+        (hostWanted `preempt`). It is refused `409 no_active_slot` only when it would fit on no
+        holder even with every such worker stopped. Only a holder whose agent reports
+        `limits.preempt: true` (hostInventory) can make room: a build only a host without it could
+        fit is refused `409 no_active_slot` with Retry-After, not kept.
+
         Which quota (1.45.0, self-serve templates design §5.2): one rule per lease. When the
         template has an owner whose quota has a memory allowance (`memoryMib`, its own or the
         default's, or the 0 it reads as with `SH_WORKER_TOKENS=1`), the owner's allowance applies
@@ -3960,7 +4003,22 @@ paths:
                   leaseUntil: { type: integer, description: epoch seconds }
                   host:
                     type: [string, 'null']
-                    description: the host it is placed on; null while no host agent has reported
+                    description: |
+                      the host it is placed on; null while no host agent has reported, and
+                      (1.48.0) for a system-wide build kept while room is made (`queued`)
+                  readiness:
+                    type: string
+                    enum: [activating]
+                    description: |
+                      1.48.0, only with `queued`: the build is kept while room is made for it
+                  queued:
+                    type: boolean
+                    enum: [true]
+                    description: |
+                      1.48.0 (self-serve templates design §7.1), present only for a system-wide
+                      build that fits no holder now and for which a holder's agent is asked to
+                      stop idle personal workers: a queued start, placed once the room shows.
+                      Absent for a build placed at once
         '400':
           description: |
             `invalid_request` (a lease outside 60-86400 s; a template imported from
@@ -4361,6 +4419,15 @@ paths:
         reads `false`. The control plane treats a host as installing for itself only when its
         agent says `true` and it can issue the host worker tokens; otherwise a `refused` report
         with code `not_installed` gives the build `readinessReason: not_installed`.
+
+        `limits.preempt` (1.48.0, self-serve templates design §7.2, §7.3, §8.2) is optional:
+        whether the agent handles the wanted answer's `preempt` list (it asks each listed worker to
+        drain if idle, stops only one that drained, and reports `detached` with reason `preempted`
+        or `preempt_refused`). Absent (an older agent) or anything but `true` reads `false`. The
+        control plane asks a host to make room only when its last inventory says `true`: on any
+        other host no worker is ever asked, so nothing is stopped there, and a system-wide build
+        that only such a host could make room for is not kept: its activation (and a first use) is
+        refused `409 no_active_slot` with Retry-After, as before 1.48.0.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4414,6 +4481,14 @@ paths:
                       default: false
                       description: |
                         1.43.0: the agent installs a missing worker itself; absent reads false
+                    preempt:
+                      type: boolean
+                      default: false
+                      description: |
+                        1.48.0: the agent handles the wanted answer's `preempt` list, so the
+                        control plane may ask this host to stop idle personal workers to make
+                        room for a system-wide build; absent (an older agent) reads false, and no
+                        worker on the host is ever asked
                 memory:
                   type: object
                   description: what the host agent reads of its memory (template lifecycle spec §6.2)
@@ -4655,6 +4730,12 @@ paths:
         graced worker displaced for a wanted build is re-checked for a lease when the answer is
         made: a build leased since is left out of `stop` (its worker keeps running; it is in `run`
         from the next answer).
+
+        Priority (1.48.0, self-serve templates design §7.1): the wanted order is two classes,
+        system-wide builds first, then personal ones, each first leased first; `run` follows it.
+        `preempt` (1.48.0, §7.2) lists the idle personal workers this host is asked to stop to make
+        room for a system-wide build that fits none of its holders, for memory headroom or for the
+        active limit. See the `preempt` property for who is picked and what follows.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4699,6 +4780,53 @@ paths:
                       sandboxes' events (and `audit_dropped` reports), so the proxy's other clients'
                       events never leave the host. Absent from a control plane before 1.14.0: the agent
                       then sends nothing.
+                  preempt:
+                    type: array
+                    items:
+                      type: object
+                      required: [template, buildId, worker, for]
+                      properties:
+                        template: { type: string }
+                        buildId: { type: string, description: the personal build to stop }
+                        worker:
+                          type: string
+                          description: its worker, the relay sandbox id the agent asks to drain
+                        for:
+                          type: string
+                          description: the build id of the system-wide build it makes room for
+                    description: |
+                      1.48.0 (self-serve templates design §7.2, §7.3): the personal workers this
+                      host is asked to stop to make room for a waiting system-wide build (`for`);
+                      empty when there are none. Listed only for a host whose last inventory says
+                      `limits.preempt: true`.
+
+                      Who is asked: the running personal workers on the waiting build's holders,
+                      the fewest whose stop lets it fit (each frees one slot and its cost plus its
+                      running VMs' committed memory), the most recently started first; between
+                      holders, the fewest, then the most recently started. Never a system-wide or
+                      declared build's worker; one a session pinned to its build had a turn on
+                      within the hold (a live sandbox alone does not keep a worker: an idle one
+                      drains, and its sandbox's workspace is kept); one on a host whose inventory is stale or that is
+                      under memory pressure; one preemption stopped less than 600 s ago that has
+                      started again since; or one that answered busy (`preempt_refused`) less than
+                      60 s ago. A worker is asked for at most one waiting build at a time.
+
+                      Step by step: while an entry is listed, its personal build stays in `run`,
+                      and the system-wide build is not in `run` yet. The agent asks the worker to
+                      drain if idle (no running command, no lease-mode VM). Once it reports
+                      `detached` with reason `preempted` (hostWorkerReport), the personal build
+                      leaves `run` and keeps its leases (it reads `unavailable`,
+                      `readinessReason: preempted`, unless another holder has room for it), and the
+                      system-wide build enters `run` in the next answer. After `preempt_refused`
+                      nothing moves: the worker runs on, is not asked again for 60 s, and another
+                      candidate may be asked meanwhile. An ask ages from its first listing: one
+                      unanswered for 60 s stops counting, and its worker is not asked again for
+                      60 s. An ask the next answer no longer lists (the system-wide build's lease
+                      ended, or it was placed elsewhere) is over: a worker not yet stopped keeps
+                      running. While a worker is asked, a token mint for a sandbox on it answers a
+                      wait (mintSandboxToken), not a token. An agent that ignores this list (an
+                      older one, which does not report `limits.preempt`) is never sent an entry.
+                      Absent from a control plane before 1.48.0.
         '400':
           description: '`invalid_request`: this deployment stores no templates'
           content:
@@ -4708,7 +4836,7 @@ paths:
   /v1/hosts/{host}/workers/report:
     post:
       operationId: hostWorkerReport
-      summary: A host agent reports a worker attached, refused, installed, install_failed, detached or removed (provenance; `active` is the relay's)
+      summary: A host agent reports a worker attached, refused, installed, install_failed, detached, removed or preempt_refused (provenance; `active` is the relay's)
       description: |
         Template lifecycle spec §6.3. For a registered build this host holds: `attached` (its
         worker unit started) and `refused` (not started, with why: not installed, or the start
@@ -4748,6 +4876,18 @@ paths:
         `unavailable` with readinessReason `install_failed`, and a repeat (the same reason) is
         answered `recorded: null` as a repeated `refused` is. Neither changes what the host is
         counted as running.
+
+        Preemption (1.48.0, self-serve templates design §7.3), from an agent that reports
+        `limits.preempt: true`, for a worker the wanted answer's `preempt` lists. `detached` with
+        `reason: preempted`: the worker drained (it was idle) and its unit is stopped. It writes a
+        `deactivate` record by `host:<host>` with `event: preempted` and `for`, the system-wide
+        build it made room for (omitted when the control plane has restarted since it asked). The
+        build's leases stay, and so does its owner's charge; it reads `unavailable` with
+        `readinessReason: preempted` until its worker attaches again. `preempt_refused` (code
+        `busy`): the worker did not drain (it runs a command or a lease-mode VM, its control socket
+        did not answer, or its stop failed after it drained) and nothing was stopped. It is for a
+        registered build this host holds; it writes no record (`recorded: null`; the agent sends
+        it each run for a busy worker), ends the ask, and the worker is not asked again for 60 s.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4762,11 +4902,25 @@ paths:
                 buildId: { type: string }
                 event:
                   type: string
-                  enum: [attached, refused, installed, install_failed, detached, removed]
+                  enum:
+                    [
+                      attached,
+                      refused,
+                      installed,
+                      install_failed,
+                      detached,
+                      removed,
+                      preempt_refused,
+                    ]
+                  description: |
+                    `preempt_refused` 1.48.0: a worker the wanted answer's `preempt` lists did not
+                    drain, and was not stopped
                 reason:
                   type: string
                   maxLength: 1024
-                  description: why; required (non-empty) on `install_failed`
+                  description: |
+                    why; required (non-empty) on `install_failed`. On `detached`, `preempted`
+                    (1.48.0) says the worker was stopped for preemption
                 code:
                   type: string
                   enum:
@@ -4782,7 +4936,8 @@ paths:
                     ]
                   description: |
                     1.43.0 (`not_agent_installable` 1.47.0), on `refused` only: why, for a control
-                    plane to branch on. A code this
+                    plane to branch on; `busy` (1.48.0) is also what an agent sends with
+                    `preempt_refused`. A code this
                     control plane doesn't know is ignored, and so is a code on any other event: the
                     report is still taken, as if it had none
       responses:
@@ -5458,8 +5613,27 @@ paths:
         reads `unavailable` with `readinessReason` `not_installed`, `start_failed`,
         `install_failed` or `memfile_mismatch`, the mint answers `409 template_unavailable`
         before it writes anything (no lease is taken, the deadline does not move), with
-        `activity: false` too. Any other readiness (`not_held` included) mints as before, and so
-        does a mint whose presence cannot be read: it never refuses on what it cannot read.
+        `activity: false` too. A mint whose presence cannot be read mints as before: it never
+        refuses on what it cannot read.
+
+        A sandbox whose worker is expected back waits (1.48.0, self-serve templates design §7.4):
+        on such a deployment, when the sandbox's build is a registered host's build, the mint was
+        not refused as above, and the relay's presence does not list its worker (stopped by
+        preemption, by a host restart, or after its leases ended), or lists it while it is asked
+        to make room for a system-wide build (hostWanted `preempt`: it may have drained, and
+        refuses new Execs until it stops), no token is minted. Unless the caller already holds a
+        live lease on the build, its lease is taken as on first use (an `activate` record with
+        `reason: first_use`, with activateTemplate's refusals and charge), so the host starts the
+        worker. The mint then answers `409 template_not_active` with `readiness` (and
+        `reason: preempted` when that is why) and `Retry-After` (the build's place in its host's
+        start line, else 30 s). A caller who already holds a live lease is only answered the wait
+        (no renewal, no record). A personal build that can't be placed (personal leases never
+        displace anything), or a system-wide one no holder can make room for, is refused
+        `409 no_active_slot` with `Retry-After`, and a lease over the quota `429 quota_exceeded`. A build no fresh host
+        holds yet (`not_held`, right after a build, until the next inventory lists it) is a wait
+        too, with no lease taken. Both 409s are waits: a client asks again after Retry-After
+        (`mocactl` waits up to 10 minutes, saying why). The workspace is kept: the command after
+        the wait sees it.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       requestBody:
@@ -5507,7 +5681,21 @@ paths:
             (1.43.0), with `readiness: unavailable` and `reason` (`not_installed`, `start_failed`,
             `install_failed` with `Retry-After`, `memfile_mismatch`): the sandbox's worker won't
             start without someone acting; no lease is taken. Retry-After for `install_failed` is
-            the seconds to the host's next install attempt, 5 minutes after the failed one
+            the seconds to the host's next install attempt, 5 minutes after the failed one.
+            `template_not_active` (1.48.0), with `readiness` (`activating`, or `unavailable` with
+            `reason`, e.g. `preempted`) and Retry-After: the sandbox's worker is not attached, or
+            is asked to make room; its start is under way (a first-use lease was taken, or the
+            caller's stands): retry after the wait. `no_active_slot` (1.48.0), with Retry-After:
+            the sandbox's build can't be placed now (a personal one: no slot or no memory on its
+            holders); retry after the wait
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: |
+            `quota_exceeded` (1.48.0), with `quota: active`, or `quota: memory` and the details
+            activateTemplate gives: the first-use lease the mint takes for a worker that is not
+            attached is over the quota
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

@@ -1559,10 +1559,13 @@ async function wantedAnswer(
   // Preemption (self-serve templates §7.2): the idle personal workers this host is asked to stop
   // for a system-wide build waiting for room. Each stays in `run` until its `detached`
   // (`preempted`); the build it makes room for is not placed, so not in `run`, until the room shows.
-  // An older agent ignores the list: nothing is stopped, and the system-wide build waits.
+  // Only a host whose agent reports `limits.preempt: true` is asked (planPreemption): on any other
+  // (an older agent, which would ignore the list) nothing is stopped, and a system-wide build only
+  // such a host could make room for is not waiting, so its lease is refused no_active_slot.
   if (deps.hosts) planPreemption(docs, views, p, nowS, deps.hosts.preemptInputs(nowS));
   const preempt = p.preempt.get(host) ?? [];
-  // The plan is the asks: one it no longer lists ends now, and each one it lists is made fresh.
+  // The plan is the asks: one it no longer lists ends now, and each one it lists is asked again,
+  // keeping its first ask's time (HostRegistry.ask), so one unanswered PREEMPT_ASK_TTL_S expires.
   deps.hosts?.dropAsksNotIn(host, new Set(preempt.map((a) => a.worker)));
   for (const a of preempt) deps.hosts!.ask(a.worker, { for: a.for, host, at: nowS });
   const run: Record<string, unknown>[] = [];

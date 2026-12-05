@@ -2605,7 +2605,8 @@ async function unattachedBuild(
   // A worker asked to make room (a pending preempt ask, §7.2) is not attached for the mint: it
   // may have drained already, and refuses every new Exec (`worker_stopping:`) until it detaches,
   // so a token now would only send the caller's retry to the same refusal. preempt_refused and
-  // the `detached` report end the ask; so do PREEMPT_ASK_TTL_S without a re-ask, and a wanted
+  // the `detached` report end the ask; so does PREEMPT_ASK_TTL_S from its first ask, unanswered
+  // (re-asks keep the first time, and its worker is then backed off PREEMPT_BUSY_S), and a wanted
   // answer whose plan no longer lists it.
   const asked = deps.hosts?.askedFor(rec.worker, seconds(deps)) !== undefined;
   if (!asked && listed.some((r) => r.sandboxId === rec.worker)) return null;
