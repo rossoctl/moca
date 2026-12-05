@@ -55,9 +55,10 @@ import {
  * policy (§8.2) and registers or rejects the build, automatically, with a `check` record.
  *
  *   GET  /v1/hosts/{host}/wanted             the builds this host should run (leased and placed on
- *                                            it, first leased first), those it holds that it should
- *                                            stop (no lease left, no live sandbox), of `run` those
- *                                            not attached yet (`starting`, for the start limit),
+ *                                            it, system-wide first, then first leased first), those
+ *                                            it holds that it should stop (no lease left, no live
+ *                                            sandbox), of `run` those not attached yet
+ *                                            (`starting`, for the start limit),
  *                                            those kept in its idle grace (`graced`), and the
  *                                            retired ones it should remove (worker and snapshot,
  *                                            no live sandbox)
@@ -1468,8 +1469,8 @@ async function wantedAnswer(
       }
     });
   }
-  // The agent starts `run` in order, as many as its start limit allows: first leased first, the
-  // order placement uses, so the oldest activations start first.
+  // The agent starts `run` in order, as many as its start limit allows: the order placement uses
+  // (system-wide builds first, then personal ones, first leased first within each).
   const order = new Map(wantedBuilds(docs, nowS).map((w, i) => [w.build.buildId, i]));
   run.sort((a, b) => order.get(a.buildId as string)! - order.get(b.buildId as string)!);
   // The graced builds stay in `run` (their units keep running), soonest grace end first, and are

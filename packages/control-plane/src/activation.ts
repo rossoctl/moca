@@ -294,7 +294,12 @@ export const rejectedByAdmin = (b: TemplateBuild): boolean =>
 export const endedWithWorker = (b: TemplateBuild): boolean =>
   (b.status === 'retired' || rejectedByAdmin(b)) && b.worker !== '';
 
-/** The wanted builds, their leases' earliest start breaking ties: first leased, first placed. */
+/**
+ * The wanted builds in placement order (self-serve templates §7.1): two classes, system-wide
+ * builds before personal ones (isPersonal), and within a class their leases' earliest start, then
+ * the build id: first leased, first placed, within a class. A declared or imported build is never
+ * wanted (hostManaged).
+ */
 export function wantedBuilds(
   docs: TemplateDoc[],
   nowS: number,
@@ -308,14 +313,19 @@ export function wantedBuilds(
       out.push({ doc, build, since: Math.min(...live.map((l) => l.since ?? l.until)) });
     }
   }
-  return out.sort((a, b) => a.since - b.since || (a.build.buildId < b.build.buildId ? -1 : 1));
+  const cls = (d: TemplateDoc) => (isPersonal(d) ? 1 : 0);
+  return out.sort(
+    (a, b) =>
+      cls(a.doc) - cls(b.doc) || a.since - b.since || (a.build.buildId < b.build.buildId ? -1 : 1),
+  );
 }
 
 /**
  * Placement (§6.2, with its memory rule). Each host's count starts at the workers that stay
  * running on it whatever this pass decides: the wanted builds it runs, and the unleased ones it
  * runs whose worker has a live sandbox (`busy`: they drain, and are never stopped under one),
- * retired builds included. Then, in the wanted order (first leased, first placed), a build already
+ * retired builds included. Then, in the wanted order (wantedBuilds: system-wide builds before
+ * personal ones, and first leased, first placed within a class, §7.1), a build already
  * running on a holder stays there (the first by id, when more than one runs it), counted already
  * and paid for: no start at all (§6.5), and no displacement for it; any other goes to a holder
  * under its activeLimit, the one that fits without displacing a graced build first, then the
@@ -684,9 +694,9 @@ export interface StartQueue {
 }
 
 /**
- * The builds placed and wanted whose worker is not attached to the relay, in the
- * wanted order (first leased first, the order the agent starts them in), with their host. This is
- * the wanted answer's `starting`: the agent counts those whose unit it runs as starting. Attachment
+ * The builds placed and wanted whose worker is not attached to the relay, in the wanted order
+ * (system-wide first, then first leased first: the order the agent starts them in), with their
+ * host. This is the wanted answer's `starting`: the agent counts those whose unit it runs as starting. Attachment
  * is the relay's presence, as readiness reads it.
  */
 export function unattachedPlaced(

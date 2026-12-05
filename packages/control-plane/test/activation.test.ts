@@ -4056,6 +4056,55 @@ describe('place, alone', () => {
     expect([p.graced.size, p.displaced.size, p.used.get('h1')]).toEqual([0, 0, 2]);
   });
 
+  it('places system-wide builds before personal ones, each in lease order', () => {
+    const hosts: HostView[] = [
+      { id: 'h1', holds: { [hash('p')]: 'p', [hash('s')]: 's', [hash('t')]: 't' }, activeLimit: 1 },
+    ];
+    // The personal one is leased first, the system-wide one after: the system-wide one takes the slot.
+    const docs = [doc('p', hash('p'), 1), { ...doc('s', hash('s'), 2), systemWide: true }];
+    let p = place(docs, hosts, 0);
+    expect(p.placed.get(hash('s'))).toBe('h1');
+    expect(p.unplaced.get(hash('p'))).toBe('no_slot');
+    // Within a class, first leased, first placed.
+    p = place([...docs, { ...doc('t', hash('t'), 0), systemWide: true }], hosts, 0);
+    expect([...p.placed]).toEqual([[hash('t'), 'h1']]);
+    expect(p.unplaced.get(hash('s'))).toBe('no_slot');
+    expect(p.unplaced.get(hash('p'))).toBe('no_slot');
+  });
+  it('a running personal build keeps its place', () => {
+    const hosts: HostView[] = [
+      {
+        id: 'h1',
+        holds: { [hash('p')]: 'p', [hash('s')]: 's' },
+        activeLimit: 1,
+        running: [hash('p')],
+      },
+    ];
+    const p = place(
+      [doc('p', hash('p'), 1), { ...doc('s', hash('s'), 2), systemWide: true }],
+      hosts,
+      0,
+    );
+    expect(p.placed.get(hash('p'))).toBe('h1');
+    expect(p.placed.has(hash('s'))).toBe(false);
+    expect(p.unplaced.get(hash('s'))).toBe('no_slot');
+  });
+  it("the wanted answer's run lists system-wide builds first", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 2);
+    expect(
+      (await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d)).status,
+    ).toBe(200);
+    await activate(d, 't1');
+    now += 1000;
+    await activate(d, 't2');
+    const w = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect(w.run.map((e: Body) => e.template)).toEqual(['t2', 't1']);
+  });
+
   it('reads readiness unknown when presence is unreadable', () => {
     expect(readinessOf(doc('a', hash('a'), 0).builds[0]!, 0, null, null)).toBe('unknown');
   });
