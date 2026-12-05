@@ -355,6 +355,13 @@ grep -qx 'systemctl enable sbx-worker@sbx_py312.service' "$MOCK_LOG" || fail 'un
 grep -q 'sbx-worker@sbx_py312' "$SBX_ENV_DIR/manifest" || fail 'manifest does not record the worker'
 pass 'installs the template unit, the slices, enables and restarts the worker once and records it'
 
+# The worker's control socket (drain-if-idle, self-serve templates §7.3): a root-only runtime
+# directory per worker, and its path in every worker env file.
+grep -qx 'RuntimeDirectory=sbx/workers/%i' "$SBX_UNIT_DIR/sbx-worker@.service" && grep -qx 'RuntimeDirectoryMode=0700' "$SBX_UNIT_DIR/sbx-worker@.service" ||
+  fail 'unit lacks RuntimeDirectory=sbx/workers/%i with RuntimeDirectoryMode=0700'
+grep -qx 'SH_CONTROL_SOCKET=/run/sbx/workers/sbx_py312/control.sock' "$SBX_ENV_DIR/workers/sbx_py312.env" || fail 'the operator install has no SH_CONTROL_SOCKET of its own'
+pass 'the unit has a root-only runtime directory for the control socket, and the env file names the socket in it'
+
 # A worker that crash-looped into `failed` refuses a restart until reset: reset-failed comes first.
 grep -A1 -x 'systemctl reset-failed sbx-worker@sbx_py312.service' "$MOCK_LOG" | grep -qx 'systemctl restart sbx-worker@sbx_py312.service' ||
   fail 'reset-failed does not run right before the restart (a failed unit would refuse it)'
@@ -1339,6 +1346,7 @@ E="$SBX_ENV_DIR/workers/$W.env"
 grep -qx "SANDBOX_TOKEN_FILE=$SBX_ENV_DIR/workers/$W.token" "$E" && ! grep -q '^SANDBOX_TOKEN=' "$E" || fail 'the env file does not name the token file alone'
 grep -qx "SANDBOX_ID=$W" "$E" && grep -qx 'RELAY_ADDR=sbx-attach.apps.example.invalid:443' "$E" || fail 'SANDBOX_ID or RELAY_ADDR not from the record and the defaults'
 grep -qx "SH_TEMPLATE_RECORD=$SBX_SRV/templates/ag-0123456789ab.json" "$E" || fail 'the record is not wired'
+grep -qx "SH_CONTROL_SOCKET=/run/sbx/workers/$W/control.sock" "$E" || fail 'the agent install has no SH_CONTROL_SOCKET of its own'
 grep -qx "RELAY_CA_FILE=$SBX_ENV_DIR/workers/$W-relay-ca.crt" "$E" && cmp -s "$TMP/hostagent/relay-ca.crt" "$SBX_ENV_DIR/workers/$W-relay-ca.crt" ||
   fail "the relay CA is not the host bundle's"
 grep -qx "agent-installing $W" "$SBX_ENV_DIR/manifest" || fail 'no agent-installing line'
@@ -1398,7 +1406,7 @@ arefuse 'a token file over 8192 bytes' 'at most 8192 bytes' "${args[@]}"
 atoken $R
 pass 'it refuses a token file that is not the agent'"'"'s (another path, a symlink, mode 0640) or not a three-part JWS of at most 8192 bytes, without printing it'
 
-for extra in "SANDBOX_TOKEN=$(printf '%064d' 9)" 'SANDBOX_ID=sbx_other_0123456789ab' 'OTHER=1'; do
+for extra in "SANDBOX_TOKEN=$(printf '%064d' 9)" 'SANDBOX_ID=sbx_other_0123456789ab' 'OTHER=othervalue'; do
   abundle "$extra"$'\n' >/dev/null
   arefuse "defaults with $extra" "${extra%%=*}" "${args[@]}"
   ! grep -qF -- "${extra#*=}" "$TMP/out" || fail "the refusal of ${extra%%=*} printed its value"

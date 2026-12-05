@@ -25,6 +25,12 @@ Slice=sbx-%i.slice
 # install-host.sh rewrites this path to SBX_WORKER_BIN (SBX0's own build).
 ExecStart=/usr/local/bin/microvm-worker
 EnvironmentFile=/etc/sbx/workers/%i.env
+# The worker's control socket (control.sock, which answers drain-if-idle; self-serve templates
+# design §7.3) lives in /run/sbx/workers/%i, root only, and systemd removes the directory at stop.
+# install-host.sh writes SH_CONTROL_SOCKET=/run/sbx/workers/<id>/control.sock into the env file; a
+# worker that predates the socket ignores it.
+RuntimeDirectory=sbx/workers/%i
+RuntimeDirectoryMode=0700
 KillMode=control-group
 # The worker's VMs are not in this unit's cgroup: jailer puts each in a pool-N cgroup beside it in
 # sbx-%i.slice, so control-group does not reach them. After every exit (clean stop, crash, timeout)
