@@ -426,7 +426,8 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
    succeeds once it's attached. Behind a host's start limit the build reads `activating` with
    `queued` and its `queuePosition`, and Retry-After estimates the wait; poll with a timeout sized
    for the queue. A Moca agent session names it with `--option sandboxTemplate=<id>@<build>`
-   (section 8).
+   (section 8). It becomes active only once an operator has installed the build's worker (§4b's
+   opening paragraph): tell your operator the template id when the build reads `registered`.
 
 6. **Update and retire:** a new build of the same id (`POST /v1/templates/<id>/builds`), then
    `mocactl sbx templates tag <id> default --build <new build>`; retire with
