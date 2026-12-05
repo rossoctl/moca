@@ -91,10 +91,12 @@
 # refuses a worker an operator installed (its env file exists and the manifest has no
 # `agent-installing <id>` line), before anything is written: the agent never takes one over. The
 # other way round, an operator's install (BUNDLE_DIR) over an id the agent installed drops that id's
-# agent lines and token file, so it becomes the operator's.
+# agent lines and token file once its `systemctl restart` returned 0, so it becomes the operator's;
+# an operator install that fails before that leaves them, and the agent can still repair the worker.
 # The manifest marks the agent's workers: `agent-installing <id>` when the install starts (a re-install
 # first drops its `agent-installed` line), `agent-installed <id> <sha256 of worker-defaults.env>` only
-# after `systemctl restart` returned 0. A worker counts as installed only with both.
+# once the install is done: after the worker stayed attached, or with --no-wait after `systemctl
+# restart` returned 0. A worker counts as installed only with both.
 # A failed --agent install (any exit but 0 after `agent-installing`) is rolled back by an EXIT trap:
 # the worker's own part of --uninstall --keep-shared (its unit disabled if enable ran, stopped; its
 # slice, egress drop-in, relay CA copy, env file, token file and manifest lines removed; then
@@ -104,7 +106,9 @@
 # <id> is removed (shared units kept)`, and exits 1. The reason the agent reports is the line
 # starting `deploy/sbx/install-host.sh:` just before it: a refusal's or a step's own message, or
 # `install failed (exit <code>)` for a step that failed without one. An operator's install is never rolled back, as before.
-# --no-wait (with BUNDLE_DIR or --agent) restarts the worker and does not wait for it to attach.
+# --no-wait (with BUNDLE_DIR or --agent) restarts the worker and does not wait for it to attach. Without
+# it, a worker that does not stay attached within SBX_ATTACH_TIMEOUT fails the install: an --agent
+# install is then rolled back like any other failure.
 #
 # SBX_WORKER_AT_BOOT (0 or 1, default 1) says whether the worker's unit is enabled for boot. With 1 a
 # host boot starts every installed worker, as before. With 0 the unit is installed and started now but
@@ -1006,16 +1010,6 @@ install_worker() {
     # global: the trap runs after install_worker's locals are gone.
     AGENT_ENABLED='' AGENT_ROLLBACK_ID="$id"
     trap 'agent_rollback "$AGENT_ROLLBACK_ID" $?' EXIT
-  else
-    # An operator's install over an id the agent installed makes it the operator's: the agent lines
-    # and the agent's token file go, so the agent never takes it over, re-tokens or rolls it back.
-    if [[ -f "$SBX_ENV_DIR/manifest" ]] &&
-      { grep -qxF "agent-installing $id" "$SBX_ENV_DIR/manifest" || grep -qF "agent-installed $id " "$SBX_ENV_DIR/manifest"; }; then
-      drop_manifest_lines -e "agent-installed $id "
-      drop_manifest_lines -x -e "agent-installing $id"
-      log "sbx-worker@$id was installed by the host agent; it is now an operator's install (its agent lines and token file removed)"
-    fi
-    rm -f "$SBX_ENV_DIR/workers/$id.token"
   fi
   if [[ -f "$ca_src" ]]; then
     grep -q -- '-----BEGIN CERTIFICATE-----' "$ca_src" || die "$ca_src holds no PEM certificate"
@@ -1086,16 +1080,33 @@ install_worker() {
   # operator brings it back (as deploy/microvm/setup-microvm.sh does).
   systemctl reset-failed "sbx-worker@$id.service" || true
   systemctl restart "sbx-worker@$id.service" || die "sbx-worker@$id failed to start; the reason is in: journalctl -u sbx-worker@$id"
-  if [[ -n "$AGENT_DIR" ]]; then
-    record "agent-installed $id $W_DEFAULTS_SHA"
-    trap - EXIT
-  fi
+  # An operator's install over an id the agent installed makes it the operator's, once its restart
+  # succeeded: the agent lines and the agent's token file go, so the agent never takes it over,
+  # re-tokens or rolls it back. An operator install that fails before here takes nothing over, so the
+  # agent can still repair the worker.
+  [[ -n "$AGENT_DIR" ]] || operator_takeover "$id"
   remove_legacy_jail "$id"
   if [[ -n "$NO_WAIT" ]]; then
     log "sbx-worker@$id started; not waiting for it to attach (--no-wait)"
   else
     wait_attached "$id"
   fi
+  # Only now is an --agent install done: the rollback stays armed through the attach wait.
+  if [[ -n "$AGENT_DIR" ]]; then
+    record "agent-installed $id $W_DEFAULTS_SHA"
+    trap - EXIT
+  fi
+}
+
+operator_takeover() { # operator_takeover ID: an operator's install of ID drops the agent's lines and token
+  local id="$1"
+  if [[ -f "$SBX_ENV_DIR/manifest" ]] &&
+    { grep -qxF "agent-installing $id" "$SBX_ENV_DIR/manifest" || grep -qF "agent-installed $id " "$SBX_ENV_DIR/manifest"; }; then
+    drop_manifest_lines -e "agent-installed $id "
+    drop_manifest_lines -x -e "agent-installing $id"
+    log "sbx-worker@$id was installed by the host agent; it is now an operator's install (its agent lines and token file removed)"
+  fi
+  rm -f "$SBX_ENV_DIR/workers/$id.token"
 }
 
 invocation() { # invocation WORKER_ID -> the unit's current InvocationID, or nothing
