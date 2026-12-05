@@ -12,6 +12,7 @@ import {
 import { activationLock } from './activation-lock.js';
 import {
   hostManaged,
+  INSTALL_RETRY_S,
   liveLeases,
   place,
   rejectedByAdmin,
@@ -743,11 +744,13 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // retries every 15 s: a worker not installed, a unit whose start keeps failing) is not appended
     // again: the template's stream is append-only provenance, and would grow by one record a poll.
     // A repeat is judged by reason and code; its time moves, so the refusal's age stays current.
+    // Except install_failed's: its time is the failed attempt's, which Retry-After counts down from
+    // to the agent's next attempt (INSTALL_RETRY_S later); a failure that late is a new attempt's.
     st.refused ??= {};
     if (event === 'refused') {
       const prev = st.refused[buildId];
       if (prev && prev.reason === (reason ?? '') && prev.code === code) {
-        prev.at = nowS;
+        if (code !== 'install_failed' || nowS >= prev.at + INSTALL_RETRY_S) prev.at = nowS;
         return { status: 200, body: { recorded: null } };
       }
       st.refused[buildId] = { reason: reason ?? '', ...(code ? { code } : {}), at: nowS };

@@ -1896,6 +1896,30 @@ describe("the token mint on a worker that won't come back (§7.4)", () => {
     expect((await refusal(() => mint(d, id))).retryAfterS).toBe(1);
   });
 
+  it("counts install_failed's Retry-After down from the failed attempt across repeated reports", async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(300);
+    // The agent repeats the same refusal every 15 s until its next attempt: the time stays the
+    // failed attempt's, so Retry-After counts down.
+    now += 15_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(285);
+    now += 15_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    const w = writeOf(await mint(d, id).catch((x) => x));
+    expect(w.headers['Retry-After']).toBe('270');
+    // The next attempt fails too (INSTALL_RETRY_S after the first): a new failure, counted afresh.
+    now += 270_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(300);
+    // Other codes keep moving the time as now (the refusal's age stays current).
+    await refuse(d, 'start_failed', 'systemctl start failed');
+    now += 15_000;
+    await refuse(d, 'start_failed', 'systemctl start failed');
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]!.at).toBe(nowS());
+  });
+
   it('mints as today for a worker expected back: activating, not_held, inactive', async () => {
     const { d, id } = await stopped();
     // Activating, no refusal: a token.
