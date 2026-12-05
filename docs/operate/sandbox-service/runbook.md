@@ -1985,6 +1985,22 @@ start, refusing a mismatch. The worker runs the sandbox service's own binary, `S
 `/usr/local/bin/microvm-worker`, which a P4 worker on the same host may run; a missing one is
 refused. Letting the agent obtain a worker token from the control plane is a follow-up.
 
+**How the relay admits an agent-installed worker.** With `SH_WORKER_TOKENS=1` on the control
+plane and the relay (nothing sets it yet: `setup.sh` does from the template auto-install release),
+a host agent can ask for a worker token for a store build it built and still holds
+(`POST /v1/hosts/<id>/workers/<worker>/token`, its own bearer), and the worker attaches with it
+instead of a static relay token. The relay admits such a worker only for an id of the
+template-worker shape (`sbx_<id>_<12 hex>`) with no static token, and only with a token whose
+`sub` is that id; it checks the expiry at attach only, so an expiring token never cuts off a
+running worker. A worker that has a static token (its file in `SH_RELAY_TOKEN_DIR`, or
+`SH_RELAY_TOKEN_<id>`) is still admitted only by that token, and with worker tokens on
+`SH_RELAY_TOKEN` no longer admits any id of that shape. A refused attach logs a fixed reason,
+never the token, as `attach refused for <worker>: <reason>`. The two an operator may see are
+`a static token exists for this worker` (the worker presented a token the static one does not
+match, and has a static token, or an unreadable token file: an operator's worker, fix its token
+file or `SH_RELAY_TOKEN_<id>`) and `token is for another worker` (a worker token issued for
+another worker id: the worker's token file holds the wrong worker's token).
+
 Known limits: a claimed build is not re-queued if the agent dies mid-build (cancel it, `POST
 /v1/templates/{id}/builds/{build}/cancel`, and create it again); one poll builds up to
 `SBX_BUILD_CONCURRENCY` builds, and builds are not scheduled across hosts.
