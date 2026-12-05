@@ -770,8 +770,30 @@ describe('worker tokens (self-serve templates §3.2)', () => {
   };
   const tokenOf = (d: TestDeps, host: string, worker: string) =>
     HANDLERS.hostWorkerToken!(asHost(host, { worker }), d);
-  const refusal = async (d: TestDeps, host: string, worker: string) =>
-    codeOf(() => tokenOf(d, host, worker));
+  /** The refusal's code and its fixed message: the message pins which rule refused. */
+  const refusal = async (d: TestDeps, host: string, worker: string) => {
+    try {
+      await tokenOf(d, host, worker);
+    } catch (e) {
+      const { code, message } = e as { code: string; message: string };
+      return { code, message };
+    }
+    throw new Error('expected a refusal');
+  };
+  const FORBIDDEN = {
+    id: { code: 'forbidden', message: 'no worker token is issued for this worker id' },
+    wId: {
+      code: 'forbidden',
+      message: "the worker is not named from its build's handle (W.id)",
+    },
+    host: { code: 'forbidden', message: 'this host did not build this worker' },
+    held: { code: 'forbidden', message: "this host's last inventory does not hold this build" },
+  };
+  const UNKNOWN = { code: 'unknown_build', message: 'no registered build has this worker' };
+  const OFF = {
+    code: 'worker_tokens_off',
+    message: 'this deployment does not issue worker tokens',
+  };
   /** Set up with the feature on (or not), then claim by host-1 and report built. */
   async function built(
     opts: { on?: boolean; worker?: (handle: string) => string; t?: Record<string, unknown> } = {},
@@ -840,9 +862,15 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     const r = await tokenOf(d, 'host-1', worker);
     expect(r.status).toBe(200);
     expect((r.body as Body).expiresAt).toBe(NOW_S + 60 + 3600);
-    // A host with no inventory at all counts as "after" (defensive: the agent installs from `run`).
-    const fresh = await built();
-    expect((await tokenOf(fresh.d, 'host-1', fresh.worker)).status).toBe(200);
+  });
+
+  it('refuses a host with no inventory at all (host state is in memory: a restart forgets it)', async () => {
+    // builtAt is durable and the host registry is not: after a control-plane restart, "no
+    // inventory" must not read as "built after it". The next inventory (every poll) restores it.
+    const { d, worker } = await built();
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.held);
+    await inventory(d, 'host-1', [HASH]);
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
   });
 
   it('refuses a host that lists in its inventory a build another host built', async () => {
@@ -850,7 +878,7 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     at(d, 60);
     await inventory(d, 'host-1', [HASH]);
     await inventory(d, 'host-2', [HASH]);
-    expect(await refusal(d, 'host-2', worker)).toBe('forbidden');
+    expect(await refusal(d, 'host-2', worker)).toEqual(FORBIDDEN.host);
     expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
   });
 
@@ -861,7 +889,7 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
     at(d, 120);
     await inventory(d, 'host-1', []);
-    expect(await refusal(d, 'host-1', worker)).toBe('forbidden');
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.held);
   });
 
   it("refuses a declared template's worker", async () => {
@@ -875,7 +903,7 @@ describe('worker tokens (self-serve templates §3.2)', () => {
         { id: 'curated', worker, description: 'curated', tools: ['bash'] },
       ],
     };
-    expect(await refusal(d, 'host-1', worker)).toBe('forbidden');
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.id);
   });
 
   it('declaredWorkers lists the imported builds and SH_SANDBOX_TEMPLATES, not store builds', async () => {
@@ -904,19 +932,72 @@ describe('worker tokens (self-serve templates §3.2)', () => {
       'sbx__0123456789ab0',
       '',
     ])
-      expect(await refusal(d, 'host-1', w), w).toBe('forbidden');
+      expect(await refusal(d, 'host-1', w), w).toEqual(FORBIDDEN.id);
   });
 
   it("refuses a digest-named build's worker", async () => {
     // Registered with the feature off, as an operator-installed store build is today.
     const { d, worker, status } = await built({
       on: false,
-      worker: () => 'sbx_django__django_11133_3d3e705ff379',
+      // What template-build.sh names it without --build-tag: the image digest's first 12 hex.
+      worker: () =>
+        `sbx_${ID.replace(/-/g, '_')}_${DIGEST.slice('sha256:'.length, 'sha256:'.length + 12)}`,
     });
     expect(status).toBe('registered');
     d.config.workerTokens = true;
     await inventory(d, 'host-1', [HASH]);
-    expect(await refusal(d, 'host-1', worker)).toBe('forbidden');
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.wId);
+  });
+
+  it('picks the build whose handle names the worker, past a feature-off build that carries the same id', async () => {
+    // Build A, registered with the feature off, carries the worker id that build B's handle names.
+    // A is the newer build, so the catalog lists it first: a lookup by worker alone finds A.
+    const d = await setup();
+    d.config.workerTokens = false;
+    d.newId = () => `abcdef012345${'0'.repeat(20)}`;
+    await HANDLERS.createTemplate!(
+      ctx({
+        principal: alice,
+        body: {
+          id: ID,
+          image: IMAGE,
+          spec: { ...REST, source_record_digest: undefined, skip_git_identity_check: false },
+          profile: 'base',
+        },
+      }),
+      d,
+    );
+    const b = await claimAndBuild(d);
+    const a = await claimAndBuild(d);
+    expect(a.startsWith('b-abcdef012345')).toBe(true);
+    const worker = workerIdOf(ID, b);
+    expect(workerIdOf(ID, a)).not.toBe(worker);
+    const HASH_B = `sha256:${'c'.repeat(64)}`;
+    const report = async (build: string, over: Parameters<typeof records>[0]) =>
+      (
+        (
+          await HANDLERS.hostBuildReport!(
+            asHost('host-1', { build }, { event: 'built', ...records(over) }),
+            d,
+          )
+        ).body as Body
+      ).status;
+    expect(await report(a, { t: { worker } })).toBe('registered');
+    d.config.workerTokens = true;
+    await inventory(d, 'host-1', [HASH, HASH_B]);
+    // Only A carries the id, and A fails W.id: forbidden, not unknown_build.
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.wId);
+    expect(await report(b, { t: { worker, manifest_hash: HASH_B }, s: { hash: HASH_B } })).toBe(
+      'registered',
+    );
+    const r = await tokenOf(d, 'host-1', worker);
+    expect(r.status).toBe(200);
+    const c = verifyWorkerToken((r.body as Body).token, d.verifyKeys, {
+      issuer: ISSUER,
+      worker,
+      now: NOW_S,
+    });
+    expect(c.bld).toBe(HASH_B);
   });
 
   it('answers unknown_build for a retired or rejected build, and an unknown worker', async () => {
@@ -925,7 +1006,7 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     });
     expect(rejected.status).toBe('rejected');
     await inventory(rejected.d, 'host-1', [HASH]);
-    expect(await refusal(rejected.d, 'host-1', rejected.worker)).toBe('unknown_build');
+    expect(await refusal(rejected.d, 'host-1', rejected.worker)).toEqual(UNKNOWN);
 
     const retired = await built();
     await inventory(retired.d, 'host-1', [HASH]);
@@ -934,20 +1015,20 @@ describe('worker tokens (self-serve templates §3.2)', () => {
       ctx({ principal: alice, params: { id: ID, build: retired.build } }),
       retired.d,
     );
-    expect(await refusal(retired.d, 'host-1', retired.worker)).toBe('unknown_build');
+    expect(await refusal(retired.d, 'host-1', retired.worker)).toEqual(UNKNOWN);
 
-    expect(await refusal(retired.d, 'host-1', 'sbx_nothing_0123456789ab')).toBe('unknown_build');
+    expect(await refusal(retired.d, 'host-1', 'sbx_nothing_0123456789ab')).toEqual(UNKNOWN);
   });
 
   it('answers worker_tokens_off with the feature off', async () => {
     const { d, worker } = await built({ on: false });
     await inventory(d, 'host-1', [HASH]);
-    expect(await refusal(d, 'host-1', worker)).toBe('worker_tokens_off');
+    expect(await refusal(d, 'host-1', worker)).toEqual(OFF);
     d.config.workerTokens = true;
     expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
     // With no sandbox config, there is no issuer to sign for.
     d.config.sandbox = undefined;
-    expect(await refusal(d, 'host-1', worker)).toBe('worker_tokens_off');
+    expect(await refusal(d, 'host-1', worker)).toEqual(OFF);
   });
 });
 

@@ -803,7 +803,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    * A worker token (self-serve templates §3.2) for the worker of a registered, host-managed build,
    * issued only to the host that built it (`claim.host`, the control plane's own record, so listing
    * another host's build in an inventory gets nothing), while it still holds the snapshot: its last
-   * inventory lists it, or it reported the build `built` after that inventory. Never for a declared
+   * inventory lists it, or it reported the build `built` after that inventory (a host with no
+   * inventory since the control plane started gets nothing until it sends one). Never for a declared
    * template's worker, nor one not named from the build's handle (`W.id`). Each refusal issues
    * nothing and has a fixed message; an issue is audited by its jti, never the token, and writes no
    * provenance record (a token is a credential, not a lifecycle event).
@@ -817,24 +818,30 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const docs = (await deps.templates?.list()) ?? [];
     if (!TEMPLATE_WORKER_RE.test(worker) || declaredWorkers(deps, docs).has(worker))
       throw new CpError('forbidden', 'no worker token is issued for this worker id');
-    let found: { doc: TemplateDoc; build: TemplateBuild } | undefined;
-    for (const doc of docs) {
-      const build = doc.builds.find(
-        (b) => b.status === 'registered' && hostManaged(b) && b.worker === worker,
-      );
-      if (build) {
-        found = { doc, build };
-        break;
-      }
-    }
-    if (!found) throw new CpError('unknown_build', 'no registered build has this worker');
-    const { doc, build } = found;
-    if (worker !== workerIdOf(doc.id, build.handle ?? ''))
+    // The registered, host-managed builds carrying this worker id; of those, the one whose handle
+    // names it (W.id). A build registered with the feature off may carry the same id (it was never
+    // checked), and must not stand in front of the build the id is named from.
+    const carrying = docs.flatMap((doc) =>
+      doc.builds
+        .filter((b) => b.status === 'registered' && hostManaged(b) && b.worker === worker)
+        .map((build) => ({ doc, build })),
+    );
+    if (carrying.length === 0)
+      throw new CpError('unknown_build', 'no registered build has this worker');
+    const found = carrying.find(
+      ({ doc, build }) => worker === workerIdOf(doc.id, build.handle ?? ''),
+    );
+    if (!found)
       throw new CpError('forbidden', "the worker is not named from its build's handle (W.id)");
+    const { build } = found;
     if (build.claim?.host !== host)
       throw new CpError('forbidden', 'this host did not build this worker');
+    // Held: the host's last inventory lists it, or it reported the build built after that
+    // inventory. Fail closed with no inventory at all: host state is in memory and builtAt is
+    // durable, so after a control-plane restart "no inventory" must not read as "built after it"
+    // (the agent's next poll sends one).
     const st = deps.hosts?.get(host);
-    const builtSince = build.builtAt !== undefined && (st === undefined || build.builtAt >= st.at);
+    const builtSince = build.builtAt !== undefined && st !== undefined && build.builtAt >= st.at;
     if (st?.holds[build.buildId] === undefined && !builtSince)
       throw new CpError('forbidden', "this host's last inventory does not hold this build");
     const { token, exp, jti } = mintWorkerToken(deps.signer, {
