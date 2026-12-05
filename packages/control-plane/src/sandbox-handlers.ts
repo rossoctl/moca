@@ -1149,6 +1149,12 @@ function policyLock(store: PolicyStore): SubjectQueue {
 const OWNER_MOVED = new Error('the template changed owner');
 
 /**
+ * Thrown inside a create's write when the template's system-wide state is not the one the create
+ * gate judged (a promote or demote landed in between): the whole admission runs again, gate first.
+ */
+const GATE_MOVED = new Error("the template's system-wide state changed");
+
+/**
  * One create at a time per gate record sha256, per catalog, within this process: X1.self.scope's
  * lookup (who already self-attested the record) and the create's write run as one step, so two
  * subjects sending the same untrusted record at once can't both claim it. The catalog serializes
@@ -1189,7 +1195,22 @@ async function createBuild(ctx: RequestCtx, deps: CpDeps, existing: boolean) {
     throw new CpError('invalid_request', "visibility must be 'private' or 'deployment'");
   }
   const gateSha = gateRecordBytes ? `sha256:${sha256Hex(gateRecordBytes)}` : undefined;
-  const admit = () => admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha);
+  // A promote or demote between the create gate's read and the write runs the admission again,
+  // so the gate judges the state the write lands on (GATE_MOVED).
+  const admit = async () => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha);
+      } catch (err) {
+        if (err !== GATE_MOVED) throw err;
+        if (attempt >= 3)
+          throw new CpError(
+            'internal_error',
+            "the template's system-wide state kept changing; retry the create",
+          );
+      }
+    }
+  };
   return gateSha ? gateClaimQueue(cat).run(gateSha, admit) : admit();
 }
 
@@ -1357,6 +1378,9 @@ async function admitBuild(
           }
           // The owner charged is the one read before the lock; a transfer meanwhile runs it again.
           if ((cur?.owner ?? p.sub) !== charged) throw OWNER_MOVED;
+          // The create gate was judged on `stored`: skipped for a system-wide template. A promote
+          // or demote meanwhile runs the admission again through the gate.
+          if ((cur?.systemWide === true) !== (stored?.systemWide === true)) throw GATE_MOVED;
           // A self-attested build on a template others can see would reach them on its owner's own
           // gate (self-attestation): refused; the template must be private, or an admin trusts the
           // record.
@@ -2992,12 +3016,30 @@ async function listTemplateOwners(ctx: RequestCtx, deps: CpDeps) {
   const autoInstall = deps.config.workerTokens === true;
   type Owned = { id: string; kind: 'system' | 'personal'; buildId: string; costMib: number };
   const byOwner = new Map<string, Owned[]>();
+  // neededMib (§8.2): what an allowance must cover so that --enable never writes one the owner
+  // already exceeds. It is the union of each personal template's registered default build and
+  // every personal build of the owner's that is chargeable now (a superseded one still leased or
+  // running included), each worker once (a build with no worker yet, once per template and build
+  // id), at its costMib.
+  const nowS = seconds(deps);
+  const hosts = hostViewsOf(deps);
+  const busy = await busyWorkers(deps, nowS);
+  const needed = new Map<string, Map<string, number>>();
+  const need = (owner: string, d: TemplateDoc, b: TemplateBuild) => {
+    const m = needed.get(owner) ?? new Map<string, number>();
+    m.set(b.worker !== '' ? `w:${b.worker}` : `b:${d.id}/${b.buildId}`, costMib(b));
+    needed.set(owner, m);
+  };
   for (const d of await cat.list()) {
     if (d.owner === null) continue;
+    if (isPersonal(d))
+      for (const b of d.builds)
+        if (hostManaged(b) && chargeable(b, nowS, hosts, busy)) need(d.owner, d, b);
     const def = resolveBuild(d, {});
     if (!def || def.status !== 'registered') continue;
     // Agrees with templateKind: the owner-null (built-in) templates were skipped above.
     const kind = isPersonal(d) ? 'personal' : 'system';
+    if (kind === 'personal') need(d.owner, d, def);
     const list = byOwner.get(d.owner) ?? [];
     list.push({ id: d.id, kind, buildId: def.buildId, costMib: costMib(def) });
     byOwner.set(d.owner, list);
@@ -3008,7 +3050,7 @@ async function listTemplateOwners(ctx: RequestCtx, deps: CpDeps) {
     .map(([owner, templates]) => ({
       owner,
       templates: templates.sort((a, b) => cmp(a.id, b.id)),
-      neededMib: templates.filter((t) => t.kind === 'personal').reduce((n, t) => n + t.costMib, 0),
+      neededMib: [...(needed.get(owner)?.values() ?? [])].reduce((n, c) => n + c, 0),
       allowance: memoryFor(pol, owner, autoInstall),
     }));
   return { status: 200, body: { owners } };
