@@ -1,6 +1,6 @@
 # Self-serve templates without an operator: host-installed workers, memory allowances and system-wide templates — Design
 
-Version: 0.5 (draft for review) — December 5, 2026
+Version: 0.6 (draft for review) — December 5, 2026
 Status: Proposed.
 Milestone: **Template auto-install**, an increment of the
 [template lifecycle](2026-11-03-template-lifecycle-and-provenance-design.md), registered in
@@ -18,7 +18,8 @@ points: a full rollback of a failed install, `worker_tokens_off` read from the c
 setting, the bundle re-copy on upgrade, and `--memory-mib` on its own. v0.5 answers a fresh-session
 planning check: per-build snapshot and record names (§3.3), a rollout that ships the gate before the
 install (§8.3), the wanted answer's preemption semantics (§7.2), machine-readable report codes
-(§4.3), and where the work lands (§13).
+(§4.3), and where the work lands (§13). v0.6 moves the owners list to `GET /v1/template-owners`
+(§12 item 32), out of the template routes.
 
 Builds on these, reusing them without redesign:
 
@@ -813,8 +814,8 @@ users until an admin promotes a template, and step 7 is the operator's opt-in.
 ## 12. Calls made in this design (for review)
 
 These were decided while writing, not discussed, except item 4, which the design's owner decided in
-review. Items 15-19 answer the first PR review, 20-26 the later ones, and 27-31 a fresh-session
-planning check.
+review. Items 15-19 answer the first PR review, 20-26 the later ones, 27-31 a fresh-session
+planning check, and 32 the plans' review.
 
 1. **Signed tokens over a control-plane-written Secret.** The control plane could instead write
    random tokens into a second Secret the relay mounts. That needs new Kubernetes write rights for
@@ -888,6 +889,10 @@ planning check.
     the next answer. Preemption also frees an active-limit slot, not only memory.
 31. **Any admin may enable users and promote templates**, as for quota writes today; neither is a
     policy widening.
+32. **The owners list is `GET /v1/template-owners`**, not `/v1/templates/owners` (decided by the
+    design's owner while planning). The router takes the first route that matches, and `owners` is
+    a valid template id, so a path under `/v1/templates/` would shadow a template of that name or
+    be shadowed by it.
 
 ## 13. Where the work lands
 
@@ -900,7 +905,7 @@ updates the checkout); reinstalling an idle agent-installed worker when `worker-
 changes (record its sha256 in the manifest line, reinstall after `drain-if-idle`); a drain that
 undoes itself after 30 s if no stop follows; `RuntimeDirectory=` for the control socket in
 `sbx-worker@.service`; storing the token's `expiresAt` beside it for renewal; and the shape of
-`GET /v1/templates/owners` (admins only), which `mocactl sbx templates owners` calls. A demote or an
+`GET /v1/template-owners` (admins only, §12 item 32), which `mocactl sbx templates owners` calls. A demote or an
 ownership transfer that puts an owner over their allowance is allowed: running leases stay, and new
 activations are refused.
 
