@@ -87,6 +87,7 @@ describe('the route table', () => {
         'POST /v1/hosts/{host}/builds/{build}/report',
         'GET /v1/hosts/{host}/wanted',
         'POST /v1/hosts/{host}/workers/report',
+        'POST /v1/hosts/{host}/workers/{worker}/token',
         'GET /v1/subjects',
         'PUT /v1/subjects/{subject}',
         'DELETE /v1/subjects/{subject}',

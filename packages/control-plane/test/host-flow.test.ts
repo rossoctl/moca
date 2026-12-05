@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
-import { buildJobSpec, HostRegistry } from '../src/host-handlers.js';
+import { buildJobSpec, declaredWorkers, HostRegistry, workerIdOf } from '../src/host-handlers.js';
+import { verifyWorkerToken } from '../src/sandbox-token.js';
 import { templateHostsFromEnv, workerTokensFromEnv } from '../src/host-config.js';
 import { matchRoute, ROUTES } from '../src/routes.js';
 import { buildHandler } from '../src/server.js';
@@ -761,6 +762,195 @@ describe('the host agent flow (§6.1, §8.2)', () => {
   });
 });
 
+describe('worker tokens (self-serve templates §3.2)', () => {
+  const NOW_S = Math.floor(NOW_MS / 1000);
+  const ISSUER = 'sbx-control-plane';
+  const at = (d: TestDeps, s: number) => {
+    d.now = () => NOW_MS + s * 1000;
+  };
+  const tokenOf = (d: TestDeps, host: string, worker: string) =>
+    HANDLERS.hostWorkerToken!(asHost(host, { worker }), d);
+  const refusal = async (d: TestDeps, host: string, worker: string) =>
+    codeOf(() => tokenOf(d, host, worker));
+  /** Set up with the feature on (or not), then claim by host-1 and report built. */
+  async function built(
+    opts: { on?: boolean; worker?: (handle: string) => string; t?: Record<string, unknown> } = {},
+  ) {
+    const d = await setup();
+    d.config.workerTokens = opts.on ?? true;
+    d.config.workerTokenTtlS = 604_800;
+    const build = await claimAndBuild(d);
+    const worker = opts.worker?.(build) ?? workerIdOf(ID, build);
+    const r = await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records({ t: { worker, ...opts.t } }) }),
+      d,
+    );
+    return { d, build, worker, status: (r.body as Body).status as string };
+  }
+
+  it('names a build tag worker from the template id and the handle', () => {
+    expect(workerIdOf('my-tpl', 'b-0123456789abcdef0123456789')).toBe('sbx_my_tpl_0123456789ab');
+  });
+
+  it('issues a token to the host that built it and holds it', async () => {
+    const { d, worker, status } = await built();
+    expect(status).toBe('registered');
+    at(d, 60);
+    await inventory(d, 'host-1', [HASH]);
+    const before = (await d.provenance!.chain(`template/${ID}`)).length;
+    const r = await tokenOf(d, 'host-1', worker);
+    expect(r.status).toBe(200);
+    const body = r.body as Body;
+    const c = verifyWorkerToken(body.token, d.verifyKeys, {
+      issuer: ISSUER,
+      worker,
+      now: NOW_S + 60,
+    });
+    expect(c).toMatchObject({ sub: worker, host: 'host-1', bld: HASH, iat: NOW_S + 60 });
+    expect(c.exp).toBe(NOW_S + 60 + 604_800);
+    expect(body.expiresAt).toBe(c.exp);
+    // Audited with the host, worker, build and jti, never the token; no provenance record.
+    const audited = [...d.streams.values()]
+      .flat()
+      .filter((e) => e.decision === 'worker_token_issued');
+    expect(audited).toEqual([
+      expect.objectContaining({ subject: 'host:host-1', worker, buildId: HASH, jti: c.jti }),
+    ]);
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({ decision: 'worker_token_issued', buildId: HASH, jti: c.jti }),
+    );
+    const everything = JSON.stringify([...d.streams.values(), d.logLines]);
+    expect(everything).not.toContain(body.token);
+    expect(everything).not.toContain(body.token.split('.')[2]);
+    expect((await d.provenance!.chain(`template/${ID}`)).length).toBe(before);
+  });
+
+  it("issues one for a build reported built after the host's last inventory", async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    d.config.workerTokenTtlS = 3600;
+    await inventory(d, 'host-1', []);
+    at(d, 60);
+    const build = await claimAndBuild(d);
+    const worker = workerIdOf(ID, build);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records({ t: { worker } }) }),
+      d,
+    );
+    const r = await tokenOf(d, 'host-1', worker);
+    expect(r.status).toBe(200);
+    expect((r.body as Body).expiresAt).toBe(NOW_S + 60 + 3600);
+    // A host with no inventory at all counts as "after" (defensive: the agent installs from `run`).
+    const fresh = await built();
+    expect((await tokenOf(fresh.d, 'host-1', fresh.worker)).status).toBe(200);
+  });
+
+  it('refuses a host that lists in its inventory a build another host built', async () => {
+    const { d, worker } = await built();
+    at(d, 60);
+    await inventory(d, 'host-1', [HASH]);
+    await inventory(d, 'host-2', [HASH]);
+    expect(await refusal(d, 'host-2', worker)).toBe('forbidden');
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+  });
+
+  it('refuses a build the host no longer holds', async () => {
+    const { d, worker } = await built();
+    at(d, 60);
+    await inventory(d, 'host-1', [HASH]);
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+    at(d, 120);
+    await inventory(d, 'host-1', []);
+    expect(await refusal(d, 'host-1', worker)).toBe('forbidden');
+  });
+
+  it("refuses a declared template's worker", async () => {
+    const { d, worker } = await built();
+    await inventory(d, 'host-1', [HASH]);
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+    d.config.sandbox = {
+      ...d.config.sandbox!,
+      templates: [
+        ...d.config.sandbox!.templates,
+        { id: 'curated', worker, description: 'curated', tools: ['bash'] },
+      ],
+    };
+    expect(await refusal(d, 'host-1', worker)).toBe('forbidden');
+  });
+
+  it('declaredWorkers lists the imported builds and SH_SANDBOX_TEMPLATES, not store builds', async () => {
+    const { d, worker } = await built();
+    const docs = await d.templates!.list();
+    const imported = {
+      ...docs[0]!,
+      id: 'imported',
+      builds: [{ ...docs[0]!.builds[0]!, buildId: 'imported:0123456789ab', worker: 'sbx_imp' }],
+    };
+    expect([...declaredWorkers(d, [...docs, imported])].sort()).toEqual([
+      'sbx_default',
+      'sbx_imp',
+      'sbx_node22',
+    ]);
+    expect(declaredWorkers(d, docs).has(worker)).toBe(false);
+  });
+
+  it('refuses a malformed worker id', async () => {
+    const { d } = await built();
+    await inventory(d, 'host-1', [HASH]);
+    for (const w of [
+      'sbx_default',
+      'SBX_X_0123456789ab',
+      'sbx_x_0123456789AB',
+      'sbx__0123456789ab0',
+      '',
+    ])
+      expect(await refusal(d, 'host-1', w), w).toBe('forbidden');
+  });
+
+  it("refuses a digest-named build's worker", async () => {
+    // Registered with the feature off, as an operator-installed store build is today.
+    const { d, worker, status } = await built({
+      on: false,
+      worker: () => 'sbx_django__django_11133_3d3e705ff379',
+    });
+    expect(status).toBe('registered');
+    d.config.workerTokens = true;
+    await inventory(d, 'host-1', [HASH]);
+    expect(await refusal(d, 'host-1', worker)).toBe('forbidden');
+  });
+
+  it('answers unknown_build for a retired or rejected build, and an unknown worker', async () => {
+    const rejected = await built({
+      t: { image: 'example.invalid/other@sha256:' + 'b'.repeat(64) },
+    });
+    expect(rejected.status).toBe('rejected');
+    await inventory(rejected.d, 'host-1', [HASH]);
+    expect(await refusal(rejected.d, 'host-1', rejected.worker)).toBe('unknown_build');
+
+    const retired = await built();
+    await inventory(retired.d, 'host-1', [HASH]);
+    expect((await tokenOf(retired.d, 'host-1', retired.worker)).status).toBe(200);
+    await HANDLERS.retireTemplateBuild!(
+      ctx({ principal: alice, params: { id: ID, build: retired.build } }),
+      retired.d,
+    );
+    expect(await refusal(retired.d, 'host-1', retired.worker)).toBe('unknown_build');
+
+    expect(await refusal(retired.d, 'host-1', 'sbx_nothing_0123456789ab')).toBe('unknown_build');
+  });
+
+  it('answers worker_tokens_off with the feature off', async () => {
+    const { d, worker } = await built({ on: false });
+    await inventory(d, 'host-1', [HASH]);
+    expect(await refusal(d, 'host-1', worker)).toBe('worker_tokens_off');
+    d.config.workerTokens = true;
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+    // With no sandbox config, there is no issuer to sign for.
+    d.config.sandbox = undefined;
+    expect(await refusal(d, 'host-1', worker)).toBe('worker_tokens_off');
+  });
+});
+
 describe('worker token settings (self-serve templates §3.1)', () => {
   it('reads SH_WORKER_TOKENS as 1 or 0, off when unset or empty', () => {
     expect(workerTokensFromEnv({})).toEqual({ workerTokens: false, workerTokenTtlS: 604_800 });
@@ -809,6 +999,7 @@ describe('host authentication', () => {
       'hostInventory',
       'hostWanted',
       'hostWorkerReport',
+      'hostWorkerToken',
     ]);
     for (const r of host) expect(r.path.startsWith('/v1/hosts/{host}/'), r.path).toBe(true);
     expect(matchRoute('POST', '/v1/hosts/host-1/builds/claim', 'harness')?.route.operationId).toBe(
@@ -854,6 +1045,7 @@ describe('host authentication through the router', () => {
       ['GET', `/v1/hosts/${h}/blobs/${GATE_SHA}`, undefined],
       ['POST', `/v1/hosts/${h}/builds/b-${'0'.repeat(26)}/log`, { entries: [] }],
       ['POST', `/v1/hosts/${h}/builds/b-${'0'.repeat(26)}/report`, { event: 'building' }],
+      ['POST', `/v1/hosts/${h}/workers/sbx_x_0123456789ab/token`, {}],
     ] as const;
   const send = (base: string, method: string, path: string, body: unknown, token?: string) =>
     fetch(base + path, {

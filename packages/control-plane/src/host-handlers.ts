@@ -1,4 +1,5 @@
 import { CpError } from './errors.js';
+import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, recordDigest } from './provenance.js';
@@ -25,6 +26,7 @@ import {
   type ReportCode,
 } from './activation.js';
 import { isEnrolledForSandbox } from './sandbox-config.js';
+import { mintWorkerToken, TEMPLATE_WORKER_RE } from './sandbox-token.js';
 import { isLive, type SandboxRecord } from './sandbox-store.js';
 import {
   EGRESS_DROP_REPORT_MAX,
@@ -63,6 +65,9 @@ import {
  *                                            removed, reason?, code?}
  *   POST /v1/hosts/{host}/egress             {events, cursor}: the egress proxy's audit events, as it
  *                                            wrote them, into each sandbox's egress log
+ *   POST /v1/hosts/{host}/workers/{worker}/token  a worker token (self-serve templates §3.2) for
+ *                                            a registered store build's worker, only to the host
+ *                                            that built it and still holds it; SH_WORKER_TOKENS=1
  *
  * `active` is never taken from a report: it is the relay's attached record (§3.3). A `refused`
  * report's code can give an `unavailable` build its readiness reason (self-serve templates §4.3:
@@ -328,6 +333,20 @@ export const heldFresh = (deps: CpDeps, buildId: string): boolean =>
  */
 const heldFreshElsewhere = (deps: CpDeps, buildId: string, host: string): boolean =>
   freshHosts(deps).some(([id, h]) => id !== host && h.holds[buildId] !== undefined);
+
+/** sbx_<template id, - as _>_<first 12 hex after "b-">: a store build's worker with a build tag (§3.3). */
+export function workerIdOf(templateId: string, handle: string): string {
+  return `sbx_${templateId.replace(/-/g, '_')}_${handle.slice('b-'.length, 'b-'.length + 12)}`;
+}
+
+/** The workers of declared templates: imported builds (not hostManaged) and SH_SANDBOX_TEMPLATES. */
+export function declaredWorkers(deps: CpDeps, docs: TemplateDoc[]): Set<string> {
+  const out = new Set<string>();
+  for (const t of deps.config.sandbox?.templates ?? []) if (t.worker) out.add(t.worker);
+  for (const d of docs)
+    for (const b of d.builds) if (!hostManaged(b) && b.worker) out.add(b.worker);
+  return out;
+}
 
 function catalogOf(deps: CpDeps) {
   const cat = deps.templates;
@@ -780,6 +799,62 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     return { status: 200, body: { recorded: event } };
   },
 
+  /**
+   * A worker token (self-serve templates §3.2) for the worker of a registered, host-managed build,
+   * issued only to the host that built it (`claim.host`, the control plane's own record, so listing
+   * another host's build in an inventory gets nothing), while it still holds the snapshot: its last
+   * inventory lists it, or it reported the build `built` after that inventory. Never for a declared
+   * template's worker, nor one not named from the build's handle (`W.id`). Each refusal issues
+   * nothing and has a fixed message; an issue is audited by its jti, never the token, and writes no
+   * provenance record (a token is a credential, not a lifecycle event).
+   */
+  hostWorkerToken: async (ctx, deps) => {
+    const host = hostOf(ctx);
+    const sandbox = deps.config.sandbox;
+    if (deps.config.workerTokens !== true || !sandbox)
+      throw new CpError('worker_tokens_off', 'this deployment does not issue worker tokens');
+    const worker = ctx.params.worker ?? '';
+    const docs = (await deps.templates?.list()) ?? [];
+    if (!TEMPLATE_WORKER_RE.test(worker) || declaredWorkers(deps, docs).has(worker))
+      throw new CpError('forbidden', 'no worker token is issued for this worker id');
+    let found: { doc: TemplateDoc; build: TemplateBuild } | undefined;
+    for (const doc of docs) {
+      const build = doc.builds.find(
+        (b) => b.status === 'registered' && hostManaged(b) && b.worker === worker,
+      );
+      if (build) {
+        found = { doc, build };
+        break;
+      }
+    }
+    if (!found) throw new CpError('unknown_build', 'no registered build has this worker');
+    const { doc, build } = found;
+    if (worker !== workerIdOf(doc.id, build.handle ?? ''))
+      throw new CpError('forbidden', "the worker is not named from its build's handle (W.id)");
+    if (build.claim?.host !== host)
+      throw new CpError('forbidden', 'this host did not build this worker');
+    const st = deps.hosts?.get(host);
+    const builtSince = build.builtAt !== undefined && (st === undefined || build.builtAt >= st.at);
+    if (st?.holds[build.buildId] === undefined && !builtSince)
+      throw new CpError('forbidden', "this host's last inventory does not hold this build");
+    const { token, exp, jti } = mintWorkerToken(deps.signer, {
+      iss: sandbox.issuer,
+      worker,
+      host,
+      buildId: build.buildId,
+      ttlSeconds: deps.config.workerTokenTtlS ?? DEFAULT_WORKER_TOKEN_TTL_S,
+      now: seconds(deps),
+    });
+    await auditBestEffort(deps, 'worker_token_issued', worker, {
+      subject: `host:${host}`,
+      decision: 'worker_token_issued',
+      worker,
+      buildId: build.buildId,
+      jti,
+    });
+    return { status: 200, body: { token, expiresAt: exp } };
+  },
+
   hostInventory: async (ctx, deps) => {
     const host = hostOf(ctx);
     const b = asRecord(ctx.body);
@@ -1136,6 +1211,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
                     status: 'registered' as const,
                     buildId: manifestHash,
                     worker: String(t.worker ?? ''),
+                    builtAt: nowS,
                     ...(moved.length > 0 ? { leases: [...(x.leases ?? []), ...moved] } : {}),
                   }
                 : x === supersedes && superseded
