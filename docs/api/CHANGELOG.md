@@ -20,6 +20,46 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.45.0
+
+A per-user memory allowance for personal templates
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §5). An admin
+enables a user by giving them a memory allowance, `quota.memoryMib`. With `SH_WORKER_TOKENS` off
+and no `memoryMib` set anywhere, the default, nothing changes: no allowance rule applies and
+`active` counts as before. With it on, a missing `memoryMib` reads as 0. Additive, but for
+`deactivate`'s `all` (below):
+
+- `Quota` gains `memoryMib` (optional, a whole number, 0 or more), in the default and in each
+  override; an override without it has the default's. With neither set, it reads as 0 when
+  `SH_WORKER_TOKENS=1`, and no allowance rule applies when it is off.
+- A template create (`POST /v1/templates`) or a new build (`POST /v1/templates/{id}/builds`) is
+  refused `403 templates_not_enabled` ("making templates isn't enabled for you on this deployment;
+  ask an admin") when the template's owner (the caller, for a new id) has an allowance of 0. It is
+  the first check, judges the owner (an admin adding a build to another subject's template is
+  gated by that owner's allowance), and writes an audit-log line, no record. A declared or
+  imported template (no owner) is never gated. The `Error` code enum gains
+  `templates_not_enabled` (403).
+- `POST /v1/templates/{id}/activate`: a personal template's builds are charged to its owner,
+  whoever uses them, at `costMib` (the guest RAM plus 128 MiB), while anyone holds a live lease on
+  one or its worker runs or is busy on a fresh host. When the owner has an allowance rule, an
+  activation over it is refused `429 quota_exceeded` with `quota: memory` and the new `Error`
+  fields `owner`, `limitMib`, `usedMib`, `costMib` and `heldBy`, a list of
+  `{template, buildId, costMib}` (a caller who is not the owner sees only the templates it can
+  see). A lease on a build already charged is never refused. With an owner allowance the caller's `active` does not
+  apply; without one it applies as before, counting only leases on such builds. A declared
+  template's activation checks no quota.
+- `GET /v1/quota` gains `memory`: `{limitMib, usedMib, source, charged}` (`source` is `subject`,
+  `default` or `unset`, the last read as 0), or `null` when no allowance rule applies.
+- `PUT /v1/quota/{subject}` takes any non-empty subset of `templates`, `buildsQueued`, `active`,
+  `owned` and `memoryMib` (the new `QuotaWrite` schema). A counter left out keeps the target
+  override's value, or, for a subject with no override yet, the default's; `owned` and
+  `memoryMib` left out keep the target's own. `?expect=` is still the whole quota as read,
+  `memoryMib` included when set.
+- `POST /v1/templates/{id}/deactivate` with `{all: true}` releases everyone's leases for the
+  template's owner too, not only an admin; its `deactivate` record names the caller. Anyone else
+  sending `all: true` is now refused `403 forbidden` (before, it was ignored and released only
+  the caller's own leases), and an `all` that is not a boolean is `400 invalid_request`.
+
 ## 1.44.0
 
 Control-plane-signed worker tokens for store-built workers, behind `SH_WORKER_TOKENS`
