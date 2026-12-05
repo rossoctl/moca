@@ -68,7 +68,8 @@
 # restarts moca-egress and waits for its socket. Its files are the manifest kind `egress credential
 # <path>`. --egress-ca-out prints the CA path (generating it if absent). --uninstall-egress removes
 # the drop-in, token and api CA and KEEPS the CA (snapshots are built with it). Once the drop-in
-# exists, a worker install refuses a snapshot whose manifest.json egress_ca_sha256 is not the CA's.
+# exists, a worker install refuses a snapshot whose manifest.json egress_ca_sha256 is not the CA's,
+# unless it is --no-egress (its guest has no network, so it never meets the CA).
 #
 # SBX_WORKER_AT_BOOT (0 or 1, default 1) says whether the worker's unit is enabled for boot. With 1 a
 # host boot starts every installed worker, as before. With 0 the unit is installed and started now but
@@ -421,8 +422,10 @@ check_snapshot_ram() {
 }
 
 # check_snapshot_ca: with credentials on (the drop-in exists) the snapshot must trust this host's CA.
+# Not for --no-egress: that worker's guest has no network, so it never meets the CA, and a snapshot
+# built for no egress cannot carry it (template-build.sh refuses --egress-ca for a spec without egress).
 check_snapshot_ca() {
-  [[ -f "$(egress_dropin)" ]] || return 0
+  [[ -z "$NO_EGRESS" && -f "$(egress_dropin)" ]] || return 0
   local crt m want got
   crt="$(EGRESS_CRED_DIR)/ca.crt" m="$SBX_SRV/snapshots/$SNAPSHOT/manifest.json"
   want="$([[ -f "$crt" ]] && ca_fingerprint "$crt" || true)"

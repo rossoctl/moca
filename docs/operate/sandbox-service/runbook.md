@@ -1191,7 +1191,8 @@ restarts `moca-egress`. It refuses a host whose `moca-egress.service` it did not
 unit is configured by its own installer) and a host with no worker yet (the unit comes with the first
 worker). `--egress-ca-out` prints the CA path (generating it if absent) and does nothing else. Once the
 drop-in exists, a snapshot whose `manifest.json` `egress_ca_sha256` is missing or differs is refused
-before systemd is touched.
+before systemd is touched, unless the worker is installed with `--no-egress`: its guest has no network,
+so it never meets the CA (a template with egress false is built without it).
 
 **Fresh host** (no worker installed):
 

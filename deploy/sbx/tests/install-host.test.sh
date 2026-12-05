@@ -971,6 +971,22 @@ snap_with fpok "$FP1"
 bash "$INSTALL" "$(bundle sbx_cr)" --snapshot fpok >"$TMP/out" 2>&1 || fail 'refused a matching fingerprint'
 pass 'a worker install refuses a missing or mismatched egress_ca_sha256 before systemctl, and accepts a match'
 
+# --no-egress skips the CA check: the guest has no network, so it never meets the CA, and a snapshot
+# built for no egress cannot carry it. A missing or mismatched egress_ca_sha256 installs, with no
+# egress socket; the same snapshot without --no-egress is still refused.
+for case in missing mismatch; do
+  snap_with fpnone "$([[ $case == mismatch ]] && printf '%064d' 1)"
+  bash "$INSTALL" "$(bundle sbx_ne)" --snapshot fpnone --no-egress >"$TMP/out" 2>&1 ||
+    fail "refused a --no-egress worker on a $case fingerprint: $(cat "$TMP/out")"
+  ! grep -q '^MOCA_EGRESS_CONTROL_SOCK=' "$SBX_ENV_DIR/workers/sbx_ne.env" || fail 'a --no-egress worker got the egress control socket'
+  : >"$MOCK_LOG"
+  ! bash "$INSTALL" "$(bundle sbx_ne)" --snapshot fpnone >"$TMP/out" 2>&1 || fail "installed an egress worker on a $case fingerprint"
+  grep -q "snapshot fpnone does not trust this host's egress CA" "$TMP/out" || fail "the $case refusal without --no-egress does not say why"
+  ! grep -q systemctl "$MOCK_LOG" || fail "touched systemd before refusing a $case fingerprint without --no-egress"
+  bash "$INSTALL" --uninstall sbx_ne >"$TMP/out" 2>&1 || fail 'uninstall the --no-egress worker'
+done
+pass 'with credentials on, --no-egress installs on a snapshot without the CA; without it the same snapshot is refused'
+
 # --egress warns (never refuses: the fresh-host order installs the worker first) for each installed
 # worker whose snapshot does not trust this host's CA. sbx_cr now runs fpok, which does.
 bash "$INSTALL" --egress "$(ebundle)" >"$TMP/out" 2>&1 || fail '--egress with a trusting worker snapshot'
