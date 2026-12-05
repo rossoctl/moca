@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.43.0
+  version: 1.44.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -2940,7 +2940,13 @@ paths:
         rejected, rule `T.unique`, instead when a fresh host other than the one that built it
         holds the snapshot by then, or when the host that claimed it already held the snapshot.
         Only such a rebuild supersedes: another build of the same snapshot (another profile or
-        gate record) is rejected `T.unique`. A failed or rejected build is never reused.
+        gate record) is rejected `T.unique`. A failed or rejected build is never reused. With
+        worker tokens on (`SH_WORKER_TOKENS=1`, 1.44.0), each build's worker is named from its
+        handle, so a rebuild's manifest hash is new: it registers under its own build id and
+        supersedes the old build by its `rebuildOf` link instead, on the same conditions, and the
+        tags that named the old build move to it. Registration then also rejects a build naming
+        another worker (`W.id`) or a declared template's worker (`W.declared`); see
+        `POST /v1/hosts/{host}/builds/{build}/report`.
       security: [{ sessionToken: [] }]
       requestBody:
         required: true
@@ -4233,6 +4239,20 @@ paths:
         create's request (§8.2: image, R's digest, manifest hash and version 2, size, gate
         record, X12) and registers the build (its id becomes the manifest hash; the template's
         first takes `default`) or rejects it naming the rule, writing a `check` record either way.
+
+        With worker tokens on (`SH_WORKER_TOKENS=1`, 1.44.0, self-serve templates design §3.3),
+        two more rules run: `W.id`, the template record's worker is
+        `sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">` (the host built it
+        with `template-build.sh --build-tag <those 12 hex>`), and `W.declared`, that worker is not
+        a declared template's worker. With the feature off, neither runs. With it on, a build with
+        `rebuildOf` (a `--build-tag` rebuild, whose manifest hash is always new) supersedes the
+        build its `rebuildOf` names, by that link, when that build is still registered, the host
+        that claimed the rebuild did not already hold the rebuild's snapshot, and no fresh host,
+        this one included, holds the old build's snapshot; another build of this one's manifest
+        hash is still a `T.unique` clash. The old build is retired (`reason.step: superseded`), its
+        live leases move to the new build, and each tag that named it moves too, with a `tag`
+        record by `policy` (`{tag, buildId, before}`). With the feature off, a rebuild supersedes
+        only a build of the same manifest hash, as before.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4351,7 +4371,7 @@ paths:
   /v1/hosts/{host}/workers/report:
     post:
       operationId: hostWorkerReport
-      summary: A host agent reports a worker attached, refused, detached or removed (provenance; `active` is the relay's)
+      summary: A host agent reports a worker attached, refused, installed, install_failed, detached or removed (provenance; `active` is the relay's)
       description: |
         Template lifecycle spec §6.3. For a registered build this host holds: `attached` (its
         worker unit started) and `refused` (not started, with why: not installed, or the start
@@ -4378,6 +4398,16 @@ paths:
         `no_record` read `start_failed`; `install_failed` and `memfile_mismatch` read themselves;
         `busy` reads none. A report with no code (an older agent) gives no reason, as before. Any
         other report for the build (`attached` first) clears the refusal.
+
+        `installed` and `install_failed` (1.44.0, self-serve templates design §4.3) come from an
+        agent that installs workers itself. Each is an `activate` record by `host:<host>`, with
+        `event` set accordingly, as `attached` and `refused` are. `installed` (the worker
+        installed; `attached` follows when its unit starts) clears the host's stored refusal for
+        the build, as `attached` does. `install_failed` needs a `reason` (`400 invalid_request`
+        without one): it is stored as a refusal with code `install_failed`, so the build reads
+        `unavailable` with readinessReason `install_failed`, and a repeat (the same reason) is
+        answered `recorded: null` as a repeated `refused` is. Neither changes what the host is
+        counted as running.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4390,8 +4420,13 @@ paths:
               required: [buildId, event]
               properties:
                 buildId: { type: string }
-                event: { type: string, enum: [attached, refused, detached, removed] }
-                reason: { type: string, maxLength: 1024 }
+                event:
+                  type: string
+                  enum: [attached, refused, installed, install_failed, detached, removed]
+                reason:
+                  type: string
+                  maxLength: 1024
+                  description: why; required (non-empty) on `install_failed`
                 code:
                   type: string
                   enum:
@@ -4432,6 +4467,63 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: '`build_in_use`: a `removed` for a retired build whose build id or worker a build neither retired nor rejected shares (the wanted state never lists it)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/workers/{worker}/token:
+    post:
+      operationId: hostWorkerToken
+      summary: A worker token for a store build's worker, issued only to the host that built it and still holds it
+      description: |
+        1.44.0, self-serve templates design §3.2. The host's own bearer; no body. The answer is a
+        `moca-worker+jwt` signed with the sandbox signing key: it admits one worker id to the relay
+        (claims `iss`, `aud: moca-relay-worker`, `sub` the worker id, `host`, `bld` the build id,
+        `iat`, `exp`, `jti`), and `expiresAt` is its `exp` in epoch seconds
+        (`SH_WORKER_TOKEN_TTL_SECONDS`, 7 days by default). The relay checks it only at attach.
+
+        A token is issued only when all of these hold. The control plane issues worker tokens
+        (`SH_WORKER_TOKENS=1`, on a profile with the sandbox service). The worker id has the
+        template-worker shape (`^sbx_[a-z0-9_]+_[0-9a-f]{12}$`) and is not a declared template's
+        worker (`SH_SANDBOX_TEMPLATES`, or a build imported from it). It is the worker of a
+        registered, host-managed build, and is named from that build's handle (rule `W.id`:
+        `sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">`), so a build with an
+        image-digest worker id gets none. The calling host is the one that built it (the build's
+        claim, the control plane's own record: listing another host's build in an inventory gets
+        nothing). And the host still holds it: its last inventory lists it, or it reported the
+        build `built` after that inventory. A host that has sent no inventory since the control
+        plane started counts as not holding it, until its next inventory.
+
+        A refusal issues nothing. An issue writes an audit line, `worker_token_issued`, with the
+        host, the worker, the build id and the token's `jti`, never the token. It writes no
+        provenance record: a token is a credential, not a lifecycle event.
+      security: [{ hostToken: [] }]
+      parameters:
+        - { name: host, in: path, required: true, schema: { type: string } }
+        - { name: worker, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: the worker token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expiresAt]
+                properties:
+                  token: { type: string, description: 'a `moca-worker+jwt`' }
+                  expiresAt: { type: integer, description: "the token's `exp`, epoch seconds" }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `worker_tokens_off`: this control plane does not issue worker tokens (`SH_WORKER_TOKENS`
+            is off, or the profile has no sandbox service). `forbidden`: the worker id does not have
+            the template-worker shape, is a declared template's worker, or is not named from its
+            build's handle (`W.id`); this host did not build it; or this host's last inventory does
+            not hold it (or it has sent none)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`unknown_build`: no registered, host-managed build has this worker'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5331,6 +5423,13 @@ paths:
         a KVM host's egress token. Returns the sandbox OWNER's `sandbox-egress` credentials whose
         destination matches `host`, rendered to header values, sorted by port, then path prefix
         length descending, then name. Header values are never logged or audited (egress-credentials spec §4.2).
+
+        The sandbox must be ready and on the calling host: its worker is one the host's
+        `SH_EGRESS_HOSTS` entry lists, or (1.44.0, #1146) it runs on a store build that asked for
+        egress (`egress: true`), is host-managed, and was built by the calling host, when that
+        host's id is also in `SH_TEMPLATE_HOSTS`. Such a host may list no worker at all in
+        `SH_EGRESS_HOSTS` (#1130). A sandbox on a build retired since keeps its egress until it
+        ends.
       security: [{ egress: [] }]
       requestBody:
         required: true
