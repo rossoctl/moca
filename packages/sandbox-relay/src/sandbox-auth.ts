@@ -6,6 +6,7 @@ import {
   verifySandboxToken,
   verifySetModeToken,
   verifyWorkerToken,
+  workerTokensEnabled,
   type SandboxTokenClaims,
   type SetModeClaims,
 } from '@moca/control-plane';
@@ -93,16 +94,6 @@ export function makeSetModeTokenVerifier(env: NodeJS.ProcessEnv): SetModeVerifie
 export type WorkerVerdict = { ok: true; reason?: undefined } | { ok?: false; reason: string };
 
 /**
- * `SH_WORKER_TOKENS` (self-serve templates spec §3.1), read as the control plane reads it: `1` is
- * on; unset, `0` or empty is off; anything else is a boot error, so a typo never leaves it off.
- */
-export function workerTokensOn(env: NodeJS.ProcessEnv): boolean {
-  const on = env.SH_WORKER_TOKENS ?? '';
-  if (on !== '' && on !== '0' && on !== '1') throw new Error('SH_WORKER_TOKENS must be 1 or 0');
-  return on === '1';
-}
-
-/**
  * The relay's third attach check (self-serve templates spec §3.4): a `moca-worker+jwt` the control
  * plane signed for a store build's worker, verified with the sandbox keyset and issuer, for the id
  * the Hello names. Undefined unless SH_WORKER_TOKENS=1; on without a keyset is a boot error. A
@@ -114,7 +105,8 @@ export function makeWorkerTokenVerifier(
   env: NodeJS.ProcessEnv,
   hasStaticToken: (id: string) => boolean,
 ): ((token: string | undefined, id: string) => WorkerVerdict) | undefined {
-  if (!workerTokensOn(env)) return undefined;
+  // The control plane's own parse rule: 1 on; unset, 0 or empty off; anything else a boot error.
+  if (!workerTokensEnabled(env)) return undefined;
   const cfg = sandboxKeys(env);
   if (!cfg) {
     throw new Error(

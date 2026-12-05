@@ -26,10 +26,15 @@ interface Element {
 }
 
 /**
- * Whether a store-built sandbox is the calling host's (self-serve templates spec §4.4, #1146): its
- * build is host-managed, asks for egress (the spec as the client sent it, `request.spec`; the
- * build's kept `spec` holds no egress field), and was claimed by this host. Not behind
- * SH_WORKER_TOKENS: an operator-installed store build needs it as much.
+ * Whether a store-built sandbox is the calling host's (self-serve templates spec §4.4, #1146): the
+ * calling egress host is also a template host, still listed in SH_TEMPLATE_HOSTS (dropping a host
+ * from it is revocation, §3.5); the sandbox's build is host-managed, asks for egress (the spec as
+ * the client sent it, `request.spec`; the build's kept `spec` holds no egress field), and was
+ * claimed by this host. Not behind SH_WORKER_TOKENS: an operator-installed store build needs it as
+ * much.
+ *
+ * There is no status check on the build: a ready sandbox on a build retired since keeps its egress
+ * until it ends, as its running worker does (§3.5).
  */
 async function builtHere(
   deps: Parameters<Handler>[1],
@@ -37,6 +42,7 @@ async function builtHere(
   hostId: string,
 ): Promise<boolean> {
   if (!rec.buildId || !deps.templates) return false;
+  if (!deps.config.templateHosts?.some((h) => h.id === hostId)) return false;
   const doc = await deps.templates.get(rec.template);
   const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
   return (

@@ -7,7 +7,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
 import { buildJobSpec, declaredWorkers, HostRegistry, workerIdOf } from '../src/host-handlers.js';
 import { verifyWorkerToken } from '../src/sandbox-token.js';
-import { templateHostsFromEnv, workerTokensFromEnv } from '../src/host-config.js';
+import {
+  templateHostsFromEnv,
+  workerTokensEnabled,
+  workerTokensFromEnv,
+} from '../src/host-config.js';
 import { matchRoute, ROUTES } from '../src/routes.js';
 import { buildHandler } from '../src/server.js';
 import { ProvenanceStore, sha256Hex, verifyExport } from '../src/provenance.js';
@@ -1309,6 +1313,19 @@ describe('worker token settings (self-serve templates §3.1)', () => {
     expect(workerTokensFromEnv({ SH_WORKER_TOKENS: '0' }).workerTokens).toBe(false);
     expect(workerTokensFromEnv({ SH_WORKER_TOKENS: '' }).workerTokens).toBe(false);
     expect(() => workerTokensFromEnv({ SH_WORKER_TOKENS: 'yes' })).toThrow(
+      'SH_WORKER_TOKENS must be 1 or 0',
+    );
+  });
+
+  // The one parse rule, which the relay imports too: it ignores the TTL.
+  it('workerTokensEnabled reads SH_WORKER_TOKENS alone, with the same rule and message', () => {
+    expect(workerTokensEnabled({})).toBe(false);
+    expect(workerTokensEnabled({ SH_WORKER_TOKENS: '0' })).toBe(false);
+    expect(workerTokensEnabled({ SH_WORKER_TOKENS: '' })).toBe(false);
+    expect(workerTokensEnabled({ SH_WORKER_TOKENS: '1', SH_WORKER_TOKEN_TTL_SECONDS: 'x' })).toBe(
+      true,
+    );
+    expect(() => workerTokensEnabled({ SH_WORKER_TOKENS: 'true' })).toThrow(
       'SH_WORKER_TOKENS must be 1 or 0',
     );
   });

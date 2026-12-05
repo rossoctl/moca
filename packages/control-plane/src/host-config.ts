@@ -71,12 +71,21 @@ export const DEFAULT_WORKER_TOKEN_TTL_S = 604_800;
 const WORKER_TOKEN_TTL_MIN_S = 3_600;
 const WORKER_TOKEN_TTL_MAX_S = 2_592_000;
 
+/**
+ * `SH_WORKER_TOKENS` alone: `1` is on; unset, `0` or empty is off; anything else is a boot error.
+ * The one parse rule, shared by the control plane and the relay (sandbox-auth.ts).
+ */
+export function workerTokensEnabled(env: NodeJS.ProcessEnv): boolean {
+  const on = env.SH_WORKER_TOKENS ?? '';
+  if (on !== '' && on !== '0' && on !== '1') throw new Error('SH_WORKER_TOKENS must be 1 or 0');
+  return on === '1';
+}
+
 export function workerTokensFromEnv(env: NodeJS.ProcessEnv): {
   workerTokens: boolean;
   workerTokenTtlS: number;
 } {
-  const on = env.SH_WORKER_TOKENS ?? '';
-  if (on !== '' && on !== '0' && on !== '1') throw new Error('SH_WORKER_TOKENS must be 1 or 0');
+  const workerTokens = workerTokensEnabled(env);
   const raw = env.SH_WORKER_TOKEN_TTL_SECONDS ?? '';
   let ttl = DEFAULT_WORKER_TOKEN_TTL_S;
   if (raw !== '') {
@@ -87,5 +96,5 @@ export function workerTokensFromEnv(env: NodeJS.ProcessEnv): {
       );
     }
   }
-  return { workerTokens: on === '1', workerTokenTtlS: ttl };
+  return { workerTokens, workerTokenTtlS: ttl };
 }

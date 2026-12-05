@@ -38,6 +38,7 @@ export {
   type SetModeMintInput,
   type WorkerTokenClaims,
 } from './sandbox-token.js';
+export { workerTokensEnabled } from './host-config.js';
 export {
   ATTACH_CLOCK_LEEWAY_S,
   ATTACH_OWNER_RE,

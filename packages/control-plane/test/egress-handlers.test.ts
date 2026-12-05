@@ -414,15 +414,29 @@ describe('lookupEgressCredential for a store-built sandbox (#1146)', () => {
     ],
     createdAt: 0,
   });
-  async function storeDeps(egress: boolean, claimHost?: string): Promise<TestDeps> {
+  async function storeDeps(
+    egress: boolean,
+    claimHost?: string,
+    o: { templateHosts?: string[]; buildId?: string; recBuildId?: string | null } = {},
+  ): Promise<TestDeps> {
     const d = await egressDeps();
     const docs = [doc(egress, claimHost)];
+    if (o.buildId) {
+      docs[0]!.tags = { default: o.buildId };
+      docs[0]!.builds[0]!.buildId = o.buildId;
+    }
     d.templates = {
       list: async () => docs,
       get: async (id) => docs.find((x) => x.id === id) ?? null,
     };
+    // The calling host must still be a template host (§3.5: dropping it from the list revokes).
+    d.config.templateHosts = (o.templateHosts ?? ['tpl']).map((id) => ({
+      id,
+      token: 'e'.repeat(64), // notsecret
+    }));
+    const recBuildId = o.recBuildId === undefined ? BUILD : o.recBuildId;
     await d.sandboxes!.create(
-      rec(sbxS, WORKER, { template: 'store1', buildId: BUILD }),
+      rec(sbxS, WORKER, { template: 'store1', ...(recBuildId ? { buildId: recBuildId } : {}) }),
       { perSubject: 99, total: 99, retentionS: 1000 },
       NOW_S,
     );
@@ -447,6 +461,23 @@ describe('lookupEgressCredential for a store-built sandbox (#1146)', () => {
 
   it('refuses an egress: false build', async () => {
     const d = await storeDeps(false);
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+  });
+
+  it('refuses a host that claimed the build but is no longer a template host', async () => {
+    for (const templateHosts of [[], ['kvm']]) {
+      const d = await storeDeps(true, 'tpl', { templateHosts });
+      expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+    }
+  });
+
+  it('refuses a build that is not host-managed, though claimed by this host', async () => {
+    const d = await storeDeps(true, 'tpl', { buildId: 'imported:' + '4'.repeat(12) });
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+  });
+
+  it('refuses a sandbox record with no buildId', async () => {
+    const d = await storeDeps(true, 'tpl', { recBuildId: null });
     expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
   });
 
