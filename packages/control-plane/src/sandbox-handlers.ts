@@ -2360,16 +2360,14 @@ function workerGone(id: string, buildId: string, f: WorkerFailure, nowS: number)
  * throws workerGone for a sandbox whose build is placed, its worker not attached, and failed (or
  * unplaced for a wrong memory file); else returns, and the mint goes on as today. Cheapest first,
  * it returns on the first of these that does not hold: the deployment has template hosts
- * (configured, or reported); the record names its build; that build is registered and a host's
- * (not imported); the relay's presence can be read and does not list the worker (unreadable: no
- * refusal on what cannot be read); its readiness has a failure (goneOf). Writes nothing.
+ * (configured, or reported); the record names its build; the relay's presence can be read and does
+ * not list the record's worker (unreadable: no refusal on what cannot be read), so an attached
+ * worker's mint costs one presence read and no catalog read; that build is registered and a host's
+ * (not imported); its readiness has a failure (goneOf). Writes nothing.
  */
 async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number): Promise<void> {
   if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return;
   if (!rec.buildId) return;
-  const doc = await catalog(deps).get(rec.template);
-  const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
-  if (!doc || !build || build.status !== 'registered' || !hostManaged(build)) return;
   if (!deps.presence) return;
   let listed: { sandboxId: string }[];
   try {
@@ -2378,6 +2376,9 @@ async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number):
     return;
   }
   if (listed.some((r) => r.sandboxId === rec.worker)) return;
+  const doc = await catalog(deps).get(rec.template);
+  const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
+  if (!doc || !build || build.status !== 'registered' || !hostManaged(build)) return;
   const facts = await readinessFacts(deps);
   const readiness = readinessOf(build, facts.nowS, facts.placement, facts.attached);
   const gone = goneOf(build, readiness, facts.placement, facts.nowS);

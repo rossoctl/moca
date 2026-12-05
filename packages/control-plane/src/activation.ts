@@ -643,7 +643,8 @@ export function unattachedPlaced(
 
 /**
  * Each host's start line (§6.5): of its placed, wanted builds not
- * attached, in the wanted order, the first startConcurrency are starting and the rest queued. Only
+ * attached and not failed (a worker its host can't start, Placement.failed, waits for no slot), in
+ * the wanted order, the first startConcurrency are starting and the rest queued. Only
  * for hosts whose agent reports its startConcurrency (an older agent's builds have no line). The
  * agent applies the limit; this is the control plane's view of it, for readiness and Retry-After.
  */
@@ -660,6 +661,9 @@ export function startQueue(
   const byHost = new Map<string, { starting: number; queued: number }>();
   for (const h of limit.keys()) byHost.set(h, { starting: 0, queued: 0 });
   for (const { buildId, host } of unattachedPlaced(docs, p, attached, nowS)) {
+    // A worker its host can't start (Placement.failed) is not starting: it holds no place, so the
+    // builds after it don't queue behind it.
+    if (p.failed.has(buildId)) continue;
     const n = limit.get(host);
     if (n === undefined) continue;
     const c = byHost.get(host)!;

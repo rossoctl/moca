@@ -1886,15 +1886,23 @@ describe("the token mint on a worker that won't come back (§7.4)", () => {
     attachedNow = ['sbx_t1'];
     const cat = d.templates!;
     const list = cat.list.bind(cat);
+    const get = cat.get.bind(cat);
     let lists = 0;
+    let gets = 0;
     cat.list = async () => {
       lists += 1;
       return list();
     };
+    cat.get = async (tid: string) => {
+      gets += 1;
+      return get(tid);
+    };
     const r = await mint(d, id);
     expect(r.status).toBe(200);
     expect((r.body as Body).token).toEqual(expect.any(String));
-    // Readiness (which lists the catalog) is never read for an attached worker.
+    // An attached worker costs one presence read: neither the template nor readiness (which lists
+    // the catalog) is read.
+    expect(gets).toBe(0);
     expect(lists).toBe(0);
   });
 
@@ -4381,6 +4389,50 @@ describe('cold-start pacing: the start limit', () => {
     attachedNow = [];
     const list2 = (await HANDLERS.listTemplates!(ctx({ principal: alice }), d)).body as Body;
     expect(list2.hosts[0].start).toEqual({ concurrency: 2, seconds: 40, starting: 2, queued: 1 });
+  });
+
+  it("a build whose worker won't start leaves its host's start line", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await three(d);
+    await inventoryStart(d, 'host-1', holds3, { startConcurrency: 2, startSeconds: 40 });
+    for (const id of ['t1', 't2', 't3']) {
+      await activate(d, id);
+      now += 1000;
+    }
+    await inventoryStart(d, 'host-1', holds3, { startConcurrency: 2, startSeconds: 40 });
+    expect(await build(d, 't3')).toMatchObject({ queued: true, queuePosition: 3 });
+    // The host can't start t1 (not installed, no install coming): t1 is unavailable, out of the
+    // line, and t2 and t3 move up into its slots.
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        {
+          buildId: hash('1'),
+          event: 'refused',
+          reason: 'worker not installed',
+          code: 'not_installed',
+        },
+      ),
+      d,
+    );
+    const b1 = await build(d, 't1');
+    expect(b1).toMatchObject({ readiness: 'unavailable', readinessReason: 'not_installed' });
+    expect(b1).not.toHaveProperty('queuePosition');
+    expect(await build(d, 't2')).toMatchObject({ queued: false, queuePosition: 1 });
+    expect(await build(d, 't3')).toMatchObject({ queued: false, queuePosition: 2 });
+    // t3 is in the first wave: one start's wait.
+    expect(await retryOf(() => createSandbox(d, { template: 't3' }))).toEqual({
+      code: 'template_not_active',
+      retryAfterS: 40,
+    });
+    const list = (await HANDLERS.listTemplates!(ctx({ principal: alice }), d)).body as Body;
+    expect(list.hosts[0].start).toEqual({ concurrency: 2, seconds: 40, starting: 2, queued: 0 });
+    // The wanted answer's `starting` is the agent's own start book (it counts only units it runs):
+    // unchanged, t1 is still listed.
+    const w = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect(w.starting).toEqual([hash('1'), hash('2'), hash('3')]);
   });
 
   it("answers template_not_active with Retry-After from the build's position: ceil(position / concurrency) x startSeconds", async () => {
