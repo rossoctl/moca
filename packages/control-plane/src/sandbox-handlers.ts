@@ -1994,8 +1994,9 @@ async function takeLeaseLocked(
 }
 
 /**
- * Deactivate (§6.3): drop this subject's leases on the template's builds (an admin with
- * `all: true`, everyone's); a build stays wanted while another subject's lease stands. A drop is
+ * Deactivate (§6.3): drop this subject's leases on the template's builds (with `all: true`, an
+ * admin's or the template's owner's, everyone's; anyone else's `all: true` is forbidden); a build
+ * stays wanted while another subject's lease stands. A drop is
  * a `deactivate` record; one that drops nothing writes none. When none is left, the time is kept
  * as the build's lastLeaseEnd, from which a host's idle grace runs (§6.5). `stopNow: true` skips
  * that grace: a build left with no lease is stopped at the next wanted answer (forced cold), and
@@ -2009,8 +2010,14 @@ async function deactivate(ctx: RequestCtx, deps: CpDeps) {
   if (b.stopNow !== undefined && typeof b.stopNow !== 'boolean')
     throw new CpError('invalid_request', 'stopNow must be a boolean');
   const stopNow = b.stopNow === true;
+  if (b.all !== undefined && typeof b.all !== 'boolean')
+    throw new CpError('invalid_request', 'all must be a boolean');
+  const all = b.all === true;
+  // Everyone's leases: an admin's release, or the owner's on their own template, whose memory
+  // allowance other users' leases hold (self-serve templates §5.2). The record names the caller.
+  if (all && !isAdmin(p) && d0.owner !== p.sub)
+    throw new CpError('forbidden', "only the template's owner or an admin releases every lease");
   const nowS = seconds(deps);
-  const all = isAdmin(p) && b.all === true;
   let dropped = 0;
   // Builds whose idle grace this stopNow ends: unleased, with a lease end it had not covered yet.
   let ended = 0;

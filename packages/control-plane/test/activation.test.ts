@@ -769,6 +769,84 @@ describe('activation (§6.2-§6.3)', () => {
       ),
     ).rejects.toMatchObject({ code: 'not_found' });
   });
+
+  // Self-serve templates §5.2: other users' leases hold the owner's allowance, so the owner frees it.
+  const deactivateAs = (d: TestDeps, principal: typeof alice, body: unknown) =>
+    HANDLERS.deactivateTemplate!(ctx({ principal, params: { id: 't1' }, body }), d);
+  const liveSubjects = async (d: TestDeps) =>
+    ((await d.templates!.get('t1'))!.builds[0]!.leases ?? [])
+      .filter((l) => l.until > Math.floor(now / 1000))
+      .map((l) => l.subject)
+      .sort();
+
+  it('the owner drops every lease on their own template with all: true', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', bob);
+    await activate(d, 't1', alice);
+    const r = await deactivateAs(d, alice, { all: true });
+    expect(r.body).toEqual({ templateId: 't1', released: 2 });
+    expect(await liveSubjects(d)).toEqual([]);
+    expect((await d.provenance!.chain('template/t1')).at(-1)).toMatchObject({
+      kind: 'deactivate',
+      subject: alice.sub,
+      body: { leases: 2, all: true },
+    });
+  });
+
+  it('refuses all: true from a non-owner who is not an admin', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', bob);
+    await activate(d, 't1', alice);
+    const n = (await d.provenance!.chain('template/t1')).length;
+    await expect(deactivateAs(d, bob, { all: true })).rejects.toMatchObject({
+      code: 'forbidden',
+      message: "only the template's owner or an admin releases every lease",
+    });
+    // Nothing dropped, bob's own lease included, and no record.
+    expect(await liveSubjects(d)).toEqual([alice.sub, bob.sub].sort());
+    expect(await d.provenance!.chain('template/t1')).toHaveLength(n);
+    // A non-boolean all is a bad request; all: false is bob's own release, as before.
+    await expect(deactivateAs(d, bob, { all: 'yes' })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    expect((await deactivateAs(d, bob, { all: false })).body).toMatchObject({ released: 1 });
+    expect(await liveSubjects(d)).toEqual([alice.sub]);
+    // An admin may, on anyone's template; its record names the admin.
+    expect((await deactivateAs(d, admin, { all: true })).body).toMatchObject({ released: 1 });
+    expect((await d.provenance!.chain('template/t1')).at(-1)).toMatchObject({
+      kind: 'deactivate',
+      subject: admin.sub,
+      body: { leases: 1, all: true },
+    });
+  });
+
+  it('a sandbox on it keeps running; its worker drains', async () => {
+    const d = await setup();
+    attachedNow = ['sbx_t1'];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', alice);
+    await activate(d, 't1', bob);
+    const sb = (await HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't1' } }), d))
+      .body as Body;
+    expect((await deactivateAs(d, alice, { all: true })).body).toMatchObject({ released: 2 });
+    expect(await d.sandboxes!.get(sb.id, Math.floor(now / 1000))).toMatchObject({ id: sb.id });
+    // No lease, but a live sandbox: never stopped while it runs.
+    const w = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect([...w.run, ...w.stop].map((x: Body) => x.template)).not.toContain('t1');
+    await HANDLERS.deleteSandbox!(ctx({ principal: bob, params: { id: sb.id } }), d);
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).stop).toContainEqual({
+      template: 't1',
+      buildId: hash('1'),
+      worker: 'sbx_t1',
+    });
+  });
 });
 
 describe('a worker the host cannot start (self-serve templates §4.3)', () => {
