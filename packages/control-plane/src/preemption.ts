@@ -42,6 +42,12 @@ export interface PreemptInputs {
 export const PREEMPT_FLAP_S = 600;
 /** A worker that answered busy (`preempt_refused`) is not asked again for this long. */
 export const PREEMPT_BUSY_S = 60;
+/**
+ * A pending ask counts for this long after it was last made (about four wanted polls): the wanted
+ * answer re-asks every poll while the plan lists the worker, so a live ask stays fresh, and one an
+ * older agent never answers (or whose report was lost) stops counting (§7.2).
+ */
+export const PREEMPT_ASK_TTL_S = 60;
 /** The most subsets of one holder's candidates tried for one build before the greedy fallback. */
 const SUBSET_CAP = 4096;
 

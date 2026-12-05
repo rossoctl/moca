@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { costMib, place, workerOverheadMib, type HostView } from '../src/activation.js';
 import { HostRegistry } from '../src/host-handlers.js';
 import {
+  PREEMPT_ASK_TTL_S,
   PREEMPT_BUSY_S,
   PREEMPT_FLAP_S,
   planPreemption,
@@ -322,6 +323,25 @@ describe('planPreemption', () => {
     expect([p.waiting.size, p.preempt.size]).toEqual([0, 0]);
   });
 
+  it('an ask counts only while fresh, and a plan that no longer lists it drops it', () => {
+    expect(PREEMPT_ASK_TTL_S).toBe(60);
+    const reg = new HostRegistry();
+    reg.ask('w_a', { for: hash('s'), host: 'h1', at: 100 });
+    reg.ask('w_b', { for: hash('s'), host: 'h1', at: 100 });
+    reg.ask('w_c', { for: hash('s'), host: 'h2', at: 100 });
+    expect(reg.askedFor('w_a', 100 + PREEMPT_ASK_TTL_S)).toBe(hash('s'));
+    // Never answered nor re-asked (an older agent, a lost report): past the TTL it stops counting.
+    expect(reg.askedFor('w_a', 101 + PREEMPT_ASK_TTL_S)).toBeUndefined();
+    expect(reg.askedFor('w_a', 100)).toBeUndefined(); // dropped, not only hidden
+    // Re-asked each poll: stays fresh.
+    reg.ask('w_b', { for: hash('s'), host: 'h1', at: 100 + PREEMPT_ASK_TTL_S });
+    expect(reg.askedFor('w_b', 101 + PREEMPT_ASK_TTL_S)).toBe(hash('s'));
+    // A plan for h1 that lists none: h1's asks go, h2's stay.
+    reg.dropAsksNotIn('h1', new Set());
+    expect(reg.askedFor('w_b', 101 + PREEMPT_ASK_TTL_S)).toBeUndefined();
+    expect(reg.askedFor('w_c', 100)).toBe(hash('s'));
+  });
+
   it('the host registry keeps the start times, the marks and the pending asks', () => {
     const reg = new HostRegistry();
     reg.markAttached('w_a', 10);
@@ -332,8 +352,8 @@ describe('planPreemption', () => {
     expect(inp.startedAt.get('w_a')).toBe(10);
     expect(inp.preemptedAt.get('w_a')).toBe(20);
     expect(inp.busyUntil.get('w_b')).toBe(30 + PREEMPT_BUSY_S);
-    expect(reg.askedFor('w_a')).toBe(hash('s'));
-    expect(reg.askedFor('w_b')).toBeUndefined();
+    expect(reg.askedFor('w_a', 40)).toBe(hash('s'));
+    expect(reg.askedFor('w_b', 40)).toBeUndefined();
     reg.markSessionUse(hash('a'), 'w_a', 100);
     expect([...reg.preemptInputs(40).sessionWorkers]).toEqual(['w_a']);
     // Marks past their window are dropped; a preemption mark once its worker started again.

@@ -12,6 +12,7 @@ import {
 } from './template-catalog.js';
 import { activationLock } from './activation-lock.js';
 import {
+  PREEMPT_ASK_TTL_S,
   PREEMPT_BUSY_S,
   PREEMPT_FLAP_S,
   planPreemption,
@@ -279,9 +280,25 @@ export class HostRegistry {
   ask(worker: string, a: { for: string; host: string; at: number }): void {
     this.asked.set(worker, a);
   }
-  /** The system-wide build `worker` was last asked to make room for, if any. */
-  askedFor(worker: string): string | undefined {
-    return this.asked.get(worker)?.for;
+  /**
+   * The system-wide build `worker` is asked to make room for: only while the ask is fresh (made
+   * within PREEMPT_ASK_TTL_S of `nowS`). A stale one is dropped.
+   */
+  askedFor(worker: string, nowS: number): string | undefined {
+    const a = this.asked.get(worker);
+    if (!a) return undefined;
+    if (nowS - a.at > PREEMPT_ASK_TTL_S) {
+      this.asked.delete(worker);
+      return undefined;
+    }
+    return a.for;
+  }
+  /**
+   * `host`'s asks the current plan no longer lists (the system-wide build cancelled, placed
+   * elsewhere, or its lease gone) are dropped: `keep` is the plan's workers for that host.
+   */
+  dropAsksNotIn(host: string, keep: ReadonlySet<string>): void {
+    for (const [w, a] of this.asked) if (a.host === host && !keep.has(w)) this.asked.delete(w);
   }
   /** The ask is answered (stopped, or refused busy): no longer pending. */
   answered(worker: string): void {
@@ -861,7 +878,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // the build it made room for (the pending ask; none after a control-plane restart).
     const preempted = event === 'detached' && b.reason === 'preempted';
     const madeRoomFor =
-      preempted && target.worker ? deps.hosts!.askedFor(target.worker) : undefined;
+      preempted && target.worker ? deps.hosts!.askedFor(target.worker, nowS) : undefined;
     // A code is kept for a refusal only, and only one this control plane knows (§4.3); an
     // unknown one is dropped, so a newer agent's report still lands.
     // An install_failed is stored as a refusal with its own code (§4.3).
@@ -1500,6 +1517,8 @@ async function wantedAnswer(
   // An older agent ignores the list: nothing is stopped, and the system-wide build waits.
   if (deps.hosts) planPreemption(docs, views, p, nowS, deps.hosts.preemptInputs(nowS));
   const preempt = p.preempt.get(host) ?? [];
+  // The plan is the asks: one it no longer lists ends now, and each one it lists is made fresh.
+  deps.hosts?.dropAsksNotIn(host, new Set(preempt.map((a) => a.worker)));
   for (const a of preempt) deps.hosts!.ask(a.worker, { for: a.for, host, at: nowS });
   const run: Record<string, unknown>[] = [];
   const stop: Record<string, unknown>[] = [];

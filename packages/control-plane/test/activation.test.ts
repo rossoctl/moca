@@ -24,6 +24,7 @@ import {
   parseHostMemory,
   parseHostStart,
 } from '../src/host-handlers.js';
+import { PREEMPT_ASK_TTL_S } from '../src/preemption.js';
 import { ProvenanceStore, recordDigest as recordDigestOf, sha256Hex } from '../src/provenance.js';
 import type { SandboxTemplate } from '../src/sandbox-config.js';
 import { FileTemplateCatalog, type TemplateDoc } from '../src/template-catalog.js';
@@ -2278,6 +2279,55 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     expect((await leasesOf(d)).filter((l) => l.until > nowS())).toEqual([]);
   });
 
+  /** alice's sandbox on personal t1, its worker attached; bob's system-wide t2 waiting for room. */
+  const askedRoom = async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1, [hash('1')]);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    await activate(d, 't1');
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    expect((await activate(d, 't2', bob)).body).toMatchObject({ queued: true });
+    const wanted = async () =>
+      ((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).preempt as unknown[];
+    expect(await wanted()).toHaveLength(1);
+    return { d, id, wanted };
+  };
+
+  it('an ask older than 60 s with no answer no longer makes the mint wait', async () => {
+    const { d, id } = await askedRoom();
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    // An older agent never answers it, and no wanted poll re-asks it.
+    now += (PREEMPT_ASK_TTL_S + 1) * 1000;
+    expect((await mint(d, id)).status).toBe(200);
+  });
+
+  it('a live ask, re-asked each poll, still makes the mint wait', async () => {
+    const { d, id, wanted } = await askedRoom();
+    for (let i = 0; i < 3; i++) {
+      now += 40_000;
+      expect(await wanted()).toHaveLength(1);
+      expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    }
+  });
+
+  it('an ask the plan drops stops counting at the next wanted answer', async () => {
+    const { d, id, wanted } = await askedRoom();
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    // bob's system-wide lease ends: nothing waits for room, so nothing is asked.
+    await HANDLERS.deactivateTemplate!(ctx({ principal: bob, params: { id: 't2' }, body: {} }), d);
+    // Not yet: the ask stands until the next wanted answer.
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    expect(await wanted()).toHaveLength(0);
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBeUndefined();
+    expect((await mint(d, id)).status).toBe(200);
+  });
+
   it('a worker asked to make room is not attached for the mint: a wait until the ask is answered', async () => {
     const d = await setup();
     attachedNow = [];
@@ -2297,7 +2347,7 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).preempt).toHaveLength(
       1,
     );
-    expect(d.hosts!.askedFor('sbx_t1')).toBe(hash('2'));
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBe(hash('2'));
     const leases = await leasesOf(d);
     const chain = (await d.provenance!.chain('template/t1')).length;
     const r = await refusal(() => mint(d, id));
@@ -2314,7 +2364,7 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       asHost('host-1', {}, { buildId: hash('1'), event: 'preempt_refused', code: 'busy' }),
       d,
     );
-    expect(d.hosts!.askedFor('sbx_t1')).toBeUndefined();
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBeUndefined();
     expect((await mint(d, id)).status).toBe(200);
   });
 
@@ -5976,7 +6026,7 @@ describe('system-wide first (self-serve templates §7)', () => {
       { template: 't1', buildId: hash('1'), worker: 'sbx_t1', for: hash('2') },
     ]);
     expect(w.stop).toEqual([]);
-    expect(d.hosts!.askedFor('sbx_t1')).toBe(hash('2'));
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBe(hash('2'));
     // Nothing to ask on a host that holds no waiting build.
     await inventory(d, 'host-2', { [hash('1')]: 't1' }, 1);
     expect((await wanted(d, 'host-2')).preempt).toEqual([]);
@@ -6085,9 +6135,9 @@ describe('system-wide first (self-serve templates §7)', () => {
     const d = await full();
     await activate(d, 't2');
     await wanted(d);
-    expect(d.hosts!.askedFor('sbx_t1')).toBe(hash('2'));
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBe(hash('2'));
     await report(d, { buildId: hash('1'), event: 'detached' });
-    expect(d.hosts!.askedFor('sbx_t1')).toBeUndefined();
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBeUndefined();
     expect(d.hosts!.preemptInputs(nowS()).startedAt.has('sbx_t1')).toBe(false);
     expect(d.hosts!.preemptInputs(nowS()).preemptedAt.has('sbx_t1')).toBe(false);
     expect((await d.provenance!.chain('template/t1')).at(-1)!.body).toEqual({
