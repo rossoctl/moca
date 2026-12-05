@@ -61,7 +61,11 @@ mocactl sbx templates deactivate my-python --stop-now
 ```
 
 `activate --wait` prints why a start waits (queued at position N, no slot, memory, or a memory
-file to rebuild); a refusal other than a full slot fails at once.
+file to rebuild); a refusal other than a full slot fails at once. It stops with exit 1 when the
+build's worker is not installed on its host or failed to start, which only an operator can fix,
+and keeps waiting when installing the worker failed, since the host tries again (that happens
+only where the host agent installs workers itself, with template auto-install).
+`mocactl sbx templates show` says which, in a sentence (`why`).
 `create --template ID@BUILD` pins one build. `create --seed` runs the build's seed as the sandbox's
 first command, then checks that `/workspace` is a clean git tree; a failure keeps the sandbox, for
 you to look at. The seeded tree becomes the sandbox's baseline, so `sbx pull` returns only what

@@ -205,9 +205,9 @@ mocactl sbx run --sandbox <sandbox id> -- python3 --version
 run. In a git repository, `mocactl sbx up --template my-python` brings the repository up in a
 sandbox of your template instead.
 
-**If `activate --wait` keeps waiting**, the build's worker may not be installed on
-its host yet: the host agent builds templates but installs no worker, so an operator does that once
-per build. Ask your operator.
+**If `activate --wait` stops with _its worker is not installed_**, the build's worker is not
+installed on its host yet: the host agent builds templates but installs no worker, so an operator
+does that once per build. Ask your operator.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).

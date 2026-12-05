@@ -1723,6 +1723,19 @@ refuse_each reset_state '' 'export SBX_TEMPLATE_STORE=2 => SBX_TEMPLATE_STORE mu
   "export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='a a' => listed twice"
 pass 'refuses a bad store switch, hosts without the store, a bad or repeated host id, before anything is applied'
 
+# SBX_TEMPLATE_AUTO_INSTALL (template auto-install design §8.3 step 7): not in this release. 1 is
+# refused, saying so; 0 (or unset) changes nothing.
+refuse_each reset_state '' 'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_AUTO_INSTALL=1 => SBX_TEMPLATE_AUTO_INSTALL=1 is not available in this release: templates are still installed by an operator' \
+  'export SBX_TEMPLATE_AUTO_INSTALL=1 => not available in this release' \
+  'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_AUTO_INSTALL=yes => SBX_TEMPLATE_AUTO_INSTALL must be unset, 0 or 1'
+reset_state
+run_setup true || fail 'the auto-install baseline run failed'
+cp "$K" "$TMP/auto-install-unset.yaml"
+run_setup export SBX_TEMPLATE_AUTO_INSTALL=0 || fail "SBX_TEMPLATE_AUTO_INSTALL=0 failed: $(cat "$TMP/out")"
+cmp -s "$TMP/auto-install-unset.yaml" "$K" || fail 'SBX_TEMPLATE_AUTO_INSTALL=0 differs from unset'
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_AUTO_INSTALL=0 || fail "store on with SBX_TEMPLATE_AUTO_INSTALL=0 failed: $(cat "$TMP/out")"
+pass 'refuses SBX_TEMPLATE_AUTO_INSTALL=1 (not in this release) and a bad value, before anything is applied; 0 changes nothing'
+
 # 16. SBX_PROFILE=combined (combined control plane design §3.6): the ocp-combined overlay, the
 #     harness's keys beside SBX0's, the harness exec token kept, and nothing else changed when unset.
 reset_state

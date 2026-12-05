@@ -15,11 +15,14 @@ import {
   liveLeases,
   place,
   rejectedByAdmin,
+  REPORT_CODES,
   unattachedPlaced,
   wantedBuilds,
   type HostMemory,
+  type HostRefusal,
   type HostStart,
   type HostView,
+  type ReportCode,
 } from './activation.js';
 import { isEnrolledForSandbox } from './sandbox-config.js';
 import { isLive, type SandboxRecord } from './sandbox-store.js';
@@ -57,12 +60,14 @@ import {
  *                                            retired ones it should remove (worker and snapshot,
  *                                            no live sandbox)
  *   POST /v1/hosts/{host}/workers/report     {buildId, event: attached | refused | detached |
- *                                            removed, reason?}
+ *                                            removed, reason?, code?}
  *   POST /v1/hosts/{host}/egress             {events, cursor}: the egress proxy's audit events, as it
  *                                            wrote them, into each sandbox's egress log
  *
- * Readiness itself is never taken from a report: `active` is the relay's attached record (§3.3).
- * The worker reports are provenance: who ran what, where, when.
+ * `active` is never taken from a report: it is the relay's attached record (§3.3). A `refused`
+ * report's code can give an `unavailable` build its readiness reason (self-serve templates §4.3:
+ * the host's last refusal, kept per build, says its worker won't start without someone acting).
+ * The worker reports are also provenance: who ran what, where, when.
  */
 
 const MANIFEST_HASH_RE = /^sha256:[0-9a-f]{64}$/;
@@ -142,17 +147,24 @@ export interface HostState {
    */
   running: string[];
   /**
-   * buildId -> the last `refused` report (its reason) this host made for a build it is still asked
-   * to run: a repeat is not recorded again (hostWorkerReport). Cleared once the build leaves the
-   * host's `run`, or on any other report for it.
+   * buildId -> the last `refused` report (its reason, code and time) this host made for a build it
+   * is still asked to run: a repeat (same reason, same code) is not recorded again, only its time
+   * moves (hostWorkerReport); placement reads it for the readiness reason (self-serve templates
+   * §4.3). Cleared once the build leaves the host's `run`, on any other report for it, or by an
+   * inventory that lists it running.
    */
-  refused?: Record<string, string>;
+  refused?: Record<string, HostRefusal>;
   limits: {
     activeLimit: number;
     idleLimitSeconds: number;
     buildConcurrency: number;
     diskFreeGb: number;
     diskFloorGb: number;
+    /**
+     * The agent installs a missing worker itself (SBX_AGENT_INSTALL, self-serve templates §4.3);
+     * false when the inventory says nothing (an older agent) or anything but `true`.
+     */
+    agentInstall: boolean;
   };
   /**
    * The inventory's `memory` (memory-aware placement), as far as it is well-formed; absent from an
@@ -240,6 +252,10 @@ export function hostViewsOf(deps: CpDeps): HostView[] {
     ...(h.memory ? { memory: h.memory } : {}),
     ...(h.start ? { start: h.start } : {}),
     ...(h.idleGraceSeconds ? { idleGraceSeconds: h.idleGraceSeconds } : {}),
+    // Auto-install is on for a host only when its agent installs and this control plane can hand
+    // it a worker token (self-serve templates §8.1).
+    autoInstall: h.limits.agentInstall && deps.config.workerTokens === true,
+    refused: h.refused ?? {},
   }));
 }
 
@@ -649,14 +665,17 @@ export const HOST_HANDLERS: Record<string, Handler> = {
 
   /**
    * A worker started (`attached`: its unit is running), not started (`refused`, with why: not
-   * installed, or the start failed) or stopped (`detached`), for a registered build this host
+   * installed, or the start failed, and from a newer agent a machine-readable `code`, one of
+   * REPORT_CODES; another code is dropped and the report still taken) or stopped (`detached`), for
+   * a registered build this host
    * holds (`detached` also for a retired or admin-rejected one, whose worker `stop` lists): an
    * `activate` or `deactivate` record by the host, except a refusal repeating the host's last one
    * for a build still in its `run` (answered `recorded: null`). Or a retired build's worker and
    * snapshot removed from the host (`removed`, §6.1 step 7; not taken for an admin-rejected build,
    * which `remove` never lists): a `retire` record by the host citing the build record, and the
    * host no longer holds it (its `heldBy` drops the host at once; the next inventory says the
-   * same). Readiness still comes from the relay.
+   * same). `active` still comes from the relay only; the host's last refusal, kept with its code
+   * and time, can give an `unavailable` build its reason (activation.ts failureOfRefusal).
    */
   hostWorkerReport: async (ctx, deps) => {
     const host = hostOf(ctx);
@@ -704,6 +723,15 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       );
     }
     const reason = typeof b.reason === 'string' ? b.reason.slice(0, 1024) : undefined;
+    // A code is kept for a refusal only, and only one this control plane knows (§4.3); an
+    // unknown one is dropped, so a newer agent's report still lands.
+    const code: ReportCode | undefined =
+      event === 'refused' &&
+      typeof b.code === 'string' &&
+      (REPORT_CODES as readonly string[]).includes(b.code)
+        ? (b.code as ReportCode)
+        : undefined;
+    const nowS = seconds(deps);
     // What the host runs, as placement counts it, without waiting for its next inventory: started
     // (attached) runs; stopped (detached) and not started (refused) do not.
     const st = deps.hosts!.get(host)!;
@@ -714,12 +742,15 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // A refusal the same as this host's last one for a build it is still asked to run (the agent
     // retries every 15 s: a worker not installed, a unit whose start keeps failing) is not appended
     // again: the template's stream is append-only provenance, and would grow by one record a poll.
+    // A repeat is judged by reason and code; its time moves, so the refusal's age stays current.
     st.refused ??= {};
     if (event === 'refused') {
-      if (st.refused[buildId] === (reason ?? '')) {
+      const prev = st.refused[buildId];
+      if (prev && prev.reason === (reason ?? '') && prev.code === code) {
+        prev.at = nowS;
         return { status: 200, body: { recorded: null } };
       }
-      st.refused[buildId] = reason ?? '';
+      st.refused[buildId] = { reason: reason ?? '', ...(code ? { code } : {}), at: nowS };
     } else {
       delete st.refused[buildId];
     }
@@ -736,6 +767,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
             }
           : {}),
         ...(reason ? { reason } : {}),
+        ...(code ? { code } : {}),
       },
     });
     // The snapshot is gone from the host: it no longer holds the build, so `heldBy` drops it now
@@ -772,12 +804,16 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       buildConcurrency: nonNeg(l.buildConcurrency) ?? 1,
       diskFreeGb: nonNeg(l.diskFreeGb) ?? 0,
       diskFloorGb: nonNeg(l.diskFloorGb) ?? 0,
+      agentInstall: l.agentInstall === true,
     };
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);
     const grace = parseIdleGrace(l);
-    // A host's unrepeated refusals outlive its inventories (each poll replaces the rest).
-    const refused = deps.hosts?.get(host)?.refused ?? {};
+    // A host's unrepeated refusals outlive its inventories (each poll replaces the rest), except
+    // for a build the inventory lists running: its unit is installed and started, whatever the
+    // refusal said (install-host.sh starts it itself, so the agent never reports it attached).
+    const refused = { ...(deps.hosts?.get(host)?.refused ?? {}) };
+    for (const id of running) delete refused[id];
     deps.hosts?.set(host, {
       at: seconds(deps),
       holds,

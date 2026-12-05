@@ -305,7 +305,27 @@ const UNAVAILABLE: Record<SbxReadinessReason, string> = {
   memory: 'unavailable: no host holding it has the memory for its worker now',
   memfile_mismatch:
     "unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
+  not_installed: 'unavailable: its worker is not installed on its host (an operator installs it)',
+  start_failed:
+    'unavailable: its worker failed to start on its host (an operator must look at the host)',
+  install_failed: 'unavailable: installing its worker failed; the host tries again every 5 minutes',
 };
+
+/**
+ * The reasons `activate --wait` stops on: the worker will not start without someone acting. An
+ * install_failed build is waited on, since its host tries the install again.
+ */
+const CANNOT_START: ReadonlySet<SbxReadinessReason> = new Set(['not_installed', 'start_failed']);
+
+/**
+ * The reasons `templates show` also says in a sentence on the template (`why`; spec §4.3): the
+ * worker's host can't start it as things stand. A build's row keeps the code only.
+ */
+const SAY_WHY: ReadonlySet<SbxReadinessReason> = new Set([
+  'not_installed',
+  'start_failed',
+  'install_failed',
+]);
 
 /**
  * A build's readiness, with its capacity when it is active (`active (capacity 3, in use 1)`: the
@@ -371,8 +391,9 @@ function buildTable(bs: SbxBuild[]): string {
 }
 
 /**
- * `templates show ID [--build B]`: a template's fields, one labelled line each, then a table of its
- * builds (newest first); or, with --build, that build's row alone.
+ * `templates show ID [--build B]`: a template's fields, one labelled line each (with `why`, a
+ * sentence, for a worker its host can't start: SAY_WHY), then a table of its builds (newest first);
+ * or, with --build, that build's row alone.
  */
 export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Promise<number> {
   try {
@@ -402,6 +423,9 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
               }),
             ] as [string, string],
           ]
+        : []),
+      ...(t.readiness === 'unavailable' && t.readinessReason && SAY_WHY.has(t.readinessReason)
+        ? [['why', UNAVAILABLE[t.readinessReason]] as [string, string]]
         : []),
     ];
     const width = Math.max(...fields.map(([k]) => k.length));
@@ -862,7 +886,8 @@ export async function seedSandbox(
  * `templates activate ID [--build B] [--lease S] [--wait [--timeout S]]` (§6.3): take or renew the
  * caller's lease. Without --wait, the lease answer. With it, a `409 no_active_slot` is retried after
  * its Retry-After, and the build is read until it is `active`, saying why it waits; any other
- * refusal fails at once. A wait past --timeout exits 5. Without --timeout the limit is
+ * refusal fails at once, as does a build read unavailable because its worker is not installed or
+ * failed to start (CANNOT_START; install_failed is waited on). A wait past --timeout exits 5. Without --timeout the limit is
  * ACTIVATE_TIMEOUT_S, raised once the build is read queued in its host's start line to what the
  * line implies (sizedActivateTimeoutS), saying so; --timeout always wins.
  */
@@ -940,6 +965,16 @@ export async function cmdActivate(
       if (b && b.status !== 'registered') {
         c.io.err(
           `sbx: ${sanitizeRemote(id)} ${sanitizeRemote(b.buildId)} cannot become active: it is ${sanitizeRemote(b.status)}`,
+        );
+        return SBX_EXIT.failed;
+      }
+      if (
+        b?.readiness === 'unavailable' &&
+        b.readinessReason &&
+        CANNOT_START.has(b.readinessReason)
+      ) {
+        c.io.err(
+          `sbx: ${sanitizeRemote(id)} ${sanitizeRemote(b.buildId)} cannot become active: ${UNAVAILABLE[b.readinessReason]}`,
         );
         return SBX_EXIT.failed;
       }
