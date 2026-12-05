@@ -1892,7 +1892,7 @@ for mode in with without chv; do
   [ "$mode" = chv ] && vmm=cloud-hypervisor
   {
     echo 'log() { :; }'
-    echo "STAGE='$mw/stage'; IMAGE=i; VMM=$vmm; INSTANCE_TYPE=t; GUEST_RAM_MB=256; VCPUS=1; MANIFEST_CAPABILITIES=''; MANIFEST_GUEST_KERNEL=6.1.155-guest"
+    echo "STAGE='$mw/stage'; IMAGE=i; VMM=$vmm; INSTANCE_TYPE=t; GUEST_RAM_MB=256; VCPUS=1; WORKSPACE_MB=2048; MANIFEST_CAPABILITIES=''; MANIFEST_GUEST_KERNEL=6.1.155-guest"
     if [ "$mode" = with ]; then
       echo "EGRESS_CA='$EGT/ca.crt'"
       fn_body validate_egress_ca
@@ -1923,6 +1923,11 @@ check "the Firecracker manifest's features are [lease-v1, lease-processes-v1, ba
 # advertises neither lease-v1 nor lease-processes-v1.
 check "the Cloud Hypervisor manifest's features are []" \
   "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["features"])' "$mw/chv.json")" "[]"
+check "the Firecracker manifest records its workspace drive (workspace_mb 2048, the default)" \
+  "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("workspace_mb"))' "$mw/without.json")" "2048"
+# Cloud Hypervisor serves /workspace over virtio-fs from a host directory: there is no drive to record.
+check "the Cloud Hypervisor manifest has no workspace_mb" \
+  "$(python3 -c 'import json,sys; print("workspace_mb" in json.load(open(sys.argv[1])))' "$mw/chv.json")" "False"
 check "the with-flag manifest is valid JSON" \
   "$(python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$mw/with.json" && echo yes || echo no)" "yes"
 check "assemble_rootfs calls install_egress_ca only when the flag is set" \
@@ -1934,7 +1939,7 @@ mkdir -p "$mv2/rootfs/etc"
 printf 'image=i@sha256:%s\ndigest=sha256:%s\n' "$(printf 'a%.0s' {1..64})" "$(printf 'a%.0s' {1..64})" >"$mv2/rootfs/etc/moca-rootfs-source"
 {
   echo 'log() { :; }'
-  echo "STAGE='$mv2/stage'; ROOTFS='$mv2/rootfs'; IMAGE=i; VMM=firecracker; INSTANCE_TYPE=t; GUEST_RAM_MB=256; VCPUS=1; EGRESS_CA=''; MANIFEST_GUEST_KERNEL=6.1.155-guest"
+  echo "STAGE='$mv2/stage'; ROOTFS='$mv2/rootfs'; IMAGE=i; VMM=firecracker; INSTANCE_TYPE=t; GUEST_RAM_MB=256; VCPUS=1; WORKSPACE_MB=2048; EGRESS_CA=''; MANIFEST_GUEST_KERNEL=6.1.155-guest"
   printf '%s\n' "MANIFEST_CAPABILITIES='git"$'\n'"bash'"
   sed -n '/^write_manifest() {/,/^MANIFEST$/p' "$SCRIPT"
   echo '}'
@@ -1967,7 +1972,7 @@ PY
 # anyway, and the check still holds.)
 {
   echo 'log() { :; }'
-  echo "STAGE='$mv2/stage'; ROOTFS='$mv2/rootfs'; IMAGE=i; VMM=firecracker; INSTANCE_TYPE=t; GUEST_RAM_MB=256; VCPUS=1; EGRESS_CA=''; MANIFEST_GUEST_KERNEL=6.1.155-guest"
+  echo "STAGE='$mv2/stage'; ROOTFS='$mv2/rootfs'; IMAGE=i; VMM=firecracker; INSTANCE_TYPE=t; GUEST_RAM_MB=256; VCPUS=1; WORKSPACE_MB=2048; EGRESS_CA=''; MANIFEST_GUEST_KERNEL=6.1.155-guest"
   printf '%s\n' "MANIFEST_CAPABILITIES='a"$'\n'"B'"
   sed -n '/^write_manifest() {/,/^MANIFEST$/p' "$SCRIPT"
   echo '}'
@@ -2436,19 +2441,76 @@ for bad in 0 33 two -1; do
 done
 check "the refusal names the rule" "$(printf '%s' "$out" | grep -c 'from 1 to 32')" "1"
 
+echo "== --workspace-mb is opt-in, default 2048, validated, and sizes the drive the manifest records"
+# #907: a guest restored from the snapshot keeps the workspace drive its vmstate recorded, so the
+# drive's size is a build-time choice; install-host.sh reads it back from workspace_mb.
+usage_text="$(bash "$SCRIPT" --help 2>&1)"
+check "usage names --workspace-mb" "$(printf '%s' "$usage_text" | grep -c -- '--workspace-mb')" "2"
+check "by default the drive is 2048 MiB, as before" "$(grep -c '^WORKSPACE_MB=2048$' "$SCRIPT")" "1"
+check "the drive's bytes come from it" "$(grep -c '^WORKSPACE_IMAGE_BYTES=\$((WORKSPACE_MB \* 1024 \* 1024))$' "$SCRIPT")" "1"
+check "no hardcoded 2 GiB drive is left" "$(grep -c '^WORKSPACE_IMAGE_BYTES=\$((2 \*' "$SCRIPT")" "0"
+for bad in 0 255 65537 4g 4096.5 -1 02048 ' 4096' 99999999; do
+  rc=0
+  out="$(bash "$SCRIPT" --kernel k --rootfs r --agent a --image i --workspace-mb "$bad" 2>&1)" || rc=$?
+  check "--workspace-mb '$bad' is refused before any build step (exit 2)" "$rc" "2"
+done
+check "the refusal names the rule" "$(printf '%s' "$out" | grep -c 'whole number of MiB from 256 to 65536')" "1"
+for good in 256 4096 65536; do
+  out="$(bash "$SCRIPT" --kernel /nonexistent --rootfs /nonexistent --agent /nonexistent --image i --workspace-mb "$good" 2>&1)"
+  case "$out" in
+    *"must run as root"* | *"/dev/kvm is not present"*) ok=yes ;;
+    *) ok=no ;;
+  esac
+  check "--workspace-mb $good passes the option checks" "$ok" "yes"
+done
+rc=0
+out="$(bash "$SCRIPT" --kernel k --rootfs r --agent a --image i --vmm cloud-hypervisor --workspace-mb 4096 2>&1)" || rc=$?
+check "--workspace-mb with --vmm cloud-hypervisor is refused (exit 2): it has no workspace drive" "$rc" "2"
+check "the cloud-hypervisor refusal says why" "$(printf '%s' "$out" | grep -c 'virtio-fs')" "1"
+# The manifest: workspace_mb is the drive's size, outside the version-2 hash (the vmstate the hash
+# covers already records the drive), so the hash lines and every worker's check are unchanged.
+WS="$(mktemp -d "${TMPDIR:-/tmp}/bs-ws-test.XXXXXX")"; mkdir -p "$WS/stage"
+for f in kernel rootfs agent vmstate memfile; do printf '%s-bytes' "$f" >"$WS/stage/$f"; done
+{
+  echo 'log() { :; }'
+  echo "STAGE='$WS/stage'; ROOTFS=''; IMAGE=i; VMM=firecracker; INSTANCE_TYPE=t; GUEST_RAM_MB=256; VCPUS=1; WORKSPACE_MB=4096; EGRESS_CA=''; MANIFEST_CAPABILITIES=''; MANIFEST_GUEST_KERNEL=k"
+  sed -n '/^write_manifest() {/,/^MANIFEST$/p' "$SCRIPT"
+  echo '}'
+  echo 'write_manifest'
+} >"$WS/run.sh"
+bash "$WS/run.sh" >/dev/null 2>&1
+check "a --workspace-mb 4096 manifest records workspace_mb 4096" \
+  "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("workspace_mb"))' "$WS/stage/manifest.json" 2>/dev/null)" "4096"
+check "its hash is still the version-2 lines' sha256 (workspace_mb is not one of them)" \
+  "$(python3 - "$WS/stage/manifest.json" <<'PY2'
+import hashlib, json, sys
+m = json.load(open(sys.argv[1]))
+lines = ["moca-snapshot-manifest/2"] + [f"{k}:{v}" for k, v in [
+    ("image", m["image"]), ("vmm", m["vmm"]), ("instance_type", m["instance_type"]),
+    ("kernel_release", m["kernel_release"]), ("guest_ram_mb", m["guest_ram_mb"]), ("vcpus", m["vcpus"]),
+    ("capabilities", ",".join(sorted(m["capabilities"]))), ("built_at", m["built_at"]),
+    ("kernel", m["kernel_sha256"]), ("rootfs", m["rootfs_sha256"]), ("agent", m["agent_sha256"]),
+    ("vmstate", m["vmstate_sha256"]), ("memfile", m["memfile_sha256"]),
+    ("ch_config", m.get("ch_config_sha256", "")), ("egress_ca", m.get("egress_ca_sha256", "")),
+    ("source_image_digest", m.get("source_image_digest", ""))]]
+print("ok" if m["hash"] == "sha256:" + hashlib.sha256(("\n".join(lines) + "\n").encode()).hexdigest() else "mismatch")
+PY2
+)" "ok"
+rm -rf "$WS"
+
 echo "== the option checks match the whole value: an embedded newline is refused"
 # grep matches line by line, so a check written as printf | grep -Eq passed a value whose first line
 # was valid. Each of these values reaches init, a sed script, the VMM's config or the manifest.
 nl=$'\n'
 for case_ in "--guest-home|/tmp/home${nl}x" "--guest-home|/tmp/home${nl}touch /x" \
-  "--vcpus|4${nl},\"x\":1" "--vcpus|4${nl}" "--verify-timeout-s|60${nl}x"; do
+  "--vcpus|4${nl},\"x\":1" "--vcpus|4${nl}" "--verify-timeout-s|60${nl}x" "--workspace-mb|4096${nl}x"; do
   opt="${case_%%|*}" val="${case_#*|}"
   rc=0
   bash "$SCRIPT" --kernel k --rootfs r --agent a --image i --verify-command true "$opt" "$val" >/dev/null 2>&1 || rc=$?
   check "$opt with an embedded newline is refused before any build step (exit 2)" "$rc" "2"
 done
 check "no option is checked with grep any more" \
-  "$(sed -n '/^# The three option checks/,/^OUT=/p' "$SCRIPT" | grep -c 'grep -E')" "0"
+  "$(sed -n '/^# The option checks/,/^OUT=/p' "$SCRIPT" | grep -c 'grep -E')" "0"
 # shellcheck disable=SC2016 # the patterns are literal
 check "the HOME insertion is checked with or without --guest-home-gitconfig" \
   "$(grep -B1 'grep -qx "export HOME=$GUEST_HOME"' "$SCRIPT" | head -1 | grep -c '^  if \[ -n "\$GUEST_HOME" \]; then$')" "1"

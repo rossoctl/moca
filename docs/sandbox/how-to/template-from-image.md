@@ -132,6 +132,8 @@ Field by field:
 - **`image`**: your image, pinned by digest. No tag beside the digest.
 - **`guest_ram_mb`**, **`vcpus`**: the VM's memory in MiB (at least 128) and its vCPUs (1 to 32),
   within your profile's limits. They are fixed in the build.
+- **`workspace_mb`** (optional): the size of the sandbox's `/workspace` in MiB, 256 to 65536 and
+  within your profile's limit (default 2048). It is fixed in the build too.
 - **`egress`**: `false` gives the sandbox no network at all. `true` gives it the KVM host's
   allowlisted egress.
 - **`seed`**: a bash command that fills a new sandbox's empty `/workspace` (a `git clone`, say), or
@@ -243,7 +245,7 @@ is created. The common ones:
 | `registry.repository` | that registry admits only listed repositories | ask an admin to list yours                                                                   |
 | `M1`                  | the image is not pinned by digest             | write `repository@sha256:<64 hex>`, with no tag                                              |
 | `M7.id`               | the id is not well formed                     | lower-case letters, digits and dashes, at most 31 characters                                 |
-| `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb` and `vcpus` to the profile (`mocactl sbx policy`)                         |
+| `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb`, `vcpus` and `workspace_mb` to the profile (`mocactl sbx policy`)         |
 | `X12`                 | `skip_git_identity_check` with no gate record | drop the field                                                                               |
 
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
