@@ -1482,11 +1482,15 @@ ensure_settings() {
     "SH_SANDBOX_CACHE_DROP_CEILING_S=$SBX_LEASE_CACHE_DROP_CEILING_S")
   [[ -z "$ca" ]] || sbx+=("SH_SANDBOX_EXEC_CA=$ca")
   [[ -z "$STORE_ON" ]] || sbx+=("SH_TEMPLATE_HOSTS=$STORE_HOSTS_JSON")
-  # Worker tokens (template auto-install design §8.1): written either way, so the control plane and
-  # the relay (it reads the same key, below) roll together when SBX_TEMPLATE_AUTO_INSTALL changes.
-  # The lifetime only when set (the control plane's default, 7 days, otherwise); the relay never reads it.
-  sbx+=("SH_WORKER_TOKENS=${AUTO_INSTALL:-0}")
-  [[ -z "${SBX_WORKER_TOKEN_TTL_S:-}" ]] || sbx+=("SH_WORKER_TOKEN_TTL_SECONDS=$SBX_WORKER_TOKEN_TTL_S")
+  # Worker tokens (template auto-install design §8.1): written only with auto-install on, so an off
+  # run's ConfigMap and hashes are today's (absent reads as off in both readers, and the overlays'
+  # refs are optional); the server-side apply prunes the keys again when it is turned off. The relay
+  # reads the same key (below), so the two roll together. The lifetime only when set (the control
+  # plane's default, 7 days, otherwise); the relay never reads it.
+  if [[ -n "$AUTO_INSTALL" ]]; then
+    sbx+=('SH_WORKER_TOKENS=1')
+    [[ -z "${SBX_WORKER_TOKEN_TTL_S:-}" ]] || sbx+=("SH_WORKER_TOKEN_TTL_SECONDS=$SBX_WORKER_TOKEN_TTL_S")
+  fi
   if [[ -n "$EGRESS_ON" ]]; then
     sbx+=("SH_EGRESS_HOSTS=$EGRESS_HOSTS_JSON")
     [[ -z "${SBX_EGRESS_CREDENTIAL_TTL_SECONDS:-}" ]] || sbx+=("SH_EGRESS_CREDENTIAL_TTL_SECONDS=$SBX_EGRESS_CREDENTIAL_TTL_SECONDS")
@@ -1544,8 +1548,8 @@ ensure_settings() {
   } | openssl dgst -sha256 -hex | awk '{print substr($NF, 1, 16)}')"
   [[ "$SETTINGS_HASH" =~ ^[0-9a-f]{16}$ ]] || die 'could not hash the settings (openssl dgst)'
   # The relay's env from sbx-settings, by key, as patch-relay.yaml names them.
-  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT"
-    "SH_WORKER_TOKENS=${AUTO_INSTALL:-0}")
+  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT")
+  [[ -z "$AUTO_INSTALL" ]] || relay+=('SH_WORKER_TOKENS=1')
   RELAY_HASH="$({
     printf '%s\n' "${relay[@]}"
     json_value "$keys" PUBLIC_KEYS
@@ -1896,7 +1900,7 @@ write_store_bundles() {
   # SBX_AGENT_INSTALL=0 and never installs (design §8.2 step 4).
   for id in $STORE_HOSTS; do
     where="host-agent.env and host-agent.token as /etc/sbx/host-agent.env and /etc/sbx/host-agent.token"
-    [[ -z "$AUTO_INSTALL" ]] || where+=", worker-defaults.env and relay-ca.crt (if present) into /etc/sbx/host-agent/"
+    [[ -z "$AUTO_INSTALL" ]] || where+=", worker-defaults.env and relay-ca.crt (if present) into /etc/sbx/host-agent/; a host that keeps its old copy keeps SBX_AGENT_INSTALL=0 and never installs; merge the new line into its /etc/sbx/host-agent.env"
     log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id: $where; install host-agent.sh as the runbook's (docs/operate/sandbox-service/runbook.md) host agent section says, or restart the agent's timers if it runs already; delete the copy)"
   done
 }

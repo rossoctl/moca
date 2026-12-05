@@ -1378,9 +1378,8 @@ pass 'SBX_STORAGE_CLASS against combined'"'"'s existing moca-credentials PVC: re
 
 # 14a. Off is byte-identical: the generated kustomization.yaml, both ConfigMaps, the applied object
 # set and both hashes are today's, written out here as the golden copy (each recomputed from today's
-# definition: the control plane's from every settings line, the relay's from its three, each with the
-# keyset and the two route certificates). SH_WORKER_TOKENS=0 is written with auto-install off too, so
-# turning it on or off rolls both.
+# definition: the control plane's from every settings line, the relay's from its two, each with the
+# keyset and the two route certificates).
 reset_state
 run_setup true || fail 'first run (egress off) failed'
 HASH="$({
@@ -1389,15 +1388,14 @@ HASH="$({
     'SH_SANDBOX_EXEC_ENDPOINT=sbx-exec.apps.example.invalid:443' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' \
     'SH_SANDBOX_LIFETIME_SECONDS=604800' 'SH_SANDBOX_MAX_LIFETIME_SECONDS=2592000' 'SH_SANDBOX_TOKEN_TTL_SECONDS=900' 'SH_SANDBOX_RETENTION_SECONDS=1209600' \
     'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' 'SH_SANDBOX_MAX_INFLIGHT=2' \
-    'SH_SANDBOX_MODES_ALLOWED=per-exec,lease' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")" \
-    'SH_WORKER_TOKENS=0'
+    'SH_SANDBOX_MODES_ALLOWED=per-exec,lease' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
   raw_val sbx-exec-tls tls.crt
   jq -cS '.data // {}' "$MOCK_STATE/secret-moca-mu1.json"
 } | openssl dgst -sha256 -hex | awk '{print substr($NF, 1, 16)}')"
 RELAY_HASH="$({
-  printf '%s\n' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' 'SH_SANDBOX_MAX_INFLIGHT=2' 'SH_WORKER_TOKENS=0'
+  printf '%s\n' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' 'SH_SANDBOX_MAX_INFLIGHT=2'
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
   raw_val sbx-exec-tls tls.crt
@@ -1435,7 +1433,7 @@ GOLD
 diff <(expected_off_kustomization) "$K" >"$TMP/golden.diff" || { cat "$TMP/golden.diff" >&2; fail 'the generated kustomization.yaml with egress off is not today'"'"'s'; }
 jq -e '.data | keys == ["SH_ADMIN_SUBJECTS","SH_API_TOKEN_TTL_SECONDS","SH_GITHUB_CLIENT_ID","SH_SESSION_TOKEN_TTL_SECONDS"]' \
   "$MOCK_STATE/configmap-moca-settings.json" >/dev/null || fail 'moca-settings keys changed with egress off'
-jq -e '.data | keys == ["SH_ALLOWED_SUBJECTS","SH_SANDBOX_CACHE_DROP_CEILING_S","SH_SANDBOX_EXEC_CA","SH_SANDBOX_EXEC_ENDPOINT","SH_SANDBOX_IDLE_CEILING_S","SH_SANDBOX_LIFETIME_SECONDS","SH_SANDBOX_MAX_INFLIGHT","SH_SANDBOX_MAX_LIFETIME_SECONDS","SH_SANDBOX_MAX_PER_SUBJECT","SH_SANDBOX_MAX_TOTAL","SH_SANDBOX_MODES_ALLOWED","SH_SANDBOX_RETENTION_SECONDS","SH_SANDBOX_TEMPLATES","SH_SANDBOX_TOKEN_ISSUER","SH_SANDBOX_TOKEN_TTL_SECONDS","SH_WORKER_TOKENS"]' \
+jq -e '.data | keys == ["SH_ALLOWED_SUBJECTS","SH_SANDBOX_CACHE_DROP_CEILING_S","SH_SANDBOX_EXEC_CA","SH_SANDBOX_EXEC_ENDPOINT","SH_SANDBOX_IDLE_CEILING_S","SH_SANDBOX_LIFETIME_SECONDS","SH_SANDBOX_MAX_INFLIGHT","SH_SANDBOX_MAX_LIFETIME_SECONDS","SH_SANDBOX_MAX_PER_SUBJECT","SH_SANDBOX_MAX_TOTAL","SH_SANDBOX_MODES_ALLOWED","SH_SANDBOX_RETENTION_SECONDS","SH_SANDBOX_TEMPLATES","SH_SANDBOX_TOKEN_ISSUER","SH_SANDBOX_TOKEN_TTL_SECONDS"]' \
   "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'sbx-settings keys changed with egress off'
 [[ "$(applied_names)" == 'configmap moca-settings;configmap sbx-settings;secret moca-mu1;secret moca-redis;secret moca-relay;secret moca-relay-sandbox-tokens;secret moca-relay-tls;secret sbx-exec-tls;secret sbx-token-keys;' ]] ||
   fail "the applied object set changed with egress off: $(applied_names)"
@@ -1739,14 +1737,14 @@ refuse_each reset_state '' 'export SBX_TEMPLATE_AUTO_INSTALL=1 => SBX_TEMPLATE_A
 reset_state
 run_setup true || fail 'the auto-install baseline run failed'
 cp "$K" "$TMP/auto-install-unset.yaml"
-[[ "$(cm sbx-settings SH_WORKER_TOKENS)" == 0 ]] || fail "auto-install unset: SH_WORKER_TOKENS is '$(cm sbx-settings SH_WORKER_TOKENS)', not 0"
+! jq -e '.data | has("SH_WORKER_TOKENS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'auto-install unset wrote SH_WORKER_TOKENS'
 run_setup export SBX_TEMPLATE_AUTO_INSTALL=0 || fail "SBX_TEMPLATE_AUTO_INSTALL=0 failed: $(cat "$TMP/out")"
 cmp -s "$TMP/auto-install-unset.yaml" "$K" || fail 'SBX_TEMPLATE_AUTO_INSTALL=0 differs from unset'
 run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' SBX_TEMPLATE_AUTO_INSTALL=0 || fail "store on with SBX_TEMPLATE_AUTO_INSTALL=0 failed: $(cat "$TMP/out")"
-[[ "$(cm sbx-settings SH_WORKER_TOKENS)" == 0 ]] || fail 'auto-install off: SH_WORKER_TOKENS is not 0'
+! jq -e '.data | has("SH_WORKER_TOKENS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'auto-install off wrote SH_WORKER_TOKENS'
 render
 ai_cp0="$(pod_hash moca-control-plane)" ai_relay0="$(pod_hash sandbox-relay)"
-pass 'refuses SBX_TEMPLATE_AUTO_INSTALL=1 without the store or a template host, a bad value, a bad or unused SBX_WORKER_TOKEN_TTL_S, before anything is applied; 0 is unset, SH_WORKER_TOKENS=0'
+pass 'refuses SBX_TEMPLATE_AUTO_INSTALL=1 without the store or a template host, a bad value, a bad or unused SBX_WORKER_TOKEN_TTL_S, before anything is applied; 0 is unset, no SH_WORKER_TOKENS'
 
 AI=(export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' SBX_TEMPLATE_AUTO_INSTALL=1)
 run_setup "${AI[@]}" || fail "auto-install on failed: $(cat "$TMP/out")"
@@ -1780,7 +1778,7 @@ render
 pass 'auto-install on: SH_WORKER_TOKENS=1 for both, SBX_AGENT_INSTALL=1, a 0600 worker-defaults.env with exactly the seven keys a worker bundle has, the attach CA, and SBX_WORKER_TOKEN_TTL_S passed through'
 
 run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' || fail "auto-install back off failed: $(cat "$TMP/out")"
-[[ "$(cm sbx-settings SH_WORKER_TOKENS)" == 0 ]] || fail 'auto-install back off: SH_WORKER_TOKENS is not 0'
+! jq -e '.data | has("SH_WORKER_TOKENS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'turning auto-install off kept SH_WORKER_TOKENS'
 ! jq -e '.data | has("SH_WORKER_TOKEN_TTL_SECONDS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'turning auto-install off kept SH_WORKER_TOKEN_TTL_SECONDS'
 for id in kvm-a host-1; do
   HB="$GEN/host-agent/$id"
@@ -1789,7 +1787,7 @@ for id in kvm-a host-1; do
 done
 render
 [[ "$(pod_hash moca-control-plane)" == "$ai_cp0" && "$(pod_hash sandbox-relay)" == "$ai_relay0" ]] || fail 'turning auto-install off did not return both hashes to the off form'
-pass 'auto-install back off: SH_WORKER_TOKENS=0, SBX_AGENT_INSTALL=0, the stale worker defaults removed, both hashes as before'
+pass 'auto-install back off: no SH_WORKER_TOKENS, SBX_AGENT_INSTALL=0, the stale worker defaults removed, both hashes as before'
 
 # SBX_EGRESS_HOSTS with host= (template auto-install design §4.4, #1130): an empty worker list for a
 # template host, so egress works on a host with no curated worker; any other host still needs one.
