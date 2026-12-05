@@ -1008,13 +1008,24 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     const len = async () => (await d.provenance!.chain('template/t1')).length;
     await report(d, 'install_failed', { reason: 'curl: (22) 503' });
     const after = await len();
-    now += 300_000;
+    const failedAt = Math.floor(now / 1000);
+    const at = () => d.hosts!.get('host-1')!.refused![hash('1')]!.at;
+    // A repeat within the agent's retry interval (it reports every 15 s) keeps the failed
+    // attempt's time, so the mint's Retry-After counts down to the next attempt.
+    for (const step of [15_000, 15_000]) {
+      now += step;
+      expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
+        recorded: null,
+      });
+      expect(at()).toBe(failedAt);
+    }
+    // One INSTALL_RETRY_S after the failure is the next attempt's: its time moves, still no record.
+    now += 270_000;
     expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
       recorded: null,
     });
     expect(await len()).toBe(after);
-    // The repeat moves the refusal's time, so the mint's Retry-After counts from the last attempt.
-    expect(d.hosts!.get('host-1')!.refused![hash('1')]!.at).toBe(Math.floor(now / 1000));
+    expect(at()).toBe(Math.floor(now / 1000));
     // Another reason is a new failure: recorded.
     expect((await report(d, 'install_failed', { reason: 'install-host.sh: exit 1' })).body).toEqual(
       { recorded: 'install_failed' },
