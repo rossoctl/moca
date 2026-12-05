@@ -6294,6 +6294,29 @@ describe('system-wide first (self-serve templates §7)', () => {
     });
   });
 
+  it("after detached (preempted): a stale memory report's runningWorkers don't keep the personal build in run before the next inventory", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    const holds = { [hash('1')]: 't1', [hash('2')]: 't2' };
+    // The memory report lists t1's worker running: it stays so until the next inventory.
+    await inventory(d, 'host-1', holds, 1, [hash('1')], { runningWorkers: ['sbx_t1'] });
+    expect((await promote(d, 't2')).status).toBe(200);
+    expect((await activate(d, 't1')).status).toBe(200);
+    await report(d, { buildId: hash('1'), event: 'attached' });
+    attachedNow = ['sbx_t1'];
+    now += 1000;
+    await activate(d, 't2');
+    expect((await wanted(d)).preempt.map((e: Body) => e.worker)).toEqual(['sbx_t1']);
+    await report(d, { buildId: hash('1'), event: 'detached', reason: 'preempted' });
+    attachedNow = [];
+    const w = await wanted(d);
+    expect(w.run).toEqual([{ template: 't2', buildId: hash('2'), worker: 'sbx_t2' }]);
+    expect(w.preempt).toEqual([]);
+    expect(await buildOf(d, 't1')).toMatchObject({ readinessReason: 'preempted' });
+  });
+
   it("after preempt_refused: nothing moves, and the worker isn't asked for 60 s; another candidate is", async () => {
     const d = await setup();
     attachedNow = [];

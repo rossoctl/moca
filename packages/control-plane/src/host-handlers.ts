@@ -943,11 +943,18 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     if (preempted && target.worker) {
       deps.hosts!.markPreempted(target.worker, nowS);
       deps.hosts!.answered(target.worker);
+      // Stopped at once in placement too: a memory report older than the stop still lists the
+      // worker running, and runningOnHosts would add its build back to what runs, keeping it in
+      // `run` for the agent to start again before its next inventory. Its figures stay.
+      const w = target.worker;
+      if (st.memory?.running?.includes(w))
+        st.memory = { ...st.memory, running: st.memory.running.filter((x) => x !== w) };
     } else if ((event === 'detached' || event === 'removed') && target.worker) {
       deps.hosts!.forget(target.worker, event === 'removed');
     }
-    // The memory report's runningWorkers stay as the inventory said: they are what its MemAvailable
-    // reflects. A worker started since is pending on that side until the next inventory (place()).
+    // Otherwise the memory report's runningWorkers stay as the inventory said: they are what its
+    // MemAvailable reflects. A worker started since is pending on that side until the next
+    // inventory (place()).
     // A refusal the same as this host's last one for a build it is still asked to run (the agent
     // retries every 15 s: a worker not installed, a unit whose start keeps failing) is not appended
     // again: the template's stream is append-only provenance, and would grow by one record a poll.
