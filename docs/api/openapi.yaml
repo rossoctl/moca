@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.45.0
+  version: 1.46.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -739,7 +739,7 @@ components:
             shows SH_SANDBOX_LIFETIME_SECONDS
     SystemWideChange:
       type: object
-      description: A promotion or demotion (self-serve templates §6.1)
+      description: 1.46.0, a promotion or demotion (self-serve templates §6.1)
       required: [templateId, systemWide, subject, record]
       properties:
         templateId: { type: string }
@@ -769,11 +769,16 @@ components:
             next read), else as set
         systemWide:
           type: boolean
-          description: promoted to system-wide by an admin (self-serve templates §6.1)
+          description: |
+            1.46.0, promoted to system-wide by an admin (self-serve templates §6.1): its builds, later ones
+            included, are charged to nobody, and a new build of it is not gated by its owner's
+            memory allowance. Changed only by POST /v1/templates/{id}/promote and /demote
         kind:
           type: string
           enum: [built-in, system, personal]
-          description: '`built-in`: no owner; `system`: system-wide; else `personal`'
+          description: |
+            1.46.0. `built-in`: no owner (declared or imported by the deployment), whatever `systemWide`
+            says; `system`: owned and system-wide; `personal`: owned, charged to its owner
         attestation:
           type: string
           enum: [deployment, self]
@@ -1199,7 +1204,7 @@ components:
           minimum: 0
           description: >-
             1.45.0, the memory allowance, MiB (self-serve templates design §5.1): what the active
-            builds of the personal templates a subject owns may hold at once, each at its guest RAM
+            builds of the personal templates a subject owns (not system-wide ones, 1.46.0) may hold at once, each at its guest RAM
             plus 128 MiB, whoever uses them. A build is charged while anyone holds a live lease on
             it, or its worker runs or is busy on a host. 0: the subject may not create templates
             or add builds to the ones it owns (`403 templates_not_enabled`). Optional: an override
@@ -3178,7 +3183,8 @@ paths:
         '409':
           description: |
             `self_attested`: `visibility: deployment` for a template with a self-attested build,
-            registered or on its way there, until an admin trusts its gate record
+            registered or on its way there, until an admin trusts its gate record; or (1.46.0)
+            `system_wide`: `visibility: private` for a system-wide template ("demote it first")
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3749,7 +3755,7 @@ paths:
       operationId: listTemplateOwners
       summary: List template owners and the memory allowance each needs (an admin)
       description: |
-        Self-serve templates §8.2, §13. One entry per owner, sorted by subject: their templates that
+        1.46.0, self-serve templates §8.2, §13. One entry per owner, sorted by subject: their templates that
         have a registered default build (id, `kind` `personal` or `system`, build id, `costMib`),
         `neededMib` (the sum of `costMib` over the personal ones) and `allowance` (the owner's
         memory allowance now, or null where no rule applies). Declared templates are not listed.
@@ -3806,8 +3812,16 @@ paths:
       operationId: promoteTemplate
       summary: Promote a template to system-wide (an admin)
       description: |
-        Self-serve templates §6.1. Admins only, idempotent: an unchanged state answers `record: null`.
-        Otherwise a `promote` record `{from, to}` names the admin on the template's stream.
+        1.46.0, self-serve templates §6.1. Admins only, idempotent: an unchanged state answers `record: null`.
+        Otherwise a `promote` record `{from, to}` names the admin on the template's stream, and an
+        audit line `template_promoted` is written. Only a shareable template is promoted: its
+        effective visibility is `deployment` and no build that is registered or on its way there
+        is self-attested now. A promotion covers every build of the template, later ones too: they
+        are charged to nobody (they leave the owner's `usedMib` at once, a build mid-lease
+        included), an activation of one checks no quota, and a new build of it is not refused
+        `templates_not_enabled` on either create route. Its builds still start on demand, by
+        lease, and stop when unleased. The owner keeps every owner action; while promoted, a
+        change to `private` visibility is refused `409 system_wide`.
       security: [{ sessionToken: [] }]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
@@ -3843,8 +3857,11 @@ paths:
       operationId: demoteTemplate
       summary: Demote a system-wide template (an admin)
       description: |
-        Self-serve templates §6.1. Admins only, idempotent: an unchanged state answers `record: null`.
-        Otherwise a `promote` record `{from, to}` names the admin on the template's stream.
+        1.46.0, self-serve templates §6.1. Admins only, idempotent: an unchanged state answers `record: null`.
+        Otherwise a `promote` record `{from, to}` names the admin on the template's stream, and an
+        audit line `template_demoted` is written. Never refused for the owner's allowance: a demotion
+        that puts the owner over it is allowed, running leases stay, and the owner's builds are
+        charged to them again, so a new activation over the allowance is refused.
       security: [{ sessionToken: [] }]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }

@@ -20,6 +20,43 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.46.0
+
+Admins promote a template to system-wide, and list who owns templates
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §6, §8.2).
+A system-wide template is charged to nobody. Nothing changes for a deployment where no admin
+promotes a template. Additive:
+
+- New routes `POST /v1/templates/{id}/promote` (`promoteTemplate`) and
+  `POST /v1/templates/{id}/demote` (`demoteTemplate`), no body, the `admin` role only (else
+  `403 forbidden`, "changing a template's system-wide state requires the admin role"). Both
+  answer `200 {templateId, systemWide, subject, record}` (the new `SystemWideChange` schema) and
+  are idempotent: an unchanged state answers `record: null`. A change writes a `promote` record,
+  `{from, to}`, by the admin, on the template's stream (a new provenance record kind, which
+  `verify-provenance.py` accepts), and a `template_promoted` or `template_demoted` audit line. A
+  promotion is refused `409 not_shareable` unless the template's effective visibility is
+  `deployment` and no build of it that is registered or on its way there is self-attested now. A
+  built-in template (no owner) is `400 invalid_request`. A demotion is never refused for the
+  owner's allowance: running leases stay, and the owner's next activation over it is refused.
+- `Template` gains `systemWide` (a boolean) and `kind`: `built-in` (no owner), `system` (owned and
+  system-wide) or `personal`.
+- A system-wide template's builds, later ones included, are charged to nobody: they leave the
+  owner's `usedMib` (and `GET /v1/quota`'s `charged`) at once, an activation of one checks no
+  quota (neither a memory allowance nor `active`), and a new build of it is never refused
+  `403 templates_not_enabled`, on `POST /v1/templates` with its id or on
+  `POST /v1/templates/{id}/builds`. It still starts on demand, by lease, and stops as any store
+  template does.
+- `PATCH /v1/templates/{id}` refuses `visibility: private` for a system-wide template with
+  `409 system_wide` ("demote it first").
+- New route `GET /v1/template-owners` (`listTemplateOwners`, the `admin` role only):
+  `200 {owners: [{owner, templates: [{id, kind, buildId, costMib}], neededMib, allowance}]}`, one
+  entry per owner sorted by subject, listing their templates that have a registered default build
+  (`kind` `personal` or `system`). `neededMib` is the sum of `costMib` over the personal ones, and
+  `allowance` is the owner's memory allowance now (`{limitMib, source}`), or `null` where no
+  allowance rule applies. Declared templates are not listed. It sits outside `/v1/templates/`, so
+  no template id is reserved.
+- The `Error` code enum gains `not_shareable` (409) and `system_wide` (409).
+
 ## 1.45.0
 
 A per-user memory allowance for personal templates
