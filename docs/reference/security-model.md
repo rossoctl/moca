@@ -118,7 +118,8 @@ callers cannot reach workload sandboxes.
 
 ### Worker tokens
 
-With `SH_WORKER_TOKENS=1` on the control plane and the relay (off by default; nothing sets it yet),
+With `SH_WORKER_TOKENS=1` on the control plane and the relay (off by default; `deploy/sbx/setup.sh`
+sets it with `SBX_TEMPLATE_AUTO_INSTALL=1`),
 a store-built worker can attach with a worker token instead of a static relay token
 ([self-serve templates design §3](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
 It is a `moca-worker+jwt` signed with the sandbox signing key and verified by the relay with
@@ -150,6 +151,16 @@ set a mode, and they can't attach a worker.
   or `SH_RELAY_TOKEN_<id>`) is an operator's and is admitted only by that token: an unreadable
   token file counts as one, so the attach fails closed and the worker token is never tried. A
   refusal logs a fixed reason, never the token.
+- **The agent installs as root, from its own values.** With template auto-install on, the host
+  agent (root, as it already is for builds and uninstalls) obtains the token and runs
+  `install-host.sh --agent`, which runs only what an operator's install would run. Every value comes
+  from the host itself: the snapshot from the host's own template record of that build and worker,
+  never a path the control plane sends; the worker settings from the host bundle
+  (`/etc/sbx/host-agent/worker-defaults.env`, `relay-ca.crt`) the operator copied. The only thing
+  taken from the control plane's answer is the token, checked for a three-part JWS shape and
+  written 0600 to `/etc/sbx/workers/<worker>.token`, never to argv or a log. The agent never
+  installs over or re-tokens an operator's worker
+  ([self-serve templates design §9](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
 
 ## Model credentials
 

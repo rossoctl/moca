@@ -166,8 +166,9 @@
 #                           host-agent bundle gets SBX_AGENT_INSTALL=1 and the workers' settings
 #                           (worker-defaults.env, relay-ca.crt), so the host agent installs the
 #                           template workers itself. Opt-in: turning it on also turns template
-#                           creation off for every user without a memory allowance. Unset or 0:
-#                           SH_WORKER_TOKENS=0 and SBX_AGENT_INSTALL=0 (operators install workers)
+#                           creation off for every user without a memory allowance. Unset or 0: no
+#                           SH_WORKER_TOKENS key (off; nothing restarts), and SBX_AGENT_INSTALL=0 in
+#                           the bundles (operators install workers)
 #   SBX_WORKER_TOKEN_TTL_S  optional, with SBX_TEMPLATE_AUTO_INSTALL=1: a worker token's lifetime in
 #                           seconds, 3600-2592000 (SH_WORKER_TOKEN_TTL_SECONDS). Unset: the control
 #                           plane's default, 604800 (7 days)
