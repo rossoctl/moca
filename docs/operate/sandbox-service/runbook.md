@@ -497,7 +497,7 @@ then `mocactl sbx templates owners --enable` writes, for each owner who needs me
 override, and whose allowance now falls short, an override at that allowance (the default's other
 counters), as a compare-and-set on "no override"; an owner the default already covers is left alone.
 It prints `old -> new` per owner, leaves an owner another admin wrote meanwhile as they wrote it,
-and exits 1 if any was not written. Details:
+and exits 1 if any was not written (a failed write is reported, and the other owners go on). Details:
 [System-wide templates](offer-templates.md#system-wide-templates).
 
 ## 6. Rotating the signing key

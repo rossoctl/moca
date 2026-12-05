@@ -56,8 +56,10 @@ declared or imported it), `system` (owned, and promoted to system-wide by an adm
 `GET /v1/template-owners` answers
 `{owners: [{owner, templates: [{id, kind, buildId, costMib}], neededMib, allowance}]}`, one entry per
 owner, sorted by subject. It lists only templates with a registered default build (one with none
-has nothing to activate), and no declared template. `neededMib` sums `costMib` over the `personal`
-ones; `allowance` is `{limitMib, source}`, or `null` where no allowance rule applies. It sits outside
+has nothing to activate), and no declared template. `neededMib` is what an allowance must cover so
+that writing it never leaves the owner over it: the `costMib` of the union of each `personal`
+template's registered default build and every build of the owner's personal templates charged now
+(leased, running or busy, a superseded one included), each worker counted once; `allowance` is `{limitMib, source}`, or `null` where no allowance rule applies. It sits outside
 `/v1/templates/`, so `owners` stays a valid template id.
 
 ## Create and builds
@@ -86,7 +88,7 @@ ones; `allowance` is `{limitMib, source}`, or `null` where no allowance rule app
 - **Not enabled.** When the template's owner (you, for a new id) has a memory allowance of 0, the
   create is refused `403 templates_not_enabled` before any other check. It judges the owner, so an
   admin adding a build to your template is refused when your allowance is 0
-  ([Quotas](#quotas)).
+  ([Quotas](#quotas)). A new build of a system-wide template is never refused so.
 - **A full queue.** On `429 quota_exceeded` with `quota: buildsQueued`, wait for a build to finish
   and send the same create again; `mocactl sbx templates create` does that by itself, up to its
   `--timeout`.
@@ -196,7 +198,7 @@ operators find them in [the runbook](../../operate/sandbox-service/runbook.md#th
 | 400  | `unknown_template`      | a sandbox or session names an unknown id, tag or build, one you cannot see, or a build that is not registered (a rejected one included)                                                                                                                                                              | check `mocactl sbx templates ls`                                                                   |
 | 403  | `not_enrolled`          | the caller is not enrolled for sandboxes                                                                                                                                                                                                                                                             | ask your operator to enroll you                                                                    |
 | 403  | `forbidden`             | not the template's owner or an admin, or an admin-only route (a promote, a demote, `GET /v1/template-owners`); a `deactivate` with `all: true` from neither; a widening policy write by an admin not named in the settings                                                                           |                                                                                                    |
-| 403  | `templates_not_enabled` | a create or a new build of a template whose owner has a memory allowance of 0: "making templates isn't enabled for you on this deployment; ask an admin"                                                                                                                                             | ask an admin for a memory allowance                                                                |
+| 403  | `templates_not_enabled` | a create or a new build of a template whose owner has a memory allowance of 0 (never a new build of a system-wide template): "making templates isn't enabled for you on this deployment; ask an admin"                                                                                               | ask an admin for a memory allowance                                                                |
 | 403  | `mode_not_allowed`      | a sandbox create or mode change asks for a lease mode the deployment does not allow                                                                                                                                                                                                                  | use `per-exec`                                                                                     |
 | 404  | `template_not_found`    | an unknown template or build, or another subject's `private` template                                                                                                                                                                                                                                | check the id                                                                                       |
 | 409  | `template_exists`       | the id is another subject's                                                                                                                                                                                                                                                                          | pick another id                                                                                    |
