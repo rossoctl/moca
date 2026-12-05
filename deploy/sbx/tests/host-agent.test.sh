@@ -1257,9 +1257,11 @@ mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 TF="$TMP/workers/$WA.token"
 INSTALL_ARGV="install-host --agent $TMP/host-agent --token-file $TF --snapshot tpl-a-0123456789ab --no-wait"
 
-# 31. installs a run worker it doesn't have, counted as a start
+# 31. installs a run worker it doesn't have, counted as a start (the clock pinned, ahead of the real
+#     one: the times file's issuedAt is the agent's, its expiresAt the control plane's, and the next
+#     run, on the real clock, is well before half life)
 ai_setup false
-ai || fail 'the install run failed'
+MOCK_NOW=3000000000 ai || fail 'the install run failed'
 [[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" ]] || fail "the token request: $(cat "$TMP/state/token-requests" 2>/dev/null)"
 grep -q "curl .*-X POST .*https://cp.example.invalid/v1/hosts/host-1/workers/$WA/token" "$MOCK_LOG" || fail 'the token route was not called'
 [[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress" ]] || fail "install-host.sh's argv: $(grep '^install-host ' "$MOCK_LOG")"
@@ -1267,7 +1269,7 @@ grep -q "curl .*-X POST .*https://cp.example.invalid/v1/hosts/host-1/workers/$WA
 [[ "$(cat "$TMP/state/installed-token-$WA")" =~ ^[^.]+[.][^.]+[.]sig-$WA-[0-9]+$ ]] || fail 'install-host.sh did not find the token in the token file'
 [[ "$(mode_of "$TF.times")" == 600 ]] || fail 'the token times file is not 0600'
 read -r t_iss t_exp <"$TF.times"
-[[ "$t_iss" =~ ^[0-9]+$ && "$t_exp" == $((t_iss + 1000)) ]] || fail "the token times: $(cat "$TF.times")"
+[[ "$t_iss" == 3000000000 && "$t_exp" == 3000001000 ]] || fail "the token times: $(cat "$TF.times")"
 [[ "$(reports)" == 'installed attached' ]] || fail "the reports: $(reports)"
 grep -q "\"agent\":\"installed\",\"worker\":\"$WA\"" "$TMP/out" || fail 'the install is not said'
 grep -q '"started":1,.*"errors":0,"installed":1' "$TMP/out" || fail 'the install is not counted as a start and an install'
