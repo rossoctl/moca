@@ -522,9 +522,12 @@ build_one() { # build_one JOB_JSON
 }
 
 # A refusal's CODE is one a control plane can branch on: not_installed, memfile_mismatch or
-# start_failed here (an older control plane ignores it).
+# start_failed here (an older control plane ignores it). REASON is sent redacted (redact), whatever
+# the event: the control plane keeps it, readable by clients and append-only in provenance.
 worker_report() { # worker_report BUILD_ID EVENT [REASON] [CODE]
-  jq -cn --arg b "$1" --arg e "$2" --arg r "${3:-}" --arg c "${4:-}" \
+  local r=''
+  [[ -z "${3:-}" ]] || r="$(printf '%s' "$3" | redact)"
+  jq -cn --arg b "$1" --arg e "$2" --arg r "$r" --arg c "${4:-}" \
     '{buildId: $b, event: $e} + (if $r == "" then {} else {reason: $r} end) + (if $c == "" then {} else {code: $c} end)' \
     >"$WORK/worker.json"
   api POST "/v1/hosts/$SBX_HOST_ID/workers/report" "$WORK/worker.json" >/dev/null || error "worker report for $1 failed"

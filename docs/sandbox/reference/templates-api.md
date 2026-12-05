@@ -120,8 +120,8 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
   `install_failed` from its host's last report (`install_failed` only where the host agent
   installs workers itself, with template auto-install). A use of that build is refused at once
   (below).
-  `mocactl sbx templates activate --wait` stops on `not_installed` and `start_failed` (exit 1)
-  and keeps waiting on `install_failed`, which the host retries.
+  `mocactl sbx templates activate --wait` stops on `not_installed`, `start_failed` and
+  `memfile_mismatch` (exit 1) and keeps waiting on `install_failed`, which the host retries.
 - **`stopNow: true`** skips the host's idle grace once no lease is left.
 
 ## Use: sandboxes and sessions
