@@ -1200,9 +1200,11 @@ async function admitBuild(
   // The create gate (§5.1), before any other check: an owner whose memory allowance is 0 may not
   // make templates, a new build of an existing one included. It judges the template's owner, so
   // an admin adding a build to another subject's template is gated by that owner's allowance. A
-  // template with no owner (declared or imported) is never gated.
+  // template with no owner (declared or imported) is never gated for an admin. A caller who is
+  // neither the owner nor an admin is judged himself, so the gate is never an existence oracle for
+  // a private template: the checks below answer for one he may not see.
   const current = existing ? await cat.get(id) : null;
-  const owner = current ? current.owner : p.sub;
+  const owner = current && (current.owner === p.sub || isAdmin(p)) ? current.owner : p.sub;
   if (owner !== null && memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib === 0) {
     // No stream is written for a refused create: one audit line, as a policy refusal on a new id.
     if (TEMPLATE_ID_RE.test(id))

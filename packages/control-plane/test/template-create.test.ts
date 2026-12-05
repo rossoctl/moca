@@ -949,6 +949,24 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     expect((await newBuild(d, admin)).status).toBe(202);
   });
 
+  it('is no existence oracle: a non-owner posting a build to a private template is judged himself', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d, body({ visibility: 'private' }))).status).toBe(202);
+    expect((await d.templates!.get(ID))!.visibility).toBe('private');
+    // alice at 0; bob, enabled, posts a build to her private template: not found, never the gate.
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    await expect(newBuild(d, bob)).rejects.toMatchObject({ code: 'template_not_found' });
+    expect(audited(d)).toEqual([]);
+    // bob disabled: refused by the gate, about himself.
+    await setQuota(d, bob.sub, { memoryMib: 0 });
+    await expect(newBuild(d, bob)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: NOT_ENABLED,
+    });
+    expect(audited(d).at(-1)).toMatchObject({ subject: bob.sub });
+  });
+
   it('never gates a declared template (no owner): an admin at 0 adds a build to one', async () => {
     const py = { id: 'py', worker: 'sbx_py', description: 'py', tools: [] };
     const { d, ready } = gated({ memoryMib: 0 }, true, {}, [py]);
