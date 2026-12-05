@@ -43,6 +43,7 @@ export const CP_ERROR_CODES = [
   'template_retired',
   'build_in_use',
   'worker_tokens_off',
+  'templates_not_enabled',
   'unknown_build',
   'quota_changed',
   'policy_changed',
@@ -142,6 +143,9 @@ const STATUS: Record<CpErrorCode, number> = {
   build_in_use: 409,
   // 403: a worker token asked for while SH_WORKER_TOKENS is off (self-serve templates §3.2).
   worker_tokens_off: 403,
+  // 403: the template's owner has a memory allowance of 0 (memoryMib, self-serve templates §5.1):
+  // making templates isn't enabled for them. Judged before any other create check.
+  templates_not_enabled: 403,
   // 404: a worker token asked for a worker no registered, host-managed build has (§3.2).
   unknown_build: 404,
   // 409: a quota write's `expect` is not the target's quota now (§5.2): another admin changed it

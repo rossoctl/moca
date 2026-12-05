@@ -137,6 +137,7 @@ components:
             - template_retired
             - build_in_use
             - worker_tokens_off
+            - templates_not_enabled
             - unknown_build
             - quota_changed
             - policy_changed

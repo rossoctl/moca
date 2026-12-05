@@ -843,3 +843,104 @@ it("gives each build a distinct handle from a production id's random hex", async
   expect(a).not.toBe(b);
   expect(a).toMatch(/\/b-[0-9a-f]{26}$/);
 });
+
+describe('the create gate: templates_not_enabled (§5.1)', () => {
+  const NOT_ENABLED = "making templates isn't enabled for you on this deployment; ask an admin";
+  const Q = { templates: 100, buildsQueued: 10, active: 8 };
+  const gated = (quota: Partial<Policy['quota']>, workerTokens = false, over = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-gate-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    const d = makeDeps({
+      newId: () => `${(++seq).toString(16).padStart(26, '0')}000000`,
+      templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
+      provenance,
+      policy: new FilePolicyStore({ dir, provenance }),
+      config: { routeProfile: 'sandbox', workerTokens },
+    });
+    const policy: Policy = {
+      ...benchmarkPolicy,
+      quota: { ...benchmarkPolicy.quota, ...quota },
+      ...(Object.keys(over).length ? { quotaBySubject: over } : {}),
+    };
+    return { d, ready: d.policy!.set(policy, admin.sub) };
+  };
+  const setQuota = (d: TestDeps, subject: string, q: Partial<Policy['quota']>) =>
+    HANDLERS.putQuota!(ctx({ principal: admin, params: { subject }, body: q }), d);
+  const newBuild = (d: TestDeps, principal = alice, over: Record<string, unknown> = {}) => {
+    const { id: _i, ...b } = body({ spec: { ...spec, description: 'next' }, ...over });
+    return HANDLERS.createTemplateBuild!(ctx({ principal, params: { id: ID }, body: b }), d);
+  };
+  const audited = (d: TestDeps) =>
+    (d.streams.get('sh:cp:audit') ?? []).filter((r) => r.decision === 'template_create_refused');
+
+  it('refuses a create with memoryMib 0, before any other check', async () => {
+    const { d, ready } = gated({ memoryMib: 0 });
+    await ready;
+    // An otherwise invalid body (a bad image) still answers templates_not_enabled.
+    await expect(create(d, body({ image: 'not an image' }))).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: NOT_ENABLED,
+    });
+    await expect(create(d)).rejects.toMatchObject({ code: 'templates_not_enabled' });
+    // No stream is written for a refused create; one audit line names it.
+    expect(await d.provenance!.chain(`template/${ID}`)).toEqual([]);
+    expect(audited(d).at(-1)).toMatchObject({
+      subject: alice.sub,
+      templateId: ID,
+      reason: 'templates_not_enabled',
+    });
+  });
+
+  it('refuses a new build of an existing template at 0', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 });
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    const n = (await d.provenance!.chain(`template/${ID}`)).length;
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    await expect(newBuild(d)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: NOT_ENABLED,
+    });
+    // The create route on her own existing id too.
+    await expect(create(d, body({ spec: { ...spec, description: 'c' } }))).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+    });
+    expect((await d.provenance!.chain(`template/${ID}`)).length).toBe(n);
+  });
+
+  it('with auto-install on and no memoryMib anywhere, refuses; with it off, admits as today', async () => {
+    // The default policy (§10): no memoryMib in the default or any override.
+    expect(DEFAULT_POLICY.quota.memoryMib).toBeUndefined();
+    const on = gated({}, true, { [alice.sub]: Q });
+    await on.ready;
+    await expect(create(on.d)).rejects.toMatchObject({ code: 'templates_not_enabled' });
+    const off = gated({}, false, { [alice.sub]: Q });
+    await off.ready;
+    expect((await create(off.d)).status).toBe(202);
+  });
+
+  it('admits with memoryMib > 0', async () => {
+    const { d, ready } = gated({ memoryMib: 0 }, true, { [alice.sub]: { ...Q, memoryMib: 4096 } });
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    expect((await newBuild(d)).status).toBe(202);
+    // bob, at the default's 0, is still refused.
+    await expect(create(d, body({ id: 'bobs-own' }), bob)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+    });
+  });
+
+  it('judges the owner, not an admin adding a build', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    // alice at 0: an admin (with an allowance) adding a build to her template is refused.
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    await setQuota(d, admin.sub, { memoryMib: 8192 });
+    await expect(newBuild(d, admin)).rejects.toMatchObject({ code: 'templates_not_enabled' });
+    // alice at 4096 and the admin at 0: admitted.
+    await setQuota(d, alice.sub, { memoryMib: 4096 });
+    await setQuota(d, admin.sub, { memoryMib: 0 });
+    expect((await newBuild(d, admin)).status).toBe(202);
+  });
+});

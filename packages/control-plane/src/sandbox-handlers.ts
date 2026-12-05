@@ -47,6 +47,7 @@ import { SubjectQueue } from './subject-document.js';
 import {
   checkCreate,
   DEFAULT_GATE_RECORD_SCHEMA,
+  memoryFor,
   normalizeSpec,
   ownedSource,
   policyDigest,
@@ -1190,11 +1191,31 @@ async function admitBuild(
 ) {
   const { cat, policy, prov } = writable(deps);
   const { policy: pol, record: policyRecord } = await policy.current();
+  // The create gate (§5.1), before any other check: an owner whose memory allowance is 0 may not
+  // make templates, a new build of an existing one included. It judges the template's owner, so
+  // an admin adding a build to another subject's template is gated by that owner's allowance. A
+  // template with no owner (declared or imported) is never gated.
+  const current = existing ? await cat.get(id) : null;
+  const owner = current ? current.owner : p.sub;
+  if (owner !== null && memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib === 0) {
+    // No stream is written for a refused create: one audit line, as a policy refusal on a new id.
+    if (TEMPLATE_ID_RE.test(id))
+      await auditBestEffort(deps, 'template_create_refused', id, {
+        subject: p.sub,
+        templateId: id,
+        decision: 'template_create_refused',
+        reason: 'templates_not_enabled',
+      });
+    throw new CpError(
+      'templates_not_enabled',
+      "making templates isn't enabled for you on this deployment; ask an admin",
+    );
+  }
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
   // self-attested record is refused there (X1.trusted).
-  const prior = existing && isAdmin(p) ? await cat.get(id) : null;
+  const prior = existing && isAdmin(p) ? current : null;
   const attester = prior && prior.owner !== p.sub ? prior.owner : p.sub;
   // Who already self-attested this record (keyed by subject and sha256), from the catalog: a build
   // self-attested at create (selfAttested) names its record's sha256, and its template the owner it
