@@ -323,22 +323,36 @@ describe('planPreemption', () => {
     expect([p.waiting.size, p.preempt.size]).toEqual([0, 0]);
   });
 
-  it('an ask counts only while fresh, and a plan that no longer lists it drops it', () => {
+  it('a re-ask keeps the first ask time; an unanswered ask ages out and backs its worker off', () => {
     expect(PREEMPT_ASK_TTL_S).toBe(60);
     const reg = new HostRegistry();
     reg.ask('w_a', { for: hash('s'), host: 'h1', at: 100 });
+    // The next poll's re-ask, for the same build: the ask still dates from 100.
+    reg.ask('w_a', { for: hash('s'), host: 'h1', at: 150 });
+    expect(reg.askedFor('w_a', 100 + PREEMPT_ASK_TTL_S)).toBe(hash('s'));
+    expect(reg.preemptInputs(100 + PREEMPT_ASK_TTL_S).busyUntil.has('w_a')).toBe(false);
+    // Never answered (an older agent ignores `preempt`): past the TTL it stops counting, and the
+    // worker is backed off as a busy one is.
+    const late = 101 + PREEMPT_ASK_TTL_S;
+    expect(reg.askedFor('w_a', late)).toBeUndefined();
+    expect(reg.preemptInputs(late).busyUntil.get('w_a')).toBe(late + PREEMPT_BUSY_S);
+    // A slow stop still names the build it made room for.
+    expect(reg.madeRoomFor('w_a')).toBe(hash('s'));
+    // Asked again after the back-off: a new ask, aged from then.
+    reg.ask('w_a', { for: hash('s'), host: 'h1', at: 300 });
+    expect(reg.askedFor('w_a', 300 + PREEMPT_ASK_TTL_S)).toBe(hash('s'));
+    // An ask for another build starts its own time.
+    reg.ask('w_a', { for: hash('t'), host: 'h1', at: 350 });
+    expect(reg.askedFor('w_a', 350 + PREEMPT_ASK_TTL_S)).toBe(hash('t'));
+  });
+
+  it('a plan that no longer lists an ask drops it, per host', () => {
+    const reg = new HostRegistry();
     reg.ask('w_b', { for: hash('s'), host: 'h1', at: 100 });
     reg.ask('w_c', { for: hash('s'), host: 'h2', at: 100 });
-    expect(reg.askedFor('w_a', 100 + PREEMPT_ASK_TTL_S)).toBe(hash('s'));
-    // Never answered nor re-asked (an older agent, a lost report): past the TTL it stops counting.
-    expect(reg.askedFor('w_a', 101 + PREEMPT_ASK_TTL_S)).toBeUndefined();
-    expect(reg.askedFor('w_a', 100)).toBeUndefined(); // dropped, not only hidden
-    // Re-asked each poll: stays fresh.
-    reg.ask('w_b', { for: hash('s'), host: 'h1', at: 100 + PREEMPT_ASK_TTL_S });
-    expect(reg.askedFor('w_b', 101 + PREEMPT_ASK_TTL_S)).toBe(hash('s'));
-    // A plan for h1 that lists none: h1's asks go, h2's stay.
     reg.dropAsksNotIn('h1', new Set());
-    expect(reg.askedFor('w_b', 101 + PREEMPT_ASK_TTL_S)).toBeUndefined();
+    expect(reg.askedFor('w_b', 100)).toBeUndefined();
+    expect(reg.madeRoomFor('w_b')).toBeUndefined();
     expect(reg.askedFor('w_c', 100)).toBe(hash('s'));
   });
 

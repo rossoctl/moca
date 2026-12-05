@@ -249,13 +249,17 @@ export class HostRegistry {
   private readonly startedAt = new Map<string, number>();
   private readonly preemptedAt = new Map<string, number>();
   private readonly busyUntil = new Map<string, number>();
-  private readonly asked = new Map<string, { for: string; host: string; at: number }>();
+  private readonly asked = new Map<
+    string,
+    { for: string; host: string; at: number; expired?: boolean }
+  >();
   /**
    * What planPreemption reads now; the marks past their window are dropped. A preemption mark is
    * kept, past its window, until its worker attaches again: until then its build reads
    * `preempted` (readinessReasonOf, self-serve templates §7.3).
    */
   preemptInputs(nowS: number): PreemptInputs {
+    this.expireAsks(nowS);
     for (const [w, t] of this.preemptedAt)
       if (nowS - t >= PREEMPT_FLAP_S && (this.startedAt.get(w) ?? -Infinity) > t)
         this.preemptedAt.delete(w);
@@ -277,28 +281,54 @@ export class HostRegistry {
   markBusy(worker: string, nowS: number): void {
     this.busyUntil.set(worker, nowS + PREEMPT_BUSY_S);
   }
+  /**
+   * Asks `worker` to make room. An ask ages from its FIRST ask: the wanted answer re-asks each
+   * poll, and a re-ask for the same build keeps the original `at`, so an ask an agent never
+   * answers (an older agent ignores `preempt`) ages out (expireAsks).
+   */
   ask(worker: string, a: { for: string; host: string; at: number }): void {
-    this.asked.set(worker, a);
+    const cur = this.asked.get(worker);
+    if (cur && !cur.expired && cur.for === a.for) {
+      cur.host = a.host;
+      return;
+    }
+    this.asked.set(worker, { ...a });
   }
   /**
-   * The system-wide build `worker` is asked to make room for: only while the ask is fresh (made
-   * within PREEMPT_ASK_TTL_S of `nowS`). A stale one is dropped.
+   * An ask older than PREEMPT_ASK_TTL_S with no answer: a current agent answers within its run
+   * (`detached`, or `preempt_refused` for a busy, unreachable or silent worker; §7.3), so this one
+   * never will. It stops counting, and the worker is backed off as a busy one is (markBusy), so
+   * planPreemption tries other candidates rather than asking it again at once. The ask is kept
+   * (expired) only so that a slow `detached` still names the build it made room for.
+   */
+  private expireAsks(nowS: number): void {
+    for (const [w, a] of this.asked) {
+      if (a.expired || nowS - a.at <= PREEMPT_ASK_TTL_S) continue;
+      a.expired = true;
+      this.markBusy(w, nowS);
+    }
+  }
+  /**
+   * The system-wide build `worker` is asked to make room for, while its ask counts: not answered
+   * and at most PREEMPT_ASK_TTL_S old (from its first ask).
    */
   askedFor(worker: string, nowS: number): string | undefined {
+    this.expireAsks(nowS);
     const a = this.asked.get(worker);
-    if (!a) return undefined;
-    if (nowS - a.at > PREEMPT_ASK_TTL_S) {
-      this.asked.delete(worker);
-      return undefined;
-    }
-    return a.for;
+    return a && !a.expired ? a.for : undefined;
+  }
+  /** The build `worker`'s last ask was for, expired or not: what its `detached` record names. */
+  madeRoomFor(worker: string): string | undefined {
+    return this.asked.get(worker)?.for;
   }
   /**
-   * `host`'s asks the current plan no longer lists (the system-wide build cancelled, placed
-   * elsewhere, or its lease gone) are dropped: `keep` is the plan's workers for that host.
+   * `host`'s live asks the current plan no longer lists (the system-wide build cancelled, placed
+   * elsewhere, or its lease gone) are dropped: `keep` is the plan's workers for that host. An
+   * expired ask is kept for its `detached` record (it counts for nothing).
    */
   dropAsksNotIn(host: string, keep: ReadonlySet<string>): void {
-    for (const [w, a] of this.asked) if (a.host === host && !keep.has(w)) this.asked.delete(w);
+    for (const [w, a] of this.asked)
+      if (a.host === host && !a.expired && !keep.has(w)) this.asked.delete(w);
   }
   /** The ask is answered (stopped, or refused busy): no longer pending. */
   answered(worker: string): void {
@@ -878,7 +908,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // the build it made room for (the pending ask; none after a control-plane restart).
     const preempted = event === 'detached' && b.reason === 'preempted';
     const madeRoomFor =
-      preempted && target.worker ? deps.hosts!.askedFor(target.worker, nowS) : undefined;
+      preempted && target.worker ? deps.hosts!.madeRoomFor(target.worker) : undefined;
     // A code is kept for a refusal only, and only one this control plane knows (§4.3); an
     // unknown one is dropped, so a newer agent's report still lands.
     // An install_failed is stored as a refusal with its own code (§4.3).

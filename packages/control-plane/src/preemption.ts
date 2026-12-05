@@ -43,9 +43,10 @@ export const PREEMPT_FLAP_S = 600;
 /** A worker that answered busy (`preempt_refused`) is not asked again for this long. */
 export const PREEMPT_BUSY_S = 60;
 /**
- * A pending ask counts for this long after it was last made (about four wanted polls): the wanted
- * answer re-asks every poll while the plan lists the worker, so a live ask stays fresh, and one an
- * older agent never answers (or whose report was lost) stops counting (§7.2).
+ * A pending ask counts for this long from its FIRST ask (about four wanted polls; re-asks keep the
+ * first time). A current agent answers within its run (§7.3), so an ask still unanswered past this
+ * (an older agent that ignores `preempt`, a lost report) stops counting, and its worker is backed
+ * off for PREEMPT_BUSY_S (§7.2).
  */
 export const PREEMPT_ASK_TTL_S = 60;
 /** The most subsets of one holder's candidates tried for one build before the greedy fallback. */

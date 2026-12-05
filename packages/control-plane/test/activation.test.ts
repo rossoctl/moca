@@ -24,7 +24,7 @@ import {
   parseHostMemory,
   parseHostStart,
 } from '../src/host-handlers.js';
-import { PREEMPT_ASK_TTL_S } from '../src/preemption.js';
+import { PREEMPT_ASK_TTL_S, PREEMPT_BUSY_S } from '../src/preemption.js';
 import { ProvenanceStore, recordDigest as recordDigestOf, sha256Hex } from '../src/provenance.js';
 import type { SandboxTemplate } from '../src/sandbox-config.js';
 import { FileTemplateCatalog, type TemplateDoc } from '../src/template-catalog.js';
@@ -2307,13 +2307,28 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     expect((await mint(d, id)).status).toBe(200);
   });
 
-  it('a live ask, re-asked each poll, still makes the mint wait', async () => {
+  it('an ask re-asked each poll but never answered stops making the mint wait after 60 s, and the worker is backed off', async () => {
     const { d, id, wanted } = await askedRoom();
+    const asked = now;
+    // An older agent polls every 20 s and ignores `preempt`: each answer re-asks the worker.
     for (let i = 0; i < 3; i++) {
-      now += 40_000;
+      now += 20_000;
       expect(await wanted()).toHaveLength(1);
       expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
     }
+    expect(now - asked).toBe(PREEMPT_ASK_TTL_S * 1000);
+    now += 20_000;
+    // Past 60 s from the first ask: no longer asked (backed off), and the mint answers a token.
+    expect(await wanted()).toHaveLength(0);
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBeUndefined();
+    expect(d.hosts!.preemptInputs(Math.floor(now / 1000)).busyUntil.get('sbx_t1')).toBe(
+      Math.floor(now / 1000) + PREEMPT_BUSY_S,
+    );
+    expect((await mint(d, id)).status).toBe(200);
+    // The system-wide build keeps waiting, queued; the worker may be asked again after the back-off.
+    now += (PREEMPT_BUSY_S + 1) * 1000;
+    expect(await wanted()).toHaveLength(1);
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
   });
 
   it('an ask the plan drops stops counting at the next wanted answer', async () => {
