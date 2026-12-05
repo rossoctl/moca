@@ -58,7 +58,8 @@ case "$method $path" in
 "POST /v1/hosts/host-1/workers/"*/token)
   # As the agent calls it (api_status): -o ANSWER -w '%{http_code}', no -f. Each request's worker goes
   # to token-requests. token-status: the status to answer (default 200; 000: no answer at all);
-  # token-answer: the body (default: a token for the worker expiring 1000 s from now, or for another
+  # token-answer: the body (default: a token for the worker, issued now (its last part ends -<now>) and
+# expiring 1000 s from now, or for another
   # status {"error":"forbidden"}).
   [[ -n "$outf" && -n "$wfmt" && " $* " != *" -fsS "* ]] || { echo 'curl: token requested without -o/-w' >&2; exit 2; }
   w="${path#/v1/hosts/host-1/workers/}"; w="${w%/token}"
@@ -66,7 +67,7 @@ case "$method $path" in
   st=200; [[ ! -f "$MOCK_STATE/token-status" ]] || st="$(<"$MOCK_STATE/token-status")"
   [[ "$st" != 000 ]] || { echo 'curl: (7) Failed to connect' >&2; printf 000; exit 7; }
   if [[ -f "$MOCK_STATE/token-answer" ]]; then cat "$MOCK_STATE/token-answer" >"$outf"
-  elif [[ "$st" == 200 ]]; then printf '{"token":"eyJhbGciOiJFZERTQSJ9.eyJ3IjoiJXMifQ.sig-%s","expiresAt":%d}' "$w" "$(($(date +%s) + 1000))" >"$outf"
+  elif [[ "$st" == 200 ]]; then now="$(date +%s)"; printf '{"token":"eyJhbGciOiJFZERTQSJ9.eyJ3IjoiJXMifQ.sig-%s-%d","expiresAt":%d}' "$w" "$now" "$((now + 1000))" >"$outf"
   else echo '{"error":"forbidden"}' >"$outf"; fi
   printf '%s' "$st" ;;
 "POST /v1/hosts/host-1/egress")
@@ -1263,7 +1264,7 @@ ai || fail 'the install run failed'
 grep -q "curl .*-X POST .*https://cp.example.invalid/v1/hosts/host-1/workers/$WA/token" "$MOCK_LOG" || fail 'the token route was not called'
 [[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress" ]] || fail "install-host.sh's argv: $(grep '^install-host ' "$MOCK_LOG")"
 [[ "$(cat "$TMP/state/installed-token-mode-$WA")" == 600 && "$(mode_of "$TF")" == 600 ]] || fail 'the token file is not 0600'
-[[ "$(cat "$TMP/state/installed-token-$WA")" =~ ^[^.]+[.][^.]+[.]sig-$WA$ ]] || fail 'install-host.sh did not find the token in the token file'
+[[ "$(cat "$TMP/state/installed-token-$WA")" =~ ^[^.]+[.][^.]+[.]sig-$WA-[0-9]+$ ]] || fail 'install-host.sh did not find the token in the token file'
 [[ "$(mode_of "$TF.times")" == 600 ]] || fail 'the token times file is not 0600'
 read -r t_iss t_exp <"$TF.times"
 [[ "$t_iss" =~ ^[0-9]+$ && "$t_exp" == $((t_iss + 1000)) ]] || fail "the token times: $(cat "$TF.times")"
@@ -1385,5 +1386,81 @@ ai || fail 'the removal of an agent-installed build failed'
 grep -q "\"agent\":\"removed\",\"worker\":\"$WA\"" "$TMP/out" || fail 'the agent-installed build was not removed'
 [[ ! -e "$TF" && ! -e "$TF.times" && ! -e "$TMP/srv/install-failed/$WA" ]] || fail 'the removal left the token, its times or the back-off file'
 pass 'the removal of a build drops its back-off file and token times'
+
+# 38-41. Token renewal at half life (self-serve templates §4.3): each agent-installed worker that is
+#     installed, whose build the host holds, and whose .token.times (`<issuedAt> <expiresAt>`) says half
+#     its life is gone gets a new token, both files replaced; any refusal leaves them, with an error line.
+renew_setup() { # an installed, running WA whose token was issued at 0 and expires at 1000
+  ai_setup false
+  ai || fail 'the install before renewal failed'
+  printf '0 1000\n' >"$TF.times"
+  rm -f "$TMP/state/token-"*
+  cp "$TF" "$TMP/token.before"
+}
+# 38. renews a token at half life
+renew_setup
+MOCK_NOW=499 ai || fail 'the 499 run failed'
+[[ ! -e "$TMP/state/token-requests" ]] || fail 'renewed before half life'
+cmp -s "$TF" "$TMP/token.before" || fail 'the token changed before half life'
+MOCK_NOW=500 ai || fail 'the 500 run failed'
+[[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" ]] || fail 'did not renew at half life'
+[[ "$(cat "$TF")" == *".sig-$WA-500" && "$(cat "$TF.times")" == '500 1500' ]] || fail "the renewed files: $(cat "$TF.times")"
+[[ "$(mode_of "$TF")" == 600 && "$(mode_of "$TF.times")" == 600 ]] || fail 'the renewed files are not 0600'
+grep -q "\"agent\":\"renewed\",\"worker\":\"$WA\"" "$TMP/out" || fail 'the renewal is not said'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'a renewal reinstalled the worker'
+[[ -z "$(reports)" ]] || fail "a renewal reported: $(reports)"
+grep -q -- "$(cat "$TF")" "$TMP/out" "$MOCK_LOG" && fail 'the renewed token reached argv or output'
+# A missing times file is due now.
+rm -f "$TF.times"
+MOCK_NOW=600 ai || fail 'the no-times run failed'
+[[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" && "$(cat "$TF.times")" == '600 1600' ]] || fail 'a missing times file was not renewed'
+pass 'renews a token at half life'
+
+# 39. a refusal leaves the old token
+renew_setup
+printf 403 >"$TMP/state/token-status"
+MOCK_NOW=700 ai || fail 'the refused renewal run failed'
+cmp -s "$TF" "$TMP/token.before" && [[ "$(cat "$TF.times")" == '0 1000' ]] || fail 'a refused renewal changed the token'
+grep -q "\"agent\":\"error\",\"why\":\"token renewal for $WA refused: 403 forbidden; the old token stays\"" "$TMP/out" || fail 'a refused renewal is not said'
+[[ -z "$(reports)" ]] || fail "a refused renewal reported: $(reports)"
+pass 'a refusal leaves the old token'
+
+# 40. the control plane unreachable leaves the old token and says so, once per run
+renew_setup
+printf 000 >"$TMP/state/token-status"
+MOCK_NOW=700 ai || fail 'the unreachable renewal run failed'
+cmp -s "$TF" "$TMP/token.before" && [[ "$(cat "$TF.times")" == '0 1000' ]] || fail 'an unreachable renewal changed the token'
+[[ "$(grep -c "token renewal for $WA refused: 000 no_answer; the old token stays" "$TMP/out")" == 1 ]] || fail 'an unreachable renewal is not said once'
+grep -q 'systemctl stop' "$MOCK_LOG" && fail 'an unreachable renewal stopped the worker'
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'the worker no longer runs'
+rm -f "$TMP/state/token-status"
+MOCK_NOW=715 ai || fail 'the run after an unreachable renewal failed'
+[[ "$(cat "$TF.times")" == '715 1715' ]] || fail 'the next run did not retry the renewal'
+pass 'the control plane unreachable leaves the old token and says so'
+
+# 41. does not renew an operator's worker, or one whose build the host no longer holds
+ai_setup false
+: >"$TMP/workers/$WA.env"
+(umask 077 && printf 'op.token.x' >"$TF" && printf '0 1000\n' >"$TF.times")
+MOCK_NOW=900 ai || fail "the operator's worker renewal run failed"
+[[ ! -e "$TMP/state/token-requests" ]] || fail "renewed an operator's worker's token"
+renew_setup
+rm -f "$TMP/srv/templates/tpl-a-0123456789ab.json"
+MOCK_NOW=900 ai || fail 'the unheld renewal run failed'
+[[ ! -e "$TMP/state/token-requests" ]] || fail 'renewed the token of a build the host no longer holds'
+pass "does not renew an operator's worker, or one whose build the host no longer holds"
+
+# The host bundle's worker-defaults.env changed since an agent install (its sha256 is in the
+# agent-installed line): one line per run names the stale workers (their reinstall is step 8's).
+renew_setup
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+MOCK_NOW=100 ai || fail 'the stale-defaults run failed'
+[[ "$(grep -c '"agent":"note","why":"worker-defaults.env changed since these workers were installed' "$TMP/out")" == 1 ]] ||
+  fail 'the stale workers are not said once'
+grep -q "\"workers\":\\[\"$WA\"\\]" "$TMP/out" || fail 'the note does not name the stale worker'
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+MOCK_NOW=100 ai || fail 'the fresh-defaults run failed'
+grep -q 'worker-defaults.env changed' "$TMP/out" && fail 'a worker installed with the current defaults is said stale'
+pass 'names the agent-installed workers whose worker-defaults.env changed, once per run'
 
 echo 'all host-agent.sh tests passed'

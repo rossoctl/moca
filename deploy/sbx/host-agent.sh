@@ -18,6 +18,16 @@
 # template-build.sh wrote, with its relay token from setup.sh), and a wanted build whose worker is not
 # installed is reported `refused` (with why and a code). An operator's worker is never installed
 # over or re-tokened, only started and stopped.
+#   - Installed means its env file exists and the manifest has no `agent-installing <id>` line, or
+#     also its `agent-installed <id> ...` line (install-host.sh's); anything less is installed again.
+#   - An install takes one of the SBX_START_CONCURRENCY start slots, and is reported `installed`, then
+#     `attached`; the snapshot is the one in this host's own record of the build and worker (none:
+#     `refused`, no_record). A 403 worker_tokens_off is `refused` (worker_tokens_off), no install.
+#   - A failed install (a token refused, or install-host.sh's own last error line, redacted) is
+#     reported `install_failed` and retried no sooner than 300 s later: $SBX_SRV/install-failed/<id>
+#     (0600, `<epoch s>\t<reason>`), removed on a successful install and on the build's removal.
+#   - Beside each token, <id>.token.times (0600): `<issuedAt> <expiresAt>`, epoch seconds. Renewal is
+#     due at half that life (now, with no such file); a refusal keeps the old token, in an error line.
 #
 # Egress credentials (#923): on a host where install-host.sh --egress turned them on (its drop-in
 # exists), a claimed spec with egress true is built with --egress-ca and the host's CA, so the
@@ -796,6 +806,52 @@ install_worker_agent() {
   install_failed "$w" "$b" "$now" "$why"
 }
 
+# held_worker WORKER: true when a template record this host holds names the worker.
+held_worker() {
+  local f
+  while IFS= read -r f; do
+    [[ "$(jq -r '.worker // empty' "$f" 2>/dev/null)" != "$1" ]] || return 0
+  done < <(held_records)
+  return 1
+}
+
+# renew_tokens NOW: token renewal at half life (self-serve templates §4.3), in activation(). For each
+# `agent-installed <worker>` manifest line whose worker is installed (installed_worker) and whose build
+# this host still holds (held_worker), and whose .token.times says half its life is gone (or is
+# missing or malformed), a new token replaces both files (write_token). A refusal, or no answer,
+# leaves them (the worker runs on with its old token, retried next run): an error line per worker,
+# nothing reported. An operator's worker has no agent lines, so it is never renewed. The workers
+# installed with another worker-defaults.env than the bundle's now (the line's sha256) are named in
+# one line; reinstalling them once idle is not done here.
+renew_tokens() {
+  local now="$1" m="$SBX_ENV_DIR/manifest" w sha cur iss exp st code tf ans stale="$WORK/stale-defaults"
+  [[ -f "$m" ]] || return 0
+  : >"$stale"
+  cur="$(sha256sum <"$SBX_AGENT_BUNDLE/worker-defaults.env" 2>/dev/null | cut -d' ' -f1)" || cur=''
+  while read -r _ w sha _; do
+    [[ "$w" =~ $WORKER_RE ]] || continue
+    installed_worker "$w" && held_worker "$w" || continue
+    [[ -z "$cur" || -z "$sha" || "$sha" == "$cur" ]] || printf '%s\n' "$w" >>"$stale"
+    tf="$SBX_ENV_DIR/workers/$w.token" iss='' exp=''
+    { read -r iss exp _ <"$tf.times"; } 2>/dev/null || true
+    if [[ "$iss" =~ ^[0-9]{1,12}$ && "$exp" =~ ^[0-9]{1,12}$ ]] && ((exp > iss && now < iss + (exp - iss) / 2)); then
+      continue
+    fi
+    ans="$WORK/renew-$w.json"
+    st="$(api_status POST "/v1/hosts/$SBX_HOST_ID/workers/$w/token" '' "$ans")"
+    if [[ "$st" == 200 ]] && write_token "$w" "$ans" "$now"; then
+      say "{\"agent\":\"renewed\",\"worker\":\"$w\"}"
+    else
+      code="$(token_refusal "$st" "$ans")"
+      [[ "$st" != 200 ]] || code=malformed_token
+      error "token renewal for $w refused: $st $code; the old token stays"
+    fi
+    rm -f -- "$ans"
+  done < <(grep '^agent-installed ' "$m" 2>/dev/null || true)
+  [[ ! -s "$stale" ]] ||
+    say "{\"agent\":\"note\",\"why\":\"worker-defaults.env changed since these workers were installed; each is reinstalled once idle by a later agent, until then it runs with the old defaults\",\"workers\":$(jq -Rsc 'split("\n") | map(select(length > 0)) | unique' "$stale")}"
+}
+
 # Start what is wanted and installed; stop what is not wanted (the control plane leaves out a worker
 # with live sandboxes). Readiness is the relay's attached record; a refusal with a code can make a
 # placed build read unavailable. Under a lock, so
@@ -888,6 +944,7 @@ activation() {
     say "{\"agent\":\"queued\",\"workers\":$queued,\"why\":\"$INFLIGHT starting, SBX_START_CONCURRENCY $SBX_START_CONCURRENCY: started in a later run\"}"
   fi
   ((graced == 0)) || GRACE_SUMMARY=",\"graced\":$graced"
+  renew_tokens "$now"
   # A control plane older than API 1.19.0 sends no `remove`.
   [[ "$(jq -r '.remove | type' <<<"$wanted")" != array ]] || removal "$wanted"
   exec 9>&-
