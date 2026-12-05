@@ -117,9 +117,9 @@ templates are charged to it, whoever uses them
 one line per build charged to it (the template, the build id's first 12 hex, and its cost):
 
 ```text
-memory         8320 of 16384 MiB (subject)
+memory         6400 of 16384 MiB (subject)
   my-python 3f2a9c1d0b7e 4224 MiB
-  my-node 9e8d7c6b5a41 4096 MiB
+  my-node 9e8d7c6b5a41 2176 MiB
 ```
 
 `(subject)` means an admin set your allowance, `(default)` that it is the deployment's default,

@@ -26,7 +26,8 @@ A per-user memory allowance for personal templates
 ([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §5). An admin
 enables a user by giving them a memory allowance, `quota.memoryMib`. With `SH_WORKER_TOKENS` off
 and no `memoryMib` set anywhere, the default, nothing changes: no allowance rule applies and
-`active` counts as before. With it on, a missing `memoryMib` reads as 0. Additive, but for
+`active` counts as before, but for leases on declared (owner-less) templates, which no longer take
+an `active` slot. With it on, a missing `memoryMib` reads as 0. Additive, but for
 `deactivate`'s `all` (below):
 
 - `Quota` gains `memoryMib` (optional, a whole number, 0 or more), in the default and in each
@@ -36,7 +37,9 @@ and no `memoryMib` set anywhere, the default, nothing changes: no allowance rule
   refused `403 templates_not_enabled` ("making templates isn't enabled for you on this deployment;
   ask an admin") when the template's owner (the caller, for a new id) has an allowance of 0. It is
   the first check, judges the owner (an admin adding a build to another subject's template is
-  gated by that owner's allowance), and writes an audit-log line, no record. A declared or
+  gated by that owner's allowance, and the message names the owner; a caller who is neither the
+  owner nor an admin is judged on their own allowance, so the gate never reveals a private
+  template), and writes an audit-log line, no record. A declared or
   imported template (no owner) is never gated. The `Error` code enum gains
   `templates_not_enabled` (403).
 - `POST /v1/templates/{id}/activate`: a personal template's builds are charged to its owner,

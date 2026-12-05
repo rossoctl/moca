@@ -235,13 +235,13 @@ worker. With worker tokens off, neither runs. A failed build's reason leads with
 
 ## Quotas
 
-| Quota          | Default | Counts                                                                     | Checked on                                                                 | Refusal                                                                  |
-| -------------- | ------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `templates`    | 100     | templates you own with a build registered or on its way there              | a create of a template that holds no such build                            | `429 quota_exceeded`, `quota: templates`                                 |
-| `buildsQueued` | 10      | builds of your templates not yet built (`queued`, `building` or `probing`) | a create or new build that queues one                                      | `429 quota_exceeded`, `quota: buildsQueued`                              |
-| `active`       | 8       | builds you hold a live activation lease on                                 | an activation, and a first use that takes a lease                          | `429 quota_exceeded`, `quota: active`                                    |
-| `owned`        | 200     | template ids you own in any status, failed and retired ones included       | a create of a new id                                                       | `429 quota_exceeded`, `quota: owned`                                     |
-| `memoryMib`    | not set | the memory, in MiB, your templates' charged builds hold, whoever uses them | an activation, and a first use that takes a lease; 0 also refuses a create | `429 quota_exceeded`, `quota: memory`; at 0, `403 templates_not_enabled` |
+| Quota          | Default | Counts                                                                                       | Checked on                                                                 | Refusal                                                                  |
+| -------------- | ------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `templates`    | 100     | templates you own with a build registered or on its way there                                | a create of a template that holds no such build                            | `429 quota_exceeded`, `quota: templates`                                 |
+| `buildsQueued` | 10      | builds of your templates not yet built (`queued`, `building` or `probing`)                   | a create or new build that queues one                                      | `429 quota_exceeded`, `quota: buildsQueued`                              |
+| `active`       | 8       | builds you hold a live activation lease on, on templates whose owner has no memory allowance | an activation, and a first use that takes a lease                          | `429 quota_exceeded`, `quota: active`                                    |
+| `owned`        | 200     | template ids you own in any status, failed and retired ones included                         | a create of a new id                                                       | `429 quota_exceeded`, `quota: owned`                                     |
+| `memoryMib`    | not set | the memory, in MiB, your templates' charged builds hold, whoever uses them                   | an activation, and a first use that takes a lease; 0 also refuses a create | `429 quota_exceeded`, `quota: memory`; at 0, `403 templates_not_enabled` |
 
 - The defaults are the default policy's; your deployment's may differ, and an admin may set
   yours apart (`mocactl sbx templates quota`). `mocactl sbx quota` (`GET /v1/quota`) shows the

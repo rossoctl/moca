@@ -132,7 +132,8 @@ rule 5).
   ([Enabling a user](../../reference/users-and-roles.md#enabling-a-user-to-make-templates)). With
   auto-install off (`SH_WORKER_TOKENS` unset, the default), an upgrade to this release changes
   nothing: a stored policy without `memoryMib` applies no allowance, and the `active` quota counts
-  as before. Once auto-install is on, a missing `memoryMib` reads as 0, so the order of turning it
+  as before, except that leases on declared (owner-less) templates no longer take an `active`
+  slot. Once auto-install is on, a missing `memoryMib` reads as 0, so the order of turning it
   on (setting allowances first) comes with auto-install itself. One change is not behind the
   setting: a `deactivate` with `all: true` from a user who is neither the template's owner nor an
   admin is now refused `403 forbidden` instead of releasing only their own leases.
