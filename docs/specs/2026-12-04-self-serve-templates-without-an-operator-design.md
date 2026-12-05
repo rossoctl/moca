@@ -1,12 +1,17 @@
 # Self-serve templates without an operator: host-installed workers, memory allowances and system-wide templates — Design
 
-Version: 0.1 (draft for review) — December 4, 2026
+Version: 0.2 (draft for review) — December 5, 2026
 Status: Proposed.
 Milestone: **Template auto-install**, an increment of the
 [template lifecycle](2026-11-03-template-lifecycle-and-provenance-design.md), registered in
 [the milestone registry](README.md).
 Decision record: [ADR-0051](../adrs/0051-template-workers-installed-by-host-agent.md).
-Issues: rossoctl/moca#1139 (the install), #1130 (egress on a host with no curated worker).
+Issues: rossoctl/moca#1139 (the install), #1130 (egress on a host with no curated worker), #1146
+(egress credentials for store-built templates).
+v0.2 answers the first review: tokens bound to the host that built the build (§3.2), a worker id
+per build (§3.3), opt-in auto-install (§8), egress credentials for agent-installed workers (§4.4),
+the token mint's fast refusal for a worker that won't come back (§7.4), and an owner's release of
+every lease on their own template (§5.2).
 
 Builds on these, reusing them without redesign:
 
@@ -15,9 +20,10 @@ Builds on these, reusing them without redesign:
   wanted state (§6.3), activation on first use (§6.4), cold-start pacing (§6.5), provenance (§7).
 - [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md): the relay, the per-sandbox token,
   the control plane's signing key.
-- Two open PRs this design needs first: #1137 (`install-host.sh` picks a budget that holds one
-  session when `--budget-mb` is not given) and #1134 (`install-host.sh` refuses an `egress: false`
-  record installed with egress).
+- Three merged changes it relies on: #1137 (`install-host.sh` picks a budget that holds one session
+  when `--budget-mb` is not given), #1134 (`install-host.sh` refuses an `egress: false` record
+  installed with egress) and #1147 (`install-host.sh` skips the host-CA check for a `--no-egress`
+  worker, so a host with credential injection on can still install `egress: false` templates).
 
 ## 1. Problem
 
@@ -42,7 +48,7 @@ about 130 GiB of a host. Today's quotas count templates and leases, not memory, 
 lease on a shared template the same as one on a private template. So nothing nudges users toward
 the shared templates that cost the deployment one worker however many people use them.
 
-### 1.1 Current state (`rossoctl/main` @ `fd75071f`)
+### 1.1 Current state (`rossoctl/main` @ `039bf2e6`)
 
 - **The relay's worker credential** is a random 64-hex token per worker id, generated once by
   `setup.sh` (`ensure_worker_tokens`) into `moca-relay-sandbox-tokens`, mounted into the relay at
@@ -58,13 +64,20 @@ the shared templates that cost the deployment one worker however many people use
 - **The worker reads its token once.** `microvm-worker` reads `SANDBOX_TOKEN` from its environment
   at start and presents the same string on every reconnect. `install-host.sh` requires it to be
   64 hex and writes it into `/etc/sbx/workers/<id>.env` (0600).
+- **`install-host.sh` already takes what it can from the build:** with no `--budget-mb` it picks
+  one session's minimum for the snapshot's guest, `(guest + 32) × 3 + 1024` MiB (#1137); it refuses
+  an `egress: false` record installed without `--no-egress` (#1134); and it skips the host-CA check
+  for a `--no-egress` worker (#1147).
 - **The host agent runs as root**, starts and stops installed workers by the wanted state, and
   already runs `install-host.sh --uninstall <worker> --keep-shared` for removed builds. A `run`
   worker with no `/etc/sbx/workers/<id>.env` is reported `refused` ("worker not installed"). That
   reason is stored but never reaches readiness, so the build reads `activating` forever.
 - **The worker id** is computed on the host (`template-build.sh`:
   `sbx_<id with - as _>_<first 12 hex of the image digest>`) and stored as sent at registration. No
-  rule checks it.
+  rule checks it. Two builds of one template from one image (an edit of `guest_ram_mb`, a rebuild
+  with the host CA, a new gate record) therefore share a worker id (lifecycle design §6.1).
+- **Which host built a build** is recorded: `TemplateBuild.claim.host`, set when a host claims it.
+  A host's inventory (`holds`) is the host's own claim, not checked against anything.
 - **Quotas** (`template-policy.ts`): `quota {templates, buildsQueued, active, owned?}` and
   `quotaBySubject`, written by an admin with `PUT /v1/quota/{default|subject}`. A quota change is
   never a widening, so any admin may make it. `active` counts the builds the subject holds a lease
@@ -78,14 +91,19 @@ the shared templates that cost the deployment one worker however many people use
   `imported:` build ids, `owner: null`) are always on and need no lease. Every store template has an
   owner and is charged like any other.
 - **Egress on an agent-only host is impossible** (#1130): `setup.sh` accepts an egress host only if it
-  owns a curated worker, and `egress-config.ts` repeats the check.
+  owns a curated worker, and `egress-config.ts` repeats the check. And even with the host accepted,
+  the credential lookup (`POST /v1/egress/credential`, `egress-handlers.ts`) answers
+  `sandbox_not_found` unless the sandbox's worker is in the egress host's configured `workers`
+  (#1146), which never names a store-built worker.
 
 ### 1.2 Acceptance
 
 1. On a deployment set up once with the template store, host agents and this feature on, a user an
    admin has enabled creates a template, follows it to `registered`, runs
    `mocactl sbx templates activate ID --wait` until it's `active`, and runs a command in a sandbox
-   of it. **Nobody touches the deployment after its setup.**
+   of it. **Nobody touches the deployment after its setup.** The live test uses an image the default
+   policy admits (one written without a registry host, from the deployment's own registry), or runs
+   after #1141.
 2. A user nobody has enabled is refused at create, with a message that says to ask an admin.
 3. A user's own active templates never hold more memory than the allowance an admin gave them; the
    activation that would go over is refused and names what holds the allowance.
@@ -105,12 +123,12 @@ the shared templates that cost the deployment one worker however many people use
 | --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
 | D1  | The control plane signs a **worker token** (`moca-worker+jwt`): one worker id, one host, one build, with an expiry. The relay checks it at attach.                                      | §3      |
 | D2  | The **host agent installs** a `run` worker that isn't installed, with the token, through `install-host.sh`, and renews the token before it expires.                                     | §4      |
-| D3  | One deployment-level **bundle per host**; nothing per template. #1130 is folded in, so a template host with no curated worker can have egress.                                          | §4.4    |
+| D3  | One deployment-level **bundle per host**; nothing per template. #1130 and #1146 are folded in, so agent-installed workers can have egress.                                              | §4.4    |
 | D4  | An admin **enables** a user by giving them a **memory allowance** (`quota.memoryMib`). Zero, the new default, means they can't create templates.                                        | §5      |
 | D5  | A user's **personal** templates count against **their owner's** allowance while active, whoever uses them. **System-wide** templates count against nobody.                              | §5.2    |
 | D6  | An admin **promotes** a template to system-wide (`POST /v1/templates/{id}/promote`), with a `promote` provenance record.                                                                | §6      |
 | D7  | System-wide templates are **placed first**, and may **stop an idle personal template** to make room. The worker itself confirms it is idle, and drains; a busy worker is never stopped. | §7      |
-| D8  | A sandbox whose worker was stopped gets its next token through **activation on first use**: `409 template_not_active`, and the client waits.                                            | §7.4    |
+| D8  | A sandbox whose worker stopped gets its next token through **activation on first use** and waits; one whose worker won't come back is refused at once.                                  | §7.4    |
 
 ## 3. The worker token
 
@@ -135,12 +153,15 @@ plane issues a token only when all of these hold:
 
 - the worker is the `worker` of a **registered** build (not retired or rejected) whose build id is
   host-managed (`sha256:…`);
-- the requesting host's last inventory **holds** that build's snapshot;
+- the requesting host is **the host that built it** (`build.claim.host`), and its last inventory
+  still **holds** the snapshot. The claim is the control plane's own record, so a host can't obtain
+  a credential for another host's build by listing it in its inventory. Snapshots are never copied
+  between hosts today; if that is added, it needs its own record of which host may serve a build;
 - the worker id is **not** a declared template's worker (`SH_SANDBOX_TEMPLATES`), so a host can
   never get a credential for a curated worker;
 - the feature is on (`SH_WORKER_TOKENS=1`, §8).
 
-Otherwise `403 forbidden` (wrong host, not held, declared id) or `404 unknown_build` (no such
+Otherwise `403 forbidden` (not the building host, not held, declared id) or `404 unknown_build` (no such
 registered build), with nothing issued. Each issue is audited (`worker_token_issued`, with host,
 worker, build and `jti`, never the token). It writes no provenance record: a token is a credential,
 not a lifecycle event, and the `activate` record of the worker's start (§6.3 of the lifecycle
@@ -149,14 +170,27 @@ design) already records that it ran.
 The answer is `{token, expiresAt}`. Everything else a worker needs is deployment-level and comes
 from the host bundle (§4.4).
 
-### 3.3 The worker id is checked at registration
+### 3.3 One worker id per build, checked at registration
+
+Today two builds of one template from one image share a worker id (§1.1). For agent-installed
+workers that can't stand: §4.1 installs a worker only when its id isn't installed yet, so a second
+build sharing the id would be served by a worker that restores the first build's snapshot, and a
+worker that serves sandboxes can't be re-pointed. So **a store-built worker's id is per build**:
+`sbx_<template id with - as _>_<first 12 hex of the build's handle>`, the `b-<26 hex>` handle the
+control plane gives a build at create, which the host agent has from its claim. The agent passes it
+to `template-build.sh` (a new `--worker-tag HEX12`). The id goes into the template record (T), not
+the snapshot's manifest (S), so the build id (the manifest hash) and the "already built" check are
+unchanged. Curated workers keep their image-digest ids. A rebuild (#816) has a new handle, so its
+worker is a new one; the build it supersedes has lost its snapshot, so its old worker can't run
+anyway.
 
 Since a worker id now decides which credential the control plane issues, the id a host reports must
-be the one the build's inputs give. At registration (`built` report) the control plane computes
-`sbx_<template id with - as _>_<first 12 hex of the create's image digest>` and rejects a build
-whose template record names another worker, new rule `W.id`, as `T.unique` rejects today. It also
-rejects a worker id that a declared template uses (`W.declared`). Builds already registered are
-not re-checked; a token request for one whose worker fails either rule is refused.
+be the one the build gives. At registration (`built` report) the control plane computes
+`sbx_<template id with - as _>_<first 12 hex of the build's handle>` and rejects a build whose
+template record names another worker, new rule `W.id`, as `T.unique` rejects today. It also rejects
+a worker id that a declared template uses (`W.declared`). Builds registered before this change keep
+their ids and their operator installs; a token request for one whose worker fails either rule is
+refused, so the agent never installs them.
 
 ### 3.4 Checking it in the relay
 
@@ -210,10 +244,11 @@ poll), for each `run` worker with no `/etc/sbx/workers/<id>.env`:
    start, since it ends in one.
 3. **Get a token** (§3.2) and write it to `/etc/sbx/workers/<id>.token` (0600, root), atomically
    (write a temporary file, then rename).
-4. **Install:** `install-host.sh --agent <host bundle dir> --token-file /etc/sbx/workers/<id>.token
---snapshot <snapshot> --no-wait`, plus `--no-egress` when the template record says
-   `egress: false` (#1134 refuses otherwise). With no `--budget-mb`, #1137's rule gives one session's
-   minimum.
+4. **Install:** `install-host.sh --agent <host bundle dir>` with
+   `--token-file /etc/sbx/workers/<id>.token`, `--snapshot <snapshot>` and `--no-wait`, plus
+   `--no-egress` when the template record says `egress: false` (#1134 refuses otherwise; #1147 lets
+   it install on a host with credential injection on). With no `--budget-mb`, #1137's rule gives one
+   session's minimum.
 5. **Report** `installed` at `POST /v1/hosts/{host}/workers/report` (a new event, §4.3), then
    `attached` once the unit is active, as a start reports today. A failed install reports
    `install_failed` with `install-host.sh`'s last error line, redacted like a build failure's
@@ -228,7 +263,9 @@ provenance stream every 15 s.
 - **`--agent DIR`** reads the deployment-level worker settings from the host bundle (§4.4)
   instead of a per-worker bundle: `RELAY_ADDR`, `RELAY_TLS`, `SH_WORKSPACE_IDLE`,
   `SH_WORKSPACE_IMAGE_MB`, the lease settings, and `relay-ca.crt` if present. `SANDBOX_ID` is the
-  worker id from the template record.
+  worker id from the template record. The workspace drive's size belongs to the snapshot (#907):
+  when the snapshot's manifest records it (a per-snapshot build setting is under way), `--agent`
+  takes it from there, and the bundle's value is only the fallback.
 - **`--token-file PATH`** sets `SANDBOX_TOKEN_FILE=PATH` in the worker's env file instead of
   `SANDBOX_TOKEN`, and checks the file holds a three-part JWS (it doesn't verify it; the relay does).
 - **`--no-wait`** skips `wait_attached`, so the agent's 15 s run never blocks on a worker start.
@@ -252,7 +289,9 @@ provenance stream every 15 s.
   host reports it reads `unavailable` with `readinessReason: install_failed`. The existing `refused`
   ("worker not installed") reaches readiness as `not_installed` when auto-install is off for that
   host. The control plane knows which: the agent reports `agentInstall: true|false` in its
-  inventory's `limits`, from `SBX_AGENT_INSTALL`. Both are shown by `mocactl sbx templates show` and `activate --wait` as one plain sentence.
+  inventory's `limits`, from `SBX_AGENT_INSTALL`. Both are shown by `mocactl sbx templates show`
+  and `activate --wait` as one plain sentence. These readiness reasons apply with auto-install on or
+  off: they are a fix for today's endless `activating`, not part of the switch.
 - **Provenance:** `installed` and `install_failed` are `activate` records by `host:<id>`, with
   `event` set accordingly, as `attached` and `refused` are today.
 
@@ -272,9 +311,17 @@ operator copies this bundle to the host once, at host setup. Nothing is per temp
 - `install-host.sh --egress BUNDLE` works on a host with no worker yet. It installs
   `moca-egress.service` itself when absent (today a worker install must come first), creates the
   host CA, and writes the credential drop-in. The operator runs it once at host setup, so the CA
-  exists before the first build that needs it (`--egress-ca`, lifecycle design §6.1).
+  exists before the first build that needs it: the host agent builds an `egress: true` spec with
+  `template-build.sh --egress-ca /etc/sbx/egress/ca.crt` on a host with credentials on (the runbook's
+  "The template host agent").
 - An agent-installed worker of an `egress: true` build is wired to the host's `moca-egress` as an
   operator's would be.
+- **The credential lookup decides from the build (#1146).** `POST /v1/egress/credential` today
+  requires the sandbox's worker to be in the egress host's configured `workers`, which never names a
+  store-built worker. For an egress host that is also a template host (the same id), a sandbox is
+  also eligible when its build is host-managed, its spec says `egress: true`, and the calling host is
+  the one that built it (`claim.host`, as §3.2). The configured list still decides for curated
+  workers.
 
 ## 5. Who may make templates: the memory allowance
 
@@ -284,14 +331,18 @@ A new optional quota field, `memoryMib`, in the default quota and in each subjec
 (`quota`, `quotaBySubject`). It is written like the other quota fields, by an admin with
 `PUT /v1/quota/{default|subject}` and `mocactl sbx templates quota TARGET --memory-mib N`, with the
 same compare-and-set and the same `policy` record. A write without `memoryMib` keeps the target's,
-as `owned` works today, and an override without `memoryMib` falls back to the default's field by
-field, as `owned` does in `quotaFor`.
+as `owned` works today. An override without `memoryMib` falls back to the default's `memoryMib`.
+That is a new fallback rule: `quotaFor` today falls back field by field only for `owned`, and
+requires `templates`, `buildsQueued` and `active` in every override. `QUOTA_KEYS` and the quota
+validator in `policyProblems` (which today allows only `templates`, `buildsQueued`, `active` and
+`owned`) gain `memoryMib`.
 
 - **`memoryMib: 0`** means the subject is **not enabled**. A template create, or a new build of an
   existing template, is refused `403 templates_not_enabled` ("making templates isn't enabled for
   you on this deployment; ask an admin"), before any other check. Everything else stays open: the
   subject still sees, uses and activates system-wide templates, and still retires, edits and
-  deletes their own.
+  deletes their own. **A new build of a promoted template is not refused**: it is charged to nobody
+  (§6.2), so the owner's allowance doesn't gate it.
 - **`memoryMib: N`** (N > 0) means enabled, with an allowance of N MiB (§5.2).
 - **No `memoryMib` in the effective quota** depends on whether auto-install is on
   (`SH_WORKER_TOKENS=1`, §8.1):
@@ -330,12 +381,33 @@ live sandbox, or in an idle grace. Its charge is the control plane's existing co
   quota at all (maintenance and placement still apply).
 - **`active` stops applying** to a subject whose effective quota has `memoryMib`: the allowance
   replaces it. `templates`, `buildsQueued` and `owned` stay, as a backstop against spam.
-- **`GET /v1/quota`** (and `mocactl sbx quota`) adds `memory {limitMib, usedMib, source, charged:
-[{template, buildId, costMib}]}`.
+- **`GET /v1/quota`** (and `mocactl sbx quota`) adds
+  `memory {limitMib, usedMib, source, charged: [{template, buildId, costMib}]}`.
 
 The charge counts what the control plane believes holds memory, not a live measurement. A worker
-draining a live sandbox with no lease still counts, because it holds its memory file. To free its
-allowance, an owner deactivates, or ends their sandboxes on that template.
+draining a live sandbox with no lease still counts, because it holds its memory file.
+
+**An owner can free their own allowance.** Other users' leases on a personal template hold its
+owner's allowance, and `deactivate` today drops only the caller's own leases (an admin's
+`{all: true}` drops everyone's). So the owner of a template may also send `{all: true}` for their
+own template: every lease on it is dropped, each holder's next use takes a lease again (and is
+refused if the allowance is still full), and a `deactivate` record names the owner. Sandboxes
+already running on it keep running until they end, as with any deactivate. Their worker drains
+and still counts until it stops.
+
+**Which number bounds what.** Two figures size a worker, and they do different jobs:
+
+- **`costMib`** (guest + 128 MiB) is what the control plane counts a worker at: in the allowance,
+  and in placement, where a host's `used` is the running workers' `costMib` plus their measured
+  `vmCommittedMib` (lifecycle design §6.2). Placement, above the host's memory floor, is what bounds
+  a host's memory.
+- **The worker's budget** (`SH_MAX_COMMITTED_MB`, #1137's `(guest + 32) × 3 + 1024` MiB by
+  default: 7,264 MiB for a 2,048 MiB guest) is the worker's own admission ceiling for the VMs it
+  runs at once. It doesn't reserve memory on the host. The VMs' real use shows up in
+  `vmCommittedMib`, which placement counts.
+
+So an operator sizes a host by its memory floor and the guest sizes of the templates it serves; the
+budget only stops one worker running more VMs than it should.
 
 ## 6. System-wide templates: promotion
 
@@ -357,7 +429,7 @@ allowance, an owner deactivates, or ends their sandboxes on that template.
 ### 6.2 What it changes
 
 - **Promotion applies to the template**, so to all its builds. A new build its owner registers
-  later is system-wide too. The owner keeps every owner action, tags included. An admin who doesn't
+  later is system-wide too, and the owner's allowance doesn't gate it (§5.1). The owner keeps every owner action, tags included. An admin who doesn't
   trust that demotes, or transfers ownership (`PUT /v1/templates/{id}/owner`) to an admin.
 - **Charges:** from the next activation, nothing about the template is charged. Its builds leave
   their owner's `usedMib` at once.
@@ -408,13 +480,14 @@ worker, for}]`** (`for` is the system-wide build waiting for the room). Unlike `
 name a worker with live sandbox records: the control plane can't see whether a command is running,
 so it asks the host.
 
-### 7.3 The host decides whether it's idle
+### 7.3 The worker decides whether it's idle
 
-The host can't tell from outside: `install-host.sh`'s `check_worker_idle` counts every populated
-`pool-N` cgroup, and a worker that has run a command keeps its standby VMs there
-(`SH_STANDBY_DEPTH=2`), so an idle worker would always read busy. And a check made from outside
-races a command the relay routes between the check and the stop. So **the worker answers, in one
-step**:
+The host can't reliably tell from outside. `install-host.sh`'s `check_worker_idle` counts every
+populated `pool-N` cgroup, and a worker that has run a command keeps its standby VMs there
+(`SH_STANDBY_DEPTH=2`) until they idle out (`StandbyIdle`, about 90-112 s as measured), so a
+recently used but idle worker reads busy for that window. More importantly, any check made from
+outside races a command the relay routes between the check and the stop. So **the worker answers,
+in one step**:
 
 - **The worker** gains a local control socket, `/run/sbx/workers/<id>/control.sock` (0600, root),
   with one call, `drain-if-idle`. Under the pool's lock, if no Exec is in flight and no lease-mode VM
@@ -457,19 +530,32 @@ and `up` wait it out as `sbx create` does today: up to 10 minutes, saying why. A
 This also covers a worker that stopped for any other reason, such as a host reboot. A mint against
 an absent worker answers with a clear wait, instead of a token for an Exec that fails at the relay.
 
+**A worker that won't come back is refused at once, not waited for.** The wait is for a worker
+expected to return (preempted, a host restart, a stop after its leases ended). When the build's
+readiness already says it can't run (`readinessReason` `not_installed` or `install_failed`, §4.3,
+or `not_held`, `memfile_mismatch`), the mint takes no lease and answers `409 template_unavailable`
+with that reason, which `mocactl` reports without retrying. A first install, where the worker was
+never installed but auto-install is on for its host, is expected to come back, so it waits.
+
 ## 8. Settings, compatibility and rollout
 
 ### 8.1 Settings
 
 | Setting                       | Where                | Default                          | Does                                                                                 |
 | ----------------------------- | -------------------- | -------------------------------- | ------------------------------------------------------------------------------------ |
-| `SBX_TEMPLATE_AUTO_INSTALL`   | `setup.sh` env file  | `1` when `SBX_TEMPLATE_STORE=1`  | turns the feature on: sets the three below, writes the host bundles' worker defaults |
+| `SBX_TEMPLATE_AUTO_INSTALL`   | `setup.sh` env file  | `0` (opt-in)                     | turns the feature on: sets the three below, writes the host bundles' worker defaults |
 | `SH_WORKER_TOKENS`            | control plane, relay | set by `setup.sh`                | the control plane issues worker tokens; the relay checks them                        |
 | `SH_WORKER_TOKEN_TTL_SECONDS` | control plane        | 604800 (7 days)                  | a worker token's lifetime                                                            |
 | `SBX_AGENT_INSTALL`           | `host-agent.env`     | `1` in bundles `setup.sh` writes | the agent installs `run` workers it doesn't have                                     |
 
-`SBX_TEMPLATE_AUTO_INSTALL=0` keeps today's behaviour everywhere: operator installs, static
-tokens, and `not_installed` shown as the reason instead of an endless `activating`.
+**Auto-install is opt-in**, on every deployment, new or existing. Re-running `setup.sh` never turns
+it on by itself, because turning it on also turns template creation off for every user without an
+allowance (§5.1, below). The install guide for a new deployment sets `SBX_TEMPLATE_AUTO_INSTALL=1`;
+an existing one turns it on with the sequence in §8.2.
+
+With `SBX_TEMPLATE_AUTO_INSTALL=0`, installation and credentials work as today: operator installs
+and static tokens. The readiness reasons of §4.3 (`not_installed` instead of an endless
+`activating`) apply in both modes.
 
 Promotion is always available with the template store. The memory allowance applies whenever the
 effective quota has `memoryMib`, and with auto-install on, a quota without it reads as 0 (§5.1). So
@@ -484,24 +570,36 @@ turning auto-install on also turns creation off for everyone an admin hasn't ena
   plane together, so this happens only with a hand-mixed deployment.
 - **An older agent** never installs and never reports `installed`, so its builds behave as today.
 - **A stored policy without `memoryMib`**, once auto-install is on, reads as an allowance of 0 for
-  everyone (§5.1): creation is off until an admin enables users (`mocactl sbx templates quota
-SUBJECT --memory-mib N`, or the default for everyone). Templates that already exist stay, and
-  their sandboxes keep running. To activate one again, its owner needs an allowance, or an admin
-  promotes it. The upgrade notes say this, and suggest admins enable the users they want before the
-  operator turns auto-install on. With auto-install off, nothing changes.
+  everyone (§5.1): creation is off until an admin enables users. Templates that already exist stay,
+  and their sandboxes keep running. To activate one again, its owner needs an allowance, or an admin
+  promotes it. With auto-install off, nothing changes.
+- **Turning it on for an existing deployment**, in order:
+  1. Upgrade with `SBX_TEMPLATE_AUTO_INSTALL` unset: nothing changes yet.
+  2. An admin lists who owns templates now, with what each would cost:
+     `mocactl sbx templates owners` (new, admins only), one line per owner with their templates'
+     ids, kinds and `costMib`, and the allowance each would need to activate all of them.
+  3. The admin enables those users (`mocactl sbx templates quota SUBJECT --memory-mib N`), or
+     promotes the templates meant for everyone, or both. `templates owners --enable` writes an
+     override for every listed owner that has none, at the allowance printed, as one
+     compare-and-set per owner, and prints old -> new for each.
+  4. The operator sets `SBX_TEMPLATE_AUTO_INSTALL=1` and re-runs `setup.sh`.
+     Operator-installed workers keep running and keep their static tokens throughout.
 - **The wanted answer's `preempt`** is ignored by an older agent, so nothing is stopped and the
   system-wide build waits, as today.
 
 ### 8.3 Rollout
 
-1. #1134 and #1137 merge (prerequisites).
-2. Worker side: `SANDBOX_TOKEN_FILE` re-read on connect; `install-host.sh --agent --token-file
---no-wait`; `--egress` on a host with no worker.
-3. Control plane: the worker token route, `W.id` and `W.declared`, the new report events and
-   readiness reasons. Relay: the worker-token check.
+1. Done: #1134, #1137 and #1147 have merged.
+2. Worker side: `SANDBOX_TOKEN_FILE` re-read on connect; `install-host.sh` `--agent`,
+   `--token-file` and `--no-wait`; `--egress` on a host with no worker; `template-build.sh
+--worker-tag`.
+3. Control plane: the worker token route (bound to `claim.host`), `W.id` and `W.declared`, the
+   new report events and readiness reasons, and the egress credential lookup by build (#1146).
+   Relay: the worker-token check.
 4. Host agent: install and renewal. `setup.sh`: bundles, `SBX_EGRESS_HOSTS` with `host=`, the
    settings. This makes acceptance 1 pass.
-5. Memory allowance (§5) and promotion (§6), with `mocactl`.
+5. Memory allowance (§5), the owner's `deactivate {all: true}`, promotion (§6), and
+   `templates owners`, with `mocactl`.
 6. Priority and preemption (§7): the worker's `drain-if-idle`, the system-wide lease rule,
    `preempt` in the wanted answer, and the token mint's first-use wait (§7.4).
 7. Docs: the user how-to loses "ask your operator"; the operator page and runbook describe enabling
@@ -513,9 +611,12 @@ each need the one before.
 ## 9. Security
 
 - **Who can get a worker credential:** only a host with a valid host bearer, and only for a worker
-  of a registered build it holds. A compromised host can therefore impersonate the workers of
-  builds it holds, and could already, since it runs them as root. It can't get a credential for a
-  curated worker, or for a build held only on another host.
+  of a registered build **it built** (`claim.host`, the control plane's own record) and still
+  holds. A compromised host can therefore impersonate the workers of builds it built, and could
+  already, since it runs them as root. It can't get a credential for a curated worker, or for a
+  build another host built, even by listing that build in its own inventory (which is the host's
+  unchecked claim). Today's worst case for a host lying in its inventory, writing another build's
+  egress log, is not widened.
 - **What impersonating a worker gives:** the Execs routed to that worker id, so the commands and
   workspaces of sandboxes of that build. The same as a stolen static token today.
 - **The control plane's signing key** now also admits workers. It already admits Exec callers and
@@ -523,23 +624,30 @@ each need the one before.
 - **Root on the host:** the agent already runs as root and calls `install-host.sh` for uninstalls.
   An install only runs what `install-host.sh` would run for an operator, with values taken from the
   host's own template record and bundle, never from the control plane's answer, except the token.
-- **Resource limits on an automatic install:** the budget is one session's minimum for the
-  snapshot's guest (#1137), which the policy's envelope already bounds (16 GiB for `base` by
-  default). Placement only asks for a worker where its memory fits above the host's floor.
-  Allowances bound what one owner can hold.
+- **Resource limits on an automatic install:** placement only asks for a worker where its
+  `costMib` fits above the host's memory floor, and allowances bound what one owner can hold. The
+  worker's own budget (#1137) only caps how many VMs it runs at once (§5.2, "Which number bounds
+  what"). The policy's envelope bounds the guest size (16 GiB for `base` by default).
 
 ## 10. Testing
 
-- **Control plane** (vitest): the token route (issued; refused for wrong host, not held, declared
-  id, retired build, feature off); `W.id` and `W.declared` at registration; `memoryMib` read and
-  write, and the old policy without it; create refused when 0; activation charged to the owner,
+- **Control plane** (vitest): the token route (issued; refused for a host that lists in its
+  inventory a build another host built, not held, declared id, retired build, feature off); `W.id`
+  (the handle-based id) and `W.declared` at registration; two builds of one template from one image
+  getting two worker ids; the egress credential lookup for a store-built `egress: true` sandbox
+  (admitted for the building host, refused for another host and for an `egress: false` build); `memoryMib` read and
+  write, the fallback to the default's `memoryMib`, and the old policy without it, with auto-install
+  on and off; create refused when 0, and a new build of a promoted template admitted for an owner
+  at 0; an owner's `deactivate {all: true}` on their own template, and refused on another's; activation charged to the owner,
   refused over the allowance with `heldBy`, free for system-wide and declared; promote and demote
   (refused when not shareable, `private` refused while promoted, the record); placement order
   (system-wide first); `preempt` selection (fewest workers, most recently started, never
   system-wide, never session-held, back-off after `preempt_refused`, no flapping within 10
   minutes); a system-wide lease kept while it waits for room, a personal one still refused, and a
   system-wide one refused when no amount of preemption would fit it; the mint's
-  `409 template_not_active` for an absent worker.
+  `409 template_not_active` for a worker expected back, and `409 template_unavailable` (no lease
+  taken) for `not_installed`, `install_failed`, `not_held` and `memfile_mismatch`;
+  `templates owners` and its `--enable`.
 - **Relay** (vitest): a worker token admitted for its own id; refused for another id, a wrong
   `typ` or `aud`, an expired token, a bad signature, an id with a static token; `SH_RELAY_TOKEN` refused for a
   template-worker id with the feature on, still admitted for other ids; the feature off; no stream
@@ -554,6 +662,10 @@ each need the one before.
   life, never touches an operator's worker, retries a failed install no sooner than 5 minutes later,
   stops a `preempt` worker the worker reports drained, and leaves one that isn't (or has no
   control socket).
+- **Workspace survival** (shell, on a KVM test host, or the worker's Go tests with a real
+  workspace root): a sandbox whose worker is preempted keeps its `/workspace` across the stop and
+  the restart, and its next command sees its files. This pins §7.4's reliance on the startup sweep
+  re-adopting workspaces (`SH_WORKSPACE_IDLE`; see #1125 for the sweep's root handling).
 - **Live acceptance** (a deployment with one template host): §1.2's items 1-6, in order, with a
   user who isn't an admin.
 
@@ -570,7 +682,8 @@ each need the one before.
 
 ## 12. Calls made in this design (for review)
 
-These were decided while writing, not discussed:
+These were decided while writing, not discussed, except item 4, which the design's owner decided in
+review. Items 15-19 answer the first PR review.
 
 1. **Signed tokens over a control-plane-written Secret.** The control plane could instead write
    random tokens into a second Secret the relay mounts. That needs new Kubernetes write rights for
@@ -581,7 +694,7 @@ These were decided while writing, not discussed:
    expiry keeps running commands safe.
 3. **One quota field, `memoryMib`, as both the switch and the allowance**, instead of a separate
    enable flag. One knob for admins; 0 is off.
-4. **Decided in review: with auto-install on, no `memoryMib` means 0.** Turning auto-install on is
+4. **With auto-install on, no `memoryMib` means 0** (decided by the design's owner). Turning auto-install on is
    what removes the operator gate, so it also turns the allowance model on: off for everyone until
    an admin enables them. With auto-install off, an upgrade changes nothing. A new deployment's
    default policy sets 0 explicitly.
@@ -592,8 +705,9 @@ These were decided while writing, not discussed:
    admin demotes or takes ownership if that's not wanted.
 8. **Preemption picks the most recently started workers first**, never touches a braked host, and
    doesn't flap: 10 minutes before asking to stop the same worker again, 60 s after a busy refusal.
-9. **The token mint waits for an absent worker** (§7.4), for every host-managed build, not only
-   preempted ones. Today it would hand out a token for an Exec that then fails.
+9. **The token mint waits for an absent worker that is expected back** (§7.4), not only a
+   preempted one. Today it would hand out a token for an Exec that then fails. A worker that can't
+   come back (`not_installed`, `install_failed`, …) is refused at once instead.
 10. **#1130 is folded in**, because a host with no curated worker can't run egress templates
     otherwise, and auto-install makes such hosts the normal case.
 11. **The worker decides whether it's idle**, through `drain-if-idle` on a local socket, not the
@@ -606,3 +720,13 @@ These were decided while writing, not discussed:
     through the token mint's wait.
 14. **`SH_RELAY_TOKEN` stops admitting template-worker ids** when worker tokens are on, so the
     shared fallback can't take an agent-installed worker's id.
+15. **Tokens are bound to the host that built the build** (`claim.host`), not to the host's
+    inventory, which is the host's own unchecked claim.
+16. **A store-built worker's id comes from the build's handle**, not the image digest, so every
+    build has its own worker and none is re-pointed.
+17. **Auto-install is opt-in everywhere**, so an upgrade never turns template creation off by
+    itself; `templates owners` makes the enabling step before it easy.
+18. **An owner may drop every lease on their own template**, so other users' leases can't hold an
+    owner's allowance with nothing the owner can do.
+19. **#1146 is folded in**: the egress credential lookup admits a store-built `egress: true`
+    sandbox for the host that built its build.

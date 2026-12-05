@@ -5,9 +5,9 @@
 - **Deciders:** MOCA team
 - **Spec:** [`../specs/2026-12-04-self-serve-templates-without-an-operator-design.md`](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
 - **Refines:** the [template lifecycle design](../specs/2026-11-03-template-lifecycle-and-provenance-design.md)
-  §6.1 ("it installs none"), §6.2 (quotas) and §6.3 ("never evicts", "never stopped under a live
-  sandbox").
-- **Issues:** rossoctl/moca#1139, #1130.
+  §6.1 ("it installs none"; the worker id from the image digest), §6.2 (quotas; "never placed by
+  evicting a leased build") and §6.3 ("never stopped under a live sandbox").
+- **Issues:** rossoctl/moca#1139, #1130, #1146.
 
 ## Context
 
@@ -35,8 +35,10 @@ Facts that shape the choice:
 
 We will let the host agent install a registered build's worker itself. Its credential is a
 **worker token** the control plane signs with its existing key (`moca-worker+jwt`: one worker id,
-host and build, 7-day expiry), issued only to a host that holds the build, and checked by the relay
-at attach. Operator-installed workers and their static tokens are unchanged.
+host and build, 7-day expiry), issued only to the host that built the build (the control plane's
+own claim record, not the host's inventory), and checked by the relay at attach. Each store-built
+build gets its own worker id. Operator-installed workers and their static tokens are unchanged.
+Auto-install is opt-in.
 
 We will gate who may make templates with an admin-set **memory allowance** per user
 (`quota.memoryMib`, 0 = not enabled, the new default). A user's personal templates count against
@@ -74,8 +76,9 @@ lease-mode VM) and stops taking new Execs in the same step, so a running command
   the allowance takes its place from the same moment.
 - Negative / accepted cost: the control plane's signing key now also admits workers. It already
   admits Exec callers, so a compromise of it was already total.
-- Follow-up owed: #1134 and #1137 first; then the worker, relay, control-plane and agent changes in
-  the order the spec gives (§8.3); docs; an installer for the host itself (#1143).
+- Follow-up owed: the worker, relay, control-plane and agent changes in the order the spec gives
+  (§8.3; its prerequisites #1134, #1137 and #1147 have merged); docs; an installer for the host
+  itself (#1143).
 
 ---
 
