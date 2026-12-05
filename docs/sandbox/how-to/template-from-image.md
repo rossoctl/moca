@@ -212,6 +212,12 @@ per build. Ask your operator.
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).
 
+**A long job runs in steps.** Each command runs for at most the sandbox token's lifetime minus
+60 s (14 minutes by default, 59 minutes at most), and in the default `per-exec` mode only
+`/workspace` is kept from one command to the next: no process, nor any file elsewhere. Run a
+longer job as steps that save their progress under `/workspace`
+([Long jobs](work-with-a-sandbox.md#long-jobs)).
+
 ## 7. Make it available to others
 
 **A new template is visible to everyone on the deployment by default** (`deployment` visibility):
