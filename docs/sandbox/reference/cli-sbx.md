@@ -109,9 +109,11 @@ a repository's sandbox, in the order you use it:
                                                  interrupted; --timeout: S seconds, by default and
                                                  at most the sandbox token's lifetime minus 60 s;
                                                  --sandbox: the sandbox to run it in)
-  mocactl sbx put PATH [--sandbox SANDBOX]       write stdin to PATH under /workspace
-                                                 (a refusal before start: retried, 75, as run's;
-                                                 --sandbox: the sandbox to write to)
+  mocactl sbx put PATH [--sandbox SANDBOX] [--fromfile FILE]   write stdin (or FILE) to PATH under /workspace
+                                                 (stdin: at most 14 MiB; --fromfile: a local file of
+                                                 any size, sent in 14 MiB parts and written to PATH
+                                                 whole; a refusal before start: retried, 75, as
+                                                 run's; --sandbox: the sandbox to write to)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
                                                  FILE (--apply: apply it here, then advance the
                                                  sandbox's baseline)

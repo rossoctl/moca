@@ -525,7 +525,12 @@ describe('mocactl sbx run (SBX0 §6.1, §6.5)', () => {
 
   it('needs a sandbox: --sandbox or a .sbx/sandbox.json (exit 2)', async () => {
     const { home, env, io } = setup();
-    expect(await sbxMain(['run', '--', 'ls'], env, io, { home, cwd: tmpdir() })).toBe(2);
+    expect(
+      await sbxMain(['run', '--', 'ls'], env, io, {
+        home,
+        cwd: mkdtempSync(join(tmpdir(), 'sbx-nobind-')),
+      }),
+    ).toBe(2);
     expect(io.errs.join('\n')).toMatch(/--sandbox SANDBOX/);
   });
 
@@ -797,6 +802,154 @@ describe('mocactl sbx put (SBX0 §6.1)', () => {
     const { home, env, io } = setup();
     expect(await sbxMain(['put', '--sandbox', SBX], env, io, { home })).toBe(2);
     expect(await sbxMain(['put', 'a', 'b', '--sandbox', SBX], env, io, { home })).toBe(2);
+  });
+});
+
+describe('mocactl sbx put --fromfile FILE (#1140)', () => {
+  /** A local file with `content`, in a fresh directory. */
+  const localFile = (content: Buffer | string) => {
+    const dir = mkdtempSync(join(tmpdir(), 'sbx-put-'));
+    const path = join(dir, 'input.bin');
+    writeFileSync(path, content);
+    return path;
+  };
+  /** An exec that runs each command in a local shell, /workspace being `ws`. */
+  const shellExec = (ws: string) => {
+    const sent: { command: string; stdin?: string }[] = [];
+    const factory = (o: ExecConnOptions) => ({
+      exec: async (command: string, x: { stdin?: Uint8Array } = {}) => {
+        await o.token({ force: false, minValidS: 60, activity: true });
+        sent.push({ command, stdin: x.stdin ? Buffer.from(x.stdin).toString() : undefined });
+        try {
+          execFileSync('sh', ['-c', command.replaceAll('/workspace', ws)], {
+            input: x.stdin ?? Buffer.alloc(0),
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          return res({ stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+        } catch (err) {
+          const e = err as { status: number; stderr: Buffer };
+          return res({ exitCode: e.status, stdout: Buffer.alloc(0), stderr: e.stderr });
+        }
+      },
+      close: () => {},
+      ...NO_LEASE,
+    });
+    return { factory, sent };
+  };
+
+  it('writes a small file in one Exec, with the atomic write command, without reading stdin', async () => {
+    const { home, env, io } = setup();
+    const x = fakeExec(() => res({ stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }));
+    let read = false;
+    const code = await sbxMain(
+      ['put', 'out/b.txt', '--sandbox', SBX, '--fromfile', localFile('héllo\n')],
+      env,
+      io,
+      {
+        home,
+        fetchImpl: mint().fetchImpl,
+        execFactory: x.factory,
+        stdinIsTTY: true,
+        readStdinBytes: async () => ((read = true), Buffer.from('x')),
+      },
+    );
+    expect(code).toBe(0);
+    expect(read).toBe(false);
+    expect(x.sent).toEqual([
+      { command: writeFileCommand('/workspace/out/b.txt'), stdin: 'héllo\n', timeoutS: 120 },
+    ]);
+    expect(io.errs).toEqual([]);
+  });
+
+  it('sends a file over one Exec in parts, and the target appears whole, with no staging file left', async () => {
+    const { home, env, io } = setup();
+    const ws = mkdtempSync(join(tmpdir(), 'sbx-ws-'));
+    const body = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    const x = shellExec(ws);
+    const code = await sbxMain(
+      ['put', 'deep/dir/c.bin', '--sandbox', SBX, '--fromfile', localFile(body)],
+      env,
+      io,
+      { home, fetchImpl: mint().fetchImpl, execFactory: x.factory, putPartBytes: 10 },
+    );
+    expect(io.errs.filter((l) => !/part \d of 4$/.test(l))).toEqual([]);
+    expect(code).toBe(0);
+    expect(x.sent.map((s) => s.stdin)).toEqual([
+      'abcdefghij',
+      'klmnopqrst',
+      'uvwxyz0123',
+      '456789',
+    ]);
+    expect(readFileSync(join(ws, 'deep/dir/c.bin'), 'utf8')).toBe(body);
+    expect(execFileSync('ls', ['-A', join(ws, 'deep/dir')]).toString()).toBe('c.bin\n');
+    expect(io.errs).toHaveLength(4);
+    expect(io.errs[3]).toBe('sbx: put /workspace/deep/dir/c.bin: part 4 of 4');
+  });
+
+  it('a part that fails exits 1, names the part, leaves the target alone, and removes the staging file', async () => {
+    const { home, env, io } = setup();
+    const ws = mkdtempSync(join(tmpdir(), 'sbx-ws-'));
+    mkdirSync(join(ws, 'd'));
+    writeFileSync(join(ws, 'd/t.bin'), 'old');
+    const inner = shellExec(ws);
+    let n = 0;
+    const factory = (o: ExecConnOptions) => {
+      const c = inner.factory(o);
+      return {
+        ...c,
+        exec: async (command: string, x: { stdin?: Uint8Array } = {}) =>
+          ++n === 2 ? res({ exitCode: 1, stderr: Buffer.from('disk full\n') }) : c.exec(command, x),
+      };
+    };
+    const code = await sbxMain(
+      ['put', 'd/t.bin', '--sandbox', SBX, '--fromfile', localFile('0123456789abcdef')],
+      env,
+      io,
+      { home, fetchImpl: mint().fetchImpl, execFactory: factory, putPartBytes: 6 },
+    );
+    expect(code).toBe(1);
+    expect(io.errs.join('\n')).toContain('put failed (part 2 of 3): disk full');
+    expect(readFileSync(join(ws, 'd/t.bin'), 'utf8')).toBe('old');
+    expect(execFileSync('ls', ['-A', join(ws, 'd')]).toString()).toBe('t.bin\n');
+  });
+
+  it('refuses a FILE that is missing or not a regular file, before any request (exit 2)', async () => {
+    const { home, env, io } = setup();
+    const cp = mint();
+    for (const f of ['/nonexistent/input.bin', mkdtempSync(join(tmpdir(), 'sbx-put-dir-'))]) {
+      expect(
+        await sbxMain(['put', 'a', '--sandbox', SBX, '--fromfile', f], env, io, {
+          home,
+          fetchImpl: cp.fetchImpl,
+          execFactory: fakeExec().factory,
+        }),
+      ).toBe(2);
+    }
+    expect(io.errs.join('\n')).toMatch(/no such file/);
+    expect(io.errs.join('\n')).toMatch(/not a regular file/);
+    expect(cp.calls).toEqual([]);
+  });
+
+  it('is refused on any command but put (exit 2)', async () => {
+    const { home, env, io } = setup();
+    expect(
+      await sbxMain(['run', '--sandbox', SBX, '--fromfile', 'x', '--', 'ls'], env, io, { home }),
+    ).toBe(2);
+    expect(io.errs.join('\n')).toContain('--fromfile only applies to put');
+  });
+
+  it('stdin over the cap points at --fromfile', async () => {
+    const { home, env, io } = setup();
+    expect(
+      await sbxMain(['put', 'big.bin', '--sandbox', SBX], env, io, {
+        home,
+        fetchImpl: mint().fetchImpl,
+        execFactory: fakeExec().factory,
+        stdinIsTTY: false,
+        readStdinBytes: async () => Buffer.alloc(MAX_STDIN_BYTES + 1),
+      }),
+    ).toBe(2);
+    expect(io.errs.join('\n')).toContain('--fromfile FILE');
   });
 });
 
