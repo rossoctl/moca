@@ -4495,7 +4495,8 @@ paths:
         image-digest worker id gets none. The calling host is the one that built it (the build's
         claim, the control plane's own record: listing another host's build in an inventory gets
         nothing). And the host still holds it: its last inventory lists it, or it reported the
-        build `built` after that inventory. A host that has sent no inventory since the control
+        build `built` after that inventory (times are whole seconds: a build reported built in the
+        same second as the last inventory counts as built after it). A host that has sent no inventory since the control
         plane started counts as not holding it, until its next inventory.
 
         A refusal issues nothing. An issue writes an audit line, `worker_token_issued`, with the

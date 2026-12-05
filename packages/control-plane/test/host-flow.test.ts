@@ -1101,6 +1101,20 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     expect((r.body as Body).expiresAt).toBe(NOW_S + 60 + 3600);
   });
 
+  it('counts a build reported built in the same second as the last inventory as built after it', async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    d.config.workerTokenTtlS = 3600;
+    await inventory(d, 'host-1', []);
+    const build = await claimAndBuild(d);
+    const worker = workerIdOf(ID, build);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records({ t: { worker } }) }),
+      d,
+    );
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+  });
+
   it('refuses a host with no inventory at all (host state is in memory: a restart forgets it)', async () => {
     // builtAt is durable and the host registry is not: after a control-plane restart, "no
     // inventory" must not read as "built after it". The next inventory (every poll) restores it.

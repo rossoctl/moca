@@ -881,7 +881,10 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // Held: the host's last inventory lists it, or it reported the build built after that
     // inventory. Fail closed with no inventory at all: host state is in memory and builtAt is
     // durable, so after a control-plane restart "no inventory" must not read as "built after it"
-    // (the agent's next poll sends one).
+    // (the agent's next poll sends one). Both times are whole seconds, and the comparison is
+    // inclusive: a build reported built in the same second as the last inventory counts as built
+    // after it (a fast build's report can land in the inventory's second; that inventory, sent
+    // before the snapshot existed, does not list it).
     const st = deps.hosts?.get(host);
     const builtSince = build.builtAt !== undefined && st !== undefined && build.builtAt >= st.at;
     if (st?.holds[build.buildId] === undefined && !builtSince)
