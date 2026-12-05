@@ -1,6 +1,6 @@
 # Self-serve templates without an operator: host-installed workers, memory allowances and system-wide templates — Design
 
-Version: 0.3 (draft for review) — December 5, 2026
+Version: 0.4 (draft for review) — December 5, 2026
 Status: Proposed.
 Milestone: **Template auto-install**, an increment of the
 [template lifecycle](2026-11-03-template-lifecycle-and-provenance-design.md), registered in
@@ -13,7 +13,9 @@ per build (§3.3), opt-in auto-install (§8), egress credentials for agent-insta
 the token mint's fast refusal for a worker that won't come back (§7.4), and an owner's release of
 every lease on their own template (§5.2). v0.3 answers the second: an install counts as done only
 once it succeeded (§4.1), a token for a build its host has just built (§3.2), and one rule for the
-allowance on new and existing deployments (§5.1).
+allowance on new and existing deployments (§5.1). v0.4 takes the approving review's non-blocking
+points: a full rollback of a failed install, `worker_tokens_off` read from the control plane's own
+setting, the bundle re-copy on upgrade, and `--memory-mib` on its own.
 
 Builds on these, reusing them without redesign:
 
@@ -158,7 +160,9 @@ plane issues a token only when all of these hold:
 - the requesting host is **the host that built it** (`build.claim.host`), and it still holds the
   snapshot: its last inventory lists it, **or** it reported the build `built` after that inventory
   (the agent sends its inventory before it builds, so a build registered in this run isn't in it
-  yet; placement already allows for this, `heldFresh` in `host-handlers.ts`). The claim is the
+  yet). The route compares the build's `built` report time with the host's last inventory time
+  (`at`), as the registration path already trusts the reporting host for a build it has just built
+  (`heldFreshElsewhere` and the `supersedes` check in `host-handlers.ts`). The claim is the
   control plane's own record, so a host can't obtain a credential for another host's build by
   listing it in its inventory. Snapshots are never copied
   between hosts today; if that is added, it needs its own record of which host may serve a build;
@@ -271,9 +275,13 @@ provenance stream every 15 s.
 and its manifest line before it runs `systemctl daemon-reload`, `enable` and `restart`, under
 `set -e`, so a failed restart today dies with both on disk, and an agent that tested only for the
 env file would never retry. In `--agent` mode, `install-host.sh` sets an `EXIT` trap in
-`install_worker` that, on a non-zero exit, removes the env file, the token file's copy it wrote, and
-the worker's manifest lines. It writes `agent-installed <id>` only after `systemctl restart`
-returned 0. And the agent, as a second guard, treats an `agent-installing <id>` line with no
+`install_worker` that, on a non-zero exit, **undoes everything the install wrote for this worker**:
+`systemctl disable` if `enable` ran (so the next boot doesn't start a worker with no env file),
+the slice unit, the egress drop-in, the relay CA copy, the env file, the token copy, and the
+worker's manifest lines, then `systemctl daemon-reload`. That is the worker's own part of
+`--uninstall --keep-shared`, run against what was written so far, so nothing is left untracked.
+Shared units the install created (`moca-egress`) stay, as `--keep-shared` keeps them. It writes
+`agent-installed <id>` only after `systemctl restart` returned 0. And the agent, as a second guard, treats an `agent-installing <id>` line with no
 `agent-installed <id>` as not installed, so a trap that never ran (the host lost power) is also
 retried.
 
@@ -308,8 +316,9 @@ retried.
   stored per build like `refused`, and **reaches readiness**: a leased build whose only placement's
   host reports it reads `unavailable` with `readinessReason: install_failed`. The existing `refused`
   ("worker not installed") reaches readiness as `not_installed` when auto-install is off for that
-  host. The control plane knows which: the agent reports `agentInstall: true|false` in its
-  inventory's `limits`, from `SBX_AGENT_INSTALL`. Both are shown by `mocactl sbx templates show`
+  host: the agent reports `agentInstall: false` in its inventory's `limits` (from
+  `SBX_AGENT_INSTALL`), **or** the control plane's own `SH_WORKER_TOKENS` is off. The second
+  covers an out-of-step bundle (§8.1), where the agent still says `true` but can't get a token. Both are shown by `mocactl sbx templates show`
   and `activate --wait` as one plain sentence. These readiness reasons apply with auto-install on or
   off: they are a fix for today's endless `activating`, not part of the switch.
 - **A failed start of an installed worker** (a `refused` for any other reason, such as
@@ -354,7 +363,11 @@ A new optional quota field, `memoryMib`, in the default quota and in each subjec
 (`quota`, `quotaBySubject`). It is written like the other quota fields, by an admin with
 `PUT /v1/quota/{default|subject}` and `mocactl sbx templates quota TARGET --memory-mib N`, with the
 same compare-and-set and the same `policy` record. A write without `memoryMib` keeps the target's,
-as `owned` works today. An override without `memoryMib` falls back to the default's `memoryMib`.
+as `owned` works today. **`--memory-mib` may be given on its own.** Today the CLI requires
+`--templates`, `--builds-queued` and `--active` together (`cli.ts`), and the server's `quotaBody`
+requires those three; both change so that a counter left out keeps the target override's value,
+or, for a subject with no override yet, the default's. So enabling a user is one flag, and the
+new override copies the default's three counters. An override without `memoryMib` falls back to the default's `memoryMib`.
 That is a new fallback rule: `quotaFor` today falls back field by field only for `owned`, and
 requires `templates`, `buildsQueued` and `active` in every override. `QUOTA_KEYS` and the quota
 validator in `policyProblems` (which today allows only `templates`, `buildsQueued`, `active` and
@@ -457,8 +470,8 @@ budget only stops one worker running more VMs than it should.
 - **Promotion applies to the template**, so to all its builds. A new build its owner registers
   later is system-wide too, and the owner's allowance doesn't gate it (§5.1). The owner keeps every owner action, tags included. An admin who doesn't
   trust that demotes, or transfers ownership (`PUT /v1/templates/{id}/owner`) to an admin.
-- **Charges:** from the next activation, nothing about the template is charged. Its builds leave
-  their owner's `usedMib` at once.
+- **Charges:** the charge is removed at once: the template's builds leave their owner's
+  `usedMib` with the promotion, and no later activation charges them.
 - **Lifecycle:** a promoted template still starts on demand, by lease, and stops when nobody holds
   a lease and no sandbox runs on it, exactly like any store template today. It isn't always on, as
   declared templates are.
@@ -585,7 +598,9 @@ an existing one turns it on with the sequence in §8.2.
 With `SBX_TEMPLATE_AUTO_INSTALL=0`, installation and credentials work as today: operator installs
 and static tokens. `setup.sh` writes `SBX_AGENT_INSTALL=0` into the host bundles then, and an agent
 whose token request is answered `403 worker_tokens_off` (a bundle that is out of step) installs
-nothing and reports the worker `refused` ("worker not installed"), as today, not `install_failed`. The readiness reasons of §4.3 (`not_installed` instead of an endless
+nothing and reports the worker `refused` ("worker not installed"), as today, not `install_failed`.
+The control plane reads that as `not_installed` from its own setting, whatever the agent's
+`agentInstall` says (§4.3), so the build doesn't sit in `activating`. The readiness reasons of §4.3 (`not_installed` instead of an endless
 `activating`) apply in both modes.
 
 Promotion is always available with the template store. The memory allowance applies whenever the
@@ -605,15 +620,21 @@ turning auto-install on also turns creation off for everyone an admin hasn't ena
   and their sandboxes keep running. To activate one again, its owner needs an allowance, or an admin
   promotes it. With auto-install off, nothing changes.
 - **Turning it on for an existing deployment**, in order:
-  1. Upgrade with `SBX_TEMPLATE_AUTO_INSTALL` unset: nothing changes yet.
+  1. Upgrade with `SBX_TEMPLATE_AUTO_INSTALL` unset. Creation and installation don't change yet;
+     readiness and the token mint already report a worker that isn't installed or failed to start
+     (§4.3, §7.4), in both modes.
   2. An admin lists who owns templates now, with what each would cost:
      `mocactl sbx templates owners` (new, admins only), one line per owner with their templates'
      ids, kinds and `costMib`, and the allowance each would need to activate all of them.
   3. The admin enables those users (`mocactl sbx templates quota SUBJECT --memory-mib N`), or
      promotes the templates meant for everyone, or both. `templates owners --enable` writes an
-     override for every listed owner that has none, at the allowance printed, as one
-     compare-and-set per owner, and prints old -> new for each.
-  4. The operator sets `SBX_TEMPLATE_AUTO_INSTALL=1` and re-runs `setup.sh`.
+     override for every listed owner that has none, at the allowance printed and with the
+     default's three counters, as one compare-and-set per owner, and prints old -> new for each.
+  4. The operator sets `SBX_TEMPLATE_AUTO_INSTALL=1`, re-runs `setup.sh`, and **copies each
+     regenerated host bundle** (`.generated/host-agent/<id>/`) to its template host, then restarts
+     the agent's timers. `SBX_AGENT_INSTALL` lives in the host's own `host-agent.env`, which
+     `setup.sh` doesn't reach: a host that keeps its old copy keeps `SBX_AGENT_INSTALL=0` and never
+     installs, while the control plane has the feature on.
      Operator-installed workers keep running and keep their static tokens throughout.
 - **The wanted answer's `preempt`** is ignored by an older agent, so nothing is stopped and the
   system-wide build waits, as today.
@@ -662,7 +683,9 @@ each need the one before.
 
 ## 10. Testing
 
-- **Control plane** (vitest): the token route (issued, including for a build the host reported
+- **Control plane** (vitest): a quota write with only `memoryMib` (kept counters for an existing
+  override, the default's for a new one); `not_installed` with `SH_WORKER_TOKENS` off and an agent
+  reporting `agentInstall: true`; the token route (issued, including for a build the host reported
   built after its last inventory; refused for a host that lists in its inventory a build another
   host built, not held, declared id, retired build, feature off); `W.id`
   (the handle-based id) and `W.declared` at registration; two builds of one template from one image
@@ -692,7 +715,8 @@ each need the one before.
   Exec admitted under the pool's lock.
 - **`install-host.sh` and `host-agent.sh`** (the shell test files): `--agent` with `--token-file`
   writes `SANDBOX_TOKEN_FILE` and the manifest lines; a failed `systemctl restart` (and a failed
-  `daemon-reload`) under `--agent` leaves no env file and no manifest line, and the agent retries
+  `daemon-reload`) under `--agent` leaves no env file, no manifest line, no enabled unit, no slice,
+  no drop-in and no CA copy, and keeps a shared `moca-egress`; and the agent retries
   that install after 5 minutes; an `agent-installing` line with no `agent-installed` counts as not
   installed; with `SBX_AGENT_INSTALL=0`, or a `worker_tokens_off` answer, no install is tried; `--no-wait`; `--egress` with no worker
   installs the unit; the agent installs a `run` worker, counts it as a start, renews a token at half
@@ -776,3 +800,9 @@ review. Items 15-19 answer the first PR review.
     failed start of an installed worker reads `start_failed`.
 23. **`SBX_AGENT_INSTALL` follows `SBX_TEMPLATE_AUTO_INSTALL`**, so with the feature off the agent
     never tries an install that can't get a token.
+24. **A failed agent install is rolled back completely** (v0.4): disable, slice, drop-in, CA copy,
+    env, token and manifest lines, shared units kept.
+25. **`not_installed` also follows the control plane's own `SH_WORKER_TOKENS`**, so an out-of-step
+    bundle doesn't leave a build `activating`.
+26. **`--memory-mib` alone is a valid quota write**; omitted counters keep the target's, or copy the
+    default's for a new override.
