@@ -62,7 +62,9 @@
 #
 # --egress takes deploy/sbx/.generated/egress (egress.env, egress.token [+ api-ca.crt]) and turns on
 # credential injection in the moca-egress this script installed (spec §6.2; refused beside a
-# moca-egress.service it did not install). It generates the host's interception CA ONCE
+# moca-egress.service it did not install). On a host with no moca-egress.service yet (no worker
+# installed), it first installs moca-egress as a worker install does (#1130), so a fresh host runs
+# --egress first, then builds its snapshots with the CA, then installs workers. It generates the host's interception CA ONCE
 # ($SBX_ENV_DIR/egress/ca.crt 0644 and ca.key 0600; a re-run keeps it, to rotate delete both and
 # re-run, then rebuild the snapshot), writes the token (0600) and the drop-in
 # moca-egress.service.d/sbx-credentials.conf (every file via LoadCredential=: $SBX_ENV_DIR is 0700),
@@ -487,8 +489,11 @@ install_egress_credentials() {
   if [[ -f "$b/api-ca.crt" ]]; then
     grep -q -- '-----BEGIN CERTIFICATE-----' "$b/api-ca.crt" || die "$b/api-ca.crt holds no PEM certificate"
   fi
+  # A host with no worker yet (#1130): moca-egress is installed here, as a worker install does, so the
+  # CA exists before the first build that needs it. The ownership check below then finds it ours.
   if [[ ! -e "$unit" ]]; then
-    die "no $unit: install a worker first (this script installs moca-egress with it), then re-run --egress"
+    log 'no moca-egress.service yet: installing it (no worker needed)'
+    install_egress
   fi
   egress_claimed unit "$unit" && egress_unit_is_ours "$unit" "$(egress_recorded_hash unit "$unit")" ||
     die "$unit is the P6-owned moca-egress (this script did not install it): configure its credentials with its own installer; the P6's proxy is not reconfigured from here"
@@ -523,7 +528,7 @@ install_egress_credentials() {
   log "moca-egress now injects credentials; build snapshots with: deploy/microvm/build-snapshot.sh --egress-ca $d/ca.crt --out $SBX_SRV/snapshots/<image>"
 }
 
-# warn_untrusting_workers: a warning, not a refusal, because the fresh-host order installs the worker first.
+# warn_untrusting_workers: a warning, not a refusal, because an existing host's workers predate the CA.
 warn_untrusting_workers() {
   local want f id img got
   want="$(ca_fingerprint "$(EGRESS_CRED_DIR)/ca.crt")"

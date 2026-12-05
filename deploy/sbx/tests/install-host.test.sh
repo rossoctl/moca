@@ -1081,6 +1081,38 @@ pass '--egress refuses a moca-egress.service this script did not install'
 rm -rf "$CD"; sed -i.bak '/^egress credential /d' "$EM"; rm -f "$EM.bak"
 [[ ! -s "$EM" ]] || fail "manifest not empty at the end of the credentials block: $(cat "$EM")"
 
+# --egress on a host with no worker yet (#1130): it installs moca-egress itself, then the CA and the
+# drop-in, so the CA exists before the first build that needs it.
+: >"$MOCK_LOG"
+bash "$INSTALL" --egress "$(ebundle)" >"$TMP/out" 2>&1 || fail "--egress on an empty host: $(cat "$TMP/out")"
+[[ -f "$SBX_UNIT_DIR/moca-egress.service" ]] || fail 'no moca-egress.service installed'
+grep -q "^egress unit $SBX_UNIT_DIR/moca-egress.service " "$SBX_ENV_DIR/manifest" || fail 'the unit is not recorded as ours'
+[[ -f "$SBX_ENV_DIR/egress/ca.crt" && -f "$DROPIN" ]] || fail 'no CA or drop-in'
+! grep -q '^worker ' "$SBX_ENV_DIR/manifest" || fail 'a worker line appeared'
+grep -q 'systemctl enable moca-egress.service' "$MOCK_LOG" || fail 'moca-egress not enabled'
+grep -q 'no moca-egress.service yet: installing it (no worker needed)' "$TMP/out" || fail 'the install of moca-egress is not said'
+pass '--egress on a host with no worker installs moca-egress, the CA and the drop-in'
+
+# The first worker after it reuses the unit this script installed, as its own: credentials stay on.
+snap_with fpfirst "$(fp_of "$SBX_ENV_DIR/egress/ca.crt")"
+bash "$INSTALL" "$(bundle sbx_first)" --snapshot fpfirst >"$TMP/out" 2>&1 || fail "the first worker after --egress: $(cat "$TMP/out")"
+! grep -q 'reusing the existing' "$TMP/out" || fail 'the worker install took the moca-egress --egress installed as foreign'
+[[ -f "$DROPIN" && -f "$SBX_UNIT_DIR/sbx-worker@sbx_first.service.d/egress.conf" ]] || fail 'the credential drop-in or the worker egress drop-in is missing'
+grep -qx 'MOCA_EGRESS_CONTROL_SOCK=/run/moca-egress/control.sock' "$SBX_ENV_DIR/workers/sbx_first.env" || fail 'the worker is not wired to moca-egress'
+bash "$INSTALL" --uninstall sbx_first >"$TMP/out" 2>&1 || fail 'uninstall sbx_first'
+pass 'a worker installed after --egress on an empty host keeps credentials on'
+
+# A missing moca-egress binary is refused before anything is written.
+rm -rf "$CD"; sed -i.bak '/^egress credential /d' "$EM"; rm -f "$EM.bak"
+[[ ! -s "$EM" && ! -e "$U" ]] || fail "the host is not empty again: $(cat "$EM")"
+rm -f "$SBX_BIN_DIR/moca-egress"; : >"$MOCK_LOG"
+rc=0; bash "$INSTALL" --egress "$(ebundle)" >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) && grep -q "no $SBX_BIN_DIR/moca-egress" "$TMP/out" || fail "a missing binary was not refused: rc $rc"
+[[ ! -e "$U" && ! -e "$CD/ca.crt" && ! -e "$DROPIN" && ! -s "$EM" ]] || fail 'wrote the unit, the CA or the drop-in before refusing a missing binary'
+! grep -q systemctl "$MOCK_LOG" || fail 'touched systemd before refusing a missing binary'
+fake_egress
+pass '--egress on an empty host refuses a missing moca-egress binary before writing'
+
 # The guest RAM comes from the snapshot's manifest, never the unit's 256: a 4096 MiB snapshot sized as
 # 256 would be admitted at a sixteenth of its cost and run in a cgroup too small for its memfile.
 snap big 4096
