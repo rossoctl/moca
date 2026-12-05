@@ -2971,6 +2971,43 @@ async function setSystemWide(ctx: RequestCtx, deps: CpDeps, to: boolean) {
 }
 
 /**
+ * GET /v1/template-owners (self-serve templates §8.2, §13): for admins, each owner's templates that
+ * have a registered default build, their kind and cost, and the memory allowance the owner needs
+ * to activate all of them (the sum over the personal ones: a system-wide template is charged to
+ * nobody). `allowance` is the owner's memoryFor now, or null where no allowance rule applies.
+ * Declared templates (no owner) are not listed, nor an owner with nothing to activate.
+ */
+async function listTemplateOwners(ctx: RequestCtx, deps: CpDeps) {
+  const p = requireEnrolled(ctx, deps);
+  if (!isAdmin(p))
+    throw new CpError('forbidden', 'listing template owners requires the admin role');
+  const { cat, policy } = writable(deps);
+  const { policy: pol } = await policy.current();
+  const autoInstall = deps.config.workerTokens === true;
+  type Owned = { id: string; kind: 'system' | 'personal'; buildId: string; costMib: number };
+  const byOwner = new Map<string, Owned[]>();
+  for (const d of await cat.list()) {
+    if (d.owner === null) continue;
+    const def = resolveBuild(d, {});
+    if (!def || def.status !== 'registered') continue;
+    const kind = isPersonal(d) ? 'personal' : 'system';
+    const list = byOwner.get(d.owner) ?? [];
+    list.push({ id: d.id, kind, buildId: def.buildId, costMib: costMib(def) });
+    byOwner.set(d.owner, list);
+  }
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const owners = [...byOwner.entries()]
+    .sort(([a], [b]) => cmp(a, b))
+    .map(([owner, templates]) => ({
+      owner,
+      templates: templates.sort((a, b) => cmp(a.id, b.id)),
+      neededMib: templates.filter((t) => t.kind === 'personal').reduce((n, t) => n + t.costMib, 0),
+      allowance: memoryFor(pol, owner, autoInstall),
+    }));
+  return { status: 200, body: { owners } };
+}
+
+/**
  * How `next` accepts more than `cur`, as one profile: a rule dropped from `requires`, the offline
  * gate no longer required, self-attestation (or its egress) turned on, an envelope bound raised or
  * removed, or the exact size changed or removed. Empty: `next` accepts no more than `cur`.
@@ -3166,6 +3203,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   transferTemplateOwner,
   promoteTemplate: (ctx, deps) => setSystemWide(ctx, deps, true),
   demoteTemplate: (ctx, deps) => setSystemWide(ctx, deps, false),
+  listTemplateOwners,
 
   // Activation leases (§6.3): take or renew, and release.
   activateTemplate: activate,

@@ -610,6 +610,16 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'transferTemplateOwner',
   },
+  // Self-serve templates §8.2, §13: an admin lists template owners and the allowance each needs.
+  // It lives outside /v1/templates/ so it can't shadow a template id (`owners` is a valid one).
+  {
+    method: 'GET',
+    path: '/v1/template-owners',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'listTemplateOwners',
+  },
   // Self-serve templates §6.1: an admin promotes a template to system-wide, or demotes it.
   {
     method: 'POST',

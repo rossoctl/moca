@@ -3744,6 +3744,63 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /v1/template-owners:
+    get:
+      operationId: listTemplateOwners
+      summary: List template owners and the memory allowance each needs (an admin)
+      description: |
+        Self-serve templates §8.2, §13. One entry per owner, sorted by subject: their templates that
+        have a registered default build (id, `kind` `personal` or `system`, build id, `costMib`),
+        `neededMib` (the sum of `costMib` over the personal ones) and `allowance` (the owner's
+        memory allowance now, or null where no rule applies). Declared templates are not listed.
+        Outside `/v1/templates/`, so no template id is reserved.
+      security: [{ sessionToken: [] }]
+      responses:
+        '200':
+          description: the owners
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owners]
+                properties:
+                  owners:
+                    type: array
+                    items:
+                      type: object
+                      required: [owner, templates, neededMib, allowance]
+                      properties:
+                        owner: { type: string }
+                        templates:
+                          type: array
+                          items:
+                            type: object
+                            required: [id, kind, buildId, costMib]
+                            properties:
+                              id: { type: string }
+                              kind: { type: string, enum: [personal, system] }
+                              buildId: { type: string }
+                              costMib: { type: integer }
+                        neededMib: { type: integer }
+                        allowance:
+                          oneOf:
+                            - type: 'null'
+                            - type: object
+                              required: [limitMib, source]
+                              properties:
+                                limitMib: { type: integer }
+                                source: { type: string, enum: [subject, default, unset] }
+        '400':
+          description: '`invalid_request`: this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/templates/{id}/promote:
     post:
       operationId: promoteTemplate

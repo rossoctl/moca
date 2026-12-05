@@ -758,3 +758,91 @@ describe('promote and demote (self-serve templates §6.1)', () => {
     expect(await codeOf(() => promote(d, admin, 'nope'))).toBe('template_not_found');
   });
 });
+
+describe('GET /v1/template-owners (self-serve templates §8.2, §13)', () => {
+  const owners = (d: TestDeps, principal = admin) =>
+    HANDLERS.listTemplateOwners!(ctx({ principal }), d);
+  /** A template `id` of `principal`'s, its one build registered as hash(c) when `register`. */
+  async function make(d: TestDeps, id: string, principal = alice, c = '1', register = true) {
+    await HANDLERS.createTemplate!(
+      ctx({ principal, body: createBody({ id, spec: { ...spec, description: id } }) }),
+      d,
+    );
+    if (!register) return;
+    await d.templates!.update!(id, async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((x) => ({
+        ...x,
+        status: 'registered' as const,
+        buildId: hash(c),
+        worker: `sbx_${id}`,
+      })),
+      tags: { default: hash(c) },
+    }));
+  }
+
+  it("lists each owner with their templates' kinds, costs and the allowance they need", async () => {
+    const d = stored();
+    await make(d, 't1', alice, '1');
+    await make(d, 't2', alice, '2');
+    await make(d, 't3', bob, '3');
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    const r = await owners(d);
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({
+      owners: [
+        {
+          owner: alice.sub,
+          templates: [
+            { id: 't1', kind: 'personal', buildId: hash('1'), costMib: 4224 },
+            { id: 't2', kind: 'system', buildId: hash('2'), costMib: 4224 },
+          ],
+          // The system-wide one is charged to nobody: only t1 is needed.
+          neededMib: 4224,
+          // Auto-install off, no memoryMib anywhere: no allowance rule applies.
+          allowance: null,
+        },
+        {
+          owner: bob.sub,
+          templates: [{ id: 't3', kind: 'personal', buildId: hash('3'), costMib: 4224 }],
+          neededMib: 4224,
+          allowance: null,
+        },
+      ].sort((a, b) => (a.owner < b.owner ? -1 : 1)),
+    });
+    // The allowance is memoryFor's: 0 (unset) with auto-install on, an override's when set.
+    d.config.workerTokens = true;
+    await HANDLERS.putQuota!(
+      ctx({ principal: admin, params: { subject: bob.sub }, body: { memoryMib: 8192 } }),
+      d,
+    );
+    const by = Object.fromEntries(
+      ((await owners(d)).body as Body).owners.map((o: Body) => [o.owner, o.allowance]),
+    );
+    expect(by).toEqual({
+      [alice.sub]: { limitMib: 0, source: 'unset' },
+      [bob.sub]: { limitMib: 8192, source: 'subject' },
+    });
+  });
+
+  it('leaves out templates with no registered build, and built-in ones', async () => {
+    const d = stored([{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
+    await make(d, 't1', alice, '1');
+    // Queued, never registered: nothing to activate.
+    await make(d, 't2', alice, '2', false);
+    await make(d, 't3', bob, '3', false);
+    const r = (await owners(d)).body as Body;
+    expect(r.owners.map((o: Body) => o.owner)).toEqual([alice.sub]);
+    expect(r.owners[0].templates.map((t: Body) => t.id)).toEqual(['t1']);
+    expect(JSON.stringify(r)).not.toContain('"py"');
+  });
+
+  it('refuses a non-admin', async () => {
+    const d = stored();
+    await make(d, 't1', alice, '1');
+    await expect(owners(d, alice)).rejects.toMatchObject({
+      code: 'forbidden',
+      message: 'listing template owners requires the admin role',
+    });
+  });
+});

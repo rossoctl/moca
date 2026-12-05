@@ -50,6 +50,8 @@ const SHARED = [
   'POST /v1/templates/{id}/builds/{build}/reject',
   'POST /v1/templates/{id}/activate',
   'POST /v1/templates/{id}/deactivate',
+  // Self-serve templates §8.2, §13: an admin's list of template owners.
+  'GET /v1/template-owners',
   'GET /v1/policy',
   'PUT /v1/policy',
   'GET /v1/quota',
