@@ -61,6 +61,7 @@ spec). Chronological by the spec's date; numbers are permanent.
 | [0048](0048-sbx-lease-mode.md)                            | Opt-in SBX lease mode: a warm guest between Execs; process survival as a separate explicit level | Accepted                                                        |
 | [0049](0049-sbx-push-agent-config-follows-gitignore.md)   | `sbx push` has no rule for `up`'s agent configuration: the repository's ignore rules decide      | Proposed                                                        |
 | [0050](0050-multi-tenant-egress-in-moca-egress-first.md)  | Build grant-bound egress in `moca-egress` first; Cortex replaces it only as a conforming process | Proposed                                                        |
+| [0051](0051-template-workers-installed-by-host-agent.md)  | Host agents install template workers with signed tokens; personal templates draw on an allowance | Proposed                                                        |
 
 ## What an ADR is (and isn't)
 
