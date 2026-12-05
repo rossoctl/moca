@@ -84,12 +84,14 @@
 # rules a bundle's worker.env is; relay-ca.crt, if present, is the relay's CA. The worker id is the
 # template record's `worker` ($SBX_SRV/templates/IMAGE.json, which must exist), and must be a
 # template worker's (sbx_<template>_<12 hex>). The token file must be exactly
-# $SBX_ENV_DIR/workers/<id>.token, a regular file (not a symlink) of mode 600 holding a three-part
-# JWS (at most 8192 bytes; checked for shape only, the relay verifies it): the env file names it
-# (SANDBOX_TOKEN_FILE=) and carries no SANDBOX_TOKEN. An --agent install never enables the unit for
+# $SBX_ENV_DIR/workers/<id>.token, a regular file (not a symlink) owned by the user running this
+# script (root), of mode 600, holding a three-part JWS (at most 8192 bytes; checked for shape only,
+# the relay verifies it): the env file names it (SANDBOX_TOKEN_FILE=) and carries no SANDBOX_TOKEN. An --agent install never enables the unit for
 # boot, whatever SBX_WORKER_AT_BOOT says: the host agent starts it from the wanted state (#796). It
 # refuses a worker an operator installed (its env file exists and the manifest has no
-# `agent-installing <id>` line), before anything is written: the agent never takes one over.
+# `agent-installing <id>` line), before anything is written: the agent never takes one over. The
+# other way round, an operator's install (BUNDLE_DIR) over an id the agent installed drops that id's
+# agent lines and token file, so it becomes the operator's.
 # The manifest marks the agent's workers: `agent-installing <id>` when the install starts (a re-install
 # first drops its `agent-installed` line), `agent-installed <id> <sha256 of worker-defaults.env>` only
 # after `systemctl restart` returned 0. A worker counts as installed only with both.
@@ -99,8 +101,9 @@
 # daemon-reload). Shared units (moca-egress, the template unit, sbx.slice, read-ahead, the sampler)
 # stay. A failed re-install rolls back to nothing, not to the previous install. The trap then prints
 # a fixed last line, `deploy/sbx/install-host.sh: the install of <id> failed; everything it wrote for
-# <id> is removed (shared units kept)`; the reason the agent reports is the last line starting
-# `deploy/sbx/install-host.sh:` before it. An operator's install is never rolled back, as before.
+# <id> is removed (shared units kept)`, and exits 1. The reason the agent reports is the line
+# starting `deploy/sbx/install-host.sh:` just before it: a refusal's or a step's own message, or
+# `install failed (exit <code>)` for a step that failed without one. An operator's install is never rolled back, as before.
 # --no-wait (with BUNDLE_DIR or --agent) restarts the worker and does not wait for it to attach.
 #
 # SBX_WORKER_AT_BOOT (0 or 1, default 1) says whether the worker's unit is enabled for boot. With 1 a
@@ -196,7 +199,9 @@ DEFAULT_BUDGET_MB=8192
 STANDBY_DEPTH=2 MEMORY_RESERVE_MB=1024 VM_OVERHEAD_MB=32
 
 log() { printf '==> %s\n' "$*"; }
-die() { echo "deploy/sbx/install-host.sh: $*" >&2; exit 1; }
+# DIE_SAID: set once die has printed its reason, so agent_rollback knows whether to print one.
+DIE_SAID=''
+die() { echo "deploy/sbx/install-host.sh: $*" >&2; DIE_SAID=1; exit 1; }
 
 env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-; }
 
@@ -888,6 +893,10 @@ validate_agent_worker() {
   tf="$SBX_ENV_DIR/workers/$id.token"
   [[ "$TOKEN_FILE" == "$tf" ]] || die "--token-file must be $tf, the agent's token file for worker $id"
   [[ -f "$tf" && ! -L "$tf" ]] || die "$tf must be a regular file, not a symlink"
+  # Owned by the user running this (root on a host; the agent writes it as root, spec §4.1). By uid
+  # from stat rather than [[ -O ]], so the test can show a file it cannot chown.
+  [[ "$(stat -c %u "$tf" 2>/dev/null || stat -f %u "$tf")" == "$(id -u)" ]] ||
+    die "$tf must be owned by $(id -un) (uid $(id -u)), the user running this script"
   mode="$(stat -c %a "$tf" 2>/dev/null || stat -f %Lp "$tf")"
   [[ "$mode" == 600 ]] || die "$tf must have mode 600 (it has $mode)"
   size="$(wc -c <"$tf" | tr -d ' ')"
@@ -997,6 +1006,16 @@ install_worker() {
     # global: the trap runs after install_worker's locals are gone.
     AGENT_ENABLED='' AGENT_ROLLBACK_ID="$id"
     trap 'agent_rollback "$AGENT_ROLLBACK_ID" $?' EXIT
+  else
+    # An operator's install over an id the agent installed makes it the operator's: the agent lines
+    # and the agent's token file go, so the agent never takes it over, re-tokens or rolls it back.
+    if [[ -f "$SBX_ENV_DIR/manifest" ]] &&
+      { grep -qxF "agent-installing $id" "$SBX_ENV_DIR/manifest" || grep -qF "agent-installed $id " "$SBX_ENV_DIR/manifest"; }; then
+      drop_manifest_lines -e "agent-installed $id "
+      drop_manifest_lines -x -e "agent-installing $id"
+      log "sbx-worker@$id was installed by the host agent; it is now an operator's install (its agent lines and token file removed)"
+    fi
+    rm -f "$SBX_ENV_DIR/workers/$id.token"
   fi
   if [[ -f "$ca_src" ]]; then
     grep -q -- '-----BEGIN CERTIFICATE-----' "$ca_src" || die "$ca_src holds no PEM certificate"
@@ -1290,7 +1309,7 @@ uninstall_janitor() {
 
 # agent_rollback ID RC: the EXIT trap of an --agent install (see the header). On a failed exit it
 # removes what the install wrote for ID, the worker's own part of --uninstall --keep-shared, and exits
-# RC. Every step is best effort: a rollback that stops half way would leave the files it was meant to
+# 1. Every step is best effort: a rollback that stops half way would leave the files it was meant to
 # remove. Never touches the shared units, moca-egress, the workspace root or the jail.
 agent_rollback() {
   local id="$1" rc="$2"
@@ -1303,8 +1322,11 @@ agent_rollback() {
   systemctl reset-failed "sbx-worker@$id.service" || true
   remove_worker_files "$id"
   systemctl daemon-reload || true
+  # A bare `set -e` failure (a step without its own die) printed no reason: say how it ended, so the
+  # line before the fixed one is always the reason. And always exit 1, whatever code the step had.
+  [[ -n "$DIE_SAID" ]] || echo "deploy/sbx/install-host.sh: install failed (exit $rc)" >&2
   echo "deploy/sbx/install-host.sh: the install of $id failed; everything it wrote for $id is removed (shared units kept)" >&2
-  exit "$rc"
+  exit 1
 }
 
 # remove_worker_files ID: the worker's own files and manifest lines, for --uninstall and agent_rollback.

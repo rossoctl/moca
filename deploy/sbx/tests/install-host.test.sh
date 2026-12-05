@@ -17,8 +17,8 @@ pass() { echo "ok - $*"; }
 cat >"$TMP/bin/systemctl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
-# MOCK_SYSTEMCTL_FAIL: the one call (its exact arguments) that fails.
-[[ -z "${MOCK_SYSTEMCTL_FAIL:-}" || "$*" != "$MOCK_SYSTEMCTL_FAIL" ]] || { echo "mock systemctl: $* failed" >&2; exit 1; }
+# MOCK_SYSTEMCTL_FAIL: the one call (its exact arguments) that fails, with MOCK_SYSTEMCTL_FAIL_RC (default 1).
+[[ -z "${MOCK_SYSTEMCTL_FAIL:-}" || "$*" != "$MOCK_SYSTEMCTL_FAIL" ]] || { echo "mock systemctl: $* failed" >&2; exit "${MOCK_SYSTEMCTL_FAIL_RC:-1}"; }
 # MOCK_ACTIVE_STATE is every unit's ActiveState (show -p ActiveState); other shows answer an InvocationID.
 [[ "$1" == show ]] && { [[ "$*" == *ActiveState* ]] && { echo "${MOCK_ACTIVE_STATE:-inactive}"; exit 0; }; echo "InvocationID=abc123"; exit 0; }
 # enable and disable keep each unit's boot state as a file in MOCK_ENABLED_DIR (the unit is the last
@@ -1404,7 +1404,15 @@ arefuse 'a token file with two trailing newlines' 'three-part JWS' "${args[@]}"
 atoken $R "$(printf 'a%.0s' $(seq 8190)).b.c"
 arefuse 'a token file over 8192 bytes' 'at most 8192 bytes' "${args[@]}"
 atoken $R
-pass 'it refuses a token file that is not the agent'"'"'s (another path, a symlink, mode 0640) or not a three-part JWS of at most 8192 bytes, without printing it'
+# A token file another user owns (spec §4.1: root's). A test cannot chown, so a stat shim reports
+# another owner's uid; every other stat call goes to the real one.
+REAL_STAT="$(command -v stat)"
+mkdir -p "$TMP/statshim"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" != %%u ]] || { echo 4242424; exit 0; }; done\nexec %q "$@"\n' "$REAL_STAT" >"$TMP/statshim/stat"
+chmod +x "$TMP/statshim/stat"
+PATH="$TMP/statshim:$PATH" arefuse 'a token file another user owns' "$RT must be owned by $(id -un)" "${args[@]}"
+! grep -q aaa.bbb.ccc "$TMP/out" || fail 'the owner refusal printed the token'
+pass 'it refuses a token file that is not the agent'"'"'s (another path, a symlink, another owner, mode 0640) or not a three-part JWS of at most 8192 bytes, without printing it'
 
 for extra in "SANDBOX_TOKEN=$(printf '%064d' 9)" 'SANDBOX_ID=sbx_other_0123456789ab' 'OTHER=othervalue'; do
   abundle "$extra"$'\n' >/dev/null
@@ -1496,6 +1504,7 @@ grep -qx "deploy/sbx/install-host.sh: the install of $RB failed; everything it w
   fail 'the rollback is not said on the last line'
 grep '^deploy/sbx/install-host.sh: ' "$TMP/out" | tail -n 2 | head -n 1 | grep -q "sbx-worker@$RB failed to start" ||
   fail "the reason is not the script's error line before the rollback's"
+! grep -q 'install failed (exit' "$TMP/out" || fail 'a failure with its own reason also got the generic one'
 grep -q "systemctl daemon-reload" <(tail -n 3 "$MOCK_LOG") || fail 'no daemon-reload after the rollback'
 grep -qx "systemctl stop sbx-worker@$RB.service" "$MOCK_LOG" || fail 'the rollback did not stop the half-started unit'
 pass 'a failed systemctl restart under --agent leaves no env, token, CA copy, slice, drop-in, enabled unit or manifest line, and keeps moca-egress'
@@ -1514,6 +1523,37 @@ SBX_ENV_DIR="$TMP/etc-dr" SBX_UNIT_DIR="$TMP/units-dr" agent_left $DR
 grep -q "everything it wrote for $DR is removed" "$TMP/out" || fail 'the rollback after a failed daemon-reload is not said'
 rm -rf "$TMP/etc-dr" "$TMP/units-dr"
 pass 'a failed daemon-reload rolls back too, its own failed daemon-reload notwithstanding'
+
+# A step that fails bare under set -e (no die of its own; here systemctl disable exiting 4) still ends
+# in exit 1, a reason line, then the rollback line.
+SE=sbx_se_0123456789ab; snap se-0123456789ab; arecord se-0123456789ab $SE; atoken $SE
+rc=0; MOCK_SYSTEMCTL_FAIL="disable sbx-worker@$SE.service" MOCK_SYSTEMCTL_FAIL_RC=4 bash "$INSTALL" --agent "$(abundle)" \
+  --token-file "$SBX_ENV_DIR/workers/$SE.token" --snapshot se-0123456789ab --no-wait >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "a bare set -e failure exited $rc, not 1"
+[[ "$(tail -n 2 "$TMP/out" | head -n 1)" == 'deploy/sbx/install-host.sh: install failed (exit 4)' ]] ||
+  fail "no reason line before the rollback line: $(tail -n 2 "$TMP/out" | head -n 1)"
+[[ "$(tail -n 1 "$TMP/out")" == "deploy/sbx/install-host.sh: the install of $SE failed; everything it wrote for $SE is removed (shared units kept)" ]] ||
+  fail 'the rollback line is not the last line'
+agent_left $SE
+pass 'a bare set -e failure under --agent exits 1 with "install failed (exit N)" before the rollback line'
+
+# An operator's install over an id the agent installed makes it the operator's: the agent lines and
+# token file go, so a later --agent run refuses it as an operator's worker.
+OA=sbx_oa_0123456789ab; snap oa-0123456789ab; arecord oa-0123456789ab $OA; atoken $OA
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$OA.token" --snapshot oa-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
+  fail "--agent install of $OA: $(cat "$TMP/out")"
+bash "$INSTALL" "$(bundle $OA)" --snapshot oa-0123456789ab --force >"$TMP/out" 2>&1 || fail "the operator install over $OA: $(cat "$TMP/out")"
+! grep -q "^agent-installing $OA\$\|^agent-installed $OA " "$SBX_ENV_DIR/manifest" || fail 'the operator install left an agent line'
+[[ ! -e "$SBX_ENV_DIR/workers/$OA.token" ]] || fail "the operator install left the agent's token file"
+grep -q '^SANDBOX_TOKEN=' "$SBX_ENV_DIR/workers/$OA.env" && ! grep -q '^SANDBOX_TOKEN_FILE=' "$SBX_ENV_DIR/workers/$OA.env" ||
+  fail 'the operator install does not carry its own static token'
+grep -qF "sbx-worker@$OA was installed by the host agent; it is now an operator's install" "$TMP/out" || fail 'the take-over is not said'
+atoken $OA
+arefuse "--agent after the operator took $OA over" "worker $OA was installed by an operator" \
+  --agent "$TMP/hostagent" --token-file "$SBX_ENV_DIR/workers/$OA.token" --snapshot oa-0123456789ab --no-wait --force
+bash "$INSTALL" --uninstall $OA >"$TMP/out" 2>&1 || fail "uninstall $OA"
+[[ ! -e "$SBX_ENV_DIR/workers/$OA.token" ]] || fail 'the uninstall left the token file'
+pass "an operator's install over an agent-installed id drops its agent lines and token file; the agent then refuses it"
 
 # A failed re-install of a worker that was running: rolled back to nothing, so the agent reads it as
 # not installed and retries. The other agent worker's lines are untouched.
