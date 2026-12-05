@@ -410,7 +410,7 @@ describe('the host agent flow (§6.1, §8.2)', () => {
       const neu = t.builds.find((x) => x.handle === b2)!;
       expect(old).toMatchObject({ status: 'retired', leases: [], buildId: HASH });
       expect(old.reason).toEqual({
-        message: `superseded by build ${b2}: rebuilt, held by no other host`,
+        message: `superseded by build ${b2}: rebuilt, held by no fresh host`,
         step: 'superseded',
       });
       expect(neu).toMatchObject({ status: 'registered', buildId: HASH_2 });
@@ -444,6 +444,7 @@ describe('the host agent flow (§6.1, §8.2)', () => {
           buildId: HASH,
           from: 'registered',
           supersededBy: b2,
+          reason: `superseded by build ${b2}: rebuilt, held by no fresh host`,
           leasesMoved: 1,
           tags: ['default', 'stable'],
         },

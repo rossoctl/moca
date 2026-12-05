@@ -1248,7 +1248,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
               status: 'retired' as const,
               leases: [],
               reason: {
-                message: `superseded by build ${build.handle}: ${byLink ? 'rebuilt' : 'the same snapshot built again'}, held by no other host`,
+                message: `superseded by build ${build.handle}: ${byLink ? 'rebuilt, held by no fresh host' : 'the same snapshot built again, held by no other host'}`,
                 step: 'superseded',
               },
             }
