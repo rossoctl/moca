@@ -1016,6 +1016,21 @@ func main() {
 	log.Printf("microvm-worker: snapshot %s verified and pinned (%s, built %s on %s)",
 		man.Image, man.Hash, man.BuiltAt.Format(time.RFC3339), man.InstanceType)
 
+	// Opt-in by SH_CONTROL_SOCKET: the template host agent's drain-if-idle (control.go). After
+	// the Probe, so the pool it drains is the one that serves; before the dial. A value set and
+	// not honourable stops the unit, as RELAY_TLS does.
+	controlPath, err := controlSocketPath(get)
+	if err != nil {
+		log.Fatalf("microvm-worker: %v", err)
+	}
+	if controlPath != "" {
+		stopControl, err := serveControl(controlPath, pool.DrainIfIdle)
+		if err != nil {
+			log.Fatalf("microvm-worker: %v", err)
+		}
+		defer stopControl()
+	}
+
 	relayAddr := env(get, "RELAY_ADDR", "localhost:8443")
 	if err := tokenSettingsProblem(get); err != nil {
 		log.Fatalf("microvm-worker: %v", err)
