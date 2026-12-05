@@ -495,14 +495,15 @@ Before you remove a gate record from `trustedGateRecords`, demote the promoted t
 attests: otherwise they become private in effect and stay system-wide. Each change is a `promote`
 record and a `template_promoted` or `template_demoted` audit line.
 
-`mocactl sbx templates owners` (`GET /v1/template-owners`) lists each owner, the templates of
-theirs with a registered default build (`id:kind:costMib`), the allowance that activates all their
-personal ones, and the allowance they have now. It is the review to run before turning on
-auto-install (`SH_WORKER_TOKENS`), when an owner with no allowance set reads as 0: promote what
-everyone uses, then `mocactl sbx templates owners --enable` writes, for each owner who needs memory
-and has no override, an override at exactly that allowance (the default's other counters), as a
-compare-and-set on "no override". It prints `old -> new` per owner, leaves an owner another admin
-wrote meanwhile as they wrote it, and exits 1 if any was not written. Details:
+`mocactl sbx templates owners` (`GET /v1/template-owners`) lists each owner, the templates of theirs
+with a registered default build (`id:kind:costMib`), the allowance that activates all their personal
+ones, and the allowance they have now. It is the review to run before turning on auto-install
+(`SH_WORKER_TOKENS`), when an owner with no allowance set reads as 0: promote what everyone uses,
+then `mocactl sbx templates owners --enable` writes, for each owner who needs memory, has no
+override, and whose allowance now falls short, an override at that allowance (the default's other
+counters), as a compare-and-set on "no override"; an owner the default already covers is left alone.
+It prints `old -> new` per owner, leaves an owner another admin wrote meanwhile as they wrote it,
+and exits 1 if any was not written. Details:
 [System-wide templates](offer-templates.md#system-wide-templates).
 
 ## 6. Rotating the signing key

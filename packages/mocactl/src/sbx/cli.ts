@@ -35,11 +35,11 @@ import {
   cmdLoginTestUser,
   cmdLogout,
   cmdLs,
+  cmdOwners,
   cmdRm,
   cmdSetQuota,
   cmdSubjectChange,
   cmdSubjects,
-  cmdOwners,
   cmdTagTemplate,
   cmdTemplates,
   cmdToken,
@@ -84,9 +84,9 @@ import {
   cmdDeactivate,
   cmdDryRun,
   cmdFollowTemplate,
-  cmdPromote,
   cmdHosts,
   cmdPolicy,
+  cmdPromote,
   cmdQuota,
   cmdRetire,
   cmdShowTemplate,
@@ -431,11 +431,11 @@ admins only:
                                                  a registered default build (id:kind:costMib), the
                                                  memory allowance that activates all their
                                                  personal ones, and the one they have. --enable:
-                                                 for each owner with no override who needs any, an
-                                                 override at that allowance (the default's other
-                                                 counters), written only if still none: prints
-                                                 old -> new; exit 1 if one was not written (admins
-                                                 only)
+                                                 for each owner with no override who needs any and
+                                                 whose allowance does not cover it, an override at
+                                                 that allowance (the default's other counters),
+                                                 written only if still none: prints old -> new;
+                                                 exit 1 if one was not written (admins only)
   mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the

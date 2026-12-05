@@ -2337,6 +2337,44 @@ describe('sbx templates owners [--enable] (self-serve §8.2; admins)', () => {
     ]);
   });
 
+  it('--enable skips an owner whose default allowance already covers it (above or equal), writes one below', async () => {
+    const own = (owner: string, neededMib: number, limitMib: number) => ({
+      owner,
+      templates: [
+        { id: `${owner.slice(-1)}t`, kind: 'personal', buildId: BUILD_ID, costMib: neededMib },
+      ],
+      neededMib,
+      allowance: { limitMib, source: 'default' },
+    });
+    const body = {
+      owners: [
+        own('github:1', 2048, 4096),
+        own('github:2', 2048, 2048),
+        own('github:3', 2048, 1024),
+      ],
+    };
+    const w = world(
+      routes({
+        'GET /v1/template-owners': () => ({ status: 200, body }),
+        'PUT /v1/quota/github%3A3': (req) => written('github:3', req.body),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(0);
+    expect(w.out()).toContain('github:1: allowance 4096 MiB (default) covers it; not changed\n');
+    expect(w.out()).toContain('github:2: allowance 2048 MiB (default) covers it; not changed\n');
+    expect(w.cp.calls.filter((c) => c.method === 'PUT').map((c) => c.path)).toEqual([
+      `/v1/quota/github%3A3${ifNone}`,
+    ]);
+    expect(w.cp.calls.at(-1)!.body).toEqual({ memoryMib: 2048 });
+    expect(await w.run(['templates', 'owners', '--enable', '--json'])).toBe(0);
+    const j = JSON.parse(w.out());
+    expect(j.enable.map((e: { owner: string; result: string }) => [e.owner, e.result])).toEqual([
+      ['github:1', 'covered'],
+      ['github:2', 'covered'],
+      ['github:3', 'written'],
+    ]);
+  });
+
   it('--enable reports a quota_changed owner, writes the rest, and exits 1', async () => {
     const w = world(
       routes({
