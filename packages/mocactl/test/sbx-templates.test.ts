@@ -2312,10 +2312,10 @@ describe('sbx templates owners [--enable] (self-serve §8.2; admins)', () => {
     expect(w.cp.calls[3]!.body).toEqual({ memoryMib: 2176 });
     expect(w.out()).toContain(LINES);
     expect(w.out()).toContain(
-      `github:9: the default -> memoryMib 4224 (policy ${POLICY}, record ${REC})\n`,
+      `github:9: the default -> templates 100, builds queued 10, active 8, memoryMib 4224 (policy ${POLICY}, record ${REC})\n`,
     );
     expect(w.out()).toContain(
-      `oidc:abc: the default -> memoryMib 2176 (policy ${POLICY}, record ${REC})\n`,
+      `oidc:abc: the default -> templates 100, builds queued 10, active 8, memoryMib 2176 (policy ${POLICY}, record ${REC})\n`,
     );
   });
 
@@ -2352,7 +2352,50 @@ describe('sbx templates owners [--enable] (self-serve §8.2; admins)', () => {
       method: 'PUT',
       path: `/v1/quota/oidc%3Aabc${ifNone}`,
     });
-    expect(w.out()).toContain('oidc:abc: the default -> memoryMib 2176');
+    expect(w.out()).toContain(
+      'oidc:abc: the default -> templates 100, builds queued 10, active 8, memoryMib 2176 ',
+    );
+  });
+
+  it('--enable falls back to memoryMib N when the answer carries no quota', async () => {
+    const w = world(
+      routes({
+        'PUT /v1/quota/github%3A9': () => ({
+          status: 200,
+          body: {
+            target: 'github:9',
+            subject: 'github:1',
+            before: null,
+            policy: POLICY,
+            record: REC,
+          },
+        }),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(0);
+    expect(w.out()).toContain(
+      `github:9: the default -> memoryMib 4224 (policy ${POLICY}, record ${REC})\n`,
+    );
+  });
+
+  it('--enable --json reports the writes made before another failure', async () => {
+    const w = world(
+      routes({
+        'PUT /v1/quota/oidc%3Aabc': () => ({
+          status: 403,
+          body: { error: 'forbidden', message: 'admins only' },
+        }),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable', '--json'])).not.toBe(0);
+    const j = JSON.parse(w.out());
+    expect(j.owners).toEqual(OWNERS.owners);
+    expect(j.enable.map((e: { owner: string; result: string }) => [e.owner, e.result])).toEqual([
+      ['github:7', 'nothing_to_enable'],
+      ['github:8', 'has_override'],
+      ['github:9', 'written'],
+    ]);
+    expect(w.err()).toContain('admins only');
   });
 
   it("--enable refuses another deployment's login, before any read or write", async () => {

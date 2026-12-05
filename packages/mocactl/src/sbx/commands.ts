@@ -1371,10 +1371,14 @@ export async function cmdOwners(c: SbxCtx, enable: boolean): Promise<number> {
         const r = await c.api.putQuota(o.owner, { memoryMib: o.neededMib }, null);
         done.push({ owner: o.owner, result: 'written', ...r });
         say(
-          `the default -> memoryMib ${o.neededMib} (policy ${sanitizeRemote(r.policy)}, record ${sanitizeRemote(r.record)})`,
+          `the default -> ${r.quota ? quotaText(r.quota) : `memoryMib ${o.neededMib}`} (policy ${sanitizeRemote(r.policy)}, record ${sanitizeRemote(r.record)})`,
         );
       } catch (err) {
-        if (!(err instanceof ApiError) || err.code !== 'quota_changed') throw err;
+        if (!(err instanceof ApiError) || err.code !== 'quota_changed') {
+          // The writes already made are reported before the failure.
+          if (c.json) c.io.out(JSON.stringify({ owners, enable: done }) + '\n');
+          throw err;
+        }
         done.push({ owner: o.owner, result: 'quota_changed' });
         say('changed by someone else since the read; not written');
         code = SBX_EXIT.failed;
