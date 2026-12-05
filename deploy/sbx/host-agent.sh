@@ -206,7 +206,7 @@
 #
 # The token never reaches argv or a log: curl reads it from a 0600 header file, and no egress event is
 # printed. Output: one JSON line per action, then one summary line {"agent":"summary","claimed","built",
-# "failed","started","stopped","removed","errors"}, in a --wanted-only run followed by "egress":"on"|"off" and
+# "failed","started","stopped","removed","errors","installed"} (installed: the agent installs, also counted in started), in a --wanted-only run followed by "egress":"on"|"off" and
 # "egressRead","egressAccepted","egressRefused","egressSkipped","egressRejected","egressNotOurs"; then,
 # when there is something to say about memory, "psi":"absent", "sliceUnread":[<worker id>...] and
 # "memfileMismatch":<n>; then "startQueued":<n> when the start limit left wanted workers for a later
@@ -226,7 +226,9 @@ PLAIN_PATH_RE='^/[A-Za-z0-9._/-]*[A-Za-z0-9._-]$' # install-host.sh's, for SBX_U
 
 say() { printf '%s\n' "$*"; }
 refuse() { echo "sbx-host-agent: $*" >&2; exit 2; }
-CLAIMED=0 BUILT=0 FAILED=0 ERRORS=0 STARTED=0 STOPPED=0 REMOVED=0
+CLAIMED=0 BUILT=0 FAILED=0 ERRORS=0 STARTED=0 STOPPED=0 REMOVED=0 INSTALLED=0
+INSTALL_BACKOFF_S=300 # a failed agent install is retried no sooner (self-serve templates §4.1)
+JWS_RE='^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$'
 : "${SBX_SYS_ROOT:=/}" # a test seam: /proc, /sys
 MEM_SUMMARY='' START_SUMMARY='' GRACE_SUMMARY='' INFLIGHT=0
 BUILD_ID_RE='^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$'
@@ -569,8 +571,10 @@ build_one() { # build_one JOB_JSON
   say "{\"agent\":\"reported\",\"build\":\"$handle\",\"outcome\":$(jq -c . <<<"$out")}"
 }
 
-# A refusal's CODE is one a control plane can branch on: not_installed, memfile_mismatch or
-# start_failed here (an older control plane ignores it).
+# A refusal's CODE is one a control plane can branch on: not_installed, no_record, memfile_mismatch,
+# start_failed or worker_tokens_off here (an older control plane ignores it). EVENT is attached,
+# refused, detached, removed, or (an agent install) installed or install_failed, whose REASON is
+# required.
 worker_report() { # worker_report BUILD_ID EVENT [REASON] [CODE]
   jq -cn --arg b "$1" --arg e "$2" --arg r "${3:-}" --arg c "${4:-}" \
     '{buildId: $b, event: $e} + (if $r == "" then {} else {reason: $r} end) + (if $c == "" then {} else {code: $c} end)' \
@@ -655,6 +659,143 @@ start_record() { # start_record WORKER BUILD NOW
     mv -f "$book.tmp" "$book"
 }
 
+# record_of BUILD WORKER: this host's own template record of that build (its manifest hash) and worker,
+# never a path the control plane sends; nothing when none matches.
+record_of() {
+  local f
+  for f in "$SBX_SRV"/templates/*.json; do
+    [[ -f "$f" ]] || continue
+    if jq -e --arg b "$1" --arg w "$2" '.schema == "moca-sbx-template/1" and .manifest_hash == $b and .worker == $w' "$f" >/dev/null 2>&1; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+}
+
+# installed_worker WORKER: true when the worker counts as installed (self-serve templates §4.1): its env
+# file exists, and the manifest has no `agent-installing` line for it (an operator's) or also its
+# `agent-installed` line (an agent install that completed). An agent install that died part way (its
+# trap never ran) has the first line only, and is installed again.
+installed_worker() {
+  local m="$SBX_ENV_DIR/manifest"
+  [[ -f "$SBX_ENV_DIR/workers/$1.env" ]] || return 1
+  ! grep -qxF -- "agent-installing $1" "$m" 2>/dev/null || grep -qE -- "^agent-installed $1( |$)" "$m" 2>/dev/null
+}
+
+# write_token WORKER ANSWER_FILE NOW: a token answer ({token, expiresAt}) into
+# $SBX_ENV_DIR/workers/<worker>.token and, beside it, .token.times (`<issuedAt> <expiresAt>`, epoch
+# seconds; renewal is due at half the life between them), each 0600 and replaced atomically (a .tmp,
+# then a rename). Fails, writing nothing, on an answer that is not a token; the token is never printed.
+write_token() {
+  local tf="$SBX_ENV_DIR/workers/$1.token" tok exp
+  tok="$(jq -r '.token | strings' "$2" 2>/dev/null)" || return 1
+  exp="$(jq -r '.expiresAt | numbers | floor' "$2" 2>/dev/null)" || return 1
+  [[ "$tok" =~ $JWS_RE && ${#tok} -le 8192 && "$exp" =~ ^[0-9]{1,12}$ ]] && ((exp > $3)) || return 1
+  [[ -d "$SBX_ENV_DIR/workers" ]] || install -d -m 0700 "$SBX_ENV_DIR/workers" || return 1
+  rm -f -- "$tf.tmp" "$tf.times.tmp"
+  { (umask 077 && printf '%s' "$tok" >"$tf.tmp") && mv -f -- "$tf.tmp" "$tf"; } || return 1
+  { (umask 077 && printf '%s %s\n' "$3" "$exp" >"$tf.times.tmp") && mv -f -- "$tf.times.tmp" "$tf.times"; } || return 1
+}
+
+# token_refusal STATUS ANSWER_FILE: a refusal's error code, for a reason: the answer's `error`, or
+# no_answer (000), malformed_token (a 200 that is not a token) or no_error_code.
+token_refusal() {
+  local code
+  code="$(jq -r '.error | strings' "$2" 2>/dev/null)" || code=''
+  [[ "$code" =~ ^[a-z_]{1,64}$ ]] && { printf '%s' "$code"; return 0; }
+  case "$1" in 000) printf no_answer ;; 200) printf malformed_token ;; *) printf no_error_code ;; esac
+}
+
+# install_failed WORKER BUILD NOW WHY: an agent install that failed, reported install_failed with WHY,
+# its back-off written ($SBX_SRV/install-failed/<worker>, 0600: `<epoch s>\t<why>`), an error line.
+install_failed() {
+  local d="$SBX_SRV/install-failed"
+  worker_report "$2" install_failed "$4"
+  { (umask 077 && mkdir -p "$d" && printf '%s\t%s\n' "$3" "$4" >"$d/$1.tmp") && mv -f -- "$d/$1.tmp" "$d/$1"; } ||
+    error "could not write the install back-off of $1"
+  error "install of $1 failed: $4"
+}
+
+# install_worker_agent WORKER BUILD NOW: a wanted worker this host does not have (installed_worker), in
+# activation(): installed by the agent with SBX_AGENT_INSTALL=1 (self-serve templates §4.1), refused
+# otherwise. Takes one of the caller's start slots (activation()'s `slots`; none left: queued, as a
+# start), given back when the install is not run or fails. Each failure is reported and returns.
+install_worker_agent() {
+  local w="$1" b="$2" now="$3" bo="$SBX_SRV/install-failed/$1" t rec snap st code rc=0 why eg=()
+  local tf="$SBX_ENV_DIR/workers/$1.token" ans="$WORK/token-$1.json"
+  if [[ "$SBX_AGENT_INSTALL" != 1 ]]; then
+    worker_report "$b" refused 'worker not installed on this host (install-host.sh with its setup.sh bundle)' not_installed
+    say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"not installed\"}"
+    return 0
+  fi
+  # A failed install waits INSTALL_BACKOFF_S: no report, no slot.
+  if [[ -f "$bo" ]]; then
+    t="$(head -n 1 "$bo" 2>/dev/null | cut -f1)" || t=''
+    if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now - t < INSTALL_BACKOFF_S)); then
+      say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"install failed $((now - t)) s ago; retried after $INSTALL_BACKOFF_S s\"}"
+      return 0
+    fi
+  fi
+  # The snapshot is this host's own record's, by build and worker; install-host.sh reads the record
+  # as templates/<snapshot>.json, so a record by another name is none.
+  rec="$(record_of "$b" "$w")"
+  snap=''
+  [[ -z "$rec" ]] || snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''
+  if ! [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$rec" == "$SBX_SRV/templates/$snap.json" ]]; then
+    worker_report "$b" refused 'no template record for this build on this host' no_record
+    say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"no template record\"}"
+    return 0
+  fi
+  # Never installed (and so started) here: a memory file that does not match (memory_report).
+  if [[ -s "$WORK/memfile-mismatch" ]] && grep -qxF -- "$b" "$WORK/memfile-mismatch"; then
+    worker_report "$b" refused 'memfile mismatch: its memory file is not guest_ram_mb x 1 MiB on this host' memfile_mismatch
+    say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"memfile mismatch\"}"
+    return 0
+  fi
+  # An install starts the worker: it takes a start slot, or waits for a later run.
+  if ((slots <= 0)); then
+    queued=$((queued + 1))
+    return 0
+  fi
+  slots=$((slots - 1))
+  st="$(api_status POST "/v1/hosts/$SBX_HOST_ID/workers/$w/token" '' "$ans")"
+  code="$(token_refusal "$st" "$ans")"
+  if [[ "$st" == 403 && "$code" == worker_tokens_off ]]; then
+    slots=$((slots + 1))
+    worker_report "$b" refused 'worker not installed: the control plane issues no worker tokens' worker_tokens_off
+    say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"the control plane issues no worker tokens\"}"
+    return 0
+  fi
+  if [[ "$st" != 200 ]] || ! write_token "$w" "$ans" "$now"; then
+    [[ "$st" != 200 ]] || code=malformed_token
+    slots=$((slots + 1))
+    install_failed "$w" "$b" "$now" "token refused: $st $code"
+    return 0
+  fi
+  rm -f -- "$ans"
+  [[ "$(jq -r '.egress' "$rec" 2>/dev/null)" != false ]] || eg=(--no-egress)
+  # No --budget-mb: install-host.sh takes the record's min_budget_mb.
+  "$SBX_INSTALL_HOST" --agent "$SBX_AGENT_BUNDLE" --token-file "$tf" --snapshot "$snap" --no-wait ${eg[@]+"${eg[@]}"} \
+    >"$WORK/install-$w.log" 2>&1 || rc=$?
+  if ((rc == 0)); then
+    rm -f -- "$bo"
+    INSTALLED=$((INSTALLED + 1)) STARTED=$((STARTED + 1))
+    worker_report "$b" installed
+    worker_report "$b" attached
+    say "{\"agent\":\"installed\",\"worker\":\"$w\"}"
+    [[ ! "$b" =~ $BUILD_ID_RE ]] || start_record "$w" "$b" "$now"
+    return 0
+  fi
+  slots=$((slots + 1))
+  # install-host.sh's reason: its last `install-host.sh: ` line before the fixed rollback line.
+  why="$( { grep -F 'install-host.sh: ' "$WORK/install-$w.log" || true; } |
+    { grep -v 'everything it wrote for .* is removed (shared units kept)$' || true; } | tail -n 1 | redact | cut -c1-500)"
+  [[ -n "$why" ]] || why="install-host.sh exited $rc"
+  # Its rollback took the token file; the times beside it go too.
+  [[ -e "$tf" ]] || rm -f -- "$tf.times"
+  install_failed "$w" "$b" "$now" "$why"
+}
+
 # Start what is wanted and installed; stop what is not wanted (the control plane leaves out a worker
 # with live sandboxes). Readiness is the relay's attached record; a refusal with a code can make a
 # placed build read unavailable. Under a lock, so
@@ -715,9 +856,9 @@ activation() {
       if systemctl is-active --quiet "$unit"; then graced=$((graced + 1)); fi
       continue
     fi
-    if [[ ! -f "$SBX_ENV_DIR/workers/$w.env" ]]; then
-      worker_report "$b" refused 'worker not installed on this host (install-host.sh with its setup.sh bundle)' not_installed
-      say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"not installed\"}"
+    if ! installed_worker "$w"; then
+      # Installed here when SBX_AGENT_INSTALL=1 (it takes a start slot), refused otherwise.
+      install_worker_agent "$w" "$b" "$now"
       continue
     fi
     systemctl is-active --quiet "$unit" && continue
@@ -762,16 +903,11 @@ activation() {
 # the next one; its workspace data stays for the janitor), then the snapshot directory and its
 # record go. Each removal is reported `removed`.
 removal() {
-  local w b f rec snap
+  local w b rec snap
   while IFS=$'\t' read -r w b; do
     [[ "$w" =~ $WORKER_RE ]] || { error 'a worker id to remove is malformed'; continue; }
     [[ "$b" =~ $DIGEST_RE ]] || { error 'a build id to remove is malformed'; continue; }
-    rec=''
-    for f in "$SBX_SRV"/templates/*.json; do
-      [[ -f "$f" ]] || continue
-      jq -e --arg b "$b" --arg w "$w" '.schema == "moca-sbx-template/1" and .manifest_hash == $b and .worker == $w' "$f" >/dev/null 2>&1 &&
-        { rec="$f"; break; }
-    done
+    rec="$(record_of "$b" "$w")"
     [[ -n "$rec" ]] || { error "no template record here for build $b of worker $w"; continue; }
     # A string only: a missing or non-string `snapshot` is empty (never the word null), and refused.
     snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''
@@ -793,6 +929,8 @@ removal() {
     rm -rf -- "${SBX_SRV:?}/snapshots/$snap" && [[ ! -e "$SBX_SRV/snapshots/$snap" ]] ||
       { error "could not delete snapshot $snap: kept its record, retried next run"; continue; }
     rm -f -- "$rec" || { error "could not delete the template record of $snap"; continue; }
+    # An agent install's leftovers: its back-off and its token's times (the uninstall took the token).
+    rm -f -- "$SBX_SRV/install-failed/$w" "$SBX_ENV_DIR/workers/$w.token.times"
     REMOVED=$((REMOVED + 1)); worker_report "$b" removed; say "{\"agent\":\"removed\",\"worker\":\"$w\"}"
   done < <(jq -r '.remove[] | [.worker, .buildId] | @tsv' <<<"$1")
 }
@@ -994,7 +1132,7 @@ egress() {
 }
 
 summary() { # summary [MORE]: MORE follows "errors" in the line (the egress counts)
-  say "{\"agent\":\"summary\",\"claimed\":$CLAIMED,\"built\":$BUILT,\"failed\":$FAILED,\"started\":$STARTED,\"stopped\":$STOPPED,\"removed\":$REMOVED,\"errors\":$ERRORS${1:-}$MEM_SUMMARY$START_SUMMARY$GRACE_SUMMARY}"
+  say "{\"agent\":\"summary\",\"claimed\":$CLAIMED,\"built\":$BUILT,\"failed\":$FAILED,\"started\":$STARTED,\"stopped\":$STOPPED,\"removed\":$REMOVED,\"errors\":$ERRORS,\"installed\":$INSTALLED${1:-}$MEM_SUMMARY$START_SUMMARY$GRACE_SUMMARY}"
 }
 
 main() {
