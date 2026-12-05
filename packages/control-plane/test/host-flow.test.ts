@@ -1032,6 +1032,131 @@ describe('worker tokens (self-serve templates §3.2)', () => {
   });
 });
 
+describe('registration with worker tokens on (self-serve templates §3.3)', () => {
+  /** Reports `build` built by host-1 with these records; answers the report's body. */
+  const report = async (d: TestDeps, build: string, over: Parameters<typeof records>[0]) =>
+    (
+      await HANDLERS.hostBuildReport!(
+        asHost('host-1', { build }, { event: 'built', ...records(over) }),
+        d,
+      )
+    ).body as Body;
+  /** The registration check record's results, by rule. */
+  const checked = async (d: TestDeps) => {
+    const rec = (await d.provenance!.chain(`template/${ID}`)).at(-1)!;
+    expect(rec).toMatchObject({ kind: 'check', body: { at: 'registration' } });
+    return (rec.body as Body).results as { rule: string; passed: boolean; message?: string }[];
+  };
+  const DIGEST_WORKER = `sbx_${ID.replace(/-/g, '_')}_${DIGEST.slice('sha256:'.length, 'sha256:'.length + 12)}`;
+
+  it('rejects a record whose worker is not the handle-based id, with the feature on (W.id)', async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    const build = await claimAndBuild(d);
+    const r = await report(d, build, { t: { worker: DIGEST_WORKER } });
+    expect(r).toEqual({ status: 'rejected', rule: 'W.id' });
+    const hex12 = build.slice('b-'.length, 'b-'.length + 12);
+    expect((await checked(d)).find((x) => x.rule === 'W.id')).toEqual({
+      rule: 'W.id',
+      passed: false,
+      message: `the template record's worker is not ${workerIdOf(ID, build)}: build it with template-build.sh --build-tag ${hex12}`,
+    });
+    const t = (await d.templates!.get(ID))!;
+    expect(t.builds[0]).toMatchObject({ status: 'rejected', reason: { rule: 'W.id' } });
+    expect(t.tags).toEqual({});
+  });
+
+  it('rejects a declared worker (W.declared)', async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    const build = await claimAndBuild(d);
+    const worker = workerIdOf(ID, build);
+    d.config.sandbox = {
+      ...d.config.sandbox!,
+      templates: [
+        ...d.config.sandbox!.templates,
+        { id: 'curated', worker, description: 'curated', tools: ['bash'] },
+      ],
+    };
+    const r = await report(d, build, { t: { worker } });
+    expect(r).toEqual({ status: 'rejected', rule: 'W.declared' });
+    const results = await checked(d);
+    expect(results.find((x) => x.rule === 'W.id')).toEqual({ rule: 'W.id', passed: true });
+    expect(results.find((x) => x.rule === 'W.declared')).toEqual({
+      rule: 'W.declared',
+      passed: false,
+      message: "the template record's worker is a declared template's worker",
+    });
+    // Pushed after the T.*/S.* rules, before T.unique.
+    const rules = results.map((x) => x.rule);
+    expect(rules.slice(-3)).toEqual(['W.id', 'W.declared', 'T.unique']);
+  });
+
+  it('runs neither rule with the feature off', async () => {
+    const d = await setup();
+    d.config.workerTokens = false;
+    const build = await claimAndBuild(d);
+    expect(await report(d, build, { t: { worker: DIGEST_WORKER } })).toEqual({
+      status: 'registered',
+      buildId: HASH,
+    });
+    const rules = (await checked(d)).map((x) => x.rule);
+    expect(rules).not.toContain('W.id');
+    expect(rules).not.toContain('W.declared');
+    expect((await d.templates!.get(ID))!.builds[0]!.worker).toBe(DIGEST_WORKER);
+  });
+
+  it('two builds of one template from one image get two worker ids', async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    // Handles are random: the second differs from the first in its first 12 hex, as a real one does.
+    d.newId = () => `abcdef012345${'0'.repeat(20)}`;
+    const again = await HANDLERS.createTemplate!(
+      ctx({
+        principal: alice,
+        body: {
+          id: ID,
+          image: IMAGE,
+          spec: {
+            ...REST,
+            vcpus: 4,
+            source_record_digest: undefined,
+            skip_git_identity_check: false,
+          },
+          profile: 'base',
+        },
+      }),
+      d,
+    );
+    expect(again.status).toBe(202);
+    const one = await claimAndBuild(d);
+    const two = await claimAndBuild(d);
+    expect(two).not.toBe(one);
+    const builds = (await d.templates!.get(ID))!.builds;
+    const fourCpus = builds.find((x) => x.request?.spec.vcpus === 4)!.handle!;
+    const HASH_2 = `sha256:${'f'.repeat(64)}`;
+    for (const build of [one, two]) {
+      const four = build === fourCpus;
+      const r = await report(
+        d,
+        build,
+        four
+          ? {
+              t: { worker: workerIdOf(ID, build), manifest_hash: HASH_2, vcpus: 4 },
+              s: { hash: HASH_2, vcpus: 4 },
+            }
+          : { t: { worker: workerIdOf(ID, build) } },
+      );
+      expect(r).toEqual({ status: 'registered', buildId: four ? HASH_2 : HASH });
+    }
+    const after = (await d.templates!.get(ID))!.builds;
+    expect(after.map((x) => x.status)).toEqual(['registered', 'registered']);
+    const workers = after.map((x) => x.worker);
+    expect(new Set(workers).size).toBe(2);
+    expect(workers.sort()).toEqual([workerIdOf(ID, one), workerIdOf(ID, two)].sort());
+  });
+});
+
 describe('worker token settings (self-serve templates §3.1)', () => {
   it('reads SH_WORKER_TOKENS as 1 or 0, off when unset or empty', () => {
     expect(workerTokensFromEnv({})).toEqual({ workerTokens: false, workerTokenTtlS: 604_800 });

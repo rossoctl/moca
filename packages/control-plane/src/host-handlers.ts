@@ -463,6 +463,7 @@ function registrationResults(
   build: TemplateBuild,
   t: Record<string, unknown>,
   sManifest: Record<string, unknown>,
+  opts: { workerTokens: boolean; templateId: string; handle: string; declared: Set<string> },
 ) {
   const req = build.request!;
   const spec = req.spec;
@@ -522,6 +523,23 @@ function registrationResults(
       'T.X12',
       t.skip_git_identity_check === true,
       'the template record does not carry skip_git_identity_check (X12)',
+    );
+  }
+  // With worker tokens on (self-serve templates §3.3): each store build has its own worker, named
+  // from its handle (template-build.sh --build-tag), and never a declared template's worker, which
+  // the token route would refuse. With the feature off, neither runs: digest-named workers register.
+  if (opts.workerTokens) {
+    const expected = workerIdOf(opts.templateId, opts.handle);
+    const hex12 = opts.handle.slice('b-'.length, 'b-'.length + 12);
+    rule(
+      'W.id',
+      t.worker === expected,
+      `the template record's worker is not ${expected}: build it with template-build.sh --build-tag ${hex12}`,
+    );
+    rule(
+      'W.declared',
+      !opts.declared.has(String(t.worker)),
+      "the template record's worker is a declared template's worker",
     );
   }
   return out;
@@ -1082,6 +1100,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // Set inside the update (a closure TypeScript's narrowing does not follow).
     const verdict: { failed?: { rule: string; message?: string } } = {};
     let retook = false;
+    // For W.declared: the declared templates' workers (read once, outside the update queue).
+    const others = deps.config.workerTokens === true ? await cat.list() : [];
     // The status re-check, the registration check and both records happen inside the update, so
     // a cancel either lands first (this report is refused, and no record says it registered) or
     // after (it finds the build registered or rejected, and refuses).
@@ -1103,7 +1123,13 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         },
       });
       // Registration (§8.2): automatic, by policy, never a person.
-      const results = registrationResults(y, t, sm);
+      const results = registrationResults(y, t, sm, {
+        workerTokens: deps.config.workerTokens === true,
+        templateId: c.id,
+        handle: y.handle ?? '',
+        // The other templates as read before this update, this one as it is now.
+        declared: declaredWorkers(deps, [...others.filter((o) => o.id !== c.id), c]),
+      });
       // A build id names one build in use of a template: a second build of the same snapshot (the
       // same image and spec, created again with another gate record or profile, which the host
       // finds already built) is not registered beside the first. Except the rebuild of a
