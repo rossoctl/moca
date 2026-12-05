@@ -845,6 +845,7 @@ preflight() {
   check_redis_image
   check_storage_class
   read_live_max
+  warn_auto_install_off
   check_host_idle
   check_host_ceiling
   check_host_value SH_LEASE_CACHE_DROP_S "$SBX_LEASE_CACHE_DROP_S" 30
@@ -854,20 +855,32 @@ preflight() {
 
 # The maximum the control plane runs with now (sbx-settings), before this run writes its own: live
 # sandboxes may hold deadlines up to it, whatever the bundles in deploy/sbx/.generated say. Sets
-# SETTINGS_EXIST (an existing deployment) and LIVE_MAX_S (seconds; empty: idle lifetimes are off).
+# SETTINGS_EXIST (an existing deployment) and LIVE_MAX_S (seconds; empty: idle lifetimes are off),
+# and LIVE_WORKER_TOKENS (sbx-settings' SH_WORKER_TOKENS now; see warn_auto_install_off).
 SETTINGS_EXIST=''
 LIVE_MAX_S=''
+LIVE_WORKER_TOKENS=''
 read_live_max() {
   local json live
   # Captured first (errexit), as in check_redis_image: a failing get must not read as "fresh".
   json="$(kc get configmap sbx-settings -n "$NS" --ignore-not-found -o json)"
   [[ -n "$json" ]] || return 0
   SETTINGS_EXIST=1
+  LIVE_WORKER_TOKENS="$(jq -r '.data.SH_WORKER_TOKENS // empty' <<<"$json")"
   live="$(jq -r '.data.SH_SANDBOX_MAX_LIFETIME_SECONDS // empty' <<<"$json")"
   [[ -n "$live" ]] || return 0
   [[ "$live" =~ ^[1-9][0-9]{0,8}$ ]] ||
     die "sbx-settings holds SH_SANDBOX_MAX_LIFETIME_SECONDS=$live, not a whole number of seconds: fix or remove it, then re-run"
   LIVE_MAX_S=$((10#$live))
+}
+
+# Turning template auto-install off (its design §8.1): with SBX_TEMPLATE_AUTO_INSTALL off, this run
+# writes no SH_WORKER_TOKENS, so where the live sbx-settings has it on, the relay stops admitting
+# worker tokens and every agent-installed worker is refused when it next connects. Said, not refused:
+# the operator decides, and the runbook's "Turning auto-install off" says how to recover.
+warn_auto_install_off() {
+  [[ -z "$AUTO_INSTALL" && "$LIVE_WORKER_TOKENS" == 1 ]] || return 0
+  log "WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. On each template host, uninstall each one (deploy/sbx/install-host.sh --uninstall <worker> --keep-shared) or reinstall it as an operator's worker with a static token (docs/operate/sandbox-service/runbook.md, Turning auto-install off)"
 }
 
 # check_host_idle compares against the bundles last written; with none (deploy/sbx/.generated lost,

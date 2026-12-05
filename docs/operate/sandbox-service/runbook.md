@@ -2241,6 +2241,26 @@ an idle one comes in a later release. Until then, to move one onto the new defau
 sandboxes have ended: `sudo install-host.sh --uninstall <worker> --keep-shared`. The agent installs
 it again, with the new defaults and a new token, at its first run with the build wanted.
 
+**Turning auto-install off.** A `setup.sh` run with `SBX_TEMPLATE_AUTO_INSTALL` unset or `0` prunes
+`SH_WORKER_TOKENS` from `sbx-settings`, so the control plane issues no more worker tokens and the
+relay stops admitting them: the relay rolls with the change, and every agent-installed worker is
+refused when it reconnects, so its build stops serving sandboxes. Where the live
+`sbx-settings` has `SH_WORKER_TOKENS=1`, the run says so:
+`WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. …`
+It goes ahead: turning it off is the operator's decision. Copy each template host's bundle (its
+`SBX_AGENT_INSTALL=0`) as above. Then, on each template host, find the agent-installed workers
+(`grep '^agent-installed ' /etc/sbx/manifest`) and, once each one's sandboxes have ended, either:
+
+- uninstall it, `sudo deploy/sbx/install-host.sh --uninstall <worker> --keep-shared`: the agent,
+  which installs nothing now, reports its build `not_installed`; or
+- reinstall it as an operator's worker with a static relay token, as in
+  [Who installs a registered build's worker](#the-template-host-agent) (its
+  id in `SBX_WORKERS`, a `setup.sh` run, then `install-host.sh` with its bundle and
+  `--snapshot <snapshot>`).
+
+Turning auto-install on again needs neither: the agent renews the tokens of the workers it still
+holds, and installs again the ones uninstalled.
+
 ## Provenance records: export, verify and redact
 
 Every template change is a provenance record in the template store (`SH_PROVENANCE_DIR`; on

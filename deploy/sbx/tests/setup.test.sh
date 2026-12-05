@@ -1787,7 +1787,12 @@ for id in kvm-a host-1; do
 done
 render
 [[ "$(pod_hash moca-control-plane)" == "$ai_cp0" && "$(pod_hash sandbox-relay)" == "$ai_relay0" ]] || fail 'turning auto-install off did not return both hashes to the off form'
-pass 'auto-install back off: no SH_WORKER_TOKENS, SBX_AGENT_INSTALL=0, the stale worker defaults removed, both hashes as before'
+grep -q 'WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run' "$TMP/out" ||
+  fail "turning auto-install off did not warn about the agent-installed workers: $(cat "$TMP/out")"
+grep -q 'install-host.sh --uninstall <worker> --keep-shared' "$TMP/out" || fail 'the warning does not say how to uninstall'
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' || fail "auto-install off again failed: $(cat "$TMP/out")"
+grep -q 'SH_WORKER_TOKENS=1' "$TMP/out" && fail 'auto-install off to off warned about worker tokens'
+pass 'auto-install back off: no SH_WORKER_TOKENS, SBX_AGENT_INSTALL=0, the stale worker defaults removed, both hashes as before; warns once about agent-installed workers'
 
 # SBX_EGRESS_HOSTS with host= (template auto-install design §4.4, #1130): an empty worker list for a
 # template host, so egress works on a host with no curated worker; any other host still needs one.
