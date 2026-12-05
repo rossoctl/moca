@@ -716,13 +716,19 @@ token_refusal() {
   case "$1" in 000) printf no_answer ;; 200) printf malformed_token ;; *) printf no_error_code ;; esac
 }
 
-# install_failed WORKER BUILD NOW WHY: an agent install that failed, reported install_failed with WHY,
-# its back-off written ($SBX_SRV/install-failed/<worker>, 0600: `<epoch s>\t<why>`), an error line.
-install_failed() {
+# install_backoff WORKER NOW WHY: the install back-off ($SBX_SRV/install-failed/<worker>, 0600:
+# `<epoch s>\t<why>`): the worker's install is not tried again for INSTALL_BACKOFF_S.
+install_backoff() {
   local d="$SBX_SRV/install-failed"
-  worker_report "$2" install_failed "$4"
-  { (umask 077 && mkdir -p "$d" && printf '%s\t%s\n' "$3" "$4" >"$d/$1.tmp") && mv -f -- "$d/$1.tmp" "$d/$1"; } ||
+  { (umask 077 && mkdir -p "$d" && printf '%s\t%s\n' "$2" "$3" >"$d/$1.tmp") && mv -f -- "$d/$1.tmp" "$d/$1"; } ||
     error "could not write the install back-off of $1"
+}
+
+# install_failed WORKER BUILD NOW WHY: an agent install that failed, reported install_failed with WHY,
+# its back-off written (install_backoff), an error line.
+install_failed() {
+  worker_report "$2" install_failed "$4"
+  install_backoff "$1" "$3" "$4"
   error "install of $1 failed: $4"
 }
 
@@ -743,7 +749,11 @@ install_worker_agent() {
   if [[ -f "$bo" ]]; then
     t="$(head -n 1 "$bo" 2>/dev/null | cut -f1)" || t=''
     if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now >= t && now - t < INSTALL_BACKOFF_S)); then
-      say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"install failed $((now - t)) s ago; retried after $INSTALL_BACKOFF_S s\"}"
+      # A forbidden token (not_agent_installable, below) backs off too, so a reason that clears (the
+      # host's next inventory holds the build) is retried, and the control plane not asked every run.
+      why='install failed'
+      [[ "$(head -n 1 "$bo" 2>/dev/null | cut -f2)" != 'token refused:'* ]] || why='worker token refused'
+      say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"$why $((now - t)) s ago; retried after $INSTALL_BACKOFF_S s\"}"
       return 0
     fi
   fi
@@ -775,6 +785,21 @@ install_worker_agent() {
     slots=$((slots + 1))
     worker_report "$b" refused 'worker not installed: the control plane issues no worker tokens' worker_tokens_off
     say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"the control plane issues no worker tokens\"}"
+    return 0
+  fi
+  # 403 forbidden: the control plane issues no token for this worker (its id is not named from its
+  # build's handle, as with a build registered under an image-digest worker id, or this host's last
+  # inventory does not hold the build). No install is tried: refused not_agent_installable with the
+  # control plane's message (the build reads not_installed: an operator installs it, or its owner
+  # makes a new build), backed off as a failed install is, so a reason that clears is retried.
+  if [[ "$st" == 403 && "$code" == forbidden ]]; then
+    slots=$((slots + 1))
+    why="$(jq -r '.message | strings' "$ans" 2>/dev/null | head -n 1 | tr '\t' ' ' | redact | cut -c1-500)" || why=''
+    [[ -n "$why" ]] || why='the control plane issues no worker token for this worker'
+    worker_report "$b" refused "$why" not_agent_installable
+    install_backoff "$w" "$now" "token refused: $st $code: $why"
+    say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":$(jq -n --arg m "worker token refused: $why" '$m')}"
+    rm -f -- "$ans"
     return 0
   fi
   if [[ "$st" != 200 ]] || ! write_token "$w" "$ans" "$now"; then

@@ -942,6 +942,25 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     });
   });
 
+  it('reads not_installed for not_agent_installable whatever agentInstall says', async () => {
+    const d = await leased(true);
+    d.config.workerTokens = true;
+    await refuse(
+      d,
+      'not_agent_installable',
+      "the worker is not named from its build's handle (W.id)",
+    );
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+    await holds(d, 'host-1', false);
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
   it('reads start_failed for a failed start, and for no_record', async () => {
     const d = await leased();
     await refuse(d, 'start_failed', 'systemctl start sbx-worker@sbx_t1.service failed');

@@ -1527,4 +1527,38 @@ grep -q "$OFF_LINE" "$TMP/out" || fail 'a renewal did not clear the worker_token
 rm -f "$TMP/state/token-status" "$TMP/state/token-answer"
 pass 'a renewal refused worker_tokens_off is said once until the answer changes; other refusals every run'
 
+# 46. A 403 forbidden token answer (a digest-named build: its worker id is not named from its handle,
+#     W.id) is refused not_agent_installable with the control plane's message, redacted and capped at
+#     500 characters; no install, no install_failed; backed off 300 s like a failed install.
+ai_setup false
+printf 403 >"$TMP/state/token-status"
+echo '{"error":"forbidden","message":"the worker is not named from its build'"'"'s handle (W.id)"}' >"$TMP/state/token-answer"
+MOCK_NOW=2000000 ai || fail 'the forbidden install run failed'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'installed with a forbidden token'
+[[ "$(reports)" == refused ]] || fail "a forbidden token reported more than a refusal: $(reports)"
+jq -e --arg h "$HA" '.event == "refused" and .buildId == $h and .code == "not_agent_installable" and .reason == "the worker is not named from its build'"'"'s handle (W.id)"' "$W" >/dev/null ||
+  fail "a forbidden token is not refused not_agent_installable with the message: $(cat "$W")"
+[[ ! -e "$TF" ]] || fail 'a forbidden token wrote a token file'
+[[ -f "$TMP/srv/install-failed/$WA" && "$(cut -f1 "$TMP/srv/install-failed/$WA")" == 2000000 ]] || fail 'a forbidden token wrote no back-off'
+grep -q "\"agent\":\"refused\",\"worker\":\"$WA\",\"why\":\"worker token refused: the worker is not named" "$TMP/out" || fail 'the refusal is not said'
+MOCK_NOW=2000299 ai || fail 'the +299 s run failed'
+[[ ! -e "$TMP/state/token-requests" && -z "$(reports)" ]] || fail 'asked for a token again 299 s after a forbidden one'
+grep -q "{\"agent\":\"waiting\",\"worker\":\"$WA\",\"why\":\"worker token refused 299 s ago; retried after 300 s\"}" "$TMP/out" || fail 'the back-off is not said'
+MOCK_NOW=2000300 ai || fail 'the +300 s run failed'
+[[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" ]] || fail 'did not ask again 300 s after a forbidden token'
+jq -e '.code == "not_agent_installable"' "$W" >/dev/null || fail 'the retry is not refused again'
+# A long message with a host and an address in it: redacted, capped at 500.
+long="$(printf 'x%.0s' {1..600})"
+echo "{\"error\":\"forbidden\",\"message\":\"held by relay.internal.example.com at 10.1.2.3 $long\"}" >"$TMP/state/token-answer"
+rm -rf "$TMP/srv/install-failed"
+MOCK_NOW=2001000 ai || fail 'the long-message run failed'
+jq -e '(.reason | length) == 500 and (.reason | startswith("held by <host> at <ip> x"))' "$W" >/dev/null || fail "the message is not redacted and capped: $(cat "$W")"
+# With no message: a fixed reason.
+echo '{"error":"forbidden"}' >"$TMP/state/token-answer"
+rm -rf "$TMP/srv/install-failed"
+MOCK_NOW=2002000 ai || fail 'the no-message run failed'
+jq -e '.code == "not_agent_installable" and .reason == "the control plane issues no worker token for this worker"' "$W" >/dev/null || fail "no message: $(cat "$W")"
+rm -f "$TMP/state/token-status" "$TMP/state/token-answer"
+pass 'a forbidden token is refused not_agent_installable with its message, backed off 300 s'
+
 echo 'all host-agent.sh tests passed'

@@ -159,8 +159,11 @@ rule 5).
   control plane has the feature on: `setup.sh` does not reach the host's `host-agent.env`. Its builds
   read `unavailable` with `readinessReason: not_installed`. Operator-installed workers keep running
   and keep their static relay tokens throughout. Store builds registered before the switch keep
-  their image-digest worker ids and their operator installs; the agent cannot get a token for one,
-  so a new build is the way to move such a template to host-installed workers.
+  their image-digest worker ids and their operator installs; the agent cannot get a token for one
+  (`403 forbidden`), so one with no operator install reads `unavailable` with
+  `readinessReason: not_installed` (the agent reports it `not_agent_installable`). An operator
+  installs it, or its owner makes a new build, which is the way to move such a template to
+  host-installed workers.
 
 - **The memory allowance for personal templates
   ([#1139](https://github.com/rossoctl/moca/issues/1139)).** Template quotas gain `memoryMib`, a
