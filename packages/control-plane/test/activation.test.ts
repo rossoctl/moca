@@ -5283,6 +5283,44 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     });
   });
 
+  it('charges one worker once, whichever of its builds hold it', async () => {
+    const d = await three();
+    // A second build of t1 from the same image: the same worker, sbx_t1.
+    await registered(d, 't1', hash('4'), 'sbx_t1', alice, { another: true, vcpus: 4 });
+    const holds = { [hash('1')]: 't1', [hash('4')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' };
+    await inventory(d, 'host-1', holds, 8);
+    const t1 = (await d.templates!.get('t1'))!;
+    expect(t1.builds.filter((b) => b.status === 'registered').map((b) => b.worker)).toEqual([
+      'sbx_t1',
+      'sbx_t1',
+    ]);
+    const c = costMib(t1.builds[0]!);
+    await allow(d, { [alice.sub]: c });
+    // Only build 1 is leased, its worker not started yet: a lease on build 2 is the same worker,
+    // already charged, so it is never refused.
+    expect((await activate(d, 't1', alice, { build: hash('1') })).status).toBe(200);
+    expect((await activate(d, 't1', bob, { build: hash('4') })).status).toBe(200);
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    await allow(d, { [alice.sub]: 2 * c });
+    // Build 2's lease ends; build 1's stays and the worker runs: both builds are chargeable, one
+    // worker is charged once, at the leased build.
+    await HANDLERS.deactivateTemplate!(ctx({ principal: bob, params: { id: 't1' }, body: {} }), d);
+    const leases = (id: string) =>
+      d.templates!.get('t1').then((t) => t!.builds.find((b) => b.buildId === id)!.leases ?? []);
+    expect(await leases(hash('4'))).toEqual([]);
+    expect(await leases(hash('1'))).toHaveLength(1);
+    await inventory(d, 'host-1', holds, 8, [], { runningWorkers: ['sbx_t1'] });
+    expect(await quotaOf(d)).toEqual({
+      limitMib: 2 * c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    // An activation that fits is admitted.
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).usedMib).toBe(2 * c);
+  });
+
   it('counts a draining worker with no lease', async () => {
     const d = await three();
     const c = await cost(d, 't1');

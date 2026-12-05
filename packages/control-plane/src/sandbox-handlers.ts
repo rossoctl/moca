@@ -26,7 +26,7 @@ import {
   type SandboxConfig,
 } from './sandbox-config.js';
 import {
-  chargeable,
+  alreadyCharged,
   chargedTo,
   costMib,
   hostManaged,
@@ -1854,7 +1854,7 @@ async function takeLeaseLocked(
     });
   // A graced worker gives its slot up to this lease (it is not `placed`, so never "displaced"
   // below); the workers with a live sandbox drain, keep their slot, and are never graced. Also what
-  // the memory allowance counts as charged (chargeable).
+  // the memory allowance counts as charged (chargeable, alreadyCharged).
   const busy = await busyWorkers(deps, nowS);
   const autoInstall = deps.config.workerTokens === true;
   // One rule per lease (self-serve templates §5.2): the owner's memory allowance when the owner's
@@ -1864,7 +1864,7 @@ async function takeLeaseLocked(
   const allowance = owner ? memoryFor(pol, owner, autoInstall) : null;
   if (owner && allowance) {
     // A lease on a build already charged adds nothing: never refused, even over the allowance.
-    if (!chargeable(fresh, nowS, hosts, busy)) {
+    if (!alreadyCharged(fresh, docs, owner, nowS, hosts, busy)) {
       const heldBy = chargedTo(docs, owner, nowS, hosts, busy);
       const used = heldBy.reduce((n, x) => n + x.costMib, 0);
       const cost = costMib(fresh);
