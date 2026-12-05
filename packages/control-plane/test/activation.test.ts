@@ -5321,6 +5321,70 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     expect((await quotaOf(d)).usedMib).toBe(2 * c);
   });
 
+  it("charges the owner for a non-owner's first use", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c, [bob.sub]: 100_000 });
+    // bob's sandbox create on alice's t1 takes a lease (first use): bob's, charged to alice.
+    const first = await refusal(() =>
+      HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't1' } }), d),
+    );
+    expect(first).toMatchObject({ code: 'template_not_active' });
+    const t1 = (await d.templates!.get('t1'))!.builds[0]!;
+    expect((t1.leases ?? []).map((l) => l.subject)).toEqual([bob.sub]);
+    expect(await quotaOf(d)).toEqual({
+      limitMib: c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    expect(await quotaOf(d, bob)).toMatchObject({ usedMib: 0, charged: [] });
+    // alice's allowance is full: bob's first use of her t2 is refused on it.
+    const e = await refusal(() =>
+      HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't2' } }), d),
+    );
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'memory', owner: alice.sub, usedMib: c, limitMib: c },
+    });
+    expect((await d.templates!.get('t2'))!.builds[0]!.leases ?? []).toEqual([]);
+  });
+
+  it('releases the charge when its lease expires', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await activate(d, 't1', alice, { leaseSeconds: 60 });
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    expect((await refusal(() => activate(d, 't2', alice)))?.code).toBe('quota_exceeded');
+    // No deactivate: the lease runs out, and nothing else holds the worker.
+    now += 61_000;
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' }, 8);
+    expect(await quotaOf(d)).toMatchObject({ usedMib: 0, charged: [] });
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).charged).toEqual([
+      { template: 't2', buildId: hash('2'), costMib: c },
+    ]);
+  });
+
+  it('recomputes the same charge after a control-plane restart', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 3 * c });
+    await activate(d, 't1', alice);
+    // t2's worker runs with no lease: charged through its host's report alone.
+    const holds = { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' };
+    await inventory(d, 'host-1', holds, 8, [hash('2')]);
+    const before = await quotaOf(d);
+    expect(before.usedMib).toBe(2 * c);
+    // A restart: the host registry is memory only, so it starts empty; the leases are stored.
+    d.hosts = new HostRegistry();
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    // The host's next inventory re-sends what it runs: the same charge.
+    await inventory(d, 'host-1', holds, 8, [hash('2')]);
+    expect(await quotaOf(d)).toEqual(before);
+  });
+
   it('counts a draining worker with no lease', async () => {
     const d = await three();
     const c = await cost(d, 't1');
