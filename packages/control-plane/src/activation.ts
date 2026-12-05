@@ -47,6 +47,28 @@ export interface HostMemory {
   memfileMismatch?: string[];
 }
 
+/**
+ * The machine-readable codes a host agent's `refused` report may carry (self-serve templates
+ * §4.3). A report with no code (an older agent), or with one not listed here, carries none.
+ */
+export const REPORT_CODES = [
+  'not_installed',
+  'no_record',
+  'memfile_mismatch',
+  'start_failed',
+  'install_failed',
+  'worker_tokens_off',
+  'busy',
+] as const;
+export type ReportCode = (typeof REPORT_CODES)[number];
+
+/** A host's last refusal for a build it is asked to run: why, its code, when (epoch s). */
+export interface HostRefusal {
+  reason: string;
+  code?: ReportCode;
+  at: number;
+}
+
 export interface HostView {
   id: string;
   /** manifest hash -> template id */
@@ -70,6 +92,13 @@ export interface HostView {
    * (off, and from an older agent): stopped as soon as it is not wanted.
    */
   idleGraceSeconds?: number;
+  /** buildId -> the host's last refusal for it (self-serve templates §4.3); absent: none. */
+  refused?: Record<string, HostRefusal>;
+  /**
+   * Whether the host installs a missing worker itself: its agent reports agentInstall and the
+   * control plane issues worker tokens (self-serve templates §8.1). Absent: off.
+   */
+  autoInstall?: boolean;
 }
 
 /** What a host's agent reports of its starts (§6.5). */

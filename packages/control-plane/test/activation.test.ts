@@ -599,6 +599,119 @@ describe('activation (§6.2-§6.3)', () => {
     expect(await refusals()).toBe(4);
   });
 
+  /** host-1's `refused` report for t1, with a `code` when one is given. */
+  const refuseCoded = (d: TestDeps, reason: string, code?: string) =>
+    HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        { buildId: hash('1'), event: 'refused', reason, ...(code !== undefined ? { code } : {}) },
+      ),
+      d,
+    );
+  /** A registered t1 held by host-1, leased, in host-1's run. */
+  const inRun = async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1');
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    return d;
+  };
+  const refusedRecords = async (d: TestDeps) =>
+    (await d.provenance!.chain('template/t1')).filter(
+      (x) => x.subject === 'host:host-1' && (x.body as Body).event === 'refused',
+    );
+
+  it('keeps a refusal with its code and time, and records the code', async () => {
+    const d = await inRun();
+    const r = await refuseCoded(d, 'worker not installed', 'not_installed');
+    expect(r.body).toEqual({ recorded: 'refused' });
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toEqual({
+      reason: 'worker not installed',
+      code: 'not_installed',
+      at: Math.floor(now / 1000),
+    });
+    expect((await d.provenance!.chain('template/t1')).at(-1)!.body).toMatchObject({
+      event: 'refused',
+      code: 'not_installed',
+    });
+  });
+
+  it('judges a repeat by reason and code, and moves its time without a record', async () => {
+    const d = await inRun();
+    expect((await refuseCoded(d, 'worker not installed', 'not_installed')).body).toEqual({
+      recorded: 'refused',
+    });
+    const first = Math.floor(now / 1000);
+    now += 15_000;
+    expect((await refuseCoded(d, 'worker not installed', 'not_installed')).body).toEqual({
+      recorded: null,
+    });
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toEqual({
+      reason: 'worker not installed',
+      code: 'not_installed',
+      at: first + 15,
+    });
+    expect(await refusedRecords(d)).toHaveLength(1);
+    // The same reason with another code is new, and so is the same reason with no code.
+    expect((await refuseCoded(d, 'worker not installed', 'worker_tokens_off')).body).toEqual({
+      recorded: 'refused',
+    });
+    expect((await refuseCoded(d, 'worker not installed')).body).toEqual({ recorded: 'refused' });
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toEqual({
+      reason: 'worker not installed',
+      at: first + 15,
+    });
+    expect(await refusedRecords(d)).toHaveLength(3);
+  });
+
+  it('drops a code it does not know', async () => {
+    const d = await inRun();
+    expect((await refuseCoded(d, 'worker frobbed', 'frobbed')).body).toEqual({
+      recorded: 'refused',
+    });
+    const kept = d.hosts!.get('host-1')!.refused![hash('1')]!;
+    expect(kept).toEqual({ reason: 'worker frobbed', at: Math.floor(now / 1000) });
+    expect(kept).not.toHaveProperty('code');
+    const rec = (await d.provenance!.chain('template/t1')).at(-1)!.body as Body;
+    expect(rec).toMatchObject({ event: 'refused', reason: 'worker frobbed' });
+    expect(rec).not.toHaveProperty('code');
+    // A code that is not a string is dropped the same way.
+    now += 1000;
+    expect((await refuseCoded(d, 'worker frobbed', 7 as unknown as string)).body).toEqual({
+      recorded: null,
+    });
+    // A code on another event is ignored: recorded, and the record carries none.
+    const a = await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'attached', code: 'not_installed' }),
+      d,
+    );
+    expect(a.body).toEqual({ recorded: 'attached' });
+    const att = (await d.provenance!.chain('template/t1')).at(-1)!.body as Body;
+    expect(att).toMatchObject({ event: 'attached' });
+    expect(att).not.toHaveProperty('code');
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toBeUndefined();
+  });
+
+  it("reads the inventory's agentInstall, false when absent or not a boolean", async () => {
+    const d = await setup();
+    const send = (limits: Record<string, unknown>) =>
+      HANDLERS.hostInventory!(
+        asHost('host-1', {}, { holds: [], limits: { activeLimit: 2, ...limits } }),
+        d,
+      );
+    await send({ agentInstall: true });
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(true);
+    await send({});
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(false);
+    await send({ agentInstall: 'yes' });
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(false);
+    await send({ agentInstall: 1 });
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(false);
+  });
+
   it("records a host's attach and detach reports for a build it holds, and refuses others", async () => {
     const d = await setup();
     await registered(d, 't1', hash('1'), 'sbx_t1');
