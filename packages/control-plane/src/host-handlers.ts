@@ -1187,6 +1187,17 @@ export const HOST_HANDLERS: Record<string, Handler> = {
             !heldFreshElsewhere(deps, manifestHash, host)
           ? twin
           : undefined;
+      // By the link, a rebuild of a registered build that cannot supersede it is no rebuild
+      // (lifecycle §6.1): the host held the old snapshot when it claimed, or a fresh host still
+      // holds it (so the old build is usable there). It is rejected, not registered beside it.
+      // A retired (or otherwise ended) old build is no registered twin: the rebuild registers.
+      const oldName = old ? (old.handle ?? old.buildId) : '';
+      const unsuperseded =
+        byLink && old?.status === 'registered' && !supersedes
+          ? y.claim?.held === true
+            ? `the host already held the snapshot of build ${oldName} when it claimed this rebuild: it is no rebuild`
+            : `build ${oldName} is still held by a fresh host: it is usable there, so this rebuild is not registered`
+          : undefined;
       results.push(
         // By the link, a build of this one's hash besides is still a T.unique clash.
         supersedes && (!byLink || twin === undefined)
@@ -1206,7 +1217,9 @@ export const HOST_HANDLERS: Record<string, Handler> = {
                     ? `the same snapshot as retired build ${twin.handle ?? twin.buildId}: change the spec, or create again after its snapshot is removed from the host`
                     : `another build of this template (${twin.handle ?? twin.buildId}, ${twin.status}) already has this manifest hash`,
               }
-            : { rule: 'T.unique', passed: true },
+            : unsuperseded
+              ? { rule: 'T.unique', passed: false, message: unsuperseded }
+              : { rule: 'T.unique', passed: true },
       );
       const failed = results.find((r) => !r.passed);
       verdict.failed = failed;

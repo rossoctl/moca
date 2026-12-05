@@ -464,13 +464,21 @@ describe('the host agent flow (§6.1, §8.2)', () => {
         // Reported after the claim: the reporting host's inventory no longer stands in for the
         // new snapshot, whose hash differs.
         await inventory(d, holder, [HASH]);
-        expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+        expect(await reportB2(d, b2)).toEqual({ status: 'rejected', rule: 'T.unique' });
         const t = (await d.templates!.get(ID))!;
         expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'registered' });
         expect(t.builds.find((x) => x.handle === b1)!.leases).toHaveLength(1);
+        const message = `build ${b1} is still held by a fresh host: it is usable there, so this rebuild is not registered`;
+        expect(t.builds.find((x) => x.handle === b2)).toMatchObject({
+          status: 'rejected',
+          reason: { rule: 'T.unique', message },
+        });
         expect(t.tags).toEqual({ default: HASH, stable: HASH });
-        const kinds = (await d.provenance!.chain(`template/${ID}`)).map((x) => x.kind);
-        expect(kinds).not.toContain('retire');
+        const chain = await d.provenance!.chain(`template/${ID}`);
+        expect(chain.map((x) => x.kind)).not.toContain('retire');
+        expect(
+          (chain.at(-1)!.body as Body).results.find((x: Body) => x.rule === 'T.unique'),
+        ).toEqual({ rule: 'T.unique', passed: false, message });
       },
     );
 
@@ -485,10 +493,21 @@ describe('the host agent flow (§6.1, §8.2)', () => {
       ).toMatchObject({ held: true });
       // It holds HASH no more by the report: only the claim's `held` keeps b1.
       await inventory(d, 'host-1', []);
-      expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+      expect(await reportB2(d, b2)).toEqual({ status: 'rejected', rule: 'T.unique' });
       const t = (await d.templates!.get(ID))!;
       expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'registered' });
+      expect(t.builds.find((x) => x.handle === b1)!.leases).toHaveLength(1);
+      expect(t.builds.find((x) => x.handle === b2)).toMatchObject({
+        status: 'rejected',
+        reason: {
+          rule: 'T.unique',
+          message: `the host already held the snapshot of build ${b1} when it claimed this rebuild: it is no rebuild`,
+        },
+      });
       expect(t.tags).toEqual({ default: HASH, stable: HASH });
+      expect((await d.provenance!.chain(`template/${ID}`)).map((x) => x.kind)).not.toContain(
+        'retire',
+      );
     });
   });
 
