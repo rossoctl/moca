@@ -4,7 +4,7 @@
 #
 #   sudo deploy/sbx/template-onboarding/template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker]
 #                                     [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]]
-#                                     [--keep-image] [--force] [--allow-in-use]
+#                                     [--workspace-mb N] [--keep-image] [--force] [--allow-in-use]
 #
 # The rule ids below (M3, X1, X5, X10, X12, X16) are governance/GATING-RULES.md's.
 #
@@ -20,6 +20,13 @@
 # `install-host.sh --egress-ca-out`) into the snapshot, for a template whose sandboxes use egress
 # credentials (docs/operate/sandbox-service/runbook.md, guest egress). Only for a spec with egress true. The record keeps its
 # fingerprint (egress_ca_sha256), and a snapshot built with another CA, or none, is rebuilt.
+#
+# --workspace-mb N sizes the snapshot's Firecracker workspace drive, the guest's /workspace, in MiB
+# (build-snapshot.sh --workspace-mb, 256-65536; default its 2048). A restored guest keeps the drive its
+# snapshot was built with (#907), so the size is the build's: the manifest records it as workspace_mb and
+# install-host.sh sets the worker's SH_WORKSPACE_IMAGE_MB from it. A snapshot built at another size is
+# rebuilt. Not with --vmm cloud-hypervisor, whose /workspace is a virtio-fs directory. (A spec field for
+# it, bounded by the profile's policy, is a follow-up; the gate still emulates the default 2048 MiB.)
 #
 # --registry HOST pulls a spec image that names no registry (`team/image@sha256:...`, as image
 # builders write them so that no registry host is committed) from HOST. An image that names one
@@ -111,13 +118,13 @@ STANDBY_DEPTH=2 MEMORY_RESERVE_MB=1024 VM_OVERHEAD_MB=32
 log() { printf '==> %s\n' "$*"; }
 die() { echo "deploy/sbx/template-onboarding/template-build.sh: $*" >&2; exit 1; }
 usage() {
-  echo 'usage: template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker|cloud-hypervisor] [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]] [--keep-image] [--force] [--allow-in-use]' >&2
+  echo 'usage: template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker|cloud-hypervisor] [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]] [--workspace-mb N] [--keep-image] [--force] [--allow-in-use]' >&2
   exit 2
 }
 spec_error() { echo "deploy/sbx/template-onboarding/template-build.sh: $SPEC: $*" >&2; exit 2; }
 
 SPEC='' KERNEL='' AGENT="$REPO_ROOT/remote-worker" VMM=firecracker REGISTRY='' EGRESS_CA='' KEEP_IMAGE='' FORCE='' ALLOW_IN_USE=''
-GATE_RECORD='' GATE_COMMIT=''
+GATE_RECORD='' GATE_COMMIT='' WORKSPACE_MB=''
 while (($#)); do
   case "$1" in
   --kernel) [[ $# -ge 2 ]] || usage; KERNEL="$2"; shift 2 ;;
@@ -127,6 +134,7 @@ while (($#)); do
   --egress-ca) [[ $# -ge 2 ]] || usage; EGRESS_CA="$2"; shift 2 ;;
   --gate-record) [[ $# -ge 2 ]] || usage; GATE_RECORD="$2"; shift 2 ;;
   --gate-commit) [[ $# -ge 2 && "$2" =~ ^[0-9a-f]{7,40}$ ]] || usage; GATE_COMMIT="$2"; shift 2 ;;
+  --workspace-mb) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]{0,4}$ ]] && (($2 >= 256 && $2 <= 65536)) || usage; WORKSPACE_MB="$2"; shift 2 ;;
   --keep-image) KEEP_IMAGE=1; shift ;;
   --force) FORCE=1; shift ;;
   --allow-in-use) ALLOW_IN_USE=1; shift ;;
@@ -138,6 +146,7 @@ done
 [[ -n "$SPEC" && -n "$KERNEL" ]] || usage
 [[ -f "$SPEC" ]] || { echo "template-build.sh: no spec file $SPEC" >&2; exit 2; }
 [[ "$VMM" == firecracker || "$VMM" == cloud-hypervisor ]] || usage
+[[ -z "$WORKSPACE_MB" || "$VMM" == firecracker ]] || usage
 command -v jq >/dev/null || die 'needs jq'
 
 # 1. The spec. Every field is checked here, before anything is pulled or built.
@@ -308,7 +317,7 @@ if [[ -n "$EGRESS_CA" ]]; then
   CA_SHA="sha256:${CA_SHA%% *}"
 fi
 
-# The build inputs that are not in the spec, for "already built": the VMM and the guest kernel are
+# The build inputs that are not in the spec, for "already built": the VMM, the guest kernel and (Firecracker) the workspace drive are
 # compared with the snapshot's manifest. The guest agent is built from --agent's source by
 # build-snapshot.sh, so it cannot be compared without a build: after an agent change, pass --force.
 KERNEL_SHA="sha256:$({ sha256sum "$KERNEL" 2>/dev/null || shasum -a 256 "$KERNEL"; } | cut -d' ' -f1)"
@@ -317,7 +326,8 @@ if [[ -z "$FORCE" && -f "$OUT/manifest.json" && -f "$RECORD" ]] &&
   [[ "$(jq -r .manifest_hash "$RECORD")" == "$(jq -r .hash "$OUT/manifest.json")" ]] &&
   [[ "$(jq -r '.egress_ca_sha256 // empty' "$OUT/manifest.json")" == "$CA_SHA" ]] &&
   [[ "$(jq -r '.vmm // empty' "$OUT/manifest.json")" == "$VMM" ]] &&
-  [[ "$(jq -r '.kernel_sha256 // empty' "$OUT/manifest.json")" == "$KERNEL_SHA" ]]; then
+  [[ "$(jq -r '.kernel_sha256 // empty' "$OUT/manifest.json")" == "$KERNEL_SHA" ]] &&
+  { [[ "$VMM" != firecracker ]] || [[ "$(jq -r '.workspace_mb // 2048' "$OUT/manifest.json")" == "${WORKSPACE_MB:-2048}" ]]; }; then
   if [[ "$(gate_key "$RECORD")" != "$(jq -c '.sha256 // null' <<<"$GATE_JSON")" ]]; then
     # The same snapshot, cited against another gate record (or newly against one): the snapshot
     # stands, only the record's evidence changes.
@@ -393,6 +403,8 @@ args=(--kernel "$KERNEL" --rootfs "$BUILD/rootfs" --agent "$AGENT" --image "$NAM
   --guest-ram-mb "$RAM" --vcpus "$VCPUS" --out "$OUT"
   --verify-command "$(verify_command)" --verify-timeout-s "$(jq -r '.probe.timeout_s' "$SPEC")")
 args+=(--worker-bin "$SBX_WORKER_BIN")
+# The workspace drive: build-snapshot.sh's default 2048 MiB unless --workspace-mb (see the header).
+[[ -z "$WORKSPACE_MB" ]] || args+=(--workspace-mb "$WORKSPACE_MB")
 [[ -z "$GUEST_HOME" ]] || args+=(--guest-home "$GUEST_HOME")
 [[ -z "$EGRESS_CA" ]] || args+=(--egress-ca "$EGRESS_CA")
 [[ "$(jq -r '.skip_git_identity_check // false' "$SPEC")" != true ]] || args+=(--skip-git-identity-check)

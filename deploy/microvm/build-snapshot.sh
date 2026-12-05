@@ -147,6 +147,15 @@ GUEST_HOME=""
 # benchmark comparing this tier with containers of N CPUs builds with --vcpus N so the comparison
 # measures the tier, not the CPU count. Restore takes the count from the snapshot itself.
 VCPUS=1
+# WORKSPACE_MB: the size of the Firecracker workspace drive (guest /dev/vdb) the snapshot is built
+# with, recorded in the manifest as workspace_mb. A restored guest keeps the drive size its vmstate
+# recorded, so it cannot mount a larger per-run workspace image (#907): the size is chosen here, at
+# build time. Default 2048, the 2 GiB drive every build had before the option. Cloud Hypervisor has
+# no drive (its workspace is a virtio-fs directory), so the option is Firecracker-only.
+WORKSPACE_MB=2048
+WORKSPACE_MB_SET=0
+WORKSPACE_MB_MIN=256
+WORKSPACE_MB_MAX=65536
 # VERIFY_COMMAND: opt-in, what verify_restore runs in the restored VM instead of `true` (a template's
 # seed and probe, so a snapshot whose image cannot do its job is never published). See
 # verify_guest_command. VERIFY_TIMEOUT_S bounds it in the guest.
@@ -162,7 +171,7 @@ build-snapshot.sh --kernel PATH --rootfs PATH --agent PATH --image NAME
                   [--instance-type TYPE] [--vmm firecracker|cloud-hypervisor]
                   [--guest-ram-mb 256] [--out DIR] [--egress-ca PATH]
                   [--skip-git-identity-check] [--guest-home /tmp/DIR [--guest-home-gitconfig]] [--vcpus 1]
-                  [--verify-command CMD [--verify-timeout-s 600]]
+                  [--workspace-mb 2048] [--verify-command CMD [--verify-timeout-s 600]]
                   [--worker-bin /usr/local/bin/microvm-worker]
 
 Builds one golden snapshot, ON THE INSTANCE TYPE THAT WILL RUN IT (spec §2.4:
@@ -192,6 +201,11 @@ artifact works.
                            commits are refused on purpose, keeps refusing).
 --vcpus N                  the guest's vCPU count, 1-32 (default 1, as before), recorded in the
                            manifest; every VM restored from the snapshot has it.
+--workspace-mb N            the Firecracker workspace drive's size in MiB, 256-65536 (default
+                           2048, as before), recorded in the manifest as workspace_mb: a worker's
+                           per-run workspace image (SH_WORKSPACE_IMAGE_MB) is this size, which the
+                           sandbox service's install-host.sh sets from the manifest.
+                           Not for cloud-hypervisor, whose workspace is a virtio-fs directory.
 --verify-command CMD       what the verify step runs in the restored VM, in place of `true`: a
                            bash command, run in /workspace once it is mounted as a worker mounts
                            it (an empty workspace), so it can seed and probe a template. Nonzero
@@ -258,6 +272,11 @@ while [ $# -gt 0 ]; do
       ;;
     --vcpus)
       VCPUS="${2:-}"
+      shift 2
+      ;;
+    --workspace-mb)
+      WORKSPACE_MB="${2:-}"
+      WORKSPACE_MB_SET=1
       shift 2
       ;;
     --verify-command)
@@ -328,7 +347,7 @@ case "$VMM" in
     ;;
 esac
 
-# The three option checks match the WHOLE value with bash's [[ =~ ]], never grep: grep matches line
+# The option checks match the WHOLE value with bash's [[ =~ ]], never grep: grep matches line
 # by line, so a value with an embedded newline passed when any one line did, and these values are
 # written into init (GUEST_HOME, through a sed script), the VMM's config and the manifest. The
 # patterns live in variables so bash 3.2 and 5 read them alike.
@@ -337,6 +356,7 @@ esac
 guest_home_re='^/tmp(/[A-Za-z0-9._-]+)+$'
 vcpus_re='^([1-9]|[12][0-9]|3[0-2])$'
 verify_timeout_re='^[1-9][0-9]{0,4}$'
+workspace_mb_re='^[1-9][0-9]{0,4}$'
 if [ -n "$GUEST_HOME" ] && ! [[ "$GUEST_HOME" =~ $guest_home_re ]]; then
   echo "build-snapshot.sh: --guest-home must be a path under /tmp (e.g. /tmp/home), got '$GUEST_HOME'" >&2
   exit 2
@@ -349,6 +369,15 @@ fi
 
 if ! [[ "$VERIFY_TIMEOUT_S" =~ $verify_timeout_re ]] || [ "$VERIFY_TIMEOUT_S" -gt 86400 ]; then
   echo "build-snapshot.sh: --verify-timeout-s must be an integer from 1 to 86400, got '$VERIFY_TIMEOUT_S'" >&2
+  exit 2
+fi
+
+if ! [[ "$WORKSPACE_MB" =~ $workspace_mb_re ]] || [ "$WORKSPACE_MB" -lt "$WORKSPACE_MB_MIN" ] || [ "$WORKSPACE_MB" -gt "$WORKSPACE_MB_MAX" ]; then
+  echo "build-snapshot.sh: --workspace-mb must be a whole number of MiB from $WORKSPACE_MB_MIN to $WORKSPACE_MB_MAX, got '$WORKSPACE_MB'" >&2
+  exit 2
+fi
+if [ "$WORKSPACE_MB_SET" = 1 ] && [ "$VMM" = cloud-hypervisor ]; then
+  echo "build-snapshot.sh: --workspace-mb sizes the Firecracker workspace drive; cloud-hypervisor serves /workspace over virtio-fs from a host directory and has no drive to size" >&2
   exit 2
 fi
 
@@ -1476,11 +1505,11 @@ quiesce_guest() {
 # not jailed with the production layout and Restore rewrites the baked path.
 # ---------------------------------------------------------------------------
 
-# DefaultWorkspaceImageBytes in launcher_firecracker.go: 2 GiB, "matches the
-# brief's own test fixtures". Kept identical here so a golden snapshot built
-# by this script presents the guest the same /dev/vdb capacity the production
-# launcher's lazily-created workspace.img would.
-WORKSPACE_IMAGE_BYTES=$((2 * 1024 * 1024 * 1024))
+# The workspace drive's size, --workspace-mb (default 2048 MiB, launcher_firecracker.go's
+# DefaultWorkspaceImageBytes and microvm-worker's SH_WORKSPACE_IMAGE_MB default). A guest restored
+# from this snapshot keeps this /dev/vdb capacity, so a worker's per-run workspace.img must be this
+# size (#907); the manifest records it as workspace_mb, from which install-host.sh sets the worker's.
+WORKSPACE_IMAGE_BYTES=$((WORKSPACE_MB * 1024 * 1024))
 
 require_root() {
   # Item 4: the API socket either VMM creates is root-owned the moment the VMM
@@ -1911,7 +1940,7 @@ link_snapshot_file() {
 }
 
 # ensure_workspace_image creates $1 as a sparse ext4 filesystem of
-# WORKSPACE_IMAGE_BYTES -- the exact recipe (truncate, then mkfs.ext4 -F) of
+# WORKSPACE_IMAGE_BYTES (--workspace-mb) -- the exact recipe (truncate, then mkfs.ext4 -F) of
 # launcher_firecracker.go's ensureWorkspaceImage, so the golden snapshot's second
 # drive is byte-for-byte the kind of image the production launcher creates.
 ensure_workspace_image() {
@@ -2298,6 +2327,13 @@ write_manifest() {
   local ch_json=""
   [ -n "$chhash" ] && ch_json=",
   \"ch_config_sha256\": \"$chhash\""
+  # workspace_mb: the Firecracker workspace drive's size (--workspace-mb), from which install-host.sh
+  # sets a worker's SH_WORKSPACE_IMAGE_MB. Outside the hash, like features: the vmstate,
+  # which the hash covers, already records the drive, and a new hash line would make every worker
+  # from before it refuse the snapshot. Cloud Hypervisor has no drive, so no field.
+  local ws_json=""
+  [ "$VMM" = firecracker ] && ws_json=",
+  \"workspace_mb\": $WORKSPACE_MB"
   # lease-v1 and lease-processes-v1 on the Firecracker arm only: Cloud Hypervisor's Run
   # mounts the virtiofs workspace inside every command (chvWrapCommand), which a lease
   # Exec, uid 7000 with no capabilities, cannot do, and a tracked process needs a lease.
@@ -2324,7 +2360,7 @@ write_manifest() {
   "rootfs_sha256": "$rhash",
   "agent_sha256": "$ahash",
   "vmstate_sha256": "$vhash",
-  "memfile_sha256": "$mhash"$ch_json$egress_json$src_json,
+  "memfile_sha256": "$mhash"$ch_json$egress_json$src_json$ws_json,
   "hash": "$hash"
 }
 MANIFEST
