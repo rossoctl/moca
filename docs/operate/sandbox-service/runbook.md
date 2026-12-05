@@ -2147,6 +2147,8 @@ first, and idle personal workers give way to them
   and its worker is backed off the same 60 s. A worker preemption stopped less than 600 s ago that
   has started again since is not picked (no flapping). An ask the plan no longer lists (the
   system-wide lease ended, or it was placed elsewhere) ends; a worker not yet stopped keeps running.
+  While every candidate is backed off, a kept system-wide lease reads `unavailable` (reason
+  `memory` or `no_slot`) instead of `activating` with `queued: true`, for up to 60 s.
 - **What follows a stop.** The control plane writes a `deactivate` record by `host:<id>` with
   `event: preempted` and `for`; `preempt_refused` writes no record. The personal build keeps its
   leases and its owner's charge, reads `unavailable` with `readinessReason: preempted`, and is
@@ -2154,6 +2156,9 @@ first, and idle personal workers give way to them
   their workspaces: the next token mint answers `409 template_not_active` with `Retry-After` and
   restarts the worker, and `mocactl` waits (up to 10 minutes) and runs the command then. While a
   worker is asked to make room, the mint treats it as not attached and answers the same wait.
+  `mocactl sbx rm` without `--force` waits the same way (and so starts the worker again) for its
+  check for unpulled changes. A mint that runs no command (`activity: false`: `sbx get`,
+  `sbx env`) never waits and starts nothing.
 - **The agent's journal** (`journalctl -u sbx-host-agent-wanted -u sbx-host-agent`):
   `{"agent":"preempted","worker":"<id>"}` for each stop,
   `{"agent":"preempt_refused","worker":"<id>","why":"busy"}` for a busy one, the error line
@@ -2329,7 +2334,10 @@ is logged `{"agent":"reinstalled","worker":"<id>","why":"worker-defaults.env cha
   it to drain (`drain-if-idle`, as for [preemption](#priority-and-preemption)); drained, it is
   stopped and reinstalled in the same run. Busy, or with no slot free, it keeps running with the
   old defaults, logged `{"agent":"waiting","worker":"<id>","why":"worker-defaults.env changed: reinstalled once idle"}`
-  (or `… when a start slot is free`), and is tried again at the next run.
+  (or `… when a start slot is free`), and is tried again at the next run. Unlike preemption, the
+  reinstall does not spare a worker a pinned Moca Pi session holds: idle between its turns, it is
+  drained and restarted, and a session turn that lands in that moment fails once (once per
+  `worker-defaults.env` change).
 - **A failed reinstall** leaves no worker (`install-host.sh` rolls an agent install back): a stop
   it made is reported `detached`, and it is `install_failed` with the reason
   `reinstall for changed worker-defaults.env: <why>` and the usual 300 s back-off. The worker is
