@@ -1825,4 +1825,22 @@ grep -qx "agent-installed $WA $(sha_of_defaults)" "$TMP/manifest" && fail 'the p
 printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
 pass 'a running stale worker with no start slot waits; a worker preempted this run is not reinstalled'
 
+# 59. a wanted stale worker the agent cannot reinstall (here: no token file) still starts, with the old
+#     defaults, as the start loop would start it (attached, counted, the start book), and an error line
+#     says why it was not reinstalled; it never stays stopped for it.
+renew_setup
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+rm -f "$TMP/state/active-sbx-worker@$WA.service" "$TF" "$TMP/srv/start-times"
+MOCK_NOW=100 ai || fail 'the no-token stale run failed'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'reinstalled a worker with no token file'
+grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" || fail 'a wanted stale worker it cannot reinstall was not started'
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'the wanted stale worker does not run'
+[[ "$(reports)" == attached ]] || fail "the plain start's reports: $(reports)"
+grep -q '"started":1,' "$TMP/out" || fail 'the plain start is not counted'
+grep -q "^$WA"$'\t'"$HA"$'\t'100 "$TMP/srv/start-times" || fail 'the plain start is not in the start book'
+grep -q "\"agent\":\"error\",\"why\":\"worker $WA: worker-defaults.env changed, but it has no token file to reinstall it with; started with the old defaults\"" "$TMP/out" ||
+  fail 'no line says why it was not reinstalled'
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+pass "a wanted stale worker the agent can't reinstall still starts, and the reason is said"
+
 echo 'all host-agent.sh tests passed'

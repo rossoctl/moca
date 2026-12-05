@@ -69,8 +69,9 @@
 # wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
 # room for a system-wide build (`for`). The control plane asks only a host whose inventory's limits
 # say `preempt: true`, as this agent's do. After the stops and before the starts, the agent asks each
-# listed worker whose unit is active, over its control socket (curl --unix-socket /run/sbx/workers/<id>/control.sock POST
-# /drain-if-idle), to drain if it runs no command and no lease-mode VM. Only a worker that answers
+# listed worker whose unit is active, over its control socket (curl --unix-socket
+# /run/sbx/workers/<id>/control.sock POST /drain-if-idle), to drain if it runs no command and no
+# lease-mode VM. Only a worker that answers
 # {"drained":true} is stopped, reported `detached` with reason `preempted`; any other answer, no
 # socket, an error or a timeout is `preempt_refused` with code busy, and nothing is stopped. A drained
 # worker whose stop fails is `preempt_refused` too (an error line): its drain undoes itself after
@@ -994,6 +995,24 @@ record_of_worker() {
   done < <(held_records)
 }
 
+# start_unit WORKER BUILD NOW: a wanted, installed worker's start under the start limit (activation()'s
+# `slots`; none left: queued for a later run), reported `attached` (or refused start_failed), counted,
+# and entered in the start book. Returns at once (Type=simple): the worker attaches after this.
+start_unit() {
+  local unit="sbx-worker@$1.service"
+  if ((slots <= 0)); then
+    queued=$((queued + 1))
+    return 0
+  fi
+  slots=$((slots - 1))
+  if systemctl start "$unit"; then
+    STARTED=$((STARTED + 1)); worker_report "$2" attached; say "{\"agent\":\"started\",\"worker\":\"$1\"}"
+    [[ ! "$2" =~ $BUILD_ID_RE ]] || start_record "$1" "$2" "$3"
+  else
+    worker_report "$2" refused "systemctl start $unit failed" start_failed; error "start $unit failed"
+  fi
+}
+
 # reinstall_stale NOW: with SBX_AGENT_INSTALL=1, the workers stale_defaults found (installed with
 # another worker-defaults.env than the bundle's now) are installed again (install-host.sh --agent ...
 # --force), in activation() after renew_tokens (self-serve templates §4.3, step 7's decision 4).
@@ -1001,7 +1020,10 @@ record_of_worker() {
 # one is reported `attached`, counted in started and entered in the start book.
 #   - Its unit not running: reinstalled only when it is wanted now (in `run`, not graced, its memory
 #     file matching); the start loop left it to this. No slot left: queued, as a start. A stopped
-#     worker not wanted is left alone (it is reinstalled when next wanted).
+#     worker not wanted is left alone (it is reinstalled when next wanted). One that cannot be
+#     reinstalled (no usable template record, a record of another build than the one wanted, no token
+#     file) is started as it is, with the old defaults (start_unit), and an error line says why, so a
+#     wanted worker never stays stopped for it.
 #   - Its unit running: with a start slot free, it is asked to drain (drain_if_idle); drained, it is
 #     stopped and reinstalled. Busy, or no slot free: left as it is, said, and tried again next run.
 #   - Not here: a worker preemption stopped in this run (it is not started again in it), one the wanted
@@ -1011,24 +1033,42 @@ record_of_worker() {
 #     (reported with the redacted reason, the back-off written, an error line). The worker is then
 #     installed again, after the back-off, as any wanted worker this host lacks.
 reinstall_stale() {
-  local now="$1" w rec snap b tf unit t rc why eg was
+  local now="$1" w rec snap b tf unit t rc why eg was wb
   [[ "$SBX_AGENT_INSTALL" == 1 && -s "$WORK/stale-defaults" ]] || return 0
   while IFS= read -r w; do
     [[ "$w" =~ $WORKER_RE ]] || continue
     if grep -qxF -- "$w" "$WORK/preempted" 2>/dev/null || grep -qxF -- "$w" "$WORK/remove.workers" 2>/dev/null; then continue; fi
     t="$(head -n 1 "$SBX_SRV/install-failed/$w" 2>/dev/null | cut -f1)" || t=''
     if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now >= t && now - t < INSTALL_BACKOFF_S)); then continue; fi
-    rec="$(record_of_worker "$w")" snap='' b=''
-    [[ -z "$rec" ]] || { snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''; b="$(jq -r '.manifest_hash | strings' "$rec" 2>/dev/null)" || b=''; }
-    if ! [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$rec" == "$SBX_SRV/templates/$snap.json" && "$b" =~ $DIGEST_RE ]]; then
-      error "worker $w: worker-defaults.env changed, but no template record to reinstall it from"
-      continue
-    fi
-    tf="$SBX_ENV_DIR/workers/$w.token"
-    [[ -s "$tf" ]] || { error "worker $w: worker-defaults.env changed, but it has no token file to reinstall it with"; continue; }
-    unit="sbx-worker@$w.service" was=0
+    unit="sbx-worker@$w.service" was=0 wb=''
     if systemctl is-active --quiet "$unit"; then
       was=1
+    else
+      # Stopped: only a worker wanted now (in `run`, not graced, its memory file matching: the start
+      # loop's own refusal says so otherwise) is reinstalled, as its start.
+      wb="$(awk -F'\t' -v w="$w" '$1 == w { print $2; exit }' "$WORK/run.tsv")"
+      [[ -n "$wb" ]] || continue
+      if grep -qxF -- "$wb" "$WORK/graced.ids" || grep -qxF -- "$wb" "$WORK/memfile-mismatch"; then continue; fi
+    fi
+    rec="$(record_of_worker "$w")" snap='' b='' tf="$SBX_ENV_DIR/workers/$w.token" why=''
+    [[ -z "$rec" ]] || { snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''; b="$(jq -r '.manifest_hash | strings' "$rec" 2>/dev/null)" || b=''; }
+    if ! [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$rec" == "$SBX_SRV/templates/$snap.json" && "$b" =~ $DIGEST_RE ]]; then
+      why='no template record to reinstall it from'
+    elif ((!was)) && [[ "$b" != "$wb" ]]; then
+      why='its template record is of another build than the one wanted'
+    elif [[ ! -s "$tf" ]]; then
+      why='it has no token file to reinstall it with'
+    fi
+    if [[ -n "$why" ]]; then
+      if ((was)); then
+        error "worker $w: worker-defaults.env changed, but $why; it runs on with the old defaults"
+      else
+        error "worker $w: worker-defaults.env changed, but $why; started with the old defaults"
+        start_unit "$w" "$wb" "$now"
+      fi
+      continue
+    fi
+    if ((was)); then
       if ((slots <= 0)); then
         say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"worker-defaults.env changed: reinstalled when a start slot is free\"}"
         continue
@@ -1038,15 +1078,9 @@ reinstall_stale() {
         continue
       fi
       systemctl stop "$unit" || { error "stop $unit failed after it drained: not reinstalled (its drain undoes itself)"; continue; }
-    else
-      # Wanted now: in `run` as this build, not graced, its memory file matching (the start loop's own
-      # refusal says so otherwise).
-      grep -qxF -- "$w"$'\t'"$b" "$WORK/run.tsv" || continue
-      if grep -qxF -- "$b" "$WORK/graced.ids" || grep -qxF -- "$b" "$WORK/memfile-mismatch"; then continue; fi
-      if ((slots <= 0)); then
-        queued=$((queued + 1))
-        continue
-      fi
+    elif ((slots <= 0)); then
+      queued=$((queued + 1))
+      continue
     fi
     slots=$((slots - 1))
     eg=()
@@ -1154,18 +1188,7 @@ activation() {
     # A stopped worker whose worker-defaults.env changed is started by its reinstall (reinstall_stale).
     if [[ -s "$WORK/stale-defaults" ]] && grep -qxF -- "$w" "$WORK/stale-defaults"; then continue; fi
     # The start limit: with no slot left, it waits for a later run (in order: it goes first then).
-    if ((slots <= 0)); then
-      queued=$((queued + 1))
-      continue
-    fi
-    slots=$((slots - 1))
-    # Returns at once (Type=simple): the worker reads its snapshot and attaches after this.
-    if systemctl start "$unit"; then
-      STARTED=$((STARTED + 1)); worker_report "$b" attached; say "{\"agent\":\"started\",\"worker\":\"$w\"}"
-      [[ ! "$b" =~ $BUILD_ID_RE ]] || start_record "$w" "$b" "$now"
-    else
-      worker_report "$b" refused "systemctl start $unit failed" start_failed; error "start $unit failed"
-    fi
+    start_unit "$w" "$b" "$now"
   done <"$WORK/run.tsv"
   ((graced == 0)) || GRACE_SUMMARY=",\"graced\":$graced"
   renew_tokens "$now"
