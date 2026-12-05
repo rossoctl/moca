@@ -26,7 +26,7 @@ import {
 import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import { createWaitingForActivation } from '../src/sbx/commands.js';
 import { readBoundSandbox } from '../src/sbx/state.js';
-import { LeaseControlError } from '@moca/sandbox-client';
+import { ExecMachineryError, LeaseControlError } from '@moca/sandbox-client';
 import type { ExecFactory } from '../src/sbx/exec.js';
 import {
   fakeCp,
@@ -321,6 +321,233 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(io.errs.join('\n')).toContain(M);
     expect(cp.calls.filter((x) => x.path === `/v1/sandboxes/${SBX}/token`)).toHaveLength(1);
     expect(sent).toBe(0);
+  });
+
+  describe('the token mint waits for a worker that is not attached (§7.4)', () => {
+    const MINT = `POST /v1/sandboxes/${SBX}/token`;
+    /** grpc-js's status.UNAVAILABLE. */
+    const GRPC_UNAVAILABLE = 14;
+    const ACTIVATING = "template 't1' is activating; its worker is starting";
+    /** A mint answered by `answers` in turn (the last one repeats), counted. */
+    function minting(
+      answers: (() => { status: number; body: unknown; headers?: Record<string, string> })[],
+    ) {
+      let n = 0;
+      const cp = fakeCp({ [MINT]: () => answers[Math.min(n++, answers.length - 1)]!() });
+      return { cp, mints: () => n };
+    }
+    const refused = (error: string, message: string, retryAfter?: string) => () => ({
+      status: 409,
+      body: { error, message, readiness: 'activating' },
+      ...(retryAfter !== undefined ? { headers: { 'retry-after': retryAfter } } : {}),
+    });
+    const minted = () => ({ status: 200, body: TOKEN });
+    /** An Exec that asks for its token, then runs (or does as `run` says), counted. */
+    function execs(run?: (n: number) => Promise<unknown>) {
+      let sent = 0;
+      const { leaseControl, leaseKeepalive } = fakeLease();
+      const execFactory: ExecFactory = (o) => ({
+        exec: async () => {
+          await o.token({ force: false, minValidS: 60, activity: true });
+          sent++;
+          if (run) return (await run(sent)) as never;
+          return {
+            stdout: Buffer.from('ran\n'),
+            stderr: Buffer.alloc(0),
+            exitCode: 0,
+            truncated: false,
+            lease: [],
+          };
+        },
+        close: () => {},
+        leaseControl,
+        leaseKeepalive,
+      });
+      return { execFactory, sent: () => sent };
+    }
+    function clock() {
+      const slept: number[] = [];
+      let t = 0;
+      return {
+        slept,
+        sleep: async (ms: number) => {
+          slept.push(ms);
+          t += ms;
+        },
+        now: () => t,
+      };
+    }
+
+    it("run waits out a mint's template_not_active, saying why, then runs", async () => {
+      const { home, env, io } = setup();
+      const m = minting([
+        refused('template_not_active', ACTIVATING, '20'),
+        refused('template_not_active', ACTIVATING, '20'),
+        minted,
+      ]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(m.mints()).toBe(3);
+      expect(k.slept).toEqual([20_000, 20_000]);
+      expect(x.sent()).toBe(1);
+      expect(Buffer.concat(io.outB).toString()).toBe('ran\n');
+      expect(
+        io.errs.filter((e) => e === `sbx: ${ACTIVATING}; waiting 20 s for the template's worker`),
+      ).toHaveLength(2);
+    });
+
+    it('waits out no_active_slot the same way', async () => {
+      const { home, env, io } = setup();
+      const FULL = "template 't1' has no active slot: every host holding it is at its limit";
+      const m = minting([refused('no_active_slot', FULL), minted]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      // No Retry-After: 30 s.
+      expect(k.slept).toEqual([30_000]);
+      expect(io.errs).toContain(`sbx: ${FULL}; waiting 30 s for the template's worker`);
+      expect(x.sent()).toBe(1);
+    });
+
+    it('gives up after 10 minutes with the last refusal', async () => {
+      const { home, env, io } = setup();
+      const m = minting([refused('template_not_active', ACTIVATING, '90')]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(1);
+      // 6 x 90 s, then the 60 s left: 600 s, and the mint after it is the last.
+      expect(k.slept).toEqual([90_000, 90_000, 90_000, 90_000, 90_000, 90_000, 60_000]);
+      expect(m.mints()).toBe(8);
+      expect(io.errs.at(-1)).toContain(ACTIVATING);
+      expect(io.errs.at(-1)).not.toContain('waiting');
+      expect(x.sent()).toBe(0);
+    });
+
+    it('still does not retry template_unavailable', async () => {
+      const { home, env, io } = setup();
+      const m = minting([refused('template_unavailable', 'its worker is not installed', '5')]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(1);
+      expect(m.mints()).toBe(1);
+      expect(k.slept).toEqual([]);
+      expect(x.sent()).toBe(0);
+    });
+
+    it('retries an Exec refused worker_stopping once, after a fresh mint', async () => {
+      const STOPPING = 'worker_stopping: this worker is stopping; retry';
+      const stopping = () =>
+        new ExecMachineryError(
+          `sandbox failure: ${STOPPING}`,
+          GRPC_UNAVAILABLE,
+          'machinery',
+          false,
+          STOPPING,
+        );
+      // Refused once: the fresh mint waits for the worker (one template_not_active), then it runs.
+      {
+        const { home, env, io } = setup();
+        const m = minting([minted, refused('template_not_active', ACTIVATING, '10'), minted]);
+        const x = execs(async (n) => {
+          if (n === 1) throw stopping();
+          return {
+            stdout: Buffer.from('ran\n'),
+            stderr: Buffer.alloc(0),
+            exitCode: 0,
+            truncated: false,
+            lease: [],
+          };
+        });
+        const k = clock();
+        expect(
+          await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+            home,
+            fetchImpl: m.cp.fetchImpl,
+            execFactory: x.execFactory,
+            sleep: k.sleep,
+            now: k.now,
+          }),
+        ).toBe(0);
+        expect(x.sent()).toBe(2);
+        expect(m.mints()).toBe(3);
+        expect(k.slept).toEqual([10_000]);
+        expect(Buffer.concat(io.outB).toString()).toBe('ran\n');
+      }
+      // Refused twice: once only, then the refusal is the failure (125).
+      {
+        const { home, env, io } = setup();
+        const m = minting([minted]);
+        const x = execs(async () => {
+          throw stopping();
+        });
+        expect(
+          await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+            home,
+            fetchImpl: m.cp.fetchImpl,
+            execFactory: x.execFactory,
+          }),
+        ).toBe(125);
+        expect(x.sent()).toBe(2);
+        expect(m.mints()).toBe(2);
+        expect(io.errs.join('\n')).toContain('worker_stopping');
+      }
+      // Any other UNAVAILABLE (a lost connection; the command may have run) is never sent again.
+      {
+        const { home, env, io } = setup();
+        const m = minting([minted]);
+        const x = execs(async () => {
+          throw new ExecMachineryError(
+            'sandbox failure: UNAVAILABLE: connection reset',
+            GRPC_UNAVAILABLE,
+            'machinery',
+            true,
+            'connection reset',
+          );
+        });
+        expect(
+          await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+            home,
+            fetchImpl: m.cp.fetchImpl,
+            execFactory: x.execFactory,
+          }),
+        ).toBe(125);
+        expect(x.sent()).toBe(1);
+        expect(m.mints()).toBe(1);
+      }
+    });
   });
 
   it('needs a control plane URL, and says how to give one', async () => {

@@ -15,7 +15,7 @@ import type {
 } from './api.js';
 import { columns, failed, refusalText, SBX_EXIT, type SbxCtx } from './commands.js';
 import { dryRun } from './dry-run.js';
-import { openExec, type ExecFactory } from './exec.js';
+import { mintWaitOf, openExec, type ExecFactory } from './exec.js';
 import { noticingExec } from './notices.js';
 import { baselineAtHead } from './push.js';
 
@@ -331,6 +331,8 @@ const UNAVAILABLE: Record<SbxReadinessReason, string> = {
   start_failed:
     'unavailable: its worker failed to start on its host (an operator must look at the host)',
   install_failed: 'unavailable: installing its worker failed; the host tries again every 5 minutes',
+  preempted:
+    'unavailable: stopped to make room for a system-wide template; it starts again when there is room',
 };
 
 /**
@@ -879,7 +881,7 @@ export async function seedSandbox(
   const seed = b?.spec?.seed;
   if (seed === undefined) return `the build of ${sanitizeRemote(id)} names no seed`;
   if (seed === '') return { seed, exitCode: 0, clean: null, head: null };
-  const x = await openExec(c, sandbox.id, factory);
+  const x = await openExec(c, sandbox.id, factory, mintWaitOf(c));
   // Each Exec's lease events are said as they come (plan-4 M2).
   const exec = noticingExec(c, sandbox.id, x.exec);
   try {
@@ -1016,7 +1018,10 @@ export async function cmdActivate(
           b.readiness === 'unavailable' && b.readinessReason
             ? UNAVAILABLE[b.readinessReason]
             : b.readiness === 'activating' && b.queued
-              ? `activating: queued at ${b.queuePosition ?? '?'} in its host's start line`
+              ? // A system-wide build waiting while room is made has no place in a start line (§7.1).
+                b.queuePosition === undefined
+                ? 'activating: waiting for room (an idle personal template is being stopped)'
+                : `activating: queued at ${b.queuePosition} in its host's start line`
               : undefined;
         say(why ?? WAITING[b.readiness ?? ''] ?? sanitizeRemote(b.readiness ?? 'no readiness'));
       }

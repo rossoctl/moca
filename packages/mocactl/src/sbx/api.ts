@@ -162,7 +162,9 @@ export type SbxReadinessReason =
   | 'memfile_mismatch'
   | 'not_installed'
   | 'start_failed'
-  | 'install_failed';
+  | 'install_failed'
+  /** Stopped to make room for a system-wide build (template auto-install spec §7.3). */
+  | 'preempted';
 
 /** A sandbox's egress log, a page at a time: the proxy's events as it wrote them. */
 export interface SbxEgressPage {

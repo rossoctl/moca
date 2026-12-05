@@ -20,7 +20,7 @@ import type {
   SbxTemplate,
   SbxTemplateOwner,
 } from './api.js';
-import { openExec, sandboxFailureText, type ExecFactory } from './exec.js';
+import { mintWaitOf, openExec, sandboxFailureText, type ExecFactory } from './exec.js';
 import {
   modeRank,
   pendingText,
@@ -724,7 +724,7 @@ async function sendCreatedMode(
   id: string,
   factory: ExecFactory | undefined,
 ): Promise<SetModeOutcome> {
-  const x = await openExec(c, id, factory);
+  const x = await openExec(c, id, factory, mintWaitOf(c));
   try {
     const { setModeToken } = await c.api.mintSandboxModeToken(id);
     return await sendSetMode(x, c.api, id, setModeToken, c.signal);
@@ -1012,7 +1012,7 @@ async function endOnWorker(
   try {
     const leased = modeRank((await c.api.getSandbox(id, { signal })).mode) > 0;
     // Deleting is not use: the mint does not move the idle deadline.
-    const x = await openExec(c, id, factory, { signal, activity: false });
+    const x = await openExec(c, id, factory, { ...mintWaitOf(c), signal, activity: false });
     try {
       if (leased) {
         try {

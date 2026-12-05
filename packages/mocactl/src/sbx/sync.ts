@@ -28,6 +28,7 @@ import {
 } from './commands.js';
 import {
   execFailed,
+  mintWaitOf,
   openExec,
   sandboxFailureText,
   type ExecFactory,
@@ -79,7 +80,7 @@ async function withExec(
 ): Promise<number> {
   let x: OpenedExec;
   try {
-    x = await openExec(c, id, factory);
+    x = await openExec(c, id, factory, mintWaitOf(c));
   } catch (err) {
     return execFailed(c, err);
   }
@@ -459,7 +460,7 @@ export async function checkBeforeRm(
   };
   let x: OpenedExec;
   try {
-    x = await openExec(c, id, factory);
+    x = await openExec(c, id, factory, mintWaitOf(c));
   } catch (err) {
     if (c.signal?.aborted) return 130;
     if (err instanceof ApiError) {
