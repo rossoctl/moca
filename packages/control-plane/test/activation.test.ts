@@ -1020,6 +1020,147 @@ describe('activation on first use (§6.4)', () => {
     expect((r.body as Body).buildId).toBe(hash('1'));
   });
 
+  /** A refusal with its reason, message and Retry-After. */
+  const refusedWhy = async (f: () => Promise<unknown>) => {
+    try {
+      await f();
+    } catch (e) {
+      const x = e as {
+        code: string;
+        message: string;
+        extra?: Record<string, string>;
+        retryAfterS?: number;
+      };
+      return {
+        code: x.code,
+        message: x.message,
+        readiness: x.extra?.readiness,
+        reason: x.extra?.reason,
+        retryAfterS: x.retryAfterS,
+      };
+    }
+    return { code: 'none' };
+  };
+  const leasesOf = async (d: TestDeps, id: string, sub: string) =>
+    (await leases(d, id)).filter((l) => l.subject === sub);
+
+  it('refuses at once, with no lease, a build whose host cannot start its worker', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await seedCredential(d);
+    expect(await refusal(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_not_active',
+      readiness: 'activating',
+      retryAfterS: 30,
+    });
+    expect((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).toMatchObject({
+      run: [{ buildId: hash('1') }],
+    });
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        {
+          buildId: hash('1'),
+          event: 'refused',
+          reason: 'worker not installed',
+          code: 'not_installed',
+        },
+      ),
+      d,
+    );
+    const unavailable = {
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start: its worker is not installed on host host-1; an operator installs it`,
+      readiness: 'unavailable',
+      reason: 'not_installed',
+      retryAfterS: undefined,
+    };
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    const until = (await leasesOf(d, 't1', alice.sub))[0]!.until;
+    now += 30_000;
+    expect(await refusedWhy(() => createSandbox(d, { template: 't1' }))).toEqual(unavailable);
+    // Bob holds no lease of his: refused the same, and none is taken for him.
+    expect(await refusedWhy(() => createSandbox(d, { template: 't1' }, bob))).toEqual(unavailable);
+    expect(await leasesOf(d, 't1', bob.sub)).toHaveLength(0);
+    expect((await leasesOf(d, 't1', alice.sub))[0]!.until).toBe(until);
+    // A session's create goes through the same gate.
+    expect(
+      await refusedWhy(() =>
+        HANDLERS.createSession!(
+          ctx({ principal: alice, body: { sandbox: { template: 't1' } } }),
+          d,
+        ),
+      ),
+    ).toEqual(unavailable);
+    // Nothing stored, nothing recorded.
+    const nowSec = Math.floor(now / 1000);
+    expect(await d.sandboxes!.listByOwner(alice.sub, nowSec)).toHaveLength(0);
+    expect(await d.sandboxes!.listByOwner(bob.sub, nowSec)).toHaveLength(0);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+    // Its worker installed and attached: the create succeeds.
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'attached' }),
+      d,
+    );
+    attachedNow = ['sbx_t1'];
+    expect((await createSandbox(d, { template: 't1' })).status).toBe(201);
+  });
+
+  it('still waits on a build that is only activating, and on install_failed answers Retry-After', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    expect(await refusal(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_not_active',
+      readiness: 'activating',
+      retryAfterS: 30,
+    });
+    await HANDLERS.hostWanted!(asHost('host-1'), d);
+    // An older agent's refusal (no code), or a busy one: still activating, still waiting.
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'refused', reason: 'not installed' }),
+      d,
+    );
+    expect(await refusal(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_not_active',
+      readiness: 'activating',
+      retryAfterS: 30,
+    });
+    // The install failed: refused at once, with the time to the agent's next attempt.
+    const nowSec = Math.floor(now / 1000);
+    d.hosts!.get('host-1')!.refused![hash('1')] = {
+      reason: 'curl: (22) 503',
+      code: 'install_failed',
+      at: nowSec - 100,
+    };
+    expect(await refusedWhy(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start yet: installing its worker on host host-1 failed (curl: (22) 503); the host tries again in 200 s`,
+      readiness: 'unavailable',
+      reason: 'install_failed',
+      retryAfterS: 200,
+    });
+    // Leased, every holder reporting a wrong memory file: refused at once too (it was
+    // template_not_active).
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'detached' }),
+      d,
+    );
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [], { memfileMismatch: [hash('1')] });
+    expect(await refusedWhy(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_unavailable',
+      message: "every host holding this build reports its memory file is not the guest's size",
+      readiness: 'unavailable',
+      reason: 'memfile_mismatch',
+      retryAfterS: undefined,
+    });
+    expect(await d.sandboxes!.listByOwner(alice.sub, nowSec)).toHaveLength(0);
+  });
+
   it('gates a session on its template the same way, and records the build it resolved (combined spec §3.4)', async () => {
     const d = await setup();
     attachedNow = [];

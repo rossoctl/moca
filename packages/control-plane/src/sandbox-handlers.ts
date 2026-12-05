@@ -2396,6 +2396,11 @@ async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number):
  * than left to wait at the relay. A build imported from SH_SANDBOX_TEMPLATES (no snapshot, so no
  * host ever holds it) is never gated: the deployment runs its worker.
  *
+ * A build whose worker won't start without someone acting (its placing host refused it as not
+ * installed, failed to start or failed to install, or every holder reports a wrong memory file) is
+ * refused at once with `409 template_unavailable`, as the token mint refuses it (workerGone,
+ * self-serve templates §7.4): no wait would clear it, so no lease is taken and nothing is stored.
+ *
  * `mayActivate` false (a session's create by a subject not enrolled for sandboxes, combined spec
  * §3.4) never takes a lease: activation is enrolled-only, as on the activate route. Such a caller
  * waits (409) on a build another subject's lease is starting, and is refused (403 not_enrolled) one
@@ -2415,6 +2420,10 @@ export async function requireActive(
   let facts = await readinessFacts(deps);
   const readiness = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
   if (readiness === 'active') return;
+  // A worker its host can't start without someone acting (or a build every holder reports a
+  // wrong memory file for) is refused at once, not waited for: no lease, no sandbox stored.
+  const gone = goneOf(t.build, readiness, facts.placement, facts.nowS);
+  if (gone) throw workerGone(t.doc.id, t.build.buildId, gone, facts.nowS);
   let now = readiness;
   let started = false;
   // A caller that already holds a live lease on the build (a retry of its own first use, say) is
