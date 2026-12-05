@@ -25,8 +25,9 @@
 # (build-snapshot.sh --workspace-mb, 256-65536; default its 2048). A restored guest keeps the drive its
 # snapshot was built with (#907), so the size is the build's: the manifest records it as workspace_mb and
 # install-host.sh sets the worker's SH_WORKSPACE_IMAGE_MB from it. A snapshot built at another size is
-# rebuilt. Not with --vmm cloud-hypervisor, whose /workspace is a virtio-fs directory. (A spec field for
-# it, bounded by the profile's policy, is a follow-up; the gate still emulates the default 2048 MiB.)
+# rebuilt. Not with --vmm cloud-hypervisor, whose /workspace is a virtio-fs directory. The spec's
+# workspace_mb (bounded by the profile's maxWorkspaceMb at create) sets it the same way; given both, they
+# must agree. (The gate still emulates the default 2048 MiB.)
 #
 # --registry HOST pulls a spec image that names no registry (`team/image@sha256:...`, as image
 # builders write them so that no registry host is committed) from HOST. An image that names one
@@ -38,6 +39,8 @@
 #   id                       the template id clients ask for, ^[a-z0-9][a-z0-9-]{0,30}$
 #   image                    the container image, pinned: repository@sha256:<64 hex>
 #   guest_ram_mb, vcpus      the guest's size (build-snapshot.sh --guest-ram-mb, --vcpus)
+#   workspace_mb             optional, the /workspace drive in MiB, 256-65536 (build-snapshot.sh
+#                            --workspace-mb; default 2048). Firecracker only
 #   guest_home               optional, a writable HOME under /tmp (build-snapshot.sh --guest-home)
 #   skip_git_identity_check  optional, true for an image that refuses agent commits on purpose
 #   guest_home_gitconfig     optional, true: copy the image's /root/.gitconfig into guest_home (an
@@ -167,6 +170,15 @@ fi
 RAM="$(field guest_ram_mb)" VCPUS="$(field vcpus)"
 [[ "$RAM" =~ ^[1-9][0-9]*$ && "$RAM" -ge 128 ]] || spec_error "guest_ram_mb must be a whole number of MiB, at least 128, got '$RAM'"
 [[ "$VCPUS" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || spec_error "vcpus must be 1-32, got '$VCPUS'"
+SPEC_WS="$(field workspace_mb)"
+if [[ -n "$SPEC_WS" ]]; then
+  [[ "$SPEC_WS" =~ ^[1-9][0-9]{0,4}$ ]] && ((SPEC_WS >= 256 && SPEC_WS <= 65536)) ||
+    spec_error "workspace_mb must be a whole number of MiB, 256-65536, got '$SPEC_WS'"
+  [[ "$VMM" == firecracker ]] || spec_error "workspace_mb is for a Firecracker build (cloud-hypervisor's /workspace is a virtio-fs directory)"
+  [[ -z "$WORKSPACE_MB" || "$WORKSPACE_MB" == "$SPEC_WS" ]] ||
+    spec_error "workspace_mb $SPEC_WS and --workspace-mb $WORKSPACE_MB differ: give one, or the same size"
+  WORKSPACE_MB="$SPEC_WS"
+fi
 GUEST_HOME="$(field guest_home)"
 [[ -z "$GUEST_HOME" || "$GUEST_HOME" =~ ^/tmp(/[A-Za-z0-9._-]+)+$ ]] || spec_error "guest_home must be a path under /tmp, got '$GUEST_HOME'"
 jq -e '(.skip_git_identity_check // false | type) == "boolean"' "$SPEC" >/dev/null || spec_error 'skip_git_identity_check must be true or false'

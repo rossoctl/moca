@@ -138,6 +138,7 @@ A JSON file, schema `moca-sbx-template-spec/1`. Every field is checked before an
 | `id`                      | what clients ask for: `^[a-z0-9][a-z0-9-]{0,30}$`; the same across versions                                             |
 | `image`                   | `repository@sha256:<digest>`, never a tag; a repository with no host takes it from `--registry`                         |
 | `guest_ram_mb`, `vcpus`   | the guest's size, fixed in the snapshot                                                                                 |
+| `workspace_mb`            | optional, the `/workspace` drive in MiB (256-65536, default 2048), fixed in the snapshot (Firecracker)                  |
 | `guest_home`              | optional, a writable `HOME` under `/tmp` (the rootfs is read-only)                                                      |
 | `skip_git_identity_check` | `true` for an image that refuses agent commits on purpose                                                               |
 | `guest_home_gitconfig`    | optional, `true`: copy the image's `/root/.gitconfig` into `guest_home`; refused with `skip_git_identity_check`         |

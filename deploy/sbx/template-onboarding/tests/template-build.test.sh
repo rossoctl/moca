@@ -247,6 +247,29 @@ grep -q 'already built' "$TMP/out" || fail 'a snapshot without workspace_mb was 
 rebuilt 'a 4096 MiB drive over a snapshot without workspace_mb' --workspace-mb 4096
 pass '--workspace-mb is validated before anything runs, refused with cloud-hypervisor, forwarded only when given, and a different drive size rebuilds'
 
+# 4b3. The spec's workspace_mb (the field the control plane's policy bounds by maxWorkspaceMb) sizes the
+# drive as --workspace-mb does: validated with the spec, Firecracker only, agreeing with the option.
+for bad in 0 255 65537 '"4g"'; do
+  spec ".workspace_mb = $bad"; rc=0; run --force || rc=$?
+  [[ "$rc" == 2 && ! -s "$MOCK_LOG" ]] || fail "spec workspace_mb $bad was not refused before anything ran (exit $rc)"
+done
+spec '.workspace_mb = 4096'
+rc=0; run --force --vmm cloud-hypervisor || rc=$?
+[[ "$rc" == 2 && ! -s "$MOCK_LOG" ]] || fail "spec workspace_mb with cloud-hypervisor was not refused (exit $rc)"
+rc=0; run --force --workspace-mb 8192 || rc=$?
+[[ "$rc" == 2 && ! -s "$MOCK_LOG" ]] || fail "spec workspace_mb 4096 with --workspace-mb 8192 was not refused (exit $rc)"
+grep -q 'differ' "$TMP/out" || fail "the workspace_mb/--workspace-mb refusal does not say they differ: $(cat "$TMP/out")"
+run --force || fail 'the spec workspace_mb 4096 build failed'
+grep -A1 -x -- --workspace-mb "$MOCK_STATE/snapshot-args" | tail -1 | grep -qx 4096 || fail "spec workspace_mb 4096 was not forwarded: $(cat "$MOCK_STATE/snapshot-args")"
+[[ "$(jq -r .workspace_mb "$TMP/srv/snapshots/"*/manifest.json | sort -u)" == 4096 ]] || fail 'the manifest does not record the spec workspace_mb 4096'
+run || fail 'the same spec workspace_mb re-run failed'
+grep -q 'already built' "$TMP/out" || fail 'the same spec workspace_mb was rebuilt'
+run --workspace-mb 4096 || fail 'spec workspace_mb 4096 with the same --workspace-mb failed'
+grep -q 'already built' "$TMP/out" || fail 'spec workspace_mb with the same --workspace-mb was rebuilt'
+spec
+rebuilt 'the default drive after the spec drops workspace_mb'
+pass "the spec's workspace_mb sizes the drive as --workspace-mb does: validated with the spec, Firecracker only, refused when the option differs, forwarded, recorded, and part of already built"
+
 # 4c. A failed pull stops the build there, naming the image, not later at the digest check.
 spec
 rc=0; MOCK_PULL_FAIL=1 run --force || rc=$?
