@@ -1123,13 +1123,24 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     const len = async () => (await d.provenance!.chain('template/t1')).length;
     await report(d, 'install_failed', { reason: 'curl: (22) 503' });
     const after = await len();
-    now += 300_000;
+    const failedAt = Math.floor(now / 1000);
+    const at = () => d.hosts!.get('host-1')!.refused![hash('1')]!.at;
+    // A repeat within the agent's retry interval (it reports every 15 s) keeps the failed
+    // attempt's time, so the mint's Retry-After counts down to the next attempt.
+    for (const step of [15_000, 15_000]) {
+      now += step;
+      expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
+        recorded: null,
+      });
+      expect(at()).toBe(failedAt);
+    }
+    // One INSTALL_RETRY_S after the failure is the next attempt's: its time moves, still no record.
+    now += 270_000;
     expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
       recorded: null,
     });
     expect(await len()).toBe(after);
-    // The repeat moves the refusal's time, so the mint's Retry-After counts from the last attempt.
-    expect(d.hosts!.get('host-1')!.refused![hash('1')]!.at).toBe(Math.floor(now / 1000));
+    expect(at()).toBe(Math.floor(now / 1000));
     // Another reason is a new failure: recorded.
     expect((await report(d, 'install_failed', { reason: 'install-host.sh: exit 1' })).body).toEqual(
       { recorded: 'install_failed' },
@@ -2127,6 +2138,30 @@ describe("the token mint on a worker that won't come back (§7.4)", () => {
     // Past its retry time (the agent is late): at least 1 s.
     d.hosts!.get('host-1')!.refused![hash('1')]!.at = nowS() - 400;
     expect((await refusal(() => mint(d, id))).retryAfterS).toBe(1);
+  });
+
+  it("counts install_failed's Retry-After down from the failed attempt across repeated reports", async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(300);
+    // The agent repeats the same refusal every 15 s until its next attempt: the time stays the
+    // failed attempt's, so Retry-After counts down.
+    now += 15_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(285);
+    now += 15_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    const w = writeOf(await mint(d, id).catch((x) => x));
+    expect(w.headers['Retry-After']).toBe('270');
+    // The next attempt fails too (INSTALL_RETRY_S after the first): a new failure, counted afresh.
+    now += 270_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(300);
+    // Other codes keep moving the time as now (the refusal's age stays current).
+    await refuse(d, 'start_failed', 'systemctl start failed');
+    now += 15_000;
+    await refuse(d, 'start_failed', 'systemctl start failed');
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]!.at).toBe(nowS());
   });
 
   it('mints as today for a worker expected back: activating, not_held, inactive', async () => {

@@ -679,8 +679,10 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(errs).not.toContain('no active slot');
   });
 
-  it('--wait: stops with exit 1 on not_installed and start_failed, saying why', async () => {
+  it('--wait: stops with exit 1 on not_installed, start_failed and memfile_mismatch, saying why', async () => {
     const said = {
+      memfile_mismatch:
+        "cannot become active: unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
       not_installed:
         'cannot become active: unavailable: its worker is not installed on its host (an operator installs it)',
       start_failed:

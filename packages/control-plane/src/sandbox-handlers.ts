@@ -2445,7 +2445,7 @@ function goneOf(
  * 409 template_unavailable for a build whose worker won't start without someone acting
  * (self-serve templates §7.4): `readiness: unavailable` and the reason; for `install_failed`,
  * Retry-After to the agent's next attempt (INSTALL_RETRY_S after the failed one, at least 1 s).
- * The host's `detail` is passed through as it sent it (its agent redacts it).
+ * The host's `detail` is its report's reason as sent (host-agent.sh's worker_report redacts it).
  */
 function workerGone(id: string, buildId: string, f: WorkerFailure, nowS: number): CpError {
   const retryAfter =

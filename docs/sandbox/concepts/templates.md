@@ -125,6 +125,7 @@ stateDiagram-v2
   unavailable --> activating: placement fits
   activating --> active: worker attaches
   activating --> unavailable: the host can't start its worker
+  unavailable --> active: worker attaches
   active --> deactivating: last lease released or expired
   deactivating --> active: a lease taken during the idle grace
   deactivating --> inactive: worker stopped
