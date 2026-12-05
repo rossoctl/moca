@@ -104,15 +104,15 @@ stateDiagram-v2
 
 ## A registered build's readiness
 
-| `readiness`    | Means                                                                      | Extra fields                                                                         |
-| -------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `inactive`     | no lease, and no worker attached                                           |                                                                                      |
-| `activating`   | a lease stands and a host holding it is asked to run it; not attached yet  | `queued` and `queuePosition` while it waits for a start slot                         |
-| `active`       | its worker is attached to the relay: sandboxes and sessions can run        | `capacity {running, inUse}`                                                          |
-| `deactivating` | attached with no lease: draining, or kept running in the host's idle grace | `graced: true` and `gracedUntil` while graced                                        |
-| `unavailable`  | leased, but it cannot be placed                                            | `readinessReason`: `not_held`, `no_slot`, `memory` or `memfile_mismatch`             |
-| `unknown`      | the relay's presence could not be read                                     |                                                                                      |
-| `retired`      | the build is retired                                                       | `shared: true` when a build neither retired nor rejected uses its snapshot or worker |
+| `readiness`    | Means                                                                      | Extra fields                                                                                                                |
+| -------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `inactive`     | no lease, and no worker attached                                           |                                                                                                                             |
+| `activating`   | a lease stands and a host holding it is asked to run it; not attached yet  | `queued` and `queuePosition` while it waits for a start slot                                                                |
+| `active`       | its worker is attached to the relay: sandboxes and sessions can run        | `capacity {running, inUse}`                                                                                                 |
+| `deactivating` | attached with no lease: draining, or kept running in the host's idle grace | `graced: true` and `gracedUntil` while graced                                                                               |
+| `unavailable`  | leased, but it can't be placed, or its host can't start its worker         | `readinessReason`: `not_held`, `no_slot`, `memory`, `memfile_mismatch`, `not_installed`, `start_failed` or `install_failed` |
+| `unknown`      | the relay's presence could not be read                                     |                                                                                                                             |
+| `retired`      | the build is retired                                                       | `shared: true` when a build neither retired nor rejected uses its snapshot or worker                                        |
 
 Readiness follows facts, not intent: `active` means the relay holds an attached record for the
 build's worker. Before any host agent reports, readiness is that presence alone (`active` or
@@ -124,6 +124,7 @@ stateDiagram-v2
   inactive --> unavailable: lease taken, cannot be placed
   unavailable --> activating: placement fits
   activating --> active: worker attaches
+  activating --> unavailable: the host can't start its worker
   active --> deactivating: last lease released or expired
   deactivating --> active: a lease taken during the idle grace
   deactivating --> inactive: worker stopped
@@ -133,8 +134,9 @@ stateDiagram-v2
   build that is not active. That create takes the lease for you and answers
   `409 template_not_active` with `Retry-After`: retry the same create after the wait. With
   `activate: false`, the create starts nothing.
-- **The worker starts** at the host agent's next wanted-state run (every 15 s). Readiness then
-  follows the relay's attached record, never the agent's reports.
+- **The worker starts** at the host agent's next wanted-state run (every 15 s). `active` then
+  follows the relay's attached record, never the agent's reports. Why a build is `unavailable`
+  may come from its host's last report, as below.
 - **The worker stops** only when no lease is left and no live sandbox runs on it. On a host with
   an idle grace it is kept running that long first, so a use soon after is warm; a release with
   `--stop-now` skips the grace.
@@ -145,6 +147,13 @@ stateDiagram-v2
   build's snapshot, or when every host holding it reports a memory file of the wrong size
   (`reason: memfile_mismatch`). No wait clears that last one; a rebuild does. Every activation
   refusal is listed in the [Template API](../reference/templates-api.md#error-codes).
+- **Its host can't start it.** A build placed on a host reads `unavailable` when that host's last
+  report says its worker won't start without someone acting: `not_installed` (the worker is not
+  installed on the host; an operator installs it), `start_failed` (its start failed; an operator
+  must look at the host) or `install_failed` (the host's install of it failed; the host tries
+  again every 5 minutes). A token mint or a create on such a build is refused at once
+  (`409 template_unavailable`) rather than waited for, and takes no lease. Once the worker starts
+  and attaches, the build is `active`.
   How hosts are sized, paced and filled is in
   [the runbook](../../operate/sandbox-service/runbook.md#the-template-host-agent).
 

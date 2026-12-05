@@ -63,7 +63,11 @@ is the procedure. A host agent builds and probes it, and the control plane regis
 
 **You still install each build's worker once.** The host agent builds templates, and starts and
 stops installed workers, but installs none: until a worker is installed, an activation on that host
-is reported `refused` (`worker not installed`) and never becomes active. For a
+is reported `refused` (`worker not installed`), and the build reads `unavailable` with
+`readinessReason: not_installed`; a worker whose start fails reads `start_failed`. A sandbox create
+or token mint on such a build is refused at once (`409 template_unavailable`), and
+`mocactl sbx templates activate --wait` stops. Once the worker is installed, the agent's next start
+attaches it and the build reads `active`. For a
 registered build: add its worker id (`sbx_<id with - as _>_<first 12 hex of the image digest>`) to
 `SBX_WORKERS`, re-run `setup.sh` for its relay token, and run `install-host.sh` with that bundle
 and `--snapshot <snapshot>` on the host that built it
