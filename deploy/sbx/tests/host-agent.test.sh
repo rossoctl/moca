@@ -1465,4 +1465,12 @@ MOCK_NOW=100 ai || fail 'the fresh-defaults run failed'
 grep -q 'worker-defaults.env changed' "$TMP/out" && fail 'a worker installed with the current defaults is said stale'
 pass 'names the agent-installed workers whose worker-defaults.env changed, once per run'
 
+# 42. The units name the host bundle directory (where setup.sh's worker-defaults.env and relay-ca.crt
+#     go) and install-host.sh, which the agent installs and removes workers with.
+for u in sbx-host-agent.service sbx-host-agent-wanted.service; do
+  grep -qx 'Environment=SBX_AGENT_BUNDLE=/etc/sbx/host-agent' "$SRC/deploy/sbx/$u" || fail "$u does not set SBX_AGENT_BUNDLE=/etc/sbx/host-agent"
+  grep -qx 'Environment=SBX_INSTALL_HOST=/srv/sbx/src/deploy/sbx/install-host.sh' "$SRC/deploy/sbx/$u" || fail "$u does not set SBX_INSTALL_HOST"
+done
+pass 'the host agent units name the host bundle directory and install-host.sh'
+
 echo 'all host-agent.sh tests passed'
