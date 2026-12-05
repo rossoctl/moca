@@ -46,6 +46,14 @@ What a template, a build and a tag are is in
   takes an `active` slot. The defaults are in the
   [Template API's quota table](../reference/templates-api.md#quotas).
 
+- **An operator, once per build.** In this release, your build registers by itself, but its
+  sandboxes can't run until an operator installs its worker: the host agent builds templates and
+  installs no worker. Until then, `activate --wait` (step 6) keeps waiting. When `follow` (step 5)
+  reads `registered`, tell your operator the template id; their steps are in
+  [Offer templates to every user](../../operate/sandbox-service/offer-templates.md#deployment-visible-templates-in-the-store).
+  [ADR-0051](../../adrs/0051-template-workers-installed-by-host-agent.md) designs removing this
+  step.
+
 Your image must be pinned by digest in the spec: `repository@sha256:<64 hex>`, never a tag.
 
 ## 2. Pick a profile
@@ -205,9 +213,8 @@ mocactl sbx run --sandbox <sandbox id> -- python3 --version
 run. In a git repository, `mocactl sbx up --template my-python` brings the repository up in a
 sandbox of your template instead.
 
-**If `activate --wait` keeps waiting**, the build's worker may not be installed on
-its host yet: the host agent builds templates but installs no worker, so an operator does that once
-per build. Ask your operator.
+**If `activate --wait` keeps waiting**, the build's worker may not be installed on its host yet
+(see [What you need](#1-what-you-need)): ask your operator, with the template id.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).
