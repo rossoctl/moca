@@ -367,3 +367,156 @@ func TestWorkspaceSurvivesADrainAndRestart(t *testing.T) {
 		}
 	})
 }
+
+// Review #5: the lease path's race. routeExec pins the run and acquire(lease=true) restores
+// the lease VM; a drain racing them either counts the Exec (drained:false, and the lease
+// command runs) or lands first (drained:true, and the Exec is refused with no restore and no
+// command). The command is held until the drain answers, as in TestDrainNeverRacesAnAdmittedExec.
+func TestDrainNeverRacesALeaseExec(t *testing.T) {
+	p, lc, clk := leasePool(t, nil)
+	mustSetMode(t, p, "k", ModeLease, 1)
+	var ran atomic.Bool
+	var drainAnswered chan struct{}
+	var mu sync.Mutex
+	lc.setRunFn(func(*fakeVM, Command, Sink) (Result, error) {
+		mu.Lock()
+		ch := drainAnswered
+		mu.Unlock()
+		<-ch
+		ran.Store(true)
+		return Result{}, nil
+	})
+	for i := range 200 {
+		ran.Store(false)
+		mu.Lock()
+		drainAnswered = make(chan struct{})
+		ch := drainAnswered
+		mu.Unlock()
+		restoresBefore := lc.count("restore ")
+
+		start := make(chan struct{})
+		execErr := make(chan error, 1)
+		go func() {
+			<-start
+			_, err := p.Exec(context.Background(), "k", leaseExec("lease", 1), &capturingSink{})
+			execErr <- err
+		}()
+		var answer DrainAnswer
+		drained := make(chan struct{})
+		go func() {
+			<-start
+			for range i % 16 {
+				runtime.Gosched()
+			}
+			answer = p.DrainIfIdle()
+			close(ch)
+			close(drained)
+		}()
+		close(start)
+		<-drained
+		err := <-execErr
+
+		if !answer.Drained {
+			if err != nil || !ran.Load() {
+				t.Fatalf("iteration %d: drain answered %+v but the lease Exec did not run (err=%v)", i, answer, err)
+			}
+			// End the lease the Exec started, so the next iteration starts from no lease VM.
+			if err := p.EndLease("k", LeaseEndReset); err != nil {
+				t.Fatalf("iteration %d: EndLease: %v", i, err)
+			}
+		} else {
+			if ReasonOf(err) != RefuseDraining || ran.Load() {
+				t.Fatalf("iteration %d: drained, yet the lease Exec ran=%v err=%v", i, ran.Load(), err)
+			}
+			if n := lc.count("restore ") - restoresBefore; n != 0 {
+				t.Fatalf("iteration %d: drained, yet the lease Exec restored %d VM(s)", i, n)
+			}
+		}
+		clk.Advance(DrainUndoAfter)
+	}
+}
+
+// Review #5: the counts sum over every key: per-Exec Execs in flight on two keys, an idle lease
+// VM on a third, a lease-path Exec running in a fourth's lease VM.
+func TestDrainIfIdleCountsEveryKey(t *testing.T) {
+	p, lc, _ := leasePool(t, nil)
+	for _, k := range []string{"c", "d"} {
+		mustSetMode(t, p, k, ModeLease, 1)
+		mustExec(t, p, k, leaseExec("first", 1))
+	}
+	release, entered := hold(lc.fakeLauncher)
+	done := make(chan error, 3)
+	for _, run := range []struct {
+		key string
+		e   Exec
+	}{{"a", Exec{Command: "per-exec"}}, {"b", Exec{Command: "per-exec"}}, {"d", leaseExec("second", 1)}} {
+		go func() {
+			_, err := p.Exec(context.Background(), run.key, run.e, &capturingSink{})
+			done <- err
+		}()
+	}
+	for range 3 {
+		<-entered
+	}
+	if got := p.DrainIfIdle(); got != (DrainAnswer{Drained: false, InFlight: 3, LeaseVMs: 2}) {
+		t.Fatalf("DrainIfIdle = %+v, want {Drained:false InFlight:3 LeaseVMs:2}", got)
+	}
+	release()
+	for range 3 {
+		if err := <-done; err != nil {
+			t.Fatalf("an in-flight Exec: %v", err)
+		}
+	}
+	if got := p.DrainIfIdle(); got != (DrainAnswer{Drained: false, LeaseVMs: 2}) {
+		t.Fatalf("DrainIfIdle with only the leases left = %+v, want {Drained:false LeaseVMs:2}", got)
+	}
+	for _, k := range []string{"c", "d"} {
+		if err := p.EndLease(k, LeaseEndReset); err != nil {
+			t.Fatalf("EndLease(%s): %v", k, err)
+		}
+	}
+	if got := p.DrainIfIdle(); got != (DrainAnswer{Drained: true}) {
+		t.Fatalf("DrainIfIdle with every key idle = %+v, want drained", got)
+	}
+}
+
+// Review #5: the 30 s undo fires while an Exec request is in flight -- a cold acquire that was
+// restoring when the drain landed (so the drain did not count it). With the drain undone by its
+// hand-off, the Exec runs, and the accounting is whole: a fresh drain lands again afterwards.
+func TestDrainUndoFiresWhileAColdAcquireRestores(t *testing.T) {
+	p, lc, clk := budgetPool(t, 8, 4)
+	runs := countRuns(lc)
+	restoring, unblock := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	lc.setBeforeRestore(func(req RestoreRequest) {
+		if req.Key == "k" {
+			once.Do(func() {
+				close(restoring)
+				<-unblock
+			})
+		}
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Exec(context.Background(), "k", Exec{Command: "true"}, &capturingSink{})
+		done <- err
+	}()
+	<-restoring
+	if got := p.DrainIfIdle(); got != (DrainAnswer{Drained: true}) {
+		t.Fatalf("DrainIfIdle during a cold restore = %+v, want drained", got)
+	}
+	clk.Advance(DrainUndoAfter) // the undo, with the Exec still restoring
+	close(unblock)
+	if err := <-done; err != nil {
+		t.Fatalf("the Exec whose hand-off came after the undo: %v, want it served", err)
+	}
+	if n := runs.Load(); n != 1 {
+		t.Errorf("runs = %d, want the one command", n)
+	}
+	if s := p.Stats(); s.InFlight != 0 || s.Refusals[RefuseDraining] != 0 {
+		t.Errorf("after the Exec: InFlight %d, draining refusals %d; want 0 and 0", s.InFlight, s.Refusals[RefuseDraining])
+	}
+	if got := p.DrainIfIdle(); got != (DrainAnswer{Drained: true}) {
+		t.Errorf("a drain after the Exec = %+v, want drained", got)
+	}
+}

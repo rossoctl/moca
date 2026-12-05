@@ -11,9 +11,16 @@ const DrainUndoAfter = 30 * time.Second
 
 // DrainAnswer is DrainIfIdle's answer. No JSON tags: the wire shape is cmd/microvm-worker's
 // control socket's, as diagStats is for Stats.
+//
+// InFlight is Σ rp.inFlight + Σ rp.pinned: Execs running per Exec, plus every holder of a run
+// pin. Most pins are lease-path Execs (routeExec), but not all: the lease sweep and a reclaim
+// pin a run until the VM they ended is destroyed, and a lease-control wait (EndLease, SetMode's
+// downgrade, waitLeaseGate) pins it while it waits for the gate. So InFlight can read 1 with no
+// client Exec running and no lease VM. That is conservative by design: the drain refuses, and
+// the host agent asks again later, rather than stopping a worker mid-teardown.
 type DrainAnswer struct {
 	Drained  bool
-	InFlight int // Σ rp.inFlight + Σ rp.pinned: Execs running per Exec, plus lease-path Execs
+	InFlight int // Σ rp.inFlight + Σ rp.pinned (see above: a pin is not always a client Exec)
 	LeaseVMs int // runs with rp.lease != nil
 }
 
