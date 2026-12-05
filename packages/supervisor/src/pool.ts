@@ -103,6 +103,12 @@ export interface PoolOptions {
 
 export interface PoolCounters {
   readonly restarts: number;
+  /**
+   * Connections handed to a worker, one per connection the supervisor served. Monotonic, so an
+   * operator can check spec §10's L4 risk directly: over a window where nothing was refused, the
+   * delta must equal the client connections opened. A router that pooled shows fewer (#430).
+   */
+  readonly handoffs: number;
   readonly handoffRetries: number;
   readonly handoffFailures: number;
   readonly overAdmission: number;
@@ -155,6 +161,7 @@ export class WorkerPool {
   private refusalCounted = true;
   private tally = {
     restarts: 0,
+    handoffs: 0,
     handoffRetries: 0,
     handoffFailures: 0,
     overAdmission: 0,
@@ -269,6 +276,9 @@ export class WorkerPool {
           slot.handle.send(msg, socket);
           // Optimistic: the worker's own `load` will correct this within one round trip (§3.9).
           slot.inFlight += 1;
+          // Counted here, where the fd actually left: a retried connection is one hand-off, not
+          // one per attempt, and a refused one is none.
+          this.tally.handoffs += 1;
           return target;
         } catch {
           // The channel closed between the `connected` check above and the send. Fall through

@@ -35,6 +35,8 @@ export interface MetricsBody {
   }[];
   readonly counters: {
     readonly restarts: number;
+    /** Connections handed to a worker: spec §10's L4 1:1 check reads its delta (#430). */
+    readonly handoffs: number;
     readonly handoff_retries: number;
     readonly handoff_failures: number;
     readonly over_admission: number;
@@ -80,6 +82,7 @@ export function metricsBody(pool: WorkerPool, env: NodeJS.ProcessEnv): MetricsBo
     })),
     counters: {
       restarts: c.restarts,
+      handoffs: c.handoffs,
       handoff_retries: c.handoffRetries,
       handoff_failures: c.handoffFailures,
       over_admission: c.overAdmission,

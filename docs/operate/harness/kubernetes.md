@@ -671,9 +671,26 @@ for i in 0 1; do echo "moca-sandbox-$i:"; kubectl -n moca-sandbox exec moca-sand
 Both users' turns lease the same pods (section 7).
 
 **L4 check (operator), after the acts.** This is spec §10's third risk: the passthrough path must
-keep connections 1:1. Read the counters again (as in the baseline), and while two users' turns are
-running at once, count the established connections inside the supervisor pod, on 8443 (from the
-router) and on 8080 (from the sidecar). Read both socket tables: ghostunnel is a Go program, and
+keep connections 1:1. Read the counters again:
+
+```bash
+kubectl -n moca exec deploy/moca-supervisor -c supervisor -- wget -qO- 127.0.0.1:8081/metrics |
+  jq '.counters | {handoffs, handoff_retries, handoff_failures, over_admission}'
+```
+
+Look for: `handoffs` minus the baseline equal to the connections the clients opened. `handoffs`
+counts the connections handed to a worker — one per connection served, whatever the retries — so a
+router that pooled hands the supervisor fewer than its clients opened. Stop any `port-forward` to
+the supervisor first: it is served on 8080 too, so each of its client connections is a hand-off and
+counts here as well. The comparison holds only
+where nothing was refused: a 429 serves a client connection without a hand-off, and the client sees
+it, so check the acts' output for one (`handoff_failures` counts the restart-window kind, which the
+acts should not reach at all). `over_admission` is not a pooling signal on its own: in the Kind
+spike it rose once per turn, with no proxy in front at all.
+
+For the same question from the other side, while two users' turns are running at once, count the
+established connections inside the supervisor pod, on 8443 (from the router) and on 8080 (from the
+sidecar). Read both socket tables: ghostunnel is a Go program, and
 its `0.0.0.0:8443` listener is a dual-stack IPv6 socket, so the router's connections appear in
 `/proc/net/tcp6` (as `::ffff:` addresses), not in `/proc/net/tcp`:
 
@@ -689,10 +706,8 @@ Take two readings a few seconds apart: the sidecar's `tcpSocket` readiness probe
 connections come and go. Stop any `port-forward` to the supervisor first, since its connections
 count on 8080 too.
 
-`/metrics` has no per-connection hand-off counter, so record `handoff_retries`, `handoff_failures`
-and `over_admission` before and after as context only. `over_admission` is not a pooling signal on
-its own: in the Kind spike it rose once per turn, with no proxy in front at all. If the connections
-are not 1:1, the fallback is an L4 `LoadBalancer` Service for the sidecar's port.
+If the connections are not 1:1, the fallback is an L4 `LoadBalancer` Service for the sidecar's
+port.
 
 ### 9.4 Record
 
