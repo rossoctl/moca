@@ -39,6 +39,7 @@ import {
   cmdSetQuota,
   cmdSubjectChange,
   cmdSubjects,
+  cmdOwners,
   cmdTagTemplate,
   cmdTemplates,
   cmdToken,
@@ -424,6 +425,16 @@ admins only:
                                                  charged to nobody, a new build not gated by its
                                                  owner's allowance), or, with --demote, personal
                                                  again; its owner keeps every owner action (admins
+                                                 only)
+  mocactl sbx templates owners [--enable] [--json]
+                                                 who owns templates: per owner, each template with
+                                                 a registered default build (id:kind:costMib), the
+                                                 memory allowance that activates all their
+                                                 personal ones, and the one they have. --enable:
+                                                 for each owner with no override who needs any, an
+                                                 override at that allowance (the default's other
+                                                 counters), written only if still none: prints
+                                                 old -> new; exit 1 if one was not written (admins
                                                  only)
   mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
@@ -831,6 +842,7 @@ const TEMPLATE_SUBS = [
   'deactivate',
   'retire',
   'quota',
+  'owners',
 ];
 /** The `templates` subcommands that take one template ID (`quota`: one TARGET). */
 const TEMPLATE_ONE_ID = [
@@ -1025,6 +1037,7 @@ const SBX_OPTIONS = {
   'memory-mib': { type: 'string' },
   'stop-now': { type: 'boolean' },
   demote: { type: 'boolean' },
+  enable: { type: 'boolean' },
   force: { type: 'boolean' },
   'include-secrets': { type: 'boolean' },
   'max-push': { type: 'string' },
@@ -1261,6 +1274,10 @@ async function sbxMainWith(
     io.err(`sbx: --demote only applies to templates promote\n${usage}`);
     return SBX_EXIT.usage;
   }
+  if (values.enable !== undefined && !(command === 'templates' && arg === 'owners')) {
+    io.err(`sbx: --enable only applies to templates owners\n${usage}`);
+    return SBX_EXIT.usage;
+  }
   if (values['stop-now'] !== undefined && !(command === 'templates' && arg === 'deactivate')) {
     io.err(`sbx: --stop-now only applies to templates deactivate\n${usage}`);
     return SBX_EXIT.usage;
@@ -1337,8 +1354,8 @@ async function sbxMainWith(
     io.err(`sbx: templates ${sub} takes no empty argument\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (sub === 'ls' && extra.length > 0) {
-    io.err(`sbx: templates ls takes no argument\n${usage}`);
+  if ((sub === 'ls' || sub === 'owners') && extra.length > 0) {
+    io.err(`sbx: templates ${sub} takes no argument\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (sub === 'create' && extra.length > 0) {
@@ -1845,6 +1862,7 @@ async function sbxMainWith(
         });
       if (arg === 'transfer') return cmdTransferTemplate(ctx, extra[0]!, extra[1]!);
       if (arg === 'promote') return cmdPromote(ctx, extra[0]!, values.demote === true);
+      if (arg === 'owners') return cmdOwners(ctx, values.enable === true);
       if (arg === 'activate')
         return cmdActivate(ctx, extra[0]!, {
           ...(values.build !== undefined ? { build: values.build } : {}),

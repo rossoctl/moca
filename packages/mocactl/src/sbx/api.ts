@@ -27,6 +27,17 @@ export interface SbxTemplate {
   kind?: 'built-in' | 'system' | 'personal';
 }
 
+/** One owner in `GET /v1/template-owners` (self-serve spec §8.2, §13; admins). */
+export interface SbxTemplateOwner {
+  owner: string;
+  /** Their templates with a registered default build. */
+  templates: { id: string; kind: 'personal' | 'system'; buildId: string; costMib: number }[];
+  /** The sum of costMib over the personal ones: the allowance that activates them all. */
+  neededMib: number;
+  /** Their memory allowance now; null where no allowance rule applies. */
+  allowance: { limitMib: number; source: 'subject' | 'default' | 'unset' } | null;
+}
+
 /** The answer to a promote or a demote (self-serve spec §6.1). */
 export interface SbxPromoted {
   templateId: string;
@@ -457,6 +468,11 @@ export class SandboxApiClient extends ControlPlaneClient {
   /** Demote a system-wide template to personal again (§6.1; admins); `record` null: it was not. */
   demoteTemplate(id: string): Promise<SbxPromoted> {
     return this.json('POST', `/v1/templates/${encodeURIComponent(id)}/demote`);
+  }
+
+  /** Who owns templates, at what cost, and the allowance each needs (§8.2; admins). */
+  async listTemplateOwners(): Promise<SbxTemplateOwner[]> {
+    return (await this.json<{ owners: SbxTemplateOwner[] }>('GET', '/v1/template-owners')).owners;
   }
 
   /** Take or renew the caller's activation lease on a build (`POST /v1/templates/{id}/activate`). */

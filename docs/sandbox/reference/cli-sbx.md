@@ -334,6 +334,16 @@ admins only:
                                                  owner's allowance), or, with --demote, personal
                                                  again; its owner keeps every owner action (admins
                                                  only)
+  mocactl sbx templates owners [--enable] [--json]
+                                                 who owns templates: per owner, each template with
+                                                 a registered default build (id:kind:costMib), the
+                                                 memory allowance that activates all their
+                                                 personal ones, and the one they have. --enable:
+                                                 for each owner with no override who needs any, an
+                                                 override at that allowance (the default's other
+                                                 counters), written only if still none: prints
+                                                 old -> new; exit 1 if one was not written (admins
+                                                 only)
   mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the

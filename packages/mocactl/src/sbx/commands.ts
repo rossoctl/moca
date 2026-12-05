@@ -18,6 +18,7 @@ import type {
   SbxSandboxCreate,
   SbxSubject,
   SbxTemplate,
+  SbxTemplateOwner,
 } from './api.js';
 import { openExec, sandboxFailureText, type ExecFactory } from './exec.js';
 import {
@@ -1299,6 +1300,88 @@ export async function cmdSetQuota(
           ` (policy ${sanitizeRemote(r.policy)}, record ${sanitizeRemote(r.record)})\n`,
       );
     return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}
+
+/** One owner, for a person: `github:9  needs 4224 MiB  allowance 0 (unset)  t1:personal:4224`. */
+function ownerLine(o: SbxTemplateOwner): string {
+  const allowance = o.allowance
+    ? `allowance ${o.allowance.limitMib} (${sanitizeRemote(o.allowance.source)})`
+    : 'allowance none';
+  const ts = o.templates
+    .map((t) => `${sanitizeRemote(t.id)}:${sanitizeRemote(t.kind)}:${t.costMib}`)
+    .join(' ');
+  return [sanitizeRemote(o.owner), `needs ${o.neededMib} MiB`, allowance, ...(ts ? [ts] : [])].join(
+    '  ',
+  );
+}
+
+/** What `templates owners --enable` did for one owner (its `--json` `enable` entries). */
+type OwnerEnable =
+  | { owner: string; result: 'nothing_to_enable' | 'has_override' | 'quota_changed' }
+  | ({ owner: string; result: 'written' } & Awaited<ReturnType<SandboxApiClient['putQuota']>>);
+
+/**
+ * `sbx templates owners [--enable]` (self-serve spec §8.2 step 3; admins): one line per owner, its
+ * templates with a registered default build and the allowance that activates its personal ones.
+ * `--enable`, as `templates quota` does, names the control plane and refuses another deployment's
+ * login, then reads the policy (who has an override) and the owners, and, for each owner needing
+ * memory with no override, writes one at `neededMib` (step 5's partial write: the default's other
+ * counters are copied) as a compare-and-set on "no override" (`?expect=null`). An override another
+ * admin wrote meanwhile is never overwritten (`409 quota_changed`): that owner is reported, the rest
+ * go on, and the command exits 1.
+ */
+export async function cmdOwners(c: SbxCtx, enable: boolean): Promise<number> {
+  try {
+    if (!enable) {
+      const owners = await c.api.listTemplateOwners();
+      if (c.json) c.io.out(JSON.stringify({ owners }) + '\n');
+      else for (const o of owners) c.io.out(ownerLine(o) + '\n');
+      return SBX_EXIT.ok;
+    }
+    const mismatch = await loginMismatch(c);
+    if (mismatch) {
+      c.io.err(`sbx: refused: ${mismatch}`);
+      return SBX_EXIT.failed;
+    }
+    c.io.err(`sbx: admin write to ${sanitizeRemote(c.url)}`);
+    const overrides = (await c.api.getPolicy()).policy.quotaBySubject ?? {};
+    const owners = await c.api.listTemplateOwners();
+    if (!c.json) for (const o of owners) c.io.out(ownerLine(o) + '\n');
+    const done: OwnerEnable[] = [];
+    let code: number = SBX_EXIT.ok;
+    for (const o of owners) {
+      const who = sanitizeRemote(o.owner);
+      const say = (line: string) => {
+        if (!c.json) c.io.out(`${who}: ${line}\n`);
+      };
+      if (o.neededMib <= 0) {
+        done.push({ owner: o.owner, result: 'nothing_to_enable' });
+        say('nothing to enable');
+        continue;
+      }
+      if (Object.hasOwn(overrides, o.owner)) {
+        done.push({ owner: o.owner, result: 'has_override' });
+        say('has an override; not changed');
+        continue;
+      }
+      try {
+        const r = await c.api.putQuota(o.owner, { memoryMib: o.neededMib }, null);
+        done.push({ owner: o.owner, result: 'written', ...r });
+        say(
+          `the default -> memoryMib ${o.neededMib} (policy ${sanitizeRemote(r.policy)}, record ${sanitizeRemote(r.record)})`,
+        );
+      } catch (err) {
+        if (!(err instanceof ApiError) || err.code !== 'quota_changed') throw err;
+        done.push({ owner: o.owner, result: 'quota_changed' });
+        say('changed by someone else since the read; not written');
+        code = SBX_EXIT.failed;
+      }
+    }
+    if (c.json) c.io.out(JSON.stringify({ owners, enable: done }) + '\n');
+    return code;
   } catch (err) {
     return failed(c, err);
   }
