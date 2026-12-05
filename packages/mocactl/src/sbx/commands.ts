@@ -1220,8 +1220,15 @@ async function loginMismatch(c: SbxCtx): Promise<string | undefined> {
 
 const quotaText = (q: SbxQuota | null | undefined) =>
   q
-    ? `templates ${q.templates}, builds queued ${q.buildsQueued}, active ${q.active}` +
-      (q.owned !== undefined ? `, owned ${q.owned}` : '')
+    ? [
+        q.templates !== undefined ? `templates ${q.templates}` : '',
+        q.buildsQueued !== undefined ? `builds queued ${q.buildsQueued}` : '',
+        q.active !== undefined ? `active ${q.active}` : '',
+        q.owned !== undefined ? `owned ${q.owned}` : '',
+        q.memoryMib !== undefined ? `memoryMib ${q.memoryMib}` : '',
+      ]
+        .filter((p) => p !== '')
+        .join(', ')
     : 'the default';
 
 /**
@@ -1235,16 +1242,17 @@ const quotaCounters = (q: SbxQuota | null): SbxQuota | null =>
     buildsQueued: q.buildsQueued,
     active: q.active,
     ...(q.owned !== undefined ? { owned: q.owned } : {}),
+    ...(q.memoryMib !== undefined ? { memoryMib: q.memoryMib } : {}),
   };
 
 /**
- * `sbx templates quota TARGET (--templates N --builds-queued N --active N [--owned N] | --clear)` (template
+ * `sbx templates quota TARGET ([--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] | --clear)` (template
  * lifecycle spec §5.2; admins). Names the control plane it writes to and refuses a login issued for
  * another deployment; reads the current value first (`GET /v1/policy`), then writes it as a
  * compare-and-set (`?expect=`, the counters read as percent-encoded JSON, `null` for no override):
  * if another admin changed the quota in between, the control plane writes nothing (`409 quota_changed`), and this reports the value now (exit 1).
- * Prints old -> new (new as the control plane stored it: without --owned, the target keeps its
- * owned) and the new policy's digest and record.
+ * Prints old -> new (new as the control plane stored it: a counter left out keeps the target's)
+ * and the new policy's digest and record.
  */
 export async function cmdSetQuota(
   c: SbxCtx,

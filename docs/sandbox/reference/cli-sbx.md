@@ -304,10 +304,12 @@ templates: what a sandbox is created from:
                                                  (at most 4 h); exit 5 on a timeout; exit 1 at
                                                  once if its worker is not installed or failed to
                                                  start
-  mocactl sbx templates deactivate ID [--stop-now] [--json]
+  mocactl sbx templates deactivate ID [--stop-now] [--all] [--json]
                                                  release your leases on a template; with none left,
                                                  its worker drains and stops (after the host's idle
-                                                 grace, if it has one; --stop-now skips the grace)
+                                                 grace, if it has one; --stop-now skips the grace).
+                                                 --all: everyone's leases on it (its owner, or an
+                                                 admin), freeing the owner's memory allowance
   mocactl sbx templates retire ID [--build BUILD] [--reason TEXT] [--wait [--timeout S]] [--json]
                                                  retire a template you own (every build), or one
                                                  build: never served again, refused while a sandbox
@@ -323,7 +325,7 @@ admins only:
   mocactl sbx templates transfer ID SUBJECT [--json]
                                                  make SUBJECT (github:<id> or oidc:<sub>) its owner
                                                  (admins only)
-  mocactl sbx templates quota TARGET --templates N --builds-queued N --active N [--owned N] [--json]
+  mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the
                                                  templates it owns with a build registered or on
@@ -333,13 +335,17 @@ admins only:
                                                  github:<numeric id> or oidc:<provider sub>) or the
                                                  default (TARGET default); --clear removes a
                                                  subject's override (admins only). --owned: the
-                                                 template ids it may own in any status (without
-                                                 it, the target keeps its current owned: to
-                                                 return one subject's owned to the default,
-                                                 --clear, then set the quota again). Reads, then
-                                                 writes only if unchanged since the read: prints
-                                                 old -> new; exit 1, nothing written, if another
-                                                 admin changed it in between
+                                                 template ids it may own in any status.
+                                                 --memory-mib: the memory its personal templates'
+                                                 active builds may hold (0: it may not make
+                                                 templates). One flag is enough: a counter left
+                                                 out keeps the target's (a new override copies the
+                                                 default's templates, builds-queued and active; to
+                                                 return one subject's owned or memory-mib to the
+                                                 default, --clear, then set the quota again).
+                                                 Reads, then writes only if unchanged since the
+                                                 read: prints old -> new; exit 1, nothing written,
+                                                 if another admin changed it in between
   mocactl sbx admin subjects [--json]            every enrolled subject and its roles (admins only)
   mocactl sbx admin subjects enroll|unenroll SUBJECT [--json]
                                                  enroll SUBJECT (github:<id> or oidc:<sub>) or unenroll

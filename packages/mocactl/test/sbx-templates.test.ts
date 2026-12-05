@@ -552,6 +552,23 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(w.cp.calls).toHaveLength(calls);
   });
 
+  it('templates deactivate --all sends all: true', async () => {
+    const w = world({
+      'POST /v1/templates/my-python/deactivate': () => ({
+        status: 200,
+        body: { templateId: 'my-python', released: 3 },
+      }),
+    });
+    expect(await w.run(['templates', 'deactivate', 'my-python', '--all'])).toBe(0);
+    expect(w.cp.calls.at(-1)!.body).toEqual({ all: true });
+    expect(w.out()).toBe("my-python: released 3 leases (everyone's)\n");
+    expect(await w.run(['templates', 'deactivate', 'my-python', '--all', '--stop-now'])).toBe(0);
+    expect(w.cp.calls.at(-1)!.body).toEqual({ all: true, stopNow: true });
+    expect(w.out()).toBe(
+      "my-python: released 3 leases (everyone's), stopped now (no idle grace)\n",
+    );
+  });
+
   it('fails a refused activation at once, naming the refusal', async () => {
     const w = world({
       'POST /v1/templates/my-python/activate': () => ({
@@ -1229,6 +1246,45 @@ describe('sbx quota, policy', () => {
     );
     expect(await w.run(['quota', '--json'])).toBe(0);
     expect(JSON.parse(w.out())).toEqual(q);
+  });
+
+  it('sbx quota prints the memory line and its charges, none when null', async () => {
+    const base = {
+      subject: 'github:1',
+      templates: { limit: 100, used: 3 },
+      buildsQueued: { limit: 10, used: 1 },
+      active: { limit: 8, used: 0 },
+      sandboxes: { limit: 3, used: 1 },
+    };
+    const OTHER = `sha256:${'c'.repeat(64)}`;
+    const q = {
+      ...base,
+      memory: {
+        limitMib: 4096,
+        usedMib: 2432,
+        source: 'subject',
+        charged: [
+          { template: 'my-python', buildId: BUILD_ID, costMib: 1152 },
+          { template: 'my-node', buildId: OTHER, costMib: 1280 },
+        ],
+      },
+    };
+    const w = world({ 'GET /v1/quota': () => ({ status: 200, body: q }) });
+    expect(await w.run(['quota'])).toBe(0);
+    expect(w.out()).toBe(
+      'github:1\n' +
+        'templates      3 of 100\n' +
+        'buildsQueued   1 of 10\n' +
+        'active         0 of 8\n' +
+        'memory         2432 of 4096 MiB (subject)\n' +
+        `  my-python ${'b'.repeat(12)} 1152 MiB\n` +
+        `  my-node ${'c'.repeat(12)} 1280 MiB\n` +
+        'sandboxes      1 of 3\n',
+    );
+    const w2 = world({ 'GET /v1/quota': () => ({ status: 200, body: { ...base, memory: null } }) });
+    expect(await w2.run(['quota'])).toBe(0);
+    expect(w2.out()).not.toContain('memory');
+    expect(w2.out()).toContain('active         0 of 8\nsandboxes      1 of 3\n');
   });
 
   it('policy: the profiles as a table, the rules they require, the registries, the quota', async () => {
