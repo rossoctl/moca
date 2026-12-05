@@ -385,6 +385,37 @@ describe('async turn settings (async fan-out spec §4.3, §5.1, §9)', () => {
   });
 });
 
+describe('worker token settings in every profile (self-serve templates §3.1)', () => {
+  const sandboxEnv = {
+    ...baseEnv,
+    SH_CREDENTIAL_KEK: undefined,
+    SH_ROUTE_PROFILE: 'sandbox',
+    SH_ALLOWED_SUBJECTS: 'github:1',
+    SH_SANDBOX_TEMPLATES: JSON.stringify([
+      { id: 'default', worker: 'sbx_default', description: 'bash', tools: ['bash'] },
+    ]),
+    SH_SANDBOX_EXEC_ENDPOINT: 'sbx-exec.apps.example.invalid:443',
+  };
+  const on = { SH_WORKER_TOKENS: '1', SH_WORKER_TOKEN_TTL_SECONDS: '7200' };
+  it.each([
+    ['harness', baseEnv],
+    ['sandbox', sandboxEnv],
+    ['combined', { ...sandboxEnv, SH_CREDENTIAL_KEK: KEK, SH_ROUTE_PROFILE: 'combined' }],
+  ] as const)('the %s profile carries SH_WORKER_TOKENS and its TTL', (_p, env) => {
+    expect(configFromEnv(env as NodeJS.ProcessEnv)).toMatchObject({
+      workerTokens: false,
+      workerTokenTtlS: 604_800,
+    });
+    expect(configFromEnv({ ...env, ...on } as NodeJS.ProcessEnv)).toMatchObject({
+      workerTokens: true,
+      workerTokenTtlS: 7200,
+    });
+    expect(() => configFromEnv({ ...env, SH_WORKER_TOKENS: 'true' } as NodeJS.ProcessEnv)).toThrow(
+      'SH_WORKER_TOKENS must be 1 or 0',
+    );
+  });
+});
+
 describe('verifyKeysFromEnv', () => {
   it('always includes the signer`s own public key', () => {
     const keys = verifyKeysFromEnv(baseEnv, publicKeyToBase64(publicKey));

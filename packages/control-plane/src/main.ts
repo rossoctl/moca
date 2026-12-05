@@ -1,7 +1,7 @@
 import { ProvenanceStore } from './provenance.js';
 import { FilePolicyStore } from './template-policy-store.js';
 import { HostRegistry } from './host-handlers.js';
-import { templateHostsFromEnv } from './host-config.js';
+import { templateHostsFromEnv, workerTokensFromEnv } from './host-config.js';
 import type { PolicyStore } from './template-policy.js';
 import { MembersStore } from './members.js';
 import {
@@ -413,6 +413,7 @@ function profileConfigFromEnv(env: NodeJS.ProcessEnv): CpConfig {
     ...tokenTtlsFromEnv(env),
     trustedProxyHops: trustedProxyHopsFromEnv(env),
     templateHosts: templateHostsFromEnv(env, [env.SH_EXCHANGE_TOKEN ?? ''].filter(Boolean)),
+    ...workerTokensFromEnv(env),
     ...grantTtlsFromEnv(env),
     exchangeToken: required(env, 'SH_EXCHANGE_TOKEN'),
     defaultInferenceEndpoint: env.SH_DEFAULT_INFERENCE_ENDPOINT || undefined,
@@ -489,6 +490,7 @@ function combinedProfileConfig(env: NodeJS.ProcessEnv, harness: CpConfig): CpCon
       ...(installerToken ? [installerToken] : []),
       ...(sandbox.egress?.hosts.map((h) => h.token) ?? []),
     ]),
+    ...workerTokensFromEnv(env),
   };
 }
 
@@ -554,6 +556,7 @@ function sandboxProfileConfig(env: NodeJS.ProcessEnv): CpConfig {
       ...(installerToken ? [installerToken] : []),
       ...(sandbox.egress?.hosts.map((h) => h.token) ?? []),
     ]),
+    ...workerTokensFromEnv(env),
     ...tokenTtlsFromEnv(env),
     ...grantTtlsFromEnv(env),
     // The sandbox profile serves the login routes too, so its login starts are bounded per source.

@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
 import { buildJobSpec, HostRegistry } from '../src/host-handlers.js';
-import { templateHostsFromEnv } from '../src/host-config.js';
+import { templateHostsFromEnv, workerTokensFromEnv } from '../src/host-config.js';
 import { matchRoute, ROUTES } from '../src/routes.js';
 import { buildHandler } from '../src/server.js';
 import { ProvenanceStore, sha256Hex, verifyExport } from '../src/provenance.js';
@@ -758,6 +758,29 @@ describe('the host agent flow (§6.1, §8.2)', () => {
       holds: { [HASH]: ID },
       limits: { activeLimit: 24 },
     });
+  });
+});
+
+describe('worker token settings (self-serve templates §3.1)', () => {
+  it('reads SH_WORKER_TOKENS as 1 or 0, off when unset or empty', () => {
+    expect(workerTokensFromEnv({})).toEqual({ workerTokens: false, workerTokenTtlS: 604_800 });
+    expect(workerTokensFromEnv({ SH_WORKER_TOKENS: '1' }).workerTokens).toBe(true);
+    expect(workerTokensFromEnv({ SH_WORKER_TOKENS: '0' }).workerTokens).toBe(false);
+    expect(workerTokensFromEnv({ SH_WORKER_TOKENS: '' }).workerTokens).toBe(false);
+    expect(() => workerTokensFromEnv({ SH_WORKER_TOKENS: 'yes' })).toThrow(
+      'SH_WORKER_TOKENS must be 1 or 0',
+    );
+  });
+
+  it('reads SH_WORKER_TOKEN_TTL_SECONDS as whole seconds from 3600 to 2592000', () => {
+    const ttl = (v: string) => workerTokensFromEnv({ SH_WORKER_TOKEN_TTL_SECONDS: v });
+    expect(ttl('3600').workerTokenTtlS).toBe(3600);
+    expect(ttl('2592000').workerTokenTtlS).toBe(2_592_000);
+    for (const v of ['3599', '2592001', '1e4', '7d']) {
+      expect(() => ttl(v), v).toThrow(
+        'SH_WORKER_TOKEN_TTL_SECONDS must be a whole number of seconds from 3600 to 2592000',
+      );
+    }
   });
 });
 
