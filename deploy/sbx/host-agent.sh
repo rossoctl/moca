@@ -738,10 +738,11 @@ install_worker_agent() {
     say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"not installed\"}"
     return 0
   fi
-  # A failed install waits INSTALL_BACKOFF_S: no report, no slot.
+  # A failed install waits INSTALL_BACKOFF_S: no report, no slot. A stamp in the future (the clock
+  # went back) has expired, so a wait is never negative and never longer than the back-off.
   if [[ -f "$bo" ]]; then
     t="$(head -n 1 "$bo" 2>/dev/null | cut -f1)" || t=''
-    if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now - t < INSTALL_BACKOFF_S)); then
+    if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now >= t && now - t < INSTALL_BACKOFF_S)); then
       say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"install failed $((now - t)) s ago; retried after $INSTALL_BACKOFF_S s\"}"
       return 0
     fi
@@ -784,9 +785,10 @@ install_worker_agent() {
   fi
   rm -f -- "$ans"
   [[ "$(jq -r '.egress' "$rec" 2>/dev/null)" != false ]] || eg=(--no-egress)
-  # No --budget-mb: install-host.sh takes the record's min_budget_mb.
+  # No --budget-mb: install-host.sh takes the record's min_budget_mb. No stdin: activation()'s run
+  # list is this loop's stdin, and anything install-host.sh read of it would be starts never made.
   "$SBX_INSTALL_HOST" --agent "$SBX_AGENT_BUNDLE" --token-file "$tf" --snapshot "$snap" --no-wait ${eg[@]+"${eg[@]}"} \
-    >"$WORK/install-$w.log" 2>&1 || rc=$?
+    </dev/null >"$WORK/install-$w.log" 2>&1 || rc=$?
   if ((rc == 0)); then
     rm -f -- "$bo"
     INSTALLED=$((INSTALLED + 1)) STARTED=$((STARTED + 1))
@@ -820,11 +822,13 @@ held_worker() {
 # this host still holds (held_worker), and whose .token.times says half its life is gone (or is
 # missing or malformed), a new token replaces both files (write_token). A refusal, or no answer,
 # leaves them (the worker runs on with its old token, retried next run): an error line per worker,
-# nothing reported. An operator's worker has no agent lines, so it is never renewed. The workers
+# nothing reported. A 403 worker_tokens_off (the deployment turned worker tokens off) is said once per
+# worker until the answer changes: $SBX_SRV/renew-refused/<worker> marks it, removed by any other
+# answer. An operator's worker has no agent lines, so it is never renewed. The workers
 # installed with another worker-defaults.env than the bundle's now (the line's sha256) are named in
 # one line; reinstalling them once idle is not done here.
 renew_tokens() {
-  local now="$1" m="$SBX_ENV_DIR/manifest" w sha cur iss exp st code tf ans stale="$WORK/stale-defaults"
+  local now="$1" m="$SBX_ENV_DIR/manifest" w sha cur iss exp st code tf ans off stale="$WORK/stale-defaults"
   [[ -f "$m" ]] || return 0
   : >"$stale"
   cur="$(sha256sum <"$SBX_AGENT_BUNDLE/worker-defaults.env" 2>/dev/null | cut -d' ' -f1)" || cur=''
@@ -839,12 +843,22 @@ renew_tokens() {
     fi
     ans="$WORK/renew-$w.json"
     st="$(api_status POST "/v1/hosts/$SBX_HOST_ID/workers/$w/token" '' "$ans")"
+    off="$SBX_SRV/renew-refused/$w"
     if [[ "$st" == 200 ]] && write_token "$w" "$ans" "$now"; then
+      rm -f -- "$off"
       say "{\"agent\":\"renewed\",\"worker\":\"$w\"}"
     else
       code="$(token_refusal "$st" "$ans")"
       [[ "$st" != 200 ]] || code=malformed_token
-      error "token renewal for $w refused: $st $code; the old token stays"
+      if [[ "$st" == 403 && "$code" == worker_tokens_off ]]; then
+        if [[ ! -f "$off" ]]; then
+          error "token renewal for $w refused: $st $code; the old token stays"
+          (umask 077 && mkdir -p "$SBX_SRV/renew-refused" && : >"$off") || true
+        fi
+      else
+        rm -f -- "$off"
+        error "token renewal for $w refused: $st $code; the old token stays"
+      fi
     fi
     rm -f -- "$ans"
   done < <(grep '^agent-installed ' "$m" 2>/dev/null || true)
@@ -977,8 +991,9 @@ removal() {
     if [[ -f "$SBX_ENV_DIR/workers/$w.env" ]]; then
       # A unit from before SBX_INSTALL_HOST was set points nowhere: say where, every run, until fixed.
       [[ -x "$SBX_INSTALL_HOST" ]] || { error "no install-host.sh at $SBX_INSTALL_HOST (set SBX_INSTALL_HOST): worker $w not removed"; continue; }
-      # $WORK goes at exit: the uninstall's last lines go with the error, to the journal.
-      "$SBX_INSTALL_HOST" --uninstall "$w" --keep-shared >"$WORK/uninstall-$w.log" 2>&1 ||
+      # $WORK goes at exit: the uninstall's last lines go with the error, to the journal. No stdin: the
+      # remove list is this loop's.
+      "$SBX_INSTALL_HOST" --uninstall "$w" --keep-shared </dev/null >"$WORK/uninstall-$w.log" 2>&1 ||
         { error "install-host.sh --uninstall $w failed: $(tail -n 3 "$WORK/uninstall-$w.log" | tr '\n' ' ')"; continue; }
     fi
     # The record goes only once the snapshot is gone, so a failed delete is retried next run and the
@@ -987,7 +1002,7 @@ removal() {
       { error "could not delete snapshot $snap: kept its record, retried next run"; continue; }
     rm -f -- "$rec" || { error "could not delete the template record of $snap"; continue; }
     # An agent install's leftovers: its back-off and its token's times (the uninstall took the token).
-    rm -f -- "$SBX_SRV/install-failed/$w" "$SBX_ENV_DIR/workers/$w.token.times"
+    rm -f -- "$SBX_SRV/install-failed/$w" "$SBX_SRV/renew-refused/$w" "$SBX_ENV_DIR/workers/$w.token.times"
     REMOVED=$((REMOVED + 1)); worker_report "$b" removed; say "{\"agent\":\"removed\",\"worker\":\"$w\"}"
   done < <(jq -r '.remove[] | [.worker, .buildId] | @tsv' <<<"$1")
 }

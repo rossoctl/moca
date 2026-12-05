@@ -134,6 +134,8 @@ MOCK
 cat >"$TMP/bin/install-host" <<'MOCK'
 #!/usr/bin/env bash
 printf 'install-host %s\n' "$*" >>"$MOCK_LOG"
+# install-reads-stdin: it reads all of its stdin first, as a script that prompts might.
+[[ ! -f "$MOCK_STATE/install-reads-stdin" ]] || cat >/dev/null
 m="$SBX_ENV_DIR/manifest"
 drop_lines() { [[ -f "$m" ]] || return 0; { grep -vx -e "agent-installing $1" "$m" | grep -v "^agent-installed $1 " || true; } >"$m.tmp"; mv "$m.tmp" "$m"; }
 if [[ "$1" == --uninstall ]]; then
@@ -1472,5 +1474,57 @@ for u in sbx-host-agent.service sbx-host-agent-wanted.service; do
   grep -qx 'Environment=SBX_INSTALL_HOST=/srv/sbx/src/deploy/sbx/install-host.sh' "$SRC/deploy/sbx/$u" || fail "$u does not set SBX_INSTALL_HOST"
 done
 pass 'the host agent units name the host bundle directory and install-host.sh'
+
+# 43. Hardening. install-host.sh gets no stdin: one that reads it cannot eat activation's run list, so
+#     a second run worker after an install is still processed.
+ai_setup false
+: >"$TMP/workers/sbx_op_1.env"
+jq -n --arg h "$HA" --arg w "$WA" '{run: [{template: "tpl-a", buildId: $h, worker: $w}, {template: "op", buildId: "sha256:op", worker: "sbx_op_1"}], stop: [], starting: []}' \
+  >"$TMP/state/wanted-answer"
+touch "$TMP/state/install-reads-stdin"
+ai || fail 'the stdin-reading install run failed'
+rm -f "$TMP/state/install-reads-stdin"
+grep -q '^install-host --agent' "$MOCK_LOG" || fail 'the install did not run'
+grep -q 'systemctl start sbx-worker@sbx_op_1.service' "$MOCK_LOG" || fail 'an install-host.sh that reads stdin ate the rest of the run list'
+pass 'install-host.sh gets no stdin: the run list after an install is still processed'
+
+# 44. A back-off stamped in the future (the clock went back) counts as expired: the install is tried,
+#     and no negative wait is printed.
+ai_setup false
+mkdir -p "$TMP/srv/install-failed"; printf '1000100\tx\n' >"$TMP/srv/install-failed/$WA"
+MOCK_NOW=1000000 ai || fail 'the future back-off run failed'
+grep -q '^install-host --agent' "$MOCK_LOG" || fail 'a back-off stamped in the future held the install'
+grep -q '"agent":"waiting"' "$TMP/out" && fail 'a back-off stamped in the future printed a wait'
+pass 'a back-off stamped in the future counts as expired'
+
+# 45. A renewal refused 403 worker_tokens_off is said once per worker until the answer changes (a
+#     marker under $SBX_SRV, cleared by a renewal); other refusals are said every run, as before.
+renew_setup
+printf 403 >"$TMP/state/token-status"; echo '{"error":"worker_tokens_off"}' >"$TMP/state/token-answer"
+OFF_LINE="token renewal for $WA refused: 403 worker_tokens_off; the old token stays"
+MOCK_NOW=700 ai || fail 'the first worker_tokens_off renewal run failed'
+[[ "$(grep -c "$OFF_LINE" "$TMP/out")" == 1 ]] || fail 'the first worker_tokens_off renewal is not said'
+MOCK_NOW=715 ai || fail 'the second worker_tokens_off renewal run failed'
+[[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" ]] || fail 'the renewal was not retried'
+grep -q "$OFF_LINE" "$TMP/out" && fail 'worker_tokens_off is said again with the same answer'
+grep -q '"errors":0' "$TMP/out" || fail 'a repeated worker_tokens_off counted an error'
+cmp -s "$TF" "$TMP/token.before" || fail 'a worker_tokens_off renewal changed the token'
+echo '{"error":"forbidden"}' >"$TMP/state/token-answer"
+MOCK_NOW=730 ai || fail 'the forbidden renewal run failed'
+grep -q "token renewal for $WA refused: 403 forbidden" "$TMP/out" || fail 'another refusal is not said'
+MOCK_NOW=745 ai || fail 'the second forbidden renewal run failed'
+grep -q "token renewal for $WA refused: 403 forbidden" "$TMP/out" || fail 'another refusal is not said every run'
+echo '{"error":"worker_tokens_off"}' >"$TMP/state/token-answer"
+MOCK_NOW=760 ai || fail 'the worker_tokens_off-again run failed'
+grep -q "$OFF_LINE" "$TMP/out" || fail 'worker_tokens_off after another answer is not said again'
+rm -f "$TMP/state/token-status" "$TMP/state/token-answer"
+MOCK_NOW=775 ai || fail 'the renewal after worker_tokens_off failed'
+grep -q "\"agent\":\"renewed\",\"worker\":\"$WA\"" "$TMP/out" || fail 'no renewal once tokens are issued again'
+printf '0 1000\n' >"$TF.times"
+printf 403 >"$TMP/state/token-status"; echo '{"error":"worker_tokens_off"}' >"$TMP/state/token-answer"
+MOCK_NOW=790 ai || fail 'the worker_tokens_off-after-renewal run failed'
+grep -q "$OFF_LINE" "$TMP/out" || fail 'a renewal did not clear the worker_tokens_off marker'
+rm -f "$TMP/state/token-status" "$TMP/state/token-answer"
+pass 'a renewal refused worker_tokens_off is said once until the answer changes; other refusals every run'
 
 echo 'all host-agent.sh tests passed'
