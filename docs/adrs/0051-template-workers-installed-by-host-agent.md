@@ -41,7 +41,7 @@ build gets its own worker id. Operator-installed workers and their static tokens
 Auto-install is opt-in.
 
 We will gate who may make templates with an admin-set **memory allowance** per user
-(`quota.memoryMib`, 0 = not enabled, the new default). A user's personal templates count against
+(`quota.memoryMib`, 0 = not enabled; with auto-install on, no allowance reads as 0). A user's personal templates count against
 their owner's allowance while active, whoever uses them. Templates an admin **promotes** to
 system-wide, and the deployment's built-in ones, count against nobody. They are placed first, and may
 stop an idle personal worker to make room. The worker itself confirms it is idle (no Exec in flight, no
