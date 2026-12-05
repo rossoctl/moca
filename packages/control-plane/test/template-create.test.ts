@@ -967,6 +967,18 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     expect(audited(d).at(-1)).toMatchObject({ subject: bob.sub });
   });
 
+  it("names the owner when an admin is refused because of the owner's allowance", async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    await setQuota(d, admin.sub, { memoryMib: 8192 });
+    await expect(newBuild(d, admin)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: `making templates isn't enabled for ${alice.sub} on this deployment; ask an admin to give them a memory allowance`,
+    });
+  });
+
   it('never gates a declared template (no owner): an admin at 0 adds a build to one', async () => {
     const py = { id: 'py', worker: 'sbx_py', description: 'py', tools: [] };
     const { d, ready } = gated({ memoryMib: 0 }, true, {}, [py]);

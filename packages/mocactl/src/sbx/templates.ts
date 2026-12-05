@@ -290,6 +290,8 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
         `templates ${cell(q.templates)}, builds queued ${cell(q.buildsQueued)}, ` +
           `active ${cell(q.active)}, ` +
           (q.owned !== undefined ? `owned ${cell(q.owned)}` : 'owned not set') +
+          // The memory allowance only when the default sets one (an older control plane has none).
+          (q.memoryMib !== undefined ? `, memory ${cell(q.memoryMib)} MiB` : '') +
           '; sbx quota shows yours',
       ],
       ['Trusted gate records', cell(p.trustedGateRecords.length)],

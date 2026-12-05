@@ -1214,9 +1214,12 @@ async function admitBuild(
         decision: 'template_create_refused',
         reason: 'templates_not_enabled',
       });
+    // An admin refused because of the owner's allowance is told whose it is.
     throw new CpError(
       'templates_not_enabled',
-      "making templates isn't enabled for you on this deployment; ask an admin",
+      owner === p.sub
+        ? "making templates isn't enabled for you on this deployment; ask an admin"
+        : `making templates isn't enabled for ${owner} on this deployment; ask an admin to give them a memory allowance`,
     );
   }
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the

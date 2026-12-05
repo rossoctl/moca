@@ -1320,6 +1320,25 @@ describe('sbx quota, policy', () => {
     expect(JSON.parse(w.out())).toEqual(policyView());
   });
 
+  it("policy: the default quota's memory allowance, when it sets one", async () => {
+    const q = { templates: 100, buildsQueued: 10, active: 8, owned: 200, memoryMib: 4096 };
+    const w = world({
+      'GET /v1/policy': () => ({ status: 200, body: policyView({ quota: q }) }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    expect(w.out()).toContain(
+      'Default quota per user  templates 100, builds queued 10, active 8, owned 200, memory 4096 MiB; sbx quota shows yours\n',
+    );
+    const z = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({ quota: { ...q, memoryMib: 0 } }),
+      }),
+    });
+    expect(await z.run(['policy'])).toBe(0);
+    expect(z.out()).toContain('owned 200, memory 0 MiB; sbx quota shows yours\n');
+  });
+
   it('policy --verbose: adds the digest and the provenance record', async () => {
     const q = { templates: 100, buildsQueued: 10, active: 8, owned: 200 };
     const w = world({
