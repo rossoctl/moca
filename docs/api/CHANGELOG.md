@@ -20,6 +20,77 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.44.0
+
+Control-plane-signed worker tokens for store-built workers, behind `SH_WORKER_TOKENS`
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §3, §4.3,
+§4.4), and egress for store-built sandboxes ([#1130](https://github.com/rossoctl/moca/issues/1130),
+[#1146](https://github.com/rossoctl/moca/issues/1146)). With `SH_WORKER_TOKENS` off, the default,
+the token route answers `worker_tokens_off` and registration and rebuilds work as before; the new
+report events and the two egress fixes are not behind the setting. Additive:
+
+- New route `POST /v1/hosts/{host}/workers/{worker}/token` (`hostWorkerToken`, the host's bearer,
+  no body; #1139): `200 {token, expiresAt}`, a `moca-worker+jwt` that admits one worker id to the
+  relay, issued only for the worker of a registered, host-managed build, named from its handle,
+  to the host that built it while that host still holds it. Refused with `403 worker_tokens_off`
+  (the feature is off), `403 forbidden` (not the building host, not held, a declared template's
+  worker, or an id not named from the build's handle) or `404 unknown_build` (no registered,
+  host-managed build has the worker). An issue is audited as `worker_token_issued` with its `jti`,
+  never the token, and writes no provenance record.
+- `POST /v1/hosts/{host}/workers/report` takes two new events (#1139): `installed`, which clears
+  the host's stored refusal for the build as `attached` does, and `install_failed`, which needs a
+  `reason` and is stored and repeated as a refusal with code `install_failed`. Each is an
+  `activate` record by the host.
+- The `Error` code enum gains `worker_tokens_off` (403) and `unknown_build` (404) (#1139).
+- Registration gains two rules with `SH_WORKER_TOKENS=1` (#1139): `W.id` (the template record's
+  worker is `sbx_<template id, - as _>_<the first 12 hex of the handle after "b-">`) and
+  `W.declared` (it is not a declared template's worker). With the feature on, a `--build-tag`
+  rebuild supersedes the build its `rebuildOf` names by that link, and the tags that named the old
+  build move to the new one, each with a `tag` record by `policy`. With it off, neither rule runs
+  and a rebuild supersedes by an equal manifest hash, as before.
+- `SH_EGRESS_HOSTS` accepts an empty `workers` list for a host id that is in `SH_TEMPLATE_HOSTS`
+  ([#1130](https://github.com/rossoctl/moca/issues/1130)), so a template host with no curated
+  worker can serve egress.
+- `POST /v1/egress/credential` answers for a ready sandbox on a store build that asked for egress
+  (`egress: true`) when the calling egress host is the template host that built it, still in
+  `SH_TEMPLATE_HOSTS` ([#1146](https://github.com/rossoctl/moca/issues/1146)). Before, it answered
+  `404 sandbox_not_found`, since no egress host's `workers` lists a store-built worker. Not behind
+  `SH_WORKER_TOKENS`.
+
+## 1.43.0
+
+Readiness says why a template's worker won't start, and the sandbox token mint refuses a sandbox
+whose worker won't come back
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §4.3, §7.4).
+Additive:
+
+- `ReadinessReason` gains `not_installed`, `start_failed` and `install_failed`. A build placed on a
+  host, its worker not attached, reads `unavailable` with one of these when that host's last
+  `refused` report says its worker won't start without someone acting: not installed (and the host
+  does not install it itself), its start failed, or its install failed (`install_failed` appears
+  only where the host agent installs workers itself, with template auto-install). They apply
+  whether template auto-install is on or off; only the host the build is placed on counts, and the
+  worker's `attached` report, or an inventory listing the build running, clears them. Before, such a build read `activating` until someone
+  noticed.
+- `POST /v1/hosts/{host}/workers/report` takes an optional `code` on `refused`: `not_installed`,
+  `no_record`, `memfile_mismatch`, `start_failed`, `install_failed`, `worker_tokens_off` or `busy`.
+  A code this control plane doesn't know is ignored, and the report is still taken. A report with
+  no code (an older agent) gives no readiness reason, as before. A repeated refusal is now judged
+  by its reason and its code.
+- `POST /v1/hosts/{host}/inventory` takes an optional `limits.agentInstall` (boolean, default
+  `false`): whether the agent installs a missing worker itself. While it is `false`, a
+  `not_installed` refusal reads `not_installed`.
+- `POST /v1/sandboxes/{id}/token` answers `409 template_unavailable`, with `readiness: unavailable`
+  and `reason` (`not_installed`, `start_failed`, `install_failed` with `Retry-After`,
+  `memfile_mismatch`), for a sandbox whose worker the relay does not list and won't start without
+  someone acting. No lease is taken and nothing is written. Retry-After for `install_failed` is the
+  time to the host's next install attempt, 5 minutes after the failed one. A mint whose presence
+  cannot be read, or on any other readiness, answers as before.
+- `POST /v1/sandboxes` and `POST /v1/sessions` (a session's sandbox template) refuse such a build
+  at once with the same `409 template_unavailable` and reasons, and take no lease. Before, they
+  took one and answered `409 template_not_active` with Retry-After, so a client waited for a
+  worker that would not start.
+
 ## 1.42.0
 
 `POST /v1/sandboxes` accepts an optional `Idempotency-Key` header

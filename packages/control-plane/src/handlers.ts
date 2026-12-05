@@ -124,6 +124,14 @@ export interface CpConfig {
   /** The template hosts (SH_TEMPLATE_HOSTS, template lifecycle spec §6.1); absent or empty: none. */
   templateHosts?: TemplateHost[];
   /**
+   * The control plane signs worker tokens (self-serve templates spec §3.1): SH_WORKER_TOKENS=1,
+   * parsed by workerTokensFromEnv (host-config.ts). Unset, 0 or empty: off, and the token route
+   * answers worker_tokens_off; the W.id, W.declared and rebuild-by-rebuildOf rules run only on.
+   */
+  workerTokens?: boolean;
+  /** The worker token's lifetime, SH_WORKER_TOKEN_TTL_SECONDS (3600-2592000; default 604800). */
+  workerTokenTtlS?: number;
+  /**
    * The relay's control listener and its release-only bearer (#338, relay-release.ts), from
    * SH_RELAY_CONTROL_URL and MOCA_RELAY_RELEASE_TOKEN. Absent, nothing is released and no record
    * changes; idle reclaim on the worker frees the workspace, as before.

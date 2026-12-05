@@ -23,15 +23,22 @@ export {
   SANDBOX_SCOPE_EXEC,
   SANDBOX_TOKEN_AUDIENCE,
   SANDBOX_TOKEN_TYP,
+  TEMPLATE_WORKER_RE,
+  WORKER_TOKEN_AUDIENCE,
+  WORKER_TOKEN_TYP,
   mintSandboxToken,
   mintSetModeToken,
+  mintWorkerToken,
   verifySandboxToken,
   verifySetModeToken,
+  verifyWorkerToken,
   type SandboxMintInput,
   type SandboxTokenClaims,
   type SetModeClaims,
   type SetModeMintInput,
+  type WorkerTokenClaims,
 } from './sandbox-token.js';
+export { workerTokensEnabled } from './host-config.js';
 export {
   ATTACH_CLOCK_LEEWAY_S,
   ATTACH_OWNER_RE,

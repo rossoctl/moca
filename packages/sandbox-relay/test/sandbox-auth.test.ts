@@ -1,14 +1,21 @@
 import { createHmac } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Exec } from '@moca/k8s-sandbox';
-import { armDeadline, makeExecAuth } from '../src/main.js';
+import { armDeadline, makeExecAuth, startRelay } from '../src/main.js';
+import {
+  SANDBOX_TOKEN_AUDIENCE,
+  WORKER_TOKEN_TYP,
+  mintSandboxToken,
+  mintWorkerToken,
+} from '@moca/control-plane';
 import {
   DEFAULT_SANDBOX_MAX_INFLIGHT,
   makeSandboxTokenVerifier,
+  makeWorkerTokenVerifier,
   sandboxMaxInflight,
   workerReqId,
 } from '../src/sandbox-auth.js';
-import { ISS, K } from './helpers/sandbox-relay.js';
+import { ISS, K, keypair } from './helpers/sandbox-relay.js';
 
 function thrown(fn: () => unknown): Error {
   try {
@@ -389,5 +396,109 @@ describe('the sandbox Exec handler after its token expires', () => {
     expect((await abort(8))?.code).toBe(status.PERMISSION_DENIED);
     exec(10);
     expect(worker.written.map((f) => f.exec?.reqId)).toContain(workerReqId(KEY, 'sbx-aaaa', 10));
+  });
+});
+
+// Self-serve templates spec §3.4: a control-plane-signed moca-worker+jwt admits the worker it names.
+describe('makeWorkerTokenVerifier (self-serve templates §3.4)', () => {
+  const W = 'sbx_store1_' + 'a'.repeat(12);
+  const OTHER = 'sbx_store1_' + 'b'.repeat(12);
+  const BLD = 'sha256:' + '1'.repeat(64);
+  const env = {
+    SH_WORKER_TOKENS: '1',
+    SH_SANDBOX_TOKEN_PUBLIC_KEYS: K.keyset,
+    SH_SANDBOX_TOKEN_ISSUER: ISS,
+  };
+  const t = Math.floor(Date.now() / 1000);
+  const mint = (
+    over: { worker?: string; now?: number; ttl?: number; signer?: typeof K.signer } = {},
+  ) =>
+    mintWorkerToken(over.signer ?? K.signer, {
+      iss: ISS,
+      worker: over.worker ?? W,
+      host: 'kvm',
+      buildId: BLD,
+      ttlSeconds: over.ttl ?? 3600,
+      now: over.now ?? t,
+    }).token;
+  const claims = {
+    iss: ISS,
+    aud: 'moca-relay-worker',
+    sub: W,
+    host: 'kvm',
+    bld: BLD,
+    iat: t,
+    exp: t + 3600,
+    jti: 'j1',
+  };
+  const verifier = (hasStatic: (id: string) => boolean = () => false) =>
+    makeWorkerTokenVerifier(env, hasStatic)!;
+
+  it('admits a worker token for its own id', () =>
+    expect(verifier()(mint(), W)).toEqual({ ok: true }));
+
+  it('refuses another id, a sandbox token, a wrong typ or aud, an expired one, a bad signature', () => {
+    const v = verifier();
+    const good = mint();
+    const sandboxToken = mintSandboxToken(K.signer, {
+      iss: ISS,
+      sub: 'github:1',
+      tenant: 'github:1',
+      sbx: 'sbx-' + 'a'.repeat(26),
+      wrk: W,
+      wsk: 'sbx-' + 'a'.repeat(26),
+      ttlSeconds: 600,
+      now: t,
+    } as never).token;
+    const sig = good.slice(good.lastIndexOf('.') + 1);
+    const flipped =
+      good.slice(0, good.lastIndexOf('.') + 1) + (sig[0] === 'A' ? 'B' : 'A') + sig.slice(1);
+    const cases: Array<[string, string]> = [
+      [good, OTHER],
+      [sandboxToken, W],
+      [K.signer.signJws('moca-sandbox+jwt', claims), W],
+      [K.signer.signJws(WORKER_TOKEN_TYP, { ...claims, aud: SANDBOX_TOKEN_AUDIENCE }), W],
+      [mint({ now: t - 7200 }), W],
+      [flipped, W],
+      [mint({ signer: keypair().signer }), W],
+    ];
+    for (const [token, id] of cases) {
+      const r = v(token, id);
+      expect(r.ok).not.toBe(true);
+      expect(typeof r.reason).toBe('string');
+      expect(r.reason).not.toContain(token);
+    }
+    expect(v(good, OTHER).reason).toBe('token is for another worker');
+    expect(v(undefined, W)).toEqual({ reason: 'no bearer token' });
+  });
+
+  it('refuses an id with a static token', () => {
+    const v = verifier((id) => id === W);
+    expect(v(mint(), W)).toEqual({ reason: 'a static token exists for this worker' });
+    expect(v(mint({ worker: OTHER }), OTHER)).toEqual({ ok: true });
+  });
+
+  it('is off without SH_WORKER_TOKENS=1', () => {
+    for (const on of [undefined, '', '0'])
+      expect(
+        makeWorkerTokenVerifier({ ...env, SH_WORKER_TOKENS: on }, () => false),
+      ).toBeUndefined();
+    for (const bad of ['true', '2', 'yes'])
+      expect(() => makeWorkerTokenVerifier({ ...env, SH_WORKER_TOKENS: bad }, () => false)).toThrow(
+        'SH_WORKER_TOKENS must be 1 or 0',
+      );
+  });
+
+  it('boot error with SH_WORKER_TOKENS=1 and no keyset', () => {
+    for (const keys of [undefined, '', ' '])
+      expect(() =>
+        makeWorkerTokenVerifier({ ...env, SH_SANDBOX_TOKEN_PUBLIC_KEYS: keys }, () => false),
+      ).toThrow('SH_WORKER_TOKENS=1 needs SH_SANDBOX_TOKEN_PUBLIC_KEYS');
+    // Through the relay's boot as well, before anything touches Redis.
+    return expect(
+      startRelay({
+        env: { MOCA_RELAY_EXEC_TOKEN: 'harness-token', SH_WORKER_TOKENS: '1' }, // notsecret
+      }),
+    ).rejects.toThrow('SH_WORKER_TOKENS=1 needs SH_SANDBOX_TOKEN_PUBLIC_KEYS');
   });
 });

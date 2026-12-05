@@ -159,6 +159,9 @@
 #                           imported into it once, at the first start, and ignored after that), and
 #                           with SBX_TEMPLATE_HOSTS the host agents' bearers. Unset or 0 changes
 #                           nothing; turning it off leaves the PVC in place
+#   SBX_TEMPLATE_AUTO_INSTALL optional; unset or 0 (template auto-install design §8.3). 1 is refused
+#                           in this release: templates are still installed by an operator
+#                           (install-host.sh); a later release adds the setting
 #   SBX_TEMPLATE_HOSTS      optional, with SBX_TEMPLATE_STORE=1: space-separated host ids
 #                           (^[a-z0-9][a-z0-9-]{0,30}$) whose sbx-host-agent may build templates
 #                           (template lifecycle spec §6.1); one bearer each in the Secret
@@ -524,6 +527,13 @@ STORE_ON=''
 STORE_HOSTS=''
 STORE_HOSTS_JSON='[]'
 validate_store() {
+  # Template auto-install (its design §8.3 step 7) is not in this release: refuse the switch rather
+  # than take it and install nothing.
+  case "${SBX_TEMPLATE_AUTO_INSTALL:-}" in
+    '' | 0) ;;
+    1) die 'SBX_TEMPLATE_AUTO_INSTALL=1 is not available in this release: templates are still installed by an operator (install-host.sh)' ;;
+    *) die 'SBX_TEMPLATE_AUTO_INSTALL must be unset, 0 or 1' ;;
+  esac
   case "${SBX_TEMPLATE_STORE:-}" in
     '' | 0)
       [[ -z "${SBX_TEMPLATE_HOSTS:-}" ]] || die 'SBX_TEMPLATE_HOSTS needs SBX_TEMPLATE_STORE=1'

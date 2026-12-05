@@ -119,7 +119,14 @@ export interface SbxSubject {
 }
 
 /** Why placement left a wanted build waiting (openapi ReadinessReason, template lifecycle spec §6.2). */
-export type SbxReadinessReason = 'not_held' | 'no_slot' | 'memory' | 'memfile_mismatch';
+export type SbxReadinessReason =
+  | 'not_held'
+  | 'no_slot'
+  | 'memory'
+  | 'memfile_mismatch'
+  | 'not_installed'
+  | 'start_failed'
+  | 'install_failed';
 
 /** A sandbox's egress log, a page at a time: the proxy's events as it wrote them. */
 export interface SbxEgressPage {

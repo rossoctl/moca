@@ -97,7 +97,7 @@ printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 case "$1" in
 is-active) [[ -f "$MOCK_STATE/active-${!#}" ]] ;;
 is-enabled) [[ -f "$MOCK_STATE/enabled-${!#}" ]] ;;
-start) touch "$MOCK_STATE/active-$2" ;;
+start) [[ ! -f "$MOCK_STATE/fail-start-$2" ]] || exit 1; touch "$MOCK_STATE/active-$2" ;;
 stop) rm -f "$MOCK_STATE/active-$2" ;;
 esac
 MOCK
@@ -179,7 +179,7 @@ jq -e '.event == "built" and (.templateRecord | fromjson | .manifest_hash == "sh
   and (.manifest | fromjson | .hash_version == 2)' "$R" >/dev/null || fail 'the built report does not carry T and S as files'
 grep -q -- "--gate-record $TMP" "$MOCK_LOG" || grep -q -- '--gate-record /' "$MOCK_LOG" || fail 'the build was not given its gate record'
 grep -q -- "$TOKEN" "$MOCK_LOG" "$TMP/out" && fail 'the token reached argv or output'
-jq -e '.limits.diskFloorGb == 0 and (.holds | length) == 0' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'inventory'
+jq -e '.limits.diskFloorGb == 0 and .limits.agentInstall == false and (.holds | length) == 0' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'inventory'
 pass 'a claimed build is built and reported built with its template record and manifest; the token stays in a 0600 header file'
 
 # 2. The next poll's inventory names the snapshot it now holds.
@@ -436,6 +436,7 @@ grep -q '"agent":"refused","worker":"sbx_t2"' "$TMP/out" || fail 'the refusal is
 W="$TMP/state/POST_v1_hosts_host-1_workers_report"
 jq -e '.event == "refused" and .buildId == "sha256:2" and (.reason | test("not installed"))' "$W" >/dev/null ||
   fail 'the refusal was not reported to the control plane'
+jq -e '.code == "not_installed"' "$W" >/dev/null || fail 'the not-installed refusal has no code'
 : >"$MOCK_LOG"
 run || fail 'a second activation poll'
 grep -q 'systemctl start sbx-worker@sbx_t1.service' "$MOCK_LOG" && fail 'started a worker whose unit is already active'
@@ -465,8 +466,16 @@ grep -q 'a wanted worker id is malformed' "$TMP/out" || fail 'the malformed id w
 printf '{"run":"x"}' >"$TMP/state/wanted-answer"
 run || fail 'malformed wanted state'
 grep -q 'wanted state malformed' "$TMP/out" || fail 'a malformed wanted state was not said'
+# A start that fails is reported refused, with the start_failed code.
+: >"$TMP/workers/sbx_t3.env"; : >"$TMP/state/fail-start-sbx-worker@sbx_t3.service"
+printf '{"run":[{"worker":"sbx_t3","buildId":"sha256:3"}],"stop":[]}' >"$TMP/state/wanted-answer"
+run || fail 'failed-start poll'
+jq -e '.event == "refused" and .buildId == "sha256:3" and .code == "start_failed" and (.reason | test("start .* failed"))' "$W" >/dev/null ||
+  fail "the failed start was not reported refused with start_failed: $(cat "$W" 2>/dev/null)"
+grep -q '"agent":"error","why":"start sbx-worker@sbx_t3.service failed"' "$TMP/out" || fail 'the failed start is not an error line'
+rm -f "$TMP/workers/sbx_t3.env" "$TMP/state/fail-start-sbx-worker@sbx_t3.service"
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
-pass 'starts wanted installed workers (attached), refuses uninstalled ones, stops unwanted ones (detached), refuses a malformed id'
+pass 'starts wanted installed workers (attached), refuses uninstalled ones (not_installed), reports a failed start (start_failed), stops unwanted ones (detached), refuses a malformed id'
 
 # 14. --wanted-only: the inventory and the wanted state, never a claim or a build; the lock keeps it
 #     and a build poll from applying the wanted state at once; usage refused otherwise.
@@ -574,6 +583,7 @@ grep -q '"agent":"summary".*"memfileMismatch":1' "$TMP/out" || fail 'the summary
 grep -q 'systemctl start sbx-worker@sbx_m2.service' "$MOCK_LOG" && fail 'started a build whose memory file does not match'
 jq -e --arg h "$HM2" '.event == "refused" and .buildId == $h and (.reason | startswith("memfile mismatch"))' "$TMP/state/POST_v1_hosts_host-1_workers_report" >/dev/null ||
   fail 'the refusal was not reported'
+jq -e '.code == "memfile_mismatch"' "$TMP/state/POST_v1_hosts_host-1_workers_report" >/dev/null || fail 'the memfile refusal has no code'
 rm -f "$TMP/srv/snapshots/m2-snap/memfile"
 mem_run || fail 'the missing-memfile run failed'
 jq -e --arg h "$HM2" '.memory.memfileMismatch == [$h]' "$INV" >/dev/null || fail 'a missing memfile is not a mismatch'
