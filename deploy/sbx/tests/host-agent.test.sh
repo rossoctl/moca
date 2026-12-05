@@ -1497,8 +1497,9 @@ grep -q '^install-host --agent' "$MOCK_LOG" || fail 'a back-off stamped in the f
 grep -q '"agent":"waiting"' "$TMP/out" && fail 'a back-off stamped in the future printed a wait'
 pass 'a back-off stamped in the future counts as expired'
 
-# 45. A renewal refused 403 worker_tokens_off is said once per worker until the answer changes (a
-#     marker under $SBX_SRV, cleared by a renewal); other refusals are said every run, as before.
+# 45. A renewal refused 403 or 404 (worker_tokens_off, forbidden, unknown_build) is said once per worker
+#     until the answer changes (a marker under $SBX_SRV holding the answer, cleared by a renewal);
+#     no answer is said every run, as before.
 renew_setup
 printf 403 >"$TMP/state/token-status"; echo '{"error":"worker_tokens_off"}' >"$TMP/state/token-answer"
 OFF_LINE="token renewal for $WA refused: 403 worker_tokens_off; the old token stays"
@@ -1513,8 +1514,22 @@ echo '{"error":"forbidden"}' >"$TMP/state/token-answer"
 MOCK_NOW=730 ai || fail 'the forbidden renewal run failed'
 grep -q "token renewal for $WA refused: 403 forbidden" "$TMP/out" || fail 'another refusal is not said'
 MOCK_NOW=745 ai || fail 'the second forbidden renewal run failed'
-grep -q "token renewal for $WA refused: 403 forbidden" "$TMP/out" || fail 'another refusal is not said every run'
-echo '{"error":"worker_tokens_off"}' >"$TMP/state/token-answer"
+grep -q "token renewal for $WA refused: 403 forbidden" "$TMP/out" && fail 'a forbidden renewal is said again with the same answer'
+grep -q '"errors":0' "$TMP/out" || fail 'a repeated forbidden renewal counted an error'
+# A retired build still running: 404 unknown_build, said once too.
+printf 404 >"$TMP/state/token-status"; echo '{"error":"unknown_build"}' >"$TMP/state/token-answer"
+MOCK_NOW=746 ai || fail 'the unknown_build renewal run failed'
+grep -q "token renewal for $WA refused: 404 unknown_build" "$TMP/out" || fail 'an unknown_build renewal is not said'
+MOCK_NOW=747 ai || fail 'the second unknown_build renewal run failed'
+grep -q "token renewal for $WA refused: 404 unknown_build" "$TMP/out" && fail 'an unknown_build renewal is said again with the same answer'
+# No answer: said every run, and it clears the marker.
+printf 000 >"$TMP/state/token-status"; rm -f "$TMP/state/token-answer"
+MOCK_NOW=748 ai || fail 'the unanswered renewal run failed'
+grep -q "token renewal for $WA refused: 000 no_answer" "$TMP/out" || fail 'an unanswered renewal is not said'
+MOCK_NOW=749 ai || fail 'the second unanswered renewal run failed'
+grep -q "token renewal for $WA refused: 000 no_answer" "$TMP/out" || fail 'an unanswered renewal is not said every run'
+[[ ! -e "$TMP/srv/renew-refused/$WA" ]] || fail 'no answer left the renewal marker'
+printf 403 >"$TMP/state/token-status"; echo '{"error":"worker_tokens_off"}' >"$TMP/state/token-answer"
 MOCK_NOW=760 ai || fail 'the worker_tokens_off-again run failed'
 grep -q "$OFF_LINE" "$TMP/out" || fail 'worker_tokens_off after another answer is not said again'
 rm -f "$TMP/state/token-status" "$TMP/state/token-answer"
@@ -1525,7 +1540,7 @@ printf 403 >"$TMP/state/token-status"; echo '{"error":"worker_tokens_off"}' >"$T
 MOCK_NOW=790 ai || fail 'the worker_tokens_off-after-renewal run failed'
 grep -q "$OFF_LINE" "$TMP/out" || fail 'a renewal did not clear the worker_tokens_off marker'
 rm -f "$TMP/state/token-status" "$TMP/state/token-answer"
-pass 'a renewal refused worker_tokens_off is said once until the answer changes; other refusals every run'
+pass 'a renewal refused 403 or 404 is said once until the answer changes; no answer every run'
 
 # 46. A 403 forbidden token answer (a digest-named build: its worker id is not named from its handle,
 #     W.id) is refused not_agent_installable with the control plane's message, redacted and capped at
@@ -1560,5 +1575,26 @@ MOCK_NOW=2002000 ai || fail 'the no-message run failed'
 jq -e '.code == "not_agent_installable" and .reason == "the control plane issues no worker token for this worker"' "$W" >/dev/null || fail "no message: $(cat "$W")"
 rm -f "$TMP/state/token-status" "$TMP/state/token-answer"
 pass 'a forbidden token is refused not_agent_installable with its message, backed off 300 s'
+
+# 47. A build whose memory file does not match is refused memfile_mismatch before an install: no token
+#     request, no install-host.sh.
+ai_setup false
+snapfiles "$TMP/srv/snapshots/tpl-a-0123456789ab" 4096 1048576
+ai || fail 'the mismatched install run failed'
+[[ ! -e "$TMP/state/token-requests" ]] && ! grep -q '^install-host ' "$MOCK_LOG" || fail 'tried to install a build whose memory file does not match'
+[[ "$(reports)" == refused ]] || fail "a mismatched build's reports: $(reports)"
+jq -e --arg h "$HA" '.event == "refused" and .buildId == $h and .code == "memfile_mismatch"' "$W" >/dev/null || fail "not refused memfile_mismatch: $(cat "$W")"
+[[ ! -e "$TMP/srv/install-failed/$WA" ]] || fail 'a memfile mismatch wrote an install back-off'
+pass 'a memfile mismatch is refused before an install'
+
+# 48. The removal of a build whose agent install left a token file and no env file (a refusal before
+#     install-host.sh's trap) drops the token file too.
+ai_setup false
+(umask 077 && printf 'left.token.x' >"$TF" && printf '0 1000\n' >"$TF.times")
+jq -n --arg h "$HA" --arg w "$WA" '{run: [], stop: [], remove: [{template: "tpl-a", buildId: $h, worker: $w}]}' >"$TMP/state/wanted-answer"
+ai || fail 'the leftover-token removal run failed'
+grep -q "\"agent\":\"removed\",\"worker\":\"$WA\"" "$TMP/out" || fail 'the build was not removed'
+[[ ! -e "$TF" && ! -e "$TF.times" ]] || fail 'the removal left the token file'
+pass 'the removal drops a leftover token file'
 
 echo 'all host-agent.sh tests passed'

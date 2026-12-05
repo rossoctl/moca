@@ -2211,9 +2211,10 @@ this host still holds, the agent gets a new token once half its life is gone (fr
 `.token.times`; a missing or malformed times file means now), and replaces both files. A refusal or
 no answer keeps the old token (the worker runs on with it, and reconnects with whatever the file
 holds), with an error line (`token renewal for <worker> refused: <status> <code>; the old token
-stays`), and is retried next run. A `403 worker_tokens_off` (the deployment turned worker tokens
-off) is said once per worker until the answer changes (`/srv/sbx/renew-refused/<worker>` marks
-it). Each renewal is logged `{"agent":"renewed","worker":"<id>"}`.
+stays`), and is retried next run. A `403` or `404` (the deployment turned worker tokens off, or
+the control plane no longer issues for the build, as a retired build still running) is said once
+per worker until the answer changes (`/srv/sbx/renew-refused/<worker>` holds the answer said); no
+answer, or another status, is said every run. Each renewal is logged `{"agent":"renewed","worker":"<id>"}`.
 
 **An operator's worker is never touched** beyond the start and stop the agent already does (and
 the removal of a retired build, as before): it has
