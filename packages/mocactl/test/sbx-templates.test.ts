@@ -681,8 +681,10 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(errs).not.toContain('no active slot');
   });
 
-  it('--wait: stops with exit 1 on not_installed and start_failed, saying why', async () => {
+  it('--wait: stops with exit 1 on not_installed, start_failed and memfile_mismatch, saying why', async () => {
     const said = {
+      memfile_mismatch:
+        "cannot become active: unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
       not_installed:
         'cannot become active: unavailable: its worker is not installed on its host (an operator installs it)',
       start_failed:
@@ -2416,24 +2418,44 @@ describe('sbx templates owners [--enable] (self-serve §8.2; admins)', () => {
     );
   });
 
-  it('--enable --json reports the writes made before another failure', async () => {
+  it('--enable goes on after a failed write, reports it, and exits 1', async () => {
     const w = world(
       routes({
-        'PUT /v1/quota/oidc%3Aabc': () => ({
+        'PUT /v1/quota/github%3A9': () => ({
           status: 403,
           body: { error: 'forbidden', message: 'admins only' },
         }),
       }),
     );
-    expect(await w.run(['templates', 'owners', '--enable', '--json'])).not.toBe(0);
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(1);
+    expect(w.out()).toContain('github:9: not written (forbidden: admins only)\n');
+    // The owner after it is still written.
+    expect(w.cp.calls.at(-1)).toMatchObject({
+      method: 'PUT',
+      path: `/v1/quota/oidc%3Aabc${ifNone}`,
+    });
+    expect(w.out()).toContain('oidc:abc: the default -> ');
+  });
+
+  it('--enable --json records a failed write and the writes after it', async () => {
+    const w = world(
+      routes({
+        'PUT /v1/quota/github%3A9': () => ({
+          status: 403,
+          body: { error: 'forbidden', message: 'admins only' },
+        }),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable', '--json'])).toBe(1);
     const j = JSON.parse(w.out());
     expect(j.owners).toEqual(OWNERS.owners);
     expect(j.enable.map((e: { owner: string; result: string }) => [e.owner, e.result])).toEqual([
       ['github:7', 'nothing_to_enable'],
       ['github:8', 'has_override'],
-      ['github:9', 'written'],
+      ['github:9', 'failed'],
+      ['oidc:abc', 'written'],
     ]);
-    expect(w.err()).toContain('admins only');
+    expect(j.enable[2]).toEqual({ owner: 'github:9', result: 'failed', error: 'forbidden' });
   });
 
   it("--enable refuses another deployment's login, before any read or write", async () => {

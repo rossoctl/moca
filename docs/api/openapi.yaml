@@ -1209,7 +1209,8 @@ components:
             builds of the personal templates a subject owns (not system-wide ones, 1.46.0) may hold at once, each at its guest RAM
             plus 128 MiB, whoever uses them. A build is charged while anyone holds a live lease on
             it, or its worker runs or is busy on a host. 0: the subject may not create templates
-            or add builds to the ones it owns (`403 templates_not_enabled`). Optional: an override
+            or add builds to the ones it owns (`403 templates_not_enabled`), except that a new
+            build of a system-wide template (1.46.0) is never refused so. Optional: an override
             without it has the default's. With neither set it reads as 0 when worker tokens are on
             (`SH_WORKER_TOKENS=1`), and when they are off no allowance applies and `active` counts
             as before
@@ -3013,7 +3014,8 @@ paths:
         (1.45.0, self-serve templates design §5.1): when the template's owner (the caller for a
         new id) has a memory allowance (`quota.memoryMib`) of 0, the create is refused
         `403 templates_not_enabled`, before any other check, with an audit-log line and no
-        record. A template with no owner (declared or imported) is never refused so. The create
+        record. A template with no owner (declared or imported) is never refused so, and neither
+        is a new build of a system-wide template (1.46.0). The create
         is checked against the deployment's policy (GET /v1/policy) before anything is queued: a
         refusal is `422 policy_refused` with `rule`, the gating rule's id
         (deploy/sbx/template-onboarding/governance/GATING-RULES.md), and a `check` record on the
@@ -3069,7 +3071,8 @@ paths:
         '403':
           description: |
             `not_enrolled`, or `templates_not_enabled` (1.45.0): the template's owner has a memory
-            allowance of 0, so making templates isn't enabled for them
+            allowance of 0, so making templates isn't enabled for them (never for a new build of
+            a system-wide template, 1.46.0)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3225,7 +3228,8 @@ paths:
         (`409 template_exists`; an admin may add a build to any template); otherwise exactly
         POST /v1/templates, the body's `id` ignored, build reuse included. The
         `403 templates_not_enabled` gate (1.45.0) judges the template's owner, so an admin adding
-        a build to another subject's template is refused when that owner's allowance is 0.
+        a build to another subject's template is refused when that owner's allowance is 0. A new
+        build of a system-wide template (1.46.0) is never refused so, whatever its owner's allowance.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       security: [{ sessionToken: [] }]
@@ -3254,7 +3258,8 @@ paths:
         '403':
           description: |
             `not_enrolled`, or `templates_not_enabled` (1.45.0): the template's owner has a memory
-            allowance of 0, so making templates isn't enabled for them
+            allowance of 0, so making templates isn't enabled for them (never for a new build of
+            a system-wide template, 1.46.0)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3759,8 +3764,12 @@ paths:
       description: |
         1.46.0, self-serve templates §8.2, §13. One entry per owner, sorted by subject: their templates that
         have a registered default build (id, `kind` `personal` or `system`, build id, `costMib`),
-        `neededMib` (the sum of `costMib` over the personal ones) and `allowance` (the owner's
+        `neededMib` and `allowance` (the owner's
         memory allowance now, or null where no rule applies). Declared templates are not listed.
+        `neededMib` is what an allowance must cover so that writing it never leaves the owner over
+        it: the `costMib` of the union of each personal template's registered default build and
+        every build of the owner's personal templates charged now (leased, running or busy, a
+        superseded one included), each worker counted once.
         Outside `/v1/templates/`, so no template id is reserved.
       security: [{ sessionToken: [] }]
       responses:
@@ -4721,12 +4730,13 @@ paths:
         why, kept in its `activate` record. The control plane keeps the host's last refusal for
         each build it is asked to run, and a code that says the worker won't start without
         someone acting gives the build, while placed on this host and not attached, readiness
-        `unavailable` with its readinessReason: `not_installed` reads `not_installed`, unless the
-        host installs a missing worker itself; `worker_tokens_off` and (1.47.0) `not_agent_installable` (an
-        agent that installs workers was refused a worker token `403 forbidden`: the reason is the
-        control plane's message) read `not_installed` whatever the host installs; `start_failed` and
-        `no_record` read `start_failed`; `install_failed` and `memfile_mismatch` read themselves;
-        `busy` reads none. A report with no code (an older agent) gives no reason, as before. Any
+        `unavailable` with its readinessReason: `not_installed` reads `not_installed` unless the
+        host installs a missing worker itself; `worker_tokens_off` and (1.47.0)
+        `not_agent_installable` (an agent that installs workers was refused a worker token
+        `403 forbidden`: the reason is the control plane's message) always read `not_installed`,
+        whatever the host installs; `start_failed` and `no_record` read `start_failed`;
+        `install_failed` and `memfile_mismatch` read themselves; `busy` reads none. A report with
+        no code (an older agent) gives no reason, as before. Any
         other report for the build (`attached` first) clears the refusal.
 
         `installed` and `install_failed` (1.44.0, self-serve templates design §4.3) come from an
@@ -4822,7 +4832,8 @@ paths:
         image-digest worker id gets none. The calling host is the one that built it (the build's
         claim, the control plane's own record: listing another host's build in an inventory gets
         nothing). And the host still holds it: its last inventory lists it, or it reported the
-        build `built` after that inventory. A host that has sent no inventory since the control
+        build `built` after that inventory (times are whole seconds: a build reported built in the
+        same second as the last inventory counts as built after it). A host that has sent no inventory since the control
         plane started counts as not holding it, until its next inventory.
 
         A refusal issues nothing. An issue writes an audit line, `worker_token_issued`, with the

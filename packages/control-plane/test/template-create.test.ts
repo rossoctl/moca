@@ -1018,6 +1018,38 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     expect(audited(d)).toEqual([]);
   });
 
+  it('checks system-wide again in the write: a demote after the gate read runs the gate again', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    // The gate's read still sees the template system-wide; an admin's demote lands before the write.
+    const cat = d.templates!;
+    const promoted = (await cat.get(ID))!;
+    await HANDLERS.demoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    const get = cat.get.bind(cat);
+    let staleReads = 1;
+    cat.get = async (id) => (id === ID && staleReads-- > 0 ? structuredClone(promoted) : get(id));
+    const doc = await get(ID);
+    await expect(newBuild(d)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: NOT_ENABLED,
+    });
+    expect(staleReads).toBeLessThan(0); // read again after the stale one
+    expect(await get(ID)).toEqual(doc);
+    expect(audited(d)).toHaveLength(1);
+    // The reverse: the gate read sees it personal (an enabled owner), a promote lands before the
+    // write; the create runs again through the gate and is admitted.
+    await setQuota(d, alice.sub, { memoryMib: 4096 });
+    const personal = (await get(ID))!;
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    staleReads = 1;
+    cat.get = async (id) => (id === ID && staleReads-- > 0 ? structuredClone(personal) : get(id));
+    expect((await newBuild(d)).status).toBe(202);
+    expect((await get(ID))!.builds).toHaveLength(2);
+  });
+
   it('refuses private while promoted (system_wide), and admits it after a demote', async () => {
     const { d, ready } = gated({ memoryMib: 4096 }, true);
     await ready;
@@ -1040,6 +1072,30 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     );
     await HANDLERS.demoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
     expect((await edit()).body).toMatchObject({ visibility: 'private' });
+  });
+
+  it('judges the gate again when a transfer lands between the gate and the write', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await setQuota(d, bob.sub, { memoryMib: 0 });
+    await HANDLERS.transferTemplateOwner!(
+      ctx({ principal: admin, params: { id: ID }, body: { owner: bob.sub } }),
+      d,
+    );
+    // The gate's read still names alice (enabled): the transfer to bob (at 0) lands after it.
+    const cat = d.templates!;
+    const get = cat.get.bind(cat);
+    const stale = { ...(await get(ID))!, owner: alice.sub };
+    let staleReads = 0;
+    cat.get = async (id) => (id === ID && staleReads++ === 0 ? structuredClone(stale) : get(id));
+    const n = (await d.provenance!.chain(`template/${ID}`)).length;
+    await expect(newBuild(d, admin)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: `making templates isn't enabled for ${bob.sub} on this deployment; ask an admin to give them a memory allowance`,
+    });
+    expect(staleReads).toBeGreaterThan(1); // the gate's stale read, then the retry's
+    expect((await d.provenance!.chain(`template/${ID}`)).length).toBe(n);
   });
 
   it('never gates a declared template (no owner): an admin at 0 adds a build to one', async () => {

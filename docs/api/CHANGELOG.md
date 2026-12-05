@@ -66,7 +66,10 @@ promotes a template. Additive:
 - New route `GET /v1/template-owners` (`listTemplateOwners`, the `admin` role only):
   `200 {owners: [{owner, templates: [{id, kind, buildId, costMib}], neededMib, allowance}]}`, one
   entry per owner sorted by subject, listing their templates that have a registered default build
-  (`kind` `personal` or `system`). `neededMib` is the sum of `costMib` over the personal ones, and
+  (`kind` `personal` or `system`). `neededMib` is the `costMib` of the union of each personal
+  template's registered default build and every build of the owner's personal templates charged
+  now (a superseded one still leased included), each worker once, so an allowance written at it
+  is never already exceeded; and
   `allowance` is the owner's memory allowance now (`{limitMib, source}`), or `null` where no
   allowance rule applies. Declared templates are not listed. It sits outside `/v1/templates/`, so
   no template id is reserved.
@@ -183,8 +186,8 @@ Additive:
   cannot be read, or on any other readiness, answers as before.
 - `POST /v1/sandboxes` and `POST /v1/sessions` (a session's sandbox template) refuse such a build
   at once with the same `409 template_unavailable` and reasons, and take no lease. Before, they
-  took one and answered `409 template_not_active` with Retry-After, so a client waited for a
-  worker that would not start.
+  took one (an activating build) and answered `409 template_not_active` with Retry-After, so a
+  client waited for a worker that would not start.
 
 ## 1.42.0
 
