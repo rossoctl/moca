@@ -564,6 +564,7 @@ describe('activation (§6.2-§6.3)', () => {
       starting: [],
       stop: [{ template: 't1', buildId: hash('1'), worker: 'sbx_t1' }],
       remove: [],
+      preempt: [],
       egressSids: [],
     });
   });
@@ -1152,14 +1153,15 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     expect((await d.provenance!.chain('template/t1')).length).toBe(before);
   });
 
-  it('lists the six events when refusing an unknown one', async () => {
+  it('lists the seven events when refusing an unknown one', async () => {
     const d = await leased();
     const e = await report(d, 'started').catch(
       (x: unknown) => x as { code: string; message: string },
     );
     expect(e).toMatchObject({
       code: 'invalid_request',
-      message: 'event must be attached, refused, installed, install_failed, detached or removed',
+      message:
+        'event must be attached, refused, installed, install_failed, detached, removed or preempt_refused',
     });
   });
 
@@ -2515,6 +2517,7 @@ describe('retire (§5.1)', () => {
       starting: [],
       stop: [entry],
       remove: [entry],
+      preempt: [],
       egressSids: [],
     });
     // A host that does not hold it is told nothing about it.
@@ -2523,6 +2526,7 @@ describe('retire (§5.1)', () => {
       starting: [],
       stop: [],
       remove: [],
+      preempt: [],
       egressSids: [],
     });
     // The stop is reported as for any worker; a start of a retired build is not taken.
@@ -2645,6 +2649,7 @@ describe('retire (§5.1)', () => {
       starting: [],
       stop: [entry],
       remove: [],
+      preempt: [],
       egressSids: [expect.stringMatching(/^sbx-/)],
     });
     now += (EGRESS_GRACE_S + 1) * 1000;
@@ -2654,6 +2659,7 @@ describe('retire (§5.1)', () => {
       starting: [],
       stop: [entry],
       remove: [entry],
+      preempt: [],
       egressSids: [],
     });
   });
@@ -2745,6 +2751,7 @@ describe('retire (§5.1)', () => {
       starting: [],
       stop: [],
       remove: [],
+      preempt: [],
       egressSids: [],
     });
   });
@@ -2765,6 +2772,7 @@ describe('retire (§5.1)', () => {
       starting: [],
       stop: [],
       remove: [],
+      preempt: [],
       egressSids: [],
     });
     const read = async (build: string) =>
@@ -2785,6 +2793,7 @@ describe('retire (§5.1)', () => {
       starting: [],
       stop: [two, one],
       remove: [two, one],
+      preempt: [],
       egressSids: [],
     });
     expect(await read(hash('1'))).toMatchObject({
@@ -3266,6 +3275,7 @@ describe('reject after the fact (§5.2)', () => {
       starting: [],
       stop: [entry],
       remove: [],
+      preempt: [],
       egressSids: [],
     });
     expect(
@@ -5746,6 +5756,135 @@ describe('system-wide first (self-serve templates §7)', () => {
     now += 700_000;
     await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1, [hash('2')]);
     expect(await buildOf(d, 't1')).toMatchObject({ readinessReason: 'preempted' });
+  });
+
+  it('asks the host to stop an idle personal worker: preempt lists it, run still has it, and the system-wide build is not in run yet', async () => {
+    const d = await full();
+    await activate(d, 't2');
+    const w = await wanted(d);
+    expect(w.run).toEqual([{ template: 't1', buildId: hash('1'), worker: 'sbx_t1' }]);
+    expect(w.preempt).toEqual([
+      { template: 't1', buildId: hash('1'), worker: 'sbx_t1', for: hash('2') },
+    ]);
+    expect(w.stop).toEqual([]);
+    expect(d.hosts!.askedFor('sbx_t1')).toBe(hash('2'));
+    // Nothing to ask on a host that holds no waiting build.
+    await inventory(d, 'host-2', { [hash('1')]: 't1' }, 1);
+    expect((await wanted(d, 'host-2')).preempt).toEqual([]);
+  });
+
+  it('after detached (preempted): the personal build leaves run, the system-wide build enters run in the next answer, and a deactivate record names event preempted and for', async () => {
+    const d = await full();
+    await activate(d, 't2');
+    await wanted(d);
+    const r = await report(d, { buildId: hash('1'), event: 'detached', reason: 'preempted' });
+    expect(r.body).toEqual({ recorded: 'detached' });
+    attachedNow = [];
+    const rec = (await d.provenance!.chain('template/t1')).at(-1)!;
+    expect(rec).toMatchObject({ kind: 'deactivate', subject: 'host:host-1' });
+    expect(rec.body).toEqual({ buildId: hash('1'), event: 'preempted', for: hash('2') });
+    expect(d.hosts!.preemptInputs(nowS()).preemptedAt.get('sbx_t1')).toBe(nowS());
+    const w = await wanted(d);
+    expect(w.run).toEqual([{ template: 't2', buildId: hash('2'), worker: 'sbx_t2' }]);
+    expect(w.preempt).toEqual([]);
+    // t1 is not stopped (it is), nor restarted; its lease stays and it reads preempted.
+    expect(w.stop).toEqual([]);
+    expect(await leasesOf(d, 't1')).toHaveLength(1);
+    expect(await buildOf(d, 't1')).toMatchObject({ readinessReason: 'preempted' });
+    // After a control-plane restart (no pending ask), the record has no `for`.
+    const d2 = await full();
+    await activate(d2, 't2');
+    await report(d2, { buildId: hash('1'), event: 'detached', reason: 'preempted' });
+    expect((await d2.provenance!.chain('template/t1')).at(-1)!.body).toEqual({
+      buildId: hash('1'),
+      event: 'preempted',
+    });
+  });
+
+  it("after preempt_refused: nothing moves, and the worker isn't asked for 60 s; another candidate is", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await registered(d, 't3', hash('3'), 'sbx_t3');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' }, 2, [
+      hash('1'),
+      hash('3'),
+    ]);
+    await promote(d, 't2');
+    await activate(d, 't1');
+    await activate(d, 't3');
+    await report(d, { buildId: hash('1'), event: 'attached' });
+    now += 1000;
+    await report(d, { buildId: hash('3'), event: 'attached' });
+    attachedNow = ['sbx_t1', 'sbx_t3'];
+    await activate(d, 't2');
+    const asked = async () => ((await wanted(d)).preempt as Body[]).map((a) => a.worker);
+    // The most recently started first.
+    expect(await asked()).toEqual(['sbx_t3']);
+    const chain = async () =>
+      (await d.provenance!.chain('template/t3')).length +
+      (await d.provenance!.chain('template/t2')).length;
+    const before = await chain();
+    const r = await report(d, { buildId: hash('3'), event: 'preempt_refused', code: 'busy' });
+    expect(r.body).toEqual({ recorded: null });
+    expect(await chain()).toBe(before);
+    // Nothing moves: both still run, t2 still waits.
+    const w = await wanted(d);
+    expect(w.run.map((e: Body) => e.template).sort()).toEqual(['t1', 't3']);
+    expect(await buildOf(d, 't2')).toMatchObject({ readiness: 'activating', queued: true });
+    expect(await buildOf(d, 't3')).toMatchObject({ readiness: 'active' });
+    // Another candidate is asked meanwhile; t3 again after 60 s.
+    expect(await asked()).toEqual(['sbx_t1']);
+    now += 59_000;
+    expect(await asked()).toEqual(['sbx_t1']);
+    now += 1_000;
+    expect(await asked()).toEqual(['sbx_t3']);
+    // A preempt_refused is for a registered build this host holds.
+    expect(
+      await report(d, { buildId: hash('9'), event: 'preempt_refused', code: 'busy' }).catch(
+        (e: { code: string }) => e.code,
+      ),
+    ).toBe('not_found');
+  });
+
+  it('an answer an older agent ignores changes nothing else', async () => {
+    const d = await full();
+    await activate(d, 't2');
+    const chains = async () =>
+      (await d.provenance!.chain('template/t1')).length +
+      (await d.provenance!.chain('template/t2')).length;
+    const before = await chains();
+    const first = await wanted(d);
+    expect(first.preempt).toHaveLength(1);
+    for (let i = 0; i < 3; i++) {
+      now += 15_000;
+      // The older agent sends its inventory as before, and no preemption report.
+      await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1, [hash('1')]);
+      const w = await wanted(d);
+      expect(w.run).toEqual(first.run);
+      expect(w.stop).toEqual([]);
+      expect(w.preempt).toEqual(first.preempt);
+    }
+    expect(await chains()).toBe(before);
+    expect(await buildOf(d, 't2')).toMatchObject({ readiness: 'activating', queued: true });
+    expect(await buildOf(d, 't1')).toMatchObject({ readiness: 'active' });
+    expect(d.hosts!.preemptInputs(nowS()).busyUntil.size).toBe(0);
+  });
+
+  it("a plain detached forgets the worker's start and pending ask", async () => {
+    const d = await full();
+    await activate(d, 't2');
+    await wanted(d);
+    expect(d.hosts!.askedFor('sbx_t1')).toBe(hash('2'));
+    await report(d, { buildId: hash('1'), event: 'detached' });
+    expect(d.hosts!.askedFor('sbx_t1')).toBeUndefined();
+    expect(d.hosts!.preemptInputs(nowS()).startedAt.has('sbx_t1')).toBe(false);
+    expect(d.hosts!.preemptInputs(nowS()).preemptedAt.has('sbx_t1')).toBe(false);
+    expect((await d.provenance!.chain('template/t1')).at(-1)!.body).toEqual({
+      buildId: hash('1'),
+      event: 'detached',
+    });
   });
 
   it('a preempted build is placed again on another holder with room', async () => {
