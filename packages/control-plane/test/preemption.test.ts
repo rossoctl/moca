@@ -274,6 +274,19 @@ describe('planPreemption', () => {
     expect([q.waiting.size, q.preempt.size]).toEqual([0, 0]);
   });
 
+  it('counts as room a personal build placed after the waiting build, not running yet', () => {
+    const p1 = doc('p1', 4096, 1); // running, 4224
+    const s = sys('s', 8000 - workerOverheadMib, 2); // 8000
+    const p2 = doc('p2', 4096, 3); // leased, not running: place() puts it in the 5000 left
+    const docs = [p1, s, p2];
+    const p = plan(docs, [host('h1', docs, [p1], 5000, { activeLimit: 2 })]);
+    expect(p.placed.get(hash('p2'))).toBe('h1');
+    expect(p.unplaced.get(hash('s'))).toBe('memory');
+    // At s's turn the room was 5000 and a slot; stopping p1 gives 9224.
+    expect([...p.waiting]).toEqual([hash('s')]);
+    expect(asked(p)).toEqual([['w_p1', hash('s')]]);
+  });
+
   it("two waiting builds don't share a candidate", () => {
     const p1 = doc('p1', 4096, 1);
     const p2 = doc('p2', 4096, 2);

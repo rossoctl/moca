@@ -135,6 +135,19 @@ export function planPreemption(
       graced += e ? costMib(e.build) : 0;
     }
     if (memMib !== null) memMib += graced;
+    // A personal build placed here but not running was placed after every system-wide build (the
+    // wanted order): at a waiting build's turn its slot and its cost (in `used` and, as pending,
+    // in both memory bounds) were still free, and it loses its place to a system-wide one (§7.1).
+    let later = 0;
+    let laterMib = 0;
+    const runs = runningBuilds.get(h.id) ?? new Set<string>();
+    for (const [id, at] of p.placed) {
+      const e = docOf.get(id);
+      if (at !== h.id || runs.has(id) || !e || !isPersonal(e.doc)) continue;
+      later += 1;
+      laterMib += costMib(e.build);
+    }
+    if (memMib !== null) memMib += laterMib;
     const cands: Candidate[] = [];
     for (const id of runningBuilds.get(h.id) ?? []) {
       const e = docOf.get(id);
@@ -152,7 +165,7 @@ export function planPreemption(
       });
     }
     cands.sort((a, b) => b.started - a.started || (a.worker < b.worker ? -1 : 1));
-    rooms.set(h.id, { h, slots: h.activeLimit - (p.used.get(h.id) ?? 0), memMib, cands });
+    rooms.set(h.id, { h, slots: h.activeLimit - (p.used.get(h.id) ?? 0) + later, memMib, cands });
   }
   const taken = new Set<string>();
   for (const { build } of wanted) {
@@ -227,7 +240,10 @@ function fewest(
   return null;
 }
 
-/** Past the subset cap: most recently started first, until the build fits. */
+/**
+ * Past the subset cap: most recently started first, until the build fits. This may ask for more
+ * workers than the true minimum (decision 2 allows it).
+ */
 function greedy(cands: Candidate[], fits: (k: number, freed: number) => boolean): Candidate[] {
   let freed = 0;
   for (let k = 1; k <= cands.length; k++) {
