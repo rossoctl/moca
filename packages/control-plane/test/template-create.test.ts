@@ -979,6 +979,30 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     });
   });
 
+  it('judges the gate again when a transfer lands between the gate and the write', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await setQuota(d, bob.sub, { memoryMib: 0 });
+    await HANDLERS.transferTemplateOwner!(
+      ctx({ principal: admin, params: { id: ID }, body: { owner: bob.sub } }),
+      d,
+    );
+    // The gate's read still names alice (enabled): the transfer to bob (at 0) lands after it.
+    const cat = d.templates!;
+    const get = cat.get.bind(cat);
+    const stale = { ...(await get(ID))!, owner: alice.sub };
+    let staleReads = 0;
+    cat.get = async (id) => (id === ID && staleReads++ === 0 ? structuredClone(stale) : get(id));
+    const n = (await d.provenance!.chain(`template/${ID}`)).length;
+    await expect(newBuild(d, admin)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: `making templates isn't enabled for ${bob.sub} on this deployment; ask an admin to give them a memory allowance`,
+    });
+    expect(staleReads).toBeGreaterThan(1); // the gate's stale read, then the retry's
+    expect((await d.provenance!.chain(`template/${ID}`)).length).toBe(n);
+  });
+
   it('never gates a declared template (no owner): an admin at 0 adds a build to one', async () => {
     const py = { id: 'py', worker: 'sbx_py', description: 'py', tools: [] };
     const { d, ready } = gated({ memoryMib: 0 }, true, {}, [py]);

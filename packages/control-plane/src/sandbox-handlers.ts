@@ -1203,9 +1203,13 @@ async function admitBuild(
   // template with no owner (declared or imported) is never gated for an admin. A caller who is
   // neither the owner nor an admin is judged himself, so the gate is never an existence oracle for
   // a private template: the checks below answer for one he may not see.
-  const current = existing ? await cat.get(id) : null;
-  const owner = current && (current.owner === p.sub || isAdmin(p)) ? current.owner : p.sub;
-  if (owner !== null && memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib === 0) {
+  // The gate's owner is judged again inside the write: a transfer that lands in between makes the
+  // write throw OWNER_MOVED, and the create comes back through the gate under the new owner.
+  const judgedOwner = (cur: TemplateDoc | null | undefined): string | null =>
+    cur && (cur.owner === p.sub || isAdmin(p)) ? cur.owner : p.sub;
+  const gate = async (owner: string | null): Promise<void> => {
+    if (owner === null || memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib !== 0)
+      return;
     // No stream is written for a refused create: one audit line, as a policy refusal on a new id.
     if (TEMPLATE_ID_RE.test(id))
       await auditBestEffort(deps, 'template_create_refused', id, {
@@ -1221,7 +1225,10 @@ async function admitBuild(
         ? "making templates isn't enabled for you on this deployment; ask an admin"
         : `making templates isn't enabled for ${owner} on this deployment; ask an admin to give them a memory allowance`,
     );
-  }
+  };
+  const current = existing ? await cat.get(id) : null;
+  let gateOwner = judgedOwner(current);
+  await gate(gateOwner);
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
@@ -1340,6 +1347,8 @@ async function admitBuild(
           }
           // The owner charged is the one read before the lock; a transfer meanwhile runs it again.
           if ((cur?.owner ?? p.sub) !== charged) throw OWNER_MOVED;
+          // The gate judged the owner read before the write; a transfer since judges it again.
+          if (judgedOwner(cur) !== gateOwner) throw OWNER_MOVED;
           // A self-attested build on a template others can see would reach them on its owner's own
           // gate (self-attestation): refused; the template must be private, or an admin trusts the
           // record.
@@ -1482,6 +1491,8 @@ async function admitBuild(
       if (err !== OWNER_MOVED) throw err;
       if (attempt >= 3)
         throw new CpError('internal_error', "the template's owner kept changing; retry the create");
+      gateOwner = judgedOwner(existing ? await cat.get(id) : null);
+      await gate(gateOwner);
     }
   }
   if (reused) {
