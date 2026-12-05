@@ -100,6 +100,14 @@ that **widens** the policy is refused `403 forbidden` unless the admin is named 
 - **Quotas.** The default is 100 `templates`, 10 `buildsQueued`, 8 `active` and 200 `owned` per
   user. Set one user's with `mocactl sbx templates quota TARGET …`
   ([the Template API's quotas](../../sandbox/reference/templates-api.md#quotas)).
+- **Enabling a user.** A user makes templates of their own only with a memory allowance
+  (`memoryMib`), which bounds what their templates' active builds hold, whoever uses them. Give
+  one user an allowance with `mocactl sbx templates quota SUBJECT --memory-mib N`, or everyone a
+  default with `mocactl sbx templates quota default --memory-mib N`; 0 turns their creation off
+  (`403 templates_not_enabled`). Once auto-install is on, a user with no allowance set, their own
+  or the default, has none: set a default before you turn it on if users already make templates.
+  With it off and none set, nothing changes. Declared templates cost no allowance
+  ([Enabling a user](../../reference/users-and-roles.md#enabling-a-user-to-make-templates)).
 - **Trusted gate records.** A template built on `general-self` or `benchmark-self` with its owner's
   own gate record is self-attested: private, and `deployment` visibility is refused
   `409 self_attested`. To let it be shared, add the record's sha256 (`sha256:<64 hex>` of its exact
