@@ -27,6 +27,7 @@ import {
 } from './sandbox-config.js';
 import {
   hostManaged,
+  INSTALL_RETRY_S,
   lastLeaseEnd,
   liveLeases,
   place,
@@ -38,6 +39,7 @@ import {
   type HostView,
   type Placement,
   type StartQueue,
+  type WorkerFailure,
 } from './activation.js';
 import { activationLock } from './activation-lock.js';
 import { busyWorkers, freshHosts, heldFresh, hostViewsOf, liveSnapshots } from './host-handlers.js';
@@ -1859,12 +1861,10 @@ async function takeLeaseLocked(
   }
   // Every holder reports this build's memory file wrong: no wait clears it, a rebuild does.
   if (!displaces && why === 'memfile_mismatch') {
-    throw new CpError(
-      'template_unavailable',
-      "every host holding this build reports its memory file is not the guest's size",
-      undefined,
-      { readiness: 'unavailable', reason: 'memfile_mismatch' },
-    );
+    throw new CpError('template_unavailable', MEMFILE_MISMATCH_MESSAGE, undefined, {
+      readiness: 'unavailable',
+      reason: 'memfile_mismatch',
+    });
   }
   if (why === 'no_slot' || why === 'memory' || displaces) {
     // Retry-After: the soonest a slot (or the memory) on one of this build's holders can free, that
@@ -2304,6 +2304,85 @@ async function rejectTemplateBuild(ctx: RequestCtx, deps: CpDeps) {
 
 /** How long a client waits before retrying a create on a template still activating (§6.4). */
 const FIRST_USE_RETRY_S = 30;
+
+/** The refusal of a build every holder reports a wrong memory file for: a rebuild clears it. */
+const MEMFILE_MISMATCH_MESSAGE =
+  "every host holding this build reports its memory file is not the guest's size";
+
+/**
+ * Why an `unavailable` build's worker won't start without someone acting: its placing host's
+ * failure (Placement.failed), or every holder reporting a wrong memory file (unplaced
+ * memfile_mismatch, as {reason: 'memfile_mismatch', host: '', detail: '', at: nowS}); else null.
+ */
+function goneOf(
+  build: TemplateBuild,
+  readiness: string,
+  p: Placement | null,
+  nowS: number,
+): WorkerFailure | null {
+  if (readiness !== 'unavailable' || !p) return null;
+  const failed = p.failed.get(build.buildId);
+  if (failed) return failed;
+  if (p.unplaced.get(build.buildId) === 'memfile_mismatch')
+    return { reason: 'memfile_mismatch', host: '', detail: '', at: nowS };
+  return null;
+}
+
+/**
+ * 409 template_unavailable for a build whose worker won't start without someone acting
+ * (self-serve templates §7.4): `readiness: unavailable` and the reason; for `install_failed`,
+ * Retry-After to the agent's next attempt (INSTALL_RETRY_S after the failed one, at least 1 s).
+ * The host's `detail` is passed through as it sent it (its agent redacts it).
+ */
+function workerGone(id: string, buildId: string, f: WorkerFailure, nowS: number): CpError {
+  const retryAfter =
+    f.reason === 'install_failed' ? Math.max(1, f.at + INSTALL_RETRY_S - nowS) : undefined;
+  const head = `template '${id}' build ${buildId}`;
+  const message =
+    f.reason === 'not_installed'
+      ? `${head} cannot start: its worker is not installed on host ${f.host}; an operator installs it`
+      : f.reason === 'start_failed'
+        ? `${head} cannot start: its worker failed to start on host ${f.host} (${f.detail}); an operator must look at the host`
+        : f.reason === 'install_failed'
+          ? `${head} cannot start yet: installing its worker on host ${f.host} failed (${f.detail}); the host tries again in ${retryAfter} s`
+          : MEMFILE_MISMATCH_MESSAGE;
+  return new CpError(
+    'template_unavailable',
+    message,
+    undefined,
+    { readiness: 'unavailable', reason: f.reason },
+    retryAfter,
+  );
+}
+
+/**
+ * The token mint's refusal of a sandbox whose worker won't come back (self-serve templates §7.4):
+ * throws workerGone for a sandbox whose build is placed, its worker not attached, and failed (or
+ * unplaced for a wrong memory file); else returns, and the mint goes on as today. Cheapest first,
+ * it returns on the first of these that does not hold: the deployment has template hosts
+ * (configured, or reported); the record names its build; that build is registered and a host's
+ * (not imported); the relay's presence can be read and does not list the worker (unreadable: no
+ * refusal on what cannot be read); its readiness has a failure (goneOf). Writes nothing.
+ */
+async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number): Promise<void> {
+  if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return;
+  if (!rec.buildId) return;
+  const doc = await catalog(deps).get(rec.template);
+  const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
+  if (!doc || !build || build.status !== 'registered' || !hostManaged(build)) return;
+  if (!deps.presence) return;
+  let listed: { sandboxId: string }[];
+  try {
+    listed = await deps.presence.list();
+  } catch {
+    return;
+  }
+  if (listed.some((r) => r.sandboxId === rec.worker)) return;
+  const facts = await readinessFacts(deps);
+  const readiness = readinessOf(build, facts.nowS, facts.placement, facts.attached);
+  const gone = goneOf(build, readiness, facts.placement, facts.nowS);
+  if (gone) throw workerGone(doc.id, build.buildId, gone, nowS);
+}
 
 /**
  * Activation on first use (§6.4): on a deployment with host agents, a sandbox is created only on
@@ -3438,6 +3517,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const now = seconds(deps);
     const activity = parseActivity(asRecord(ctx.body).activity);
     requireLive(read, now);
+    // A worker that won't come back without someone acting: refused before any write (§7.4).
+    await refuseWorkerGone(deps, read, now);
     let rec = await underPolicy(deps, ctx.principal!.sub, read, now);
     if (activity) rec = await extend(deps, rec, now);
     const { token, exp } = mintSandboxToken(deps.signer, {

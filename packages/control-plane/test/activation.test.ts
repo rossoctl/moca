@@ -1536,6 +1536,241 @@ describe('activation on first use (§6.4)', () => {
   });
 });
 
+describe("the token mint on a worker that won't come back (§7.4)", () => {
+  const mint = (d: TestDeps, id: string, body: Record<string, unknown> = {}) =>
+    HANDLERS.mintSandboxToken!(ctx({ principal: alice, params: { id }, body }), d);
+  const refusal = async (f: () => Promise<unknown>) => {
+    try {
+      await f();
+    } catch (e) {
+      const x = e as {
+        code: string;
+        message: string;
+        extra?: Record<string, string>;
+        retryAfterS?: number;
+      };
+      return {
+        code: x.code,
+        message: x.message,
+        readiness: x.extra?.readiness,
+        reason: x.extra?.reason,
+        retryAfterS: x.retryAfterS,
+      };
+    }
+    return { code: 'none' };
+  };
+  const refuse = (d: TestDeps, code: string, reason = 'worker not installed') =>
+    HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'refused', reason, code }),
+      d,
+    );
+  const nowS = () => Math.floor(now / 1000);
+  const leasesOf = async (d: TestDeps) => (await d.templates!.get('t1'))!.builds[0]!.leases ?? [];
+  /**
+   * t1 leased and in host-1's run; a sandbox on it created while its worker was attached; then the
+   * worker stopped (no presence), a minute later.
+   */
+  const stopped = async (d0?: TestDeps) => {
+    const d = d0 ?? (await setup());
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1');
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    attachedNow = [];
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    now += 60_000;
+    return { d, id };
+  };
+  const writeOf = (e: unknown) => {
+    const res = { status: 0, headers: {} as Record<string, string>, body: '' };
+    writeError(
+      {
+        headersSent: false,
+        writeHead: (st: number, h: Record<string, string>) => (
+          (res.status = st),
+          (res.headers = h)
+        ),
+        end: (b: string) => (res.body = b),
+      },
+      e,
+    );
+    return { ...res, json: JSON.parse(res.body) as Body };
+  };
+
+  it('refuses not_installed with 409 template_unavailable, no lease taken, nothing written', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'not_installed');
+    const rec = await d.sandboxes!.get(id, nowS());
+    const leases = await leasesOf(d);
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    expect(await refusal(() => mint(d, id))).toEqual({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start: its worker is not installed on host host-1; an operator installs it`,
+      readiness: 'unavailable',
+      reason: 'not_installed',
+      retryAfterS: undefined,
+    });
+    const e = await mint(d, id).catch((x) => x);
+    const w = writeOf(e);
+    expect(w.status).toBe(409);
+    expect(w.headers['Retry-After']).toBeUndefined();
+    expect(w.json).toMatchObject({
+      error: 'template_unavailable',
+      readiness: 'unavailable',
+      reason: 'not_installed',
+    });
+    // No lease taken or renewed, the record (its deadline, its mode) as it was, no record appended.
+    expect(await leasesOf(d)).toEqual(leases);
+    expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+  });
+
+  it('refuses start_failed and memfile_mismatch the same way', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'start_failed', 'systemctl start sbx-worker@sbx_t1.service failed');
+    expect(await refusal(() => mint(d, id))).toEqual({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start: its worker failed to start on host host-1 (systemctl start sbx-worker@sbx_t1.service failed); an operator must look at the host`,
+      readiness: 'unavailable',
+      reason: 'start_failed',
+      retryAfterS: undefined,
+    });
+    const mismatch = {
+      code: 'template_unavailable',
+      message: "every host holding this build reports its memory file is not the guest's size",
+      readiness: 'unavailable',
+      reason: 'memfile_mismatch',
+      retryAfterS: undefined,
+    };
+    // The host refuses its start for a wrong memory file...
+    await refuse(d, 'memfile_mismatch', 'memfile size is not guest_ram_mb');
+    expect(await refusal(() => mint(d, id))).toEqual(mismatch);
+    // ...or every holder's inventory lists it (the build is not placed at all).
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'detached' }),
+      d,
+    );
+    expect(await refusal(() => mint(d, id))).toEqual({ code: 'none' });
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [], { memfileMismatch: [hash('1')] });
+    expect(await refusal(() => mint(d, id))).toEqual(mismatch);
+  });
+
+  it('refuses install_failed with Retry-After to the next attempt', async () => {
+    const { d, id } = await stopped();
+    // The install_failed event arrives in step 4; its refusal is kept as any other.
+    d.hosts!.get('host-1')!.refused![hash('1')] = {
+      reason: 'x',
+      code: 'install_failed',
+      at: nowS() - 100,
+    };
+    expect(await refusal(() => mint(d, id))).toEqual({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start yet: installing its worker on host host-1 failed (x); the host tries again in 200 s`,
+      readiness: 'unavailable',
+      reason: 'install_failed',
+      retryAfterS: 200,
+    });
+    const w = writeOf(await mint(d, id).catch((x) => x));
+    expect(w.status).toBe(409);
+    expect(w.headers['Retry-After']).toBe('200');
+    // Past its retry time (the agent is late): at least 1 s.
+    d.hosts!.get('host-1')!.refused![hash('1')]!.at = nowS() - 400;
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(1);
+  });
+
+  it('mints as today for a worker expected back: activating, not_held, inactive', async () => {
+    const { d, id } = await stopped();
+    // Activating, no refusal: a token.
+    expect((await mint(d, id)).status).toBe(200);
+    // An older agent's refusal (no code), and a busy one: still activating.
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'refused', reason: 'not installed' }),
+      d,
+    );
+    expect((await mint(d, id)).status).toBe(200);
+    await refuse(d, 'busy', 'start limit reached');
+    expect((await mint(d, id)).status).toBe(200);
+    // not_held is never refused, whatever the host last said.
+    await refuse(d, 'not_installed');
+    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+    await inventory(d, 'host-1', {}, 2);
+    expect((await mint(d, id)).status).toBe(200);
+    // Inactive (no lease left): a token.
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    expect(await readiness(d, 't1')).toBe('inactive');
+    expect((await mint(d, id)).status).toBe(200);
+  });
+
+  it('mints as today when the worker is attached, without reading the catalog', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'not_installed');
+    attachedNow = ['sbx_t1'];
+    const cat = d.templates!;
+    const list = cat.list.bind(cat);
+    let lists = 0;
+    cat.list = async () => {
+      lists += 1;
+      return list();
+    };
+    const r = await mint(d, id);
+    expect(r.status).toBe(200);
+    expect((r.body as Body).token).toEqual(expect.any(String));
+    // Readiness (which lists the catalog) is never read for an attached worker.
+    expect(lists).toBe(0);
+  });
+
+  it('mints as today when presence cannot be read', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'not_installed');
+    attachedNow = null;
+    expect((await mint(d, id)).status).toBe(200);
+    attachedNow = [];
+    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+  });
+
+  it('mints as today for a record with no buildId and for an imported build', async () => {
+    const d0 = await setup(8, [{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
+    const { d, id } = await stopped(d0);
+    await refuse(d, 'not_installed');
+    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+    // A record from before tracing (no buildId) on the same worker: a token, as today.
+    const rec = (await d.sandboxes!.get(id, nowS()))!;
+    const { buildId: _b, ...untraced } = rec;
+    const old = { ...untraced, id: 'sbx_untraced', wsk: 'sbx_untraced' };
+    expect(
+      await d.sandboxes!.create(old, { perSubject: 10, total: 100, retentionS: 3600 }, nowS()),
+    ).toBe('ok');
+    expect((await mint(d, 'sbx_untraced')).status).toBe(200);
+    // An imported build's sandbox, its worker gone: the relay's to answer, as today.
+    attachedNow = ['sbx_py'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 'py' } }), d);
+    expect(c.status).toBe(201);
+    expect((c.body as Body).buildId).toMatch(/^imported:/);
+    attachedNow = [];
+    expect((await mint(d, (c.body as Body).id as string)).status).toBe(200);
+  });
+
+  it('refuses an activity: false mint too', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'not_installed');
+    const rec = await d.sandboxes!.get(id, nowS());
+    expect(await refusal(() => mint(d, id, { activity: false }))).toMatchObject({
+      code: 'template_unavailable',
+      reason: 'not_installed',
+    });
+    expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
+  });
+});
+
 describe('every link of a sandbox is a record digest (§7.1)', () => {
   it('sandbox -> its lease (the activate record) -> the build record; its end too', async () => {
     const d = await setup();
