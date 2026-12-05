@@ -979,6 +979,58 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     });
   });
 
+  it('a new build of a promoted template is admitted for an owner at 0', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    const promoted = await HANDLERS.promoteTemplate!(
+      ctx({ principal: admin, params: { id: ID } }),
+      d,
+    );
+    expect(promoted.body).toMatchObject({ systemWide: true });
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    // Every owner action still works: an edit, and a new build, ungated.
+    const edit = await HANDLERS.updateTemplate!(
+      ctx({ principal: alice, params: { id: ID }, body: { description: 'shared' } }),
+      d,
+    );
+    expect(edit.status).toBe(200);
+    expect((await newBuild(d)).status).toBe(202);
+    expect(audited(d)).toEqual([]);
+    // The new build is system-wide with the rest: the flag is the template's.
+    const doc = (await d.templates!.get(ID))!;
+    expect(doc.systemWide).toBe(true);
+    expect(doc.builds).toHaveLength(2);
+    // Another template of hers is still gated.
+    await expect(create(d, body({ id: 'hers-too' }))).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+    });
+  });
+
+  it('refuses private while promoted (system_wide), and admits it after a demote', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    const edit = (principal = alice) =>
+      HANDLERS.updateTemplate!(
+        ctx({ principal, params: { id: ID }, body: { visibility: 'private' } }),
+        d,
+      );
+    // The owner and an admin alike.
+    for (const principal of [alice, admin])
+      await expect(edit(principal)).rejects.toMatchObject({
+        code: 'system_wide',
+        message: 'demote it first',
+      });
+    expect((await d.templates!.get(ID))!.visibility).toBe('deployment');
+    expect((await d.provenance!.chain(`template/${ID}`)).some((x) => x.kind === 'visibility')).toBe(
+      false,
+    );
+    await HANDLERS.demoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    expect((await edit()).body).toMatchObject({ visibility: 'private' });
+  });
+
   it('never gates a declared template (no owner): an admin at 0 adds a build to one', async () => {
     const py = { id: 'py', worker: 'sbx_py', description: 'py', tools: [] };
     const { d, ready } = gated({ memoryMib: 0 }, true, {}, [py]);

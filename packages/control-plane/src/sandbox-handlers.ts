@@ -1212,9 +1212,15 @@ async function admitBuild(
   // template with no owner (declared or imported) is never gated for an admin. A caller who is
   // neither the owner nor an admin is judged himself, so the gate is never an existence oracle for
   // a private template: the checks below answer for one he may not see.
+  // A new build of a system-wide template is charged to nobody, so it is not gated (§5.1, §6.2).
+  // A system-wide template is deployment-visible, so skipping is no existence oracle either.
   const current = existing ? await cat.get(id) : null;
   const owner = current && (current.owner === p.sub || isAdmin(p)) ? current.owner : p.sub;
-  if (owner !== null && memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib === 0) {
+  if (
+    current?.systemWide !== true &&
+    owner !== null &&
+    memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib === 0
+  ) {
     // No stream is written for a refused create: one audit line, as a policy refusal on a new id.
     if (TEMPLATE_ID_RE.test(id))
       await auditBestEffort(deps, 'template_create_refused', id, {
@@ -2808,6 +2814,9 @@ async function updateTemplate(ctx: RequestCtx, deps: CpDeps) {
   const records: Record<string, string> = {};
   const after = await cat.update(d0.id, async (c) => {
     const cur = own(c);
+    // A system-wide template stays deployment-visible until an admin demotes it (§6.1).
+    if (visibility === 'private' && cur.systemWide === true)
+      throw new CpError('system_wide', 'demote it first');
     // Self-attestation (subject-trust spec §6): a template with a self-attested build, registered
     // or on its way there, stays private until an admin trusts the record; refused as at create.
     if (
