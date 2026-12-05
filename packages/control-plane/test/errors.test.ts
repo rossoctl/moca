@@ -53,6 +53,8 @@ const EXPECTED: Record<CpErrorCode, number> = {
   policy_changed: 409,
   mode_not_allowed: 403,
   self_attested: 409,
+  not_shareable: 409,
+  system_wide: 409,
   bootstrap_subject: 409,
   self_revoke: 409,
   admin_granted: 409,

@@ -135,6 +135,11 @@ export interface TemplateDoc {
   /** Who owns it (§3.2); null for one the deployment declared (the env list). */
   owner: string | null;
   visibility: 'private' | 'deployment';
+  /**
+   * Promoted to system-wide by an admin (self-serve templates §6.1): its builds are charged to
+   * nobody and a new build of it is not gated by its owner's allowance. Absent reads false.
+   */
+  systemWide?: boolean;
   description: string;
   /** tag -> buildId; `default` is the build a bare id resolves to. */
   tags: Record<string, string>;

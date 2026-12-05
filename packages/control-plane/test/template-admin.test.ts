@@ -639,3 +639,122 @@ describe('owner transfer (§5.2)', () => {
     expect(r).toMatchObject({ owner: carol, before: alice.sub });
   });
 });
+
+describe('promote and demote (self-serve templates §6.1)', () => {
+  const promote = (d: TestDeps, principal = admin, id = ID) =>
+    HANDLERS.promoteTemplate!(ctx({ principal, params: { id } }), d);
+  const demote = (d: TestDeps, principal = admin, id = ID) =>
+    HANDLERS.demoteTemplate!(ctx({ principal, params: { id } }), d);
+  const view = async (d: TestDeps, id = ID) =>
+    (await HANDLERS.getTemplate!(ctx({ principal: alice, params: { id } }), d)).body as Body;
+  const failure = (f: () => Promise<unknown>) =>
+    f().then(
+      () => null,
+      (e: { code: string; message: string }) => ({ code: e.code, message: e.message }),
+    );
+
+  it("an admin promotes a deployment-visible template: systemWide and kind 'system', and a promote record {from: false, to: true}", async () => {
+    const d = stored();
+    await registered(d);
+    expect(await view(d)).toMatchObject({ systemWide: false, kind: 'personal' });
+    const r = await promote(d);
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({
+      templateId: ID,
+      systemWide: true,
+      subject: admin.sub,
+      record: expect.stringMatching(HASH),
+    });
+    expect(await view(d)).toMatchObject({ systemWide: true, kind: 'system', owner: alice.sub });
+    const last = (await chain(d)).at(-1)!;
+    expect([last.kind, last.subject, last.body]).toEqual([
+      'promote',
+      admin.sub,
+      { from: false, to: true },
+    ]);
+    expect((r.body as Body).record).toBe(recordDigest(last));
+    expect(d.logLines.some((a) => a.decision === 'template_promoted')).toBe(true);
+  });
+
+  it('promoting it again answers record null and writes nothing', async () => {
+    const d = stored();
+    await registered(d);
+    await promote(d);
+    const n = (await chain(d)).length;
+    const again = await promote(d);
+    expect(again.status).toBe(200);
+    expect(again.body).toMatchObject({ systemWide: true, record: null });
+    expect((await chain(d)).length).toBe(n);
+    // A demote of a template that is not system-wide writes nothing either.
+    await demote(d);
+    const m = (await chain(d)).length;
+    expect((await demote(d)).body).toMatchObject({ systemWide: false, record: null });
+    expect((await chain(d)).length).toBe(m);
+  });
+
+  it('demote: systemWide false, a promote record {from: true, to: false}', async () => {
+    const d = stored();
+    await registered(d);
+    await promote(d);
+    const r = await demote(d);
+    expect(r.body).toEqual({
+      templateId: ID,
+      systemWide: false,
+      subject: admin.sub,
+      record: expect.stringMatching(HASH),
+    });
+    expect(await view(d)).toMatchObject({ systemWide: false, kind: 'personal' });
+    const last = (await chain(d)).at(-1)!;
+    expect([last.kind, last.subject, last.body]).toEqual([
+      'promote',
+      admin.sub,
+      { from: true, to: false },
+    ]);
+    expect(d.logLines.some((a) => a.decision === 'template_demoted')).toBe(true);
+  });
+
+  it('refuses a non-admin (forbidden)', async () => {
+    const d = stored();
+    await registered(d);
+    // The owner too: promotion is an admin's.
+    expect(await failure(() => promote(d, alice))).toEqual({
+      code: 'forbidden',
+      message: 'promoting a template requires the admin role',
+    });
+    expect(await codeOf(() => demote(d, bob))).toBe('forbidden');
+    expect((await chain(d)).some((x) => x.kind === 'promote')).toBe(false);
+  });
+
+  it('refuses a private template, and one with a self-attested registered build (not_shareable)', async () => {
+    const d = stored();
+    await registered(d);
+    await patch(d, { visibility: 'private' });
+    expect(await failure(() => promote(d))).toEqual({
+      code: 'not_shareable',
+      message: 'a system-wide template must be deployment-visible and deployment-attested',
+    });
+    await patch(d, { visibility: 'deployment' });
+    // Its registered build was made on a selfAttest profile, and the policy no longer trusts its
+    // gate record: self-attested now.
+    await d.templates!.update!(ID, async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((x) => ({ ...x, selfAttestProfile: true })),
+    }));
+    await d.policy!.set({ ...policy, trustedGateRecords: [] }, admin.sub);
+    expect(await codeOf(() => promote(d))).toBe('not_shareable');
+    expect((await chain(d)).some((x) => x.kind === 'promote')).toBe(false);
+    // Once an admin trusts the record, the promotion is admitted.
+    await d.policy!.set(policy, admin.sub);
+    expect((await promote(d)).body).toMatchObject({ systemWide: true });
+  });
+
+  it('refuses a built-in template', async () => {
+    const d = stored([{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
+    expect(await failure(() => promote(d, admin, 'py'))).toEqual({
+      code: 'invalid_request',
+      message: 'a built-in template is already for everyone',
+    });
+    expect(await view(d, 'py')).toMatchObject({ systemWide: false, kind: 'built-in' });
+    expect(await codeOf(() => promote(d, admin, 'nope'))).toBe('template_not_found');
+  });
+});

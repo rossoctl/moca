@@ -952,6 +952,11 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
   };
 }
 
+/** A template's kind (self-serve templates §6.1): declared (owner null), system-wide, or personal. */
+function templateKind(d: TemplateDoc): 'built-in' | 'system' | 'personal' {
+  return d.owner === null ? 'built-in' : d.systemWide === true ? 'system' : 'personal';
+}
+
 /** One template on the wire (openapi Template): today's three fields first, then its builds. */
 function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
   const def = resolveBuild(d, {});
@@ -963,6 +968,10 @@ function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
     owner: d.owner,
     // In effect: private while any registered build is self-attested.
     visibility: effectiveVisibility(d, f.trusted),
+    // Self-serve templates §6.1: promoted by an admin, and the kind that follows (owner null is
+    // built-in, whatever the flag).
+    systemWide: d.systemWide === true,
+    kind: templateKind(d),
     // Self-attestation: `self` when any registered build is self-attested now.
     attestation: d.builds.some(
       (b) => b.status === 'registered' && attestationOf(b, f.trusted) === 'self',
@@ -2906,6 +2915,53 @@ async function transferTemplateOwner(ctx: RequestCtx, deps: CpDeps) {
 }
 
 /**
+ * POST /v1/templates/{id}/promote | demote (§6.1): admins only, idempotent, a `promote` record.
+ *
+ * A promotion covers every build of the template, later ones too (§6.2): its builds are charged to
+ * nobody, and a new build of it is not gated by its owner's allowance. The owner keeps every owner
+ * action. Only a template others can already use is promoted: deployment-visible in effect, and no
+ * build on its way to use self-attested now. A demotion is refused for nothing (§13): running
+ * leases stay, and the owner's next activation is judged against their allowance.
+ */
+async function setSystemWide(ctx: RequestCtx, deps: CpDeps, to: boolean) {
+  const p = requireEnrolled(ctx, deps);
+  if (!isAdmin(p)) throw new CpError('forbidden', 'promoting a template requires the admin role');
+  const { cat, prov } = writable(deps);
+  const d0 = await visibleTemplate(deps, p, ctx.params.id ?? '');
+  const trusted = await trustedSet(deps);
+  let from = false;
+  let record: string | null = null;
+  await cat.update(d0.id, async (cur) => {
+    if (!cur) throw new CpError('template_not_found', 'no such template');
+    if (cur.owner === null)
+      throw new CpError('invalid_request', 'a built-in template is already for everyone');
+    from = cur.systemWide === true;
+    if (from === to) return cur;
+    if (
+      to &&
+      (effectiveVisibility(cur, trusted) !== 'deployment' ||
+        cur.builds.some((x) => REUSABLE.has(x.status) && attestationOf(x, trusted) === 'self'))
+    )
+      throw new CpError(
+        'not_shareable',
+        'a system-wide template must be deployment-visible and deployment-attested',
+      );
+    [record] = await appendRecords(prov, [
+      { stream: `template/${d0.id}`, kind: 'promote', subject: p.sub, body: { from, to } },
+    ]);
+    return { ...cur, systemWide: to };
+  });
+  if (record !== null) {
+    const decision = to ? 'template_promoted' : 'template_demoted';
+    await auditBestEffort(deps, decision, d0.id, { subject: p.sub, decision });
+  }
+  return {
+    status: 200 as const,
+    body: { templateId: d0.id, systemWide: to, subject: p.sub, record },
+  };
+}
+
+/**
  * How `next` accepts more than `cur`, as one profile: a rule dropped from `requires`, the offline
  * gate no longer required, self-attestation (or its egress) turned on, an envelope bound raised or
  * removed, or the exact size changed or removed. Empty: `next` accepts no more than `cur`.
@@ -3099,6 +3155,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   removeTemplateTag,
   updateTemplate,
   transferTemplateOwner,
+  promoteTemplate: (ctx, deps) => setSystemWide(ctx, deps, true),
+  demoteTemplate: (ctx, deps) => setSystemWide(ctx, deps, false),
 
   // Activation leases (§6.3): take or renew, and release.
   activateTemplate: activate,

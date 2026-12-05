@@ -610,6 +610,25 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'transferTemplateOwner',
   },
+  // Self-serve templates §6.1: an admin promotes a template to system-wide, or demotes it.
+  {
+    method: 'POST',
+    path: '/v1/templates/{id}/promote',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    bodyRequired: false,
+    operationId: 'promoteTemplate',
+  },
+  {
+    method: 'POST',
+    path: '/v1/templates/{id}/demote',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    bodyRequired: false,
+    operationId: 'demoteTemplate',
+  },
   // Template lifecycle spec §5.1: retire a whole template, or one build of it.
   {
     method: 'POST',

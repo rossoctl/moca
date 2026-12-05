@@ -76,6 +76,8 @@ describe('the route table', () => {
         'POST /v1/templates/{id}/builds/{build}/reject',
         'POST /v1/templates/{id}/activate',
         'POST /v1/templates/{id}/deactivate',
+        'POST /v1/templates/{id}/promote',
+        'POST /v1/templates/{id}/demote',
         'GET /v1/policy',
         'PUT /v1/policy',
         'GET /v1/quota',

@@ -143,6 +143,8 @@ components:
             - policy_changed
             - mode_not_allowed
             - self_attested
+            - not_shareable
+            - system_wide
             - bootstrap_subject
             - self_revoke
             - admin_granted
@@ -735,6 +737,15 @@ components:
             SH_SANDBOX_MAX_LIFETIME_SECONDS is configured (unset, `expiresAt` stays fixed). Never
             above SH_SANDBOX_MAX_LIFETIME_SECONDS as it is now; a sandbox made before idle lifetimes
             shows SH_SANDBOX_LIFETIME_SECONDS
+    SystemWideChange:
+      type: object
+      description: A promotion or demotion (self-serve templates §6.1)
+      required: [templateId, systemWide, subject, record]
+      properties:
+        templateId: { type: string }
+        systemWide: { type: boolean }
+        subject: { type: string, description: the admin }
+        record: { type: [string, 'null'], description: the promote record; null if unchanged }
     Template:
       type: object
       description: A template (template lifecycle spec §3.2, §4)
@@ -756,6 +767,13 @@ components:
             `private`: listed and served only to its owner and admins. In effect: `private` while
             any registered build is self-attested now (a trust removal narrows a template on the
             next read), else as set
+        systemWide:
+          type: boolean
+          description: promoted to system-wide by an admin (self-serve templates §6.1)
+        kind:
+          type: string
+          enum: [built-in, system, personal]
+          description: '`built-in`: no owner; `system`: system-wide; else `personal`'
         attestation:
           type: string
           enum: [deployment, self]
@@ -3723,6 +3741,75 @@ paths:
           description: |
             `self_attested`: the template has a self-attested build, registered or on its way
             there: it keeps its owner until an admin trusts its gate record
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/templates/{id}/promote:
+    post:
+      operationId: promoteTemplate
+      summary: Promote a template to system-wide (an admin)
+      description: |
+        Self-serve templates §6.1. Admins only, idempotent: an unchanged state answers `record: null`.
+        Otherwise a `promote` record `{from, to}` names the admin on the template's stream.
+      security: [{ sessionToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: promoted (or already so)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemWideChange' }
+        '400':
+          description: '`invalid_request`: a built-in template, or this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`template_not_found`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`not_shareable`: the template is not deployment-visible and deployment-attested'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/templates/{id}/demote:
+    post:
+      operationId: demoteTemplate
+      summary: Demote a system-wide template (an admin)
+      description: |
+        Self-serve templates §6.1. Admins only, idempotent: an unchanged state answers `record: null`.
+        Otherwise a `promote` record `{from, to}` names the admin on the template's stream.
+      security: [{ sessionToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: demoted (or already so)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemWideChange' }
+        '400':
+          description: '`invalid_request`: a built-in template, or this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`template_not_found`'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

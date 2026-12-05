@@ -42,6 +42,9 @@ const SHARED = [
   'DELETE /v1/templates/{id}/tags/{tag}',
   'PATCH /v1/templates/{id}',
   'PUT /v1/templates/{id}/owner',
+  // Self-serve templates §6.1: an admin promotes a template to system-wide, or demotes it.
+  'POST /v1/templates/{id}/promote',
+  'POST /v1/templates/{id}/demote',
   'POST /v1/templates/{id}/retire',
   'DELETE /v1/templates/{id}/builds/{build}',
   'POST /v1/templates/{id}/builds/{build}/reject',
