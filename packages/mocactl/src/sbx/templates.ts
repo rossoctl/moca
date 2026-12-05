@@ -312,10 +312,15 @@ const UNAVAILABLE: Record<SbxReadinessReason, string> = {
 };
 
 /**
- * The reasons `activate --wait` stops on: the worker will not start without someone acting. An
- * install_failed build is waited on, since its host tries the install again.
+ * The reasons `activate --wait` stops on: the worker will not start without someone acting (a
+ * memory file of the wrong size needs a rebuild). An install_failed build is waited on, since its
+ * host tries the install again.
  */
-const CANNOT_START: ReadonlySet<SbxReadinessReason> = new Set(['not_installed', 'start_failed']);
+const CANNOT_START: ReadonlySet<SbxReadinessReason> = new Set([
+  'not_installed',
+  'start_failed',
+  'memfile_mismatch',
+]);
 
 /**
  * The reasons `templates show` also says in a sentence on the template (`why`; spec §4.3): the
@@ -887,7 +892,7 @@ export async function seedSandbox(
  * caller's lease. Without --wait, the lease answer. With it, a `409 no_active_slot` is retried after
  * its Retry-After, and the build is read until it is `active`, saying why it waits; any other
  * refusal fails at once, as does a build read unavailable because its worker is not installed or
- * failed to start (CANNOT_START; install_failed is waited on). A wait past --timeout exits 5. Without --timeout the limit is
+ * failed to start, or whose memory file is the wrong size (CANNOT_START; install_failed is waited on). A wait past --timeout exits 5. Without --timeout the limit is
  * ACTIVATE_TIMEOUT_S, raised once the build is read queued in its host's start line to what the
  * line implies (sizedActivateTimeoutS), saying so; --timeout always wins.
  */
