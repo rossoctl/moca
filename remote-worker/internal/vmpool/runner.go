@@ -214,6 +214,8 @@ func wireError(err error) error {
 			return fmt.Errorf("lease_unsupported: %s", re.Detail)
 		case RefuseProcessesNotEnabled:
 			return fmt.Errorf("processes_not_enabled: %s", re.Detail)
+		case RefuseDraining:
+			return fmt.Errorf("worker_stopping: %s", re.Detail)
 		}
 	}
 	return err

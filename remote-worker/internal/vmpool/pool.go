@@ -194,6 +194,13 @@ type Pool interface {
 	// reason. It BLOCKS for the Exec in flight: up to LeaseGraceLimit, after which that
 	// Exec is cut with lease_ended(<reason>), plus its unwind. Spec §8.3.
 	EndLease(key string, reason LeaseEndReason) error
+	// DrainIfIdle is the host agent's question before it stops the worker (template
+	// auto-install spec §7.3). Under the pool's lock, with no Exec in flight and no lease
+	// VM held, it marks the pool draining -- every new Exec refused RefuseDraining before
+	// its command starts -- until DrainUndoAfter, and answers Drained. Otherwise it changes
+	// nothing and answers the counts. Standbys do not count. A repeat while draining re-arms
+	// the timer.
+	DrainIfIdle() DrainAnswer
 	// Close stops the sweep and destroys everything. Beyond spec §4.1's listing:
 	// §6 requires a shutdown that leaves no orphan VMs.
 	Close() error
@@ -220,6 +227,15 @@ type pool struct {
 	// every Exec, takes no lock when none is (dropRunLocked keeps it).
 	pendingReleases atomic.Int64
 	closed          bool
+	// draining is DrainIfIdle's mark (drain.go). The invariant: every transition that starts
+	// a command or installs a lease VM tests it under mu, in the same critical section that
+	// counts the Exec (acquire's loop top and its cold hand-off, routeExec), so an Exec is
+	// either counted before a drain or refused after it. drainTimer undoes it after
+	// DrainUndoAfter; drainSeq names the current timer, so an earlier one cannot undo a
+	// later drain. All guarded by mu.
+	draining   bool
+	drainTimer Timer
+	drainSeq   uint64
 	// syncCtx is the parent of every lease-end sync, the sweep's queued batches included.
 	// Close cancels it once LeaseCloseSyncTimeout has passed since it began, so a batch still queued
 	// when Close starts shares Close's bound instead of adding a LeaseEndSyncTimeout after it
@@ -672,6 +688,10 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 			p.mu.Unlock()
 			return nil, nil, "", ErrClosed
 		}
+		if p.draining {
+			p.mu.Unlock()
+			return nil, nil, "", p.drainingRefusal()
+		}
 		rp, fresh, err := p.runLocked(key)
 		if err != nil {
 			p.mu.Unlock()
@@ -800,6 +820,15 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 				return nil, nil, "", ErrAborted
 			}
 			return nil, nil, "", p.refuse(RefuseSpawn, "restore for %q: %v", key, err)
+		}
+		// A drain landed while this VM restored: a cold acquire is neither in flight nor a
+		// lease VM, so DrainIfIdle did not count it, and it is refused here, before its
+		// command starts. The warming charge is already dropped above, so the VM is charged
+		// to nothing and is destroyed outside the lock.
+		if p.draining {
+			p.mu.Unlock()
+			p.destroyUncharged(key, vm)
+			return nil, nil, "", p.drainingRefusal()
 		}
 		// The charge moves from warming to inFlight inside ONE critical section, so the
 		// VM is charged exactly once at every instant a reader of committedLocked could
@@ -1061,6 +1090,9 @@ func (p *pool) Close() error {
 	}
 	if p.leaseTicker != nil {
 		p.leaseTicker.Stop()
+	}
+	if p.drainTimer != nil {
+		p.drainTimer.Stop()
 	}
 	// Every lease VM whose gate is free, gate taken; the rest are destroyed by the Exec
 	// holding the gate. Their state files keep the open lease (worker_restart, Task 5).
