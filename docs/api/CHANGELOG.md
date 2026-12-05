@@ -20,6 +20,39 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.43.0
+
+Readiness says why a template's worker won't start, and the sandbox token mint refuses a sandbox
+whose worker won't come back
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §4.3, §7.4).
+Additive:
+
+- `ReadinessReason` gains `not_installed`, `start_failed` and `install_failed`. A build placed on a
+  host, its worker not attached, reads `unavailable` with one of these when that host's last
+  `refused` report says its worker won't start without someone acting: not installed (and the host
+  does not install it itself), its start failed, or its install failed. They apply whether
+  template auto-install is on or off; only the host the build is placed on counts, and the
+  worker's `attached` report clears them. Before, such a build read `activating` until someone
+  noticed.
+- `POST /v1/hosts/{host}/workers/report` takes an optional `code` on `refused`: `not_installed`,
+  `no_record`, `memfile_mismatch`, `start_failed`, `install_failed`, `worker_tokens_off` or `busy`.
+  A code this control plane doesn't know is ignored, and the report is still taken. A report with
+  no code (an older agent) gives no readiness reason, as before. A repeated refusal is now judged
+  by its reason and its code.
+- `POST /v1/hosts/{host}/inventory` takes an optional `limits.agentInstall` (boolean, default
+  `false`): whether the agent installs a missing worker itself. While it is `false`, a
+  `not_installed` refusal reads `not_installed`.
+- `POST /v1/sandboxes/{id}/token` answers `409 template_unavailable`, with `readiness: unavailable`
+  and `reason` (`not_installed`, `start_failed`, `install_failed` with `Retry-After`,
+  `memfile_mismatch`), for a sandbox whose worker the relay does not list and won't start without
+  someone acting. No lease is taken and nothing is written. Retry-After for `install_failed` is the
+  time to the host's next install attempt, 5 minutes after the failed one. A mint whose presence
+  cannot be read, or on any other readiness, answers as before.
+- `POST /v1/sandboxes` and `POST /v1/sessions` (a session's sandbox template) refuse such a build
+  at once with the same `409 template_unavailable` and reasons, and take no lease. Before, they
+  took one and answered `409 template_not_active` with Retry-After, so a client waited for a
+  worker that would not start.
+
 ## 1.42.0
 
 `POST /v1/sandboxes` accepts an optional `Idempotency-Key` header
