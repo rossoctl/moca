@@ -100,6 +100,12 @@ export interface HostView {
    * control plane issues worker tokens (self-serve templates §8.1). Absent: off.
    */
   autoInstall?: boolean;
+  /**
+   * Whether the host's agent handles the wanted answer's `preempt` list (its inventory's
+   * `limits.preempt: true`; self-serve templates §7.3, §8.2). Absent or false: an older agent,
+   * whose workers are never asked to make room.
+   */
+  preempt?: boolean;
 }
 
 /** What a host's agent reports of its starts (§6.5). */

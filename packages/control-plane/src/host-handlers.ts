@@ -178,6 +178,13 @@ export interface HostState {
      * false when the inventory says nothing (an older agent) or anything but `true`.
      */
     agentInstall: boolean;
+    /**
+     * The agent handles the wanted answer's `preempt` list: it calls drain-if-idle for each entry
+     * and reports `detached {reason: preempted}` or `preempt_refused` (self-serve templates §7.3).
+     * Sent as `limits.preempt: true`; false when the inventory says nothing (an older agent, which
+     * ignores `preempt`, §8.2) or anything but `true`. Only such a host's workers are asked.
+     */
+    preempt?: boolean;
   };
   /**
    * The inventory's `memory` (memory-aware placement), as far as it is well-formed; absent from an
@@ -380,6 +387,7 @@ export function hostViewsOf(deps: CpDeps): HostView[] {
     // Auto-install is on for a host only when its agent installs and this control plane can hand
     // it a worker token (self-serve templates §8.1).
     autoInstall: h.limits.agentInstall && deps.config.workerTokens === true,
+    preempt: h.limits.preempt === true,
     refused: h.refused ?? {},
   }));
 }
@@ -1072,6 +1080,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       diskFreeGb: nonNeg(l.diskFreeGb) ?? 0,
       diskFloorGb: nonNeg(l.diskFloorGb) ?? 0,
       agentInstall: l.agentInstall === true,
+      preempt: l.preempt === true,
     };
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);

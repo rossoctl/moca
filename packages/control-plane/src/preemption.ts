@@ -70,7 +70,8 @@ interface Candidate {
  * it and running there (place()'s running set), most recently started first, except a worker held
  * by a session, one on a braked host (stale or under pressure: the whole host is skipped), one
  * preemption stopped less than PREEMPT_FLAP_S ago that has started again since, and one that
- * answered busy until its busyUntil. Each candidate goes to at most one waiting build per pass.
+ * answered busy until its busyUntil. A holder whose agent does not report `limits.preempt: true`
+ * (an older agent, §8.2) offers none. Each candidate goes to at most one waiting build per pass.
  *
  * Stopping a candidate frees one slot and its costMib plus its vmCommittedMib (decision 1). A
  * holder's room is its free slots and, where it reports memory, its headroom, with its graced
@@ -155,8 +156,11 @@ export function planPreemption(
       laterMib += costMib(e.build);
     }
     if (memMib !== null) memMib += laterMib;
+    // Only a host whose agent says it handles `preempt` (inventory `limits.preempt: true`) offers
+    // candidates: an older agent ignores the list, so asking it would stop nothing and only hold
+    // the system-wide build (and the asked workers' mints) waiting (§8.2).
     const cands: Candidate[] = [];
-    for (const id of runningBuilds.get(h.id) ?? []) {
+    for (const id of h.preempt === true ? (runningBuilds.get(h.id) ?? []) : []) {
       const e = docOf.get(id);
       if (!e || !hostManaged(e.build) || !isPersonal(e.doc)) continue;
       if (p.placed.get(id) !== h.id) continue;

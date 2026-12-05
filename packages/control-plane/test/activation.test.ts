@@ -21,6 +21,7 @@ import { buildSessionsKey, type CpRedisLike } from '../src/ownership.js';
 import {
   HOST_STALE_S,
   HostRegistry,
+  hostViewsOf,
   parseHostMemory,
   parseHostStart,
 } from '../src/host-handlers.js';
@@ -166,6 +167,8 @@ const inventory = (
   activeLimit: number,
   running: string[] = [],
   memory?: Record<string, unknown>,
+  /** The agent handles `preempt` (limits.preempt): a current agent by default; false, an older one. */
+  preempt = true,
 ) =>
   HANDLERS.hostInventory!(
     asHost(
@@ -177,7 +180,7 @@ const inventory = (
           template,
           ...(running.includes(manifestHash) ? { running: true } : {}),
         })),
-        limits: { activeLimit, idleLimitSeconds: 3600 },
+        limits: { activeLimit, idleLimitSeconds: 3600, ...(preempt ? { preempt: true } : {}) },
         ...(memory ? { memory } : {}),
       },
     ),
@@ -2298,6 +2301,66 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     expect(await wanted()).toHaveLength(1);
     return { d, id, wanted };
   };
+
+  it("an older host (no limits.preempt) is asked nothing, and its worker's sandbox mints as before", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    // An older agent: its inventory says nothing of preempt.
+    await inventory(
+      d,
+      'host-1',
+      { [hash('1')]: 't1', [hash('2')]: 't2' },
+      1,
+      [hash('1')],
+      undefined,
+      false,
+    );
+    expect(d.hosts!.get('host-1')!.limits.preempt).toBe(false);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    await activate(d, 't1');
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    // No preemption could make room: the system-wide lease is refused as any that fits nowhere.
+    expect(await activate(d, 't2', bob).catch((e: { code: string }) => e.code)).toBe(
+      'no_active_slot',
+    );
+    const body = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect(body.preempt ?? []).toEqual([]);
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBeUndefined();
+    expect((await mint(d, id)).status).toBe(200);
+    // The same host, its agent upgraded: asked as before.
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1, [hash('1')]);
+    expect(d.hosts!.get('host-1')!.limits.preempt).toBe(true);
+    expect((await activate(d, 't2', bob)).body).toMatchObject({ queued: true });
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).preempt).toHaveLength(
+      1,
+    );
+  });
+
+  it('reads limits.preempt only as true', async () => {
+    const d = await setup();
+    for (const [v, want] of [
+      [true, true],
+      ['true', false],
+      [1, false],
+      [undefined, false],
+    ] as const) {
+      await HANDLERS.hostInventory!(
+        asHost(
+          'host-1',
+          {},
+          { holds: [], limits: { activeLimit: 1, ...(v !== undefined ? { preempt: v } : {}) } },
+        ),
+        d,
+      );
+      expect(d.hosts!.get('host-1')!.limits.preempt, String(v)).toBe(want);
+      expect(hostViewsOf(d).find((h) => h.id === 'host-1')!.preempt, String(v)).toBe(want);
+    }
+  });
 
   it('an ask older than 60 s with no answer no longer makes the mint wait', async () => {
     const { d, id } = await askedRoom();

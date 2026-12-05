@@ -54,7 +54,14 @@ const host = (
   holds: TemplateDoc[],
   running: TemplateDoc[],
   headroom: number | null,
-  o: { activeLimit?: number; at?: number; pressure?: number; vm?: Record<string, number> } = {},
+  o: {
+    activeLimit?: number;
+    at?: number;
+    pressure?: number;
+    vm?: Record<string, number>;
+    /** Its agent handles `preempt` (limits.preempt); default true, a current agent. */
+    preempt?: boolean;
+  } = {},
 ): HostView => {
   const runCost = running.reduce((s, d) => s + costMib(d.builds[0]!), 0);
   return {
@@ -63,6 +70,7 @@ const host = (
     activeLimit: o.activeLimit ?? 8,
     at: o.at ?? NOW,
     running: running.map((d) => hash(d.id)),
+    ...(o.preempt === false ? {} : { preempt: true }),
     ...(headroom === null
       ? {}
       : {
@@ -156,6 +164,23 @@ describe('planPreemption', () => {
     const two = [host('h1', [p1, s], [p1], 0), host('h2', [p2, s], [p2], 0)];
     const p = plan([p1, p2, s], two, NOW, started(10, 30, 0));
     expect([asked(p, 'h1'), asked(p, 'h2')]).toEqual([[], [['w_p2', hash('s')]]]);
+  });
+
+  it("asks nothing of a host whose agent doesn't handle preempt; a capable holder still is", () => {
+    const p1 = doc('p1', 4096, 1);
+    const p2 = doc('p2', 4096, 2);
+    const s = sys('s', 4096, 3);
+    const docs = [p1, s];
+    // An older agent (no limits.preempt): no candidates, so the system-wide build is not waiting.
+    const old = plan(docs, [host('h1', docs, [p1], 0, { preempt: false })]);
+    expect([old.waiting.size, old.preempt.size]).toEqual([0, 0]);
+    // The same build held also by a capable host: asked there only.
+    const both = plan(
+      [p1, p2, s],
+      [host('h1', [p1, s], [p1], 0, { preempt: false }), host('h2', [p2, s], [p2], 0)],
+    );
+    expect([...both.waiting]).toEqual([hash('s')]);
+    expect([asked(both, 'h1'), asked(both, 'h2')]).toEqual([[], [['w_p2', hash('s')]]]);
   });
 
   it('frees a slot as well as memory', () => {
