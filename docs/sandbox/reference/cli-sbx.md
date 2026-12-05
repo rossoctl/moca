@@ -343,7 +343,8 @@ admins only:
                                                  whose allowance does not cover it, an override at
                                                  that allowance (the default's other counters),
                                                  written only if still none: prints old -> new;
-                                                 exit 1 if one was not written (admins only)
+                                                 the others go on after a failed one; exit 1 if
+                                                 one was not written (admins only)
   mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the
