@@ -55,6 +55,20 @@ case "$method $path" in
   if [[ -f "$MOCK_STATE/wanted-later" && -f "$MOCK_STATE/wanted-read" ]]; then cat "$MOCK_STATE/wanted-later"; else cat "$MOCK_STATE/wanted-answer"; fi
   touch "$MOCK_STATE/wanted-read" ;;
 "POST /v1/hosts/host-1/workers/report") echo '{"recorded":"x"}' ;;
+"POST /v1/hosts/host-1/workers/"*/token)
+  # As the agent calls it (api_status): -o ANSWER -w '%{http_code}', no -f. Each request's worker goes
+  # to token-requests. token-status: the status to answer (default 200; 000: no answer at all);
+  # token-answer: the body (default: a token for the worker expiring 1000 s from now, or for another
+  # status {"error":"forbidden"}).
+  [[ -n "$outf" && -n "$wfmt" && " $* " != *" -fsS "* ]] || { echo 'curl: token requested without -o/-w' >&2; exit 2; }
+  w="${path#/v1/hosts/host-1/workers/}"; w="${w%/token}"
+  printf '%s\n' "$w" >>"$MOCK_STATE/token-requests"
+  st=200; [[ ! -f "$MOCK_STATE/token-status" ]] || st="$(<"$MOCK_STATE/token-status")"
+  [[ "$st" != 000 ]] || { echo 'curl: (7) Failed to connect' >&2; printf 000; exit 7; }
+  if [[ -f "$MOCK_STATE/token-answer" ]]; then cat "$MOCK_STATE/token-answer" >"$outf"
+  elif [[ "$st" == 200 ]]; then printf '{"token":"eyJhbGciOiJFZERTQSJ9.eyJ3IjoiJXMifQ.sig-%s","expiresAt":%d}' "$w" "$(($(date +%s) + 1000))" >"$outf"
+  else echo '{"error":"forbidden"}' >"$outf"; fi
+  printf '%s' "$st" ;;
 "POST /v1/hosts/host-1/egress")
   # As the agent calls it: -o ANSWER -w '%{http_code}', no -f. egress-fail: no answer at all;
   # egress-status: answer with that status (400 with invalid_request, 404 not_found, else an error).
@@ -142,7 +156,13 @@ elif [[ -n "$at" ]]; then awk -v c="$c" 'index($0, "\"__CURSOR\":\"" c "\"") { s
 else awk -v c="$c" 'seen { print } index($0, "\"__CURSOR\":\"" c "\"") { seen = 1 }' "$MOCK_STATE/journal" | full "$@"
 fi
 MOCK
-chmod +x "$TMP/bin/curl" "$TMP/bin/template-build" "$TMP/bin/systemctl" "$TMP/bin/flock" "$TMP/bin/journalctl" "$TMP/bin/install-host"
+# date: the real one, except `date +%s` answers $MOCK_NOW when it is set (the agent's clock, for the
+# install back-off and token renewal).
+cat >"$TMP/bin/date" <<'MOCK'
+#!/usr/bin/env bash
+if [[ -n "${MOCK_NOW:-}" && "$*" == +%s ]]; then echo "$MOCK_NOW"; else exec /bin/date "$@"; fi
+MOCK
+chmod +x "$TMP/bin/curl" "$TMP/bin/template-build" "$TMP/bin/systemctl" "$TMP/bin/flock" "$TMP/bin/journalctl" "$TMP/bin/install-host" "$TMP/bin/date"
 cp "$TMP/bin/template-build" "$TMP/template-build.orig" # later sections replace the mock; the agent-install ones restore it
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 mkdir -p "$TMP/workers"
@@ -1137,5 +1157,51 @@ grep -q 'worker-defaults.env' "$TMP/out" || fail 'the missing bundle refusal doe
 rm -rf "$TMP/srv/templates" "$TMP/srv/snapshots"; mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
 printf '{"builds":[]}' >"$TMP/state/claim-answer"
 pass 'with SBX_AGENT_INSTALL=1 builds with --build-tag and reports agentInstall true; without, as before; refuses a bad SBX_AGENT_INSTALL or a missing host bundle'
+
+# 29. api_status: the answer's HTTP status on stdout (000 with no answer) and its body in OUT_FILE, with
+#     api()'s flags but -f, so a 403 worker_tokens_off can be told from another refusal.
+sed '$d' "$A" >"$TMP/agent-lib.sh" # all but the last line, `main "$@"`: the functions only
+[[ "$(tail -n 1 "$A")" == 'main "$@"' ]] || fail 'the agent no longer ends with main "$@"'
+api_status_of() { # api_status_of OUT_FILE: api_status of a token request, as the agent makes it
+  (
+    # shellcheck disable=SC1091 # the agent's functions, written above
+    . "$TMP/agent-lib.sh"
+    HDR="$TMP/hdr-test"
+    (umask 077 && printf 'Authorization: Bearer %s\n' "$TOKEN" >"$HDR")
+    api_status POST /v1/hosts/host-1/workers/sbx_tpl_a_0123456789ab/token '' "$1"
+  )
+}
+rm -f "$TMP/state/token-"*; : >"$MOCK_LOG"
+[[ "$(api_status_of "$TMP/ans")" == 200 ]] || fail 'api_status of a 200 is not 200'
+jq -e '.token | test("^[^.]+[.][^.]+[.][^.]+$")' "$TMP/ans" >/dev/null || fail 'api_status did not keep the 200 body'
+grep -q -- '-fsS' "$MOCK_LOG" && fail 'api_status called curl with -f'
+grep -q -- "--max-time 60 --proto =https .*-H @$TMP/hdr-test -X POST .*-o $TMP/ans -w %{http_code} https://cp.example.invalid/v1/hosts/host-1/workers/sbx_tpl_a_0123456789ab/token" "$MOCK_LOG" ||
+  fail "api_status's curl flags: $(cat "$MOCK_LOG")"
+printf 403 >"$TMP/state/token-status"; echo '{"error":"worker_tokens_off"}' >"$TMP/state/token-answer"
+[[ "$(api_status_of "$TMP/ans")" == 403 ]] || fail 'api_status of a 403 is not 403'
+jq -e '.error == "worker_tokens_off"' "$TMP/ans" >/dev/null || fail 'api_status did not keep the 403 body'
+printf 000 >"$TMP/state/token-status"; rm -f "$TMP/state/token-answer"
+[[ "$(api_status_of "$TMP/ans" 2>/dev/null)" == 000 ]] || fail 'api_status with no answer is not 000'
+[[ ! -s "$TMP/ans" ]] || fail 'api_status with no answer left a body'
+rm -f "$TMP/state/token-"*
+pass 'api_status prints the status (000 with no answer) and keeps the body, with api() flags but -f'
+
+# 30. An agent with SBX_AGENT_INSTALL=0 reports not_installed and requests no token: a run worker of a
+#     build it holds and has not installed is refused, as before.
+HA="sha256:$(printf 'a%.0s' {1..64})" WA=sbx_tpl_a_0123456789ab
+rm -rf "$TMP/srv/templates" "$TMP/srv/snapshots"; mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
+rm -f "$TMP/state/active-"* "$TMP/workers/"* "$TMP/manifest" "$TMP/srv/start-times" "$TMP/srv/start-seconds"
+rm -rf "$TMP/srv/install-failed"
+snapfiles "$TMP/srv/snapshots/tpl-a-0123456789ab" 4096
+jq -n --arg h "$HA" --arg w "$WA" '{schema: "moca-sbx-template/1", id: "tpl-a", worker: $w, snapshot: "tpl-a-0123456789ab", manifest_hash: $h, egress: false}' \
+  >"$TMP/srv/templates/tpl-a-0123456789ab.json"
+jq -n --arg h "$HA" --arg w "$WA" '{run: [{template: "tpl-a", buildId: $h, worker: $w}], stop: [], starting: []}' >"$TMP/state/wanted-answer"
+W="$TMP/state/POST_v1_hosts_host-1_workers_report"
+SBX_AGENT_INSTALL=0 wo || fail 'the SBX_AGENT_INSTALL=0 run failed'
+jq -e --arg h "$HA" '.event == "refused" and .buildId == $h and .code == "not_installed" and (.reason | test("not installed"))' "$W" >/dev/null ||
+  fail "SBX_AGENT_INSTALL=0: not reported not_installed: $(cat "$W" 2>/dev/null)"
+[[ ! -e "$TMP/state/token-requests" ]] || fail 'SBX_AGENT_INSTALL=0 requested a worker token'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'SBX_AGENT_INSTALL=0 ran install-host.sh'
+pass 'an agent with SBX_AGENT_INSTALL=0 reports not_installed and requests no token'
 
 echo 'all host-agent.sh tests passed'

@@ -294,6 +294,20 @@ api() { # api METHOD PATH [BODY_FILE] -> the body on stdout; fails on any non-2x
   curl -fsS --max-time 60 --proto =https ${ca[@]+"${ca[@]}"} -H "@$HDR" -X "$1" ${data[@]+"${data[@]}"} "$SBX_API_URL$2"
 }
 
+# api_status METHOD PATH BODY_FILE OUT_FILE: api()'s call without -f, so a refusal's status and body are
+# kept (a 403 worker_tokens_off told from another 403). Prints the HTTP status (000: no answer); the
+# answer's body goes to OUT_FILE (empty with no answer). BODY_FILE '' sends none. Never fails.
+api_status() {
+  local ca=() data=() code
+  [[ -z "${SBX_API_CA_FILE:-}" ]] || ca=(--cacert "$SBX_API_CA_FILE")
+  [[ -z "${3:-}" ]] || data=(-H 'Content-Type: application/json' --data-binary "@$3")
+  : >"$4"
+  code="$(curl -sS --max-time 60 --proto =https ${ca[@]+"${ca[@]}"} -H "@$HDR" -X "$1" ${data[@]+"${data[@]}"} \
+    -o "$4" -w '%{http_code}' "$SBX_API_URL$2" 2>/dev/null)" || true
+  [[ "$code" =~ ^[0-9]{3}$ && "$code" != 000 ]] || { code=000; : >"$4"; }
+  printf '%s' "$code"
+}
+
 # registry_logged_in: REGISTRY_AUTH_FILE holds an entry for SBX_REGISTRY (podman's auth.json shape).
 registry_logged_in() {
   local f="${REGISTRY_AUTH_FILE:-/run/containers/0/auth.json}"
