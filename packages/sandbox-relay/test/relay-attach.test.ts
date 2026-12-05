@@ -163,6 +163,24 @@ describe('relay Attach with a worker token (self-serve templates §3.4)', () => 
     expect(r.map.get(TW)?.transport).toBe('grpc');
   });
 
+  it('strips the workload and owner labels a worker-token worker sent, with attach keys configured', () => {
+    const verifyAttach = vi.fn(() => ({ reason: 'not used' }));
+    const r = relayWith({ verifyAttach });
+    const s = fakeAttach(mint(TW).token);
+    r.relay.onAttach(s as never);
+    const frame = hello(TW);
+    frame.hello.labels = {
+      team: 't1',
+      'moca.dev/workload': `w-${'a'.repeat(32)}`,
+      'moca.dev/owner': 'b'.repeat(32),
+    } as typeof frame.hello.labels;
+    s.emitData(frame);
+    expect(r.relay.parked()).toContain(TW);
+    // Admitted by its worker token, not an attach token: no binding, so trustedLabels drops both.
+    expect(verifyAttach).not.toHaveBeenCalled();
+    expect(r.map.get(TW)?.labels).toEqual({ team: 't1' });
+  });
+
   it("refuses a worker token in another worker's Hello", () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {

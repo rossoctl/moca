@@ -417,6 +417,11 @@ describe('the host agent flow (§6.1, §8.2)', () => {
       expect(neu.leases).toEqual([lease]);
       expect(neu.leases![0]!.since).toBe(lease.since);
       expect(t.tags).toEqual({ default: HASH_2, stable: HASH_2 });
+      // Both moves are the policy's, at this report.
+      expect(t.tagsMeta).toMatchObject({
+        default: { at: Math.floor(d.now() / 1000), by: null },
+        stable: { at: Math.floor(d.now() / 1000), by: null },
+      });
       const chain = await d.provenance!.chain(`template/${ID}`);
       expect(chain.slice(-5).map((x) => x.kind)).toEqual([
         'build',
@@ -449,6 +454,69 @@ describe('the host agent flow (§6.1, §8.2)', () => {
       ]);
       const exp = JSON.parse(JSON.stringify(await d.provenance!.export([`template/${ID}`])));
       expect(verifyExport(exp)).toMatchObject({ ok: true });
+    });
+
+    it('rejects a rebuild of the same manifest hash as a build beside it (T.unique), superseding nothing', async () => {
+      const { d, b1 } = await registeredB1();
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      const b2 = await claimAndBuild(d);
+      // Its own worker, but b1's manifest hash: a same-hash twin is present.
+      const r = (
+        await HANDLERS.hostBuildReport!(
+          asHost(
+            'host-1',
+            { build: b2 },
+            { event: 'built', ...records({ t: { worker: workerIdOf(ID, b2) } }) },
+          ),
+          d,
+        )
+      ).body as Body;
+      expect(r).toEqual({ status: 'rejected', rule: 'T.unique' });
+      const t = (await d.templates!.get(ID))!;
+      expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'registered' });
+      expect(t.builds.find((x) => x.handle === b1)!.leases).toHaveLength(1);
+      expect(t.builds.find((x) => x.handle === b2)).toMatchObject({
+        status: 'rejected',
+        reason: {
+          rule: 'T.unique',
+          message: `another build of this template (${b1}, registered) already has this manifest hash`,
+        },
+      });
+      expect(t.tags).toEqual({ default: HASH, stable: HASH });
+      const kinds = (await d.provenance!.chain(`template/${ID}`)).map((x) => x.kind);
+      expect(kinds).not.toContain('retire');
+    });
+
+    it('supersedes nothing when the old build is retired: the rebuild registers as a new build', async () => {
+      const { d, b1 } = await registeredB1();
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      const b2 = await claimAndBuild(d);
+      expect((await d.templates!.get(ID))!.builds.find((x) => x.handle === b2)).toMatchObject({
+        rebuildOf: b1,
+      });
+      // b1 is retired between the admission and the report (by its owner, say).
+      await d.templates!.update!(ID, async (cur) => ({
+        ...cur!,
+        builds: cur!.builds.map((x) =>
+          x.handle === b1 ? { ...x, status: 'retired' as const, leases: [] } : x,
+        ),
+      }));
+      expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+      const t = (await d.templates!.get(ID))!;
+      const old = t.builds.find((x) => x.handle === b1)!;
+      expect(old).toMatchObject({ status: 'retired', buildId: HASH });
+      expect(old.reason).toBeUndefined();
+      expect(t.builds.find((x) => x.handle === b2)!.leases ?? []).toEqual([]);
+      // `default` named an ended build, so it takes the new one (#909); `stable` is not moved.
+      expect(t.tags).toEqual({ default: HASH_2, stable: HASH });
+      const chain = await d.provenance!.chain(`template/${ID}`);
+      expect(chain.map((x) => x.kind)).not.toContain('retire');
+      expect(chain.slice(-3).map((x) => x.kind)).toEqual(['build', 'check', 'tag']);
+      expect((chain.at(-2)!.body as Body).results.find((x: Body) => x.rule === 'T.unique')).toEqual(
+        { rule: 'T.unique', passed: true },
+      );
     });
 
     it.each([
