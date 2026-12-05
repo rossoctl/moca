@@ -305,7 +305,17 @@ const UNAVAILABLE: Record<SbxReadinessReason, string> = {
   memory: 'unavailable: no host holding it has the memory for its worker now',
   memfile_mismatch:
     "unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
+  not_installed: 'unavailable: its worker is not installed on its host (an operator installs it)',
+  start_failed:
+    'unavailable: its worker failed to start on its host (an operator must look at the host)',
+  install_failed: 'unavailable: installing its worker failed; the host tries again every 5 minutes',
 };
+
+/**
+ * The reasons `activate --wait` stops on: the worker will not start without someone acting. An
+ * install_failed build is waited on, since its host tries the install again.
+ */
+const CANNOT_START: ReadonlySet<SbxReadinessReason> = new Set(['not_installed', 'start_failed']);
 
 /**
  * A build's readiness, with its capacity when it is active (`active (capacity 3, in use 1)`: the
@@ -862,7 +872,8 @@ export async function seedSandbox(
  * `templates activate ID [--build B] [--lease S] [--wait [--timeout S]]` (§6.3): take or renew the
  * caller's lease. Without --wait, the lease answer. With it, a `409 no_active_slot` is retried after
  * its Retry-After, and the build is read until it is `active`, saying why it waits; any other
- * refusal fails at once. A wait past --timeout exits 5. Without --timeout the limit is
+ * refusal fails at once, as does a build read unavailable because its worker is not installed or
+ * failed to start (CANNOT_START; install_failed is waited on). A wait past --timeout exits 5. Without --timeout the limit is
  * ACTIVATE_TIMEOUT_S, raised once the build is read queued in its host's start line to what the
  * line implies (sizedActivateTimeoutS), saying so; --timeout always wins.
  */
@@ -940,6 +951,16 @@ export async function cmdActivate(
       if (b && b.status !== 'registered') {
         c.io.err(
           `sbx: ${sanitizeRemote(id)} ${sanitizeRemote(b.buildId)} cannot become active: it is ${sanitizeRemote(b.status)}`,
+        );
+        return SBX_EXIT.failed;
+      }
+      if (
+        b?.readiness === 'unavailable' &&
+        b.readinessReason &&
+        CANNOT_START.has(b.readinessReason)
+      ) {
+        c.io.err(
+          `sbx: ${sanitizeRemote(id)} ${sanitizeRemote(b.buildId)} cannot become active: ${UNAVAILABLE[b.readinessReason]}`,
         );
         return SBX_EXIT.failed;
       }

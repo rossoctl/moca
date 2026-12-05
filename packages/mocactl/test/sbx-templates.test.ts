@@ -292,6 +292,24 @@ describe('templates show', () => {
     expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (memory)  default\n`);
   });
 
+  it('names not_installed, start_failed and install_failed', async () => {
+    for (const reason of ['not_installed', 'start_failed', 'install_failed']) {
+      const w = world({
+        'GET /v1/templates/my-python': () => ({
+          status: 200,
+          body: template({
+            readiness: 'unavailable',
+            readinessReason: reason,
+            builds: [build({ readiness: 'unavailable', readinessReason: reason })],
+          }),
+        }),
+      });
+      expect(await w.run(['templates', 'show', 'my-python']), reason).toBe(0);
+      expect(w.out()).toContain(`readiness   unavailable (${reason})\n`);
+      expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (${reason})  default\n`);
+    }
+  });
+
   it('says where a build waits in its host start line, or that it is in its idle grace', async () => {
     const OTHER = `sha256:${'d'.repeat(64)}`;
     const w = world({
@@ -631,6 +649,51 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
       'my-python: waiting: unavailable: no host holding it has the memory for its worker now',
     );
     expect(errs).not.toContain('no active slot');
+  });
+
+  it('--wait: stops with exit 1 on not_installed and start_failed, saying why', async () => {
+    const said = {
+      not_installed:
+        'cannot become active: unavailable: its worker is not installed on its host (an operator installs it)',
+      start_failed:
+        'cannot become active: unavailable: its worker failed to start on its host (an operator must look at the host)',
+    };
+    for (const [reason, text] of Object.entries(said)) {
+      const path = `/v1/templates/my-python/builds/${encodeURIComponent(BUILD_ID)}`;
+      const w = waiting({
+        'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),
+        [`GET ${path}`]: () => ({
+          status: 200,
+          body: build({ readiness: 'unavailable', readinessReason: reason }),
+        }),
+      });
+      expect(await cmdActivate(w.c, 'my-python', { wait: true }), reason).toBe(SBX_EXIT.failed);
+      expect(w.io.errs.join(''), reason).toContain(`sbx: my-python ${BUILD_ID} ${text}`);
+      expect(
+        w.cp.calls.filter((x) => x.path === path),
+        reason,
+      ).toHaveLength(1);
+      expect(w.slept, reason).toEqual([]);
+    }
+  });
+
+  it('--wait: keeps waiting on install_failed, saying so', async () => {
+    let reads = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),
+      [`GET /v1/templates/my-python/builds/${encodeURIComponent(BUILD_ID)}`]: () => ({
+        status: 200,
+        body:
+          ++reads < 2
+            ? build({ readiness: 'unavailable', readinessReason: 'install_failed' })
+            : build({ readiness: 'active' }),
+      }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    expect(w.io.errs.join('')).toContain(
+      'my-python: waiting: unavailable: installing its worker failed; the host tries again every 5 minutes',
+    );
+    expect(w.io.outs.join('')).toContain(`my-python ${BUILD_ID} active, leased until`);
   });
 
   it('sizes --wait from the start line: (ceil(position / concurrency) + 1) start times plus a quarter, 1800 s to 4 h', () => {

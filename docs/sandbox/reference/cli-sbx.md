@@ -301,7 +301,9 @@ templates: what a sandbox is created from:
                                                  until it is active, saying why it waits (queued at
                                                  N, no slot, memory); --timeout default 1800 s,
                                                  raised from the host's start line when queued
-                                                 (at most 4 h); exit 5 on a timeout
+                                                 (at most 4 h); exit 5 on a timeout; exit 1 at
+                                                 once if its worker is not installed or failed to
+                                                 start
   mocactl sbx templates deactivate ID [--stop-now] [--json]
                                                  release your leases on a template; with none left,
                                                  its worker drains and stops (after the host's idle
