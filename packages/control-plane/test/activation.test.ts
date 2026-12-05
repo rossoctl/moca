@@ -5241,6 +5241,29 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     });
   });
 
+  it("names in heldBy only the owner's templates the caller can see; usedMib is the whole", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 2 * c, [bob.sub]: 100_000 });
+    await activate(d, 't1', alice);
+    await activate(d, 't2', alice);
+    // t2 is private: bob may not learn it exists.
+    await HANDLERS.updateTemplate!(
+      ctx({ principal: alice, params: { id: 't2' }, body: { visibility: 'private' } }),
+      d,
+    );
+    const toBob = await refusal(() => activate(d, 't3', bob));
+    expect(toBob).toMatchObject({ code: 'quota_exceeded' });
+    expect(toBob!.extra).toMatchObject({ usedMib: 2 * c, limitMib: 2 * c });
+    expect(toBob!.extra!.heldBy).toEqual([{ template: 't1', buildId: hash('1'), costMib: c }]);
+    expect(JSON.stringify(toBob)).not.toContain('t2');
+    // The owner sees all of hers; so does an admin.
+    const toAlice = await refusal(() => activate(d, 't3', alice));
+    expect(toAlice!.extra!.heldBy.map((x: Body) => x.template)).toEqual(['t1', 't2']);
+    const toAdmin = await refusal(() => activate(d, 't3', admin));
+    expect(toAdmin!.extra!.heldBy.map((x: Body) => x.template)).toEqual(['t1', 't2']);
+  });
+
   it('never refuses a lease on a build already charged', async () => {
     const d = await three();
     const c = await cost(d, 't1');
@@ -5324,21 +5347,33 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
   });
 
   it('checks no quota for a declared template', async () => {
+    // Auto-install off and no memoryMib anywhere: alice's own leases fall under her active (1).
     const d = await setup(1, [{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
     attachedNow = ['sbx_py'];
     await registered(d, 't1', hash('1'), 'sbx_t1');
-    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 8);
-    await activate(d, 't1', alice); // alice's one active slot taken
-    d.config.workerTokens = true; // and no allowance anywhere: she reads as 0
-    // An imported build: no lease, no gate at all on a sandbox create.
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    // A host-managed build an admin adds to the declared template (owner null).
+    await registered(d, 'py', hash('9'), 'sbx_py2', admin, { another: true });
+    expect((await d.templates!.get('py'))!.owner).toBeNull();
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('9')]: 'py' }, 8);
+    expect(await quotaOf(d)).toBeNull();
+    await activate(d, 't1', alice); // her one active slot taken
+    // The active rule is live: another of her own is refused.
+    expect(await refusal(() => activate(d, 't2', alice))).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'active' },
+    });
+    // The declared template's build takes no active slot, and no memory charge.
+    expect((await activate(d, 'py', alice, { build: hash('9') })).status).toBe(200);
+    expect(((await HANDLERS.getQuota!(ctx({ principal: alice }), d)).body as Body).active).toEqual({
+      limit: 1,
+      used: 1,
+    });
+    // With auto-install on she reads as 0, and still: an imported build's sandbox create takes no
+    // lease and passes no gate at all.
+    d.config.workerTokens = true;
     const s = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 'py' } }), d);
     expect(s.status).toBe(201);
-    // A host-managed build an admin adds to the declared template: its activation checks no quota.
-    d.config.workerTokens = false;
-    await registered(d, 'py', hash('9'), 'sbx_py2', admin, { another: true });
-    d.config.workerTokens = true;
-    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('9')]: 'py' }, 8);
-    expect((await activate(d, 'py', alice, { build: hash('9') })).status).toBe(200);
     expect((await quotaOf(d)).charged).toEqual([
       { template: 't1', buildId: hash('1'), costMib: await cost(d, 't1') },
     ]);

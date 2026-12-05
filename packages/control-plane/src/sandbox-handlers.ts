@@ -1864,6 +1864,14 @@ async function takeLeaseLocked(
       const used = heldBy.reduce((n, x) => n + x.costMib, 0);
       const cost = costMib(fresh);
       if (used + cost > allowance.limitMib) {
+        // usedMib is the whole figure; heldBy names only the owner's templates the caller can see
+        // (canSee, as the catalog reads answer), so a refusal never discloses a private template.
+        const trusted = new Set(pol.trustedGateRecords);
+        const byId = new Map(docs.map((d) => [d.id, d]));
+        const shown =
+          owner === p.sub
+            ? heldBy
+            : heldBy.filter((x) => canSee(byId.get(x.template)!, p, trusted));
         throw new CpError(
           'quota_exceeded',
           owner === p.sub
@@ -1876,7 +1884,7 @@ async function takeLeaseLocked(
             limitMib: allowance.limitMib,
             usedMib: used,
             costMib: cost,
-            heldBy,
+            heldBy: shown,
           },
         );
       }
@@ -2013,36 +2021,40 @@ async function deactivate(ctx: RequestCtx, deps: CpDeps) {
   if (b.all !== undefined && typeof b.all !== 'boolean')
     throw new CpError('invalid_request', 'all must be a boolean');
   const all = b.all === true;
-  // Everyone's leases: an admin's release, or the owner's on their own template, whose memory
-  // allowance other users' leases hold (self-serve templates §5.2). The record names the caller.
-  if (all && !isAdmin(p) && d0.owner !== p.sub)
-    throw new CpError('forbidden', "only the template's owner or an admin releases every lease");
   const nowS = seconds(deps);
   let dropped = 0;
   // Builds whose idle grace this stopNow ends: unleased, with a lease end it had not covered yet.
   let ended = 0;
-  await cat.update(d0.id, async (cur) => ({
-    ...cur!,
-    builds: cur!.builds.map((x) => {
-      const live = (x.leases ?? []).filter((l) => l.until > nowS);
-      const keep = live.filter((l) => !(all || l.subject === p.sub));
-      dropped += live.length - keep.length;
-      // The end of its last lease: now when this drop leaves none, else what the expired leases
-      // this write clears said (lastLeaseEnd reads them before they go).
-      const prior = lastLeaseEnd(x, nowS);
-      const end = keep.length === 0 && live.length > 0 ? nowS : prior;
-      const out: TemplateBuild = {
-        ...x,
-        leases: keep,
-        ...(end !== undefined ? { lastLeaseEnd: end } : {}),
-      };
-      if (stopNow && keep.length === 0 && x.status === 'registered' && end !== undefined) {
-        if (x.stopNowAt === undefined || end > x.stopNowAt) ended += 1;
-        out.stopNowAt = nowS;
-      }
-      return out;
-    }),
-  }));
+  await cat.update(d0.id, async (cur) => {
+    // Everyone's leases: an admin's release, or the owner's on their own template, whose memory
+    // allowance other users' leases hold (self-serve templates §5.2). The owner is read here, in
+    // the write, so a transfer since the read above is judged as it now stands. The record names
+    // the caller.
+    if (all && !isAdmin(p) && cur!.owner !== p.sub)
+      throw new CpError('forbidden', "only the template's owner or an admin releases every lease");
+    return {
+      ...cur!,
+      builds: cur!.builds.map((x) => {
+        const live = (x.leases ?? []).filter((l) => l.until > nowS);
+        const keep = live.filter((l) => !(all || l.subject === p.sub));
+        dropped += live.length - keep.length;
+        // The end of its last lease: now when this drop leaves none, else what the expired leases
+        // this write clears said (lastLeaseEnd reads them before they go).
+        const prior = lastLeaseEnd(x, nowS);
+        const end = keep.length === 0 && live.length > 0 ? nowS : prior;
+        const out: TemplateBuild = {
+          ...x,
+          leases: keep,
+          ...(end !== undefined ? { lastLeaseEnd: end } : {}),
+        };
+        if (stopNow && keep.length === 0 && x.status === 'registered' && end !== undefined) {
+          if (x.stopNowAt === undefined || end > x.stopNowAt) ended += 1;
+          out.stopNowAt = nowS;
+        }
+        return out;
+      }),
+    };
+  });
   if (dropped > 0 || ended > 0) {
     await prov.append({
       stream: `template/${d0.id}`,
