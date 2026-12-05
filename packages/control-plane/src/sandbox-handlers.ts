@@ -26,8 +26,12 @@ import {
   type SandboxConfig,
 } from './sandbox-config.js';
 import {
+  chargeable,
+  chargedTo,
+  costMib,
   hostManaged,
   INSTALL_RETRY_S,
+  isPersonal,
   lastLeaseEnd,
   liveLeases,
   place,
@@ -36,6 +40,7 @@ import {
   readinessReasonOf,
   startQueue,
   startRetryAfterS,
+  type Charge,
   type HostView,
   type Placement,
   type StartQueue,
@@ -55,6 +60,7 @@ import {
   QUOTA_KEYS,
   quotaFor,
   TEMPLATE_ID_RE,
+  type MemoryAllowance,
   type Policy,
   type PolicyStore,
   type Profile,
@@ -1688,9 +1694,21 @@ function hostsBlock(deps: CpDeps, f: ReadinessFacts) {
   });
 }
 
-/** The builds `subject` holds a live lease on (§6.3): what the `active` quota counts. */
-const leasedBy = (docs: TemplateDoc[], subject: string, nowS: number): TemplateBuild[] =>
+/**
+ * The builds `subject` holds a live lease on (§6.3) that its `active` quota bounds: those of a
+ * personal template whose owner has no memory allowance rule (self-serve templates §5.2). A lease
+ * on a build its owner's allowance is charged with, or on a declared template's (charged to nobody,
+ * checked against no quota), takes no `active` slot, so every lease is bounded by one rule at most.
+ */
+const leasedBy = (
+  docs: TemplateDoc[],
+  subject: string,
+  nowS: number,
+  pol: Policy,
+  autoInstall: boolean,
+): TemplateBuild[] =>
   docs
+    .filter((d) => isPersonal(d) && memoryFor(pol, d.owner!, autoInstall) === null)
     .flatMap((d) => d.builds)
     // Only a registered build's lease counts: a retire or a reject drops its leases, and none is
     // written after (takeLeaseLocked), but a lease on an ended build never holds a quota slot.
@@ -1829,16 +1847,54 @@ async function takeLeaseLocked(
     throw new CpError('template_unavailable', 'this build is no longer registered', undefined, {
       readiness: 'unavailable',
     });
-  // A renewal does not count against itself.
-  const held = leasedBy(docs, p.sub, nowS).filter((x) => x.buildId !== target.buildId);
-  const activeLimit = quotaFor(pol, p.sub).active;
-  if (held.length >= activeLimit) {
-    throw new CpError(
-      'quota_exceeded',
-      `at most ${activeLimit} active templates per subject`,
-      undefined,
-      { quota: 'active' },
+  // A graced worker gives its slot up to this lease (it is not `placed`, so never "displaced"
+  // below); the workers with a live sandbox drain, keep their slot, and are never graced. Also what
+  // the memory allowance counts as charged (chargeable).
+  const busy = await busyWorkers(deps, nowS);
+  const autoInstall = deps.config.workerTokens === true;
+  // One rule per lease (self-serve templates §5.2): the owner's memory allowance when the owner's
+  // effective quota has one (the 0 it reads as with auto-install on included), else the caller's
+  // `active`, as before. A declared template (no owner) is charged to nobody and checks neither.
+  const owner = isPersonal(mineNow!) ? mineNow!.owner : null;
+  const allowance = owner ? memoryFor(pol, owner, autoInstall) : null;
+  if (owner && allowance) {
+    // A lease on a build already charged adds nothing: never refused, even over the allowance.
+    if (!chargeable(fresh, nowS, hosts, busy)) {
+      const heldBy = chargedTo(docs, owner, nowS, hosts, busy);
+      const used = heldBy.reduce((n, x) => n + x.costMib, 0);
+      const cost = costMib(fresh);
+      if (used + cost > allowance.limitMib) {
+        throw new CpError(
+          'quota_exceeded',
+          owner === p.sub
+            ? `your memory allowance (${allowance.limitMib} MiB) is full: ${used} MiB held by your active templates`
+            : `the owner's memory allowance is full (${owner}: ${used} of ${allowance.limitMib} MiB)`,
+          undefined,
+          {
+            quota: 'memory',
+            owner,
+            limitMib: allowance.limitMib,
+            usedMib: used,
+            costMib: cost,
+            heldBy,
+          },
+        );
+      }
+    }
+  } else if (owner) {
+    // A renewal does not count against itself.
+    const held = leasedBy(docs, p.sub, nowS, pol, autoInstall).filter(
+      (x) => x.buildId !== target.buildId,
     );
+    const activeLimit = quotaFor(pol, p.sub).active;
+    if (held.length >= activeLimit) {
+      throw new CpError(
+        'quota_exceeded',
+        `at most ${activeLimit} active templates per subject`,
+        undefined,
+        { quota: 'active' },
+      );
+    }
   }
   const withLease = (x: TemplateBuild, record?: string): TemplateBuild => {
     const others = (x.leases ?? []).filter((l) => l.subject !== p.sub && l.until > nowS);
@@ -1860,9 +1916,6 @@ async function takeLeaseLocked(
   const trial = docs.map((d) =>
     d.id !== d0.id ? d : { ...d, builds: d.builds.map((x) => (x === fresh ? withLease(x) : x)) },
   );
-  // A graced worker gives its slot up to this lease (it is not `placed`, so never "displaced"
-  // below); the workers with a live sandbox drain, keep their slot, and are never graced.
-  const busy = await busyWorkers(deps, nowS);
   const pl = place(trial, hosts, nowS, busy);
   // A held build is never evicted to make room (§6.3): placement breaks a tie of equal `since` (whole
   // seconds) by buildId, so a lease taken in the same second as a placed one could otherwise sort
@@ -3226,8 +3279,33 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const quota = quotaFor(pol, p.sub);
     const u = await usage(cat, p.sub);
     const nowS = seconds(deps);
-    // The builds this subject holds a live lease on (§6.3), as activate counts them.
-    const active = leasedBy(await cat.list(), p.sub, nowS).length;
+    const docs = await cat.list();
+    const autoInstall = deps.config.workerTokens === true;
+    // The builds this subject holds a live lease on (§6.3) that `active` bounds, as activate counts.
+    const active = leasedBy(docs, p.sub, nowS, pol, autoInstall).length;
+    // The memory allowance (self-serve templates §5.2): null when no allowance rule applies.
+    const allowance = memoryFor(pol, p.sub, autoInstall);
+    let memory: {
+      limitMib: number;
+      usedMib: number;
+      source: MemoryAllowance['source'];
+      charged: Charge[];
+    } | null = null;
+    if (allowance) {
+      const charged = chargedTo(
+        docs,
+        p.sub,
+        nowS,
+        hostViewsOf(deps),
+        await busyWorkers(deps, nowS),
+      );
+      memory = {
+        limitMib: allowance.limitMib,
+        usedMib: charged.reduce((n, x) => n + x.costMib, 0),
+        source: allowance.source,
+        charged,
+      };
+    }
     // SBX0's live-sandbox cap: shown where it applies, so a client sees it before a create is
     // refused by it.
     let sandboxes: { limit: number; used: number } | undefined;
@@ -3247,6 +3325,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         // its own, as an override may leave it to the default.
         quotaSource: pol.quotaBySubject?.[p.sub] ? 'subject' : 'default',
         ownedSource: ownedSource(pol, p.sub),
+        memory,
         ...(sandboxes ? { sandboxes } : {}),
       },
     };

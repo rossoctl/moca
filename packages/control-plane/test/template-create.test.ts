@@ -847,12 +847,17 @@ it("gives each build a distinct handle from a production id's random hex", async
 describe('the create gate: templates_not_enabled (§5.1)', () => {
   const NOT_ENABLED = "making templates isn't enabled for you on this deployment; ask an admin";
   const Q = { templates: 100, buildsQueued: 10, active: 8 };
-  const gated = (quota: Partial<Policy['quota']>, workerTokens = false, over = {}) => {
+  const gated = (
+    quota: Partial<Policy['quota']>,
+    workerTokens = false,
+    over = {},
+    declared: { id: string; worker: string; description: string; tools: string[] }[] = [],
+  ) => {
     const dir = mkdtempSync(join(tmpdir(), 'cp-gate-'));
     const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
     const d = makeDeps({
       newId: () => `${(++seq).toString(16).padStart(26, '0')}000000`,
-      templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
+      templates: new FileTemplateCatalog({ dir, declared, provenance }),
       provenance,
       policy: new FilePolicyStore({ dir, provenance }),
       config: { routeProfile: 'sandbox', workerTokens },
@@ -942,5 +947,19 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     await setQuota(d, alice.sub, { memoryMib: 4096 });
     await setQuota(d, admin.sub, { memoryMib: 0 });
     expect((await newBuild(d, admin)).status).toBe(202);
+  });
+
+  it('never gates a declared template (no owner): an admin at 0 adds a build to one', async () => {
+    const py = { id: 'py', worker: 'sbx_py', description: 'py', tools: [] };
+    const { d, ready } = gated({ memoryMib: 0 }, true, {}, [py]);
+    await ready;
+    expect((await d.templates!.get('py'))!.owner).toBeNull();
+    const { id: _i, ...b } = body({ spec: { ...spec, description: 'declared, next' } });
+    const r = await HANDLERS.createTemplateBuild!(
+      ctx({ principal: admin, params: { id: 'py' }, body: b }),
+      d,
+    );
+    expect(r.status).toBe(202);
+    expect(audited(d)).toEqual([]);
   });
 });

@@ -566,6 +566,69 @@ export function place(
 }
 
 /**
+ * A store template charged to its owner (self-serve templates §5.2): one with an owner. A declared
+ * or imported template (owner null) is charged to nobody. Step 6 adds: and not system-wide.
+ */
+export function isPersonal(d: TemplateDoc): boolean {
+  return d.owner !== null;
+}
+
+/**
+ * Whether a build holds memory the control plane counts against an allowance (self-serve
+ * templates §5.2): it has a live lease (anyone's); its worker runs on a fresh host (`hosts` are
+ * hostViewsOf's, so only fresh ones: the host's held builds marked running, or its memory's
+ * running workers, as placement reads them), a graced worker included; or its worker is busy (a
+ * live sandbox, or a pinned session's hold: busyWorkers). A retired build whose worker still runs
+ * counts too.
+ */
+export function chargeable(
+  b: TemplateBuild,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): boolean {
+  if (liveLeases(b, nowS).length > 0) return true;
+  if (b.worker !== '' && busy.has(b.worker)) return true;
+  return hosts.some(
+    (h) =>
+      (h.running ?? []).includes(b.buildId) ||
+      (b.worker !== '' && (h.memory?.running ?? []).includes(b.worker)),
+  );
+}
+
+/** One build charged to an owner's memory allowance, at its costMib. */
+export interface Charge {
+  template: string;
+  buildId: string;
+  costMib: number;
+}
+
+/**
+ * The personal, host-managed builds of `owner`'s templates that are chargeable, each at its
+ * costMib (self-serve templates §5.2). A build id is charged once per template: a superseded twin
+ * that keeps the id (template-catalog.ts buildById) is the same worker, not a second one.
+ */
+export function chargedTo(
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): Charge[] {
+  const out: Charge[] = [];
+  for (const d of docs) {
+    if (!isPersonal(d) || d.owner !== owner) continue;
+    const seen = new Set<string>();
+    for (const b of d.builds) {
+      if (!hostManaged(b) || seen.has(b.buildId) || !chargeable(b, nowS, hosts, busy)) continue;
+      seen.add(b.buildId);
+      out.push({ template: d.id, buildId: b.buildId, costMib: costMib(b) });
+    }
+  }
+  return out;
+}
+
+/**
  * Readiness of a registered build (§3.3), from what is wanted, placed and attached. `p` is null on
  * a deployment where no host agent has reported: readiness is then the worker's presence alone, as
  * it always is for a build no host can hold (hostManaged). A wanted build is `unavailable` when it
