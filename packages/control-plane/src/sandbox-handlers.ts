@@ -2996,6 +2996,7 @@ async function listTemplateOwners(ctx: RequestCtx, deps: CpDeps) {
     if (d.owner === null) continue;
     const def = resolveBuild(d, {});
     if (!def || def.status !== 'registered') continue;
+    // Agrees with templateKind: the owner-null (built-in) templates were skipped above.
     const kind = isPersonal(d) ? 'personal' : 'system';
     const list = byOwner.get(d.owner) ?? [];
     list.push({ id: d.id, kind, buildId: def.buildId, costMib: costMib(def) });
