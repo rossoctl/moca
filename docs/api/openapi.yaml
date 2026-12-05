@@ -5635,7 +5635,8 @@ paths:
         holds yet (`not_held`, right after a build, until the next inventory lists it) is a wait
         too, with no lease taken. Both 409s are waits: a client asks again after Retry-After
         (`mocactl` waits up to 10 minutes, saying why). The workspace is kept: the command after
-        the wait sees it.
+        the wait sees it. A mint with `{ "activity": false }` (one that runs no command) never
+        waits and takes no lease: it mints as before 1.48.0.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       requestBody:

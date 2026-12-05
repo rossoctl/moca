@@ -477,6 +477,8 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(x.sent()).toBe(0);
     });
 
+    // sbx get's mint says activity: false, which the control plane never answers with a wait
+    // (§7.4): the minute's budget only bounds a control plane that does, and stays.
     it('sbx get (a read) waits a minute at most', async () => {
       const { home, env, io } = setup();
       const cp = fakeCp({
@@ -493,6 +495,34 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         now: k.now,
       });
       expect(k.slept).toEqual([25_000, 25_000, 10_000]);
+      // Its mints are activity: false ones.
+      const mints = cp.calls.filter((c) => c.path === `/v1/sandboxes/${SBX}/token`);
+      expect(mints.length).toBeGreaterThan(0);
+      expect(mints.every((c) => (c.body as { activity?: unknown })?.activity === false)).toBe(true);
+    });
+
+    it('sbx env prints its exports when the worker is stopped', async () => {
+      const { home, env, io } = setup();
+      // As the control plane answers a stopped worker's sandbox: an activity mint waits, an
+      // activity: false one mints.
+      const cp = fakeCp({
+        [MINT]: (req) =>
+          (req.body as { activity?: unknown } | undefined)?.activity === false
+            ? minted()
+            : refused('template_not_active', ACTIVATING, '30')(),
+      });
+      const k = clock();
+      expect(
+        await sbxMain(['env', SBX], env, io, {
+          home,
+          fetchImpl: cp.fetchImpl,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(io.outs.join('')).toContain("export SBX_SANDBOX_ID='sbx_node22'");
+      expect(k.slept).toEqual([]);
+      expect(cp.calls.filter((c) => c.path === `/v1/sandboxes/${SBX}/token`)).toHaveLength(1);
     });
 
     it('still does not retry template_unavailable', async () => {

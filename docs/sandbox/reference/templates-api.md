@@ -196,7 +196,9 @@ template's registered default build and every build of the owner's personal temp
   to make room. A personal build that can't be placed answers `409 no_active_slot` with
   `Retry-After`, and a lease over the quota `429 quota_exceeded`. Right after a build, before a
   host's inventory lists it, the mint waits too. Retry after the wait: the workspace is kept.
-  `mocactl` waits up to 10 minutes (a minute for an MCP tool call and `sbx get`).
+  `mocactl` waits up to 10 minutes (a minute for an MCP tool call). A mint with
+  `{"activity": false}` (one that runs no command: `sbx get`, `sbx env`, `sbx rm`'s last step)
+  never waits and takes no lease: it mints as before.
 - The rest of a sandbox create is unrelated to templates: its `name`, `labels`, lease `mode`,
   `idleTimeoutS` and `cacheDropS`, and its idle lifetime `idleLifetimeS` (at least 3600 s, at most the
   deployment's maximum; `mocactl sbx create --lifetime`). See

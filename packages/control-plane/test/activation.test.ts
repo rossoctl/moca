@@ -2618,6 +2618,27 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     });
     expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
   });
+
+  it('an activity: false mint on an unattached worker answers 200 with no lease and no record', async () => {
+    const { d, id } = await stopped();
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    const leases = await leasesOf(d);
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    const rec = await d.sandboxes!.get(id, nowS());
+    const r = await mint(d, id, { activity: false });
+    expect(r.status).toBe(200);
+    expect((r.body as Body).token).toEqual(expect.any(String));
+    // No first-use lease, no activate record, the sandbox record untouched.
+    expect(await leasesOf(d)).toEqual(leases);
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toEqual([]);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+    expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
+    // An activity mint still waits, and takes the lease.
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+  });
 });
 
 describe('every link of a sandbox is a record digest (§7.1)', () => {

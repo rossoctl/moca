@@ -64,11 +64,12 @@ templates design §7). Additive:
   `409 template_not_active` with `readiness` and `Retry-After`; a caller already holding a live
   lease is only answered the wait. A personal build that can't be placed answers
   `409 no_active_slot` with `Retry-After`; a lease over the quota `429 quota_exceeded`. `not_held`
-  right after a build is a wait. The workspace is kept.
+  right after a build is a wait. The workspace is kept. A mint with `{ "activity": false }` never
+  waits and takes no lease: it mints as before.
 - The relay (`sandbox/v1`) answers a draining worker's refusal of a new Exec (`worker_stopping:`)
   with the retryable gRPC status `UNAVAILABLE`, not `INTERNAL`: the command never started.
   `mocactl` sends such an Exec once more after a fresh mint, and waits out the mint's 409s for up
-  to 10 minutes (60 s for an MCP tool call and `sbx get`), saying why; Ctrl-C ends the wait.
+  to 10 minutes (60 s for an MCP tool call), saying why; Ctrl-C ends the wait.
 
 A control plane older than 1.48.0 sends no `preempt` (and ignores `limits.preempt`), so a current
 agent stops nothing for it and never sends `preempt_refused`; an agent older than it reports no

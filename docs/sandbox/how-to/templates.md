@@ -166,8 +166,9 @@ it runs no command and holds no lease-mode VM, and your sandboxes on it keep the
   ```
 
   The command then runs once, and sees your workspace as you left it. Ctrl-C ends the wait. An
-  agent's tool call through `mocactl sbx mcp`, and `mocactl sbx get`, wait at most a minute, then
-  report the refusal.
+  agent's tool call through `mocactl sbx mcp` waits at most a minute, then reports the refusal.
+  `mocactl sbx get` and `mocactl sbx env` run no command: they never wait, and never start the
+  worker.
 
 - **To avoid it**, ask an admin to make a template many people use system-wide
   ([below](#ask-an-admin-to-make-your-template-system-wide)): system-wide templates are placed

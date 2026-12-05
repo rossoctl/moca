@@ -3963,6 +3963,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
    * Mint an exec token. An activity mint (the default; `activity: false` opts out) first slides the
    * sandbox's deadline to at least now plus its idle lifetime (idle-lifetime spec §4.2), and the
    * token is capped at that moved deadline, which the response reports as `sandboxExpiresAt`.
+   * Only an activity mint waits for a worker that is not attached (self-serve templates §7.4).
    */
   mintSandboxToken: async (ctx, deps) => {
     const read = await assertSandboxOwner(ctx, deps, { admin: false });
@@ -3974,7 +3975,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     await refuseWorkerGone(deps, read, now);
     // One expected back (preempted, a host restart, a stop after its leases ended): a wait, its
     // lease taken as on first use, and no token for an Exec the relay could not route (§7.4).
-    await waitForWorker(deps, ctx.principal!, read, now);
+    // An activity: false mint (sbx get, rm's end-on-worker step, sbx env) is not use: it takes no
+    // lease and never waits, and mints as it did before priority and preemption.
+    if (activity) await waitForWorker(deps, ctx.principal!, read, now);
     let rec = await underPolicy(deps, ctx.principal!.sub, read, now);
     if (activity) rec = await extend(deps, rec, now);
     const { token, exp } = mintSandboxToken(deps.signer, {

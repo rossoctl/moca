@@ -261,7 +261,8 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
     try {
       x = await openExec(c, id, factory, {
         ...mintWaitOf(c),
-        // A read waits a minute at most for the worker (§7.4).
+        // A read waits a minute at most for the worker (§7.4); its activity: false mint is never
+        // answered with a wait by a current control plane, so the bound is only a backstop.
         waitBudgetMs: SHORT_MINT_WAIT_MS,
         activity: false,
       });
