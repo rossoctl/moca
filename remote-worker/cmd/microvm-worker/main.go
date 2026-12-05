@@ -1016,19 +1016,13 @@ func main() {
 	log.Printf("microvm-worker: snapshot %s verified and pinned (%s, built %s on %s)",
 		man.Image, man.Hash, man.BuiltAt.Format(time.RFC3339), man.InstanceType)
 
-	// Opt-in by SH_CONTROL_SOCKET: the template host agent's drain-if-idle (control.go). After
-	// the Probe, so the pool it drains is the one that serves; before the dial. A value set and
-	// not honourable stops the unit, as RELAY_TLS does.
+	// Opt-in by SH_CONTROL_SOCKET: the template host agent's drain-if-idle (control.go). The
+	// value is checked here, binding nothing; the socket is bound just before the dial loop,
+	// after every start-up check that can log.Fatalf (which skips defers and would leave the
+	// socket file behind). A value set and not honourable stops the unit, as RELAY_TLS does.
 	controlPath, err := controlSocketPath(get)
 	if err != nil {
 		log.Fatalf("microvm-worker: %v", err)
-	}
-	if controlPath != "" {
-		stopControl, err := serveControl(controlPath, pool.DrainIfIdle)
-		if err != nil {
-			log.Fatalf("microvm-worker: %v", err)
-		}
-		defer stopControl()
 	}
 
 	relayAddr := env(get, "RELAY_ADDR", "localhost:8443")
@@ -1137,6 +1131,16 @@ func main() {
 	}
 	if w := balloonWarning(cfg.ManifestFeatures); w != "" {
 		log.Printf("microvm-worker: %s", w)
+	}
+
+	// The last start-up step that can fail: nothing after it calls log.Fatalf, so the deferred
+	// stop always runs and removes the socket file.
+	if controlPath != "" {
+		stopControl, err := serveControl(controlPath, pool.DrainIfIdle)
+		if err != nil {
+			log.Fatalf("microvm-worker: %v", err)
+		}
+		defer stopControl()
 	}
 
 	backoff := backoffMin

@@ -269,25 +269,27 @@ func TestDrainUndoesItselfAfter30sAndARepeatRestartsIt(t *testing.T) {
 	}
 }
 
-// Decision 10: a drain, a stop and a fresh pool on the same root keep a key's workspace.
-func TestWorkspaceSurvivesADrainAndRestart(t *testing.T) {
-	root := t.TempDir()
-	cfg := Config{
-		SnapshotDir:       t.TempDir(),
-		WorkspaceRoot:     root,
-		MaxRuns:           4,
-		MaxCommittedBytes: 8 << 30,
-	}
+// clockAt is a fake clock reading t: the startup sweep compares the clock with real file mtimes,
+// so a test of its age rule needs the clock on the wall's timeline, not newFakeClock's fixed date.
+func clockAt(t time.Time) *fakeClock {
+	c := newFakeClock()
+	c.now = t
+	return c
+}
+
+// drainAndStop runs one Exec for key k on a pool over cfg, writes <root>/k/marker, drains the
+// pool and closes it: the worker's side of a template install. It returns the marker's path.
+func drainAndStop(t *testing.T, cfg Config) string {
+	t.Helper()
 	lc := newFakeLauncher()
-	cfg.VMM = lc.Kind()
-	p, err := New(cfg, lc, newFakeClock())
+	p, err := New(cfg, lc, clockAt(time.Now()))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	if _, err := p.Exec(context.Background(), "k", Exec{Command: "true"}, &capturingSink{}); err != nil {
 		t.Fatalf("Exec: %v", err)
 	}
-	marker := filepath.Join(root, "k", "marker")
+	marker := filepath.Join(cfg.WorkspaceRoot, "k", "marker")
 	if err := os.WriteFile(marker, []byte("kept"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -297,32 +299,71 @@ func TestWorkspaceSurvivesADrainAndRestart(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	return marker
+}
 
-	lc2 := newFakeLauncher()
-	var dirs []string
-	var dirMu sync.Mutex
-	lc2.setBeforeRestore(func(req RestoreRequest) {
+// Decision 10: a drain, a stop and a fresh pool on the same root keep a key's workspace, because
+// Close never removes workspaces and the startup sweep keeps one younger than WorkspaceIdle. The
+// negative control restarts with the clock past WorkspaceIdle and sees it swept, so the first
+// case is the age rule holding, not the sweep never looking.
+func TestWorkspaceSurvivesADrainAndRestart(t *testing.T) {
+	const idle = time.Hour
+	config := func(t *testing.T) Config {
+		return Config{
+			VMM:               Firecracker,
+			SnapshotDir:       t.TempDir(),
+			WorkspaceRoot:     t.TempDir(),
+			MaxRuns:           4,
+			MaxCommittedBytes: 8 << 30,
+			WorkspaceIdle:     idle,
+		}
+	}
+
+	t.Run("younger than WorkspaceIdle is kept", func(t *testing.T) {
+		cfg := config(t)
+		marker := drainAndStop(t, cfg)
+
+		lc2 := newFakeLauncher()
+		var dirs []string
+		var dirMu sync.Mutex
+		lc2.setBeforeRestore(func(req RestoreRequest) {
+			dirMu.Lock()
+			dirs = append(dirs, req.WorkspaceDir)
+			dirMu.Unlock()
+		})
+		// Restarted a minute later: well inside WorkspaceIdle.
+		p2, err := New(cfg, lc2, clockAt(time.Now().Add(time.Minute)))
+		if err != nil {
+			t.Fatalf("New after restart: %v", err)
+		}
+		t.Cleanup(func() { _ = p2.Close() })
+		if b, err := os.ReadFile(marker); err != nil || string(b) != "kept" {
+			t.Fatalf("marker after restart: %q, %v", b, err)
+		}
+		if _, err := p2.Exec(context.Background(), "k", Exec{Command: "true"}, &capturingSink{}); err != nil {
+			t.Fatalf("Exec after restart: %v", err)
+		}
 		dirMu.Lock()
-		dirs = append(dirs, req.WorkspaceDir)
-		dirMu.Unlock()
+		defer dirMu.Unlock()
+		if want := filepath.Join(cfg.WorkspaceRoot, "k"); len(dirs) == 0 || dirs[0] != want {
+			t.Fatalf("restore workspace dirs = %v, want %s", dirs, want)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("marker after the Exec: %v", err)
+		}
 	})
-	p2, err := New(cfg, lc2, newFakeClock())
-	if err != nil {
-		t.Fatalf("New after restart: %v", err)
-	}
-	t.Cleanup(func() { _ = p2.Close() })
-	if b, err := os.ReadFile(marker); err != nil || string(b) != "kept" {
-		t.Fatalf("marker after restart: %q, %v", b, err)
-	}
-	if _, err := p2.Exec(context.Background(), "k", Exec{Command: "true"}, &capturingSink{}); err != nil {
-		t.Fatalf("Exec after restart: %v", err)
-	}
-	dirMu.Lock()
-	defer dirMu.Unlock()
-	if len(dirs) == 0 || dirs[0] != filepath.Join(root, "k") {
-		t.Fatalf("restore workspace dirs = %v, want %s", dirs, filepath.Join(root, "k"))
-	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Errorf("marker after the Exec: %v", err)
-	}
+
+	t.Run("older than WorkspaceIdle is swept", func(t *testing.T) {
+		cfg := config(t)
+		marker := drainAndStop(t, cfg)
+		// Restarted past WorkspaceIdle: the startup sweep detaches the workspace in New.
+		p2, err := New(cfg, newFakeLauncher(), clockAt(time.Now().Add(idle+time.Minute)))
+		if err != nil {
+			t.Fatalf("New after restart: %v", err)
+		}
+		t.Cleanup(func() { _ = p2.Close() })
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("marker after a restart past WorkspaceIdle: %v, want it swept", err)
+		}
+	})
 }
