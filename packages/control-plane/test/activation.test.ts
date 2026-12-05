@@ -4105,6 +4105,20 @@ describe('place, alone', () => {
     expect(w.run.map((e: Body) => e.template)).toEqual(['t2', 't1']);
   });
 
+  it("an attached report sets its worker's start time in the host registry", async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1');
+    const t = Math.floor(now / 1000);
+    expect(d.hosts!.preemptInputs(t).startedAt.has('sbx_t1')).toBe(false);
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'attached' }),
+      d,
+    );
+    expect(d.hosts!.preemptInputs(t).startedAt.get('sbx_t1')).toBe(t);
+  });
+
   it('reads readiness unknown when presence is unreadable', () => {
     expect(readinessOf(doc('a', hash('a'), 0).builds[0]!, 0, null, null)).toBe('unknown');
   });

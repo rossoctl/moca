@@ -1,3 +1,4 @@
+import type { Ask } from './preemption.js';
 import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 
 /**
@@ -207,6 +208,17 @@ export interface Placement {
    * keeps trying; their readiness is `unavailable` until their worker attaches.
    */
   failed: Map<string, WorkerFailure>;
+  /**
+   * System-wide builds unplaced for memory or a slot that preemption can fit (self-serve templates
+   * §7.1-§7.2): their lease is kept, read `activating` and queued. Empty from place(); filled by
+   * planPreemption (preemption.ts).
+   */
+  waiting: Set<string>;
+  /**
+   * host id -> the idle personal workers to ask to give way (`drain-if-idle`), each with the
+   * system-wide build it makes room for (§7.2). Empty from place(); filled by planPreemption.
+   */
+  preempt: Map<string, Ask[]>;
 }
 
 /** A build kept in its host's idle grace. */
@@ -320,6 +332,51 @@ export function wantedBuilds(
   );
 }
 
+/** What each host runs, as place() reads it (runningOnHosts). */
+export interface RunningOnHosts {
+  /** buildId -> its worker, of the registered builds and the ended ones whose worker may run. */
+  workerOf: Map<string, string>;
+  /** worker -> its build: a registered build's, else an ended one's own. */
+  buildOfWorker: Map<string, string>;
+  /** host id -> the builds it runs. */
+  runningBuilds: Map<string, Set<string>>;
+  /** host id -> the workers it runs. */
+  runningWorkers: Map<string, Set<string>>;
+}
+
+/**
+ * What each host runs, by build and by worker: its held builds marked running, and its memory's
+ * runningWorkers, the union of both (one may be newer than the other between inventories).
+ */
+export function runningOnHosts(docs: TemplateDoc[], hosts: HostView[]): RunningOnHosts {
+  const workerOf = new Map<string, string>();
+  // A retired build's worker still draining a live sandbox keeps running too (§5.1), and so does
+  // one an admin rejected after the fact (§5.2), so it counts.
+  const buildOfWorker = new Map<string, string>();
+  for (const d of docs)
+    for (const b of d.builds)
+      if (b.status === 'registered' || endedWithWorker(b)) {
+        // A superseded build keeps its id, retired, beside the registered one that took it over
+        // (template-catalog.ts buildById): the registered one's worker is the id's.
+        if (b.status === 'registered' || !workerOf.has(b.buildId))
+          workerOf.set(b.buildId, b.worker);
+        // A worker a registered build shares is that build's; an ended one's own is its own.
+        if (b.worker && (b.status === 'registered' || !buildOfWorker.has(b.worker)))
+          buildOfWorker.set(b.worker, b.buildId);
+      }
+  const runningBuilds = new Map<string, Set<string>>();
+  const runningWorkers = new Map<string, Set<string>>();
+  for (const h of hosts) {
+    const rb = new Set(h.running ?? []);
+    const rw = new Set(h.memory?.running ?? []);
+    for (const w of rw) if (buildOfWorker.has(w)) rb.add(buildOfWorker.get(w)!);
+    for (const id of rb) if (workerOf.get(id)) rw.add(workerOf.get(id)!);
+    runningBuilds.set(h.id, rb);
+    runningWorkers.set(h.id, rw);
+  }
+  return { workerOf, buildOfWorker, runningBuilds, runningWorkers };
+}
+
 /**
  * Placement (§6.2, with its memory rule). Each host's count starts at the workers that stay
  * running on it whatever this pass decides: the wanted builds it runs, and the unleased ones it
@@ -372,38 +429,12 @@ export function place(
   const unplaced = new Map<string, Unplaced>();
   const wanted = wantedBuilds(docs, nowS);
   const wantedIds = new Set(wanted.map((w) => w.build.buildId));
-  const workerOf = new Map<string, string>();
-  // A retired build's worker still draining a live sandbox keeps running too (§5.1), and so does
-  // one an admin rejected after the fact (§5.2), so it counts.
-  const buildOfWorker = new Map<string, string>();
-  for (const d of docs)
-    for (const b of d.builds)
-      if (b.status === 'registered' || endedWithWorker(b)) {
-        // A superseded build keeps its id, retired, beside the registered one that took it over
-        // (template-catalog.ts buildById): the registered one's worker is the id's.
-        if (b.status === 'registered' || !workerOf.has(b.buildId))
-          workerOf.set(b.buildId, b.worker);
-        // A worker a registered build shares is that build's; an ended one's own is its own.
-        if (b.worker && (b.status === 'registered' || !buildOfWorker.has(b.worker)))
-          buildOfWorker.set(b.worker, b.buildId);
-      }
+  const { workerOf, runningBuilds, runningWorkers } = runningOnHosts(docs, hosts);
   // Every build's cost by its worker, whatever its status: a draining or retired build's worker
   // that still runs holds its memfile as much as a wanted one's.
   const costByWorker = new Map<string, number>();
   for (const d of docs)
     for (const b of d.builds) if (b.worker) costByWorker.set(b.worker, costMib(b));
-  // What each host runs, by build and by worker: its held builds marked running, and its memory's
-  // runningWorkers, the union of both (one may be newer than the other between inventories).
-  const runningBuilds = new Map<string, Set<string>>();
-  const runningWorkers = new Map<string, Set<string>>();
-  for (const h of hosts) {
-    const rb = new Set(h.running ?? []);
-    const rw = new Set(h.memory?.running ?? []);
-    for (const w of rw) if (buildOfWorker.has(w)) rb.add(buildOfWorker.get(w)!);
-    for (const id of rb) if (workerOf.get(id)) rw.add(workerOf.get(id)!);
-    runningBuilds.set(h.id, rb);
-    runningWorkers.set(h.id, rw);
-  }
   const stays = (id: string) =>
     workerOf.has(id) && (wantedIds.has(id) || busy.has(workerOf.get(id)!));
   const used = new Map(
@@ -572,7 +603,17 @@ export function place(
     const reason = failureOfRefusal(r, view!.autoInstall === true);
     if (reason) failed.set(buildId, { reason, host: hostId, detail: r.reason, at: r.at });
   }
-  return { placed, unplaced, used, memory: memUse, graced, displaced, failed };
+  return {
+    placed,
+    unplaced,
+    used,
+    memory: memUse,
+    graced,
+    displaced,
+    failed,
+    waiting: new Set(),
+    preempt: new Map(),
+  };
 }
 
 /**

@@ -11,6 +11,7 @@ import {
   type TemplateDoc,
 } from './template-catalog.js';
 import { activationLock } from './activation-lock.js';
+import { PREEMPT_BUSY_S, PREEMPT_FLAP_S, type PreemptInputs } from './preemption.js';
 import {
   hostManaged,
   liveLeases,
@@ -231,6 +232,46 @@ export class HostRegistry {
       else this.sessionUse.delete(b);
     }
     return out;
+  }
+  /**
+   * Preemption's marks (self-serve templates §7.2), by worker, in memory as the host state is: a
+   * restart forgets them, which at worst lets one worker be asked again early. `startedAt`: its
+   * last attach (the `attached` report); `preemptedAt`: when preemption stopped it; `busyUntil`:
+   * not asked again before (a `preempt_refused`); `asked`: the pending ask, so the `detached`
+   * record can name the build it made room for.
+   */
+  private readonly startedAt = new Map<string, number>();
+  private readonly preemptedAt = new Map<string, number>();
+  private readonly busyUntil = new Map<string, number>();
+  private readonly asked = new Map<string, { for: string; host: string; at: number }>();
+  /** What planPreemption reads now; the marks past their window are dropped. */
+  preemptInputs(nowS: number): PreemptInputs {
+    for (const [w, t] of this.preemptedAt)
+      if (nowS - t >= PREEMPT_FLAP_S) this.preemptedAt.delete(w);
+    for (const [w, t] of this.busyUntil) if (t <= nowS) this.busyUntil.delete(w);
+    return {
+      sessionWorkers: new Set(this.sessionWorkers(nowS)),
+      startedAt: this.startedAt,
+      preemptedAt: this.preemptedAt,
+      busyUntil: this.busyUntil,
+    };
+  }
+  markAttached(worker: string, nowS: number): void {
+    this.startedAt.set(worker, nowS);
+  }
+  markPreempted(worker: string, nowS: number): void {
+    this.preemptedAt.set(worker, nowS);
+  }
+  /** A busy answer: not asked again for PREEMPT_BUSY_S. */
+  markBusy(worker: string, nowS: number): void {
+    this.busyUntil.set(worker, nowS + PREEMPT_BUSY_S);
+  }
+  ask(worker: string, a: { for: string; host: string; at: number }): void {
+    this.asked.set(worker, a);
+  }
+  /** The system-wide build `worker` was last asked to make room for, if any. */
+  askedFor(worker: string): string | undefined {
+    return this.asked.get(worker)?.for;
   }
 }
 
@@ -794,6 +835,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       const others = st.running.filter((x) => x !== buildId);
       st.running = event === 'attached' ? [...others, buildId] : others;
     }
+    // Its start time, for preemption's most-recently-started-first and its no-flapping rule (§7.2).
+    if (event === 'attached' && target.worker) deps.hosts!.markAttached(target.worker, nowS);
     // The memory report's runningWorkers stay as the inventory said: they are what its MemAvailable
     // reflects. A worker started since is pending on that side until the next inventory (place()).
     // A refusal the same as this host's last one for a build it is still asked to run (the agent
