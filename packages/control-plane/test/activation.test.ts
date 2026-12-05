@@ -5911,7 +5911,6 @@ describe('system-wide first (self-serve templates §7)', () => {
     );
     await activate(d, 't2');
     // The host stops t1 for preemption.
-    d.hosts!.markPreempted('sbx_t1', nowS());
     await report(d, { buildId: hash('1'), event: 'detached', reason: 'preempted' });
     attachedNow = [];
     expect(await buildOf(d, 't2')).toMatchObject({ readiness: 'activating' });
@@ -6057,12 +6056,28 @@ describe('system-wide first (self-serve templates §7)', () => {
     });
   });
 
+  it('a preemption mark ends once the worker re-attached: after a plain detach it reads no_slot', async () => {
+    const d = await full();
+    await activate(d, 't2');
+    await wanted(d);
+    await report(d, { buildId: hash('1'), event: 'detached', reason: 'preempted' });
+    // Started again within the no-flapping window, then stopped for another reason.
+    now += 10_000;
+    await report(d, { buildId: hash('1'), event: 'attached' });
+    await report(d, { buildId: hash('1'), event: 'detached' });
+    attachedNow = [];
+    expect(d.hosts!.preemptInputs(nowS()).preemptedAt.has('sbx_t1')).toBe(false);
+    expect(await buildOf(d, 't1')).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'no_slot',
+    });
+  });
+
   it('a preempted build is placed again on another holder with room', async () => {
     const d = await full();
     await inventory(d, 'host-2', { [hash('1')]: 't1' }, 1);
     await activate(d, 't2');
     expect(await buildOf(d, 't2')).toMatchObject({ readiness: 'activating', queued: true });
-    d.hosts!.markPreempted('sbx_t1', nowS());
     await report(d, { buildId: hash('1'), event: 'detached', reason: 'preempted' });
     attachedNow = [];
     // t2 takes host-1's slot; t1 goes to host-2, after it.

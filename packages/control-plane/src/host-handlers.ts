@@ -288,10 +288,15 @@ export class HostRegistry {
     this.asked.delete(worker);
   }
   /**
-   * A worker stopped other than by preemption: its start and its pending ask are dropped. Removed
-   * from its host (`removed`), all its marks are.
+   * A worker stopped other than by preemption: its start and its pending ask are dropped, and its
+   * preemption mark if it re-attached since. Removed from its host (`removed`), all its marks are.
    */
   forget(worker: string, removed = false): void {
+    // A preemption mark ends once its worker re-attached after it: the start is dropped here, so
+    // the mark would never prune, and the build would read `preempted` for an unrelated stop.
+    const stopped = this.preemptedAt.get(worker);
+    if (stopped !== undefined && (this.startedAt.get(worker) ?? -Infinity) > stopped)
+      this.preemptedAt.delete(worker);
     this.startedAt.delete(worker);
     this.asked.delete(worker);
     if (removed) {
