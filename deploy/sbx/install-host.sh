@@ -2,7 +2,8 @@
 # deploy/sbx/install-host.sh -- install, update or remove one SBX0 template worker on a KVM host
 # (docs/specs/2026-10-15-sbx0-internal-sandbox-service-design.md §8.2).
 #
-#   sudo deploy/sbx/install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] [--force]
+#   sudo deploy/sbx/install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] [--no-wait]
+#   sudo deploy/sbx/install-host.sh --agent DIR --token-file PATH --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] [--no-wait]
 #   sudo deploy/sbx/install-host.sh --uninstall WORKER_ID [--keep-shared]
 #   sudo deploy/sbx/install-host.sh --janitor JANITOR_BUNDLE_DIR
 #   sudo deploy/sbx/install-host.sh --uninstall-janitor
@@ -70,6 +71,35 @@
 # the drop-in, token and api CA and KEEPS the CA (snapshots are built with it). Once the drop-in
 # exists, a worker install refuses a snapshot whose manifest.json egress_ca_sha256 is not the CA's,
 # unless it is --no-egress (its guest has no network, so it never meets the CA).
+#
+# Agent installs (#1139; the self-serve templates design §4.1, §4.2): the host agent installs a
+# store build's worker itself, with
+#   install-host.sh --agent DIR --token-file $SBX_ENV_DIR/workers/<id>.token --snapshot IMAGE --no-wait [--no-egress] [--force]
+# DIR is the host bundle (the agent passes /etc/sbx/host-agent): worker-defaults.env holds the
+# deployment's worker settings, exactly RELAY_ADDR, RELAY_TLS, SH_WORKSPACE_IDLE, SH_WORKSPACE_IMAGE_MB,
+# SH_LEASE_IDLE_CEILING_S, SH_LEASE_CACHE_DROP_S and SH_LEASE_CACHE_DROP_CEILING_S (any other line, a
+# SANDBOX_TOKEN or SANDBOX_ID included, is refused, naming the key and not its value), checked by the
+# rules a bundle's worker.env is; relay-ca.crt, if present, is the relay's CA. The worker id is the
+# template record's `worker` ($SBX_SRV/templates/IMAGE.json, which must exist), and must be a
+# template worker's (sbx_<template>_<12 hex>). The token file must be exactly
+# $SBX_ENV_DIR/workers/<id>.token, a regular file (not a symlink) of mode 600 holding a three-part
+# JWS (at most 8192 bytes; checked for shape only, the relay verifies it): the env file names it
+# (SANDBOX_TOKEN_FILE=) and carries no SANDBOX_TOKEN. An --agent install never enables the unit for
+# boot, whatever SBX_WORKER_AT_BOOT says: the host agent starts it from the wanted state (#796). It
+# refuses a worker an operator installed (its env file exists and the manifest has no
+# `agent-installing <id>` line), before anything is written: the agent never takes one over.
+# The manifest marks the agent's workers: `agent-installing <id>` when the install starts (a re-install
+# first drops its `agent-installed` line), `agent-installed <id> <sha256 of worker-defaults.env>` only
+# after `systemctl restart` returned 0. A worker counts as installed only with both.
+# A failed --agent install (any exit but 0 after `agent-installing`) is rolled back by an EXIT trap:
+# the worker's own part of --uninstall --keep-shared (its unit disabled if enable ran, stopped; its
+# slice, egress drop-in, relay CA copy, env file, token file and manifest lines removed; then
+# daemon-reload). Shared units (moca-egress, the template unit, sbx.slice, read-ahead, the sampler)
+# stay. A failed re-install rolls back to nothing, not to the previous install. The trap then prints
+# a fixed last line, `deploy/sbx/install-host.sh: the install of <id> failed; everything it wrote for
+# <id> is removed (shared units kept)`; the reason the agent reports is the last line starting
+# `deploy/sbx/install-host.sh:` before it. An operator's install is never rolled back, as before.
+# --no-wait (with BUNDLE_DIR or --agent) restarts the worker and does not wait for it to attach.
 #
 # SBX_WORKER_AT_BOOT (0 or 1, default 1) says whether the worker's unit is enabled for boot. With 1 a
 # host boot starts every installed worker, as before. With 0 the unit is installed and started now but
@@ -169,6 +199,7 @@ die() { echo "deploy/sbx/install-host.sh: $*" >&2; exit 1; }
 env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-; }
 
 BUNDLE='' SNAPSHOT='' BUDGET_MB="$DEFAULT_BUDGET_MB" BUDGET_GIVEN='' FORCE='' UNINSTALL='' KEEP_SHARED='' JANITOR='' UNINSTALL_JANITOR='' NO_EGRESS='' EGRESS_BUNDLE='' UNINSTALL_EGRESS='' EGRESS_CA_OUT=''
+AGENT_DIR='' TOKEN_FILE='' NO_WAIT=''
 parse_args() {
   while (($#)); do
     case "$1" in
@@ -183,6 +214,9 @@ parse_args() {
     --egress) [[ $# -ge 2 ]] || die '--egress needs the egress bundle directory'; EGRESS_BUNDLE="$2"; shift 2 ;;
     --uninstall-egress) UNINSTALL_EGRESS=1; shift ;;
     --egress-ca-out) EGRESS_CA_OUT=1; shift ;;
+    --agent) [[ $# -ge 2 && -n "$2" ]] || die '--agent needs the host bundle directory'; AGENT_DIR="$2"; shift 2 ;;
+    --token-file) [[ $# -ge 2 && -n "$2" ]] || die '--token-file needs a path'; TOKEN_FILE="$2"; shift 2 ;;
+    --no-wait) NO_WAIT=1; shift ;;
     -*) die "unknown flag: $1" ;;
     *) [[ -z "$BUNDLE" ]] || die 'one bundle directory at a time'; BUNDLE="$1"; shift ;;
     esac
@@ -722,19 +756,14 @@ remove_sampler() {
   systemctl daemon-reload || true
 }
 
-# validate_worker reads and checks the bundle and the flags, setting W_ID, W_ADDR, W_TOK, W_IDLE,
-# W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING and (check_snapshot_ram) W_GUEST_MB, and (check_template_record) W_RECORD and
-# W_TEMPLATE. It writes nothing and touches no unit, so a refusal comes before install_egress starts one.
-validate_worker() {
-  local env="$BUNDLE/worker.env" id addr tok idle image_mb ceiling cache_drop cache_drop_ceiling
-  [[ -f "$env" ]] || die "no $env: pass the bundle directory deploy/sbx/setup.sh wrote (workers/<id>)"
-  id="$(env_value SANDBOX_ID "$env")"
-  valid_id "$id" || die "SANDBOX_ID in $env is not a valid worker id"
+# check_worker_settings ENV_FILE: the deployment's worker settings in a bundle's worker.env or the host
+# bundle's worker-defaults.env, each refused naming the setting and ENV_FILE. Sets W_ADDR, W_IDLE,
+# W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP and W_CACHE_DROP_CEILING.
+check_worker_settings() {
+  local env="$1" addr idle image_mb ceiling cache_drop cache_drop_ceiling
   addr="$(env_value RELAY_ADDR "$env")"
   [[ "$addr" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || die "RELAY_ADDR in $env must be host:port"
   [[ "$(env_value RELAY_TLS "$env")" == true ]] || die "RELAY_TLS in $env must be true"
-  tok="$(env_value SANDBOX_TOKEN "$env")"
-  [[ "$tok" =~ ^[0-9a-f]{64}$ ]] || die "SANDBOX_TOKEN in $env is not 64 hex characters: copy the bundle again"
   idle="$(env_value SH_WORKSPACE_IDLE "$env")"
   [[ -n "$idle" ]] ||
     die "$env has no SH_WORKSPACE_IDLE (a bundle from before increment 1b): re-run deploy/sbx/setup.sh and copy the new bundle"
@@ -744,9 +773,6 @@ validate_worker() {
   [[ "$image_mb" =~ ^[1-9][0-9]*$ ]] || die "SH_WORKSPACE_IMAGE_MB in $env must be a whole number of MiB"
   ((image_mb <= SNAPSHOT_WORKSPACE_MB)) ||
     die "SH_WORKSPACE_IMAGE_MB in $env ($image_mb) is larger than the snapshot's $SNAPSHOT_WORKSPACE_MB MiB workspace drive (deploy/microvm/build-snapshot.sh WORKSPACE_IMAGE_BYTES): a restored guest cannot mount the image and the worker would never attach (#907)"
-  # Plain path characters only: it is written into ExecStart with sed, where # or & would break it.
-  [[ "$SBX_WORKER_BIN" =~ ^/[A-Za-z0-9._/-]+$ && -x "$SBX_WORKER_BIN" ]] ||
-    die "no worker binary $SBX_WORKER_BIN: build it with CGO_ENABLED=0 go build -o $SBX_WORKER_BIN ./remote-worker/cmd/microvm-worker (SBX_WORKER_BIN must be an absolute path of plain characters: letters, digits, . _ - /)"
   ceiling="$(env_value SH_LEASE_IDLE_CEILING_S "$env")"
   ceiling="${ceiling:-$DEFAULT_IDLE_CEILING_S}"
   # At least 300 s: microvm-worker refuses to start with a ceiling below its default idle timeout.
@@ -763,8 +789,25 @@ validate_worker() {
   # microvm-worker's bounds: an owner's floor (vmpool.MinLeaseCacheDrop) to a day.
   [[ "$cache_drop_ceiling" =~ ^[1-9][0-9]{0,4}$ ]] && ((cache_drop_ceiling >= 30 && cache_drop_ceiling <= 86400)) ||
     die "SH_LEASE_CACHE_DROP_CEILING_S in $env must be a whole number of seconds, 30-86400"
+  W_ADDR="$addr" W_IDLE="$idle" W_IMAGE_MB="$image_mb" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
+  W_CACHE_DROP_CEILING="$cache_drop_ceiling"
+}
+
+# check_snapshot_arg: --snapshot is given and names a directory, not a path.
+check_snapshot_arg() {
   [[ -n "$SNAPSHOT" ]] || die '--snapshot IMAGE is required'
   [[ "$SNAPSHOT" =~ ^[A-Za-z0-9._-]+$ ]] || die '--snapshot must be a directory name'
+}
+
+# check_worker_target WORKER_ID: the checks of the worker binary, the snapshot, the budget and the
+# host that both kinds of install end with. Sets W_GUEST_MB (check_snapshot_ram), W_RECORD and
+# W_TEMPLATE (check_template_record).
+check_worker_target() {
+  local id="$1"
+  # Plain path characters only: it is written into ExecStart with sed, where # or & would break it.
+  [[ "$SBX_WORKER_BIN" =~ ^/[A-Za-z0-9._/-]+$ && -x "$SBX_WORKER_BIN" ]] ||
+    die "no worker binary $SBX_WORKER_BIN: build it with CGO_ENABLED=0 go build -o $SBX_WORKER_BIN ./remote-worker/cmd/microvm-worker (SBX_WORKER_BIN must be an absolute path of plain characters: letters, digits, . _ - /)"
+  check_snapshot_arg
   [[ -d "$SBX_SRV/snapshots/$SNAPSHOT" ]] || die "no snapshot $SBX_SRV/snapshots/$SNAPSHOT (build it with deploy/microvm/build-snapshot.sh)"
   [[ "$BUDGET_MB" =~ ^[1-9][0-9]*$ ]] && ((BUDGET_MB > 1024)) || die '--budget-mb must be a whole number of MiB above 1024 (the unit reserve)'
   # It goes into a sed replacement and the unit's ExecStopPost= line (install_units).
@@ -776,8 +819,81 @@ validate_worker() {
   check_lease_state "$id"
   check_template_record "$id"
   [[ -n "$FORCE" ]] || check_worker_idle "$id"
-  W_ID="$id" W_ADDR="$addr" W_TOK="$tok" W_IDLE="$idle" W_IMAGE_MB="$image_mb" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
-  W_CACHE_DROP_CEILING="$cache_drop_ceiling"
+}
+
+# validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
+# CA to copy, if it exists) and, through check_worker_settings and check_worker_target, W_ADDR, W_IDLE,
+# W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_GUEST_MB, W_RECORD and W_TEMPLATE.
+# It writes nothing and touches no unit, so a refusal comes before install_egress starts one.
+validate_worker() {
+  local env="$BUNDLE/worker.env" id tok
+  [[ -f "$env" ]] || die "no $env: pass the bundle directory deploy/sbx/setup.sh wrote (workers/<id>)"
+  id="$(env_value SANDBOX_ID "$env")"
+  valid_id "$id" || die "SANDBOX_ID in $env is not a valid worker id"
+  tok="$(env_value SANDBOX_TOKEN "$env")"
+  [[ "$tok" =~ ^[0-9a-f]{64}$ ]] || die "SANDBOX_TOKEN in $env is not 64 hex characters: copy the bundle again"
+  check_worker_settings "$env"
+  check_worker_target "$id"
+  W_ID="$id" W_TOK="$tok" W_TOKEN_FILE='' W_DEFAULTS_SHA='' W_CA_SRC="$BUNDLE/relay-ca.crt"
+}
+
+# The keys of the host bundle's worker-defaults.env (see the header): validate_worker's keys of a
+# worker.env, minus SANDBOX_ID and SANDBOX_TOKEN.
+AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S'
+# A template worker's id, the relay's shape for a worker that attaches with a worker token:
+# sbx_<template id with - as _>_<12 hex>.
+TEMPLATE_WORKER_RE='^sbx_[a-z0-9_]+_[0-9a-f]{12}$'
+JWS_RE='^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+MAX_TOKEN_BYTES=8192
+
+# validate_agent_worker: validate_worker's part for an --agent install (see the header), from the host
+# bundle AGENT_DIR, the template record and the token file. Sets the same W_* (W_TOK empty), plus
+# W_TOKEN_FILE and W_DEFAULTS_SHA. Each refusal comes before anything is written, and none prints a
+# value of the defaults or the token.
+validate_agent_worker() {
+  local dir="${AGENT_DIR%/}" env line key rec id tf mode size tok
+  env="$dir/worker-defaults.env"
+  [[ -f "$env" ]] || die "no $env: pass the host bundle directory (worker-defaults.env [+ relay-ca.crt], from deploy/sbx/setup.sh)"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    key="${line%%=*}"
+    [[ "$line" == *=* && "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] ||
+      die "$env has a line that is not KEY=VALUE: it holds only the worker defaults ($AGENT_DEFAULT_KEYS)"
+    [[ " $AGENT_DEFAULT_KEYS " == *" $key "* ]] ||
+      die "$env has $key, which is not a worker default: it holds only $AGENT_DEFAULT_KEYS (the worker id comes from the template record, its token from --token-file)"
+  done <"$env"
+  check_worker_settings "$env"
+  if [[ -e "$dir/relay-ca.crt" ]]; then
+    grep -q -- '-----BEGIN CERTIFICATE-----' "$dir/relay-ca.crt" 2>/dev/null || die "$dir/relay-ca.crt holds no PEM certificate"
+  fi
+  check_snapshot_arg
+  rec="$SBX_SRV/templates/$SNAPSHOT.json"
+  [[ -f "$rec" ]] || die "no template record $rec: an --agent install needs the build's record (template-build.sh writes it beside the snapshot)"
+  command -v jq >/dev/null || die "needs jq on PATH to read the template record $rec"
+  id="$(jq -r '.worker // empty' "$rec" 2>/dev/null || true)"
+  [[ "$id" =~ $TEMPLATE_WORKER_RE ]] && valid_id "$id" ||
+    die "the template record $rec names worker ${id:-<none>}, which is not a template worker (sbx_<template>_<12 hex>): it could not attach with a worker token"
+  # An operator's worker (an env file and no agent-installing line) is never the agent's to take over,
+  # re-token or roll back.
+  if [[ -e "$SBX_ENV_DIR/workers/$id.env" || -L "$SBX_ENV_DIR/workers/$id.env" ]] &&
+    ! grep -qxF "agent-installing $id" "$SBX_ENV_DIR/manifest" 2>/dev/null; then
+    die "worker $id was installed by an operator ($SBX_ENV_DIR/workers/$id.env exists and $SBX_ENV_DIR/manifest has no agent-installing line for it): an --agent install never takes over an operator's worker"
+  fi
+  # The one path the agent writes, so the rollback and --uninstall delete it by the worker id.
+  tf="$SBX_ENV_DIR/workers/$id.token"
+  [[ "$TOKEN_FILE" == "$tf" ]] || die "--token-file must be $tf, the agent's token file for worker $id"
+  [[ -f "$tf" && ! -L "$tf" ]] || die "$tf must be a regular file, not a symlink"
+  mode="$(stat -c %a "$tf" 2>/dev/null || stat -f %Lp "$tf")"
+  [[ "$mode" == 600 ]] || die "$tf must have mode 600 (it has $mode)"
+  size="$(wc -c <"$tf" | tr -d ' ')"
+  ((size <= MAX_TOKEN_BYTES)) || die "$tf holds $size bytes: a worker token is a three-part JWS of at most $MAX_TOKEN_BYTES bytes"
+  # $(<) drops every trailing newline (and a NUL byte, with a warning): the byte count says whether
+  # the file held exactly the token and at most one newline.
+  { tok="$(<"$tf")"; } 2>/dev/null
+  [[ "$tok" =~ $JWS_RE ]] && ((size == ${#tok} || size == ${#tok} + 1)) ||
+    die "$tf does not hold a three-part JWS (three base64url parts joined by dots, then at most one newline)"
+  check_worker_target "$id"
+  W_ID="$id" W_TOK='' W_TOKEN_FILE="$tf" W_DEFAULTS_SHA="$(sha256_of "$env")" W_CA_SRC="$dir/relay-ca.crt"
 }
 
 # check_lease_state WORKER_ID: the worker's .lease-state, if there is one, is a real directory (as the
@@ -865,11 +981,17 @@ check_template_record() {
 
 install_worker() {
   local id="$W_ID" addr="$W_ADDR" tok="$W_TOK" idle="$W_IDLE" image_mb="$W_IMAGE_MB" guest_mb="$W_GUEST_MB" ceiling="$W_IDLE_CEILING" cache_drop="$W_CACHE_DROP" ca=''
-  local cache_drop_ceiling="$W_CACHE_DROP_CEILING"
+  local cache_drop_ceiling="$W_CACHE_DROP_CEILING" ca_src="$W_CA_SRC"
   install -d -m 0700 "$SBX_ENV_DIR" "$SBX_ENV_DIR/workers"
-  if [[ -f "$BUNDLE/relay-ca.crt" ]]; then
-    grep -q -- '-----BEGIN CERTIFICATE-----' "$BUNDLE/relay-ca.crt" || die "$BUNDLE/relay-ca.crt holds no PEM certificate"
-    install -m 0644 "$BUNDLE/relay-ca.crt" "$SBX_ENV_DIR/workers/$id-relay-ca.crt"
+  if [[ -n "$AGENT_DIR" ]]; then
+    # The old agent-installed line goes first, so a re-install that dies part way (or a host that
+    # loses power) reads as not installed.
+    [[ ! -f "$SBX_ENV_DIR/manifest" ]] || drop_manifest_lines -e "agent-installed $id "
+    record "agent-installing $id"
+  fi
+  if [[ -f "$ca_src" ]]; then
+    grep -q -- '-----BEGIN CERTIFICATE-----' "$ca_src" || die "$ca_src holds no PEM certificate"
+    install -m 0644 "$ca_src" "$SBX_ENV_DIR/workers/$id-relay-ca.crt"
     ca="$SBX_ENV_DIR/workers/$id-relay-ca.crt"
     record "file $ca"
   fi
@@ -878,7 +1000,12 @@ install_worker() {
   (
     umask 077
     {
-      printf 'RELAY_ADDR=%s\nRELAY_TLS=true\nSANDBOX_ID=%s\nSANDBOX_TOKEN=%s\n' "$addr" "$id" "$tok"
+      printf 'RELAY_ADDR=%s\nRELAY_TLS=true\nSANDBOX_ID=%s\n' "$addr" "$id"
+      if [[ -n "$W_TOKEN_FILE" ]]; then
+        printf 'SANDBOX_TOKEN_FILE=%s\n' "$W_TOKEN_FILE"
+      else
+        printf 'SANDBOX_TOKEN=%s\n' "$tok"
+      fi
       [[ -z "$ca" ]] || printf 'RELAY_CA_FILE=%s\n' "$ca"
       printf 'SH_SNAPSHOT_DIR=%s\nSH_SNAPSHOT_IMAGE=%s\nSH_GUEST_RAM_MB=%s\n' "$SBX_SRV/snapshots" "$SNAPSHOT" "$guest_mb"
       [[ -z "$W_RECORD" ]] || printf 'SH_TEMPLATE_RECORD=%s\nSANDBOX_TEMPLATE=%s\n' "$W_RECORD" "$W_TEMPLATE"
@@ -912,7 +1039,12 @@ install_worker() {
   # enable (or disable, with SBX_WORKER_AT_BOOT=0), then exactly one restart: a first install starts
   # the unit, a re-install picks up the new env file once (enable --now followed by restart would start
   # a fresh unit twice). disable is what makes a re-install with 0 undo an earlier install's enable.
-  if [[ "$SBX_WORKER_AT_BOOT" == 1 ]]; then
+  # An --agent install is never enabled for boot: under the host agent the wanted state decides what
+  # runs (#796).
+  if [[ -n "$AGENT_DIR" ]]; then
+    systemctl disable "sbx-worker@$id.service"
+    log "sbx-worker@$id is not enabled for boot (--agent): the host agent starts it"
+  elif [[ "$SBX_WORKER_AT_BOOT" == 1 ]]; then
     systemctl enable "sbx-worker@$id.service"
   else
     systemctl disable "sbx-worker@$id.service"
@@ -922,8 +1054,13 @@ install_worker() {
   # operator brings it back (as deploy/microvm/setup-microvm.sh does).
   systemctl reset-failed "sbx-worker@$id.service" || true
   systemctl restart "sbx-worker@$id.service"
+  [[ -z "$AGENT_DIR" ]] || record "agent-installed $id $W_DEFAULTS_SHA"
   remove_legacy_jail "$id"
-  wait_attached "$id"
+  if [[ -n "$NO_WAIT" ]]; then
+    log "sbx-worker@$id started; not waiting for it to attach (--no-wait)"
+  else
+    wait_attached "$id"
+  fi
 }
 
 invocation() { # invocation WORKER_ID -> the unit's current InvocationID, or nothing
@@ -1141,12 +1278,18 @@ uninstall_worker() {
   systemctl disable --now "sbx-worker@$id.service" || true
   # A stop that hit TimeoutStopSec can leave the worker's VMs in its slice; stopping the slice ends them.
   systemctl stop "sbx-$id.slice" || true
-  rm -f "$SBX_ENV_DIR/workers/$id.env" "$SBX_ENV_DIR/workers/$id-relay-ca.crt" "$SBX_UNIT_DIR/sbx-$id.slice" \
-    "$SBX_UNIT_DIR/sbx-worker@$id.service.d/egress.conf"
+  # The token file is the agent's, at the one path an --agent install accepts: removed by its id,
+  # never by a path from the command line.
+  rm -f "$SBX_ENV_DIR/workers/$id.env" "$SBX_ENV_DIR/workers/$id-relay-ca.crt" "$SBX_ENV_DIR/workers/$id.token" \
+    "$SBX_UNIT_DIR/sbx-$id.slice" "$SBX_UNIT_DIR/sbx-worker@$id.service.d/egress.conf"
   rmdir "$SBX_UNIT_DIR/sbx-worker@$id.service.d" 2>/dev/null || true
-  # Fixed strings, so worker `a` never takes `ba`'s lines: `@a ` and `/a-relay-ca.crt` are not
-  # substrings of `@ba ` and `/ba-relay-ca.crt`.
-  [[ ! -f "$SBX_ENV_DIR/manifest" ]] || drop_manifest_lines -e "worker sbx-worker@$id " -e "/$id-relay-ca.crt"
+  # Fixed strings, so worker `a` never takes `ba`'s lines: `@a `, `/a-relay-ca.crt` and
+  # `agent-installed a ` are not substrings of `@ba `, `/ba-relay-ca.crt` and `agent-installed ba `;
+  # `agent-installing a` is matched as the whole line.
+  if [[ -f "$SBX_ENV_DIR/manifest" ]]; then
+    drop_manifest_lines -e "worker sbx-worker@$id " -e "/$id-relay-ca.crt" -e "agent-installed $id "
+    drop_manifest_lines -x -e "agent-installing $id"
+  fi
   log "removed sbx-worker@$id"
   remove_legacy_jail "$id"
   if [[ -n "$KEEP_SHARED" ]]; then
@@ -1163,10 +1306,13 @@ main() {
   parse_args "$@"
   [[ -n "${SBX_SKIP_ROOT_CHECK:-}" || "$(id -u)" == 0 ]] || die 'must run as root'
   local modes=0 m
-  for m in "$BUNDLE" "$UNINSTALL" "$JANITOR" "$UNINSTALL_JANITOR" "$EGRESS_BUNDLE" "$UNINSTALL_EGRESS" "$EGRESS_CA_OUT"; do [[ -z "$m" ]] || modes=$((modes + 1)); done
-  ((modes <= 1)) || die 'one of BUNDLE_DIR, --uninstall, --janitor, --uninstall-janitor, --egress, --uninstall-egress or --egress-ca-out at a time'
+  for m in "$BUNDLE" "$AGENT_DIR" "$UNINSTALL" "$JANITOR" "$UNINSTALL_JANITOR" "$EGRESS_BUNDLE" "$UNINSTALL_EGRESS" "$EGRESS_CA_OUT"; do [[ -z "$m" ]] || modes=$((modes + 1)); done
+  ((modes <= 1)) || die 'one of BUNDLE_DIR, --agent, --uninstall, --janitor, --uninstall-janitor, --egress, --uninstall-egress or --egress-ca-out at a time'
   [[ -z "$KEEP_SHARED" || -n "$UNINSTALL" ]] || die '--keep-shared goes with --uninstall'
-  [[ -z "$FORCE" || -n "$BUNDLE" ]] || die '--force goes with BUNDLE_DIR'
+  [[ -z "$FORCE" || -n "$BUNDLE" || -n "$AGENT_DIR" ]] || die '--force goes with BUNDLE_DIR or --agent'
+  [[ -z "$TOKEN_FILE" || -n "$AGENT_DIR" ]] || die '--token-file goes with --agent'
+  [[ -z "$AGENT_DIR" || -n "$TOKEN_FILE" ]] || die '--agent needs --token-file (the token file the host agent wrote)'
+  [[ -z "$NO_WAIT" || -n "$BUNDLE" || -n "$AGENT_DIR" ]] || die '--no-wait goes with BUNDLE_DIR or --agent'
   if [[ -n "$UNINSTALL" ]]; then uninstall_worker "$UNINSTALL"; return; fi
   if [[ -n "$UNINSTALL_JANITOR" ]]; then uninstall_janitor; return; fi
   if [[ -n "$JANITOR" ]]; then install_janitor; return; fi
@@ -1192,8 +1338,8 @@ main() {
     die "SBX_SAMPLER_INTERVAL_S='$SBX_SAMPLER_INTERVAL_S' must be whole seconds from 5 to 3600, or 0 (no host sampler)"
   [[ "$SBX_WORKER_AT_BOOT" =~ ^[01]$ ]] ||
     die "SBX_WORKER_AT_BOOT='$SBX_WORKER_AT_BOOT' must be 1 (start the worker at boot, the default) or 0 (do not; under a host agent)"
-  [[ -n "$BUNDLE" ]] || die 'usage: install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] | --uninstall ID [--keep-shared] | --janitor DIR | --uninstall-janitor | --egress DIR | --uninstall-egress | --egress-ca-out'
-  validate_worker
+  [[ -n "$BUNDLE" || -n "$AGENT_DIR" ]] || die 'usage: install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] [--no-wait] | --agent DIR --token-file PATH --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] [--no-wait] | --uninstall ID [--keep-shared] | --janitor DIR | --uninstall-janitor | --egress DIR | --uninstall-egress | --egress-ca-out'
+  if [[ -n "$AGENT_DIR" ]]; then validate_agent_worker; else validate_worker; fi
   [[ -n "$NO_EGRESS" ]] || install_egress
   install_units
   install_read_ahead
