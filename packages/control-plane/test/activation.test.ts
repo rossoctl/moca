@@ -879,6 +879,35 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     expect((await build(d)).readiness).toBe('active');
   });
 
+  it('an inventory listing the build running clears the refusal; the mint issues a token', async () => {
+    const d = await leased();
+    // A sandbox on t1, created while its worker was attached; then the worker stops.
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    attachedNow = [];
+    const mint = () =>
+      HANDLERS.mintSandboxToken!(ctx({ principal: alice, params: { id }, body: {} }), d);
+    await refuse(d, 'not_installed');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+    expect(await mint().catch((e: { code: string }) => e.code)).toBe('template_unavailable');
+    // An operator runs install-host.sh, which starts the unit itself: the agent never reports
+    // `attached`, its next inventory lists the build running.
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [hash('1')]);
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toBeUndefined();
+    // Unattached (a relay restart, a reconnect): activating, not unavailable, and a token.
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    const m = await mint();
+    expect(m.status).toBe(200);
+    expect((m.body as Body).token).toEqual(expect.any(String));
+  });
+
   it("only the placing host's refusal counts", async () => {
     const d = await leased(undefined, true);
     expect(((await HANDLERS.hostWanted!(asHost('host-2'), d)).body as Body).run).toHaveLength(0);

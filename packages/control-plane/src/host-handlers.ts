@@ -150,7 +150,8 @@ export interface HostState {
    * buildId -> the last `refused` report (its reason, code and time) this host made for a build it
    * is still asked to run: a repeat (same reason, same code) is not recorded again, only its time
    * moves (hostWorkerReport); placement reads it for the readiness reason (self-serve templates
-   * §4.3). Cleared once the build leaves the host's `run`, or on any other report for it.
+   * §4.3). Cleared once the build leaves the host's `run`, on any other report for it, or by an
+   * inventory that lists it running.
    */
   refused?: Record<string, HostRefusal>;
   limits: {
@@ -808,8 +809,11 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);
     const grace = parseIdleGrace(l);
-    // A host's unrepeated refusals outlive its inventories (each poll replaces the rest).
-    const refused = deps.hosts?.get(host)?.refused ?? {};
+    // A host's unrepeated refusals outlive its inventories (each poll replaces the rest), except
+    // for a build the inventory lists running: its unit is installed and started, whatever the
+    // refusal said (install-host.sh starts it itself, so the agent never reports it attached).
+    const refused = { ...(deps.hosts?.get(host)?.refused ?? {}) };
+    for (const id of running) delete refused[id];
     deps.hosts?.set(host, {
       at: seconds(deps),
       holds,
