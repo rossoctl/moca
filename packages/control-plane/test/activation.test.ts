@@ -1138,6 +1138,50 @@ describe('activation on first use (§6.4)', () => {
     expect((await createSandbox(d, { template: 't1' })).status).toBe(201);
   });
 
+  it("a session create refuses a worker that won't start, taking no lease", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await seedCredential(d, bob.sub);
+    // Alice's lease places t1 on host-1; its agent can't start the worker (not installed).
+    await activate(d, 't1');
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        {
+          buildId: hash('1'),
+          event: 'refused',
+          reason: 'worker not installed',
+          code: 'not_installed',
+        },
+      ),
+      d,
+    );
+    const before = await leases(d, 't1');
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    // Bob, holding no lease, creates a session on t1: refused at once, as a sandbox create is.
+    const session = (sandbox: Record<string, unknown>) =>
+      HANDLERS.createSession!(ctx({ principal: bob, body: { sandbox } }), d);
+    const unavailable = {
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start: its worker is not installed on host host-1; an operator installs it`,
+      readiness: 'unavailable',
+      reason: 'not_installed',
+      retryAfterS: undefined,
+    };
+    expect(await refusedWhy(() => session({ template: 't1' }))).toEqual(unavailable);
+    expect(await refusedWhy(() => session({ template: 't1', activate: false }))).toEqual(
+      unavailable,
+    );
+    // No lease taken for Bob, Alice's as it was, nothing recorded.
+    expect(await leasesOf(d, 't1', bob.sub)).toHaveLength(0);
+    expect(await leases(d, 't1')).toEqual(before);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+  });
+
   it('still waits on a build that is only activating, and on install_failed answers Retry-After', async () => {
     const d = await setup();
     attachedNow = [];
