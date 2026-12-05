@@ -20,6 +20,21 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.47.0
+
+The host agent's own installs (template auto-install,
+[#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §4.1, §4.3).
+Additive:
+
+- `POST /v1/hosts/{host}/workers/report` takes a new `refused` code, `not_agent_installable`: an
+  agent that installs workers was refused the worker's token `403 forbidden` (as for a build
+  registered under an image-digest worker id, which fails `W.id`, or a build this host's last
+  inventory does not hold), and reports the control plane's message as the reason. The build reads
+  `readinessReason: not_installed` whatever the host's `agentInstall` says: an operator installs
+  its worker, or its owner makes a new build. The agent asks for the token again no sooner than
+  5 minutes after. A control plane older than 1.47.0 ignores the code and takes the report as one
+  with none.
+
 ## 1.46.0
 
 Admins promote a template to system-wide, and list who owns templates
@@ -121,11 +136,6 @@ report events and the two egress fixes are not behind the setting. Additive:
   the host's stored refusal for the build as `attached` does, and `install_failed`, which needs a
   `reason` and is stored and repeated as a refusal with code `install_failed`. Each is an
   `activate` record by the host.
-- `refused` takes a new code, `not_agent_installable` (#1139): an agent that installs workers was
-  refused the worker's token `403 forbidden` (as for a build registered under an image-digest
-  worker id, which fails `W.id`), and reports the control plane's message as the reason. The build
-  reads `readinessReason: not_installed` whatever the host's `agentInstall` says: an operator
-  installs its worker, or its owner makes a new build.
 - The `Error` code enum gains `worker_tokens_off` (403) and `unknown_build` (404) (#1139).
 - Registration gains two rules with `SH_WORKER_TOKENS=1` (#1139): `W.id` (the template record's
   worker is `sbx_<template id, - as _>_<the first 12 hex of the handle after "b-">`) and

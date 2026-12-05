@@ -1349,6 +1349,8 @@ ai || fail 'the token-refused run failed'
 jq -e '.event == "install_failed" and .reason == "token refused: 404 unknown_build"' "$W" >/dev/null || fail "a refused token: $(cat "$W")"
 grep -q '^install-host ' "$MOCK_LOG" && fail 'installed without a token'
 [[ -f "$TMP/srv/install-failed/$WA" ]] || fail 'a refused token wrote no back-off'
+MOCK_NOW="$(($(cut -f1 "$TMP/srv/install-failed/$WA") + 10))" ai || fail 'the run after a 404 token refusal failed'
+grep -q '"why":"install failed 10 s ago; retried after 300 s"' "$TMP/out" || fail "a 404 token refusal's back-off is not said as an install failure: $(grep waiting "$TMP/out")"
 pass 'reports install_failed with the redacted last error, and retries no sooner than 300 s'
 
 # 35. an agent-installing line with no agent-installed line counts as not installed

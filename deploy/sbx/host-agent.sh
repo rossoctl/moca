@@ -26,8 +26,16 @@
 #   - A failed install (a token refused, or install-host.sh's own last error line, redacted) is
 #     reported `install_failed` and retried no sooner than 300 s later: $SBX_SRV/install-failed/<id>
 #     (0600, `<epoch s>\t<reason>`), removed on a successful install and on the build's removal.
+#   - A 403 forbidden token answer (the worker id is not named from its build's handle, W.id, as for
+#     a digest-named build, or this host's last inventory does not hold the build) is no install
+#     failure: no install, `refused` with code not_agent_installable and the control plane's message
+#     (redacted, at most 500 characters), and the same 300 s back-off file (reason
+#     `token refused: 403 forbidden: <message>`), so a reason that clears is retried.
 #   - Beside each token, <id>.token.times (0600): `<issuedAt> <expiresAt>`, epoch seconds. Renewal is
 #     due at half that life (now, with no such file); a refusal keeps the old token, in an error line.
+#     A 403 or 404 refusal (worker tokens off, forbidden, a build no longer issued for) is said once
+#     per worker until the answer changes: $SBX_SRV/renew-refused/<id> holds the answer said
+#     (`<status> <code>`), removed by a renewal or another answer; no answer is said every run.
 #
 # Egress credentials (#923): on a host where install-host.sh --egress turned them on (its drop-in
 # exists), a claimed spec with egress true is built with --egress-ca and the host's CA, so the
@@ -752,7 +760,7 @@ install_worker_agent() {
       # A forbidden token (not_agent_installable, below) backs off too, so a reason that clears (the
       # host's next inventory holds the build) is retried, and the control plane not asked every run.
       why='install failed'
-      [[ "$(head -n 1 "$bo" 2>/dev/null | cut -f2)" != 'token refused:'* ]] || why='worker token refused'
+      [[ "$(head -n 1 "$bo" 2>/dev/null | cut -f2)" != 'token refused: 403 forbidden:'* ]] || why='worker token refused'
       say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"$why $((now - t)) s ago; retried after $INSTALL_BACKOFF_S s\"}"
       return 0
     fi

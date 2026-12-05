@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.46.0
+  version: 1.47.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -814,8 +814,8 @@ components:
         1.43.0 (self-serve templates design §4.3): the build is placed, its worker not attached,
         and the last `refused` report from the host it is placed on says its worker won't start
         without someone acting. `not_installed` the worker is not installed on that host and the
-        host does not install it itself, or it does but the control plane issues no worker token
-        for it (an operator installs it, or for a store build whose worker is not named from its
+        host does not install it itself, or (1.47.0) it does but the control plane issues no worker
+        token for it (an operator installs it, or for a store build whose worker is not named from its
         handle, its owner makes a new build); `start_failed` its start
         failed (an operator must look at the host); `install_failed` the host's install of it
         failed (the host tries again 5 minutes after; it appears only where the host agent
@@ -4722,7 +4722,7 @@ paths:
         each build it is asked to run, and a code that says the worker won't start without
         someone acting gives the build, while placed on this host and not attached, readiness
         `unavailable` with its readinessReason: `not_installed` reads `not_installed`, unless the
-        host installs a missing worker itself; `worker_tokens_off` and `not_agent_installable` (an
+        host installs a missing worker itself; `worker_tokens_off` and (1.47.0) `not_agent_installable` (an
         agent that installs workers was refused a worker token `403 forbidden`: the reason is the
         control plane's message) read `not_installed` whatever the host installs; `start_failed` and
         `no_record` read `start_failed`; `install_failed` and `memfile_mismatch` read themselves;
@@ -4771,7 +4771,8 @@ paths:
                       busy,
                     ]
                   description: |
-                    1.43.0, on `refused` only: why, for a control plane to branch on. A code this
+                    1.43.0 (`not_agent_installable` 1.47.0), on `refused` only: why, for a control
+                    plane to branch on. A code this
                     control plane doesn't know is ignored, and so is a code on any other event: the
                     report is still taken, as if it had none
       responses:
@@ -4849,7 +4850,7 @@ paths:
             is off, or the profile has no sandbox service). `forbidden`: the worker id does not have
             the template-worker shape, is a declared template's worker, or is not named from its
             build's handle (`W.id`); this host did not build it; or this host's last inventory does
-            not hold it (or it has sent none). An agent refused `forbidden` reports the build
+            not hold it (or it has sent none). (1.47.0) An agent refused `forbidden` reports the build
             `refused` with code `not_agent_installable` and this answer's message, and asks again
             no sooner than 5 minutes after
           content:
