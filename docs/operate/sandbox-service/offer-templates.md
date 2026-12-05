@@ -172,18 +172,20 @@ oidc:abc  needs 2176 MiB  allowance none  o1:personal:2176
 `allowance none` means no allowance rule applies to them now; `(unset)` that none is set, which
 reads as 0 once auto-install is on. Declared templates are not listed. This is the review to run
 before turning auto-install on: promote what everyone uses, then enable the rest. `--enable`
-writes, for each listed owner who needs memory and has no override, an override at the allowance
-needed, with the default's other counters, and prints `old -> new` for each:
+writes, for each listed owner who needs memory, has no override, and whose allowance now does not
+cover what they need, an override at the allowance needed, with the default's other counters, and
+prints `old -> new` for each:
 
 ```text
 github:9: the default -> templates 100, builds queued 10, active 8, memoryMib 4224 (policy sha256:…, record sha256:…)
 ```
 
-It skips an owner who needs nothing (`nothing to enable`) and one with an override already
-(`has an override; not changed`), even one whose override sets no `memoryMib`. It does not compare
-with the default: an owner with no override is written at what they need, even when the default
-gives more. Each write is a compare-and-set on "no override": an override another admin wrote
-meanwhile is left as they wrote it, reported (`changed by someone else since the read; not
+It skips an owner who needs nothing (`nothing to enable`) and one with an override already (`has an
+override; not changed`), even one whose override sets no `memoryMib`. It compares with the allowance
+they have now: an owner whose allowance (the default's, say) is already at or above what they need
+is skipped (`allowance 8192 MiB (default) covers it; not changed`), so a larger default is never
+lowered to an override. Each write is a compare-and-set on "no override": an override another admin
+wrote meanwhile is left as they wrote it, reported (`changed by someone else since the read; not
 written`), and the others go on; the command then exits 1.
 
 ## How users see and use it

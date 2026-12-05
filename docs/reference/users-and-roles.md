@@ -119,12 +119,13 @@ their templates is refused, while everything else they do stays open. With it of
 `memoryMib` set anywhere, nothing changes: no allowance applies and the `active` quota bounds
 activations as before.
 
-**Before turning it on, review who owns templates.** Any admin, of either kind, may run
-`mocactl sbx templates owners`: one line per owner, with the allowance that activates all their
-personal templates and the one they have now. `--enable` gives every owner who needs memory and
-has no override exactly that allowance, one compare-and-set per owner. Any admin may also promote
-a template to system-wide (`mocactl sbx templates promote ID`), so that it costs nobody's
-allowance, and demote it again (`--demote`); neither is a policy widening
+**Before turning it on, review who owns templates.** Any admin, of either kind, may run `mocactl sbx
+templates owners`: one line per owner, with the allowance that activates all their personal
+templates and the one they have now. `--enable` gives that allowance to every owner who needs
+memory, has no override, and whose allowance now falls short, one compare-and-set per owner; an
+owner the default already covers is left alone. Any admin may also promote a template to system-wide
+(`mocactl sbx templates promote ID`), so that it costs nobody's allowance, and demote it again
+(`--demote`); neither is a policy widening
 ([System-wide templates](../operate/sandbox-service/offer-templates.md#system-wide-templates)).
 
 ### A damaged `members.json`

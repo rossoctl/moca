@@ -1320,7 +1320,7 @@ function ownerLine(o: SbxTemplateOwner): string {
 
 /** What `templates owners --enable` did for one owner (its `--json` `enable` entries). */
 type OwnerEnable =
-  | { owner: string; result: 'nothing_to_enable' | 'has_override' | 'quota_changed' }
+  | { owner: string; result: 'nothing_to_enable' | 'has_override' | 'covered' | 'quota_changed' }
   | ({ owner: string; result: 'written' } & Awaited<ReturnType<SandboxApiClient['putQuota']>>);
 
 /**
@@ -1328,8 +1328,9 @@ type OwnerEnable =
  * templates with a registered default build and the allowance that activates its personal ones.
  * `--enable`, as `templates quota` does, names the control plane and refuses another deployment's
  * login, then reads the policy (who has an override) and the owners, and, for each owner needing
- * memory with no override, writes one at `neededMib` (step 5's partial write: the default's other
- * counters are copied) as a compare-and-set on "no override" (`?expect=null`). An override another
+ * memory with no override and no allowance covering it (an allowance at or above `neededMib` is left
+ * alone, so a larger default is never lowered), writes one at `neededMib` (step 5's partial write:
+ * the default's other counters are copied) as a compare-and-set on "no override" (`?expect=null`). An override another
  * admin wrote meanwhile is never overwritten (`409 quota_changed`): that owner is reported, the rest
  * go on, and the command exits 1.
  */
@@ -1365,6 +1366,14 @@ export async function cmdOwners(c: SbxCtx, enable: boolean): Promise<number> {
       if (Object.hasOwn(overrides, o.owner)) {
         done.push({ owner: o.owner, result: 'has_override' });
         say('has an override; not changed');
+        continue;
+      }
+      if (o.allowance && o.allowance.limitMib >= o.neededMib) {
+        // The default (or an allowance already in place) covers it: never lower it.
+        done.push({ owner: o.owner, result: 'covered' });
+        say(
+          `allowance ${o.allowance.limitMib} MiB (${sanitizeRemote(o.allowance.source)}) covers it; not changed`,
+        );
         continue;
       }
       try {
