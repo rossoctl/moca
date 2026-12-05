@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
 	"github.com/rossoctl/moca/remote-worker/internal/vmpool"
@@ -170,5 +171,15 @@ func TestListenControlRefusesAnOpenParent(t *testing.T) {
 	}
 	if _, err := listenControl(filepath.Join(dir, "missing", "control.sock")); err == nil {
 		t.Error("a missing parent must be an error")
+	}
+}
+
+// Review #2: a client that connects and stalls must not hold the server's connection open forever.
+func TestControlServerHasTimeouts(t *testing.T) {
+	srv := controlServer(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{Drained: true} })
+	if srv.ReadHeaderTimeout != 5*time.Second || srv.ReadTimeout != 5*time.Second ||
+		srv.WriteTimeout != 10*time.Second || srv.IdleTimeout != 10*time.Second {
+		t.Errorf("timeouts: header %v read %v write %v idle %v, want 5s/5s/10s/10s",
+			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout)
 	}
 }

@@ -48,21 +48,19 @@ func controlSocketPath(get func(string) string) (string, error) {
 	return filepath.Clean(v), nil
 }
 
-// listenControl binds path. The parent must exist and have no group/other bits, so nothing but
-// its owner can reach the socket in the instant between bind and chmod. A socket already there
-// is a crashed run's and is removed first -- unless something still answers on it; anything
-// else there is refused, never deleted. The socket is chmod 0600.
+// listenControl binds path. The parent must exist, be a real directory (not a symlink), be
+// owned by root or the worker's euid, and have no group/other bits, so nothing but its owner
+// can reach the socket in the instant between bind and chmod. A socket already there is a
+// crashed run's and is removed first -- unless something still answers on it; anything else
+// there is refused, never deleted. The socket is chmod 0600.
 func listenControl(path string) (net.Listener, error) {
 	parent := filepath.Dir(path)
-	fi, err := os.Stat(parent)
+	fi, err := os.Lstat(parent)
 	if err != nil {
 		return nil, fmt.Errorf("control socket directory: %w", err)
 	}
-	if !fi.IsDir() {
-		return nil, fmt.Errorf("control socket directory %s is not a directory", parent)
-	}
-	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-		return nil, fmt.Errorf("control socket directory %s has mode %04o; it must be open to its owner only (0700)", parent, perm)
+	if err := checkControlDir(parent, fi, os.Geteuid()); err != nil {
+		return nil, err
 	}
 	switch old, err := os.Lstat(path); {
 	case errors.Is(err, fs.ErrNotExist):
@@ -125,6 +123,41 @@ func controlMux(drain func() vmpool.DrainAnswer) *http.ServeMux {
 	return mux
 }
 
+// checkControlDir is listenControl's check of the socket's parent, fi from Lstat: a directory,
+// not a symlink, owned by root or euid, mode with no group/other bits.
+func checkControlDir(parent string, fi fs.FileInfo, euid int) error {
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("control socket directory %s is a symlink; refusing it", parent)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("control socket directory %s is not a directory", parent)
+	}
+	uid, ok := fileOwner(fi)
+	if !ok {
+		return fmt.Errorf("control socket directory %s: owner unknown on this platform", parent)
+	}
+	if uid != 0 && uid != euid {
+		return fmt.Errorf("control socket directory %s is owned by uid %d; it must be root's or this worker's (uid %d)", parent, uid, euid)
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("control socket directory %s has mode %04o; it must be open to its owner only (0700)", parent, perm)
+	}
+	return nil
+}
+
+// controlServer is the control socket's server. Every phase has a deadline, so a client that
+// connects and stalls (or never reads its answer) cannot pin a connection: the one caller,
+// curl --max-time 5, needs well under these.
+func controlServer(drain func() vmpool.DrainAnswer) *http.Server {
+	return &http.Server{
+		Handler:           controlMux(drain),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       10 * time.Second,
+	}
+}
+
 // serveControl listens on path and serves controlMux over it until the returned stop is called,
 // which closes the server and removes the socket file.
 func serveControl(path string, drain func() vmpool.DrainAnswer) (stop func(), err error) {
@@ -132,7 +165,7 @@ func serveControl(path string, drain func() vmpool.DrainAnswer) (stop func(), er
 	if err != nil {
 		return nil, err
 	}
-	srv := &http.Server{Handler: controlMux(drain), ReadHeaderTimeout: 5 * time.Second}
+	srv := controlServer(drain)
 	go func() {
 		if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("microvm-worker: control socket %s: %v", path, err)
