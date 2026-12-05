@@ -1007,6 +1007,16 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
     });
   });
 
+  it('a new build of a promoted template is admitted on POST /v1/templates too, for an owner at 0', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    expect((await create(d, body({ spec: { ...spec, description: 'again' } }))).status).toBe(202);
+    expect(audited(d)).toEqual([]);
+  });
+
   it('refuses private while promoted (system_wide), and admits it after a demote', async () => {
     const { d, ready } = gated({ memoryMib: 4096 }, true);
     await ready;

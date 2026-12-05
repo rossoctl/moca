@@ -1212,12 +1212,14 @@ async function admitBuild(
   // template with no owner (declared or imported) is never gated for an admin. A caller who is
   // neither the owner nor an admin is judged himself, so the gate is never an existence oracle for
   // a private template: the checks below answer for one he may not see.
-  // A new build of a system-wide template is charged to nobody, so it is not gated (§5.1, §6.2).
-  // A system-wide template is deployment-visible, so skipping is no existence oracle either.
   const current = existing ? await cat.get(id) : null;
   const owner = current && (current.owner === p.sub || isAdmin(p)) ? current.owner : p.sub;
+  // A new build of a system-wide template is charged to nobody, so it is not gated (§5.1, §6.2),
+  // on either create route (POST /v1/templates on an existing id included). A system-wide template
+  // is deployment-visible, so skipping is no existence oracle either.
+  const stored = existing ? current : TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
   if (
-    current?.systemWide !== true &&
+    stored?.systemWide !== true &&
     owner !== null &&
     memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib === 0
   ) {
@@ -2934,7 +2936,11 @@ async function transferTemplateOwner(ctx: RequestCtx, deps: CpDeps) {
  */
 async function setSystemWide(ctx: RequestCtx, deps: CpDeps, to: boolean) {
   const p = requireEnrolled(ctx, deps);
-  if (!isAdmin(p)) throw new CpError('forbidden', 'promoting a template requires the admin role');
+  if (!isAdmin(p))
+    throw new CpError(
+      'forbidden',
+      "changing a template's system-wide state requires the admin role",
+    );
   const { cat, prov } = writable(deps);
   const d0 = await visibleTemplate(deps, p, ctx.params.id ?? '');
   const trusted = await trustedSet(deps);

@@ -719,7 +719,7 @@ describe('promote and demote (self-serve templates §6.1)', () => {
     // The owner too: promotion is an admin's.
     expect(await failure(() => promote(d, alice))).toEqual({
       code: 'forbidden',
-      message: 'promoting a template requires the admin role',
+      message: "changing a template's system-wide state requires the admin role",
     });
     expect(await codeOf(() => demote(d, bob))).toBe('forbidden');
     expect((await chain(d)).some((x) => x.kind === 'promote')).toBe(false);
