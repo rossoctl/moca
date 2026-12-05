@@ -7,9 +7,17 @@
 # control plane registers or rejects a built build by policy (§8.2) and decides what runs; nothing
 # here does.
 #
-# It installs no worker: a registered build's worker is installed by an operator (install-host.sh,
-# from the template record template-build.sh wrote, with its relay token from setup.sh). A wanted
-# build whose worker is not installed is reported `refused` (with why and a code), never installed here.
+# Workers (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §4): with
+# SBX_AGENT_INSTALL=1 the agent installs each `run` worker it does not have itself: it gets a worker
+# token from the control plane (POST /v1/hosts/<id>/workers/<worker>/token), writes it 0600 to
+# $SBX_ENV_DIR/workers/<worker>.token, and runs install-host.sh --agent with the host bundle
+# (SBX_AGENT_BUNDLE) and its own template record's snapshot; it renews each such token at half its
+# life. Its builds are then named from their handle (template-build.sh --build-tag), the name the
+# token is issued for. With SBX_AGENT_INSTALL=0 (the default) it installs nothing: a registered
+# build's worker is installed by an operator (install-host.sh, from the template record
+# template-build.sh wrote, with its relay token from setup.sh), and a wanted build whose worker is not
+# installed is reported `refused` (with why and a code). An operator's worker is never installed
+# over or re-tokened, only started and stopped.
 #
 # Egress credentials (#923): on a host where install-host.sh --egress turned them on (its drop-in
 # exists), a claimed spec with egress true is built with --egress-ca and the host's CA, so the
@@ -130,6 +138,12 @@
 #                            until REGISTRY_AUTH_FILE (default /run/containers/0/auth.json) holds a
 #                            login for it
 #   SBX_SYS_ROOT             default /: where /proc and /sys/fs/cgroup are read from (a test seam)
+#   SBX_AGENT_INSTALL        0 or 1, default 0: 1 installs the `run` workers this host lacks (see
+#                            Workers above), builds with --build-tag, and reports agentInstall true in
+#                            the inventory's limits; 0 installs none, as an older agent
+#   SBX_AGENT_BUNDLE         default $SBX_ENV_DIR/host-agent: the host bundle setup.sh writes
+#                            (worker-defaults.env, relay-ca.crt), passed to install-host.sh --agent.
+#                            SBX_AGENT_INSTALL=1 without a readable worker-defaults.env in it is refused
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -259,6 +273,16 @@ check_settings() {
     refuse 'SBX_MEM_PRESSURE_LIMIT must be a number more than 0 and at most 100 (PSI full avg10, a percentage)'
   fi
   [[ "$SBX_SYS_ROOT" == /* ]] || refuse 'SBX_SYS_ROOT must be an absolute path'
+  # Template auto-install (self-serve templates §8.1): on, the agent installs workers itself from the
+  # host bundle setup.sh writes. A host given the new host-agent.env without the bundle refuses here,
+  # before any call, rather than half-installing.
+  : "${SBX_AGENT_INSTALL:=0}" "${SBX_AGENT_BUNDLE:=$SBX_ENV_DIR/host-agent}"
+  [[ "$SBX_AGENT_INSTALL" == 0 || "$SBX_AGENT_INSTALL" == 1 ]] ||
+    refuse 'SBX_AGENT_INSTALL must be 0 (install no worker) or 1 (install the run workers this host lacks)'
+  if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
+    [[ -f "$SBX_AGENT_BUNDLE/worker-defaults.env" && -r "$SBX_AGENT_BUNDLE/worker-defaults.env" ]] ||
+      refuse "SBX_AGENT_INSTALL=1 needs the host bundle: no readable $SBX_AGENT_BUNDLE/worker-defaults.env (copy setup.sh's host bundle to SBX_AGENT_BUNDLE)"
+  fi
 }
 
 HDR=''
@@ -367,8 +391,9 @@ memory_report() {
 # The snapshots this host holds, by manifest hash, as template-build.sh's records name them, each
 # with whether its worker's unit is running (the control plane counts running workers against
 # SBX_ACTIVE_LIMIT and keeps a running build on this host); its limits, with its start limit,
-# measured start time and idle grace; and its memory. agentInstall is false: this agent installs
-# nothing yet; SBX_AGENT_INSTALL sets it once it can (template auto-install step 7).
+# measured start time and idle grace; and its memory. agentInstall is SBX_AGENT_INSTALL: whether this
+# agent installs the run workers it lacks (a build placed here then reads `activating`, not
+# not_installed, while it does).
 inventory() {
   local f w r out="$WORK/inventory.json" mem='{}' secs
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
@@ -382,9 +407,9 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":false%s}}' \
+    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s%s}}' \
       "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
-      "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "${secs:+,\"startSeconds\":$secs}"
+      "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null
 }
@@ -456,6 +481,10 @@ build_one() { # build_one JOB_JSON
     args+=(--gate-record "$WORK/$handle.gate.json")
   fi
   [[ -z "${SBX_REGISTRY:-}" ]] || args+=(--registry "$SBX_REGISTRY")
+  # With auto-install on (self-serve templates §3.3), the build is named from its handle, not its
+  # image digest: <id>-<first 12 hex after "b-">, its worker sbx_<id>_<the same 12>, the name the
+  # control plane issues a worker token for.
+  [[ "$SBX_AGENT_INSTALL" != 1 ]] || args+=(--build-tag "${handle:2:12}")
   # A spec with egress true on a host with egress credentials on is built to trust the host's CA
   # (#923); template-build.sh refuses --egress-ca for a spec without egress.
   if [[ -f "$(egress_dropin)" ]] && jq -e '.egress == true' "$spec" >/dev/null; then
@@ -492,12 +521,17 @@ build_one() { # build_one JOB_JSON
     say "{\"agent\":\"failed\",\"build\":\"$handle\",\"rc\":$rc,\"step\":\"$step\",\"code\":\"$code\"}"
     return
   fi
-  # template-build.sh names the snapshot <id>-<first 12 hex of the image digest> and writes its record
-  # beside the snapshots (its "Names" rule), built now or already built.
+  # template-build.sh names the snapshot <id>-<first 12 hex of the image digest> (or of the handle,
+  # with --build-tag) and writes its record beside the snapshots (its "Names" rule), built now or
+  # already built.
   local digest
   digest="$(jq -r .image "$spec")"
   digest="${digest##*@sha256:}"
-  rec="$SBX_SRV/templates/$tpl-${digest:0:12}.json"
+  if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
+    rec="$SBX_SRV/templates/$tpl-${handle:2:12}.json"
+  else
+    rec="$SBX_SRV/templates/$tpl-${digest:0:12}.json"
+  fi
   [[ -f "$rec" ]] || { fail_claimed "$handle" report 'template-build.sh wrote no template record'; return; }
   # A record that is not JSON or names no snapshot must not end the poll under errexit.
   local name

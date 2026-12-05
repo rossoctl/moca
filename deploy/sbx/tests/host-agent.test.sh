@@ -82,7 +82,10 @@ cat >"$TMP/bin/template-build" <<'MOCK'
 #!/usr/bin/env bash
 printf 'build %s\n' "$*" >>"$MOCK_LOG"
 [[ -z "${MOCK_BUILD_FAIL:-}" ]] || { echo 'build-snapshot.sh: the --verify-command exited 91'; exit 1; }
-spec="$1" id="$(jq -r .id "$1")" d="$(jq -r .image "$1")"; d="${d##*@sha256:}"; name="$id-${d:0:12}"
+spec="$1" id="$(jq -r .id "$1")" d="$(jq -r .image "$1")"; d="${d##*@sha256:}"; tag="${d:0:12}"
+# --build-tag HEX12 takes the place of the digest's 12 hex in the names, as template-build.sh does.
+args=("$@"); for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[$i]}" != --build-tag ]] || tag="${args[$((i + 1))]}"; done
+name="$id-$tag"
 mkdir -p "$SBX_SRV/snapshots/$name"
 printf '{"hash_version":2,"hash":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","guest_ram_mb":1}' >"$SBX_SRV/snapshots/$name/manifest.json"
 dd if=/dev/zero of="$SBX_SRV/snapshots/$name/memfile" bs=1 count=0 seek=1048576 2>/dev/null # 1 MiB, sparse
@@ -140,6 +143,7 @@ else awk -v c="$c" 'seen { print } index($0, "\"__CURSOR\":\"" c "\"") { seen = 
 fi
 MOCK
 chmod +x "$TMP/bin/curl" "$TMP/bin/template-build" "$TMP/bin/systemctl" "$TMP/bin/flock" "$TMP/bin/journalctl" "$TMP/bin/install-host"
+cp "$TMP/bin/template-build" "$TMP/template-build.orig" # later sections replace the mock; the agent-install ones restore it
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 mkdir -p "$TMP/workers"
 : >"$TMP/kernel"
@@ -1093,5 +1097,45 @@ printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 wo || fail 'a wanted state without remove failed'
 grep -q '"removed":0,"errors":0' "$TMP/out" || fail 'a wanted state without remove (an older control plane) is not taken'
 pass 'removes a retired build only when named and matched by its own record, never a running worker or a bad snapshot name; a failed uninstall or delete keeps the record and is not reported'
+
+# 28. Template auto-install (self-serve templates §3.3, §8.1): SBX_AGENT_INSTALL (0 or 1, default 0) and
+#     SBX_AGENT_BUNDLE (default $SBX_ENV_DIR/host-agent). With 1, a build gets --build-tag (the first 12
+#     hex after "b-" of its handle) and its record is <id>-<tag>.json, and the inventory says
+#     agentInstall true; with 0, neither, as before. 2, or 1 without the bundle's worker-defaults.env,
+#     is refused (exit 2) before any call.
+cp "$TMP/template-build.orig" "$TMP/bin/template-build"
+rm -rf "$TMP/srv/templates" "$TMP/srv/snapshots"; mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
+rm -f "$TMP/state/active-"*
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+mkdir -p "$TMP/host-agent"
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+INV="$TMP/state/POST_v1_hosts_host-1_inventory"
+job ''
+SBX_AGENT_INSTALL=1 run || fail 'the agent-install build poll failed'
+grep -q -- '^build .* --build-tag 0123456789ab' "$MOCK_LOG" || fail 'SBX_AGENT_INSTALL=1: the build did not get --build-tag 0123456789ab'
+jq -e '.event == "built" and (.templateRecord | fromjson | .snapshot == "django-django-11133-0123456789ab")' "$R" >/dev/null ||
+  fail "SBX_AGENT_INSTALL=1: the built report does not carry the record <id>-0123456789ab.json: $(cat "$R")"
+[[ -f "$TMP/srv/templates/django-django-11133-0123456789ab.json" ]] || fail 'no record named by the build tag'
+jq -e '.limits.agentInstall == true' "$INV" >/dev/null || fail "SBX_AGENT_INSTALL=1: agentInstall is not true: $(jq -c .limits "$INV")"
+rm -rf "$TMP/srv/templates" "$TMP/srv/snapshots"; mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
+job ''
+run || fail 'the default build poll failed'
+grep -q -- '--build-tag' "$MOCK_LOG" && fail 'SBX_AGENT_INSTALL unset: the build got --build-tag'
+jq -e '.event == "built" and (.templateRecord | fromjson | .snapshot == "django-django-11133-3d3e705ff379")' "$R" >/dev/null ||
+  fail 'SBX_AGENT_INSTALL unset: the built report does not carry the digest-named record'
+jq -e '.limits.agentInstall == false' "$INV" >/dev/null || fail 'SBX_AGENT_INSTALL unset: agentInstall is not false'
+SBX_AGENT_INSTALL=0 run || fail 'the SBX_AGENT_INSTALL=0 poll failed'
+jq -e '.limits.agentInstall == false' "$INV" >/dev/null || fail 'SBX_AGENT_INSTALL=0: agentInstall is not false'
+for bad in 'SBX_AGENT_INSTALL=2' 'SBX_AGENT_INSTALL=yes' "SBX_AGENT_INSTALL=1 SBX_AGENT_BUNDLE=$TMP/no-bundle"; do
+  : >"$MOCK_LOG"
+  # shellcheck disable=SC2086 # word-split on purpose: one or two assignments
+  rc=0; env $bad bash "$A" --once >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted $bad (rc $rc)"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing $bad"
+done
+grep -q 'worker-defaults.env' "$TMP/out" || fail 'the missing bundle refusal does not name worker-defaults.env'
+rm -rf "$TMP/srv/templates" "$TMP/srv/snapshots"; mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
+printf '{"builds":[]}' >"$TMP/state/claim-answer"
+pass 'with SBX_AGENT_INSTALL=1 builds with --build-tag and reports agentInstall true; without, as before; refuses a bad SBX_AGENT_INSTALL or a missing host bundle'
 
 echo 'all host-agent.sh tests passed'
