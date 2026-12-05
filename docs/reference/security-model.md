@@ -162,6 +162,28 @@ set a mode, and they can't attach a worker.
   installs over or re-tokens an operator's worker
   ([self-serve templates design §9](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
 
+### The worker's control socket
+
+Each template worker serves one local call for the host agent, used to stop an idle personal
+worker that a system-wide template needs room for
+([self-serve templates design §7.3](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+
+- **Root only, local only.** It is a unix socket, `/run/sbx/workers/<worker>/control.sock`, mode
+  0600, in the unit's own runtime directory (0700). The worker refuses to listen when that
+  directory is a symlink, is owned by anyone but root or the worker, or is open to group or other.
+  Nothing listens on the network for it, and no token is involved: reaching the socket means being
+  root on the host, which the host agent already is.
+- **One call.** `POST /drain-if-idle` is the only route (any other path is `404`, any other method
+  `405`), with short read and write timeouts. Under the pool's lock, a worker that runs no command
+  and holds no lease-mode VM marks itself draining and answers `{"drained":true}`; any other answers
+  `{"drained":false,"inFlight":<n>,"leaseVMs":<n>}` and changes nothing.
+- **It can only make a worker refuse work, never run any.** A drained worker refuses each new Exec
+  (`worker_stopping:`) until it is stopped, or for 30 s, after which the drain undoes itself. The
+  call takes no input, runs no command, and reads or writes no workspace. Its worst misuse, by
+  someone already root on the host, is to make an idle worker turn Execs away for 30 s at a time.
+- **A worker without it** (installed before it, with no `SH_CONTROL_SOCKET`) has no listener at all;
+  the agent then reads it as busy, so it is never stopped to make room.
+
 ## Model credentials
 
 1. A user stores a credential (`PUT /v1/credentials/{name}`). The API is write-only: nothing reads a value back.

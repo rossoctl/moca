@@ -59,6 +59,16 @@ sidebar_position: 5
   nothing ran, so it still runs at most once. Refused every time, `run` (and `put`) exits 75; interrupted while waiting, 130. Like `ssh`, it passes the remote
   side's terminal escape sequences through to your terminal.
 
+- **A command may wait for its worker.** On a host short of memory, the idle worker of a
+  personal template can be stopped to make room for a system-wide one
+  ([When memory is short](../concepts/templates.md#when-memory-is-short)); it is never stopped
+  while it runs a command. Your workspace is kept. The next `run`, `exec` or `up` waits for the
+  worker to start again, for up to 10 minutes, saying so on stderr
+  (`…; waiting 30 s for the template's worker`), then runs the command once; Ctrl-C ends the
+  wait. A command sent while the worker was stopping is sent once more after the wait: it had not
+  started. To avoid the wait for a template many people use, ask an admin to make it system-wide
+  ([Make your own templates](templates.md#if-your-template-was-stopped-to-make-room)).
+
 - **Write a file into the sandbox** from stdin:
 
   ```bash
