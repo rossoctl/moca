@@ -120,6 +120,10 @@ relay_ref() { obj Deployment sandbox-relay | jq -c --arg e "$1" '.spec.template.
   fail 'the relay does not read the sandbox token issuer (it refuses to boot without one)'
 [[ "$(relay_ref SH_SANDBOX_MAX_INFLIGHT)" == '{"configMapKeyRef":{"key":"SH_SANDBOX_MAX_INFLIGHT","name":"sbx-settings"}}' ]] ||
   fail 'the relay does not read the in-flight cap from sbx-settings'
+# Worker tokens (template auto-install design §8.1): optional, so a settings map from before them renders and boots.
+[[ "$(relay_ref SH_WORKER_TOKENS)" == '{"configMapKeyRef":{"key":"SH_WORKER_TOKENS","name":"sbx-settings","optional":true}}' ]] ||
+  fail "the relay does not read SH_WORKER_TOKENS from sbx-settings, optional: $(relay_ref SH_WORKER_TOKENS)"
+[[ -z "$(relay_ref SH_WORKER_TOKEN_TTL_SECONDS)" ]] || fail 'the relay reads SH_WORKER_TOKEN_TTL_SECONDS, which only the control plane uses'
 pass 'the relay takes sandbox tokens and nothing else (no exec token, no static client tokens)'
 
 CP="$(obj Deployment moca-control-plane)"
@@ -144,6 +148,11 @@ done
 # The create bound is optional: setup.sh writes it only when set, else the default (16) applies (#1094).
 [[ "$(cp_env SH_SANDBOX_MAX_CONCURRENT_CREATES | jq -r '.valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == sbx-settings/SH_SANDBOX_MAX_CONCURRENT_CREATES/true ]] ||
   fail 'SH_SANDBOX_MAX_CONCURRENT_CREATES must be read from sbx-settings, optional'
+# Worker tokens and their lifetime (template auto-install design §8.1) are optional: absent, off and 7 days.
+for k in SH_WORKER_TOKENS SH_WORKER_TOKEN_TTL_SECONDS; do
+  [[ "$(cp_env "$k" | jq -r '.valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == "sbx-settings/$k/true" ]] ||
+    fail "$k must be read from sbx-settings, optional"
+done
 # The lease policy keys are optional: absent, the control plane's defaults apply (per-exec,lease, 1800 s).
 for k in SH_SANDBOX_MODES_ALLOWED SH_SANDBOX_IDLE_CEILING_S SH_SANDBOX_CACHE_DROP_CEILING_S; do
   [[ "$(cp_env "$k" | jq -r .valueFrom.configMapKeyRef.optional)" == true ]] ||

@@ -106,8 +106,9 @@
 #                           turning it off later leaves sbx-egress and the PVC in place
 #   SBX_EGRESS_HOSTS        optional, with SBX_EGRESS_CREDENTIALS=1: kvm-a=sbx_default,sbx_py312;kvm-b=w3
 #                           (host ids ^[a-z0-9][a-z0-9-]{0,30}$; every template worker, one listed in
-#                           SBX_TEMPLATES_FILE, owned by exactly one host). Unset: one host, kvm,
-#                           owning every template worker
+#                           SBX_TEMPLATES_FILE, owned by exactly one host). A host in
+#                           SBX_TEMPLATE_HOSTS may list no worker (kvm-a=): egress for the workers
+#                           its agent installs. Unset: one host, kvm, owning every template worker
 #   SBX_EGRESS_CREDENTIAL_TTL_SECONDS   optional; 5-300 (the control plane's default is 60)
 #   SBX_STORAGE_CLASS       optional; the storageClassName written into every claim this deployment
 #                           renders (the redis StatefulSet's volumeClaimTemplates, the template
@@ -159,9 +160,17 @@
 #                           imported into it once, at the first start, and ignored after that), and
 #                           with SBX_TEMPLATE_HOSTS the host agents' bearers. Unset or 0 changes
 #                           nothing; turning it off leaves the PVC in place
-#   SBX_TEMPLATE_AUTO_INSTALL optional; unset or 0 (template auto-install design §8.3). 1 is refused
-#                           in this release: templates are still installed by an operator
-#                           (install-host.sh); a later release adds the setting
+#   SBX_TEMPLATE_AUTO_INSTALL optional; unset, 0 or 1 (template auto-install design §8.1). 1 needs
+#                           SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS: the control plane signs
+#                           worker tokens and the relay checks them (SH_WORKER_TOKENS=1), and each
+#                           host-agent bundle gets SBX_AGENT_INSTALL=1 and the workers' settings
+#                           (worker-defaults.env, relay-ca.crt), so the host agent installs the
+#                           template workers itself. Opt-in: turning it on also turns template
+#                           creation off for every user without a memory allowance. Unset or 0:
+#                           SH_WORKER_TOKENS=0 and SBX_AGENT_INSTALL=0 (operators install workers)
+#   SBX_WORKER_TOKEN_TTL_S  optional, with SBX_TEMPLATE_AUTO_INSTALL=1: a worker token's lifetime in
+#                           seconds, 3600-2592000 (SH_WORKER_TOKEN_TTL_SECONDS). Unset: the control
+#                           plane's default, 604800 (7 days)
 #   SBX_TEMPLATE_HOSTS      optional, with SBX_TEMPLATE_STORE=1: space-separated host ids
 #                           (^[a-z0-9][a-z0-9-]{0,30}$) whose sbx-host-agent may build templates
 #                           (template lifecycle spec §6.1); one bearer each in the Secret
@@ -469,9 +478,10 @@ validate() {
   # check_host_idle, check_host_ceiling and check_host_value run in preflight, once the live maximum is read.
 
   validate_templates
-  validate_egress
   validate_profile
   validate_store
+  # After the store: a template host may list no worker in SBX_EGRESS_HOSTS.
+  validate_egress
   validate_release
 
   local pair
@@ -508,7 +518,8 @@ validate_profile() {
   for h in "$SBX_ATTACH_HOST" "$SBX_EXEC_HOST" "$SBX_API_HOST"; do
     [[ "$SBX_MOCA_HOST" != "$h" ]] || die 'SBX_MOCA_HOST must differ from the attach, exec and API hosts'
   done
-  [[ -z "$EGRESS_ON" ]] ||
+  # The switch itself: validate_egress runs after this (and after validate_store, for SBX_EGRESS_HOSTS).
+  [[ "${SBX_EGRESS_CREDENTIALS:-}" != 1 ]] ||
     die 'SBX_EGRESS_CREDENTIALS=1 is not supported with SBX_PROFILE=combined yet: both would mount SH_CREDENTIAL_KEK'
   # Pinned by digest, as every image in the namespace: a tag can move under a run.
   [[ "${SBX_SANDBOX_IMAGE:-}" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] ||
@@ -522,20 +533,31 @@ validate_profile() {
 }
 
 # SBX_TEMPLATE_STORE and SBX_TEMPLATE_HOSTS (template lifecycle spec §3.1, §6.1, §7.2). Sets STORE_ON,
-# STORE_HOSTS (host ids, in order) and STORE_HOSTS_JSON.
+# STORE_HOSTS (host ids, in order) and STORE_HOSTS_JSON. And SBX_TEMPLATE_AUTO_INSTALL with
+# SBX_WORKER_TOKEN_TTL_S (template auto-install design §8.1): sets AUTO_INSTALL.
 STORE_ON=''
+AUTO_INSTALL=''
 STORE_HOSTS=''
 STORE_HOSTS_JSON='[]'
 validate_store() {
-  # Template auto-install (its design §8.3 step 7) is not in this release: refuse the switch rather
-  # than take it and install nothing.
+  # Template auto-install (its design §8.1): opt-in, on a store with at least one template host (the
+  # agents that install). Checked after the store below; the value first, so a typo is named.
   case "${SBX_TEMPLATE_AUTO_INSTALL:-}" in
     '' | 0) ;;
-    1) die 'SBX_TEMPLATE_AUTO_INSTALL=1 is not available in this release: templates are still installed by an operator (install-host.sh)' ;;
+    1) AUTO_INSTALL=1 ;;
     *) die 'SBX_TEMPLATE_AUTO_INSTALL must be unset, 0 or 1' ;;
   esac
+  # The control plane's own bounds (host-config.ts): an hour to 30 days, no leading zero. Refused
+  # rather than ignored with auto-install off, where nothing would read it.
+  if [[ -n "${SBX_WORKER_TOKEN_TTL_S:-}" ]]; then
+    [[ -n "$AUTO_INSTALL" ]] || die 'SBX_WORKER_TOKEN_TTL_S needs SBX_TEMPLATE_AUTO_INSTALL=1'
+    [[ "$SBX_WORKER_TOKEN_TTL_S" =~ ^[1-9][0-9]{3,6}$ ]] &&
+      ((SBX_WORKER_TOKEN_TTL_S >= 3600 && SBX_WORKER_TOKEN_TTL_S <= 2592000)) ||
+      die 'SBX_WORKER_TOKEN_TTL_S must be a whole number of seconds, 3600-2592000'
+  fi
   case "${SBX_TEMPLATE_STORE:-}" in
     '' | 0)
+      [[ -z "$AUTO_INSTALL" ]] || die 'SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS'
       [[ -z "${SBX_TEMPLATE_HOSTS:-}" ]] || die 'SBX_TEMPLATE_HOSTS needs SBX_TEMPLATE_STORE=1'
       return 0
       ;;
@@ -549,6 +571,7 @@ validate_store() {
     seen+="$id "
     STORE_HOSTS+="${STORE_HOSTS:+ }$id"
   done
+  [[ -z "$AUTO_INSTALL" || -n "$STORE_HOSTS" ]] || die 'SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS'
   # shellcheck disable=SC2086 # one argument per host; ids hold no whitespace
   STORE_HOSTS_JSON="$(jq -nc '[$ARGS.positional[] | {id: .}]' --args $STORE_HOSTS)"
 }
@@ -626,10 +649,12 @@ validate_egress() {
     [[ "$id" =~ $EGRESS_HOST_RE ]] || die "host id '$id' must match $EGRESS_HOST_RE"
     [[ "$seen" != *" $id "* ]] || die "host id '$id' is listed twice in SBX_EGRESS_HOSTS"
     seen+="$id "
-    [[ -n "$ws" ]] || die "SBX_EGRESS_HOSTS entry '$entry' lists no worker"
-    local -a wl
-    IFS=',' read -r -a wl <<<"$ws"
-    for w in "${wl[@]}"; do
+    # A template host may list none (design §4.4, #1130): its agent installs the workers it serves,
+    # and egress-config.ts accepts an empty list for an id in SH_TEMPLATE_HOSTS alone.
+    [[ -n "$ws" || " $STORE_HOSTS " == *" $id "* ]] || die "SBX_EGRESS_HOSTS entry '$entry' lists no worker"
+    local -a wl=()
+    [[ -z "$ws" ]] || IFS=',' read -r -a wl <<<"$ws"
+    for w in ${wl[@]+"${wl[@]}"}; do
       [[ -n "$w" ]] || die "SBX_EGRESS_HOSTS entry '$entry' has an empty worker"
       [[ " $SBX_WORKERS " == *" $w "* ]] || die "worker '$w' is not in SBX_WORKERS (SBX_EGRESS_HOSTS entry '$id')"
       [[ " $TEMPLATE_WORKERS " == *" $w "* ]] || die "worker '$w' serves no template in SBX_TEMPLATES_FILE (SBX_EGRESS_HOSTS entry '$id'): the control plane refuses an egress worker that is not a template worker"
@@ -643,7 +668,7 @@ validate_egress() {
     [[ "$owned" == *" $w "* ]] || die "worker '$w' is not owned by any host in SBX_EGRESS_HOSTS"
   done
   # shellcheck disable=SC2086 # one argument per host; entries hold no whitespace
-  EGRESS_HOSTS_JSON="$(jq -nc '[$ARGS.positional[] | split("=") | {id: .[0], workers: (.[1] | split(","))}]' --args $EGRESS_SPEC)"
+  EGRESS_HOSTS_JSON="$(jq -nc '[$ARGS.positional[] | split("=") | {id: .[0], workers: (.[1] | if . == "" then [] else split(",") end)}]' --args $EGRESS_SPEC)"
 }
 
 # The Secret key that carries a host's bearer: packages/control-plane/src/egress-config.ts
@@ -1457,6 +1482,11 @@ ensure_settings() {
     "SH_SANDBOX_CACHE_DROP_CEILING_S=$SBX_LEASE_CACHE_DROP_CEILING_S")
   [[ -z "$ca" ]] || sbx+=("SH_SANDBOX_EXEC_CA=$ca")
   [[ -z "$STORE_ON" ]] || sbx+=("SH_TEMPLATE_HOSTS=$STORE_HOSTS_JSON")
+  # Worker tokens (template auto-install design §8.1): written either way, so the control plane and
+  # the relay (it reads the same key, below) roll together when SBX_TEMPLATE_AUTO_INSTALL changes.
+  # The lifetime only when set (the control plane's default, 7 days, otherwise); the relay never reads it.
+  sbx+=("SH_WORKER_TOKENS=${AUTO_INSTALL:-0}")
+  [[ -z "${SBX_WORKER_TOKEN_TTL_S:-}" ]] || sbx+=("SH_WORKER_TOKEN_TTL_SECONDS=$SBX_WORKER_TOKEN_TTL_S")
   if [[ -n "$EGRESS_ON" ]]; then
     sbx+=("SH_EGRESS_HOSTS=$EGRESS_HOSTS_JSON")
     [[ -z "${SBX_EGRESS_CREDENTIAL_TTL_SECONDS:-}" ]] || sbx+=("SH_EGRESS_CREDENTIAL_TTL_SECONDS=$SBX_EGRESS_CREDENTIAL_TTL_SECONDS")
@@ -1514,7 +1544,8 @@ ensure_settings() {
   } | openssl dgst -sha256 -hex | awk '{print substr($NF, 1, 16)}')"
   [[ "$SETTINGS_HASH" =~ ^[0-9a-f]{16}$ ]] || die 'could not hash the settings (openssl dgst)'
   # The relay's env from sbx-settings, by key, as patch-relay.yaml names them.
-  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT")
+  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT"
+    "SH_WORKER_TOKENS=${AUTO_INSTALL:-0}")
   RELAY_HASH="$({
     printf '%s\n' "${relay[@]}"
     json_value "$keys" PUBLIC_KEYS
@@ -1813,12 +1844,17 @@ write_egress_bundles() {
   done
 }
 
-# The host-agent bundle of each template host (the runbook's (docs/operate/sandbox-service/runbook.md) host agent section): host-agent.env (the API URL and the
-# host id; no secret), host-agent.token (the host's bearer alone, no newline) and, with
-# SBX_API_CA_FILE, api-ca.crt. A host no longer listed loses its directory.
+# The host-agent bundle of each template host (the runbook's (docs/operate/sandbox-service/runbook.md) host agent section): host-agent.env (the API URL,
+# the host id and SBX_AGENT_INSTALL; no secret), host-agent.token (the host's bearer alone, no
+# newline) and, with SBX_API_CA_FILE, api-ca.crt. With auto-install on (template auto-install design
+# §4.4) also worker-defaults.env, the settings install-host.sh --agent gives every worker the agent
+# installs (exactly its seven keys: the worker bundles' values, less a worker's id and token), and
+# relay-ca.crt with a self-signed attach certificate; off, those two are removed. On the host, the
+# env and token go to /etc/sbx/, worker-defaults.env and relay-ca.crt to /etc/sbx/host-agent/ (the
+# agent's SBX_AGENT_BUNDLE). A host no longer listed loses its directory.
 write_store_bundles() {
   [[ -n "$STORE_ON" ]] || return 0
-  local json d id tok
+  local json d id tok where
   json="$(secret_json sbx-template-hosts)"
   for d in "$GEN"/host-agent/*/; do
     [[ -d "$d" ]] || continue
@@ -1833,9 +1869,22 @@ write_store_bundles() {
       [[ "$tok" =~ ^[0-9a-f]{64}$ ]] || die "sbx-template-hosts has no valid token for host $id: re-run setup.sh"
       mkdir -p "$d"
       chmod 700 "$GEN/host-agent" "$d"
-      printf 'SBX_API_URL=https://%s\nSBX_HOST_ID=%s\n' "$SBX_API_HOST" "$id" >"$d/host-agent.env"
+      printf 'SBX_API_URL=https://%s\nSBX_HOST_ID=%s\nSBX_AGENT_INSTALL=%s\n' "$SBX_API_HOST" "$id" "${AUTO_INSTALL:-0}" >"$d/host-agent.env"
       printf '%s' "$tok" >"$d/host-agent.token"
       chmod 600 "$d/host-agent.env" "$d/host-agent.token"
+      if [[ -n "$AUTO_INSTALL" ]]; then
+        # The same values as write_bundles' worker.env (keep the two in step).
+        printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\n' \
+          "$SBX_ATTACH_HOST" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" >"$d/worker-defaults.env"
+        chmod 600 "$d/worker-defaults.env"
+        if [[ -f "$GEN/attach-ca.crt" ]]; then
+          cp "$GEN/attach-ca.crt" "$d/relay-ca.crt.new" && chmod 600 "$d/relay-ca.crt.new" && mv "$d/relay-ca.crt.new" "$d/relay-ca.crt"
+        else
+          rm -f "$d/relay-ca.crt"
+        fi
+      else
+        rm -f "$d/worker-defaults.env" "$d/relay-ca.crt"
+      fi
       if [[ -n "${SBX_API_CA_FILE:-}" ]]; then
         cp "$SBX_API_CA_FILE" "$d/api-ca.crt.new" && chmod 600 "$d/api-ca.crt.new" && mv "$d/api-ca.crt.new" "$d/api-ca.crt"
       else
@@ -1843,8 +1892,12 @@ write_store_bundles() {
       fi
     done
   )
+  # With auto-install on, every host must get the new copy: a host that keeps its old one keeps
+  # SBX_AGENT_INSTALL=0 and never installs (design §8.2 step 4).
   for id in $STORE_HOSTS; do
-    log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id, install host-agent.sh as the runbook's (docs/operate/sandbox-service/runbook.md) host agent section says, delete the copy)"
+    where="host-agent.env and host-agent.token as /etc/sbx/host-agent.env and /etc/sbx/host-agent.token"
+    [[ -z "$AUTO_INSTALL" ]] || where+=", worker-defaults.env and relay-ca.crt (if present) into /etc/sbx/host-agent/"
+    log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id: $where; install host-agent.sh as the runbook's (docs/operate/sandbox-service/runbook.md) host agent section says, or restart the agent's timers if it runs already; delete the copy)"
   done
 }
 

@@ -54,6 +54,16 @@ spec:
               valueFrom:
                 configMapKeyRef:
                   { name: sbx-settings, key: SH_SANDBOX_MAX_CONCURRENT_CREATES, optional: true }
+            # Worker tokens and their lifetime (template auto-install design §8.1): setup.sh writes
+            # SH_WORKER_TOKENS (1 or 0) and, with SBX_WORKER_TOKEN_TTL_S, the lifetime. Optional: a
+            # settings map from before them still renders; absent reads as off and 7 days.
+            - name: SH_WORKER_TOKENS
+              valueFrom:
+                { configMapKeyRef: { name: sbx-settings, key: SH_WORKER_TOKENS, optional: true } }
+            - name: SH_WORKER_TOKEN_TTL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  { name: sbx-settings, key: SH_WORKER_TOKEN_TTL_SECONDS, optional: true }
           volumeMounts:
             - { name: credential-store, mountPath: /var/lib/moca/credentials }
       volumes:

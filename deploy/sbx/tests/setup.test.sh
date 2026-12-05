@@ -1378,8 +1378,9 @@ pass 'SBX_STORAGE_CLASS against combined'"'"'s existing moca-credentials PVC: re
 
 # 14a. Off is byte-identical: the generated kustomization.yaml, both ConfigMaps, the applied object
 # set and both hashes are today's, written out here as the golden copy (each recomputed from today's
-# definition: the control plane's from every settings line, the relay's from its two, each with the
-# keyset and the two route certificates).
+# definition: the control plane's from every settings line, the relay's from its three, each with the
+# keyset and the two route certificates). SH_WORKER_TOKENS=0 is written with auto-install off too, so
+# turning it on or off rolls both.
 reset_state
 run_setup true || fail 'first run (egress off) failed'
 HASH="$({
@@ -1388,14 +1389,15 @@ HASH="$({
     'SH_SANDBOX_EXEC_ENDPOINT=sbx-exec.apps.example.invalid:443' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' \
     'SH_SANDBOX_LIFETIME_SECONDS=604800' 'SH_SANDBOX_MAX_LIFETIME_SECONDS=2592000' 'SH_SANDBOX_TOKEN_TTL_SECONDS=900' 'SH_SANDBOX_RETENTION_SECONDS=1209600' \
     'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' 'SH_SANDBOX_MAX_INFLIGHT=2' \
-    'SH_SANDBOX_MODES_ALLOWED=per-exec,lease' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
+    'SH_SANDBOX_MODES_ALLOWED=per-exec,lease' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")" \
+    'SH_WORKER_TOKENS=0'
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
   raw_val sbx-exec-tls tls.crt
   jq -cS '.data // {}' "$MOCK_STATE/secret-moca-mu1.json"
 } | openssl dgst -sha256 -hex | awk '{print substr($NF, 1, 16)}')"
 RELAY_HASH="$({
-  printf '%s\n' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' 'SH_SANDBOX_MAX_INFLIGHT=2'
+  printf '%s\n' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' 'SH_SANDBOX_MAX_INFLIGHT=2' 'SH_WORKER_TOKENS=0'
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
   raw_val sbx-exec-tls tls.crt
@@ -1433,7 +1435,7 @@ GOLD
 diff <(expected_off_kustomization) "$K" >"$TMP/golden.diff" || { cat "$TMP/golden.diff" >&2; fail 'the generated kustomization.yaml with egress off is not today'"'"'s'; }
 jq -e '.data | keys == ["SH_ADMIN_SUBJECTS","SH_API_TOKEN_TTL_SECONDS","SH_GITHUB_CLIENT_ID","SH_SESSION_TOKEN_TTL_SECONDS"]' \
   "$MOCK_STATE/configmap-moca-settings.json" >/dev/null || fail 'moca-settings keys changed with egress off'
-jq -e '.data | keys == ["SH_ALLOWED_SUBJECTS","SH_SANDBOX_CACHE_DROP_CEILING_S","SH_SANDBOX_EXEC_CA","SH_SANDBOX_EXEC_ENDPOINT","SH_SANDBOX_IDLE_CEILING_S","SH_SANDBOX_LIFETIME_SECONDS","SH_SANDBOX_MAX_INFLIGHT","SH_SANDBOX_MAX_LIFETIME_SECONDS","SH_SANDBOX_MAX_PER_SUBJECT","SH_SANDBOX_MAX_TOTAL","SH_SANDBOX_MODES_ALLOWED","SH_SANDBOX_RETENTION_SECONDS","SH_SANDBOX_TEMPLATES","SH_SANDBOX_TOKEN_ISSUER","SH_SANDBOX_TOKEN_TTL_SECONDS"]' \
+jq -e '.data | keys == ["SH_ALLOWED_SUBJECTS","SH_SANDBOX_CACHE_DROP_CEILING_S","SH_SANDBOX_EXEC_CA","SH_SANDBOX_EXEC_ENDPOINT","SH_SANDBOX_IDLE_CEILING_S","SH_SANDBOX_LIFETIME_SECONDS","SH_SANDBOX_MAX_INFLIGHT","SH_SANDBOX_MAX_LIFETIME_SECONDS","SH_SANDBOX_MAX_PER_SUBJECT","SH_SANDBOX_MAX_TOTAL","SH_SANDBOX_MODES_ALLOWED","SH_SANDBOX_RETENTION_SECONDS","SH_SANDBOX_TEMPLATES","SH_SANDBOX_TOKEN_ISSUER","SH_SANDBOX_TOKEN_TTL_SECONDS","SH_WORKER_TOKENS"]' \
   "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'sbx-settings keys changed with egress off'
 [[ "$(applied_names)" == 'configmap moca-settings;configmap sbx-settings;secret moca-mu1;secret moca-redis;secret moca-relay;secret moca-relay-sandbox-tokens;secret moca-relay-tls;secret sbx-exec-tls;secret sbx-token-keys;' ]] ||
   fail "the applied object set changed with egress off: $(applied_names)"
@@ -1678,7 +1680,8 @@ ta="$(secret_val sbx-template-hosts SH_HOST_TOKEN_KVM_A)" tb="$(secret_val sbx-t
 [[ "$ta" =~ ^[0-9a-f]{64}$ && "$tb" =~ ^[0-9a-f]{64}$ && "$ta" != "$tb" ]] || fail 'host tokens are not distinct 64-hex values'
 jq -e '.metadata.labels["sbx.moca.dev/setup"] == "true"' "$MOCK_STATE/secret-sbx-template-hosts.json" >/dev/null || fail 'sbx-template-hosts is not labelled'
 HB="$GEN/host-agent/kvm-a"
-[[ "$(cat "$HB/host-agent.env")" == $'SBX_API_URL=https://sbx-api.apps.example.invalid\nSBX_HOST_ID=kvm-a' ]] || fail "host-agent.env: $(cat "$HB/host-agent.env")"
+[[ "$(cat "$HB/host-agent.env")" == $'SBX_API_URL=https://sbx-api.apps.example.invalid\nSBX_HOST_ID=kvm-a\nSBX_AGENT_INSTALL=0' ]] || fail "host-agent.env: $(cat "$HB/host-agent.env")"
+[[ ! -e "$HB/worker-defaults.env" && ! -e "$HB/relay-ca.crt" ]] || fail 'auto-install off wrote the worker defaults into the host bundle'
 [[ "$(cat "$HB/host-agent.token")" == "$ta" && "$(mode "$HB")" == 700 && "$(mode "$HB/host-agent.token")" == 600 ]] || fail 'the host-agent bundle'
 for v in "$ta" "$tb"; do ! grep -qF "$v" "$MOCK_LOG" "$TMP/out" "$HB/host-agent.env" || fail 'a host token reached argv, the log or the env file'; done
 render
@@ -1723,18 +1726,84 @@ refuse_each reset_state '' 'export SBX_TEMPLATE_STORE=2 => SBX_TEMPLATE_STORE mu
   "export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='a a' => listed twice"
 pass 'refuses a bad store switch, hosts without the store, a bad or repeated host id, before anything is applied'
 
-# SBX_TEMPLATE_AUTO_INSTALL (template auto-install design §8.3 step 7): not in this release. 1 is
-# refused, saying so; 0 (or unset) changes nothing.
-refuse_each reset_state '' 'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_AUTO_INSTALL=1 => SBX_TEMPLATE_AUTO_INSTALL=1 is not available in this release: templates are still installed by an operator' \
-  'export SBX_TEMPLATE_AUTO_INSTALL=1 => not available in this release' \
-  'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_AUTO_INSTALL=yes => SBX_TEMPLATE_AUTO_INSTALL must be unset, 0 or 1'
+# SBX_TEMPLATE_AUTO_INSTALL (template auto-install design §4.4, §8.1): 1 turns worker tokens on in
+# the control plane and the relay, and puts SBX_AGENT_INSTALL=1 and the worker defaults into each
+# template host's bundle. It needs the store and a template host; 0 (or unset) writes the off forms.
+refuse_each reset_state '' 'export SBX_TEMPLATE_AUTO_INSTALL=1 => SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS' \
+  'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_AUTO_INSTALL=1 => SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS' \
+  'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_AUTO_INSTALL=yes => SBX_TEMPLATE_AUTO_INSTALL must be unset, 0 or 1' \
+  "export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm-a SBX_TEMPLATE_AUTO_INSTALL=1 SBX_WORKER_TOKEN_TTL_S=100 => SBX_WORKER_TOKEN_TTL_S must be a whole number of seconds, 3600-2592000" \
+  "export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm-a SBX_TEMPLATE_AUTO_INSTALL=1 SBX_WORKER_TOKEN_TTL_S=2592001 => SBX_WORKER_TOKEN_TTL_S must be a whole number of seconds, 3600-2592000" \
+  "export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm-a SBX_TEMPLATE_AUTO_INSTALL=1 SBX_WORKER_TOKEN_TTL_S=03600 => SBX_WORKER_TOKEN_TTL_S must be a whole number of seconds, 3600-2592000" \
+  "export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm-a SBX_WORKER_TOKEN_TTL_S=3600 => SBX_WORKER_TOKEN_TTL_S needs SBX_TEMPLATE_AUTO_INSTALL=1"
 reset_state
 run_setup true || fail 'the auto-install baseline run failed'
 cp "$K" "$TMP/auto-install-unset.yaml"
+[[ "$(cm sbx-settings SH_WORKER_TOKENS)" == 0 ]] || fail "auto-install unset: SH_WORKER_TOKENS is '$(cm sbx-settings SH_WORKER_TOKENS)', not 0"
 run_setup export SBX_TEMPLATE_AUTO_INSTALL=0 || fail "SBX_TEMPLATE_AUTO_INSTALL=0 failed: $(cat "$TMP/out")"
 cmp -s "$TMP/auto-install-unset.yaml" "$K" || fail 'SBX_TEMPLATE_AUTO_INSTALL=0 differs from unset'
-run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_AUTO_INSTALL=0 || fail "store on with SBX_TEMPLATE_AUTO_INSTALL=0 failed: $(cat "$TMP/out")"
-pass 'refuses SBX_TEMPLATE_AUTO_INSTALL=1 (not in this release) and a bad value, before anything is applied; 0 changes nothing'
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' SBX_TEMPLATE_AUTO_INSTALL=0 || fail "store on with SBX_TEMPLATE_AUTO_INSTALL=0 failed: $(cat "$TMP/out")"
+[[ "$(cm sbx-settings SH_WORKER_TOKENS)" == 0 ]] || fail 'auto-install off: SH_WORKER_TOKENS is not 0'
+render
+ai_cp0="$(pod_hash moca-control-plane)" ai_relay0="$(pod_hash sandbox-relay)"
+pass 'refuses SBX_TEMPLATE_AUTO_INSTALL=1 without the store or a template host, a bad value, a bad or unused SBX_WORKER_TOKEN_TTL_S, before anything is applied; 0 is unset, SH_WORKER_TOKENS=0'
+
+AI=(export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' SBX_TEMPLATE_AUTO_INSTALL=1)
+run_setup "${AI[@]}" || fail "auto-install on failed: $(cat "$TMP/out")"
+[[ "$(cm sbx-settings SH_WORKER_TOKENS)" == 1 ]] || fail "auto-install on: SH_WORKER_TOKENS is '$(cm sbx-settings SH_WORKER_TOKENS)'"
+! jq -e '.data | has("SH_WORKER_TOKEN_TTL_SECONDS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null ||
+  fail 'SH_WORKER_TOKEN_TTL_SECONDS is written with SBX_WORKER_TOKEN_TTL_S unset (the control plane defaults it)'
+render
+[[ "$(pod_hash moca-control-plane)" != "$ai_cp0" && "$(pod_hash sandbox-relay)" != "$ai_relay0" ]] ||
+  fail 'turning auto-install on did not roll both the control plane and the relay'
+ai_cp1="$(pod_hash moca-control-plane)" ai_relay1="$(pod_hash sandbox-relay)"
+for id in kvm-a host-1; do
+  HB="$GEN/host-agent/$id" WD="$GEN/host-agent/$id/worker-defaults.env"
+  [[ "$(cat "$HB/host-agent.env")" == "SBX_API_URL=https://sbx-api.apps.example.invalid"$'\n'"SBX_HOST_ID=$id"$'\n'"SBX_AGENT_INSTALL=1" ]] ||
+    fail "auto-install on, host-agent.env of $id: $(cat "$HB/host-agent.env")"
+  [[ -f "$WD" && "$(mode "$WD")" == 600 ]] || fail "no 0600 worker-defaults.env in the bundle of host $id"
+  [[ "$(cut -d= -f1 "$WD" | tr '\n' ' ')" == 'RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S ' ]] ||
+    fail "worker-defaults.env of $id does not hold exactly install-host.sh's seven keys: $(cut -d= -f1 "$WD" | tr '\n' ' ')"
+  # The same values as the curated worker bundles, less the worker's own id and token.
+  [[ "$(cat "$WD")" == "$(grep -vE '^SANDBOX_(ID|TOKEN)=' "$GEN/workers/sbx_default/worker.env")" ]] ||
+    fail "worker-defaults.env of $id differs from a worker bundle's settings: $(cat "$WD")"
+  ! grep -qE '^SANDBOX_(ID|TOKEN)=' "$WD" || fail "worker-defaults.env of $id holds a sandbox id or token"
+  [[ -f "$HB/relay-ca.crt" && "$(mode "$HB/relay-ca.crt")" == 600 ]] && cmp -s "$HB/relay-ca.crt" "$GEN/attach-ca.crt" ||
+    fail "the bundle of host $id does not carry the self-signed attach CA as a 0600 relay-ca.crt"
+done
+grep -q '/etc/sbx/host-agent/' "$TMP/out" || fail 'the bundle log line does not name /etc/sbx/host-agent/'
+run_setup "${AI[@]}" SBX_WORKER_TOKEN_TTL_S=3600 || fail "auto-install on with a token lifetime failed: $(cat "$TMP/out")"
+[[ "$(cm sbx-settings SH_WORKER_TOKEN_TTL_SECONDS)" == 3600 ]] || fail "SH_WORKER_TOKEN_TTL_SECONDS: '$(cm sbx-settings SH_WORKER_TOKEN_TTL_SECONDS)'"
+render
+[[ "$(pod_hash moca-control-plane)" != "$ai_cp1" && "$(pod_hash sandbox-relay)" == "$ai_relay1" ]] ||
+  fail 'a token lifetime must roll the control plane alone (the relay does not read it)'
+pass 'auto-install on: SH_WORKER_TOKENS=1 for both, SBX_AGENT_INSTALL=1, a 0600 worker-defaults.env with exactly the seven keys a worker bundle has, the attach CA, and SBX_WORKER_TOKEN_TTL_S passed through'
+
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' || fail "auto-install back off failed: $(cat "$TMP/out")"
+[[ "$(cm sbx-settings SH_WORKER_TOKENS)" == 0 ]] || fail 'auto-install back off: SH_WORKER_TOKENS is not 0'
+! jq -e '.data | has("SH_WORKER_TOKEN_TTL_SECONDS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'turning auto-install off kept SH_WORKER_TOKEN_TTL_SECONDS'
+for id in kvm-a host-1; do
+  HB="$GEN/host-agent/$id"
+  [[ "$(tail -1 "$HB/host-agent.env")" == SBX_AGENT_INSTALL=0 ]] || fail "auto-install back off, host-agent.env of $id: $(cat "$HB/host-agent.env")"
+  [[ ! -e "$HB/worker-defaults.env" && ! -e "$HB/relay-ca.crt" ]] || fail "turning auto-install off left the worker defaults in the bundle of host $id"
+done
+render
+[[ "$(pod_hash moca-control-plane)" == "$ai_cp0" && "$(pod_hash sandbox-relay)" == "$ai_relay0" ]] || fail 'turning auto-install off did not return both hashes to the off form'
+pass 'auto-install back off: SH_WORKER_TOKENS=0, SBX_AGENT_INSTALL=0, the stale worker defaults removed, both hashes as before'
+
+# SBX_EGRESS_HOSTS with host= (template auto-install design §4.4, #1130): an empty worker list for a
+# template host, so egress works on a host with no curated worker; any other host still needs one.
+EH=(export SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORE=1 SBX_EGRESS_HOSTS='kvm-a=;kvm-b=sbx_default,sbx_py312')
+reset_state
+run_setup "${EH[@]}" SBX_TEMPLATE_HOSTS=kvm-a || fail "an empty worker list for a template host failed: $(cat "$TMP/out")"
+[[ "$(cm sbx-settings SH_EGRESS_HOSTS)" == '[{"id":"kvm-a","workers":[]},{"id":"kvm-b","workers":["sbx_default","sbx_py312"]}]' ]] ||
+  fail "SH_EGRESS_HOSTS with kvm-a=: $(cm sbx-settings SH_EGRESS_HOSTS)"
+[[ "$(secret_val sbx-egress SH_EGRESS_TOKEN_KVM_A)" =~ ^[0-9a-f]{64}$ && -f "$GEN/egress/kvm-a/egress.token" ]] ||
+  fail 'the template host with no worker got no egress token or bundle'
+refuse_each reset_state '' "export SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=host-1 SBX_EGRESS_HOSTS='kvm-a=;kvm-b=sbx_default,sbx_py312' => SBX_EGRESS_HOSTS entry 'kvm-a=' lists no worker" \
+  "export SBX_EGRESS_CREDENTIALS=1 SBX_EGRESS_HOSTS='kvm-a=;kvm-b=sbx_default,sbx_py312' => SBX_EGRESS_HOSTS entry 'kvm-a=' lists no worker" \
+  "export SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a kvm-b' SBX_EGRESS_HOSTS='kvm-a=;kvm-b=' => worker 'sbx_default' is not owned by any host"
+pass 'SBX_EGRESS_HOSTS takes host= for a template host (workers: [], its token and bundle), and refuses it for any other host'
 
 # 16. SBX_PROFILE=combined (combined control plane design §3.6): the ocp-combined overlay, the
 #     harness's keys beside SBX0's, the harness exec token kept, and nothing else changed when unset.
