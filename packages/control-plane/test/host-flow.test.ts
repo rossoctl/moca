@@ -1559,6 +1559,23 @@ describe('host authentication through the router', () => {
     }
   });
 
+  it('issues a worker token to a POST with no body at all (the route takes none)', async () => {
+    const d = await hostDeps();
+    d.config.workerTokens = true;
+    d.config.workerTokenTtlS = 3600;
+    const build = await claimAndBuild(d);
+    const worker = workerIdOf(ID, build);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records({ t: { worker } }) }),
+      d,
+    );
+    await inventory(d, 'host-1', [HASH]);
+    const base = await serve(d);
+    const res = await send(base, 'POST', `/v1/hosts/host-1/workers/${worker}/token`, undefined, H1);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ token: expect.any(String) });
+  });
+
   it('answers 401 on every host route with no SH_TEMPLATE_HOSTS', async () => {
     const d = await hostDeps(false);
     const base = await serve(d);
