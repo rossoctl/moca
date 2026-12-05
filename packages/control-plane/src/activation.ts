@@ -112,9 +112,57 @@ export interface HostStart {
 /**
  * Why a wanted build is not placed: no host holds it (not_held), every holder is at its
  * activeLimit (no_slot), a holder under its limit has no memory for it (memory), or every holder
- * reports its memory file wrong (memfile_mismatch).
+ * reports its memory file wrong (memfile_mismatch). An `unavailable` build may also be placed,
+ * with a worker its host can't start (WorkerFailureReason, Placement.failed).
  */
 export type Unplaced = 'not_held' | 'no_slot' | 'memory' | 'memfile_mismatch';
+
+/**
+ * Why a placed build's worker won't start without someone acting, from its host's last refusal
+ * (self-serve templates §4.3): not installed (and no install coming), its start failed, its
+ * install failed (the agent tries again), or its memory file is wrong.
+ */
+export type WorkerFailureReason =
+  'not_installed' | 'start_failed' | 'install_failed' | 'memfile_mismatch';
+
+/** A placed build's failure: why, on which host, the host's own reason text, and when (epoch s). */
+export interface WorkerFailure {
+  reason: WorkerFailureReason;
+  host: string;
+  detail: string;
+  at: number;
+}
+
+/** Why an `unavailable` build is: placement's reason, or its placing host's failure. */
+export type ReadinessReason = Unplaced | 'not_installed' | 'start_failed' | 'install_failed';
+
+/** The agent retries a failed install no sooner than this (§4.1). */
+export const INSTALL_RETRY_S = 300;
+
+/**
+ * A host refusal's readiness reason (self-serve templates §4.3): `not_installed` unless the host
+ * installs a missing worker itself (then a first install is expected: no reason);
+ * `worker_tokens_off` is `not_installed`; `start_failed` and `no_record` are `start_failed`;
+ * `install_failed` and `memfile_mismatch` are themselves. Null: no reason (a first install
+ * expected, `busy`, or no code, as from an older agent).
+ */
+export function failureOfRefusal(r: HostRefusal, autoInstall: boolean): WorkerFailureReason | null {
+  switch (r.code) {
+    case 'not_installed':
+      return autoInstall ? null : 'not_installed';
+    case 'worker_tokens_off':
+      return 'not_installed';
+    case 'start_failed':
+    case 'no_record':
+      return 'start_failed';
+    case 'install_failed':
+      return 'install_failed';
+    case 'memfile_mismatch':
+      return 'memfile_mismatch';
+    default:
+      return null;
+  }
+}
 
 /** A memory-reporting host's figures after placement (the hosts block shows them). */
 export interface HostMemoryUse {
@@ -153,6 +201,12 @@ export interface Placement {
    * needed the slot or the memory, or the host is over its memory with them. Stopped.
    */
   displaced: Map<string, string>;
+  /**
+   * Placed builds whose host's last refusal says its worker won't start without someone acting
+   * (failureOfRefusal). They keep their place, so they stay in the host's `run` and its agent
+   * keeps trying; their readiness is `unavailable` until their worker attaches.
+   */
+  failed: Map<string, WorkerFailure>;
 }
 
 /** A build kept in its host's idle grace. */
@@ -497,13 +551,26 @@ export function place(
     // A braked host has none for a new start, whatever the figures (the brake says why).
     if (u) u.headroomMib = u.brake === null ? Math.max(0, headroom(h)) : 0;
   }
-  return { placed, unplaced, used, memory: memUse, graced, displaced };
+  // A placed build whose host last refused it for a reason that needs someone to act: placement
+  // is unchanged (it keeps its place); only its readiness says so. Only the placing host counts.
+  const failed = new Map<string, WorkerFailure>();
+  const byId = new Map(hosts.map((h) => [h.id, h]));
+  for (const [buildId, hostId] of placed) {
+    const view = byId.get(hostId);
+    const r = view?.refused?.[buildId];
+    if (!r) continue;
+    const reason = failureOfRefusal(r, view!.autoInstall === true);
+    if (reason) failed.set(buildId, { reason, host: hostId, detail: r.reason, at: r.at });
+  }
+  return { placed, unplaced, used, memory: memUse, graced, displaced, failed };
 }
 
 /**
  * Readiness of a registered build (§3.3), from what is wanted, placed and attached. `p` is null on
  * a deployment where no host agent has reported: readiness is then the worker's presence alone, as
- * it always is for a build no host can hold (hostManaged).
+ * it always is for a build no host can hold (hostManaged). A wanted build is `unavailable` when it
+ * is not placed, or when it is placed with a worker its host can't start (Placement.failed); an
+ * attached worker is `active` whatever its host said.
  */
 export function readinessOf(
   build: TemplateBuild,
@@ -517,18 +584,23 @@ export function readinessOf(
   if (!p || !hostManaged(build)) return isAttached ? 'active' : 'inactive';
   if (wanted) {
     if (p.unplaced.has(build.buildId)) return isAttached ? 'active' : 'unavailable';
+    if (!isAttached && p.failed.has(build.buildId)) return 'unavailable';
     return isAttached ? 'active' : 'activating';
   }
   return isAttached ? 'deactivating' : 'inactive';
 }
 
-/** Why an `unavailable` build is (placement's reason); null for any other readiness. */
+/**
+ * Why an `unavailable` build is: placement's reason, else its placing host's failure; null for
+ * any other readiness.
+ */
 export function readinessReasonOf(
   build: TemplateBuild,
   readiness: string | null,
   p: Placement | null,
-): Unplaced | null {
-  return readiness === 'unavailable' ? (p?.unplaced.get(build.buildId) ?? null) : null;
+): ReadinessReason | null {
+  if (readiness !== 'unavailable' || !p) return null;
+  return p.unplaced.get(build.buildId) ?? p.failed.get(build.buildId)?.reason ?? null;
 }
 
 /** A build's place in its host's start line. */

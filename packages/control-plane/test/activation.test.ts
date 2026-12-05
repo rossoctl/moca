@@ -7,6 +7,7 @@ import {
   defaultCostMib,
   place,
   readinessOf,
+  readinessReasonOf,
   startRetryAfterS,
   workerOverheadMib,
   type HostView,
@@ -730,6 +731,230 @@ describe('activation (§6.2-§6.3)', () => {
         d,
       ),
     ).rejects.toMatchObject({ code: 'not_found' });
+  });
+});
+
+describe('a worker the host cannot start (self-serve templates §4.3)', () => {
+  const refuse = (d: TestDeps, code?: string, reason = 'worker not installed', host = 'host-1') =>
+    HANDLERS.hostWorkerReport!(
+      asHost(host, {}, { buildId: hash('1'), event: 'refused', reason, ...(code ? { code } : {}) }),
+      d,
+    );
+  const template = async (d: TestDeps) =>
+    (await HANDLERS.getTemplate!(ctx({ principal: alice, params: { id: 't1' } }), d)).body as Body;
+  const build = async (d: TestDeps) => (await template(d)).builds[0] as Body;
+  /** host's inventory holding t1, its agent reporting `agentInstall` when given. */
+  const holds = (d: TestDeps, host = 'host-1', agentInstall?: unknown) =>
+    HANDLERS.hostInventory!(
+      asHost(
+        host,
+        {},
+        {
+          holds: [{ manifestHash: hash('1'), template: 't1' }],
+          limits: {
+            activeLimit: 2,
+            idleLimitSeconds: 3600,
+            ...(agentInstall !== undefined ? { agentInstall } : {}),
+          },
+        },
+      ),
+      d,
+    );
+  /** t1 registered, held by host-1 (and host-2 when `two`), leased, in host-1's run. */
+  const leased = async (agentInstall?: unknown, two = false) => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await holds(d, 'host-1', agentInstall);
+    if (two) await holds(d, 'host-2', agentInstall);
+    expect(((await activate(d, 't1')).body as Body).host).toBe('host-1');
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    return d;
+  };
+
+  it('reads not_installed when the host reports no agentInstall', async () => {
+    const d = await leased();
+    expect(await build(d)).toMatchObject({ readiness: 'activating' });
+    expect((await refuse(d, 'not_installed')).body).toEqual({ recorded: 'refused' });
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+    expect(await template(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
+  it('reads not_installed with agentInstall true while the control plane has no worker tokens', async () => {
+    const d = await leased(true);
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(true);
+    expect(d.config.workerTokens).toBeUndefined();
+    await refuse(d, 'not_installed');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
+  it('keeps activating for a first install: agentInstall true and worker tokens on', async () => {
+    const d = await leased(true);
+    d.config.workerTokens = true;
+    await refuse(d, 'not_installed');
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    // The same host with agentInstall false: no install coming, so not_installed.
+    await holds(d, 'host-1', false);
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
+  it('reads not_installed for worker_tokens_off whatever agentInstall says', async () => {
+    const d = await leased(true);
+    d.config.workerTokens = true;
+    await refuse(d, 'worker_tokens_off', 'the control plane issues no worker tokens');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+    await holds(d, 'host-1', false);
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
+  it('reads start_failed for a failed start, and for no_record', async () => {
+    const d = await leased();
+    await refuse(d, 'start_failed', 'systemctl start sbx-worker@sbx_t1.service failed');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'start_failed',
+    });
+    expect((await refuse(d, 'no_record', 'no template record for sbx_t1')).body).toEqual({
+      recorded: 'refused',
+    });
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'start_failed',
+    });
+    // busy is no reason: the worker is expected to start once the host has room.
+    await refuse(d, 'busy', 'start limit reached');
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+  });
+
+  it("an older agent's refusal (no code) leaves readiness as today", async () => {
+    const d = await leased();
+    expect((await refuse(d)).body).toEqual({ recorded: 'refused' });
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    const t = await template(d);
+    expect(t.readiness).toBe('activating');
+    expect(t).not.toHaveProperty('readinessReason');
+  });
+
+  it('an attached report clears the reason', async () => {
+    const d = await leased();
+    await refuse(d, 'not_installed');
+    expect((await build(d)).readiness).toBe('unavailable');
+    // An operator installs the worker; the agent's next start attaches it.
+    expect(
+      (
+        await HANDLERS.hostWorkerReport!(
+          asHost('host-1', {}, { buildId: hash('1'), event: 'attached' }),
+          d,
+        )
+      ).body,
+    ).toEqual({ recorded: 'attached' });
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    attachedNow = ['sbx_t1'];
+    expect((await build(d)).readiness).toBe('active');
+  });
+
+  it("only the placing host's refusal counts", async () => {
+    const d = await leased(undefined, true);
+    expect(((await HANDLERS.hostWanted!(asHost('host-2'), d)).body as Body).run).toHaveLength(0);
+    expect((await refuse(d, 'not_installed', 'worker not installed', 'host-2')).body).toEqual({
+      recorded: 'refused',
+    });
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    // The placing host's own refusal does count.
+    await refuse(d, 'start_failed', 'systemctl start failed', 'host-1');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'start_failed',
+    });
+  });
+
+  it('an attached worker is active whatever its host last refused', async () => {
+    const d = await leased();
+    await refuse(d, 'not_installed');
+    expect((await build(d)).readiness).toBe('unavailable');
+    attachedNow = ['sbx_t1'];
+    const b = await build(d);
+    expect(b.readiness).toBe('active');
+    expect(b).not.toHaveProperty('readinessReason');
+  });
+
+  it('place() notes install_failed with its host, detail and time', () => {
+    const doc: TemplateDoc = {
+      schema: 'moca-template/1',
+      id: 't1',
+      owner: 'github:1',
+      visibility: 'deployment',
+      description: '',
+      tags: { default: hash('1') },
+      builds: [
+        {
+          buildId: hash('1'),
+          status: 'registered',
+          profile: 'base',
+          worker: 'sbx_t1',
+          spec: { tools: [] },
+          createdAt: 0,
+          leases: [{ subject: 'github:1', until: 10_000, since: 1 }],
+        },
+      ],
+      createdAt: 0,
+    };
+    const view = (code: string): HostView => ({
+      id: 'h1',
+      holds: { [hash('1')]: 't1' },
+      activeLimit: 2,
+      refused: { [hash('1')]: { reason: 'x', code: code as 'install_failed', at: 100 } },
+    });
+    const p = place([doc], [view('install_failed')], 200);
+    expect(p.placed.get(hash('1'))).toBe('h1');
+    expect(p.failed.get(hash('1'))).toEqual({
+      reason: 'install_failed',
+      host: 'h1',
+      detail: 'x',
+      at: 100,
+    });
+    const b = doc.builds[0]!;
+    const r = readinessOf(b, 200, p, new Map());
+    expect(r).toBe('unavailable');
+    expect(readinessReasonOf(b, r, p)).toBe('install_failed');
+    // Attached, it is active, with no reason.
+    expect(readinessOf(b, 200, p, new Map([['sbx_t1', 3]]))).toBe('active');
+    // busy is no failure; nor is not_installed while the host installs itself.
+    expect(place([doc], [view('busy')], 200).failed.size).toBe(0);
+    expect(place([doc], [{ ...view('not_installed'), autoInstall: true }], 200).failed.size).toBe(
+      0,
+    );
+    expect(place([doc], [view('not_installed')], 200).failed.get(hash('1'))?.reason).toBe(
+      'not_installed',
+    );
   });
 });
 

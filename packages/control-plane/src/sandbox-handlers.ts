@@ -880,7 +880,8 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     status: b.status,
     profile: b.profile,
     readiness,
-    // Why an `unavailable` build is not placed: present only then.
+    // Why an `unavailable` build is: not placed, or placed with a worker its host can't start
+    // (self-serve templates §4.3). Present only then.
     ...(readinessReason ? { readinessReason } : {}),
     ...(line ? { queued: line.queued, queuePosition: line.position } : {}),
     ...(grace ? { graced: true, gracedUntil: grace.until } : {}),
