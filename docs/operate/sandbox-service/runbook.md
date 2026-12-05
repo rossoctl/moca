@@ -2068,13 +2068,16 @@ install-host.sh --agent DIR --token-file /etc/sbx/workers/<worker>.token --snaps
 - `--no-wait` restarts the worker without waiting for it to attach. It also works with a worker
   bundle.
 - An agent install never enables the unit for boot: the wanted state decides what runs. It refuses a
-  worker an operator installed, before writing anything.
+  worker an operator installed, before writing anything. An operator's install over an agent's
+  worker takes it over (drops its agent lines and token file) only once its own restart succeeded.
 - The manifest marks the agent's workers: `agent-installing <worker>` when the install starts, and
-  `agent-installed <worker> <sha256 of worker-defaults.env>` only once `systemctl restart`
-  succeeded. A worker counts as installed only with both.
+  `agent-installed <worker> <sha256 of worker-defaults.env>` only once the install is done: the
+  worker stayed attached, or, with `--no-wait`, `systemctl restart` succeeded. A worker counts as
+  installed only with both.
 - A failed agent install removes everything it wrote for its worker (the unit's slice, egress
   drop-in, relay CA copy, env file, token file and manifest lines), as `--uninstall --keep-shared`
-  does, and keeps the shared units and `moca-egress`. Its last line says so; the reason is the
+  does, and keeps the shared units and `moca-egress`. Without `--no-wait`, a worker that does not
+  stay attached is a failed install too. Its last line says so; the reason is the
   `install-host.sh` error line before it. An operator's failed install is left as before.
 
 `template-build.sh --build-tag HEX12` is the agent's too: with `SBX_AGENT_INSTALL=1` it builds every
