@@ -322,6 +322,31 @@ describe('sandbox Execs: per-sandbox request ids (SBX0 §3.6)', () => {
     expect(idsOf(ra.events)).toEqual([12]);
   });
 
+  it('a worker_stopping refusal reaches the caller as UNAVAILABLE with its message', async () => {
+    // A draining worker refuses a new Exec in-stream (step 2's wireError). The command never
+    // started, so the caller may retry it after a fresh mint: the status says so (#1139 step 8).
+    const r = await relay();
+    const msg = 'worker_stopping: draining for preemption';
+    const w = await worker(r.attach, 'sbx_default', 'auto', () => [{ error: { message: msg } }]);
+    const res = await exec(r.exec, { token: token(), reqId: 15 }).done;
+    expect(res.code).toBe(status.UNAVAILABLE);
+    expect(res.details).toBe(msg);
+    expect(idsOf(res.events)).toEqual([15]);
+    expect(res.events[0]?.error?.message).toBe(msg);
+    expect(w.execs).toHaveLength(1);
+  });
+
+  it('any other worker error stays INTERNAL', async () => {
+    const r = await relay();
+    const w = await worker(r.attach, 'sbx_default', 'auto', () => [
+      { error: { message: 'exec failed: worker_stopping: not a prefix' } },
+    ]);
+    const res = await exec(r.exec, { token: token(), reqId: 16 }).done;
+    expect(res.code).toBe(status.INTERNAL);
+    expect(res.details).toBe('exec failed: worker_stopping: not a prefix');
+    expect(w.execs).toHaveLength(1);
+  });
+
   it('refuses a second Exec with a req_id already in flight for the same sandbox, without leaking the worker id', async () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default', 'hold');
