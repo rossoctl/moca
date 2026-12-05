@@ -143,8 +143,8 @@ pull included, on the host the guide's §9 describes; the probe adds its own run
 | Record    | `$SBX_SRV/templates/<snapshot>.json` (schema `moca-sbx-template/1`) |
 
 With `--build-tag HEX12` (12 lowercase hex), `HEX12` takes the place of the digest's 12 hex in
-both names, so the names are per build: the host agent passes it once auto-install is on, and an
-operator never needs to. A new image is a new snapshot and a new worker. A re-run with the same spec skips a snapshot that
+both names, so the names are per build: the host agent passes it with auto-install on
+(`SBX_AGENT_INSTALL=1`), and an operator never needs to. A new image is a new snapshot and a new worker. A re-run with the same spec skips a snapshot that
 is already built; `--force` rebuilds it.
 
 **The record** is the spec's fields plus `worker`, `snapshot`, `manifest_hash`, `built_at` and
@@ -183,8 +183,10 @@ sudo deploy/sbx/install-host.sh <bundle> --snapshot <snapshot> --budget-mb <at l
 ```
 
 `template-build.sh` and `template-register.sh` both print this line with the record's values.
-An agent-installed worker uses `install-host.sh --agent` instead, and once auto-install is on the
-operator does nothing per build ([self-serve templates design](../../../docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+On a deployment with template auto-install (`SBX_TEMPLATE_AUTO_INSTALL=1`), a store build's worker
+is installed by its host agent instead (`install-host.sh --agent`, with a worker token), and the
+operator does nothing per build
+([the runbook](../../../docs/operate/sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
 `--no-egress` follows the spec's `egress: false`. The worker reads its guest RAM from the
 snapshot's manifest. Without `--budget-mb` the budget is 8192 MiB, or `min_budget_mb` when that is
 larger, and the install says which; an explicit budget below one session is refused. Each extra
@@ -229,8 +231,9 @@ for both.
 API** (template lifecycle spec §5; shown end to end on a deployment): a new build (`POST
 /v1/templates/{id}/builds`), `default` moved onto it (`mocactl sbx templates tag ID default --build
 B`), then the old build retired (`mocactl sbx templates retire ID --build OLD`). The new build is a
-new snapshot and a new worker, and the host agent installs no worker: an operator installs it
-(steps 3-4, with the record's `snapshot`; [the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)). A
+new snapshot and a new worker. With template auto-install the host agent installs that worker
+itself; without it an operator does (steps 3-4, with the record's `snapshot`;
+[the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)). A
 retire is refused while a sandbox or session still uses the build (`409 build_in_use`); after it, the
 host agent removes the worker and the snapshot, once 600 s have passed since its last sandbox ended
 (`retire --wait` waits 900 s by default). Every step is a provenance record naming who did it.

@@ -825,6 +825,48 @@ describe('GET /v1/template-owners (self-serve templates §8.2, §13)', () => {
     });
   });
 
+  it('neededMib also counts every charged build of a personal template, once per worker', async () => {
+    const d = stored();
+    await make(d, 't1', alice, '1');
+    await make(d, 't2', alice, '2');
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    const lease = [{ subject: bob.sub, until: 9_999_999_999, since: 1 }];
+    // t1: a superseded (retired) build still leased on its own worker, and a second registered
+    // build leased on the default build's worker (the same worker, charged once). t2, system-wide,
+    // has a leased second build too: charged to nobody.
+    for (const [id, more] of [
+      [
+        't1',
+        [
+          ['9', 'sbx_old', 'retired'],
+          ['8', 'sbx_t1', 'registered'],
+        ],
+      ],
+      ['t2', [['7', 'sbx_t2_old', 'retired']]],
+    ] as const) {
+      await d.templates!.update!(id, async (cur) => ({
+        ...cur!,
+        builds: [
+          ...cur!.builds,
+          ...more.map(([c, worker, status]) => ({
+            ...cur!.builds[0]!,
+            buildId: hash(c),
+            handle: hash(c),
+            worker,
+            status,
+            leases: lease,
+          })),
+        ],
+      }));
+    }
+    const r = (await owners(d)).body as Body;
+    const a = r.owners.find((o: Body) => o.owner === alice.sub);
+    // t1's default build plus the retired one's worker: the second registered build shares the
+    // default's worker. t2 is system-wide: nothing.
+    expect(a.neededMib).toBe(2 * 4224);
+    expect(a.templates.map((t: Body) => t.buildId)).toEqual([hash('1'), hash('2')]);
+  });
+
   it('leaves out templates with no registered build, and built-in ones', async () => {
     const d = stored([{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
     await make(d, 't1', alice, '1');

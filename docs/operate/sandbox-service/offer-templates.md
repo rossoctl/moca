@@ -62,8 +62,19 @@ On a deployment with the template store and host agents, a template created thro
 any other, by you or by a user, and [the user page](../../sandbox/how-to/template-from-image.md)
 is the procedure. A host agent builds and probes it, and the control plane registers it by policy.
 
-**You still install each build's worker once.** The host agent builds templates, and starts and
-stops installed workers, but installs none: until a worker is installed, an activation on that host
+**With template auto-install, the host installs each build's worker.** On a deployment with
+`SBX_TEMPLATE_AUTO_INSTALL=1` ([the install reference](install.md#self-serve-templates-the-template-store-and-auto-install)),
+the host agent that built a registered build installs its worker the first time a lease wants it,
+with a worker token from the control plane, and renews that token at half its life. There is no
+operator step per build: the activation reads `activating` while the host installs and starts the
+worker, then `active` once it attaches. A failed install reads `unavailable` with
+`readinessReason: install_failed`, and the host tries again after 5 minutes; a host whose bundle
+still says `SBX_AGENT_INSTALL=0` reads `not_installed`
+([Template auto-install](runbook.md#template-auto-install-the-agent-installs-the-workers) has the
+files, the back-off and how to clear each reason).
+
+**With auto-install off, you install each build's worker once.** The host agent builds templates,
+and starts and stops installed workers, but installs none: until a worker is installed, an activation on that host
 is reported `refused` (`worker not installed`), and the build reads `unavailable` with
 `readinessReason: not_installed`; a worker whose start fails reads `start_failed`. A sandbox create
 or token mint on such a build is refused at once (`409 template_unavailable`), and
@@ -169,12 +180,14 @@ github:9  needs 4224 MiB  allowance 0 (unset)  t1:personal:4224 t2:system:2176
 oidc:abc  needs 2176 MiB  allowance none  o1:personal:2176
 ```
 
-`allowance none` means no allowance rule applies to them now; `(unset)` that none is set, which
-reads as 0 once auto-install is on. Declared templates are not listed. This is the review to run
-before turning auto-install on: promote what everyone uses, then enable the rest. `--enable`
-writes, for each listed owner who needs memory, has no override, and whose allowance now does not
-cover what they need, an override at the allowance needed, with the default's other counters, and
-prints `old -> new` for each:
+The allowance needed counts each personal template's default build, and also every build of their
+personal templates charged now (leased, running or busy, a superseded one included), each worker
+once: an allowance written at it never starts out exceeded. `allowance none` means no allowance rule
+applies to them now; `(unset)` that none is set, which reads as 0 once auto-install is on. Declared
+templates are not listed. This is the review to run before turning auto-install on: promote what
+everyone uses, then enable the rest. `--enable` writes, for each listed owner who needs memory, has
+no override, and whose allowance now does not cover what they need, an override at the allowance
+needed, with the default's other counters, and prints `old -> new` for each:
 
 ```text
 github:9: the default -> templates 100, builds queued 10, active 8, memoryMib 4224 (policy sha256:…, record sha256:…)
@@ -186,7 +199,9 @@ they have now: an owner whose allowance (the default's, say) is already at or ab
 is skipped (`allowance 8192 MiB (default) covers it; not changed`), so a larger default is never
 lowered to an override. Each write is a compare-and-set on "no override": an override another admin
 wrote meanwhile is left as they wrote it, reported (`changed by someone else since the read; not
-written`), and the others go on; the command then exits 1.
+written`), and the others go on; the command then exits 1. Any other failed write is reported the
+same way (`github:9: not written (forbidden: admins only)`; in `--json`, `{owner, result: "failed",
+error: <code>}`), and the others go on too.
 
 ## How users see and use it
 

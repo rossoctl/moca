@@ -20,6 +20,21 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.47.0
+
+The host agent's own installs (template auto-install,
+[#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §4.1, §4.3).
+Additive:
+
+- `POST /v1/hosts/{host}/workers/report` takes a new `refused` code, `not_agent_installable`: an
+  agent that installs workers was refused the worker's token `403 forbidden` (as for a build
+  registered under an image-digest worker id, which fails `W.id`, or a build this host's last
+  inventory does not hold), and reports the control plane's message as the reason. The build reads
+  `readinessReason: not_installed` whatever the host's `agentInstall` says: an operator installs
+  its worker, or its owner makes a new build. The agent asks for the token again no sooner than
+  5 minutes after. A control plane older than 1.47.0 ignores the code and takes the report as one
+  with none.
+
 ## 1.46.0
 
 Admins promote a template to system-wide, and list who owns templates
@@ -51,7 +66,10 @@ promotes a template. Additive:
 - New route `GET /v1/template-owners` (`listTemplateOwners`, the `admin` role only):
   `200 {owners: [{owner, templates: [{id, kind, buildId, costMib}], neededMib, allowance}]}`, one
   entry per owner sorted by subject, listing their templates that have a registered default build
-  (`kind` `personal` or `system`). `neededMib` is the sum of `costMib` over the personal ones, and
+  (`kind` `personal` or `system`). `neededMib` is the `costMib` of the union of each personal
+  template's registered default build and every build of the owner's personal templates charged
+  now (a superseded one still leased included), each worker once, so an allowance written at it
+  is never already exceeded; and
   `allowance` is the owner's memory allowance now (`{limitMib, source}`), or `null` where no
   allowance rule applies. Declared templates are not listed. It sits outside `/v1/templates/`, so
   no template id is reserved.
@@ -168,8 +186,8 @@ Additive:
   cannot be read, or on any other readiness, answers as before.
 - `POST /v1/sandboxes` and `POST /v1/sessions` (a session's sandbox template) refuse such a build
   at once with the same `409 template_unavailable` and reasons, and take no lease. Before, they
-  took one and answered `409 template_not_active` with Retry-After, so a client waited for a
-  worker that would not start.
+  took one (an activating build) and answered `409 template_not_active` with Retry-After, so a
+  client waited for a worker that would not start.
 
 ## 1.42.0
 

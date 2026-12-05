@@ -59,6 +59,7 @@ export const REPORT_CODES = [
   'start_failed',
   'install_failed',
   'worker_tokens_off',
+  'not_agent_installable',
   'busy',
 ] as const;
 export type ReportCode = (typeof REPORT_CODES)[number];
@@ -154,7 +155,9 @@ export const INSTALL_RETRY_S = 300;
 /**
  * A host refusal's readiness reason (self-serve templates §4.3): `not_installed` unless the host
  * installs a missing worker itself (then a first install is expected: no reason);
- * `worker_tokens_off` is `not_installed`; `start_failed` and `no_record` are `start_failed`;
+ * `worker_tokens_off` and `not_agent_installable` (the control plane refused the host a worker token
+ * for it `403 forbidden`: its agent cannot install it, whatever it says) are `not_installed`;
+ * `start_failed` and `no_record` are `start_failed`;
  * `install_failed` and `memfile_mismatch` are themselves. Null: no reason (a first install
  * expected, `busy`, or no code, as from an older agent).
  */
@@ -163,6 +166,7 @@ export function failureOfRefusal(r: HostRefusal, autoInstall: boolean): WorkerFa
     case 'not_installed':
       return autoInstall ? null : 'not_installed';
     case 'worker_tokens_off':
+    case 'not_agent_installable':
       return 'not_installed';
     case 'start_failed':
     case 'no_record':
@@ -668,8 +672,10 @@ export interface Charge {
 
 /**
  * The personal, host-managed builds of `owner`'s templates that are chargeable, each at its
- * costMib (self-serve templates §5.2). A build id is charged once per template: a superseded twin
- * that keeps the id (template-catalog.ts buildById) is the same worker, not a second one.
+ * costMib (self-serve templates §5.2). One worker is charged once, as placement costs it
+ * (costByWorker): two builds of a template from one image share a worker, and the charge is at
+ * the one with a live lease, else the first. A build id is charged once per template too: a
+ * superseded twin that keeps the id (template-catalog.ts buildById) is the same worker.
  */
 export function chargedTo(
   docs: TemplateDoc[],
@@ -678,14 +684,57 @@ export function chargedTo(
   hosts: HostView[],
   busy: ReadonlySet<string>,
 ): Charge[] {
-  const out: Charge[] = [];
+  return charges(docs, owner, nowS, hosts, busy).map((x) => x.charge);
+}
+
+/**
+ * Whether a lease on `b` (one of `owner`'s builds) adds nothing to `owner`'s charge: `b` is
+ * chargeable itself, or its worker is already charged through another build (chargedTo).
+ */
+export function alreadyCharged(
+  b: TemplateBuild,
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): boolean {
+  if (chargeable(b, nowS, hosts, busy)) return true;
+  return (
+    b.worker !== '' && charges(docs, owner, nowS, hosts, busy).some((x) => x.worker === b.worker)
+  );
+}
+
+function charges(
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): { charge: Charge; worker: string; leased: boolean }[] {
+  const out: { charge: Charge; worker: string; leased: boolean }[] = [];
+  const byWorker = new Map<string, number>();
   for (const d of docs) {
     if (!isPersonal(d) || d.owner !== owner) continue;
     const seen = new Set<string>();
     for (const b of d.builds) {
       if (!hostManaged(b) || seen.has(b.buildId) || !chargeable(b, nowS, hosts, busy)) continue;
       seen.add(b.buildId);
-      out.push({ template: d.id, buildId: b.buildId, costMib: costMib(b) });
+      const leased = liveLeases(b, nowS).length > 0;
+      const entry = {
+        charge: { template: d.id, buildId: b.buildId, costMib: costMib(b) },
+        worker: b.worker,
+        leased,
+      };
+      if (b.worker === '') {
+        out.push(entry);
+        continue;
+      }
+      const i = byWorker.get(b.worker);
+      if (i === undefined) {
+        byWorker.set(b.worker, out.length);
+        out.push(entry);
+      } else if (leased && !out[i]!.leased) out[i] = entry;
     }
   }
   return out;

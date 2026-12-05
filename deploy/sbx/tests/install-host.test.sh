@@ -1537,6 +1537,43 @@ rc=0; MOCK_SYSTEMCTL_FAIL="disable sbx-worker@$SE.service" MOCK_SYSTEMCTL_FAIL_R
 agent_left $SE
 pass 'a bare set -e failure under --agent exits 1 with "install failed (exit N)" before the rollback line'
 
+# Without --no-wait, a worker that starts but never attaches is a failed install too: the rollback
+# covers the attach wait, and agent-installed is never recorded. With an attach, it is.
+AT=sbx_at_0123456789ab; snap at-0123456789ab; arecord at-0123456789ab $AT; atoken $AT
+rc=0; MOCK_NO_ATTACH=1 SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" --agent "$(abundle)" \
+  --token-file "$SBX_ENV_DIR/workers/$AT.token" --snapshot at-0123456789ab >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "an attach timeout under --agent exited $rc"
+tail -n 2 "$TMP/out" | head -n 1 | grep -q "^deploy/sbx/install-host.sh: sbx-worker@$AT did not stay attached within 1s" ||
+  fail "the attach timeout is not the reason line: $(tail -n 2 "$TMP/out" | head -n 1)"
+[[ "$(tail -n 1 "$TMP/out")" == "deploy/sbx/install-host.sh: the install of $AT failed; everything it wrote for $AT is removed (shared units kept)" ]] ||
+  fail 'an attach timeout is not rolled back on the last line'
+agent_left $AT
+atoken $AT
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$AT.token" --snapshot at-0123456789ab >"$TMP/out" 2>&1 ||
+  fail "--agent install of $AT with an attach: $(cat "$TMP/out")"
+grep -q "^agent-installed $AT " "$SBX_ENV_DIR/manifest" && grep -qF "sbx-worker@$AT attached to the relay" "$TMP/out" ||
+  fail 'an attached --agent install is not recorded as installed'
+bash "$INSTALL" --uninstall $AT --keep-shared >"$TMP/out" 2>&1 || fail "uninstall $AT"
+pass 'an --agent install that never attaches (no --no-wait) exits 1 with the reason and the rollback line, leaving nothing and no agent-installed line'
+
+# An operator's install over an agent's worker that fails to restart takes nothing over: the agent
+# lines and token file stay, so the agent can still repair the worker.
+OF=sbx_of_0123456789ab; snap of-0123456789ab; arecord of-0123456789ab $OF; atoken $OF
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$OF.token" --snapshot of-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
+  fail "--agent install of $OF: $(cat "$TMP/out")"
+oflines="$(grep -e "^agent-installing $OF\$" -e "^agent-installed $OF " "$SBX_ENV_DIR/manifest")"
+rc=0; MOCK_SYSTEMCTL_FAIL="restart sbx-worker@$OF.service" bash "$INSTALL" "$(bundle $OF)" --snapshot of-0123456789ab --force >"$TMP/out" 2>&1 || rc=$?
+((rc != 0)) || fail 'a failed operator restart over an agent worker succeeded'
+grep -qx "agent-installing $OF" "$SBX_ENV_DIR/manifest" && grep -q "^agent-installed $OF " "$SBX_ENV_DIR/manifest" ||
+  fail "a failed operator install dropped the agent lines: $(grep -- "$OF" "$SBX_ENV_DIR/manifest")"
+[[ "$(grep -e "^agent-installing $OF\$" -e "^agent-installed $OF " "$SBX_ENV_DIR/manifest")" == "$oflines" ]] || fail 'a failed operator install changed the agent lines'
+[[ "$(cat "$SBX_ENV_DIR/workers/$OF.token")" == aaa.bbb.ccc ]] || fail "a failed operator install removed the agent's token file"
+! grep -q 'it is now an operator' "$TMP/out" || fail 'a failed operator install says it took the worker over'
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$OF.token" --snapshot of-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
+  fail "the agent cannot repair $OF after a failed operator install: $(cat "$TMP/out")"
+bash "$INSTALL" --uninstall $OF --keep-shared >"$TMP/out" 2>&1 || fail "uninstall $OF"
+pass "an operator's install over an agent worker that fails to restart keeps the agent lines and token file; the agent repairs it"
+
 # An operator's install over an id the agent installed makes it the operator's: the agent lines and
 # token file go, so a later --agent run refuses it as an operator's worker.
 OA=sbx_oa_0123456789ab; snap oa-0123456789ab; arecord oa-0123456789ab $OA; atoken $OA

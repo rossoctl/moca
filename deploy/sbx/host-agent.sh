@@ -26,8 +26,16 @@
 #   - A failed install (a token refused, or install-host.sh's own last error line, redacted) is
 #     reported `install_failed` and retried no sooner than 300 s later: $SBX_SRV/install-failed/<id>
 #     (0600, `<epoch s>\t<reason>`), removed on a successful install and on the build's removal.
+#   - A 403 forbidden token answer (the worker id is not named from its build's handle, W.id, as for
+#     a digest-named build, or this host's last inventory does not hold the build) is no install
+#     failure: no install, `refused` with code not_agent_installable and the control plane's message
+#     (redacted, at most 500 characters), and the same 300 s back-off file (reason
+#     `token refused: 403 forbidden: <message>`), so a reason that clears is retried.
 #   - Beside each token, <id>.token.times (0600): `<issuedAt> <expiresAt>`, epoch seconds. Renewal is
 #     due at half that life (now, with no such file); a refusal keeps the old token, in an error line.
+#     A 403 or 404 refusal (worker tokens off, forbidden, a build no longer issued for) is said once
+#     per worker until the answer changes: $SBX_SRV/renew-refused/<id> holds the answer said
+#     (`<status> <code>`), removed by a renewal or another answer; no answer is said every run.
 #
 # Egress credentials (#923): on a host where install-host.sh --egress turned them on (its drop-in
 # exists), a claimed spec with egress true is built with --egress-ca and the host's CA, so the
@@ -582,11 +590,14 @@ build_one() { # build_one JOB_JSON
 }
 
 # A refusal's CODE is one a control plane can branch on: not_installed, no_record, memfile_mismatch,
-# start_failed or worker_tokens_off here (an older control plane ignores it). EVENT is attached,
+# start_failed, worker_tokens_off or not_agent_installable here (an older control plane ignores it). EVENT is attached,
 # refused, detached, removed, or (an agent install) installed or install_failed, whose REASON is
-# required.
+# required. REASON is sent redacted (redact), whatever the event: the control plane keeps it,
+# readable by clients and append-only in provenance.
 worker_report() { # worker_report BUILD_ID EVENT [REASON] [CODE]
-  jq -cn --arg b "$1" --arg e "$2" --arg r "${3:-}" --arg c "${4:-}" \
+  local r=''
+  [[ -z "${3:-}" ]] || r="$(printf '%s' "$3" | redact)"
+  jq -cn --arg b "$1" --arg e "$2" --arg r "$r" --arg c "${4:-}" \
     '{buildId: $b, event: $e} + (if $r == "" then {} else {reason: $r} end) + (if $c == "" then {} else {code: $c} end)' \
     >"$WORK/worker.json"
   api POST "/v1/hosts/$SBX_HOST_ID/workers/report" "$WORK/worker.json" >/dev/null || error "worker report for $1 failed"
@@ -716,13 +727,19 @@ token_refusal() {
   case "$1" in 000) printf no_answer ;; 200) printf malformed_token ;; *) printf no_error_code ;; esac
 }
 
-# install_failed WORKER BUILD NOW WHY: an agent install that failed, reported install_failed with WHY,
-# its back-off written ($SBX_SRV/install-failed/<worker>, 0600: `<epoch s>\t<why>`), an error line.
-install_failed() {
+# install_backoff WORKER NOW WHY: the install back-off ($SBX_SRV/install-failed/<worker>, 0600:
+# `<epoch s>\t<why>`): the worker's install is not tried again for INSTALL_BACKOFF_S.
+install_backoff() {
   local d="$SBX_SRV/install-failed"
-  worker_report "$2" install_failed "$4"
-  { (umask 077 && mkdir -p "$d" && printf '%s\t%s\n' "$3" "$4" >"$d/$1.tmp") && mv -f -- "$d/$1.tmp" "$d/$1"; } ||
+  { (umask 077 && mkdir -p "$d" && printf '%s\t%s\n' "$2" "$3" >"$d/$1.tmp") && mv -f -- "$d/$1.tmp" "$d/$1"; } ||
     error "could not write the install back-off of $1"
+}
+
+# install_failed WORKER BUILD NOW WHY: an agent install that failed, reported install_failed with WHY,
+# its back-off written (install_backoff), an error line.
+install_failed() {
+  worker_report "$2" install_failed "$4"
+  install_backoff "$1" "$3" "$4"
   error "install of $1 failed: $4"
 }
 
@@ -743,7 +760,11 @@ install_worker_agent() {
   if [[ -f "$bo" ]]; then
     t="$(head -n 1 "$bo" 2>/dev/null | cut -f1)" || t=''
     if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now >= t && now - t < INSTALL_BACKOFF_S)); then
-      say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"install failed $((now - t)) s ago; retried after $INSTALL_BACKOFF_S s\"}"
+      # A forbidden token (not_agent_installable, below) backs off too, so a reason that clears (the
+      # host's next inventory holds the build) is retried, and the control plane not asked every run.
+      why='install failed'
+      [[ "$(head -n 1 "$bo" 2>/dev/null | cut -f2)" != 'token refused: 403 forbidden:'* ]] || why='worker token refused'
+      say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"$why $((now - t)) s ago; retried after $INSTALL_BACKOFF_S s\"}"
       return 0
     fi
   fi
@@ -777,6 +798,21 @@ install_worker_agent() {
     say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"the control plane issues no worker tokens\"}"
     return 0
   fi
+  # 403 forbidden: the control plane issues no token for this worker (its id is not named from its
+  # build's handle, as with a build registered under an image-digest worker id, or this host's last
+  # inventory does not hold the build). No install is tried: refused not_agent_installable with the
+  # control plane's message (the build reads not_installed: an operator installs it, or its owner
+  # makes a new build), backed off as a failed install is, so a reason that clears is retried.
+  if [[ "$st" == 403 && "$code" == forbidden ]]; then
+    slots=$((slots + 1))
+    why="$(jq -r '.message | strings' "$ans" 2>/dev/null | head -n 1 | tr '\t' ' ' | redact | cut -c1-500)" || why=''
+    [[ -n "$why" ]] || why='the control plane issues no worker token for this worker'
+    worker_report "$b" refused "$why" not_agent_installable
+    install_backoff "$w" "$now" "token refused: $st $code: $why"
+    say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":$(jq -n --arg m "worker token refused: $why" '$m')}"
+    rm -f -- "$ans"
+    return 0
+  fi
   if [[ "$st" != 200 ]] || ! write_token "$w" "$ans" "$now"; then
     [[ "$st" != 200 ]] || code=malformed_token
     slots=$((slots + 1))
@@ -808,39 +844,48 @@ install_worker_agent() {
   install_failed "$w" "$b" "$now" "$why"
 }
 
-# held_worker WORKER: true when a template record this host holds names the worker.
+# held_worker WORKER: true when a template record this host holds names the worker. The held workers
+# are read once per run, on the first call ($WORK/held-workers).
 held_worker() {
-  local f
-  while IFS= read -r f; do
-    [[ "$(jq -r '.worker // empty' "$f" 2>/dev/null)" != "$1" ]] || return 0
-  done < <(held_records)
-  return 1
+  local f hw="$WORK/held-workers"
+  if [[ ! -f "$hw" ]]; then
+    : >"$hw"
+    while IFS= read -r f; do
+      jq -r '.worker | strings' "$f" 2>/dev/null >>"$hw" || true
+    done < <(held_records)
+  fi
+  grep -qxF -- "$1" "$hw"
 }
 
 # renew_tokens NOW: token renewal at half life (self-serve templates §4.3), in activation(). For each
-# `agent-installed <worker>` manifest line whose worker is installed (installed_worker) and whose build
-# this host still holds (held_worker), and whose .token.times says half its life is gone (or is
-# missing or malformed), a new token replaces both files (write_token). A refusal, or no answer,
+# `agent-installed <worker>` manifest line whose worker is installed (installed_worker), whose
+# .token.times says half its life is gone (or is missing or malformed), and whose build this host
+# still holds (held_worker), a new token replaces both files (write_token). A refusal, or no answer,
 # leaves them (the worker runs on with its old token, retried next run): an error line per worker,
-# nothing reported. A 403 worker_tokens_off (the deployment turned worker tokens off) is said once per
-# worker until the answer changes: $SBX_SRV/renew-refused/<worker> marks it, removed by any other
-# answer. An operator's worker has no agent lines, so it is never renewed. The workers
-# installed with another worker-defaults.env than the bundle's now (the line's sha256) are named in
-# one line; reinstalling them once idle is not done here.
+# nothing reported. A 403 or 404 refusal (worker tokens turned off, or a build the control plane no
+# longer issues for, as a retired build still running) is said once per worker until the answer
+# changes: $SBX_SRV/renew-refused/<worker> holds the answer said (`<status> <code>`), removed by a
+# renewal or an answer that is not a 403 or 404 (no answer, a 5xx), which is said every run. An
+# operator's worker has no agent lines, so it is never renewed. The workers installed with another
+# worker-defaults.env than the bundle's now (the line's sha256) are named in one line; reinstalling
+# them once idle is not done here.
 renew_tokens() {
-  local now="$1" m="$SBX_ENV_DIR/manifest" w sha cur iss exp st code tf ans off stale="$WORK/stale-defaults"
+  local now="$1" m="$SBX_ENV_DIR/manifest" w sha cur iss exp st code tf ans off due stale="$WORK/stale-defaults"
   [[ -f "$m" ]] || return 0
-  : >"$stale"
+  : >"$stale"; rm -f -- "$WORK/held-workers"
   cur="$(sha256sum <"$SBX_AGENT_BUNDLE/worker-defaults.env" 2>/dev/null | cut -d' ' -f1)" || cur=''
   while read -r _ w sha _; do
-    [[ "$w" =~ $WORKER_RE ]] || continue
-    installed_worker "$w" && held_worker "$w" || continue
-    [[ -z "$cur" || -z "$sha" || "$sha" == "$cur" ]] || printf '%s\n' "$w" >>"$stale"
-    tf="$SBX_ENV_DIR/workers/$w.token" iss='' exp=''
+    [[ "$w" =~ $WORKER_RE ]] && installed_worker "$w" || continue
+    # The cheap checks first: the times file, then the defaults' hash; the held set last.
+    tf="$SBX_ENV_DIR/workers/$w.token" iss='' exp='' due=1
     { read -r iss exp _ <"$tf.times"; } 2>/dev/null || true
     if [[ "$iss" =~ ^[0-9]{1,12}$ && "$exp" =~ ^[0-9]{1,12}$ ]] && ((exp > iss && now < iss + (exp - iss) / 2)); then
-      continue
+      due=0
     fi
+    if [[ -n "$cur" && -n "$sha" && "$sha" != "$cur" ]] && held_worker "$w"; then
+      printf '%s\n' "$w" >>"$stale"
+    fi
+    ((due)) && held_worker "$w" || continue
     ans="$WORK/renew-$w.json"
     st="$(api_status POST "/v1/hosts/$SBX_HOST_ID/workers/$w/token" '' "$ans")"
     off="$SBX_SRV/renew-refused/$w"
@@ -850,10 +895,10 @@ renew_tokens() {
     else
       code="$(token_refusal "$st" "$ans")"
       [[ "$st" != 200 ]] || code=malformed_token
-      if [[ "$st" == 403 && "$code" == worker_tokens_off ]]; then
-        if [[ ! -f "$off" ]]; then
+      if [[ "$st" == 403 || "$st" == 404 ]]; then
+        if [[ "$(head -n 1 "$off" 2>/dev/null)" != "$st $code" ]]; then
           error "token renewal for $w refused: $st $code; the old token stays"
-          (umask 077 && mkdir -p "$SBX_SRV/renew-refused" && : >"$off") || true
+          { (umask 077 && mkdir -p "$SBX_SRV/renew-refused" && printf '%s\n' "$st $code" >"$off.tmp") && mv -f -- "$off.tmp" "$off"; } || true
         fi
       else
         rm -f -- "$off"
@@ -1001,8 +1046,10 @@ removal() {
     rm -rf -- "${SBX_SRV:?}/snapshots/$snap" && [[ ! -e "$SBX_SRV/snapshots/$snap" ]] ||
       { error "could not delete snapshot $snap: kept its record, retried next run"; continue; }
     rm -f -- "$rec" || { error "could not delete the template record of $snap"; continue; }
-    # An agent install's leftovers: its back-off and its token's times (the uninstall took the token).
-    rm -f -- "$SBX_SRV/install-failed/$w" "$SBX_SRV/renew-refused/$w" "$SBX_ENV_DIR/workers/$w.token.times"
+    # An agent install's leftovers: its back-off, its token and its token's times (the uninstall took
+    # the token, but an install that failed before install-host.sh's rollback trap left it).
+    rm -f -- "$SBX_SRV/install-failed/$w" "$SBX_SRV/renew-refused/$w" "$SBX_ENV_DIR/workers/$w.token" \
+      "$SBX_ENV_DIR/workers/$w.token.times"
     REMOVED=$((REMOVED + 1)); worker_report "$b" removed; say "{\"agent\":\"removed\",\"worker\":\"$w\"}"
   done < <(jq -r '.remove[] | [.worker, .buildId] | @tsv' <<<"$1")
 }

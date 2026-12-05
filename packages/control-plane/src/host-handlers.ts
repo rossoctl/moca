@@ -20,6 +20,7 @@ import {
 } from './preemption.js';
 import {
   hostManaged,
+  INSTALL_RETRY_S,
   liveLeases,
   place,
   rejectedByAdmin,
@@ -951,13 +952,15 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // retries every 15 s: a worker not installed, a unit whose start keeps failing) is not appended
     // again: the template's stream is append-only provenance, and would grow by one record a poll.
     // A repeat is judged by reason and code; its time moves, so the refusal's age stays current.
+    // Except install_failed's: its time is the failed attempt's, which Retry-After counts down from
+    // to the agent's next attempt (INSTALL_RETRY_S later); a failure that late is a new attempt's.
     // An install_failed is stored and repeated as a refusal is; `installed` is progress, and
     // clears it as `attached` does.
     st.refused ??= {};
     if (event === 'refused' || event === 'install_failed') {
       const prev = st.refused[buildId];
       if (prev && prev.reason === (reason ?? '') && prev.code === code) {
-        prev.at = nowS;
+        if (code !== 'install_failed' || nowS >= prev.at + INSTALL_RETRY_S) prev.at = nowS;
         return { status: 200, body: { recorded: null } };
       }
       st.refused[buildId] = { reason: reason ?? '', ...(code ? { code } : {}), at: nowS };
@@ -1032,7 +1035,10 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // Held: the host's last inventory lists it, or it reported the build built after that
     // inventory. Fail closed with no inventory at all: host state is in memory and builtAt is
     // durable, so after a control-plane restart "no inventory" must not read as "built after it"
-    // (the agent's next poll sends one).
+    // (the agent's next poll sends one). Both times are whole seconds, and the comparison is
+    // inclusive: a build reported built in the same second as the last inventory counts as built
+    // after it (a fast build's report can land in the inventory's second; that inventory, sent
+    // before the snapshot existed, does not list it).
     const st = deps.hosts?.get(host);
     const builtSince = build.builtAt !== undefined && st !== undefined && build.builtAt >= st.at;
     if (st?.holds[build.buildId] === undefined && !builtSince)

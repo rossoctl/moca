@@ -1321,6 +1321,7 @@ function ownerLine(o: SbxTemplateOwner): string {
 /** What `templates owners --enable` did for one owner (its `--json` `enable` entries). */
 type OwnerEnable =
   | { owner: string; result: 'nothing_to_enable' | 'has_override' | 'covered' | 'quota_changed' }
+  | { owner: string; result: 'failed'; error: string }
   | ({ owner: string; result: 'written' } & Awaited<ReturnType<SandboxApiClient['putQuota']>>);
 
 /**
@@ -1332,7 +1333,8 @@ type OwnerEnable =
  * alone, so a larger default is never lowered), writes one at `neededMib` (step 5's partial write:
  * the default's other counters are copied) as a compare-and-set on "no override" (`?expect=null`). An override another
  * admin wrote meanwhile is never overwritten (`409 quota_changed`): that owner is reported, the rest
- * go on, and the command exits 1.
+ * go on, and the command exits 1. Any other failed write is reported the same way
+ * (`<owner>: not written (<code>: <message>)`; `result: 'failed'` with its `error` code in `--json`).
  */
 export async function cmdOwners(c: SbxCtx, enable: boolean): Promise<number> {
   try {
@@ -1383,14 +1385,18 @@ export async function cmdOwners(c: SbxCtx, enable: boolean): Promise<number> {
           `the default -> ${r.quota ? quotaText(r.quota) : `memoryMib ${o.neededMib}`} (policy ${sanitizeRemote(r.policy)}, record ${sanitizeRemote(r.record)})`,
         );
       } catch (err) {
-        if (!(err instanceof ApiError) || err.code !== 'quota_changed') {
-          // The writes already made are reported before the failure.
-          if (c.json) c.io.out(JSON.stringify({ owners, enable: done }) + '\n');
-          throw err;
-        }
-        done.push({ owner: o.owner, result: 'quota_changed' });
-        say('changed by someone else since the read; not written');
         code = SBX_EXIT.failed;
+        if (err instanceof ApiError && err.code === 'quota_changed') {
+          done.push({ owner: o.owner, result: 'quota_changed' });
+          say('changed by someone else since the read; not written');
+          continue;
+        }
+        // Any other failure is this owner's: reported, and the other owners go on.
+        const errCode = err instanceof ApiError ? err.code : 'error';
+        done.push({ owner: o.owner, result: 'failed', error: errCode });
+        say(
+          `not written (${sanitizeRemote(errCode)}: ${sanitizeRemote(err instanceof Error ? err.message : String(err))})`,
+        );
       }
     }
     if (c.json) c.io.out(JSON.stringify({ owners, enable: done }) + '\n');

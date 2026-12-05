@@ -205,9 +205,29 @@ mocactl sbx run --sandbox <sandbox id> -- python3 --version
 run. In a git repository, `mocactl sbx up --template my-python` brings the repository up in a
 sandbox of your template instead.
 
-**If `activate --wait` stops with _its worker is not installed_**, the build's worker is not
-installed on its host yet: the host agent builds templates but installs no worker, so an operator
-does that once per build. Ask your operator.
+**The first activation installs the worker.** The host that built your template installs the
+build's worker itself, the first time a lease wants it; nobody has to act. While it does,
+`activate --wait` says:
+
+```text
+my-python: waiting: activating: its host is starting its worker
+```
+
+An install takes one of the host's start slots, so behind other starts it reads _queued at N in its
+host's start line_ first. If the install fails, the wait goes on, saying:
+
+```text
+my-python: waiting: unavailable: installing its worker failed; the host tries again every 5 minutes
+```
+
+The host retries on its own; `activate --wait` keeps waiting until its timeout (exit 5). A create
+or token mint meanwhile is refused at once (`409 template_unavailable`). If it still says that after
+a few retries, tell an admin of the deployment: something on the host needs fixing.
+`mocactl sbx templates show my-python` says the same in a sentence.
+
+On a deployment without template auto-install, `activate --wait` instead stops with _its worker is
+not installed on its host_ (or _failed to start_): there the deployment's administrators install
+each build's worker, so tell one.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).

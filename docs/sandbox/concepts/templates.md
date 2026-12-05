@@ -125,6 +125,7 @@ stateDiagram-v2
   unavailable --> activating: placement fits
   activating --> active: worker attaches
   activating --> unavailable: the host can't start its worker
+  unavailable --> active: worker attaches
   active --> deactivating: last lease released or expired
   deactivating --> active: a lease taken during the idle grace
   deactivating --> inactive: worker stopped
@@ -134,7 +135,10 @@ stateDiagram-v2
   build that is not active. That create takes the lease for you and answers
   `409 template_not_active` with `Retry-After`: retry the same create after the wait. With
   `activate: false`, the create starts nothing.
-- **The worker starts** at the host agent's next wanted-state run (every 15 s). `active` then
+- **The worker starts** at the host agent's next wanted-state run (every 15 s). On a deployment
+  with template auto-install, a registered build's worker is installed by the host that built it
+  in that same run, the first time a lease wants it: no operator step, and the build reads
+  `activating` until the worker attaches. `active` then
   follows the relay's attached record, never the agent's reports. Why a build is `unavailable`
   may come from its host's last report, as below.
 - **The worker stops** only when no lease is left and no live sandbox runs on it. On a host with
@@ -149,10 +153,9 @@ stateDiagram-v2
   refusal is listed in the [Template API](../reference/templates-api.md#error-codes).
 - **Its host can't start it.** A build placed on a host reads `unavailable` when that host's last
   report says its worker won't start without someone acting: `not_installed` (the worker is not
-  installed on the host; an operator installs it), `start_failed` (its start failed; an operator
-  must look at the host) or `install_failed` (the host's install of it failed; the host tries
-  again every 5 minutes; only where the host agent installs workers itself, with template
-  auto-install). A token mint or a create on such a build is refused at once
+  installed on the host, on a deployment where an operator installs each build's worker),
+  `start_failed` (its start failed; an operator must look at the host) or `install_failed` (the
+  host's install of it failed; the host tries again every 5 minutes). A token mint or a create on such a build is refused at once
   (`409 template_unavailable`) rather than waited for, and takes no lease. Once the worker starts
   and attaches, the build is `active`.
   How hosts are sized, paced and filled is in

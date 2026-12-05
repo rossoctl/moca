@@ -785,6 +785,8 @@ export const ROUTES: readonly RouteSpec[] = [
     auth: 'host',
     sessionScoped: false,
     profiles: BOTH,
+    // The handler reads only the path: a host may POST with no body.
+    bodyRequired: false,
     operationId: 'hostWorkerToken',
   },
   // Enrollment and roles through the API (member-handlers.ts): admin only, on both profiles as the

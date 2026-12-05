@@ -3,6 +3,7 @@ package session_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rossoctl/moca/remote-worker/internal/session"
@@ -50,5 +51,58 @@ func TestTokenSourceRereadsTheFileOnEveryCall(t *testing.T) {
 	os.Remove(path)
 	if _, err := next(); err == nil {
 		t.Error("a missing token file must be an error")
+	}
+}
+
+// Review #3: the file is named by an absolute path.
+func TestTokenSourceRefusesARelativePath(t *testing.T) {
+	vars := map[string]string{"SANDBOX_TOKEN_FILE": "token"}
+	_, err := session.TokenSource(func(k string) string { return vars[k] }, os.ReadFile)()
+	if err == nil || err.Error() != `SANDBOX_TOKEN_FILE="token" must be an absolute path` {
+		t.Fatalf("err = %v, want the absolute-path refusal", err)
+	}
+}
+
+// Review #3: each read stats the path first: a directory or a file over 8 KiB is refused with a
+// fixed error that never carries the contents, and readFile is never called.
+func TestTokenSourceRefusesANonRegularOrLargeFile(t *testing.T) {
+	dir := t.TempDir()
+	big := filepath.Join(dir, "big")
+	secret := strings.Repeat("s", 8193)
+	if err := os.WriteFile(big, []byte(secret), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exact := filepath.Join(dir, "exact")
+	if err := os.WriteFile(exact, []byte(strings.Repeat("t", 8192)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, want string }{
+		{dir, "SANDBOX_TOKEN_FILE: " + dir + " is not a regular file"},
+		{big, "SANDBOX_TOKEN_FILE: " + big + " is larger than 8192 bytes"},
+	} {
+		vars := map[string]string{"SANDBOX_TOKEN_FILE": tc.path}
+		noRead := func(string) ([]byte, error) { t.Errorf("%s: read a refused file", tc.path); return nil, nil }
+		_, err := session.TokenSource(func(k string) string { return vars[k] }, noRead)()
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("err = %v, want %q", err, tc.want)
+		}
+	}
+	vars := map[string]string{"SANDBOX_TOKEN_FILE": exact}
+	if got, err := session.TokenSource(func(k string) string { return vars[k] }, os.ReadFile)(); err != nil || len(got) != 8192 {
+		t.Errorf("an 8192-byte file: len %d, %v; want accepted", len(got), err)
+	}
+}
+
+// A file that grows past the cap between the stat and the read is refused too.
+func TestTokenSourceRefusesAReadPastTheCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("small"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vars := map[string]string{"SANDBOX_TOKEN_FILE": path}
+	grown := func(string) ([]byte, error) { return []byte(strings.Repeat("s", 8193)), nil }
+	_, err := session.TokenSource(func(k string) string { return vars[k] }, grown)()
+	if err == nil || err.Error() != "SANDBOX_TOKEN_FILE: "+path+" is larger than 8192 bytes" {
+		t.Errorf("err = %v, want the size refusal", err)
 	}
 }
