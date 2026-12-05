@@ -116,6 +116,11 @@ For a template id `ID` and an image digest `sha256:abcdef012345…`:
 | worker id | `sbx_<ID with - as _>_abcdef012345`                |
 | record    | `$SBX_SRV/templates/<snapshot>.json`               |
 
+`template-build.sh --build-tag HEX12` puts `HEX12` (12 lowercase hex) in place of the digest's in
+the snapshot and the worker id, so the names are per build, not per image, and "already built"
+means the same build again. The host agent passes it once auto-install is on; an operator never
+needs to.
+
 ## 2. The flow on one page
 
 | #   | Where    | Command                                                           | Check                                                                     |
@@ -127,6 +132,9 @@ For a template id `ID` and an image digest `sha256:abcdef012345…`:
 | 5   | KVM host | `install-host.sh BUNDLE --snapshot S --budget-mb N [--no-egress]` | the worker attaches                                                       |
 | 6   | client   | `mocactl sbx create --template ID`                                | the sandbox runs on that template's image                                 |
 | 7   | both     | new image: steps 1-5 again, then `--retire` the old worker        | its live sandboxes have ended                                             |
+
+An agent-installed worker uses `install-host.sh --agent` instead of step 5, and once auto-install
+is on the operator does nothing per build ([self-serve templates design](../../../docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
 
 ## 3. The template spec
 
