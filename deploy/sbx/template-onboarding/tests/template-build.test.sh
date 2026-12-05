@@ -220,6 +220,32 @@ grep -q 'already built' "$TMP/out" || fail 'the same etc_hosts_sha256 was rebuil
 grep -q 'needed after a guest agent change' "$TMP/out" || fail 'already built does not say --force is needed after an agent change'
 pass 'already built only with the same --vmm, --kernel, guest_home, skip_git_identity_check and etc_hosts_sha256; says --force is needed after an agent change'
 
+# 4b'. --build-tag HEX12 (the host agent's, #1139): the names are per build, not per image.
+spec
+run --build-tag 0123456789ab || fail "--build-tag: $(cat "$TMP/out")"
+[[ -d "$SBX_SRV/snapshots/acme-widget-1234-0123456789ab" ]] || fail 'the snapshot is not named by the tag'
+R="$SBX_SRV/templates/acme-widget-1234-0123456789ab.json"
+jq -e '.worker == "sbx_acme_widget_1234_0123456789ab" and .snapshot == "acme-widget-1234-0123456789ab"' "$R" >/dev/null ||
+  fail "the record does not name the tagged worker and snapshot: $(jq -c '{worker,snapshot}' "$R")"
+grep -A1 -x -- --image "$MOCK_STATE/snapshot-args" | tail -n1 | grep -qx acme-widget-1234-0123456789ab ||
+  fail 'build-snapshot.sh was not given the tagged name'
+# two tags of one image are two builds; the same tag again is already built
+run --build-tag 0123456789ac || fail "second tag: $(cat "$TMP/out")"
+grep -q build-snapshot "$MOCK_LOG" && ! grep -q 'already built' "$TMP/out" || fail 'a second tag was taken as already built'
+[[ -d "$SBX_SRV/snapshots/acme-widget-1234-0123456789ab" && -d "$SBX_SRV/snapshots/acme-widget-1234-0123456789ac" ]] || fail 'two tags share a directory'
+run --build-tag 0123456789ab || fail "same tag again: $(cat "$TMP/out")"
+grep -q 'already built' "$TMP/out" && ! grep -q build-snapshot "$MOCK_LOG" || fail 'the same tag was rebuilt'
+# bad tags: exit 2, nothing pulled
+for t in 0123456789a 0123456789ABC 0123456789AB g123456789ab ''; do
+  rc=0; run --build-tag "$t" || rc=$?
+  ((rc == 2)) || fail "--build-tag '$t' exited $rc, not 2"
+  grep -q -- '--build-tag must be 12 lowercase hex' "$TMP/out" || fail "--build-tag '$t' does not say why"
+  ! grep -q podman "$MOCK_LOG" || fail "pulled for --build-tag '$t'"
+done
+rc=0; run --build-tag || rc=$?
+((rc == 2)) || fail "--build-tag with no value exited $rc, not 2"
+pass '--build-tag names the snapshot, record and worker per build; two tags are two builds; the same tag is already built; a bad tag is a usage error'
+
 # 4c. A failed pull stops the build there, naming the image, not later at the digest check.
 spec
 rc=0; MOCK_PULL_FAIL=1 run --force || rc=$?
@@ -427,3 +453,11 @@ grep -q build-snapshot "$MOCK_LOG" && ! grep -q 'in use' "$TMP/out" || fail 'an 
 MOCK_ACTIVE="sbx-worker@$WORKER.service" run || fail "an already-built snapshot was refused while its worker ran: $(cat "$TMP/out")"
 grep -q 'already built' "$TMP/out" || fail 'already built was not answered while the worker ran'
 pass 'refuses to rebuild the snapshot of a worker in use (its unit active, activating, reloading or deactivating, or a VM in its slice) before any pull, even with --force; --allow-in-use overrides with a warning; an idle worker, another worker, or already built are not refused'
+
+# --build-tag: the in-use check tests the tagged worker, not the digest's.
+rc=0; MOCK_ACTIVE='sbx-worker@sbx_acme_widget_1234_0123456789ab.service' run --build-tag 0123456789ab --force || rc=$?
+[[ "$rc" == 1 ]] && grep -q 'worker sbx_acme_widget_1234_0123456789ab is in use' "$TMP/out" || fail "rebuilt a tagged worker in use: rc $rc"
+! grep -qE '^podman|^build-' "$MOCK_LOG" || fail 'pulled or built before refusing the tagged worker in use'
+MOCK_ACTIVE="sbx-worker@$WORKER.service" run --build-tag 0123456789ab --force || fail "the digest's worker in use refused a tagged build: $(cat "$TMP/out")"
+grep -q build-snapshot "$MOCK_LOG" || fail 'the tagged build did not build beside the digest worker in use'
+pass '--build-tag: the in-use check tests the tagged worker'
