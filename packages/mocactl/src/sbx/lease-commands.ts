@@ -11,7 +11,14 @@ import { rulesFor } from './agent-config.js';
 import type { SbxSandbox } from './api.js';
 import { failed, SBX_EXIT, type SbxCtx } from './commands.js';
 import { lifetimeText, validLifetime } from './lifetime.js';
-import { jwtMode, mintWaitOf, openExec, sandboxFailureText, type ExecFactory } from './exec.js';
+import {
+  jwtMode,
+  mintWaitOf,
+  openExec,
+  sandboxFailureText,
+  SHORT_MINT_WAIT_MS,
+  type ExecFactory,
+} from './exec.js';
 import {
   modeRank,
   pendingText,
@@ -252,7 +259,12 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
   if (modeRank(s.mode) > 0) {
     let x;
     try {
-      x = await openExec(c, id, factory, { ...mintWaitOf(c), activity: false });
+      x = await openExec(c, id, factory, {
+        ...mintWaitOf(c),
+        // A read waits a minute at most for the worker (§7.4).
+        waitBudgetMs: SHORT_MINT_WAIT_MS,
+        activity: false,
+      });
     } catch (err) {
       if (c.signal?.aborted) return SBX_EXIT.interrupted;
       lease = { error: errorCode(err) };

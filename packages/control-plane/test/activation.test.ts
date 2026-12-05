@@ -2278,6 +2278,46 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     expect((await leasesOf(d)).filter((l) => l.until > nowS())).toEqual([]);
   });
 
+  it('a worker asked to make room is not attached for the mint: a wait until the ask is answered', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1, [hash('1')]);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    await activate(d, 't1');
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    expect((await mint(d, id)).status).toBe(200);
+    // bob's system-wide t2 waits; t1's worker is asked, and is still in presence (it may have
+    // drained, and refuses new Execs worker_stopping until it detaches).
+    expect((await activate(d, 't2', bob)).body).toMatchObject({ queued: true });
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).preempt).toHaveLength(
+      1,
+    );
+    expect(d.hosts!.askedFor('sbx_t1')).toBe(hash('2'));
+    const leases = await leasesOf(d);
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    const r = await refusal(() => mint(d, id));
+    expect(r).toMatchObject({ code: 'template_not_active', readiness: 'activating' });
+    expect(r.retryAfterS).toBeGreaterThan(0);
+    const w = writeOf(await mint(d, id).catch((x) => x));
+    expect(w.status).toBe(409);
+    expect(w.headers['Retry-After']).toBeDefined();
+    // alice holds her lease: only the wait, no lease renewed and no record.
+    expect(await leasesOf(d)).toEqual(leases);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+    // The worker answered busy: the ask is over, and it serves again.
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'preempt_refused', code: 'busy' }),
+      d,
+    );
+    expect(d.hosts!.askedFor('sbx_t1')).toBeUndefined();
+    expect((await mint(d, id)).status).toBe(200);
+  });
+
   it('the lease it takes is charged to the owner, and refused over the allowance', async () => {
     const { d, id } = await stopped();
     await registered(d, 't2', hash('2'), 'sbx_t2');

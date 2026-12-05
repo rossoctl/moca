@@ -2553,7 +2553,7 @@ async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number):
 async function unattachedBuild(
   deps: CpDeps,
   rec: SandboxRecord,
-): Promise<{ doc: TemplateDoc; build: TemplateBuild } | null> {
+): Promise<{ doc: TemplateDoc; build: TemplateBuild; asked: boolean } | null> {
   if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return null;
   if (!rec.buildId) return null;
   if (!deps.presence) return null;
@@ -2563,16 +2563,22 @@ async function unattachedBuild(
   } catch {
     return null;
   }
-  if (listed.some((r) => r.sandboxId === rec.worker)) return null;
+  // A worker asked to make room (a pending preempt ask, §7.2) is not attached for the mint: it
+  // may have drained already, and refuses every new Exec (`worker_stopping:`) until it detaches,
+  // so a token now would only send the caller's retry to the same refusal. preempt_refused and
+  // the `detached` report end the ask.
+  const asked = deps.hosts?.askedFor(rec.worker) !== undefined;
+  if (!asked && listed.some((r) => r.sandboxId === rec.worker)) return null;
   const doc = await catalog(deps).get(rec.template);
   const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
   if (!doc || !build || build.status !== 'registered' || !hostManaged(build)) return null;
-  return { doc, build };
+  return { doc, build, asked };
 }
 
 /**
  * The token mint's wait for a worker expected back (self-serve templates §7.4): on a sandbox whose
- * build is host-managed and whose worker is not attached (unattachedBuild), and which
+ * build is host-managed and whose worker is not attached, or is asked to make room for a
+ * system-wide build (unattachedBuild), and which
  * refuseWorkerGone did not refuse, no token: the caller's lease is taken as on first use
  * (`reason: first_use`, takeLease's refusals and charge: `no_active_slot` with Retry-After for a
  * personal build that can't be placed, `quota_exceeded` over the owner's allowance), so the host
@@ -2592,6 +2598,9 @@ async function waitForWorker(
   if (!t) return;
   let facts = await readinessFacts(deps);
   let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
+  // A worker asked to make room still reads active (it is attached and in `run`) until it
+  // detaches: a wait, for the start that follows (unattachedBuild).
+  if (t.asked && now === 'active') now = 'activating';
   // Attached since the presence read, or presence unreadable now: as today.
   if (now === 'active' || now === 'unknown') return;
   const leased = liveLeases(t.build, nowS).some((l) => l.subject === p.sub);

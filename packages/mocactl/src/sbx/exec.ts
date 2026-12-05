@@ -19,6 +19,7 @@ import { describeError } from '../core/messages.js';
 import { sanitizeRemote } from '../core/sanitize.js';
 import type { SandboxApiClient, SbxToken } from './api.js';
 import { failed, type ExecRecordTarget, type SbxCtx } from './commands.js';
+import { sleep as timerSleep } from '../core/time.js';
 import { recordCall } from './recorder.js';
 
 /**
@@ -140,32 +141,33 @@ const MINT_WAITS: ReadonlySet<string> = new Set(['template_not_active', 'no_acti
 export interface MintWait {
   /** Called before each wait, with the refusal's message and the wait. */
   onWait?: (message: string, waitMs: number) => void;
-  /** The wait (default a timer); `signal` ends it early. */
+  /** The wait (default a timer, cleared on abort); `signal` ends it early. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** How long one mint waits in all before its last refusal is thrown (default MINT_WAIT_MS). */
   waitBudgetMs?: number;
+  /**
+   * The command's own cancel (Ctrl-C): ends every mint's wait, and its request, whichever caller
+   * asked for the mint (the connection's own asks carry no signal). A per-call signal (a tool
+   * call's) ends that call's mint as well.
+   */
+  waitSignal?: AbortSignal;
 }
 
-const timerSleep = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    if (signal?.aborted) return resolve();
-    const done = () => {
-      clearTimeout(t);
-      signal?.removeEventListener('abort', done);
-      resolve();
-    };
-    const t = setTimeout(done, ms);
-    signal?.addEventListener('abort', done, { once: true });
-  });
+/** MCP tool calls and reads (`sbx get`) wait at most this long at the mint (§7.4). */
+export const SHORT_MINT_WAIT_MS = 60_000;
 
-/** `sbx: <message>; waiting <n> s for the template's worker`, on the command's stderr (§7.4). */
-export function mintWaitOf(c: Pick<SbxCtx, 'io' | 'rt' | 'sleep'>): MintWait {
+/**
+ * `sbx: <message>; waiting <n> s for the template's worker`, on the command's stderr (§7.4); the
+ * command's sleep, and its Ctrl-C ending the wait.
+ */
+export function mintWaitOf(c: Pick<SbxCtx, 'io' | 'rt' | 'sleep' | 'signal'>): MintWait {
   return {
     onWait: (message, waitMs) =>
       c.io.err(
         `sbx: ${sanitizeRemote(message)}; waiting ${Math.ceil(waitMs / 1000)} s for the template's worker`,
       ),
     sleep: c.sleep ?? c.rt.sleep,
+    ...(c.signal ? { waitSignal: c.signal } : {}),
   };
 }
 
@@ -231,7 +233,9 @@ export function sandboxTokenFn(
   const sleep = wait.sleep ?? timerSleep;
   const budget = wait.waitBudgetMs ?? MINT_WAIT_MS;
   /** One mint, asked again while the worker is not attached (§7.4), within the budget. */
-  const mintWaiting = async (activity: boolean, signal?: AbortSignal): Promise<SbxToken> => {
+  const mintWaiting = async (activity: boolean, callSignal?: AbortSignal): Promise<SbxToken> => {
+    const signals = [callSignal, wait.waitSignal].filter((x): x is AbortSignal => !!x);
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
     const start = now();
     // Time is what was slept or what the clock says passed, whichever is more: a fake sleep
     // that moves no clock still spends the budget.
@@ -349,6 +353,7 @@ export async function openExec(
     ...(o.onWait ? { onWait: o.onWait } : {}),
     ...(o.sleep ? { sleep: o.sleep } : {}),
     ...(o.waitBudgetMs !== undefined ? { waitBudgetMs: o.waitBudgetMs } : {}),
+    ...(o.waitSignal ? { waitSignal: o.waitSignal } : {}),
   });
   const first = await t.first(o.signal, o.activity ?? true);
   let sandboxExpiresAt = o.sandboxExpiresAt;
@@ -372,16 +377,18 @@ export async function openExec(
     ...(o.keepalive !== undefined ? { keepalive: o.keepalive } : {}),
   });
   const tag = execTagger(ctx.execRecord, id);
-  const sent: Exec = tag ? (command, opts) => c.exec(command, tag(opts)) : c.exec;
   // A draining worker's refusal (decision 9): the command never started, so it is sent once
-  // more, after a fresh mint, which waits for the worker to be attached again (§7.4).
+  // more, after a fresh mint, which waits for the worker to be attached again (§7.4). Both tries
+  // are one Exec of the command's: one correlation id, each attempt recorded once under it, as
+  // the connection's own retry after a token refusal is.
   const exec: Exec = async (command, opts) => {
+    const tagged = tag ? tag(opts) : opts;
     try {
-      return await sent(command, opts);
+      return await c.exec(command, tagged);
     } catch (err) {
       if (!workerStopping(err)) throw err;
       await t.force(opts?.signal);
-      return sent(command, opts);
+      return c.exec(command, tagged);
     }
   };
   const process: ProcessCall = c.process

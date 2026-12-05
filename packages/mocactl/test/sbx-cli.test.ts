@@ -345,11 +345,13 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     /** An Exec that asks for its token, then runs (or does as `run` says), counted. */
     function execs(run?: (n: number) => Promise<unknown>) {
       let sent = 0;
+      const callIds: (string | undefined)[] = [];
       const { leaseControl, leaseKeepalive } = fakeLease();
       const execFactory: ExecFactory = (o) => ({
-        exec: async () => {
+        exec: async (_command, opts) => {
           await o.token({ force: false, minValidS: 60, activity: true });
           sent++;
+          callIds.push(opts?.callId);
           if (run) return (await run(sent)) as never;
           return {
             stdout: Buffer.from('ran\n'),
@@ -363,7 +365,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         leaseControl,
         leaseKeepalive,
       });
-      return { execFactory, sent: () => sent };
+      return { execFactory, sent: () => sent, callIds };
     }
     function clock() {
       const slept: number[] = [];
@@ -448,6 +450,51 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(x.sent()).toBe(0);
     });
 
+    it('Ctrl-C during the wait ends it: exit 130, no Exec sent', async () => {
+      const { home, env, io } = setup();
+      const m = minting([refused('template_not_active', ACTIVATING, '30')]);
+      const x = execs();
+      const ac = new AbortController();
+      const slept: number[] = [];
+      // The user presses Ctrl-C while the command waits: a long sleep that only its signal ends.
+      const sleep = (ms: number, signal?: AbortSignal) =>
+        new Promise<void>((resolve) => {
+          slept.push(ms);
+          signal?.addEventListener('abort', () => resolve(), { once: true });
+          ac.abort();
+        });
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep,
+          signal: ac.signal,
+        }),
+      ).toBe(130);
+      expect(slept).toEqual([30_000]);
+      expect(m.mints()).toBe(1);
+      expect(x.sent()).toBe(0);
+    });
+
+    it('sbx get (a read) waits a minute at most', async () => {
+      const { home, env, io } = setup();
+      const cp = fakeCp({
+        [`GET /v1/sandboxes/${SBX}`]: () => ({ status: 200, body: sandbox({ mode: 'lease' }) }),
+        [MINT]: refused('template_not_active', ACTIVATING, '25'),
+      });
+      const x = execs();
+      const k = clock();
+      await sbxMain(['get', SBX], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+        execFactory: x.execFactory,
+        sleep: k.sleep,
+        now: k.now,
+      });
+      expect(k.slept).toEqual([25_000, 25_000, 10_000]);
+    });
+
     it('still does not retry template_unavailable', async () => {
       const { home, env, io } = setup();
       const m = minting([refused('template_unavailable', 'its worker is not installed', '5')]);
@@ -477,7 +524,8 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
           false,
           STOPPING,
         );
-      // Refused once: the fresh mint waits for the worker (one template_not_active), then it runs.
+      // Refused once: the fresh mint is the wait the control plane answers while the drained
+      // worker is still attached (its preempt ask pending), then a token once it is back.
       {
         const { home, env, io } = setup();
         const m = minting([minted, refused('template_not_active', ACTIVATING, '10'), minted]);
@@ -504,6 +552,11 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         expect(x.sent()).toBe(2);
         expect(m.mints()).toBe(3);
         expect(k.slept).toEqual([10_000]);
+        expect(io.errs).toContain(`sbx: ${ACTIVATING}; waiting 10 s for the template's worker`);
+        // One Exec of the command's: both tries under one correlation id.
+        expect(x.callIds).toHaveLength(2);
+        expect(x.callIds[0]).toBeDefined();
+        expect(x.callIds[1]).toBe(x.callIds[0]);
         expect(Buffer.concat(io.outB).toString()).toBe('ran\n');
       }
       // Refused twice: once only, then the refusal is the failure (125).
