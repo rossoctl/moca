@@ -416,6 +416,34 @@ describe('worker token settings in every profile (self-serve templates §3.1)', 
   });
 });
 
+describe('egress on a template host with no curated worker (#1130)', () => {
+  const egressEnv = {
+    ...baseEnv,
+    SH_CREDENTIAL_KEK: KEK,
+    SH_ROUTE_PROFILE: 'sandbox',
+    SH_ALLOWED_SUBJECTS: 'github:1',
+    SH_SANDBOX_TEMPLATES: JSON.stringify([
+      { id: 'default', worker: 'sbx_default', description: 'bash', tools: ['bash'] },
+    ]),
+    SH_SANDBOX_EXEC_ENDPOINT: 'sbx-exec.apps.example.invalid:443',
+    SH_EGRESS_HOSTS: '[{"id":"kvm","workers":[]}]',
+    SH_EGRESS_TOKEN_KVM: 'a'.repeat(64), // notsecret
+  };
+  const tpl = { SH_TEMPLATE_HOSTS: '[{"id":"kvm"}]', SH_HOST_TOKEN_KVM: 'b'.repeat(64) }; // notsecret
+  it.each(['sandbox', 'combined'])(
+    'the %s profile passes SH_TEMPLATE_HOSTS ids to the egress list',
+    (p) => {
+      const env = { ...egressEnv, SH_ROUTE_PROFILE: p };
+      expect(configFromEnv({ ...env, ...tpl } as NodeJS.ProcessEnv).sandbox?.egress?.hosts).toEqual(
+        [{ id: 'kvm', workers: [], token: 'a'.repeat(64) }],
+      );
+      expect(() => configFromEnv(env as NodeJS.ProcessEnv)).toThrow(
+        'workers must be a non-empty list of strings',
+      );
+    },
+  );
+});
+
 describe('verifyKeysFromEnv', () => {
   it('always includes the signer`s own public key', () => {
     const keys = verifyKeysFromEnv(baseEnv, publicKeyToBase64(publicKey));

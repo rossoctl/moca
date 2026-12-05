@@ -396,6 +396,15 @@ export function configFromEnv(env: NodeJS.ProcessEnv): CpConfig {
   return withRelayRelease(env, profileConfigFromEnv(env));
 }
 
+/**
+ * The `SH_TEMPLATE_HOSTS` ids, for the egress host list read before them (#1130: a template host
+ * may list no curated worker). Parsed by templateHostsFromEnv, so a bad entry fails with its own
+ * message; the token-distinctness check runs where the full list is read, with the other tokens.
+ */
+function templateHostIdsFromEnv(env: NodeJS.ProcessEnv): string[] {
+  return templateHostsFromEnv(env).map((h) => h.id);
+}
+
 function profileConfigFromEnv(env: NodeJS.ProcessEnv): CpConfig {
   required(env, 'SH_SESSION_TOKEN_PRIVATE_KEY');
   // Before SH_IDENTITY_PROVIDER is read here or in identityProviderFromEnv: a misspelled name
@@ -467,7 +476,10 @@ function profileConfigFromEnv(env: NodeJS.ProcessEnv): CpConfig {
  * range, §3.2). The template list is the one list both read.
  */
 function combinedProfileConfig(env: NodeJS.ProcessEnv, harness: CpConfig): CpConfig {
-  const sandbox = sandboxConfigFromEnv(env, { kekIsShared: true });
+  const sandbox = sandboxConfigFromEnv(env, {
+    kekIsShared: true,
+    templateHosts: templateHostIdsFromEnv(env),
+  });
   // Enrolling a range nobody can log in as would be a silently dead setting: the sandbox routes
   // would admit test:1..N while /v1/auth/test-user refuses every one of them (ADR-0045). Name both
   // variables, neither value.
@@ -544,7 +556,7 @@ function sandboxProfileConfig(env: NodeJS.ProcessEnv): CpConfig {
   // login that is not enrolled is refused at login, not merely at the sandbox routes
   // (isEnrolled, sandbox-config.ts). Turning the range on therefore hands every holder of
   // SH_TEST_USER_SECRET a working account, which is why it stays opt-in and dev/test only.
-  const sandbox = sandboxConfigFromEnv(env);
+  const sandbox = sandboxConfigFromEnv(env, { templateHosts: templateHostIdsFromEnv(env) });
   const installerToken = installerTokenFromEnv(env);
   const config: CpConfig = {
     routeProfile: 'sandbox',
