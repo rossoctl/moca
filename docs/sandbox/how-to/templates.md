@@ -108,6 +108,10 @@ first and prints `old -> new` and the record written; if the value changed betwe
 the write (another admin at the same time), it says so and exits 1: check it and write again.
 `mocactl sbx templates quota TARGET …` sets a subject's template quotas (one flag is enough, e.g.
 `--memory-mib 8192`), and `templates transfer ID SUBJECT` hands a template to another owner.
+`templates promote ID [--demote]` makes a template system-wide or personal again
+([below](#ask-an-admin-to-make-your-template-system-wide)), and `templates owners [--enable]` lists
+who owns templates and the allowance each needs
+([the runbook](../../operate/sandbox-service/offer-templates.md#system-wide-templates)).
 
 ## Your memory allowance
 
@@ -139,6 +143,29 @@ mocactl sbx templates deactivate my-node --all --stop-now   # and skip the host'
 A build stays charged while its worker runs, so after the release it frees its memory once its
 worker stops: with `--stop-now` at the host's next poll (once no live sandbox runs on it), else
 after the host's idle grace. Only the template's owner or an admin may use `--all` (`403 forbidden` otherwise).
+
+## Ask an admin to make your template system-wide
+
+A template everyone uses need not be charged to you. An admin can promote it to system-wide: its
+builds, later ones included, are then charged to nobody, and you stay its owner
+([the model](../concepts/templates.md#system-wide-templates)). Before you ask, make it shareable:
+
+1. Make it deployment-visible: `mocactl sbx templates edit my-python --visibility deployment`. A
+   template with a self-attested build stays private until an admin trusts its gate record.
+2. Check it: `mocactl sbx templates ls` shows its `KIND` as `personal`.
+
+Then ask an admin to run:
+
+```bash
+mocactl sbx templates promote my-python            # prints: my-python: system-wide
+mocactl sbx templates promote my-python --demote   # personal again
+```
+
+A promotion of a template that is still private, or that has a self-attested build, is refused
+`409 not_shareable`. Running it again changes nothing and prints `(no change)`. Once it is
+promoted, `templates ls` shows `system`, `mocactl sbx quota` no longer lists its builds, and a new
+build of it is admitted even at an allowance of 0. You keep every owner action but one: making it
+`private` is refused `409 system_wide` until an admin demotes it.
 
 ## Pin a session to a build
 

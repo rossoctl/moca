@@ -464,7 +464,8 @@ record or from an admin's list, never from what the record says:
   stays private: `deployment` visibility and a transfer are refused `409 self_attested` until an
   admin trusts the record. Removing a record from `trustedGateRecords` makes those templates private
   again on the next read; the `PUT /v1/policy` answer and its `policy` record list them as
-  `narrowed`.
+  `narrowed`. A system-wide template among them would stay system-wide while private: demote it
+  first (below).
 - **One subject per self-attested record.** An admitted self-attested create claims the record for
   its owner. The claim holds while any build citing it is queued, building, probing, built,
   registered, rejected or retired; only a `failed` build (a cancel included) releases it. A create
@@ -477,6 +478,26 @@ record or from an admin's list, never from what the record says:
 - **`skip_git_identity_check` needs a gate record under every profile**, `base` included: a skip no
   gate record backs, or one whose record does not show commits refused, is `422 policy_refused`, rule
   `X12`. Send such a gate record, or drop the skip.
+
+**System-wide templates, and who owns what.** Any admin may promote a store template to
+system-wide (`mocactl sbx templates promote ID`, `--demote` to undo): its builds, later ones
+included, are then charged to nobody's memory allowance, and a new build of it is not refused
+`403 templates_not_enabled`. It is the way to offer a template to everyone without charging its
+owner. Only a deployment-visible, deployment-attested template is promoted (`409 not_shareable`
+otherwise), and a promoted one can't be made private until it is demoted (`409 system_wide`).
+Before you remove a gate record from `trustedGateRecords`, demote the promoted templates it
+attests: otherwise they become private in effect and stay system-wide. Each change is a `promote`
+record and a `template_promoted` or `template_demoted` audit line.
+
+`mocactl sbx templates owners` (`GET /v1/template-owners`) lists each owner, the templates of
+theirs with a registered default build (`id:kind:costMib`), the allowance that activates all their
+personal ones, and the allowance they have now. It is the review to run before turning on
+auto-install (`SH_WORKER_TOKENS`), when an owner with no allowance set reads as 0: promote what
+everyone uses, then `mocactl sbx templates owners --enable` writes, for each owner who needs memory
+and has no override, an override at exactly that allowance (the default's other counters), as a
+compare-and-set on "no override". It prints `old -> new` per owner, leaves an owner another admin
+wrote meanwhile as they wrote it, and exits 1 if any was not written. Details:
+[System-wide templates](offer-templates.md#system-wide-templates).
 
 ## 6. Rotating the signing key
 
@@ -2049,6 +2070,7 @@ whole seconds, and `subject` is who wrote it: a subject, `policy` (an automatic 
 | `build`                      | a host's `built` or `failed` report; a cancel                                                                                             |
 | `activate`, `deactivate`     | a lease taken or released; a host's `attached` or `refused` report (`activate`) and `detached` report (`deactivate`)                      |
 | `tag`, `visibility`, `owner` | a tag moved or removed, a visibility or description change, a transfer                                                                    |
+| `promote`                    | an admin's promotion to system-wide or demotion (`{from, to}`)                                                                            |
 | `retire`, `reject`           | a retire or a reject; a host's removal of a retired build (`retire` by `host:<id>`); a rebuild superseding a build (`retire` by `policy`) |
 | `sandbox`                    | a sandbox's create and end (deleted, or expired by the janitor); its egress events arriving after the end                                 |
 | `session`                    | a pinned Moca Pi session's create and delete                                                                                              |
