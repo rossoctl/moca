@@ -501,7 +501,9 @@ drive its snapshot was built with, so a work tree, seed or probe that needs 4096
 `template-build.sh --workspace-mb`; given both, they must agree, or the gate refuses before it pulls).
 The record says the size gated (`gate.workspace_mb`), and the spec it writes carries it as
 `workspace_mb`, so the template is built at the size it was gated at. Without either, the gate emulates
-`build-snapshot.sh`'s default, 2048 MiB, and the spec names no size.
+`build-snapshot.sh`'s default, 2048 MiB, and the spec names no size. A Firecracker
+`template-build.sh --gate-record` refuses, before it pulls, a drive size other than the one the record
+gated (`gate.workspace_mb`, 2048 MiB for a record without it): re-gate at that size.
 
 It pulls your image by digest (linux/amd64, as Moca's guests run), and refuses if the digest it got is
 not the contract's. It writes the record whether or not the gate passed, prints the record's sha256,
