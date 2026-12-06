@@ -45,3 +45,30 @@ describe('makeDefaultValidateToken (fail-closed default auth)', () => {
     expect(validate('onlysbx1', 'sbx2')).toBe(false);
   });
 });
+
+// Self-serve templates spec §3.4: with worker tokens on, the shared token never admits an id of
+// the template-worker shape; only its own static token or a worker token does.
+describe('makeDefaultValidateToken with worker tokens (self-serve templates §3.4)', () => {
+  const TW = 'sbx_store1_' + 'a'.repeat(12);
+
+  it('SH_RELAY_TOKEN no longer admits a template-worker id with worker tokens on', () => {
+    const v = makeDefaultValidateToken({ SH_RELAY_TOKEN: 'global' }, { workerTokens: true });
+    expect(v('global', TW)).toBe(false);
+  });
+
+  it('still admits other ids, and a template-worker id with SH_RELAY_TOKEN_<id>', () => {
+    const v = makeDefaultValidateToken(
+      { SH_RELAY_TOKEN: 'global', [`SH_RELAY_TOKEN_${TW}`]: 'own' },
+      { workerTokens: true },
+    );
+    expect(v('global', 'sbx_default')).toBe(true);
+    expect(v('global', 'moca-sandbox-0')).toBe(true);
+    expect(v('own', TW)).toBe(true);
+    expect(v('global', TW)).toBe(false);
+  });
+
+  it('unchanged with worker tokens off', () => {
+    for (const opts of [{}, { workerTokens: false }])
+      expect(makeDefaultValidateToken({ SH_RELAY_TOKEN: 'global' }, opts)('global', TW)).toBe(true);
+  });
+});

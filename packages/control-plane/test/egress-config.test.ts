@@ -118,6 +118,35 @@ describe('egressConfigFromEnv (SBX0.2b)', () => {
     ).toThrow(/SH_CREDENTIAL_KEK entry 2/);
   });
 
+  // #1130: a template host may serve only store-built workers, none curated.
+  it('accepts a template host with no workers (host=)', () =>
+    expect(
+      egressConfigFromEnv({ ...on, SH_EGRESS_HOSTS: '[{"id":"kvm","workers":[]}]' }, templates, {
+        templateHosts: ['kvm'],
+      })?.hosts,
+    ).toEqual([{ id: 'kvm', workers: [], token: T('a') }]));
+
+  it('still refuses an empty list for a host that is not a template host', () => {
+    for (const templateHosts of [undefined, [], ['other']])
+      expect(() =>
+        egressConfigFromEnv(
+          { ...on, SH_EGRESS_HOSTS: '[{"id":"kvm","workers":[]}]' },
+          templates,
+          templateHosts ? { templateHosts } : {},
+        ),
+      ).toThrow('SH_EGRESS_HOSTS[0]: workers must be a non-empty list of strings');
+    // A template host's other worker checks are unchanged.
+    expect(() =>
+      egressConfigFromEnv(
+        { ...on, SH_EGRESS_HOSTS: '[{"id":"kvm","workers":["sbx_x"]}]' },
+        templates,
+        {
+          templateHosts: ['kvm'],
+        },
+      ),
+    ).toThrow(/not a SH_SANDBOX_TEMPLATES worker/);
+  });
+
   it('maps a host id to its token variable', () =>
     expect(egressTokenEnvName('kvm-1')).toBe('SH_EGRESS_TOKEN_KVM_1'));
 });

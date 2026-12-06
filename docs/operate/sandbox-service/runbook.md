@@ -464,7 +464,8 @@ record or from an admin's list, never from what the record says:
   stays private: `deployment` visibility and a transfer are refused `409 self_attested` until an
   admin trusts the record. Removing a record from `trustedGateRecords` makes those templates private
   again on the next read; the `PUT /v1/policy` answer and its `policy` record list them as
-  `narrowed`.
+  `narrowed`. A system-wide template among them would stay system-wide while private: demote it
+  first (below).
 - **One subject per self-attested record.** An admitted self-attested create claims the record for
   its owner. The claim holds while any build citing it is queued, building, probing, built,
   registered, rejected or retired; only a `failed` build (a cancel included) releases it. A create
@@ -477,6 +478,27 @@ record or from an admin's list, never from what the record says:
 - **`skip_git_identity_check` needs a gate record under every profile**, `base` included: a skip no
   gate record backs, or one whose record does not show commits refused, is `422 policy_refused`, rule
   `X12`. Send such a gate record, or drop the skip.
+
+**System-wide templates, and who owns what.** Any admin may promote a store template to
+system-wide (`mocactl sbx templates promote ID`, `--demote` to undo): its builds, later ones
+included, are then charged to nobody's memory allowance, and a new build of it is not refused
+`403 templates_not_enabled`. It is the way to offer a template to everyone without charging its
+owner. Only a deployment-visible, deployment-attested template is promoted (`409 not_shareable`
+otherwise), and a promoted one can't be made private until it is demoted (`409 system_wide`).
+Before you remove a gate record from `trustedGateRecords`, demote the promoted templates it
+attests: otherwise they become private in effect and stay system-wide. Each change is a `promote`
+record and a `template_promoted` or `template_demoted` audit line.
+
+`mocactl sbx templates owners` (`GET /v1/template-owners`) lists each owner, the templates of theirs
+with a registered default build (`id:kind:costMib`), the allowance that activates all their personal
+ones, and the allowance they have now. It is the review to run before turning on auto-install
+(`SH_WORKER_TOKENS`), when an owner with no allowance set reads as 0: promote what everyone uses,
+then `mocactl sbx templates owners --enable` writes, for each owner who needs memory, has no
+override, and whose allowance now falls short, an override at that allowance (the default's other
+counters), as a compare-and-set on "no override"; an owner the default already covers is left alone.
+It prints `old -> new` per owner, leaves an owner another admin wrote meanwhile as they wrote it,
+and exits 1 if any was not written (a failed write is reported, and the other owners go on). Details:
+[System-wide templates](offer-templates.md#system-wide-templates).
 
 ## 6. Rotating the signing key
 
@@ -1762,8 +1784,9 @@ host's wanted state (`GET /v1/hosts/<id>/wanted`) lists the leased builds placed
 `stop`. After each build poll, and every 15 s in `sbx-host-agent-wanted.service` (`host-agent.sh
 --wanted-only`: no claim, no build), the agent stops each `stop` worker whose unit is active, then
 starts each `run` worker whose `sbx-worker@<id>` unit is installed and not active, and reports each start,
-refusal and stop (`attached`, `refused`, `detached`) as provenance; readiness is the relay's
-attached record, never these reports. A worker with a live sandbox is never stopped: it drains
+refusal and stop (`attached`, `refused`, `detached`) as provenance. `active` is the relay's
+attached record, never these reports; a refusal's `code` can say why a build placed on the host is
+`unavailable` (below). A worker with a live sandbox is never stopped: it drains
 first. A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
 once; the one without it skips, saying so. A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
@@ -1967,7 +1990,14 @@ down removes it at its next poll.
 
 **A registered build's worker is still installed by an operator.** The agent builds, reports, and
 starts and stops installed workers; it installs none, and a wanted build whose worker is not
-installed is reported `refused` (`worker not installed`). A worker's relay token is minted only by
+installed is reported `refused` (`worker not installed`, code `not_installed`): the build reads
+`unavailable` with `readinessReason: not_installed`, where it once never became active. A worker
+whose `systemctl start` fails is reported with code `start_failed` and reads `start_failed`.
+Either way a sandbox create or token mint on the build is refused at once
+(`409 template_unavailable`), until the next start attaches the worker. Only the last refusal from
+the host the build is placed on counts, and an older agent's refusal (no code) reads as before
+(`activating`). The inventory says `agentInstall: false`. `SBX_TEMPLATE_AUTO_INSTALL=1` is refused
+by `setup.sh` in this release. A worker's relay token is minted only by
 `setup.sh`, so for a new
 template: add a worker id to `SBX_WORKERS` and the template to `SBX_TEMPLATES_FILE`, re-run
 `setup.sh`, and install the worker on the host that built the snapshot, as in §5, with
@@ -1979,6 +2009,28 @@ start, refusing a mismatch. The worker runs the sandbox service's own binary, `S
 /usr/local/libexec/sbx/microvm-worker ./remote-worker/cmd/microvm-worker`), never
 `/usr/local/bin/microvm-worker`, which a P4 worker on the same host may run; a missing one is
 refused. Letting the agent obtain a worker token from the control plane is a follow-up.
+
+**How the relay admits an agent-installed worker.** With `SH_WORKER_TOKENS=1` on the control
+plane and the relay (nothing sets it yet: `setup.sh` does from the template auto-install release),
+a host agent can ask for a worker token for a store build it built and still holds
+(`POST /v1/hosts/<id>/workers/<worker>/token`, its own bearer), and the worker attaches with it
+instead of a static relay token. The relay admits such a worker only for an id of the
+template-worker shape (`sbx_<id>_<12 hex>`) with no static token, and only with a token whose
+`sub` is that id; it checks the expiry at attach only, so an expiring token never cuts off a
+running worker. A worker that has a static token (its file in `SH_RELAY_TOKEN_DIR`, or
+`SH_RELAY_TOKEN_<id>`) is still admitted only by that token, and with worker tokens on
+`SH_RELAY_TOKEN` no longer admits any id of that shape. A refused attach logs a fixed reason,
+never the token, as `attach refused for <worker>: <reason>`; the reason is any of the worker-token
+verifier's fixed messages. Common ones: `a static token exists for this worker` (the worker
+presented a token the static one does not match, and has a static token, or an unreadable token
+file: an operator's worker, fix its token file or `SH_RELAY_TOKEN_<id>`); `token is for another
+worker` (a worker token issued for another worker id: the worker's token file holds the wrong
+worker's token); `token expired` (the token's TTL, `SH_WORKER_TOKEN_TTL_SECONDS`, ran out before
+the worker attached: the worker needs a newly issued one); `unknown token key id` or `bad token
+signature` (the relay's `SH_SANDBOX_TOKEN_PUBLIC_KEYS` lacks the control plane's current signing
+key, or the token was altered); `wrong token issuer` (the relay and the control plane name
+different issuers); and `malformed token`, `unsupported alg`, `wrong token typ (want ...)` or
+`wrong token audience` (the file does not hold a worker token at all).
 
 Known limits: a claimed build is not re-queued if the agent dies mid-build (cancel it, `POST
 /v1/templates/{id}/builds/{build}/cancel`, and create it again); one poll builds up to
@@ -2028,6 +2080,7 @@ whole seconds, and `subject` is who wrote it: a subject, `policy` (an automatic 
 | `build`                      | a host's `built` or `failed` report; a cancel                                                                                             |
 | `activate`, `deactivate`     | a lease taken or released; a host's `attached` or `refused` report (`activate`) and `detached` report (`deactivate`)                      |
 | `tag`, `visibility`, `owner` | a tag moved or removed, a visibility or description change, a transfer                                                                    |
+| `promote`                    | an admin's promotion to system-wide or demotion (`{from, to}`)                                                                            |
 | `retire`, `reject`           | a retire or a reject; a host's removal of a retired build (`retire` by `host:<id>`); a rebuild superseding a build (`retire` by `policy`) |
 | `sandbox`                    | a sandbox's create and end (deleted, or expired by the janitor); its egress events arriving after the end                                 |
 | `session`                    | a pinned Moca Pi session's create and delete                                                                                              |

@@ -441,6 +441,12 @@ export class OwnershipIndex {
     bytes?: number;
     /** The template a decision is about (template lifecycle spec §4). */
     templateId?: string;
+    /**
+     * The build a decision is about, and the id (`jti`) of the token it issued: a worker token
+     * (self-serve templates §3.2). The jti only, never the token.
+     */
+    buildId?: string;
+    jti?: string;
     /** The subject whose enrollment or admin role a decision changed (enrollment and roles spec §4). */
     member?: string;
     /** The gating rule ids a policy refusal failed, comma-separated (spec §8.1). */
@@ -482,6 +488,8 @@ export class OwnershipIndex {
           ...(entry.configRef ? { configRef: entry.configRef } : {}),
           ...(entry.bytes !== undefined ? { bytes: String(entry.bytes) } : {}),
           ...(entry.templateId ? { templateId: entry.templateId } : {}),
+          ...(entry.buildId ? { buildId: entry.buildId } : {}),
+          ...(entry.jti ? { jti: entry.jti } : {}),
           ...(entry.member ? { member: entry.member } : {}),
           ...(entry.rules ? { rules: entry.rules } : {}),
           ...(entry.reason ? { reason: entry.reason } : {}),

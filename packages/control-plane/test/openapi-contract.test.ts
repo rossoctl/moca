@@ -171,7 +171,7 @@ describe('§9.3 test 3 — contract drift', () => {
       ['200', '400', '401', '403', '404', '409', '503'].sort(),
     );
     expect(Object.keys(doc().paths['/v1/sandboxes/{id}/token'].post.responses).sort()).toEqual(
-      ['200', '400', '401', '403', '404', '409', '503'].sort(),
+      ['200', '400', '401', '403', '404', '409', '410', '503'].sort(),
     );
   });
 
@@ -272,11 +272,12 @@ describe('§9.3 test 3 — contract drift', () => {
         // The template, policy and quota routes are on both profiles; on the sandbox one they
         // check enrollment.
         ((r.path.startsWith('/v1/templates') ||
+          r.path === '/v1/template-owners' ||
           r.path === '/v1/policy' ||
           r.path.startsWith('/v1/quota')) &&
           r.auth === 'api'),
     ).map((r) => `${r.method} ${r.path}`);
-    expect(enrollable.length).toBe(31);
+    expect(enrollable.length).toBe(34);
     const missing = operations()
       .filter(({ path, method }) => enrollable.includes(`${method} ${path}`))
       .filter(({ op }) => !(op as { responses?: Record<string, unknown> }).responses?.['403'])
