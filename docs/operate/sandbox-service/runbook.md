@@ -353,7 +353,7 @@ on for its whole life, whatever later happens to its template's entry.
 1. Build its snapshot on the KVM host (§1 step 3), named `<image>`. An image built from a container
    image for a benchmark (one that refuses agent commits, with a read-only rootfs) usually needs
    `build-snapshot.sh --skip-git-identity-check --guest-home /tmp/home`, and `--vcpus N
---guest-ram-mb M` for its size ([MicroVM tier (P4)](../harness/microvm-tier.md#build-the-golden-snapshot)).
+--guest-ram-mb M` for its size (and `--workspace-mb N` for a `/workspace` larger than the default 2048 MiB) ([MicroVM tier (P4)](../harness/microvm-tier.md#build-the-golden-snapshot)).
 2. Pick a worker id (`^[A-Za-z_][A-Za-z0-9_]*$`, say `sbx_node22`) and add it to `SBX_WORKERS`.
 3. Add its entry, `{ "id", "worker", "description", "tools" }`, to `SBX_TEMPLATES_FILE`. One
    template per worker; every worker in the list.
@@ -825,7 +825,10 @@ adds each command's first 200 bytes as `cmd`.
   token lifetime plus 30 s. Raising `SBX_TOKEN_TTL_MINUTES` allows longer commands at the cost of a
   slower delete, and needs a janitor reinstall (§2).
 - **Disk is not admission-controlled on the worker.** The quotas are the disk control: `setup.sh`
-  refuses `SBX_MAX_TOTAL` × `SBX_WORKSPACE_IMAGE_MB` over 80 % of `SBX_WORKSPACE_FS_GIB`.
+  refuses `SBX_MAX_TOTAL` × `SBX_WORKSPACE_IMAGE_MB` over 80 % of `SBX_WORKSPACE_FS_GIB`. Each
+  worker's workspace is its snapshot's drive (`build-snapshot.sh --workspace-mb`, recorded as
+  `workspace_mb`; `install-host.sh` sets `SH_WORKSPACE_IMAGE_MB` from it), which `setup.sh` cannot
+  see: with templates built at other sizes, set `SBX_WORKSPACE_IMAGE_MB` to the largest.
 - **A worker's budget is sized for concurrent use, not for one session.** `install-host.sh`'s
   smallest `--budget-mb` holds one session at the unit's standby depth of 2, (guest RAM + 32) × 3 +
   1024 MiB (13408 MiB for a 4096 MiB guest). A **running** VM is charged its full guest size and a
