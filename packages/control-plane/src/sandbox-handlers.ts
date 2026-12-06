@@ -17,7 +17,7 @@ import {
   type AppendInput,
   type ProvenanceStore,
 } from './provenance.js';
-import { MEMBER_SUBJECT_FORMS, MEMBER_SUBJECT_RE } from './identity.js';
+import { MEMBER_SUBJECT_FORMS, MEMBER_SUBJECT_RE, namesEnrolledTestUser } from './identity.js';
 import {
   isEnrolledForSandbox,
   MIN_IDLE_TIMEOUT_S,
@@ -3554,10 +3554,18 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const store = policyStore(deps);
     const subject = ctx.params.subject ?? '';
     const isDefault = subject === 'default';
-    if (!isDefault && !MEMBER_SUBJECT_RE.test(subject))
+    // A test user (SH_TEST_USERS, ADR-0045) is a target too, on a deployment that mints it: so
+    // per-user quotas can be tried there (#1170). Elsewhere `test:<n>` is refused as before.
+    const testUsers = deps.config.testUsers ?? 0;
+    if (
+      !isDefault &&
+      !MEMBER_SUBJECT_RE.test(subject) &&
+      !namesEnrolledTestUser([subject], testUsers)
+    )
       throw new CpError(
         'invalid_request',
-        `the quota's target is 'default' or a subject, ${MEMBER_SUBJECT_FORMS}`,
+        `the quota's target is 'default' or a subject, ${MEMBER_SUBJECT_FORMS}` +
+          (testUsers > 0 ? `, or a test user, test:1 to test:${testUsers}` : ''),
       );
     if (isDefault && ctx.body === null)
       throw new CpError('invalid_request', 'the default quota is set, never removed');

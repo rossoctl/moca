@@ -4341,13 +4341,16 @@ describe('admin quotas (§5.2)', () => {
 
   it('refuses a policy whose quotaBySubject names a non-subject', async () => {
     const d = await setup();
-    const bad = {
-      ...DEFAULT_POLICY,
-      quotaBySubject: { 'test:1': { templates: 1, buildsQueued: 1, active: 1 } },
-    };
-    expect(await refusal(() => HANDLERS.putPolicy!(ctx({ principal: admin, body: bad }), d))).toBe(
-      'invalid_request',
-    );
+    // A bare word and a non-canonical test spelling (a canonical test:<n> is a subject, #1170).
+    for (const key of ['alice', 'test:01']) {
+      const bad = {
+        ...DEFAULT_POLICY,
+        quotaBySubject: { [key]: { templates: 1, buildsQueued: 1, active: 1 } },
+      };
+      expect(
+        await refusal(() => HANDLERS.putPolicy!(ctx({ principal: admin, body: bad }), d)),
+      ).toBe('invalid_request');
+    }
   });
 
   it('refuses a PUT /v1/policy whose ?expect= is not the policy now (409 policy_changed), so a quota written meanwhile survives', async () => {
