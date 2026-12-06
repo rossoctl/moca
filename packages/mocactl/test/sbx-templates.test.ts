@@ -1203,6 +1203,27 @@ describe('errors keep the rule and the quota', () => {
     expect(refusalText(q)).toBe(
       'over your buildsQueued quota: at most 10 builds queued per subject',
     );
+    const m = await errorFromResponse(
+      'control-plane',
+      res(429, {
+        error: 'quota_exceeded',
+        message: 'your memory allowance (512 MiB) is full: 768 MiB held by your active templates',
+        quota: 'memory',
+        heldBy: [
+          { template: 'u2-py', buildId: 'sha256:aa', costMib: 384 },
+          { template: 'u2-two', buildId: 'sha256:bb', costMib: 384 },
+          { template: 7, costMib: 1 },
+        ],
+      }),
+    );
+    expect(m.heldBy).toEqual([
+      { template: 'u2-py', costMib: 384 },
+      { template: 'u2-two', costMib: 384 },
+    ]);
+    expect(refusalText(m)).toBe(
+      'over your memory quota: your memory allowance (512 MiB) is full: 768 MiB held by your ' +
+        'active templates (u2-py 384 MiB, u2-two 384 MiB)',
+    );
     const n = await errorFromResponse(
       'control-plane',
       res(404, { error: 'template_not_found', message: 'no such template', rule: 7 }),
