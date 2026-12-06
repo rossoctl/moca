@@ -170,8 +170,9 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(Object.keys(post.responses).sort()).toEqual(
       ['200', '400', '401', '403', '404', '409', '503'].sort(),
     );
+    // The mint's first-use lease (1.48.0, self-serve templates §7.4) can be over the quota: 429.
     expect(Object.keys(doc().paths['/v1/sandboxes/{id}/token'].post.responses).sort()).toEqual(
-      ['200', '400', '401', '403', '404', '409', '410', '503'].sort(),
+      ['200', '400', '401', '403', '404', '409', '410', '429', '503'].sort(),
     );
   });
 

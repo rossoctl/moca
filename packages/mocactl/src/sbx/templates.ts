@@ -15,7 +15,8 @@ import type {
 } from './api.js';
 import { columns, failed, refusalText, SBX_EXIT, type SbxCtx } from './commands.js';
 import { dryRun } from './dry-run.js';
-import { openExec, type ExecFactory } from './exec.js';
+import { mintWaitOf, openExec, type ExecFactory } from './exec.js';
+import { UNAVAILABLE } from './unavailable.js';
 import { noticingExec } from './notices.js';
 import { baselineAtHead } from './push.js';
 
@@ -319,19 +320,6 @@ function reasonText(r: SbxBuild['reason']): string {
   ];
   return `${tags.join(', ')}${tags.length ? ': ' : ''}${sanitizeRemote(r.message)}`;
 }
-
-/** Why an `unavailable` build waits, by its readinessReason (template lifecycle spec §6.2). */
-const UNAVAILABLE: Record<SbxReadinessReason, string> = {
-  not_held: 'unavailable: no host that reports holds its snapshot',
-  no_slot: 'unavailable: every host holding it is at its active limit',
-  memory: 'unavailable: no host holding it has the memory for its worker now',
-  memfile_mismatch:
-    "unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
-  not_installed: 'unavailable: its worker is not installed on its host (an operator installs it)',
-  start_failed:
-    'unavailable: its worker failed to start on its host (an operator must look at the host)',
-  install_failed: 'unavailable: installing its worker failed; the host tries again every 5 minutes',
-};
 
 /**
  * The reasons `activate --wait` stops on: the worker will not start without someone acting (a
@@ -884,7 +872,7 @@ export async function seedSandbox(
   const seed = b?.spec?.seed;
   if (seed === undefined) return `the build of ${sanitizeRemote(id)} names no seed`;
   if (seed === '') return { seed, exitCode: 0, clean: null, head: null };
-  const x = await openExec(c, sandbox.id, factory);
+  const x = await openExec(c, sandbox.id, factory, mintWaitOf(c));
   // Each Exec's lease events are said as they come (plan-4 M2).
   const exec = noticingExec(c, sandbox.id, x.exec);
   try {
@@ -1023,7 +1011,10 @@ export async function cmdActivate(
           b.readiness === 'unavailable' && b.readinessReason
             ? UNAVAILABLE[b.readinessReason]
             : b.readiness === 'activating' && b.queued
-              ? `activating: queued at ${b.queuePosition ?? '?'} in its host's start line`
+              ? // A system-wide build waiting while room is made has no place in a start line (§7.1).
+                b.queuePosition === undefined
+                ? 'activating: waiting for room (an idle personal template is being stopped)'
+                : `activating: queued at ${b.queuePosition} in its host's start line`
               : undefined;
         say(why ?? WAITING[b.readiness ?? ''] ?? sanitizeRemote(b.readiness ?? 'no readiness'));
       }

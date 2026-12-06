@@ -14,7 +14,13 @@ import { sanitizeRemote } from '../core/sanitize.js';
 import { VERSION } from '../version.js';
 import type { SbxSandbox, SbxToken } from './api.js';
 import type { SbxCtx } from './commands.js';
-import { jwtMode, openExec, type ExecFactory, type OpenedExec } from './exec.js';
+import {
+  jwtMode,
+  openExec,
+  SHORT_MINT_WAIT_MS,
+  type ExecFactory,
+  type OpenedExec,
+} from './exec.js';
 import { afterText } from './lifetime.js';
 import { recordCall } from './recorder.js';
 
@@ -113,15 +119,22 @@ export async function serveSbxMcp(
       sandboxExpiresAt: s.expiresAt,
       onToken,
       keepalive: () => leased,
+      // A tool call waits at most a minute at the mint for its worker (§7.4), never silently
+      // for ten: its client sees the refusal and may call again.
+      waitBudgetMs: SHORT_MINT_WAIT_MS,
+      sleep: c.sleep ?? c.rt.sleep,
       ...(signal ? { signal } : {}),
     }).catch((err: unknown) => {
       conn = undefined; // the next call asks again; this one fails as it is
       throw err;
     }));
-  const exec: Exec = async (command, opts) => (await open()).exec(command, opts);
+  // The tool call's cancel signal reaches the opening (its first mint and that mint's wait).
+  const exec: Exec = async (command, opts) => (await open(opts?.signal)).exec(command, opts);
   // The tool call's cancel signal reaches the lease call: a cancelled `reset` stops waiting.
-  const lease: LeaseCall = async (op, opts) => (await open()).leaseControl(op, undefined, opts);
-  const processCall: ProcessCall = async (op, args, opts) => (await open()).process(op, args, opts);
+  const lease: LeaseCall = async (op, opts) =>
+    (await open(opts?.signal)).leaseControl(op, undefined, opts);
+  const processCall: ProcessCall = async (op, args, opts) =>
+    (await open(opts?.signal)).process(op, args, opts);
   /**
    * A fresh token's mode, for the process tools' gate (P5-R29): the connection's first mint if it
    * is not open yet, else one forced re-mint. `onToken` sees it, so the list follows it too. The

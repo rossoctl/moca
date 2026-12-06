@@ -1,3 +1,4 @@
+import type { Ask, PreemptInputs } from './preemption.js';
 import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 
 /**
@@ -100,6 +101,12 @@ export interface HostView {
    * control plane issues worker tokens (self-serve templates §8.1). Absent: off.
    */
   autoInstall?: boolean;
+  /**
+   * Whether the host's agent handles the wanted answer's `preempt` list (its inventory's
+   * `limits.preempt: true`; self-serve templates §7.3, §8.2). Absent or false: an older agent,
+   * whose workers are never asked to make room.
+   */
+  preempt?: boolean;
 }
 
 /** What a host's agent reports of its starts (§6.5). */
@@ -134,8 +141,13 @@ export interface WorkerFailure {
   at: number;
 }
 
-/** Why an `unavailable` build is: placement's reason, or its placing host's failure. */
-export type ReadinessReason = Unplaced | 'not_installed' | 'start_failed' | 'install_failed';
+/**
+ * Why an `unavailable` build is: placement's reason, its placing host's failure, or `preempted`: a
+ * personal build whose worker preemption stopped to make room for a system-wide one, wanted still
+ * and waiting for room (self-serve templates §7.3).
+ */
+export type ReadinessReason =
+  Unplaced | 'not_installed' | 'start_failed' | 'install_failed' | 'preempted';
 
 /** The agent retries a failed install no sooner than this (§4.1). */
 export const INSTALL_RETRY_S = 300;
@@ -211,6 +223,17 @@ export interface Placement {
    * keeps trying; their readiness is `unavailable` until their worker attaches.
    */
   failed: Map<string, WorkerFailure>;
+  /**
+   * System-wide builds unplaced for memory or a slot that preemption can fit (self-serve templates
+   * §7.1-§7.2): their lease is kept, read `activating` and queued. Empty from place(); filled by
+   * planPreemption (preemption.ts).
+   */
+  waiting: Set<string>;
+  /**
+   * host id -> the idle personal workers to ask to give way (`drain-if-idle`), each with the
+   * system-wide build it makes room for (§7.2). Empty from place(); filled by planPreemption.
+   */
+  preempt: Map<string, Ask[]>;
 }
 
 /** A build kept in its host's idle grace. */
@@ -298,7 +321,12 @@ export const rejectedByAdmin = (b: TemplateBuild): boolean =>
 export const endedWithWorker = (b: TemplateBuild): boolean =>
   (b.status === 'retired' || rejectedByAdmin(b)) && b.worker !== '';
 
-/** The wanted builds, their leases' earliest start breaking ties: first leased, first placed. */
+/**
+ * The wanted builds in placement order (self-serve templates §7.1): two classes, system-wide
+ * builds before personal ones (isPersonal), and within a class their leases' earliest start, then
+ * the build id: first leased, first placed, within a class. A declared or imported build is never
+ * wanted (hostManaged).
+ */
 export function wantedBuilds(
   docs: TemplateDoc[],
   nowS: number,
@@ -312,14 +340,64 @@ export function wantedBuilds(
       out.push({ doc, build, since: Math.min(...live.map((l) => l.since ?? l.until)) });
     }
   }
-  return out.sort((a, b) => a.since - b.since || (a.build.buildId < b.build.buildId ? -1 : 1));
+  const cls = (d: TemplateDoc) => (isPersonal(d) ? 1 : 0);
+  return out.sort(
+    (a, b) =>
+      cls(a.doc) - cls(b.doc) || a.since - b.since || (a.build.buildId < b.build.buildId ? -1 : 1),
+  );
+}
+
+/** What each host runs, as place() reads it (runningOnHosts). */
+export interface RunningOnHosts {
+  /** buildId -> its worker, of the registered builds and the ended ones whose worker may run. */
+  workerOf: Map<string, string>;
+  /** worker -> its build: a registered build's, else an ended one's own. */
+  buildOfWorker: Map<string, string>;
+  /** host id -> the builds it runs. */
+  runningBuilds: Map<string, Set<string>>;
+  /** host id -> the workers it runs. */
+  runningWorkers: Map<string, Set<string>>;
+}
+
+/**
+ * What each host runs, by build and by worker: its held builds marked running, and its memory's
+ * runningWorkers, the union of both (one may be newer than the other between inventories).
+ */
+export function runningOnHosts(docs: TemplateDoc[], hosts: HostView[]): RunningOnHosts {
+  const workerOf = new Map<string, string>();
+  // A retired build's worker still draining a live sandbox keeps running too (§5.1), and so does
+  // one an admin rejected after the fact (§5.2), so it counts.
+  const buildOfWorker = new Map<string, string>();
+  for (const d of docs)
+    for (const b of d.builds)
+      if (b.status === 'registered' || endedWithWorker(b)) {
+        // A superseded build keeps its id, retired, beside the registered one that took it over
+        // (template-catalog.ts buildById): the registered one's worker is the id's.
+        if (b.status === 'registered' || !workerOf.has(b.buildId))
+          workerOf.set(b.buildId, b.worker);
+        // A worker a registered build shares is that build's; an ended one's own is its own.
+        if (b.worker && (b.status === 'registered' || !buildOfWorker.has(b.worker)))
+          buildOfWorker.set(b.worker, b.buildId);
+      }
+  const runningBuilds = new Map<string, Set<string>>();
+  const runningWorkers = new Map<string, Set<string>>();
+  for (const h of hosts) {
+    const rb = new Set(h.running ?? []);
+    const rw = new Set(h.memory?.running ?? []);
+    for (const w of rw) if (buildOfWorker.has(w)) rb.add(buildOfWorker.get(w)!);
+    for (const id of rb) if (workerOf.get(id)) rw.add(workerOf.get(id)!);
+    runningBuilds.set(h.id, rb);
+    runningWorkers.set(h.id, rw);
+  }
+  return { workerOf, buildOfWorker, runningBuilds, runningWorkers };
 }
 
 /**
  * Placement (§6.2, with its memory rule). Each host's count starts at the workers that stay
  * running on it whatever this pass decides: the wanted builds it runs, and the unleased ones it
  * runs whose worker has a live sandbox (`busy`: they drain, and are never stopped under one),
- * retired builds included. Then, in the wanted order (first leased, first placed), a build already
+ * retired builds included. Then, in the wanted order (wantedBuilds: system-wide builds before
+ * personal ones, and first leased, first placed within a class, §7.1), a build already
  * running on a holder stays there (the first by id, when more than one runs it), counted already
  * and paid for: no start at all (§6.5), and no displacement for it; any other goes to a holder
  * under its activeLimit, the one that fits without displacing a graced build first, then the
@@ -366,38 +444,12 @@ export function place(
   const unplaced = new Map<string, Unplaced>();
   const wanted = wantedBuilds(docs, nowS);
   const wantedIds = new Set(wanted.map((w) => w.build.buildId));
-  const workerOf = new Map<string, string>();
-  // A retired build's worker still draining a live sandbox keeps running too (§5.1), and so does
-  // one an admin rejected after the fact (§5.2), so it counts.
-  const buildOfWorker = new Map<string, string>();
-  for (const d of docs)
-    for (const b of d.builds)
-      if (b.status === 'registered' || endedWithWorker(b)) {
-        // A superseded build keeps its id, retired, beside the registered one that took it over
-        // (template-catalog.ts buildById): the registered one's worker is the id's.
-        if (b.status === 'registered' || !workerOf.has(b.buildId))
-          workerOf.set(b.buildId, b.worker);
-        // A worker a registered build shares is that build's; an ended one's own is its own.
-        if (b.worker && (b.status === 'registered' || !buildOfWorker.has(b.worker)))
-          buildOfWorker.set(b.worker, b.buildId);
-      }
+  const { workerOf, runningBuilds, runningWorkers } = runningOnHosts(docs, hosts);
   // Every build's cost by its worker, whatever its status: a draining or retired build's worker
   // that still runs holds its memfile as much as a wanted one's.
   const costByWorker = new Map<string, number>();
   for (const d of docs)
     for (const b of d.builds) if (b.worker) costByWorker.set(b.worker, costMib(b));
-  // What each host runs, by build and by worker: its held builds marked running, and its memory's
-  // runningWorkers, the union of both (one may be newer than the other between inventories).
-  const runningBuilds = new Map<string, Set<string>>();
-  const runningWorkers = new Map<string, Set<string>>();
-  for (const h of hosts) {
-    const rb = new Set(h.running ?? []);
-    const rw = new Set(h.memory?.running ?? []);
-    for (const w of rw) if (buildOfWorker.has(w)) rb.add(buildOfWorker.get(w)!);
-    for (const id of rb) if (workerOf.get(id)) rw.add(workerOf.get(id)!);
-    runningBuilds.set(h.id, rb);
-    runningWorkers.set(h.id, rw);
-  }
   const stays = (id: string) =>
     workerOf.has(id) && (wantedIds.has(id) || busy.has(workerOf.get(id)!));
   const used = new Map(
@@ -566,7 +618,17 @@ export function place(
     const reason = failureOfRefusal(r, view!.autoInstall === true);
     if (reason) failed.set(buildId, { reason, host: hostId, detail: r.reason, at: r.at });
   }
-  return { placed, unplaced, used, memory: memUse, graced, displaced, failed };
+  return {
+    placed,
+    unplaced,
+    used,
+    memory: memUse,
+    graced,
+    displaced,
+    failed,
+    waiting: new Set(),
+    preempt: new Map(),
+  };
 }
 
 /**
@@ -683,7 +745,8 @@ function charges(
  * a deployment where no host agent has reported: readiness is then the worker's presence alone, as
  * it always is for a build no host can hold (hostManaged). A wanted build is `unavailable` when it
  * is not placed, or when it is placed with a worker its host can't start (Placement.failed); an
- * attached worker is `active` whatever its host said.
+ * attached worker is `active` whatever its host said. A system-wide build unplaced but in
+ * `p.waiting` (preemption is making room for it, self-serve templates §7.1) is `activating`.
  */
 export function readinessOf(
   build: TemplateBuild,
@@ -696,6 +759,7 @@ export function readinessOf(
   const wanted = liveLeases(build, nowS).length > 0;
   if (!p || !hostManaged(build)) return isAttached ? 'active' : 'inactive';
   if (wanted) {
+    if (p.waiting.has(build.buildId)) return isAttached ? 'active' : 'activating';
     if (p.unplaced.has(build.buildId)) return isAttached ? 'active' : 'unavailable';
     if (!isAttached && p.failed.has(build.buildId)) return 'unavailable';
     return isAttached ? 'active' : 'activating';
@@ -705,15 +769,24 @@ export function readinessOf(
 
 /**
  * Why an `unavailable` build is: placement's reason, else its placing host's failure; null for
- * any other readiness.
+ * any other readiness. With the host registry's preemption marks (`inp`), a build unplaced for
+ * memory or a slot whose worker preemption stopped, and that has not attached since, is
+ * `preempted` (self-serve templates §7.3): only a personal worker is ever preempted.
  */
 export function readinessReasonOf(
   build: TemplateBuild,
   readiness: string | null,
   p: Placement | null,
+  inp?: PreemptInputs,
 ): ReadinessReason | null {
   if (readiness !== 'unavailable' || !p) return null;
-  return p.unplaced.get(build.buildId) ?? p.failed.get(build.buildId)?.reason ?? null;
+  const why = p.unplaced.get(build.buildId);
+  if ((why === 'memory' || why === 'no_slot') && inp && build.worker !== '') {
+    const stopped = inp.preemptedAt.get(build.worker);
+    if (stopped !== undefined && (inp.startedAt.get(build.worker) ?? -Infinity) <= stopped)
+      return 'preempted';
+  }
+  return why ?? p.failed.get(build.buildId)?.reason ?? null;
 }
 
 /** A build's place in its host's start line. */
@@ -733,9 +806,9 @@ export interface StartQueue {
 }
 
 /**
- * The builds placed and wanted whose worker is not attached to the relay, in the
- * wanted order (first leased first, the order the agent starts them in), with their host. This is
- * the wanted answer's `starting`: the agent counts those whose unit it runs as starting. Attachment
+ * The builds placed and wanted whose worker is not attached to the relay, in the wanted order
+ * (system-wide first, then first leased first: the order the agent starts them in), with their
+ * host. This is the wanted answer's `starting`: the agent counts those whose unit it runs as starting. Attachment
  * is the relay's presence, as readiness reads it.
  */
 export function unattachedPlaced(

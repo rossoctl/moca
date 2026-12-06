@@ -1798,8 +1798,9 @@ host's wanted state (`GET /v1/hosts/<id>/wanted`) lists the leased builds placed
 starts each `run` worker whose `sbx-worker@<id>` unit is installed and not active, and reports each start,
 refusal and stop (`attached`, `refused`, `detached`) as provenance. `active` is the relay's
 attached record, never these reports; a refusal's `code` can say why a build placed on the host is
-`unavailable` (below). A worker with a live sandbox is never stopped: it drains
-first. A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
+`unavailable` (below). A worker with a live sandbox is never in `stop`: it drains
+first. (Preemption may stop one, only while it runs no command and holds no lease-mode VM, and its
+sandboxes keep their workspaces: [Priority and preemption](#priority-and-preemption).) A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
 once; the one without it skips, saying so. A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
 a stopped or removed agent takes no new placement and no slot. Size the limits:
@@ -1822,14 +1823,16 @@ a stopped or removed agent takes no new placement and no slot. Size the limits:
 A refused activation keeps no lease: `409 template_unavailable` (no registered build, no host
 that reports holds it, or `reason: memfile_mismatch`) or `409 no_active_slot` with `Retry-After`
 (every host holding it is at its limit with leased builds, or `reason: memory`; nothing leased is
-evicted). The activation check and lease write run one at a time, under a lock in the control
+evicted, except an idle personal worker giving way to a system-wide build: see
+[Priority and preemption](#priority-and-preemption) below). The activation check and lease write run one at a time, under a lock in the control
 plane's process: keep one control-plane process per template store (the Deployment's one replica,
 the store's ReadWriteOnce volume).
 
 **Memory-aware placement** ([template lifecycle spec](../../specs/2026-11-03-template-lifecycle-and-provenance-design.md)
 §6.2): each inventory also reports the host's memory, and the control plane starts a new worker on a
 host only if the host has the memory for it, whatever `SBX_ACTIVE_LIMIT` says. `SBX_ACTIVE_LIMIT`
-stays the upper bound. Nothing running is stopped: the rule only holds back new starts.
+stays the upper bound. The rule itself only holds back new starts; the one stop it can lead to is
+an idle personal worker's, for a system-wide build ([Priority and preemption](#priority-and-preemption)).
 
 - **What the agent reports** (the inventory's `memory` object): `memTotalMib` and `memAvailableMib`
   from `/proc/meminfo`; `memPressureFull10`, the memory PSI line's **`full avg10`** from
@@ -2102,6 +2105,82 @@ and `systemctl daemon-reload`; drop the host from `SBX_TEMPLATE_HOSTS` and re-ru
 revoke its token. The workers it installed stay installed: `install-host.sh --uninstall <worker>`
 each one (their ids are the `agent-installed` lines of `/etc/sbx/manifest`).
 
+### Priority and preemption
+
+When a host is short of memory headroom or of `SBX_ACTIVE_LIMIT` slots, system-wide templates come
+first, and idle personal workers give way to them
+([self-serve templates design](../../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
+§7, openapi 1.48.0). What a member sees is in
+[Templates](../../sandbox/concepts/templates.md#when-memory-is-short).
+
+- **The order.** The control plane places system-wide builds (promoted, and built-in) first, then
+  personal ones, each in lease order. `run` in the wanted answer follows that order. A personal
+  build placed but not started yet can lose its place to a system-wide build leased later; a
+  personal lease never displaces anything.
+- **The `preempt` list.** A system-wide build that fits none of its holders, but would fit once
+  some personal workers there stop, keeps its lease and reads `activating` with `queued: true`.
+  The wanted answer of the chosen holder then lists those workers in `preempt`
+  (`[{template, buildId, worker, for}]`, `for` the system-wide build): the fewest that make room,
+  the most recently started first. A personal worker whose leases have ended, but whose live
+  sandboxes keep it running, is picked like a leased one: its sandboxes' next command waits for it
+  (below). Never picked: a system-wide or declared worker, one a pinned
+  session's recent turn holds, any worker on a stale or braked host, and the two back-offs below.
+  A build that would fit nowhere even with every candidate stopped is refused `409 no_active_slot`
+  as before.
+- **Only an agent that says so is asked.** The agent's inventory reports `limits.preempt: true`.
+  A host whose agent is older (no such field) is never sent a `preempt` entry, so nothing is
+  stopped there, and a system-wide build only such a host could make room for is refused
+  `409 no_active_slot` with `Retry-After`, as before 1.48.0. Upgrade the agents to have
+  preemption.
+- **`drain-if-idle`.** After the run's stops and before its starts, the agent asks each listed
+  worker whose unit is active, over its control socket (root only, local):
+
+  ```bash
+  curl -fsS --max-time 5 --unix-socket /run/sbx/workers/<worker>/control.sock \
+    -X POST http://localhost/drain-if-idle
+  ```
+
+  The worker answers `{"drained":true}` only when it runs no command and holds no lease-mode VM
+  (standby VMs don't count); it then refuses every new Exec with `worker_stopping: …`, which the
+  relay passes on as a retryable `UNAVAILABLE`, and the client mints again and waits. On
+  `drained: true` the agent stops the unit and reports `detached` with reason `preempted`. On
+  anything else (`{"drained":false,"inFlight":…,"leaseVMs":…}`, no socket, an error, a timeout) it
+  reports `preempt_refused` (code `busy`) and stops nothing. A drained worker whose
+  `systemctl stop` fails is `preempt_refused` too: its drain undoes itself after 30 s, so nothing is
+  half-stopped. A worker stopped for preemption is not started again in the same run. Don't run the
+  `curl` line by hand on a worker in use: an idle worker drains, and refuses Execs for 30 s.
+
+- **The back-offs** (in the control plane's memory; a restart forgets them). A worker that answered
+  busy is not asked again for 60 s. An ask unanswered 60 s after it was first listed stops counting,
+  and its worker is backed off the same 60 s. A worker preemption stopped less than 600 s ago that
+  has started again since is not picked (no flapping). An ask the plan no longer lists (the
+  system-wide lease ended, or it was placed elsewhere) ends; a worker not yet stopped keeps running.
+  While every candidate is backed off, a kept system-wide lease reads `unavailable` (reason
+  `memory` or `no_slot`) instead of `activating` with `queued: true`, for up to 60 s.
+- **What follows a stop.** The control plane writes a `deactivate` record by `host:<id>` with
+  `event: preempted` and `for`; `preempt_refused` writes no record. The personal build keeps its
+  leases and its owner's charge, reads `unavailable` with `readinessReason: preempted`, and is
+  placed again (after the system-wide builds) as soon as a holder has room. Its sandboxes keep
+  their workspaces: the next token mint answers `409 template_not_active` with `Retry-After` and
+  restarts the worker, and `mocactl` waits (up to 10 minutes) and runs the command then. While a
+  worker is asked to make room, the mint treats it as not attached and answers the same wait.
+  `mocactl sbx rm` without `--force` waits the same way (and so starts the worker again) for its
+  check for unpulled changes. A mint that runs no command (`activity: false`: `sbx get`,
+  `sbx env`) never waits and starts nothing.
+- **The agent's journal** (`journalctl -u sbx-host-agent-wanted -u sbx-host-agent`):
+  `{"agent":"preempted","worker":"<id>"}` for each stop,
+  `{"agent":"preempt_refused","worker":"<id>","why":"busy"}` for a busy one, the error line
+  `stop sbx-worker@<id>.service failed after it drained: not preempted (its drain undoes itself)`
+  for a failed stop, and `"preempted":<n>` in the summary line (also counted in `stopped`).
+- **Making memory short on purpose, for a test.** On a test host, set `SBX_MEM_FLOOR_MIB` in
+  `/etc/sbx/host-agent.env` (read at the agent's next run) so that one running personal template
+  fills the host: `mocactl sbx hosts` then shows a `headroomMib` below a system-wide build's cost
+  (its guest RAM plus 128 MiB), and at or above it with that worker stopped. For example, a floor of
+  `memTotalMib − cost(system-wide) − cost(personal) ÷ 2`. Activate a personal template, wait for it
+  to be active and idle, then activate a promoted one: the agent's journal shows `preempted`, the
+  personal build reads `unavailable (preempted)`, and the promoted one becomes `active`.
+  `SBX_ACTIVE_LIMIT=1` makes slots short the same way. Put the setting back afterwards.
+
 ### Template auto-install: the agent installs the workers
 
 With `SBX_TEMPLATE_AUTO_INSTALL=1`, a registered store build's worker is installed by the host that
@@ -2250,12 +2329,29 @@ Install it as an operator, or have its owner make a new build.
 
 **A changed `worker-defaults.env`.** Each `agent-installed` line records the sha256 of the
 `worker-defaults.env` it was installed with. When the bundle's copy differs (after a `setup.sh`
-change copied to the host), each run logs one line naming those workers:
-`{"agent":"note","why":"worker-defaults.env changed since these workers were installed; …","workers":[…]}`.
-The agent does not reinstall them yet: a running worker keeps its old settings. Reinstalling
-an idle one comes in a later release. Until then, to move one onto the new defaults, once its
-sandboxes have ended: `sudo install-host.sh --uninstall <worker> --keep-shared`. The agent installs
-it again, with the new defaults and a new token, at its first run with the build wanted.
+change copied to the host), the agent, with `SBX_AGENT_INSTALL=1`, installs each such worker again
+(`install-host.sh --agent … --force`), with the new defaults. A reinstall restarts the worker, so it
+is counted as a start: it takes a start slot (`SBX_START_CONCURRENCY`), is reported `attached`, and
+is logged `{"agent":"reinstalled","worker":"<id>","why":"worker-defaults.env changed"}`.
+
+- **A stopped worker** is reinstalled only when its build is wanted (in `run`, not graced, its
+  memory file matching): the reinstall is its start. One not wanted is left alone until it is. One
+  that can't be reinstalled (no template record of the build wanted, no token file) is started as
+  it is, with the old defaults, and an error line says why.
+- **A running worker** is reinstalled only once it is idle: with a start slot free, the agent asks
+  it to drain (`drain-if-idle`, as for [preemption](#priority-and-preemption)); drained, it is
+  stopped and reinstalled in the same run. Busy, or with no slot free, it keeps running with the
+  old defaults, logged `{"agent":"waiting","worker":"<id>","why":"worker-defaults.env changed: reinstalled once idle"}`
+  (or `… when a start slot is free`), and is tried again at the next run. Unlike preemption, the
+  reinstall does not spare a worker a pinned Moca Pi session holds: idle between its turns, it is
+  drained and restarted, and a session turn that lands in that moment fails once (once per
+  `worker-defaults.env` change).
+- **A failed reinstall** leaves no worker (`install-host.sh` rolls an agent install back): a stop
+  it made is reported `detached`, and it is `install_failed` with the reason
+  `reinstall for changed worker-defaults.env: <why>` and the usual 300 s back-off. The worker is
+  then installed again, after the back-off, as any missing one is.
+- **With `SBX_AGENT_INSTALL=0`** nothing is reinstalled: agent-installed workers keep their old
+  defaults.
 
 **Turning auto-install off.** A `setup.sh` run with `SBX_TEMPLATE_AUTO_INSTALL` unset or `0` prunes
 `SH_WORKER_TOKENS` from `sbx-settings`, so the control plane issues no more worker tokens and the

@@ -19,6 +19,7 @@ import { sanitizeRemote } from '../core/sanitize.js';
 import { failed, SBX_EXIT, type SbxCtx } from './commands.js';
 import {
   jwtMode,
+  mintWaitOf,
   openExec,
   sandboxFailureText,
   type ExecFactory,
@@ -206,7 +207,10 @@ export async function cmdProc(
 ): Promise<number> {
   let x: OpenedExec;
   try {
-    x = await openExec(c, id, factory, c.signal ? { signal: c.signal } : {});
+    x = await openExec(c, id, factory, {
+      ...mintWaitOf(c),
+      ...(c.signal ? { signal: c.signal } : {}),
+    });
   } catch (err) {
     return procFailed(c, id, a.sub, err, false);
   }

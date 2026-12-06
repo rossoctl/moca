@@ -20,6 +20,61 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.48.0
+
+Priority and preemption: system-wide templates are placed first, and idle personal workers give
+way (template auto-install, [#1139](https://github.com/rossoctl/moca/issues/1139), self-serve
+templates design §7). Additive:
+
+- Placement orders the wanted builds in two classes, system-wide (owned and `systemWide`, and
+  built-in) then personal, each in lease order. A personal build placed but not yet started may
+  lose its place to a system-wide one leased later; `GET /v1/hosts/{host}/wanted`'s `run` follows
+  the new order. A personal lease never displaces anything, first use included.
+- `POST /v1/templates/{id}/activate`: a system-wide lease that fits no holder (memory or the
+  active limit), or that would displace only personal builds, is kept when stopping idle personal
+  workers on one of its holders would let it fit. Its `200` gains optional `readiness: activating`
+  and `queued: true` (`host` is null). It is refused `409 no_active_slot` only when it would fit
+  nowhere even with every such worker stopped, or when only a host whose agent does not report
+  `limits.preempt` could make room.
+- `POST /v1/hosts/{host}/inventory` takes an optional `limits.preempt` (boolean): the agent handles
+  `preempt`. Absent or false (an older agent): no worker on the host is ever asked, and nothing is
+  stopped there.
+- `GET /v1/hosts/{host}/wanted` gains `preempt`, an array of `{template, buildId, worker, for}`:
+  the idle personal workers this host is asked to stop to make room for the system-wide build
+  `for`. Who is picked: the fewest, the most recently started first; never a system-wide or
+  declared worker, one a pinned session holds, one on a stale or braked host, one preemption
+  stopped less than 600 s ago that started again since, or one that answered busy less than 60 s
+  ago. While asked, the personal build stays in `run` and the system-wide one is not in it yet;
+  after `detached` (`reason: preempted`) the personal build leaves `run` (keeping its leases) and
+  the system-wide one enters it; after `preempt_refused` nothing moves. An ask ages from its first
+  listing: unanswered for 60 s, it stops counting and its worker is not asked again for 60 s. An ask
+  the plan no longer lists ends; a worker not yet stopped keeps running.
+- `POST /v1/hosts/{host}/workers/report` takes a new event, `preempt_refused` (code `busy`; no
+  record, `recorded: null`; the worker is not asked again for 60 s), and `detached` with
+  `reason: preempted`, which writes a `deactivate` record by `host:<host>` with `event: preempted`
+  and `for`.
+- `ReadinessReason` gains `preempted`: a personal build, still leased, whose idle worker was
+  stopped for a system-wide build, until its worker attaches again. Its owner's charge stays while
+  its leases stand.
+- `TemplateBuild.queued` is also true, with no `queuePosition`, for a system-wide build waiting for
+  room; such a build reads `activating`, not `unavailable`.
+- `POST /v1/sandboxes/{id}/token`: on a sandbox whose host-managed build's worker is not attached
+  (or is asked to make room), and which is not refused `template_unavailable`, the mint takes a
+  first-use lease for the caller (`reason: first_use`, the same refusals and charge) and answers
+  `409 template_not_active` with `readiness` and `Retry-After`; a caller already holding a live
+  lease is only answered the wait. A personal build that can't be placed answers
+  `409 no_active_slot` with `Retry-After`; a lease over the quota `429 quota_exceeded`. `not_held`
+  right after a build is a wait. The workspace is kept. A mint with `{ "activity": false }` never
+  waits and takes no lease: it mints as before.
+- The relay (`sandbox/v1`) answers a draining worker's refusal of a new Exec (`worker_stopping:`)
+  with the retryable gRPC status `UNAVAILABLE`, not `INTERNAL`: the command never started.
+  `mocactl` sends such an Exec once more after a fresh mint, and waits out the mint's 409s for up
+  to 10 minutes (60 s for an MCP tool call), saying why; Ctrl-C ends the wait.
+
+A control plane older than 1.48.0 sends no `preempt` (and ignores `limits.preempt`), so a current
+agent stops nothing for it and never sends `preempt_refused`; an agent older than it reports no
+`limits.preempt`, so its host is never asked.
+
 ## 1.47.0
 
 The host agent's own installs (template auto-install,

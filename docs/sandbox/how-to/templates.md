@@ -146,6 +146,34 @@ A build stays charged while its worker runs, so after the release it frees its m
 worker stops: with `--stop-now` at the host's next poll (once no live sandbox runs on it), else
 after the host's idle grace. Only the template's owner or an admin may use `--all` (`403 forbidden` otherwise).
 
+## If your template was stopped to make room
+
+When a host is short of memory or of worker slots, an idle worker of a personal template may be
+stopped to make room for a system-wide one
+([When memory is short](../concepts/templates.md#when-memory-is-short)). It is stopped only while
+it runs no command and holds no lease-mode VM, and your sandboxes on it keep their workspaces.
+
+- **`mocactl sbx templates ls`** shows the build `unavailable (preempted)`, and
+  `templates activate --wait` says
+  `unavailable: stopped to make room for a system-wide template; it starts again when there is room`
+  while it waits (`readinessReason: preempted` in the API). Your leases stay. The worker starts again, on any
+  host that holds the build, as soon as there is room.
+- **Your next command waits.** `mocactl sbx run`, `exec` and `up` wait for the worker to start
+  again, for up to 10 minutes, and say why on stderr:
+
+  ```text
+  sbx: template 'my-python' is unavailable: retry after the wait; waiting 30 s for the template's worker
+  ```
+
+  The command then runs once, and sees your workspace as you left it. Ctrl-C ends the wait. An
+  agent's tool call through `mocactl sbx mcp` waits at most a minute, then reports the refusal.
+  `mocactl sbx get` and `mocactl sbx env` run no command: they never wait, and never start the
+  worker.
+
+- **To avoid it**, ask an admin to make a template many people use system-wide
+  ([below](#ask-an-admin-to-make-your-template-system-wide)): system-wide templates are placed
+  first, and never stopped to make room.
+
 ## Ask an admin to make your template system-wide
 
 A template everyone uses need not be charged to you. An admin can promote it to system-wide: its

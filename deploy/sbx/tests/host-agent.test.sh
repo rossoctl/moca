@@ -41,6 +41,17 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   [[ "${args[$i]}" == -o ]] && outf="${args[$((i + 1))]}"
   [[ "${args[$i]}" == -w ]] && wfmt=1
 done
+# A worker's control socket (step 2's drain-if-idle): no bearer, no --proto. The worker's answer is
+# $MOCK_STATE/drain-<worker>; with no such file, no socket (curl exit 7). Each call's worker goes to
+# drain-calls.
+if [[ " $* " == *" --unix-socket "* ]]; then
+  for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[$i]}" != --unix-socket ]] || sock="${args[$((i + 1))]}"; done
+  w="${sock#/run/sbx/workers/}"; w="${w%/control.sock}"
+  printf '%s\n' "$w" >>"$MOCK_STATE/drain-calls"
+  [[ " $* " != *" --proto "* && -z "$hdr" ]] || { echo 'curl: the control socket was called with --proto or a header' >&2; exit 2; }
+  [[ -f "$MOCK_STATE/drain-$w" ]] || { echo "curl: (7) Couldn't connect to server" >&2; exit 7; }
+  cat "$MOCK_STATE/drain-$w"; exit 0
+fi
 [[ -n "$hdr" && "$(cat "$hdr")" == "Authorization: Bearer $(cat "$MOCK_TOKEN_FILE")" ]] || { echo 'curl: (22) 401' >&2; exit 22; }
 path="${url#https://cp.example.invalid}"
 [[ -z "$data" ]] || cp "$data" "$MOCK_STATE/$(printf '%s' "$method$path" | tr '/' '_')"
@@ -116,7 +127,7 @@ case "$1" in
 is-active) [[ -f "$MOCK_STATE/active-${!#}" ]] ;;
 is-enabled) [[ -f "$MOCK_STATE/enabled-${!#}" ]] ;;
 start) [[ ! -f "$MOCK_STATE/fail-start-$2" ]] || exit 1; touch "$MOCK_STATE/active-$2" ;;
-stop) rm -f "$MOCK_STATE/active-$2" ;;
+stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
 esac
 MOCK
 # flock: util-linux on the hosts, absent on a developer's Mac. `flock -n FD` fails while
@@ -129,7 +140,8 @@ MOCK
 # manifest lines, as the real one does. --agent (step 3's interface) reads the worker from the record
 # of --snapshot, keeps a copy of the token file and its mode as it found them, writes the
 # `agent-installing` line (with $MOCK_STATE/install-refuse it refuses first, as a validation refusal,
-# leaving everything as it found it), then, with $MOCK_STATE/install-fail, prints that file's text as its reason
+# leaving everything as it found it), then, with $MOCK_STATE/install-fail (or install-fail-<id>, that
+# worker's only), prints that file's text as its reason
 # and the fixed rollback line and removes what it wrote (exit 1); otherwise writes the env file and the
 # `agent-installed <id> <sha256 of worker-defaults.env>` line and starts the unit (--no-wait).
 cat >"$TMP/bin/install-host" <<'MOCK'
@@ -161,9 +173,10 @@ cp "$tf" "$MOCK_STATE/installed-token-$id"
 { stat -c %a "$tf" 2>/dev/null || stat -f %Lp "$tf"; } >"$MOCK_STATE/installed-token-mode-$id"
 drop_lines "$id"
 printf 'agent-installing %s\n' "$id" >>"$m"
-if [[ -f "$MOCK_STATE/install-fail" ]]; then
+ff="$MOCK_STATE/install-fail"; [[ -f "$ff" ]] || ff="$MOCK_STATE/install-fail-$id"
+if [[ -f "$ff" ]]; then
   echo '==> installing the worker'
-  echo "deploy/sbx/install-host.sh: $(<"$MOCK_STATE/install-fail")" >&2
+  echo "deploy/sbx/install-host.sh: $(<"$ff")" >&2
   rm -f "$SBX_ENV_DIR/workers/$id.env" "$tf"; drop_lines "$id"
   echo "deploy/sbx/install-host.sh: the install of $id failed; everything it wrote for $id is removed (shared units kept)" >&2
   exit 1
@@ -748,7 +761,7 @@ printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 case "$1" in
 is-active) [[ -f "$MOCK_STATE/active-${!#}" ]] ;;
 start) [[ " $* " != *" --wait "* && " $* " != *" --block "* ]] || sleep 40; touch "$MOCK_STATE/active-${!#}" ;;
-stop) rm -f "$MOCK_STATE/active-$2" ;;
+stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
 esac
 MOCK
 chmod +x "$TMP/bin/systemctl"
@@ -893,7 +906,7 @@ entry c4 "$EV" >>"$TMP/state/journal"
 touch "$TMP/state/egress-fail"
 egress_run || fail 'the failing egress run failed'
 [[ "$(<"$TMP/srv/egress.cursor")" == c3 ]] || fail 'the cursor moved on a failed post'
-grep -q '"errors":1,"installed":0,"egress":"on"' "$TMP/out" || fail 'the failed post is not counted as an error'
+grep -q '"errors":1,"installed":0,"preempted":0,"egress":"on"' "$TMP/out" || fail 'the failed post is not counted as an error'
 grep -q 'egress post failed: the cursor stays' "$TMP/out" || fail 'the failed post is not said'
 cp "$TMP/srv/egress.pending.json" "$TMP/pending.before"
 entry c5 "$EV2" >>"$TMP/state/journal"
@@ -1260,7 +1273,7 @@ ai_setup() { # ai_setup EGRESS: no worker installed, nothing failed, the wanted 
 }
 # ai: one --wanted-only run with SBX_AGENT_INSTALL=1; token-requests and worker-reports are this run's.
 ai() { rm -f "$TMP/state/token-requests" "$TMP/state/worker-reports"; : >"$TMP/state/worker-reports"; SBX_AGENT_INSTALL=1 wo; }
-reports() { jq -rs --arg h "$HA" 'map(select(.buildId == $h) | .event) | join(" ")' "$TMP/state/worker-reports"; }
+reports() { jq -rs --arg h "${1:-$HA}" 'map(select(.buildId == $h) | .event) | join(" ")' "$TMP/state/worker-reports"; }
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 TF="$TMP/workers/$WA.token"
 INSTALL_ARGV="install-host --agent $TMP/host-agent --token-file $TF --snapshot tpl-a-0123456789ab --no-wait"
@@ -1471,19 +1484,6 @@ MOCK_NOW=900 ai || fail 'the unheld renewal run failed'
 [[ ! -e "$TMP/state/token-requests" ]] || fail 'renewed the token of a build the host no longer holds'
 pass "does not renew an operator's worker, or one whose build the host no longer holds"
 
-# The host bundle's worker-defaults.env changed since an agent install (its sha256 is in the
-# agent-installed line): one line per run names the stale workers (their reinstall is step 8's).
-renew_setup
-printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
-MOCK_NOW=100 ai || fail 'the stale-defaults run failed'
-[[ "$(grep -c '"agent":"note","why":"worker-defaults.env changed since these workers were installed' "$TMP/out")" == 1 ]] ||
-  fail 'the stale workers are not said once'
-grep -q "\"workers\":\\[\"$WA\"\\]" "$TMP/out" || fail 'the note does not name the stale worker'
-printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
-MOCK_NOW=100 ai || fail 'the fresh-defaults run failed'
-grep -q 'worker-defaults.env changed' "$TMP/out" && fail 'a worker installed with the current defaults is said stale'
-pass 'names the agent-installed workers whose worker-defaults.env changed, once per run'
-
 # 42. The units name the host bundle directory (where setup.sh's worker-defaults.env and relay-ca.crt
 #     go) and install-host.sh, which the agent installs and removes workers with.
 for u in sbx-host-agent.service sbx-host-agent-wanted.service; do
@@ -1634,5 +1634,228 @@ pass 'the removal drops a leftover token file'
   jq -e '. == {buildId: "sha256:3", event: "attached"}' "$WORK/sent.json" >/dev/null || fail "a report with no reason gained one: $(cat "$WORK/sent.json")"
 ) || exit 1
 pass "a worker report's reason is redacted (registry, URL, IP) for every event; none is added when there is none"
+
+# 50-54. Preemption (self-serve templates §7.3): for each wanted answer's `preempt` entry whose unit is
+#     active, the agent asks the worker to drain over its control socket (step 2's exact curl line) and
+#     stops it only once it drained, reported `detached` (reason preempted); anything else is
+#     `preempt_refused`, code busy, nothing stopped. The inventory says it handles `preempt`.
+HB="sha256:$(printf 'b%.0s' {1..64})" WB=sbx_tpl_b_0123456789ab SYS_FOR="sha256:$(printf 'c%.0s' {1..64})"
+DRAIN_LINE="curl -fsS --max-time 5 --unix-socket /run/sbx/workers/$WA/control.sock -X POST http://localhost/drain-if-idle"
+pe_setup() { # pe_setup: WA installed and running, in run and in preempt (for SYS_FOR)
+  ai_setup false
+  ai || fail 'the install before preemption failed'
+  rm -f "$TMP/state/drain-"* "$TMP/state/fail-stop-"*
+  jq -n --arg h "$HA" --arg w "$WA" --arg f "$SYS_FOR" \
+    '{run: [{template: "tpl-a", buildId: $h, worker: $w}], stop: [], starting: [], preempt: [{template: "tpl-a", buildId: $h, worker: $w, for: $f}]}' \
+    >"$TMP/state/wanted-answer"
+}
+reports_full() { jq -cs --arg h "${1:-$HA}" 'map(select(.buildId == $h))' "$TMP/state/worker-reports"; }
+no_preempt() { jq 'del(.preempt)' "$TMP/state/wanted-answer" >"$TMP/wa.tmp" && mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"; }
+
+# 50. stops a preempt worker the worker reports drained, and reports detached preempted
+pe_setup
+printf '{"drained":true}' >"$TMP/state/drain-$WA"
+ai || fail 'the preemption run failed'
+jq -e '.limits.preempt == true' "$INV" >/dev/null || fail "the inventory does not say preempt true: $(jq -c .limits "$INV")"
+grep -qxF -- "$DRAIN_LINE" "$MOCK_LOG" || fail "drain-if-idle was not called as step 2 says: $(grep -- '--unix-socket' "$MOCK_LOG")"
+grep -q "systemctl stop sbx-worker@$WA.service" "$MOCK_LOG" || fail 'the drained worker was not stopped'
+[[ ! -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'the drained worker still runs'
+[[ "$(reports_full)" == "[{\"buildId\":\"$HA\",\"event\":\"detached\",\"reason\":\"preempted\"}]" ]] || fail "the reports: $(reports_full)"
+grep -q "\"agent\":\"preempted\",\"worker\":\"$WA\"" "$TMP/out" || fail 'the preemption is not said'
+grep -q '"stopped":1,.*"errors":0,"installed":0,"preempted":1' "$TMP/out" || fail 'the preemption is not counted'
+# An older control plane's answer (no preempt): nothing asked.
+pe_setup
+no_preempt
+rm -f "$TMP/state/drain-calls"
+ai || fail 'the no-preempt run failed'
+[[ ! -e "$TMP/state/drain-calls" ]] || fail 'a wanted answer with no preempt asked a worker to drain'
+grep -q '"preempted":0' "$TMP/out" || fail 'no preemption is not counted 0'
+pass 'stops a preempt worker the worker reports drained, and reports detached preempted'
+
+# 51. leaves one that isn't drained, and one with no control socket, reporting preempt_refused busy (§10)
+pe_setup
+touch "$TMP/state/active-sbx-worker@$WB.service"
+printf '{"drained":false,"inFlight":1,"leaseVMs":0}' >"$TMP/state/drain-$WA" # WB: no drain file, no socket
+jq --arg h "$HB" --arg w "$WB" --arg f "$SYS_FOR" '.preempt += [{template: "tpl-b", buildId: $h, worker: $w, for: $f}]' \
+  "$TMP/state/wanted-answer" >"$TMP/wa.tmp" && mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
+rm -f "$TMP/state/drain-calls"
+ai || fail 'the busy preemption run failed'
+[[ "$(tr '\n' ' ' <"$TMP/state/drain-calls")" == "$WA $WB " ]] || fail "drain-if-idle calls: $(cat "$TMP/state/drain-calls")"
+grep -q 'systemctl stop' "$MOCK_LOG" && fail 'stopped a worker that did not drain'
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" && -f "$TMP/state/active-sbx-worker@$WB.service" ]] || fail 'a busy worker no longer runs'
+for hb in "$HA" "$HB"; do
+  [[ "$(reports_full "$hb")" == "[{\"buildId\":\"$hb\",\"event\":\"preempt_refused\",\"reason\":\"busy\",\"code\":\"busy\"}]" ]] ||
+    fail "the busy reports for $hb: $(reports_full "$hb")"
+done
+[[ "$(grep -c '"agent":"preempt_refused"' "$TMP/out")" == 2 ]] || fail 'the refusals are not said'
+grep -q '"errors":0,"installed":0,"preempted":0' "$TMP/out" || fail 'a busy worker is counted as preempted, or as an error'
+rm -f "$TMP/state/active-sbx-worker@$WB.service"
+pass "leaves one that isn't drained, and one with no control socket, reporting preempt_refused busy"
+
+# 52. a failed stop after a drain reports preempt_refused (Review Focus 1: its drain undoes itself)
+pe_setup
+printf '{"drained":true}' >"$TMP/state/drain-$WA"
+touch "$TMP/state/fail-stop-sbx-worker@$WA.service"
+ai || fail 'the failed-stop preemption run failed'
+grep -q "systemctl stop sbx-worker@$WA.service" "$MOCK_LOG" || fail 'the stop was not tried'
+[[ "$(reports_full)" == "[{\"buildId\":\"$HA\",\"event\":\"preempt_refused\",\"code\":\"busy\"}]" ]] || fail "the failed-stop reports: $(reports_full)"
+grep -q "\"agent\":\"error\",\"why\":\"stop sbx-worker@$WA.service failed after it drained" "$TMP/out" || fail 'the failed stop is not an error line'
+grep -q '"preempted":0' "$TMP/out" || fail 'a failed stop is counted as preempted'
+rm -f "$TMP/state/fail-stop-"*
+pass 'a failed stop after a drain reports preempt_refused'
+
+# 53. does not start, in the same run, a worker it stopped for preemption (decision 7: the answer it
+#     applies still lists it in run); the next answer that runs it and asks nothing starts it.
+pe_setup
+printf '{"drained":true}' >"$TMP/state/drain-$WA"
+ai || fail 'the preempt-then-start run failed'
+grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" && fail 'started, in the same run, the worker it stopped for preemption'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'reinstalled the worker it stopped for preemption'
+[[ ! -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'the preempted worker runs'
+no_preempt
+ai || fail 'the run after the preemption failed'
+grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" || fail 'the next run did not start the worker'
+pass 'does not start, in the same run, a worker it stopped for preemption'
+
+# 54. reinstalls an idle agent-installed worker whose worker-defaults.env changed; leaves a busy one
+#     (decision 8: the manifest's agent-installed sha256 is not the bundle's now). Running: asked to
+#     drain; drained, stopped, reinstalled with --force (which starts it), counted as a start; busy,
+#     left.
+sha_of_defaults() { { sha256sum 2>/dev/null || shasum -a 256; } <"$TMP/host-agent/worker-defaults.env" | cut -d' ' -f1; }
+renew_setup
+rm -f "$TMP/state/drain-"*
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+printf '{"drained":false,"inFlight":0,"leaseVMs":1}' >"$TMP/state/drain-$WA"
+MOCK_NOW=100 ai || fail 'the busy stale-defaults run failed'
+grep -qxF -- "$DRAIN_LINE" "$MOCK_LOG" || fail 'a stale running worker was not asked to drain'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'reinstalled a busy worker'
+grep -q 'systemctl stop' "$MOCK_LOG" && fail 'stopped a busy worker'
+grep -q "\"agent\":\"waiting\",\"worker\":\"$WA\",\"why\":\"worker-defaults.env changed: reinstalled once idle\"" "$TMP/out" || fail 'the busy stale worker is not said'
+[[ -z "$(reports)" ]] || fail "a busy stale worker reported: $(reports)"
+# Idle now: drained, stopped, reinstalled with --force, started (the install restarts it), the manifest's sha the bundle's.
+printf '{"drained":true}' >"$TMP/state/drain-$WA"
+MOCK_NOW=100 ai || fail 'the idle stale-defaults run failed'
+[[ "$(grep -E '^(systemctl (stop|start) sbx-worker|install-host )' "$MOCK_LOG")" == "systemctl stop sbx-worker@$WA.service"$'\n'"$INSTALL_ARGV --no-egress --force" ]] ||
+  fail "the reinstall's steps: $(grep -E '^(systemctl (stop|start) sbx-worker|install-host )' "$MOCK_LOG")"
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'the reinstalled worker does not run'
+grep -qx "agent-installed $WA $(sha_of_defaults)" "$TMP/manifest" || fail "the manifest's sha is not the bundle's: $(cat "$TMP/manifest")"
+[[ "$(reports)" == attached ]] || fail "the reinstall's reports: $(reports)"
+grep -q "\"agent\":\"reinstalled\",\"worker\":\"$WA\"" "$TMP/out" || fail 'the reinstall is not said'
+grep -q '"started":1,' "$TMP/out" || fail 'the reinstall is not counted as a start'
+MOCK_NOW=100 ai || fail 'the run after the reinstall failed'
+grep -q -e '^install-host ' -e 'unix-socket' "$MOCK_LOG" && fail 'reinstalled (or asked) again with the current defaults'
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+pass 'reinstalls an idle agent-installed worker whose worker-defaults.env changed; leaves a busy one'
+
+# 55. a failed reinstall never leaves a worker half-removed and silent: install-host.sh rolls it back to
+#     nothing, so it is install_failed (the redacted reason, the 300 s back-off), `detached` for the stop
+#     it made, and its start slot is given back (with SBX_START_CONCURRENCY=1, the next stale worker
+#     still gets it). Within the back-off the worker is neither reinstalled nor installed.
+HC="sha256:$(printf 'd%.0s' {1..64})" WC=sbx_tpl_c_0123456789ab
+renew_setup
+snapfiles "$TMP/srv/snapshots/tpl-c-0123456789ab" 4096
+jq -n --arg h "$HC" --arg w "$WC" '{schema: "moca-sbx-template/1", id: "tpl-c", worker: $w, snapshot: "tpl-c-0123456789ab", manifest_hash: $h, egress: false}' \
+  >"$TMP/srv/templates/tpl-c-0123456789ab.json"
+jq -n --arg a "$HA" --arg wa "$WA" --arg c "$HC" --arg wc "$WC" \
+  '{run: [{template: "tpl-a", buildId: $a, worker: $wa}, {template: "tpl-c", buildId: $c, worker: $wc}], stop: [], starting: []}' >"$TMP/state/wanted-answer"
+MOCK_NOW=100 ai || fail 'the install of the second worker failed'
+[[ -f "$TMP/state/active-sbx-worker@$WC.service" ]] || fail 'the second worker was not installed'
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+printf '{"drained":true}' >"$TMP/state/drain-$WA"; printf '{"drained":true}' >"$TMP/state/drain-$WC"
+printf 'the relay at 10.0.0.9 refused the token' >"$TMP/state/install-fail-$WA"
+SBX_START_CONCURRENCY=1 MOCK_NOW=200 ai || fail 'the failed-reinstall run failed'
+[[ "$(reports)" == 'detached install_failed' ]] || fail "the failed reinstall's reports: $(reports)"
+jq -se --arg h "$HA" 'map(select(.buildId == $h and .event == "install_failed")) | length == 1 and (.[0].reason | test("^reinstall for changed worker-defaults.env: .*install-host.sh: the relay at <ip> refused the token$"))' \
+  "$TMP/state/worker-reports" >/dev/null || fail "the install_failed reason: $(reports_full)"
+[[ "$(cut -f1 "$TMP/srv/install-failed/$WA" 2>/dev/null)" == 200 ]] || fail 'no install back-off for the failed reinstall'
+grep -q "\"agent\":\"error\",\"why\":\"install of $WA failed" "$TMP/out" || fail 'the failed reinstall is not an error line'
+[[ "$(reports "$HC")" == attached && "$(grep -c '^install-host ' "$MOCK_LOG")" == 2 ]] || fail "the slot was not given back: $(reports "$HC")"
+[[ -f "$TMP/state/active-sbx-worker@$WC.service" ]] || fail 'the second stale worker does not run'
+rm -f "$TMP/state/install-fail-$WA"
+SBX_START_CONCURRENCY=1 MOCK_NOW=300 ai || fail 'the run in the back-off failed'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'reinstalled or installed within the back-off'
+grep -q "\"agent\":\"waiting\",\"worker\":\"$WA\",\"why\":\"install failed 100 s ago" "$TMP/out" || fail 'the back-off is not said'
+rm -rf "$TMP/srv/snapshots/tpl-c-0123456789ab" "$TMP/srv/templates/tpl-c-0123456789ab.json" "$TMP/workers/$WC".* "$TMP/state/active-sbx-worker@$WC.service"
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+pass 'a failed reinstall reports install_failed and detached, backs off, and gives its start slot back'
+
+# 56. with SBX_AGENT_INSTALL=0 nothing is reinstalled: a running stale worker is not asked to drain, and a
+#     stopped wanted one is started as an operator's would be.
+renew_setup
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+printf '{"drained":true}' >"$TMP/state/drain-$WA"; rm -f "$TMP/state/drain-calls"
+: >"$TMP/state/worker-reports"
+SBX_AGENT_INSTALL=0 MOCK_NOW=100 wo || fail 'the SBX_AGENT_INSTALL=0 stale run failed'
+[[ ! -e "$TMP/state/drain-calls" ]] && ! grep -q '^install-host ' "$MOCK_LOG" || fail 'SBX_AGENT_INSTALL=0 reinstalled (or asked to drain)'
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'SBX_AGENT_INSTALL=0 stopped the stale worker'
+rm -f "$TMP/state/active-sbx-worker@$WA.service"
+SBX_AGENT_INSTALL=0 MOCK_NOW=100 wo || fail 'the SBX_AGENT_INSTALL=0 stopped stale run failed'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'SBX_AGENT_INSTALL=0 reinstalled a stopped worker'
+grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" || fail 'SBX_AGENT_INSTALL=0 did not start the wanted worker'
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+pass 'with SBX_AGENT_INSTALL=0 nothing is reinstalled'
+
+# 57. a stopped stale worker is reinstalled only when it is wanted, and that reinstall is its start (the
+#     start loop leaves it, `attached`, the start book, counted); one not wanted is left alone.
+renew_setup
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+rm -f "$TMP/state/active-sbx-worker@$WA.service" "$TMP/state/drain-calls" "$TMP/srv/start-times"
+MOCK_NOW=100 ai || fail 'the wanted stopped stale run failed'
+grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" && fail 'started a stale worker with the old defaults'
+[[ ! -e "$TMP/state/drain-calls" ]] || fail 'asked a stopped worker to drain'
+[[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress --force" ]] || fail "the wanted stopped worker's reinstall: $(grep '^install-host ' "$MOCK_LOG")"
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'the reinstalled wanted worker does not run'
+grep -qx "agent-installed $WA $(sha_of_defaults)" "$TMP/manifest" || fail 'the wanted stopped worker was not reinstalled with the current defaults'
+[[ "$(reports)" == attached ]] || fail "the wanted stopped worker's reports: $(reports)"
+grep -q '"started":1,' "$TMP/out" || fail 'the reinstall is not counted as a start'
+grep -q "^$WA"$'\t'"$HA"$'\t'100 "$TMP/srv/start-times" || fail 'the reinstall is not in the start book'
+renew_setup
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+rm -f "$TMP/state/active-sbx-worker@$WA.service"
+jq -n '{run: [], stop: [], starting: []}' >"$TMP/state/wanted-answer"
+MOCK_NOW=100 ai || fail 'the unwanted stopped stale run failed'
+grep -q -e '^install-host ' -e 'systemctl start' "$MOCK_LOG" && fail 'reinstalled or started a stale worker that is not wanted'
+[[ ! -f "$TMP/state/active-sbx-worker@$WA.service" && -z "$(reports)" ]] || fail 'an unwanted stale worker was touched'
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+pass 'a stopped stale worker is reinstalled, as its start, only when wanted; one not wanted is left alone'
+
+# 58. a running stale worker with no start slot free is said waiting and left alone (not asked to
+#     drain); a worker preempted in this run is not reinstalled though its defaults changed.
+renew_setup
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+printf '{"drained":true}' >"$TMP/state/drain-$WA"; rm -f "$TMP/state/drain-calls"
+jq -n --arg h "$HA" --arg w "$WA" '{run: [{template: "tpl-a", buildId: $h, worker: $w}], stop: [], starting: [$h]}' >"$TMP/state/wanted-answer"
+SBX_START_CONCURRENCY=1 MOCK_NOW=100 ai || fail 'the no-slot stale run failed'
+grep -q "\"agent\":\"waiting\",\"worker\":\"$WA\",\"why\":\"worker-defaults.env changed: reinstalled when a start slot is free\"" "$TMP/out" || fail 'the no-slot wait is not said'
+[[ ! -e "$TMP/state/drain-calls" ]] || fail 'asked a worker to drain with no start slot free'
+grep -q -e '^install-host ' -e 'systemctl stop' "$MOCK_LOG" && fail 'stopped or reinstalled a worker with no start slot free'
+pe_setup
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+printf '{"drained":true}' >"$TMP/state/drain-$WA"
+ai || fail 'the preempted stale run failed'
+grep -q "\"agent\":\"preempted\",\"worker\":\"$WA\"" "$TMP/out" || fail 'the stale worker was not preempted'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'reinstalled a worker preempted in the same run'
+grep -qx "agent-installed $WA $(sha_of_defaults)" "$TMP/manifest" && fail 'the preempted worker has the current defaults'
+[[ ! -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'the preempted stale worker runs'
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+pass 'a running stale worker with no start slot waits; a worker preempted this run is not reinstalled'
+
+# 59. a wanted stale worker the agent cannot reinstall (here: no token file) still starts, with the old
+#     defaults, as the start loop would start it (attached, counted, the start book), and an error line
+#     says why it was not reinstalled; it never stays stopped for it.
+renew_setup
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+rm -f "$TMP/state/active-sbx-worker@$WA.service" "$TF" "$TMP/srv/start-times"
+MOCK_NOW=100 ai || fail 'the no-token stale run failed'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'reinstalled a worker with no token file'
+grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" || fail 'a wanted stale worker it cannot reinstall was not started'
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'the wanted stale worker does not run'
+[[ "$(reports)" == attached ]] || fail "the plain start's reports: $(reports)"
+grep -q '"started":1,' "$TMP/out" || fail 'the plain start is not counted'
+grep -q "^$WA"$'\t'"$HA"$'\t'100 "$TMP/srv/start-times" || fail 'the plain start is not in the start book'
+grep -q "\"agent\":\"error\",\"why\":\"worker $WA: worker-defaults.env changed, but it has no token file to reinstall it with; started with the old defaults\"" "$TMP/out" ||
+  fail 'no line says why it was not reinstalled'
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+pass "a wanted stale worker the agent can't reinstall still starts, and the reason is said"
 
 echo 'all host-agent.sh tests passed'

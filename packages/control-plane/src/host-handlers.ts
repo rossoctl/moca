@@ -12,6 +12,13 @@ import {
 } from './template-catalog.js';
 import { activationLock } from './activation-lock.js';
 import {
+  PREEMPT_ASK_TTL_S,
+  PREEMPT_BUSY_S,
+  PREEMPT_FLAP_S,
+  planPreemption,
+  type PreemptInputs,
+} from './preemption.js';
+import {
   hostManaged,
   INSTALL_RETRY_S,
   liveLeases,
@@ -56,9 +63,10 @@ import {
  * policy (§8.2) and registers or rejects the build, automatically, with a `check` record.
  *
  *   GET  /v1/hosts/{host}/wanted             the builds this host should run (leased and placed on
- *                                            it, first leased first), those it holds that it should
- *                                            stop (no lease left, no live sandbox), of `run` those
- *                                            not attached yet (`starting`, for the start limit),
+ *                                            it, system-wide first, then first leased first), those
+ *                                            it holds that it should stop (no lease left, no live
+ *                                            sandbox), of `run` those not attached yet
+ *                                            (`starting`, for the start limit),
  *                                            those kept in its idle grace (`graced`), and the
  *                                            retired ones it should remove (worker and snapshot,
  *                                            no live sandbox)
@@ -171,6 +179,13 @@ export interface HostState {
      * false when the inventory says nothing (an older agent) or anything but `true`.
      */
     agentInstall: boolean;
+    /**
+     * The agent handles the wanted answer's `preempt` list: it calls drain-if-idle for each entry
+     * and reports `detached {reason: preempted}` or `preempt_refused` (self-serve templates §7.3).
+     * Sent as `limits.preempt: true`; false when the inventory says nothing (an older agent, which
+     * ignores `preempt`, §8.2) or anything but `true`. Only such a host's workers are asked.
+     */
+    preempt?: boolean;
   };
   /**
    * The inventory's `memory` (memory-aware placement), as far as it is well-formed; absent from an
@@ -232,6 +247,118 @@ export class HostRegistry {
     }
     return out;
   }
+  /**
+   * Preemption's marks (self-serve templates §7.2), by worker, in memory as the host state is: a
+   * restart forgets them, which at worst lets one worker be asked again early. `startedAt`: its
+   * last attach (the `attached` report); `preemptedAt`: when preemption stopped it; `busyUntil`:
+   * not asked again before (a `preempt_refused`); `asked`: the pending ask, so the `detached`
+   * record can name the build it made room for.
+   */
+  private readonly startedAt = new Map<string, number>();
+  private readonly preemptedAt = new Map<string, number>();
+  private readonly busyUntil = new Map<string, number>();
+  private readonly asked = new Map<
+    string,
+    { for: string; host: string; at: number; expired?: boolean }
+  >();
+  /**
+   * What planPreemption reads now; the marks past their window are dropped. A preemption mark is
+   * kept, past its window, until its worker attaches again: until then its build reads
+   * `preempted` (readinessReasonOf, self-serve templates §7.3).
+   */
+  preemptInputs(nowS: number): PreemptInputs {
+    this.expireAsks(nowS);
+    for (const [w, t] of this.preemptedAt)
+      if (nowS - t >= PREEMPT_FLAP_S && (this.startedAt.get(w) ?? -Infinity) > t)
+        this.preemptedAt.delete(w);
+    for (const [w, t] of this.busyUntil) if (t <= nowS) this.busyUntil.delete(w);
+    return {
+      sessionWorkers: new Set(this.sessionWorkers(nowS)),
+      startedAt: this.startedAt,
+      preemptedAt: this.preemptedAt,
+      busyUntil: this.busyUntil,
+    };
+  }
+  markAttached(worker: string, nowS: number): void {
+    this.startedAt.set(worker, nowS);
+  }
+  markPreempted(worker: string, nowS: number): void {
+    this.preemptedAt.set(worker, nowS);
+  }
+  /** A busy answer: not asked again for PREEMPT_BUSY_S. */
+  markBusy(worker: string, nowS: number): void {
+    this.busyUntil.set(worker, nowS + PREEMPT_BUSY_S);
+  }
+  /**
+   * Asks `worker` to make room. An ask ages from its FIRST ask: the wanted answer re-asks each
+   * poll, and a re-ask for the same build keeps the original `at`, so an ask an agent never
+   * answers (an older agent ignores `preempt`) ages out (expireAsks).
+   */
+  ask(worker: string, a: { for: string; host: string; at: number }): void {
+    const cur = this.asked.get(worker);
+    if (cur && !cur.expired && cur.for === a.for) {
+      cur.host = a.host;
+      return;
+    }
+    this.asked.set(worker, { ...a });
+  }
+  /**
+   * An ask older than PREEMPT_ASK_TTL_S with no answer: a current agent answers within its run
+   * (`detached`, or `preempt_refused` for a busy, unreachable or silent worker; §7.3), so this one
+   * never will. It stops counting, and the worker is backed off as a busy one is (markBusy), so
+   * planPreemption tries other candidates rather than asking it again at once. The ask is kept
+   * (expired) only so that a slow `detached` still names the build it made room for.
+   */
+  private expireAsks(nowS: number): void {
+    for (const [w, a] of this.asked) {
+      if (a.expired || nowS - a.at <= PREEMPT_ASK_TTL_S) continue;
+      a.expired = true;
+      this.markBusy(w, nowS);
+    }
+  }
+  /**
+   * The system-wide build `worker` is asked to make room for, while its ask counts: not answered
+   * and at most PREEMPT_ASK_TTL_S old (from its first ask).
+   */
+  askedFor(worker: string, nowS: number): string | undefined {
+    this.expireAsks(nowS);
+    const a = this.asked.get(worker);
+    return a && !a.expired ? a.for : undefined;
+  }
+  /** The build `worker`'s last ask was for, expired or not: what its `detached` record names. */
+  madeRoomFor(worker: string): string | undefined {
+    return this.asked.get(worker)?.for;
+  }
+  /**
+   * `host`'s live asks the current plan no longer lists (the system-wide build cancelled, placed
+   * elsewhere, or its lease gone) are dropped: `keep` is the plan's workers for that host. An
+   * expired ask is kept for its `detached` record (it counts for nothing).
+   */
+  dropAsksNotIn(host: string, keep: ReadonlySet<string>): void {
+    for (const [w, a] of this.asked)
+      if (a.host === host && !a.expired && !keep.has(w)) this.asked.delete(w);
+  }
+  /** The ask is answered (stopped, or refused busy): no longer pending. */
+  answered(worker: string): void {
+    this.asked.delete(worker);
+  }
+  /**
+   * A worker stopped other than by preemption: its start and its pending ask are dropped, and its
+   * preemption mark if it re-attached since. Removed from its host (`removed`), all its marks are.
+   */
+  forget(worker: string, removed = false): void {
+    // A preemption mark ends once its worker re-attached after it: the start is dropped here, so
+    // the mark would never prune, and the build would read `preempted` for an unrelated stop.
+    const stopped = this.preemptedAt.get(worker);
+    if (stopped !== undefined && (this.startedAt.get(worker) ?? -Infinity) > stopped)
+      this.preemptedAt.delete(worker);
+    this.startedAt.delete(worker);
+    this.asked.delete(worker);
+    if (removed) {
+      this.preemptedAt.delete(worker);
+      this.busyUntil.delete(worker);
+    }
+  }
 }
 
 /**
@@ -261,6 +388,7 @@ export function hostViewsOf(deps: CpDeps): HostView[] {
     // Auto-install is on for a host only when its agent installs and this control plane can hand
     // it a worker token (self-serve templates §8.1).
     autoInstall: h.limits.agentInstall && deps.config.workerTokens === true,
+    preempt: h.limits.preempt === true,
     refused: h.refused ?? {},
   }));
 }
@@ -729,11 +857,12 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       event !== 'installed' &&
       event !== 'install_failed' &&
       event !== 'detached' &&
-      event !== 'removed'
+      event !== 'removed' &&
+      event !== 'preempt_refused'
     ) {
       throw new CpError(
         'invalid_request',
-        'event must be attached, refused, installed, install_failed, detached or removed',
+        'event must be attached, refused, installed, install_failed, detached, removed or preempt_refused',
       );
     }
     // A failed install says why (install-host.sh's last error line): the reason is what readiness
@@ -773,6 +902,22 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       );
     }
     const reason = typeof b.reason === 'string' ? b.reason.slice(0, 1024) : undefined;
+    const nowS = seconds(deps);
+    // The worker answered busy to a preemption's drain-if-idle (self-serve templates §7.3): it
+    // runs on, nothing moves, and it is not asked again for PREEMPT_BUSY_S. No lifecycle event, and
+    // the agent re-sends it each run for a busy worker: no record (decision 4).
+    if (event === 'preempt_refused') {
+      if (target.worker) {
+        deps.hosts!.markBusy(target.worker, nowS);
+        deps.hosts!.answered(target.worker);
+      }
+      return { status: 200, body: { recorded: null } };
+    }
+    // Stopped to make room for a system-wide build (§7.3): its leases stay, and the record names
+    // the build it made room for (the pending ask; none after a control-plane restart).
+    const preempted = event === 'detached' && b.reason === 'preempted';
+    const madeRoomFor =
+      preempted && target.worker ? deps.hosts!.madeRoomFor(target.worker) : undefined;
     // A code is kept for a refusal only, and only one this control plane knows (§4.3); an
     // unknown one is dropped, so a newer agent's report still lands.
     // An install_failed is stored as a refusal with its own code (§4.3).
@@ -784,7 +929,6 @@ export const HOST_HANDLERS: Record<string, Handler> = {
             (REPORT_CODES as readonly string[]).includes(b.code)
           ? (b.code as ReportCode)
           : undefined;
-    const nowS = seconds(deps);
     // What the host runs, as placement counts it, without waiting for its next inventory: started
     // (attached) runs; stopped (detached) and not started (refused) do not.
     const st = deps.hosts!.get(host)!;
@@ -794,8 +938,23 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       const others = st.running.filter((x) => x !== buildId);
       st.running = event === 'attached' ? [...others, buildId] : others;
     }
-    // The memory report's runningWorkers stay as the inventory said: they are what its MemAvailable
-    // reflects. A worker started since is pending on that side until the next inventory (place()).
+    // Its start time, for preemption's most-recently-started-first and its no-flapping rule (§7.2).
+    if (event === 'attached' && target.worker) deps.hosts!.markAttached(target.worker, nowS);
+    if (preempted && target.worker) {
+      deps.hosts!.markPreempted(target.worker, nowS);
+      deps.hosts!.answered(target.worker);
+      // Stopped at once in placement too: a memory report older than the stop still lists the
+      // worker running, and runningOnHosts would add its build back to what runs, keeping it in
+      // `run` for the agent to start again before its next inventory. Its figures stay.
+      const w = target.worker;
+      if (st.memory?.running?.includes(w))
+        st.memory = { ...st.memory, running: st.memory.running.filter((x) => x !== w) };
+    } else if ((event === 'detached' || event === 'removed') && target.worker) {
+      deps.hosts!.forget(target.worker, event === 'removed');
+    }
+    // Otherwise the memory report's runningWorkers stay as the inventory said: they are what its
+    // MemAvailable reflects. A worker started since is pending on that side until the next
+    // inventory (place()).
     // A refusal the same as this host's last one for a build it is still asked to run (the agent
     // retries every 15 s: a worker not installed, a unit whose start keeps failing) is not appended
     // again: the template's stream is append-only provenance, and would grow by one record a poll.
@@ -819,17 +978,19 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       stream: `template/${doc.id}`,
       kind: event === 'removed' ? 'retire' : event === 'detached' ? 'deactivate' : 'activate',
       subject: `host:${host}`,
-      body: {
-        buildId,
-        event,
-        ...(event === 'removed'
-          ? {
-              buildRecord: await buildRecordOf(prov, doc.id, target),
-            }
-          : {}),
-        ...(reason ? { reason } : {}),
-        ...(code ? { code } : {}),
-      },
+      body: preempted
+        ? { buildId, event: 'preempted', ...(madeRoomFor ? { for: madeRoomFor } : {}) }
+        : {
+            buildId,
+            event,
+            ...(event === 'removed'
+              ? {
+                  buildRecord: await buildRecordOf(prov, doc.id, target),
+                }
+              : {}),
+            ...(reason ? { reason } : {}),
+            ...(code ? { code } : {}),
+          },
     });
     // The snapshot is gone from the host: it no longer holds the build, so `heldBy` drops it now
     // rather than at the agent's next inventory.
@@ -932,6 +1093,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       diskFreeGb: nonNeg(l.diskFreeGb) ?? 0,
       diskFloorGb: nonNeg(l.diskFloorGb) ?? 0,
       agentInstall: l.agentInstall === true,
+      preempt: l.preempt === true,
     };
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);
@@ -1380,8 +1542,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
 
 /**
  * The wanted answer (§6.3), for GET /v1/hosts/{host}/wanted: `run` in the wanted order (first
- * leased first, the order the agent starts them in), `stop`, `starting` (§6.5) and `remove`
- * (§6.1 step 7). `grace`: the
+ * leased first, the order the agent starts them in), `stop`, `starting` (§6.5), `remove`
+ * (§6.1 step 7) and `preempt` (self-serve templates §7.2). `grace`: the
  * host has an idle grace (§6.5): its graced builds stay in `run` and are listed in `graced`, and a
  * graced worker displaced for a wanted build is re-checked for a lease at stop time, under the
  * activation lock (so a lease being taken is written, or not yet begun).
@@ -1401,6 +1563,18 @@ async function wantedAnswer(
   // Read-only: the same placement takeLease judges by (hostViewsOf). With a grace on any host it
   // also says which unleased builds keep their running worker there (`graced`).
   const p = place(docs, views, nowS, busy);
+  // Preemption (self-serve templates §7.2): the idle personal workers this host is asked to stop
+  // for a system-wide build waiting for room. Each stays in `run` until its `detached`
+  // (`preempted`); the build it makes room for is not placed, so not in `run`, until the room shows.
+  // Only a host whose agent reports `limits.preempt: true` is asked (planPreemption): on any other
+  // (an older agent, which would ignore the list) nothing is stopped, and a system-wide build only
+  // such a host could make room for is not waiting, so its lease is refused no_active_slot.
+  if (deps.hosts) planPreemption(docs, views, p, nowS, deps.hosts.preemptInputs(nowS));
+  const preempt = p.preempt.get(host) ?? [];
+  // The plan is the asks: one it no longer lists ends now, and each one it lists is asked again,
+  // keeping its first ask's time (HostRegistry.ask), so one unanswered PREEMPT_ASK_TTL_S expires.
+  deps.hosts?.dropAsksNotIn(host, new Set(preempt.map((a) => a.worker)));
+  for (const a of preempt) deps.hosts!.ask(a.worker, { for: a.for, host, at: nowS });
   const run: Record<string, unknown>[] = [];
   const stop: Record<string, unknown>[] = [];
   const remove: Record<string, unknown>[] = [];
@@ -1474,8 +1648,8 @@ async function wantedAnswer(
       }
     });
   }
-  // The agent starts `run` in order, as many as its start limit allows: first leased first, the
-  // order placement uses, so the oldest activations start first.
+  // The agent starts `run` in order, as many as its start limit allows: the order placement uses
+  // (system-wide builds first, then personal ones, first leased first within each).
   const order = new Map(wantedBuilds(docs, nowS).map((w, i) => [w.build.buildId, i]));
   run.sort((a, b) => order.get(a.buildId as string)! - order.get(b.buildId as string)!);
   // The graced builds stay in `run` (their units keep running), soonest grace end first, and are
@@ -1513,6 +1687,7 @@ async function wantedAnswer(
       run,
       stop: stops,
       remove,
+      preempt,
       ...(starting ? { starting } : {}),
       ...(grace ? { graced: keep.map((x) => x.buildId as string) } : {}),
     },

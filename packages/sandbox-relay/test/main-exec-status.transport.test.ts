@@ -150,6 +150,24 @@ describe('exec terminal status over a real transport', () => {
     expect(events.at(-1)?.error?.message).toBe('exec failed: boom');
   });
 
+  it('a worker_stopping refusal reaches the caller as UNAVAILABLE with its message', async () => {
+    const { addr } = await startRelay();
+    const worker = await attachWorker(addr, 'sbx-1');
+    const msg = 'worker_stopping: draining';
+    worker.on('data', (frame: ServerFrame) => {
+      if (frame.exec)
+        worker.write({ error: { reqId: frame.exec.reqId, message: msg } } as WorkerFrame);
+    });
+    const { events, done } = execStatus(addr, {
+      sandboxId: 'sbx-1',
+      exec: Exec.fromPartial({ reqId: 8, command: 'true', streaming: true }),
+    });
+    const s = await done;
+    expect(s.code).toBe(status.UNAVAILABLE);
+    expect(s.details).toBe(msg);
+    expect(events.at(-1)?.error?.message).toBe(msg);
+  });
+
   // Pre-existing path, same broken primitive: routeExec THROWS when no worker is parked
   // (relay.ts, `no live worker for sandbox`), which reaches the handler's catch. A worker
   // that died or has not attached yet is an ordinary production state, so this must be a

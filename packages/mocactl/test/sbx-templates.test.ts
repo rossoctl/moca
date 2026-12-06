@@ -756,6 +756,32 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(w.io.outs.join('')).toContain(`my-python ${BUILD_ID} active, leased until`);
   });
 
+  it('preempted reads as its sentence; a waiting system-wide build says waiting for room', async () => {
+    let reads = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),
+      [`GET /v1/templates/my-python/builds/${encodeURIComponent(BUILD_ID)}`]: () => ({
+        status: 200,
+        body:
+          ++reads === 1
+            ? build({ readiness: 'unavailable', readinessReason: 'preempted' })
+            : reads === 2
+              ? build({ readiness: 'activating', queued: true })
+              : build({ readiness: 'active' }),
+      }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    const errs = w.io.errs.join('');
+    expect(errs).toContain(
+      'my-python: waiting: unavailable: stopped to make room for a system-wide template; it starts again when there is room',
+    );
+    expect(errs).toContain(
+      'my-python: waiting: activating: waiting for room (an idle personal template is being stopped)',
+    );
+    expect(errs).not.toContain('queued at ?');
+    expect(w.io.outs.join('')).toContain(`my-python ${BUILD_ID} active, leased until`);
+  });
+
   it('sizes --wait from the start line: (ceil(position / concurrency) + 1) start times plus a quarter, 1800 s to 4 h', () => {
     const host = (concurrency: number, seconds: number | null) =>
       ({ id: 'host-1', start: { concurrency, seconds, starting: 4, queued: 16 } }) as SbxHost;

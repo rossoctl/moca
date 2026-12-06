@@ -31,6 +31,14 @@
 #     failure: no install, `refused` with code not_agent_installable and the control plane's message
 #     (redacted, at most 500 characters), and the same 300 s back-off file (reason
 #     `token refused: 403 forbidden: <message>`), so a reason that clears is retried.
+#   - With SBX_AGENT_INSTALL=1, a worker installed with another worker-defaults.env than the bundle's
+#     now (the sha256 on its `agent-installed <id> <sha>` line) is installed again with --force
+#     (reinstall_stale), as a start (a start slot, `attached`): install-host.sh restarts it. Its unit
+#     not running, only when it is in `run` (the start loop leaves it to the reinstall); one not
+#     wanted is left alone. Its unit running, only once it drained (drain-if-idle, below), then
+#     stopped and reinstalled in the same run; a busy one is left for a later run. A failed reinstall
+#     (install-host.sh rolls it back to nothing) is install_failed, with the install back-off, and
+#     `detached` for the stop it made: the worker is installed again as any missing one is.
 #   - Beside each token, <id>.token.times (0600): `<issuedAt> <expiresAt>`, epoch seconds. Renewal is
 #     due at half that life (now, with no such file); a refusal keeps the old token, in an error line.
 #     A 403 or 404 refusal (worker tokens off, forbidden, a build no longer issued for) is said once
@@ -55,7 +63,20 @@
 # sbx-worker@<id> unit is installed and not active, reporting each start (`attached`), refusal
 # (`refused`, with why and a code) and stop (`detached`) to POST /v1/hosts/<id>/workers/report. `remove` lists
 # the retired builds it holds with no live sandbox (each also in `stop`, so a running worker is
-# stopped first): see removal(), reported `removed`. Readiness is the relay's attached record; a
+# stopped first): see removal(), reported `removed`.
+#
+# Preemption (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §7.3): the
+# wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
+# room for a system-wide build (`for`). The control plane asks only a host whose inventory's limits
+# say `preempt: true`, as this agent's do. After the stops and before the starts, the agent asks each
+# listed worker whose unit is active, over its control socket (curl --unix-socket
+# /run/sbx/workers/<id>/control.sock POST /drain-if-idle), to drain if it runs no command and no
+# lease-mode VM. Only a worker that answers
+# {"drained":true} is stopped, reported `detached` with reason `preempted`; any other answer, no
+# socket, an error or a timeout is `preempt_refused` with code busy, and nothing is stopped. A drained
+# worker whose stop fails is `preempt_refused` too (an error line): its drain undoes itself after
+# 30 s. A worker stopped for preemption is not started again in the same run (the answer still lists
+# it in `run`). A control plane that sends no `preempt` asks nothing. Readiness is the relay's attached record; a
 # refusal with a code can make a placed build read unavailable. A
 # lock ($SBX_SRV/.activation.lock, flock) keeps a build poll and a --wanted-only run from applying
 # the wanted state at once: the one that does not get it skips, saying so.
@@ -226,7 +247,8 @@
 #
 # The token never reaches argv or a log: curl reads it from a 0600 header file, and no egress event is
 # printed. Output: one JSON line per action, then one summary line {"agent":"summary","claimed","built",
-# "failed","started","stopped","removed","errors","installed"} (installed: the agent installs, also counted in started), in a --wanted-only run followed by "egress":"on"|"off" and
+# "failed","started","stopped","removed","errors","installed","preempted"} (installed: the agent installs, also counted in
+# started; preempted: the workers stopped for preemption, also counted in stopped), in a --wanted-only run followed by "egress":"on"|"off" and
 # "egressRead","egressAccepted","egressRefused","egressSkipped","egressRejected","egressNotOurs"; then,
 # when there is something to say about memory, "psi":"absent", "sliceUnread":[<worker id>...] and
 # "memfileMismatch":<n>; then "startQueued":<n> when the start limit left wanted workers for a later
@@ -246,7 +268,7 @@ PLAIN_PATH_RE='^/[A-Za-z0-9._/-]*[A-Za-z0-9._-]$' # install-host.sh's, for SBX_U
 
 say() { printf '%s\n' "$*"; }
 refuse() { echo "sbx-host-agent: $*" >&2; exit 2; }
-CLAIMED=0 BUILT=0 FAILED=0 ERRORS=0 STARTED=0 STOPPED=0 REMOVED=0 INSTALLED=0
+CLAIMED=0 BUILT=0 FAILED=0 ERRORS=0 STARTED=0 STOPPED=0 REMOVED=0 INSTALLED=0 PREEMPTED=0
 INSTALL_BACKOFF_S=300 # a failed agent install is retried no sooner (self-serve templates §4.1)
 JWS_RE='^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$'
 : "${SBX_SYS_ROOT:=/}" # a test seam: /proc, /sys
@@ -429,7 +451,8 @@ memory_report() {
 # SBX_ACTIVE_LIMIT and keeps a running build on this host); its limits, with its start limit,
 # measured start time and idle grace; and its memory. agentInstall is SBX_AGENT_INSTALL: whether this
 # agent installs the run workers it lacks (a build placed here then reads `activating`, not
-# not_installed, while it does).
+# not_installed, while it does). preempt is always true: this agent handles the wanted answer's
+# `preempt` list (preemption()), so the control plane may ask this host to make room.
 inventory() {
   local f w r out="$WORK/inventory.json" mem='{}' secs
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
@@ -443,7 +466,7 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s%s}}' \
+    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":true%s}}' \
       "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
@@ -871,24 +894,18 @@ held_worker() {
 # longer issues for, as a retired build still running) is said once per worker until the answer
 # changes: $SBX_SRV/renew-refused/<worker> holds the answer said (`<status> <code>`), removed by a
 # renewal or an answer that is not a 403 or 404 (no answer, a 5xx), which is said every run. An
-# operator's worker has no agent lines, so it is never renewed. The workers installed with another
-# worker-defaults.env than the bundle's now (the line's sha256) are named in one line; reinstalling
-# them once idle is not done here.
+# operator's worker has no agent lines, so it is never renewed.
 renew_tokens() {
-  local now="$1" m="$SBX_ENV_DIR/manifest" w sha cur iss exp st code tf ans off due stale="$WORK/stale-defaults"
+  local now="$1" m="$SBX_ENV_DIR/manifest" w iss exp st code tf ans off due
   [[ -f "$m" ]] || return 0
-  : >"$stale"; rm -f -- "$WORK/held-workers"
-  cur="$(sha256sum <"$SBX_AGENT_BUNDLE/worker-defaults.env" 2>/dev/null | cut -d' ' -f1)" || cur=''
-  while read -r _ w sha _; do
+  rm -f -- "$WORK/held-workers"
+  while read -r _ w _; do
     [[ "$w" =~ $WORKER_RE ]] && installed_worker "$w" || continue
-    # The cheap checks first: the times file, then the defaults' hash; the held set last.
+    # The cheap check first: the times file; the held set last.
     tf="$SBX_ENV_DIR/workers/$w.token" iss='' exp='' due=1
     { read -r iss exp _ <"$tf.times"; } 2>/dev/null || true
     if [[ "$iss" =~ ^[0-9]{1,12}$ && "$exp" =~ ^[0-9]{1,12}$ ]] && ((exp > iss && now < iss + (exp - iss) / 2)); then
       due=0
-    fi
-    if [[ -n "$cur" && -n "$sha" && "$sha" != "$cur" ]] && held_worker "$w"; then
-      printf '%s\n' "$w" >>"$stale"
     fi
     ((due)) && held_worker "$w" || continue
     ans="$WORK/renew-$w.json"
@@ -912,8 +929,186 @@ renew_tokens() {
     fi
     rm -f -- "$ans"
   done < <(grep '^agent-installed ' "$m" 2>/dev/null || true)
-  [[ ! -s "$stale" ]] ||
-    say "{\"agent\":\"note\",\"why\":\"worker-defaults.env changed since these workers were installed; each is reinstalled once idle by a later agent, until then it runs with the old defaults\",\"workers\":$(jq -Rsc 'split("\n") | map(select(length > 0)) | unique' "$stale")}"
+}
+
+# stale_defaults: with SBX_AGENT_INSTALL=1, the agent-installed workers (installed_worker, a build
+# this host holds) whose `agent-installed <id> <sha>` line names another worker-defaults.env than
+# the bundle's now, one a line, into $WORK/stale-defaults (empty otherwise), for reinstall_stale and
+# the start loop, which leaves a stopped one to it.
+stale_defaults() {
+  local m="$SBX_ENV_DIR/manifest" w sha cur stale="$WORK/stale-defaults"
+  : >"$stale"
+  [[ "$SBX_AGENT_INSTALL" == 1 && -f "$m" ]] || return 0
+  cur="$(sha256sum <"$SBX_AGENT_BUNDLE/worker-defaults.env" 2>/dev/null | cut -d' ' -f1)" || cur=''
+  [[ -n "$cur" ]] || return 0
+  rm -f -- "$WORK/held-workers"
+  while read -r _ w sha _; do
+    [[ "$w" =~ $WORKER_RE && -n "$sha" && "$sha" != "$cur" ]] && installed_worker "$w" && held_worker "$w" || continue
+    printf '%s\n' "$w" >>"$stale"
+  done < <(grep '^agent-installed ' "$m" 2>/dev/null || true)
+}
+
+# drain_if_idle WORKER: asks the worker itself, over its control socket (step 2's interface), to drain
+# if it runs no command and holds no lease-mode VM. Prints `drained` on {"drained":true}, `busy` on
+# anything else: {"drained":false,...}, no socket, an error, a timeout (a non-zero curl exit). A drain
+# with no stop after it undoes itself after 30 s, worker side. A plain-HTTP call over a unix socket:
+# no --proto =https, no token.
+drain_if_idle() {
+  local out
+  out="$(curl -fsS --max-time 5 --unix-socket "/run/sbx/workers/$1/control.sock" -X POST http://localhost/drain-if-idle 2>/dev/null)" ||
+    { printf busy; return 0; }
+  if jq -e '.drained == true' >/dev/null 2>&1 <<<"$out"; then printf drained; else printf busy; fi
+}
+
+# preemption WANTED_JSON: the wanted answer's `preempt` list (self-serve templates §7.3), in
+# activation() after the stops and before the starts. For each entry whose worker unit is active, the
+# worker is asked to drain (drain_if_idle) and stopped only once it did: reported `detached` with
+# reason `preempted`. A worker that is busy (or does not answer) is reported `preempt_refused`, code
+# busy, and left running; so is one that drained and whose stop failed (an error line too: its drain
+# undoes itself after 30 s, so nothing is half-stopped). The workers stopped here go to
+# $WORK/preempted: the start loop never starts them in this run, though the answer it applies still
+# lists them in `run`. A control plane that sends no `preempt` (older) asks nothing.
+preemption() {
+  local w b unit
+  : >"$WORK/preempted"
+  while IFS=$'\t' read -r w b; do
+    [[ "$w" =~ $WORKER_RE && "$b" =~ $BUILD_ID_RE ]] || { error 'a worker or build id to preempt is malformed'; continue; }
+    unit="sbx-worker@$w.service"
+    systemctl is-active --quiet "$unit" || continue
+    if [[ "$(drain_if_idle "$w")" != drained ]]; then
+      worker_report "$b" preempt_refused busy busy
+      say "{\"agent\":\"preempt_refused\",\"worker\":\"$w\",\"why\":\"busy\"}"
+      continue
+    fi
+    if systemctl stop "$unit"; then
+      PREEMPTED=$((PREEMPTED + 1)) STOPPED=$((STOPPED + 1))
+      printf '%s\n' "$w" >>"$WORK/preempted"
+      worker_report "$b" detached preempted
+      say "{\"agent\":\"preempted\",\"worker\":\"$w\"}"
+    else
+      worker_report "$b" preempt_refused '' busy
+      error "stop $unit failed after it drained: not preempted (its drain undoes itself)"
+    fi
+  done < <(jq -r 'if (.preempt | type) == "array" then .preempt[] | [.worker, .buildId] | @tsv else empty end' <<<"$1")
+}
+
+# record_of_worker WORKER: this host's own template record naming the worker; nothing when none does.
+record_of_worker() {
+  local f
+  while IFS= read -r f; do
+    if [[ "$(jq -r '.worker | strings' "$f" 2>/dev/null)" == "$1" ]]; then printf '%s\n' "$f"; return 0; fi
+  done < <(held_records)
+}
+
+# start_unit WORKER BUILD NOW: a wanted, installed worker's start under the start limit (activation()'s
+# `slots`; none left: queued for a later run), reported `attached` (or refused start_failed), counted,
+# and entered in the start book. Returns at once (Type=simple): the worker attaches after this.
+start_unit() {
+  local unit="sbx-worker@$1.service"
+  if ((slots <= 0)); then
+    queued=$((queued + 1))
+    return 0
+  fi
+  slots=$((slots - 1))
+  if systemctl start "$unit"; then
+    STARTED=$((STARTED + 1)); worker_report "$2" attached; say "{\"agent\":\"started\",\"worker\":\"$1\"}"
+    [[ ! "$2" =~ $BUILD_ID_RE ]] || start_record "$1" "$2" "$3"
+  else
+    worker_report "$2" refused "systemctl start $unit failed" start_failed; error "start $unit failed"
+  fi
+}
+
+# reinstall_stale NOW: with SBX_AGENT_INSTALL=1, the workers stale_defaults found (installed with
+# another worker-defaults.env than the bundle's now) are installed again (install-host.sh --agent ...
+# --force), in activation() after renew_tokens (self-serve templates §4.3, step 7's decision 4).
+# install-host.sh restarts the worker, so a reinstall is a start: it takes a start slot, and a done
+# one is reported `attached`, counted in started and entered in the start book.
+#   - Its unit not running: reinstalled only when it is wanted now (in `run`, not graced, its memory
+#     file matching); the start loop left it to this. No slot left: queued, as a start. A stopped
+#     worker not wanted is left alone (it is reinstalled when next wanted). One that cannot be
+#     reinstalled (no usable template record, a record of another build than the one wanted, no token
+#     file) is started as it is, with the old defaults (start_unit), and an error line says why, so a
+#     wanted worker never stays stopped for it.
+#   - Its unit running: with a start slot free, it is asked to drain (drain_if_idle); drained, it is
+#     stopped and reinstalled. Busy, or no slot free: left as it is, said, and tried again next run.
+#   - Not here: a worker preemption stopped in this run (it is not started again in it), one the wanted
+#     answer removes, and one whose install failed less than INSTALL_BACKOFF_S ago.
+#   - A failed reinstall leaves no worker (install-host.sh rolls an --agent install back to nothing):
+#     the slot is given back, the stop it made (if any) is reported `detached`, and it is install_failed
+#     (reported with the redacted reason, the back-off written, an error line). The worker is then
+#     installed again, after the back-off, as any wanted worker this host lacks.
+reinstall_stale() {
+  local now="$1" w rec snap b tf unit t rc why eg was wb
+  [[ "$SBX_AGENT_INSTALL" == 1 && -s "$WORK/stale-defaults" ]] || return 0
+  while IFS= read -r w; do
+    [[ "$w" =~ $WORKER_RE ]] || continue
+    if grep -qxF -- "$w" "$WORK/preempted" 2>/dev/null || grep -qxF -- "$w" "$WORK/remove.workers" 2>/dev/null; then continue; fi
+    t="$(head -n 1 "$SBX_SRV/install-failed/$w" 2>/dev/null | cut -f1)" || t=''
+    if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now >= t && now - t < INSTALL_BACKOFF_S)); then continue; fi
+    unit="sbx-worker@$w.service" was=0 wb=''
+    if systemctl is-active --quiet "$unit"; then
+      was=1
+    else
+      # Stopped: only a worker wanted now (in `run`, not graced, its memory file matching: the start
+      # loop's own refusal says so otherwise) is reinstalled, as its start.
+      wb="$(awk -F'\t' -v w="$w" '$1 == w { print $2; exit }' "$WORK/run.tsv")"
+      [[ -n "$wb" ]] || continue
+      if grep -qxF -- "$wb" "$WORK/graced.ids" || grep -qxF -- "$wb" "$WORK/memfile-mismatch"; then continue; fi
+    fi
+    rec="$(record_of_worker "$w")" snap='' b='' tf="$SBX_ENV_DIR/workers/$w.token" why=''
+    [[ -z "$rec" ]] || { snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''; b="$(jq -r '.manifest_hash | strings' "$rec" 2>/dev/null)" || b=''; }
+    if ! [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$rec" == "$SBX_SRV/templates/$snap.json" && "$b" =~ $DIGEST_RE ]]; then
+      why='no template record to reinstall it from'
+    elif ((!was)) && [[ "$b" != "$wb" ]]; then
+      why='its template record is of another build than the one wanted'
+    elif [[ ! -s "$tf" ]]; then
+      why='it has no token file to reinstall it with'
+    fi
+    if [[ -n "$why" ]]; then
+      if ((was)); then
+        error "worker $w: worker-defaults.env changed, but $why; it runs on with the old defaults"
+      else
+        error "worker $w: worker-defaults.env changed, but $why; started with the old defaults"
+        start_unit "$w" "$wb" "$now"
+      fi
+      continue
+    fi
+    if ((was)); then
+      if ((slots <= 0)); then
+        say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"worker-defaults.env changed: reinstalled when a start slot is free\"}"
+        continue
+      fi
+      if [[ "$(drain_if_idle "$w")" != drained ]]; then
+        say "{\"agent\":\"waiting\",\"worker\":\"$w\",\"why\":\"worker-defaults.env changed: reinstalled once idle\"}"
+        continue
+      fi
+      systemctl stop "$unit" || { error "stop $unit failed after it drained: not reinstalled (its drain undoes itself)"; continue; }
+    elif ((slots <= 0)); then
+      queued=$((queued + 1))
+      continue
+    fi
+    slots=$((slots - 1))
+    eg=()
+    [[ "$(jq -r '.egress' "$rec" 2>/dev/null)" != false ]] || eg=(--no-egress)
+    rc=0
+    "$SBX_INSTALL_HOST" --agent "$SBX_AGENT_BUNDLE" --token-file "$tf" --snapshot "$snap" --no-wait ${eg[@]+"${eg[@]}"} --force \
+      </dev/null >"$WORK/install-$w.log" 2>&1 || rc=$?
+    if ((rc != 0)); then
+      slots=$((slots + 1))
+      why="$( { grep -F 'install-host.sh: ' "$WORK/install-$w.log" || true; } |
+        { grep -v 'everything it wrote for .* is removed (shared units kept)$' || true; } | tail -n 1 | redact | cut -c1-500)"
+      [[ -n "$why" ]] || why="install-host.sh exited $rc"
+      [[ -e "$tf" ]] || rm -f -- "$tf.times"
+      if ((was)); then STOPPED=$((STOPPED + 1)); worker_report "$b" detached; fi
+      install_failed "$w" "$b" "$now" "reinstall for changed worker-defaults.env: $why"
+      continue
+    fi
+    rm -f -- "$SBX_SRV/install-failed/$w"
+    STARTED=$((STARTED + 1))
+    worker_report "$b" attached
+    start_record "$w" "$b" "$now"
+    say "{\"agent\":\"reinstalled\",\"worker\":\"$w\",\"why\":\"worker-defaults.env changed\"}"
+  done < <(sort -u "$WORK/stale-defaults")
 }
 
 # Start what is wanted and installed; stop what is not wanted (the control plane leaves out a worker
@@ -965,12 +1160,18 @@ activation() {
       error "stop $unit failed"
     fi
   done < <(jq -r '.stop[] | [.worker, .buildId] | @tsv' <<<"$wanted")
+  # Preemption after the stops, before the starts (and the start book: a worker stopped for it is no
+  # longer starting).
+  preemption "$wanted"
   # The start book after the stops: a worker stopped just now is no longer starting.
   start_book "$now" "$has"
   slots=$((SBX_START_CONCURRENCY - INFLIGHT))
+  stale_defaults
   while IFS=$'\t' read -r w b; do
     [[ "$w" =~ $WORKER_RE ]] || { error 'a wanted worker id is malformed'; continue; }
     unit="sbx-worker@$w.service"
+    # Stopped for preemption in this run: not started again in it (the answer still lists it in run).
+    if [[ -s "$WORK/preempted" ]] && grep -qxF -- "$w" "$WORK/preempted"; then continue; fi
     if [[ -s "$WORK/graced.ids" ]] && grep -qxF -- "$b" "$WORK/graced.ids"; then
       # A grace keeps a running worker; it never starts one (its unit stopped since the inventory).
       if systemctl is-active --quiet "$unit"; then graced=$((graced + 1)); fi
@@ -989,26 +1190,20 @@ activation() {
       say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"memfile mismatch\"}"
       continue
     fi
+    # A stopped worker whose worker-defaults.env changed is started by its reinstall (reinstall_stale).
+    if [[ -s "$WORK/stale-defaults" ]] && grep -qxF -- "$w" "$WORK/stale-defaults"; then continue; fi
     # The start limit: with no slot left, it waits for a later run (in order: it goes first then).
-    if ((slots <= 0)); then
-      queued=$((queued + 1))
-      continue
-    fi
-    slots=$((slots - 1))
-    # Returns at once (Type=simple): the worker reads its snapshot and attaches after this.
-    if systemctl start "$unit"; then
-      STARTED=$((STARTED + 1)); worker_report "$b" attached; say "{\"agent\":\"started\",\"worker\":\"$w\"}"
-      [[ ! "$b" =~ $BUILD_ID_RE ]] || start_record "$w" "$b" "$now"
-    else
-      worker_report "$b" refused "systemctl start $unit failed" start_failed; error "start $unit failed"
-    fi
+    start_unit "$w" "$b" "$now"
   done <"$WORK/run.tsv"
+  ((graced == 0)) || GRACE_SUMMARY=",\"graced\":$graced"
+  renew_tokens "$now"
+  jq -r 'if (.remove | type) == "array" then .remove[] | .worker | strings else empty end' <<<"$wanted" >"$WORK/remove.workers" 2>/dev/null ||
+    : >"$WORK/remove.workers"
+  reinstall_stale "$now"
   if ((queued > 0)); then
     START_SUMMARY=",\"startQueued\":$queued"
     say "{\"agent\":\"queued\",\"workers\":$queued,\"why\":\"$INFLIGHT starting, SBX_START_CONCURRENCY $SBX_START_CONCURRENCY: started in a later run\"}"
   fi
-  ((graced == 0)) || GRACE_SUMMARY=",\"graced\":$graced"
-  renew_tokens "$now"
   # A control plane older than API 1.19.0 sends no `remove`.
   [[ "$(jq -r '.remove | type' <<<"$wanted")" != array ]] || removal "$wanted"
   exec 9>&-
@@ -1256,7 +1451,7 @@ egress() {
 }
 
 summary() { # summary [MORE]: MORE follows "errors" in the line (the egress counts)
-  say "{\"agent\":\"summary\",\"claimed\":$CLAIMED,\"built\":$BUILT,\"failed\":$FAILED,\"started\":$STARTED,\"stopped\":$STOPPED,\"removed\":$REMOVED,\"errors\":$ERRORS,\"installed\":$INSTALLED${1:-}$MEM_SUMMARY$START_SUMMARY$GRACE_SUMMARY}"
+  say "{\"agent\":\"summary\",\"claimed\":$CLAIMED,\"built\":$BUILT,\"failed\":$FAILED,\"started\":$STARTED,\"stopped\":$STOPPED,\"removed\":$REMOVED,\"errors\":$ERRORS,\"installed\":$INSTALLED,\"preempted\":$PREEMPTED${1:-}$MEM_SUMMARY$START_SUMMARY$GRACE_SUMMARY}"
 }
 
 main() {

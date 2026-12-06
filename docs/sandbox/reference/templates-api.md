@@ -138,6 +138,13 @@ template's registered default build and every build of the owner's personal temp
   quota again, nor against the owner's memory allowance.
 - **The answer** is `200 {templateId, buildId, leaseUntil, host}`; `host` is null while no host
   agent has reported.
+- **A system-wide build waiting for room.** System-wide builds are placed before personal ones. A
+  system-wide build that fits no holder now, but would fit once idle personal workers on one of
+  its holders stop, keeps its lease: the answer adds `readiness: activating` and `queued: true`,
+  with `host: null`, and the build reads `activating` and `queued` (no `queuePosition`) until
+  the room shows ([When memory is short](../concepts/templates.md#when-memory-is-short)). It is
+  refused `409 no_active_slot` only when it would fit nowhere even then. A personal lease never
+  displaces anything.
 - **Refusals keep no lease:** `409 template_unavailable` (no registered build under that
   reference, no reporting host holds it, or `reason: memfile_mismatch`), `409 no_active_slot` with
   `Retry-After` (`reason: memory` when memory, not slots, is short), `410 template_retired`, or
@@ -182,6 +189,16 @@ template's registered default build and every build of the owner's personal temp
 - **The token mint** (`POST /v1/sandboxes/{id}/token`, which every Exec needs) refuses an existing
   sandbox on such a build the same way, when the relay does not list its worker. A mint whose
   worker presence cannot be read answers as before.
+- **A worker expected back** (stopped to make room, `readinessReason: preempted`; or after a host
+  restart, or after its leases ended) makes the mint a wait, not a token: it takes your lease as a
+  first use would (unless you hold one) and answers `409 template_not_active` with `readiness`,
+  `reason` when there is one, and `Retry-After`. So does a worker still attached while it is asked
+  to make room. A personal build that can't be placed answers `409 no_active_slot` with
+  `Retry-After`, and a lease over the quota `429 quota_exceeded`. Right after a build, before a
+  host's inventory lists it, the mint waits too. Retry after the wait: the workspace is kept.
+  `mocactl` waits up to 10 minutes (a minute for an MCP tool call). A mint with
+  `{"activity": false}` (one that runs no command: `sbx get`, `sbx env`, `sbx rm`'s last step)
+  never waits and takes no lease: it mints as before.
 - The rest of a sandbox create is unrelated to templates: its `name`, `labels`, lease `mode`,
   `idleTimeoutS` and `cacheDropS`, and its idle lifetime `idleLifetimeS` (at least 3600 s, at most the
   deployment's maximum; `mocactl sbx create --lifetime`). See
@@ -205,8 +222,8 @@ operators find them in [the runbook](../../operate/sandbox-service/runbook.md#th
 | 409  | `not_shareable`         | a promotion of a template that is not `deployment`-visible, or that has a self-attested build                                                                                                                                                                                                        | make it `deployment`-visible (an admin trusts a self-attested build's gate record first)           |
 | 409  | `system_wide`           | `visibility: private` for a system-wide template: "demote it first"                                                                                                                                                                                                                                  | ask an admin to demote it, then change the visibility                                              |
 | 409  | `self_attested`         | `deployment` visibility or a transfer for a template with a self-attested build, or a self-attested build added to a deployment-visible template                                                                                                                                                     | keep it private until an admin trusts the record                                                   |
-| 409  | `template_not_active`   | a use on a build that is not active; its activation has started unless `activate: false`                                                                                                                                                                                                             | retry the same call after `Retry-After`                                                            |
-| 409  | `no_active_slot`        | every host holding the build is at its active limit with leased builds, or (`reason: memory`) has no memory for its worker, or (`reason: not_held`) its host has not listed the new build yet                                                                                                        | retry after `Retry-After`                                                                          |
+| 409  | `template_not_active`   | a use on a build that is not active; its activation has started unless `activate: false`; on a token mint, the sandbox's worker is not attached (for example `reason: preempted`)                                                                                                                    | retry the same call after `Retry-After`                                                            |
+| 409  | `no_active_slot`        | every host holding the build is at its active limit with leased builds, or (`reason: memory`) has no memory for its worker, or (`reason: not_held`) its host has not listed the new build yet; also on a token mint for a personal build that can't be placed                                        | retry after `Retry-After`                                                                          |
 | 409  | `template_unavailable`  | no registered build under that reference, no host holds it, or (`reason: memfile_mismatch`) every holder reports its memory file wrong; on a create or a token mint, also `reason` `not_installed`, `start_failed` or `install_failed` (with `Retry-After`): the build's host can't start its worker | tell your operator; a rebuild clears a mismatch; after `install_failed`, retry after `Retry-After` |
 | 409  | `build_in_use`          | a retire or reject while a live sandbox runs on the build or an active session is pinned to it                                                                                                                                                                                                       | delete those sandboxes or sessions first                                                           |
 | 409  | `quota_changed`         | a `PUT /v1/quota/{subject}` whose `?expect=` is no longer the quota                                                                                                                                                                                                                                  | read again, then write                                                                             |

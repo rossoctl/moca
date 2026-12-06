@@ -19,7 +19,9 @@ import { describeError } from '../core/messages.js';
 import { sanitizeRemote } from '../core/sanitize.js';
 import type { SandboxApiClient, SbxToken } from './api.js';
 import { failed, type ExecRecordTarget, type SbxCtx } from './commands.js';
+import { sleep as timerSleep } from '../core/time.js';
 import { recordCall } from './recorder.js';
+import { whyUnavailable } from './unavailable.js';
 
 /**
  * A connection's lease calls (spec §8.3), as `SandboxExecConn` has them: an abort of `signal`
@@ -125,12 +127,62 @@ function grantOf(t: SbxToken): SandboxTokenGrant {
   };
 }
 
+/** How long a token mint waits for the template's worker (template auto-install spec §7.4). */
+export const MINT_WAIT_MS = 10 * 60_000;
+/** A mint's wait with no Retry-After. */
+const MINT_RETRY_DEFAULT_S = 30;
+/**
+ * The mint's refusals that are a wait (§7.4): the control plane took a first-use lease and the
+ * worker is starting (`template_not_active`), or a personal lease is waiting for room
+ * (`no_active_slot`). `template_unavailable` is not: no worker starts without someone acting.
+ */
+const MINT_WAITS: ReadonlySet<string> = new Set(['template_not_active', 'no_active_slot']);
+
+/** How a token mint waits out a worker that is not attached (§7.4). */
+export interface MintWait {
+  /** Called before each wait, with the refusal's message and the wait. */
+  onWait?: (message: string, waitMs: number) => void;
+  /** The wait (default a timer, cleared on abort); `signal` ends it early. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** How long one mint waits in all before its last refusal is thrown (default MINT_WAIT_MS). */
+  waitBudgetMs?: number;
+  /**
+   * The command's own cancel (Ctrl-C): ends every mint's wait, and its request, whichever caller
+   * asked for the mint (the connection's own asks carry no signal). A per-call signal (a tool
+   * call's) ends that call's mint as well.
+   */
+  waitSignal?: AbortSignal;
+}
+
+/** MCP tool calls and reads (`sbx get`) wait at most this long at the mint (§7.4). */
+export const SHORT_MINT_WAIT_MS = 60_000;
+
+/**
+ * `sbx: <message>; waiting <n> s for the template's worker`, on the command's stderr (§7.4); the
+ * command's sleep, and its Ctrl-C ending the wait.
+ */
+export function mintWaitOf(c: Pick<SbxCtx, 'io' | 'rt' | 'sleep' | 'signal'>): MintWait {
+  return {
+    onWait: (message, waitMs) =>
+      c.io.err(
+        `sbx: ${sanitizeRemote(message)}; waiting ${Math.ceil(waitMs / 1000)} s for the template's worker`,
+      ),
+    sleep: c.sleep ?? c.rt.sleep,
+    ...(c.signal ? { waitSignal: c.signal } : {}),
+  };
+}
+
 /**
  * The sandbox token for one sandbox, minted through the control plane (with the user's login) and
  * kept while it has `max(60, minValidS)` seconds left (SBX0 §6.4: the MCP server refreshes in
  * process; §6.5: an Exec's token covers its timeout plus 60 s). `force` re-mints, for the exec
  * client's one retry after a refusal. Concurrent asks share one mint, except that an activity ask
  * never shares a no-activity mint: it waits that one out and mints its own.
+ *
+ * A mint refused `409 template_not_active` or `409 no_active_slot` (the sandbox's worker is not
+ * attached: starting, or waiting for room; §7.4) is asked again after its Retry-After (default
+ * 30 s), `wait.onWait` told each time, until `wait.waitBudgetMs` is spent: then that refusal is
+ * thrown. Any other refusal is thrown at once.
  */
 export function sandboxTokenFn(
   api: SandboxApiClient,
@@ -138,6 +190,7 @@ export function sandboxTokenFn(
   now: () => number = Date.now,
   /** Called with each token minted, before any caller gets it (`sbx mcp` reads its mode). */
   onMint?: (t: SbxToken) => void,
+  wait: MintWait = {},
 ): {
   token: TokenFn;
   /** The first mint; `activity` false for a read that must not count as use (`sbx get`). */
@@ -161,27 +214,52 @@ export function sandboxTokenFn(
     if (pending) return pending.p;
     const entry = {
       activity,
-      p: api
-        .mintSandboxToken(id, {
-          ...(signal ? { signal } : {}),
-          ...(activity ? {} : { activity: false }),
-        })
-        .then(
-          (t) => {
-            pending = undefined;
-            cur = t;
-            curActivity = activity;
-            onMint?.(t);
-            return t;
-          },
-          (err: unknown) => {
-            pending = undefined;
-            throw err;
-          },
-        ),
+      p: mintWaiting(activity, signal).then(
+        (t) => {
+          pending = undefined;
+          cur = t;
+          curActivity = activity;
+          onMint?.(t);
+          return t;
+        },
+        (err: unknown) => {
+          pending = undefined;
+          throw err;
+        },
+      ),
     };
     pending = entry;
     return entry.p;
+  };
+  const sleep = wait.sleep ?? timerSleep;
+  const budget = wait.waitBudgetMs ?? MINT_WAIT_MS;
+  /** One mint, asked again while the worker is not attached (§7.4), within the budget. */
+  const mintWaiting = async (activity: boolean, callSignal?: AbortSignal): Promise<SbxToken> => {
+    const signals = [callSignal, wait.waitSignal].filter((x): x is AbortSignal => !!x);
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+    const start = now();
+    // Time is what was slept or what the clock says passed, whichever is more: a fake sleep
+    // that moves no clock still spends the budget.
+    let slept = 0;
+    for (;;) {
+      try {
+        return await api.mintSandboxToken(id, {
+          ...(signal ? { signal } : {}),
+          ...(activity ? {} : { activity: false }),
+        });
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 409 && MINT_WAITS.has(err.code))) throw err;
+        const left = budget - Math.max(slept, now() - start);
+        if (left <= 0) throw err;
+        const waitMs = Math.min(Math.max(1, err.retryAfterS ?? MINT_RETRY_DEFAULT_S) * 1000, left);
+        // The why beside the message: memory short, stopped for a system-wide template (§7.4).
+        const why = whyUnavailable(err.reason);
+        wait.onWait?.(why ? `${err.message} (${why})` : err.message, waitMs);
+        await sleep(waitMs, signal);
+        slept += waitMs;
+        if (signal?.aborted) throw signal.reason;
+      }
+    }
   };
   const get = async (
     force: boolean,
@@ -271,10 +349,15 @@ export async function openExec(
     signal?: AbortSignal;
     /** The first mint's activity hint (default true); false for a read (`sbx get`). */
     activity?: boolean;
-  } = {},
+  } & MintWait = {},
 ): Promise<OpenedExec> {
   const api = ctx.api;
-  const t = sandboxTokenFn(api, id, Date.now, o.onToken);
+  const t = sandboxTokenFn(api, id, Date.now, o.onToken, {
+    ...(o.onWait ? { onWait: o.onWait } : {}),
+    ...(o.sleep ? { sleep: o.sleep } : {}),
+    ...(o.waitBudgetMs !== undefined ? { waitBudgetMs: o.waitBudgetMs } : {}),
+    ...(o.waitSignal ? { waitSignal: o.waitSignal } : {}),
+  });
   const first = await t.first(o.signal, o.activity ?? true);
   let sandboxExpiresAt = o.sandboxExpiresAt;
   const life = grantOf(first).lifetimeS;
@@ -297,7 +380,23 @@ export async function openExec(
     ...(o.keepalive !== undefined ? { keepalive: o.keepalive } : {}),
   });
   const tag = execTagger(ctx.execRecord, id);
-  const exec: Exec = tag ? (command, opts) => c.exec(command, tag(opts)) : c.exec;
+  // A draining worker's refusal (decision 9): the command never started, so it is sent once
+  // more, after a fresh mint, which waits for the worker to be attached again (§7.4). Both tries
+  // are one Exec of the command's: one correlation id, each attempt recorded once under it, as
+  // the connection's own retry after a token refusal is.
+  const exec: Exec = async (command, opts) => {
+    const tagged = tag ? tag(opts) : opts;
+    try {
+      return await c.exec(command, tagged);
+    } catch (err) {
+      if (!workerStopping(err)) throw err;
+      // An activity mint, whatever the opening's hint: an Exec's own token ask is always activity
+      // (sandbox-client's exec path), so this asks only what the Exec itself already did, and an
+      // `activity: false` opening's reads and deletes never reach here.
+      await t.force(opts?.signal);
+      return c.exec(command, tagged);
+    }
+  };
   const process: ProcessCall = c.process
     ? tag
       ? (op, args, opts) => c.process!(op, args, tag(opts))
@@ -359,6 +458,22 @@ export const EXIT_KILLED = 124;
  * sysexits' EX_TEMPFAIL.
  */
 export const EXIT_BUSY = 75;
+
+/** grpc-js's status.UNAVAILABLE (mocactl does not depend on grpc-js). */
+const GRPC_UNAVAILABLE = 14;
+
+/**
+ * Whether an Exec was refused by a draining worker (`worker_stopping:`, which the relay sends as
+ * UNAVAILABLE) before its command started: safe to send once more after a fresh mint.
+ */
+export function workerStopping(err: unknown): boolean {
+  return (
+    err instanceof ExecMachineryError &&
+    err.grpcCode === GRPC_UNAVAILABLE &&
+    (err.wire ?? '').startsWith('worker_stopping:') &&
+    !err.mayHaveRun
+  );
+}
 
 /** Whether an Exec failed before its command started, for want of capacity: safe to send again. */
 export function refusedBeforeStart(err: unknown): boolean {
