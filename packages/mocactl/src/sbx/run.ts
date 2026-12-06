@@ -174,7 +174,8 @@ export async function cmdRun(
     if (timeout !== undefined && cap !== undefined && timeout > cap) {
       c.io.err(
         `sbx: --timeout ${timeout}s is over what the sandbox token allows; running with ${cap}s ` +
-          `(the token's lifetime minus ${TOKEN_MARGIN_S}s)`,
+          `(the token's lifetime minus ${TOKEN_MARGIN_S}s); run a longer job in steps that save ` +
+          `their progress under /workspace`,
       );
       timeoutS = cap;
     }

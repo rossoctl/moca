@@ -46,6 +46,14 @@ What a template, a build and a tag are is in
   takes an `active` slot. The defaults are in the
   [Template API's quota table](../reference/templates-api.md#quotas).
 
+- **An operator, once per build.** In this release, your build registers by itself, but its
+  sandboxes can't run until an operator installs its worker: the host agent builds templates and
+  installs no worker. Until then, `activate --wait` (step 6) keeps waiting. When `follow` (step 5)
+  reads `registered`, tell your operator the template id; their steps are in
+  [Offer templates to every user](../../operate/sandbox-service/offer-templates.md#deployment-visible-templates-in-the-store).
+  [ADR-0051](../../adrs/0051-template-workers-installed-by-host-agent.md) designs removing this
+  step.
+
 Your image must be pinned by digest in the spec: `repository@sha256:<64 hex>`, never a tag.
 
 ## 2. Pick a profile
@@ -132,6 +140,8 @@ Field by field:
 - **`image`**: your image, pinned by digest. No tag beside the digest.
 - **`guest_ram_mb`**, **`vcpus`**: the VM's memory in MiB (at least 128) and its vCPUs (1 to 32),
   within your profile's limits. They are fixed in the build.
+- **`workspace_mb`** (optional): the size of the sandbox's `/workspace` in MiB, 256 to 65536 and
+  within your profile's limit (default 2048). It is fixed in the build too.
 - **`egress`**: `false` gives the sandbox no network at all. `true` gives it the KVM host's
   allowlisted egress.
 - **`seed`**: a bash command that fills a new sandbox's empty `/workspace` (a `git clone`, say), or
@@ -205,12 +215,17 @@ mocactl sbx run --sandbox <sandbox id> -- python3 --version
 run. In a git repository, `mocactl sbx up --template my-python` brings the repository up in a
 sandbox of your template instead.
 
-**If `activate --wait` keeps waiting**, the build's worker may not be installed on
-its host yet: the host agent builds templates but installs no worker, so an operator does that once
-per build. Ask your operator.
+**If `activate --wait` keeps waiting**, the build's worker may not be installed on its host yet
+(see [What you need](#1-what-you-need)): ask your operator, with the template id.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).
+
+**A long job runs in steps.** Each command runs for at most the sandbox token's lifetime minus
+60 s (14 minutes by default, 59 minutes at most), and in the default `per-exec` mode only
+`/workspace` is kept from one command to the next: no process, nor any file elsewhere. Run a
+longer job as steps that save their progress under `/workspace`
+([Long jobs](work-with-a-sandbox.md#long-jobs)).
 
 ## 7. Make it available to others
 
@@ -243,7 +258,7 @@ is created. The common ones:
 | `registry.repository` | that registry admits only listed repositories | ask an admin to list yours                                                                   |
 | `M1`                  | the image is not pinned by digest             | write `repository@sha256:<64 hex>`, with no tag                                              |
 | `M7.id`               | the id is not well formed                     | lower-case letters, digits and dashes, at most 31 characters                                 |
-| `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb` and `vcpus` to the profile (`mocactl sbx policy`)                         |
+| `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb`, `vcpus` and `workspace_mb` to the profile (`mocactl sbx policy`)         |
 | `X12`                 | `skip_git_identity_check` with no gate record | drop the field                                                                               |
 
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and

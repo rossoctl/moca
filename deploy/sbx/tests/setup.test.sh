@@ -269,7 +269,9 @@ refusals=(
   'export SBX_MODES_ALLOWED=lease+processes SBX_IDLE_CEILING_S=2700 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed .* \(3630 s\)'
   'export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 => SBX_JANITOR_WAIT_MINUTES \(3660 s\) must exceed .* \(5430 s\)'
   'export SBX_WORKSPACE_IMAGE_MB=-1 => SBX_WORKSPACE_IMAGE_MB must be a positive whole number'
-  "export SBX_WORKSPACE_IMAGE_MB=2049 => SBX_WORKSPACE_IMAGE_MB \\(2049\\) is larger than the snapshot's 2048 MiB workspace drive .*#907"
+  "export SBX_WORKSPACE_IMAGE_MB=65537 => SBX_WORKSPACE_IMAGE_MB \\(65537\\) is larger than the largest workspace drive a snapshot can have \\(65536 MiB, deploy/microvm/build-snapshot.sh --workspace-mb\\)"
+  'export SBX_WORKSPACE_IMAGE_MB=2049 SBX_WORKSPACE_FS_GIB=10 => SBX_MAX_TOTAL \(.*\) x SBX_WORKSPACE_IMAGE_MB \(2049\) exceeds 80% of SBX_WORKSPACE_FS_GIB'
+  'export SBX_WORKSPACE_IMAGE_MB=4096 SBX_WORKSPACE_FS_GIB=10 => SBX_MAX_TOTAL \(.*\) x SBX_WORKSPACE_IMAGE_MB \(4096\) exceeds 80% of SBX_WORKSPACE_FS_GIB'
   'export SBX_MAX_TOTAL=999999999 SBX_WORKSPACE_IMAGE_MB=999999999 SBX_WORKSPACE_FS_GIB=999999999 => SBX_MAX_TOTAL must be'
   'export SBX_MAX_TOTAL=1 SBX_WORKSPACE_IMAGE_MB=999999999 SBX_WORKSPACE_FS_GIB=999999999 => SBX_WORKSPACE_IMAGE_MB must be'
   'export SBX_MAX_PER_SUBJECT=999999999 => SBX_MAX_PER_SUBJECT must be'
@@ -296,16 +298,25 @@ refusals=(
 refuse_each ': >"$MOCK_LOG"' '' "${refusals[@]}"
 pass 'refuses missing or malformed inputs before applying anything, each saying why'
 
-# #907: the workspace-size cap in setup.sh and install-host.sh is the golden snapshot's workspace drive,
-# deploy/microvm/build-snapshot.sh's WORKSPACE_IMAGE_BYTES. Changing one without the others fails here.
-snap_mb="$(sed -n 's/^WORKSPACE_IMAGE_BYTES=\$((\(.*\)))$/\1/p' "$SRC/deploy/microvm/build-snapshot.sh")"
-[[ -n "$snap_mb" ]] || fail 'no WORKSPACE_IMAGE_BYTES=$((...)) line in deploy/microvm/build-snapshot.sh'
-snap_mb=$(((snap_mb) / 1024 / 1024))
-for f in "$SRC/deploy/sbx/setup.sh" "$SRC/deploy/sbx/install-host.sh"; do
-  cap="$(sed -n 's/^SNAPSHOT_WORKSPACE_MB=\([0-9]*\)$/\1/p' "$f")"
-  [[ "$cap" == "$snap_mb" ]] || fail "$f: SNAPSHOT_WORKSPACE_MB=$cap, but build-snapshot.sh's workspace drive is $snap_mb MiB"
-done
-pass "the workspace-size cap in setup.sh and install-host.sh is build-snapshot.sh's $snap_mb MiB workspace drive (#907)"
+# #907: a restored guest cannot mount a workspace image larger than its snapshot's drive, which
+# deploy/microvm/build-snapshot.sh --workspace-mb sizes (default 2048) and records as workspace_mb.
+# install-host.sh sets each worker's SH_WORKSPACE_IMAGE_MB from its snapshot's record, 2048 for a
+# snapshot without one (built when the drive was a fixed 2 GiB); setup.sh, which sees no snapshot, only
+# bounds SBX_WORKSPACE_IMAGE_MB (its disk check's per-sandbox size) by build-snapshot.sh's largest drive. Changing one without the others fails here.
+BS="$SRC/deploy/microvm/build-snapshot.sh"
+ws_default="$(sed -n 's/^WORKSPACE_MB=\([0-9]*\)$/\1/p' "$BS")"
+ws_max="$(sed -n 's/^WORKSPACE_MB_MAX=\([0-9]*\)$/\1/p' "$BS")"
+[[ "$ws_default" == 2048 ]] ||
+  fail "build-snapshot.sh's default workspace drive is '$ws_default' MiB, not the 2048 MiB (2 GiB) of every snapshot built before --workspace-mb"
+[[ "$(sed -n 's/^LEGACY_WORKSPACE_MB=\([0-9]*\)$/\1/p' "$SRC/deploy/sbx/install-host.sh")" == "$ws_default" ]] ||
+  fail "install-host.sh's LEGACY_WORKSPACE_MB is not build-snapshot.sh's default $ws_default MiB drive"
+[[ -n "$ws_max" && "$(sed -n 's/^SNAPSHOT_WORKSPACE_MAX_MB=\([0-9]*\)$/\1/p' "$SRC/deploy/sbx/setup.sh")" == "$ws_max" ]] ||
+  fail "setup.sh's SNAPSHOT_WORKSPACE_MAX_MB is not build-snapshot.sh's WORKSPACE_MB_MAX ($ws_max)"
+[[ "$(sed -n 's/.*SBX_WORKSPACE_IMAGE_MB:=\([0-9]*\).*/\1/p' "$SRC/deploy/sbx/setup.sh")" == "$ws_default" ]] ||
+  fail "setup.sh's default SBX_WORKSPACE_IMAGE_MB is not build-snapshot.sh's default $ws_default MiB drive"
+! grep -q '^SNAPSHOT_WORKSPACE_MB=' "$SRC/deploy/sbx/setup.sh" "$SRC/deploy/sbx/install-host.sh" ||
+  fail 'a fixed SNAPSHOT_WORKSPACE_MB cap is back in setup.sh or install-host.sh'
+pass "the workspace drive: build-snapshot.sh's default $ws_default MiB is setup.sh's default and install-host.sh's for an unrecorded snapshot; setup.sh's cap is build-snapshot.sh's $ws_max MiB maximum (#907)"
 
 # An openssl without Ed25519 (LibreSSL, OpenSSL < 1.1.1) is refused before anything is applied.
 mkdir -p "$TMP/oldssl"
@@ -2044,3 +2055,11 @@ MI="ghcr.io/example/moca@sha256:$(printf 'b%.0s' {1..64})"
 grep -q 'SBX_TEST_USERS is not supported with SBX_PROFILE=combined' "$TMP/out" || fail "the combined refusal: $(tail -2 "$TMP/out")"
 ! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail 'the combined refusal changed something first'
 pass 'SBX_TEST_USERS with SBX_PROFILE=combined: refused before anything applies'
+
+# #907: the workspace drive is each snapshot's (build-snapshot.sh --workspace-mb), so setup.sh no longer
+# refuses an SBX_WORKSPACE_IMAGE_MB above 2048: it is only the per-sandbox size of the disk check and the
+# bundle's legacy line, which install-host.sh replaces with the snapshot's drive.
+reset_state
+run_setup export SBX_WORKSPACE_IMAGE_MB=4096 || fail "SBX_WORKSPACE_IMAGE_MB=4096 was refused: $(tail -2 "$TMP/out")"
+grep -qx 'SH_WORKSPACE_IMAGE_MB=4096' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle does not carry SBX_WORKSPACE_IMAGE_MB=4096'
+pass 'SBX_WORKSPACE_IMAGE_MB=4096 (above the old fixed 2048) is accepted when the disk check holds'

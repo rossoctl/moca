@@ -174,9 +174,10 @@ class Guest(unittest.TestCase):
         self.assertIn("cd /workspace && pytest -q", cmd)
 
     def test_the_workspace_is_the_guests_size(self):
-        # The guest's /workspace drive is at most the golden snapshot's (deploy/sbx/setup.sh).
+        # The guest's /workspace drive is the snapshot's, build-snapshot.sh's default --workspace-mb
+        # unless a build asks for another size.
         self.assertIn(f"{gg.WORKSPACE}:rw,exec,size=2048m", gg.EMULATION_FLAGS)
-        m = re.search(r"^SNAPSHOT_WORKSPACE_MB=(\d+)$", (TPL.parent / "setup.sh").read_text(), re.M)
+        m = re.search(r"^WORKSPACE_MB=(\d+)$", (TPL.parents[1] / "microvm" / "build-snapshot.sh").read_text(), re.M)
         self.assertEqual(int(m.group(1)), gg.WORKSPACE_MB)
 
     def test_the_spec_quotes_its_seed(self):
