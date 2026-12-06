@@ -20,9 +20,21 @@ sidebar_position: 2
 - **Delete and de-enrollment take effect within one token lifetime plus 30 s** (15 minutes by
   default, so 15.5 minutes). A sandbox token already issued keeps working until it expires. A
   command still running at that point is cancelled.
-- **The longest single command is one token lifetime minus 60 s** (14 minutes by default).
-  `run`'s `--timeout` defaults to, and is capped at, that. Split longer work into
-  several calls.
+- **The longest single command is one token lifetime minus 60 s** (14 minutes by default, 59
+  minutes at most). Your operator sets the token lifetime, from 5 to 60 minutes (15 by default),
+  so no deployment runs one command for longer than 59 minutes. `run`'s `--timeout` defaults to,
+  and is capped at, that: a larger `--timeout` is cut to it, with a note. A command still running
+  30 s after its token expires is cancelled. Split longer work into steps that each finish under
+  the cap and save their progress under `/workspace`
+  ([Long jobs](../how-to/work-with-a-sandbox.md#long-jobs)).
+- **Only `/workspace` persists between commands** in the default `per-exec` mode. Each command runs
+  in a VM of its own, removed when the command returns: `/tmp`, the home directory, installs
+  outside `/workspace`, and every process, including one started with `&`, `nohup` or `setsid`,
+  are gone by the next command. A [lease mode](../how-to/lease-mode.md) keeps the guest between
+  commands: `lease` keeps its files, but still ends every process when its command ends;
+  `lease+processes` also keeps the processes you start with `mocactl sbx proc start`, for 4 hours
+  by default plus up to 30 minutes' grace, and stays off until its security review is signed off. Your deployment may
+  allow neither.
 - **Files over 12 MiB are not pushed** (`--max-file` sets another cap, sending a larger file in
   14 MiB pieces, one sandbox command each): `push` refuses and names them. Leave one out with
   `.git/info/exclude` (yours only) or `.gitignore` (shared); a tracked file is pushed even when
