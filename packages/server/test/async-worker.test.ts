@@ -1,6 +1,6 @@
 import { createServer, type AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createClient, type RedisClientType } from 'redis';
 import { RedisWorkQueue } from '@moca/work-queue';
 
@@ -34,6 +34,7 @@ const {
 } = await import('../src/async-worker.js');
 
 import { SubjectCounter } from '../src/subject-quota.js';
+import { nextTurn, until } from './helpers/until.js';
 
 /** A port nothing listens on: a real socket target, with no real Redis needed. */
 async function closedPort(): Promise<number> {
@@ -43,8 +44,6 @@ async function closedPort(): Promise<number> {
   await new Promise<void>((r) => s.close(() => r()));
   return port;
 }
-
-const settle = () => new Promise((r) => setTimeout(r, 50));
 
 beforeEach(() => {
   created.length = 0;
@@ -169,7 +168,7 @@ describe('armAsyncReaper', () => {
   it('sweeps once immediately, before any interval elapses', async () => {
     const q = queue();
     const stop = armAsyncReaper({ queue: q as never, consumerId: 'c', deadLetter: vi.fn() });
-    await vi.waitFor(() => expect(q.reapDeadLetters).toHaveBeenCalledTimes(1));
+    await until(() => expect(q.reapDeadLetters).toHaveBeenCalledTimes(1));
     stop();
   });
 
@@ -177,7 +176,7 @@ describe('armAsyncReaper', () => {
     const q = queue();
     const deadLetter = vi.fn(async () => {});
     const stop = armAsyncReaper({ queue: q as never, consumerId: 'c', deadLetter });
-    await vi.waitFor(() => expect(deadLetter).toHaveBeenCalledWith('t-1'));
+    await until(() => expect(deadLetter).toHaveBeenCalledWith('t-1'));
     stop();
   });
 
@@ -186,7 +185,7 @@ describe('armAsyncReaper', () => {
     q.reapDeadLetters = vi.fn(async () => [{ entryId: '1-1', turnId: '' }]);
     const deadLetter = vi.fn(async () => {});
     const stop = armAsyncReaper({ queue: q as never, consumerId: 'c', deadLetter });
-    await vi.waitFor(() => expect(q.ack).toHaveBeenCalledWith('1-1'));
+    await until(() => expect(q.ack).toHaveBeenCalledWith('1-1'));
     expect(deadLetter).not.toHaveBeenCalled();
     stop();
   });
@@ -201,7 +200,7 @@ describe('armAsyncReaper', () => {
       order.push('write');
     });
     const stop = armAsyncReaper({ queue: q as never, consumerId: 'c', deadLetter });
-    await vi.waitFor(() => expect(order).toEqual(['write', 'ack']));
+    await until(() => expect(order).toEqual(['write', 'ack']));
     stop();
   });
 
@@ -216,7 +215,7 @@ describe('armAsyncReaper', () => {
       }),
       log,
     });
-    await vi.waitFor(() => expect(log).toHaveBeenCalled());
+    await until(() => expect(log).toHaveBeenCalled());
     expect(q.ack).not.toHaveBeenCalled();
     stop();
   });
@@ -237,7 +236,7 @@ describe('armAsyncReaper', () => {
       }),
       onReaped: () => order.push('count'),
     });
-    await vi.waitFor(() => expect(order).toEqual(['write', 'ack', 'count']));
+    await until(() => expect(order).toEqual(['write', 'ack', 'count']));
     stop();
   });
 
@@ -254,7 +253,7 @@ describe('armAsyncReaper', () => {
       onReaped,
       log,
     });
-    await vi.waitFor(() => expect(log).toHaveBeenCalled());
+    await until(() => expect(log).toHaveBeenCalled());
     expect(onReaped).not.toHaveBeenCalled();
     stop();
   });
@@ -271,7 +270,7 @@ describe('armAsyncReaper', () => {
       deadLetter: vi.fn(),
       onReaped,
     });
-    await vi.waitFor(() => expect(onReaped).toHaveBeenCalledTimes(1));
+    await until(() => expect(onReaped).toHaveBeenCalledTimes(1));
     stop();
   });
 
@@ -292,7 +291,7 @@ describe('armAsyncReaper', () => {
       }),
       log,
     });
-    await vi.waitFor(() => expect(q.ack).toHaveBeenCalledWith('1-2'));
+    await until(() => expect(q.ack).toHaveBeenCalledWith('1-2'));
     expect(q.ack).not.toHaveBeenCalledWith('1-1');
     expect(log.mock.calls.flat().join(' ')).toContain('1-1');
     stop();
@@ -309,7 +308,7 @@ describe('armAsyncReaper', () => {
       deadLetter: vi.fn(),
       log: vi.fn(),
     });
-    await vi.waitFor(() => expect(q.gcIdleConsumers).toHaveBeenCalled());
+    await until(() => expect(q.gcIdleConsumers).toHaveBeenCalled());
     stop();
   });
 
@@ -323,7 +322,7 @@ describe('armAsyncReaper', () => {
       }),
       log: vi.fn(),
     });
-    await vi.waitFor(() => expect(q.gcIdleConsumers).toHaveBeenCalled());
+    await until(() => expect(q.gcIdleConsumers).toHaveBeenCalled());
     stop();
   });
 
@@ -334,7 +333,7 @@ describe('armAsyncReaper', () => {
     });
     const log = vi.fn();
     const stop = armAsyncReaper({ queue: q as never, consumerId: 'c', deadLetter: vi.fn(), log });
-    await vi.waitFor(() => expect(log.mock.calls.flat().join(' ')).toContain('gc exploded'));
+    await until(() => expect(log.mock.calls.flat().join(' ')).toContain('gc exploded'));
     expect(q.ack).toHaveBeenCalledWith('1-1');
     stop();
   });
@@ -342,7 +341,7 @@ describe('armAsyncReaper', () => {
   it('collects idle consumers in the same sweep', async () => {
     const q = queue();
     const stop = armAsyncReaper({ queue: q as never, consumerId: 'c', deadLetter: vi.fn() });
-    await vi.waitFor(() => expect(q.gcIdleConsumers).toHaveBeenCalledWith(300_000));
+    await until(() => expect(q.gcIdleConsumers).toHaveBeenCalledWith(300_000));
     stop();
   });
 
@@ -399,13 +398,14 @@ describe('armAsyncLeafWorker', () => {
   let errorLog: ReturnType<typeof vi.spyOn>;
   let warnLog: ReturnType<typeof vi.spyOn>;
 
-  beforeEach(() => {
+  // Silenced for the whole describe, not per test: a worker's clients log their give-up after its
+  // test has ended, and nothing marks when the last such line has come.
+  beforeAll(() => {
     errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     warnLog = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   });
 
-  afterEach(async () => {
-    await settle();
+  afterAll(() => {
     errorLog.mockRestore();
     warnLog.mockRestore();
   });
@@ -449,6 +449,20 @@ describe('armAsyncLeafWorker', () => {
     const raw = createClient({ url: 'redis://127.0.0.1:6379' }) as RedisClientType;
     await raw.connect();
     await raw.xAdd(stream, '*', { turnId: 'seed' });
+    // The poll interval under the test's hand, and each depth() call's outcome as it lands.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const outcomes: string[] = [];
+    const realDepth = RedisWorkQueue.prototype.depth;
+    const depthSpy = vi.spyOn(RedisWorkQueue.prototype, 'depth').mockImplementation(function (
+      this: RedisWorkQueue,
+    ) {
+      const p = realDepth.call(this);
+      p.then(
+        () => outcomes.push('ok'),
+        () => outcomes.push('failed'),
+      );
+      return p;
+    });
 
     const env = {
       SH_ASYNC_DRAIN: '1',
@@ -466,37 +480,36 @@ describe('armAsyncLeafWorker', () => {
     expect(worker).not.toBeNull();
 
     try {
-      // The immediate post-ensureGroup poll, well under the 10 s interval.
-      await vi.waitFor(
-        () => {
-          expect(worker!.stats().asyncQueueDepth).toBe(1);
-        },
-        { timeout: 5_000, interval: 50 },
-      );
+      // The immediate post-ensureGroup poll, before any interval.
+      await until(() => expect(worker!.stats().asyncQueueDepth).toBe(1));
       const firstOldestAgeMs = worker!.stats().asyncOldestAgeMs;
       expect(Number.isFinite(firstOldestAgeMs)).toBe(true);
 
       // Break the NEXT poll: delete the stream (and its group) so depth()'s xInfoGroups
       // rejects with "no such key" -- the .catch()'s contract under test.
       await raw.del(stream);
-      await new Promise((r) => setTimeout(r, ASYNC_DEPTH_INTERVAL_MS + 500));
+      vi.advanceTimersByTime(ASYNC_DEPTH_INTERVAL_MS);
+      await until(() => outcomes.includes('failed'));
+      await nextTurn(); // the poll's own handler of that rejection runs after ours
 
       expect(worker!.stats()).toMatchObject({
         asyncQueueDepth: 1,
         asyncOldestAgeMs: firstOldestAgeMs,
       });
     } finally {
+      depthSpy.mockRestore();
       await worker!.stop();
       await raw.del(stream).catch(() => undefined);
       await raw.quit().catch(() => undefined);
     }
-  }, 15_000);
+  });
 
   // Guards stop()'s depth-timer teardown: without `clearInterval(depthTimer)` the 10 s poll
   // outlives stop() and, through the reconnecting Proxy's `!isOpen` re-arm, reopens the client
   // stop() just destroyed -- inside the 20 s shutdown grace, not after it.
   it('stop() cancels the depth poll: no further depth() call after stop, even past one interval', async () => {
     const stream = `test-leaf-stream-${randomUUID()}`;
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] }); // the poll interval, by hand
     const depthSpy = vi.spyOn(RedisWorkQueue.prototype, 'depth');
     const env = {
       SH_ASYNC_DRAIN: '1',
@@ -514,13 +527,14 @@ describe('armAsyncLeafWorker', () => {
     expect(worker).not.toBeNull();
 
     try {
-      await vi.waitFor(() => expect(depthSpy.mock.calls.length).toBeGreaterThanOrEqual(1), {
-        timeout: 5_000,
-        interval: 50,
-      });
+      await until(() => depthSpy.mock.calls.length >= 1);
+      // The interval does fire while the worker runs, so the check below can tell.
+      vi.advanceTimersByTime(ASYNC_DEPTH_INTERVAL_MS);
+      expect(depthSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
       const callsAtStop = depthSpy.mock.calls.length;
       await worker!.stop();
-      await new Promise((r) => setTimeout(r, ASYNC_DEPTH_INTERVAL_MS + 500));
+      // A poll left armed calls depth() synchronously as its interval fires.
+      vi.advanceTimersByTime(ASYNC_DEPTH_INTERVAL_MS * 2);
       expect(depthSpy.mock.calls.length).toBe(callsAtStop);
     } finally {
       depthSpy.mockRestore();
@@ -529,7 +543,7 @@ describe('armAsyncLeafWorker', () => {
       await raw.del(stream).catch(() => undefined);
       await raw.quit().catch(() => undefined);
     }
-  }, 15_000);
+  });
 });
 
 describe('createAsyncTally', () => {

@@ -33,6 +33,7 @@ vi.mock('@moca/harness/run-turn', () => ({
 
 import { startServer } from '../src/server.js';
 import { executeTurn } from '@moca/harness/run-turn';
+import { until } from './helpers/until.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const signer = makeSigner(privateKey.export({ format: 'pem', type: 'pkcs8' }).toString());
@@ -90,7 +91,7 @@ function post(headers: Record<string, string>): Promise<{ status: number; text: 
 
 /** The reporter is fire-and-forget (`void`), so wait for the turn-end write to land. */
 async function endReport(): Promise<Record<string, string>> {
-  await vi.waitFor(() => {
+  await until(() => {
     expect(hSet.mock.calls.some(([, f]) => f.turnEndedAt !== undefined)).toBe(true);
   });
   return hSet.mock.calls.find(([, f]) => f.turnEndedAt !== undefined)![1];
@@ -113,7 +114,7 @@ beforeEach(async () => {
       }),
     );
   });
-  await new Promise<void>((r) => cp.listen(0, () => r()));
+  await new Promise<void>((r) => cp.listen(0, '127.0.0.1', () => r()));
   process.env.SH_SESSION_TOKEN_PUBLIC_KEYS = `${keyIdFor(publicKey)}:${publicKeyToBase64(publicKey)}`;
   process.env.SH_CONTROL_PLANE_URL = `http://127.0.0.1:${(cp.address() as { port: number }).port}`;
   process.env.SH_EXCHANGE_TOKEN = 'shared-abc'; // notsecret
@@ -134,7 +135,7 @@ beforeEach(async () => {
     });
     throw new Error('model upstream failed');
   });
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });

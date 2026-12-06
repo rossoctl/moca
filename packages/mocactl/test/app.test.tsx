@@ -19,8 +19,6 @@ import { fakeOs, testRuntime } from './helpers/runtime.js';
 
 const opts = { setup: false, noAnimation: true };
 
-/** One event-loop turn: the microtasks and the scheduler task a render queued run before it ends. */
-
 /**
  * A mounted App's frame count and wait, by its stdin, so `send` and `press` can tell when a key
  * has been taken and drawn.

@@ -108,13 +108,13 @@ beforeEach(async () => {
     res.writeHead(cpReply.status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(cpReply.body));
   });
-  await new Promise<void>((r) => cp.listen(0, () => r()));
+  await new Promise<void>((r) => cp.listen(0, '127.0.0.1', () => r()));
   process.env.SH_SESSION_TOKEN_PUBLIC_KEYS = `${keyIdFor(publicKey)}:${publicKeyToBase64(publicKey)}`;
   process.env.SH_CONTROL_PLANE_URL = `http://127.0.0.1:${(cp.address() as { port: number }).port}`;
   process.env.SH_EXCHANGE_TOKEN = 'shared-abc'; // notsecret
   vi.mocked(runTurn).mockClear();
   vi.mocked(executeTurn).mockClear();
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
@@ -323,7 +323,7 @@ describe('a malformed SH_SESSION_TOKEN_PUBLIC_KEYS', () => {
     // and /healthz never touches the keyset -- so the pod went Ready, stayed Ready, and 500ed every
     // turn. This boot call is what makes that comment's claim true here.
     process.env.SH_SESSION_TOKEN_PUBLIC_KEYS = 'garbage';
-    expect(() => startServer(0)).toThrow(/SH_SESSION_TOKEN_PUBLIC_KEYS/);
+    expect(() => startServer(0, '127.0.0.1')).toThrow(/SH_SESSION_TOKEN_PUBLIC_KEYS/);
   });
 
   it('refuses a turn with a typed 503 when the env goes bad AFTER boot, leaking no error text', async () => {

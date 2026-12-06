@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFailed, onTestFinished } from 'vitest';
 
 const src = readFileSync(fileURLToPath(new URL('../src/worker.ts', import.meta.url)), 'utf8');
 const serverSrc = readFileSync(fileURLToPath(new URL('../src/server.ts', import.meta.url)), 'utf8');
@@ -39,18 +39,14 @@ async function bootWorker(
       child.kill('SIGKILL');
     }
   });
+  // A worker that never readies nor exits fails at the test's timeout: killed then, its stderr shown.
+  onTestFinished(() => void child.kill('SIGKILL'));
+  onTestFailed(() => console.error(`worker stderr:\n${stderr}`));
   // 'close', not 'exit': only 'close' guarantees the piped stderr has been drained. An 'error'
-  // (tsx missing, spawn refused) rejects instead of waiting out the timer.
+  // (tsx missing, spawn refused) rejects.
   const status = await new Promise<number | null>((resolve, reject) => {
-    const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
-    child.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.once('close', (code) => {
-      clearTimeout(timer);
-      resolve(code);
-    });
+    child.once('error', reject);
+    child.once('close', resolve);
   });
   return { status, stderr, ready };
 }

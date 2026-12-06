@@ -133,6 +133,7 @@ describe('readTenancy', () => {
     const pathological = '_SERVICE_PORT'.repeat(20_000) + '!';
     const started = performance.now();
     expect(isTenancyNearMiss(pathological)).toBe(false);
+    // timing: a cost that scales with input, linear against quadratic, measured on the clock
     expect(performance.now() - started).toBeLessThan(500);
   });
 
