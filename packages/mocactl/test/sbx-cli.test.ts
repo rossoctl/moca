@@ -1426,6 +1426,59 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     );
   });
 
+  it("waits out no_active_slot as well, and says a template_not_active wait's reason", async () => {
+    const { home, env, io } = setup();
+    const NOT_ACTIVE = "template 'node22' is unavailable: retry after the wait";
+    const NOT_LISTED = "its host has not listed this build's snapshot yet";
+    let n = 0;
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () =>
+        ++n === 1
+          ? {
+              status: 409,
+              body: {
+                error: 'template_not_active',
+                message: NOT_ACTIVE,
+                readiness: 'unavailable',
+                reason: 'memory',
+              },
+              headers: { 'retry-after': '15' },
+            }
+          : n === 2
+            ? {
+                status: 409,
+                body: {
+                  error: 'no_active_slot',
+                  message: NOT_LISTED,
+                  readiness: 'unavailable',
+                  reason: 'not_held',
+                },
+                headers: { 'retry-after': '15' },
+              }
+            : { status: 201, body: sandbox() },
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    let t = 0;
+    rt.sleep = async (ms: number) => {
+      slept.push(ms);
+      t += ms;
+    };
+    rt.now = () => t;
+    const s = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    );
+    expect(s.id).toBe(SBX);
+    expect(slept).toEqual([15_000, 15_000]);
+    const errs = io.errs.join('');
+    expect(errs).toContain(
+      `sbx: ${NOT_ACTIVE} (no host holding it has the memory for its worker now); retrying in 15 s`,
+    );
+    // no_active_slot's own message says why: nothing is added to it.
+    expect(errs).toContain(`sbx: ${NOT_LISTED}; retrying in 15 s`);
+  });
+
   it('gives up waiting for an activation after 10 minutes, with the refusal', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({
@@ -1455,7 +1508,12 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     const cp = fakeCp({
       'POST /v1/sandboxes': () => ({
         status: 409,
-        body: { error: 'no_active_slot', message: 'full', readiness: 'unavailable' },
+        body: {
+          error: 'template_unavailable',
+          message: 'its worker is not installed',
+          readiness: 'unavailable',
+          reason: 'not_installed',
+        },
         headers: { 'retry-after': '60' },
       }),
     });
@@ -1464,7 +1522,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       { rt, api, url: URL_, io, json: false },
       { template: 'node22' },
     ).catch((e: unknown) => e);
-    expect(err).toMatchObject({ status: 409, code: 'no_active_slot' });
+    expect(err).toMatchObject({ status: 409, code: 'template_unavailable' });
     expect(cp.calls.length).toBe(1);
   });
 

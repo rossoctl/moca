@@ -33,6 +33,7 @@ import { afterText, lifetimeNotTakenText, relativeText } from './lifetime.js';
 import { forgetNotices } from './notices.js';
 import { SANDBOX_ID_RE } from './state.js';
 import { seedSandbox, type SeedResult } from './templates.js';
+import { whyUnavailable } from './unavailable.js';
 
 /**
  * `mocactl sbx`'s exit codes (SBX0 §6.1), as `mocactl auth token`'s beyond 0 and 2; 5 when a wait
@@ -623,12 +624,22 @@ export async function createWaitingForActivation(
         body = named();
         continue;
       }
-      if (!(err instanceof ApiError && err.status === 409 && err.code === 'template_not_active'))
+      // Both 409s are waits (self-serve templates §7.4): an activation started, or a first-use
+      // lease waiting for room or for its host to list a new build (no_active_slot).
+      if (!(
+        err instanceof ApiError &&
+        err.status === 409 &&
+        (err.code === 'template_not_active' || err.code === 'no_active_slot')
+      ))
         throw err;
       const left = ACTIVATION_WAIT_MS - (c.rt.now() - start);
       if (left <= 0) throw err;
       const waitMs = Math.min(Math.max(1, err.retryAfterS ?? 30) * 1000, left);
-      c.io.err(`sbx: ${sanitizeRemote(err.message)}; retrying in ${Math.ceil(waitMs / 1000)} s`);
+      // no_active_slot's message says why; template_not_active's says only the readiness.
+      const why = err.code === 'template_not_active' ? whyUnavailable(err.reason) : '';
+      c.io.err(
+        `sbx: ${sanitizeRemote(err.message)}${why ? ` (${why})` : ''}; retrying in ${Math.ceil(waitMs / 1000)} s`,
+      );
       await c.rt.sleep(waitMs, c.signal);
       if (c.signal?.aborted) throw err;
     }
