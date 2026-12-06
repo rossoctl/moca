@@ -1,6 +1,6 @@
 # ADR-0051: The template host agent installs workers with control-plane-signed worker tokens; personal templates draw on an admin-set memory allowance
 
-- **Status:** Proposed <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
+- **Status:** Accepted <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
 - **Date:** 2026-12-04
 - **Deciders:** MOCA team
 - **Spec:** [`../specs/2026-12-04-self-serve-templates-without-an-operator-design.md`](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)

@@ -1,7 +1,7 @@
 # Self-serve templates without an operator: host-installed workers, memory allowances and system-wide templates — Design
 
-Version: 0.7 (draft for review) — December 6, 2026
-Status: Proposed.
+Version: 0.7 — December 6, 2026
+Status: Implemented — PRs #1157, #1155, #1159, #1160, #1161, #1162, #1163 and #1164 (2026-12-06); accepted live on a KVM host (#1163, #1164).
 Milestone: **Template auto-install**, an increment of the
 [template lifecycle](2026-11-03-template-lifecycle-and-provenance-design.md), registered in
 [the milestone registry](README.md).
