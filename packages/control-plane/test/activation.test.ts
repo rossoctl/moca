@@ -2259,6 +2259,43 @@ describe("the token mint on a worker that won't come back (§7.4)", () => {
     });
     expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
   });
+
+  it('refuses 410 template_retired for a build a rebuild superseded by its link', async () => {
+    const { d, id } = await stopped();
+    // The snapshot lost from every host, a --build-tag rebuild superseded the build: retired, and
+    // the rebuild registered under its own worker id.
+    await d.templates!.update!('t1', async (cur) => {
+      const b = cur!.builds[0]!;
+      return {
+        ...cur!,
+        builds: [
+          {
+            ...b,
+            status: 'retired' as const,
+            leases: [],
+            reason: { message: `superseded by build ${hash('2')}`, step: 'superseded' },
+          },
+          { ...b, buildId: hash('2'), worker: 'sbx_t1_b2', rebuildOf: b.handle ?? b.buildId },
+        ],
+      };
+    });
+    const rec = await d.sandboxes!.get(id, nowS());
+    for (const body of [{}, { activity: false }])
+      expect(await refusal(() => mint(d, id, body))).toEqual({
+        code: 'template_retired',
+        message:
+          `template 't1' build ${hash('1')} was superseded by build ${hash('2')} after its snapshot ` +
+          `was lost from every host, so this sandbox's worker (sbx_t1) won't come back: create a ` +
+          `new sandbox (its files stay on the old worker's host)`,
+        readiness: undefined,
+        reason: undefined,
+        retryAfterS: undefined,
+      });
+    expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
+    // While the old worker still runs (attached), it serves: the mint goes on as today.
+    attachedNow = ['sbx_t1'];
+    expect((await mint(d, id)).status).toBe(200);
+  });
 });
 
 describe('every link of a sandbox is a record digest (§7.1)', () => {
