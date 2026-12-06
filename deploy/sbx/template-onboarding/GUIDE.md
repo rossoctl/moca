@@ -463,9 +463,9 @@ agent's work is right is **grading's** question, asked later and elsewhere. A ga
 does not try.
 
 The gate runs your image in an emulation of the guest: a read-only root file system, no network, root,
-an empty `/workspace` of the guest's size (2048 MiB) that it seeds from your work tree, your image's own
-`/var` made writable (as the guest's is), and a clean environment (`env -i`, the guest's `PATH`,
-`HOME=/tmp/home`). In that guest it checks:
+an empty `/workspace` of your template's drive size (`workspace_mb`, default 2048 MiB; §4b.5.3) that it
+seeds from your work tree, your image's own `/var` made writable (as the guest's is), and a clean
+environment (`env -i`, the guest's `PATH`, `HOME=/tmp/home`). In that guest it checks:
 
 | Check           | Passes when                                                                                                            |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -492,6 +492,7 @@ You describe your image in a small JSON file:
 | `probe`          | no       | `{"cmd": "…", "public": true}`: a shareable check, never a grading command                                                         |
 | `tools`          | no       | the tools your template will list (default `bash git python3 rg`)                                                                  |
 | `network_needed` | no       | `true` or absent: your test command cannot pass offline. **`general-self` only**                                                   |
+| `workspace_mb`   | no       | your template's `/workspace` drive in MiB (256-65536, default 2048), as the spec's `workspace_mb` (§3): the size gated             |
 
 Any other field is refused, and so is `network_needed` with any value but `true`.
 
@@ -504,6 +505,16 @@ python3 deploy/sbx/template-onboarding/gate-image.py contract.json --out gate.js
 
 It needs Python 3 and podman (or `--engine docker`), and nothing of Moca's beyond the file. A repository
 that names no registry host is pulled from `--registry HOST`, which the record never names.
+
+A template built with a larger `/workspace` drive is gated at its own size: a restored guest keeps the
+drive its snapshot was built with, so a work tree, seed or probe that needs 4096 MiB must be gated on
+4096 MiB. Give the size as the contract's `workspace_mb` or as `--workspace-mb N` (the same check as
+`template-build.sh --workspace-mb`; given both, they must agree, or the gate refuses before it pulls).
+The record says the size gated (`gate.workspace_mb`), and the spec it writes carries it as
+`workspace_mb`, so the template is built at the size it was gated at. Without either, the gate emulates
+`build-snapshot.sh`'s default, 2048 MiB, and the spec names no size. A Firecracker
+`template-build.sh --gate-record` refuses, before it pulls, a drive size other than the one the record
+gated (`gate.workspace_mb`, 2048 MiB for a record without it): re-gate at that size.
 
 It pulls your image by digest (linux/amd64, as Moca's guests run), and refuses if the digest it got is
 not the contract's. It writes the record whether or not the gate passed, prints the record's sha256,

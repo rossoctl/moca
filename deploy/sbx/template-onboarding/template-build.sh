@@ -27,7 +27,9 @@
 # install-host.sh sets the worker's SH_WORKSPACE_IMAGE_MB from it. A snapshot built at another size is
 # rebuilt. Not with --vmm cloud-hypervisor, whose /workspace is a virtio-fs directory. The spec's
 # workspace_mb (bounded by the profile's maxWorkspaceMb at create) sets it the same way; given both, they
-# must agree. (The gate still emulates the default 2048 MiB.)
+# must agree. With --gate-record, the size must be the one the gate emulated /workspace at (the record's
+# gate.workspace_mb; 2048 for a record without it), or the build refuses before any pull: re-gate at the
+# size (gate-image.py --workspace-mb N, or the contract's workspace_mb).
 #
 # --registry HOST pulls a spec image that names no registry (`team/image@sha256:...`, as image
 # builders write them so that no registry host is committed) from HOST. An image that names one
@@ -235,6 +237,13 @@ if [[ -n "$GATE_RECORD" ]]; then
   [[ "$(jq -r '.gate.passed // false' "$GATE_RECORD")" == true ]] || spec_error "the gate record's gate did not pass (X1)"
   [[ "$(jq -r '.image.digest // empty' "$GATE_RECORD")" == "$DIGEST" ]] ||
     spec_error "the gate record is for image $(jq -r '.image.digest // "none"' "$GATE_RECORD"), not $DIGEST"
+  # The drive the gate emulated /workspace at must be the drive this build makes: a record from before
+  # gate-image.py wrote gate.workspace_mb was gated at the default 2048 MiB.
+  if [[ "$VMM" == firecracker ]]; then
+    GATED_WS="$(jq -r '.gate.workspace_mb // 2048' "$GATE_RECORD")"
+    [[ "$GATED_WS" == "${WORKSPACE_MB:-2048}" ]] ||
+      spec_error "the gate record was gated at a ${GATED_WS} MiB /workspace, but this build makes a ${WORKSPACE_MB:-2048} MiB drive: re-gate the image at ${WORKSPACE_MB:-2048} (gate-image.py --workspace-mb ${WORKSPACE_MB:-2048}, or the contract's workspace_mb), or build at ${GATED_WS}"
+  fi
   if [[ "$(jq -r '.skip_git_identity_check // false' "$SPEC")" == true ]]; then
     # A spec that skips the identity check says the image refuses agent commits on purpose; the gate
     # must have seen that (X5), or skipping the check would hide an image that commits.
