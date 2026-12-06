@@ -1267,7 +1267,7 @@ ai_setup() { # ai_setup EGRESS: no worker installed, nothing failed, the wanted 
 }
 # ai: one --wanted-only run with SBX_AGENT_INSTALL=1; token-requests and worker-reports are this run's.
 ai() { rm -f "$TMP/state/token-requests" "$TMP/state/worker-reports"; : >"$TMP/state/worker-reports"; SBX_AGENT_INSTALL=1 wo; }
-reports() { jq -rs --arg h "$HA" 'map(select(.buildId == $h) | .event) | join(" ")' "$TMP/state/worker-reports"; }
+reports() { jq -rs --arg h "${1:-$HA}" 'map(select(.buildId == $h) | .event) | join(" ")' "$TMP/state/worker-reports"; }
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 TF="$TMP/workers/$WA.token"
 INSTALL_ARGV="install-host --agent $TMP/host-agent --token-file $TF --snapshot tpl-a-0123456789ab --no-wait"
