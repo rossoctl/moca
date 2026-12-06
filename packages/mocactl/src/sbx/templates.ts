@@ -16,6 +16,7 @@ import type {
 import { columns, failed, refusalText, SBX_EXIT, type SbxCtx } from './commands.js';
 import { dryRun } from './dry-run.js';
 import { mintWaitOf, openExec, type ExecFactory } from './exec.js';
+import { UNAVAILABLE } from './unavailable.js';
 import { noticingExec } from './notices.js';
 import { baselineAtHead } from './push.js';
 
@@ -319,21 +320,6 @@ function reasonText(r: SbxBuild['reason']): string {
   ];
   return `${tags.join(', ')}${tags.length ? ': ' : ''}${sanitizeRemote(r.message)}`;
 }
-
-/** Why an `unavailable` build waits, by its readinessReason (template lifecycle spec §6.2). */
-const UNAVAILABLE: Record<SbxReadinessReason, string> = {
-  not_held: 'unavailable: no host that reports holds its snapshot',
-  no_slot: 'unavailable: every host holding it is at its active limit',
-  memory: 'unavailable: no host holding it has the memory for its worker now',
-  memfile_mismatch:
-    "unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
-  not_installed: 'unavailable: its worker is not installed on its host (an operator installs it)',
-  start_failed:
-    'unavailable: its worker failed to start on its host (an operator must look at the host)',
-  install_failed: 'unavailable: installing its worker failed; the host tries again every 5 minutes',
-  preempted:
-    'unavailable: stopped to make room for a system-wide template; it starts again when there is room',
-};
 
 /**
  * The reasons `activate --wait` stops on: the worker will not start without someone acting (a

@@ -21,6 +21,7 @@ import type { SandboxApiClient, SbxToken } from './api.js';
 import { failed, type ExecRecordTarget, type SbxCtx } from './commands.js';
 import { sleep as timerSleep } from '../core/time.js';
 import { recordCall } from './recorder.js';
+import { whyUnavailable } from './unavailable.js';
 
 /**
  * A connection's lease calls (spec §8.3), as `SandboxExecConn` has them: an abort of `signal`
@@ -251,7 +252,9 @@ export function sandboxTokenFn(
         const left = budget - Math.max(slept, now() - start);
         if (left <= 0) throw err;
         const waitMs = Math.min(Math.max(1, err.retryAfterS ?? MINT_RETRY_DEFAULT_S) * 1000, left);
-        wait.onWait?.(err.message, waitMs);
+        // The why beside the message: memory short, stopped for a system-wide template (§7.4).
+        const why = whyUnavailable(err.reason);
+        wait.onWait?.(why ? `${err.message} (${why})` : err.message, waitMs);
         await sleep(waitMs, signal);
         slept += waitMs;
         if (signal?.aborted) throw signal.reason;

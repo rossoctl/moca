@@ -428,6 +428,34 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(x.sent()).toBe(1);
     });
 
+    it("says the refusal's reason while it waits: memory short, or stopped for a system-wide template", async () => {
+      const { home, env, io } = setup();
+      const NA = "template 't1' is unavailable: retry after the wait";
+      const why = (reason: string) => () => ({
+        status: 409,
+        body: { error: 'template_not_active', message: NA, readiness: 'unavailable', reason },
+        headers: { 'retry-after': '5' },
+      });
+      const m = minting([why('memory'), why('preempted'), why('no_such_reason'), minted]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      const waits = io.errs.filter((e) => e.endsWith("waiting 5 s for the template's worker"));
+      expect(waits).toEqual([
+        `sbx: ${NA} (no host holding it has the memory for its worker now); waiting 5 s for the template's worker`,
+        `sbx: ${NA} (stopped to make room for a system-wide template; it starts again when there is room); waiting 5 s for the template's worker`,
+        `sbx: ${NA}; waiting 5 s for the template's worker`,
+      ]);
+    });
+
     it('gives up after 10 minutes with the last refusal', async () => {
       const { home, env, io } = setup();
       const m = minting([refused('template_not_active', ACTIVATING, '90')]);
