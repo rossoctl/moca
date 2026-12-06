@@ -26,6 +26,12 @@ The host agent's own installs (template auto-install,
 [#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §4.1, §4.3).
 Additive:
 
+- An activation of a build registered since its host's last inventory answers `409 no_active_slot`
+  with `reason: not_held` and `Retry-After: 15`, keeping no lease, instead of
+  `409 template_unavailable`: the host lists the new snapshot at its next inventory, so
+  `activate --wait` right after `follow` waits for it. Up to 6 minutes after the registration
+  (`HOST_STALE_S`); a snapshot still not listed then is refused as before.
+
 - `POST /v1/hosts/{host}/workers/report` takes a new `refused` code, `not_agent_installable`: an
   agent that installs workers was refused the worker's token `403 forbidden` (as for a build
   registered under an image-digest worker id, which fails `W.id`, or a build this host's last

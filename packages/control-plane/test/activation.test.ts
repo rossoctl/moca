@@ -391,6 +391,9 @@ describe('activation (§6.2-§6.3)', () => {
   it('refuses a build no host holds as template_unavailable, and a draft build too', async () => {
     const d = await setup();
     await registered(d, 't1', hash('1'), 'sbx_t1');
+    // An inventory after the registration that does not list it (one in the same second may have
+    // been sent before it: a wait, host-flow.test.ts).
+    now += 1000;
     await inventory(d, 'host-1', {}, 2);
     expect(await activate(d, 't1').catch((x) => x.code)).toBe('template_unavailable');
     await HANDLERS.createTemplate!(

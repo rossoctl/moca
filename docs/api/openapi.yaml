@@ -187,7 +187,8 @@ components:
           description: |
             sandbox_terminated: deleted | expired. no_active_slot: `memory` when no holder under its
             active limit has the memory for the worker (1.12.0; absent at the active limit, as
-            before). template_unavailable: `memfile_mismatch` when every holder reports the
+            before); (1.47.0) `not_held` when the build registered since its host's last inventory
+            (a wait: the host lists it at its next one). template_unavailable: `memfile_mismatch` when every holder reports the
             snapshot's memory file is not the guest's size; (1.43.0) `not_installed`,
             `start_failed` or `install_failed` when the host the build is placed on can't start
             its worker (ReadinessReason). template_not_active with readiness
@@ -3915,7 +3916,9 @@ paths:
         wrong), `409 no_active_slot` with `Retry-After` (every holder at its active limit with
         leased builds, or a lease in the same second as a placed build; `reason: memory` when a
         holder under its limit has no memory headroom for the worker; Retry-After is the seconds
-        until a build placed on one of this build's holders loses its last live lease, else 60),
+        until a build placed on one of this build's holders loses its last live lease, else 60;
+        (1.47.0) `reason: not_held` with Retry-After 15 for a build registered since its host's last
+        inventory, which lists it at its next one, up to HOST_STALE_S after the registration),
         `429 quota_exceeded` with `quota: active` or `quota: memory`, `410 template_retired` (the
         build is retired, §5.1). Needs SH_PROVENANCE_DIR.
 
