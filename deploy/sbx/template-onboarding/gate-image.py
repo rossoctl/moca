@@ -2,7 +2,8 @@
 """The general gate: one OCI image and its input contract to a gate record (GUIDE.md §4b.5).
 
     python3 deploy/sbx/template-onboarding/gate-image.py CONTRACT.json --out RECORD.json
-        [--engine podman|docker] [--registry HOST] [--template-id ID --spec-out SPEC.json] [--keep-image]
+        [--engine podman|docker] [--registry HOST] [--template-id ID --spec-out SPEC.json] [--workspace-mb N]
+        [--keep-image]
 
 A GATE TESTS THE ENVIRONMENT. It runs the image's own test command once, unmodified (no edit, no fix,
 no patch), as Moca's microVM guest would run it, and asks that the result meet the stated floor. Whether
@@ -21,6 +22,14 @@ CONTRACT is a JSON file, schema moca-gate-input/1:
                      checks everything else; the floor is RECORDED, not enforced, and the record says so
                      (gate.floor_checked_offline false). For the general-self profile only; the benchmark
                      profiles refuse such a record (X1.offline)
+    workspace_mb     optional, the template's /workspace drive in MiB, 256-65536, as its spec's workspace_mb
+                     and template-build.sh --workspace-mb take it (default build-snapshot.sh's, 2048)
+
+/workspace is emulated at the template's drive size: the contract's workspace_mb, or --workspace-mb N (the
+same check; given both, they must agree), else build-snapshot.sh's default. A restored guest keeps the drive
+its snapshot was built with (#907), so a template built larger is gated at its own size. The size gated is
+in the record (gate.workspace_mb) and, when one was asked for, in the written spec (workspace_mb), so the
+template is built at the size it was gated at.
 
 The image is pulled BY DIGEST, linux/amd64 (with --registry HOST for a repository that names none), and
 the digest it got must be the contract's. Then, in Moca's microVM guest EMULATED in one container (a
@@ -88,17 +97,30 @@ PROBE_TIMEOUT_S = 900
 # The gate's envelope, and the one the written spec asks for (X15: the benchmark profiles' exact size).
 CPUS, MEMORY, GUEST_RAM_MB, VCPUS = "2", "4096m", 4096, 2
 
-# The guest's /workspace is a disk image of at most the snapshot's workspace drive, build-snapshot.sh's default
-# --workspace-mb (2048 MiB) unless the build asks for another size, so a work tree that does not fit there fails
-# here too. A template built with a larger drive is still gated at the default (follow-up: the spec's workspace_mb).
+# The guest's /workspace is a disk image of at most the snapshot's workspace drive: build-snapshot.sh's default
+# --workspace-mb (2048 MiB) unless the build asks for another size (the spec's workspace_mb, template-build.sh
+# --workspace-mb), so a work tree that does not fit there fails here too. The gate emulates the template's size.
 WORKSPACE_MB = 2048
-# The guest, emulated in one container: a read-only root, no network, root, tmpfs /workspace /tmp /var. The
-# guest's /var is the image's own /var made writable (build-snapshot.sh's init: an overlay with a tmpfs on top,
-# or, without overlayfs, a copy into a tmpfs), so the tmpfs here is SEEDED with the image's /var (seed_var):
-# a plain tmpfs would hide what the image put there, such as a prebuilt TeX format under /var/lib/texmf.
-EMULATION_FLAGS = ("--read-only", "--network", "none", "--user", "0",
-                   "--tmpfs", f"{WORKSPACE}:rw,exec,size={WORKSPACE_MB}m", "--tmpfs", "/tmp:rw,exec,mode=1777",
-                   "--tmpfs", "/var:rw")
+WORKSPACE_MB_MIN, WORKSPACE_MB_MAX = 256, 65536      # build-snapshot.sh's and template-build.sh's bounds
+
+
+def workspace_mb_ok(v) -> bool:
+    """A whole number of MiB in build-snapshot.sh's range (a JSON bool is not one)."""
+    return isinstance(v, int) and not isinstance(v, bool) and WORKSPACE_MB_MIN <= v <= WORKSPACE_MB_MAX
+
+
+def emulation_flags(workspace_mb: int = WORKSPACE_MB) -> tuple[str, ...]:
+    """The guest, emulated in one container: a read-only root, no network, root, tmpfs /workspace (the
+    template's drive size) /tmp /var. The guest's /var is the image's own /var made writable (build-snapshot.sh's
+    init: an overlay with a tmpfs on top, or, without overlayfs, a copy into a tmpfs), so the tmpfs here is
+    SEEDED with the image's /var (seed_var): a plain tmpfs would hide what the image put there, such as a
+    prebuilt TeX format under /var/lib/texmf."""
+    return ("--read-only", "--network", "none", "--user", "0",
+            "--tmpfs", f"{WORKSPACE}:rw,exec,size={workspace_mb}m", "--tmpfs", "/tmp:rw,exec,mode=1777",
+            "--tmpfs", "/var:rw")
+
+
+EMULATION_FLAGS = emulation_flags()
 
 # Public registries are KEPT in a record and a spec: the policy allows them per repository, and needs the
 # image written with its host (`docker.io/library/python@sha256:...`). Any other host (a private registry,
@@ -138,8 +160,11 @@ def contract_problems(c: dict) -> list[str]:
         p.append("tools must be a list of distinct tool names")
     if "network_needed" in c and c["network_needed"] is not True:
         p.append("network_needed must be true, or absent")
+    if "workspace_mb" in c and not workspace_mb_ok(c["workspace_mb"]):
+        p.append(f"workspace_mb must be a whole number of MiB, {WORKSPACE_MB_MIN}-{WORKSPACE_MB_MAX}, "
+                 f"got {c['workspace_mb']!r}")
     unknown = set(c) - {"schema", "image", "workdir", "test_cmd", "floor", "absent_sha256", "probe", "tools",
-                        "network_needed"}
+                        "network_needed", "workspace_mb"}
     if unknown:
         p.append(f"unknown fields: {sorted(unknown)}")
     return p
@@ -147,6 +172,12 @@ def contract_problems(c: dict) -> list[str]:
 
 def digest(c: dict) -> str:
     return c["image"].split("@", 1)[1]
+
+
+def asked_workspace_mb(c: dict, option: int | None = None) -> int | None:
+    """The /workspace size asked for: --workspace-mb (checked to agree with the contract), else the
+    contract's workspace_mb; None when neither asks (the gate then emulates build-snapshot.sh's default)."""
+    return option if option is not None else c.get("workspace_mb")
 
 
 def required_tools(c: dict) -> list[str]:
@@ -390,7 +421,7 @@ def repository(image_ref: str) -> str:
 
 
 def record(c: dict, observed: dict, problems: list[str], *, builder: dict, built_at: str,
-           tool: dict) -> dict:
+           tool: dict, workspace_mb: int | None = None) -> dict:
     """The gate record. Never: a private registry host, a credential, the test command's output."""
     return {
         "schema": SCHEMA,
@@ -399,6 +430,7 @@ def record(c: dict, observed: dict, problems: list[str], *, builder: dict, built
         # floor_checked_offline and network_needed are ALWAYS present, so a reader can fail closed on them.
         "gate": {"passed": not problems, "kind": KIND, "network": "none", "rootfs": "read-only",
                  "user": "root", "floor": c["floor"],
+                 "workspace_mb": asked_workspace_mb(c, workspace_mb) or WORKSPACE_MB,
                  "floor_checked_offline": not c.get("network_needed"),
                  "network_needed": bool(c.get("network_needed")),
                  **({"floor_met_offline": not floor_problems(observed.get("run", {}), c["floor"])}
@@ -420,7 +452,7 @@ def record_bytes(rec: dict) -> str:
     return json.dumps(rec, indent=2, sort_keys=True) + "\n"
 
 
-def template_spec(c: dict, rec: dict, template_id: str) -> dict:
+def template_spec(c: dict, rec: dict, template_id: str, workspace_mb: int | None = None) -> dict:
     """A moca-sbx-template-spec/1 for this image, for a self-attested create. Its probe is the contract's
     public one with the expectation the gate measured; without one, probe_status is unmeasured, which
     template-build.sh and the control plane refuse until it is measured. It names no profile: the create
@@ -439,6 +471,9 @@ def template_spec(c: dict, rec: dict, template_id: str) -> dict:
         "proved_in_vm": False,
         "probe_status": "unmeasured",
     }
+    ws = asked_workspace_mb(c, workspace_mb)
+    if ws is not None:          # built at the size it was gated at (template-build.sh reads it)
+        spec["workspace_mb"] = ws
     pr = rec["observed"].get("probe")
     if c.get("probe") and pr and pr.get("rc") is not None:
         exp = expectations(pr.get("summary_lines") or [])
@@ -512,8 +547,8 @@ def seed_var(cid: str, g: "Guest") -> dict:
 class Guest:
     """One container emulating Moca's guest, and the gate's way into it."""
 
-    def __init__(self, ref: str):
-        flags = list(EMULATION_FLAGS) + (["--no-hosts"] if ENGINE[0] == "podman" else [])
+    def __init__(self, ref: str, workspace_mb: int = WORKSPACE_MB):
+        flags = list(emulation_flags(workspace_mb)) + (["--no-hosts"] if ENGINE[0] == "podman" else [])
         self.cid = sh([*ENGINE, "run", "-d", "--platform", "linux/amd64", *flags, "--cpus", CPUS,
                        "--memory", MEMORY, "--entrypoint", "sleep", ref, "infinity"], timeout=1800).stdout.strip()
 
@@ -544,11 +579,11 @@ class Guest:
         subprocess.run([*ENGINE, "rm", "-f", self.cid], capture_output=True)
 
 
-def observe(ref: str, c: dict) -> dict:
+def observe(ref: str, c: dict, workspace_mb: int | None = None) -> dict:
     cid = sh([*ENGINE, "create", "--platform", "linux/amd64", ref, "true"]).stdout.strip()
     try:
         obs = {"etc_hosts_exported_sha256": exported_hosts_sha256(cid)}
-        g = Guest(ref)
+        g = Guest(ref, asked_workspace_mb(c, workspace_mb) or WORKSPACE_MB)
         try:
             obs["var"] = seed_var(cid, g)
             return _observe_in(g, c, obs)
@@ -586,6 +621,10 @@ def main() -> int:
     ap.add_argument("--registry", help="for a repository naming no host; never recorded")
     ap.add_argument("--template-id", help="also write a template spec with this id")
     ap.add_argument("--spec-out", type=Path)
+    ap.add_argument("--workspace-mb", metavar="N",
+                    help=f"the template's /workspace drive in MiB, {WORKSPACE_MB_MIN}-{WORKSPACE_MB_MAX} (default "
+                         f"{WORKSPACE_MB}), as template-build.sh --workspace-mb; must agree with the contract's "
+                         "workspace_mb")
     ap.add_argument("--keep-image", action="store_true")
     ap.add_argument("--insecure-registry", action="store_true",
                     help="podman only: pull over plain HTTP (a local test registry); never for a real one")
@@ -600,6 +639,15 @@ def main() -> int:
         die("the contract is refused:\n  " + "\n  ".join(bad))
     if bool(args.template_id) != bool(args.spec_out):
         die("--template-id and --spec-out go together")
+    if args.workspace_mb is not None:
+        # template-build.sh's check: digits only, no sign, no leading zero, then the range
+        if not (re.fullmatch(r"[1-9][0-9]{0,4}", args.workspace_mb) and workspace_mb_ok(int(args.workspace_mb))):
+            die(f"--workspace-mb must be a whole number of MiB, {WORKSPACE_MB_MIN}-{WORKSPACE_MB_MAX}, "
+                f"got {args.workspace_mb!r}")
+        args.workspace_mb = int(args.workspace_mb)
+        if c.get("workspace_mb", args.workspace_mb) != args.workspace_mb:
+            die(f"workspace_mb {c['workspace_mb']} and --workspace-mb {args.workspace_mb} differ: give one, "
+                "or the same size")
     ref = c["image"] if not args.registry else f"{args.registry}/{c['image']}"
     # An image the operator already had is kept (unless pulled here, it is not the gate's to remove).
     probe_had = [*ENGINE, "image", "exists", ref] if ENGINE[0] == "podman" else [*ENGINE, "image", "inspect", ref]
@@ -621,7 +669,7 @@ def main() -> int:
         got = pulled_digest(ref)
         if got != digest(c):
             die(f"pulled digest {got} is not the contract's {digest(c)}", 1)
-        obs = observe(ref, c)
+        obs = observe(ref, c, args.workspace_mb)
     finally:
         if not had and not args.keep_image:
             subprocess.run([*ENGINE, "rmi", ref], capture_output=True)
@@ -630,7 +678,7 @@ def main() -> int:
     rec = record(c, obs, problems,
                  builder={"arch": host_platform.machine(), "engine": eng, "network": "none for the gate"},
                  built_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                 tool={"name": f"moca {TOOL}", "commit": git_commit()})
+                 tool={"name": f"moca {TOOL}", "commit": git_commit()}, workspace_mb=args.workspace_mb)
     text = record_bytes(rec)
     args.out.write_text(text)
     print(f"{'GATE PASS' if not problems else 'GATE FAIL'}: {args.out} "
@@ -638,7 +686,8 @@ def main() -> int:
     for x in problems:
         print(f"  - {x}")
     if args.spec_out and not problems:
-        args.spec_out.write_text(json.dumps(template_spec(c, rec, args.template_id), indent=2) + "\n")
+        args.spec_out.write_text(json.dumps(template_spec(c, rec, args.template_id, args.workspace_mb),
+                                            indent=2) + "\n")
         print(f"template spec: {args.spec_out}")
     return 0 if not problems else 1
 

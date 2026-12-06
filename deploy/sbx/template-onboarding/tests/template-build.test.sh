@@ -419,6 +419,32 @@ refused 'does not show commits refused' "$OK" 'del(.observed.guest)' --gate-reco
 refused 'needs --gate-record' . . --gate-commit abc1234
 pass '--gate-record refuses, before any pull: a source_record_digest that is not the image (X10), a gated spec built without its record, a failed gate (X1), another image, commits not refused under skip_git_identity_check (X5, X12), --gate-commit alone'
 
+# The drive size the gate emulated /workspace at (gate.workspace_mb; 2048 for a record from before
+# gate-image.py wrote it) must be the build's, or the build is refused before anything runs.
+ws_refused() { # ws_refused WHY SPEC_FILTER GATE_FILTER [ARGS]: exit 2, saying WHY and the fix, MOCK_LOG empty
+  spec "$2"; gate "$3"; local rc=0
+  run --force --gate-record "$TMP/gate.json" "${@:4}" || rc=$?
+  [[ "$rc" == 2 ]] && grep -q -- "$1" "$TMP/out" && grep -q -- 'gate-image.py --workspace-mb' "$TMP/out" ||
+    fail "a drive size other than the gated one was not refused ($1): rc $rc"
+  [[ ! -s "$MOCK_LOG" ]] || fail "ran something before refusing ($1): $(cat "$MOCK_LOG")"
+}
+ws_builds() { # ws_builds WHAT SPEC_FILTER GATE_FILTER [ARGS]: builds, at the gated size
+  spec "$2"; gate "$3"
+  run --force --gate-record "$TMP/gate.json" "${@:4}" || fail "$1 did not build: $(cat "$TMP/out")"
+  grep -q build-snapshot "$MOCK_LOG" || fail "$1 did not build the snapshot"
+}
+ws_builds 'gated at 4096, spec workspace_mb 4096' "$OK | .workspace_mb = 4096" '.gate.workspace_mb = 4096'
+ws_builds 'gated at 4096, --workspace-mb 4096' "$OK" '.gate.workspace_mb = 4096' --workspace-mb 4096
+ws_builds 'gated at 2048 (explicit), default size' "$OK" '.gate.workspace_mb = 2048'
+ws_builds 'a record without gate.workspace_mb, default size' "$OK" .
+# cloud-hypervisor's /workspace is a virtio-fs directory, with no drive size to compare.
+ws_builds 'gated at 4096, cloud-hypervisor' "$OK" '.gate.workspace_mb = 4096' --vmm cloud-hypervisor
+ws_refused 'gated at a 4096 MiB /workspace, but this build makes a 2048 MiB drive' "$OK" '.gate.workspace_mb = 4096'
+ws_refused 'gated at a 2048 MiB /workspace, but this build makes a 4096 MiB drive' "$OK | .workspace_mb = 4096" .
+ws_refused 'gated at a 2048 MiB /workspace, but this build makes a 4096 MiB drive' "$OK" . --workspace-mb 4096
+ws_refused 'gated at a 2048 MiB /workspace, but this build makes a 4096 MiB drive' "$OK" '.gate.workspace_mb = 2048' --workspace-mb 4096
+pass "--gate-record: the build's drive size must be the gated one (gate.workspace_mb, 2048 without it), else refused before anything runs, naming both sizes and the re-gate"
+
 # A spec with no source_record_digest and no --gate-record builds as before, with no gate_record.
 spec
 run --force || fail 'a spec without gate evidence no longer builds'
