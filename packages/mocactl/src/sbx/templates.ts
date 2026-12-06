@@ -934,7 +934,9 @@ export async function cmdActivate(
         say(
           err.reason === 'memory'
             ? 'no host holding it has the memory for its worker now'
-            : 'no active slot: every host holding it is at its limit with leased builds',
+            : err.reason === 'not_held'
+              ? 'its host has not listed the new build yet (at its next inventory)'
+              : 'no active slot: every host holding it is at its limit with leased builds',
         );
         const left = end - c.rt.now();
         if (left <= 0) return timedOut(c, `an active slot for ${id}`, timeoutS);

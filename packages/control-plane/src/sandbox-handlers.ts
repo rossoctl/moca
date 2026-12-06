@@ -48,7 +48,14 @@ import {
   type WorkerFailure,
 } from './activation.js';
 import { activationLock } from './activation-lock.js';
-import { busyWorkers, freshHosts, heldFresh, hostViewsOf, liveSnapshots } from './host-handlers.js';
+import {
+  busyWorkers,
+  freshHosts,
+  heldFresh,
+  HOST_STALE_S,
+  hostViewsOf,
+  liveSnapshots,
+} from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { SubjectQueue } from './subject-document.js';
 import {
@@ -2040,6 +2047,27 @@ async function takeLeaseLocked(
   const why =
     displaced !== undefined ? pl.unplaced.get(displaced) : pl.unplaced.get(target.buildId);
   if (hosts.length > 0 && why === 'not_held') {
+    // Registered since its builder's last inventory: the host lists the snapshot at its next one
+    // (every wanted-state run, 15 s), so it is a wait, not a refusal, and `activate --wait` retries
+    // it. No lease is kept. Bounded by HOST_STALE_S from the registration: a snapshot still not
+    // listed by then is refused as below.
+    const builder = fresh?.claim ? hosts.find((h) => h.id === fresh.claim!.host) : undefined;
+    if (
+      !displaces &&
+      builder !== undefined &&
+      fresh?.builtAt !== undefined &&
+      builder.at !== undefined &&
+      builder.at <= fresh.builtAt &&
+      nowS - fresh.builtAt < HOST_STALE_S
+    ) {
+      throw new CpError(
+        'no_active_slot',
+        `its host has not listed this build's snapshot yet: it does at its next inventory`,
+        undefined,
+        { readiness: 'unavailable', reason: 'not_held' },
+        NOT_LISTED_RETRY_S,
+      );
+    }
     throw new CpError('template_unavailable', "no host holds this build's snapshot", undefined, {
       readiness: 'unavailable',
     });
@@ -2072,12 +2100,16 @@ async function takeLeaseLocked(
         .filter((x) => x.buildId !== target.buildId && holders.has(pl.placed.get(x.buildId) ?? ''))
         .map((x) => Math.max(...liveLeases(x, nowS).map((l) => l.until)) - nowS),
     );
-    // A memory refusal says so; one at the active limit answers exactly as before.
+    // A memory refusal says so; one at the active limit answers exactly as before, except that a
+    // limit of 0 on every holder (SBX_ACTIVE_LIMIT unset) is named: no wait clears it.
+    const zero = hosts.every((h) => !holders.has(h.id) || h.activeLimit === 0);
     throw new CpError(
       'no_active_slot',
       why === 'memory'
         ? 'no host holding this build has the memory for its worker now (memory-aware placement)'
-        : 'every host holding this build is at its active limit with leased builds',
+        : zero
+          ? 'every host holding this build has an active limit of 0 (SBX_ACTIVE_LIMIT unset in its host-agent.env), so it runs no template worker: an operator sets it'
+          : 'every host holding this build is at its active limit with leased builds',
       undefined,
       why === 'memory'
         ? { readiness: 'unavailable', reason: 'memory' }
@@ -2511,6 +2543,8 @@ async function rejectTemplateBuild(ctx: RequestCtx, deps: CpDeps) {
 
 /** How long a client waits before retrying a create on a template still activating (§6.4). */
 const FIRST_USE_RETRY_S = 30;
+/** The wait for a build registered since its host's last inventory (the agent's next run). */
+const NOT_LISTED_RETRY_S = 15;
 
 /** The refusal of a build every holder reports a wrong memory file for: a rebuild clears it. */
 const MEMFILE_MISMATCH_MESSAGE =

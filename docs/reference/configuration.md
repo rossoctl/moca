@@ -477,6 +477,8 @@ header is authoritative.
   `SBX_WORKER_TOKEN_TTL_S` (a worker token's lifetime in seconds, 3600-2592000, written as
   `SH_WORKER_TOKEN_TTL_SECONDS` for the control plane only; unset, its default of 604800; refused
   with auto-install off) ([the runbook](../operate/sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
+  With the store, `SBX_HOST_ACTIVE_LIMIT` (1-9999, default 8) is each host bundle's
+  `SBX_ACTIVE_LIMIT`, the most template workers one host runs at once.
 
 ## Known inconsistencies
 

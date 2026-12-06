@@ -395,6 +395,9 @@ describe('activation (§6.2-§6.3)', () => {
   it('refuses a build no host holds as template_unavailable, and a draft build too', async () => {
     const d = await setup();
     await registered(d, 't1', hash('1'), 'sbx_t1');
+    // An inventory after the registration that does not list it (one in the same second may have
+    // been sent before it: a wait, host-flow.test.ts).
+    now += 1000;
     await inventory(d, 'host-1', {}, 2);
     expect(await activate(d, 't1').catch((x) => x.code)).toBe('template_unavailable');
     await HANDLERS.createTemplate!(
@@ -405,6 +408,24 @@ describe('activation (§6.2-§6.3)', () => {
       d,
     );
     expect(await activate(d, 'draft').catch((x) => x.code)).toBe('template_unavailable');
+  });
+
+  it('names an active limit of 0 on every holder (SBX_ACTIVE_LIMIT unset) in its refusal', async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 0);
+    const e = await activate(d, 't1').catch((x) => x);
+    expect(e.code).toBe('no_active_slot');
+    expect(e.message).toBe(
+      'every host holding this build has an active limit of 0 (SBX_ACTIVE_LIMIT unset in its host-agent.env), so it runs no template worker: an operator sets it',
+    );
+    // A host at a limit above 0 answers as before.
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1);
+    await activate(d, 't1');
+    expect((await activate(d, 't2').catch((x) => x)).message).toBe(
+      'every host holding this build is at its active limit with leased builds',
+    );
   });
 
   it("caps a subject's active builds at quota.active", async () => {

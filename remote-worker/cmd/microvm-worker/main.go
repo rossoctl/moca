@@ -1032,7 +1032,7 @@ func main() {
 	// SANDBOX_TOKEN_FILE unset: SANDBOX_TOKEN (default dev-token), read once, exactly as before.
 	// Set: the file, re-read before every dial. Unreadable or empty at boot is a misconfiguration
 	// (the host agent writes it before it installs, spec §4.1): fail loudly, as for RELAY_TLS.
-	token := session.TokenSource(get, os.ReadFile)
+	token := session.TokenSource(get)
 	if _, err := token(); err != nil {
 		log.Fatalf("microvm-worker: %v", err)
 	}

@@ -193,7 +193,7 @@ func TestRetryLineNamesATokenFileFailure(t *testing.T) {
 	get := func(k string) string {
 		return map[string]string{"SANDBOX_TOKEN_FILE": filepath.Join(t.TempDir(), "absent")}[k]
 	}
-	_, tokenErr := session.TokenSource(get, os.ReadFile)()
+	_, tokenErr := session.TokenSource(get)()
 	if tokenErr == nil {
 		t.Fatal("a missing token file must be an error")
 	}
@@ -217,7 +217,7 @@ func TestAttachOnceStopsAtATokenFileFailure(t *testing.T) {
 		return map[string]string{"SANDBOX_TOKEN_FILE": filepath.Join(t.TempDir(), "absent")}[k]
 	}
 	attached, served := false, false
-	tokenErr, err, lasted := attachOnce(context.Background(), session.TokenSource(get, os.ReadFile),
+	tokenErr, err, lasted := attachOnce(context.Background(), session.TokenSource(get),
 		func(context.Context) (pb.SandboxWorker_AttachClient, error) { attached = true; return nil, nil },
 		func(context.Context, pb.SandboxWorker_AttachClient) error { served = true; return nil })
 	if tokenErr == nil || err != nil || lasted != 0 {

@@ -303,7 +303,7 @@ func TestServeOnceReadsARenamedTokenFileOnTheNextAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	vars := map[string]string{"SANDBOX_TOKEN_FILE": path}
-	token := session.TokenSource(func(k string) string { return vars[k] }, os.ReadFile)
+	token := session.TokenSource(func(k string) string { return vars[k] })
 	var seen []string
 	if tokenErr, _, _ := serveOnce(context.Background(), token, bearerOf(&seen), noServe(t)); tokenErr != nil {
 		t.Fatal(tokenErr)

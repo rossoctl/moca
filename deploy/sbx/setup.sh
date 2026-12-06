@@ -169,6 +169,10 @@
 #                           creation off for every user without a memory allowance. Unset or 0: no
 #                           SH_WORKER_TOKENS key (off; nothing restarts), and SBX_AGENT_INSTALL=0 in
 #                           the bundles (operators install workers)
+#   SBX_HOST_ACTIVE_LIMIT   optional, with SBX_TEMPLATE_STORE=1: each host-agent bundle's
+#                           SBX_ACTIVE_LIMIT, the most template workers one host runs at once, 1-9999;
+#                           default 8. An upper bound: placement also keeps starts within a host's
+#                           memory. A host-agent.env with none runs no template worker at all
 #   SBX_WORKER_TOKEN_TTL_S  optional, with SBX_TEMPLATE_AUTO_INSTALL=1: a worker token's lifetime in
 #                           seconds, 3600-2592000 (SH_WORKER_TOKEN_TTL_SECONDS). Unset: the control
 #                           plane's default, 604800 (7 days)
@@ -565,9 +569,14 @@ validate_store() {
       ((SBX_WORKER_TOKEN_TTL_S >= 3600 && SBX_WORKER_TOKEN_TTL_S <= 2592000)) ||
       die 'SBX_WORKER_TOKEN_TTL_S must be a whole number of seconds, 3600-2592000'
   fi
+  if [[ -n "${SBX_HOST_ACTIVE_LIMIT:-}" ]]; then
+    [[ "$SBX_HOST_ACTIVE_LIMIT" =~ ^[1-9][0-9]{0,3}$ ]] ||
+      die 'SBX_HOST_ACTIVE_LIMIT must be a whole number of workers, 1-9999, without a leading zero'
+  fi
   case "${SBX_TEMPLATE_STORE:-}" in
     '' | 0)
       [[ -z "$AUTO_INSTALL" ]] || die 'SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS'
+      [[ -z "${SBX_HOST_ACTIVE_LIMIT:-}" ]] || die 'SBX_HOST_ACTIVE_LIMIT needs SBX_TEMPLATE_STORE=1'
       [[ -z "${SBX_TEMPLATE_HOSTS:-}" ]] || die 'SBX_TEMPLATE_HOSTS needs SBX_TEMPLATE_STORE=1'
       return 0
       ;;
@@ -1896,7 +1905,9 @@ write_store_bundles() {
       [[ "$tok" =~ ^[0-9a-f]{64}$ ]] || die "sbx-template-hosts has no valid token for host $id: re-run setup.sh"
       mkdir -p "$d"
       chmod 700 "$GEN/host-agent" "$d"
-      printf 'SBX_API_URL=https://%s\nSBX_HOST_ID=%s\nSBX_AGENT_INSTALL=%s\n' "$SBX_API_HOST" "$id" "${AUTO_INSTALL:-0}" >"$d/host-agent.env"
+      # SBX_ACTIVE_LIMIT: 0 (unset) would run no template worker on the host (runbook).
+      printf 'SBX_API_URL=https://%s\nSBX_HOST_ID=%s\nSBX_ACTIVE_LIMIT=%s\nSBX_AGENT_INSTALL=%s\n' \
+        "$SBX_API_HOST" "$id" "${SBX_HOST_ACTIVE_LIMIT:-8}" "${AUTO_INSTALL:-0}" >"$d/host-agent.env"
       printf '%s' "$tok" >"$d/host-agent.token"
       chmod 600 "$d/host-agent.env" "$d/host-agent.token"
       if [[ -n "$AUTO_INSTALL" ]]; then

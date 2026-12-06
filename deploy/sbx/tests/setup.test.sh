@@ -1689,7 +1689,7 @@ ta="$(secret_val sbx-template-hosts SH_HOST_TOKEN_KVM_A)" tb="$(secret_val sbx-t
 [[ "$ta" =~ ^[0-9a-f]{64}$ && "$tb" =~ ^[0-9a-f]{64}$ && "$ta" != "$tb" ]] || fail 'host tokens are not distinct 64-hex values'
 jq -e '.metadata.labels["sbx.moca.dev/setup"] == "true"' "$MOCK_STATE/secret-sbx-template-hosts.json" >/dev/null || fail 'sbx-template-hosts is not labelled'
 HB="$GEN/host-agent/kvm-a"
-[[ "$(cat "$HB/host-agent.env")" == $'SBX_API_URL=https://sbx-api.apps.example.invalid\nSBX_HOST_ID=kvm-a\nSBX_AGENT_INSTALL=0' ]] || fail "host-agent.env: $(cat "$HB/host-agent.env")"
+[[ "$(cat "$HB/host-agent.env")" == $'SBX_API_URL=https://sbx-api.apps.example.invalid\nSBX_HOST_ID=kvm-a\nSBX_ACTIVE_LIMIT=8\nSBX_AGENT_INSTALL=0' ]] || fail "host-agent.env: $(cat "$HB/host-agent.env")"
 [[ ! -e "$HB/worker-defaults.env" && ! -e "$HB/relay-ca.crt" ]] || fail 'auto-install off wrote the worker defaults into the host bundle'
 [[ "$(cat "$HB/host-agent.token")" == "$ta" && "$(mode "$HB")" == 700 && "$(mode "$HB/host-agent.token")" == 600 ]] || fail 'the host-agent bundle'
 for v in "$ta" "$tb"; do ! grep -qF "$v" "$MOCK_LOG" "$TMP/out" "$HB/host-agent.env" || fail 'a host token reached argv, the log or the env file'; done
@@ -1697,6 +1697,19 @@ render
 grep -q 'claimName: moca-sbx-templates' "$TMP/render.yaml" && grep -q 'value: /var/lib/moca/templates' "$TMP/render.yaml" || fail 'the store volume does not render'
 grep -q 'name: sbx-template-hosts' "$TMP/render.yaml" || fail 'the host tokens are not mounted'
 h1="$(pod_hash moca-control-plane)"
+# SBX_HOST_ACTIVE_LIMIT sets each bundle's SBX_ACTIVE_LIMIT (default 8: 0 would run no worker), and
+# is checked first.
+run_setup "${ST[@]}" SBX_HOST_ACTIVE_LIMIT=3 || fail "SBX_HOST_ACTIVE_LIMIT=3 failed: $(cat "$TMP/out")"
+grep -qx SBX_ACTIVE_LIMIT=3 "$GEN/host-agent/kvm-a/host-agent.env" && grep -qx SBX_ACTIVE_LIMIT=3 "$GEN/host-agent/host-1/host-agent.env" ||
+  fail "SBX_HOST_ACTIVE_LIMIT=3 is not each bundle's SBX_ACTIVE_LIMIT: $(cat "$GEN/host-agent/kvm-a/host-agent.env")"
+[[ "$(pod_hash moca-control-plane)" == "$h1" ]] || fail 'SBX_HOST_ACTIVE_LIMIT rolled the control plane (it is a host setting alone)'
+for bad in 0 03 10000 x; do
+  ! run_setup "${ST[@]}" SBX_HOST_ACTIVE_LIMIT="$bad" || fail "SBX_HOST_ACTIVE_LIMIT=$bad was accepted"
+  grep -q 'SBX_HOST_ACTIVE_LIMIT must be a whole number of workers, 1-9999' "$TMP/out" || fail "SBX_HOST_ACTIVE_LIMIT=$bad: $(cat "$TMP/out")"
+done
+! run_setup export SBX_HOST_ACTIVE_LIMIT=4 || fail 'SBX_HOST_ACTIVE_LIMIT without the store was accepted'
+grep -q 'SBX_HOST_ACTIVE_LIMIT needs SBX_TEMPLATE_STORE=1' "$TMP/out" || fail "SBX_HOST_ACTIVE_LIMIT without the store: $(cat "$TMP/out")"
+pass 'SBX_HOST_ACTIVE_LIMIT is each host bundle'"'"'s SBX_ACTIVE_LIMIT (default 8), 1-9999, only with the store'
 run_setup "${ST[@]}" || fail 'store re-run'
 [[ "$(secret_val sbx-template-hosts SH_HOST_TOKEN_KVM_A)" == "$ta" ]] || fail 'a re-run rotated a host token'
 render
@@ -1768,7 +1781,7 @@ render
 ai_cp1="$(pod_hash moca-control-plane)" ai_relay1="$(pod_hash sandbox-relay)"
 for id in kvm-a host-1; do
   HB="$GEN/host-agent/$id" WD="$GEN/host-agent/$id/worker-defaults.env"
-  [[ "$(cat "$HB/host-agent.env")" == "SBX_API_URL=https://sbx-api.apps.example.invalid"$'\n'"SBX_HOST_ID=$id"$'\n'"SBX_AGENT_INSTALL=1" ]] ||
+  [[ "$(cat "$HB/host-agent.env")" == "SBX_API_URL=https://sbx-api.apps.example.invalid"$'\n'"SBX_HOST_ID=$id"$'\n'"SBX_ACTIVE_LIMIT=8"$'\n'"SBX_AGENT_INSTALL=1" ]] ||
     fail "auto-install on, host-agent.env of $id: $(cat "$HB/host-agent.env")"
   [[ -f "$WD" && "$(mode "$WD")" == 600 ]] || fail "no 0600 worker-defaults.env in the bundle of host $id"
   [[ "$(cut -d= -f1 "$WD" | tr '\n' ' ')" == 'RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S ' ]] ||

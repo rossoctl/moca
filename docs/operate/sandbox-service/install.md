@@ -397,6 +397,7 @@ it made, and no operator step is left per template:
     SBX_TEMPLATE_HOSTS="kvm-a"            # the hosts whose agents build and install templates
     SBX_TEMPLATE_AUTO_INSTALL=1
     SBX_WORKER_TOKEN_TTL_S=604800         # optional: a worker token's lifetime, 3600-2592000 s
+    SBX_HOST_ACTIVE_LIMIT=8               # optional: the most template workers one host runs, 1-9999
     SBX_EGRESS_HOSTS="kvm-a=;kvm=sbx_default,sbx_py312"   # with SBX_EGRESS_CREDENTIALS=1: a template host may list no worker
 
 `SBX_TEMPLATE_AUTO_INSTALL=1` needs `SBX_TEMPLATE_STORE=1` and at least one host in
