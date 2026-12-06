@@ -1192,7 +1192,9 @@ components:
           type: object
           description: |
             per-subject overrides of `quota`, keyed by subject (`github:<numeric id>` or
-            `oidc:<provider sub>`); an admin's, `PUT /v1/quota/{subject}`. A `PUT /v1/policy`
+            `oidc:<provider sub>`, or since 1.49.0 a canonical test user `test:<n>`; one kept after
+            test users are turned off names no login and has no effect); an admin's,
+            `PUT /v1/quota/{subject}`. A `PUT /v1/policy`
             stores the whole policy, this map too: one that sends `?expect=` is refused (`409
             policy_changed`) if a quota changed since its read, and one without it replaces the
             overrides with the ones it sends
