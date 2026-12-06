@@ -56,5 +56,11 @@ jobs:
       - name: Install shellcheck
         run: brew install shellcheck
 
+      # deploy/k8s/tests/setup.test.sh renders the generated overlays with the real kubectl
+      # (`kubectl kustomize`, release_render). ubuntu-latest ships it; the macOS image does not, so
+      # without this the kind overlay case fails "kubectl: command not found".
+      - name: Install kubectl
+        run: brew install kubernetes-cli
+
       - name: Run the 3.2-safe deploy shell tests on /bin/bash
         run: make test-deploy-bash32
