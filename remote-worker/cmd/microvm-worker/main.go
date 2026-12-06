@@ -15,6 +15,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -658,27 +659,47 @@ func verifyInstanceType(get func(string) string, manifestType string, detect fun
 		manifestType, host, instanceTypeCheckOverrideEnv)
 }
 
-// serveOnce is one pass of the reconnect loop: attach, then serve until the session ends. It
-// returns how long the session lasted (zero when the attach failed). The attempt's context is
-// cancelled on return, so the stream is torn down before the re-dial even when Serve ended it on
-// its own (ErrEgressWedged); left open, the relay refuses the re-dial as a duplicate sandbox_id.
+// serveOnce is one pass of the reconnect loop: read the token, attach, then serve until the
+// session ends. It returns the token error and the stream error apart, and how long the session
+// lasted (zero when none started). A failed token read never reaches attach: no dial is made with
+// any other credential (template auto-install spec §4.2). The attempt's context is cancelled on
+// return, so the stream is torn down before the re-dial even when Serve ended it on its own
+// (ErrEgressWedged); left open, the relay refuses the re-dial as a duplicate sandbox_id.
 func serveOnce(
 	ctx context.Context,
-	token string,
+	token func() (string, error),
 	attach func(context.Context) (pb.SandboxWorker_AttachClient, error),
 	serve func(context.Context, pb.SandboxWorker_AttachClient) error,
-) (time.Duration, error) {
+) (tokenErr, err error, lasted time.Duration) {
+	// Re-read before every dial, so a renewed token file is used at the next reconnect. There is
+	// no idle-time rotation here (unlike cmd/worker): the relay never closes a worker-token
+	// stream at its token's expiry (spec §3.4), so a renewal costs no reattach.
+	bearer, tokenErr := token()
+	if tokenErr != nil {
+		return tokenErr, nil, 0
+	}
 	attemptCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	attachCtx := metadata.AppendToOutgoingContext(attemptCtx, "authorization", "Bearer "+token)
+	attachCtx := metadata.AppendToOutgoingContext(attemptCtx, "authorization", "Bearer "+bearer)
 	stream, err := attach(attachCtx)
 	if err != nil {
-		return 0, err
+		return nil, err, 0
 	}
 	log.Printf("microvm-worker: attached, serving execs")
 	start := time.Now()
 	err = serve(attachCtx, stream)
-	return time.Since(start), err
+	return nil, err, time.Since(start)
+}
+
+// tokenSettingsProblem is the start-up check that at most one of SANDBOX_TOKEN and
+// SANDBOX_TOKEN_FILE is set. cmd/worker lets the file win; here that would be wrong: a worker with
+// a static token is admitted only by it (spec §3.4), so preferring the file's signed token would
+// make every attach fail. install-host.sh writes exactly one, so both means a hand edit.
+func tokenSettingsProblem(get func(string) string) error {
+	if get("SANDBOX_TOKEN") != "" && get("SANDBOX_TOKEN_FILE") != "" {
+		return errors.New("set SANDBOX_TOKEN or SANDBOX_TOKEN_FILE, not both (a worker with a static token is admitted only by it)")
+	}
+	return nil
 }
 
 func nextBackoff(d time.Duration) time.Duration { return min(d*2, backoffMax) }
@@ -995,8 +1016,26 @@ func main() {
 	log.Printf("microvm-worker: snapshot %s verified and pinned (%s, built %s on %s)",
 		man.Image, man.Hash, man.BuiltAt.Format(time.RFC3339), man.InstanceType)
 
+	// Opt-in by SH_CONTROL_SOCKET: the template host agent's drain-if-idle (control.go). The
+	// value is checked here, binding nothing; the socket is bound just before the dial loop,
+	// after every start-up check that can log.Fatalf (which skips defers and would leave the
+	// socket file behind). A value set and not honourable stops the unit, as RELAY_TLS does.
+	controlPath, err := controlSocketPath(get)
+	if err != nil {
+		log.Fatalf("microvm-worker: %v", err)
+	}
+
 	relayAddr := env(get, "RELAY_ADDR", "localhost:8443")
-	token := env(get, "SANDBOX_TOKEN", "dev-token")
+	if err := tokenSettingsProblem(get); err != nil {
+		log.Fatalf("microvm-worker: %v", err)
+	}
+	// SANDBOX_TOKEN_FILE unset: SANDBOX_TOKEN (default dev-token), read once, exactly as before.
+	// Set: the file, re-read before every dial. Unreadable or empty at boot is a misconfiguration
+	// (the host agent writes it before it installs, spec §4.1): fail loudly, as for RELAY_TLS.
+	token := session.TokenSource(get)
+	if _, err := token(); err != nil {
+		log.Fatalf("microvm-worker: %v", err)
+	}
 	useTLS, err := strconv.ParseBool(env(get, "RELAY_TLS", "false"))
 	if err != nil {
 		// Same posture as cmd/worker: this gates whether the bearer token crosses the
@@ -1094,9 +1133,19 @@ func main() {
 		log.Printf("microvm-worker: %s", w)
 	}
 
+	// The last start-up step that can fail: nothing after it calls log.Fatalf, so the deferred
+	// stop always runs and removes the socket file.
+	if controlPath != "" {
+		stopControl, err := serveControl(controlPath, pool.DrainIfIdle)
+		if err != nil {
+			log.Fatalf("microvm-worker: %v", err)
+		}
+		defer stopControl()
+	}
+
 	backoff := backoffMin
 	for ctx.Err() == nil {
-		lasted, err := serveOnce(ctx, token,
+		tokenErr, err, lasted := serveOnce(ctx, token,
 			func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) },
 			func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) })
 		if lasted > 30*time.Second {
@@ -1106,7 +1155,12 @@ func main() {
 			break
 		}
 		wait := jitter(backoff)
-		log.Printf("microvm-worker: stream ended (%v); reconnecting in %s", err, wait.Round(time.Millisecond))
+		if tokenErr != nil {
+			// No stream ended, and the fix is the file, not the relay: retried with the dial's backoff.
+			log.Printf("microvm-worker: cannot read %v; retrying in %s", tokenErr, wait.Round(time.Millisecond))
+		} else {
+			log.Printf("microvm-worker: stream ended (%v); reconnecting in %s", err, wait.Round(time.Millisecond))
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(wait):
