@@ -390,6 +390,9 @@ export async function openExec(
       return await c.exec(command, tagged);
     } catch (err) {
       if (!workerStopping(err)) throw err;
+      // An activity mint, whatever the opening's hint: an Exec's own token ask is always activity
+      // (sandbox-client's exec path), so this asks only what the Exec itself already did, and an
+      // `activity: false` opening's reads and deletes never reach here.
       await t.force(opts?.signal);
       return c.exec(command, tagged);
     }
