@@ -322,7 +322,9 @@ templates: what a sandbox is created from:
   mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
                                                  their onboarding state, readiness and tags, and
                                                  where a failed or rejected build ended
-  mocactl sbx quota [--json]                     your template quotas and use, and your live-sandbox cap
+  mocactl sbx quota [--json]                     your template quotas and use, your memory
+                                                 allowance (what it is charged with, if one
+                                                 applies), and your live-sandbox cap
   mocactl sbx policy [--verbose] [--json]        the deployment's template policy: profiles (size,
                                                  egress, gate record, rules), what each rule means,
                                                  image registries, quotas; --verbose adds its digest
@@ -394,10 +396,12 @@ templates: what a sandbox is created from:
                                                  (at most 4 h); exit 5 on a timeout; exit 1 at
                                                  once if its worker is not installed or failed to
                                                  start
-  mocactl sbx templates deactivate ID [--stop-now] [--json]
+  mocactl sbx templates deactivate ID [--stop-now] [--all] [--json]
                                                  release your leases on a template; with none left,
                                                  its worker drains and stops (after the host's idle
-                                                 grace, if it has one; --stop-now skips the grace)
+                                                 grace, if it has one; --stop-now skips the grace).
+                                                 --all: everyone's leases on it (its owner, or an
+                                                 admin), freeing the owner's memory allowance
   mocactl sbx templates retire ID [--build BUILD] [--reason TEXT] [--wait [--timeout S]] [--json]
                                                  retire a template you own (every build), or one
                                                  build: never served again, refused while a sandbox
@@ -413,7 +417,7 @@ admins only:
   mocactl sbx templates transfer ID SUBJECT [--json]
                                                  make SUBJECT (github:<id> or oidc:<sub>) its owner
                                                  (admins only)
-  mocactl sbx templates quota TARGET --templates N --builds-queued N --active N [--owned N] [--json]
+  mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the
                                                  templates it owns with a build registered or on
@@ -423,13 +427,17 @@ admins only:
                                                  github:<numeric id> or oidc:<provider sub>) or the
                                                  default (TARGET default); --clear removes a
                                                  subject's override (admins only). --owned: the
-                                                 template ids it may own in any status (without
-                                                 it, the target keeps its current owned: to
-                                                 return one subject's owned to the default,
-                                                 --clear, then set the quota again). Reads, then
-                                                 writes only if unchanged since the read: prints
-                                                 old -> new; exit 1, nothing written, if another
-                                                 admin changed it in between
+                                                 template ids it may own in any status.
+                                                 --memory-mib: the memory its personal templates'
+                                                 active builds may hold (0: it may not make
+                                                 templates). One flag is enough: a counter left
+                                                 out keeps the target's (a new override copies the
+                                                 default's templates, builds-queued and active; to
+                                                 return one subject's owned or memory-mib to the
+                                                 default, --clear, then set the quota again).
+                                                 Reads, then writes only if unchanged since the
+                                                 read: prints old -> new; exit 1, nothing written,
+                                                 if another admin changed it in between
   mocactl sbx admin subjects [--json]            every enrolled subject and its roles (admins only)
   mocactl sbx admin subjects enroll|unenroll SUBJECT [--json]
                                                  enroll SUBJECT (github:<id> or oidc:<sub>) or unenroll
@@ -1005,6 +1013,7 @@ const SBX_OPTIONS = {
   active: { type: 'string' },
   owned: { type: 'string' },
   clear: { type: 'boolean' },
+  'memory-mib': { type: 'string' },
   'stop-now': { type: 'boolean' },
   force: { type: 'boolean' },
   'include-secrets': { type: 'boolean' },
@@ -1189,10 +1198,11 @@ async function sbxMainWith(
     );
     return SBX_EXIT.usage;
   }
-  // `templates quota TARGET` (§5.2): the three limits, all of them, and owned if given, or --clear.
-  const quotaFlags = (['templates', 'builds-queued', 'active', 'owned', 'clear'] as const).filter(
-    (f) => values[f] !== undefined,
-  );
+  // `templates quota TARGET` (§5.2): any of the counters (one is enough; one left out keeps the
+  // target's, self-serve spec §5.1), or --clear.
+  const quotaFlags = (
+    ['templates', 'builds-queued', 'active', 'owned', 'memory-mib', 'clear'] as const
+  ).filter((f) => values[f] !== undefined);
   const settingQuota = command === 'templates' && arg === 'quota';
   if (quotaFlags.length > 0 && !settingQuota) {
     io.err(`sbx: --${quotaFlags[0]} only applies to templates quota\n${usage}`);
@@ -1211,24 +1221,30 @@ async function sbxMainWith(
       }
       quotaBody = null;
     } else {
-      const n = (v: string | undefined) => (v !== undefined && /^\d+$/.test(v) ? Number(v) : NaN);
-      const q = {
-        templates: n(values.templates),
-        buildsQueued: n(values['builds-queued']),
-        active: n(values.active),
-      };
-      if (![q.templates, q.buildsQueued, q.active].every(Number.isSafeInteger)) {
+      if (quotaFlags.length === 0) {
         io.err(
-          `sbx: templates quota needs --templates, --builds-queued and --active (whole numbers), or --clear\n${usage}`,
+          `sbx: templates quota needs at least one of --templates, --builds-queued, --active, --owned, --memory-mib, or --clear\n${usage}`,
         );
         return SBX_EXIT.usage;
       }
-      const owned = values.owned === undefined ? undefined : n(values.owned);
-      if (owned !== undefined && !Number.isSafeInteger(owned)) {
-        io.err(`sbx: --owned must be a whole number\n${usage}`);
-        return SBX_EXIT.usage;
+      const KEYS = {
+        templates: 'templates',
+        'builds-queued': 'buildsQueued',
+        active: 'active',
+        owned: 'owned',
+        'memory-mib': 'memoryMib',
+      } as const;
+      const q: SbxQuota = {};
+      for (const [flag, key] of Object.entries(KEYS) as [keyof typeof KEYS, keyof SbxQuota][]) {
+        const v = values[flag];
+        if (v === undefined) continue;
+        if (!/^\d+$/.test(v) || !Number.isSafeInteger(Number(v))) {
+          io.err(`sbx: --${flag} must be a whole number\n${usage}`);
+          return SBX_EXIT.usage;
+        }
+        q[key] = Number(v);
       }
-      quotaBody = owned === undefined ? q : { ...q, owned };
+      quotaBody = q;
     }
   }
   if (values['stop-now'] !== undefined && !(command === 'templates' && arg === 'deactivate')) {
@@ -1249,6 +1265,14 @@ async function sbxMainWith(
   );
   if (flagMisuse) {
     io.err(`sbx: --${flagMisuse[0]} only applies to ${flagMisuse[1].join(' and ')}\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (
+    values.all !== undefined &&
+    command !== 'ls' &&
+    !(command === 'templates' && arg === 'deactivate')
+  ) {
+    io.err(`sbx: --all only applies to ls and templates deactivate\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (values['include-deleted'] !== undefined && command !== 'ls') {
@@ -1813,7 +1837,8 @@ async function sbxMainWith(
           wait: values.wait === true,
           ...(timeout !== undefined ? { timeoutS: timeout } : {}),
         });
-      if (arg === 'deactivate') return cmdDeactivate(ctx, extra[0]!, values['stop-now'] === true);
+      if (arg === 'deactivate')
+        return cmdDeactivate(ctx, extra[0]!, values['stop-now'] === true, values.all === true);
       if (arg === 'quota') return cmdSetQuota(ctx, extra[0]!, quotaBody!);
       if (arg === 'retire')
         return cmdRetire(ctx, extra[0]!, {

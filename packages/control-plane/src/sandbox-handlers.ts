@@ -26,8 +26,12 @@ import {
   type SandboxConfig,
 } from './sandbox-config.js';
 import {
+  alreadyCharged,
+  chargedTo,
+  costMib,
   hostManaged,
   INSTALL_RETRY_S,
+  isPersonal,
   lastLeaseEnd,
   liveLeases,
   place,
@@ -36,6 +40,7 @@ import {
   readinessReasonOf,
   startQueue,
   startRetryAfterS,
+  type Charge,
   type HostView,
   type Placement,
   type StartQueue,
@@ -47,6 +52,7 @@ import { SubjectQueue } from './subject-document.js';
 import {
   checkCreate,
   DEFAULT_GATE_RECORD_SCHEMA,
+  memoryFor,
   normalizeSpec,
   ownedSource,
   policyDigest,
@@ -54,6 +60,7 @@ import {
   QUOTA_KEYS,
   quotaFor,
   TEMPLATE_ID_RE,
+  type MemoryAllowance,
   type Policy,
   type PolicyStore,
   type Profile,
@@ -1190,11 +1197,43 @@ async function admitBuild(
 ) {
   const { cat, policy, prov } = writable(deps);
   const { policy: pol, record: policyRecord } = await policy.current();
+  // The create gate (§5.1), before any other check: an owner whose memory allowance is 0 may not
+  // make templates, a new build of an existing one included. It judges the template's owner, so
+  // an admin adding a build to another subject's template is gated by that owner's allowance. A
+  // template with no owner (declared or imported) is never gated for an admin. A caller who is
+  // neither the owner nor an admin is judged himself, so the gate is never an existence oracle for
+  // a private template: the checks below answer for one he may not see.
+  // The gate's owner is judged again inside the write: a transfer that lands in between makes the
+  // write throw OWNER_MOVED, and the create comes back through the gate under the new owner.
+  const judgedOwner = (cur: TemplateDoc | null | undefined): string | null =>
+    cur && (cur.owner === p.sub || isAdmin(p)) ? cur.owner : p.sub;
+  const gate = async (owner: string | null): Promise<void> => {
+    if (owner === null || memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib !== 0)
+      return;
+    // No stream is written for a refused create: one audit line, as a policy refusal on a new id.
+    if (TEMPLATE_ID_RE.test(id))
+      await auditBestEffort(deps, 'template_create_refused', id, {
+        subject: p.sub,
+        templateId: id,
+        decision: 'template_create_refused',
+        reason: 'templates_not_enabled',
+      });
+    // An admin refused because of the owner's allowance is told whose it is.
+    throw new CpError(
+      'templates_not_enabled',
+      owner === p.sub
+        ? "making templates isn't enabled for you on this deployment; ask an admin"
+        : `making templates isn't enabled for ${owner} on this deployment; ask an admin to give them a memory allowance`,
+    );
+  };
+  const current = existing ? await cat.get(id) : null;
+  let gateOwner = judgedOwner(current);
+  await gate(gateOwner);
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
   // self-attested record is refused there (X1.trusted).
-  const prior = existing && isAdmin(p) ? await cat.get(id) : null;
+  const prior = existing && isAdmin(p) ? current : null;
   const attester = prior && prior.owner !== p.sub ? prior.owner : p.sub;
   // Who already self-attested this record (keyed by subject and sha256), from the catalog: a build
   // self-attested at create (selfAttested) names its record's sha256, and its template the owner it
@@ -1308,6 +1347,8 @@ async function admitBuild(
           }
           // The owner charged is the one read before the lock; a transfer meanwhile runs it again.
           if ((cur?.owner ?? p.sub) !== charged) throw OWNER_MOVED;
+          // The gate judged the owner read before the write; a transfer since judges it again.
+          if (judgedOwner(cur) !== gateOwner) throw OWNER_MOVED;
           // A self-attested build on a template others can see would reach them on its owner's own
           // gate (self-attestation): refused; the template must be private, or an admin trusts the
           // record.
@@ -1450,6 +1491,8 @@ async function admitBuild(
       if (err !== OWNER_MOVED) throw err;
       if (attempt >= 3)
         throw new CpError('internal_error', "the template's owner kept changing; retry the create");
+      gateOwner = judgedOwner(existing ? await cat.get(id) : null);
+      await gate(gateOwner);
     }
   }
   if (reused) {
@@ -1667,9 +1710,21 @@ function hostsBlock(deps: CpDeps, f: ReadinessFacts) {
   });
 }
 
-/** The builds `subject` holds a live lease on (§6.3): what the `active` quota counts. */
-const leasedBy = (docs: TemplateDoc[], subject: string, nowS: number): TemplateBuild[] =>
+/**
+ * The builds `subject` holds a live lease on (§6.3) that its `active` quota bounds: those of a
+ * personal template whose owner has no memory allowance rule (self-serve templates §5.2). A lease
+ * on a build its owner's allowance is charged with, or on a declared template's (charged to nobody,
+ * checked against no quota), takes no `active` slot, so every lease is bounded by one rule at most.
+ */
+const leasedBy = (
+  docs: TemplateDoc[],
+  subject: string,
+  nowS: number,
+  pol: Policy,
+  autoInstall: boolean,
+): TemplateBuild[] =>
   docs
+    .filter((d) => isPersonal(d) && memoryFor(pol, d.owner!, autoInstall) === null)
     .flatMap((d) => d.builds)
     // Only a registered build's lease counts: a retire or a reject drops its leases, and none is
     // written after (takeLeaseLocked), but a lease on an ended build never holds a quota slot.
@@ -1808,16 +1863,62 @@ async function takeLeaseLocked(
     throw new CpError('template_unavailable', 'this build is no longer registered', undefined, {
       readiness: 'unavailable',
     });
-  // A renewal does not count against itself.
-  const held = leasedBy(docs, p.sub, nowS).filter((x) => x.buildId !== target.buildId);
-  const activeLimit = quotaFor(pol, p.sub).active;
-  if (held.length >= activeLimit) {
-    throw new CpError(
-      'quota_exceeded',
-      `at most ${activeLimit} active templates per subject`,
-      undefined,
-      { quota: 'active' },
+  // A graced worker gives its slot up to this lease (it is not `placed`, so never "displaced"
+  // below); the workers with a live sandbox drain, keep their slot, and are never graced. Also what
+  // the memory allowance counts as charged (chargeable, alreadyCharged).
+  const busy = await busyWorkers(deps, nowS);
+  const autoInstall = deps.config.workerTokens === true;
+  // One rule per lease (self-serve templates §5.2): the owner's memory allowance when the owner's
+  // effective quota has one (the 0 it reads as with auto-install on included), else the caller's
+  // `active`, as before. A declared template (no owner) is charged to nobody and checks neither.
+  const owner = isPersonal(mineNow!) ? mineNow!.owner : null;
+  const allowance = owner ? memoryFor(pol, owner, autoInstall) : null;
+  if (owner && allowance) {
+    // A lease on a build already charged adds nothing: never refused, even over the allowance.
+    if (!alreadyCharged(fresh, docs, owner, nowS, hosts, busy)) {
+      const heldBy = chargedTo(docs, owner, nowS, hosts, busy);
+      const used = heldBy.reduce((n, x) => n + x.costMib, 0);
+      const cost = costMib(fresh);
+      if (used + cost > allowance.limitMib) {
+        // usedMib is the whole figure; heldBy names only the owner's templates the caller can see
+        // (canSee, as the catalog reads answer), so a refusal never discloses a private template.
+        const trusted = new Set(pol.trustedGateRecords);
+        const byId = new Map(docs.map((d) => [d.id, d]));
+        const shown =
+          owner === p.sub
+            ? heldBy
+            : heldBy.filter((x) => canSee(byId.get(x.template)!, p, trusted));
+        throw new CpError(
+          'quota_exceeded',
+          owner === p.sub
+            ? `your memory allowance (${allowance.limitMib} MiB) is full: ${used} MiB held by your active templates`
+            : `the owner's memory allowance is full (${owner}: ${used} of ${allowance.limitMib} MiB)`,
+          undefined,
+          {
+            quota: 'memory',
+            owner,
+            limitMib: allowance.limitMib,
+            usedMib: used,
+            costMib: cost,
+            heldBy: shown,
+          },
+        );
+      }
+    }
+  } else if (owner) {
+    // A renewal does not count against itself.
+    const held = leasedBy(docs, p.sub, nowS, pol, autoInstall).filter(
+      (x) => x.buildId !== target.buildId,
     );
+    const activeLimit = quotaFor(pol, p.sub).active;
+    if (held.length >= activeLimit) {
+      throw new CpError(
+        'quota_exceeded',
+        `at most ${activeLimit} active templates per subject`,
+        undefined,
+        { quota: 'active' },
+      );
+    }
   }
   const withLease = (x: TemplateBuild, record?: string): TemplateBuild => {
     const others = (x.leases ?? []).filter((l) => l.subject !== p.sub && l.until > nowS);
@@ -1839,9 +1940,6 @@ async function takeLeaseLocked(
   const trial = docs.map((d) =>
     d.id !== d0.id ? d : { ...d, builds: d.builds.map((x) => (x === fresh ? withLease(x) : x)) },
   );
-  // A graced worker gives its slot up to this lease (it is not `placed`, so never "displaced"
-  // below); the workers with a live sandbox drain, keep their slot, and are never graced.
-  const busy = await busyWorkers(deps, nowS);
   const pl = place(trial, hosts, nowS, busy);
   // A held build is never evicted to make room (§6.3): placement breaks a tie of equal `since` (whole
   // seconds) by buildId, so a lease taken in the same second as a placed one could otherwise sort
@@ -1920,8 +2018,9 @@ async function takeLeaseLocked(
 }
 
 /**
- * Deactivate (§6.3): drop this subject's leases on the template's builds (an admin with
- * `all: true`, everyone's); a build stays wanted while another subject's lease stands. A drop is
+ * Deactivate (§6.3): drop this subject's leases on the template's builds (with `all: true`, an
+ * admin's or the template's owner's, everyone's; anyone else's `all: true` is forbidden); a build
+ * stays wanted while another subject's lease stands. A drop is
  * a `deactivate` record; one that drops nothing writes none. When none is left, the time is kept
  * as the build's lastLeaseEnd, from which a host's idle grace runs (§6.5). `stopNow: true` skips
  * that grace: a build left with no lease is stopped at the next wanted answer (forced cold), and
@@ -1935,33 +2034,43 @@ async function deactivate(ctx: RequestCtx, deps: CpDeps) {
   if (b.stopNow !== undefined && typeof b.stopNow !== 'boolean')
     throw new CpError('invalid_request', 'stopNow must be a boolean');
   const stopNow = b.stopNow === true;
+  if (b.all !== undefined && typeof b.all !== 'boolean')
+    throw new CpError('invalid_request', 'all must be a boolean');
+  const all = b.all === true;
   const nowS = seconds(deps);
-  const all = isAdmin(p) && b.all === true;
   let dropped = 0;
   // Builds whose idle grace this stopNow ends: unleased, with a lease end it had not covered yet.
   let ended = 0;
-  await cat.update(d0.id, async (cur) => ({
-    ...cur!,
-    builds: cur!.builds.map((x) => {
-      const live = (x.leases ?? []).filter((l) => l.until > nowS);
-      const keep = live.filter((l) => !(all || l.subject === p.sub));
-      dropped += live.length - keep.length;
-      // The end of its last lease: now when this drop leaves none, else what the expired leases
-      // this write clears said (lastLeaseEnd reads them before they go).
-      const prior = lastLeaseEnd(x, nowS);
-      const end = keep.length === 0 && live.length > 0 ? nowS : prior;
-      const out: TemplateBuild = {
-        ...x,
-        leases: keep,
-        ...(end !== undefined ? { lastLeaseEnd: end } : {}),
-      };
-      if (stopNow && keep.length === 0 && x.status === 'registered' && end !== undefined) {
-        if (x.stopNowAt === undefined || end > x.stopNowAt) ended += 1;
-        out.stopNowAt = nowS;
-      }
-      return out;
-    }),
-  }));
+  await cat.update(d0.id, async (cur) => {
+    // Everyone's leases: an admin's release, or the owner's on their own template, whose memory
+    // allowance other users' leases hold (self-serve templates §5.2). The owner is read here, in
+    // the write, so a transfer since the read above is judged as it now stands. The record names
+    // the caller.
+    if (all && !isAdmin(p) && cur!.owner !== p.sub)
+      throw new CpError('forbidden', "only the template's owner or an admin releases every lease");
+    return {
+      ...cur!,
+      builds: cur!.builds.map((x) => {
+        const live = (x.leases ?? []).filter((l) => l.until > nowS);
+        const keep = live.filter((l) => !(all || l.subject === p.sub));
+        dropped += live.length - keep.length;
+        // The end of its last lease: now when this drop leaves none, else what the expired leases
+        // this write clears said (lastLeaseEnd reads them before they go).
+        const prior = lastLeaseEnd(x, nowS);
+        const end = keep.length === 0 && live.length > 0 ? nowS : prior;
+        const out: TemplateBuild = {
+          ...x,
+          leases: keep,
+          ...(end !== undefined ? { lastLeaseEnd: end } : {}),
+        };
+        if (stopNow && keep.length === 0 && x.status === 'registered' && end !== undefined) {
+          if (x.stopNowAt === undefined || end > x.stopNowAt) ended += 1;
+          out.stopNowAt = nowS;
+        }
+        return out;
+      }),
+    };
+  });
   if (dropped > 0 || ended > 0) {
     await prov.append({
       stream: `template/${d0.id}`,
@@ -2222,39 +2331,43 @@ async function retireBuilds(
 }
 
 /**
- * A quota write's body (§5.2): exactly `templates`, `buildsQueued` and `active`, and `owned` when
- * given, returned as a new object of those, so nothing else the request carried reaches the
- * policy. Their values are policyProblems' to judge.
+ * A quota write's body (§5.1, §5.2): any of `templates`, `buildsQueued`, `active`, `owned` and
+ * `memoryMib`, at least one, returned as a new object of those given, so nothing else the request
+ * carried reaches the policy. A counter left out is putQuota's to fill; the values are
+ * policyProblems' to judge.
  */
-function quotaBody(v: unknown): Policy['quota'] {
+function quotaBody(v: unknown): Partial<Policy['quota']> {
   if (typeof v !== 'object' || v === null || Array.isArray(v))
-    throw new CpError(
-      'invalid_request',
-      'a quota is an object: templates, buildsQueued, active, optionally owned',
-    );
+    throw new CpError('invalid_request', `a quota is an object of any of ${QUOTA_KEYS.join(', ')}`);
   const extra = Object.keys(v).filter((k) => !(QUOTA_KEYS as readonly string[]).includes(k));
   if (extra.length > 0)
     throw new CpError(
       'invalid_request',
-      `a quota holds only templates, buildsQueued, active, owned (not ${extra.join(', ')})`,
+      `a quota holds only ${QUOTA_KEYS.join(', ')} (not ${extra.join(', ')})`,
     );
   const o = v as Record<string, unknown>;
-  return {
-    templates: o.templates,
-    buildsQueued: o.buildsQueued,
-    active: o.active,
-    ...(o.owned !== undefined ? { owned: o.owned } : {}),
-  } as Policy['quota'];
+  const out: Record<string, unknown> = {};
+  for (const k of QUOTA_KEYS) if (o[k] !== undefined) out[k] = o[k];
+  if (Object.keys(out).length === 0)
+    throw new CpError(
+      'invalid_request',
+      `a quota write names at least one of ${QUOTA_KEYS.join(', ')}`,
+    );
+  return out as Partial<Policy['quota']>;
 }
 
-/** Whether two quotas (or two absent overrides, null) hold the same four counters, owned unset alike. */
+/**
+ * Whether two quotas (or two absent overrides, null) hold the same counters, owned and memoryMib
+ * unset alike.
+ */
 const sameQuota = (a: Policy['quota'] | null, b: Policy['quota'] | null): boolean =>
   a === null || b === null
     ? a === b
     : a.templates === b.templates &&
       a.buildsQueued === b.buildsQueued &&
       a.active === b.active &&
-      a.owned === b.owned;
+      a.owned === b.owned &&
+      a.memoryMib === b.memoryMib;
 
 /** POST /v1/templates/{id}/retire (§5.1): every build of the template not yet retired. */
 async function retireTemplate(ctx: RequestCtx, deps: CpDeps) {
@@ -3123,8 +3236,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       );
     if (isDefault && ctx.body === null)
       throw new CpError('invalid_request', 'the default quota is set, never removed');
-    // Stored as the four counters alone: a key beyond them is refused, never kept in the policy.
-    // A body without owned leaves the target's owned as it is.
+    // Stored as the counters alone: a key beyond them is refused, never kept in the policy. A
+    // body may name only some (§5.1); change fills the others.
     const body = ctx.body === null ? null : quotaBody(ctx.body);
     // A compare-and-set (`?expect=`, JSON: the quota the client read, null for no override): the
     // write is made only if the target's quota is that value now, else 409 quota_changed with
@@ -3138,14 +3251,14 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       } catch {
         throw new CpError('invalid_request', 'expect must be a quota, or null, as JSON');
       }
-      expected = v === null ? null : quotaBody(v);
+      // Still a full quota, as read: the three counters, owned and memoryMib when set.
+      expected = v === null ? null : (quotaBody(v) as Policy['quota']);
+      const whole = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
       if (
         expected !== null &&
-        (![expected.templates, expected.buildsQueued, expected.active].every(
-          (n) => Number.isSafeInteger(n) && n >= 0,
-        ) ||
-          (expected.owned !== undefined &&
-            !(Number.isSafeInteger(expected.owned) && expected.owned >= 0)))
+        (![expected.templates, expected.buildsQueued, expected.active].every(whole) ||
+          (expected.owned !== undefined && !whole(expected.owned)) ||
+          (expected.memoryMib !== undefined && !whole(expected.memoryMib)))
       )
         throw new CpError('invalid_request', 'expect must hold whole numbers, as a quota does');
     }
@@ -3155,20 +3268,33 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     let next!: Policy;
     const change = (cur: Policy): Policy => {
       next = { ...cur, quotaBySubject: { ...(cur.quotaBySubject ?? {}) } };
-      // A body without owned keeps the target's owned, if it has one.
-      const keepOwned = (q: Policy['quota'], old: Policy['quota'] | undefined): Policy['quota'] =>
-        q.owned === undefined && old?.owned !== undefined ? { ...q, owned: old.owned } : q;
+      // A counter the body leaves out (§5.1): templates, buildsQueued and active keep the target's
+      // override's, else, for a subject with no override yet, the default's. owned and memoryMib
+      // keep the target's own only, so a new override never copies the default's: they go on
+      // falling back to it.
+      const target = isDefault ? cur.quota : cur.quotaBySubject?.[subject];
+      const fill = (b: Partial<Policy['quota']>): Policy['quota'] => {
+        const base = target ?? cur.quota;
+        // Given means present, a bad value (null too) included: policyProblems refuses it.
+        const or = <K extends keyof Policy['quota']>(k: K, from: Partial<Policy['quota']> = {}) =>
+          k in b ? b[k] : from[k];
+        const owned = or('owned', target);
+        const memoryMib = or('memoryMib', target);
+        return {
+          templates: or('templates', base) as number,
+          buildsQueued: or('buildsQueued', base) as number,
+          active: or('active', base) as number,
+          ...(owned !== undefined ? { owned } : {}),
+          ...(memoryMib !== undefined ? { memoryMib } : {}),
+        };
+      };
       if (isDefault) {
         before = cur.quota;
-        next.quota = keepOwned(body as Policy['quota'], cur.quota);
+        next.quota = fill(body!);
       } else {
-        before = cur.quotaBySubject?.[subject] ?? null;
+        before = target ?? null;
         if (body === null) delete next.quotaBySubject![subject];
-        else
-          next.quotaBySubject![subject] = keepOwned(
-            body as Policy['quota'],
-            cur.quotaBySubject?.[subject],
-          );
+        else next.quotaBySubject![subject] = fill(body);
       }
       if (expected !== undefined && !sameQuota(before as Policy['quota'] | null, expected))
         throw new CpError(
@@ -3205,8 +3331,33 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const quota = quotaFor(pol, p.sub);
     const u = await usage(cat, p.sub);
     const nowS = seconds(deps);
-    // The builds this subject holds a live lease on (§6.3), as activate counts them.
-    const active = leasedBy(await cat.list(), p.sub, nowS).length;
+    const docs = await cat.list();
+    const autoInstall = deps.config.workerTokens === true;
+    // The builds this subject holds a live lease on (§6.3) that `active` bounds, as activate counts.
+    const active = leasedBy(docs, p.sub, nowS, pol, autoInstall).length;
+    // The memory allowance (self-serve templates §5.2): null when no allowance rule applies.
+    const allowance = memoryFor(pol, p.sub, autoInstall);
+    let memory: {
+      limitMib: number;
+      usedMib: number;
+      source: MemoryAllowance['source'];
+      charged: Charge[];
+    } | null = null;
+    if (allowance) {
+      const charged = chargedTo(
+        docs,
+        p.sub,
+        nowS,
+        hostViewsOf(deps),
+        await busyWorkers(deps, nowS),
+      );
+      memory = {
+        limitMib: allowance.limitMib,
+        usedMib: charged.reduce((n, x) => n + x.costMib, 0),
+        source: allowance.source,
+        charged,
+      };
+    }
     // SBX0's live-sandbox cap: shown where it applies, so a client sees it before a create is
     // refused by it.
     let sandboxes: { limit: number; used: number } | undefined;
@@ -3226,6 +3377,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         // its own, as an override may leave it to the default.
         quotaSource: pol.quotaBySubject?.[p.sub] ? 'subject' : 'default',
         ownedSource: ownedSource(pol, p.sub),
+        memory,
         ...(sandboxes ? { sandboxes } : {}),
       },
     };

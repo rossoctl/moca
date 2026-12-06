@@ -71,6 +71,10 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
   `202` before), and queues nothing. A failed or rejected build is never reused. With host
   agents, a registered build is not reused when fresh hosts report and none of them holds its
   snapshot: the create then queues a rebuild, which supersedes the old build when it registers.
+- **Not enabled.** When the template's owner (you, for a new id) has a memory allowance of 0, the
+  create is refused `403 templates_not_enabled` before any other check. It judges the owner, so an
+  admin adding a build to your template is refused when your allowance is 0
+  ([Quotas](#quotas)).
 - **A full queue.** On `429 quota_exceeded` with `quota: buildsQueued`, wait for a build to finish
   and send the same create again; `mocactl sbx templates create` does that by itself, up to its
   `--timeout`.
@@ -99,21 +103,21 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
 
 ## Activation
 
-| Method | Path                            | Who                             | What it does                                                                          | `mocactl sbx`                    |
-| ------ | ------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------- |
-| POST   | `/v1/templates/{id}/activate`   | anyone who can see the template | take or renew your lease on a registered build (`{tag?, build?, leaseSeconds?}`)      | `templates activate ID [--wait]` |
-| POST   | `/v1/templates/{id}/deactivate` | lease holder; admin with `all`  | release your leases (`{stopNow?}`); an admin's `{all: true}` releases every subject's | `templates deactivate ID`        |
+| Method | Path                            | Who                                     | What it does                                                                                               | `mocactl sbx`                     |
+| ------ | ------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| POST   | `/v1/templates/{id}/activate`   | anyone who can see the template         | take or renew your lease on a registered build (`{tag?, build?, leaseSeconds?}`)                           | `templates activate ID [--wait]`  |
+| POST   | `/v1/templates/{id}/deactivate` | lease holder; owner or admin with `all` | release your leases (`{stopNow?, all?}`); the owner's or an admin's `{all: true}` releases every subject's | `templates deactivate ID [--all]` |
 
 - **The lease** is 60 to 86400 s (`leaseSeconds`). Without it, it is the largest
   `idleLimitSeconds` of the hosts that hold the build, clamped to that range, else 3600 s.
   Activate again to renew it, without limit; a renewal does not count against your `active`
-  quota again.
+  quota again, nor against the owner's memory allowance.
 - **The answer** is `200 {templateId, buildId, leaseUntil, host}`; `host` is null while no host
   agent has reported.
 - **Refusals keep no lease:** `409 template_unavailable` (no registered build under that
   reference, no reporting host holds it, or `reason: memfile_mismatch`), `409 no_active_slot` with
   `Retry-After` (`reason: memory` when memory, not slots, is short), `410 template_retired`, or
-  `429 quota_exceeded` with `quota: active`. A template the deployment declares in
+  `429 quota_exceeded` with `quota: active` or `quota: memory`. A template the deployment declares in
   `SH_SANDBOX_TEMPLATES` takes no lease (`400 invalid_request`).
 - **A worker its host can't start** does not refuse the activation: the lease is taken, and the
   build reads `unavailable` with `readinessReason` `not_installed`, `start_failed` or
@@ -122,6 +126,16 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
   (below).
   `mocactl sbx templates activate --wait` stops on `not_installed`, `start_failed` and
   `memfile_mismatch` (exit 1) and keeps waiting on `install_failed`, which the host retries.
+- **The memory allowance.** A build of a template with an owner is charged to the owner's memory
+  allowance, whoever activates it. When the owner has one, an activation over it is refused
+  `429 quota_exceeded` with `quota: memory` and the fields `owner`, `limitMib`, `usedMib`,
+  `costMib` (what this build would add) and `heldBy` (`[{template, buildId, costMib}]`, the
+  owner's charged builds). If you are not the owner, `heldBy` lists only the templates you can see,
+  and the message says the owner's allowance is full. A build already charged is never refused
+  ([Quotas](#quotas)).
+- **`all: true`** releases every subject's leases. The template's owner may send it, to free their
+  allowance, and so may an admin; anyone else is refused `403 forbidden`. The `deactivate`
+  record names the caller.
 - **`stopNow: true`** skips the host's idle grace once no lease is left.
 
 ## Use: sandboxes and sessions
@@ -154,25 +168,26 @@ operators find them in [the runbook](../../operate/sandbox-service/runbook.md#th
 
 ## Error codes
 
-| HTTP | Code                   | When                                                                                                                                                                                                                                                                                                 | What to do                                                                                         |
-| ---- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| 400  | `invalid_request`      | a malformed body or field; a route that needs the template store on a deployment without one; a cancel of a build not `queued`, `building` or `probing`; removing `default`; a tag moved onto a build that is not registered                                                                         | fix the request; the message names the field                                                       |
-| 400  | `unknown_template`     | a sandbox or session names an unknown id, tag or build, one you cannot see, or a build that is not registered (a rejected one included)                                                                                                                                                              | check `mocactl sbx templates ls`                                                                   |
-| 403  | `not_enrolled`         | the caller is not enrolled for sandboxes                                                                                                                                                                                                                                                             | ask your operator to enroll you                                                                    |
-| 403  | `forbidden`            | not the template's owner or an admin, or an admin-only route; a widening policy write by an admin not named in the settings                                                                                                                                                                          |                                                                                                    |
-| 403  | `mode_not_allowed`     | a sandbox create or mode change asks for a lease mode the deployment does not allow                                                                                                                                                                                                                  | use `per-exec`                                                                                     |
-| 404  | `template_not_found`   | an unknown template or build, or another subject's `private` template                                                                                                                                                                                                                                | check the id                                                                                       |
-| 409  | `template_exists`      | the id is another subject's                                                                                                                                                                                                                                                                          | pick another id                                                                                    |
-| 409  | `self_attested`        | `deployment` visibility or a transfer for a template with a self-attested build, or a self-attested build added to a deployment-visible template                                                                                                                                                     | keep it private until an admin trusts the record                                                   |
-| 409  | `template_not_active`  | a use on a build that is not active; its activation has started unless `activate: false`                                                                                                                                                                                                             | retry the same call after `Retry-After`                                                            |
-| 409  | `no_active_slot`       | every host holding the build is at its active limit with leased builds, or (`reason: memory`) has no memory for its worker                                                                                                                                                                           | retry after `Retry-After`                                                                          |
-| 409  | `template_unavailable` | no registered build under that reference, no host holds it, or (`reason: memfile_mismatch`) every holder reports its memory file wrong; on a create or a token mint, also `reason` `not_installed`, `start_failed` or `install_failed` (with `Retry-After`): the build's host can't start its worker | tell your operator; a rebuild clears a mismatch; after `install_failed`, retry after `Retry-After` |
-| 409  | `build_in_use`         | a retire or reject while a live sandbox runs on the build or an active session is pinned to it                                                                                                                                                                                                       | delete those sandboxes or sessions first                                                           |
-| 409  | `quota_changed`        | a `PUT /v1/quota/{subject}` whose `?expect=` is no longer the quota                                                                                                                                                                                                                                  | read again, then write                                                                             |
-| 409  | `policy_changed`       | a `PUT /v1/policy` whose `?expect=` is no longer the policy's digest; the body's `digest` is the current one                                                                                                                                                                                         | read again, redo the change, then write                                                            |
-| 410  | `template_retired`     | a sandbox create, session create or activation through a retired build, tag or template                                                                                                                                                                                                              | choose a live build, or move the tag                                                               |
-| 422  | `policy_refused`       | a create failed a policy rule; `rule` names it (below)                                                                                                                                                                                                                                               | fix what the rule names                                                                            |
-| 429  | `quota_exceeded`       | a template quota (`quota` names it: `templates`, `buildsQueued`, `owned`, `active`), or the live-sandbox cap (no `quota` field)                                                                                                                                                                      | free one, or ask an admin                                                                          |
+| HTTP | Code                    | When                                                                                                                                                                                                                                                                                                 | What to do                                                                                         |
+| ---- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| 400  | `invalid_request`       | a malformed body or field; a route that needs the template store on a deployment without one; a cancel of a build not `queued`, `building` or `probing`; removing `default`; a tag moved onto a build that is not registered                                                                         | fix the request; the message names the field                                                       |
+| 400  | `unknown_template`      | a sandbox or session names an unknown id, tag or build, one you cannot see, or a build that is not registered (a rejected one included)                                                                                                                                                              | check `mocactl sbx templates ls`                                                                   |
+| 403  | `not_enrolled`          | the caller is not enrolled for sandboxes                                                                                                                                                                                                                                                             | ask your operator to enroll you                                                                    |
+| 403  | `forbidden`             | not the template's owner or an admin, or an admin-only route; a `deactivate` with `all: true` from neither; a widening policy write by an admin not named in the settings                                                                                                                            |                                                                                                    |
+| 403  | `templates_not_enabled` | a create or a new build of a template whose owner has a memory allowance of 0: "making templates isn't enabled for you on this deployment; ask an admin"                                                                                                                                             | ask an admin for a memory allowance                                                                |
+| 403  | `mode_not_allowed`      | a sandbox create or mode change asks for a lease mode the deployment does not allow                                                                                                                                                                                                                  | use `per-exec`                                                                                     |
+| 404  | `template_not_found`    | an unknown template or build, or another subject's `private` template                                                                                                                                                                                                                                | check the id                                                                                       |
+| 409  | `template_exists`       | the id is another subject's                                                                                                                                                                                                                                                                          | pick another id                                                                                    |
+| 409  | `self_attested`         | `deployment` visibility or a transfer for a template with a self-attested build, or a self-attested build added to a deployment-visible template                                                                                                                                                     | keep it private until an admin trusts the record                                                   |
+| 409  | `template_not_active`   | a use on a build that is not active; its activation has started unless `activate: false`                                                                                                                                                                                                             | retry the same call after `Retry-After`                                                            |
+| 409  | `no_active_slot`        | every host holding the build is at its active limit with leased builds, or (`reason: memory`) has no memory for its worker                                                                                                                                                                           | retry after `Retry-After`                                                                          |
+| 409  | `template_unavailable`  | no registered build under that reference, no host holds it, or (`reason: memfile_mismatch`) every holder reports its memory file wrong; on a create or a token mint, also `reason` `not_installed`, `start_failed` or `install_failed` (with `Retry-After`): the build's host can't start its worker | tell your operator; a rebuild clears a mismatch; after `install_failed`, retry after `Retry-After` |
+| 409  | `build_in_use`          | a retire or reject while a live sandbox runs on the build or an active session is pinned to it                                                                                                                                                                                                       | delete those sandboxes or sessions first                                                           |
+| 409  | `quota_changed`         | a `PUT /v1/quota/{subject}` whose `?expect=` is no longer the quota                                                                                                                                                                                                                                  | read again, then write                                                                             |
+| 409  | `policy_changed`        | a `PUT /v1/policy` whose `?expect=` is no longer the policy's digest; the body's `digest` is the current one                                                                                                                                                                                         | read again, redo the change, then write                                                            |
+| 410  | `template_retired`      | a sandbox create, session create or activation through a retired build, tag or template                                                                                                                                                                                                              | choose a live build, or move the tag                                                               |
+| 422  | `policy_refused`        | a create failed a policy rule; `rule` names it (below)                                                                                                                                                                                                                                               | fix what the rule names                                                                            |
+| 429  | `quota_exceeded`        | a template quota (`quota` names it: `templates`, `buildsQueued`, `owned`, `active`, `memory`), or the live-sandbox cap (no `quota` field); with `quota: memory`, also `owner`, `limitMib`, `usedMib`, `costMib` and `heldBy`                                                                         | free one, or ask an admin; for `memory`, the owner releases a build in `heldBy`                    |
 
 The complete list of the control plane's codes is the `Error` schema in
 [`openapi.yaml`](../../api/openapi.yaml).
@@ -220,17 +235,29 @@ worker. With worker tokens off, neither runs. A failed build's reason leads with
 
 ## Quotas
 
-| Quota          | Default | Counts                                                                     | Checked on                                        | Refusal                                     |
-| -------------- | ------- | -------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------- |
-| `templates`    | 100     | templates you own with a build registered or on its way there              | a create of a template that holds no such build   | `429 quota_exceeded`, `quota: templates`    |
-| `buildsQueued` | 10      | builds of your templates not yet built (`queued`, `building` or `probing`) | a create or new build that queues one             | `429 quota_exceeded`, `quota: buildsQueued` |
-| `active`       | 8       | builds you hold a live activation lease on                                 | an activation, and a first use that takes a lease | `429 quota_exceeded`, `quota: active`       |
-| `owned`        | 200     | template ids you own in any status, failed and retired ones included       | a create of a new id                              | `429 quota_exceeded`, `quota: owned`        |
+| Quota          | Default | Counts                                                                                       | Checked on                                                                 | Refusal                                                                  |
+| -------------- | ------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `templates`    | 100     | templates you own with a build registered or on its way there                                | a create of a template that holds no such build                            | `429 quota_exceeded`, `quota: templates`                                 |
+| `buildsQueued` | 10      | builds of your templates not yet built (`queued`, `building` or `probing`)                   | a create or new build that queues one                                      | `429 quota_exceeded`, `quota: buildsQueued`                              |
+| `active`       | 8       | builds you hold a live activation lease on, on templates whose owner has no memory allowance | an activation, and a first use that takes a lease                          | `429 quota_exceeded`, `quota: active`                                    |
+| `owned`        | 200     | template ids you own in any status, failed and retired ones included                         | a create of a new id                                                       | `429 quota_exceeded`, `quota: owned`                                     |
+| `memoryMib`    | not set | the memory, in MiB, your templates' charged builds hold, whoever uses them                   | an activation, and a first use that takes a lease; 0 also refuses a create | `429 quota_exceeded`, `quota: memory`; at 0, `403 templates_not_enabled` |
 
 - The defaults are the default policy's; your deployment's may differ, and an admin may set
   yours apart (`mocactl sbx templates quota`). `mocactl sbx quota` (`GET /v1/quota`) shows the
   limits that apply to you, your use, and whether each comes from the default or your own
   override (`quotaSource`, `ownedSource`).
+- `memoryMib`, the **memory allowance**, is a whole number of MiB, 0 or more. A build of a
+  template you own is charged at its guest RAM plus 128 MiB while anyone holds a live lease on it,
+  or its worker runs or is busy on a host (in its idle grace, or with a live sandbox or a pinned
+  session). A template the deployment declares is charged to nobody, and its activation checks no
+  quota. An override without `memoryMib` has the default's. With neither set it reads as 0
+  (`source: unset`) once auto-install is on, and with it off no allowance applies at all.
+- **One rule per lease.** While a template's owner has an allowance, it bounds the leases on that
+  template's builds and `active` does not count them; otherwise your `active` applies as before.
+- `GET /v1/quota` shows the allowance as `memory`: `{limitMib, usedMib, source, charged}`, where
+  `source` is `subject`, `default` or `unset` and `charged` lists `{template, buildId, costMib}`;
+  it is `null` when no allowance rule applies.
 - `owned` is a lifetime cap: a template whose builds all failed or were retired stops counting
   against `templates`, but still counts against `owned`.
 - The live-sandbox cap (3 per subject by default, and a total for the service) is not a template

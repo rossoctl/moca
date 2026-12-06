@@ -566,6 +566,114 @@ export function place(
 }
 
 /**
+ * A store template charged to its owner (self-serve templates §5.2): one with an owner. A declared
+ * or imported template (owner null) is charged to nobody. Step 6 adds: and not system-wide.
+ */
+export function isPersonal(d: TemplateDoc): boolean {
+  return d.owner !== null;
+}
+
+/**
+ * Whether a build holds memory the control plane counts against an allowance (self-serve
+ * templates §5.2): it has a live lease (anyone's); its worker runs on a fresh host (`hosts` are
+ * hostViewsOf's, so only fresh ones: the host's held builds marked running, or its memory's
+ * running workers, as placement reads them), a graced worker included; or its worker is busy (a
+ * live sandbox, or a pinned session's hold: busyWorkers). A retired build whose worker still runs
+ * counts too.
+ */
+export function chargeable(
+  b: TemplateBuild,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): boolean {
+  if (liveLeases(b, nowS).length > 0) return true;
+  if (b.worker !== '' && busy.has(b.worker)) return true;
+  return hosts.some(
+    (h) =>
+      (h.running ?? []).includes(b.buildId) ||
+      (b.worker !== '' && (h.memory?.running ?? []).includes(b.worker)),
+  );
+}
+
+/** One build charged to an owner's memory allowance, at its costMib. */
+export interface Charge {
+  template: string;
+  buildId: string;
+  costMib: number;
+}
+
+/**
+ * The personal, host-managed builds of `owner`'s templates that are chargeable, each at its
+ * costMib (self-serve templates §5.2). One worker is charged once, as placement costs it
+ * (costByWorker): two builds of a template from one image share a worker, and the charge is at
+ * the one with a live lease, else the first. A build id is charged once per template too: a
+ * superseded twin that keeps the id (template-catalog.ts buildById) is the same worker.
+ */
+export function chargedTo(
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): Charge[] {
+  return charges(docs, owner, nowS, hosts, busy).map((x) => x.charge);
+}
+
+/**
+ * Whether a lease on `b` (one of `owner`'s builds) adds nothing to `owner`'s charge: `b` is
+ * chargeable itself, or its worker is already charged through another build (chargedTo).
+ */
+export function alreadyCharged(
+  b: TemplateBuild,
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): boolean {
+  if (chargeable(b, nowS, hosts, busy)) return true;
+  return (
+    b.worker !== '' && charges(docs, owner, nowS, hosts, busy).some((x) => x.worker === b.worker)
+  );
+}
+
+function charges(
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): { charge: Charge; worker: string; leased: boolean }[] {
+  const out: { charge: Charge; worker: string; leased: boolean }[] = [];
+  const byWorker = new Map<string, number>();
+  for (const d of docs) {
+    if (!isPersonal(d) || d.owner !== owner) continue;
+    const seen = new Set<string>();
+    for (const b of d.builds) {
+      if (!hostManaged(b) || seen.has(b.buildId) || !chargeable(b, nowS, hosts, busy)) continue;
+      seen.add(b.buildId);
+      const leased = liveLeases(b, nowS).length > 0;
+      const entry = {
+        charge: { template: d.id, buildId: b.buildId, costMib: costMib(b) },
+        worker: b.worker,
+        leased,
+      };
+      if (b.worker === '') {
+        out.push(entry);
+        continue;
+      }
+      const i = byWorker.get(b.worker);
+      if (i === undefined) {
+        byWorker.set(b.worker, out.length);
+        out.push(entry);
+      } else if (leased && !out[i]!.leased) out[i] = entry;
+    }
+  }
+  return out;
+}
+
+/**
  * Readiness of a registered build (§3.3), from what is wanted, placed and attached. `p` is null on
  * a deployment where no host agent has reported: readiness is then the worker's presence alone, as
  * it always is for a build no host can hold (hostManaged). A wanted build is `unavailable` when it

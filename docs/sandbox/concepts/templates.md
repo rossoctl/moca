@@ -187,3 +187,35 @@ mocactl sbx create --template my-python@sha256:<64 hex>
   to a live build first.
 - A Moca Pi session names its template the same way
   ([Pin a session to a build](../how-to/templates.md#pin-a-session-to-a-build)).
+
+## Your memory allowance
+
+An admin enables you to make templates by giving you a **memory allowance** (`memoryMib` in your
+quota). It bounds the memory that the active builds of the templates you own may hold at once.
+
+- **What is charged.** Each of your templates' builds is charged at its guest RAM plus 128 MiB
+  while it is in use: while anyone holds an activation lease on it, or while its worker runs on a
+  host (kept in its idle grace, or still draining a live sandbox or a pinned session, included).
+  A retired build whose worker still runs counts until it stops.
+- **It is charged to you, whoever uses it.** A build of your template that another user activates
+  is charged to your allowance, not theirs. An activation that would take you over it is refused
+  (`429 quota_exceeded`, `quota: memory`) and names the builds that hold it; to the other user it
+  says the owner's allowance is full. A build already charged is never refused another lease. To
+  free your allowance, release everyone's leases on one of your templates
+  (`mocactl sbx templates deactivate ID --all`).
+- **Built-in templates cost nothing.** Templates with no owner (declared, or the deployment's own)
+  are charged to nobody, and their activation checks no quota; the templates imported from
+  `SH_SANDBOX_TEMPLATES` take no activation at all. An admin can make a template system-wide
+  (coming with promotion), which then costs nobody's allowance either.
+- **0 means creation is off.** With an allowance of 0, a template create, or a new build of one you
+  own, is refused `403 templates_not_enabled`. Everything else stays open: you can still use the
+  templates you can see.
+- **One rule per lease.** While a template's owner has an allowance, that allowance bounds its
+  leases, and your `active` quota does not count them. With template auto-install on, an unset
+  allowance reads as 0, so it still bounds your leases: a new activation is refused unless its
+  build is already charged. With auto-install off and no allowance set, `active` bounds your leases
+  as before.
+
+`mocactl sbx quota` shows your allowance, its use and the builds it is charged with
+([Make your own templates](../how-to/templates.md#your-memory-allowance)). The quota fields are in
+the [Template API](../reference/templates-api.md#quotas).

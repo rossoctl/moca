@@ -8,6 +8,7 @@ import type {
   SbxHost,
   SbxPolicyView,
   SbxQueued,
+  SbxQuotaView,
   SbxReadinessReason,
   SbxTemplateCreate,
   SbxTemplateFull,
@@ -96,7 +97,25 @@ const transient = (err: unknown) =>
 const limitLine = (name: string, v: { limit: number; used: number } | undefined) =>
   v ? `${name.padEnd(14)} ${v.used} of ${v.limit}\n` : '';
 
-/** `sbx quota`: the caller's template quotas and use, and the live-sandbox cap. */
+/** A build id for a person: the first 12 hex of its digest. */
+const shortBuild = (id: string) => id.replace(/^sha256:/, '').slice(0, 12);
+
+/**
+ * `GET /v1/quota`'s memory allowance: `memory         2432 of 4096 MiB (subject)`, then one line
+ * per build charged to it. None when no allowance rule applies (null) or from an older control plane.
+ */
+const memoryLines = (m: SbxQuotaView['memory']) =>
+  m
+    ? `${'memory'.padEnd(14)} ${m.usedMib} of ${m.limitMib} MiB (${sanitizeRemote(m.source)})\n` +
+      m.charged
+        .map(
+          (x) =>
+            `  ${sanitizeRemote(x.template)} ${sanitizeRemote(shortBuild(x.buildId))} ${x.costMib} MiB\n`,
+        )
+        .join('')
+    : '';
+
+/** `sbx quota`: the caller's template quotas and use, the memory allowance, and the live-sandbox cap. */
 export async function cmdQuota(c: SbxCtx): Promise<number> {
   try {
     const q = await c.api.getQuota();
@@ -108,6 +127,7 @@ export async function cmdQuota(c: SbxCtx): Promise<number> {
           limitLine('buildsQueued', q.buildsQueued) +
           limitLine('active', q.active) +
           limitLine('owned', q.owned) +
+          memoryLines(q.memory) +
           limitLine('sandboxes', q.sandboxes),
       );
     return SBX_EXIT.ok;
@@ -270,6 +290,8 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
         `templates ${cell(q.templates)}, builds queued ${cell(q.buildsQueued)}, ` +
           `active ${cell(q.active)}, ` +
           (q.owned !== undefined ? `owned ${cell(q.owned)}` : 'owned not set') +
+          // The memory allowance only when the default sets one (an older control plane has none).
+          (q.memoryMib !== undefined ? `, memory ${cell(q.memoryMib)} MiB` : '') +
           '; sbx quota shows yours',
       ],
       ['Trusted gate records', cell(p.trustedGateRecords.length)],
@@ -1014,17 +1036,27 @@ export async function cmdActivate(
 }
 
 /**
- * `templates deactivate ID [--stop-now]` (§6.3): release the caller's leases on the template;
- * --stop-now skips the host's idle grace (§6.5), so the worker stops at the host's next poll.
+ * `templates deactivate ID [--stop-now] [--all]` (§6.3): release the caller's leases on the
+ * template; --stop-now skips the host's idle grace (§6.5), so the worker stops at the host's next
+ * poll. --all releases everyone's (the template's owner or an admin; anyone else gets 403
+ * forbidden), which frees the owner's memory allowance (self-serve spec §5.2).
  */
-export async function cmdDeactivate(c: SbxCtx, id: string, stopNow = false): Promise<number> {
+export async function cmdDeactivate(
+  c: SbxCtx,
+  id: string,
+  stopNow = false,
+  all = false,
+): Promise<number> {
   try {
-    const r = await c.api.deactivateTemplate(id, stopNow ? { stopNow: true } : {});
+    const r = await c.api.deactivateTemplate(id, {
+      ...(all ? { all: true } : {}),
+      ...(stopNow ? { stopNow: true } : {}),
+    });
     if (c.json) c.io.out(JSON.stringify(r) + '\n');
     else
       c.io.out(
         `${sanitizeRemote(r.templateId)}: released ${r.released} lease${r.released === 1 ? '' : 's'}` +
-          `${stopNow ? ', stopped now (no idle grace)' : ''}\n`,
+          `${all ? " (everyone's)" : ''}${stopNow ? ', stopped now (no idle grace)' : ''}\n`,
       );
     return SBX_EXIT.ok;
   } catch (err) {

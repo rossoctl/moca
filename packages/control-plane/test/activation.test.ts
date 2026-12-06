@@ -30,6 +30,7 @@ import { FileTemplateCatalog, type TemplateDoc } from '../src/template-catalog.j
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY } from '../src/template-policy.js';
 import {
+  admin,
   alice,
   bob,
   ctx,
@@ -187,6 +188,42 @@ const readiness = async (d: TestDeps, id: string) =>
 const activate = (d: TestDeps, id: string, principal = alice, body: unknown = {}) =>
   HANDLERS.activateTemplate!(ctx({ principal, params: { id }, body }), d);
 
+/**
+ * Holds every `activate` record's append until `release()`: each activation, once past its
+ * checks, waits inside its critical section, so without the lock a second activation reads the
+ * catalog before the first one's lease is written: a real race, not a sequence.
+ */
+function gateActivateRecords(d: TestDeps) {
+  const prov = d.provenance!;
+  const orig = prov.append.bind(prov);
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  let entered = 0;
+  prov.append = (async (rec: Parameters<typeof orig>[0]) => {
+    if (rec.kind === 'activate') {
+      entered++;
+      await gate;
+    }
+    return orig(rec);
+  }) as typeof prov.append;
+  return {
+    release: () => open(),
+    entered: () => entered,
+  };
+}
+/**
+ * Starts every op at once, waits until all are held at the gate (or 250 ms: under the lock only
+ * one can get there), releases it, and answers each op's outcome: 'ok' or its error code.
+ */
+async function race(g: ReturnType<typeof gateActivateRecords>, ops: (() => Promise<unknown>)[]) {
+  const all = Promise.allSettled(ops.map((f) => f()));
+  for (let i = 0; i < 50 && g.entered() < ops.length; i++)
+    await new Promise((r) => setTimeout(r, 5));
+  g.release();
+  return (await all).map((r) =>
+    r.status === 'fulfilled' ? 'ok' : String((r.reason as { code?: string }).code ?? r.reason),
+  );
+}
 describe('activation (§6.2-§6.3)', () => {
   it('goes inactive -> activating -> active -> deactivating -> inactive, from leases, placement and presence', async () => {
     const d = await setup();
@@ -731,6 +768,84 @@ describe('activation (§6.2-§6.3)', () => {
         d,
       ),
     ).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  // Self-serve templates §5.2: other users' leases hold the owner's allowance, so the owner frees it.
+  const deactivateAs = (d: TestDeps, principal: typeof alice, body: unknown) =>
+    HANDLERS.deactivateTemplate!(ctx({ principal, params: { id: 't1' }, body }), d);
+  const liveSubjects = async (d: TestDeps) =>
+    ((await d.templates!.get('t1'))!.builds[0]!.leases ?? [])
+      .filter((l) => l.until > Math.floor(now / 1000))
+      .map((l) => l.subject)
+      .sort();
+
+  it('the owner drops every lease on their own template with all: true', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', bob);
+    await activate(d, 't1', alice);
+    const r = await deactivateAs(d, alice, { all: true });
+    expect(r.body).toEqual({ templateId: 't1', released: 2 });
+    expect(await liveSubjects(d)).toEqual([]);
+    expect((await d.provenance!.chain('template/t1')).at(-1)).toMatchObject({
+      kind: 'deactivate',
+      subject: alice.sub,
+      body: { leases: 2, all: true },
+    });
+  });
+
+  it('refuses all: true from a non-owner who is not an admin', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', bob);
+    await activate(d, 't1', alice);
+    const n = (await d.provenance!.chain('template/t1')).length;
+    await expect(deactivateAs(d, bob, { all: true })).rejects.toMatchObject({
+      code: 'forbidden',
+      message: "only the template's owner or an admin releases every lease",
+    });
+    // Nothing dropped, bob's own lease included, and no record.
+    expect(await liveSubjects(d)).toEqual([alice.sub, bob.sub].sort());
+    expect(await d.provenance!.chain('template/t1')).toHaveLength(n);
+    // A non-boolean all is a bad request; all: false is bob's own release, as before.
+    await expect(deactivateAs(d, bob, { all: 'yes' })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    expect((await deactivateAs(d, bob, { all: false })).body).toMatchObject({ released: 1 });
+    expect(await liveSubjects(d)).toEqual([alice.sub]);
+    // An admin may, on anyone's template; its record names the admin.
+    expect((await deactivateAs(d, admin, { all: true })).body).toMatchObject({ released: 1 });
+    expect((await d.provenance!.chain('template/t1')).at(-1)).toMatchObject({
+      kind: 'deactivate',
+      subject: admin.sub,
+      body: { leases: 1, all: true },
+    });
+  });
+
+  it('a sandbox on it keeps running; its worker drains', async () => {
+    const d = await setup();
+    attachedNow = ['sbx_t1'];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', alice);
+    await activate(d, 't1', bob);
+    const sb = (await HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't1' } }), d))
+      .body as Body;
+    expect((await deactivateAs(d, alice, { all: true })).body).toMatchObject({ released: 2 });
+    expect(await d.sandboxes!.get(sb.id, Math.floor(now / 1000))).toMatchObject({ id: sb.id });
+    // No lease, but a live sandbox: never stopped while it runs.
+    const w = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect([...w.run, ...w.stop].map((x: Body) => x.template)).not.toContain('t1');
+    await HANDLERS.deleteSandbox!(ctx({ principal: bob, params: { id: sb.id } }), d);
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).stop).toContainEqual({
+      template: 't1',
+      buildId: hash('1'),
+      worker: 'sbx_t1',
+    });
   });
 });
 
@@ -2274,42 +2389,6 @@ describe('every link of a sandbox is a record digest (§7.1)', () => {
 });
 
 describe('activation is one check-and-write at a time across templates', () => {
-  /**
-   * Holds every `activate` record's append until `release()`: each activation, once past its
-   * checks, waits inside its critical section, so without the lock a second activation reads the
-   * catalog before the first one's lease is written: a real race, not a sequence.
-   */
-  function gateActivateRecords(d: TestDeps) {
-    const prov = d.provenance!;
-    const orig = prov.append.bind(prov);
-    let open!: () => void;
-    const gate = new Promise<void>((r) => (open = r));
-    let entered = 0;
-    prov.append = (async (rec: Parameters<typeof orig>[0]) => {
-      if (rec.kind === 'activate') {
-        entered++;
-        await gate;
-      }
-      return orig(rec);
-    }) as typeof prov.append;
-    return {
-      release: () => open(),
-      entered: () => entered,
-    };
-  }
-  /**
-   * Starts every op at once, waits until all are held at the gate (or 250 ms: under the lock only
-   * one can get there), releases it, and answers each op's outcome: 'ok' or its error code.
-   */
-  async function race(g: ReturnType<typeof gateActivateRecords>, ops: (() => Promise<unknown>)[]) {
-    const all = Promise.allSettled(ops.map((f) => f()));
-    for (let i = 0; i < 50 && g.entered() < ops.length; i++)
-      await new Promise((r) => setTimeout(r, 5));
-    g.release();
-    return (await all).map((r) =>
-      r.status === 'fulfilled' ? 'ok' : String((r.reason as { code?: string }).code ?? r.reason),
-    );
-  }
   const liveLeasesOf = async (d: TestDeps) =>
     (await d.templates!.list())
       .flatMap((x) => x.builds)
@@ -3735,7 +3814,8 @@ describe('admin quotas (§5.2)', () => {
     expect(await refusal(() => putQuota(d, alice.sub, { ...q, templates: -1 }))).toBe(
       'invalid_request',
     );
-    expect(await refusal(() => putQuota(d, alice.sub, { templates: 1 }))).toBe('invalid_request');
+    // A partial body is a write (§5.1); an empty one is not.
+    expect(await refusal(() => putQuota(d, alice.sub, {}))).toBe('invalid_request');
     expect(await refusal(() => putQuota(d, 'default', null))).toBe('invalid_request');
     expect(await refusal(() => putQuota(d, alice.sub, [1, 1, 1]))).toBe('invalid_request');
   });
@@ -5147,6 +5227,390 @@ describe('cold-start pacing: the idle grace', () => {
     expect(w.run).toEqual([]);
     await HANDLERS.deleteSandbox!(ctx({ principal: alice, params: { id: sb.id } }), d);
     expect((await wanted(d)).graced).toEqual([hash('1')]);
+  });
+});
+
+describe('the memory allowance (self-serve templates §5.2)', () => {
+  const Q = { templates: 100, buildsQueued: 10, active: 8 };
+  /** Sets subjects' memoryMib (an override each, the three counters as Q) and the default's. */
+  const allow = (
+    d: TestDeps,
+    subjects: Record<string, number | Partial<typeof Q & { memoryMib: number }>>,
+    def?: number,
+  ) =>
+    d.policy!.update(
+      (cur) => ({
+        ...cur,
+        quota: { ...cur.quota, ...(def !== undefined ? { memoryMib: def } : {}) },
+        quotaBySubject: {
+          ...cur.quotaBySubject,
+          ...Object.fromEntries(
+            Object.entries(subjects).map(([s, v]) => [
+              s,
+              typeof v === 'number' ? { ...Q, memoryMib: v } : { ...Q, ...v },
+            ]),
+          ),
+        },
+      }),
+      'github:admin',
+    );
+  const cost = async (d: TestDeps, id: string) => costMib((await d.templates!.get(id))!.builds[0]!);
+  const refusal = (f: () => Promise<unknown>) =>
+    f().then(
+      () => null,
+      (e: { code: string; message: string; extra?: Body }) => e,
+    );
+  /** alice's t1, t2 and t3 on host-1 (room for eight), nothing running. */
+  async function three(): Promise<TestDeps> {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await registered(d, 't3', hash('3'), 'sbx_t3');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' }, 8);
+    return d;
+  }
+  const quotaOf = async (d: TestDeps, principal = alice) =>
+    ((await HANDLERS.getQuota!(ctx({ principal }), d)).body as Body).memory;
+
+  it('charges the owner for a lease anyone takes on their template', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    expect(c).toBe(4096 + workerOverheadMib);
+    await allow(d, { [alice.sub]: 2 * c });
+    expect((await activate(d, 't1', bob)).status).toBe(200);
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    const e = await refusal(() => activate(d, 't3', alice));
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      message: `your memory allowance (${2 * c} MiB) is full: ${2 * c} MiB held by your active templates`,
+    });
+    expect(e!.extra).toEqual({
+      quota: 'memory',
+      owner: alice.sub,
+      limitMib: 2 * c,
+      usedMib: 2 * c,
+      costMib: c,
+      heldBy: [
+        { template: 't1', buildId: hash('1'), costMib: c },
+        { template: 't2', buildId: hash('2'), costMib: c },
+      ],
+    });
+    // No lease is kept on a refusal.
+    expect((await d.templates!.get('t3'))!.builds[0]!.leases ?? []).toEqual([]);
+  });
+
+  it("says it is the owner's allowance when the caller is not the owner", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c, [bob.sub]: 100_000 });
+    await activate(d, 't1', alice);
+    const e = await refusal(() => activate(d, 't2', bob));
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      message: `the owner's memory allowance is full (${alice.sub}: ${c} of ${c} MiB)`,
+      extra: { quota: 'memory', owner: alice.sub, limitMib: c, usedMib: c, costMib: c },
+    });
+  });
+
+  it("names in heldBy only the owner's templates the caller can see; usedMib is the whole", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 2 * c, [bob.sub]: 100_000 });
+    await activate(d, 't1', alice);
+    await activate(d, 't2', alice);
+    // t2 is private: bob may not learn it exists.
+    await HANDLERS.updateTemplate!(
+      ctx({ principal: alice, params: { id: 't2' }, body: { visibility: 'private' } }),
+      d,
+    );
+    const toBob = await refusal(() => activate(d, 't3', bob));
+    expect(toBob).toMatchObject({ code: 'quota_exceeded' });
+    expect(toBob!.extra).toMatchObject({ usedMib: 2 * c, limitMib: 2 * c });
+    expect(toBob!.extra!.heldBy).toEqual([{ template: 't1', buildId: hash('1'), costMib: c }]);
+    expect(JSON.stringify(toBob)).not.toContain('t2');
+    // The owner sees all of hers; so does an admin.
+    const toAlice = await refusal(() => activate(d, 't3', alice));
+    expect(toAlice!.extra!.heldBy.map((x: Body) => x.template)).toEqual(['t1', 't2']);
+    const toAdmin = await refusal(() => activate(d, 't3', admin));
+    expect(toAdmin!.extra!.heldBy.map((x: Body) => x.template)).toEqual(['t1', 't2']);
+  });
+
+  it('never refuses a lease on a build already charged', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 2 * c });
+    await activate(d, 't1', bob);
+    await activate(d, 't2', alice);
+    // The allowance is lowered below what she holds.
+    await allow(d, { [alice.sub]: c });
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await activate(d, 't1', bob)).status).toBe(200);
+    expect((await activate(d, 't1', alice)).status).toBe(200);
+    // A lease on one not charged yet is refused.
+    expect((await refusal(() => activate(d, 't3', alice)))?.extra).toMatchObject({
+      quota: 'memory',
+      usedMib: 2 * c,
+      limitMib: c,
+    });
+  });
+
+  it('charges one worker once, whichever of its builds hold it', async () => {
+    const d = await three();
+    // A second build of t1 from the same image: the same worker, sbx_t1.
+    await registered(d, 't1', hash('4'), 'sbx_t1', alice, { another: true, vcpus: 4 });
+    const holds = { [hash('1')]: 't1', [hash('4')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' };
+    await inventory(d, 'host-1', holds, 8);
+    const t1 = (await d.templates!.get('t1'))!;
+    expect(t1.builds.filter((b) => b.status === 'registered').map((b) => b.worker)).toEqual([
+      'sbx_t1',
+      'sbx_t1',
+    ]);
+    const c = costMib(t1.builds[0]!);
+    await allow(d, { [alice.sub]: c });
+    // Only build 1 is leased, its worker not started yet: a lease on build 2 is the same worker,
+    // already charged, so it is never refused.
+    expect((await activate(d, 't1', alice, { build: hash('1') })).status).toBe(200);
+    expect((await activate(d, 't1', bob, { build: hash('4') })).status).toBe(200);
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    await allow(d, { [alice.sub]: 2 * c });
+    // Build 2's lease ends; build 1's stays and the worker runs: both builds are chargeable, one
+    // worker is charged once, at the leased build.
+    await HANDLERS.deactivateTemplate!(ctx({ principal: bob, params: { id: 't1' }, body: {} }), d);
+    const leases = (id: string) =>
+      d.templates!.get('t1').then((t) => t!.builds.find((b) => b.buildId === id)!.leases ?? []);
+    expect(await leases(hash('4'))).toEqual([]);
+    expect(await leases(hash('1'))).toHaveLength(1);
+    await inventory(d, 'host-1', holds, 8, [], { runningWorkers: ['sbx_t1'] });
+    expect(await quotaOf(d)).toEqual({
+      limitMib: 2 * c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    // An activation that fits is admitted.
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).usedMib).toBe(2 * c);
+  });
+
+  it("charges the owner for a non-owner's first use", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c, [bob.sub]: 100_000 });
+    // bob's sandbox create on alice's t1 takes a lease (first use): bob's, charged to alice.
+    const first = await refusal(() =>
+      HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't1' } }), d),
+    );
+    expect(first).toMatchObject({ code: 'template_not_active' });
+    const t1 = (await d.templates!.get('t1'))!.builds[0]!;
+    expect((t1.leases ?? []).map((l) => l.subject)).toEqual([bob.sub]);
+    expect(await quotaOf(d)).toEqual({
+      limitMib: c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    expect(await quotaOf(d, bob)).toMatchObject({ usedMib: 0, charged: [] });
+    // alice's allowance is full: bob's first use of her t2 is refused on it.
+    const e = await refusal(() =>
+      HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't2' } }), d),
+    );
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'memory', owner: alice.sub, usedMib: c, limitMib: c },
+    });
+    expect((await d.templates!.get('t2'))!.builds[0]!.leases ?? []).toEqual([]);
+  });
+
+  it('releases the charge when its lease expires', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await activate(d, 't1', alice, { leaseSeconds: 60 });
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    expect((await refusal(() => activate(d, 't2', alice)))?.code).toBe('quota_exceeded');
+    // No deactivate: the lease runs out, and nothing else holds the worker.
+    now += 61_000;
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' }, 8);
+    expect(await quotaOf(d)).toMatchObject({ usedMib: 0, charged: [] });
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).charged).toEqual([
+      { template: 't2', buildId: hash('2'), costMib: c },
+    ]);
+  });
+
+  it('recomputes the same charge after a control-plane restart', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 3 * c });
+    await activate(d, 't1', alice);
+    // t2's worker runs with no lease: charged through its host's report alone.
+    const holds = { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' };
+    await inventory(d, 'host-1', holds, 8, [hash('2')]);
+    const before = await quotaOf(d);
+    expect(before.usedMib).toBe(2 * c);
+    // A restart: the host registry is memory only, so it starts empty; the leases are stored.
+    d.hosts = new HostRegistry();
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    // The host's next inventory re-sends what it runs: the same charge.
+    await inventory(d, 'host-1', holds, 8, [hash('2')]);
+    expect(await quotaOf(d)).toEqual(before);
+  });
+
+  it('counts a draining worker with no lease', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await activate(d, 't1', alice);
+    attachedNow = ['sbx_t1'];
+    const s = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(s.status).toBe(201);
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    expect((await d.templates!.get('t1'))!.builds[0]!.leases ?? []).toEqual([]);
+    expect((await refusal(() => activate(d, 't2', alice)))?.extra).toMatchObject({
+      quota: 'memory',
+      usedMib: c,
+      heldBy: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    expect(await quotaOf(d)).toEqual({
+      limitMib: c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+  });
+
+  it('counts a worker its host reports running, with no lease and no sandbox', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 8, [hash('1')]);
+    expect((await refusal(() => activate(d, 't2', alice)))?.extra).toMatchObject({
+      quota: 'memory',
+      heldBy: [{ template: 't1' }],
+    });
+    // The host goes stale: what it last said runs no longer counts.
+    now += (HOST_STALE_S + 1) * 1000;
+    await inventory(d, 'host-1', { [hash('2')]: 't2' }, 8);
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+  });
+
+  it("uses the caller's active when the owner has no allowance, even if the caller has one", async () => {
+    const d = await three();
+    await registered(d, 'b1', hash('b'), 'sbx_b1', bob);
+    await inventory(
+      d,
+      'host-1',
+      { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3', [hash('b')]: 'b1' },
+      8,
+    );
+    // Auto-install off; alice has no allowance, bob has one and active 1.
+    await allow(d, { [bob.sub]: { memoryMib: 100_000, active: 1 } });
+    // bob's own b1 is on his allowance, so it takes none of his active.
+    expect((await activate(d, 'b1', bob)).status).toBe(200);
+    expect((await activate(d, 't1', bob)).status).toBe(200);
+    const e = await refusal(() => activate(d, 't2', bob));
+    expect(e).toMatchObject({ code: 'quota_exceeded', extra: { quota: 'active' } });
+    expect(((await HANDLERS.getQuota!(ctx({ principal: bob }), d)).body as Body).active).toEqual({
+      limit: 1,
+      used: 1,
+    });
+  });
+
+  it('checks no quota for a declared template', async () => {
+    // Auto-install off and no memoryMib anywhere: alice's own leases fall under her active (1).
+    const d = await setup(1, [{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
+    attachedNow = ['sbx_py'];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    // A host-managed build an admin adds to the declared template (owner null).
+    await registered(d, 'py', hash('9'), 'sbx_py2', admin, { another: true });
+    expect((await d.templates!.get('py'))!.owner).toBeNull();
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('9')]: 'py' }, 8);
+    expect(await quotaOf(d)).toBeNull();
+    await activate(d, 't1', alice); // her one active slot taken
+    // The active rule is live: another of her own is refused.
+    expect(await refusal(() => activate(d, 't2', alice))).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'active' },
+    });
+    // The declared template's build takes no active slot, and no memory charge.
+    expect((await activate(d, 'py', alice, { build: hash('9') })).status).toBe(200);
+    expect(((await HANDLERS.getQuota!(ctx({ principal: alice }), d)).body as Body).active).toEqual({
+      limit: 1,
+      used: 1,
+    });
+    // With auto-install on she reads as 0, and still: an imported build's sandbox create takes no
+    // lease and passes no gate at all.
+    d.config.workerTokens = true;
+    const s = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 'py' } }), d);
+    expect(s.status).toBe(201);
+    expect((await quotaOf(d)).charged).toEqual([
+      { template: 't1', buildId: hash('1'), costMib: await cost(d, 't1') },
+    ]);
+  });
+
+  it("with auto-install on and an old policy, refuses an owner's own activation at limit 0", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    // Leased under the old rule (auto-install off), then auto-install is turned on.
+    await activate(d, 't1', alice);
+    d.config.workerTokens = true;
+    expect((await d.policy!.current()).policy.quota.memoryMib).toBeUndefined();
+    // Its worker is still wanted, and a renewal of the charged build passes.
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toEqual([
+      { template: 't1', buildId: hash('1'), worker: 'sbx_t1' },
+    ]);
+    expect((await activate(d, 't1', alice)).status).toBe(200);
+    const e = await refusal(() => activate(d, 't2', alice));
+    expect(e).toMatchObject({ code: 'quota_exceeded' });
+    expect(e!.extra).toEqual({
+      quota: 'memory',
+      owner: alice.sub,
+      limitMib: 0,
+      usedMib: c,
+      costMib: c,
+      heldBy: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    expect(await quotaOf(d)).toMatchObject({ limitMib: 0, source: 'unset' });
+  });
+
+  it('two concurrent activations cannot both pass the allowance', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 2 * c });
+    await activate(d, 't1', alice); // room for exactly one more
+    const g = gateActivateRecords(d);
+    const out = await race(g, [() => activate(d, 't2', alice), () => activate(d, 't3', bob)]);
+    expect(out.filter((x) => x === 'ok')).toHaveLength(1);
+    expect(out.filter((x) => x === 'quota_exceeded')).toHaveLength(1);
+    expect((await quotaOf(d)).usedMib).toBe(2 * c);
+  });
+
+  it('GET /v1/quota shows memory, or null when no rule applies', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    expect(await quotaOf(d)).toBeNull();
+    await activate(d, 't1', bob);
+    await allow(d, {}, 3 * c);
+    expect(await quotaOf(d)).toEqual({
+      limitMib: 3 * c,
+      usedMib: c,
+      source: 'default',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    // bob holds the lease, but the charge is alice's: none of it is his.
+    expect(await quotaOf(d, bob)).toEqual({
+      limitMib: 3 * c,
+      usedMib: 0,
+      source: 'default',
+      charged: [],
+    });
+    await allow(d, { [alice.sub]: c });
+    expect(await quotaOf(d)).toMatchObject({ limitMib: c, source: 'subject' });
   });
 });
 

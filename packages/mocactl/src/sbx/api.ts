@@ -105,8 +105,18 @@ export interface SbxDiscovery {
   profile?: string;
 }
 
-/** A template quota (openapi Quota, template lifecycle spec §6.2); owned is optional. */
-export type SbxQuota = { templates: number; buildsQueued: number; active: number; owned?: number };
+/**
+ * A template quota (openapi Quota, template lifecycle spec §6.2). As read from the policy the three
+ * counters are set; a quota write may name only the counters it changes (self-serve spec §5.1).
+ */
+export type SbxQuota = {
+  templates?: number;
+  buildsQueued?: number;
+  active?: number;
+  owned?: number;
+  /** The owner's memory allowance for personal templates' active builds (self-serve spec §5.1). */
+  memoryMib?: number;
+};
 
 /** A subject as `GET /v1/subjects` lists it (enrollment and roles through the API). */
 export interface SbxSubject {
@@ -307,6 +317,16 @@ export interface SbxQuotaView {
   /** Template ids owned in any status (a lifetime cap); absent from an older control plane. */
   owned?: SbxLimitUse;
   ownedSource?: 'subject' | 'default';
+  /**
+   * The memory allowance (self-serve spec §5.2): null when no allowance rule applies; absent from
+   * an older control plane. `unset`: none is set, so it reads as 0.
+   */
+  memory?: {
+    limitMib: number;
+    usedMib: number;
+    source: 'subject' | 'default' | 'unset';
+    charged: { template: string; buildId: string; costMib: number }[];
+  } | null;
   sandboxes?: SbxLimitUse;
 }
 
@@ -421,11 +441,11 @@ export class SandboxApiClient extends ControlPlaneClient {
 
   /**
    * Release the caller's activation leases on a template (`POST /v1/templates/{id}/deactivate`);
-   * `stopNow` skips the host's idle grace.
+   * `stopNow` skips the host's idle grace; `all` releases everyone's (the owner's or an admin's).
    */
   deactivateTemplate(
     id: string,
-    body: { stopNow?: boolean } = {},
+    body: { stopNow?: boolean; all?: boolean } = {},
   ): Promise<{ templateId: string; released: number }> {
     return this.json('POST', `/v1/templates/${encodeURIComponent(id)}/deactivate`, { body });
   }

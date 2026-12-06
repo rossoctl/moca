@@ -45,7 +45,16 @@ async function setup(): Promise<TestDeps> {
     hosts: new HostRegistry(),
     config: { routeProfile: 'sandbox' },
   });
-  await d.policy!.set({ ...DEFAULT_POLICY, trustedGateRecords: [GATE_SHA] }, 'github:admin');
+  // A memory allowance, so the create gate (memoryMib, §5.1) admits alice's create in the tests that
+  // turn worker tokens (auto-install) on, where no memoryMib would read as 0.
+  await d.policy!.set(
+    {
+      ...DEFAULT_POLICY,
+      quota: { ...DEFAULT_POLICY.quota, memoryMib: 1_048_576 },
+      trustedGateRecords: [GATE_SHA],
+    },
+    'github:admin',
+  );
   await HANDLERS.createTemplate!(
     ctx({
       principal: alice,

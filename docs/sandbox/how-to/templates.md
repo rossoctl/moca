@@ -18,8 +18,8 @@ admits or refuses each create; the rules it names are in
 [the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md). Every command
 below takes `--json` (the API's answer, never a token).
 
-**What you may do.** `mocactl sbx quota` shows your template quotas and use, and your live-sandbox
-cap; `mocactl sbx policy` the profiles a create can name, as a table of each one's size envelope,
+**What you may do.** `mocactl sbx quota` shows your template quotas and use, your memory allowance
+([below](#your-memory-allowance)), and your live-sandbox cap; `mocactl sbx policy` the profiles a create can name, as a table of each one's size envelope,
 egress, gate record and rules (each rule explained beneath it), and the registries an image may
 come from (`--verbose` adds the policy's digest); `mocactl sbx hosts` each KVM host's active slots,
 start line and memory.
@@ -106,8 +106,39 @@ besides it).
 **For admins.** `mocactl sbx admin subjects enroll|unenroll|grant|revoke` reads the current value
 first and prints `old -> new` and the record written; if the value changed between that read and
 the write (another admin at the same time), it says so and exits 1: check it and write again.
-`mocactl sbx templates quota TARGET …` sets a subject's template quotas, and `templates transfer ID
-SUBJECT` hands a template to another owner.
+`mocactl sbx templates quota TARGET …` sets a subject's template quotas (one flag is enough, e.g.
+`--memory-mib 8192`), and `templates transfer ID SUBJECT` hands a template to another owner.
+
+## Your memory allowance
+
+Making templates needs a memory allowance, which an admin gives you. The active builds of your
+templates are charged to it, whoever uses them
+([the model](../concepts/templates.md#your-memory-allowance)). `mocactl sbx quota` shows it, with
+one line per build charged to it (the template, the build id's first 12 hex, and its cost):
+
+```text
+memory         6400 of 16384 MiB (subject)
+  my-python 3f2a9c1d0b7e 4224 MiB
+  my-node 9e8d7c6b5a41 2176 MiB
+```
+
+`(subject)` means an admin set your allowance, `(default)` that it is the deployment's default,
+and `(unset)` that none is set, so it reads as 0. With no memory line, no allowance applies on this
+deployment, and your `active` quota bounds your activations as before. At `0 of 0 MiB` a create is
+refused `403 templates_not_enabled`: ask an admin.
+
+**Free your allowance.** When an activation is refused `429 quota_exceeded` with `quota: memory`,
+the answer lists the builds that hold it (`heldBy`). Another user's lease on your template holds
+your allowance too, so release everyone's leases on a template you no longer need:
+
+```bash
+mocactl sbx templates deactivate my-node --all              # every subject's leases, not only yours
+mocactl sbx templates deactivate my-node --all --stop-now   # and skip the host's idle grace
+```
+
+A build stays charged while its worker runs, so after the release it frees its memory once its
+worker stops: with `--stop-now` at the host's next poll (once no live sandbox runs on it), else
+after the host's idle grace. Only the template's owner or an admin may use `--all` (`403 forbidden` otherwise).
 
 ## Pin a session to a build
 
