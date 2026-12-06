@@ -2051,12 +2051,16 @@ async function takeLeaseLocked(
         .filter((x) => x.buildId !== target.buildId && holders.has(pl.placed.get(x.buildId) ?? ''))
         .map((x) => Math.max(...liveLeases(x, nowS).map((l) => l.until)) - nowS),
     );
-    // A memory refusal says so; one at the active limit answers exactly as before.
+    // A memory refusal says so; one at the active limit answers exactly as before, except that a
+    // limit of 0 on every holder (SBX_ACTIVE_LIMIT unset) is named: no wait clears it.
+    const zero = hosts.every((h) => !holders.has(h.id) || h.activeLimit === 0);
     throw new CpError(
       'no_active_slot',
       why === 'memory'
         ? 'no host holding this build has the memory for its worker now (memory-aware placement)'
-        : 'every host holding this build is at its active limit with leased builds',
+        : zero
+          ? 'every host holding this build has an active limit of 0 (SBX_ACTIVE_LIMIT unset in its host-agent.env), so it runs no template worker: an operator sets it'
+          : 'every host holding this build is at its active limit with leased builds',
       undefined,
       why === 'memory'
         ? { readiness: 'unavailable', reason: 'memory' }

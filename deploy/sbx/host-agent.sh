@@ -129,7 +129,9 @@
 #                            (template-build.sh's own refusal)
 #   SBX_BUILD_CONCURRENCY    default 1 (1-4): builds claimed per poll
 #   SBX_ACTIVE_LIMIT, SBX_IDLE_LIMIT_S   reported to the control plane in the inventory's limits;
-#                            default 0 (none set)
+#                            default 0. SBX_ACTIVE_LIMIT is the most workers the host runs at once:
+#                            0 places NO worker here (setup.sh's bundle sets 8, SBX_HOST_ACTIVE_LIMIT).
+#                            SBX_IDLE_LIMIT_S 0: a lease's default length is 3600 s
 #   SBX_MEM_FLOOR_MIB        optional; the memory the control plane never places workers into
 #                            (memory-aware placement): a whole number of MiB, at least 1. Unset: 10%
 #                            of MemTotal, at least 4096. The inventory reports the effective floor

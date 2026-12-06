@@ -1807,7 +1807,10 @@ a stopped or removed agent takes no new placement and no slot. Size the limits:
 - `SBX_ACTIVE_LIMIT` is the most workers the host runs at once: each pins its snapshot's guest
   memory whole from its start, with its standby VMs. With an agent that reports memory (below), the
   control plane also keeps new starts within the host's memory, so the limit is an upper bound, not
-  a memory calculation. 0 (unset) places nothing on the host. Every worker that stays running
+  a memory calculation. 0 (unset) places nothing on the host: an activation there is refused
+  `409 no_active_slot` naming the 0 limit. `setup.sh` writes it into each host bundle from
+  `SBX_HOST_ACTIVE_LIMIT` (default 8), so set that one: a copied bundle replaces the value in
+  `/etc/sbx/host-agent.env`. Every worker that stays running
   counts against it: the leased builds placed or running on the host (the inventory says which
   units run; a running build stays on its host), and an unleased one still draining a live
   sandbox, until it stops.
