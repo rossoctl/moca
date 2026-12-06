@@ -3,25 +3,33 @@
 package session_test
 
 import (
-	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/session"
 )
 
-// Review #3: a FIFO is refused at the stat, before any open could block on it.
-func TestTokenSourceRefusesAFIFO(t *testing.T) {
+// Review #3, #1155: the checks are on the opened file, and the open never blocks: a FIFO with no
+// writer (which a plain open would wait on forever) is refused at once as not a regular file.
+func TestTokenSourceRefusesAFIFOWithoutBlocking(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fifo")
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
 	vars := map[string]string{"SANDBOX_TOKEN_FILE": path}
-	noRead := func(string) ([]byte, error) { t.Error("opened a FIFO"); return nil, nil }
-	_, err := session.TokenSource(func(k string) string { return vars[k] }, noRead)()
-	if err == nil || err.Error() != "SANDBOX_TOKEN_FILE: "+path+" is not a regular file" {
-		t.Errorf("err = %v, want the regular-file refusal", err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := session.TokenSource(func(k string) string { return vars[k] })()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != "SANDBOX_TOKEN_FILE: "+path+" is not a regular file" {
+			t.Errorf("err = %v, want the regular-file refusal", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read blocked on a FIFO")
 	}
-	_ = os.Remove(path)
 }

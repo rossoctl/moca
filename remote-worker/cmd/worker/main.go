@@ -261,7 +261,7 @@ func jitter(d time.Duration) time.Duration {
 
 func main() {
 	relayAddr := env("RELAY_ADDR", "localhost:8443")
-	token := session.TokenSource(os.Getenv, os.ReadFile)
+	token := session.TokenSource(os.Getenv)
 	// A token file that cannot be read at boot is a misconfiguration: fail loudly, as for RELAY_TLS.
 	if _, err := token(); err != nil {
 		log.Fatalf("%v", err)

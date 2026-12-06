@@ -2,9 +2,11 @@ package session
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // maxTokenFileBytes caps SANDBOX_TOKEN_FILE: a relay token is a few hundred bytes of JWT.
@@ -19,13 +21,14 @@ const maxTokenFileBytes = 8192
 // token's exp is the backstop.
 // Both workers use it: cmd/worker and cmd/microvm-worker (which re-reads only at each
 // reconnect, with no idle-time rotation; template auto-install spec §4.2).
-// The path must be absolute, and every read first stats it (following symlinks, as a kubelet
-// Secret mount's ..data link needs): anything but a regular file of at most 8192 bytes -- a
-// FIFO an open would block on, a directory, a larger file -- is refused with a fixed error that
-// never carries the contents. Every refusal is an error from the returned func: fatal at boot,
+// The path must be absolute, and every read opens it (following symlinks, as a kubelet Secret
+// mount's ..data link needs) without blocking, then checks the opened file, so a path swapped in
+// between cannot change what is read: anything but a regular file of at most 8192 bytes -- a
+// FIFO, a directory, a larger file -- is refused with a fixed error that never carries the
+// contents. Every refusal is an error from the returned func: fatal at boot,
 // logged and retried at a reconnect, as an unreadable file is.
 // Unset, it is SANDBOX_TOKEN (default "dev-token"), read once, exactly as before.
-func TokenSource(get func(string) string, readFile func(string) ([]byte, error)) func() (string, error) {
+func TokenSource(get func(string) string) func() (string, error) {
 	path := get("SANDBOX_TOKEN_FILE")
 	if path == "" {
 		token := get("SANDBOX_TOKEN")
@@ -39,7 +42,14 @@ func TokenSource(get func(string) string, readFile func(string) ([]byte, error))
 		return func() (string, error) { return "", err }
 	}
 	return func() (string, error) {
-		fi, err := os.Stat(path)
+		// O_NONBLOCK: an open of a FIFO with no writer returns at once rather than blocking; a
+		// regular file ignores it.
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return "", fmt.Errorf("SANDBOX_TOKEN_FILE: %w", err)
+		}
+		defer f.Close()
+		fi, err := f.Stat()
 		if err != nil {
 			return "", fmt.Errorf("SANDBOX_TOKEN_FILE: %w", err)
 		}
@@ -49,12 +59,12 @@ func TokenSource(get func(string) string, readFile func(string) ([]byte, error))
 		if fi.Size() > maxTokenFileBytes {
 			return "", fmt.Errorf("SANDBOX_TOKEN_FILE: %s is larger than %d bytes", path, maxTokenFileBytes)
 		}
-		b, err := readFile(path)
+		b, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
 		if err != nil {
 			return "", fmt.Errorf("SANDBOX_TOKEN_FILE: %w", err)
 		}
 		if len(b) > maxTokenFileBytes {
-			// Replaced by a larger file between the stat and the read.
+			// The same file grew past the cap after the stat.
 			return "", fmt.Errorf("SANDBOX_TOKEN_FILE: %s is larger than %d bytes", path, maxTokenFileBytes)
 		}
 		token := strings.TrimSpace(string(b))
