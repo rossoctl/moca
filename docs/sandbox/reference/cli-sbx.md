@@ -352,8 +352,9 @@ admins only:
                                                  its way; --builds-queued: its builds queued,
                                                  building or probing at once; --active: the
                                                  templates it holds active at once) (TARGET
-                                                 github:<numeric id> or oidc:<provider sub>) or the
-                                                 default (TARGET default); --clear removes a
+                                                 github:<numeric id> or oidc:<provider sub>, or
+                                                 test:<n> with test users) or the default (TARGET
+                                                 default); --clear removes a
                                                  subject's override (admins only). --owned: the
                                                  template ids it may own in any status.
                                                  --memory-mib: the memory its personal templates'
