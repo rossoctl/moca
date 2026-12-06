@@ -1762,8 +1762,9 @@ host's wanted state (`GET /v1/hosts/<id>/wanted`) lists the leased builds placed
 `stop`. After each build poll, and every 15 s in `sbx-host-agent-wanted.service` (`host-agent.sh
 --wanted-only`: no claim, no build), the agent stops each `stop` worker whose unit is active, then
 starts each `run` worker whose `sbx-worker@<id>` unit is installed and not active, and reports each start,
-refusal and stop (`attached`, `refused`, `detached`) as provenance; readiness is the relay's
-attached record, never these reports. A worker with a live sandbox is never stopped: it drains
+refusal and stop (`attached`, `refused`, `detached`) as provenance. `active` is the relay's
+attached record, never these reports; a refusal's `code` can say why a build placed on the host is
+`unavailable` (below). A worker with a live sandbox is never stopped: it drains
 first. A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
 once; the one without it skips, saying so. A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
@@ -1967,7 +1968,14 @@ down removes it at its next poll.
 
 **A registered build's worker is still installed by an operator.** The agent builds, reports, and
 starts and stops installed workers; it installs none, and a wanted build whose worker is not
-installed is reported `refused` (`worker not installed`). A worker's relay token is minted only by
+installed is reported `refused` (`worker not installed`, code `not_installed`): the build reads
+`unavailable` with `readinessReason: not_installed`, where it once never became active. A worker
+whose `systemctl start` fails is reported with code `start_failed` and reads `start_failed`.
+Either way a sandbox create or token mint on the build is refused at once
+(`409 template_unavailable`), until the next start attaches the worker. Only the last refusal from
+the host the build is placed on counts, and an older agent's refusal (no code) reads as before
+(`activating`). The inventory says `agentInstall: false`. `SBX_TEMPLATE_AUTO_INSTALL=1` is refused
+by `setup.sh` in this release. A worker's relay token is minted only by
 `setup.sh`, so for a new
 template: add a worker id to `SBX_WORKERS` and the template to `SBX_TEMPLATES_FILE`, re-run
 `setup.sh`, and install the worker on the host that built the snapshot, as in §5, with
