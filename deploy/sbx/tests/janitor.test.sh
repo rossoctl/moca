@@ -453,3 +453,25 @@ bash "$J" >"$TMP/out" 2>&1 || fail 'janitor failed'
 grep -q "\"janitor\":\"error\",\"wrk\":\"sbx_default\",\"wsk\":\"$TERM_OLD\",\"why\":\"its lease state file is a symlink or not a file" "$TMP/out" ||
   fail 'the symlinked state file is not refused as such'
 pass 'removes the lease state file of a freed workspace (or of a terminated one already gone); keeps the rest; never through a symlink'
+
+# 20. #1125: an unknown directory idle past SH_WORKSPACE_IDLE goes only when it is workspace-shaped
+# (a regular file workspace.img). One without -- an ordinary directory named as a key, or one whose
+# workspace.img is a directory or a symlink -- is reported (unknown_unshaped) and kept with what it holds.
+setup_dirs
+echo '{"live":[],"terminated":[]}' >"$MOCK_JSON"
+SH_PLAIN="$(k 7)" SH_IMGDIR="$(k 8)" SH_IMGLINK="$(k 9)"
+mkdir -p "$D/$SH_PLAIN" "$D/$SH_IMGDIR/workspace.img" "$D/$SH_IMGLINK"
+printf 'keep me' >"$D/$SH_PLAIN/notes.txt"
+ln -s "$TMP/outside/precious" "$D/$SH_IMGLINK/workspace.img"
+old "$D/$SH_PLAIN/notes.txt" "$D/$SH_PLAIN" "$D/$SH_IMGDIR/workspace.img" "$D/$SH_IMGDIR" "$D/$SH_IMGLINK"
+old -h "$D/$SH_IMGLINK/workspace.img" 2>/dev/null || true
+bash "$J" >"$TMP/out" 2>&1 || fail 'janitor failed'
+[[ -f "$D/$SH_PLAIN/notes.txt" ]] || fail 'removed an old unknown directory with no workspace.img'
+[[ -d "$D/$SH_IMGDIR/workspace.img" ]] || fail 'removed an old unknown directory whose workspace.img is a directory'
+[[ -L "$D/$SH_IMGLINK/workspace.img" && -f "$TMP/outside/precious" ]] || fail 'removed an old unknown directory whose workspace.img is a symlink'
+for key in "$SH_PLAIN" "$SH_IMGDIR" "$SH_IMGLINK"; do
+  grep -q "\"janitor\":\"unknown_unshaped\",\"wrk\":\"sbx_default\",\"wsk\":\"$key\"" "$TMP/out" || fail "no unknown_unshaped line for $key"
+done
+[[ ! -e "$D/$UNK_OLD" ]] || fail 'a workspace-shaped unknown directory idle for years was kept'
+grep -q "\"janitor\":\"reclaimed\".*\"wsk\":\"$UNK_OLD\".*\"why\":\"unknown_idle\"" "$TMP/out" || fail 'no reclaimed line for the shaped idle unknown dir'
+pass 'removes an idle unknown directory only when it holds a regular workspace.img; reports and keeps the rest'
