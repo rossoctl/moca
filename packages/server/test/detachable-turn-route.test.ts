@@ -1,5 +1,5 @@
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 'vitest';
 import http from 'node:http';
 import { createClient } from 'redis';
 import { keyIdFor, makeSigner, publicKeyToBase64 } from '@moca/control-plane';
@@ -14,6 +14,7 @@ import { handler, resetTurnRegistryForTests, startServer, turnRegistry } from '.
 import { attachTurnSlot } from '../src/turn-slot.js';
 import { TurnCounter } from '../src/worker.js';
 import { executeTurn, runTurn } from '@moca/harness/run-turn';
+import { nextTurn, until } from './helpers/until.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const signer = makeSigner(privateKey.export({ format: 'pem', type: 'pkcs8' }).toString());
@@ -75,18 +76,19 @@ beforeEach(async () => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(cpBody));
   });
-  await new Promise<void>((r) => cp.listen(0, () => r()));
+  await new Promise<void>((r) => cp.listen(0, '127.0.0.1', () => r()));
   process.env.SH_SESSION_TOKEN_PUBLIC_KEYS = `${keyIdFor(publicKey)}:${publicKeyToBase64(publicKey)}`;
   process.env.SH_CONTROL_PLANE_URL = `http://127.0.0.1:${(cp.address() as { port: number }).port}`;
   process.env.SH_EXCHANGE_TOKEN = 'shared-abc'; // notsecret
   process.env.SH_TURN_DETACH = '1';
-  vi.mocked(runTurn).mockClear();
-  vi.mocked(executeTurn).mockClear();
+  // Reset, not clear: a test that ends early leaves its queued *Once implementations to the next.
+  vi.mocked(runTurn).mockReset();
+  vi.mocked(executeTurn).mockReset();
   // startServer adds a SIGTERM listener and logs on listen; one per test would pass Node's
   // ten-listener warning, so afterEach removes the listener and the log is silenced.
   sigtermBefore = process.listeners('SIGTERM');
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
@@ -108,6 +110,9 @@ afterEach(async () => {
 /** Like sse(), but records the body as it was written, tagged by whether the gate was open yet. */
 function sseWithGate(body: unknown, headers: Record<string, string>) {
   const gate = { open: false };
+  let seen!: () => void;
+  /** Resolves on the first bytes the server sends: its flush at the deadline, for a slow turn. */
+  const firstData = new Promise<void>((r) => (seen = r));
   const result = new Promise<{ status: number; before: string; after: string }>(
     (resolve, reject) => {
       const req = http.request(
@@ -122,6 +127,7 @@ function sseWithGate(body: unknown, headers: Record<string, string>) {
           res.on('data', (c: Buffer) => {
             if (gate.open) after += c.toString();
             else before += c.toString();
+            seen();
           });
           res.on('end', () => resolve({ status: res.statusCode ?? 0, before, after }));
         },
@@ -130,7 +136,7 @@ function sseWithGate(body: unknown, headers: Record<string, string>) {
       req.end(JSON.stringify(body));
     },
   );
-  return { gate, result };
+  return { gate, firstData, result };
 }
 
 /** POST an SSE turn and collect the raw body until the server ends it. */
@@ -201,14 +207,18 @@ describe('POST /v1/turn detachable', () => {
     const gotFrame = new Promise<void>((r) =>
       req.on('response', (res) => res.once('data', () => r())),
     );
+    // The server's own view of the disconnect: its response's 'close', where an abort would fire.
+    let closed = false;
+    server.once('request', (_req, res) => res.once('close', () => (closed = true)));
     req.end(JSON.stringify({ sessionId, prompt: 'p', detachable: true }));
     await gotFrame;
     req.destroy();
-    await new Promise((r) => setTimeout(r, 100));
+    await until(() => closed);
+    await nextTurn(); // the route's own 'close' listener, registered after this one, has run too
     expect(signal?.aborted).toBe(false);
     expect(await redis.get(activeKey(sessionId))).not.toBeNull(); // still running
     release();
-    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).toBeNull());
+    await until(async () => expect(await redis.get(activeKey(sessionId))).toBeNull());
   });
 
   it('409 turn_in_progress for a second turn of the session, detachable or not', async () => {
@@ -223,7 +233,7 @@ describe('POST /v1/turn detachable', () => {
       { sessionId, prompt: 'p', detachable: true },
       { Authorization: `Bearer ${mint(sessionId)}` },
     );
-    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
+    await until(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
     for (const extra of [{ detachable: true }, {}]) {
       const res = await sse(
         { sessionId, prompt: 'q', ...extra },
@@ -332,21 +342,24 @@ describe('POST /v1/turn detachable', () => {
   it('a Redis that never answers the one-live-turn check does not stall a non-detachable turn', async () => {
     vi.spyOn(turnRegistry(), 'peek').mockReturnValue(new Promise(() => {}));
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const armed = vi.spyOn(globalThis, 'setTimeout');
+    onTestFinished(() => armed.mockRestore());
     vi.mocked(executeTurn).mockResolvedValueOnce({
       sessionId,
       response: 'x',
       stopReason: 'stop',
     } as any);
-    const t0 = Date.now();
+    // The peek never answers, so only its bound lets the turn run at all.
+    // timing: that bound is PEEK_TIMEOUT_MS, a hard-coded 250 ms, waited out in full
     const res = await sse(
       { sessionId, prompt: 'p' },
       { Authorization: `Bearer ${mint(sessionId)}`, Accept: 'application/json' },
     );
     expect(res.status).toBe(200);
     expect(JSON.parse(res.raw)).toMatchObject({ response: 'x' });
-    expect(Date.now() - t0).toBeLessThan(1000);
     // Fail-open is recorded: the overlap §4.4 prevents may now happen, so it must not be silent.
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/one-live-turn check.*timed out/));
+    expect(armed.mock.calls.some(([, ms]) => ms === 250)).toBe(true); // PEEK_TIMEOUT_MS, not longer
     warn.mockRestore();
   });
 });
@@ -441,7 +454,7 @@ describe('POST /v1/turn/cancel', () => {
     );
     const auth = { Authorization: `Bearer ${mint(sessionId)}` };
     const turn = sse({ sessionId, prompt: 'p', detachable: true }, auth);
-    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
+    await until(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
     const c = await postJson('/v1/turn/cancel', { sessionId }, auth);
     expect(c.status).toBe(202);
     expect(c.json).toEqual({ turnId: expect.any(String), outcome: 'requested' });
@@ -475,7 +488,7 @@ describe('POST /v1/turn/cancel', () => {
         ),
     );
     const turn = sse({ sessionId, prompt: 'p', detachable: true }, auth);
-    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
+    await until(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
     const c = await postJson('/v1/turn/cancel', { sessionId, turnId: 'other' }, auth);
     expect(c.status).toBe(409);
     expect(c.json.error).toBe('turn_mismatch');
@@ -533,7 +546,7 @@ describe('GET /v1/turn (attach), following a running turn', () => {
     });
     const auth = { Authorization: `Bearer ${mint(sessionId)}` };
     const turn = sse({ sessionId, prompt: 'p', detachable: true }, auth);
-    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
+    await until(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
     let raw = '';
     let sawOne!: () => void;
     const gotOne = new Promise<void>((r) => (sawOne = r));
@@ -592,7 +605,7 @@ describe('GET /v1/turn (attach), the reader caps', () => {
       return { sessionId, response: 'one', stopReason: 'stop' };
     });
     const turn = sse({ sessionId, prompt: 'p', detachable: true }, auth);
-    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
+    await until(async () => expect(await redis.get(activeKey(sessionId))).not.toBeNull());
     return { turn, release: () => release() };
   }
 
@@ -658,15 +671,21 @@ describe('GET /v1/turn (attach), the reader caps', () => {
 });
 
 /** A server that counts turns the way a P6 worker does: a slot per turn request (worker.ts). */
-async function withSlot(endSlot: () => void): Promise<{ at: string; close: () => void }> {
+async function withSlot(
+  endSlot: () => void,
+): Promise<{ at: string; close: () => void; closes: () => number }> {
+  let closes = 0;
   const wrap = http.createServer((req, res) => {
+    // Registered before the route's own: once this counts a close, the route has seen it too.
+    res.once('close', () => closes++);
     attachTurnSlot(res, endSlot);
     handler(req, res);
   });
-  await new Promise<void>((r) => wrap.listen(0, () => r()));
+  await new Promise<void>((r) => wrap.listen(0, '127.0.0.1', () => r()));
   return {
     at: `http://127.0.0.1:${(wrap.address() as { port: number }).port}`,
     close: () => wrap.close(),
+    closes: () => closes,
   };
 }
 
@@ -704,14 +723,14 @@ describe('detachable turn slot (worker accounting, §5.5)', () => {
     req.end(JSON.stringify({ sessionId, prompt: 'p', detachable: true }));
     await inBegin;
     req.destroy(); // the client leaves while begin() is still in Redis
-    await new Promise((r) => setTimeout(r, 100));
+    await until(() => w.closes() >= 1); // and the server has seen it go
     openGate();
-    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    await until(() => expect(release).toBeTypeOf('function'));
     expect(await redis.get(activeKey(sessionId))).not.toBeNull();
     expect(endSlot).not.toHaveBeenCalled(); // the detached turn is still counted
     release!();
-    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).toBeNull());
-    await vi.waitFor(() => expect(endSlot).toHaveBeenCalledTimes(1));
+    await until(async () => expect(await redis.get(activeKey(sessionId))).toBeNull());
+    await until(() => expect(endSlot).toHaveBeenCalledTimes(1));
     w.close();
   });
 
@@ -728,8 +747,10 @@ describe('detachable turn slot (worker accounting, §5.5)', () => {
       w.at,
     );
     expect(res.status).toBe(503);
-    await vi.waitFor(() => expect(endSlot).toHaveBeenCalledTimes(1));
-    await new Promise((r) => setTimeout(r, 50));
+    await until(() => expect(endSlot).toHaveBeenCalledTimes(1));
+    // A second release would come from the response's 'close': once that has fired, it would have.
+    await until(() => w.closes() >= 1);
+    await nextTurn();
     expect(endSlot).toHaveBeenCalledTimes(1);
     w.close();
     warn.mockRestore();
@@ -743,64 +764,70 @@ describe('detachable turn: a failing frame write', () => {
       // A BigInt cannot be serialized: logging it fails (append swallows that), and the SSE
       // write throws inside the frame chain, which then rejects.
       input.onEvent?.({ type: 'text', delta: 1n });
-      await new Promise((r) => setTimeout(r, 20));
+      await nextTurn(); // the frame chain's rejection, a microtask away, lands before the turn ends
       return { sessionId, response: 'x', stopReason: 'stop' };
     });
     await sse(
       { sessionId, prompt: 'p', detachable: true },
       { Authorization: `Bearer ${mint(sessionId)}` },
     );
-    await vi.waitFor(async () => expect(await redis.get(activeKey(sessionId))).toBeNull(), {
-      timeout: 1000,
-    });
+    await until(async () => expect(await redis.get(activeKey(sessionId))).toBeNull());
     err.mockRestore();
   });
 });
 
 describe('a Redis that never answers (bounded registry calls)', () => {
+  // The bound under test, as short as it goes: each call below never settles, so only the bound
+  // can answer the request at all.
   beforeEach(() => {
-    process.env.SH_TURN_REGISTRY_TIMEOUT_MS = '200';
+    process.env.SH_TURN_REGISTRY_TIMEOUT_MS = '1'; // timing: the bound under test, as short as it goes
   });
   afterEach(() => {
     delete process.env.SH_TURN_REGISTRY_TIMEOUT_MS;
   });
+  // The bound that answered is the env's, not the 5 s default: a timer armed for it.
+  const armedBound = () => {
+    const armed = vi.spyOn(globalThis, 'setTimeout');
+    onTestFinished(() => armed.mockRestore());
+    return () => expect(armed.mock.calls.some(([, ms]) => ms === 1)).toBe(true);
+  };
   const auth = () => ({ Authorization: `Bearer ${mint(sessionId)}` });
 
   it('a begin() that never settles answers 503 redis_unavailable within the bound', async () => {
+    const usedTheBound = armedBound();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(turnRegistry() as any, 'beginOnce').mockReturnValue(new Promise(() => {}));
-    const t0 = Date.now();
     const res = await sse({ sessionId, prompt: 'p', detachable: true }, auth());
     expect(res.status).toBe(503);
     expect(JSON.parse(res.raw)).toEqual({ error: 'redis_unavailable' });
     expect(res.headers['retry-after']).toMatch(/^\d+$/);
-    expect(Date.now() - t0).toBeLessThan(2000);
+    usedTheBound();
     warn.mockRestore();
   });
 
   it('an attach whose first read never settles answers 503 within the bound', async () => {
+    const usedTheBound = armedBound();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(turnRegistry(), 'attach').mockImplementationOnce(async function* () {
       await new Promise(() => {});
     });
-    const t0 = Date.now();
     const res = await get(`/v1/turn?sessionId=${sessionId}`, auth());
     expect(res.status).toBe(503);
     expect(JSON.parse(res.raw)).toEqual({ error: 'redis_unavailable' });
     expect(res.headers['retry-after']).toMatch(/^\d+$/);
-    expect(Date.now() - t0).toBeLessThan(2000);
+    usedTheBound();
     warn.mockRestore();
   });
 
   it('a cancel that never settles answers 503 within the bound', async () => {
+    const usedTheBound = armedBound();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(turnRegistry(), 'cancel').mockReturnValueOnce(new Promise(() => {}));
-    const t0 = Date.now();
     const c = await postJson('/v1/turn/cancel', { sessionId }, auth());
     expect(c.status).toBe(503);
     expect(c.json).toEqual({ error: 'redis_unavailable' });
     expect(c.headers['retry-after']).toMatch(/^\d+$/);
-    expect(Date.now() - t0).toBeLessThan(2000);
+    usedTheBound();
     warn.mockRestore();
   });
 
@@ -862,16 +889,35 @@ describe('route coverage (review note)', () => {
 describe('a client that left before the detachable turn began', () => {
   it('never begins the turn, and its slot is back to 0, when it leaves during the credential exchange', async () => {
     const counter = new TurnCounter(() => {});
+    let closes = 0;
     const wrap = http.createServer((req, res) => {
+      res.once('close', () => closes++); // before the route's own listener
       attachTurnSlot(res, counter.start());
       handler(req, res);
     });
-    await new Promise<void>((r) => wrap.listen(0, () => r()));
+    await new Promise<void>((r) => wrap.listen(0, '127.0.0.1', () => r()));
     const at = `http://127.0.0.1:${(wrap.address() as { port: number }).port}`;
     let open!: () => void;
     let reached!: () => void;
     const inExchange = new Promise<void>((r) => (reached = r));
     cpGate = { reached, open: new Promise<void>((r) => (open = r)) };
+    // The exchange reply, once the route has read it: what the route does next, on a response
+    // already gone, is the microtasks after that read.
+    const realFetch = globalThis.fetch;
+    let replied!: () => void;
+    const exchangeRead = new Promise<void>((r) => (replied = r));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (...args) => {
+      const res = await realFetch(...args);
+      if (!String(args[0]).endsWith('/internal/credentials')) return res;
+      const text = res.text.bind(res);
+      res.text = async () => {
+        const t = await text();
+        replied();
+        return t;
+      };
+      return res;
+    });
+    onTestFinished(() => fetchSpy.mockRestore());
     const begin = vi.spyOn(turnRegistry(), 'begin');
     const req = http.request(new URL('/v1/turn', at), {
       method: 'POST',
@@ -886,9 +932,10 @@ describe('a client that left before the detachable turn began', () => {
     await inExchange;
     expect(counter.inFlight).toBe(1);
     req.destroy(); // the client leaves while the control plane is still answering
-    await new Promise((r) => setTimeout(r, 100));
+    await until(() => closes >= 1); // and the server has seen it go
     open();
-    await new Promise((r) => setTimeout(r, 300));
+    await exchangeRead;
+    await nextTurn();
     expect(begin).not.toHaveBeenCalled();
     expect(executeTurn).not.toHaveBeenCalled();
     expect(await redis.get(activeKey(sessionId))).toBeNull();
@@ -923,21 +970,22 @@ describe('SH_TURN_REGISTRY_TIMEOUT_MS', () => {
       delete process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS;
     });
 
-    const slowTurn = (gate: { open: boolean }, hold: number, fail?: Error) =>
+    // Holds the turn until `release`: for the deadline tests, the server's flush at the deadline.
+    const slowTurn = (gate: { open: boolean }, release: Promise<unknown>, fail?: Error) =>
       vi.mocked(executeTurn).mockImplementationOnce(async () => {
-        await new Promise((r) => setTimeout(r, hold));
+        await release;
         gate.open = true;
         if (fail) throw fail;
         return { sessionId, response: 'x', stopReason: 'stop' } as any;
       });
 
     it('a detachable turn writes its turn frame at the deadline, before any real frame', async () => {
-      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '60';
-      const { gate, result } = sseWithGate(
+      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '60'; // timing: the flush deadline under test
+      const { gate, firstData, result } = sseWithGate(
         { sessionId, prompt: 'p', detachable: true },
         { Authorization: `Bearer ${mint(sessionId)}` },
       );
-      slowTurn(gate, 400);
+      slowTurn(gate, firstData);
       const res = await result;
       expect(res.status).toBe(200);
       expect(res.before).toMatch(/^id: .+\nevent: turn\n/);
@@ -945,21 +993,21 @@ describe('SH_TURN_REGISTRY_TIMEOUT_MS', () => {
     });
 
     it('a non-detachable SSE turn gets headers and a keepalive comment at the deadline', async () => {
-      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '60';
-      const { gate, result } = sseWithGate({ sessionId, prompt: 'p' }, {});
-      slowTurn(gate, 400);
+      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '60'; // timing: the flush deadline under test
+      const { gate, firstData, result } = sseWithGate({ sessionId, prompt: 'p' }, {});
+      slowTurn(gate, firstData);
       const res = await result;
       expect(res.status).toBe(200);
       expect(res.before).toBe(': keepalive\n\n');
     });
 
     it('a failure after the deadline ends the stream with an error frame, not a status', async () => {
-      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '60';
-      const { gate, result } = sseWithGate(
+      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '60'; // timing: the flush deadline under test
+      const { gate, firstData, result } = sseWithGate(
         { sessionId, prompt: 'p', detachable: true },
         { Authorization: `Bearer ${mint(sessionId)}` },
       );
-      slowTurn(gate, 400, new Error('no session in backend for id x'));
+      slowTurn(gate, firstData, new Error('no session in backend for id x'));
       const res = await result;
       expect(res.status).toBe(200);
       expect(res.after).toContain('event: error');
@@ -993,10 +1041,15 @@ describe('SH_TURN_REGISTRY_TIMEOUT_MS', () => {
 
     it('SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS=0 disables the flush', async () => {
       process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '0';
+      const armed = vi.spyOn(globalThis, 'setTimeout');
+      onTestFinished(() => armed.mockRestore());
       const { gate, result } = sseWithGate({ sessionId, prompt: 'p' }, {});
-      slowTurn(gate, 200);
+      // timing: a disabled flush has no event; the turn is held so a flush at once would show
+      slowTurn(gate, new Promise((r) => setTimeout(r, 200)));
       const res = await result;
       expect(res.before).toBe('');
+      // Nor is 0 taken as the default: no flush is armed at all.
+      expect(armed.mock.calls.some(([, ms]) => ms === 15000)).toBe(false);
     });
   });
 });

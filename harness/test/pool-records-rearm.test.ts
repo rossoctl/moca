@@ -1,6 +1,7 @@
 import net from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RedisRecordStore, recordsKey, type SandboxRecord } from '../src/pool-records.js';
+import { until } from './helpers/until.js';
 
 /**
  * An ESTABLISHED store must survive Redis going away for longer than the reconnect bound (#423).
@@ -112,14 +113,6 @@ class FakeRedis {
   }
 }
 
-async function until(cond: () => boolean, ms = 10_000): Promise<void> {
-  const deadline = Date.now() + ms;
-  while (!cond()) {
-    if (Date.now() > deadline) throw new Error('condition not reached');
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
-
 describe('RedisRecordStore re-arms after an established connection gives up', () => {
   let redis: FakeRedis | undefined;
   let spy: ReturnType<typeof vi.spyOn> | undefined;
@@ -171,6 +164,7 @@ describe('RedisRecordStore re-arms after an established connection gives up', ()
     // through a stale handle must fail rather than resurrect a connection nothing will ever close.
     await expect(store.put(rec)).rejects.toThrow();
     await expect(store.list()).rejects.toThrow();
+    // timing: a reopened connection would be a socket accept, which nothing signals as not coming
     await new Promise((r) => setTimeout(r, 100));
     expect(redis.connections).toBe(1);
     await expect(store.close()).resolves.toBeUndefined();

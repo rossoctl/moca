@@ -78,6 +78,8 @@ describe('Spinner', () => {
     const { lastFrame, unmount } = await spinner(resolveTheme('system', {}, false));
     const first = lastFrame();
     expect(vi.getTimerCount()).toBe(1);
+    // Pinned, since the step below takes it from the constant: a slower frame rate still fails.
+    expect(SPINNER_FRAME_MS).toBe(80);
     vi.advanceTimersByTime(SPINNER_FRAME_MS); // one frame of the spinner's interval
     await until(() => lastFrame() !== first, lastFrame);
     unmount();

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { compactIfOverflowing, promptWouldOverflow } from '../src/pre-prompt-compaction';
+import { until } from './helpers/until.js';
 
 // estimateTokens is chars/4: 16 000 characters is about 4 000 tokens.
 const big = [{ role: 'user', content: 'x'.repeat(16_000), timestamp: 0 }] as never[];
@@ -104,8 +105,8 @@ describe('compactIfOverflowing', () => {
     const controller = new AbortController();
 
     const promise = compactIfOverflowing(s, controller.signal);
-    // Abort mid-compaction
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Abort mid-compaction: once it has begun, and while its result is held.
+    await until(() => s.compact.mock.calls.length > 0);
     controller.abort();
     // Resolve the fake compact to let the operation complete
     resolveFakeCompact!();
