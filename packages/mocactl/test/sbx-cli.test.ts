@@ -284,6 +284,45 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(read).toBe(1);
   });
 
+  it('run: reports a mint refused template_unavailable once, without retrying', async () => {
+    const { home, env, io } = setup();
+    const M =
+      "template 't1' build sha256:1 cannot start: its worker is not installed on host host-1; an operator installs it";
+    const cp = fakeCp({
+      [`POST /v1/sandboxes/${SBX}/token`]: () => ({
+        status: 409,
+        body: {
+          error: 'template_unavailable',
+          message: M,
+          readiness: 'unavailable',
+          reason: 'not_installed',
+        },
+      }),
+    });
+    let sent = 0;
+    const { leaseControl, leaseKeepalive } = fakeLease();
+    const execFactory: ExecFactory = (o) => ({
+      exec: async () => {
+        await o.token({ force: false, minValidS: 60, activity: true });
+        sent++;
+        throw new Error('the command never runs: the mint is refused');
+      },
+      close: () => {},
+      leaseControl,
+      leaseKeepalive,
+    });
+    expect(
+      await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+        execFactory,
+      }),
+    ).toBe(1);
+    expect(io.errs.join('\n')).toContain(M);
+    expect(cp.calls.filter((x) => x.path === `/v1/sandboxes/${SBX}/token`)).toHaveLength(1);
+    expect(sent).toBe(0);
+  });
+
   it('needs a control plane URL, and says how to give one', async () => {
     // No login either: a login's own controlPlaneUrl is the last fallback (a login file alone).
     const { home, io } = setup({ loggedIn: false });

@@ -534,6 +534,7 @@ describe('the host agent flow (§6.1, §8.2)', () => {
       buildConcurrency: 1,
       diskFreeGb: 200,
       diskFloorGb: 60,
+      agentInstall: false,
     };
     d.hosts!.set('host-2', { at: NOW_MS / 1000 - 400, holds: { [HASH]: ID }, running: [], limits });
     // host-1 reports, fresh, holding nothing of it: the snapshot is gone, so a rebuild.

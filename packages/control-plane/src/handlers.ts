@@ -124,6 +124,11 @@ export interface CpConfig {
   /** The template hosts (SH_TEMPLATE_HOSTS, template lifecycle spec §6.1); absent or empty: none. */
   templateHosts?: TemplateHost[];
   /**
+   * The control plane issues worker tokens (SH_WORKER_TOKENS=1; parsed from step 4 of the template
+   * auto-install rollout). Unset: off.
+   */
+  workerTokens?: boolean;
+  /**
    * The relay's control listener and its release-only bearer (#338, relay-release.ts), from
    * SH_RELAY_CONTROL_URL and MOCA_RELAY_RELEASE_TOKEN. Absent, nothing is released and no record
    * changes; idle reclaim on the worker frees the workspace, as before.
