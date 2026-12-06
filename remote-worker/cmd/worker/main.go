@@ -142,36 +142,6 @@ func sweepInterval(idle time.Duration) time.Duration {
 	return max(min(idle/4, time.Minute), time.Second)
 }
 
-// tokenSource returns how the worker gets its relay bearer token, called before every dial.
-//
-// With SANDBOX_TOKEN_FILE set, the token is that file's contents (surrounding whitespace trimmed),
-// re-read on every dial and reconnect: a workload's attach token is a mounted Secret that the
-// kubelet refreshes in place when the provisioner re-mints it (workload sandboxes spec §3.1).
-// rotateWhenIdle reconnects with the new one at an idle moment; the relay's close at the old
-// token's exp is the backstop.
-// Unset, it is SANDBOX_TOKEN (default "dev-token"), read once, exactly as before.
-func tokenSource(get func(string) string, readFile func(string) ([]byte, error)) func() (string, error) {
-	path := get("SANDBOX_TOKEN_FILE")
-	if path == "" {
-		token := get("SANDBOX_TOKEN")
-		if token == "" {
-			token = "dev-token"
-		}
-		return func() (string, error) { return token, nil }
-	}
-	return func() (string, error) {
-		b, err := readFile(path)
-		if err != nil {
-			return "", fmt.Errorf("SANDBOX_TOKEN_FILE: %w", err)
-		}
-		token := strings.TrimSpace(string(b))
-		if token == "" {
-			return "", fmt.Errorf("SANDBOX_TOKEN_FILE: %s is empty", path)
-		}
-		return token, nil
-	}
-}
-
 // retryLine is the log line before a reconnect wait. A token file that cannot be read gets its own
 // line: no stream ended, and the fix is the file, not the relay.
 func retryLine(tokenErr, streamErr error, wait time.Duration) string {
@@ -291,7 +261,7 @@ func jitter(d time.Duration) time.Duration {
 
 func main() {
 	relayAddr := env("RELAY_ADDR", "localhost:8443")
-	token := tokenSource(os.Getenv, os.ReadFile)
+	token := session.TokenSource(os.Getenv)
 	// A token file that cannot be read at boot is a misconfiguration: fail loudly, as for RELAY_TLS.
 	if _, err := token(); err != nil {
 		log.Fatalf("%v", err)

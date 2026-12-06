@@ -142,7 +142,9 @@ pull included, on the host the guide's §9 describes; the probe adds its own run
 | Worker id | `sbx_<id with - as _>_<the same 12 hex>`                            |
 | Record    | `$SBX_SRV/templates/<snapshot>.json` (schema `moca-sbx-template/1`) |
 
-A new image is a new snapshot and a new worker. A re-run with the same spec skips a snapshot that
+With `--build-tag HEX12` (12 lowercase hex), `HEX12` takes the place of the digest's 12 hex in
+both names, so the names are per build: the host agent passes it once auto-install is on, and an
+operator never needs to. A new image is a new snapshot and a new worker. A re-run with the same spec skips a snapshot that
 is already built; `--force` rebuilds it.
 
 **The record** is the spec's fields plus `worker`, `snapshot`, `manifest_hash`, `built_at` and
@@ -181,6 +183,8 @@ sudo deploy/sbx/install-host.sh <bundle> --snapshot <snapshot> --budget-mb <at l
 ```
 
 `template-build.sh` and `template-register.sh` both print this line with the record's values.
+An agent-installed worker uses `install-host.sh --agent` instead, and once auto-install is on the
+operator does nothing per build ([self-serve templates design](../../../docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
 `--no-egress` follows the spec's `egress: false`. The worker reads its guest RAM from the
 snapshot's manifest. Without `--budget-mb` the budget is 8192 MiB, or `min_budget_mb` when that is
 larger, and the install says which; an explicit budget below one session is refused. Each extra

@@ -513,7 +513,8 @@ operator does by hand. A build is claimed only while the host's free disk is abo
 `SBX_BUILD_CONCURRENCY` a poll (default 1). It also starts and stops installed workers by the
 control plane's wanted state (§6.3); it installs none: a registered build's worker is installed by
 an operator (`install-host.sh`, from the template record `template-build.sh` wrote, with the relay
-token that only `setup.sh` mints).
+token that only `setup.sh` mints). With template auto-install on, the agent installs it itself, with
+a control-plane-signed worker token: see the [self-serve templates design](2026-12-04-self-serve-templates-without-an-operator-design.md) §4.
 
 **Each host declares the snapshots it holds**: the control plane does not assign templates to
 hosts. A build lands on the host that claimed it, and then is in that host's inventory. On every
@@ -588,7 +589,8 @@ there and the rebuild is rejected as above; a rebuild that fails leaves the old 
 builds then share one build id, one retired: everywhere a build id names a build of a template (a
 reference `id@<build>`, a tag, the build routes, an activation, a lease, placement, a host's
 reports), it names the one not ended, and the superseded build is found by its handle. A sandbox or
-session recorded under the id is use of that build. The superseded build shares its snapshot with a
+session recorded under the id is use of that build. A `--build-tag` build (template auto-install)
+supersedes by its `rebuildOf` link instead, under a new worker id: see the [self-serve templates design](2026-12-04-self-serve-templates-without-an-operator-design.md) §3.3. The superseded build shares its snapshot with a
 build neither retired nor rejected, so its snapshot and worker are never stopped or removed for it
 (its `shared` is true), and a host's `removed` for the id is refused.
 
@@ -640,6 +642,8 @@ reporting host holds is not placed (`unavailable`); one whose every holder is fu
 more than 6 minutes old (three build polls) is left out of placement, of the hosts block and of
 the default lease until it reports again, so a host whose agent died takes no new placement and no
 slot; with every host silent, readiness is the workers' presence alone, as before any reported.
+With template auto-install, system-wide builds are placed before personal ones, and an idle personal
+worker may be stopped to make room: see the [self-serve templates design](2026-12-04-self-serve-templates-without-an-operator-design.md) §7.
 
 **Memory (#744):** each attached worker maps and locks its snapshot's whole memory file at start
 (`PinMemoryFile`; snapshots are Full, so the file is the guest's whole RAM), so an idle worker holds
@@ -743,7 +747,8 @@ counts memory, on a host whose agent reports it:
   not installed is reported `refused`, never installed by the agent. The agent retries a refused
   start every 15 s; a `refused` that repeats the host's last one for the build (same reason) while
   the build stays in the host's `run` is not recorded again, so the append-only stream does not
-  grow by a record a poll.
+  grow by a record a poll. Why an `unavailable` build is unavailable may now come from the host's
+  last report (`not_installed`, `start_failed`, `install_failed`): see the [self-serve templates design](2026-12-04-self-serve-templates-without-an-operator-design.md) §4.3.
 - **Live sandboxes:** a worker is never stopped under a live sandbox: an attached build with no
   lease is `deactivating` and drains (no new lease needed for the sandboxes it runs); it is stopped
   once none is left.
