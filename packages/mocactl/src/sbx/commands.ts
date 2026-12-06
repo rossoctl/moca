@@ -178,13 +178,16 @@ function fail(
 export function refusalText(err: ApiError): string {
   const text = describeError(err);
   if (err.rule !== undefined) return `refused by policy rule ${sanitizeRemote(err.rule)}: ${text}`;
-  if (err.quota !== undefined) {
-    // A memory refusal names what holds the allowance (self-serve templates §1.2 item 3).
+  // A memory refusal's text says whose allowance it is (the caller's, or the owner's when an admin
+  // acts for them), so it takes no "over your" prefix; it names what holds the allowance
+  // (self-serve templates §1.2 item 3).
+  if (err.quota === 'memory') {
     const held = err.heldBy?.length
       ? ` (${err.heldBy.map((h) => `${sanitizeRemote(h.template)} ${h.costMib} MiB`).join(', ')})`
       : '';
-    return `over your ${sanitizeRemote(err.quota)} quota: ${text}${held}`;
+    return `${text}${held}`;
   }
+  if (err.quota !== undefined) return `over your ${sanitizeRemote(err.quota)} quota: ${text}`;
   return text;
 }
 
