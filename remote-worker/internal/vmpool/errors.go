@@ -98,6 +98,12 @@ const (
 	// re-create an empty workspace. released: <detail> on the wire. Bounded: see
 	// Config.WorkspaceIdle and pool.released.
 	RefuseReleased RefusalReason = "released"
+	// RefuseDraining is an Exec arriving while the worker is draining (drain.go,
+	// DrainIfIdle): the host agent asked whether it may stop the worker, nothing was in
+	// flight, and from then on no Exec is admitted until the stop or DrainUndoAfter.
+	// worker_stopping: <detail> on the wire, a fixed prefix the relay can map to a
+	// retryable status (template auto-install spec §7.3).
+	RefuseDraining RefusalReason = "draining"
 )
 
 // RefusalError carries a reason to microvm-worker, which counts it and returns an
