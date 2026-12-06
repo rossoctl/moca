@@ -93,6 +93,32 @@ is not a token. On the sandbox service, `deploy/sbx/setup.sh` generates it once 
 `moca-mu1` Secret; rotate it by deleting the key and re-running `setup.sh`, which rolls the control
 plane so the old token stops working. Treat it as you treat a settings admin's login.
 
+### Enabling a user to make templates
+
+Enrollment lets a user use sandboxes and the templates they can see. Making templates also needs a
+**memory allowance** (`memoryMib` in their template quota): the memory, in MiB, the active builds
+of the templates they own may hold at once, whoever uses them
+([Your memory allowance](../sandbox/concepts/templates.md#your-memory-allowance)). An admin, of
+either kind, gives one user an allowance, or sets a default for everyone:
+
+```bash
+mocactl sbx templates quota github:12345 --memory-mib 16384   # one user
+mocactl sbx templates quota default --memory-mib 8192         # everyone without their own
+mocactl sbx templates quota github:12345 --memory-mib 0       # that user may not make templates
+```
+
+`--memory-mib` alone is enough: the other counters keep the target's values (a user with no
+override yet gets the default's `templates`, `buildsQueued` and `active`). A quota write is not a
+policy widening, so any admin may make it. To return one user's allowance to the default, remove
+their override (`--clear`) and set the rest again.
+
+**Once auto-install is on, no allowance means none.** With template auto-install on
+(`SH_WORKER_TOKENS=1`), a user with no `memoryMib` in their own quota or in the default has an
+allowance of 0: their creates are refused `403 templates_not_enabled`, and an activation of one of
+their templates is refused, while everything else they do stays open. With it off and no
+`memoryMib` set anywhere, nothing changes: no allowance applies and the `active` quota bounds
+activations as before.
+
 ### A damaged `members.json`
 
 If `members.json` can't be read (corrupt, the wrong shape, a bad restore), the control plane fails

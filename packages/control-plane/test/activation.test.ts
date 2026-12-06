@@ -7,6 +7,7 @@ import {
   defaultCostMib,
   place,
   readinessOf,
+  readinessReasonOf,
   startRetryAfterS,
   workerOverheadMib,
   type HostView,
@@ -29,6 +30,7 @@ import { FileTemplateCatalog, type TemplateDoc } from '../src/template-catalog.j
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY } from '../src/template-policy.js';
 import {
+  admin,
   alice,
   bob,
   ctx,
@@ -186,6 +188,42 @@ const readiness = async (d: TestDeps, id: string) =>
 const activate = (d: TestDeps, id: string, principal = alice, body: unknown = {}) =>
   HANDLERS.activateTemplate!(ctx({ principal, params: { id }, body }), d);
 
+/**
+ * Holds every `activate` record's append until `release()`: each activation, once past its
+ * checks, waits inside its critical section, so without the lock a second activation reads the
+ * catalog before the first one's lease is written: a real race, not a sequence.
+ */
+function gateActivateRecords(d: TestDeps) {
+  const prov = d.provenance!;
+  const orig = prov.append.bind(prov);
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  let entered = 0;
+  prov.append = (async (rec: Parameters<typeof orig>[0]) => {
+    if (rec.kind === 'activate') {
+      entered++;
+      await gate;
+    }
+    return orig(rec);
+  }) as typeof prov.append;
+  return {
+    release: () => open(),
+    entered: () => entered,
+  };
+}
+/**
+ * Starts every op at once, waits until all are held at the gate (or 250 ms: under the lock only
+ * one can get there), releases it, and answers each op's outcome: 'ok' or its error code.
+ */
+async function race(g: ReturnType<typeof gateActivateRecords>, ops: (() => Promise<unknown>)[]) {
+  const all = Promise.allSettled(ops.map((f) => f()));
+  for (let i = 0; i < 50 && g.entered() < ops.length; i++)
+    await new Promise((r) => setTimeout(r, 5));
+  g.release();
+  return (await all).map((r) =>
+    r.status === 'fulfilled' ? 'ok' : String((r.reason as { code?: string }).code ?? r.reason),
+  );
+}
 describe('activation (§6.2-§6.3)', () => {
   it('goes inactive -> activating -> active -> deactivating -> inactive, from leases, placement and presence', async () => {
     const d = await setup();
@@ -599,6 +637,119 @@ describe('activation (§6.2-§6.3)', () => {
     expect(await refusals()).toBe(4);
   });
 
+  /** host-1's `refused` report for t1, with a `code` when one is given. */
+  const refuseCoded = (d: TestDeps, reason: string, code?: string) =>
+    HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        { buildId: hash('1'), event: 'refused', reason, ...(code !== undefined ? { code } : {}) },
+      ),
+      d,
+    );
+  /** A registered t1 held by host-1, leased, in host-1's run. */
+  const inRun = async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1');
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    return d;
+  };
+  const refusedRecords = async (d: TestDeps) =>
+    (await d.provenance!.chain('template/t1')).filter(
+      (x) => x.subject === 'host:host-1' && (x.body as Body).event === 'refused',
+    );
+
+  it('keeps a refusal with its code and time, and records the code', async () => {
+    const d = await inRun();
+    const r = await refuseCoded(d, 'worker not installed', 'not_installed');
+    expect(r.body).toEqual({ recorded: 'refused' });
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toEqual({
+      reason: 'worker not installed',
+      code: 'not_installed',
+      at: Math.floor(now / 1000),
+    });
+    expect((await d.provenance!.chain('template/t1')).at(-1)!.body).toMatchObject({
+      event: 'refused',
+      code: 'not_installed',
+    });
+  });
+
+  it('judges a repeat by reason and code, and moves its time without a record', async () => {
+    const d = await inRun();
+    expect((await refuseCoded(d, 'worker not installed', 'not_installed')).body).toEqual({
+      recorded: 'refused',
+    });
+    const first = Math.floor(now / 1000);
+    now += 15_000;
+    expect((await refuseCoded(d, 'worker not installed', 'not_installed')).body).toEqual({
+      recorded: null,
+    });
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toEqual({
+      reason: 'worker not installed',
+      code: 'not_installed',
+      at: first + 15,
+    });
+    expect(await refusedRecords(d)).toHaveLength(1);
+    // The same reason with another code is new, and so is the same reason with no code.
+    expect((await refuseCoded(d, 'worker not installed', 'worker_tokens_off')).body).toEqual({
+      recorded: 'refused',
+    });
+    expect((await refuseCoded(d, 'worker not installed')).body).toEqual({ recorded: 'refused' });
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toEqual({
+      reason: 'worker not installed',
+      at: first + 15,
+    });
+    expect(await refusedRecords(d)).toHaveLength(3);
+  });
+
+  it('drops a code it does not know', async () => {
+    const d = await inRun();
+    expect((await refuseCoded(d, 'worker frobbed', 'frobbed')).body).toEqual({
+      recorded: 'refused',
+    });
+    const kept = d.hosts!.get('host-1')!.refused![hash('1')]!;
+    expect(kept).toEqual({ reason: 'worker frobbed', at: Math.floor(now / 1000) });
+    expect(kept).not.toHaveProperty('code');
+    const rec = (await d.provenance!.chain('template/t1')).at(-1)!.body as Body;
+    expect(rec).toMatchObject({ event: 'refused', reason: 'worker frobbed' });
+    expect(rec).not.toHaveProperty('code');
+    // A code that is not a string is dropped the same way.
+    now += 1000;
+    expect((await refuseCoded(d, 'worker frobbed', 7 as unknown as string)).body).toEqual({
+      recorded: null,
+    });
+    // A code on another event is ignored: recorded, and the record carries none.
+    const a = await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'attached', code: 'not_installed' }),
+      d,
+    );
+    expect(a.body).toEqual({ recorded: 'attached' });
+    const att = (await d.provenance!.chain('template/t1')).at(-1)!.body as Body;
+    expect(att).toMatchObject({ event: 'attached' });
+    expect(att).not.toHaveProperty('code');
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toBeUndefined();
+  });
+
+  it("reads the inventory's agentInstall, false when absent or not a boolean", async () => {
+    const d = await setup();
+    const send = (limits: Record<string, unknown>) =>
+      HANDLERS.hostInventory!(
+        asHost('host-1', {}, { holds: [], limits: { activeLimit: 2, ...limits } }),
+        d,
+      );
+    await send({ agentInstall: true });
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(true);
+    await send({});
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(false);
+    await send({ agentInstall: 'yes' });
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(false);
+    await send({ agentInstall: 1 });
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(false);
+  });
+
   it("records a host's attach and detach reports for a build it holds, and refuses others", async () => {
     const d = await setup();
     await registered(d, 't1', hash('1'), 'sbx_t1');
@@ -617,6 +768,461 @@ describe('activation (§6.2-§6.3)', () => {
         d,
       ),
     ).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  // Self-serve templates §5.2: other users' leases hold the owner's allowance, so the owner frees it.
+  const deactivateAs = (d: TestDeps, principal: typeof alice, body: unknown) =>
+    HANDLERS.deactivateTemplate!(ctx({ principal, params: { id: 't1' }, body }), d);
+  const liveSubjects = async (d: TestDeps) =>
+    ((await d.templates!.get('t1'))!.builds[0]!.leases ?? [])
+      .filter((l) => l.until > Math.floor(now / 1000))
+      .map((l) => l.subject)
+      .sort();
+
+  it('the owner drops every lease on their own template with all: true', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', bob);
+    await activate(d, 't1', alice);
+    const r = await deactivateAs(d, alice, { all: true });
+    expect(r.body).toEqual({ templateId: 't1', released: 2 });
+    expect(await liveSubjects(d)).toEqual([]);
+    expect((await d.provenance!.chain('template/t1')).at(-1)).toMatchObject({
+      kind: 'deactivate',
+      subject: alice.sub,
+      body: { leases: 2, all: true },
+    });
+  });
+
+  it('refuses all: true from a non-owner who is not an admin', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', bob);
+    await activate(d, 't1', alice);
+    const n = (await d.provenance!.chain('template/t1')).length;
+    await expect(deactivateAs(d, bob, { all: true })).rejects.toMatchObject({
+      code: 'forbidden',
+      message: "only the template's owner or an admin releases every lease",
+    });
+    // Nothing dropped, bob's own lease included, and no record.
+    expect(await liveSubjects(d)).toEqual([alice.sub, bob.sub].sort());
+    expect(await d.provenance!.chain('template/t1')).toHaveLength(n);
+    // A non-boolean all is a bad request; all: false is bob's own release, as before.
+    await expect(deactivateAs(d, bob, { all: 'yes' })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    expect((await deactivateAs(d, bob, { all: false })).body).toMatchObject({ released: 1 });
+    expect(await liveSubjects(d)).toEqual([alice.sub]);
+    // An admin may, on anyone's template; its record names the admin.
+    expect((await deactivateAs(d, admin, { all: true })).body).toMatchObject({ released: 1 });
+    expect((await d.provenance!.chain('template/t1')).at(-1)).toMatchObject({
+      kind: 'deactivate',
+      subject: admin.sub,
+      body: { leases: 1, all: true },
+    });
+  });
+
+  it('a sandbox on it keeps running; its worker drains', async () => {
+    const d = await setup();
+    attachedNow = ['sbx_t1'];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1', alice);
+    await activate(d, 't1', bob);
+    const sb = (await HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't1' } }), d))
+      .body as Body;
+    expect((await deactivateAs(d, alice, { all: true })).body).toMatchObject({ released: 2 });
+    expect(await d.sandboxes!.get(sb.id, Math.floor(now / 1000))).toMatchObject({ id: sb.id });
+    // No lease, but a live sandbox: never stopped while it runs.
+    const w = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect([...w.run, ...w.stop].map((x: Body) => x.template)).not.toContain('t1');
+    await HANDLERS.deleteSandbox!(ctx({ principal: bob, params: { id: sb.id } }), d);
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).stop).toContainEqual({
+      template: 't1',
+      buildId: hash('1'),
+      worker: 'sbx_t1',
+    });
+  });
+});
+
+describe('a worker the host cannot start (self-serve templates §4.3)', () => {
+  const refuse = (d: TestDeps, code?: string, reason = 'worker not installed', host = 'host-1') =>
+    HANDLERS.hostWorkerReport!(
+      asHost(host, {}, { buildId: hash('1'), event: 'refused', reason, ...(code ? { code } : {}) }),
+      d,
+    );
+  const template = async (d: TestDeps) =>
+    (await HANDLERS.getTemplate!(ctx({ principal: alice, params: { id: 't1' } }), d)).body as Body;
+  const build = async (d: TestDeps) => (await template(d)).builds[0] as Body;
+  /** host's inventory holding t1, its agent reporting `agentInstall` when given. */
+  const holds = (d: TestDeps, host = 'host-1', agentInstall?: unknown) =>
+    HANDLERS.hostInventory!(
+      asHost(
+        host,
+        {},
+        {
+          holds: [{ manifestHash: hash('1'), template: 't1' }],
+          limits: {
+            activeLimit: 2,
+            idleLimitSeconds: 3600,
+            ...(agentInstall !== undefined ? { agentInstall } : {}),
+          },
+        },
+      ),
+      d,
+    );
+  /** t1 registered, held by host-1 (and host-2 when `two`), leased, in host-1's run. */
+  const leased = async (agentInstall?: unknown, two = false) => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await holds(d, 'host-1', agentInstall);
+    if (two) await holds(d, 'host-2', agentInstall);
+    expect(((await activate(d, 't1')).body as Body).host).toBe('host-1');
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    return d;
+  };
+
+  it('reads not_installed when the host reports no agentInstall', async () => {
+    const d = await leased();
+    expect(await build(d)).toMatchObject({ readiness: 'activating' });
+    expect((await refuse(d, 'not_installed')).body).toEqual({ recorded: 'refused' });
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+    expect(await template(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
+  it('reads not_installed with agentInstall true while the control plane has no worker tokens', async () => {
+    const d = await leased(true);
+    expect(d.hosts!.get('host-1')!.limits.agentInstall).toBe(true);
+    expect(d.config.workerTokens).toBeUndefined();
+    await refuse(d, 'not_installed');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
+  it('keeps activating for a first install: agentInstall true and worker tokens on', async () => {
+    const d = await leased(true);
+    d.config.workerTokens = true;
+    await refuse(d, 'not_installed');
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    // The same host with agentInstall false: no install coming, so not_installed.
+    await holds(d, 'host-1', false);
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
+  it('reads not_installed for worker_tokens_off whatever agentInstall says', async () => {
+    const d = await leased(true);
+    d.config.workerTokens = true;
+    await refuse(d, 'worker_tokens_off', 'the control plane issues no worker tokens');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+    await holds(d, 'host-1', false);
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+  });
+
+  it('reads start_failed for a failed start, and for no_record', async () => {
+    const d = await leased();
+    await refuse(d, 'start_failed', 'systemctl start sbx-worker@sbx_t1.service failed');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'start_failed',
+    });
+    expect((await refuse(d, 'no_record', 'no template record for sbx_t1')).body).toEqual({
+      recorded: 'refused',
+    });
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'start_failed',
+    });
+    // busy is no reason: the worker is expected to start once the host has room.
+    await refuse(d, 'busy', 'start limit reached');
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+  });
+
+  it("an older agent's refusal (no code) leaves readiness as today", async () => {
+    const d = await leased();
+    expect((await refuse(d)).body).toEqual({ recorded: 'refused' });
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    const t = await template(d);
+    expect(t.readiness).toBe('activating');
+    expect(t).not.toHaveProperty('readinessReason');
+  });
+
+  it('an attached report clears the reason', async () => {
+    const d = await leased();
+    await refuse(d, 'not_installed');
+    expect((await build(d)).readiness).toBe('unavailable');
+    // An operator installs the worker; the agent's next start attaches it.
+    expect(
+      (
+        await HANDLERS.hostWorkerReport!(
+          asHost('host-1', {}, { buildId: hash('1'), event: 'attached' }),
+          d,
+        )
+      ).body,
+    ).toEqual({ recorded: 'attached' });
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    attachedNow = ['sbx_t1'];
+    expect((await build(d)).readiness).toBe('active');
+  });
+
+  it('an inventory listing the build running clears the refusal; the mint issues a token', async () => {
+    const d = await leased();
+    // A sandbox on t1, created while its worker was attached; then the worker stops.
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    attachedNow = [];
+    const mint = () =>
+      HANDLERS.mintSandboxToken!(ctx({ principal: alice, params: { id }, body: {} }), d);
+    await refuse(d, 'not_installed');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'not_installed',
+    });
+    expect(await mint().catch((e: { code: string }) => e.code)).toBe('template_unavailable');
+    // An operator runs install-host.sh, which starts the unit itself: the agent never reports
+    // `attached`, its next inventory lists the build running.
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [hash('1')]);
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toBeUndefined();
+    // Unattached (a relay restart, a reconnect): activating, not unavailable, and a token.
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    const m = await mint();
+    expect(m.status).toBe(200);
+    expect((m.body as Body).token).toEqual(expect.any(String));
+  });
+
+  it("only the placing host's refusal counts", async () => {
+    const d = await leased(undefined, true);
+    expect(((await HANDLERS.hostWanted!(asHost('host-2'), d)).body as Body).run).toHaveLength(0);
+    expect((await refuse(d, 'not_installed', 'worker not installed', 'host-2')).body).toEqual({
+      recorded: 'refused',
+    });
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+    // The placing host's own refusal does count.
+    await refuse(d, 'start_failed', 'systemctl start failed', 'host-1');
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'start_failed',
+    });
+  });
+
+  it('an attached worker is active whatever its host last refused', async () => {
+    const d = await leased();
+    await refuse(d, 'not_installed');
+    expect((await build(d)).readiness).toBe('unavailable');
+    attachedNow = ['sbx_t1'];
+    const b = await build(d);
+    expect(b.readiness).toBe('active');
+    expect(b).not.toHaveProperty('readinessReason');
+  });
+
+  /** A report of a new event (installed, install_failed) for t1 by host-1. */
+  const report = (d: TestDeps, event: string, extra: Record<string, unknown> = {}) =>
+    HANDLERS.hostWorkerReport!(asHost('host-1', {}, { buildId: hash('1'), event, ...extra }), d);
+  const lastRecord = async (d: TestDeps) => (await d.provenance!.chain('template/t1')).at(-1)!;
+
+  it('records installed and clears a stored refusal', async () => {
+    const d = await leased();
+    await refuse(d, 'not_installed');
+    expect((await build(d)).readiness).toBe('unavailable');
+    const st = d.hosts!.get('host-1')!;
+    // What the host runs is left as it was: `attached` follows once the installed unit attaches.
+    st.running = [hash('1')];
+    expect((await report(d, 'installed')).body).toEqual({ recorded: 'installed' });
+    expect(st.refused![hash('1')]).toBeUndefined();
+    expect(st.running).toEqual([hash('1')]);
+    expect(await lastRecord(d)).toMatchObject({
+      kind: 'activate',
+      subject: 'host:host-1',
+      body: { buildId: hash('1'), event: 'installed' },
+    });
+    const b = await build(d);
+    expect(b.readiness).toBe('activating');
+    expect(b).not.toHaveProperty('readinessReason');
+  });
+
+  it('reads install_failed from the report, and refuses the mint with Retry-After to the next attempt', async () => {
+    const d = await leased();
+    // A sandbox on t1, created while its worker was attached; then the worker is gone.
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    attachedNow = [];
+    const t = Math.floor(now / 1000);
+    expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
+      recorded: 'install_failed',
+    });
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]).toEqual({
+      reason: 'curl: (22) 503',
+      code: 'install_failed',
+      at: t,
+    });
+    expect(await lastRecord(d)).toMatchObject({
+      kind: 'activate',
+      subject: 'host:host-1',
+      body: {
+        buildId: hash('1'),
+        event: 'install_failed',
+        reason: 'curl: (22) 503',
+        code: 'install_failed',
+      },
+    });
+    expect(await build(d)).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'install_failed',
+    });
+    now += 100_000;
+    const e = await HANDLERS.mintSandboxToken!(
+      ctx({ principal: alice, params: { id }, body: {} }),
+      d,
+    ).catch((x: unknown) => x as { code: string; message: string; retryAfterS?: number });
+    expect(e).toMatchObject({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start yet: installing its worker on host host-1 failed (curl: (22) 503); the host tries again in 200 s`,
+      retryAfterS: 200,
+    });
+  });
+
+  it('records a repeated install_failed once', async () => {
+    const d = await leased();
+    const len = async () => (await d.provenance!.chain('template/t1')).length;
+    await report(d, 'install_failed', { reason: 'curl: (22) 503' });
+    const after = await len();
+    const failedAt = Math.floor(now / 1000);
+    const at = () => d.hosts!.get('host-1')!.refused![hash('1')]!.at;
+    // A repeat within the agent's retry interval (it reports every 15 s) keeps the failed
+    // attempt's time, so the mint's Retry-After counts down to the next attempt.
+    for (const step of [15_000, 15_000]) {
+      now += step;
+      expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
+        recorded: null,
+      });
+      expect(at()).toBe(failedAt);
+    }
+    // One INSTALL_RETRY_S after the failure is the next attempt's: its time moves, still no record.
+    now += 270_000;
+    expect((await report(d, 'install_failed', { reason: 'curl: (22) 503' })).body).toEqual({
+      recorded: null,
+    });
+    expect(await len()).toBe(after);
+    expect(at()).toBe(Math.floor(now / 1000));
+    // Another reason is a new failure: recorded.
+    expect((await report(d, 'install_failed', { reason: 'install-host.sh: exit 1' })).body).toEqual(
+      { recorded: 'install_failed' },
+    );
+    expect(await len()).toBe(after + 1);
+  });
+
+  it('refuses install_failed with no reason', async () => {
+    const d = await leased();
+    const before = (await d.provenance!.chain('template/t1')).length;
+    for (const extra of [{}, { reason: '' }, { reason: 7 }])
+      expect(
+        await report(d, 'install_failed', extra).then(
+          () => 'none',
+          (e: { code: string }) => e.code,
+        ),
+        JSON.stringify(extra),
+      ).toBe('invalid_request');
+    expect(d.hosts!.get('host-1')!.refused?.[hash('1')]).toBeUndefined();
+    expect((await d.provenance!.chain('template/t1')).length).toBe(before);
+  });
+
+  it('lists the six events when refusing an unknown one', async () => {
+    const d = await leased();
+    const e = await report(d, 'started').catch(
+      (x: unknown) => x as { code: string; message: string },
+    );
+    expect(e).toMatchObject({
+      code: 'invalid_request',
+      message: 'event must be attached, refused, installed, install_failed, detached or removed',
+    });
+  });
+
+  it('place() notes install_failed with its host, detail and time', () => {
+    const doc: TemplateDoc = {
+      schema: 'moca-template/1',
+      id: 't1',
+      owner: 'github:1',
+      visibility: 'deployment',
+      description: '',
+      tags: { default: hash('1') },
+      builds: [
+        {
+          buildId: hash('1'),
+          status: 'registered',
+          profile: 'base',
+          worker: 'sbx_t1',
+          spec: { tools: [] },
+          createdAt: 0,
+          leases: [{ subject: 'github:1', until: 10_000, since: 1 }],
+        },
+      ],
+      createdAt: 0,
+    };
+    const view = (code: string): HostView => ({
+      id: 'h1',
+      holds: { [hash('1')]: 't1' },
+      activeLimit: 2,
+      refused: { [hash('1')]: { reason: 'x', code: code as 'install_failed', at: 100 } },
+    });
+    const p = place([doc], [view('install_failed')], 200);
+    expect(p.placed.get(hash('1'))).toBe('h1');
+    expect(p.failed.get(hash('1'))).toEqual({
+      reason: 'install_failed',
+      host: 'h1',
+      detail: 'x',
+      at: 100,
+    });
+    const b = doc.builds[0]!;
+    const r = readinessOf(b, 200, p, new Map());
+    expect(r).toBe('unavailable');
+    expect(readinessReasonOf(b, r, p)).toBe('install_failed');
+    // Attached, it is active, with no reason.
+    expect(readinessOf(b, 200, p, new Map([['sbx_t1', 3]]))).toBe('active');
+    // busy is no failure; nor is not_installed while the host installs itself.
+    expect(place([doc], [view('busy')], 200).failed.size).toBe(0);
+    expect(place([doc], [{ ...view('not_installed'), autoInstall: true }], 200).failed.size).toBe(
+      0,
+    );
+    expect(place([doc], [view('not_installed')], 200).failed.get(hash('1'))?.reason).toBe(
+      'not_installed',
+    );
   });
 });
 
@@ -680,6 +1286,196 @@ describe('activation on first use (§6.4)', () => {
     const r = await createSandbox(d, { template: 't1' });
     expect(r.status).toBe(201);
     expect((r.body as Body).buildId).toBe(hash('1'));
+  });
+
+  /** A refusal with its reason, message and Retry-After. */
+  const refusedWhy = async (f: () => Promise<unknown>) => {
+    try {
+      await f();
+    } catch (e) {
+      const x = e as {
+        code: string;
+        message: string;
+        extra?: Record<string, string>;
+        retryAfterS?: number;
+      };
+      return {
+        code: x.code,
+        message: x.message,
+        readiness: x.extra?.readiness,
+        reason: x.extra?.reason,
+        retryAfterS: x.retryAfterS,
+      };
+    }
+    return { code: 'none' };
+  };
+  const leasesOf = async (d: TestDeps, id: string, sub: string) =>
+    (await leases(d, id)).filter((l) => l.subject === sub);
+
+  it('refuses at once, with no lease, a build whose host cannot start its worker', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await seedCredential(d);
+    expect(await refusal(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_not_active',
+      readiness: 'activating',
+      retryAfterS: 30,
+    });
+    expect((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).toMatchObject({
+      run: [{ buildId: hash('1') }],
+    });
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        {
+          buildId: hash('1'),
+          event: 'refused',
+          reason: 'worker not installed',
+          code: 'not_installed',
+        },
+      ),
+      d,
+    );
+    const unavailable = {
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start: its worker is not installed on host host-1; an operator installs it`,
+      readiness: 'unavailable',
+      reason: 'not_installed',
+      retryAfterS: undefined,
+    };
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    const until = (await leasesOf(d, 't1', alice.sub))[0]!.until;
+    now += 30_000;
+    expect(await refusedWhy(() => createSandbox(d, { template: 't1' }))).toEqual(unavailable);
+    // Bob holds no lease of his: refused the same, and none is taken for him.
+    expect(await refusedWhy(() => createSandbox(d, { template: 't1' }, bob))).toEqual(unavailable);
+    expect(await leasesOf(d, 't1', bob.sub)).toHaveLength(0);
+    expect((await leasesOf(d, 't1', alice.sub))[0]!.until).toBe(until);
+    // A session's create goes through the same gate.
+    expect(
+      await refusedWhy(() =>
+        HANDLERS.createSession!(
+          ctx({ principal: alice, body: { sandbox: { template: 't1' } } }),
+          d,
+        ),
+      ),
+    ).toEqual(unavailable);
+    // Nothing stored, nothing recorded.
+    const nowSec = Math.floor(now / 1000);
+    expect(await d.sandboxes!.listByOwner(alice.sub, nowSec)).toHaveLength(0);
+    expect(await d.sandboxes!.listByOwner(bob.sub, nowSec)).toHaveLength(0);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+    // Its worker installed and attached: the create succeeds.
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'attached' }),
+      d,
+    );
+    attachedNow = ['sbx_t1'];
+    expect((await createSandbox(d, { template: 't1' })).status).toBe(201);
+  });
+
+  it("a session create refuses a worker that won't start, taking no lease", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await seedCredential(d, bob.sub);
+    // Alice's lease places t1 on host-1; its agent can't start the worker (not installed).
+    await activate(d, 't1');
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        {
+          buildId: hash('1'),
+          event: 'refused',
+          reason: 'worker not installed',
+          code: 'not_installed',
+        },
+      ),
+      d,
+    );
+    const before = await leases(d, 't1');
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    // Bob, holding no lease, creates a session on t1: refused at once, as a sandbox create is.
+    const session = (sandbox: Record<string, unknown>) =>
+      HANDLERS.createSession!(ctx({ principal: bob, body: { sandbox } }), d);
+    const unavailable = {
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start: its worker is not installed on host host-1; an operator installs it`,
+      readiness: 'unavailable',
+      reason: 'not_installed',
+      retryAfterS: undefined,
+    };
+    expect(await refusedWhy(() => session({ template: 't1' }))).toEqual(unavailable);
+    expect(await refusedWhy(() => session({ template: 't1', activate: false }))).toEqual(
+      unavailable,
+    );
+    // No lease taken for Bob, Alice's as it was, nothing recorded.
+    expect(await leasesOf(d, 't1', bob.sub)).toHaveLength(0);
+    expect(await leases(d, 't1')).toEqual(before);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+  });
+
+  it('still waits on a build that is only activating, and on install_failed answers Retry-After', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    expect(await refusal(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_not_active',
+      readiness: 'activating',
+      retryAfterS: 30,
+    });
+    await HANDLERS.hostWanted!(asHost('host-1'), d);
+    // An older agent's refusal (no code), or a busy one: still activating, still waiting.
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'refused', reason: 'not installed' }),
+      d,
+    );
+    expect(await refusal(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_not_active',
+      readiness: 'activating',
+      retryAfterS: 30,
+    });
+    // The install failed (the host's report): refused at once, with the time to the agent's next
+    // attempt.
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        { buildId: hash('1'), event: 'install_failed', reason: 'curl: (22) 503' },
+      ),
+      d,
+    );
+    now += 100_000;
+    const nowSec = Math.floor(now / 1000);
+    expect(await refusedWhy(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start yet: installing its worker on host host-1 failed (curl: (22) 503); the host tries again in 200 s`,
+      readiness: 'unavailable',
+      reason: 'install_failed',
+      retryAfterS: 200,
+    });
+    // Leased, every holder reporting a wrong memory file: refused at once too (it was
+    // template_not_active).
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'detached' }),
+      d,
+    );
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [], { memfileMismatch: [hash('1')] });
+    expect(await refusedWhy(() => createSandbox(d, { template: 't1' }))).toEqual({
+      code: 'template_unavailable',
+      message: "every host holding this build reports its memory file is not the guest's size",
+      readiness: 'unavailable',
+      reason: 'memfile_mismatch',
+      retryAfterS: undefined,
+    });
+    expect(await d.sandboxes!.listByOwner(alice.sub, nowSec)).toHaveLength(0);
   });
 
   it('gates a session on its template the same way, and records the build it resolved (combined spec §3.4)', async () => {
@@ -1198,6 +1994,310 @@ describe('activation on first use (§6.4)', () => {
   });
 });
 
+describe("the token mint on a worker that won't come back (§7.4)", () => {
+  const mint = (d: TestDeps, id: string, body: Record<string, unknown> = {}) =>
+    HANDLERS.mintSandboxToken!(ctx({ principal: alice, params: { id }, body }), d);
+  const refusal = async (f: () => Promise<unknown>) => {
+    try {
+      await f();
+    } catch (e) {
+      const x = e as {
+        code: string;
+        message: string;
+        extra?: Record<string, string>;
+        retryAfterS?: number;
+      };
+      return {
+        code: x.code,
+        message: x.message,
+        readiness: x.extra?.readiness,
+        reason: x.extra?.reason,
+        retryAfterS: x.retryAfterS,
+      };
+    }
+    return { code: 'none' };
+  };
+  const refuse = (d: TestDeps, code: string, reason = 'worker not installed') =>
+    HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'refused', reason, code }),
+      d,
+    );
+  const nowS = () => Math.floor(now / 1000);
+  const leasesOf = async (d: TestDeps) => (await d.templates!.get('t1'))!.builds[0]!.leases ?? [];
+  /**
+   * t1 leased and in host-1's run; a sandbox on it created while its worker was attached; then the
+   * worker stopped (no presence), a minute later.
+   */
+  const stopped = async (d0?: TestDeps) => {
+    const d = d0 ?? (await setup());
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await activate(d, 't1');
+    attachedNow = ['sbx_t1'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(c.status).toBe(201);
+    const id = (c.body as Body).id as string;
+    attachedNow = [];
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toHaveLength(1);
+    now += 60_000;
+    return { d, id };
+  };
+  const writeOf = (e: unknown) => {
+    const res = { status: 0, headers: {} as Record<string, string>, body: '' };
+    writeError(
+      {
+        headersSent: false,
+        writeHead: (st: number, h: Record<string, string>) => (
+          (res.status = st),
+          (res.headers = h)
+        ),
+        end: (b: string) => (res.body = b),
+      },
+      e,
+    );
+    return { ...res, json: JSON.parse(res.body) as Body };
+  };
+
+  it('refuses not_installed with 409 template_unavailable, no lease taken, nothing written', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'not_installed');
+    const rec = await d.sandboxes!.get(id, nowS());
+    const leases = await leasesOf(d);
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    expect(await refusal(() => mint(d, id))).toEqual({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start: its worker is not installed on host host-1; an operator installs it`,
+      readiness: 'unavailable',
+      reason: 'not_installed',
+      retryAfterS: undefined,
+    });
+    const e = await mint(d, id).catch((x) => x);
+    const w = writeOf(e);
+    expect(w.status).toBe(409);
+    expect(w.headers['Retry-After']).toBeUndefined();
+    expect(w.json).toMatchObject({
+      error: 'template_unavailable',
+      readiness: 'unavailable',
+      reason: 'not_installed',
+    });
+    // No lease taken or renewed, the record (its deadline, its mode) as it was, no record appended.
+    expect(await leasesOf(d)).toEqual(leases);
+    expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+  });
+
+  it('refuses start_failed and memfile_mismatch the same way', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'start_failed', 'systemctl start sbx-worker@sbx_t1.service failed');
+    expect(await refusal(() => mint(d, id))).toEqual({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start: its worker failed to start on host host-1 (systemctl start sbx-worker@sbx_t1.service failed); an operator must look at the host`,
+      readiness: 'unavailable',
+      reason: 'start_failed',
+      retryAfterS: undefined,
+    });
+    const mismatch = {
+      code: 'template_unavailable',
+      message: "every host holding this build reports its memory file is not the guest's size",
+      readiness: 'unavailable',
+      reason: 'memfile_mismatch',
+      retryAfterS: undefined,
+    };
+    // The host refuses its start for a wrong memory file...
+    await refuse(d, 'memfile_mismatch', 'memfile size is not guest_ram_mb');
+    expect(await refusal(() => mint(d, id))).toEqual(mismatch);
+    // ...or every holder's inventory lists it (the build is not placed at all).
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'detached' }),
+      d,
+    );
+    expect(await refusal(() => mint(d, id))).toEqual({ code: 'none' });
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [], { memfileMismatch: [hash('1')] });
+    expect(await refusal(() => mint(d, id))).toEqual(mismatch);
+  });
+
+  it('refuses install_failed with Retry-After to the next attempt', async () => {
+    const { d, id } = await stopped();
+    // The install_failed event arrives in step 4; its refusal is kept as any other.
+    d.hosts!.get('host-1')!.refused![hash('1')] = {
+      reason: 'x',
+      code: 'install_failed',
+      at: nowS() - 100,
+    };
+    expect(await refusal(() => mint(d, id))).toEqual({
+      code: 'template_unavailable',
+      message: `template 't1' build ${hash('1')} cannot start yet: installing its worker on host host-1 failed (x); the host tries again in 200 s`,
+      readiness: 'unavailable',
+      reason: 'install_failed',
+      retryAfterS: 200,
+    });
+    const w = writeOf(await mint(d, id).catch((x) => x));
+    expect(w.status).toBe(409);
+    expect(w.headers['Retry-After']).toBe('200');
+    // Past its retry time (the agent is late): at least 1 s.
+    d.hosts!.get('host-1')!.refused![hash('1')]!.at = nowS() - 400;
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(1);
+  });
+
+  it("counts install_failed's Retry-After down from the failed attempt across repeated reports", async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(300);
+    // The agent repeats the same refusal every 15 s until its next attempt: the time stays the
+    // failed attempt's, so Retry-After counts down.
+    now += 15_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(285);
+    now += 15_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    const w = writeOf(await mint(d, id).catch((x) => x));
+    expect(w.headers['Retry-After']).toBe('270');
+    // The next attempt fails too (INSTALL_RETRY_S after the first): a new failure, counted afresh.
+    now += 270_000;
+    await refuse(d, 'install_failed', 'curl: (22) 503');
+    expect((await refusal(() => mint(d, id))).retryAfterS).toBe(300);
+    // Other codes keep moving the time as now (the refusal's age stays current).
+    await refuse(d, 'start_failed', 'systemctl start failed');
+    now += 15_000;
+    await refuse(d, 'start_failed', 'systemctl start failed');
+    expect(d.hosts!.get('host-1')!.refused![hash('1')]!.at).toBe(nowS());
+  });
+
+  it('mints as today for a worker expected back: activating, not_held, inactive', async () => {
+    const { d, id } = await stopped();
+    // Activating, no refusal: a token.
+    expect((await mint(d, id)).status).toBe(200);
+    // An older agent's refusal (no code), and a busy one: still activating.
+    await HANDLERS.hostWorkerReport!(
+      asHost('host-1', {}, { buildId: hash('1'), event: 'refused', reason: 'not installed' }),
+      d,
+    );
+    expect((await mint(d, id)).status).toBe(200);
+    await refuse(d, 'busy', 'start limit reached');
+    expect((await mint(d, id)).status).toBe(200);
+    // not_held is never refused, whatever the host last said.
+    await refuse(d, 'not_installed');
+    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+    await inventory(d, 'host-1', {}, 2);
+    expect((await mint(d, id)).status).toBe(200);
+    // Inactive (no lease left): a token.
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    expect(await readiness(d, 't1')).toBe('inactive');
+    expect((await mint(d, id)).status).toBe(200);
+  });
+
+  it('mints as today when the worker is attached, without reading the catalog', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'not_installed');
+    attachedNow = ['sbx_t1'];
+    const cat = d.templates!;
+    const list = cat.list.bind(cat);
+    const get = cat.get.bind(cat);
+    let lists = 0;
+    let gets = 0;
+    cat.list = async () => {
+      lists += 1;
+      return list();
+    };
+    cat.get = async (tid: string) => {
+      gets += 1;
+      return get(tid);
+    };
+    const r = await mint(d, id);
+    expect(r.status).toBe(200);
+    expect((r.body as Body).token).toEqual(expect.any(String));
+    // An attached worker costs one presence read: neither the template nor readiness (which lists
+    // the catalog) is read.
+    expect(gets).toBe(0);
+    expect(lists).toBe(0);
+  });
+
+  it('mints as today when presence cannot be read', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'not_installed');
+    attachedNow = null;
+    expect((await mint(d, id)).status).toBe(200);
+    attachedNow = [];
+    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+  });
+
+  it('mints as today for a record with no buildId and for an imported build', async () => {
+    const d0 = await setup(8, [{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
+    const { d, id } = await stopped(d0);
+    await refuse(d, 'not_installed');
+    expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+    // A record from before tracing (no buildId) on the same worker: a token, as today.
+    const rec = (await d.sandboxes!.get(id, nowS()))!;
+    const { buildId: _b, ...untraced } = rec;
+    const old = { ...untraced, id: 'sbx_untraced', wsk: 'sbx_untraced' };
+    expect(
+      await d.sandboxes!.create(old, { perSubject: 10, total: 100, retentionS: 3600 }, nowS()),
+    ).toBe('ok');
+    expect((await mint(d, 'sbx_untraced')).status).toBe(200);
+    // An imported build's sandbox, its worker gone: the relay's to answer, as today.
+    attachedNow = ['sbx_py'];
+    const c = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 'py' } }), d);
+    expect(c.status).toBe(201);
+    expect((c.body as Body).buildId).toMatch(/^imported:/);
+    attachedNow = [];
+    expect((await mint(d, (c.body as Body).id as string)).status).toBe(200);
+  });
+
+  it('refuses an activity: false mint too', async () => {
+    const { d, id } = await stopped();
+    await refuse(d, 'not_installed');
+    const rec = await d.sandboxes!.get(id, nowS());
+    expect(await refusal(() => mint(d, id, { activity: false }))).toMatchObject({
+      code: 'template_unavailable',
+      reason: 'not_installed',
+    });
+    expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
+  });
+
+  it('refuses 410 template_retired for a build a rebuild superseded by its link', async () => {
+    const { d, id } = await stopped();
+    // The snapshot lost from every host, a --build-tag rebuild superseded the build: retired, and
+    // the rebuild registered under its own worker id.
+    await d.templates!.update!('t1', async (cur) => {
+      const b = cur!.builds[0]!;
+      return {
+        ...cur!,
+        builds: [
+          {
+            ...b,
+            status: 'retired' as const,
+            leases: [],
+            reason: { message: `superseded by build ${hash('2')}`, step: 'superseded' },
+          },
+          { ...b, buildId: hash('2'), worker: 'sbx_t1_b2', rebuildOf: b.handle ?? b.buildId },
+        ],
+      };
+    });
+    const rec = await d.sandboxes!.get(id, nowS());
+    for (const body of [{}, { activity: false }])
+      expect(await refusal(() => mint(d, id, body))).toEqual({
+        code: 'template_retired',
+        message:
+          `template 't1' build ${hash('1')} was superseded by build ${hash('2')} after its snapshot ` +
+          `was lost from every host, so this sandbox's worker (sbx_t1) won't come back: create a ` +
+          `new sandbox (its files stay on the old worker's host)`,
+        readiness: undefined,
+        reason: undefined,
+        retryAfterS: undefined,
+      });
+    expect(await d.sandboxes!.get(id, nowS())).toEqual(rec);
+    // While the old worker still runs (attached), it serves: the mint goes on as today.
+    attachedNow = ['sbx_t1'];
+    expect((await mint(d, id)).status).toBe(200);
+  });
+});
+
 describe('every link of a sandbox is a record digest (§7.1)', () => {
   it('sandbox -> its lease (the activate record) -> the build record; its end too', async () => {
     const d = await setup();
@@ -1289,42 +2389,6 @@ describe('every link of a sandbox is a record digest (§7.1)', () => {
 });
 
 describe('activation is one check-and-write at a time across templates', () => {
-  /**
-   * Holds every `activate` record's append until `release()`: each activation, once past its
-   * checks, waits inside its critical section, so without the lock a second activation reads the
-   * catalog before the first one's lease is written: a real race, not a sequence.
-   */
-  function gateActivateRecords(d: TestDeps) {
-    const prov = d.provenance!;
-    const orig = prov.append.bind(prov);
-    let open!: () => void;
-    const gate = new Promise<void>((r) => (open = r));
-    let entered = 0;
-    prov.append = (async (rec: Parameters<typeof orig>[0]) => {
-      if (rec.kind === 'activate') {
-        entered++;
-        await gate;
-      }
-      return orig(rec);
-    }) as typeof prov.append;
-    return {
-      release: () => open(),
-      entered: () => entered,
-    };
-  }
-  /**
-   * Starts every op at once, waits until all are held at the gate (or 250 ms: under the lock only
-   * one can get there), releases it, and answers each op's outcome: 'ok' or its error code.
-   */
-  async function race(g: ReturnType<typeof gateActivateRecords>, ops: (() => Promise<unknown>)[]) {
-    const all = Promise.allSettled(ops.map((f) => f()));
-    for (let i = 0; i < 50 && g.entered() < ops.length; i++)
-      await new Promise((r) => setTimeout(r, 5));
-    g.release();
-    return (await all).map((r) =>
-      r.status === 'fulfilled' ? 'ok' : String((r.reason as { code?: string }).code ?? r.reason),
-    );
-  }
   const liveLeasesOf = async (d: TestDeps) =>
     (await d.templates!.list())
       .flatMap((x) => x.builds)
@@ -2750,7 +3814,8 @@ describe('admin quotas (§5.2)', () => {
     expect(await refusal(() => putQuota(d, alice.sub, { ...q, templates: -1 }))).toBe(
       'invalid_request',
     );
-    expect(await refusal(() => putQuota(d, alice.sub, { templates: 1 }))).toBe('invalid_request');
+    // A partial body is a write (§5.1); an empty one is not.
+    expect(await refusal(() => putQuota(d, alice.sub, {}))).toBe('invalid_request');
     expect(await refusal(() => putQuota(d, 'default', null))).toBe('invalid_request');
     expect(await refusal(() => putQuota(d, alice.sub, [1, 1, 1]))).toBe('invalid_request');
   });
@@ -3640,6 +4705,50 @@ describe('cold-start pacing: the start limit', () => {
     expect(list2.hosts[0].start).toEqual({ concurrency: 2, seconds: 40, starting: 2, queued: 1 });
   });
 
+  it("a build whose worker won't start leaves its host's start line", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await three(d);
+    await inventoryStart(d, 'host-1', holds3, { startConcurrency: 2, startSeconds: 40 });
+    for (const id of ['t1', 't2', 't3']) {
+      await activate(d, id);
+      now += 1000;
+    }
+    await inventoryStart(d, 'host-1', holds3, { startConcurrency: 2, startSeconds: 40 });
+    expect(await build(d, 't3')).toMatchObject({ queued: true, queuePosition: 3 });
+    // The host can't start t1 (not installed, no install coming): t1 is unavailable, out of the
+    // line, and t2 and t3 move up into its slots.
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-1',
+        {},
+        {
+          buildId: hash('1'),
+          event: 'refused',
+          reason: 'worker not installed',
+          code: 'not_installed',
+        },
+      ),
+      d,
+    );
+    const b1 = await build(d, 't1');
+    expect(b1).toMatchObject({ readiness: 'unavailable', readinessReason: 'not_installed' });
+    expect(b1).not.toHaveProperty('queuePosition');
+    expect(await build(d, 't2')).toMatchObject({ queued: false, queuePosition: 1 });
+    expect(await build(d, 't3')).toMatchObject({ queued: false, queuePosition: 2 });
+    // t3 is in the first wave: one start's wait.
+    expect(await retryOf(() => createSandbox(d, { template: 't3' }))).toEqual({
+      code: 'template_not_active',
+      retryAfterS: 40,
+    });
+    const list = (await HANDLERS.listTemplates!(ctx({ principal: alice }), d)).body as Body;
+    expect(list.hosts[0].start).toEqual({ concurrency: 2, seconds: 40, starting: 2, queued: 0 });
+    // The wanted answer's `starting` is the agent's own start book (it counts only units it runs):
+    // unchanged, t1 is still listed.
+    const w = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect(w.starting).toEqual([hash('1'), hash('2'), hash('3')]);
+  });
+
   it("answers template_not_active with Retry-After from the build's position: ceil(position / concurrency) x startSeconds", async () => {
     const d = await setup();
     attachedNow = [];
@@ -4118,6 +5227,390 @@ describe('cold-start pacing: the idle grace', () => {
     expect(w.run).toEqual([]);
     await HANDLERS.deleteSandbox!(ctx({ principal: alice, params: { id: sb.id } }), d);
     expect((await wanted(d)).graced).toEqual([hash('1')]);
+  });
+});
+
+describe('the memory allowance (self-serve templates §5.2)', () => {
+  const Q = { templates: 100, buildsQueued: 10, active: 8 };
+  /** Sets subjects' memoryMib (an override each, the three counters as Q) and the default's. */
+  const allow = (
+    d: TestDeps,
+    subjects: Record<string, number | Partial<typeof Q & { memoryMib: number }>>,
+    def?: number,
+  ) =>
+    d.policy!.update(
+      (cur) => ({
+        ...cur,
+        quota: { ...cur.quota, ...(def !== undefined ? { memoryMib: def } : {}) },
+        quotaBySubject: {
+          ...cur.quotaBySubject,
+          ...Object.fromEntries(
+            Object.entries(subjects).map(([s, v]) => [
+              s,
+              typeof v === 'number' ? { ...Q, memoryMib: v } : { ...Q, ...v },
+            ]),
+          ),
+        },
+      }),
+      'github:admin',
+    );
+  const cost = async (d: TestDeps, id: string) => costMib((await d.templates!.get(id))!.builds[0]!);
+  const refusal = (f: () => Promise<unknown>) =>
+    f().then(
+      () => null,
+      (e: { code: string; message: string; extra?: Body }) => e,
+    );
+  /** alice's t1, t2 and t3 on host-1 (room for eight), nothing running. */
+  async function three(): Promise<TestDeps> {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await registered(d, 't3', hash('3'), 'sbx_t3');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' }, 8);
+    return d;
+  }
+  const quotaOf = async (d: TestDeps, principal = alice) =>
+    ((await HANDLERS.getQuota!(ctx({ principal }), d)).body as Body).memory;
+
+  it('charges the owner for a lease anyone takes on their template', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    expect(c).toBe(4096 + workerOverheadMib);
+    await allow(d, { [alice.sub]: 2 * c });
+    expect((await activate(d, 't1', bob)).status).toBe(200);
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    const e = await refusal(() => activate(d, 't3', alice));
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      message: `your memory allowance (${2 * c} MiB) is full: ${2 * c} MiB held by your active templates`,
+    });
+    expect(e!.extra).toEqual({
+      quota: 'memory',
+      owner: alice.sub,
+      limitMib: 2 * c,
+      usedMib: 2 * c,
+      costMib: c,
+      heldBy: [
+        { template: 't1', buildId: hash('1'), costMib: c },
+        { template: 't2', buildId: hash('2'), costMib: c },
+      ],
+    });
+    // No lease is kept on a refusal.
+    expect((await d.templates!.get('t3'))!.builds[0]!.leases ?? []).toEqual([]);
+  });
+
+  it("says it is the owner's allowance when the caller is not the owner", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c, [bob.sub]: 100_000 });
+    await activate(d, 't1', alice);
+    const e = await refusal(() => activate(d, 't2', bob));
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      message: `the owner's memory allowance is full (${alice.sub}: ${c} of ${c} MiB)`,
+      extra: { quota: 'memory', owner: alice.sub, limitMib: c, usedMib: c, costMib: c },
+    });
+  });
+
+  it("names in heldBy only the owner's templates the caller can see; usedMib is the whole", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 2 * c, [bob.sub]: 100_000 });
+    await activate(d, 't1', alice);
+    await activate(d, 't2', alice);
+    // t2 is private: bob may not learn it exists.
+    await HANDLERS.updateTemplate!(
+      ctx({ principal: alice, params: { id: 't2' }, body: { visibility: 'private' } }),
+      d,
+    );
+    const toBob = await refusal(() => activate(d, 't3', bob));
+    expect(toBob).toMatchObject({ code: 'quota_exceeded' });
+    expect(toBob!.extra).toMatchObject({ usedMib: 2 * c, limitMib: 2 * c });
+    expect(toBob!.extra!.heldBy).toEqual([{ template: 't1', buildId: hash('1'), costMib: c }]);
+    expect(JSON.stringify(toBob)).not.toContain('t2');
+    // The owner sees all of hers; so does an admin.
+    const toAlice = await refusal(() => activate(d, 't3', alice));
+    expect(toAlice!.extra!.heldBy.map((x: Body) => x.template)).toEqual(['t1', 't2']);
+    const toAdmin = await refusal(() => activate(d, 't3', admin));
+    expect(toAdmin!.extra!.heldBy.map((x: Body) => x.template)).toEqual(['t1', 't2']);
+  });
+
+  it('never refuses a lease on a build already charged', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 2 * c });
+    await activate(d, 't1', bob);
+    await activate(d, 't2', alice);
+    // The allowance is lowered below what she holds.
+    await allow(d, { [alice.sub]: c });
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await activate(d, 't1', bob)).status).toBe(200);
+    expect((await activate(d, 't1', alice)).status).toBe(200);
+    // A lease on one not charged yet is refused.
+    expect((await refusal(() => activate(d, 't3', alice)))?.extra).toMatchObject({
+      quota: 'memory',
+      usedMib: 2 * c,
+      limitMib: c,
+    });
+  });
+
+  it('charges one worker once, whichever of its builds hold it', async () => {
+    const d = await three();
+    // A second build of t1 from the same image: the same worker, sbx_t1.
+    await registered(d, 't1', hash('4'), 'sbx_t1', alice, { another: true, vcpus: 4 });
+    const holds = { [hash('1')]: 't1', [hash('4')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' };
+    await inventory(d, 'host-1', holds, 8);
+    const t1 = (await d.templates!.get('t1'))!;
+    expect(t1.builds.filter((b) => b.status === 'registered').map((b) => b.worker)).toEqual([
+      'sbx_t1',
+      'sbx_t1',
+    ]);
+    const c = costMib(t1.builds[0]!);
+    await allow(d, { [alice.sub]: c });
+    // Only build 1 is leased, its worker not started yet: a lease on build 2 is the same worker,
+    // already charged, so it is never refused.
+    expect((await activate(d, 't1', alice, { build: hash('1') })).status).toBe(200);
+    expect((await activate(d, 't1', bob, { build: hash('4') })).status).toBe(200);
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    await allow(d, { [alice.sub]: 2 * c });
+    // Build 2's lease ends; build 1's stays and the worker runs: both builds are chargeable, one
+    // worker is charged once, at the leased build.
+    await HANDLERS.deactivateTemplate!(ctx({ principal: bob, params: { id: 't1' }, body: {} }), d);
+    const leases = (id: string) =>
+      d.templates!.get('t1').then((t) => t!.builds.find((b) => b.buildId === id)!.leases ?? []);
+    expect(await leases(hash('4'))).toEqual([]);
+    expect(await leases(hash('1'))).toHaveLength(1);
+    await inventory(d, 'host-1', holds, 8, [], { runningWorkers: ['sbx_t1'] });
+    expect(await quotaOf(d)).toEqual({
+      limitMib: 2 * c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    // An activation that fits is admitted.
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).usedMib).toBe(2 * c);
+  });
+
+  it("charges the owner for a non-owner's first use", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c, [bob.sub]: 100_000 });
+    // bob's sandbox create on alice's t1 takes a lease (first use): bob's, charged to alice.
+    const first = await refusal(() =>
+      HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't1' } }), d),
+    );
+    expect(first).toMatchObject({ code: 'template_not_active' });
+    const t1 = (await d.templates!.get('t1'))!.builds[0]!;
+    expect((t1.leases ?? []).map((l) => l.subject)).toEqual([bob.sub]);
+    expect(await quotaOf(d)).toEqual({
+      limitMib: c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    expect(await quotaOf(d, bob)).toMatchObject({ usedMib: 0, charged: [] });
+    // alice's allowance is full: bob's first use of her t2 is refused on it.
+    const e = await refusal(() =>
+      HANDLERS.createSandbox!(ctx({ principal: bob, body: { template: 't2' } }), d),
+    );
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'memory', owner: alice.sub, usedMib: c, limitMib: c },
+    });
+    expect((await d.templates!.get('t2'))!.builds[0]!.leases ?? []).toEqual([]);
+  });
+
+  it('releases the charge when its lease expires', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await activate(d, 't1', alice, { leaseSeconds: 60 });
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    expect((await refusal(() => activate(d, 't2', alice)))?.code).toBe('quota_exceeded');
+    // No deactivate: the lease runs out, and nothing else holds the worker.
+    now += 61_000;
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' }, 8);
+    expect(await quotaOf(d)).toMatchObject({ usedMib: 0, charged: [] });
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).charged).toEqual([
+      { template: 't2', buildId: hash('2'), costMib: c },
+    ]);
+  });
+
+  it('recomputes the same charge after a control-plane restart', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 3 * c });
+    await activate(d, 't1', alice);
+    // t2's worker runs with no lease: charged through its host's report alone.
+    const holds = { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3' };
+    await inventory(d, 'host-1', holds, 8, [hash('2')]);
+    const before = await quotaOf(d);
+    expect(before.usedMib).toBe(2 * c);
+    // A restart: the host registry is memory only, so it starts empty; the leases are stored.
+    d.hosts = new HostRegistry();
+    expect((await quotaOf(d)).usedMib).toBe(c);
+    // The host's next inventory re-sends what it runs: the same charge.
+    await inventory(d, 'host-1', holds, 8, [hash('2')]);
+    expect(await quotaOf(d)).toEqual(before);
+  });
+
+  it('counts a draining worker with no lease', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await activate(d, 't1', alice);
+    attachedNow = ['sbx_t1'];
+    const s = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+    expect(s.status).toBe(201);
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    expect((await d.templates!.get('t1'))!.builds[0]!.leases ?? []).toEqual([]);
+    expect((await refusal(() => activate(d, 't2', alice)))?.extra).toMatchObject({
+      quota: 'memory',
+      usedMib: c,
+      heldBy: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    expect(await quotaOf(d)).toEqual({
+      limitMib: c,
+      usedMib: c,
+      source: 'subject',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+  });
+
+  it('counts a worker its host reports running, with no lease and no sandbox', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 8, [hash('1')]);
+    expect((await refusal(() => activate(d, 't2', alice)))?.extra).toMatchObject({
+      quota: 'memory',
+      heldBy: [{ template: 't1' }],
+    });
+    // The host goes stale: what it last said runs no longer counts.
+    now += (HOST_STALE_S + 1) * 1000;
+    await inventory(d, 'host-1', { [hash('2')]: 't2' }, 8);
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+  });
+
+  it("uses the caller's active when the owner has no allowance, even if the caller has one", async () => {
+    const d = await three();
+    await registered(d, 'b1', hash('b'), 'sbx_b1', bob);
+    await inventory(
+      d,
+      'host-1',
+      { [hash('1')]: 't1', [hash('2')]: 't2', [hash('3')]: 't3', [hash('b')]: 'b1' },
+      8,
+    );
+    // Auto-install off; alice has no allowance, bob has one and active 1.
+    await allow(d, { [bob.sub]: { memoryMib: 100_000, active: 1 } });
+    // bob's own b1 is on his allowance, so it takes none of his active.
+    expect((await activate(d, 'b1', bob)).status).toBe(200);
+    expect((await activate(d, 't1', bob)).status).toBe(200);
+    const e = await refusal(() => activate(d, 't2', bob));
+    expect(e).toMatchObject({ code: 'quota_exceeded', extra: { quota: 'active' } });
+    expect(((await HANDLERS.getQuota!(ctx({ principal: bob }), d)).body as Body).active).toEqual({
+      limit: 1,
+      used: 1,
+    });
+  });
+
+  it('checks no quota for a declared template', async () => {
+    // Auto-install off and no memoryMib anywhere: alice's own leases fall under her active (1).
+    const d = await setup(1, [{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
+    attachedNow = ['sbx_py'];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    // A host-managed build an admin adds to the declared template (owner null).
+    await registered(d, 'py', hash('9'), 'sbx_py2', admin, { another: true });
+    expect((await d.templates!.get('py'))!.owner).toBeNull();
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2', [hash('9')]: 'py' }, 8);
+    expect(await quotaOf(d)).toBeNull();
+    await activate(d, 't1', alice); // her one active slot taken
+    // The active rule is live: another of her own is refused.
+    expect(await refusal(() => activate(d, 't2', alice))).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'active' },
+    });
+    // The declared template's build takes no active slot, and no memory charge.
+    expect((await activate(d, 'py', alice, { build: hash('9') })).status).toBe(200);
+    expect(((await HANDLERS.getQuota!(ctx({ principal: alice }), d)).body as Body).active).toEqual({
+      limit: 1,
+      used: 1,
+    });
+    // With auto-install on she reads as 0, and still: an imported build's sandbox create takes no
+    // lease and passes no gate at all.
+    d.config.workerTokens = true;
+    const s = await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 'py' } }), d);
+    expect(s.status).toBe(201);
+    expect((await quotaOf(d)).charged).toEqual([
+      { template: 't1', buildId: hash('1'), costMib: await cost(d, 't1') },
+    ]);
+  });
+
+  it("with auto-install on and an old policy, refuses an owner's own activation at limit 0", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    // Leased under the old rule (auto-install off), then auto-install is turned on.
+    await activate(d, 't1', alice);
+    d.config.workerTokens = true;
+    expect((await d.policy!.current()).policy.quota.memoryMib).toBeUndefined();
+    // Its worker is still wanted, and a renewal of the charged build passes.
+    expect(((await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body).run).toEqual([
+      { template: 't1', buildId: hash('1'), worker: 'sbx_t1' },
+    ]);
+    expect((await activate(d, 't1', alice)).status).toBe(200);
+    const e = await refusal(() => activate(d, 't2', alice));
+    expect(e).toMatchObject({ code: 'quota_exceeded' });
+    expect(e!.extra).toEqual({
+      quota: 'memory',
+      owner: alice.sub,
+      limitMib: 0,
+      usedMib: c,
+      costMib: c,
+      heldBy: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    expect(await quotaOf(d)).toMatchObject({ limitMib: 0, source: 'unset' });
+  });
+
+  it('two concurrent activations cannot both pass the allowance', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 2 * c });
+    await activate(d, 't1', alice); // room for exactly one more
+    const g = gateActivateRecords(d);
+    const out = await race(g, [() => activate(d, 't2', alice), () => activate(d, 't3', bob)]);
+    expect(out.filter((x) => x === 'ok')).toHaveLength(1);
+    expect(out.filter((x) => x === 'quota_exceeded')).toHaveLength(1);
+    expect((await quotaOf(d)).usedMib).toBe(2 * c);
+  });
+
+  it('GET /v1/quota shows memory, or null when no rule applies', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    expect(await quotaOf(d)).toBeNull();
+    await activate(d, 't1', bob);
+    await allow(d, {}, 3 * c);
+    expect(await quotaOf(d)).toEqual({
+      limitMib: 3 * c,
+      usedMib: c,
+      source: 'default',
+      charged: [{ template: 't1', buildId: hash('1'), costMib: c }],
+    });
+    // bob holds the lease, but the charge is alice's: none of it is his.
+    expect(await quotaOf(d, bob)).toEqual({
+      limitMib: 3 * c,
+      usedMib: 0,
+      source: 'default',
+      charged: [],
+    });
+    await allow(d, { [alice.sub]: c });
+    expect(await quotaOf(d)).toMatchObject({ limitMib: c, source: 'subject' });
   });
 });
 

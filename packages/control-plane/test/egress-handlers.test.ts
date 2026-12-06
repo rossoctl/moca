@@ -7,6 +7,7 @@ import type { ResolvedHeaders } from '../src/egress-resolver.js';
 import { HANDLERS, type CpDeps } from '../src/handlers.js';
 import { buildHandler } from '../src/server.js';
 import type { SandboxRecord } from '../src/sandbox-store.js';
+import type { TemplateDoc } from '../src/template-catalog.js';
 import { ctx, codeOf, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 // The resolver seam: a test may swap what resolverFor returns; null keeps phase 1's static one.
@@ -383,6 +384,107 @@ describe('lookupEgressCredential', () => {
     ];
     for (const b of bads) expect(await codeOf(() => call(d, KVM, b))).toBe('invalid_request');
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+// #1146: a store-built sandbox's worker is in no host's `workers`; the build's claim names its host.
+describe('lookupEgressCredential for a store-built sandbox (#1146)', () => {
+  const BUILD = 'sha256:' + '1'.repeat(64);
+  const WORKER = 'sbx_store1_' + '2'.repeat(12);
+  const TPL: EgressHost = { id: 'tpl', workers: [], token: 'c'.repeat(64) }; // notsecret
+  const sbxS = 'sbx-' + 'd'.repeat(26);
+  const doc = (egress: boolean, claimHost = 'tpl'): TemplateDoc => ({
+    schema: 'moca-template/1',
+    id: 'store1',
+    owner: ALICE,
+    visibility: 'private',
+    description: '',
+    tags: { default: BUILD },
+    builds: [
+      {
+        buildId: BUILD,
+        status: 'registered',
+        profile: 'base',
+        worker: WORKER,
+        spec: { tools: [] },
+        createdAt: 0,
+        request: { image: 'quay.io/x/y@sha256:' + '3'.repeat(64), spec: { egress, tools: [] } },
+        claim: { host: claimHost, at: 0 },
+      },
+    ],
+    createdAt: 0,
+  });
+  async function storeDeps(
+    egress: boolean,
+    claimHost?: string,
+    o: { templateHosts?: string[]; buildId?: string; recBuildId?: string | null } = {},
+  ): Promise<TestDeps> {
+    const d = await egressDeps();
+    const docs = [doc(egress, claimHost)];
+    if (o.buildId) {
+      docs[0]!.tags = { default: o.buildId };
+      docs[0]!.builds[0]!.buildId = o.buildId;
+    }
+    d.templates = {
+      list: async () => docs,
+      get: async (id) => docs.find((x) => x.id === id) ?? null,
+    };
+    // The calling host must still be a template host (§3.5: dropping it from the list revokes).
+    d.config.templateHosts = (o.templateHosts ?? ['tpl']).map((id) => ({
+      id,
+      token: 'e'.repeat(64), // notsecret
+    }));
+    const recBuildId = o.recBuildId === undefined ? BUILD : o.recBuildId;
+    await d.sandboxes!.create(
+      rec(sbxS, WORKER, { template: 'store1', ...(recBuildId ? { buildId: recBuildId } : {}) }),
+      { perSubject: 99, total: 99, retentionS: 1000 },
+      NOW_S,
+    );
+    return d;
+  }
+  const lookup = (d: CpDeps, host: EgressHost) =>
+    call(d, host, { sandbox: sbxS, host: 'github.com' });
+
+  it('admits a store-built egress: true sandbox for the host that built it', async () => {
+    const r = await lookup(await storeDeps(true), TPL);
+    expect(r.status).toBe(200);
+    expect((r.body as Body).credentials.map((c) => c.name)).toEqual(['gh']);
+  });
+
+  it('refuses it for another host', async () => {
+    const d = await storeDeps(true);
+    expect(await codeOf(() => lookup(d, KVM))).toBe('sandbox_not_found');
+    // A claim naming another host refuses the calling one too.
+    const other = await storeDeps(true, 'kvm');
+    expect(await codeOf(() => lookup(other, TPL))).toBe('sandbox_not_found');
+  });
+
+  it('refuses an egress: false build', async () => {
+    const d = await storeDeps(false);
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+  });
+
+  it('refuses a host that claimed the build but is no longer a template host', async () => {
+    for (const templateHosts of [[], ['kvm']]) {
+      const d = await storeDeps(true, 'tpl', { templateHosts });
+      expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+    }
+  });
+
+  it('refuses a build that is not host-managed, though claimed by this host', async () => {
+    const d = await storeDeps(true, 'tpl', { buildId: 'imported:' + '4'.repeat(12) });
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+  });
+
+  it('refuses a sandbox record with no buildId', async () => {
+    const d = await storeDeps(true, 'tpl', { recBuildId: null });
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+  });
+
+  it('still admits a curated worker listed in workers', async () => {
+    const d = await storeDeps(true);
+    const r = await call(d, KVM, { sandbox: sbxA, host: 'github.com' });
+    expect(r.status).toBe(200);
   });
 });
 

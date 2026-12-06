@@ -63,7 +63,12 @@ is the procedure. A host agent builds and probes it, and the control plane regis
 
 **You still install each build's worker once.** The host agent builds templates, and starts and
 stops installed workers, but installs none: until a worker is installed, an activation on that host
-is reported `refused` (`worker not installed`) and never becomes active. For a
+is reported `refused` (`worker not installed`), and the build reads `unavailable` with
+`readinessReason: not_installed`; a worker whose start fails reads `start_failed`. A sandbox create
+or token mint on such a build is refused at once (`409 template_unavailable`), and
+`mocactl sbx templates activate --wait` stops. `install-host.sh` starts the worker it installs;
+once it attaches, the build reads `active`, and the host's next inventory, listing it running,
+clears the refusal. For a
 registered build: add its worker id (`sbx_<id with - as _>_<first 12 hex of the image digest>`) to
 `SBX_WORKERS`, re-run `setup.sh` for its relay token, and run `install-host.sh` with that bundle
 and `--snapshot <snapshot>` on the host that built it
@@ -95,6 +100,14 @@ that **widens** the policy is refused `403 forbidden` unless the admin is named 
 - **Quotas.** The default is 100 `templates`, 10 `buildsQueued`, 8 `active` and 200 `owned` per
   user. Set one user's with `mocactl sbx templates quota TARGET …`
   ([the Template API's quotas](../../sandbox/reference/templates-api.md#quotas)).
+- **Enabling a user.** A user makes templates of their own only with a memory allowance
+  (`memoryMib`), which bounds what their templates' active builds hold, whoever uses them. Give
+  one user an allowance with `mocactl sbx templates quota SUBJECT --memory-mib N`, or everyone a
+  default with `mocactl sbx templates quota default --memory-mib N`; 0 turns their creation off
+  (`403 templates_not_enabled`). Once auto-install is on, a user with no allowance set, their own
+  or the default, has none: set a default before you turn it on if users already make templates.
+  With it off and none set, nothing changes. Declared templates cost no allowance
+  ([Enabling a user](../../reference/users-and-roles.md#enabling-a-user-to-make-templates)).
 - **Trusted gate records.** A template built on `general-self` or `benchmark-self` with its owner's
   own gate record is self-attested: private, and `deployment` visibility is refused
   `409 self_attested`. To let it be shared, add the record's sha256 (`sha256:<64 hex>` of its exact

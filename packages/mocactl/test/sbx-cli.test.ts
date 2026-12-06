@@ -210,7 +210,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
 
     it('two forms that share one description stay together (templates quota)', async () => {
       const out = await help('templates', 'quota');
-      expect(out).toContain('mocactl sbx templates quota TARGET --templates N');
+      expect(out).toContain('mocactl sbx templates quota TARGET [--templates N]');
       expect(out).toContain('mocactl sbx templates quota TARGET --clear');
       expect(out).toContain("set a subject's template quotas");
       expect(out).not.toContain('mocactl sbx quota [--json]');
@@ -282,6 +282,45 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       await main(['sbx', 'run', '--sandbox', SBX], env, io, { stdinIsTTY: false, readStdin }),
     ).toBe(2);
     expect(read).toBe(1);
+  });
+
+  it('run: reports a mint refused template_unavailable once, without retrying', async () => {
+    const { home, env, io } = setup();
+    const M =
+      "template 't1' build sha256:1 cannot start: its worker is not installed on host host-1; an operator installs it";
+    const cp = fakeCp({
+      [`POST /v1/sandboxes/${SBX}/token`]: () => ({
+        status: 409,
+        body: {
+          error: 'template_unavailable',
+          message: M,
+          readiness: 'unavailable',
+          reason: 'not_installed',
+        },
+      }),
+    });
+    let sent = 0;
+    const { leaseControl, leaseKeepalive } = fakeLease();
+    const execFactory: ExecFactory = (o) => ({
+      exec: async () => {
+        await o.token({ force: false, minValidS: 60, activity: true });
+        sent++;
+        throw new Error('the command never runs: the mint is refused');
+      },
+      close: () => {},
+      leaseControl,
+      leaseKeepalive,
+    });
+    expect(
+      await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+        execFactory,
+      }),
+    ).toBe(1);
+    expect(io.errs.join('\n')).toContain(M);
+    expect(cp.calls.filter((x) => x.path === `/v1/sandboxes/${SBX}/token`)).toHaveLength(1);
+    expect(sent).toBe(0);
   });
 
   it('needs a control plane URL, and says how to give one', async () => {
@@ -1328,6 +1367,22 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       await sbxMain(['hosts', '--include-deleted'], env, io, { home, fetchImpl: cp.fetchImpl }),
     ).toBe(2);
     expect(io.errs.join('\n')).toContain('--include-deleted only applies to ls');
+    expect(cp.calls).toEqual([]);
+  });
+
+  it('--all only applies to sbx ls and templates deactivate', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({});
+    const opts = { home, fetchImpl: cp.fetchImpl };
+    for (const argv of [
+      ['hosts', '--all'],
+      ['quota', '--all'],
+      ['templates', 'activate', 'my-python', '--all'],
+      ['templates', 'ls', '--all'],
+    ]) {
+      expect(await sbxMain(argv, env, io, opts), argv.join(' ')).toBe(2);
+    }
+    expect(io.errs.join('\n')).toContain('--all only applies to ls and templates deactivate');
     expect(cp.calls).toEqual([]);
   });
 
@@ -2419,6 +2474,46 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
     expect(cp.calls.at(-1)!.path).toBe(`/v1/quota/default${ifRead({ ...OLD, owned: 7 })}`);
   });
 
+  it('templates quota: --memory-mib alone sends only memoryMib', async () => {
+    const { home, env, io } = setup();
+    const OLD5 = { ...OLD, memoryMib: 1024 };
+    const cp = fakeCp({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({ quotaBySubject: { 'github:9': OLD5 } }),
+      }),
+      // As the control plane stores it: the counters left out keep the target's.
+      'PUT /v1/quota/github%3A9': (req) =>
+        answer('github:9', { ...OLD, ...(req.body as object) }, OLD5),
+    });
+    const opts = { home, fetchImpl: cp.fetchImpl };
+    expect(
+      await sbxMain(['templates', 'quota', 'github:9', '--memory-mib', '4096'], env, io, opts),
+    ).toBe(0);
+    expect(cp.calls.at(-1)!.path).toBe(`/v1/quota/github%3A9${ifRead(OLD5)}`);
+    expect(cp.calls.at(-1)!.body).toEqual({ memoryMib: 4096 });
+    expect(io.outs.join('')).toContain(
+      'github:9: templates 3, builds queued 1, active 1, memoryMib 1024 -> templates 3, builds queued 1, active 1, memoryMib 4096 ',
+    );
+    // Any one counter is enough, and only it is sent.
+    expect(await sbxMain(['templates', 'quota', 'github:9', '--active', '2'], env, io, opts)).toBe(
+      0,
+    );
+    expect(cp.calls.at(-1)!.body).toEqual({ active: 2 });
+  });
+
+  it('refuses a quota write with no flag', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({});
+    expect(
+      await sbxMain(['templates', 'quota', 'github:9'], env, io, { home, fetchImpl: cp.fetchImpl }),
+    ).toBe(2);
+    expect(io.errs.join('\n')).toContain(
+      'templates quota needs at least one of --templates, --builds-queued, --active, --owned, --memory-mib, or --clear',
+    );
+    expect(cp.calls).toEqual([]);
+  });
+
   it("refuses a login another deployment's control plane issued, before any read or write", async () => {
     const { home, env, io, paths } = setup();
     const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
@@ -2438,10 +2533,19 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
     const { home, env, io } = setup();
     const cp = fakeCp({});
     const opts = { home, fetchImpl: cp.fetchImpl };
-    expect(await sbxMain(['templates', 'quota', 'github:9', '--active', '1'], env, io, opts)).toBe(
-      2,
-    );
-    expect(io.errs.join('\n')).toMatch(/needs --templates, --builds-queued and --active/);
+    expect(
+      await sbxMain(['templates', 'quota', 'github:9', '--memory-mib', '1.5'], env, io, opts),
+    ).toBe(2);
+    expect(io.errs.join('\n')).toMatch(/--memory-mib must be a whole number/);
+    expect(await sbxMain(['ls', '--memory-mib', '1'], env, io, opts)).toBe(2);
+    expect(
+      await sbxMain(
+        ['templates', 'quota', 'github:9', '--clear', '--memory-mib', '1'],
+        env,
+        io,
+        opts,
+      ),
+    ).toBe(2);
     expect(
       await sbxMain(['templates', 'quota', 'github:9', '--clear', '--active', '1'], env, io, opts),
     ).toBe(2);

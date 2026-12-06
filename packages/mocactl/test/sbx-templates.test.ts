@@ -289,7 +289,36 @@ describe('templates show', () => {
     });
     expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
     expect(w.out()).toContain('readiness   unavailable (memory)\n');
+    expect(w.out()).not.toContain('why ');
     expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (memory)  default\n`);
+  });
+
+  it('names not_installed, start_failed and install_failed, saying why in a sentence on the template', async () => {
+    const why = {
+      not_installed:
+        'unavailable: its worker is not installed on its host (an operator installs it)',
+      start_failed:
+        'unavailable: its worker failed to start on its host (an operator must look at the host)',
+      install_failed:
+        'unavailable: installing its worker failed; the host tries again every 5 minutes',
+    };
+    for (const [reason, sentence] of Object.entries(why)) {
+      const w = world({
+        'GET /v1/templates/my-python': () => ({
+          status: 200,
+          body: template({
+            readiness: 'unavailable',
+            readinessReason: reason,
+            builds: [build({ readiness: 'unavailable', readinessReason: reason })],
+          }),
+        }),
+      });
+      expect(await w.run(['templates', 'show', 'my-python']), reason).toBe(0);
+      expect(w.out()).toContain(`readiness   unavailable (${reason})\nwhy         ${sentence}\n`);
+      // A build's row keeps the code only.
+      expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (${reason})  default\n`);
+      expect(w.out().match(/its worker|installing its worker/g), reason).toHaveLength(1);
+    }
   });
 
   it('says where a build waits in its host start line, or that it is in its idle grace', async () => {
@@ -523,6 +552,23 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(w.cp.calls).toHaveLength(calls);
   });
 
+  it('templates deactivate --all sends all: true', async () => {
+    const w = world({
+      'POST /v1/templates/my-python/deactivate': () => ({
+        status: 200,
+        body: { templateId: 'my-python', released: 3 },
+      }),
+    });
+    expect(await w.run(['templates', 'deactivate', 'my-python', '--all'])).toBe(0);
+    expect(w.cp.calls.at(-1)!.body).toEqual({ all: true });
+    expect(w.out()).toBe("my-python: released 3 leases (everyone's)\n");
+    expect(await w.run(['templates', 'deactivate', 'my-python', '--all', '--stop-now'])).toBe(0);
+    expect(w.cp.calls.at(-1)!.body).toEqual({ all: true, stopNow: true });
+    expect(w.out()).toBe(
+      "my-python: released 3 leases (everyone's), stopped now (no idle grace)\n",
+    );
+  });
+
   it('fails a refused activation at once, naming the refusal', async () => {
     const w = world({
       'POST /v1/templates/my-python/activate': () => ({
@@ -631,6 +677,53 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
       'my-python: waiting: unavailable: no host holding it has the memory for its worker now',
     );
     expect(errs).not.toContain('no active slot');
+  });
+
+  it('--wait: stops with exit 1 on not_installed, start_failed and memfile_mismatch, saying why', async () => {
+    const said = {
+      memfile_mismatch:
+        "cannot become active: unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
+      not_installed:
+        'cannot become active: unavailable: its worker is not installed on its host (an operator installs it)',
+      start_failed:
+        'cannot become active: unavailable: its worker failed to start on its host (an operator must look at the host)',
+    };
+    for (const [reason, text] of Object.entries(said)) {
+      const path = `/v1/templates/my-python/builds/${encodeURIComponent(BUILD_ID)}`;
+      const w = waiting({
+        'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),
+        [`GET ${path}`]: () => ({
+          status: 200,
+          body: build({ readiness: 'unavailable', readinessReason: reason }),
+        }),
+      });
+      expect(await cmdActivate(w.c, 'my-python', { wait: true }), reason).toBe(SBX_EXIT.failed);
+      expect(w.io.errs.join(''), reason).toContain(`sbx: my-python ${BUILD_ID} ${text}`);
+      expect(
+        w.cp.calls.filter((x) => x.path === path),
+        reason,
+      ).toHaveLength(1);
+      expect(w.slept, reason).toEqual([]);
+    }
+  });
+
+  it('--wait: keeps waiting on install_failed, saying so', async () => {
+    let reads = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),
+      [`GET /v1/templates/my-python/builds/${encodeURIComponent(BUILD_ID)}`]: () => ({
+        status: 200,
+        body:
+          ++reads < 2
+            ? build({ readiness: 'unavailable', readinessReason: 'install_failed' })
+            : build({ readiness: 'active' }),
+      }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    expect(w.io.errs.join('')).toContain(
+      'my-python: waiting: unavailable: installing its worker failed; the host tries again every 5 minutes',
+    );
+    expect(w.io.outs.join('')).toContain(`my-python ${BUILD_ID} active, leased until`);
   });
 
   it('sizes --wait from the start line: (ceil(position / concurrency) + 1) start times plus a quarter, 1800 s to 4 h', () => {
@@ -1110,6 +1203,38 @@ describe('errors keep the rule and the quota', () => {
     expect(refusalText(q)).toBe(
       'over your buildsQueued quota: at most 10 builds queued per subject',
     );
+    const m = await errorFromResponse(
+      'control-plane',
+      res(429, {
+        error: 'quota_exceeded',
+        message: 'your memory allowance (512 MiB) is full: 768 MiB held by your active templates',
+        quota: 'memory',
+        heldBy: [
+          { template: 'u2-py', buildId: 'sha256:aa', costMib: 384 },
+          { template: 'u2-two', buildId: 'sha256:bb', costMib: 384 },
+          { template: 7, costMib: 1 },
+        ],
+      }),
+    );
+    expect(m.heldBy).toEqual([
+      { template: 'u2-py', costMib: 384 },
+      { template: 'u2-two', costMib: 384 },
+    ]);
+    expect(refusalText(m)).toBe(
+      'your memory allowance (512 MiB) is full: 768 MiB held by your active templates ' +
+        '(u2-py 384 MiB, u2-two 384 MiB)',
+    );
+    // An admin acting for another owner: the owner's sentence, with no "over your" prefix.
+    const o = await errorFromResponse(
+      'control-plane',
+      res(429, {
+        error: 'quota_exceeded',
+        message: "the owner's memory allowance is full (github:2: 800 of 512 MiB)",
+        quota: 'memory',
+        heldBy: [],
+      }),
+    );
+    expect(refusalText(o)).toBe("the owner's memory allowance is full (github:2: 800 of 512 MiB)");
     const n = await errorFromResponse(
       'control-plane',
       res(404, { error: 'template_not_found', message: 'no such template', rule: 7 }),
@@ -1157,6 +1282,45 @@ describe('sbx quota, policy', () => {
     expect(JSON.parse(w.out())).toEqual(q);
   });
 
+  it('sbx quota prints the memory line and its charges, none when null', async () => {
+    const base = {
+      subject: 'github:1',
+      templates: { limit: 100, used: 3 },
+      buildsQueued: { limit: 10, used: 1 },
+      active: { limit: 8, used: 0 },
+      sandboxes: { limit: 3, used: 1 },
+    };
+    const OTHER = `sha256:${'c'.repeat(64)}`;
+    const q = {
+      ...base,
+      memory: {
+        limitMib: 4096,
+        usedMib: 2432,
+        source: 'subject',
+        charged: [
+          { template: 'my-python', buildId: BUILD_ID, costMib: 1152 },
+          { template: 'my-node', buildId: OTHER, costMib: 1280 },
+        ],
+      },
+    };
+    const w = world({ 'GET /v1/quota': () => ({ status: 200, body: q }) });
+    expect(await w.run(['quota'])).toBe(0);
+    expect(w.out()).toBe(
+      'github:1\n' +
+        'templates      3 of 100\n' +
+        'buildsQueued   1 of 10\n' +
+        'active         0 of 8\n' +
+        'memory         2432 of 4096 MiB (subject)\n' +
+        `  my-python ${'b'.repeat(12)} 1152 MiB\n` +
+        `  my-node ${'c'.repeat(12)} 1280 MiB\n` +
+        'sandboxes      1 of 3\n',
+    );
+    const w2 = world({ 'GET /v1/quota': () => ({ status: 200, body: { ...base, memory: null } }) });
+    expect(await w2.run(['quota'])).toBe(0);
+    expect(w2.out()).not.toContain('memory');
+    expect(w2.out()).toContain('active         0 of 8\nsandboxes      1 of 3\n');
+  });
+
   it('policy: the profiles as a table, the rules they require, the registries, the quota', async () => {
     const w = world({ 'GET /v1/policy': () => ({ status: 200, body: policyView() }) });
     expect(await w.run(['policy'])).toBe(0);
@@ -1188,6 +1352,25 @@ describe('sbx quota, policy', () => {
     expect(w.out()).not.toContain('maintenance');
     expect(await w.run(['policy', '--json'])).toBe(0);
     expect(JSON.parse(w.out())).toEqual(policyView());
+  });
+
+  it("policy: the default quota's memory allowance, when it sets one", async () => {
+    const q = { templates: 100, buildsQueued: 10, active: 8, owned: 200, memoryMib: 4096 };
+    const w = world({
+      'GET /v1/policy': () => ({ status: 200, body: policyView({ quota: q }) }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    expect(w.out()).toContain(
+      'Default quota per user  templates 100, builds queued 10, active 8, owned 200, memory 4096 MiB; sbx quota shows yours\n',
+    );
+    const z = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({ quota: { ...q, memoryMib: 0 } }),
+      }),
+    });
+    expect(await z.run(['policy'])).toBe(0);
+    expect(z.out()).toContain('owned 200, memory 0 MiB; sbx quota shows yours\n');
   });
 
   it('policy --verbose: adds the digest and the provenance record', async () => {

@@ -239,7 +239,8 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   {
     method: 'get',
     path: '/v1/quota',
-    reads: ['subject', 'templates', 'buildsQueued', 'active', 'sandboxes'],
+    // `sbx quota` prints owned and the memory allowance's line (self-serve spec §5.2).
+    reads: ['subject', 'templates', 'buildsQueued', 'active', 'owned', 'memory', 'sandboxes'],
   },
   { method: 'get', path: '/v1/policy', reads: ['policy', 'digest', 'record'] },
   // `sbx templates quota` (template lifecycle spec §5.2): read the policy (above), then write it as
