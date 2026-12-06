@@ -5637,6 +5637,11 @@ paths:
         (`mocactl` waits up to 10 minutes, saying why). The workspace is kept: the command after
         the wait sees it. A mint with `{ "activity": false }` (one that runs no command) never
         waits and takes no lease: it mints as before 1.48.0.
+
+        A sandbox whose build a `--build-tag` rebuild superseded (1.44.0) answers `410
+        template_retired` once the superseded build's worker is not attached, before any wait:
+        the rebuild runs under its own worker id, so this sandbox's worker won't come back.
+        Create a new sandbox.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       requestBody:
@@ -5699,6 +5704,13 @@ paths:
             `quota_exceeded` (1.48.0), with `quota: active`, or `quota: memory` and the details
             activateTemplate gives: the first-use lease the mint takes for a worker that is not
             attached is over the quota
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '410':
+          description: >-
+            `template_retired` (1.44.0): a rebuild superseded the sandbox's build, and its worker
+            is gone
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
