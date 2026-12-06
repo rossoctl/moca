@@ -118,6 +118,13 @@ func TestStartupSweepKeepsAKnownRunsWorkspace(t *testing.T) {
 	}
 	dir := filepath.Join(root, "sess-known")
 	old := startupClockNow.Add(-2 * time.Hour)
+	// Workspace-shaped (#1125), so only the live run keeps it.
+	if err := os.WriteFile(filepath.Join(dir, "workspace.img"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, "workspace.img"), old, old); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chtimes(dir, old, old); err != nil {
 		t.Fatal(err)
 	}
@@ -135,12 +142,16 @@ func TestStartupSweepKeepsAKnownRunsWorkspace(t *testing.T) {
 }
 
 // A session directory can be a symlink (e.g. to a checkout outside the root). An old one
-// is removed as the link itself: its target, and what it holds, survive.
+// whose target is workspace-shaped is removed as the link itself: its target, and what it
+// holds, survive.
 func TestStartupSweepRemovesAnOldSymlinkNotItsTarget(t *testing.T) {
 	root := t.TempDir()
 	target := t.TempDir()
 	keep := filepath.Join(target, "repo-file")
 	if err := os.WriteFile(keep, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "workspace.img"), []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(root, "sess-link")
@@ -194,4 +205,138 @@ func TestStartupSweepRemovesTombstonesAndKeepsNonKeys(t *testing.T) {
 	waitNoTombstones(t, root)
 	requireExists(t, filepath.Join(probe, "workspace.img"), "the probe's directory was removed")
 	requireExists(t, filepath.Join(root, leaseStateDir), "the lease state directory was removed")
+}
+
+// oldDir makes root/name an ordinary directory, no workspace shape, holding one file, both
+// with mtime at: what a mistyped or shared root holds (#1125).
+func oldDir(t *testing.T, root, name string, at time.Time) string {
+	t.Helper()
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(f, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{f, dir} {
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// #1125: a root holding ordinary directories -- named as keys, owned by no run, idle for
+// days -- loses none of them, and the ones it leaves are logged once, in one line. A real
+// stale workspace beside them is still swept, and its path is logged.
+func TestStartupSweepKeepsOrdinaryDirectoriesAndLogsEachSweptPath(t *testing.T) {
+	logs := captureLog(t)
+	root := t.TempDir()
+	old := startupClockNow.Add(-72 * time.Hour)
+	var ordinary []string
+	for _, n := range []string{"projects", "backup.d", "data", "www", "src", "Documents"} {
+		ordinary = append(ordinary, oldDir(t, root, n, old))
+	}
+	// A directory holding a workspace.img that is not a regular file is no workspace.
+	fake := oldDir(t, root, "img-dir", old)
+	if err := os.Mkdir(filepath.Join(fake, "workspace.img"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(fake, "workspace.img"), fake} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ordinary = append(ordinary, fake)
+	// A symlink to an ordinary directory is kept as well.
+	outside := oldDir(t, t.TempDir(), "elsewhere", old)
+	link := filepath.Join(root, "linked")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	ts := []unix.Timeval{unix.NsecToTimeval(old.UnixNano()), unix.NsecToTimeval(old.UnixNano())}
+	if err := unix.Lutimes(link, ts); err != nil {
+		t.Fatal(err)
+	}
+	stale := leftWorkspace(t, root, "sess-stale", old)
+	stale2 := leftWorkspace(t, root, "sess-stale-2", old)
+
+	startupPool(t, root)
+	waitGone(t, stale)
+	waitGone(t, stale2)
+	waitNoTombstones(t, root)
+	for _, d := range ordinary {
+		requireExists(t, filepath.Join(d, "notes.txt"), "an ordinary directory under the root was removed")
+	}
+	requireExists(t, link, "a symlink to an ordinary directory was removed")
+	requireExists(t, filepath.Join(outside, "notes.txt"), "a symlink's ordinary target lost its file")
+
+	out := logs.String()
+	for _, d := range []string{stale, stale2} {
+		if !strings.Contains(out, "vmpool: startup sweep: detached "+d+" ") {
+			t.Errorf("no log line names the swept path %s; log:\n%s", d, out)
+		}
+	}
+	if n := strings.Count(out, "not workspace-shaped"); n != 1 {
+		t.Errorf("%d lines report the directories left alone, want 1; log:\n%s", n, out)
+	}
+	for _, n := range []string{"projects", "Documents", "img-dir", "linked"} {
+		if !strings.Contains(out, n) {
+			t.Errorf("the skipped line does not name %s; log:\n%s", n, out)
+		}
+	}
+}
+
+// chvShapeLauncher is the fake launcher on the Cloud Hypervisor arm, reporting the
+// workspace owner the real one does (VirtiofsdUID:VirtiofsdGID).
+type chvShapeLauncher struct {
+	*fakeLauncher
+	uid, gid int
+}
+
+func (l *chvShapeLauncher) Kind() VMMKind                  { return CloudHypervisor }
+func (l *chvShapeLauncher) workspaceOwner() (uid, gid int) { return l.uid, l.gid }
+
+func chvStartupPool(t *testing.T, root string, uid, gid int) {
+	t.Helper()
+	lc := &chvShapeLauncher{fakeLauncher: newFakeLauncher(), uid: uid, gid: gid}
+	cfg := Config{
+		VMM:               CloudHypervisor,
+		SnapshotDir:       t.TempDir(),
+		WorkspaceRoot:     root,
+		MaxRuns:           16,
+		MaxCommittedBytes: 32 << 30,
+	}
+	p, err := New(cfg, lc, newFakeClock())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+}
+
+// #1125 on Cloud Hypervisor: the workspace directory is the guest's /workspace, with no
+// workspace.img, and Restore chowns it to virtiofsd's uid:gid. A stale directory with that
+// owner is swept; the same directory under another owner is left alone.
+func TestStartupSweepCHVJudgesTheShapeByOwner(t *testing.T) {
+	old := startupClockNow.Add(-72 * time.Hour)
+
+	root := t.TempDir()
+	dir := oldDir(t, root, "sess-chv", old)
+	// The directory's own owner, not os.Getgid(): on BSD-derived systems a new directory
+	// takes its parent's group.
+	u, g, _, err := statOwnerMode(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := int(u), int(g)
+	chvStartupPool(t, root, uid, gid)
+	waitGone(t, dir)
+	waitNoTombstones(t, root)
+
+	root2 := t.TempDir()
+	dir2 := oldDir(t, root2, "sess-chv", old)
+	chvStartupPool(t, root2, uid+1, gid)
+	waitNoTombstones(t, root2)
+	requireExists(t, filepath.Join(dir2, "notes.txt"), "a directory not owned by virtiofsd's uid was removed")
 }

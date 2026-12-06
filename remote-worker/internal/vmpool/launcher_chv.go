@@ -269,6 +269,12 @@ func NewCloudHypervisorLauncher(opts CHVOptions) (Launcher, error) {
 
 func (l *chvLauncher) Kind() VMMKind { return CloudHypervisor }
 
+// workspaceOwner is the owner Restore gives every workspace directory (chvPrepareOwnership):
+// the startup sweep's shape for this arm (workspaceShape, #1125).
+func (l *chvLauncher) workspaceOwner() (uid, gid int) {
+	return l.opts.VirtiofsdUID, l.opts.VirtiofsdGID
+}
+
 // checkDeviceSharing implements deviceRequirer. Restore hardlinks (via
 // chvStageSnapshotFiles's os.Link) the golden vmstate/memory-ranges files from
 // l.opts.SnapshotDir into l.opts.RunDir, so those two must share one filesystem
