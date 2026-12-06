@@ -293,6 +293,11 @@ func drainAndStop(t *testing.T, cfg Config) string {
 	if err := os.WriteFile(marker, []byte("kept"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The workspace image a Firecracker run leaves (the fake launcher writes none): it makes the
+	// key's directory workspace-shaped, the only kind the startup sweep removes (#1125).
+	if err := os.WriteFile(filepath.Join(cfg.WorkspaceRoot, "k", "workspace.img"), []byte("img"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if !p.DrainIfIdle().Drained {
 		t.Fatal("an idle pool did not drain")
 	}
