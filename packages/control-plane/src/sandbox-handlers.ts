@@ -2521,7 +2521,8 @@ function workerGone(id: string, buildId: string, f: WorkerFailure, nowS: number)
  * (configured, or reported); the record names its build; the relay's presence can be read and does
  * not list the record's worker (unreadable: no refusal on what cannot be read), so an attached
  * worker's mint costs one presence read and no catalog read; that build is registered and a host's
- * (not imported); its readiness has a failure (goneOf). Writes nothing.
+ * (not imported); its readiness has a failure (goneOf). A build a rebuild superseded by its link
+ * is refused 410 template_retired: the rebuild runs under a new worker id. Writes nothing.
  */
 async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number): Promise<void> {
   if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return;
@@ -2536,6 +2537,22 @@ async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number):
   if (listed.some((r) => r.sandboxId === rec.worker)) return;
   const doc = await catalog(deps).get(rec.template);
   const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
+  // A rebuild that superseded this build by its link (after the build's snapshot was lost from
+  // every host) has its own worker id: this sandbox's worker won't come back, and its files stay
+  // in that worker's workspace root on its host. Refused at once rather than left to wait.
+  const by =
+    doc && build?.status === 'retired' && build.reason?.step === 'superseded'
+      ? doc.builds.find(
+          (x) => x.rebuildOf === (build.handle ?? build.buildId) && x.worker !== build.worker,
+        )
+      : undefined;
+  if (doc && build && by)
+    throw new CpError(
+      'template_retired',
+      `template '${doc.id}' build ${build.buildId} was superseded by build ${by.buildId} after its ` +
+        `snapshot was lost from every host, so this sandbox's worker (${rec.worker}) won't come ` +
+        `back: create a new sandbox (its files stay on the old worker's host)`,
+    );
   if (!doc || !build || build.status !== 'registered' || !hostManaged(build)) return;
   const facts = await readinessFacts(deps);
   const readiness = readinessOf(build, facts.nowS, facts.placement, facts.attached);
