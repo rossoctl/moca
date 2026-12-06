@@ -1484,11 +1484,14 @@ U2=sbx_un_0123456789ab; snap un-0123456789ab; arecord un-0123456789ab $U2; atoke
 bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$U2.token" --snapshot un-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
   fail "--agent install of $U2: $(cat "$TMP/out")"
 wlines="$(grep -- "$W" "$SBX_ENV_DIR/manifest")"
+# The agent's renewal keeps <id>.token.times beside the token (host-agent.sh): it goes with it.
+printf '1 2\n' >"$SBX_ENV_DIR/workers/$U2.token.times"
 bash "$INSTALL" --uninstall $U2 --keep-shared >"$TMP/out" 2>&1 || fail "uninstall $U2"
-[[ ! -e "$SBX_ENV_DIR/workers/$U2.token" && ! -e "$SBX_ENV_DIR/workers/$U2.env" ]] || fail 'the uninstall left the token or env file'
+[[ ! -e "$SBX_ENV_DIR/workers/$U2.token" && ! -e "$SBX_ENV_DIR/workers/$U2.token.times" && ! -e "$SBX_ENV_DIR/workers/$U2.env" ]] ||
+  fail 'the uninstall left the token, its times or the env file'
 ! grep -q -- "$U2" "$SBX_ENV_DIR/manifest" || fail "the uninstall left manifest lines: $(grep -- "$U2" "$SBX_ENV_DIR/manifest")"
 [[ "$(grep -- "$W" "$SBX_ENV_DIR/manifest")" == "$wlines" && -f "$SBX_ENV_DIR/workers/$W.token" ]] || fail "the uninstall of $U2 touched $W"
-pass '--uninstall removes the token file and both agent lines'
+pass '--uninstall removes the token file, its times and both agent lines'
 
 # A failed restart under --agent rolls back everything of this worker, and keeps the shared moca-egress.
 RB=sbx_rb_0123456789ab; snap rb-0123456789ab; arecord rb-0123456789ab $RB; atoken $RB
