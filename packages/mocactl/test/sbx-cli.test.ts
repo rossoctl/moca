@@ -478,6 +478,25 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(x.sent()).toBe(0);
     });
 
+    it("rm's check before the delete waits at most 60 s, then refuses the delete", async () => {
+      const { home, env, io } = setup();
+      const m = minting([refused('template_not_active', ACTIVATING, '30')]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['rm', SBX], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(1);
+      expect(k.slept).toEqual([30_000, 30_000]);
+      expect(io.errs.at(-1)).toContain('nothing was deleted');
+      expect(x.sent()).toBe(0);
+    });
+
     it('Ctrl-C during the wait ends it: exit 130, no Exec sent', async () => {
       const { home, env, io } = setup();
       const m = minting([refused('template_not_active', ACTIVATING, '30')]);

@@ -29,6 +29,7 @@ import {
 import {
   execFailed,
   mintWaitOf,
+  SHORT_MINT_WAIT_MS,
   openExec,
   sandboxFailureText,
   type ExecFactory,
@@ -460,7 +461,9 @@ export async function checkBeforeRm(
   };
   let x: OpenedExec;
   try {
-    x = await openExec(c, id, factory, mintWaitOf(c));
+    // A check before a delete waits as a read does, not as a command (§7.4): a worker that won't be
+    // back soon (memory short) refuses the delete in a minute, saying so, rather than in ten.
+    x = await openExec(c, id, factory, { ...mintWaitOf(c), waitBudgetMs: SHORT_MINT_WAIT_MS });
   } catch (err) {
     if (c.signal?.aborted) return 130;
     if (err instanceof ApiError) {
