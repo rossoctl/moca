@@ -815,8 +815,12 @@ export function policyProblems(p: unknown): string[] {
       out.push('quotaBySubject must map subjects to quotas');
     else
       for (const [s, v] of Object.entries(by as Record<string, unknown>)) {
-        if (!MEMBER_SUBJECT_RE.test(s))
-          out.push(`quotaBySubject: ${s} is not a subject (${MEMBER_SUBJECT_FORMS})`);
+        // A test user's override (test:<n>, canonical) is a valid shape whatever SH_TEST_USERS says
+        // now: PUT /v1/quota writes one only for a test user the deployment mints (#1170), and one
+        // left after test users are turned off names a subject no login mints, so it is inert,
+        // rather than a policy.json the control plane refuses to read.
+        if (!MEMBER_SUBJECT_RE.test(s) && !/^test:[1-9][0-9]*$/.test(s))
+          out.push(`quotaBySubject: ${s} is not a subject (${MEMBER_SUBJECT_FORMS}, or test:<n>)`);
         // An override holds the counters alone (#748), owned and memoryMib optional: nothing else
         // is kept in the policy.
         const ov = v as Partial<Quota> | undefined;

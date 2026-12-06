@@ -107,6 +107,9 @@ mocactl sbx templates quota default --memory-mib 8192         # everyone without
 mocactl sbx templates quota github:12345 --memory-mib 0       # that user may not make templates
 ```
 
+On a deployment with test users (`SH_TEST_USERS`), a test user is a target too:
+`mocactl sbx templates quota test:2 --memory-mib 1024`.
+
 `--memory-mib` alone is enough: the other counters keep the target's values (a user with no
 override yet gets the default's `templates`, `buildsQueued` and `active`). A quota write is not a
 policy widening, so any admin may make it. To return one user's allowance to the default, remove

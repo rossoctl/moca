@@ -59,6 +59,14 @@ describe('policyProblems: quota.memoryMib (§5.1)', () => {
     }
   });
 
+  it('takes a canonical test-user key in quotaBySubject, and no other test: spelling (#1170)', () => {
+    expect(policyProblems(pol({}, { 'test:2': { ...Q, memoryMib: 1024 } }))).toEqual([]);
+    for (const bad of ['test:0', 'test:02', 'test:x'])
+      expect(policyProblems(pol({}, { [bad]: { ...Q } }))).toEqual([
+        `quotaBySubject: ${bad} is not a subject (github:<numeric id> or oidc:<provider sub>, or test:<n>)`,
+      ]);
+  });
+
   it('accepts memoryMib 0, in the default and an override', () => {
     expect(policyProblems(pol({ memoryMib: 0 }))).toEqual([]);
     expect(policyProblems(pol({}, { [alice.sub]: { ...Q, memoryMib: 0 } }))).toEqual([]);
@@ -70,7 +78,7 @@ describe('policyProblems: quota.memoryMib (§5.1)', () => {
 
 describe('PUT /v1/quota/*: a partial body (§5.1)', () => {
   let seq = 0;
-  const setup = async (quota: Partial<Policy['quota']> = {}): Promise<TestDeps> => {
+  const setup = async (quota: Partial<Policy['quota']> = {}, testUsers = 0): Promise<TestDeps> => {
     const dir = mkdtempSync(join(tmpdir(), 'cp-mem-'));
     const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
     const d = makeDeps({
@@ -78,7 +86,7 @@ describe('PUT /v1/quota/*: a partial body (§5.1)', () => {
       templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
       provenance,
       policy: new FilePolicyStore({ dir, provenance }),
-      config: { routeProfile: 'sandbox' },
+      config: { routeProfile: 'sandbox', ...(testUsers ? { testUsers } : {}) },
     });
     await d.policy!.set(pol(quota), admin.sub);
     return d;
@@ -98,6 +106,25 @@ describe('PUT /v1/quota/*: a partial body (§5.1)', () => {
   type Body = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
   const records = async (d: TestDeps) => (await d.provenance!.chain('policy')).length;
   const stored = async (d: TestDeps) => (await d.policy!.current()).policy;
+
+  it('takes a test user a deployment mints as a target, and refuses one it does not (#1170)', async () => {
+    const d = await setup({}, 3);
+    expect((await putQuota(d, 'test:2', { memoryMib: 1024 })).status).toBe(200);
+    expect((await stored(d)).quotaBySubject?.['test:2']).toMatchObject({ memoryMib: 1024 });
+    for (const bad of ['test:0', 'test:4', 'test:02'])
+      await expect(putQuota(d, bad, { memoryMib: 1024 })).rejects.toMatchObject({
+        code: 'invalid_request',
+        message:
+          "the quota's target is 'default' or a subject, github:<numeric id> or oidc:<provider sub>, or a test user, test:1 to test:3",
+      });
+    // Without test users, test:<n> is refused as before, and the message does not offer it.
+    const off = await setup();
+    await expect(putQuota(off, 'test:2', { memoryMib: 1024 })).rejects.toMatchObject({
+      code: 'invalid_request',
+      message:
+        "the quota's target is 'default' or a subject, github:<numeric id> or oidc:<provider sub>",
+    });
+  });
 
   it("a write with only memoryMib keeps an override's counters", async () => {
     const d = await setup();

@@ -20,6 +20,18 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.49.0
+
+Test users take per-subject quotas ([#1170](https://github.com/rossoctl/moca/issues/1170)).
+Additive:
+
+- `PUT /v1/quota/{subject}` takes a test user, `test:1` to `test:<SH_TEST_USERS>`, on a deployment
+  with test users (ADR-0045), so one test user can be given its own quota or memory allowance.
+  Elsewhere a `test:` subject is refused `400 invalid_request` as before, and the refusal names the
+  test-user range only where there is one.
+- The policy's `quotaBySubject` takes a canonical `test:<n>` key. One left after test users are
+  turned off names a subject no login mints: it is kept, and it has no effect.
+
 ## 1.48.0
 
 Priority and preemption: system-wide templates are placed first, and idle personal workers give
