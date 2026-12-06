@@ -147,12 +147,17 @@ default_egress_allow() {
 # A bundle from deploy/sbx/setup.sh carries SH_WORKSPACE_IDLE (the maximum idle lifetime plus two
 # days, idle-lifetime spec §6.2), SH_WORKSPACE_IMAGE_MB and SH_LEASE_IDLE_CEILING_S (the control plane's
 # SH_SANDBOX_IDLE_CEILING_S, lease-mode spec §8.1). A bundle without the idle predates that rule and
-# is refused; the image size and the idle ceiling default to microvm-worker's own, which are also
-# setup.sh's (a bundle from before the lease policy came from a control plane on the same 1800 s).
-DEFAULT_IMAGE_MB=2048
-# The largest SH_WORKSPACE_IMAGE_MB a worker can use: the golden snapshot's workspace drive (#907; setup.sh's
-# SNAPSHOT_WORKSPACE_MB says why). A larger image cannot be mounted by a restored guest.
-SNAPSHOT_WORKSPACE_MB=2048
+# is refused; the idle ceiling defaults to microvm-worker's own, which is also setup.sh's (a bundle
+# from before the lease policy came from a control plane on the same 1800 s).
+# The worker's SH_WORKSPACE_IMAGE_MB is NOT the bundle's: it is the snapshot's workspace drive. A
+# restored Firecracker guest keeps the drive size its vmstate recorded and cannot mount a larger image
+# (#907), so the drive is a per-build property: build-snapshot.sh --workspace-mb sizes it and records it
+# as workspace_mb in manifest.json. A snapshot built before that has no field and the fixed 2 GiB drive
+# of the time, LEGACY_WORKSPACE_MB (snapshot_workspace).
+LEGACY_WORKSPACE_MB=2048
+# The range build-snapshot.sh's --workspace-mb accepts (its WORKSPACE_MB_MIN/MAX): a manifest outside it
+# was not written by build-snapshot.sh, and would have the worker create an image of any size.
+WORKSPACE_MB_MIN=256 WORKSPACE_MB_MAX=65536
 DEFAULT_IDLE_CEILING_S=1800
 # SH_LEASE_CACHE_DROP_S (#1011): microvm-worker's default, for a bundle from before setup.sh wrote it.
 DEFAULT_CACHE_DROP_S=30
@@ -419,6 +424,39 @@ check_snapshot_ram() {
   fi
   ((BUDGET_MB >= need)) ||
     die "--budget-mb $BUDGET_MB cannot hold one session of snapshot $SNAPSHOT (guest $W_GUEST_MB MiB): it needs at least $need MiB ((guest + $VM_OVERHEAD_MB) x (1 + $STANDBY_DEPTH standbys) + the $MEMORY_RESERVE_MB reserve)"
+}
+
+# snapshot_workspace_mb IMAGE -> the workspace_mb recorded in the snapshot's manifest.json, the raw
+# value (not only digits, so a malformed one is refused rather than read as absent), or nothing.
+snapshot_workspace_mb() {
+  local m="$SBX_SRV/snapshots/$1/manifest.json"
+  [[ -f "$m" ]] || return 0
+  sed -n 's/.*"workspace_mb"[[:space:]]*:[[:space:]]*\([^,}[:space:]]*\).*/\1/p' "$m" | head -1
+}
+
+# snapshot_workspace ENV: sets W_IMAGE_MB, the worker's SH_WORKSPACE_IMAGE_MB, to the snapshot's
+# workspace drive, workspace_mb in its manifest.json, or LEGACY_WORKSPACE_MB for a snapshot built before
+# build-snapshot.sh recorded it. The image IS the drive the snapshot's guest sees, so the snapshot
+# decides, never the bundle: a larger image is never mounted by a restored guest (the worker's startup
+# probe fails, 'mount /workspace exited 32', and it never attaches, #907). A bundle's own
+# SH_WORKSPACE_IMAGE_MB (setup.sh's deployment-wide SBX_WORKSPACE_IMAGE_MB) is ignored, saying so once
+# when it differs.
+snapshot_workspace() {
+  local m="$SBX_SRV/snapshots/$SNAPSHOT/manifest.json" ws from bundle_mb
+  ws="$(snapshot_workspace_mb "$SNAPSHOT")"
+  from='workspace_mb in its manifest.json'
+  if [[ -z "$ws" ]]; then
+    ws=$LEGACY_WORKSPACE_MB
+    from="the drive of a snapshot built before build-snapshot.sh recorded workspace_mb"
+  fi
+  [[ "$ws" =~ ^[1-9][0-9]{0,8}$ ]] ||
+    die "snapshot $SNAPSHOT's workspace_mb in $m is not a whole number of MiB: rebuild it with deploy/microvm/build-snapshot.sh"
+  ((ws >= WORKSPACE_MB_MIN && ws <= WORKSPACE_MB_MAX)) ||
+    die "snapshot $SNAPSHOT's workspace_mb in $m ($ws) is outside build-snapshot.sh's $WORKSPACE_MB_MIN-$WORKSPACE_MB_MAX MiB: rebuild it with deploy/microvm/build-snapshot.sh"
+  bundle_mb="$(env_value SH_WORKSPACE_IMAGE_MB "$1")"
+  [[ -z "$bundle_mb" || "$bundle_mb" == "$ws" ]] ||
+    log "SH_WORKSPACE_IMAGE_MB in $1 ($bundle_mb) is not used: the worker's workspace image is snapshot $SNAPSHOT's $ws MiB workspace drive ($from; a restored guest cannot mount a larger image, #907); build-snapshot.sh --workspace-mb sets it per snapshot"
+  W_IMAGE_MB=$ws
 }
 
 # check_snapshot_ca: with credentials on (the drop-in exists) the snapshot must trust this host's CA.
@@ -723,10 +761,10 @@ remove_sampler() {
 }
 
 # validate_worker reads and checks the bundle and the flags, setting W_ID, W_ADDR, W_TOK, W_IDLE,
-# W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING and (check_snapshot_ram) W_GUEST_MB, and (check_template_record) W_RECORD and
+# W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, (check_snapshot_ram) W_GUEST_MB, (snapshot_workspace) W_IMAGE_MB, and (check_template_record) W_RECORD and
 # W_TEMPLATE. It writes nothing and touches no unit, so a refusal comes before install_egress starts one.
 validate_worker() {
-  local env="$BUNDLE/worker.env" id addr tok idle image_mb ceiling cache_drop cache_drop_ceiling
+  local env="$BUNDLE/worker.env" id addr tok idle ceiling cache_drop cache_drop_ceiling
   [[ -f "$env" ]] || die "no $env: pass the bundle directory deploy/sbx/setup.sh wrote (workers/<id>)"
   id="$(env_value SANDBOX_ID "$env")"
   valid_id "$id" || die "SANDBOX_ID in $env is not a valid worker id"
@@ -739,11 +777,6 @@ validate_worker() {
   [[ -n "$idle" ]] ||
     die "$env has no SH_WORKSPACE_IDLE (a bundle from before increment 1b): re-run deploy/sbx/setup.sh and copy the new bundle"
   [[ "$idle" =~ ^[1-9][0-9]*h$ ]] || die "SH_WORKSPACE_IDLE in $env must be whole hours, e.g. 768h"
-  image_mb="$(env_value SH_WORKSPACE_IMAGE_MB "$env")"
-  image_mb="${image_mb:-$DEFAULT_IMAGE_MB}"
-  [[ "$image_mb" =~ ^[1-9][0-9]*$ ]] || die "SH_WORKSPACE_IMAGE_MB in $env must be a whole number of MiB"
-  ((image_mb <= SNAPSHOT_WORKSPACE_MB)) ||
-    die "SH_WORKSPACE_IMAGE_MB in $env ($image_mb) is larger than the snapshot's $SNAPSHOT_WORKSPACE_MB MiB workspace drive (deploy/microvm/build-snapshot.sh WORKSPACE_IMAGE_BYTES): a restored guest cannot mount the image and the worker would never attach (#907)"
   # Plain path characters only: it is written into ExecStart with sed, where # or & would break it.
   [[ "$SBX_WORKER_BIN" =~ ^/[A-Za-z0-9._/-]+$ && -x "$SBX_WORKER_BIN" ]] ||
     die "no worker binary $SBX_WORKER_BIN: build it with CGO_ENABLED=0 go build -o $SBX_WORKER_BIN ./remote-worker/cmd/microvm-worker (SBX_WORKER_BIN must be an absolute path of plain characters: letters, digits, . _ - /)"
@@ -772,11 +805,12 @@ validate_worker() {
   [[ -f "$SCRIPT_DIR/reap-vms.sh" ]] || die "no $SCRIPT_DIR/reap-vms.sh beside this script (the unit's ExecStopPost= helper): copy deploy/sbx whole"
   check_snapshot_ca
   check_snapshot_ram
+  snapshot_workspace "$env"
   check_jail_path "$id"
   check_lease_state "$id"
   check_template_record "$id"
   [[ -n "$FORCE" ]] || check_worker_idle "$id"
-  W_ID="$id" W_ADDR="$addr" W_TOK="$tok" W_IDLE="$idle" W_IMAGE_MB="$image_mb" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
+  W_ID="$id" W_ADDR="$addr" W_TOK="$tok" W_IDLE="$idle" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
   W_CACHE_DROP_CEILING="$cache_drop_ceiling"
 }
 

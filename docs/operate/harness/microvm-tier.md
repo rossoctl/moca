@@ -201,6 +201,13 @@ Opt-in flags, all off by default (a default build is unchanged):
 
 - `--vcpus N` (1-32, default 1): the guest's vCPUs, for both VMMs, recorded in the manifest as
   `vcpus`.
+- `--workspace-mb N` (256-65536, default 2048): the size in MiB of the Firecracker workspace drive,
+  the guest's `/dev/vdb` and `/workspace`, recorded in the manifest as `workspace_mb`. A restored
+  guest keeps the drive size its snapshot was built with and cannot mount a larger image
+  ([#907](https://github.com/rossoctl/moca/issues/907)), so the size is a build-time choice, per
+  snapshot; a worker's per-run `workspace.img` (`SH_WORKSPACE_IMAGE_MB`) must be this size, which
+  the sandbox service's `install-host.sh` sets from the manifest. Not for `cloud-hypervisor`, whose
+  `/workspace` is a virtio-fs directory.
 - `--skip-git-identity-check`: build an image with no git identity, one that refuses agent commits on
   purpose (a benchmark testbed whose patch must stay a diff against a fixed baseline). The skip is
   logged.
