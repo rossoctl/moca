@@ -171,7 +171,7 @@ describe('§9.3 test 3 — contract drift', () => {
       ['200', '400', '401', '403', '404', '409', '503'].sort(),
     );
     expect(Object.keys(doc().paths['/v1/sandboxes/{id}/token'].post.responses).sort()).toEqual(
-      ['200', '400', '401', '403', '404', '409', '503'].sort(),
+      ['200', '400', '401', '403', '404', '409', '410', '503'].sort(),
     );
   });
 
