@@ -90,7 +90,9 @@ report events and the two egress fixes are not behind the setting. Additive:
   `W.declared` (it is not a declared template's worker). With the feature on, a `--build-tag`
   rebuild supersedes the build its `rebuildOf` names by that link, and the tags that named the old
   build move to the new one, each with a `tag` record by `policy`. With it off, neither rule runs
-  and a rebuild supersedes by an equal manifest hash, as before.
+  and a rebuild supersedes by an equal manifest hash, as before. The rebuild has its own worker, so
+  the token mint for a sandbox on the superseded build answers `410 template_retired` once that
+  build's worker is gone.
 - `SH_EGRESS_HOSTS` accepts an empty `workers` list for a host id that is in `SH_TEMPLATE_HOSTS`
   ([#1130](https://github.com/rossoctl/moca/issues/1130)), so a template host with no curated
   worker can serve egress.

@@ -5281,6 +5281,10 @@ paths:
         before it writes anything (no lease is taken, the deadline does not move), with
         `activity: false` too. Any other readiness (`not_held` included) mints as before, and so
         does a mint whose presence cannot be read: it never refuses on what it cannot read.
+
+        A sandbox whose build a `--build-tag` rebuild superseded (1.44.0) answers `410
+        template_retired` once the superseded build's worker is not attached: the rebuild runs
+        under its own worker id, so this sandbox's worker won't come back. Create a new sandbox.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       requestBody:
@@ -5329,6 +5333,13 @@ paths:
             `install_failed` with `Retry-After`, `memfile_mismatch`): the sandbox's worker won't
             start without someone acting; no lease is taken. Retry-After for `install_failed` is
             the seconds to the host's next install attempt, 5 minutes after the failed one
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '410':
+          description: >-
+            `template_retired` (1.44.0): a rebuild superseded the sandbox's build, and its worker
+            is gone
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

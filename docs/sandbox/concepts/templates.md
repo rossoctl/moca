@@ -97,6 +97,9 @@ stateDiagram-v2
   `buildId` is then null). The diagram shows only the common paths. A retire cannot be undone: a
   new build is the way back. A rebuild of the same snapshot can also retire the build it replaces
   (`reason.step: superseded`). Its leases and tags, `default` included, then move to the rebuild.
+  Its sandboxes do not move. When the rebuild runs under its own worker (auto-install's per-build
+  workers), a sandbox on the superseded build answers `410 template_retired`, so create a new one.
+  Its files stay on the old worker's host.
 - **An admin reject** applies to a registered build only, so a retired build cannot be rejected.
   It cannot be undone either.
 - **On use**, a retired build answers `410 template_retired`, and a rejected one answers
