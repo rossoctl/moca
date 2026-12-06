@@ -113,13 +113,13 @@ beforeEach(async () => {
       );
     });
   });
-  await new Promise<void>((r) => cp.listen(0, () => r()));
+  await new Promise<void>((r) => cp.listen(0, '127.0.0.1', () => r()));
   process.env.SH_SESSION_TOKEN_PUBLIC_KEYS = `${keyIdFor(publicKey)}:${publicKeyToBase64(publicKey)}`;
   process.env.SH_CONTROL_PLANE_URL = `http://127.0.0.1:${(cp.address() as { port: number }).port}`;
   process.env.SH_EXCHANGE_TOKEN = 'shared-abc'; // notsecret
   vi.mocked(runTurn).mockClear();
   vi.mocked(executeTurn).mockClear();
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });

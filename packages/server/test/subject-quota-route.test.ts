@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 'vitest';
 import http from 'node:http';
 import { keyIdFor, makeSigner, publicKeyToBase64 } from '@moca/control-plane';
 
@@ -25,6 +25,7 @@ vi.mock('@moca/harness/run-turn', () => ({
 
 import { startServer } from '../src/server.js';
 import { executeTurn, runTurn } from '@moca/harness/run-turn';
+import { nextTurn, until } from './helpers/until.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const signer = makeSigner(privateKey.export({ format: 'pem', type: 'pkcs8' }).toString());
@@ -150,7 +151,7 @@ beforeEach(async () => {
       );
     });
   });
-  await new Promise<void>((r) => cp.listen(0, () => r()));
+  await new Promise<void>((r) => cp.listen(0, '127.0.0.1', () => r()));
   process.env.SH_SESSION_TOKEN_PUBLIC_KEYS = `${keyIdFor(publicKey)}:${publicKeyToBase64(publicKey)}`;
   process.env.SH_CONTROL_PLANE_URL = `http://127.0.0.1:${(cp.address() as { port: number }).port}`;
   process.env.SH_EXCHANGE_TOKEN = 'shared-abc'; // notsecret
@@ -160,7 +161,7 @@ beforeEach(async () => {
   // own afterEach, but its CALL was counted then.
   vi.mocked(executeTurn).mockClear();
   vi.mocked(runTurn).mockClear();
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   afterCp = () => cp.close();
@@ -170,7 +171,7 @@ let afterCp: () => void;
 
 afterEach(async () => {
   releaseHeld();
-  await new Promise((r) => setTimeout(r, 0));
+  await nextTurn(); // the released turns finish before the server closes
   server.close();
   afterCp();
   for (const [k, v] of Object.entries(saved)) {
@@ -282,12 +283,33 @@ describe('per-subject admission quota (#360)', () => {
       headers: { 'Content-Type': 'application/json', ...aliceHeaders },
     });
     req.on('error', () => {}); // the destroy below is the error; nothing to do with it
+    // The server's own view of the client leaving: its response's 'close'.
+    let closed = false;
+    server.once('request', (_req, res) => res.once('close', () => (closed = true)));
+    // The exchange reply, once the route has read it: what the route then does, on a response
+    // already gone, is the microtasks after that read.
+    const realFetch = globalThis.fetch;
+    let replied!: () => void;
+    const exchangeRead = new Promise<void>((r) => (replied = r));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (...args) => {
+      const res = await realFetch(...args);
+      if (!String(args[0]).endsWith('/internal/credentials')) return res;
+      const text = res.text.bind(res);
+      res.text = async () => {
+        const t = await text();
+        replied();
+        return t;
+      };
+      return res;
+    });
+    onTestFinished(() => fetchSpy.mockRestore());
     req.end(JSON.stringify({ sessionId: 'a-1', prompt: 'hi' }));
     await inExchange;
     req.destroy(); // the client leaves while the control plane is still answering
-    await new Promise((r) => setTimeout(r, 100)); // the server sees the close first
+    await until(() => closed); // the server sees the close first
     open(); // the exchange answers — to a response that is already gone
-    await new Promise((r) => setTimeout(r, 300)); // resolveTurnAuth lands on the dead request
+    await exchangeRead; // resolveTurnAuth lands on the dead request
+    await nextTurn();
 
     // The departed client's turn never ran...
     expect(vi.mocked(executeTurn)).not.toHaveBeenCalled();

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import http from 'node:http';
 import { generateKeyPairSync } from 'node:crypto';
 import { keyIdFor, makeSigner, publicKeyToBase64 } from '@moca/control-plane';
@@ -53,6 +53,7 @@ vi.mock('@moca/harness/run-leaf', () => ({
 
 import { startServer, armRunReaper } from '../src/server';
 import * as leafResultStore from '@moca/harness/leaf-result-store';
+import { until } from './helpers/until.js';
 
 /** The mocked store's shared Map — see the vi.mock factory above. */
 const memOf = () => (leafResultStore as unknown as { __mem: Map<string, string> }).__mem;
@@ -77,8 +78,9 @@ async function post(path: string, body: unknown, headers: Record<string, string>
 }
 
 describe('POST /runs', () => {
-  beforeEach(() => {
-    server = startServer(0);
+  beforeEach(async () => {
+    server = startServer(0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${server.address().port}`;
   });
   afterEach(() => {
@@ -111,8 +113,8 @@ describe('POST /runs', () => {
   // that dies mid-run leaves a marker a surviving worker's reaper can finalize.
   it('holds a run lease while the run executes and releases it after', async () => {
     runLeaf.mockImplementation(async () => {
-      // The lease is recorded fire-and-forget before runLeaf, so let it land before looking.
-      await new Promise((r) => setTimeout(r, 0));
+      // The lease is recorded fire-and-forget before runLeaf, so wait for it to land.
+      await until(() => memOf().get('sh:run:run-i1') !== undefined);
       expect(memOf().get('sh:run:run-i1')).toBeDefined();
       expect(JSON.parse(memOf().get('sh:run:run-i1')!)).toMatchObject({
         owner: expect.any(String),
@@ -231,12 +233,13 @@ describe('POST /runs configRef with a token (#459)', () => {
         }),
       );
     });
-    await new Promise<void>((r) => cp.listen(0, () => r()));
+    await new Promise<void>((r) => cp.listen(0, '127.0.0.1', () => r()));
     process.env.SH_SESSION_TOKEN_PUBLIC_KEYS = `${keyIdFor(publicKey)}:${publicKeyToBase64(publicKey)}`;
     process.env.SH_CONTROL_PLANE_URL = `http://127.0.0.1:${(cp.address() as { port: number }).port}`;
     process.env.SH_EXCHANGE_TOKEN = 'shared-abc'; // notsecret
     runLeaf.mockResolvedValue({ status: 'done', response: 'ok' });
-    server = startServer(0);
+    server = startServer(0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${server.address().port}`;
   });
   afterEach(() => {
@@ -309,13 +312,14 @@ describe('POST /runs configRef with a token (#459)', () => {
 
 // Spec §4.3: the sync path must bound-wait with backoff on pool saturation, then 503 Retry-After.
 describe('POST /runs saturation (spec §4.3)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     // Tiny budget keeps the test fast; the loop re-attempts pool acquisition every few ms.
     process.env.KAGENTI_SYNC_SATURATION_WAIT_MS = '60';
     process.env.KAGENTI_SYNC_SATURATION_BACKOFF_MS = '5';
     process.env.KAGENTI_SYNC_SATURATION_MAX_BACKOFF_MS = '10';
     process.env.KAGENTI_SYNC_SATURATION_RETRY_AFTER_S = '7';
-    server = startServer(0);
+    server = startServer(0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${server.address().port}`;
   });
   afterEach(() => {
@@ -377,7 +381,8 @@ describe('POST /runs saturation env hardening', () => {
     process.env.KAGENTI_SYNC_SATURATION_WAIT_MS = 'abc';
     process.env.KAGENTI_SYNC_SATURATION_BACKOFF_MS = '5';
     process.env.KAGENTI_SYNC_SATURATION_MAX_BACKOFF_MS = '10';
-    server = startServer(0);
+    server = startServer(0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${server.address().port}`;
     runLeaf.mockResolvedValueOnce({ status: 'failed', reason: 'saturated' }).mockResolvedValueOnce({
       status: 'done',
@@ -396,7 +401,8 @@ describe('POST /runs saturation env hardening', () => {
     process.env.KAGENTI_SYNC_SATURATION_BACKOFF_MS = '5';
     process.env.KAGENTI_SYNC_SATURATION_MAX_BACKOFF_MS = '10';
     process.env.KAGENTI_SYNC_SATURATION_RETRY_AFTER_S = 'abc';
-    server = startServer(0);
+    server = startServer(0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${server.address().port}`;
     runLeaf.mockResolvedValue({ status: 'failed', reason: 'saturated' });
     const r = await post('/runs', {
@@ -410,8 +416,9 @@ describe('POST /runs saturation env hardening', () => {
 
 // Regression: the pre-rename path must keep working as a deprecated alias (issue #37).
 describe('POST /run-leaf (deprecated alias)', () => {
-  beforeEach(() => {
-    server = startServer(0);
+  beforeEach(async () => {
+    server = startServer(0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${server.address().port}`;
   });
   afterEach(() => {
@@ -468,8 +475,12 @@ describe('run reaper (#558)', () => {
         return reaped;
       },
     );
+    // No interval may fire: the sweep counted below is the one on arm.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => void vi.useRealTimers());
     const stop = armRunReaper();
-    await new Promise((r) => setTimeout(r, 0)); // let the immediate sweep land
+    // The immediate sweep has landed once its audit is out.
+    await until(() => captured.some((s) => s.includes('run_finalized')));
     stop();
     expect(reapRuns).toHaveBeenCalledTimes(1);
     const audits = captured
@@ -490,7 +501,7 @@ describe('run reaper (#558)', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     reapRuns.mockRejectedValue(new Error('redis down'));
     const stop = armRunReaper();
-    await new Promise((r) => setTimeout(r, 0));
+    await until(() => warn.mock.calls.length > 0);
     stop();
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();

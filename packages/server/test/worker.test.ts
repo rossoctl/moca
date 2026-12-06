@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { createServer as createNetServer, connect, type Socket } from 'node:net';
 import { once } from 'node:events';
 import http from 'node:http';
@@ -16,6 +16,7 @@ import {
   type WorkerRuntime,
 } from '../src/worker.js';
 import { adoptTurnSlot } from '../src/turn-slot.js';
+import { until } from './helpers/until.js';
 
 /** A connected loopback socket pair. Returns [serverSide, clientSide, cleanup]. */
 async function socketPair(): Promise<[Socket, Socket, () => void]> {
@@ -160,7 +161,7 @@ describe('createWorkerRuntime', () => {
 
     const received: Buffer[] = [];
     client.on('data', (c: Buffer) => received.push(c));
-    await vi.waitFor(() => expect(Buffer.concat(received).toString()).toContain('{"ok":true}'));
+    await until(() => expect(Buffer.concat(received).toString()).toContain('{"ok":true}'));
 
     expect(seen).toEqual({ method: 'POST', url: '/turn', body });
     const loads = send.mock.calls.map(([m]) => m).filter((m) => m.type === 'load');
@@ -200,7 +201,7 @@ describe('createWorkerRuntime', () => {
     rt.accept(server, head);
     client.write('{}');
 
-    await vi.waitFor(() => expect(seen).toBeDefined());
+    await until(() => expect(seen).toBeDefined());
     expect(seen).toEqual({ url: '/turn', sid: 'sess-42' });
     cleanup();
   });
@@ -218,7 +219,7 @@ describe('createWorkerRuntime', () => {
     client.write('GET /health HTTP/1.1\r\nHost: x\r\n\r\n');
     const received: Buffer[] = [];
     client.on('data', (c: Buffer) => received.push(c));
-    await vi.waitFor(() => expect(Buffer.concat(received).toString()).toContain('200'));
+    await until(() => expect(Buffer.concat(received).toString()).toContain('200'));
     // One accept-side report, and NO turn report: §3.5 caps turns, and a non-turn request still must
     // not be counted as one. The 0 is the reconciliation signal, not a turn count.
     expect(send.mock.calls.map(([m]) => m).filter((m) => m.type === 'load')).toEqual([
@@ -247,7 +248,7 @@ describe('createWorkerRuntime', () => {
     client.write('GET /health HTTP/1.1\r\nHost: x\r\n\r\n');
     const received: Buffer[] = [];
     client.on('data', (c: Buffer) => received.push(c));
-    await vi.waitFor(() => expect(Buffer.concat(received).toString()).toContain('200'));
+    await until(() => expect(Buffer.concat(received).toString()).toContain('200'));
     // Still not a turn: §3.5 caps TURNS, and "served but not counted" stays correct. The one report
     // present is the accept-side reconciliation, which is what makes a HELD connection safe.
     expect(loads()).toEqual([{ type: 'load', inFlight: 0 }]);
@@ -255,7 +256,7 @@ describe('createWorkerRuntime', () => {
     client.destroy();
     // ...and the connection ending is a second reconciliation point. Both are kept: accept covers the
     // held-open case, close keeps a keep-alive socket carrying many turns exact.
-    await vi.waitFor(() =>
+    await until(() =>
       expect(loads()).toEqual([
         { type: 'load', inFlight: 0 },
         { type: 'load', inFlight: 0 },
@@ -284,7 +285,7 @@ describe('createWorkerRuntime', () => {
     rt.accept(turnServer);
     turnClient.write('POST /turn HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n');
     // 0 from the accept-side reconciliation, then 1 when the turn starts.
-    await vi.waitFor(() =>
+    await until(() =>
       expect(loads()).toEqual([
         { type: 'load', inFlight: 0 },
         { type: 'load', inFlight: 1 },
@@ -296,10 +297,10 @@ describe('createWorkerRuntime', () => {
     probeClient.write('GET /health HTTP/1.1\r\nHost: x\r\n\r\n');
     const received: Buffer[] = [];
     probeClient.on('data', (c: Buffer) => received.push(c));
-    await vi.waitFor(() => expect(Buffer.concat(received).toString()).toContain('200'));
+    await until(() => expect(Buffer.concat(received).toString()).toContain('200'));
 
     probeClient.destroy();
-    await vi.waitFor(() =>
+    await until(() =>
       expect(loads()).toEqual([
         { type: 'load', inFlight: 0 },
         { type: 'load', inFlight: 1 },
@@ -355,6 +356,14 @@ describe('createWorkerRuntime', () => {
 });
 
 describe('startStatsReporter', () => {
+  // The reporter's interval, stepped by hand: each tick is one report.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('reports stats on an interval, and load stays exactly §3.9 s three rows', async () => {
     const sent: unknown[] = [];
     const stop = startStatsReporter({
@@ -363,10 +372,10 @@ describe('startStatsReporter', () => {
       lag: () => 3.5,
       rss: () => 1_000,
     });
-    await new Promise((r) => setTimeout(r, 20));
+    vi.advanceTimersByTime(20);
     stop();
     const stats = sent.filter((m) => (m as { type: string }).type === 'stats');
-    expect(stats.length).toBeGreaterThan(0);
+    expect(stats).toHaveLength(4); // one per interval
     expect(stats[0]).toMatchObject({ type: 'stats', loopLagP99Ms: 3.5, rssBytes: 1_000 });
     // The hot message is untouched: no percentile is computed per turn edge.
     expect(sent.some((m) => (m as { type: string }).type === 'load')).toBe(false);
@@ -380,10 +389,11 @@ describe('startStatsReporter', () => {
       lag: () => 1,
       rss: () => 1,
     });
+    vi.advanceTimersByTime(5);
+    expect(sent.length).toBe(1); // it was reporting
     stop();
-    const n = sent.length;
-    await new Promise((r) => setTimeout(r, 20));
-    expect(sent.length).toBe(n);
+    vi.advanceTimersByTime(20);
+    expect(sent.length).toBe(1);
   });
 
   it('carries all six async fields onto the stats message when asyncStats reports them', async () => {
@@ -403,7 +413,7 @@ describe('startStatsReporter', () => {
         asyncOldestAgeMs: 4_000,
       }),
     });
-    await vi.waitFor(() => expect(sent.length).toBeGreaterThan(0));
+    vi.advanceTimersByTime(5);
     stop();
     expect(sent[0]).toMatchObject({
       type: 'stats',
@@ -426,7 +436,7 @@ describe('startStatsReporter', () => {
       rss: () => 1,
       asyncStats: () => undefined,
     });
-    await vi.waitFor(() => expect(sent.length).toBeGreaterThan(0));
+    vi.advanceTimersByTime(5);
     stop();
     const keys = Object.keys(sent[0]!);
     for (const k of [
@@ -490,6 +500,10 @@ describe('statsIntervalMs', () => {
 
 /** Drive an HTTP request through a WorkerRuntime and await its completion. */
 async function driveRequest(runtime: WorkerRuntime, method: string, path: string): Promise<void> {
+  // The server side's response 'close', which is what ends (or, adopted, does not end) the slot.
+  const closed = new Promise<void>((r) =>
+    runtime.server.once('request', (_req, res) => res.once('close', () => r())),
+  );
   const srv = createNetServer((sock) => runtime.accept(sock));
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
   const port = (srv.address() as { port: number }).port;
@@ -501,7 +515,7 @@ async function driveRequest(runtime: WorkerRuntime, method: string, path: string
     req.on('error', reject);
     req.end();
   });
-  await new Promise((r) => setTimeout(r, 20)); // let 'close' fire server-side
+  await closed;
   srv.close();
 }
 

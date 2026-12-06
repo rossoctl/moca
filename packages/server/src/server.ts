@@ -1496,7 +1496,11 @@ export function handler(req: IncomingMessage, res: ServerResponse): void {
   res.writeHead(404).end();
 }
 
-export function startServer(port = PORT): ReturnType<typeof createServer> {
+/**
+ * Starts the server on `port`, on every address unless `host` names one. Tests name the loopback
+ * they call: a server on every address can be given a port another process holds on 127.0.0.1.
+ */
+export function startServer(port = PORT, host?: string): ReturnType<typeof createServer> {
   // Before anything binds: the shared boot function refuses a malformed keyset and an inconsistent
   // tenancy configuration, and scrubs ambient credentials under multi tenancy (MI1 §5 R2).
   prepareServerProcess(process.env);
@@ -1507,9 +1511,9 @@ export function startServer(port = PORT): ReturnType<typeof createServer> {
     server.close(() => process.exit(0));
   });
 
-  server.listen(port, () => {
-    console.log(`moca listening on :${port}`);
-  });
+  const listening = () => console.log(`moca listening on :${port}`);
+  if (host === undefined) server.listen(port, listening);
+  else server.listen(port, host, listening);
 
   return server;
 }

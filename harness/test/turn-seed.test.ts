@@ -17,6 +17,7 @@ import {
   seedWorkspace,
 } from '../src/run-turn.js';
 import { buildLeafBindScript, configCacheDir } from '../src/config-overlay.js';
+import { until } from './helpers/until.js';
 
 /**
  * The template seed (session-templates spec ยง5), run through a fake transport that executes the
@@ -269,8 +270,10 @@ describe('acquireTurnSandbox seeds a templated session (session-templates spec ย
       transport: 'grpc' as const,
     };
     const transport = {
+      // The seed holds until two renewals land, so both land mid-seed: the interval is armed only
+      // around the seed.
       exec: async () => {
-        await new Promise((r) => setTimeout(r, 120));
+        await until(() => beats >= 2);
         return { stdout: Buffer.alloc(0), exitCode: 0, truncated: false };
       },
       close: async () => {},
@@ -284,7 +287,7 @@ describe('acquireTurnSandbox seeds a templated session (session-templates spec ย
         SH_REMOTE_SANDBOX: '1',
         // The floor is 1 s, so a 3 s TTL renews every 1 s; the heartbeat knob caps it lower.
         KAGENTI_SANDBOX_LEASE_TTL_MS: '3000',
-        KAGENTI_SANDBOX_HEARTBEAT_MS: '20',
+        KAGENTI_SANDBOX_HEARTBEAT_MS: '20', // timing: the renewal interval under test
       } as NodeJS.ProcessEnv,
       '/h',
       's-1',

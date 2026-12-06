@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { keyIdFor, makeSigner, publicKeyToBase64 } from '@moca/control-plane';
 import { startServer } from '../src/server.js';
 import { seedBytesNeeded } from '../src/workloads.js';
+import { until } from './helpers/until.js';
 
 // The workload lifecycle against a real Redis (its Lua compare-and-set is the point) and a fake
 // Context Service that implements the trusted API's observable rules.
@@ -213,7 +214,7 @@ beforeEach(async () => {
     REDIS_URL,
   }))
     vi.stubEnv(key, value);
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
   if (!server.listening) await new Promise<void>((resolve) => server.once('listening', resolve));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
@@ -772,9 +773,7 @@ describe('lifecycle races', () => {
     await create(alice, 'keep');
     const release = cs.hold('create');
     const creating = create(alice, 'early');
-    await vi.waitFor(() =>
-      expect(cs.calls.some((c) => c.path === '/internal/v1/contexts')).toBe(true),
-    );
+    await until(() => expect(cs.calls.some((c) => c.path === '/internal/v1/contexts')).toBe(true));
     expect((await call('DELETE', '/workloads/early', alice)).status).toBe(204);
     release();
     expect(await creating).toEqual({ status: 409, body: { error: 'workload_state_changed' } });
@@ -788,7 +787,7 @@ describe('lifecycle races', () => {
   it('a stale create does not roll back the Context of a newer re-creation', async () => {
     const release = cs.hold('create');
     const stale = create(alice, 'reused');
-    await vi.waitFor(() => expect(cs.calls.length).toBe(1));
+    await until(() => expect(cs.calls.length).toBe(1));
     expect((await call('DELETE', '/workloads/reused', alice)).status).toBe(204);
     expect((await create(alice, 'reused')).status).toBe(201);
     const [[newer]] = cs.ownedBy(alice);
@@ -808,7 +807,7 @@ describe('lifecycle races', () => {
     // Context Service freezes, then the delete lands before Moca records the activation.
     const release = cs.hold('freeze', 'after');
     const activating = call('POST', '/workloads/race/activate', alice, { revision: REVISION });
-    await vi.waitFor(() => expect(cs.calls.some((c) => c.path.endsWith('/freeze'))).toBe(true));
+    await until(() => expect(cs.calls.some((c) => c.path.endsWith('/freeze'))).toBe(true));
     expect((await call('DELETE', '/workloads/race', alice)).status).toBe(204);
     release();
     expect(await activating).toEqual({ status: 409, body: { error: 'workload_state_changed' } });
@@ -822,7 +821,7 @@ describe('lifecycle races', () => {
     // The delete is held at Context Service, so the record is already `deleting` while it waits.
     const release = cs.hold('delete');
     const deleting = call('DELETE', '/workloads/observed', alice);
-    await vi.waitFor(() => expect(cs.calls.some((c) => c.method === 'DELETE')).toBe(true));
+    await until(() => expect(cs.calls.some((c) => c.method === 'DELETE')).toBe(true));
     const raw = await redis.get(key);
     expect(await call('GET', '/workloads/observed', alice)).toMatchObject({
       status: 200,
@@ -852,7 +851,7 @@ describe('lifecycle races', () => {
     // The first delete is held at Context Service, the record already `deleting`.
     const release = cs.hold('delete');
     const first = call('DELETE', '/workloads/twice', alice);
-    await vi.waitFor(() => expect(cs.calls.some((c) => c.method === 'DELETE')).toBe(true));
+    await until(() => expect(cs.calls.some((c) => c.method === 'DELETE')).toBe(true));
     // The second reads the `deleting` record and finishes the same delete.
     const second = await call('DELETE', '/workloads/twice', alice);
     release();
@@ -885,7 +884,10 @@ class FakeProvisioner {
   private queue: Promise<void> = Promise.resolve();
   /** What happened, in order, as the provisioner finished it. */
   done: string[] = [];
+  /** Every request's method, in order, as it arrived: before it queues behind another. */
+  arrived: string[] = [];
   server = http.createServer((req, res) => {
+    this.arrived.push(req.method ?? '');
     const run = this.queue.then(() => this.handle(req, res));
     this.queue = run.catch(() => undefined);
   });
@@ -1121,6 +1123,8 @@ describe('a workload with sandboxes of its own (phase 2)', () => {
   it('a DELETE after a PUT the worker gave up on waits for it, and only then deletes the Context', async () => {
     await create(alice, 'demo', { sandboxes: { count: 1 } });
     cs.upload(alice);
+    // timing: the worker's real bound, which gives up on the PUT: long enough for the PUT to reach
+    // the provisioner first (the worker has no seam to give up on that event instead)
     vi.stubEnv('MOCA_PROVISIONER_TIMEOUT_MS', '50');
     let release!: () => void;
     prov.putGate = new Promise<void>((resolve) => (release = resolve));
@@ -1131,7 +1135,9 @@ describe('a workload with sandboxes of its own (phase 2)', () => {
     });
     vi.stubEnv('MOCA_PROVISIONER_TIMEOUT_MS', '');
     const deleting = call('DELETE', '/workloads/demo', alice);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The DELETE has reached the provisioner, which holds it behind the PUT: the Context's delete
+    // can only follow it.
+    await until(() => prov.arrived.includes('DELETE'));
     // Queued behind the PUT: the Context is untouched while it runs.
     expect(cs.calls.some((c) => c.method === 'DELETE')).toBe(false);
     release();

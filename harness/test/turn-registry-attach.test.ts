@@ -13,8 +13,10 @@ import {
   TurnRegistry,
   watchKey,
 } from '../src/turn-registry.js';
+import { until } from './helpers/until.js';
 
 const URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
+// timing: renewMs drives the registry's real renewal interval, and the follower's XREAD block
 const T = { leaseMs: 300, renewMs: 100, detachedMaxMs: 60_000, logTtlS: 60, maxLen: 1000 };
 const redis = createClient({ url: URL });
 await redis.connect();
@@ -30,6 +32,17 @@ const reg = (timings: Partial<typeof T> = {}, attach: Partial<AttachCaps> = {}) 
   return r;
 };
 const sid = () => `s-${randomUUID()}`;
+/**
+ * A database no other test file uses, so its blocked readers are the test's own: `CLIENT LIST`
+ * names each client's db, and a reader parked in XREAD BLOCK shows flag `b` and cmd `xread`.
+ */
+const READER_DB_URL = `${URL.replace(/\/\d*$/, '')}/9`;
+const blockedReaders = async () =>
+  String(await redis.sendCommand(['CLIENT', 'LIST']))
+    .split('\n')
+    .filter((l) => /\bdb=9\b/.test(l) && /\bcmd=xread\b/.test(l) && /\bflags=\S*b/.test(l)).length;
+/** A follower whose XREAD BLOCK outlasts any test: only a frame arriving, an abort or a close ends it. */
+const neverTimes = { ...T, renewMs: 3_600_000 };
 const done = (sessionId: string) => ({ type: 'done' as const, sessionId, stopReason: 'stop' });
 async function collect(gen: AsyncGenerator<LoggedFrame>): Promise<LoggedFrame[]> {
   const out: LoggedFrame[] = [];
@@ -91,8 +104,8 @@ describe('attach', () => {
     const reading = (async () => {
       for await (const f of gen) got.push(f);
     })();
-    await expect.poll(() => got.length).toBe(1); // the turn frame
-    await expect.poll(() => redis.exists(watchKey(s, turn.turnId))).toBe(1);
+    await until(() => expect(got).toHaveLength(1)); // the turn frame
+    await until(async () => (await redis.exists(watchKey(s, turn.turnId))) === 1);
     await turn.append({ type: 'text', delta: 'live' });
     await turn.end(done(s));
     await reading;
@@ -124,8 +137,7 @@ describe('attach', () => {
   it('writes one synthetic terminal when the owner is gone, under concurrent attaches', async () => {
     const s = sid();
     const turnId = randomUUID();
-    // A turn whose owner "crashed": a lapsing lease, a log with no terminal.
-    await redis.set(activeKey(s), JSON.stringify({ turnId }), { PX: 200 });
+    // A turn whose owner "crashed": its lease already lapsed, a log with no terminal.
     await redis.set(lastKey(s), turnId);
     await redis.xAdd(eventsKey(s, turnId), '*', {
       f: JSON.stringify({ type: 'turn', turnId, sessionId: s }),
@@ -156,37 +168,36 @@ describe('attach', () => {
   });
 
   it('abort destroys the reader at once', async () => {
-    const owner = reg();
+    const owner = new TurnRegistry({ url: READER_DB_URL, ownerId: 'o-abort', timings: T });
+    regs.push(owner);
     const s = sid();
     await owner.begin(s);
-    // A 1 s block window, so "at once" and "when the block times out" are far apart.
-    const slow = new TurnRegistry({ url: URL, ownerId: 'slow', timings: { ...T, renewMs: 2000 } });
+    const slow = new TurnRegistry({ url: READER_DB_URL, ownerId: 'slow', timings: neverTimes });
     regs.push(slow);
     const ac = new AbortController();
     const gen = slow.attach(s, undefined, ac.signal);
     await gen.next(); // the turn frame
     const pending = gen.next();
-    await new Promise((r) => setTimeout(r, 100)); // the reader is now blocked in XREAD
-    const t0 = Date.now();
+    await until(async () => (await blockedReaders()) === 1); // parked in XREAD BLOCK
     ac.abort();
+    // The block outlasts the test, so only the abort can end it.
     await expect(pending).resolves.toMatchObject({ done: true });
-    expect(Date.now() - t0).toBeLessThan(200);
   });
 
   it('close ends a following attach at once and quietly', async () => {
-    const owner = reg();
+    const owner = new TurnRegistry({ url: READER_DB_URL, ownerId: 'o-close', timings: T });
+    regs.push(owner);
     const s = sid();
     await owner.begin(s);
-    const r = new TurnRegistry({ url: URL, ownerId: 'closer', timings: { ...T, renewMs: 2000 } });
+    const r = new TurnRegistry({ url: READER_DB_URL, ownerId: 'closer', timings: neverTimes });
     regs.push(r);
     const gen = r.attach(s, undefined);
     await gen.next(); // the turn frame
     const pending = gen.next();
-    await new Promise((res) => setTimeout(res, 100)); // blocked in XREAD
-    const t0 = Date.now();
+    await until(async () => (await blockedReaders()) === 1); // parked in XREAD BLOCK
     await r.close();
+    // At once, not when the block times out: it outlasts the test.
     await expect(pending).resolves.toMatchObject({ done: true });
-    expect(Date.now() - t0).toBeLessThan(200); // at once, not when the 1 s block times out
   });
   it('a cursor at the terminal ends at once with only the turn frame', async () => {
     const owner = reg();
@@ -194,12 +205,11 @@ describe('attach', () => {
     const turn = await owner.begin(s);
     await turn.append({ type: 'text', delta: 'a' });
     const { id } = await turn.end(done(s));
-    const t0 = Date.now();
-    const got = await collect(reg().attach(s, id!));
+    // At once, not after a block: one would outlast the test.
+    const got = await collect(reg(neverTimes).attach(s, id!));
     expect(types(got)).toEqual(['turn']);
     // Marked ended: the client knows nothing more is coming, rather than reading a truncation.
     expect(got[0]!.frame).toEqual({ type: 'turn', turnId: turn.turnId, sessionId: s, ended: true });
-    expect(Date.now() - t0).toBeLessThan(500);
   });
 
   it('a replay from the start does not mark the turn frame ended', async () => {
@@ -234,28 +244,37 @@ describe('attach', () => {
     const s = sid();
     const turn = await owner.begin(s);
     await redis.del(activeKey(s));
-    await collect(reg().attach(s, undefined)); // owner_lost at t0: marker and log until t0+ttl
-    await new Promise((r) => setTimeout(r, 1100));
-    await turn.end(done(s)); // t1: END refreshes the log's TTL to t1+ttl, so the marker's too
+    await collect(reg().attach(s, undefined)); // owner_lost: marker and log until now+ttl
+    // As if half the TTL had passed for the marker: END refreshes the log's TTL, and must the marker's.
+    await redis.expire(termKey(s, turn.turnId), 30);
+    await turn.end(done(s));
     const term = await redis.pTTL(termKey(s, turn.turnId));
     const log = await redis.pTTL(eventsKey(s, turn.turnId));
-    expect(log).toBeGreaterThan(0);
-    expect(term).toBeGreaterThanOrEqual(log);
+    expect(log).toBeGreaterThan(30_000);
+    expect(term).toBeGreaterThanOrEqual(log - 1000);
   });
 
   it('after the first marker TTL would have passed, an attach writes no second owner_lost', async () => {
-    const short = { logTtlS: 2 };
-    const owner = reg(short);
+    const owner = reg();
     const s = sid();
     const turn = await owner.begin(s);
     await redis.del(activeKey(s));
-    await collect(reg(short).attach(s, undefined)); // t0: owner_lost, marker until t0+2 s
-    await new Promise((r) => setTimeout(r, 1200));
-    await turn.end(done(s)); // t1 = t0+1.2 s: log (and now marker) until t1+2 s
-    await new Promise((r) => setTimeout(r, 1100)); // t0+2.3 s: past the marker's original TTL
+    await collect(reg().attach(s, undefined)); // t0: owner_lost, marker and log until t0+60 s
+    const keys = [termKey(s, turn.turnId), eventsKey(s, turn.turnId)];
+    // Redis ages a key by its TTL alone: lowering it stands for the time passing.
+    const age = async (ms: number) => {
+      for (const k of keys) {
+        const left = (await redis.pTTL(k)) - ms;
+        if (left > 0) await redis.pExpire(k, left);
+        else await redis.del(k); // past its TTL: gone, as Redis would have it
+      }
+    };
+    await age(30_000); // t1 = t0+30 s
+    await turn.end(done(s)); // log (and now marker) until t1+60 s
+    await age(30_000); // t0+60 s: past the marker's original TTL, inside its refreshed one
     const before = await redis.xLen(eventsKey(s, turn.turnId));
     expect(before).toBeGreaterThan(0);
-    const got = await collect(reg(short).attach(s, undefined));
+    const got = await collect(reg().attach(s, undefined));
     expect(got.at(-1)!.frame).toMatchObject({ abortReason: 'owner_lost' });
     expect(await redis.xLen(eventsKey(s, turn.turnId))).toBe(before);
     const rows = (await redis.xRange(eventsKey(s, turn.turnId), '-', '+')) ?? [];
@@ -294,7 +313,7 @@ describe('attach', () => {
     const reading = (async () => {
       for await (const f of gen) got.push(f);
     })();
-    await expect.poll(() => got.length).toBe(1);
+    await until(() => expect(got).toHaveLength(1));
     await turn.append({ type: 'text', delta: 'live' });
     await turn.end(done(s));
     await reading;
@@ -328,7 +347,7 @@ describe('attach caps', () => {
     const reading = (async () => {
       for await (const f of gen) got.push(f);
     })();
-    await expect.poll(() => got.length).toBe(1);
+    await until(() => expect(got).toHaveLength(1));
     return { got, reading };
   }
 
@@ -381,7 +400,7 @@ describe('attach caps', () => {
     const owner = reg();
     const s = sid();
     await owner.begin(s);
-    const follower = reg({ renewMs: 2000 }, { perProcess: 1 });
+    const follower = reg(neverTimes, { perProcess: 1 }); // only the abort ends its read
     const ac = new AbortController();
     const gen = follower.attach(s, undefined, ac.signal);
     await gen.next();
@@ -390,7 +409,7 @@ describe('attach caps', () => {
     await expect(pending).resolves.toMatchObject({ done: true });
     expect(follower.attachReaders()).toBe(0);
     // Not merely decremented: the slot is usable again, which the cap of 1 proves.
-    const closing = reg({ renewMs: 2000 }, { perProcess: 1 });
+    const closing = reg(neverTimes, { perProcess: 1 }); // only the close ends its read
     const g2 = closing.attach(s, undefined);
     await g2.next();
     const p2 = g2.next();

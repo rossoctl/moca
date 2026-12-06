@@ -72,8 +72,11 @@ afterEach(() => {
   errorLog.mockRestore();
 });
 
-/** Let any socket events still queued after the call surface before asserting. */
-const settle = () => new Promise((r) => setTimeout(r, 50));
+/**
+ * Let any socket events still queued after the call surface before asserting: an uncaught error
+ * from them is the finding, and nothing marks that the last of them has come.
+ */
+const settle = () => new Promise((r) => setTimeout(r, 50)); // timing: a negative check on socket I/O
 
 describe('makeRuntimeReporter survives Redis client errors (#423 Task 16b, defect B)', () => {
   it('against a closed port: resolves, and a client error afterwards neither throws nor goes uncaught', async () => {
@@ -105,15 +108,10 @@ describe('makeRuntimeReporter survives Redis client errors (#423 Task 16b, defec
     try {
       const reporter = makeRuntimeReporter(`redis://127.0.0.1:${server.port}`, 1);
 
-      // Raced against a deadline: without the listener the throw escapes node-redis's own error
-      // handling half-way, so the command is never flushed and the call never settles. The uncaught
-      // exception is the finding; the hang is its symptom here.
-      let deadline: ReturnType<typeof setTimeout> | undefined;
-      const outcome = await Promise.race([
-        reporter('sid-1', { harnessPod: 'p' }).then(() => 'resolved'),
-        new Promise((r) => (deadline = setTimeout(() => r('still pending after 2 s'), 2000))),
-      ]);
-      clearTimeout(deadline);
+      // Without the listener the throw escapes node-redis's own error handling half-way, so the
+      // command is never flushed and the call never settles: the test then fails at its timeout.
+      // The uncaught exception is the finding; the hang is its symptom here.
+      const outcome = await reporter('sid-1', { harnessPod: 'p' }).then(() => 'resolved');
       await settle();
 
       expect(uncaught.map((e) => String(e))).toEqual([]);

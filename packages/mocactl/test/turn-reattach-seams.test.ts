@@ -110,7 +110,6 @@ const cancelledF: TurnFrame = {
   abortReason: 'cancelled',
   errorMessage: 'cancelled',
 };
-/** One turn of the event loop: what the session does at once, or on microtasks, is done by then. */
 /** How many turn frames the session has handled: each sets the turn it is live on. */
 const turnFrames = (events: SessionEvent[]) =>
   events.filter((e) => e.kind === 'frame' && e.frame.type === 'turn').length;

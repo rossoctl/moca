@@ -24,9 +24,10 @@ import { startServer } from '../src/server.js';
 let server: ReturnType<typeof startServer>;
 let base: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   runLeaf.mockReset();
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
+  await new Promise<void>((r) => server.once('listening', () => r()));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
 

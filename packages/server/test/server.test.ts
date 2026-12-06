@@ -41,6 +41,7 @@ vi.mock('@moca/harness/run-leaf', () => ({
 
 import { startServer } from '../src/server.js';
 import { runTurn, executeTurn } from '@moca/harness/run-turn';
+import { until } from './helpers/until.js';
 
 const mockedRunTurn = vi.mocked(runTurn);
 const mockedExecuteTurn = vi.mocked(executeTurn);
@@ -118,7 +119,7 @@ async function post(path: string, body: unknown): Promise<{ status: number; json
 }
 
 beforeAll(async () => {
-  server = startServer(0); // port 0 = random available port
+  server = startServer(0, '127.0.0.1'); // port 0 = random available port
   await new Promise<void>((resolve) => server.on('listening', resolve));
   const addr = server.address();
   if (addr && typeof addr === 'object') {
@@ -286,7 +287,7 @@ describe.each(['/v1/runs/status', '/runs/status'])('GET %s', (status) => {
     });
 
     // The record is the assertion that matters: it proves the run outlived its client.
-    await vi.waitFor(async () => {
+    await until(async () => {
       const r = await (await fetch(`${baseUrl}/runs/status?sessionId=run/disc`)).json();
       expect(r).toMatchObject({ status: 'done', verdict: { item_id: 'i-disc' } });
     });
@@ -386,7 +387,7 @@ describe('POST /turn — back-compat & streaming', () => {
     req.end();
     await firstFrame; // server-side promise resolved by the mock after the first frame
     req.destroy(); // client disconnect
-    await vi.waitFor(() => {
+    await until(() => {
       expect(capturedSignal?.aborted).toBe(true);
     });
   });
