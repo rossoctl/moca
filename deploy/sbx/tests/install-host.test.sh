@@ -59,8 +59,13 @@ export SBX_SYSFS="$TMP/sys" # the read-ahead's sysfs, faked in its block
 export SBX_CGROUP_ROOT="$TMP/cg-host" # the busy-worker check's cgroup tree, faked in its block
 export SBX_SKIP_ROOT_CHECK=1 SBX_ATTACH_TIMEOUT=2 SBX_ATTACH_SETTLE=1 SBX_LIBEXEC_DIR="$TMP/libexec"
 INSTALL="$SRC/deploy/sbx/install-host.sh"
-# A snapshot as build-snapshot.sh writes it, as far as install-host.sh reads one: its guest RAM.
-snap() { mkdir -p "$SBX_SRV/snapshots/$1"; printf '{\n  "hash": "x",\n  "guest_ram_mb": %s\n}\n' "${2:-256}" >"$SBX_SRV/snapshots/$1/manifest.json"; }
+# A snapshot as build-snapshot.sh writes it, as far as install-host.sh reads one: its guest RAM and,
+# when given, its workspace drive (workspace_mb; a snapshot built before the field has none).
+snap() {
+  mkdir -p "$SBX_SRV/snapshots/$1"
+  printf '{\n  "hash": "x",\n  "guest_ram_mb": %s%s\n}\n' "${2:-256}" "${3:+,
+  \"workspace_mb\": $3}" >"$SBX_SRV/snapshots/$1/manifest.json"
+}
 snap default
 snap py312
 # moca-egress is the operator's binary, and the worker waits for its control socket: fake both, so
@@ -90,7 +95,7 @@ grep -q 'no snapshot' "$TMP/out" || fail 'missing-snapshot refusal does not say 
 b="$(bundle sbx_bad)"; sed -i.bak 's/^SANDBOX_TOKEN=.*/SANDBOX_TOKEN=short/' "$b/worker.env"
 ! bash "$INSTALL" "$b" --snapshot default >"$TMP/out" 2>&1 || fail 'accepted a malformed token'
 ! grep -q 'short' "$TMP/out" || fail 'the refusal printed the token value'
-for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' 'SH_WORKSPACE_IMAGE_MB=2g' 'SH_WORKSPACE_IMAGE_MB=0' 'SH_WORKSPACE_IMAGE_MB=2049' \
+for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' \
   'SH_LEASE_IDLE_CEILING_S=30m' 'SH_LEASE_IDLE_CEILING_S=1.5' 'SH_LEASE_IDLE_CEILING_S=0' 'SH_LEASE_IDLE_CEILING_S=299' 'SH_LEASE_IDLE_CEILING_S=86401' 'SH_LEASE_IDLE_CEILING_S= ' \
   'SH_LEASE_CACHE_DROP_S=30s' 'SH_LEASE_CACHE_DROP_S=-1' 'SH_LEASE_CACHE_DROP_S=030' 'SH_LEASE_CACHE_DROP_S=86401' 'SH_LEASE_CACHE_DROP_S= ' \
   'SH_LEASE_CACHE_DROP_CEILING_S=0' 'SH_LEASE_CACHE_DROP_CEILING_S=29' 'SH_LEASE_CACHE_DROP_CEILING_S=060' 'SH_LEASE_CACHE_DROP_CEILING_S=86401' 'SH_LEASE_CACHE_DROP_CEILING_S= '; do
@@ -133,9 +138,11 @@ for f in "$A" "$B"; do
   grep -qx 'RELAY_TLS=true' "$f" || fail "$f: RELAY_TLS"
 done
 grep -qx 'SH_WORKSPACE_IDLE=216h' "$A" || fail "$A: SH_WORKSPACE_IDLE is not the bundle's 216h"
-grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$A" || fail "$A: SH_WORKSPACE_IMAGE_MB is not the bundle's 2048"
+grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$A" || fail "$A: SH_WORKSPACE_IMAGE_MB is not snapshot default's 2048"
 grep -qx 'SH_WORKSPACE_IDLE=240h' "$B" || fail "$B: SH_WORKSPACE_IDLE is not the bundle's 240h"
-grep -qx 'SH_WORKSPACE_IMAGE_MB=1536' "$B" || fail "$B: SH_WORKSPACE_IMAGE_MB is not the bundle's 1536"
+# The bundle's 1536 is not used: the image is the snapshot's drive (py312 records none: 2048).
+grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$B" || fail "$B: SH_WORKSPACE_IMAGE_MB is not snapshot py312's 2048"
+grep -q 'SH_WORKSPACE_IMAGE_MB in .* (1536) is not used' "$TMP/out" || fail "the bundle's 1536 was dropped without saying so: $(cat "$TMP/out")"
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$A" || fail "$A: SH_LEASE_IDLE_CEILING_S is not the bundle's 1800"
 grep -qx 'SH_LEASE_IDLE_CEILING_S=3600' "$B" || fail "$B: SH_LEASE_IDLE_CEILING_S is not the bundle's 3600"
 [[ "$(grep -c '^SH_LEASE_IDLE_CEILING_S=' "$B")" == 1 ]] || fail "$B: SH_LEASE_IDLE_CEILING_S written twice"
@@ -252,10 +259,10 @@ grep -qF "left in place: $SBX_SRV/jail/j0123456789ab " "$TMP/out" || fail "the j
 rm -rf "$SBX_SRV/jail/j0123456789ab" "$SBX_SRV/jail/sbx_py312"
 pass "a reinstall and an uninstall remove the worker's own legacy jail <SBX_SRV>/jail/<id>, keep its files' data, and say so"
 
-# A bundle without SH_WORKSPACE_IMAGE_MB gets microvm-worker's default, 2048 MiB; one from before the
+# A bundle without SH_WORKSPACE_IMAGE_MB gets the snapshot's drive (default records none: 2048 MiB); one from before the
 # lease policy (no SH_LEASE_IDLE_CEILING_S) gets 1800 s, the default of both the worker and setup.sh.
 bash "$INSTALL" "$(bundle sbx_old $'SH_WORKSPACE_IDLE=216h\n')" --snapshot default >"$TMP/out" 2>&1 || fail 'install a bundle with no image size'
-grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$SBX_ENV_DIR/workers/sbx_old.env" || fail 'SH_WORKSPACE_IMAGE_MB is not the 2048 default'
+grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$SBX_ENV_DIR/workers/sbx_old.env" || fail "SH_WORKSPACE_IMAGE_MB is not snapshot default's 2048"
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$SBX_ENV_DIR/workers/sbx_old.env" || fail 'SH_LEASE_IDLE_CEILING_S is not the 1800 default'
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$SBX_ENV_DIR/workers/sbx_old.env" || fail 'SH_LEASE_CACHE_DROP_S is not the 30 default'
 bash "$INSTALL" --uninstall sbx_old >"$TMP/out" 2>&1 || fail 'uninstall sbx_old'
@@ -1373,3 +1380,44 @@ for case in 'enable sbx-sampler.timer' 'restart sbx-sampler.timer' write; do
   [[ ! -e "$SS" && ! -e "$SU" && ! -e "$ST" && ! -s "$EM" ]] || fail "the uninstall left sampler files or lines after a failed step ($case): $(cat "$EM")"
 done
 pass 'a failed sampler step (enable, restart, a unit file write) warns with the step and never fails the worker install; the uninstall cleans up'
+
+# The workspace image is the snapshot's own drive, workspace_mb in its manifest.json
+# (build-snapshot.sh --workspace-mb), never the bundle's SH_WORKSPACE_IMAGE_MB: 2048 MiB only for a
+# snapshot built before the field was recorded, whose drive was 2 GiB (#907).
+snap ws4g 256 4096
+snap wsbad 256 '"big"'
+snap wsbig 256 99999999
+snap wssmall 256 255
+ws_bundle() { bundle "$1" "SH_WORKSPACE_IDLE=216h"$'\n'"${2:+SH_WORKSPACE_IMAGE_MB=$2$'\n'}"; }
+for case_ in 'ws4g - 4096' 'ws4g 4096 4096' 'ws4g 8192 4096' 'ws4g 2048 4096' 'default - 2048' 'default 4096 2048' 'default 2g 2048'; do
+  read -r s mb want <<<"$case_"
+  [[ "$mb" != - ]] || mb=''
+  bash "$INSTALL" "$(ws_bundle sbx_ws "$mb")" --snapshot "$s" >"$TMP/out" 2>&1 || fail "refused bundle SH_WORKSPACE_IMAGE_MB='$mb' on snapshot $s: $(cat "$TMP/out")"
+  grep -qx "SH_WORKSPACE_IMAGE_MB=$want" "$SBX_ENV_DIR/workers/sbx_ws.env" ||
+    fail "bundle '$mb' on snapshot $s: SH_WORKSPACE_IMAGE_MB is not the snapshot's $want: $(grep SH_WORKSPACE_IMAGE_MB "$SBX_ENV_DIR/workers/sbx_ws.env")"
+  n="$(grep -c 'SH_WORKSPACE_IMAGE_MB in .* is not used' "$TMP/out" || true)"
+  if [[ -z "$mb" || "$mb" == "$want" ]]; then
+    [[ "$n" == 0 ]] || fail "bundle '$mb' on snapshot $s: logged a difference where there is none"
+  else
+    [[ "$n" == 1 ]] || fail "bundle '$mb' on snapshot $s: the difference is not logged exactly once ($n): $(cat "$TMP/out")"
+    grep -q "snapshot $s's $want MiB workspace drive" "$TMP/out" || fail "the log line does not name snapshot $s's $want MiB drive"
+  fi
+  bash "$INSTALL" --uninstall sbx_ws >"$TMP/out" 2>&1 || fail 'uninstall sbx_ws'
+done
+bash "$INSTALL" "$(ws_bundle sbx_ws 4096)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_ws on snapshot default'
+grep -q 'built before' "$TMP/out" ||
+  fail "the old snapshot's line does not say its 2048 MiB is the drive of a snapshot without the field"
+bash "$INSTALL" --uninstall sbx_ws >"$TMP/out" 2>&1 || fail 'uninstall sbx_ws'
+: >"$MOCK_LOG"
+! bash "$INSTALL" "$(ws_bundle sbx_ws 1024)" --snapshot wsbad >"$TMP/out" 2>&1 || fail 'accepted a snapshot whose workspace_mb is not a number'
+grep -q 'workspace_mb' "$TMP/out" || fail "the malformed workspace_mb refusal does not name the field: $(cat "$TMP/out")"
+! grep -q systemctl "$MOCK_LOG" || fail 'touched systemd before refusing a malformed workspace_mb'
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_ws.env" ]] || fail 'wrote the worker env before refusing a malformed workspace_mb'
+for s in wsbig wssmall; do
+  : >"$MOCK_LOG"
+  ! bash "$INSTALL" "$(ws_bundle sbx_ws)" --snapshot "$s" >"$TMP/out" 2>&1 || fail "accepted snapshot $s, whose workspace_mb is outside 256-65536"
+  grep -q 'outside build-snapshot.sh' "$TMP/out" || fail "the $s refusal does not name build-snapshot.sh's range: $(cat "$TMP/out")"
+  ! grep -q systemctl "$MOCK_LOG" || fail "touched systemd before refusing snapshot $s"
+  [[ ! -e "$SBX_ENV_DIR/workers/sbx_ws.env" ]] || fail "wrote the worker env before refusing snapshot $s"
+done
+pass "SH_WORKSPACE_IMAGE_MB is the snapshot's recorded drive: 4096 on a 4096 MiB snapshot whatever the bundle says, 2048 on one built before the field, a differing bundle value logged once, a malformed field or one outside build-snapshot.sh's 256-65536 refused before systemd"

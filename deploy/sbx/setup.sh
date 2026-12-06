@@ -163,7 +163,12 @@
 #                           (^[a-z0-9][a-z0-9-]{0,30}$) whose sbx-host-agent may build templates
 #                           (template lifecycle spec §6.1); one bearer each in the Secret
 #                           sbx-template-hosts, and a host-agent bundle each
-#   SBX_WORKSPACE_IMAGE_MB  optional; default 2048 (microvm-worker's SH_WORKSPACE_IMAGE_MB)
+#   SBX_WORKSPACE_IMAGE_MB  optional; default 2048, at most 65536. NOT a worker's workspace size: that
+#                           is each snapshot's own drive (build-snapshot.sh --workspace-mb, default
+#                           2048, recorded as workspace_mb), which install-host.sh sets as the
+#                           worker's SH_WORKSPACE_IMAGE_MB. Here it is only the per-sandbox size the
+#                           disk check below assumes, and the legacy SH_WORKSPACE_IMAGE_MB line of
+#                           each worker bundle, which install-host.sh logs and ignores if it differs
 #   SBX_RELEASE_CONTROL     optional; unset, 0 or 1 (#338). Unset or 1 (the default since #879) turns
 #                           on the relay's control listener (deploy/k8s/base/relay-release-control):
 #                           the control plane releases an ended sandbox's workspace on its worker at
@@ -266,12 +271,13 @@ SUBJECTS_RE="^($GITHUB_SUBJECT|$OIDC_SUBJECT)(,($GITHUB_SUBJECT|$OIDC_SUBJECT))*
 # SBX_WORKSPACE_FS_GIB x 1024 x 8 in 64-bit shell arithmetic: six digits for the factors of the first
 # (< 10^13) and nine for the filesystem size (< 10^13) keep both far from wrapping.
 COUNT6_RE='^[1-9][0-9]{0,5}$'
-# The largest SBX_WORKSPACE_IMAGE_MB a worker can use (#907): a Firecracker guest restored from the golden
-# snapshot keeps the workspace drive size its vmstate recorded, deploy/microvm/build-snapshot.sh's
-# WORKSPACE_IMAGE_BYTES (2 GiB), so it cannot mount a larger image: the worker's startup probe fails
-# ('mount /workspace exited 32') and the worker never attaches. install-host.sh holds the same value;
-# deploy/sbx/tests/setup.test.sh checks both against build-snapshot.sh.
-SNAPSHOT_WORKSPACE_MB=2048
+# #907: a Firecracker guest restored from a snapshot keeps the workspace drive size its vmstate recorded,
+# so it cannot mount a larger image. The drive is a per-build property of each snapshot
+# (deploy/microvm/build-snapshot.sh --workspace-mb, default 2048, recorded as workspace_mb), and
+# install-host.sh sets each worker's SH_WORKSPACE_IMAGE_MB from it. setup.sh sees no snapshot, so it
+# neither caps nor decides a worker's size: SBX_WORKSPACE_IMAGE_MB is only bounded by the largest drive
+# build-snapshot.sh makes (deploy/sbx/tests/setup.test.sh checks the two agree).
+SNAPSHOT_WORKSPACE_MAX_MB=65536
 COUNT9_RE='^[1-9][0-9]{0,8}$'
 HOST_RE='^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'
 MODE_RE='(per-exec|lease|lease\+processes)'
@@ -443,12 +449,15 @@ validate() {
   done
   [[ -z "${SBX_MAX_CONCURRENT_CREATES:-}" || "$SBX_MAX_CONCURRENT_CREATES" =~ $COUNT6_RE ]] ||
     die 'SBX_MAX_CONCURRENT_CREATES must be a positive whole number of at most six digits'
-  ((SBX_WORKSPACE_IMAGE_MB <= SNAPSHOT_WORKSPACE_MB)) ||
-    die "SBX_WORKSPACE_IMAGE_MB ($SBX_WORKSPACE_IMAGE_MB) is larger than the snapshot's $SNAPSHOT_WORKSPACE_MB MiB workspace drive (deploy/microvm/build-snapshot.sh WORKSPACE_IMAGE_BYTES): a restored guest cannot mount the image and the worker never attaches (#907)"
+  ((SBX_WORKSPACE_IMAGE_MB <= SNAPSHOT_WORKSPACE_MAX_MB)) ||
+    die "SBX_WORKSPACE_IMAGE_MB ($SBX_WORKSPACE_IMAGE_MB) is larger than the largest workspace drive a snapshot can have ($SNAPSHOT_WORKSPACE_MAX_MB MiB, deploy/microvm/build-snapshot.sh --workspace-mb) (#907)"
   [[ "${SBX_WORKSPACE_FS_GIB:-}" =~ $COUNT9_RE ]] ||
     die 'SBX_WORKSPACE_FS_GIB must be a positive whole number of at most nine digits'
   # Workspace disk is not admission-controlled on the worker (SBX0 §5.3): the total quota is the
-  # disk control, so every live sandbox's image must fit in 80 % of the workspace filesystem.
+  # disk control, so every live sandbox's image must fit in 80 % of the workspace filesystem. A
+  # coarse, deployment-wide check: each worker's image is its snapshot's drive, which setup.sh cannot
+  # see, so it assumes SBX_WORKSPACE_IMAGE_MB per sandbox. With templates built at other sizes, set it
+  # to the largest; per-template disk becomes a placement input in a follow-up.
   ((SBX_MAX_TOTAL * SBX_WORKSPACE_IMAGE_MB * 10 <= SBX_WORKSPACE_FS_GIB * 1024 * 8)) ||
     die "SBX_MAX_TOTAL ($SBX_MAX_TOTAL) x SBX_WORKSPACE_IMAGE_MB ($SBX_WORKSPACE_IMAGE_MB) exceeds 80% of SBX_WORKSPACE_FS_GIB ($SBX_WORKSPACE_FS_GIB GiB)"
   # SBX0 §5.4: the worker's idle reclaim outlasts the sandbox, so it never reclaims a live one.
