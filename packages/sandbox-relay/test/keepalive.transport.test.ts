@@ -249,6 +249,7 @@ describe('relay keepalive (SBX0 §3.4)', () => {
     const relay = await startRelay({
       port: 0,
       deps,
+      // timing: grpc-js's keepalive at its 1 s floor; only a real PING shows the env was read
       env: { MOCA_RELAY_KEEPALIVE_TIME_MS: '1000', MOCA_RELAY_KEEPALIVE_TIMEOUT_MS: '2000' },
     });
     closers.push(relay.shutdown);

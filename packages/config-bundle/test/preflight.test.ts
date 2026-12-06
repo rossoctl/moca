@@ -308,6 +308,7 @@ describe('checkMemoryLinks ReDoS resistance', () => {
     const adversarial = ['['.repeat(40_000), '[['.repeat(40_000), '[](' + '[(](('.repeat(16_000)];
     const t = performance.now();
     for (const evil of adversarial) checkMemoryLinks(evil, ['included.md']);
+    // timing: a backstop against a true hang; a quadratic cost shows only on the clock
     expect(performance.now() - t).toBeLessThan(ABSOLUTE_CEILING_MS);
   });
 });

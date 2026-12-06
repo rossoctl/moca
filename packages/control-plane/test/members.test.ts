@@ -22,6 +22,8 @@ import { ProvenanceStore, verifyExport } from '../src/provenance.js';
 import { buildHandler } from '../src/server.js';
 import { ctx, codeOf, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 import type { TokenClaims } from '../src/token.js';
+import { queuedOn } from './helpers/locks.js';
+import { until } from './helpers/until.js';
 
 // Enrollment and roles through the API (enrollment and roles spec §3-§6).
 
@@ -426,11 +428,13 @@ describe('the admin role (spec §3, §6)', () => {
     const G = `sha256:${'a'.repeat(64)}`;
     const base: Policy = { ...DEFAULT_POLICY, trustedGateRecords: [G] };
     await policy.set(base, ENV_ADMIN);
-    // CAROL's write is slow: without one step for the check and the write, the settings admin's
-    // removal lands between CAROL's check (against the policy with G) and CAROL's write (with G).
+    // CAROL's write waits for the settings admin's PUT to be queued too: without one step for the
+    // check and the write, the removal lands between CAROL's check (against the policy with G) and
+    // CAROL's write (with G). Under the policy lock the removal waits behind it, or ran before it.
     const set = policy.set.bind(policy);
+    let queued = () => 0;
     policy.set = (async (pol: Policy, subject: string, extra?: Record<string, unknown>) => {
-      if (subject === CAROL) await new Promise((r) => setTimeout(r, 50));
+      if (subject === CAROL) await until(() => queued() >= 2);
       return set(pol, subject, extra);
     }) as typeof policy.set;
     (d as { policy?: FilePolicyStore }).policy = policy;
@@ -443,6 +447,7 @@ describe('the admin role (spec §3, §6)', () => {
     // is checked against the policy without G, and refused as a widening.
     for (const carolFirst of [true, false]) {
       await policy.set(base, ENV_ADMIN);
+      queued = queuedOn('policy');
       const puts = [() => put(who(CAROL), carols), () => put(who(ENV_ADMIN), removal)];
       const [c, s] = carolFirst
         ? await Promise.allSettled(puts.map((f) => f()))
@@ -462,16 +467,19 @@ describe('the admin role (spec §3, §6)', () => {
     const G = `sha256:${'a'.repeat(64)}`;
     const base: Policy = { ...DEFAULT_POLICY, trustedGateRecords: [G] };
     await policy.set(base, ENV_ADMIN);
-    // The settings admin's PUT is slow to write: without one lock for both, CAROL's quota write
-    // lands between that PUT's read and its write, and the PUT's policy replaces it unseen.
+    // The settings admin's PUT waits to write until CAROL's quota write is queued too: without one
+    // lock for both, it lands between that PUT's read and its write, and the PUT's policy replaces
+    // it unseen. Under the policy lock it waits behind the PUT, or ran before it.
     const set = policy.set.bind(policy);
+    let queued = () => 0;
     policy.set = (async (pol: Policy, subject: string, extra?: Record<string, unknown>) => {
-      if (subject === ENV_ADMIN) await new Promise((r) => setTimeout(r, 50));
+      if (subject === ENV_ADMIN) await until(() => queued() >= 2);
       return set(pol, subject, extra);
     }) as typeof policy.set;
     (d as { policy?: FilePolicyStore }).policy = policy;
     await call(d, 'grantAdmin', who(ENV_ADMIN), { subject: CAROL }, {});
     const quota = { templates: 2, buildsQueued: 1, active: 1 };
+    queued = queuedOn('policy');
     const [put, q] = await Promise.all([
       call(d, 'putPolicy', who(ENV_ADMIN), {}, { ...base, trustedGateRecords: [] }),
       call(d, 'putQuota', who(CAROL), { subject: DAVE }, quota),

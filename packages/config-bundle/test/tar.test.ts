@@ -151,20 +151,21 @@ describe('untar on hostile input', () => {
     return Buffer.concat([h, Buffer.alloc(1024)]);
   };
 
-  // A hang is synchronous, so the timeout only reports it; the RED run used a shell timeout.
-  it('throws on a negative size instead of looping', { timeout: 1000 }, () => {
+  // A hang is synchronous, so no test timeout could end it, only report it after the fact; these
+  // pin the throw itself (the RED run used a shell timeout).
+  it('throws on a negative size instead of looping', () => {
     expect(() => untar(hostile('-1000'))).toThrow(/size/);
   });
 
-  it('throws on a non-octal size', { timeout: 1000 }, () => {
+  it('throws on a non-octal size', () => {
     expect(() => untar(hostile('0000009'))).toThrow(/size/);
   });
 
-  it('throws on a non-octal mode', { timeout: 1000 }, () => {
+  it('throws on a non-octal mode', () => {
     expect(() => untar(hostile('00000000001', { mode: '-000644' }))).toThrow(/mode/);
   });
 
-  it('throws on an entry whose content runs past the end of the archive', { timeout: 1000 }, () => {
+  it('throws on an entry whose content runs past the end of the archive', () => {
     expect(() => untar(hostile('00000010000').subarray(0, 600))).toThrow(/truncated/);
   });
 });

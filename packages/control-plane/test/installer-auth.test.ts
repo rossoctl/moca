@@ -45,7 +45,7 @@ beforeEach(async () => {
   // The sandbox profile needs a signing key on the deps the harness did not set: reuse the one
   // makeDeps built (makeDeps' own signer), which startControlPlane verifies against.
   void signer;
-  server = startControlPlane(d, 0);
+  server = startControlPlane(d, 0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   const addr = server.address() as { port: number };
   base = `http://127.0.0.1:${addr.port}`;
@@ -82,7 +82,7 @@ describe('the installer bearer (SH_INSTALLER_TOKEN)', () => {
     // exactly as any other non-token is.
     server.close();
     d = makeDeps({ config: { installerToken: TOKEN, exchangeToken: 'shared-abc' } }); // notsecret
-    server = startControlPlane(d, 0);
+    server = startControlPlane(d, 0, '127.0.0.1');
     await new Promise<void>((r) => server.once('listening', () => r()));
     const addr = server.address() as { port: number };
     base = `http://127.0.0.1:${addr.port}`;
@@ -96,7 +96,7 @@ describe('the installer bearer (SH_INSTALLER_TOKEN)', () => {
   it('matches nothing when no token is configured (fail-closed)', async () => {
     server.close();
     d = makeDeps({ config: { routeProfile: 'sandbox' } });
-    server = startControlPlane(d, 0);
+    server = startControlPlane(d, 0, '127.0.0.1');
     await new Promise<void>((r) => server.once('listening', () => r()));
     const addr = server.address() as { port: number };
     base = `http://127.0.0.1:${addr.port}`;

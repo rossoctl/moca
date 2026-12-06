@@ -95,8 +95,8 @@ describe('POST /v1/config-bundles', () => {
   });
 
   it(
+    // A hang (the bug this pins) fails at the test timeout.
     'refuses a tar with a negative entry size promptly, as digest_mismatch',
-    { timeout: 2000 },
     async () => {
       const h = Buffer.alloc(512);
       h.write('evil.md', 0, 100, 'utf8');
@@ -161,7 +161,7 @@ describe('POST /v1/config-bundles', () => {
       ttlSeconds: 3600,
       now: Math.floor(d.now() / 1000),
     });
-    const server = createServer(buildHandler(d)).listen(0);
+    const server = createServer(buildHandler(d)).listen(0, '127.0.0.1');
     onTestFinished(() => void server.close());
     await new Promise((r) => server.once('listening', r));
     const { port } = server.address() as AddressInfo;
@@ -649,7 +649,7 @@ describe('DELETE /v1/config-bundles/{digest}', () => {
       ttlSeconds: 3600,
       now: Math.floor(d.now() / 1000),
     });
-    const server = createServer(buildHandler(d)).listen(0);
+    const server = createServer(buildHandler(d)).listen(0, '127.0.0.1');
     onTestFinished(() => void server.close());
     await new Promise((r) => server.once('listening', r));
     const { port } = server.address() as AddressInfo;

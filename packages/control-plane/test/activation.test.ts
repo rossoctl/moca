@@ -41,6 +41,9 @@ import {
   seedCredential,
   type TestDeps,
 } from './helpers/deps.js';
+import { activationLock } from '../src/activation-lock.js';
+import { lockOn, queuedOn } from './helpers/locks.js';
+import { until } from './helpers/until.js';
 
 const EX = resolve(__dirname, '../../../deploy/sbx/template-onboarding/examples');
 const SPEC = JSON.parse(readFileSync(join(EX, 'django__django-11133.json'), 'utf8')) as Record<
@@ -210,19 +213,24 @@ function gateActivateRecords(d: TestDeps) {
     }
     return orig(rec);
   }) as typeof prov.append;
+  const lock = lockOn('activation', activationLock(d.templates!));
   return {
     release: () => open(),
     entered: () => entered,
+    held: lock.held,
   };
 }
 /**
- * Starts every op at once, waits until all are held at the gate (or 250 ms: under the lock only
- * one can get there), releases it, and answers each op's outcome: 'ok' or its error code.
+ * Starts every op at once, waits until all are held at the gate, or (under the lock, where only
+ * one can get there) one is at the gate and every other is held behind it on the activation lock
+ * or already done (a refusal can end inside the lock, short of the gate), releases it, and answers
+ * each op's outcome: 'ok' or its error code.
  */
 async function race(g: ReturnType<typeof gateActivateRecords>, ops: (() => Promise<unknown>)[]) {
-  const all = Promise.allSettled(ops.map((f) => f()));
-  for (let i = 0; i < 50 && g.entered() < ops.length; i++)
-    await new Promise((r) => setTimeout(r, 5));
+  let done = 0;
+  const all = Promise.allSettled(ops.map((f) => f().finally(() => done++)));
+  const n = ops.length;
+  await until(() => g.entered() === n || (g.entered() >= 1 && g.entered() + g.held() + done >= n));
   g.release();
   return (await all).map((r) =>
     r.status === 'fulfilled' ? 'ok' : String((r.reason as { code?: string }).code ?? r.reason),
@@ -3512,8 +3520,11 @@ describe('retire (§5.1)', () => {
       const out = await listAll(nowS);
       if (arm) {
         arm = false;
-        creating = refusal(() => sandbox(d, 't1'));
-        await Promise.race([creating, new Promise((r) => setTimeout(r, 200))]);
+        const queued = queuedOn('t1');
+        let settled = false;
+        creating = refusal(() => sandbox(d, 't1')).finally(() => (settled = true));
+        // Queued behind the retire on t1's use lock, or (without the lock) done.
+        await until(() => settled || queued() > 0);
       }
       return out;
     };
@@ -3900,8 +3911,11 @@ describe('reject after the fact (§5.2)', () => {
       prov.append = async (input) => {
         const rec = await append(input);
         if (input.kind === 'activate' && !ending) {
-          ending = ends(d)[0]!();
-          await Promise.race([ending, new Promise((r) => setTimeout(r, 200))]);
+          const lock = lockOn('activation', activationLock(d.templates!));
+          let settled = false;
+          ending = ends(d)[0]!().finally(() => (settled = true));
+          // Held behind this activation on the activation lock, or (without the lock) done.
+          await until(() => settled || lock.held() > 0);
         }
         return rec;
       };
@@ -4018,10 +4032,8 @@ describe('reject after the fact (§5.2)', () => {
     };
     const first = sandbox(d, 't1');
     await inside;
-    const second = await Promise.race([
-      sandbox(d, 't2').then((r) => r.status),
-      new Promise((r) => setTimeout(() => r('waited'), 1000)),
-    ]);
+    // Not held behind t1's lock: it answers while t1's create still waits.
+    const second = (await sandbox(d, 't2')).status;
     expect(second).toBe(201);
     // A retire of t1 waits for t1's create, then sees its sandbox live.
     const retiring = refusal(() =>
@@ -5045,8 +5057,14 @@ describe('memory-aware placement through the routes', () => {
       }
       return orig(rec);
     }) as typeof prov.append;
-    const all = Promise.allSettled([activate(d, 't1', alice), activate(d, 't2', bob)]);
-    for (let i = 0; i < 50 && entered < 2; i++) await new Promise((r) => setTimeout(r, 5));
+    const lock = lockOn('activation', activationLock(d.templates!));
+    let done = 0;
+    const all = Promise.allSettled(
+      [activate(d, 't1', alice), activate(d, 't2', bob)].map((p) => p.finally(() => done++)),
+    );
+    // Both at the gate, or one at the gate and the other held behind it on the activation lock, or
+    // already refused inside it.
+    await until(() => entered === 2 || (entered >= 1 && entered + lock.held() + done >= 2));
     open();
     const out = (await all).map((r) =>
       r.status === 'fulfilled' ? 'ok' : String((r.reason as { code?: string }).code),

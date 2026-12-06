@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 'vitest';
 import {
   checkExchangeAuth,
   checkStaticBearer,
@@ -511,15 +511,13 @@ describe('readyz', () => {
     const d = makeDeps({
       index: { get } as unknown as OwnershipIndex,
       redisReady: () => true,
-      readyzTimeoutMs: 20,
+      readyzTimeoutMs: 0, // the bound under test, spent at once: only it can answer
     });
-    const started = Date.now();
-    const code = await Promise.race([
-      codeOf(() => HANDLERS.readyz!(ctx(), d)),
-      new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 1000).unref()),
-    ]);
-    expect(code).toBe('redis_unavailable');
-    expect(Date.now() - started).toBeLessThan(1000);
+    const armed = vi.spyOn(globalThis, 'setTimeout');
+    onTestFinished(() => armed.mockRestore());
+    // An unbounded probe would wait on the GET forever, so this fails at the test's timeout.
+    expect(await codeOf(() => HANDLERS.readyz!(ctx(), d))).toBe('redis_unavailable');
+    expect(armed.mock.calls.some(([, ms]) => ms === 0)).toBe(true); // the option's bound, not 500
     expect(get).toHaveBeenCalledTimes(1);
   });
 

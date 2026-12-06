@@ -51,7 +51,7 @@ beforeEach(async () => {
   d = makeDeps({ config: { exchangeToken: 'shared-abc' } }); // notsecret
   await seedCredential(d, 'github:1234');
   await seedCredential(d, 'github:9999');
-  server = startControlPlane(d, 0);
+  server = startControlPlane(d, 0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   const addr = server.address() as { port: number };
   base = `http://127.0.0.1:${addr.port}`;

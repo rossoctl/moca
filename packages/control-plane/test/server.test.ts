@@ -6,6 +6,7 @@ import { GRANT_TYP } from '../src/grant.js';
 import { makeSigner, publicKeyFromBase64 } from '../src/token.js';
 import { TestUserProvider } from '../src/identity.js';
 import { makeDeps, seedCredential, type TestDeps } from './helpers/deps.js';
+import { until } from './helpers/until.js';
 
 let server: ReturnType<typeof startControlPlane>;
 let base: string;
@@ -45,7 +46,7 @@ function request(
 beforeEach(async () => {
   d = makeDeps({ config: { exchangeToken: 'shared-abc' } }); // notsecret
   await seedCredential(d);
-  server = startControlPlane(d, 0);
+  server = startControlPlane(d, 0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   const addr = server.address() as { port: number };
   base = `http://127.0.0.1:${addr.port}`;
@@ -97,7 +98,7 @@ describe('SIGTERM', () => {
       d.close = vi.fn(async () => void order.push('close'));
       server.once('close', () => order.push('server closed'));
       process.emit('SIGTERM');
-      await vi.waitFor(() => expect(exit).toHaveBeenCalled(), { timeout: 2000 });
+      await until(() => expect(exit).toHaveBeenCalled());
       expect(order).toEqual(['server closed', 'close', 'exit 0']);
     } finally {
       exit.mockRestore();
@@ -108,10 +109,14 @@ describe('SIGTERM', () => {
     // server.close() reaps the connections that are idle when it is called, but not one that goes
     // idle afterwards: the ingress's keep-alive socket would then hold the exit (and the Redis
     // release) for keepAliveTimeout. The agent reuses the socket /healthz left idle for /readyz.
-    server.keepAliveTimeout = 60_000;
-    vi.spyOn(d.index, 'get').mockImplementation(
-      () => new Promise((r) => setTimeout(() => r(undefined as never), 300)),
-    );
+    server.keepAliveTimeout = 3_600_000; // an exit held for it would outlast the test
+    // /readyz's probe answers only once SIGTERM is in: the request is in flight across it.
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    const probe = vi.spyOn(d.index, 'get').mockImplementation(async () => {
+      await answered;
+      return undefined as never;
+    });
     const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
     const get = (path: string) =>
       new Promise<number>((resolve, reject) => {
@@ -126,10 +131,11 @@ describe('SIGTERM', () => {
     try {
       expect(await get('/healthz')).toBe(200);
       const slow = get('/readyz');
-      await new Promise((r) => setTimeout(r, 50));
+      await until(() => probe.mock.calls.length > 0);
       process.emit('SIGTERM');
+      answer();
       expect(await slow).toBe(200);
-      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0), { timeout: 2000 });
+      await until(() => expect(exit).toHaveBeenCalledWith(0));
     } finally {
       exit.mockRestore();
       agent.destroy();
@@ -379,7 +385,7 @@ describe('error hygiene', () => {
         },
       } as never,
     });
-    const srv = startControlPlane(broken, 0);
+    const srv = startControlPlane(broken, 0, '127.0.0.1');
     await new Promise<void>((r) => srv.once('listening', () => r()));
     const port = (srv.address() as { port: number }).port;
     const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
@@ -473,7 +479,7 @@ describe('the client source (#716)', () => {
         },
       } as never,
     });
-    const srv = startControlPlane(deps, 0);
+    const srv = startControlPlane(deps, 0, '127.0.0.1');
     await new Promise<void>((r) => srv.once('listening', () => r()));
     const port = (srv.address() as { port: number }).port;
     const post = (headers: Record<string, string>) =>
@@ -565,7 +571,7 @@ describe('a feature-gated route is UNROUTED when its feature is off (ADR-0045)',
       testUsers: new TestUserProvider({ count: 2, secret }),
     });
     await seedCredential(d);
-    server = startControlPlane(d, 0);
+    server = startControlPlane(d, 0, '127.0.0.1');
     await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
@@ -626,7 +632,7 @@ describe('the grant lifecycle over real HTTP (MI1 §6.1-§6.2)', () => {
       ]),
     });
     await seedCredential(d);
-    server = startControlPlane(d, 0);
+    server = startControlPlane(d, 0, '127.0.0.1');
     await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 

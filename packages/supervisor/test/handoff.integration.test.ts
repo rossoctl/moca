@@ -1,10 +1,11 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { connect, type Socket } from 'node:net';
 import { once } from 'node:events';
 import { readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { readConfig } from '../src/config.js';
 import { startSupervisor, type Supervisor } from '../src/main.js';
+import { until } from './helpers/until.js';
 
 const sseWorker = fileURLToPath(new URL('./fixtures/sse-worker.mjs', import.meta.url));
 
@@ -13,9 +14,7 @@ function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 }
 
 async function waitReady(sup: Supervisor, n: number): Promise<void> {
-  await vi.waitFor(() => expect(sup.pool.views().filter((v) => v.healthy)).toHaveLength(n), {
-    timeout: 5000,
-  });
+  await until(() => expect(sup.pool.views().filter((v) => v.healthy)).toHaveLength(n));
 }
 
 /** Descriptor count for this process; Linux-only, so the leak test skips elsewhere. */
@@ -27,11 +26,11 @@ async function openFdCount(): Promise<number> {
   }
 }
 
-/** Open a raw connection, write `request`, and collect until the server closes or `until` hits. */
+/** Open a raw connection, write `request`, and collect until the server closes or `enough` holds. */
 async function speak(
   port: number,
   request: string,
-  until?: (text: string) => boolean,
+  enough?: (text: string) => boolean,
 ): Promise<{ socket: Socket; text: string }> {
   const socket = connect(port, '127.0.0.1');
   await once(socket, 'connect');
@@ -42,7 +41,7 @@ async function speak(
     const done = (): void => resolve();
     socket.on('data', (c: Buffer) => {
       chunks.push(c);
-      if (until?.(text())) resolve();
+      if (enough?.(text())) resolve();
     });
     socket.on('end', done);
     socket.on('error', reject);
@@ -65,8 +64,8 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
 
@@ -122,8 +121,8 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
     for (let i = 1; i <= 20; i += 1) {
@@ -132,7 +131,7 @@ describe('socket hand-off, end to end', () => {
       );
       expect(text, `connection ${i}`).toContain('"pid"');
       socket.destroy();
-      await vi.waitFor(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0));
+      await until(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0));
     }
   }, 30_000);
 
@@ -141,8 +140,8 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '2' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
     const pids = new Set<number>();
@@ -163,8 +162,8 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
     const pidFor = async (sid: string): Promise<number> => {
@@ -196,7 +195,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '1', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0, // teardown cuts a turn still in flight rather than wait for it
     });
     await waitReady(sup, 1);
     expect(sup.pool.counters.headTruncations).toBe(0);
@@ -209,7 +208,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
     await once(socket, 'connect');
     socket.on('error', () => {});
     socket.write(`GET /ping HTTP/1.1\r\nHost: x\r\nX-Pad: ${'y'.repeat(20_000)}\r\n`);
-    await vi.waitFor(() => expect(sup!.pool.counters.headTruncations).toBe(1));
+    await until(() => expect(sup!.pool.counters.headTruncations).toBe(1));
     socket.destroy();
     // Still handed off, not dropped: the supervisor does not adjudicate HTTP.
     expect(sup.pool.counters.handoffFailures).toBe(0);
@@ -230,7 +229,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0, // teardown cuts a turn still in flight rather than wait for it
     });
     await waitReady(sup, 2);
 
@@ -257,12 +256,13 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
     abandoned.write('GET /ping HTTP/1.1\r\nHost: x\r\nX-SH-Session-Id: sess-gone\r\n');
     // Let the partial head actually reach the supervisor before the reset, so this exercises the
     // real shape (a peer that abandons a head already in flight) rather than an empty connection.
+    // timing: nothing in the supervisor reports a byte of a head arriving, only a whole head
     await new Promise((r) => setTimeout(r, 50));
     abandoned.resetAndDestroy();
 
-    // Slept rather than polled: the property is that NOTHING happens, and a `waitFor` on a
-    // negative passes on its first tick whether or not the route callback has run yet. 250ms is
-    // comfortably past the restart backoff (250ms) a dying worker would schedule.
+    // Slept rather than polled: the property is that NOTHING happens, and a wait on a negative
+    // passes on its first check whether or not the route callback has run yet.
+    // timing: a worker's death is a child exit, and nothing signals that one is not coming
     await new Promise((r) => setTimeout(r, 250));
     // THE pin: no worker died over an abandoned connection.
     expect(sup.pool.counters.restarts).toBe(0);
@@ -284,8 +284,8 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
 
@@ -294,7 +294,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
     const chunks: Buffer[] = [];
     socket.on('data', (c: Buffer) => chunks.push(c));
     const bodies = async (n: number): Promise<Array<{ pid: number; sid: string | null }>> => {
-      await vi.waitFor(() =>
+      await until(() =>
         expect(
           Buffer.concat(chunks)
             .toString()
@@ -325,17 +325,18 @@ describe('admission control end to end (§3.5)', () => {
       config: readConfig(env({ SH_WORKERS: '1', SH_TURNS_PER_WORKER: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
 
     // Occupy the single slot with a stream that is deliberately not finished.
     const held = connect(sup.port, '127.0.0.1');
     await once(held, 'connect');
-    held.write('GET /stream HTTP/1.1\r\nHost: x\r\n\r\n');
+    // /hold, not /stream: /stream ends after three chunks, freeing the slot under a slow run.
+    held.write('GET /hold HTTP/1.1\r\nHost: x\r\n\r\n');
     await once(held, 'data');
-    await vi.waitFor(() => expect(sup!.pool.views()[0]!.inFlight).toBeGreaterThan(0));
+    await until(() => expect(sup!.pool.views()[0]!.inFlight).toBeGreaterThan(0));
 
     const { socket, text } = await speak(sup.port, 'GET /ping HTTP/1.1\r\nHost: x\r\n\r\n');
     expect(text).toContain('429 Too Many Requests');
