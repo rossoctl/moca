@@ -841,7 +841,10 @@ install_worker_agent() {
   why="$( { grep -F 'install-host.sh: ' "$WORK/install-$w.log" || true; } |
     { grep -v 'everything it wrote for .* is removed (shared units kept)$' || true; } | tail -n 1 | redact | cut -c1-500)"
   [[ -n "$why" ]] || why="install-host.sh exited $rc"
-  # Its rollback took the token file; the times beside it go too.
+  # A worker left uninstalled keeps no attach credential: install-host.sh's rollback took the token
+  # file, but a refusal in its validation, before the rollback is armed, left it. The retry mints
+  # again. The times beside the token go with it.
+  [[ -e "$SBX_ENV_DIR/workers/$w.env" ]] || rm -f -- "$tf"
   [[ -e "$tf" ]] || rm -f -- "$tf.times"
   install_failed "$w" "$b" "$now" "$why"
 }

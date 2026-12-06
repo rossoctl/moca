@@ -128,7 +128,8 @@ MOCK
 # install-host.sh: logs its argv. --uninstall removes the worker's env file, token file and agent
 # manifest lines, as the real one does. --agent (step 3's interface) reads the worker from the record
 # of --snapshot, keeps a copy of the token file and its mode as it found them, writes the
-# `agent-installing` line, then, with $MOCK_STATE/install-fail, prints that file's text as its reason
+# `agent-installing` line (with $MOCK_STATE/install-refuse it refuses first, as a validation refusal,
+# leaving everything as it found it), then, with $MOCK_STATE/install-fail, prints that file's text as its reason
 # and the fixed rollback line and removes what it wrote (exit 1); otherwise writes the env file and the
 # `agent-installed <id> <sha256 of worker-defaults.env>` line and starts the unit (--no-wait).
 cat >"$TMP/bin/install-host" <<'MOCK'
@@ -151,6 +152,11 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   [[ "${args[$i]}" != --token-file ]] || tf="${args[$((i + 1))]}"
 done
 id="$(jq -r .worker "$SBX_SRV/templates/$snap.json")"
+# install-refuse: a refusal in validation, before the rollback trap: it writes and removes nothing.
+if [[ -f "$MOCK_STATE/install-refuse" ]]; then
+  echo "deploy/sbx/install-host.sh: $(<"$MOCK_STATE/install-refuse")" >&2
+  exit 1
+fi
 cp "$tf" "$MOCK_STATE/installed-token-$id"
 { stat -c %a "$tf" 2>/dev/null || stat -f %Lp "$tf"; } >"$MOCK_STATE/installed-token-mode-$id"
 drop_lines "$id"
@@ -1342,6 +1348,15 @@ grep -q "{\"agent\":\"waiting\",\"worker\":\"$WA\",\"why\":\"install failed 60 s
 MOCK_NOW=1000301 ai || fail 'the +301 s run failed'
 grep -q '^install-host --agent' "$MOCK_LOG" || fail 'did not retry 301 s after the failure'
 [[ "$(reports)" == 'installed attached' && ! -e "$TMP/srv/install-failed/$WA" ]] || fail 'the retry did not install, or kept the back-off'
+# A refusal in install-host.sh's validation (before its rollback trap) leaves the token the agent
+# just wrote: the agent removes it and its times, as the worker was never installed (review #1163).
+ai_setup false
+echo 'the snapshot has no manifest' >"$TMP/state/install-refuse"
+ai || fail 'the refused-install run failed'
+rm -f "$TMP/state/install-refuse"
+[[ "$(reports)" == install_failed ]] || fail "a refused install's reports: $(reports)"
+[[ ! -e "$TF" && ! -e "$TF.times" ]] || fail 'a refused install left the worker token or its times on disk'
+pass 'an install refused before its rollback leaves no worker token behind'
 # A token refusal other than worker_tokens_off is an install failure too, backed off.
 ai_setup false
 printf 404 >"$TMP/state/token-status"; echo '{"error":"unknown_build","message":"no registered build has this worker"}' >"$TMP/state/token-answer"
