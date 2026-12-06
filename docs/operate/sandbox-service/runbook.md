@@ -2118,7 +2118,9 @@ first, and idle personal workers give way to them
   some personal workers there stop, keeps its lease and reads `activating` with `queued: true`.
   The wanted answer of the chosen holder then lists those workers in `preempt`
   (`[{template, buildId, worker, for}]`, `for` the system-wide build): the fewest that make room,
-  the most recently started first. Never picked: a system-wide or declared worker, one a pinned
+  the most recently started first. A personal worker whose leases have ended, but whose live
+  sandboxes keep it running, is picked like a leased one: its sandboxes' next command waits for it
+  (below). Never picked: a system-wide or declared worker, one a pinned
   session's recent turn holds, any worker on a stale or braked host, and the two back-offs below.
   A build that would fit nowhere even with every candidate stopped is refused `409 no_active_slot`
   as before.

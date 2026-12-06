@@ -143,6 +143,17 @@ describe('planPreemption', () => {
     expect([...p.placed.keys()].sort()).toEqual([hash('p1'), hash('p2'), hash('p3')].sort());
   });
 
+  it('asks a running personal worker with no lease, kept up by its live sandboxes', () => {
+    // p1's lease ended, but its sandboxes keep it running (draining): it still gives way.
+    const p1 = doc('p1', 4096, 1, { until: NOW - 1 });
+    const s = sys('s', 4096, 4);
+    const docs = [p1, s];
+    const p = plan(docs, [host('h1', docs, [p1], 0)]);
+    expect(p.placed.has(hash('p1'))).toBe(false);
+    expect([...p.waiting]).toEqual([hash('s')]);
+    expect(asked(p)).toEqual([['w_p1', hash('s')]]);
+  });
+
   it('among equals, the most recently started', () => {
     const p1 = doc('p1', 4096, 1);
     const p2 = doc('p2', 4096, 2);

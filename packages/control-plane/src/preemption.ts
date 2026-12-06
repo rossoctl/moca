@@ -66,8 +66,9 @@ interface Candidate {
  * Fills p.waiting and p.preempt (decisions 1–3, 6); never changes p.placed.
  *
  * Considered: the system-wide builds (not isPersonal) in p.unplaced for `memory` or `no_slot`, in
- * the wanted order. Candidates on a holder: the personal, registered, host-managed builds placed on
- * it and running there (place()'s running set), most recently started first, except a worker held
+ * the wanted order. Candidates on a holder: the personal, registered, host-managed builds running
+ * there (place()'s running set), placed there or unleased and not graced (draining: kept up by
+ * their live sandboxes), most recently started first, except a worker held
  * by a session, one on a braked host (stale or under pressure: the whole host is skipped), one
  * preemption stopped less than PREEMPT_FLAP_S ago that has started again since, and one that
  * answered busy until its busyUntil. A holder whose agent does not report `limits.preempt: true`
@@ -163,7 +164,12 @@ export function planPreemption(
     for (const id of h.preempt === true ? (runningBuilds.get(h.id) ?? []) : []) {
       const e = docOf.get(id);
       if (!e || !hostManaged(e.build) || !isPersonal(e.doc)) continue;
-      if (p.placed.get(id) !== h.id) continue;
+      // Placed here (leased), or running here with no lease, kept up by its live sandboxes
+      // (draining): either is a running personal worker (§7.2), and the worker's own drain check
+      // keeps a command or a lease VM safe (§7.3). A graced one is counted as room already; one
+      // placed on another host is that host's to stop.
+      const at = p.placed.get(id);
+      if (at !== undefined ? at !== h.id : p.graced.has(id)) continue;
       const w = e.build.worker;
       if (w === '' || inp.sessionWorkers.has(w) || flapping(w)) continue;
       if ((inp.busyUntil.get(w) ?? -Infinity) > nowS) continue;
