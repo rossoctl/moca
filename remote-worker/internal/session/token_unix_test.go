@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/session"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // Review #3, #1155: the checks are on the opened file, and the open never blocks: a FIFO with no
@@ -29,7 +29,7 @@ func TestTokenSourceRefusesAFIFOWithoutBlocking(t *testing.T) {
 		if err == nil || err.Error() != "SANDBOX_TOKEN_FILE: "+path+" is not a regular file" {
 			t.Errorf("err = %v, want the regular-file refusal", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("the read blocked on a FIFO")
 	}
 }
