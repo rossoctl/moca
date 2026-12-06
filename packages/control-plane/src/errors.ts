@@ -42,10 +42,15 @@ export const CP_ERROR_CODES = [
   'template_not_active',
   'template_retired',
   'build_in_use',
+  'worker_tokens_off',
+  'templates_not_enabled',
+  'unknown_build',
   'quota_changed',
   'policy_changed',
   'mode_not_allowed',
   'self_attested',
+  'not_shareable',
+  'system_wide',
   'bootstrap_subject',
   'self_revoke',
   'admin_granted',
@@ -138,6 +143,13 @@ const STATUS: Record<CpErrorCode, number> = {
   template_retired: 410,
   // 409: a live sandbox still runs on the build; delete it (or let it end), then retry (§5.1).
   build_in_use: 409,
+  // 403: a worker token asked for while SH_WORKER_TOKENS is off (self-serve templates §3.2).
+  worker_tokens_off: 403,
+  // 403: the template's owner has a memory allowance of 0 (memoryMib, self-serve templates §5.1):
+  // making templates isn't enabled for them. Judged before any other create check.
+  templates_not_enabled: 403,
+  // 404: a worker token asked for a worker no registered, host-managed build has (§3.2).
+  unknown_build: 404,
   // 409: a quota write's `expect` is not the target's quota now (§5.2): another admin changed it
   // since the client read it, and nothing was written. Read again, then write.
   quota_changed: 409,
@@ -151,6 +163,11 @@ const STATUS: Record<CpErrorCode, number> = {
   // 409: deployment visibility for a template with a self-attested build, until an admin trusts its
   // gate record (trustedGateRecords).
   self_attested: 409,
+  // 409: a promotion to system-wide of a template that is not deployment-visible and
+  // deployment-attested (self-serve templates §6.1).
+  not_shareable: 409,
+  // 409: a change to private visibility while the template is system-wide: demote it first (§6.1).
+  system_wide: 409,
   // 409: the subject is enrolled or an admin by the deployment's settings, which the API never edits.
   bootstrap_subject: 409,
   // 409: an admin may not revoke its own admin role.
@@ -250,8 +267,11 @@ export class CpError extends Error {
     readonly code: CpErrorCode,
     message?: string,
     readonly sessionId?: string,
-    /** Extra body fields a client branches on, e.g. sandbox_terminated's `reason`. Never a secret. */
-    readonly extra?: Record<string, string>,
+    /**
+     * Extra body fields a client branches on, e.g. sandbox_terminated's `reason`, or a memory
+     * quota_exceeded's figures and `heldBy` (JSON values). Never a secret.
+     */
+    readonly extra?: Record<string, unknown>,
     /** Seconds for a `Retry-After` header, on a refusal that may clear (no_active_slot, §6.3). */
     readonly retryAfterS?: number,
   ) {
@@ -283,7 +303,7 @@ export function writeError(res: WritableRes, err: unknown): void {
     // `error` in extra must not relabel the code a client branches on. A core field the error does
     // not carry is dropped from extra too, rather than supplied through it.
     const { error: _e, message: _m, sessionId: _s, ...extra } = err.extra ?? {};
-    const body: Record<string, string> = { ...extra, error: err.code };
+    const body: Record<string, unknown> = { ...extra, error: err.code };
     if (err.message && err.message !== err.code) body.message = err.message;
     if (err.sessionId) body.sessionId = err.sessionId;
     res.writeHead(

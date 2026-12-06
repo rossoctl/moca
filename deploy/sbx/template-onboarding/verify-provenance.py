@@ -47,7 +47,7 @@ import sys
 EXPORT_SCHEMA = "moca-provenance-export/1"
 RECORD_SCHEMA = "moca-provenance-record/1"
 KINDS = {"policy", "create", "gate", "build", "check", "activate", "deactivate", "tag", "visibility",
-         "owner", "retire", "reject", "use", "sandbox", "session", "member", "role"}
+         "promote", "owner", "retire", "reject", "use", "sandbox", "session", "member", "role"}
 MEMBER_KINDS = {"member", "role"}  # the members stream's kinds, and the only ones it holds
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # A surrogate code point: in a Python str, only ever a lone one (canonical() refuses it).

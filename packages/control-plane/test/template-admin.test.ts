@@ -639,3 +639,252 @@ describe('owner transfer (§5.2)', () => {
     expect(r).toMatchObject({ owner: carol, before: alice.sub });
   });
 });
+
+describe('promote and demote (self-serve templates §6.1)', () => {
+  const promote = (d: TestDeps, principal = admin, id = ID) =>
+    HANDLERS.promoteTemplate!(ctx({ principal, params: { id } }), d);
+  const demote = (d: TestDeps, principal = admin, id = ID) =>
+    HANDLERS.demoteTemplate!(ctx({ principal, params: { id } }), d);
+  const view = async (d: TestDeps, id = ID) =>
+    (await HANDLERS.getTemplate!(ctx({ principal: alice, params: { id } }), d)).body as Body;
+  const failure = (f: () => Promise<unknown>) =>
+    f().then(
+      () => null,
+      (e: { code: string; message: string }) => ({ code: e.code, message: e.message }),
+    );
+
+  it("an admin promotes a deployment-visible template: systemWide and kind 'system', and a promote record {from: false, to: true}", async () => {
+    const d = stored();
+    await registered(d);
+    expect(await view(d)).toMatchObject({ systemWide: false, kind: 'personal' });
+    const r = await promote(d);
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({
+      templateId: ID,
+      systemWide: true,
+      subject: admin.sub,
+      record: expect.stringMatching(HASH),
+    });
+    expect(await view(d)).toMatchObject({ systemWide: true, kind: 'system', owner: alice.sub });
+    const last = (await chain(d)).at(-1)!;
+    expect([last.kind, last.subject, last.body]).toEqual([
+      'promote',
+      admin.sub,
+      { from: false, to: true },
+    ]);
+    expect((r.body as Body).record).toBe(recordDigest(last));
+    expect(d.logLines.some((a) => a.decision === 'template_promoted')).toBe(true);
+  });
+
+  it('promoting it again answers record null and writes nothing', async () => {
+    const d = stored();
+    await registered(d);
+    await promote(d);
+    const n = (await chain(d)).length;
+    const again = await promote(d);
+    expect(again.status).toBe(200);
+    expect(again.body).toMatchObject({ systemWide: true, record: null });
+    expect((await chain(d)).length).toBe(n);
+    // A demote of a template that is not system-wide writes nothing either.
+    await demote(d);
+    const m = (await chain(d)).length;
+    expect((await demote(d)).body).toMatchObject({ systemWide: false, record: null });
+    expect((await chain(d)).length).toBe(m);
+  });
+
+  it('demote: systemWide false, a promote record {from: true, to: false}', async () => {
+    const d = stored();
+    await registered(d);
+    await promote(d);
+    const r = await demote(d);
+    expect(r.body).toEqual({
+      templateId: ID,
+      systemWide: false,
+      subject: admin.sub,
+      record: expect.stringMatching(HASH),
+    });
+    expect(await view(d)).toMatchObject({ systemWide: false, kind: 'personal' });
+    const last = (await chain(d)).at(-1)!;
+    expect([last.kind, last.subject, last.body]).toEqual([
+      'promote',
+      admin.sub,
+      { from: true, to: false },
+    ]);
+    expect(d.logLines.some((a) => a.decision === 'template_demoted')).toBe(true);
+  });
+
+  it('refuses a non-admin (forbidden)', async () => {
+    const d = stored();
+    await registered(d);
+    // The owner too: promotion is an admin's.
+    expect(await failure(() => promote(d, alice))).toEqual({
+      code: 'forbidden',
+      message: "changing a template's system-wide state requires the admin role",
+    });
+    expect(await codeOf(() => demote(d, bob))).toBe('forbidden');
+    expect((await chain(d)).some((x) => x.kind === 'promote')).toBe(false);
+  });
+
+  it('refuses a private template, and one with a self-attested registered build (not_shareable)', async () => {
+    const d = stored();
+    await registered(d);
+    await patch(d, { visibility: 'private' });
+    expect(await failure(() => promote(d))).toEqual({
+      code: 'not_shareable',
+      message: 'a system-wide template must be deployment-visible and deployment-attested',
+    });
+    await patch(d, { visibility: 'deployment' });
+    // Its registered build was made on a selfAttest profile, and the policy no longer trusts its
+    // gate record: self-attested now.
+    await d.templates!.update!(ID, async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((x) => ({ ...x, selfAttestProfile: true })),
+    }));
+    await d.policy!.set({ ...policy, trustedGateRecords: [] }, admin.sub);
+    expect(await codeOf(() => promote(d))).toBe('not_shareable');
+    expect((await chain(d)).some((x) => x.kind === 'promote')).toBe(false);
+    // Once an admin trusts the record, the promotion is admitted.
+    await d.policy!.set(policy, admin.sub);
+    expect((await promote(d)).body).toMatchObject({ systemWide: true });
+  });
+
+  it('refuses a built-in template', async () => {
+    const d = stored([{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
+    expect(await failure(() => promote(d, admin, 'py'))).toEqual({
+      code: 'invalid_request',
+      message: 'a built-in template is already for everyone',
+    });
+    expect(await view(d, 'py')).toMatchObject({ systemWide: false, kind: 'built-in' });
+    expect(await codeOf(() => promote(d, admin, 'nope'))).toBe('template_not_found');
+  });
+});
+
+describe('GET /v1/template-owners (self-serve templates §8.2, §13)', () => {
+  const owners = (d: TestDeps, principal = admin) =>
+    HANDLERS.listTemplateOwners!(ctx({ principal }), d);
+  /** A template `id` of `principal`'s, its one build registered as hash(c) when `register`. */
+  async function make(d: TestDeps, id: string, principal = alice, c = '1', register = true) {
+    await HANDLERS.createTemplate!(
+      ctx({ principal, body: createBody({ id, spec: { ...spec, description: id } }) }),
+      d,
+    );
+    if (!register) return;
+    await d.templates!.update!(id, async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((x) => ({
+        ...x,
+        status: 'registered' as const,
+        buildId: hash(c),
+        worker: `sbx_${id}`,
+      })),
+      tags: { default: hash(c) },
+    }));
+  }
+
+  it("lists each owner with their templates' kinds, costs and the allowance they need", async () => {
+    const d = stored();
+    await make(d, 't1', alice, '1');
+    await make(d, 't2', alice, '2');
+    await make(d, 't3', bob, '3');
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    const r = await owners(d);
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({
+      owners: [
+        {
+          owner: alice.sub,
+          templates: [
+            { id: 't1', kind: 'personal', buildId: hash('1'), costMib: 4224 },
+            { id: 't2', kind: 'system', buildId: hash('2'), costMib: 4224 },
+          ],
+          // The system-wide one is charged to nobody: only t1 is needed.
+          neededMib: 4224,
+          // Auto-install off, no memoryMib anywhere: no allowance rule applies.
+          allowance: null,
+        },
+        {
+          owner: bob.sub,
+          templates: [{ id: 't3', kind: 'personal', buildId: hash('3'), costMib: 4224 }],
+          neededMib: 4224,
+          allowance: null,
+        },
+      ].sort((a, b) => (a.owner < b.owner ? -1 : 1)),
+    });
+    // The allowance is memoryFor's: 0 (unset) with auto-install on, an override's when set.
+    d.config.workerTokens = true;
+    await HANDLERS.putQuota!(
+      ctx({ principal: admin, params: { subject: bob.sub }, body: { memoryMib: 8192 } }),
+      d,
+    );
+    const by = Object.fromEntries(
+      ((await owners(d)).body as Body).owners.map((o: Body) => [o.owner, o.allowance]),
+    );
+    expect(by).toEqual({
+      [alice.sub]: { limitMib: 0, source: 'unset' },
+      [bob.sub]: { limitMib: 8192, source: 'subject' },
+    });
+  });
+
+  it('neededMib also counts every charged build of a personal template, once per worker', async () => {
+    const d = stored();
+    await make(d, 't1', alice, '1');
+    await make(d, 't2', alice, '2');
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    const lease = [{ subject: bob.sub, until: 9_999_999_999, since: 1 }];
+    // t1: a superseded (retired) build still leased on its own worker, and a second registered
+    // build leased on the default build's worker (the same worker, charged once). t2, system-wide,
+    // has a leased second build too: charged to nobody.
+    for (const [id, more] of [
+      [
+        't1',
+        [
+          ['9', 'sbx_old', 'retired'],
+          ['8', 'sbx_t1', 'registered'],
+        ],
+      ],
+      ['t2', [['7', 'sbx_t2_old', 'retired']]],
+    ] as const) {
+      await d.templates!.update!(id, async (cur) => ({
+        ...cur!,
+        builds: [
+          ...cur!.builds,
+          ...more.map(([c, worker, status]) => ({
+            ...cur!.builds[0]!,
+            buildId: hash(c),
+            handle: hash(c),
+            worker,
+            status,
+            leases: lease,
+          })),
+        ],
+      }));
+    }
+    const r = (await owners(d)).body as Body;
+    const a = r.owners.find((o: Body) => o.owner === alice.sub);
+    // t1's default build plus the retired one's worker: the second registered build shares the
+    // default's worker. t2 is system-wide: nothing.
+    expect(a.neededMib).toBe(2 * 4224);
+    expect(a.templates.map((t: Body) => t.buildId)).toEqual([hash('1'), hash('2')]);
+  });
+
+  it('leaves out templates with no registered build, and built-in ones', async () => {
+    const d = stored([{ id: 'py', worker: 'sbx_py', description: 'py', tools: [] }]);
+    await make(d, 't1', alice, '1');
+    // Queued, never registered: nothing to activate.
+    await make(d, 't2', alice, '2', false);
+    await make(d, 't3', bob, '3', false);
+    const r = (await owners(d)).body as Body;
+    expect(r.owners.map((o: Body) => o.owner)).toEqual([alice.sub]);
+    expect(r.owners[0].templates.map((t: Body) => t.id)).toEqual(['t1']);
+    expect(JSON.stringify(r)).not.toContain('"py"');
+  });
+
+  it('refuses a non-admin', async () => {
+    const d = stored();
+    await make(d, 't1', alice, '1');
+    await expect(owners(d, alice)).rejects.toMatchObject({
+      code: 'forbidden',
+      message: 'listing template owners requires the admin role',
+    });
+  });
+});

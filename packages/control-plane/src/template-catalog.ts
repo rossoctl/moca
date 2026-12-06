@@ -77,6 +77,12 @@ export interface TemplateBuild {
    */
   claim?: { host: string; at: number; held?: true };
   /**
+   * When the `built` report that registered it arrived (epoch seconds): a worker token's "held"
+   * check takes a build reported built after the host's last inventory as held (self-serve
+   * templates §3.2). Internal: never on the wire.
+   */
+  builtAt?: number;
+  /**
    * Created on a selfAttest profile with a gate record the policy did not trust (self-attestation):
    * a fact of its create. Whether it is self-attested NOW is recomputed from the current policy
    * (attestationOf): an admin's promotion or removal of the record needs no rewrite.
@@ -129,6 +135,11 @@ export interface TemplateDoc {
   /** Who owns it (§3.2); null for one the deployment declared (the env list). */
   owner: string | null;
   visibility: 'private' | 'deployment';
+  /**
+   * Promoted to system-wide by an admin (self-serve templates §6.1): its builds are charged to
+   * nobody and a new build of it is not gated by its owner's allowance. Absent reads false.
+   */
+  systemWide?: boolean;
   description: string;
   /** tag -> buildId; `default` is the build a bare id resolves to. */
   tags: Record<string, string>;

@@ -74,11 +74,17 @@ done < <(sbx_src "$TMPD/sbx.json")
 [[ "$(obj Deployment moca-control-plane | jq -r '.spec.template.spec.automountServiceAccountToken')" == false ]] || fail 'the control plane mounts a service account token'
 [[ "$(obj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | .env[]? | select(.name == "SH_SANDBOX_MAX_LIFETIME_SECONDS") | .valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == sbx-settings/SH_SANDBOX_MAX_LIFETIME_SECONDS/true ]] ||
   fail 'the control plane does not read SH_SANDBOX_MAX_LIFETIME_SECONDS (optional) from sbx-settings'
+for k in SH_WORKER_TOKENS SH_WORKER_TOKEN_TTL_SECONDS; do
+  [[ "$(obj Deployment moca-control-plane | jq -r --arg k "$k" '.spec.template.spec.containers[] | select(.name == "control-plane") | .env[]? | select(.name == $k) | .valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == "sbx-settings/$k/true" ]] ||
+    fail "the control plane does not read $k (optional) from sbx-settings"
+done
 pass 'puts the control plane on the combined profile, with both profiles'"'"' settings and credentials, files only: no Role, no API token'
 
 [[ "$(env_of Deployment sandbox-relay sandbox-relay MOCA_RELAY_EXEC_TOKEN)" == '<ref>' ]] || fail 'the relay lost the harness exec token'
 [[ "$(env_of Deployment sandbox-relay sandbox-relay SH_SANDBOX_TOKEN_PUBLIC_KEYS)" == '<ref>' ]] || fail 'the relay has no sandbox keyset'
 [[ "$(env_of Deployment moca-supervisor supervisor SH_RELAY_ADDR)" == sandbox-relay-exec.moca-sbx-combined.svc:9444 ]] || fail 'the supervisor does not reach the relay in this namespace'
+[[ "$(obj Deployment sandbox-relay | jq -r '.spec.template.spec.containers[] | select(.name == "sandbox-relay") | .env[]? | select(.name == "SH_WORKER_TOKENS") | .valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == sbx-settings/SH_WORKER_TOKENS/true ]] ||
+  fail 'the relay does not read SH_WORKER_TOKENS (optional) from sbx-settings'
 pass 'lets the relay take both Exec callers, and the supervisor reach it in the namespace'
 
 echo 'all ocp-combined overlay tests passed'

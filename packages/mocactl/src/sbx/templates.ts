@@ -8,6 +8,7 @@ import type {
   SbxHost,
   SbxPolicyView,
   SbxQueued,
+  SbxQuotaView,
   SbxReadinessReason,
   SbxTemplateCreate,
   SbxTemplateFull,
@@ -96,7 +97,25 @@ const transient = (err: unknown) =>
 const limitLine = (name: string, v: { limit: number; used: number } | undefined) =>
   v ? `${name.padEnd(14)} ${v.used} of ${v.limit}\n` : '';
 
-/** `sbx quota`: the caller's template quotas and use, and the live-sandbox cap. */
+/** A build id for a person: the first 12 hex of its digest. */
+const shortBuild = (id: string) => id.replace(/^sha256:/, '').slice(0, 12);
+
+/**
+ * `GET /v1/quota`'s memory allowance: `memory         2432 of 4096 MiB (subject)`, then one line
+ * per build charged to it. None when no allowance rule applies (null) or from an older control plane.
+ */
+const memoryLines = (m: SbxQuotaView['memory']) =>
+  m
+    ? `${'memory'.padEnd(14)} ${m.usedMib} of ${m.limitMib} MiB (${sanitizeRemote(m.source)})\n` +
+      m.charged
+        .map(
+          (x) =>
+            `  ${sanitizeRemote(x.template)} ${sanitizeRemote(shortBuild(x.buildId))} ${x.costMib} MiB\n`,
+        )
+        .join('')
+    : '';
+
+/** `sbx quota`: the caller's template quotas and use, the memory allowance, and the live-sandbox cap. */
 export async function cmdQuota(c: SbxCtx): Promise<number> {
   try {
     const q = await c.api.getQuota();
@@ -108,6 +127,7 @@ export async function cmdQuota(c: SbxCtx): Promise<number> {
           limitLine('buildsQueued', q.buildsQueued) +
           limitLine('active', q.active) +
           limitLine('owned', q.owned) +
+          memoryLines(q.memory) +
           limitLine('sandboxes', q.sandboxes),
       );
     return SBX_EXIT.ok;
@@ -270,6 +290,8 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
         `templates ${cell(q.templates)}, builds queued ${cell(q.buildsQueued)}, ` +
           `active ${cell(q.active)}, ` +
           (q.owned !== undefined ? `owned ${cell(q.owned)}` : 'owned not set') +
+          // The memory allowance only when the default sets one (an older control plane has none).
+          (q.memoryMib !== undefined ? `, memory ${cell(q.memoryMib)} MiB` : '') +
           '; sbx quota shows yours',
       ],
       ['Trusted gate records', cell(p.trustedGateRecords.length)],
@@ -305,7 +327,32 @@ const UNAVAILABLE: Record<SbxReadinessReason, string> = {
   memory: 'unavailable: no host holding it has the memory for its worker now',
   memfile_mismatch:
     "unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
+  not_installed: 'unavailable: its worker is not installed on its host (an operator installs it)',
+  start_failed:
+    'unavailable: its worker failed to start on its host (an operator must look at the host)',
+  install_failed: 'unavailable: installing its worker failed; the host tries again every 5 minutes',
 };
+
+/**
+ * The reasons `activate --wait` stops on: the worker will not start without someone acting (a
+ * memory file of the wrong size needs a rebuild). An install_failed build is waited on, since its
+ * host tries the install again.
+ */
+const CANNOT_START: ReadonlySet<SbxReadinessReason> = new Set([
+  'not_installed',
+  'start_failed',
+  'memfile_mismatch',
+]);
+
+/**
+ * The reasons `templates show` also says in a sentence on the template (`why`; spec §4.3): the
+ * worker's host can't start it as things stand. A build's row keeps the code only.
+ */
+const SAY_WHY: ReadonlySet<SbxReadinessReason> = new Set([
+  'not_installed',
+  'start_failed',
+  'install_failed',
+]);
 
 /**
  * A build's readiness, with its capacity when it is active (`active (capacity 3, in use 1)`: the
@@ -371,8 +418,9 @@ function buildTable(bs: SbxBuild[]): string {
 }
 
 /**
- * `templates show ID [--build B]`: a template's fields, one labelled line each, then a table of its
- * builds (newest first); or, with --build, that build's row alone.
+ * `templates show ID [--build B]`: a template's fields, one labelled line each (with `why`, a
+ * sentence, for a worker its host can't start: SAY_WHY), then a table of its builds (newest first);
+ * or, with --build, that build's row alone.
  */
 export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Promise<number> {
   try {
@@ -402,6 +450,9 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
               }),
             ] as [string, string],
           ]
+        : []),
+      ...(t.readiness === 'unavailable' && t.readinessReason && SAY_WHY.has(t.readinessReason)
+        ? [['why', UNAVAILABLE[t.readinessReason]] as [string, string]]
         : []),
     ];
     const width = Math.max(...fields.map(([k]) => k.length));
@@ -862,7 +913,8 @@ export async function seedSandbox(
  * `templates activate ID [--build B] [--lease S] [--wait [--timeout S]]` (§6.3): take or renew the
  * caller's lease. Without --wait, the lease answer. With it, a `409 no_active_slot` is retried after
  * its Retry-After, and the build is read until it is `active`, saying why it waits; any other
- * refusal fails at once. A wait past --timeout exits 5. Without --timeout the limit is
+ * refusal fails at once, as does a build read unavailable because its worker is not installed or
+ * failed to start, or whose memory file is the wrong size (CANNOT_START; install_failed is waited on). A wait past --timeout exits 5. Without --timeout the limit is
  * ACTIVATE_TIMEOUT_S, raised once the build is read queued in its host's start line to what the
  * line implies (sizedActivateTimeoutS), saying so; --timeout always wins.
  */
@@ -894,7 +946,9 @@ export async function cmdActivate(
         say(
           err.reason === 'memory'
             ? 'no host holding it has the memory for its worker now'
-            : 'no active slot: every host holding it is at its limit with leased builds',
+            : err.reason === 'not_held'
+              ? 'its host has not listed the new build yet (at its next inventory)'
+              : 'no active slot: every host holding it is at its limit with leased builds',
         );
         const left = end - c.rt.now();
         if (left <= 0) return timedOut(c, `an active slot for ${id}`, timeoutS);
@@ -943,6 +997,16 @@ export async function cmdActivate(
         );
         return SBX_EXIT.failed;
       }
+      if (
+        b?.readiness === 'unavailable' &&
+        b.readinessReason &&
+        CANNOT_START.has(b.readinessReason)
+      ) {
+        c.io.err(
+          `sbx: ${sanitizeRemote(id)} ${sanitizeRemote(b.buildId)} cannot become active: ${UNAVAILABLE[b.readinessReason]}`,
+        );
+        return SBX_EXIT.failed;
+      }
       if (b && opts.timeoutS === undefined) {
         const sized = sizedActivateTimeoutS(b, host);
         if (sized > timeoutS) {
@@ -974,17 +1038,27 @@ export async function cmdActivate(
 }
 
 /**
- * `templates deactivate ID [--stop-now]` (§6.3): release the caller's leases on the template;
- * --stop-now skips the host's idle grace (§6.5), so the worker stops at the host's next poll.
+ * `templates deactivate ID [--stop-now] [--all]` (§6.3): release the caller's leases on the
+ * template; --stop-now skips the host's idle grace (§6.5), so the worker stops at the host's next
+ * poll. --all releases everyone's (the template's owner or an admin; anyone else gets 403
+ * forbidden), which frees the owner's memory allowance (self-serve spec §5.2).
  */
-export async function cmdDeactivate(c: SbxCtx, id: string, stopNow = false): Promise<number> {
+export async function cmdDeactivate(
+  c: SbxCtx,
+  id: string,
+  stopNow = false,
+  all = false,
+): Promise<number> {
   try {
-    const r = await c.api.deactivateTemplate(id, stopNow ? { stopNow: true } : {});
+    const r = await c.api.deactivateTemplate(id, {
+      ...(all ? { all: true } : {}),
+      ...(stopNow ? { stopNow: true } : {}),
+    });
     if (c.json) c.io.out(JSON.stringify(r) + '\n');
     else
       c.io.out(
         `${sanitizeRemote(r.templateId)}: released ${r.released} lease${r.released === 1 ? '' : 's'}` +
-          `${stopNow ? ', stopped now (no idle grace)' : ''}\n`,
+          `${all ? " (everyone's)" : ''}${stopNow ? ', stopped now (no idle grace)' : ''}\n`,
       );
     return SBX_EXIT.ok;
   } catch (err) {
@@ -1093,6 +1167,25 @@ export async function cmdRetire(
         if (c.signal?.aborted) return SBX_EXIT.failed;
       }
     }
+    return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}
+
+/**
+ * `sbx templates promote ID [--demote]` (self-serve spec §6.1; admins): make a template system-wide,
+ * or personal again. Prints `<id>: system-wide` or `<id>: personal`, with ` (no change)` when the
+ * control plane changed nothing (`record` null); `--json`, the answer.
+ */
+export async function cmdPromote(c: SbxCtx, id: string, demote: boolean): Promise<number> {
+  try {
+    const r = demote ? await c.api.demoteTemplate(id) : await c.api.promoteTemplate(id);
+    if (c.json) c.io.out(JSON.stringify(r) + '\n');
+    else
+      c.io.out(
+        `${sanitizeRemote(r.templateId)}: ${r.systemWide ? 'system-wide' : 'personal'}${r.record === null ? ' (no change)' : ''}\n`,
+      );
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);

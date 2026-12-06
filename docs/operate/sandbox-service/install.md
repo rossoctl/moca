@@ -385,6 +385,69 @@ use the login's control plane. When a Route's certificate is self-signed (`moca-
 supervisor Route, in the generated folder) or the router's is not publicly trusted, set
 `NODE_EXTRA_CA_CERTS=<ca.pem>` for `mocactl`.
 
+### Self-serve templates: the template store and auto-install
+
+Users make their own templates from container images when the deployment has the **template
+store** and a **host agent** on each KVM host that builds them
+([the runbook's template host agent](runbook.md#the-template-host-agent)). A new deployment turns
+on **template auto-install** with them, so each host agent also installs the workers of the builds
+it made, and no operator step is left per template:
+
+    SBX_TEMPLATE_STORE=1
+    SBX_TEMPLATE_HOSTS="kvm-a"            # the hosts whose agents build and install templates
+    SBX_TEMPLATE_AUTO_INSTALL=1
+    SBX_WORKER_TOKEN_TTL_S=604800         # optional: a worker token's lifetime, 3600-2592000 s
+    SBX_HOST_ACTIVE_LIMIT=8               # optional: the most template workers one host runs, 1-9999
+    SBX_EGRESS_HOSTS="kvm-a=;kvm=sbx_default,sbx_py312"   # with SBX_EGRESS_CREDENTIALS=1: a template host may list no worker
+
+`SBX_TEMPLATE_AUTO_INSTALL=1` needs `SBX_TEMPLATE_STORE=1` and at least one host in
+`SBX_TEMPLATE_HOSTS`, or the run is refused. It turns worker tokens on in the control plane and the
+relay (`SH_WORKER_TOKENS=1`): the control plane signs a token for the worker of a build a host
+built, and the relay admits that worker with it. It is opt-in, and a re-run never turns it on by
+itself, because it also turns template creation off for every user without a memory allowance
+(below). An existing deployment turns it on in the order of
+[the upgrade notes](../day-2/upgrades.md#upgrade-notes).
+
+The run writes one bundle per template host, `deploy/sbx/.generated/host-agent/<id>/`:
+`host-agent.env` (the API URL, the host id and `SBX_AGENT_INSTALL=1`), `host-agent.token` (the
+host's bearer), `worker-defaults.env` (the settings every worker the agent installs gets),
+`relay-ca.crt` when the attach Route's certificate is self-signed, and `api-ca.crt` with
+`SBX_API_CA_FILE`. On each template host, once:
+
+1. **Copy the host bundle.** `host-agent.env` and `host-agent.token` go to
+   `/etc/sbx/host-agent.env` and `/etc/sbx/host-agent.token` (0600, root); add `SBX_KERNEL` (and
+   `SBX_API_CA_FILE`, with an API CA) to the env file. `worker-defaults.env` and `relay-ca.crt` go
+   into `/etc/sbx/host-agent/` (`install -d -m 0700 /etc/sbx/host-agent`; 0600 each), the agent's
+   `SBX_AGENT_BUNDLE`. The agent refuses to run with `SBX_AGENT_INSTALL=1` and no
+   `worker-defaults.env` there. Delete the copy.
+2. **With egress credentials on** (`SBX_EGRESS_CREDENTIALS=1`), run
+   `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>` once, before the first
+   build with `egress: true`: it installs `moca-egress` on a host with no worker yet and creates the
+   host's interception CA, which the agent builds those templates with
+   ([Credential injection](runbook.md#credential-injection---egress)).
+3. **Install the agent** and enable its two timers, as
+   [the runbook](runbook.md#the-template-host-agent) lists.
+
+After a later `setup.sh` run that changes a host bundle, copy it again and restart the agent's
+timers; merge `SBX_AGENT_INSTALL` into the host's `host-agent.env` rather than overwrite the
+file, which holds the lines you added
+([Template auto-install](runbook.md#template-auto-install-the-agent-installs-the-workers)).
+
+**Enable the first users.** With auto-install on, a user makes templates only with a memory
+allowance, which bounds what their templates' active builds hold. Until an admin sets one, nobody
+can create a template (`403 templates_not_enabled`):
+
+    mocactl sbx templates quota github:<id> --memory-mib 16384     # one user
+    mocactl sbx templates quota default --memory-mib 8192          # everyone without their own
+
+**Offer shared templates.** A template for everyone, charged to nobody's allowance, is one an admin
+promotes to system-wide: `mocactl sbx templates promote ID`
+([Offer templates to every user](offer-templates.md#system-wide-templates)).
+
+A registered build's worker is then installed by the host that built it, the first time a lease
+wants it: users go from an image to a running sandbox with nobody touching the deployment
+([Make a template from a container image](../../sandbox/how-to/template-from-image.md)).
+
 ## 3. Status
 
 `deploy/sbx/status.sh --env-file <file>` reports, read-only, which workers are attached, the live

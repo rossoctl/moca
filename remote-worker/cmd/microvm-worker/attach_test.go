@@ -250,7 +250,8 @@ func TestServeOnceTearsTheStreamDownWhenServeEndsItself(t *testing.T) {
 		return session.ErrEgressWedged
 	}
 
-	if _, err := serveOnce(ctx, "tok", attach, serve); !errors.Is(err, session.ErrEgressWedged) {
+	tok := func() (string, error) { return "tok", nil }
+	if tokenErr, err, _ := serveOnce(ctx, tok, attach, serve); tokenErr != nil || !errors.Is(err, session.ErrEgressWedged) {
 		t.Fatalf("serveOnce = %v, want ErrEgressWedged", err)
 	}
 	if streamCtx.Err() == nil {
@@ -258,6 +259,104 @@ func TestServeOnceTearsTheStreamDownWhenServeEndsItself(t *testing.T) {
 	}
 	if ctx.Err() != nil {
 		t.Error("serveOnce cancelled its caller's context")
+	}
+}
+
+// bearerOf is a fake attach that records the authorization each dial presents, and fails the
+// dial so serveOnce returns at once.
+func bearerOf(seen *[]string) func(context.Context) (pb.SandboxWorker_AttachClient, error) {
+	return func(c context.Context) (pb.SandboxWorker_AttachClient, error) {
+		md, _ := metadata.FromOutgoingContext(c)
+		*seen = append(*seen, strings.Join(md.Get("authorization"), ","))
+		return nil, errors.New("dial refused")
+	}
+}
+
+func noServe(t *testing.T) func(context.Context, pb.SandboxWorker_AttachClient) error {
+	return func(context.Context, pb.SandboxWorker_AttachClient) error {
+		t.Error("serve reached after a failed attach")
+		return nil
+	}
+}
+
+// The token is read before every dial (template auto-install spec §4.2), not once at boot.
+func TestServeOnceReadsTheTokenOnEveryAttempt(t *testing.T) {
+	tokens := []string{"a", "b"}
+	next := func() (string, error) { tok := tokens[0]; tokens = tokens[1:]; return tok, nil }
+	var seen []string
+	for range 2 {
+		if tokenErr, err, _ := serveOnce(context.Background(), next, bearerOf(&seen), noServe(t)); tokenErr != nil || err == nil {
+			t.Fatalf("got tokenErr=%v err=%v, want only the dial error", tokenErr, err)
+		}
+	}
+	if strings.Join(seen, "|") != "Bearer a|Bearer b" {
+		t.Errorf("authorizations = %q, want [Bearer a Bearer b]", seen)
+	}
+}
+
+// The host agent renews the file by an atomic write (tmp + rename, spec §4.1): the next dial
+// presents the new token, though the old file's inode is gone.
+func TestServeOnceReadsARenamedTokenFileOnTheNextAttempt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token")
+	if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vars := map[string]string{"SANDBOX_TOKEN_FILE": path}
+	token := session.TokenSource(func(k string) string { return vars[k] })
+	var seen []string
+	if tokenErr, _, _ := serveOnce(context.Background(), token, bearerOf(&seen), noServe(t)); tokenErr != nil {
+		t.Fatal(tokenErr)
+	}
+	tmp := filepath.Join(dir, "token.tmp")
+	if err := os.WriteFile(tmp, []byte("renewed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	if tokenErr, _, _ := serveOnce(context.Background(), token, bearerOf(&seen), noServe(t)); tokenErr != nil {
+		t.Fatal(tokenErr)
+	}
+	if strings.Join(seen, "|") != "Bearer old|Bearer renewed" {
+		t.Errorf("authorizations = %q, want [Bearer old Bearer renewed]", seen)
+	}
+}
+
+// A token that cannot be read is never replaced by another credential: no dial at all.
+func TestServeOnceStopsAtAnUnreadableTokenNeverDialling(t *testing.T) {
+	attached := false
+	tokenErr, err, lasted := serveOnce(context.Background(),
+		func() (string, error) { return "", errors.New("SANDBOX_TOKEN_FILE: gone") },
+		func(context.Context) (pb.SandboxWorker_AttachClient, error) { attached = true; return nil, nil },
+		noServe(t))
+	if tokenErr == nil || err != nil || lasted != 0 {
+		t.Fatalf("got tokenErr=%v err=%v lasted=%v, want only a token error", tokenErr, err, lasted)
+	}
+	if attached {
+		t.Error("a failed token read reached attach")
+	}
+}
+
+// Decision 3: a worker with a static token is admitted only by it, so both set is a hand edit.
+func TestTokenSettingsRefuseBothTokenAndFile(t *testing.T) {
+	for _, tc := range []struct {
+		vars    map[string]string
+		wantErr bool
+	}{
+		{map[string]string{}, false},
+		{map[string]string{"SANDBOX_TOKEN": "s"}, false},
+		{map[string]string{"SANDBOX_TOKEN_FILE": "/etc/sbx/token"}, false},
+		{map[string]string{"SANDBOX_TOKEN": "s", "SANDBOX_TOKEN_FILE": "/etc/sbx/token"}, true},
+	} {
+		err := tokenSettingsProblem(func(k string) string { return tc.vars[k] })
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%v: err = %v, want error %v", tc.vars, err, tc.wantErr)
+			continue
+		}
+		if err != nil && (!strings.Contains(err.Error(), "SANDBOX_TOKEN ") || !strings.Contains(err.Error(), "SANDBOX_TOKEN_FILE")) {
+			t.Errorf("the error must name both: %v", err)
+		}
 	}
 }
 

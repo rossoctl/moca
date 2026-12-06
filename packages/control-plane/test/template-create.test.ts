@@ -306,6 +306,7 @@ describe('POST /v1/templates (§4, §8.1)', () => {
       buildConcurrency: 1,
       diskFreeGb: 200,
       diskFloorGb: 60,
+      agentInstall: false,
     };
     const nowS = NOW_MS / 1000;
     hosts.set('host-1', { at: nowS, holds: {}, running: [], limits });
@@ -339,6 +340,7 @@ describe('POST /v1/templates (§4, §8.1)', () => {
       buildConcurrency: 1,
       diskFreeGb: 200,
       diskFloorGb: 60,
+      agentInstall: false,
     };
     const nowS = NOW_MS / 1000;
     await create(d);
@@ -367,6 +369,7 @@ describe('POST /v1/templates (§4, §8.1)', () => {
       buildConcurrency: 1,
       diskFreeGb: 200,
       diskFloorGb: 60,
+      agentInstall: false,
     };
     await create(d);
     const H = 'sha256:' + 'b'.repeat(64);
@@ -839,4 +842,273 @@ it("gives each build a distinct handle from a production id's random hex", async
     .build as string;
   expect(a).not.toBe(b);
   expect(a).toMatch(/\/b-[0-9a-f]{26}$/);
+});
+
+describe('the create gate: templates_not_enabled (§5.1)', () => {
+  const NOT_ENABLED = "making templates isn't enabled for you on this deployment; ask an admin";
+  const Q = { templates: 100, buildsQueued: 10, active: 8 };
+  const gated = (
+    quota: Partial<Policy['quota']>,
+    workerTokens = false,
+    over = {},
+    declared: { id: string; worker: string; description: string; tools: string[] }[] = [],
+  ) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-gate-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    const d = makeDeps({
+      newId: () => `${(++seq).toString(16).padStart(26, '0')}000000`,
+      templates: new FileTemplateCatalog({ dir, declared, provenance }),
+      provenance,
+      policy: new FilePolicyStore({ dir, provenance }),
+      config: { routeProfile: 'sandbox', workerTokens },
+    });
+    const policy: Policy = {
+      ...benchmarkPolicy,
+      quota: { ...benchmarkPolicy.quota, ...quota },
+      ...(Object.keys(over).length ? { quotaBySubject: over } : {}),
+    };
+    return { d, ready: d.policy!.set(policy, admin.sub) };
+  };
+  const setQuota = (d: TestDeps, subject: string, q: Partial<Policy['quota']>) =>
+    HANDLERS.putQuota!(ctx({ principal: admin, params: { subject }, body: q }), d);
+  const newBuild = (d: TestDeps, principal = alice, over: Record<string, unknown> = {}) => {
+    const { id: _i, ...b } = body({ spec: { ...spec, description: 'next' }, ...over });
+    return HANDLERS.createTemplateBuild!(ctx({ principal, params: { id: ID }, body: b }), d);
+  };
+  const audited = (d: TestDeps) =>
+    (d.streams.get('sh:cp:audit') ?? []).filter((r) => r.decision === 'template_create_refused');
+
+  it('refuses a create with memoryMib 0, before any other check', async () => {
+    const { d, ready } = gated({ memoryMib: 0 });
+    await ready;
+    // An otherwise invalid body (a bad image) still answers templates_not_enabled.
+    await expect(create(d, body({ image: 'not an image' }))).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: NOT_ENABLED,
+    });
+    await expect(create(d)).rejects.toMatchObject({ code: 'templates_not_enabled' });
+    // No stream is written for a refused create; one audit line names it.
+    expect(await d.provenance!.chain(`template/${ID}`)).toEqual([]);
+    expect(audited(d).at(-1)).toMatchObject({
+      subject: alice.sub,
+      templateId: ID,
+      reason: 'templates_not_enabled',
+    });
+  });
+
+  it('refuses a new build of an existing template at 0', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 });
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    const n = (await d.provenance!.chain(`template/${ID}`)).length;
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    await expect(newBuild(d)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: NOT_ENABLED,
+    });
+    // The create route on her own existing id too.
+    await expect(create(d, body({ spec: { ...spec, description: 'c' } }))).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+    });
+    expect((await d.provenance!.chain(`template/${ID}`)).length).toBe(n);
+  });
+
+  it('with auto-install on and no memoryMib anywhere, refuses; with it off, admits as today', async () => {
+    // The default policy (§10): no memoryMib in the default or any override.
+    expect(DEFAULT_POLICY.quota.memoryMib).toBeUndefined();
+    const on = gated({}, true, { [alice.sub]: Q });
+    await on.ready;
+    await expect(create(on.d)).rejects.toMatchObject({ code: 'templates_not_enabled' });
+    const off = gated({}, false, { [alice.sub]: Q });
+    await off.ready;
+    expect((await create(off.d)).status).toBe(202);
+  });
+
+  it('admits with memoryMib > 0', async () => {
+    const { d, ready } = gated({ memoryMib: 0 }, true, { [alice.sub]: { ...Q, memoryMib: 4096 } });
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    expect((await newBuild(d)).status).toBe(202);
+    // bob, at the default's 0, is still refused.
+    await expect(create(d, body({ id: 'bobs-own' }), bob)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+    });
+  });
+
+  it('judges the owner, not an admin adding a build', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    // alice at 0: an admin (with an allowance) adding a build to her template is refused.
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    await setQuota(d, admin.sub, { memoryMib: 8192 });
+    await expect(newBuild(d, admin)).rejects.toMatchObject({ code: 'templates_not_enabled' });
+    // alice at 4096 and the admin at 0: admitted.
+    await setQuota(d, alice.sub, { memoryMib: 4096 });
+    await setQuota(d, admin.sub, { memoryMib: 0 });
+    expect((await newBuild(d, admin)).status).toBe(202);
+  });
+
+  it('is no existence oracle: a non-owner posting a build to a private template is judged himself', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d, body({ visibility: 'private' }))).status).toBe(202);
+    expect((await d.templates!.get(ID))!.visibility).toBe('private');
+    // alice at 0; bob, enabled, posts a build to her private template: not found, never the gate.
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    await expect(newBuild(d, bob)).rejects.toMatchObject({ code: 'template_not_found' });
+    expect(audited(d)).toEqual([]);
+    // bob disabled: refused by the gate, about himself.
+    await setQuota(d, bob.sub, { memoryMib: 0 });
+    await expect(newBuild(d, bob)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: NOT_ENABLED,
+    });
+    expect(audited(d).at(-1)).toMatchObject({ subject: bob.sub });
+  });
+
+  it("names the owner when an admin is refused because of the owner's allowance", async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    await setQuota(d, admin.sub, { memoryMib: 8192 });
+    await expect(newBuild(d, admin)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: `making templates isn't enabled for ${alice.sub} on this deployment; ask an admin to give them a memory allowance`,
+    });
+  });
+
+  it('a new build of a promoted template is admitted for an owner at 0', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    const promoted = await HANDLERS.promoteTemplate!(
+      ctx({ principal: admin, params: { id: ID } }),
+      d,
+    );
+    expect(promoted.body).toMatchObject({ systemWide: true });
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    // Every owner action still works: an edit, and a new build, ungated.
+    const edit = await HANDLERS.updateTemplate!(
+      ctx({ principal: alice, params: { id: ID }, body: { description: 'shared' } }),
+      d,
+    );
+    expect(edit.status).toBe(200);
+    expect((await newBuild(d)).status).toBe(202);
+    expect(audited(d)).toEqual([]);
+    // The new build is system-wide with the rest: the flag is the template's.
+    const doc = (await d.templates!.get(ID))!;
+    expect(doc.systemWide).toBe(true);
+    expect(doc.builds).toHaveLength(2);
+    // Another template of hers is still gated.
+    await expect(create(d, body({ id: 'hers-too' }))).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+    });
+  });
+
+  it('a new build of a promoted template is admitted on POST /v1/templates too, for an owner at 0', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    expect((await create(d, body({ spec: { ...spec, description: 'again' } }))).status).toBe(202);
+    expect((await d.templates!.get(ID))!.builds).toHaveLength(2);
+    expect(audited(d)).toEqual([]);
+  });
+
+  it('checks system-wide again in the write: a demote after the gate read runs the gate again', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    await setQuota(d, alice.sub, { memoryMib: 0 });
+    // The gate's read still sees the template system-wide; an admin's demote lands before the write.
+    const cat = d.templates!;
+    const promoted = (await cat.get(ID))!;
+    await HANDLERS.demoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    const get = cat.get.bind(cat);
+    let staleReads = 1;
+    cat.get = async (id) => (id === ID && staleReads-- > 0 ? structuredClone(promoted) : get(id));
+    const doc = await get(ID);
+    await expect(newBuild(d)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: NOT_ENABLED,
+    });
+    expect(staleReads).toBeLessThan(0); // read again after the stale one
+    expect(await get(ID)).toEqual(doc);
+    expect(audited(d)).toHaveLength(1);
+    // The reverse: the gate read sees it personal (an enabled owner), a promote lands before the
+    // write; the create runs again through the gate and is admitted.
+    await setQuota(d, alice.sub, { memoryMib: 4096 });
+    const personal = (await get(ID))!;
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    staleReads = 1;
+    cat.get = async (id) => (id === ID && staleReads-- > 0 ? structuredClone(personal) : get(id));
+    expect((await newBuild(d)).status).toBe(202);
+    expect((await get(ID))!.builds).toHaveLength(2);
+  });
+
+  it('refuses private while promoted (system_wide), and admits it after a demote', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    const edit = (principal = alice) =>
+      HANDLERS.updateTemplate!(
+        ctx({ principal, params: { id: ID }, body: { visibility: 'private' } }),
+        d,
+      );
+    // The owner and an admin alike.
+    for (const principal of [alice, admin])
+      await expect(edit(principal)).rejects.toMatchObject({
+        code: 'system_wide',
+        message: 'demote it first',
+      });
+    expect((await d.templates!.get(ID))!.visibility).toBe('deployment');
+    expect((await d.provenance!.chain(`template/${ID}`)).some((x) => x.kind === 'visibility')).toBe(
+      false,
+    );
+    await HANDLERS.demoteTemplate!(ctx({ principal: admin, params: { id: ID } }), d);
+    expect((await edit()).body).toMatchObject({ visibility: 'private' });
+  });
+
+  it('judges the gate again when a transfer lands between the gate and the write', async () => {
+    const { d, ready } = gated({ memoryMib: 4096 }, true);
+    await ready;
+    expect((await create(d)).status).toBe(202);
+    await setQuota(d, bob.sub, { memoryMib: 0 });
+    await HANDLERS.transferTemplateOwner!(
+      ctx({ principal: admin, params: { id: ID }, body: { owner: bob.sub } }),
+      d,
+    );
+    // The gate's read still names alice (enabled): the transfer to bob (at 0) lands after it.
+    const cat = d.templates!;
+    const get = cat.get.bind(cat);
+    const stale = { ...(await get(ID))!, owner: alice.sub };
+    let staleReads = 0;
+    cat.get = async (id) => (id === ID && staleReads++ === 0 ? structuredClone(stale) : get(id));
+    const n = (await d.provenance!.chain(`template/${ID}`)).length;
+    await expect(newBuild(d, admin)).rejects.toMatchObject({
+      code: 'templates_not_enabled',
+      message: `making templates isn't enabled for ${bob.sub} on this deployment; ask an admin to give them a memory allowance`,
+    });
+    expect(staleReads).toBeGreaterThan(1); // the gate's stale read, then the retry's
+    expect((await d.provenance!.chain(`template/${ID}`)).length).toBe(n);
+  });
+
+  it('never gates a declared template (no owner): an admin at 0 adds a build to one', async () => {
+    const py = { id: 'py', worker: 'sbx_py', description: 'py', tools: [] };
+    const { d, ready } = gated({ memoryMib: 0 }, true, {}, [py]);
+    await ready;
+    expect((await d.templates!.get('py'))!.owner).toBeNull();
+    const { id: _i, ...b } = body({ spec: { ...spec, description: 'declared, next' } });
+    const r = await HANDLERS.createTemplateBuild!(
+      ctx({ principal: admin, params: { id: 'py' }, body: b }),
+      d,
+    );
+    expect(r.status).toBe(202);
+    expect(audited(d)).toEqual([]);
+  });
 });

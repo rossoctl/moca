@@ -38,6 +38,7 @@ import {
   ATTACH_CLOCK_LEEWAY_S,
   CpError,
   SANDBOX_CLOCK_LEEWAY_S,
+  TEMPLATE_WORKER_RE,
   guardSchemaVersion,
   verifyAttachToken,
   type SandboxTokenClaims,
@@ -56,6 +57,7 @@ import {
   keysetFromEnv,
   makeSandboxTokenVerifier,
   makeSetModeTokenVerifier,
+  makeWorkerTokenVerifier,
   sandboxMaxInflight,
   type SandboxVerifier,
   type SetModeVerifier,
@@ -627,13 +629,16 @@ const SANDBOX_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * looked up in the directory (no path traversal); any other id -- the container tier's dashed
  * moca-sandbox-N -- takes the env path exactly as before. Reserved names are refused outright with
  * no fallthrough. Constant-time, like the exec token's comparison. Logs name the id, never a value.
+ * `workerTokens` (SH_WORKER_TOKENS=1): an id of the template-worker shape never falls back to
+ * SH_RELAY_TOKEN; its per-id tokens are unchanged.
  */
 export function makeDefaultValidateToken(
   env: NodeJS.ProcessEnv,
-  deps: { readFile?: (path: string) => string; releaseToken?: string } = {},
+  deps: { readFile?: (path: string) => string; releaseToken?: string; workerTokens?: boolean } = {},
 ): (token: string | undefined, sandboxId: string) => boolean {
   const readFile = deps.readFile ?? ((p: string) => readFileSync(p, 'utf8'));
   const releaseToken = deps.releaseToken;
+  const workerTokens = deps.workerTokens === true;
   const dir = env.SH_RELAY_TOKEN_DIR;
   const execToken = env.MOCA_RELAY_EXEC_TOKEN;
   return (token, sandboxId) => {
@@ -654,7 +659,14 @@ export function makeDefaultValidateToken(
         }
       }
     }
-    if (!fromDir) expected = env[`SH_RELAY_TOKEN_${sandboxId}`] ?? env.SH_RELAY_TOKEN;
+    if (!fromDir) {
+      expected = env[`SH_RELAY_TOKEN_${sandboxId}`];
+      // With worker tokens on, the shared token never admits a template-worker id (self-serve
+      // templates spec §3.4): such a worker has its own static token or a worker token.
+      if (expected === undefined && !(workerTokens && TEMPLATE_WORKER_RE.test(sandboxId))) {
+        expected = env.SH_RELAY_TOKEN;
+      }
+    }
     // `!`, not `=== undefined`: an empty token (file or env) is a configuration mistake, not a
     // token, and must not admit a worker presenting an empty one.
     if (!expected || !token) return false;
@@ -669,6 +681,31 @@ export function makeDefaultValidateToken(
     const want = Buffer.from(expected);
     const got = Buffer.from(token);
     return got.length === want.length && timingSafeEqual(got, want);
+  };
+}
+
+/**
+ * Whether a worker has a static token (self-serve templates spec §3.4), as makeDefaultValidateToken
+ * looks one up: its file `$SH_RELAY_TOKEN_DIR/<id>` (for an id passing SANDBOX_ID_RE) exists, or
+ * reading it fails with anything but ENOENT (fail closed: an unreadable file is a static token, so
+ * the worker token is never tried), or `SH_RELAY_TOKEN_<id>` is set. SH_RELAY_TOKEN is not one.
+ */
+export function makeStaticTokenProbe(
+  env: NodeJS.ProcessEnv,
+  deps: { readFile?: (p: string) => string } = {},
+): (id: string) => boolean {
+  const readFile = deps.readFile ?? ((p: string) => readFileSync(p, 'utf8'));
+  const dir = env.SH_RELAY_TOKEN_DIR;
+  return (id) => {
+    if (dir && SANDBOX_ID_RE.test(id)) {
+      try {
+        readFile(`${dir}/${id}`);
+        return true;
+      } catch (e) {
+        if ((e as { code?: string }).code !== 'ENOENT') return true;
+      }
+    }
+    return env[`SH_RELAY_TOKEN_${id}`] !== undefined;
   };
 }
 
@@ -773,6 +810,9 @@ export async function startRelay(
       const verifyAttach = makeAttachVerifier(env);
       // And the release bearer: missing, short or equal to another bearer refuses the boot.
       const release = controlAddr ? makeReleaseTokenValidator(env) : undefined;
+      // And worker tokens (self-serve templates spec §3.4): SH_WORKER_TOKENS=1 with no sandbox
+      // keyset, or any value but 1, 0 or empty, refuses the boot.
+      const verifyWorker = makeWorkerTokenVerifier(env, makeStaticTokenProbe(env));
       const records = new RedisRecordStore();
       ownedRecords = records;
       return {
@@ -781,7 +821,9 @@ export async function startRelay(
         presenceRefreshMs: PRESENCE_REFRESH_MS,
         validateToken: makeDefaultValidateToken(env, {
           ...(release ? { releaseToken: release.token } : {}),
+          workerTokens: verifyWorker !== undefined,
         }),
+        ...(verifyWorker ? { verifyWorker } : {}),
         ...auth,
         ...(verifyAttach ? { verifyAttach } : {}),
         ...(release ? { releaseAuth: { validate: release.validate } } : {}),

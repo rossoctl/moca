@@ -154,6 +154,9 @@ func (p *pool) routeExec(key string, e Exec) (mode Mode, endFirst bool, err erro
 	if p.closed {
 		return 0, false, ErrClosed
 	}
+	if p.draining {
+		return 0, false, p.drainingRefusal()
+	}
 	if e.Mode == ModePerExec && e.ModeEpoch == 0 {
 		rp := p.runs[key]
 		if rp == nil || (rp.lease == nil && rp.pinned == 0) {

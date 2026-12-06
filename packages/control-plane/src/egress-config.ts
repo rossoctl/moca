@@ -37,11 +37,13 @@ export function egressTokenEnvName(hostId: string): string {
  * (main.ts withCredentials); the per-host tokens have dynamic names, so they are read here.
  * `kekIsShared`: on the combined profile the KEK is the harness credential store's and always set
  * (combined control plane spec §3.5), so there egress is on iff `SH_EGRESS_HOSTS` is.
+ * `templateHosts`: the `SH_TEMPLATE_HOSTS` ids. Such a host may list no worker at all (#1130): it
+ * serves store-built workers, which the credential route admits by the build's claim (#1146).
  */
 export function egressConfigFromEnv(
   env: NodeJS.ProcessEnv,
   templates: SandboxTemplate[],
-  opts: { kekIsShared?: boolean } = {},
+  opts: { kekIsShared?: boolean; templateHosts?: string[] } = {},
 ): EgressConfig | undefined {
   const rawHosts = env.SH_EGRESS_HOSTS || undefined;
   const kek = env.SH_CREDENTIAL_KEK || undefined;
@@ -63,6 +65,7 @@ export function egressConfigFromEnv(
     throw new Error('SH_EGRESS_HOSTS must list at least one host');
   }
   const known = new Set(templates.map((t) => t.worker));
+  const templateHosts = new Set(opts.templateHosts ?? []);
   const ids = new Set<string>();
   const claimed = new Set<string>();
   const tokenOwner = new Map<string, string>(); // token -> the host variable that holds it
@@ -76,7 +79,7 @@ export function egressConfigFromEnv(
     ids.add(o.id);
     if (
       !Array.isArray(o.workers) ||
-      o.workers.length === 0 ||
+      (o.workers.length === 0 && !templateHosts.has(o.id)) ||
       !o.workers.every((w) => typeof w === 'string')
     ) {
       throw new Error(`${where}: workers must be a non-empty list of strings`);

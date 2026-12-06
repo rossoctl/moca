@@ -46,13 +46,13 @@ What a template, a build and a tag are is in
   takes an `active` slot. The defaults are in the
   [Template API's quota table](../reference/templates-api.md#quotas).
 
-- **An operator, once per build.** In this release, your build registers by itself, but its
-  sandboxes can't run until an operator installs its worker: the host agent builds templates and
-  installs no worker. Until then, `activate --wait` (step 6) keeps waiting. When `follow` (step 5)
-  reads `registered`, tell your operator the template id; their steps are in
+- **An operator, once per build, unless your deployment has template auto-install.** With
+  auto-install on, the host that built your template installs its worker the first time it is
+  activated (step 6), and nobody has to act. Without it, your build registers by itself, but its
+  sandboxes can't run until an operator installs its worker: `activate --wait` (step 6) stops with
+  _its worker is not installed_. When `follow` (step 5) reads `registered`, tell your operator the
+  template id; their steps are in
   [Offer templates to every user](../../operate/sandbox-service/offer-templates.md#deployment-visible-templates-in-the-store).
-  [ADR-0051](../../adrs/0051-template-workers-installed-by-host-agent.md) designs removing this
-  step.
 
 Your image must be pinned by digest in the spec: `repository@sha256:<64 hex>`, never a tag.
 
@@ -215,8 +215,29 @@ mocactl sbx run --sandbox <sandbox id> -- python3 --version
 run. In a git repository, `mocactl sbx up --template my-python` brings the repository up in a
 sandbox of your template instead.
 
-**If `activate --wait` keeps waiting**, the build's worker may not be installed on its host yet
-(see [What you need](#1-what-you-need)): ask your operator, with the template id.
+**The first activation installs the worker.** The host that built your template installs the
+build's worker itself, the first time a lease wants it; nobody has to act. While it does,
+`activate --wait` says:
+
+```text
+my-python: waiting: activating: its host is starting its worker
+```
+
+An install takes one of the host's start slots, so behind other starts it reads _queued at N in its
+host's start line_ first. If the install fails, the wait goes on, saying:
+
+```text
+my-python: waiting: unavailable: installing its worker failed; the host tries again every 5 minutes
+```
+
+The host retries on its own; `activate --wait` keeps waiting until its timeout (exit 5). A create
+or token mint meanwhile is refused at once (`409 template_unavailable`). If it still says that after
+a few retries, tell an admin of the deployment: something on the host needs fixing.
+`mocactl sbx templates show my-python` says the same in a sentence.
+
+On a deployment without template auto-install, `activate --wait` instead stops with _its worker is
+not installed on its host_ (or _failed to start_): there the deployment's administrators install
+each build's worker, so tell one.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).

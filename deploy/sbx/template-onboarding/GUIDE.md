@@ -116,6 +116,11 @@ For a template id `ID` and an image digest `sha256:abcdef012345…`:
 | worker id | `sbx_<ID with - as _>_abcdef012345`                |
 | record    | `$SBX_SRV/templates/<snapshot>.json`               |
 
+`template-build.sh --build-tag HEX12` puts `HEX12` (12 lowercase hex) in place of the digest's in
+the snapshot and the worker id, so the names are per build, not per image, and "already built"
+means the same build again. The host agent passes it with auto-install on
+(`SBX_AGENT_INSTALL=1`); an operator never needs to.
+
 ## 2. The flow on one page
 
 | #   | Where    | Command                                                           | Check                                                                     |
@@ -127,6 +132,11 @@ For a template id `ID` and an image digest `sha256:abcdef012345…`:
 | 5   | KVM host | `install-host.sh BUNDLE --snapshot S --budget-mb N [--no-egress]` | the worker attaches                                                       |
 | 6   | client   | `mocactl sbx create --template ID`                                | the sandbox runs on that template's image                                 |
 | 7   | both     | new image: steps 1-5 again, then `--retire` the old worker        | its live sandboxes have ended                                             |
+
+A store build on a deployment with template auto-install (`SBX_TEMPLATE_AUTO_INSTALL=1`) skips
+steps 3-5: its host agent installs the worker itself with `install-host.sh --agent` and a worker
+token, so the operator does nothing per build
+([the runbook](../../../docs/operate/sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
 
 ## 3. The template spec
 
@@ -265,10 +275,11 @@ mocactl sbx run -- python3 -c 'print(6*7)'
 
 For a **general user**: you have a Moca login and an image, and no operator access. Every step you
 take goes through the API (`POST /v1/templates`) and `mocactl sbx`. Moca builds and probes the
-template on a KVM host and registers it by policy; nobody approves it. One step is still an
-operator's: the host agent installs no worker, so an operator installs each registered build's
+template on a KVM host and registers it by policy; nobody approves it. On a deployment with
+template auto-install, the host that built it also installs its worker the first time a lease wants
+it, so no step is an operator's. Without auto-install, an operator installs each registered build's
 worker (its id in `SBX_WORKERS`, `setup.sh` for its relay token, then `install-host.sh` on the host
-that built it; [the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)). Until then an activation's host
+that built it; [the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)), and until then an activation's host
 reports it `refused` (`worker not installed`). Sections 4 and 5 are the operator's path for the same
 result.
 
@@ -634,19 +645,19 @@ names the builds it narrowed.
 
 ### 4b.7 When something's refused (what users hit)
 
-| You see                                           | Why                                                                                                                                        | Do                                                                        |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
-| `422 policy_refused`, rule `registry`             | the image's registry isn't in `allowedRegistries`                                                                                          | use an allowed registry; never another host name for the same registry    |
-| `422 policy_refused`, rule `registry.repository`  | that registry allows only listed repositories                                                                                              | ask an admin to list yours                                                |
-| `422 policy_refused`, rule `envelope`             | the spec is outside the profile's envelope                                                                                                 | fit the spec to the profile (`GET /v1/policy`)                            |
-| `422 policy_refused`, rule `M7.guest`, `M7.vcpus` | outside the absolute bounds: at least 128 MiB, 1-32 vCPUs                                                                                  | fix the spec's size                                                       |
-| `429 quota_exceeded`                              | your templates, queued builds or active templates are at your quota                                                                        | retire or wait (`GET /v1/quota`)                                          |
-| `429 quota_exceeded`, quota `owned`               | you own as many template ids as allowed, in any status (200 by default)                                                                    | retiring frees none; reuse an id you own, or ask an admin                 |
-| `409 template_exists`                             | the id is another subject's visible template, or one the deployment declares (another's private template answers `404 template_not_found`) | another id; an admin can hand a declared id to you (`templates transfer`) |
-| `409 no_active_slot` (with `Retry-After`)         | every host holding the build is at its active limit, or short of memory                                                                    | retry after the wait it gives                                             |
-| `409 template_unavailable`                        | no registered build, no host reports holding it, or `reason: memfile_mismatch`                                                             | follow the build until `registered`; ask the operator about the host      |
-| a build failed at `probe`                         | the probe printed something else, or `localhost` doesn't resolve                                                                           | the Moca minimum (§4b.3); match what the probe prints exactly             |
-| an operator's build refused for egress            | `template-build.sh --egress-ca` on a rootfs without `ca-certificates`'s tools                                                              | add `ca-certificates` to the layer                                        |
+| You see                                           | Why                                                                                                                                                                                                                                               | Do                                                                                                                                                                                                 |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `422 policy_refused`, rule `registry`             | the image's registry isn't in `allowedRegistries`                                                                                                                                                                                                 | use an allowed registry; never another host name for the same registry                                                                                                                             |
+| `422 policy_refused`, rule `registry.repository`  | that registry allows only listed repositories                                                                                                                                                                                                     | ask an admin to list yours                                                                                                                                                                         |
+| `422 policy_refused`, rule `envelope`             | the spec is outside the profile's envelope                                                                                                                                                                                                        | fit the spec to the profile (`GET /v1/policy`)                                                                                                                                                     |
+| `422 policy_refused`, rule `M7.guest`, `M7.vcpus` | outside the absolute bounds: at least 128 MiB, 1-32 vCPUs                                                                                                                                                                                         | fix the spec's size                                                                                                                                                                                |
+| `429 quota_exceeded`                              | your templates, queued builds or active templates are at your quota                                                                                                                                                                               | retire or wait (`GET /v1/quota`)                                                                                                                                                                   |
+| `429 quota_exceeded`, quota `owned`               | you own as many template ids as allowed, in any status (200 by default)                                                                                                                                                                           | retiring frees none; reuse an id you own, or ask an admin                                                                                                                                          |
+| `409 template_exists`                             | the id is another subject's visible template, or one the deployment declares (another's private template answers `404 template_not_found`)                                                                                                        | another id; an admin can hand a declared id to you (`templates transfer`)                                                                                                                          |
+| `409 no_active_slot` (with `Retry-After`)         | every host holding the build is at its active limit, or short of memory                                                                                                                                                                           | retry after the wait it gives                                                                                                                                                                      |
+| `409 template_unavailable`                        | no registered build, no host reports holding it, or `reason: memfile_mismatch`; on a sandbox create or token mint also `reason` `not_installed`, `start_failed` or `install_failed` (with `Retry-After`): the host can't start the build's worker | follow the build until `registered`; ask the operator about the host; after `install_failed` (only where the host agent installs workers itself, with template auto-install), retry after the wait |
+| a build failed at `probe`                         | the probe printed something else, or `localhost` doesn't resolve                                                                                                                                                                                  | the Moca minimum (§4b.3); match what the probe prints exactly                                                                                                                                      |
+| an operator's build refused for egress            | `template-build.sh --egress-ca` on a rootfs without `ca-certificates`'s tools                                                                                                                                                                     | add `ca-certificates` to the layer                                                                                                                                                                 |
 
 ## 5. Example 2: a SWE-bench instance (django\_\_django-11133)
 
@@ -842,8 +853,9 @@ token, a create of it was refused (`no such template`), and another template's s
 before kept running.
 
 **Self-serve, through the API** (a deployment with the template store and host agents; shown end to
-end): the template's owner does each step itself. A new build is a new snapshot and a new worker, so
-an operator still installs that worker, as for any registered build (§4b).
+end): the template's owner does each step itself. A new build is a new snapshot and a new worker,
+which its host installs with auto-install on, and an operator installs without it, as for any
+registered build (§4b).
 
 Point `default` at a new build (new creates use it), then retire the old build, or the whole
 template:
