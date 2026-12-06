@@ -88,8 +88,9 @@ PROBE_TIMEOUT_S = 900
 # The gate's envelope, and the one the written spec asks for (X15: the benchmark profiles' exact size).
 CPUS, MEMORY, GUEST_RAM_MB, VCPUS = "2", "4096m", 4096, 2
 
-# The guest's /workspace is a disk image of at most the golden snapshot's workspace drive (deploy/sbx/setup.sh
-# SNAPSHOT_WORKSPACE_MB, SBX_WORKSPACE_IMAGE_MB's ceiling), so a work tree that does not fit there fails here too.
+# The guest's /workspace is a disk image of at most the snapshot's workspace drive, build-snapshot.sh's default
+# --workspace-mb (2048 MiB) unless the build asks for another size, so a work tree that does not fit there fails
+# here too. A template built with a larger drive is still gated at the default (follow-up: the spec's workspace_mb).
 WORKSPACE_MB = 2048
 # The guest, emulated in one container: a read-only root, no network, root, tmpfs /workspace /tmp /var. The
 # guest's /var is the image's own /var made writable (build-snapshot.sh's init: an overlay with a tmpfs on top,

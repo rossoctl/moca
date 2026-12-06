@@ -230,6 +230,7 @@ describe('mocactl sbx run (SBX0 §6.1, §6.5)', () => {
     expect(code).toBe(0);
     expect(x.sent[0]!.timeoutS).toBe(CAP);
     expect(io.errs.join('\n')).toMatch(/--timeout 1800s is over .*840s/);
+    expect(io.errs.join('\n')).toMatch(/in steps that save their progress under \/workspace/);
     // At the cap exactly: no note.
     const y = fakeExec();
     const quiet = setup();
