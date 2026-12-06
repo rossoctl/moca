@@ -1710,3 +1710,58 @@ describe('the build job names the guest size template-build.sh reads (guest_mb)'
     expect(c.builds[0].spec.guest_mb).toBeUndefined();
   });
 });
+
+describe('an activation right after registration (self-serve templates §4.3)', () => {
+  const at = (d: TestDeps, s: number) => {
+    d.now = () => NOW_MS + s * 1000;
+  };
+  const activate = (d: TestDeps) =>
+    HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id: ID }, body: {} }), d);
+  const refusal = async (d: TestDeps) => {
+    const e = (await activate(d).catch((x) => x)) as {
+      code: string;
+      message: string;
+      extra?: Record<string, string>;
+      retryAfterS?: number;
+    };
+    return { code: e.code, reason: e.extra?.reason, retryAfterS: e.retryAfterS };
+  };
+  const registered = async (d: TestDeps) => {
+    await inventory(d, 'host-1', []);
+    const build = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(asHost('host-1', { build }, { event: 'building' }), d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records() }),
+      d,
+    );
+  };
+  const leases = async (d: TestDeps) =>
+    (await d.templates!.get(ID))!.builds.flatMap((b) => b.leases ?? []);
+
+  it('waits (no_active_slot, Retry-After 15) until its host lists the snapshot, keeping no lease', async () => {
+    const d = await setup();
+    await registered(d);
+    at(d, 5);
+    expect(await refusal(d)).toEqual({
+      code: 'no_active_slot',
+      reason: 'not_held',
+      retryAfterS: 15,
+    });
+    expect(await leases(d)).toEqual([]);
+    // The host's next inventory lists it: the activation is taken.
+    await inventory(d, 'host-1', [HASH]);
+    expect((await activate(d)).status).toBe(200);
+  });
+
+  it('refuses as before once an inventory since the registration does not list it, or after HOST_STALE_S', async () => {
+    const d = await setup();
+    await registered(d);
+    at(d, 15);
+    await inventory(d, 'host-1', []);
+    expect((await refusal(d)).code).toBe('template_unavailable');
+    const d2 = await setup();
+    await registered(d2);
+    at(d2, 360);
+    expect((await refusal(d2)).code).toBe('template_unavailable');
+  });
+});

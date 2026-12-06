@@ -681,6 +681,34 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(errs).not.toContain('no active slot');
   });
 
+  it("--wait: waits out a build its host hasn't listed yet, saying so, then activates", async () => {
+    let tries = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () =>
+        ++tries < 2
+          ? {
+              status: 409,
+              body: {
+                error: 'no_active_slot',
+                message: "its host has not listed this build's snapshot yet",
+                readiness: 'unavailable',
+                reason: 'not_held',
+              },
+              headers: { 'retry-after': '15' },
+            }
+          : { status: 200, body: LEASE },
+      [`GET /v1/templates/my-python/builds/${encodeURIComponent(BUILD_ID)}`]: () => ({
+        status: 200,
+        body: build({ readiness: 'active' }),
+      }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    expect(w.slept[0]).toBe(15_000);
+    expect(w.io.errs.join('')).toContain(
+      'my-python: waiting: its host has not listed the new build yet (at its next inventory)',
+    );
+  });
+
   it('--wait: stops with exit 1 on not_installed, start_failed and memfile_mismatch, saying why', async () => {
     const said = {
       memfile_mismatch:

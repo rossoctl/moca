@@ -1142,7 +1142,7 @@ operator_takeover() { # operator_takeover ID: an operator's install of ID drops 
     drop_manifest_lines -x -e "agent-installing $id"
     log "sbx-worker@$id was installed by the host agent; it is now an operator's install (its agent lines and token file removed)"
   fi
-  rm -f "$SBX_ENV_DIR/workers/$id.token"
+  rm -f "$SBX_ENV_DIR/workers/$id.token" "$SBX_ENV_DIR/workers/$id.token.times"
 }
 
 invocation() { # invocation WORKER_ID -> the unit's current InvocationID, or nothing
@@ -1384,8 +1384,9 @@ remove_worker_files() {
   systemctl stop "sbx-$id.slice" || true
   # The token file is the agent's, at the one path an --agent install accepts: removed by its id,
   # never by a path from the command line.
+  # The agent's renewal keeps <id>.token.times beside the token (host-agent.sh): it goes with it.
   rm -f "$SBX_ENV_DIR/workers/$id.env" "$SBX_ENV_DIR/workers/$id-relay-ca.crt" "$SBX_ENV_DIR/workers/$id.token" \
-    "$SBX_UNIT_DIR/sbx-$id.slice" "$SBX_UNIT_DIR/sbx-worker@$id.service.d/egress.conf"
+    "$SBX_ENV_DIR/workers/$id.token.times" "$SBX_UNIT_DIR/sbx-$id.slice" "$SBX_UNIT_DIR/sbx-worker@$id.service.d/egress.conf"
   rmdir "$SBX_UNIT_DIR/sbx-worker@$id.service.d" 2>/dev/null || true
   # Fixed strings, so worker `a` never takes `ba`'s lines: `@a `, `/a-relay-ca.crt` and
   # `agent-installed a ` are not substrings of `@ba `, `/ba-relay-ca.crt` and `agent-installed ba `;

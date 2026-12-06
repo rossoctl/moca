@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.46.0
+  version: 1.47.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -187,7 +187,8 @@ components:
           description: |
             sandbox_terminated: deleted | expired. no_active_slot: `memory` when no holder under its
             active limit has the memory for the worker (1.12.0; absent at the active limit, as
-            before). template_unavailable: `memfile_mismatch` when every holder reports the
+            before); (1.47.0) `not_held` when the build registered since its host's last inventory
+            (a wait: the host lists it at its next one). template_unavailable: `memfile_mismatch` when every holder reports the
             snapshot's memory file is not the guest's size; (1.43.0) `not_installed`,
             `start_failed` or `install_failed` when the host the build is placed on can't start
             its worker (ReadinessReason). template_not_active with readiness
@@ -814,7 +815,9 @@ components:
         1.43.0 (self-serve templates design §4.3): the build is placed, its worker not attached,
         and the last `refused` report from the host it is placed on says its worker won't start
         without someone acting. `not_installed` the worker is not installed on that host and the
-        host does not install it itself (an operator installs it); `start_failed` its start
+        host does not install it itself, or (1.47.0) it does but the control plane issues no worker
+        token for it (an operator installs it, or for a store build whose worker is not named from its
+        handle, its owner makes a new build); `start_failed` its start
         failed (an operator must look at the host); `install_failed` the host's install of it
         failed (the host tries again 5 minutes after; it appears only where the host agent
         installs workers itself, with template auto-install). These come from the report's `code`
@@ -3913,7 +3916,9 @@ paths:
         wrong), `409 no_active_slot` with `Retry-After` (every holder at its active limit with
         leased builds, or a lease in the same second as a placed build; `reason: memory` when a
         holder under its limit has no memory headroom for the worker; Retry-After is the seconds
-        until a build placed on one of this build's holders loses its last live lease, else 60),
+        until a build placed on one of this build's holders loses its last live lease, else 60;
+        (1.47.0) `reason: not_held` with Retry-After 15 for a build registered since its host's last
+        inventory, which lists it at its next one, up to HOST_STALE_S after the registration),
         `429 quota_exceeded` with `quota: active` or `quota: memory`, `410 template_retired` (the
         build is retired, §5.1). Needs SH_PROVENANCE_DIR.
 
@@ -4729,9 +4734,12 @@ paths:
         each build it is asked to run, and a code that says the worker won't start without
         someone acting gives the build, while placed on this host and not attached, readiness
         `unavailable` with its readinessReason: `not_installed` reads `not_installed` unless the
-        host installs a missing worker itself; `worker_tokens_off` always reads `not_installed`;
-        `start_failed` and `no_record` read `start_failed`; `install_failed` and
-        `memfile_mismatch` read themselves; `busy` reads none. A report with no code (an older agent) gives no reason, as before. Any
+        host installs a missing worker itself; `worker_tokens_off` and (1.47.0)
+        `not_agent_installable` (an agent that installs workers was refused a worker token
+        `403 forbidden`: the reason is the control plane's message) always read `not_installed`,
+        whatever the host installs; `start_failed` and `no_record` read `start_failed`;
+        `install_failed` and `memfile_mismatch` read themselves; `busy` reads none. A report with
+        no code (an older agent) gives no reason, as before. Any
         other report for the build (`attached` first) clears the refusal.
 
         `installed` and `install_failed` (1.44.0, self-serve templates design §4.3) come from an
@@ -4772,10 +4780,12 @@ paths:
                       start_failed,
                       install_failed,
                       worker_tokens_off,
+                      not_agent_installable,
                       busy,
                     ]
                   description: |
-                    1.43.0, on `refused` only: why, for a control plane to branch on. A code this
+                    1.43.0 (`not_agent_installable` 1.47.0), on `refused` only: why, for a control
+                    plane to branch on. A code this
                     control plane doesn't know is ignored, and so is a code on any other event: the
                     report is still taken, as if it had none
       responses:
@@ -4854,7 +4864,9 @@ paths:
             is off, or the profile has no sandbox service). `forbidden`: the worker id does not have
             the template-worker shape, is a declared template's worker, or is not named from its
             build's handle (`W.id`); this host did not build it; or this host's last inventory does
-            not hold it (or it has sent none)
+            not hold it (or it has sent none). (1.47.0) An agent refused `forbidden` reports the build
+            `refused` with code `not_agent_installable` and this answer's message, and asks again
+            no sooner than 5 minutes after
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

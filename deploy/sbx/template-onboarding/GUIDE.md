@@ -118,8 +118,8 @@ For a template id `ID` and an image digest `sha256:abcdef012345…`:
 
 `template-build.sh --build-tag HEX12` puts `HEX12` (12 lowercase hex) in place of the digest's in
 the snapshot and the worker id, so the names are per build, not per image, and "already built"
-means the same build again. The host agent passes it once auto-install is on; an operator never
-needs to.
+means the same build again. The host agent passes it with auto-install on
+(`SBX_AGENT_INSTALL=1`); an operator never needs to.
 
 ## 2. The flow on one page
 
@@ -133,8 +133,10 @@ needs to.
 | 6   | client   | `mocactl sbx create --template ID`                                | the sandbox runs on that template's image                                 |
 | 7   | both     | new image: steps 1-5 again, then `--retire` the old worker        | its live sandboxes have ended                                             |
 
-An agent-installed worker uses `install-host.sh --agent` instead of step 5, and once auto-install
-is on the operator does nothing per build ([self-serve templates design](../../../docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+A store build on a deployment with template auto-install (`SBX_TEMPLATE_AUTO_INSTALL=1`) skips
+steps 3-5: its host agent installs the worker itself with `install-host.sh --agent` and a worker
+token, so the operator does nothing per build
+([the runbook](../../../docs/operate/sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
 
 ## 3. The template spec
 
@@ -273,10 +275,11 @@ mocactl sbx run -- python3 -c 'print(6*7)'
 
 For a **general user**: you have a Moca login and an image, and no operator access. Every step you
 take goes through the API (`POST /v1/templates`) and `mocactl sbx`. Moca builds and probes the
-template on a KVM host and registers it by policy; nobody approves it. One step is still an
-operator's: the host agent installs no worker, so an operator installs each registered build's
+template on a KVM host and registers it by policy; nobody approves it. On a deployment with
+template auto-install, the host that built it also installs its worker the first time a lease wants
+it, so no step is an operator's. Without auto-install, an operator installs each registered build's
 worker (its id in `SBX_WORKERS`, `setup.sh` for its relay token, then `install-host.sh` on the host
-that built it; [the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)). Until then an activation's host
+that built it; [the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)), and until then an activation's host
 reports it `refused` (`worker not installed`). Sections 4 and 5 are the operator's path for the same
 result.
 
@@ -850,8 +853,9 @@ token, a create of it was refused (`no such template`), and another template's s
 before kept running.
 
 **Self-serve, through the API** (a deployment with the template store and host agents; shown end to
-end): the template's owner does each step itself. A new build is a new snapshot and a new worker, so
-an operator still installs that worker, as for any registered build (§4b).
+end): the template's owner does each step itself. A new build is a new snapshot and a new worker,
+which its host installs with auto-install on, and an operator installs without it, as for any
+registered build (§4b).
 
 Point `default` at a new build (new creates use it), then retire the old build, or the whole
 template:
