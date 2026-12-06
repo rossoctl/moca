@@ -1,3 +1,4 @@
+// The one test of `until`: supervisor, provisioner and work-queue use identical copies of the helper.
 import { describe, expect, it } from 'vitest';
 import { nextTurn, until } from './until.js';
 

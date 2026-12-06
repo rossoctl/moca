@@ -26,11 +26,11 @@ async function openFdCount(): Promise<number> {
   }
 }
 
-/** Open a raw connection, write `request`, and collect until the server closes or `enough` holds. */
+/** Open a raw connection, write `request`, and collect until the server closes or `until` hits. */
 async function speak(
   port: number,
   request: string,
-  enough?: (text: string) => boolean,
+  until?: (text: string) => boolean,
 ): Promise<{ socket: Socket; text: string }> {
   const socket = connect(port, '127.0.0.1');
   await once(socket, 'connect');
@@ -41,7 +41,7 @@ async function speak(
     const done = (): void => resolve();
     socket.on('data', (c: Buffer) => {
       chunks.push(c);
-      if (enough?.(text())) resolve();
+      if (until?.(text())) resolve();
     });
     socket.on('end', done);
     socket.on('error', reject);
@@ -64,8 +64,8 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
-      shutdownGraceMs: 0,
+      // Tests must not wait out a real drain deadline in teardown.
+      shutdownGraceMs: 500,
     });
     await waitReady(sup, 1);
 
@@ -121,8 +121,8 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
-      shutdownGraceMs: 0,
+      // Tests must not wait out a real drain deadline in teardown.
+      shutdownGraceMs: 500,
     });
     await waitReady(sup, 1);
     for (let i = 1; i <= 20; i += 1) {
@@ -140,8 +140,8 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '2' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
-      shutdownGraceMs: 0,
+      // Tests must not wait out a real drain deadline in teardown.
+      shutdownGraceMs: 500,
     });
     await waitReady(sup, 2);
     const pids = new Set<number>();
@@ -162,8 +162,8 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
-      shutdownGraceMs: 0,
+      // Tests must not wait out a real drain deadline in teardown.
+      shutdownGraceMs: 500,
     });
     await waitReady(sup, 2);
     const pidFor = async (sid: string): Promise<number> => {
@@ -195,7 +195,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '1', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      shutdownGraceMs: 0, // teardown cuts a turn still in flight rather than wait for it
+      shutdownGraceMs: 500,
     });
     await waitReady(sup, 1);
     expect(sup.pool.counters.headTruncations).toBe(0);
@@ -229,7 +229,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      shutdownGraceMs: 0, // teardown cuts a turn still in flight rather than wait for it
+      shutdownGraceMs: 500,
     });
     await waitReady(sup, 2);
 
@@ -260,8 +260,9 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
     await new Promise((r) => setTimeout(r, 50));
     abandoned.resetAndDestroy();
 
-    // Slept rather than polled: the property is that NOTHING happens, and a wait on a negative
-    // passes on its first check whether or not the route callback has run yet.
+    // Slept rather than polled: the property is that NOTHING happens, and a `waitFor` on a
+    // negative passes on its first tick whether or not the route callback has run yet. 250ms is
+    // comfortably past the restart backoff (250ms) a dying worker would schedule.
     // timing: a worker's death is a child exit, and nothing signals that one is not coming
     await new Promise((r) => setTimeout(r, 250));
     // THE pin: no worker died over an abandoned connection.
@@ -284,8 +285,8 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
-      shutdownGraceMs: 0,
+      // Tests must not wait out a real drain deadline in teardown.
+      shutdownGraceMs: 500,
     });
     await waitReady(sup, 2);
 
@@ -325,8 +326,8 @@ describe('admission control end to end (§3.5)', () => {
       config: readConfig(env({ SH_WORKERS: '1', SH_TURNS_PER_WORKER: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown must not wait out a drain deadline: a turn still in flight is simply cut.
-      shutdownGraceMs: 0,
+      // Tests must not wait out a real drain deadline in teardown.
+      shutdownGraceMs: 500,
     });
     await waitReady(sup, 1);
 

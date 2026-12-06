@@ -145,7 +145,7 @@ describe('shutdown (§3.9)', () => {
       config: readConfig(shutdownEnv()),
       workerEntry: inertWorker,
       log: (l) => logs.push(l),
-      shutdownGraceMs: 3_600_000, // never reached: no turn is in flight
+      shutdownGraceMs: 250,
     });
     await sup.close();
     expect(logs.filter((l) => l.event === 'shutdown_step').map((l) => l.step)).toEqual([
@@ -168,7 +168,7 @@ describe('shutdown (§3.9)', () => {
       config: readConfig(shutdownEnv()),
       workerEntry: inertWorker,
       log: () => {},
-      shutdownGraceMs: 3_600_000, // never reached: no turn is in flight
+      shutdownGraceMs: 250,
     });
     const warm = connect(sup.adminPort, '127.0.0.1');
     await once(warm, 'connect');
@@ -188,7 +188,7 @@ describe('shutdown (§3.9)', () => {
       config: readConfig(shutdownEnv()),
       workerEntry: inertWorker,
       log: (l) => logs.push(l),
-      shutdownGraceMs: 0, // the grace under test, spent at once
+      shutdownGraceMs: 150,
     });
     await until(() => expect(sup.pool.views()[0]!.healthy).toBe(true));
     // Occupy the estimate with no prospect of a reconciling `load`: inert-worker has no

@@ -58,8 +58,7 @@ describe('RedisWorkQueue', () => {
   });
 
   it('returns null when there is nothing to claim', async () => {
-    // timing: a real Redis BLOCK, the path under test: a block that times out answers null
-    expect(await queue.claim('c1', { minIdleMs: 50, blockMs: 1 })).toBeNull();
+    expect(await queue.claim('c1', { minIdleMs: 50, blockMs: 50 })).toBeNull();
   });
 
   // An omitted blockMs must OMIT the option, not send `BLOCK 0` -- which to Redis means block
@@ -149,7 +148,7 @@ describe('RedisWorkQueue', () => {
     expect(await queue.touch(claimed!.entryId, 'live')).toBe(true);
     // 60 more: past minIdleMs only if the touch did not reset the idle time.
     await age(claimed!.entryId, 60);
-    expect(await queue.claim('other', { minIdleMs: 80 })).toBeNull();
+    expect(await queue.claim('other', { minIdleMs: 80, blockMs: 50 })).toBeNull();
   });
 
   // A bare XCLAIM with min-idle 0 matches any entry, so a stalled worker's next beat would take the
@@ -224,7 +223,7 @@ describe('RedisWorkQueue', () => {
   it('gcIdleConsumers removes only consumers with no pending entries', async () => {
     await put('t-held');
     await queue.claim('holder', { minIdleMs: 50, blockMs: 50 });
-    await queue.claim('empty', { minIdleMs: 50 }); // creates the consumer, claims nothing
+    await queue.claim('empty', { minIdleMs: 50, blockMs: 20 }); // creates the consumer, claims nothing
     // Any idle time passes a 0 threshold: what decides here is the pending entry alone.
     expect(await queue.gcIdleConsumers(0)).toBe(1);
     // The holder kept its name AND its entry: DELCONSUMER would have discarded the entry with it.
@@ -242,12 +241,12 @@ describe('RedisWorkQueue', () => {
   });
 
   it('gcIdleConsumers removes several idle consumers in one call', async () => {
-    for (const name of ['a', 'b', 'c']) await queue.claim(name, { minIdleMs: 50 });
+    for (const name of ['a', 'b', 'c']) await queue.claim(name, { minIdleMs: 50, blockMs: 20 });
     expect(await queue.gcIdleConsumers(0)).toBe(3);
   });
 
   it('gcIdleConsumers keeps a freshly active consumer', async () => {
-    await queue.claim('fresh', { minIdleMs: 50 });
+    await queue.claim('fresh', { minIdleMs: 50, blockMs: 20 });
     expect(await queue.gcIdleConsumers(60_000)).toBe(0);
   });
 
