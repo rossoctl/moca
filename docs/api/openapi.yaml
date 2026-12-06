@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.48.0
+  version: 1.49.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -4323,7 +4323,8 @@ paths:
       summary: Set the deployment's default quota, or one subject's (an admin); recorded
       description: |
         Template lifecycle spec §5.2. `subject` is `default` (the deployment default) or a subject
-        (`github:<numeric id>` or `oidc:<provider sub>`, an override); a body of `null` removes a
+        (`github:<numeric id>` or `oidc:<provider sub>`, an override; since 1.49.0 also a test user,
+        `test:1` to `test:<SH_TEST_USERS>`, on a deployment with test users); a body of `null` removes a
         subject's override, returning it to the default (the default itself is never removed). A
         quota holds `templates`, `buildsQueued` and `active`, and optionally `owned` and
         `memoryMib` (1.45.0): another key is refused, so nothing else is kept in the policy. Since
