@@ -178,6 +178,12 @@ workspaces are not migrated:** tell 1a users to pull their work out first.
 (§1 step 3) before re-running `install-host.sh` on a host installed before, or the install refuses.
 A new worker binary takes effect when its workers restart.
 
+**The host scripts on a template host.** The host agent runs `template-build.sh` and
+`install-host.sh` from the checkout at `/srv/sbx/src` (its unit's `SBX_TEMPLATE_BUILD` and
+`SBX_INSTALL_HOST`), not from the checkout you upgrade from. On each template host, update
+`/srv/sbx/src` to the release's commit with every upgrade, as for any change to the scripts.
+Nothing updates it for you.
+
 **Redis's image and its data.** Since #670 the base runs Valkey 9, which **cannot read RDB format
 12**, the format Redis 7.4 writes. On a namespace whose data a Redis 7.4 wrote, Valkey's AOF load
 aborts (`Can't handle RDB format version 12`) and `redis-0` crash-loops, taking the control plane
@@ -1190,25 +1196,24 @@ in `setup.sh`'s env file and run `setup.sh`. That writes `deploy/sbx/.generated/
 (`egress.env`, `egress.token`, optional `api-ca.crt`); pass that `<host id>` directory to `--egress`,
 not its `egress/` parent. `--egress` generates the host's interception CA once (`/etc/sbx/egress/ca.crt`,
 `ca.key`), writes the token (0600) and the drop-in `moca-egress.service.d/sbx-credentials.conf`, then
-restarts `moca-egress`. It refuses a host whose `moca-egress.service` it did not install (the P6-owned
-unit is configured by its own installer) and a host with no worker yet (the unit comes with the first
-worker). `--egress-ca-out` prints the CA path (generating it if absent) and does nothing else. Once the
+restarts `moca-egress`. On a host with no worker yet it first installs `moca-egress` itself, as a
+worker install does, so the CA exists before the first build that needs it. It refuses a host whose
+`moca-egress.service` it did not install (the P6-owned unit is configured by its own installer).
+`--egress-ca-out` prints the CA path (generating it if absent) and does nothing else. Once the
 drop-in exists, a snapshot whose `manifest.json` `egress_ca_sha256` is missing or differs is refused
 before systemd is touched, unless the worker is installed with `--no-egress`: its guest has no network,
 so it never meets the CA (a template with egress false is built without it).
 
 **Fresh host** (no worker installed):
 
-1. `sudo deploy/sbx/install-host.sh --egress-ca-out` (generates the CA).
+1. `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>`: it installs `moca-egress`
+   with no worker, generates the CA and writes the drop-in, all in one run.
 2. `deploy/microvm/build-snapshot.sh --egress-ca /etc/sbx/egress/ca.crt --out /srv/sbx/snapshots/<image>`,
    or for a template, `template-build.sh SPEC --egress-ca /etc/sbx/egress/ca.crt ...`
    (`deploy/sbx/template-onboarding/ONBOARDING.md`).
-   A self-serve template is built by the host agent, which passes `--egress-ca` itself once the
-   drop-in exists (step 4; [The template host agent](#the-template-host-agent)). From creating the
-   CA until the drop-in is in, stop `sbx-host-agent` (or let no build be queued): a build claimed in
-   between lacks the CA, is refused at worker install, and is rebuilt.
+   A self-serve template is built by the host agent, which passes `--egress-ca` itself, since the
+   drop-in already exists ([The template host agent](#the-template-host-agent)).
 3. `sudo deploy/sbx/install-host.sh WORKER_BUNDLE --snapshot <image>`.
-4. `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>`.
 
 **Existing host** (worker already installed):
 
@@ -1987,6 +1992,43 @@ start, refusing a mismatch. The worker runs the sandbox service's own binary, `S
 /usr/local/libexec/sbx/microvm-worker ./remote-worker/cmd/microvm-worker`), never
 `/usr/local/bin/microvm-worker`, which a P4 worker on the same host may run; a missing one is
 refused. Letting the agent obtain a worker token from the control plane is a follow-up.
+
+**`install-host.sh`'s agent mode.** `install-host.sh` already has the mode the host agent will use
+to install a store build's worker itself once auto-install ships (the
+[self-serve templates design](../../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
+§4). It is the agent's: nothing calls it yet, and an operator never runs it.
+
+```bash
+install-host.sh --agent DIR --token-file /etc/sbx/workers/<worker>.token --snapshot <snapshot> --no-wait [--no-egress] [--force]
+```
+
+- `DIR` is the host bundle (the agent will pass `/etc/sbx/host-agent`). Its `worker-defaults.env`
+  holds exactly `RELAY_ADDR`, `RELAY_TLS`, `SH_WORKSPACE_IDLE`, `SH_WORKSPACE_IMAGE_MB`,
+  `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S` and `SH_LEASE_CACHE_DROP_CEILING_S`, checked as
+  a worker bundle's are. Any other key, `SANDBOX_TOKEN` and `SANDBOX_ID` included, is refused. It may
+  also hold a `relay-ca.crt`. The worker id is the template record's `worker`, which must be a
+  template worker's (`sbx_<template>_<12 hex>`).
+- `--token-file` names the worker token the agent wrote. It must be exactly
+  `/etc/sbx/workers/<worker>.token`, a regular file of mode 0600 holding a three-part JWS (checked
+  for shape only; the relay verifies it). The worker's env file names it (`SANDBOX_TOKEN_FILE`) and
+  has no `SANDBOX_TOKEN`.
+- `--no-wait` restarts the worker without waiting for it to attach. It also works with a worker
+  bundle.
+- An agent install never enables the unit for boot: the wanted state decides what runs. It refuses a
+  worker an operator installed, before writing anything. An operator's install over an agent's
+  worker takes it over (drops its agent lines and token file) only once its own restart succeeded.
+- The manifest marks the agent's workers: `agent-installing <worker>` when the install starts, and
+  `agent-installed <worker> <sha256 of worker-defaults.env>` only once the install is done: the
+  worker stayed attached, or, with `--no-wait`, `systemctl restart` succeeded. A worker counts as
+  installed only with both.
+- A failed agent install removes everything it wrote for its worker (the unit's slice, egress
+  drop-in, relay CA copy, env file, token file and manifest lines), as `--uninstall --keep-shared`
+  does, and keeps the shared units and `moca-egress`. Without `--no-wait`, a worker that does not
+  stay attached is a failed install too. Its last line says so; the reason is the
+  `install-host.sh` error line before it. An operator's failed install is left as before.
+
+`template-build.sh --build-tag HEX12` is the agent's too: it names a store build's snapshot, record
+and worker per build (`<id>-<HEX12>`, `sbx_<id>_<HEX12>`), not per image.
 
 Known limits: a claimed build is not re-queued if the agent dies mid-build (cancel it, `POST
 /v1/templates/{id}/builds/{build}/cancel`, and create it again); one poll builds up to
