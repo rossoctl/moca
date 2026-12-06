@@ -549,6 +549,34 @@ describe('promotion and removal of trust (self-attestation)', () => {
     expect(await use(d, alice)).toBe(HASH);
   });
 
+  it('refuses a removal that would leave a system-wide template self-attested; after a demote it narrows (#1168)', async () => {
+    const d = await setup();
+    await create(d);
+    await register(d, 't-self', HASH);
+    const trusting = { ...(await d.policy!.current()).policy, trustedGateRecords: [SHA] };
+    await putPolicy(d, trusting);
+    await makeVisible(d);
+    const asAdmin = { principal: admin, params: { id: 't-self' } };
+    await HANDLERS.promoteTemplate!(ctx(asAdmin), d);
+    const before = await d.policy!.current();
+    const records = (await d.provenance!.chain('policy')).length;
+    const e = await putPolicy(d, { ...trusting, trustedGateRecords: [] }).catch((x) => x);
+    expect(e).toMatchObject({
+      code: 'system_wide',
+      message:
+        'removing that trust would make system-wide template t-self self-attested: demote it first',
+      extra: { templates: ['t-self'] },
+    });
+    // Nothing written: the policy, its records and the template are as they were.
+    expect((await d.policy!.current()).policy).toEqual(before.policy);
+    expect((await d.provenance!.chain('policy')).length).toBe(records);
+    expect((await view(d, 't-self', bob)).visibility).toBe('deployment');
+    // Demoted first, the same removal goes through and narrows it, as for any visible template.
+    await HANDLERS.demoteTemplate!(ctx(asAdmin), d);
+    const r = (await putPolicy(d, { ...trusting, trustedGateRecords: [] })).body as Body;
+    expect(r.narrowed).toEqual([{ template: 't-self', buildId: HASH }]);
+  });
+
   it("narrows on removal another subject's build made on a selfAttest profile while the record was trusted", async () => {
     const d = await setup();
     const promoted = { ...(await d.policy!.current()).policy, trustedGateRecords: [SHA] };

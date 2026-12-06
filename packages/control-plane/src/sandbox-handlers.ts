@@ -3512,6 +3512,33 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       // silent. The policy itself is what the admin sent, every field kept as sent.
       const was = new Set(before.trustedGateRecords);
       const after = new Set((ctx.body as Policy).trustedGateRecords);
+      // A system-wide template stays deployment-visible and deployment-attested, as its promotion
+      // required (#1168): a trust removal that would make one of its builds self-attested would
+      // leave it private in effect while charged to nobody. Refused, nothing written: demote it
+      // first.
+      if ([...was].some((g) => !after.has(g)) && deps.templates) {
+        const pinned = (await deps.templates.list())
+          .filter(
+            (d) =>
+              d.systemWide === true &&
+              d.builds.some(
+                (x) =>
+                  REUSABLE.has(x.status) &&
+                  attestationOf(x, was) !== 'self' &&
+                  attestationOf(x, after) === 'self',
+              ),
+          )
+          .map((d) => d.id)
+          .sort();
+        if (pinned.length)
+          throw new CpError(
+            'system_wide',
+            `removing that trust would make system-wide template${pinned.length > 1 ? 's' : ''} ` +
+              `${pinned.join(', ')} self-attested: demote ${pinned.length > 1 ? 'them' : 'it'} first`,
+            undefined,
+            { templates: pinned },
+          );
+      }
       const narrowed: { template: string; buildId: string }[] = [];
       if ([...was].some((g) => !after.has(g)) && deps.templates)
         for (const d of await deps.templates.list())
