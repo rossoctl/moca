@@ -5,7 +5,9 @@ import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-uti
 import type { Handler } from './handlers.js';
 import { isEnrolledForSandbox } from './sandbox-config.js';
 import { SANDBOX_ID_RE } from './sandbox-handlers.js';
-import { viewOf } from './sandbox-store.js';
+import { viewOf, type SandboxRecord } from './sandbox-store.js';
+import { hostManaged } from './activation.js';
+import { buildById } from './template-catalog.js';
 
 /**
  * `POST /v1/egress/credential` (SBX0.2b spec §4.2): the owner lookup moca-egress calls. Only TYPES
@@ -21,6 +23,34 @@ interface Element {
   port: number;
   pathPrefix: string;
   descriptor: Parameters<ReturnType<typeof resolverFor>>[1];
+}
+
+/**
+ * Whether a store-built sandbox is the calling host's (self-serve templates spec §4.4, #1146): the
+ * calling egress host is also a template host, still listed in SH_TEMPLATE_HOSTS (dropping a host
+ * from it is revocation, §3.5); the sandbox's build is host-managed, asks for egress (the spec as
+ * the client sent it, `request.spec`; the build's kept `spec` holds no egress field), and was
+ * claimed by this host. Not behind SH_WORKER_TOKENS: an operator-installed store build needs it as
+ * much.
+ *
+ * There is no status check on the build: a ready sandbox on a build retired since keeps its egress
+ * until it ends, as its running worker does (§3.5).
+ */
+async function builtHere(
+  deps: Parameters<Handler>[1],
+  rec: SandboxRecord,
+  hostId: string,
+): Promise<boolean> {
+  if (!rec.buildId || !deps.templates) return false;
+  if (!deps.config.templateHosts?.some((h) => h.id === hostId)) return false;
+  const doc = await deps.templates.get(rec.template);
+  const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
+  return (
+    build !== undefined &&
+    hostManaged(build) &&
+    build.request?.spec.egress === true &&
+    build.claim?.host === hostId
+  );
 }
 
 export const EGRESS_HANDLERS: Record<string, Handler> = {
@@ -45,7 +75,13 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
 
     // 2. Sandbox: live and on this host; one code for unknown, terminated and another host's.
     const rec = await deps.sandboxes.get(sandboxId, now);
-    if (!rec || viewOf(rec, now).state !== 'ready' || !host.workers.includes(rec.worker)) {
+    // A curated worker is listed in the host's `workers`; a store-built one is in no list, and is
+    // this host's when its build says so (builtHere, #1146).
+    if (
+      !rec ||
+      viewOf(rec, now).state !== 'ready' ||
+      !(host.workers.includes(rec.worker) || (await builtHere(deps, rec, host.id)))
+    ) {
       throw new CpError('sandbox_not_found', 'no such sandbox');
     }
     const owner = rec.owner;

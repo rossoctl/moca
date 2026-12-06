@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.42.0
+  version: 1.44.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -136,6 +136,8 @@ components:
             - template_not_active
             - template_retired
             - build_in_use
+            - worker_tokens_off
+            - unknown_build
             - quota_changed
             - policy_changed
             - mode_not_allowed
@@ -183,7 +185,9 @@ components:
             sandbox_terminated: deleted | expired. no_active_slot: `memory` when no holder under its
             active limit has the memory for the worker (1.12.0; absent at the active limit, as
             before). template_unavailable: `memfile_mismatch` when every holder reports the
-            snapshot's memory file is not the guest's size. template_not_active with readiness
+            snapshot's memory file is not the guest's size; (1.43.0) `not_installed`,
+            `start_failed` or `install_failed` when the host the build is placed on can't start
+            its worker (ReadinessReason). template_not_active with readiness
             `unavailable`: the build's readinessReason
         rule:
           type: string
@@ -743,14 +747,28 @@ components:
           items: { $ref: '#/components/schemas/TemplateBuild' }
     ReadinessReason:
       type: string
-      enum: [not_held, no_slot, memory, memfile_mismatch]
+      enum:
+        [not_held, no_slot, memory, memfile_mismatch, not_installed, start_failed, install_failed]
       description: |
-        present only with readiness `unavailable` (1.12.0): why placement left the build waiting.
-        `not_held` no host holds its snapshot; `no_slot` every holder is at its active limit;
-        `memory` a holder under its limit has no memory headroom for the worker now (template
-        lifecycle spec §6.2: its floor, a pressure brake, or an inventory older than 60 s);
-        `memfile_mismatch` every holder reports the snapshot's memory file is not the guest's size
-        (a rebuild clears it, not a wait)
+        present only with readiness `unavailable` (1.12.0): why placement left the build waiting,
+        or (1.43.0) why its host can't start its worker. `not_held` no host holds its snapshot;
+        `no_slot` every holder is at its active limit; `memory` a holder under its limit has no
+        memory headroom for the worker now (template lifecycle spec §6.2: its floor, a pressure
+        brake, or an inventory older than 60 s); `memfile_mismatch` every holder reports the
+        snapshot's memory file is not the guest's size (a rebuild clears it, not a wait).
+
+        1.43.0 (self-serve templates design §4.3): the build is placed, its worker not attached,
+        and the last `refused` report from the host it is placed on says its worker won't start
+        without someone acting. `not_installed` the worker is not installed on that host and the
+        host does not install it itself (an operator installs it); `start_failed` its start
+        failed (an operator must look at the host); `install_failed` the host's install of it
+        failed (the host tries again 5 minutes after; it appears only where the host agent
+        installs workers itself, with template auto-install). These come from the report's `code`
+        (hostWorkerReport), so a report from an older agent, with no code, gives none, and apply
+        whether template auto-install is on or off. A report from another host that holds the
+        build does not count. The worker's `attached` report clears the reason, as does an
+        inventory listing the build running, and an attached worker is `active` whatever its host
+        reported
     TemplateBuild:
       type: object
       description: One build of a template, an immutable snapshot (template lifecycle spec §3.2, §3.3)
@@ -781,7 +799,8 @@ components:
             (draining: a worker is never stopped under a live sandbox); `inactive` no lease, not
             attached; `unavailable` leased, but no host that reports holds it, every holder is at
             its active limit, none has the memory for its worker, or every holder reports its
-            memory file wrong (`readinessReason` says which); `unknown` the relay's presence could
+            memory file wrong, or (1.43.0) it is placed and its host can't start its worker: not
+            installed, its start failed, or its install failed (`readinessReason` says which); `unknown` the relay's presence could
             not be read; `retired` for a retired build (§5.1); null for any other build that is not
             registered. Before any host agent reports, readiness is the presence alone (`active` or
             `inactive`)
@@ -1880,7 +1899,11 @@ paths:
             `template_not_active` (Retry-After): the session's template is not active yet, its
             activation started (by an enrolled caller) unless `sandbox.activate` is false, or
             already started by another subject; `no_active_slot` (Retry-After),
-            `template_unavailable`: as activate (template lifecycle spec §6.4)
+            `template_unavailable`: as activate (template lifecycle spec §6.4); and (1.43.0)
+            `template_unavailable` with `readiness: unavailable` and `reason` (`not_installed`,
+            `start_failed`, `install_failed` with `Retry-After`, `memfile_mismatch`): the session's
+            template's worker won't start without someone acting; refused at once, no lease is
+            taken, as the sandbox create
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -2917,7 +2940,13 @@ paths:
         rejected, rule `T.unique`, instead when a fresh host other than the one that built it
         holds the snapshot by then, or when the host that claimed it already held the snapshot.
         Only such a rebuild supersedes: another build of the same snapshot (another profile or
-        gate record) is rejected `T.unique`. A failed or rejected build is never reused.
+        gate record) is rejected `T.unique`. A failed or rejected build is never reused. With
+        worker tokens on (`SH_WORKER_TOKENS=1`, 1.44.0), each build's worker is named from its
+        handle, so a rebuild's manifest hash is new: it registers under its own build id and
+        supersedes the old build by its `rebuildOf` link instead, on the same conditions, and the
+        tags that named the old build move to it. Registration then also rejects a build naming
+        another worker (`W.id`) or a declared template's worker (`W.declared`); see
+        `POST /v1/hosts/{host}/builds/{build}/report`.
       security: [{ sessionToken: [] }]
       requestBody:
         required: true
@@ -3994,6 +4023,12 @@ paths:
         start line, and Retry-After is as before. `limits.idleGraceSeconds` (1.13.0, §6.5) is
         optional: SBX_IDLE_GRACE_S, a whole number of seconds, 0 (off) to 86400. Absent (an older
         agent), malformed or 0: no grace, as before.
+
+        `limits.agentInstall` (1.43.0, self-serve templates design §4.3) is optional: whether the
+        agent installs a missing worker itself. Absent (an older agent) or anything but `true`
+        reads `false`. The control plane treats a host as installing for itself only when its
+        agent says `true` and it can issue the host worker tokens; otherwise a `refused` report
+        with code `not_installed` gives the build `readinessReason: not_installed`.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4042,6 +4077,11 @@ paths:
                       description: |
                         SBX_IDLE_GRACE_S (default 0, off), how long a released build's worker is
                         kept running (1.13.0)
+                    agentInstall:
+                      type: boolean
+                      default: false
+                      description: |
+                        1.43.0: the agent installs a missing worker itself; absent reads false
                 memory:
                   type: object
                   description: what the host agent reads of its memory (template lifecycle spec §6.2)
@@ -4199,6 +4239,25 @@ paths:
         create's request (§8.2: image, R's digest, manifest hash and version 2, size, gate
         record, X12) and registers the build (its id becomes the manifest hash; the template's
         first takes `default`) or rejects it naming the rule, writing a `check` record either way.
+
+        With worker tokens on (`SH_WORKER_TOKENS=1`, 1.44.0, self-serve templates design §3.3),
+        two more rules run: `W.id`, the template record's worker is
+        `sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">` (the host built it
+        with `template-build.sh --build-tag <those 12 hex>`), and `W.declared`, that worker is not
+        a declared template's worker. With the feature off, neither runs. With it on, a build with
+        `rebuildOf` (a `--build-tag` rebuild, whose manifest hash is always new) supersedes the
+        build its `rebuildOf` names, by that link, when that build is still registered, the host
+        that claimed the rebuild did not already hold the old build's snapshot when it claimed the
+        rebuild, and no fresh host, this one included, holds the old build's snapshot; another
+        build of this one's manifest hash is still a `T.unique` clash. The old build is retired
+        (`reason.step: superseded`), its live leases move to the new build, and each tag that
+        named it moves too, with a `tag` record by `policy` (`{tag, buildId, before}`). A rebuild
+        whose old build is still registered but cannot be superseded (the claiming host held the
+        old build's snapshot at the claim, or a fresh host still holds it, so the old build is
+        usable there) is no rebuild: it is rejected, rule `T.unique`, naming the old build, which
+        stays registered with its leases and tags. A rebuild whose old build is no longer
+        registered (retired, say) supersedes nothing and registers as a new build. With the
+        feature off, a rebuild supersedes only a build of the same manifest hash, as before.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4317,22 +4376,43 @@ paths:
   /v1/hosts/{host}/workers/report:
     post:
       operationId: hostWorkerReport
-      summary: A host agent reports a worker attached, refused, detached or removed (provenance; readiness is the relay's)
+      summary: A host agent reports a worker attached, refused, installed, install_failed, detached or removed (provenance; `active` is the relay's)
       description: |
         Template lifecycle spec §6.3. For a registered build this host holds: `attached` (its
         worker unit started) and `refused` (not started, with why: not installed, or the start
         failed) write an `activate` record, `detached` (stopped; also for a retired build, or one
         an admin rejected after the fact, whose worker `stop` lists) a `deactivate` record, each
         with the subject `host:<host>`. A `refused` that repeats this host's last one for the build
-        (the same reason) while the build stays in the host's `run` is not recorded again
-        (`recorded: null`): the agent retries every 15 s, and the stream is append-only. For a
+        (the same reason and the same `code`) while the build stays in the host's `run` is not
+        recorded again (`recorded: null`): the agent retries every 15 s, and the stream is
+        append-only. For a
         retired build this host holds, `removed` (since 1.19.0; its worker uninstalled, its snapshot
         and template record deleted, §6.1 step 7) writes a `retire` record by `host:<host>` with
         `event: removed` and `buildRecord`, the digest of the build's `build` record, and the host
         no longer holds the build (`heldBy` drops it); refused `409 build_in_use` for a build the
         wanted state leaves out because a build neither retired nor rejected shares its build id or
-        worker. An admin-rejected build takes no `removed`. Readiness never comes from a report:
-        `active` is the relay's attached record.
+        worker. An admin-rejected build takes no `removed`. `active` never comes from a report: it
+        is the relay's attached record.
+
+        `code` (1.43.0, self-serve templates design §4.3) is a `refused` report's machine-readable
+        why, kept in its `activate` record. The control plane keeps the host's last refusal for
+        each build it is asked to run, and a code that says the worker won't start without
+        someone acting gives the build, while placed on this host and not attached, readiness
+        `unavailable` with its readinessReason: `not_installed` reads `not_installed` unless the
+        host installs a missing worker itself; `worker_tokens_off` always reads `not_installed`;
+        `start_failed` and `no_record` read `start_failed`; `install_failed` and
+        `memfile_mismatch` read themselves; `busy` reads none. A report with no code (an older agent) gives no reason, as before. Any
+        other report for the build (`attached` first) clears the refusal.
+
+        `installed` and `install_failed` (1.44.0, self-serve templates design §4.3) come from an
+        agent that installs workers itself. Each is an `activate` record by `host:<host>`, with
+        `event` set accordingly, as `attached` and `refused` are. `installed` (the worker
+        installed; `attached` follows when its unit starts) clears the host's stored refusal for
+        the build, as `attached` does. `install_failed` needs a `reason` (`400 invalid_request`
+        without one): it is stored as a refusal with code `install_failed`, so the build reads
+        `unavailable` with readinessReason `install_failed`, and a repeat (the same reason) is
+        answered `recorded: null` as a repeated `refused` is. Neither changes what the host is
+        counted as running.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4345,8 +4425,29 @@ paths:
               required: [buildId, event]
               properties:
                 buildId: { type: string }
-                event: { type: string, enum: [attached, refused, detached, removed] }
-                reason: { type: string, maxLength: 1024 }
+                event:
+                  type: string
+                  enum: [attached, refused, installed, install_failed, detached, removed]
+                reason:
+                  type: string
+                  maxLength: 1024
+                  description: why; required (non-empty) on `install_failed`
+                code:
+                  type: string
+                  enum:
+                    [
+                      not_installed,
+                      no_record,
+                      memfile_mismatch,
+                      start_failed,
+                      install_failed,
+                      worker_tokens_off,
+                      busy,
+                    ]
+                  description: |
+                    1.43.0, on `refused` only: why, for a control plane to branch on. A code this
+                    control plane doesn't know is ignored, and so is a code on any other event: the
+                    report is still taken, as if it had none
       responses:
         '200':
           description: recorded
@@ -4371,6 +4472,64 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: '`build_in_use`: a `removed` for a retired build whose build id or worker a build neither retired nor rejected shares (the wanted state never lists it)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/workers/{worker}/token:
+    post:
+      operationId: hostWorkerToken
+      summary: A worker token for a store build's worker, issued only to the host that built it and still holds it
+      description: |
+        1.44.0, self-serve templates design §3.2. The host's own bearer; no body. The answer is a
+        `moca-worker+jwt` signed with the sandbox signing key: it admits one worker id to the relay
+        (claims `iss`, `aud: moca-relay-worker`, `sub` the worker id, `host`, `bld` the build id,
+        `iat`, `exp`, `jti`), and `expiresAt` is its `exp` in epoch seconds
+        (`SH_WORKER_TOKEN_TTL_SECONDS`, 7 days by default). The relay checks it only at attach.
+
+        A token is issued only when all of these hold. The control plane issues worker tokens
+        (`SH_WORKER_TOKENS=1`, on a profile with the sandbox service). The worker id has the
+        template-worker shape (`^sbx_[a-z0-9_]+_[0-9a-f]{12}$`) and is not a declared template's
+        worker (`SH_SANDBOX_TEMPLATES`, or a build imported from it). It is the worker of a
+        registered, host-managed build, and is named from that build's handle (rule `W.id`:
+        `sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">`), so a build with an
+        image-digest worker id gets none. The calling host is the one that built it (the build's
+        claim, the control plane's own record: listing another host's build in an inventory gets
+        nothing). And the host still holds it: its last inventory lists it, or it reported the
+        build `built` after that inventory (times are whole seconds: a build reported built in the
+        same second as the last inventory counts as built after it). A host that has sent no inventory since the control
+        plane started counts as not holding it, until its next inventory.
+
+        A refusal issues nothing. An issue writes an audit line, `worker_token_issued`, with the
+        host, the worker, the build id and the token's `jti`, never the token. It writes no
+        provenance record: a token is a credential, not a lifecycle event.
+      security: [{ hostToken: [] }]
+      parameters:
+        - { name: host, in: path, required: true, schema: { type: string } }
+        - { name: worker, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: the worker token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expiresAt]
+                properties:
+                  token: { type: string, description: 'a `moca-worker+jwt`' }
+                  expiresAt: { type: integer, description: "the token's `exp`, epoch seconds" }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `worker_tokens_off`: this control plane does not issue worker tokens (`SH_WORKER_TOKENS`
+            is off, or the profile has no sandbox service). `forbidden`: the worker id does not have
+            the template-worker shape, is a declared template's worker, or is not named from its
+            build's handle (`W.id`); this host did not build it; or this host's last inventory does
+            not hold it (or it has sent none)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`unknown_build`: no registered, host-managed build has this worker'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4703,7 +4862,10 @@ paths:
         build in its host's idle grace (1.13.0) is served at once. With `activate: false` nothing is
         started. No sandbox record is kept while waiting, so a wait never uses the live-sandbox cap.
         The gate applies before any host has reported too: an attached worker serves, an absent one
-        is refused. Without template hosts the create succeeds as before, and so it does on a template
+        is refused. A build whose worker won't start without someone acting (1.43.0, self-serve
+        templates design §7.4: `readinessReason` `not_installed`, `start_failed`,
+        `install_failed` or `memfile_mismatch`) is refused at once with `409 template_unavailable`
+        rather than waited for: no lease is taken and nothing is stored. Without template hosts the create succeeds as before, and so it does on a template
         imported from SH_SANDBOX_TEMPLATES (no host holds it: the deployment runs its worker). The `sandbox` record's
         `lease` is the digest of the `activate` record of the caller's live lease on the build.
       security: [{ sessionToken: [] }]
@@ -4816,7 +4978,10 @@ paths:
             `template_not_active` (Retry-After), with `readiness`: the build is not active yet, its
             activation started unless `activate: false` (with readiness `unavailable`, `reason` is
             its readinessReason); `no_active_slot` (Retry-After) and
-            `template_unavailable`: as activate
+            `template_unavailable`: as activate; and (1.43.0) `template_unavailable` with
+            `readiness: unavailable` and `reason` (`not_installed`, `start_failed`,
+            `install_failed` with `Retry-After`, `memfile_mismatch`): the build's worker won't
+            start without someone acting; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4947,6 +5112,19 @@ paths:
         and the `idle_timeout_s` claim is clamped to SH_SANDBOX_IDLE_CEILING_S (lease-mode spec
         §8.1). The optional body `{ "activity": false }` mints without moving the deadline; a
         non-boolean `activity` is refused (400).
+
+        A sandbox whose worker won't come back without someone acting is refused (1.43.0,
+        self-serve templates design §7.4): on a deployment with template hosts, when the
+        sandbox's build is a host's, the relay's presence does not list its worker, and the build
+        reads `unavailable` with `readinessReason` `not_installed`, `start_failed`,
+        `install_failed` or `memfile_mismatch`, the mint answers `409 template_unavailable`
+        before it writes anything (no lease is taken, the deadline does not move), with
+        `activity: false` too. Any other readiness (`not_held` included) mints as before, and so
+        does a mint whose presence cannot be read: it never refuses on what it cannot read.
+
+        A sandbox whose build a `--build-tag` rebuild superseded (1.44.0) answers `410
+        template_retired` once the superseded build's worker is not attached: the rebuild runs
+        under its own worker id, so this sandbox's worker won't come back. Create a new sandbox.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       requestBody:
@@ -4989,7 +5167,19 @@ paths:
         '403': { $ref: '#/components/responses/NotEnrolled' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: '`sandbox_terminated`, with `reason` (deleted | expired)'
+          description: |
+            `sandbox_terminated`, with `reason` (deleted | expired); `template_unavailable`
+            (1.43.0), with `readiness: unavailable` and `reason` (`not_installed`, `start_failed`,
+            `install_failed` with `Retry-After`, `memfile_mismatch`): the sandbox's worker won't
+            start without someone acting; no lease is taken. Retry-After for `install_failed` is
+            the seconds to the host's next install attempt, 5 minutes after the failed one
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '410':
+          description: >-
+            `template_retired` (1.44.0): a rebuild superseded the sandbox's build, and its worker
+            is gone
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5250,6 +5440,13 @@ paths:
         a KVM host's egress token. Returns the sandbox OWNER's `sandbox-egress` credentials whose
         destination matches `host`, rendered to header values, sorted by port, then path prefix
         length descending, then name. Header values are never logged or audited (egress-credentials spec §4.2).
+
+        The sandbox must be ready and on the calling host: its worker is one the host's
+        `SH_EGRESS_HOSTS` entry lists, or (1.44.0, #1146) it runs on a store build that asked for
+        egress (`egress: true`), is host-managed, and was built by the calling host, when that
+        host's id is also in `SH_TEMPLATE_HOSTS`. Such a host may list no worker at all in
+        `SH_EGRESS_HOSTS` (#1130). A sandbox on a build retired since keeps its egress until it
+        ends.
       security: [{ egress: [] }]
       requestBody:
         required: true

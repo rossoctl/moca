@@ -77,6 +77,12 @@ export interface TemplateBuild {
    */
   claim?: { host: string; at: number; held?: true };
   /**
+   * When the `built` report that registered it arrived (epoch seconds): a worker token's "held"
+   * check takes a build reported built after the host's last inventory as held (self-serve
+   * templates §3.2). Internal: never on the wire.
+   */
+  builtAt?: number;
+  /**
    * Created on a selfAttest profile with a gate record the policy did not trust (self-attestation):
    * a fact of its create. Whether it is self-attested NOW is recomputed from the current policy
    * (attestationOf): an admin's promotion or removal of the record needs no rewrite.

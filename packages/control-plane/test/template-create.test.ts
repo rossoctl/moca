@@ -306,6 +306,7 @@ describe('POST /v1/templates (§4, §8.1)', () => {
       buildConcurrency: 1,
       diskFreeGb: 200,
       diskFloorGb: 60,
+      agentInstall: false,
     };
     const nowS = NOW_MS / 1000;
     hosts.set('host-1', { at: nowS, holds: {}, running: [], limits });
@@ -339,6 +340,7 @@ describe('POST /v1/templates (§4, §8.1)', () => {
       buildConcurrency: 1,
       diskFreeGb: 200,
       diskFloorGb: 60,
+      agentInstall: false,
     };
     const nowS = NOW_MS / 1000;
     await create(d);
@@ -367,6 +369,7 @@ describe('POST /v1/templates (§4, §8.1)', () => {
       buildConcurrency: 1,
       diskFreeGb: 200,
       diskFloorGb: 60,
+      agentInstall: false,
     };
     await create(d);
     const H = 'sha256:' + 'b'.repeat(64);

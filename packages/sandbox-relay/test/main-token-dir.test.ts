@@ -2,7 +2,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { makeDefaultValidateToken } from '../src/main.js';
+import { mintWorkerToken } from '@moca/control-plane';
+import { makeDefaultValidateToken, makeStaticTokenProbe } from '../src/main.js';
+import { makeWorkerTokenVerifier } from '../src/sandbox-auth.js';
+import { ISS, K } from './helpers/sandbox-relay.js';
 
 const EXEC = 'e'.repeat(64);
 let dirs: string[] = [];
@@ -109,5 +112,66 @@ describe('makeDefaultValidateToken with SH_RELAY_TOKEN_DIR (spec §2.1-2.2)', ()
     expect(v('/run/relay-tokens', 'DIR')).toBe(false);
     // DIR must not authenticate even with the fallback global token.
     expect(v('global', 'DIR')).toBe(false);
+  });
+});
+
+// Self-serve templates spec §3.4 and Review Focus 1, 3: a worker with a static token is admitted
+// only by it, and an unreadable token file counts as one (fail closed).
+describe('static tokens beside worker tokens (self-serve templates §3.4)', () => {
+  const TW = 'sbx_store1_' + 'c'.repeat(12);
+  const env = (over: Record<string, string>) => ({
+    SH_RELAY_TOKEN: 'global',
+    SH_WORKER_TOKENS: '1',
+    SH_SANDBOX_TOKEN_PUBLIC_KEYS: K.keyset,
+    SH_SANDBOX_TOKEN_ISSUER: ISS,
+    ...over,
+  });
+  const workerToken = () =>
+    mintWorkerToken(K.signer, {
+      iss: ISS,
+      worker: TW,
+      host: 'kvm',
+      buildId: 'sha256:' + '1'.repeat(64),
+      ttlSeconds: 3600,
+      now: Math.floor(Date.now() / 1000),
+    }).token;
+
+  it('a static token still admits a template-shaped id', () => {
+    const d = tokenDir({ [TW]: 'op-token\n' });
+    const e = env({ SH_RELAY_TOKEN_DIR: d });
+    const v = makeDefaultValidateToken(e, { workerTokens: true });
+    expect(v('op-token', TW)).toBe(true);
+    expect(v('global', TW)).toBe(false);
+    const probe = makeStaticTokenProbe(e);
+    expect(probe(TW)).toBe(true);
+    // Its static token is the only way in: a valid worker token for it is refused.
+    expect(makeWorkerTokenVerifier(e, probe)!(workerToken(), TW)).toEqual({
+      reason: 'a static token exists for this worker',
+    });
+    // No file and no SH_RELAY_TOKEN_<id>: no static token (SH_RELAY_TOKEN is not one).
+    expect(probe('sbx_store1_' + 'd'.repeat(12))).toBe(false);
+    expect(makeStaticTokenProbe(env({ [`SH_RELAY_TOKEN_${TW}`]: 'own' }))(TW)).toBe(true);
+  });
+
+  it('an unreadable token file refuses, never falls to the worker token', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const readFile = () => {
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    };
+    const e = env({ SH_RELAY_TOKEN_DIR: '/run/relay-tokens' });
+    const token = workerToken();
+    expect(makeDefaultValidateToken(e, { readFile, workerTokens: true })(token, TW)).toBe(false);
+    const probe = makeStaticTokenProbe(e, { readFile });
+    expect(probe(TW)).toBe(true);
+    expect(makeWorkerTokenVerifier(e, probe)!(token, TW)).toEqual({
+      reason: 'a static token exists for this worker',
+    });
+    // ENOENT is no static token, so the worker token is tried.
+    const enoent = () => {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    };
+    const open = makeStaticTokenProbe(e, { readFile: enoent });
+    expect(open(TW)).toBe(false);
+    expect(makeWorkerTokenVerifier(e, open)!(token, TW)).toEqual({ ok: true });
   });
 });
