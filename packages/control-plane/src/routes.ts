@@ -749,6 +749,17 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'hostWorkerReport',
   },
+  // Self-serve templates §3.2: a worker token for a store build's worker, to the host that built it.
+  {
+    method: 'POST',
+    path: '/v1/hosts/{host}/workers/{worker}/token',
+    auth: 'host',
+    sessionScoped: false,
+    profiles: BOTH,
+    // The handler reads only the path: a host may POST with no body.
+    bodyRequired: false,
+    operationId: 'hostWorkerToken',
+  },
   // Enrollment and roles through the API (member-handlers.ts): admin only, on both profiles as the
   // template routes; with no members store (no SH_PROVENANCE_DIR) they answer 400.
   {

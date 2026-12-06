@@ -1,4 +1,5 @@
 import { CpError } from './errors.js';
+import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, recordDigest } from './provenance.js';
@@ -26,6 +27,7 @@ import {
   type ReportCode,
 } from './activation.js';
 import { isEnrolledForSandbox } from './sandbox-config.js';
+import { mintWorkerToken, TEMPLATE_WORKER_RE } from './sandbox-token.js';
 import { isLive, type SandboxRecord } from './sandbox-store.js';
 import {
   EGRESS_DROP_REPORT_MAX,
@@ -60,10 +62,13 @@ import {
  *                                            those kept in its idle grace (`graced`), and the
  *                                            retired ones it should remove (worker and snapshot,
  *                                            no live sandbox)
- *   POST /v1/hosts/{host}/workers/report     {buildId, event: attached | refused | detached |
- *                                            removed, reason?, code?}
+ *   POST /v1/hosts/{host}/workers/report     {buildId, event: attached | refused | installed |
+ *                                            install_failed | detached | removed, reason?, code?}
  *   POST /v1/hosts/{host}/egress             {events, cursor}: the egress proxy's audit events, as it
  *                                            wrote them, into each sandbox's egress log
+ *   POST /v1/hosts/{host}/workers/{worker}/token  a worker token (self-serve templates §3.2) for
+ *                                            a registered store build's worker, only to the host
+ *                                            that built it and still holds it; SH_WORKER_TOKENS=1
  *
  * `active` is never taken from a report: it is the relay's attached record (§3.3). A `refused`
  * report's code can give an `unavailable` build its readiness reason (self-serve templates §4.3:
@@ -330,6 +335,20 @@ export const heldFresh = (deps: CpDeps, buildId: string): boolean =>
 const heldFreshElsewhere = (deps: CpDeps, buildId: string, host: string): boolean =>
   freshHosts(deps).some(([id, h]) => id !== host && h.holds[buildId] !== undefined);
 
+/** sbx_<template id, - as _>_<first 12 hex after "b-">: a store build's worker with a build tag (§3.3). */
+export function workerIdOf(templateId: string, handle: string): string {
+  return `sbx_${templateId.replace(/-/g, '_')}_${handle.slice('b-'.length, 'b-'.length + 12)}`;
+}
+
+/** The workers of declared templates: imported builds (not hostManaged) and SH_SANDBOX_TEMPLATES. */
+export function declaredWorkers(deps: CpDeps, docs: TemplateDoc[]): Set<string> {
+  const out = new Set<string>();
+  for (const t of deps.config.sandbox?.templates ?? []) if (t.worker) out.add(t.worker);
+  for (const d of docs)
+    for (const b of d.builds) if (!hostManaged(b) && b.worker) out.add(b.worker);
+  return out;
+}
+
 function catalogOf(deps: CpDeps) {
   const cat = deps.templates;
   if (!cat?.update || !deps.provenance || !deps.policy) {
@@ -445,6 +464,7 @@ function registrationResults(
   build: TemplateBuild,
   t: Record<string, unknown>,
   sManifest: Record<string, unknown>,
+  opts: { workerTokens: boolean; templateId: string; handle: string; declared: Set<string> },
 ) {
   const req = build.request!;
   const spec = req.spec;
@@ -504,6 +524,23 @@ function registrationResults(
       'T.X12',
       t.skip_git_identity_check === true,
       'the template record does not carry skip_git_identity_check (X12)',
+    );
+  }
+  // With worker tokens on (self-serve templates §3.3): each store build has its own worker, named
+  // from its handle (template-build.sh --build-tag), and never a declared template's worker, which
+  // the token route would refuse. With the feature off, neither runs: digest-named workers register.
+  if (opts.workerTokens) {
+    const expected = workerIdOf(opts.templateId, opts.handle);
+    const hex12 = opts.handle.slice('b-'.length, 'b-'.length + 12);
+    rule(
+      'W.id',
+      t.worker === expected,
+      `the template record's worker is not ${expected}: build it with template-build.sh --build-tag ${hex12}`,
+    );
+    rule(
+      'W.declared',
+      !opts.declared.has(String(t.worker)),
+      "the template record's worker is a declared template's worker",
     );
   }
   return out;
@@ -669,7 +706,10 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    * installed, or the start failed, and from a newer agent a machine-readable `code`, one of
    * REPORT_CODES; another code is dropped and the report still taken) or stopped (`detached`), for
    * a registered build this host
-   * holds (`detached` also for a retired or admin-rejected one, whose worker `stop` lists): an
+   * holds (`detached` also for a retired or admin-rejected one, whose worker `stop` lists). From an
+   * agent that installs workers (self-serve templates §4.3): `installed`, which clears the host's
+   * stored refusal as `attached` does, or `install_failed` with a required reason, stored as a
+   * refusal with code `install_failed` and repeated as one. Each is an
    * `activate` or `deactivate` record by the host, except a refusal repeating the host's last one
    * for a build still in its `run` (answered `recorded: null`). Or a retired build's worker and
    * snapshot removed from the host (`removed`, §6.1 step 7; not taken for an admin-rejected build,
@@ -686,11 +726,20 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     if (
       event !== 'attached' &&
       event !== 'refused' &&
+      event !== 'installed' &&
+      event !== 'install_failed' &&
       event !== 'detached' &&
       event !== 'removed'
     ) {
-      throw new CpError('invalid_request', 'event must be attached, refused, detached or removed');
+      throw new CpError(
+        'invalid_request',
+        'event must be attached, refused, installed, install_failed, detached or removed',
+      );
     }
+    // A failed install says why (install-host.sh's last error line): the reason is what readiness
+    // and the mint pass on, and what a repeat is judged by.
+    if (event === 'install_failed' && (typeof b.reason !== 'string' || b.reason === ''))
+      throw new CpError('invalid_request', 'an install_failed report carries a reason');
     const buildId = typeof b.buildId === 'string' ? b.buildId : '';
     // A retired build's worker is stopped (§5.1), so `detached` is taken for one too, and for a
     // build an admin rejected after the fact (§5.2), whose worker is stopped as a retired one's.
@@ -726,18 +775,25 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const reason = typeof b.reason === 'string' ? b.reason.slice(0, 1024) : undefined;
     // A code is kept for a refusal only, and only one this control plane knows (§4.3); an
     // unknown one is dropped, so a newer agent's report still lands.
+    // An install_failed is stored as a refusal with its own code (§4.3).
     const code: ReportCode | undefined =
-      event === 'refused' &&
-      typeof b.code === 'string' &&
-      (REPORT_CODES as readonly string[]).includes(b.code)
-        ? (b.code as ReportCode)
-        : undefined;
+      event === 'install_failed'
+        ? 'install_failed'
+        : event === 'refused' &&
+            typeof b.code === 'string' &&
+            (REPORT_CODES as readonly string[]).includes(b.code)
+          ? (b.code as ReportCode)
+          : undefined;
     const nowS = seconds(deps);
     // What the host runs, as placement counts it, without waiting for its next inventory: started
     // (attached) runs; stopped (detached) and not started (refused) do not.
     const st = deps.hosts!.get(host)!;
-    const others = st.running.filter((x) => x !== buildId);
-    st.running = event === 'attached' ? [...others, buildId] : others;
+    // An install changes nothing of what runs: `attached` follows when the unit starts (installed),
+    // and a failed install started nothing.
+    if (event !== 'installed' && event !== 'install_failed') {
+      const others = st.running.filter((x) => x !== buildId);
+      st.running = event === 'attached' ? [...others, buildId] : others;
+    }
     // The memory report's runningWorkers stay as the inventory said: they are what its MemAvailable
     // reflects. A worker started since is pending on that side until the next inventory (place()).
     // A refusal the same as this host's last one for a build it is still asked to run (the agent
@@ -746,8 +802,10 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // A repeat is judged by reason and code; its time moves, so the refusal's age stays current.
     // Except install_failed's: its time is the failed attempt's, which Retry-After counts down from
     // to the agent's next attempt (INSTALL_RETRY_S later); a failure that late is a new attempt's.
+    // An install_failed is stored and repeated as a refusal is; `installed` is progress, and
+    // clears it as `attached` does.
     st.refused ??= {};
-    if (event === 'refused') {
+    if (event === 'refused' || event === 'install_failed') {
       const prev = st.refused[buildId];
       if (prev && prev.reason === (reason ?? '') && prev.code === code) {
         if (code !== 'install_failed' || nowS >= prev.at + INSTALL_RETRY_S) prev.at = nowS;
@@ -781,6 +839,72 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       st.holds = holds;
     }
     return { status: 200, body: { recorded: event } };
+  },
+
+  /**
+   * A worker token (self-serve templates §3.2) for the worker of a registered, host-managed build,
+   * issued only to the host that built it (`claim.host`, the control plane's own record, so listing
+   * another host's build in an inventory gets nothing), while it still holds the snapshot: its last
+   * inventory lists it, or it reported the build `built` after that inventory (a host with no
+   * inventory since the control plane started gets nothing until it sends one). Never for a declared
+   * template's worker, nor one not named from the build's handle (`W.id`). Each refusal issues
+   * nothing and has a fixed message; an issue is audited by its jti, never the token, and writes no
+   * provenance record (a token is a credential, not a lifecycle event).
+   */
+  hostWorkerToken: async (ctx, deps) => {
+    const host = hostOf(ctx);
+    const sandbox = deps.config.sandbox;
+    if (deps.config.workerTokens !== true || !sandbox)
+      throw new CpError('worker_tokens_off', 'this deployment does not issue worker tokens');
+    const worker = ctx.params.worker ?? '';
+    const docs = (await deps.templates?.list()) ?? [];
+    if (!TEMPLATE_WORKER_RE.test(worker) || declaredWorkers(deps, docs).has(worker))
+      throw new CpError('forbidden', 'no worker token is issued for this worker id');
+    // The registered, host-managed builds carrying this worker id; of those, the one whose handle
+    // names it (W.id). A build registered with the feature off may carry the same id (it was never
+    // checked), and must not stand in front of the build the id is named from.
+    const carrying = docs.flatMap((doc) =>
+      doc.builds
+        .filter((b) => b.status === 'registered' && hostManaged(b) && b.worker === worker)
+        .map((build) => ({ doc, build })),
+    );
+    if (carrying.length === 0)
+      throw new CpError('unknown_build', 'no registered build has this worker');
+    const found = carrying.find(
+      ({ doc, build }) => worker === workerIdOf(doc.id, build.handle ?? ''),
+    );
+    if (!found)
+      throw new CpError('forbidden', "the worker is not named from its build's handle (W.id)");
+    const { build } = found;
+    if (build.claim?.host !== host)
+      throw new CpError('forbidden', 'this host did not build this worker');
+    // Held: the host's last inventory lists it, or it reported the build built after that
+    // inventory. Fail closed with no inventory at all: host state is in memory and builtAt is
+    // durable, so after a control-plane restart "no inventory" must not read as "built after it"
+    // (the agent's next poll sends one). Both times are whole seconds, and the comparison is
+    // inclusive: a build reported built in the same second as the last inventory counts as built
+    // after it (a fast build's report can land in the inventory's second; that inventory, sent
+    // before the snapshot existed, does not list it).
+    const st = deps.hosts?.get(host);
+    const builtSince = build.builtAt !== undefined && st !== undefined && build.builtAt >= st.at;
+    if (st?.holds[build.buildId] === undefined && !builtSince)
+      throw new CpError('forbidden', "this host's last inventory does not hold this build");
+    const { token, exp, jti } = mintWorkerToken(deps.signer, {
+      iss: sandbox.issuer,
+      worker,
+      host,
+      buildId: build.buildId,
+      ttlSeconds: deps.config.workerTokenTtlS ?? DEFAULT_WORKER_TOKEN_TTL_S,
+      now: seconds(deps),
+    });
+    await auditBestEffort(deps, 'worker_token_issued', worker, {
+      subject: `host:${host}`,
+      decision: 'worker_token_issued',
+      worker,
+      buildId: build.buildId,
+      jti,
+    });
+    return { status: 200, body: { token, expiresAt: exp } };
   },
 
   hostInventory: async (ctx, deps) => {
@@ -1003,6 +1127,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // Set inside the update (a closure TypeScript's narrowing does not follow).
     const verdict: { failed?: { rule: string; message?: string } } = {};
     let retook = false;
+    // For W.declared: the declared templates' workers (read once, outside the update queue).
+    const others = deps.config.workerTokens === true ? await cat.list() : [];
     // The status re-check, the registration check and both records happen inside the update, so
     // a cancel either lands first (this report is refused, and no record says it registered) or
     // after (it finds the build registered or rejected, and refuses).
@@ -1024,7 +1150,13 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         },
       });
       // Registration (§8.2): automatic, by policy, never a person.
-      const results = registrationResults(y, t, sm);
+      const results = registrationResults(y, t, sm, {
+        workerTokens: deps.config.workerTokens === true,
+        templateId: c.id,
+        handle: y.handle ?? '',
+        // The other templates as read before this update, this one as it is now.
+        declared: declaredWorkers(deps, [...others.filter((o) => o.id !== c.id), c]),
+      });
       // A build id names one build in use of a template: a second build of the same snapshot (the
       // same image and spec, created again with another gate record or profile, which the host
       // finds already built) is not registered beside the first. Except the rebuild of a
@@ -1041,20 +1173,46 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         c.builds.filter((x) => x !== y),
         manifestHash,
       );
-      const supersedes =
-        twin?.status === 'registered' &&
-        y.rebuildOf !== undefined &&
-        y.rebuildOf === (twin.handle ?? twin.buildId) &&
-        y.claim?.held !== true &&
-        !heldFreshElsewhere(deps, manifestHash, host)
+      // With worker tokens on, each build's name (so its manifest hash) is its own (self-serve
+      // templates §3.3): a rebuild supersedes the build its `rebuildOf` names, by that link, on the
+      // same conditions otherwise. No fresh host may hold the old snapshot, this one included: the
+      // hashes differ, so this host's inventory no longer stands in for the new snapshot. The tags
+      // naming the old id then move to the new one (below). A rebuild of a still-registered build
+      // that fails those conditions is rejected (`unsuperseded`), never registered beside it.
+      const byLink = deps.config.workerTokens === true;
+      const old = byLink
+        ? c.builds.find((x) => x !== y && (x.handle ?? x.buildId) === y.rebuildOf)
+        : undefined;
+      const supersedes = byLink
+        ? old?.status === 'registered' && y.claim?.held !== true && !heldFresh(deps, old.buildId)
+          ? old
+          : undefined
+        : twin?.status === 'registered' &&
+            y.rebuildOf !== undefined &&
+            y.rebuildOf === (twin.handle ?? twin.buildId) &&
+            y.claim?.held !== true &&
+            !heldFreshElsewhere(deps, manifestHash, host)
           ? twin
           : undefined;
+      // By the link, a rebuild of a registered build that cannot supersede it is no rebuild
+      // (lifecycle §6.1): the host held the old snapshot when it claimed, or a fresh host still
+      // holds it (so the old build is usable there). It is rejected, not registered beside it.
+      // A retired (or otherwise ended) old build is no registered twin: the rebuild registers.
+      const oldName = old ? (old.handle ?? old.buildId) : '';
+      const unsuperseded =
+        byLink && old?.status === 'registered' && !supersedes
+          ? y.claim?.held === true
+            ? `the host already held the snapshot of build ${oldName} when it claimed this rebuild: it is no rebuild`
+            : `build ${oldName} is still held by a fresh host: it is usable there, so this rebuild is not registered`
+          : undefined;
       results.push(
-        supersedes
+        // By the link, a build of this one's hash besides is still a T.unique clash.
+        supersedes && (!byLink || twin === undefined)
           ? {
               rule: 'T.unique',
               passed: true,
-              message: `supersedes registered build ${supersedes.handle ?? supersedes.buildId}, whose snapshot no other host holds`,
+              // By the link no fresh host may hold it, this one included (heldFresh).
+              message: `supersedes registered build ${supersedes.handle ?? supersedes.buildId}, whose snapshot ${byLink ? 'no fresh host' : 'no other host'} holds`,
             }
           : twin
             ? {
@@ -1067,7 +1225,9 @@ export const HOST_HANDLERS: Record<string, Handler> = {
                     ? `the same snapshot as retired build ${twin.handle ?? twin.buildId}: change the spec, or create again after its snapshot is removed from the host`
                     : `another build of this template (${twin.handle ?? twin.buildId}, ${twin.status}) already has this manifest hash`,
               }
-            : { rule: 'T.unique', passed: true },
+            : unsuperseded
+              ? { rule: 'T.unique', passed: false, message: unsuperseded }
+              : { rule: 'T.unique', passed: true },
       );
       const failed = results.find((r) => !r.passed);
       verdict.failed = failed;
@@ -1094,14 +1254,17 @@ export const HOST_HANDLERS: Record<string, Handler> = {
               status: 'retired' as const,
               leases: [],
               reason: {
-                message: `superseded by build ${build.handle}: the same snapshot built again, held by no other host`,
+                message: `superseded by build ${build.handle}: ${byLink ? 'rebuilt, held by no fresh host' : 'the same snapshot built again, held by no other host'}`,
                 step: 'superseded',
               },
             }
           : undefined;
       // The twin's live leases move to this build, as its tags do: each holder's activation (and
-      // the worker it keeps running) carries on, on the build that now has the id. Each lease keeps
-      // its `since` and the `activate` record it cites.
+      // the worker it keeps running) carries on, on the build that now has the id. By the link the
+      // new build has its own id and worker instead: a moved lease makes it the wanted build, so
+      // each holder's activation carries on, on the new build and the worker placement starts for
+      // it (the old build, retired, is wanted no more). Each lease keeps its `since` and the
+      // `activate` record it cites.
       const nowS = seconds(deps);
       const moved = superseded ? (supersedes!.leases ?? []).filter((l) => l.until > nowS) : [];
       if (superseded) {
@@ -1111,7 +1274,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
           subject: 'policy',
           body: {
             build: supersedes!.handle ?? supersedes!.buildId,
-            buildId: manifestHash,
+            buildId: supersedes!.buildId,
             buildRecord: await buildRecordOf(prov, doc.id, supersedes!),
             from: 'registered',
             reason: superseded.reason.message,
@@ -1119,11 +1282,37 @@ export const HOST_HANDLERS: Record<string, Handler> = {
             supersededByRecord: recordDigest(buildRec.record),
             leasesMoved: moved.length,
             tags: Object.entries(c.tags)
-              .filter(([, id]) => id === manifestHash)
+              .filter(([, id]) => id === supersedes!.buildId)
               .map(([tag]) => tag)
               .sort(),
           },
         });
+      }
+      // By the link, the superseded build keeps its own id, so the tags naming it move to this
+      // build's: a `tag` record by the policy for each, after the retire that moves them.
+      let tags = c.tags;
+      let tagsMeta = c.tagsMeta;
+      if (superseded && byLink) {
+        const from = supersedes!.buildId;
+        const moving = Object.entries(c.tags)
+          .filter(([, id]) => id === from)
+          .map(([tag]) => tag)
+          .sort();
+        if (moving.length > 0) {
+          tags = { ...c.tags };
+          tagsMeta = { ...(c.tagsMeta ?? {}) };
+          for (const tag of moving) {
+            await prov.append({
+              stream,
+              kind: 'tag',
+              subject: 'policy',
+              body: { tag, buildId: manifestHash, before: from },
+            });
+            tags[tag] = manifestHash;
+            tagsMeta[tag] = { at: nowS, by: null };
+          }
+          retook = true;
+        }
       }
       const next = failed
         ? patched(c, y, {
@@ -1132,6 +1321,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
           })
         : {
             ...c,
+            ...(tags !== c.tags ? { tags, tagsMeta } : {}),
             builds: c.builds.map((x) =>
               x === y
                 ? {
@@ -1139,6 +1329,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
                     status: 'registered' as const,
                     buildId: manifestHash,
                     worker: String(t.worker ?? ''),
+                    builtAt: nowS,
                     ...(moved.length > 0 ? { leases: [...(x.leases ?? []), ...moved] } : {}),
                   }
                 : x === supersedes && superseded
@@ -1149,10 +1340,11 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // A first registered build of a template takes `default` (§3.2); later ones are tagged by the
       // owner. So does a build registering while `default` names an ended build (retired or
       // rejected, or none at all), so a bare id resolves again (#909): a `tag` record, as a retire's
-      // move writes. A superseding rebuild keeps the twin's id, so its tags already follow.
+      // move writes. A superseding rebuild keeps the twin's id, so its tags already follow; one by
+      // the link has moved them above (`tags`).
       if (failed) return next;
-      const def = Object.hasOwn(c.tags, 'default') ? c.tags.default : undefined;
-      if (def === undefined) return { ...next, tags: { ...c.tags, default: manifestHash } };
+      const def = Object.hasOwn(tags, 'default') ? tags.default : undefined;
+      if (def === undefined) return { ...next, tags: { ...tags, default: manifestHash } };
       const named = buildById(c.builds, def);
       if (
         def === manifestHash ||
@@ -1168,8 +1360,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       retook = true;
       return {
         ...next,
-        tags: { ...c.tags, default: manifestHash },
-        tagsMeta: { ...(c.tagsMeta ?? {}), default: { at: seconds(deps), by: null } },
+        tags: { ...tags, default: manifestHash },
+        tagsMeta: { ...(tagsMeta ?? {}), default: { at: seconds(deps), by: null } },
       };
     });
     if (retook)

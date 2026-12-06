@@ -42,6 +42,8 @@ export const CP_ERROR_CODES = [
   'template_not_active',
   'template_retired',
   'build_in_use',
+  'worker_tokens_off',
+  'unknown_build',
   'quota_changed',
   'policy_changed',
   'mode_not_allowed',
@@ -138,6 +140,10 @@ const STATUS: Record<CpErrorCode, number> = {
   template_retired: 410,
   // 409: a live sandbox still runs on the build; delete it (or let it end), then retry (§5.1).
   build_in_use: 409,
+  // 403: a worker token asked for while SH_WORKER_TOKENS is off (self-serve templates §3.2).
+  worker_tokens_off: 403,
+  // 404: a worker token asked for a worker no registered, host-managed build has (§3.2).
+  unknown_build: 404,
   // 409: a quota write's `expect` is not the target's quota now (§5.2): another admin changed it
   // since the client read it, and nothing was written. Read again, then write.
   quota_changed: 409,

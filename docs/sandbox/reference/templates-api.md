@@ -211,7 +211,11 @@ an image is in
 
 A build refused later, at registration, is `rejected` with `reason.rule` naming a field of its
 template record or snapshot manifest (`T.…`, `S.…`; `T.unique` when another build already has
-that snapshot). A failed build's reason leads with a code
+that snapshot). On a deployment with worker tokens on (`SH_WORKER_TOKENS=1`), two more rules check
+the template record's worker: `W.id`, it is named from the build's handle
+(`sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">`, what
+`template-build.sh --build-tag` names it), and `W.declared`, it is not a declared template's
+worker. With worker tokens off, neither runs. A failed build's reason leads with a code
 ([the runbook](../../operate/sandbox-service/runbook.md#the-template-host-agent) lists them).
 
 ## Quotas
