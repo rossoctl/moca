@@ -20,6 +20,238 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.48.0
+
+Priority and preemption: system-wide templates are placed first, and idle personal workers give
+way (template auto-install, [#1139](https://github.com/rossoctl/moca/issues/1139), self-serve
+templates design §7). Additive:
+
+- Placement orders the wanted builds in two classes, system-wide (owned and `systemWide`, and
+  built-in) then personal, each in lease order. A personal build placed but not yet started may
+  lose its place to a system-wide one leased later; `GET /v1/hosts/{host}/wanted`'s `run` follows
+  the new order. A personal lease never displaces anything, first use included.
+- `POST /v1/templates/{id}/activate`: a system-wide lease that fits no holder (memory or the
+  active limit), or that would displace only personal builds, is kept when stopping idle personal
+  workers on one of its holders would let it fit. Its `200` gains optional `readiness: activating`
+  and `queued: true` (`host` is null). It is refused `409 no_active_slot` only when it would fit
+  nowhere even with every such worker stopped, or when only a host whose agent does not report
+  `limits.preempt` could make room.
+- `POST /v1/hosts/{host}/inventory` takes an optional `limits.preempt` (boolean): the agent handles
+  `preempt`. Absent or false (an older agent): no worker on the host is ever asked, and nothing is
+  stopped there.
+- `GET /v1/hosts/{host}/wanted` gains `preempt`, an array of `{template, buildId, worker, for}`:
+  the idle personal workers this host is asked to stop to make room for the system-wide build
+  `for`. Who is picked: the fewest, the most recently started first; never a system-wide or
+  declared worker, one a pinned session holds, one on a stale or braked host, one preemption
+  stopped less than 600 s ago that started again since, or one that answered busy less than 60 s
+  ago. While asked, the personal build stays in `run` and the system-wide one is not in it yet;
+  after `detached` (`reason: preempted`) the personal build leaves `run` (keeping its leases) and
+  the system-wide one enters it; after `preempt_refused` nothing moves. An ask ages from its first
+  listing: unanswered for 60 s, it stops counting and its worker is not asked again for 60 s. An ask
+  the plan no longer lists ends; a worker not yet stopped keeps running.
+- `POST /v1/hosts/{host}/workers/report` takes a new event, `preempt_refused` (code `busy`; no
+  record, `recorded: null`; the worker is not asked again for 60 s), and `detached` with
+  `reason: preempted`, which writes a `deactivate` record by `host:<host>` with `event: preempted`
+  and `for`.
+- `ReadinessReason` gains `preempted`: a personal build, still leased, whose idle worker was
+  stopped for a system-wide build, until its worker attaches again. Its owner's charge stays while
+  its leases stand.
+- `TemplateBuild.queued` is also true, with no `queuePosition`, for a system-wide build waiting for
+  room; such a build reads `activating`, not `unavailable`.
+- `POST /v1/sandboxes/{id}/token`: on a sandbox whose host-managed build's worker is not attached
+  (or is asked to make room), and which is not refused `template_unavailable`, the mint takes a
+  first-use lease for the caller (`reason: first_use`, the same refusals and charge) and answers
+  `409 template_not_active` with `readiness` and `Retry-After`; a caller already holding a live
+  lease is only answered the wait. A personal build that can't be placed answers
+  `409 no_active_slot` with `Retry-After`; a lease over the quota `429 quota_exceeded`. `not_held`
+  right after a build is a wait. The workspace is kept. A mint with `{ "activity": false }` never
+  waits and takes no lease: it mints as before.
+- The relay (`sandbox/v1`) answers a draining worker's refusal of a new Exec (`worker_stopping:`)
+  with the retryable gRPC status `UNAVAILABLE`, not `INTERNAL`: the command never started.
+  `mocactl` sends such an Exec once more after a fresh mint, and waits out the mint's 409s for up
+  to 10 minutes (60 s for an MCP tool call), saying why; Ctrl-C ends the wait.
+
+A control plane older than 1.48.0 sends no `preempt` (and ignores `limits.preempt`), so a current
+agent stops nothing for it and never sends `preempt_refused`; an agent older than it reports no
+`limits.preempt`, so its host is never asked.
+
+## 1.47.0
+
+The host agent's own installs (template auto-install,
+[#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §4.1, §4.3).
+Additive:
+
+- An activation of a build registered since its host's last inventory answers `409 no_active_slot`
+  with `reason: not_held` and `Retry-After: 15`, keeping no lease, instead of
+  `409 template_unavailable`: the host lists the new snapshot at its next inventory, so
+  `activate --wait` right after `follow` waits for it. Up to 6 minutes after the registration
+  (`HOST_STALE_S`); a snapshot still not listed then is refused as before.
+
+- `POST /v1/hosts/{host}/workers/report` takes a new `refused` code, `not_agent_installable`: an
+  agent that installs workers was refused the worker's token `403 forbidden` (as for a build
+  registered under an image-digest worker id, which fails `W.id`, or a build this host's last
+  inventory does not hold), and reports the control plane's message as the reason. The build reads
+  `readinessReason: not_installed` whatever the host's `agentInstall` says: an operator installs
+  its worker, or its owner makes a new build. The agent asks for the token again no sooner than
+  5 minutes after. A control plane older than 1.47.0 ignores the code and takes the report as one
+  with none.
+
+## 1.46.0
+
+Admins promote a template to system-wide, and list who owns templates
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §6, §8.2).
+A system-wide template is charged to nobody. Nothing changes for a deployment where no admin
+promotes a template. Additive:
+
+- New routes `POST /v1/templates/{id}/promote` (`promoteTemplate`) and
+  `POST /v1/templates/{id}/demote` (`demoteTemplate`), no body, the `admin` role only (else
+  `403 forbidden`, "changing a template's system-wide state requires the admin role"). Both
+  answer `200 {templateId, systemWide, subject, record}` (the new `SystemWideChange` schema) and
+  are idempotent: an unchanged state answers `record: null`. A change writes a `promote` record,
+  `{from, to}`, by the admin, on the template's stream (a new provenance record kind, which
+  `verify-provenance.py` accepts), and a `template_promoted` or `template_demoted` audit line. A
+  promotion is refused `409 not_shareable` unless the template's effective visibility is
+  `deployment` and no build of it that is registered or on its way there is self-attested now. A
+  built-in template (no owner) is `400 invalid_request`. A demotion is never refused for the
+  owner's allowance: running leases stay, and the owner's next activation over it is refused.
+- `Template` gains `systemWide` (a boolean) and `kind`: `built-in` (no owner), `system` (owned and
+  system-wide) or `personal`.
+- A system-wide template's builds, later ones included, are charged to nobody: they leave the
+  owner's `usedMib` (and `GET /v1/quota`'s `charged`) at once, an activation of one checks no
+  quota (neither a memory allowance nor `active`), and a new build of it is never refused
+  `403 templates_not_enabled`, on `POST /v1/templates` with its id or on
+  `POST /v1/templates/{id}/builds`. It still starts on demand, by lease, and stops as any store
+  template does.
+- `PATCH /v1/templates/{id}` refuses `visibility: private` for a system-wide template with
+  `409 system_wide` ("demote it first").
+- New route `GET /v1/template-owners` (`listTemplateOwners`, the `admin` role only):
+  `200 {owners: [{owner, templates: [{id, kind, buildId, costMib}], neededMib, allowance}]}`, one
+  entry per owner sorted by subject, listing their templates that have a registered default build
+  (`kind` `personal` or `system`). `neededMib` is the `costMib` of the union of each personal
+  template's registered default build and every build of the owner's personal templates charged
+  now (a superseded one still leased included), each worker once, so an allowance written at it
+  is never already exceeded; and
+  `allowance` is the owner's memory allowance now (`{limitMib, source}`), or `null` where no
+  allowance rule applies. Declared templates are not listed. It sits outside `/v1/templates/`, so
+  no template id is reserved.
+- The `Error` code enum gains `not_shareable` (409) and `system_wide` (409).
+
+## 1.45.0
+
+A per-user memory allowance for personal templates
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §5). An admin
+enables a user by giving them a memory allowance, `quota.memoryMib`. With `SH_WORKER_TOKENS` off
+and no `memoryMib` set anywhere, the default, nothing changes: no allowance rule applies and
+`active` counts as before, but for leases on declared (owner-less) templates, which no longer take
+an `active` slot. With it on, a missing `memoryMib` reads as 0. Additive, but for
+`deactivate`'s `all` (below):
+
+- `Quota` gains `memoryMib` (optional, a whole number, 0 or more), in the default and in each
+  override; an override without it has the default's. With neither set, it reads as 0 when
+  `SH_WORKER_TOKENS=1`, and no allowance rule applies when it is off.
+- A template create (`POST /v1/templates`) or a new build (`POST /v1/templates/{id}/builds`) is
+  refused `403 templates_not_enabled` ("making templates isn't enabled for you on this deployment;
+  ask an admin") when the template's owner (the caller, for a new id) has an allowance of 0. It is
+  the first check, judges the owner (an admin adding a build to another subject's template is
+  gated by that owner's allowance, and the message names the owner; a caller who is neither the
+  owner nor an admin is judged on their own allowance, so the gate never reveals a private
+  template), and writes an audit-log line, no record. A declared or imported template (no owner)
+  is never gated for an admin; anyone else, who can't write it, is judged on their own allowance.
+  The `Error` code enum gains `templates_not_enabled` (403).
+- `POST /v1/templates/{id}/activate`: a personal template's builds are charged to its owner,
+  whoever uses them, at `costMib` (the guest RAM plus 128 MiB), while anyone holds a live lease on
+  one or its worker runs or is busy on a fresh host. When the owner has an allowance rule, an
+  activation over it is refused `429 quota_exceeded` with `quota: memory` and the new `Error`
+  fields `owner`, `limitMib`, `usedMib`, `costMib` and `heldBy`, a list of
+  `{template, buildId, costMib}` (a caller who is not the owner sees only the templates it can
+  see). A lease on a build already charged is never refused. With an owner allowance the caller's `active` does not
+  apply; without one it applies as before, counting only leases on such builds. A declared
+  template's activation checks no quota.
+- `GET /v1/quota` gains `memory`: `{limitMib, usedMib, source, charged}` (`source` is `subject`,
+  `default` or `unset`, the last read as 0), or `null` when no allowance rule applies.
+- `PUT /v1/quota/{subject}` takes any non-empty subset of `templates`, `buildsQueued`, `active`,
+  `owned` and `memoryMib` (the new `QuotaWrite` schema). A counter left out keeps the target
+  override's value, or, for a subject with no override yet, the default's; `owned` and
+  `memoryMib` left out keep the target's own. `?expect=` is still the whole quota as read,
+  `memoryMib` included when set.
+- `POST /v1/templates/{id}/deactivate` with `{all: true}` releases everyone's leases for the
+  template's owner too, not only an admin; its `deactivate` record names the caller. Anyone else
+  sending `all: true` is now refused `403 forbidden` (before, it was ignored and released only
+  the caller's own leases), and an `all` that is not a boolean is `400 invalid_request`.
+
+## 1.44.0
+
+Control-plane-signed worker tokens for store-built workers, behind `SH_WORKER_TOKENS`
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §3, §4.3,
+§4.4), and egress for store-built sandboxes ([#1130](https://github.com/rossoctl/moca/issues/1130),
+[#1146](https://github.com/rossoctl/moca/issues/1146)). With `SH_WORKER_TOKENS` off, the default,
+the token route answers `worker_tokens_off` and registration and rebuilds work as before; the new
+report events and the two egress fixes are not behind the setting. Additive:
+
+- New route `POST /v1/hosts/{host}/workers/{worker}/token` (`hostWorkerToken`, the host's bearer,
+  no body; #1139): `200 {token, expiresAt}`, a `moca-worker+jwt` that admits one worker id to the
+  relay, issued only for the worker of a registered, host-managed build, named from its handle,
+  to the host that built it while that host still holds it. Refused with `403 worker_tokens_off`
+  (the feature is off), `403 forbidden` (not the building host, not held, a declared template's
+  worker, or an id not named from the build's handle) or `404 unknown_build` (no registered,
+  host-managed build has the worker). An issue is audited as `worker_token_issued` with its `jti`,
+  never the token, and writes no provenance record.
+- `POST /v1/hosts/{host}/workers/report` takes two new events (#1139): `installed`, which clears
+  the host's stored refusal for the build as `attached` does, and `install_failed`, which needs a
+  `reason` and is stored and repeated as a refusal with code `install_failed`. Each is an
+  `activate` record by the host.
+- The `Error` code enum gains `worker_tokens_off` (403) and `unknown_build` (404) (#1139).
+- Registration gains two rules with `SH_WORKER_TOKENS=1` (#1139): `W.id` (the template record's
+  worker is `sbx_<template id, - as _>_<the first 12 hex of the handle after "b-">`) and
+  `W.declared` (it is not a declared template's worker). With the feature on, a `--build-tag`
+  rebuild supersedes the build its `rebuildOf` names by that link, and the tags that named the old
+  build move to the new one, each with a `tag` record by `policy`. With it off, neither rule runs
+  and a rebuild supersedes by an equal manifest hash, as before. The rebuild has its own worker, so
+  the token mint for a sandbox on the superseded build answers `410 template_retired` once that
+  build's worker is gone.
+- `SH_EGRESS_HOSTS` accepts an empty `workers` list for a host id that is in `SH_TEMPLATE_HOSTS`
+  ([#1130](https://github.com/rossoctl/moca/issues/1130)), so a template host with no curated
+  worker can serve egress.
+- `POST /v1/egress/credential` answers for a ready sandbox on a store build that asked for egress
+  (`egress: true`) when the calling egress host is the template host that built it, still in
+  `SH_TEMPLATE_HOSTS` ([#1146](https://github.com/rossoctl/moca/issues/1146)). Before, it answered
+  `404 sandbox_not_found`, since no egress host's `workers` lists a store-built worker. Not behind
+  `SH_WORKER_TOKENS`.
+
+## 1.43.0
+
+Readiness says why a template's worker won't start, and the sandbox token mint refuses a sandbox
+whose worker won't come back
+([#1139](https://github.com/rossoctl/moca/issues/1139), self-serve templates design §4.3, §7.4).
+Additive:
+
+- `ReadinessReason` gains `not_installed`, `start_failed` and `install_failed`. A build placed on a
+  host, its worker not attached, reads `unavailable` with one of these when that host's last
+  `refused` report says its worker won't start without someone acting: not installed (and the host
+  does not install it itself), its start failed, or its install failed (`install_failed` appears
+  only where the host agent installs workers itself, with template auto-install). They apply
+  whether template auto-install is on or off; only the host the build is placed on counts, and the
+  worker's `attached` report, or an inventory listing the build running, clears them. Before, such a build read `activating` until someone
+  noticed.
+- `POST /v1/hosts/{host}/workers/report` takes an optional `code` on `refused`: `not_installed`,
+  `no_record`, `memfile_mismatch`, `start_failed`, `install_failed`, `worker_tokens_off` or `busy`.
+  A code this control plane doesn't know is ignored, and the report is still taken. A report with
+  no code (an older agent) gives no readiness reason, as before. A repeated refusal is now judged
+  by its reason and its code.
+- `POST /v1/hosts/{host}/inventory` takes an optional `limits.agentInstall` (boolean, default
+  `false`): whether the agent installs a missing worker itself. While it is `false`, a
+  `not_installed` refusal reads `not_installed`.
+- `POST /v1/sandboxes/{id}/token` answers `409 template_unavailable`, with `readiness: unavailable`
+  and `reason` (`not_installed`, `start_failed`, `install_failed` with `Retry-After`,
+  `memfile_mismatch`), for a sandbox whose worker the relay does not list and won't start without
+  someone acting. No lease is taken and nothing is written. Retry-After for `install_failed` is the
+  time to the host's next install attempt, 5 minutes after the failed one. A mint whose presence
+  cannot be read, or on any other readiness, answers as before.
+- `POST /v1/sandboxes` and `POST /v1/sessions` (a session's sandbox template) refuse such a build
+  at once with the same `409 template_unavailable` and reasons, and take no lease. Before, they
+  took one (an activating build) and answered `409 template_not_active` with Retry-After, so a
+  client waited for a worker that would not start.
+
 ## 1.42.0
 
 `POST /v1/sandboxes` accepts an optional `Idempotency-Key` header

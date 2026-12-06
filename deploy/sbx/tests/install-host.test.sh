@@ -17,8 +17,8 @@ pass() { echo "ok - $*"; }
 cat >"$TMP/bin/systemctl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
-# MOCK_SYSTEMCTL_FAIL: the one call (its exact arguments) that fails.
-[[ -z "${MOCK_SYSTEMCTL_FAIL:-}" || "$*" != "$MOCK_SYSTEMCTL_FAIL" ]] || { echo "mock systemctl: $* failed" >&2; exit 1; }
+# MOCK_SYSTEMCTL_FAIL: the one call (its exact arguments) that fails, with MOCK_SYSTEMCTL_FAIL_RC (default 1).
+[[ -z "${MOCK_SYSTEMCTL_FAIL:-}" || "$*" != "$MOCK_SYSTEMCTL_FAIL" ]] || { echo "mock systemctl: $* failed" >&2; exit "${MOCK_SYSTEMCTL_FAIL_RC:-1}"; }
 # MOCK_ACTIVE_STATE is every unit's ActiveState (show -p ActiveState); other shows answer an InvocationID.
 [[ "$1" == show ]] && { [[ "$*" == *ActiveState* ]] && { echo "${MOCK_ACTIVE_STATE:-inactive}"; exit 0; }; echo "InvocationID=abc123"; exit 0; }
 # enable and disable keep each unit's boot state as a file in MOCK_ENABLED_DIR (the unit is the last
@@ -361,6 +361,13 @@ grep -qx 'systemctl enable sbx-worker@sbx_py312.service' "$MOCK_LOG" || fail 'un
 [[ "$(grep -cx 'systemctl restart sbx-worker@sbx_py312.service' "$MOCK_LOG")" == 1 ]] || fail 'the worker is not restarted exactly once'
 grep -q 'sbx-worker@sbx_py312' "$SBX_ENV_DIR/manifest" || fail 'manifest does not record the worker'
 pass 'installs the template unit, the slices, enables and restarts the worker once and records it'
+
+# The worker's control socket (drain-if-idle, self-serve templates §7.3): a root-only runtime
+# directory per worker, and its path in every worker env file.
+grep -qx 'RuntimeDirectory=sbx/workers/%i' "$SBX_UNIT_DIR/sbx-worker@.service" && grep -qx 'RuntimeDirectoryMode=0700' "$SBX_UNIT_DIR/sbx-worker@.service" ||
+  fail 'unit lacks RuntimeDirectory=sbx/workers/%i with RuntimeDirectoryMode=0700'
+grep -qx 'SH_CONTROL_SOCKET=/run/sbx/workers/sbx_py312/control.sock' "$SBX_ENV_DIR/workers/sbx_py312.env" || fail 'the operator install has no SH_CONTROL_SOCKET of its own'
+pass 'the unit has a root-only runtime directory for the control socket, and the env file names the socket in it'
 
 # A worker that crash-looped into `failed` refuses a restart until reset: reset-failed comes first.
 grep -A1 -x 'systemctl reset-failed sbx-worker@sbx_py312.service' "$MOCK_LOG" | grep -qx 'systemctl restart sbx-worker@sbx_py312.service' ||
@@ -1088,6 +1095,38 @@ pass '--egress refuses a moca-egress.service this script did not install'
 rm -rf "$CD"; sed -i.bak '/^egress credential /d' "$EM"; rm -f "$EM.bak"
 [[ ! -s "$EM" ]] || fail "manifest not empty at the end of the credentials block: $(cat "$EM")"
 
+# --egress on a host with no worker yet (#1130): it installs moca-egress itself, then the CA and the
+# drop-in, so the CA exists before the first build that needs it.
+: >"$MOCK_LOG"
+bash "$INSTALL" --egress "$(ebundle)" >"$TMP/out" 2>&1 || fail "--egress on an empty host: $(cat "$TMP/out")"
+[[ -f "$SBX_UNIT_DIR/moca-egress.service" ]] || fail 'no moca-egress.service installed'
+grep -q "^egress unit $SBX_UNIT_DIR/moca-egress.service " "$SBX_ENV_DIR/manifest" || fail 'the unit is not recorded as ours'
+[[ -f "$SBX_ENV_DIR/egress/ca.crt" && -f "$DROPIN" ]] || fail 'no CA or drop-in'
+! grep -q '^worker ' "$SBX_ENV_DIR/manifest" || fail 'a worker line appeared'
+grep -q 'systemctl enable moca-egress.service' "$MOCK_LOG" || fail 'moca-egress not enabled'
+grep -q 'no moca-egress.service yet: installing it (no worker needed)' "$TMP/out" || fail 'the install of moca-egress is not said'
+pass '--egress on a host with no worker installs moca-egress, the CA and the drop-in'
+
+# The first worker after it reuses the unit this script installed, as its own: credentials stay on.
+snap_with fpfirst "$(fp_of "$SBX_ENV_DIR/egress/ca.crt")"
+bash "$INSTALL" "$(bundle sbx_first)" --snapshot fpfirst >"$TMP/out" 2>&1 || fail "the first worker after --egress: $(cat "$TMP/out")"
+! grep -q 'reusing the existing' "$TMP/out" || fail 'the worker install took the moca-egress --egress installed as foreign'
+[[ -f "$DROPIN" && -f "$SBX_UNIT_DIR/sbx-worker@sbx_first.service.d/egress.conf" ]] || fail 'the credential drop-in or the worker egress drop-in is missing'
+grep -qx 'MOCA_EGRESS_CONTROL_SOCK=/run/moca-egress/control.sock' "$SBX_ENV_DIR/workers/sbx_first.env" || fail 'the worker is not wired to moca-egress'
+bash "$INSTALL" --uninstall sbx_first >"$TMP/out" 2>&1 || fail 'uninstall sbx_first'
+pass 'a worker installed after --egress on an empty host keeps credentials on'
+
+# A missing moca-egress binary is refused before anything is written.
+rm -rf "$CD"; sed -i.bak '/^egress credential /d' "$EM"; rm -f "$EM.bak"
+[[ ! -s "$EM" && ! -e "$U" ]] || fail "the host is not empty again: $(cat "$EM")"
+rm -f "$SBX_BIN_DIR/moca-egress"; : >"$MOCK_LOG"
+rc=0; bash "$INSTALL" --egress "$(ebundle)" >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) && grep -q "no $SBX_BIN_DIR/moca-egress" "$TMP/out" || fail "a missing binary was not refused: rc $rc"
+[[ ! -e "$U" && ! -e "$CD/ca.crt" && ! -e "$DROPIN" && ! -s "$EM" ]] || fail 'wrote the unit, the CA or the drop-in before refusing a missing binary'
+! grep -q systemctl "$MOCK_LOG" || fail 'touched systemd before refusing a missing binary'
+fake_egress
+pass '--egress on an empty host refuses a missing moca-egress binary before writing'
+
 # The guest RAM comes from the snapshot's manifest, never the unit's 256: a 4096 MiB snapshot sized as
 # 256 would be admitted at a sixteenth of its cost and run in a cgroup too small for its memfile.
 snap big 4096
@@ -1281,6 +1320,314 @@ else
   echo 'skip - a value the device does not take (running as root)'
 fi
 [[ ! -s "$EM" ]] || fail "manifest not empty at the end of the read-ahead block: $(cat "$EM")"
+
+# Agent installs (#1139): --agent DIR --token-file PATH installs a worker from the host bundle
+# (worker-defaults.env, relay-ca.crt) and the build's own template record, with a token file the agent
+# wrote; --no-wait skips the attach wait. Every refusal comes before anything is written.
+unset MOCK_FINDMNT_MAJMIN
+[[ ! -s "$EM" ]] || fail "the agent block does not start from a clean host: $(cat "$EM")"
+sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
+abundle() { # abundle [EXTRA_LINES]: a host bundle as setup.sh writes it for the host agent, plus EXTRA_LINES
+  local d="$TMP/hostagent"
+  rm -rf "$d"; mkdir -p "$d"
+  printf 'RELAY_ADDR=sbx-attach.apps.example.invalid:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=216h\nSH_WORKSPACE_IMAGE_MB=2048\nSH_LEASE_IDLE_CEILING_S=1800\nSH_LEASE_CACHE_DROP_S=30\nSH_LEASE_CACHE_DROP_CEILING_S=1800\n%s' \
+    "${1-}" >"$d/worker-defaults.env"
+  printf -- '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n' >"$d/relay-ca.crt"
+  echo "$d"
+}
+arecord() { # arecord NAME WORKER [EGRESS]: template-build.sh's record for snapshot NAME (snap NAME first)
+  mkdir -p "$SBX_SRV/templates"
+  printf '{"schema":"moca-sbx-template/1","id":"%s","worker":"%s","snapshot":"%s","egress":%s}\n' \
+    "${1%-*}" "$2" "$1" "${3:-true}" >"$SBX_SRV/templates/$1.json"
+}
+atoken() { # atoken ID [CONTENT]: the token file the agent writes, 0600
+  mkdir -p "$SBX_ENV_DIR/workers"
+  (umask 077 && printf '%s\n' "${2:-aaa.bbb.ccc}" >"$SBX_ENV_DIR/workers/$1.token")
+  chmod 0600 "$SBX_ENV_DIR/workers/$1.token"
+}
+W=sbx_ag_0123456789ab; snap ag-0123456789ab; arecord ag-0123456789ab $W; atoken $W
+: >"$MOCK_LOG"
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
+  fail "--agent install: $(cat "$TMP/out")"
+E="$SBX_ENV_DIR/workers/$W.env"
+grep -qx "SANDBOX_TOKEN_FILE=$SBX_ENV_DIR/workers/$W.token" "$E" && ! grep -q '^SANDBOX_TOKEN=' "$E" || fail 'the env file does not name the token file alone'
+grep -qx "SANDBOX_ID=$W" "$E" && grep -qx 'RELAY_ADDR=sbx-attach.apps.example.invalid:443' "$E" || fail 'SANDBOX_ID or RELAY_ADDR not from the record and the defaults'
+grep -qx "SH_TEMPLATE_RECORD=$SBX_SRV/templates/ag-0123456789ab.json" "$E" || fail 'the record is not wired'
+grep -qx "SH_CONTROL_SOCKET=/run/sbx/workers/$W/control.sock" "$E" || fail 'the agent install has no SH_CONTROL_SOCKET of its own'
+grep -qx "RELAY_CA_FILE=$SBX_ENV_DIR/workers/$W-relay-ca.crt" "$E" && cmp -s "$TMP/hostagent/relay-ca.crt" "$SBX_ENV_DIR/workers/$W-relay-ca.crt" ||
+  fail "the relay CA is not the host bundle's"
+grep -qx "agent-installing $W" "$SBX_ENV_DIR/manifest" || fail 'no agent-installing line'
+grep -qx "agent-installed $W $(sha256 "$TMP/hostagent/worker-defaults.env")" "$SBX_ENV_DIR/manifest" || fail 'no agent-installed line with the defaults digest'
+[[ ! -e "$MOCK_ENABLED_DIR/sbx-worker@$W.service" ]] || fail 'an agent install enabled the unit for boot'
+grep -qx "systemctl disable sbx-worker@$W.service" "$MOCK_LOG" || fail 'an agent install did not disable the unit for boot'
+grep -qx "systemctl restart sbx-worker@$W.service" "$MOCK_LOG" || fail 'an agent install did not start the worker'
+! grep -q journalctl "$MOCK_LOG" || fail '--no-wait waited for the attach'
+grep -qF "sbx-worker@$W started; not waiting for it to attach (--no-wait)" "$TMP/out" || fail '--no-wait does not say it did not wait'
+[[ "$(cat "$SBX_ENV_DIR/workers/$W.token")" == aaa.bbb.ccc ]] || fail 'the install changed the token file'
+# A re-install with --force (decision 7) keeps both lines, once each.
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
+  fail "--agent re-install with --force: $(cat "$TMP/out")"
+[[ "$(grep -c "^agent-installing $W\$" "$SBX_ENV_DIR/manifest")" == 1 && "$(grep -c "^agent-installed $W " "$SBX_ENV_DIR/manifest")" == 1 ]] ||
+  fail "a re-install recorded an agent line twice: $(cat "$SBX_ENV_DIR/manifest")"
+pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults, both manifest lines, not enabled for boot, no wait'
+
+# arefuse WHAT WANT ARGS...: exit 1, saying WANT, with no systemctl call and no file under $SBX_ENV_DIR
+# or $SBX_UNIT_DIR added, removed or changed (the manifest included).
+tree_state() { (cd "$TMP" && find etc units -print | sort && find etc units -type f -exec cksum {} + | sort); }
+arefuse() {
+  local what="$1" want="$2" rc=0 before after
+  shift 2
+  before="$(tree_state)"
+  : >"$MOCK_LOG"
+  bash "$INSTALL" "$@" >"$TMP/out" 2>&1 || rc=$?
+  ((rc == 1)) || fail "$what: exited $rc, not 1"
+  grep -qF -- "$want" "$TMP/out" || fail "$what: does not say '$want'"
+  [[ "$(tail -n 1 "$TMP/out")" == "deploy/sbx/install-host.sh: "* ]] || fail "$what: the last line is not the script's error"
+  ! grep -q systemctl "$MOCK_LOG" || fail "$what: touched systemd before refusing"
+  after="$(tree_state)"
+  [[ "$before" == "$after" ]] || fail "$what: wrote under $SBX_ENV_DIR or $SBX_UNIT_DIR before refusing: $(diff <(echo "$before") <(echo "$after"))"
+}
+R=sbx_rf_0123456789ab RT="$SBX_ENV_DIR/workers/sbx_rf_0123456789ab.token"
+snap rf-0123456789ab; arecord rf-0123456789ab $R
+abundle >/dev/null
+# The wrong path (a token the agent did not write), a symlink, group-readable, not a JWS, four parts.
+atoken sbx_rf_other; mv "$SBX_ENV_DIR/workers/sbx_rf_other.token" "$TMP/elsewhere.token"
+arefuse 'a token file on another path' "--token-file must be $RT" \
+  --agent "$TMP/hostagent" --token-file "$TMP/elsewhere.token" --snapshot rf-0123456789ab --no-wait
+! grep -q aaa.bbb.ccc "$TMP/out" || fail 'the wrong-path refusal printed the token'
+ln -s "$TMP/elsewhere.token" "$RT"
+args=(--agent "$TMP/hostagent" --token-file "$RT" --snapshot rf-0123456789ab --no-wait)
+arefuse 'a symlinked token file' 'not a symlink' "${args[@]}"
+rm -f "$RT" "$TMP/elsewhere.token"
+atoken $R; chmod 0640 "$RT"
+arefuse 'a group-readable token file' 'mode 600' "${args[@]}"
+for bad in notajws aaa.bbb.ccc.ddd 'aaa.bbb.c=c' 'aaa..ccc'; do
+  atoken $R "$bad"
+  arefuse "a token file holding '$bad'" 'three-part JWS' "${args[@]}"
+  ! grep -qF -- "$bad" "$TMP/out" || fail "the refusal printed the token '$bad'"
+done
+atoken $R; printf '\n' >>"$RT"
+arefuse 'a token file with two trailing newlines' 'three-part JWS' "${args[@]}"
+atoken $R "$(printf 'a%.0s' $(seq 8190)).b.c"
+arefuse 'a token file over 8192 bytes' 'at most 8192 bytes' "${args[@]}"
+atoken $R
+# A token file another user owns (spec §4.1: root's). A test cannot chown, so a stat shim reports
+# another owner's uid; every other stat call goes to the real one.
+REAL_STAT="$(command -v stat)"
+mkdir -p "$TMP/statshim"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" != %%u ]] || { echo 4242424; exit 0; }; done\nexec %q "$@"\n' "$REAL_STAT" >"$TMP/statshim/stat"
+chmod +x "$TMP/statshim/stat"
+PATH="$TMP/statshim:$PATH" arefuse 'a token file another user owns' "$RT must be owned by $(id -un)" "${args[@]}"
+! grep -q aaa.bbb.ccc "$TMP/out" || fail 'the owner refusal printed the token'
+pass 'it refuses a token file that is not the agent'"'"'s (another path, a symlink, another owner, mode 0640) or not a three-part JWS of at most 8192 bytes, without printing it'
+
+for extra in "SANDBOX_TOKEN=$(printf '%064d' 9)" 'SANDBOX_ID=sbx_other_0123456789ab' 'OTHER=othervalue'; do
+  abundle "$extra"$'\n' >/dev/null
+  arefuse "defaults with $extra" "${extra%%=*}" "${args[@]}"
+  ! grep -qF -- "${extra#*=}" "$TMP/out" || fail "the refusal of ${extra%%=*} printed its value"
+done
+for extra in NOEQUALS '# a comment' '#SECRET=x'; do
+  abundle "$extra"$'\n' >/dev/null
+  arefuse "defaults with the line '$extra'" 'not KEY=VALUE' "${args[@]}"
+  ! grep -qF -- "$extra" "$TMP/out" || fail "the refusal printed the line '$extra'"
+done
+abundle 'SH_WORKSPACE_IDLE=9d'$'\n' >/dev/null
+arefuse 'defaults with SH_WORKSPACE_IDLE=9d' "SH_WORKSPACE_IDLE in $TMP/hostagent/worker-defaults.env" "${args[@]}"
+abundle 'SH_LEASE_IDLE_CEILING_S=299'$'\n' >/dev/null
+arefuse 'defaults with SH_LEASE_IDLE_CEILING_S=299' "SH_LEASE_IDLE_CEILING_S in $TMP/hostagent/worker-defaults.env" "${args[@]}"
+abundle >/dev/null; rm "$TMP/hostagent/worker-defaults.env"
+arefuse 'a host bundle with no worker-defaults.env' "no $TMP/hostagent/worker-defaults.env" "${args[@]}"
+abundle >/dev/null; printf 'not a cert\n' >"$TMP/hostagent/relay-ca.crt"
+arefuse 'a host bundle with a bad relay CA' 'holds no PEM certificate' "${args[@]}"
+abundle >/dev/null
+pass 'refuses defaults with another key (SANDBOX_TOKEN, SANDBOX_ID, OTHER, a comment, a line that is not KEY=VALUE) or a bad value, naming the key and not its value'
+
+snap bad-0123456789ab; arecord bad-0123456789ab sbx_default
+arefuse 'a record whose worker is sbx_default' 'not a template worker' --agent "$TMP/hostagent" --token-file "$SBX_ENV_DIR/workers/sbx_default.token" --snapshot bad-0123456789ab
+arefuse 'a snapshot with no record' "no template record $SBX_SRV/templates/default.json" --agent "$TMP/hostagent" --token-file "$RT" --snapshot default
+arefuse 'no --snapshot' '--snapshot IMAGE is required' --agent "$TMP/hostagent" --token-file "$RT"
+pass 'refuses a record whose worker is not template-worker shaped, a snapshot with no record, and no --snapshot'
+
+O=sbx_op_0123456789ab; snap op-0123456789ab; arecord op-0123456789ab $O
+bash "$INSTALL" "$(bundle $O)" --snapshot op-0123456789ab >"$TMP/out" 2>&1 || fail "the operator install: $(cat "$TMP/out")"
+atoken $O
+oenv="$(cat "$SBX_ENV_DIR/workers/$O.env")" oca="$(cat "$SBX_ENV_DIR/workers/$O-relay-ca.crt")" olines="$(grep -- "$O" "$SBX_ENV_DIR/manifest")"
+arefuse "--agent for an operator's worker" "worker $O was installed by an operator" \
+  --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$O.token" --snapshot op-0123456789ab --no-wait --force
+[[ "$(cat "$SBX_ENV_DIR/workers/$O.env")" == "$oenv" && "$(cat "$SBX_ENV_DIR/workers/$O-relay-ca.crt")" == "$oca" ]] ||
+  fail "the agent's refusal changed the operator's env or CA"
+[[ "$(grep -- "$O" "$SBX_ENV_DIR/manifest")" == "$olines" ]] || fail "the agent's refusal changed the operator's manifest lines"
+rm -f "$SBX_ENV_DIR/workers/$O.token"
+bash "$INSTALL" --uninstall $O >"$TMP/out" 2>&1 || fail 'uninstall the operator worker'
+pass "refuses an operator's worker before any write: its env, CA and manifest lines unchanged"
+
+arefuse '--token-file without --agent' '--token-file goes with --agent' --token-file "$RT" --snapshot rf-0123456789ab
+arefuse '--agent without --token-file' '--agent needs --token-file' --agent "$TMP/hostagent" --snapshot rf-0123456789ab
+arefuse '--agent with a BUNDLE_DIR' 'one of BUNDLE_DIR, --agent,' "$(bundle $R)" --agent "$TMP/hostagent" --token-file "$RT" --snapshot rf-0123456789ab
+arefuse '--no-wait with --uninstall' '--no-wait goes with BUNDLE_DIR or --agent' --uninstall $W --no-wait
+arefuse '--force with --uninstall' '--force goes with BUNDLE_DIR' --uninstall $W --force
+rm -f "$RT"
+pass 'mode errors: --token-file without --agent, --agent without --token-file, --agent with a BUNDLE_DIR, --no-wait with --uninstall'
+
+# --no-wait works for an operator's bundle too: the same run fails without it, as today.
+: >"$MOCK_LOG"
+MOCK_NO_ATTACH=1 bash "$INSTALL" "$(bundle sbx_nw)" --snapshot default --no-wait >"$TMP/out" 2>&1 || fail "--no-wait with an operator bundle: $(cat "$TMP/out")"
+! grep -q journalctl "$MOCK_LOG" || fail '--no-wait with an operator bundle waited for the attach'
+grep -qx 'systemctl enable sbx-worker@sbx_nw.service' "$MOCK_LOG" && grep -q '^SANDBOX_TOKEN=' "$SBX_ENV_DIR/workers/sbx_nw.env" ||
+  fail 'an operator install with --no-wait is not enabled or lost its static token'
+! MOCK_NO_ATTACH=1 bash "$INSTALL" "$(bundle sbx_nw)" --snapshot default >"$TMP/out" 2>&1 || fail 'without --no-wait the no-attach run succeeded'
+bash "$INSTALL" --uninstall sbx_nw >"$TMP/out" 2>&1 || fail 'uninstall sbx_nw'
+pass '--no-wait with an operator bundle: no attach wait; without it the same run fails, as today'
+
+# --uninstall of an agent worker removes its token file and both agent lines, and keeps another's.
+U2=sbx_un_0123456789ab; snap un-0123456789ab; arecord un-0123456789ab $U2; atoken $U2
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$U2.token" --snapshot un-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
+  fail "--agent install of $U2: $(cat "$TMP/out")"
+wlines="$(grep -- "$W" "$SBX_ENV_DIR/manifest")"
+# The agent's renewal keeps <id>.token.times beside the token (host-agent.sh): it goes with it.
+printf '1 2\n' >"$SBX_ENV_DIR/workers/$U2.token.times"
+bash "$INSTALL" --uninstall $U2 --keep-shared >"$TMP/out" 2>&1 || fail "uninstall $U2"
+[[ ! -e "$SBX_ENV_DIR/workers/$U2.token" && ! -e "$SBX_ENV_DIR/workers/$U2.token.times" && ! -e "$SBX_ENV_DIR/workers/$U2.env" ]] ||
+  fail 'the uninstall left the token, its times or the env file'
+! grep -q -- "$U2" "$SBX_ENV_DIR/manifest" || fail "the uninstall left manifest lines: $(grep -- "$U2" "$SBX_ENV_DIR/manifest")"
+[[ "$(grep -- "$W" "$SBX_ENV_DIR/manifest")" == "$wlines" && -f "$SBX_ENV_DIR/workers/$W.token" ]] || fail "the uninstall of $U2 touched $W"
+pass '--uninstall removes the token file, its times and both agent lines'
+
+# A failed restart under --agent rolls back everything of this worker, and keeps the shared moca-egress.
+RB=sbx_rb_0123456789ab; snap rb-0123456789ab; arecord rb-0123456789ab $RB; atoken $RB
+rc=0; MOCK_SYSTEMCTL_FAIL="restart sbx-worker@$RB.service" bash "$INSTALL" --agent "$(abundle)" \
+  --token-file "$SBX_ENV_DIR/workers/$RB.token" --snapshot rb-0123456789ab --no-wait >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "a failed restart exited $rc"
+agent_left() { # agent_left ID: fail if anything of ID's install is left (files, enabled unit, manifest lines)
+  local f
+  for f in "$SBX_ENV_DIR/workers/$1.env" "$SBX_ENV_DIR/workers/$1.token" "$SBX_ENV_DIR/workers/$1-relay-ca.crt" \
+    "$SBX_UNIT_DIR/sbx-$1.slice" "$SBX_UNIT_DIR/sbx-worker@$1.service.d/egress.conf" "$MOCK_ENABLED_DIR/sbx-worker@$1.service"; do
+    [[ ! -e "$f" ]] || fail "left $f"
+  done
+  ! grep -q -- "$1" "$SBX_ENV_DIR/manifest" || fail "left manifest lines: $(grep -- "$1" "$SBX_ENV_DIR/manifest")"
+}
+agent_left $RB
+[[ -f "$SBX_UNIT_DIR/moca-egress.service" ]] && grep -q '^egress unit ' "$SBX_ENV_DIR/manifest" || fail 'the rollback took the shared moca-egress'
+[[ -f "$SBX_UNIT_DIR/sbx-worker@.service" && -f "$SBX_UNIT_DIR/sbx.slice" ]] && grep -q '^unit ' "$SBX_ENV_DIR/manifest" || fail 'the rollback took the shared units'
+[[ -d "$SBX_SRV/workspaces/$RB" ]] || fail 'the rollback removed the workspace root'
+grep -qx "deploy/sbx/install-host.sh: the install of $RB failed; everything it wrote for $RB is removed (shared units kept)" <(tail -n 1 "$TMP/out") ||
+  fail 'the rollback is not said on the last line'
+grep '^deploy/sbx/install-host.sh: ' "$TMP/out" | tail -n 2 | head -n 1 | grep -q "sbx-worker@$RB failed to start" ||
+  fail "the reason is not the script's error line before the rollback's"
+! grep -q 'install failed (exit' "$TMP/out" || fail 'a failure with its own reason also got the generic one'
+grep -q "systemctl daemon-reload" <(tail -n 3 "$MOCK_LOG") || fail 'no daemon-reload after the rollback'
+grep -qx "systemctl stop sbx-worker@$RB.service" "$MOCK_LOG" || fail 'the rollback did not stop the half-started unit'
+pass 'a failed systemctl restart under --agent leaves no env, token, CA copy, slice, drop-in, enabled unit or manifest line, and keeps moca-egress'
+
+# A failed daemon-reload (the first systemctl call, on a fresh host with no egress, read-ahead or
+# sampler) rolls back too, though the rollback's own daemon-reload fails as well.
+DR=sbx_dr_0123456789ab; snap dr-0123456789ab; arecord dr-0123456789ab $DR false
+SBX_ENV_DIR="$TMP/etc-dr" atoken $DR
+: >"$MOCK_LOG"; rc=0
+SBX_ENV_DIR="$TMP/etc-dr" SBX_UNIT_DIR="$TMP/units-dr" SBX_READ_AHEAD_KB=0 SBX_SAMPLER_INTERVAL_S=0 MOCK_SYSTEMCTL_FAIL=daemon-reload \
+  bash "$INSTALL" --agent "$(abundle)" --token-file "$TMP/etc-dr/workers/$DR.token" --snapshot dr-0123456789ab --no-wait --no-egress >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "a failed daemon-reload exited $rc"
+[[ "$(grep -c '^systemctl daemon-reload$' "$MOCK_LOG")" == 2 ]] && grep -q 'systemctl daemon-reload' <(tail -n 1 "$MOCK_LOG") ||
+  fail "the install's daemon-reload was not the first, or the rollback did not end with one: $(cat "$MOCK_LOG")"
+SBX_ENV_DIR="$TMP/etc-dr" SBX_UNIT_DIR="$TMP/units-dr" agent_left $DR
+grep -q "everything it wrote for $DR is removed" "$TMP/out" || fail 'the rollback after a failed daemon-reload is not said'
+rm -rf "$TMP/etc-dr" "$TMP/units-dr"
+pass 'a failed daemon-reload rolls back too, its own failed daemon-reload notwithstanding'
+
+# A step that fails bare under set -e (no die of its own; here systemctl disable exiting 4) still ends
+# in exit 1, a reason line, then the rollback line.
+SE=sbx_se_0123456789ab; snap se-0123456789ab; arecord se-0123456789ab $SE; atoken $SE
+rc=0; MOCK_SYSTEMCTL_FAIL="disable sbx-worker@$SE.service" MOCK_SYSTEMCTL_FAIL_RC=4 bash "$INSTALL" --agent "$(abundle)" \
+  --token-file "$SBX_ENV_DIR/workers/$SE.token" --snapshot se-0123456789ab --no-wait >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "a bare set -e failure exited $rc, not 1"
+[[ "$(tail -n 2 "$TMP/out" | head -n 1)" == 'deploy/sbx/install-host.sh: install failed (exit 4)' ]] ||
+  fail "no reason line before the rollback line: $(tail -n 2 "$TMP/out" | head -n 1)"
+[[ "$(tail -n 1 "$TMP/out")" == "deploy/sbx/install-host.sh: the install of $SE failed; everything it wrote for $SE is removed (shared units kept)" ]] ||
+  fail 'the rollback line is not the last line'
+agent_left $SE
+pass 'a bare set -e failure under --agent exits 1 with "install failed (exit N)" before the rollback line'
+
+# Without --no-wait, a worker that starts but never attaches is a failed install too: the rollback
+# covers the attach wait, and agent-installed is never recorded. With an attach, it is.
+AT=sbx_at_0123456789ab; snap at-0123456789ab; arecord at-0123456789ab $AT; atoken $AT
+rc=0; MOCK_NO_ATTACH=1 SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" --agent "$(abundle)" \
+  --token-file "$SBX_ENV_DIR/workers/$AT.token" --snapshot at-0123456789ab >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "an attach timeout under --agent exited $rc"
+tail -n 2 "$TMP/out" | head -n 1 | grep -q "^deploy/sbx/install-host.sh: sbx-worker@$AT did not stay attached within 1s" ||
+  fail "the attach timeout is not the reason line: $(tail -n 2 "$TMP/out" | head -n 1)"
+[[ "$(tail -n 1 "$TMP/out")" == "deploy/sbx/install-host.sh: the install of $AT failed; everything it wrote for $AT is removed (shared units kept)" ]] ||
+  fail 'an attach timeout is not rolled back on the last line'
+agent_left $AT
+atoken $AT
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$AT.token" --snapshot at-0123456789ab >"$TMP/out" 2>&1 ||
+  fail "--agent install of $AT with an attach: $(cat "$TMP/out")"
+grep -q "^agent-installed $AT " "$SBX_ENV_DIR/manifest" && grep -qF "sbx-worker@$AT attached to the relay" "$TMP/out" ||
+  fail 'an attached --agent install is not recorded as installed'
+bash "$INSTALL" --uninstall $AT --keep-shared >"$TMP/out" 2>&1 || fail "uninstall $AT"
+pass 'an --agent install that never attaches (no --no-wait) exits 1 with the reason and the rollback line, leaving nothing and no agent-installed line'
+
+# An operator's install over an agent's worker that fails to restart takes nothing over: the agent
+# lines and token file stay, so the agent can still repair the worker.
+OF=sbx_of_0123456789ab; snap of-0123456789ab; arecord of-0123456789ab $OF; atoken $OF
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$OF.token" --snapshot of-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
+  fail "--agent install of $OF: $(cat "$TMP/out")"
+oflines="$(grep -e "^agent-installing $OF\$" -e "^agent-installed $OF " "$SBX_ENV_DIR/manifest")"
+rc=0; MOCK_SYSTEMCTL_FAIL="restart sbx-worker@$OF.service" bash "$INSTALL" "$(bundle $OF)" --snapshot of-0123456789ab --force >"$TMP/out" 2>&1 || rc=$?
+((rc != 0)) || fail 'a failed operator restart over an agent worker succeeded'
+grep -qx "agent-installing $OF" "$SBX_ENV_DIR/manifest" && grep -q "^agent-installed $OF " "$SBX_ENV_DIR/manifest" ||
+  fail "a failed operator install dropped the agent lines: $(grep -- "$OF" "$SBX_ENV_DIR/manifest")"
+[[ "$(grep -e "^agent-installing $OF\$" -e "^agent-installed $OF " "$SBX_ENV_DIR/manifest")" == "$oflines" ]] || fail 'a failed operator install changed the agent lines'
+[[ "$(cat "$SBX_ENV_DIR/workers/$OF.token")" == aaa.bbb.ccc ]] || fail "a failed operator install removed the agent's token file"
+! grep -q 'it is now an operator' "$TMP/out" || fail 'a failed operator install says it took the worker over'
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$OF.token" --snapshot of-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
+  fail "the agent cannot repair $OF after a failed operator install: $(cat "$TMP/out")"
+bash "$INSTALL" --uninstall $OF --keep-shared >"$TMP/out" 2>&1 || fail "uninstall $OF"
+pass "an operator's install over an agent worker that fails to restart keeps the agent lines and token file; the agent repairs it"
+
+# An operator's install over an id the agent installed makes it the operator's: the agent lines and
+# token file go, so a later --agent run refuses it as an operator's worker.
+OA=sbx_oa_0123456789ab; snap oa-0123456789ab; arecord oa-0123456789ab $OA; atoken $OA
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$OA.token" --snapshot oa-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
+  fail "--agent install of $OA: $(cat "$TMP/out")"
+bash "$INSTALL" "$(bundle $OA)" --snapshot oa-0123456789ab --force >"$TMP/out" 2>&1 || fail "the operator install over $OA: $(cat "$TMP/out")"
+! grep -q "^agent-installing $OA\$\|^agent-installed $OA " "$SBX_ENV_DIR/manifest" || fail 'the operator install left an agent line'
+[[ ! -e "$SBX_ENV_DIR/workers/$OA.token" ]] || fail "the operator install left the agent's token file"
+grep -q '^SANDBOX_TOKEN=' "$SBX_ENV_DIR/workers/$OA.env" && ! grep -q '^SANDBOX_TOKEN_FILE=' "$SBX_ENV_DIR/workers/$OA.env" ||
+  fail 'the operator install does not carry its own static token'
+grep -qF "sbx-worker@$OA was installed by the host agent; it is now an operator's install" "$TMP/out" || fail 'the take-over is not said'
+atoken $OA
+arefuse "--agent after the operator took $OA over" "worker $OA was installed by an operator" \
+  --agent "$TMP/hostagent" --token-file "$SBX_ENV_DIR/workers/$OA.token" --snapshot oa-0123456789ab --no-wait --force
+bash "$INSTALL" --uninstall $OA >"$TMP/out" 2>&1 || fail "uninstall $OA"
+[[ ! -e "$SBX_ENV_DIR/workers/$OA.token" ]] || fail 'the uninstall left the token file'
+pass "an operator's install over an agent-installed id drops its agent lines and token file; the agent then refuses it"
+
+# A failed re-install of a worker that was running: rolled back to nothing, so the agent reads it as
+# not installed and retries. The other agent worker's lines are untouched.
+RI=sbx_ri_0123456789ab; snap ri-0123456789ab; arecord ri-0123456789ab $RI; atoken $RI
+bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$RI.token" --snapshot ri-0123456789ab --no-wait >"$TMP/out" 2>&1 ||
+  fail "--agent install of $RI: $(cat "$TMP/out")"
+grep -q "^agent-installed $RI " "$SBX_ENV_DIR/manifest" || fail 'the first install was not recorded'
+wlines="$(grep -- "$W" "$SBX_ENV_DIR/manifest")"
+rc=0; MOCK_SYSTEMCTL_FAIL="restart sbx-worker@$RI.service" bash "$INSTALL" --agent "$(abundle)" \
+  --token-file "$SBX_ENV_DIR/workers/$RI.token" --snapshot ri-0123456789ab --no-wait >"$TMP/out" 2>&1 || rc=$?
+((rc == 1)) || fail "a failed re-install exited $rc"
+! grep -q "^agent-installing $RI\$\|^agent-installed $RI " "$SBX_ENV_DIR/manifest" || fail 'a failed re-install left an agent line'
+agent_left $RI
+[[ "$(grep -- "$W" "$SBX_ENV_DIR/manifest")" == "$wlines" && -f "$SBX_ENV_DIR/workers/$W.env" ]] || fail "the rollback of $RI touched $W"
+pass 'a failed re-install leaves neither agent line, nor anything else of the worker; another agent worker is untouched'
+
+# An operator's install that fails is not rolled back: today's behaviour.
+rc=0; MOCK_SYSTEMCTL_FAIL='restart sbx-worker@sbx_opf.service' bash "$INSTALL" "$(bundle sbx_opf)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+((rc != 0)) || fail 'a failed operator restart succeeded'
+[[ -f "$SBX_ENV_DIR/workers/sbx_opf.env" ]] && grep -q '^worker sbx-worker@sbx_opf ' "$SBX_ENV_DIR/manifest" || fail 'an operator install was rolled back'
+! grep -q 'everything it wrote' "$TMP/out" || fail 'an operator install says it rolled back'
+bash "$INSTALL" --uninstall sbx_opf >"$TMP/out" 2>&1 || fail 'uninstall sbx_opf'
+pass 'an operator install that fails is not rolled back'
+
+# The host is empty again for the blocks below.
+bash "$INSTALL" --uninstall $W >"$TMP/out" 2>&1 || fail "uninstall $W"
+[[ ! -s "$EM" ]] || fail "manifest not empty at the end of the agent block: $(cat "$EM")"
 
 # The host sampler (#857, R2): every worker install installs it and enables its timer, as shared
 # files (`sampler <path>`): one of two uninstalls and --keep-shared keep it, the last plain

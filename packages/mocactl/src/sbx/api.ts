@@ -19,6 +19,32 @@ export interface SbxTemplate {
   tags?: Record<string, string>;
   /** Its builds, each with its status and, for one that ended badly, why; absent from an older one. */
   builds?: SbxBuild[];
+  /** Its owner's subject; null for a declared (built-in) template; absent from an older one. */
+  owner?: string | null;
+  /** Promoted by an admin to system-wide (self-serve spec §6.1); absent from an older one. */
+  systemWide?: boolean;
+  /** `built-in` (owner null), `system` (promoted) or `personal`; absent from an older one. */
+  kind?: 'built-in' | 'system' | 'personal';
+}
+
+/** One owner in `GET /v1/template-owners` (self-serve spec §8.2, §13; admins). */
+export interface SbxTemplateOwner {
+  owner: string;
+  /** Their templates with a registered default build. */
+  templates: { id: string; kind: 'personal' | 'system'; buildId: string; costMib: number }[];
+  /** The sum of costMib over the personal ones: the allowance that activates them all. */
+  neededMib: number;
+  /** Their memory allowance now; null where no allowance rule applies. */
+  allowance: { limitMib: number; source: 'subject' | 'default' | 'unset' } | null;
+}
+
+/** The answer to a promote or a demote (self-serve spec §6.1). */
+export interface SbxPromoted {
+  templateId: string;
+  systemWide: boolean;
+  subject: string;
+  /** The `promote` provenance record; null when nothing changed. */
+  record: string | null;
 }
 
 export interface SbxSandbox {
@@ -105,8 +131,18 @@ export interface SbxDiscovery {
   profile?: string;
 }
 
-/** A template quota (openapi Quota, template lifecycle spec §6.2); owned is optional. */
-export type SbxQuota = { templates: number; buildsQueued: number; active: number; owned?: number };
+/**
+ * A template quota (openapi Quota, template lifecycle spec §6.2). As read from the policy the three
+ * counters are set; a quota write may name only the counters it changes (self-serve spec §5.1).
+ */
+export type SbxQuota = {
+  templates?: number;
+  buildsQueued?: number;
+  active?: number;
+  owned?: number;
+  /** The owner's memory allowance for personal templates' active builds (self-serve spec §5.1). */
+  memoryMib?: number;
+};
 
 /** A subject as `GET /v1/subjects` lists it (enrollment and roles through the API). */
 export interface SbxSubject {
@@ -119,7 +155,16 @@ export interface SbxSubject {
 }
 
 /** Why placement left a wanted build waiting (openapi ReadinessReason, template lifecycle spec §6.2). */
-export type SbxReadinessReason = 'not_held' | 'no_slot' | 'memory' | 'memfile_mismatch';
+export type SbxReadinessReason =
+  | 'not_held'
+  | 'no_slot'
+  | 'memory'
+  | 'memfile_mismatch'
+  | 'not_installed'
+  | 'start_failed'
+  | 'install_failed'
+  /** Stopped to make room for a system-wide build (template auto-install spec §7.3). */
+  | 'preempted';
 
 /** A sandbox's egress log, a page at a time: the proxy's events as it wrote them. */
 export interface SbxEgressPage {
@@ -300,6 +345,16 @@ export interface SbxQuotaView {
   /** Template ids owned in any status (a lifetime cap); absent from an older control plane. */
   owned?: SbxLimitUse;
   ownedSource?: 'subject' | 'default';
+  /**
+   * The memory allowance (self-serve spec §5.2): null when no allowance rule applies; absent from
+   * an older control plane. `unset`: none is set, so it reads as 0.
+   */
+  memory?: {
+    limitMib: number;
+    usedMib: number;
+    source: 'subject' | 'default' | 'unset';
+    charged: { template: string; buildId: string; costMib: number }[];
+  } | null;
   sandboxes?: SbxLimitUse;
 }
 
@@ -404,6 +459,24 @@ export class SandboxApiClient extends ControlPlaneClient {
     return this.json('PUT', `/v1/templates/${encodeURIComponent(id)}/owner`, { body: { owner } });
   }
 
+  /**
+   * Promote a template to system-wide (self-serve spec §6.1; admins): `POST
+   * /v1/templates/{id}/promote`. `record` is null when it already was.
+   */
+  promoteTemplate(id: string): Promise<SbxPromoted> {
+    return this.json('POST', `/v1/templates/${encodeURIComponent(id)}/promote`);
+  }
+
+  /** Demote a system-wide template to personal again (§6.1; admins); `record` null: it was not. */
+  demoteTemplate(id: string): Promise<SbxPromoted> {
+    return this.json('POST', `/v1/templates/${encodeURIComponent(id)}/demote`);
+  }
+
+  /** Who owns templates, at what cost, and the allowance each needs (§8.2; admins). */
+  async listTemplateOwners(): Promise<SbxTemplateOwner[]> {
+    return (await this.json<{ owners: SbxTemplateOwner[] }>('GET', '/v1/template-owners')).owners;
+  }
+
   /** Take or renew the caller's activation lease on a build (`POST /v1/templates/{id}/activate`). */
   activateTemplate(
     id: string,
@@ -414,11 +487,11 @@ export class SandboxApiClient extends ControlPlaneClient {
 
   /**
    * Release the caller's activation leases on a template (`POST /v1/templates/{id}/deactivate`);
-   * `stopNow` skips the host's idle grace.
+   * `stopNow` skips the host's idle grace; `all` releases everyone's (the owner's or an admin's).
    */
   deactivateTemplate(
     id: string,
-    body: { stopNow?: boolean } = {},
+    body: { stopNow?: boolean; all?: boolean } = {},
   ): Promise<{ templateId: string; released: number }> {
     return this.json('POST', `/v1/templates/${encodeURIComponent(id)}/deactivate`, { body });
   }

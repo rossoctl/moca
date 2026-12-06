@@ -44,6 +44,8 @@ export const RECORD_KINDS = [
   'deactivate',
   'tag',
   'visibility',
+  // An admin's promotion to system-wide or demotion (self-serve templates §6.1): {from, to}.
+  'promote',
   'owner',
   'retire',
   'reject',

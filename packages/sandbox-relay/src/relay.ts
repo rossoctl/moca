@@ -13,6 +13,8 @@ import {
   type ServerFrame,
   type WorkerFrame,
 } from '@moca/k8s-sandbox';
+import { TEMPLATE_WORKER_RE } from '@moca/control-plane';
+import type { WorkerVerdict } from './sandbox-auth.js';
 
 /**
  * The reserved Hello capability of a worker that serves lease level 2's process kinds (ruling
@@ -95,6 +97,13 @@ export interface RelayDeps {
    *  - an Exec whose `workload` differs from its sandbox's trusted workload is refused.
    */
   verifyAttach?: AttachVerifier;
+  /**
+   * Control-plane-signed worker tokens (self-serve templates spec §3.4), set only with
+   * SH_WORKER_TOKENS=1. A Hello the static tokens refuse, for an id of the template-worker shape,
+   * is checked with it: a pass parks as a static token does (no binding, no expiry timer: the
+   * token's exp is checked at attach only); a fail is refused with its fixed reason logged.
+   */
+  verifyWorker?: (token: string | undefined, id: string) => WorkerVerdict;
   /** Detach marks; main.ts wires them to the record store's client. */
   detach?: DetachMarks;
   /**
@@ -449,6 +458,14 @@ export function createRelay(deps: RelayDeps): Relay {
           // The shared or per-id token. With attach keys configured it cannot take a workload's id.
           if (deps.verifyAttach && WORKLOAD_SANDBOX_ID_RE.test(id)) {
             console.error(`attach refused for ${id}: a workload sandbox id needs an attach token`);
+            close(stream);
+            return;
+          }
+        } else if (deps.verifyWorker && TEMPLATE_WORKER_RE.test(id)) {
+          const verdict = deps.verifyWorker(token, id);
+          if (!verdict.ok) {
+            // Only reported when a token was presented, as below; the reason is fixed, never the token.
+            if (token) console.error(`attach refused for ${id}: ${verdict.reason}`);
             close(stream);
             return;
           }

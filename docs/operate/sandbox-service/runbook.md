@@ -178,6 +178,12 @@ workspaces are not migrated:** tell 1a users to pull their work out first.
 (§1 step 3) before re-running `install-host.sh` on a host installed before, or the install refuses.
 A new worker binary takes effect when its workers restart.
 
+**The host scripts on a template host.** The host agent runs `template-build.sh` and
+`install-host.sh` from the checkout at `/srv/sbx/src` (its unit's `SBX_TEMPLATE_BUILD` and
+`SBX_INSTALL_HOST`), not from the checkout you upgrade from. On each template host, update
+`/srv/sbx/src` to the release's commit with every upgrade, as for any change to the scripts.
+Nothing updates it for you.
+
 **Redis's image and its data.** Since #670 the base runs Valkey 9, which **cannot read RDB format
 12**, the format Redis 7.4 writes. On a namespace whose data a Redis 7.4 wrote, Valkey's AOF load
 aborts (`Can't handle RDB format version 12`) and `redis-0` crash-loops, taking the control plane
@@ -464,7 +470,8 @@ record or from an admin's list, never from what the record says:
   stays private: `deployment` visibility and a transfer are refused `409 self_attested` until an
   admin trusts the record. Removing a record from `trustedGateRecords` makes those templates private
   again on the next read; the `PUT /v1/policy` answer and its `policy` record list them as
-  `narrowed`.
+  `narrowed`. A system-wide template among them would stay system-wide while private: demote it
+  first (below).
 - **One subject per self-attested record.** An admitted self-attested create claims the record for
   its owner. The claim holds while any build citing it is queued, building, probing, built,
   registered, rejected or retired; only a `failed` build (a cancel included) releases it. A create
@@ -477,6 +484,28 @@ record or from an admin's list, never from what the record says:
 - **`skip_git_identity_check` needs a gate record under every profile**, `base` included: a skip no
   gate record backs, or one whose record does not show commits refused, is `422 policy_refused`, rule
   `X12`. Send such a gate record, or drop the skip.
+
+**System-wide templates, and who owns what.** Any admin may promote a store template to
+system-wide (`mocactl sbx templates promote ID`, `--demote` to undo): its builds, later ones
+included, are then charged to nobody's memory allowance, and a new build of it is not refused
+`403 templates_not_enabled`. It is the way to offer a template to everyone without charging its
+owner. Only a deployment-visible, deployment-attested template is promoted (`409 not_shareable`
+otherwise), and a promoted one can't be made private until it is demoted (`409 system_wide`).
+Before you remove a gate record from `trustedGateRecords`, demote the promoted templates it
+attests: otherwise they become private in effect and stay system-wide. Each change is a `promote`
+record and a `template_promoted` or `template_demoted` audit line.
+
+`mocactl sbx templates owners` (`GET /v1/template-owners`) lists each owner, the templates of theirs
+with a registered default build (`id:kind:costMib`), the allowance that activates all their personal
+ones, and the allowance they have now. It is the review to run before turning on auto-install
+(`SBX_TEMPLATE_AUTO_INSTALL=1`, which sets `SH_WORKER_TOKENS`; the order is in
+[the upgrade notes](../day-2/upgrades.md#upgrade-notes)), when an owner with no allowance set reads as 0: promote what everyone uses,
+then `mocactl sbx templates owners --enable` writes, for each owner who needs memory, has no
+override, and whose allowance now falls short, an override at that allowance (the default's other
+counters), as a compare-and-set on "no override"; an owner the default already covers is left alone.
+It prints `old -> new` per owner, leaves an owner another admin wrote meanwhile as they wrote it,
+and exits 1 if any was not written (a failed write is reported, and the other owners go on). Details:
+[System-wide templates](offer-templates.md#system-wide-templates).
 
 ## 6. Rotating the signing key
 
@@ -1190,25 +1219,24 @@ in `setup.sh`'s env file and run `setup.sh`. That writes `deploy/sbx/.generated/
 (`egress.env`, `egress.token`, optional `api-ca.crt`); pass that `<host id>` directory to `--egress`,
 not its `egress/` parent. `--egress` generates the host's interception CA once (`/etc/sbx/egress/ca.crt`,
 `ca.key`), writes the token (0600) and the drop-in `moca-egress.service.d/sbx-credentials.conf`, then
-restarts `moca-egress`. It refuses a host whose `moca-egress.service` it did not install (the P6-owned
-unit is configured by its own installer) and a host with no worker yet (the unit comes with the first
-worker). `--egress-ca-out` prints the CA path (generating it if absent) and does nothing else. Once the
+restarts `moca-egress`. On a host with no worker yet it first installs `moca-egress` itself, as a
+worker install does, so the CA exists before the first build that needs it. It refuses a host whose
+`moca-egress.service` it did not install (the P6-owned unit is configured by its own installer).
+`--egress-ca-out` prints the CA path (generating it if absent) and does nothing else. Once the
 drop-in exists, a snapshot whose `manifest.json` `egress_ca_sha256` is missing or differs is refused
 before systemd is touched, unless the worker is installed with `--no-egress`: its guest has no network,
 so it never meets the CA (a template with egress false is built without it).
 
 **Fresh host** (no worker installed):
 
-1. `sudo deploy/sbx/install-host.sh --egress-ca-out` (generates the CA).
+1. `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>`: it installs `moca-egress`
+   with no worker, generates the CA and writes the drop-in, all in one run.
 2. `deploy/microvm/build-snapshot.sh --egress-ca /etc/sbx/egress/ca.crt --out /srv/sbx/snapshots/<image>`,
    or for a template, `template-build.sh SPEC --egress-ca /etc/sbx/egress/ca.crt ...`
    (`deploy/sbx/template-onboarding/ONBOARDING.md`).
-   A self-serve template is built by the host agent, which passes `--egress-ca` itself once the
-   drop-in exists (step 4; [The template host agent](#the-template-host-agent)). From creating the
-   CA until the drop-in is in, stop `sbx-host-agent` (or let no build be queued): a build claimed in
-   between lacks the CA, is refused at worker install, and is rebuilt.
+   A self-serve template is built by the host agent, which passes `--egress-ca` itself, since the
+   drop-in already exists ([The template host agent](#the-template-host-agent)).
 3. `sudo deploy/sbx/install-host.sh WORKER_BUNDLE --snapshot <image>`.
-4. `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>`.
 
 **Existing host** (worker already installed):
 
@@ -1702,10 +1730,15 @@ registers or rejects each built build by policy; nobody approves it. It needs:
   once), a token per host in the Secret `sbx-template-hosts` (`SH_HOST_TOKEN_<ID>`, generated once
   and kept; a host dropped from the list has its token revoked), and a bundle per host in
   `.generated/host-agent/<id>/` (`host-agent.env`, `host-agent.token`, and `api-ca.crt` with
-  `SBX_API_CA_FILE`): copy it to the host as `/etc/sbx/host-agent.env` and
-  `/etc/sbx/host-agent.token`, add `SBX_KERNEL` (and `SBX_API_CA_FILE`, if the bundle has a CA) to
-  the env file, and delete the copy;
-- on the host, `/etc/sbx/host-agent.env` (`SBX_API_URL`, `SBX_HOST_ID`, `SBX_KERNEL`, optionally
+  `SBX_API_CA_FILE`; with `SBX_TEMPLATE_AUTO_INSTALL=1` also `worker-defaults.env` and, when the
+  attach Route's certificate is self-signed, `relay-ca.crt`): copy it to the host as
+  `/etc/sbx/host-agent.env` and `/etc/sbx/host-agent.token`, and `worker-defaults.env` and
+  `relay-ca.crt` into `/etc/sbx/host-agent/` (`install -d -m 0700 /etc/sbx/host-agent` first; see
+  [Template auto-install](#template-auto-install-the-agent-installs-the-workers)), add
+  `SBX_KERNEL` (and `SBX_API_CA_FILE`, if the bundle has a CA) to the env file, and delete the copy;
+- on the host, `/etc/sbx/host-agent.env` (`SBX_API_URL`, `SBX_HOST_ID`, `SBX_AGENT_INSTALL`
+  (`0` or `1`, as `setup.sh` wrote it), `SBX_KERNEL`, optionally `SBX_AGENT_BUNDLE` (default
+  `/etc/sbx/host-agent`, which the units set),
   `SBX_API_CA_FILE`, `SBX_DISK_FLOOR_GB`, `SBX_BUILD_CONCURRENCY`, `SBX_ACTIVE_LIMIT`,
   `SBX_IDLE_LIMIT_S`, `SBX_MEM_FLOOR_MIB`, `SBX_MEM_PRESSURE_LIMIT` (see "Memory-aware placement"
   below), `SBX_START_CONCURRENCY`, `SBX_START_WINDOW_S`, `SBX_IDLE_GRACE_S` (see "Cold-start
@@ -1732,7 +1765,8 @@ worker install's CA check passes; with credentials on and no CA file, the build 
 (`step: egress`). The CA is part of the build's identity (its manifest hash), so turning credentials
 on, or rotating the CA, needs a rebuild of the egress templates the host already holds. The token stays in a 0600 header file, never in argv
 or the log. A bad setting is refused (exit 2) before any call. Each run ends with one summary line,
-`{"agent":"summary","claimed","built","failed","started","stopped","removed","errors"}`, in the unit's
+`{"agent":"summary","claimed","built","failed","started","stopped","removed","errors","installed"}`
+(`installed`: the workers the agent installed, also counted in `started`), in the unit's
 journal, with `"psi":"absent"`, `"sliceUnread":[...]` and `"memfileMismatch":<n>` when there is
 something to say about memory, `"startQueued":<n>` when the start limit left wanted workers for a
 later run, and `"graced":<n>` when the idle grace keeps any.
@@ -1762,9 +1796,11 @@ host's wanted state (`GET /v1/hosts/<id>/wanted`) lists the leased builds placed
 `stop`. After each build poll, and every 15 s in `sbx-host-agent-wanted.service` (`host-agent.sh
 --wanted-only`: no claim, no build), the agent stops each `stop` worker whose unit is active, then
 starts each `run` worker whose `sbx-worker@<id>` unit is installed and not active, and reports each start,
-refusal and stop (`attached`, `refused`, `detached`) as provenance; readiness is the relay's
-attached record, never these reports. A worker with a live sandbox is never stopped: it drains
-first. A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
+refusal and stop (`attached`, `refused`, `detached`) as provenance. `active` is the relay's
+attached record, never these reports; a refusal's `code` can say why a build placed on the host is
+`unavailable` (below). A worker with a live sandbox is never in `stop`: it drains
+first. (Preemption may stop one, only while it runs no command and holds no lease-mode VM, and its
+sandboxes keep their workspaces: [Priority and preemption](#priority-and-preemption).) A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
 once; the one without it skips, saying so. A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
 a stopped or removed agent takes no new placement and no slot. Size the limits:
@@ -1772,7 +1808,10 @@ a stopped or removed agent takes no new placement and no slot. Size the limits:
 - `SBX_ACTIVE_LIMIT` is the most workers the host runs at once: each pins its snapshot's guest
   memory whole from its start, with its standby VMs. With an agent that reports memory (below), the
   control plane also keeps new starts within the host's memory, so the limit is an upper bound, not
-  a memory calculation. 0 (unset) places nothing on the host. Every worker that stays running
+  a memory calculation. 0 (unset) places nothing on the host: an activation there is refused
+  `409 no_active_slot` naming the 0 limit. `setup.sh` writes it into each host bundle from
+  `SBX_HOST_ACTIVE_LIMIT` (default 8), so set that one: a copied bundle replaces the value in
+  `/etc/sbx/host-agent.env`. Every worker that stays running
   counts against it: the leased builds placed or running on the host (the inventory says which
   units run; a running build stays on its host), and an unleased one still draining a live
   sandbox, until it stops.
@@ -1784,14 +1823,16 @@ a stopped or removed agent takes no new placement and no slot. Size the limits:
 A refused activation keeps no lease: `409 template_unavailable` (no registered build, no host
 that reports holds it, or `reason: memfile_mismatch`) or `409 no_active_slot` with `Retry-After`
 (every host holding it is at its limit with leased builds, or `reason: memory`; nothing leased is
-evicted). The activation check and lease write run one at a time, under a lock in the control
+evicted, except an idle personal worker giving way to a system-wide build: see
+[Priority and preemption](#priority-and-preemption) below). The activation check and lease write run one at a time, under a lock in the control
 plane's process: keep one control-plane process per template store (the Deployment's one replica,
 the store's ReadWriteOnce volume).
 
 **Memory-aware placement** ([template lifecycle spec](../../specs/2026-11-03-template-lifecycle-and-provenance-design.md)
 §6.2): each inventory also reports the host's memory, and the control plane starts a new worker on a
 host only if the host has the memory for it, whatever `SBX_ACTIVE_LIMIT` says. `SBX_ACTIVE_LIMIT`
-stays the upper bound. Nothing running is stopped: the rule only holds back new starts.
+stays the upper bound. The rule itself only holds back new starts; the one stop it can lead to is
+an idle personal worker's, for a system-wide build ([Priority and preemption](#priority-and-preemption)).
 
 - **What the agent reports** (the inventory's `memory` object): `memTotalMib` and `memAvailableMib`
   from `/proc/meminfo`; `memPressureFull10`, the memory PSI line's **`full avg10`** from
@@ -1965,10 +2006,20 @@ worker's id in `SBX_WORKERS` (§5) to revoke its relay token. `mocactl sbx templ
 --wait` returns once the worker has stopped and every holding host has removed it; a host that is
 down removes it at its next poll.
 
-**A registered build's worker is still installed by an operator.** The agent builds, reports, and
-starts and stops installed workers; it installs none, and a wanted build whose worker is not
-installed is reported `refused` (`worker not installed`). A worker's relay token is minted only by
-`setup.sh`, so for a new
+**Who installs a registered build's worker.** With template auto-install on
+(`SBX_TEMPLATE_AUTO_INSTALL=1` in `setup.sh`'s env file, and `SBX_AGENT_INSTALL=1` in the host's
+`host-agent.env`), the agent installs it itself, with a worker token: see
+[Template auto-install](#template-auto-install-the-agent-installs-the-workers) below. With it off
+(the default), an operator does, and the rest of this paragraph applies. The agent builds, reports,
+and starts and stops installed workers; it installs none, and a wanted build whose worker is not
+installed is reported `refused` (`worker not installed`, code `not_installed`): the build reads
+`unavailable` with `readinessReason: not_installed`, where it once never became active. A worker
+whose `systemctl start` fails is reported with code `start_failed` and reads `start_failed`.
+Either way a sandbox create or token mint on the build is refused at once
+(`409 template_unavailable`), until the next start attaches the worker. Only the last refusal from
+the host the build is placed on counts, and an older agent's refusal (no code) reads as before
+(`activating`). The inventory says `agentInstall: false`. A worker's relay token is then minted
+only by `setup.sh`, so for a new
 template: add a worker id to `SBX_WORKERS` and the template to `SBX_TEMPLATES_FILE`, re-run
 `setup.sh`, and install the worker on the host that built the snapshot, as in §5, with
 `--snapshot <snapshot>` (the record's `snapshot`, `$SBX_SRV/templates/<snapshot>.json`).
@@ -1978,7 +2029,69 @@ start, refusing a mismatch. The worker runs the sandbox service's own binary, `S
 `/usr/local/libexec/sbx/microvm-worker`: `CGO_ENABLED=0 go build -o
 /usr/local/libexec/sbx/microvm-worker ./remote-worker/cmd/microvm-worker`), never
 `/usr/local/bin/microvm-worker`, which a P4 worker on the same host may run; a missing one is
-refused. Letting the agent obtain a worker token from the control plane is a follow-up.
+refused. An agent install uses the same binary.
+
+**How the relay admits an agent-installed worker.** With `SH_WORKER_TOKENS=1` on the control
+plane and the relay (`setup.sh` sets both with `SBX_TEMPLATE_AUTO_INSTALL=1`, and writes neither
+key without it),
+a host agent can ask for a worker token for a store build it built and still holds
+(`POST /v1/hosts/<id>/workers/<worker>/token`, its own bearer), and the worker attaches with it
+instead of a static relay token. The relay admits such a worker only for an id of the
+template-worker shape (`sbx_<id>_<12 hex>`) with no static token, and only with a token whose
+`sub` is that id; it checks the expiry at attach only, so an expiring token never cuts off a
+running worker. A worker that has a static token (its file in `SH_RELAY_TOKEN_DIR`, or
+`SH_RELAY_TOKEN_<id>`) is still admitted only by that token, and with worker tokens on
+`SH_RELAY_TOKEN` no longer admits any id of that shape. A refused attach logs a fixed reason,
+never the token, as `attach refused for <worker>: <reason>`; the reason is any of the worker-token
+verifier's fixed messages. Common ones: `a static token exists for this worker` (the worker
+presented a token the static one does not match, and has a static token, or an unreadable token
+file: an operator's worker, fix its token file or `SH_RELAY_TOKEN_<id>`); `token is for another
+worker` (a worker token issued for another worker id: the worker's token file holds the wrong
+worker's token); `token expired` (the token's TTL, `SH_WORKER_TOKEN_TTL_SECONDS`, ran out before
+the worker attached: the worker needs a newly issued one); `unknown token key id` or `bad token
+signature` (the relay's `SH_SANDBOX_TOKEN_PUBLIC_KEYS` lacks the control plane's current signing
+key, or the token was altered); `wrong token issuer` (the relay and the control plane name
+different issuers); and `malformed token`, `unsupported alg`, `wrong token typ (want ...)` or
+`wrong token audience` (the file does not hold a worker token at all).
+
+**`install-host.sh`'s agent mode.** The mode the host agent uses to install a store build's worker
+itself with auto-install on (the
+[self-serve templates design](../../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
+§4). It is the agent's: an operator never runs it.
+
+```bash
+install-host.sh --agent DIR --token-file /etc/sbx/workers/<worker>.token --snapshot <snapshot> --no-wait [--no-egress] [--force]
+```
+
+- `DIR` is the host bundle (the agent passes `SBX_AGENT_BUNDLE`, `/etc/sbx/host-agent`). Its
+  `worker-defaults.env`
+  holds exactly `RELAY_ADDR`, `RELAY_TLS`, `SH_WORKSPACE_IDLE`, `SH_WORKSPACE_IMAGE_MB`,
+  `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S` and `SH_LEASE_CACHE_DROP_CEILING_S`, checked as
+  a worker bundle's are. Any other key, `SANDBOX_TOKEN` and `SANDBOX_ID` included, is refused. It may
+  also hold a `relay-ca.crt`. The worker id is the template record's `worker`, which must be a
+  template worker's (`sbx_<template>_<12 hex>`).
+- `--token-file` names the worker token the agent wrote. It must be exactly
+  `/etc/sbx/workers/<worker>.token`, a regular file of mode 0600 holding a three-part JWS (checked
+  for shape only; the relay verifies it). The worker's env file names it (`SANDBOX_TOKEN_FILE`) and
+  has no `SANDBOX_TOKEN`.
+- `--no-wait` restarts the worker without waiting for it to attach. It also works with a worker
+  bundle.
+- An agent install never enables the unit for boot: the wanted state decides what runs. It refuses a
+  worker an operator installed, before writing anything. An operator's install over an agent's
+  worker takes it over (drops its agent lines and token file) only once its own restart succeeded.
+- The manifest marks the agent's workers: `agent-installing <worker>` when the install starts, and
+  `agent-installed <worker> <sha256 of worker-defaults.env>` only once the install is done: the
+  worker stayed attached, or, with `--no-wait`, `systemctl restart` succeeded. A worker counts as
+  installed only with both.
+- A failed agent install removes everything it wrote for its worker (the unit's slice, egress
+  drop-in, relay CA copy, env file, token file and manifest lines), as `--uninstall --keep-shared`
+  does, and keeps the shared units and `moca-egress`. Without `--no-wait`, a worker that does not
+  stay attached is a failed install too. Its last line says so; the reason is the
+  `install-host.sh` error line before it. An operator's failed install is left as before.
+
+`template-build.sh --build-tag HEX12` is the agent's too: with `SBX_AGENT_INSTALL=1` it builds every
+claimed build with the first 12 hex after the `b-` of its handle, which names the build's snapshot,
+record and worker per build (`<id>-<HEX12>`, `sbx_<id>_<HEX12>`), not per image.
 
 Known limits: a claimed build is not re-queued if the agent dies mid-build (cancel it, `POST
 /v1/templates/{id}/builds/{build}/cancel`, and create it again); one poll builds up to
@@ -1986,9 +2099,279 @@ Known limits: a claimed build is not re-queued if the agent dies mid-build (canc
 
 To remove the agent: `systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer`,
 delete the four units,
-`/usr/local/libexec/sbx-host-agent.sh`, `/etc/sbx/host-agent.env` and `/etc/sbx/host-agent.token`,
+`/usr/local/libexec/sbx-host-agent.sh`, `/etc/sbx/host-agent.env`, `/etc/sbx/host-agent.token` and
+`/etc/sbx/host-agent/`,
 and `systemctl daemon-reload`; drop the host from `SBX_TEMPLATE_HOSTS` and re-run `setup.sh` to
-revoke its token.
+revoke its token. The workers it installed stay installed: `install-host.sh --uninstall <worker>`
+each one (their ids are the `agent-installed` lines of `/etc/sbx/manifest`).
+
+### Priority and preemption
+
+When a host is short of memory headroom or of `SBX_ACTIVE_LIMIT` slots, system-wide templates come
+first, and idle personal workers give way to them
+([self-serve templates design](../../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
+§7, openapi 1.48.0). What a member sees is in
+[Templates](../../sandbox/concepts/templates.md#when-memory-is-short).
+
+- **The order.** The control plane places system-wide builds (promoted, and built-in) first, then
+  personal ones, each in lease order. `run` in the wanted answer follows that order. A personal
+  build placed but not started yet can lose its place to a system-wide build leased later; a
+  personal lease never displaces anything.
+- **The `preempt` list.** A system-wide build that fits none of its holders, but would fit once
+  some personal workers there stop, keeps its lease and reads `activating` with `queued: true`.
+  The wanted answer of the chosen holder then lists those workers in `preempt`
+  (`[{template, buildId, worker, for}]`, `for` the system-wide build): the fewest that make room,
+  the most recently started first. A personal worker whose leases have ended, but whose live
+  sandboxes keep it running, is picked like a leased one: its sandboxes' next command waits for it
+  (below). Never picked: a system-wide or declared worker, one a pinned
+  session's recent turn holds, any worker on a stale or braked host, and the two back-offs below.
+  A build that would fit nowhere even with every candidate stopped is refused `409 no_active_slot`
+  as before.
+- **Only an agent that says so is asked.** The agent's inventory reports `limits.preempt: true`.
+  A host whose agent is older (no such field) is never sent a `preempt` entry, so nothing is
+  stopped there, and a system-wide build only such a host could make room for is refused
+  `409 no_active_slot` with `Retry-After`, as before 1.48.0. Upgrade the agents to have
+  preemption.
+- **`drain-if-idle`.** After the run's stops and before its starts, the agent asks each listed
+  worker whose unit is active, over its control socket (root only, local):
+
+  ```bash
+  curl -fsS --max-time 5 --unix-socket /run/sbx/workers/<worker>/control.sock \
+    -X POST http://localhost/drain-if-idle
+  ```
+
+  The worker answers `{"drained":true}` only when it runs no command and holds no lease-mode VM
+  (standby VMs don't count); it then refuses every new Exec with `worker_stopping: …`, which the
+  relay passes on as a retryable `UNAVAILABLE`, and the client mints again and waits. On
+  `drained: true` the agent stops the unit and reports `detached` with reason `preempted`. On
+  anything else (`{"drained":false,"inFlight":…,"leaseVMs":…}`, no socket, an error, a timeout) it
+  reports `preempt_refused` (code `busy`) and stops nothing. A drained worker whose
+  `systemctl stop` fails is `preempt_refused` too: its drain undoes itself after 30 s, so nothing is
+  half-stopped. A worker stopped for preemption is not started again in the same run. Don't run the
+  `curl` line by hand on a worker in use: an idle worker drains, and refuses Execs for 30 s.
+
+- **The back-offs** (in the control plane's memory; a restart forgets them). A worker that answered
+  busy is not asked again for 60 s. An ask unanswered 60 s after it was first listed stops counting,
+  and its worker is backed off the same 60 s. A worker preemption stopped less than 600 s ago that
+  has started again since is not picked (no flapping). An ask the plan no longer lists (the
+  system-wide lease ended, or it was placed elsewhere) ends; a worker not yet stopped keeps running.
+  While every candidate is backed off, a kept system-wide lease reads `unavailable` (reason
+  `memory` or `no_slot`) instead of `activating` with `queued: true`, for up to 60 s.
+- **What follows a stop.** The control plane writes a `deactivate` record by `host:<id>` with
+  `event: preempted` and `for`; `preempt_refused` writes no record. The personal build keeps its
+  leases and its owner's charge, reads `unavailable` with `readinessReason: preempted`, and is
+  placed again (after the system-wide builds) as soon as a holder has room. Its sandboxes keep
+  their workspaces: the next token mint answers `409 template_not_active` with `Retry-After` and
+  restarts the worker, and `mocactl` waits (up to 10 minutes) and runs the command then. While a
+  worker is asked to make room, the mint treats it as not attached and answers the same wait.
+  `mocactl sbx rm` without `--force` waits the same way (and so starts the worker again) for its
+  check for unpulled changes. A mint that runs no command (`activity: false`: `sbx get`,
+  `sbx env`) never waits and starts nothing.
+- **The agent's journal** (`journalctl -u sbx-host-agent-wanted -u sbx-host-agent`):
+  `{"agent":"preempted","worker":"<id>"}` for each stop,
+  `{"agent":"preempt_refused","worker":"<id>","why":"busy"}` for a busy one, the error line
+  `stop sbx-worker@<id>.service failed after it drained: not preempted (its drain undoes itself)`
+  for a failed stop, and `"preempted":<n>` in the summary line (also counted in `stopped`).
+- **Making memory short on purpose, for a test.** On a test host, set `SBX_MEM_FLOOR_MIB` in
+  `/etc/sbx/host-agent.env` (read at the agent's next run) so that one running personal template
+  fills the host: `mocactl sbx hosts` then shows a `headroomMib` below a system-wide build's cost
+  (its guest RAM plus 128 MiB), and at or above it with that worker stopped. For example, a floor of
+  `memTotalMib − cost(system-wide) − cost(personal) ÷ 2`. Activate a personal template, wait for it
+  to be active and idle, then activate a promoted one: the agent's journal shows `preempted`, the
+  personal build reads `unavailable (preempted)`, and the promoted one becomes `active`.
+  `SBX_ACTIVE_LIMIT=1` makes slots short the same way. Put the setting back afterwards.
+
+### Template auto-install: the agent installs the workers
+
+With `SBX_TEMPLATE_AUTO_INSTALL=1`, a registered store build's worker is installed by the host that
+built it, with nobody touching the deployment
+([self-serve templates design](../../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
+§4, §8). A new deployment sets it from the start ([the install reference](install.md#self-serve-templates-the-template-store-and-auto-install));
+an existing one turns it on in the order of
+[the upgrade notes](../day-2/upgrades.md#upgrade-notes). It is opt-in: re-running `setup.sh` never
+turns it on, because it also turns template creation off for every user without a memory allowance
+([offer templates](offer-templates.md#what-an-admin-controls)).
+
+**What `setup.sh` does with it.**
+
+- It needs `SBX_TEMPLATE_STORE=1` and at least one host id in `SBX_TEMPLATE_HOSTS` (the agents
+  that install), or the run is refused:
+  `SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS`. Only unset, `0`
+  or `1` are accepted.
+- It writes `SH_WORKER_TOKENS=1` into `sbx-settings` for the control plane and the relay, so both
+  roll together. Off, it writes no `SH_WORKER_TOKENS` key at all, so a `setup.sh` upgrade with it off
+  changes no settings hash and restarts nothing; turning it off again prunes the key.
+- `SBX_WORKER_TOKEN_TTL_S` (optional, a whole number of seconds, 3600-2592000) sets a worker
+  token's lifetime (`SH_WORKER_TOKEN_TTL_SECONDS`, the control plane only; the relay never reads
+  it). Unset: the control plane's default, 604800 (7 days). It is refused with auto-install off,
+  where nothing would read it: `SBX_WORKER_TOKEN_TTL_S needs SBX_TEMPLATE_AUTO_INSTALL=1`.
+- Each template host's bundle, `.generated/host-agent/<id>/`, gets `SBX_AGENT_INSTALL=1` (`0` with
+  it off) in its `host-agent.env`, and gains `worker-defaults.env` (exactly the seven keys
+  `install-host.sh --agent` takes, with the worker bundles' values: `RELAY_ADDR`, `RELAY_TLS`,
+  `SH_WORKSPACE_IDLE`, `SH_WORKSPACE_IMAGE_MB`, `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S`,
+  `SH_LEASE_CACHE_DROP_CEILING_S`) and, when the attach Route's certificate is self-signed,
+  `relay-ca.crt`. With it off those two files are removed from the bundle. The run's log line for
+  each host says where each file goes.
+- `SBX_EGRESS_HOSTS` (with `SBX_EGRESS_CREDENTIALS=1`) accepts a host id from
+  `SBX_TEMPLATE_HOSTS` with no worker after the `=` (`kvm-a=`, or `kvm-a=;kvm-b=sbx_default`): a
+  template host serves egress for the workers its agent installs, which no list names. Its egress
+  bundle is written as for any egress host. Every other check is unchanged: a listed worker must
+  be a declared template's worker in `SBX_WORKERS`, every declared template's worker is owned by
+  exactly one host, and a host that is not a template host must list at least one.
+
+**Copy the host bundle to each template host.** Once at host setup, and again after every
+`setup.sh` run that changes it (turning auto-install on or off, a change to `SBX_API_HOST`,
+`SBX_API_CA_FILE`, `SBX_ATTACH_HOST`, `SBX_WORKSPACE_IMAGE_MB`, `SBX_MAX_LIFETIME_DAYS`,
+`SBX_IDLE_CEILING_S`, `SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S` or the attach
+certificate):
+
+```bash
+scp -r deploy/sbx/.generated/host-agent/<id> <host>:sbx-host-agent
+ssh <host>
+sudo install -d -m 0700 /etc/sbx/host-agent
+sudo install -m 0600 sbx-host-agent/worker-defaults.env /etc/sbx/host-agent/
+sudo install -m 0600 sbx-host-agent/relay-ca.crt /etc/sbx/host-agent/      # if the bundle has it
+sudo systemctl restart sbx-host-agent.timer sbx-host-agent-wanted.timer
+rm -r sbx-host-agent
+```
+
+**Merge `host-agent.env`, do not overwrite it.** The host's `/etc/sbx/host-agent.env` holds lines
+the operator added (`SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_ACTIVE_LIMIT`, the memory and start
+settings); copying the bundle's file over it drops them. Set its `SBX_AGENT_INSTALL=` line to the
+bundle's value by hand (add `SBX_AGENT_INSTALL=1` if it has none) and copy `host-agent.token` only
+on a new host. `SBX_AGENT_INSTALL` lives only in that file, which `setup.sh` never reaches: **a host
+that keeps its old copy keeps `SBX_AGENT_INSTALL=0`** and never installs, while the control plane
+has the feature on. Its builds then read `unavailable` with `readinessReason: not_installed` (its
+inventory says `agentInstall: false`), never an endless `activating`. `SBX_AGENT_INSTALL=1` with no
+readable `/etc/sbx/host-agent/worker-defaults.env` is refused like any bad setting (exit 2, before
+any call: `SBX_AGENT_INSTALL=1 needs the host bundle`), so a host given the new env line without
+the bundle fails loudly rather than half-installing. `SBX_AGENT_BUNDLE` in `host-agent.env` moves
+the bundle directory (the units set `/etc/sbx/host-agent`).
+
+**With credential injection on**, run `install-host.sh --egress .generated/egress/<host id>` once on
+the template host before its first `egress: true` build
+([Credential injection](#credential-injection---egress), "Fresh host"): it installs `moca-egress`
+with no worker and creates the host CA, so the agent builds those specs with `--egress-ca` and its
+installs of them are wired to the host's `moca-egress`.
+
+**The install.** In each wanted-state run (every 15 s, and after each build poll), for each `run`
+worker the host does not have:
+
+1. **Installed or not.** A worker counts as installed when `/etc/sbx/workers/<id>.env` exists and
+   the manifest (`/etc/sbx/manifest`) has no `agent-installing <id>` line (an operator's worker), or
+   also its `agent-installed <id> …` line. An `agent-installing` line alone (an install whose
+   rollback never ran: the host lost power) and a token file with no env file are installed again.
+2. **Its record.** The snapshot comes from this host's own template record of that build id and
+   worker (`$SBX_SRV/templates/<snapshot>.json`), never from the control plane's answer. None:
+   reported `refused` (`no template record for this build on this host`, code `no_record`), which
+   users see as `start_failed`. A memory file that does not match is refused (`memfile_mismatch`)
+   before any install.
+3. **A start slot.** The install takes one of the `SBX_START_CONCURRENCY` start slots, since it
+   ends in a start; with none left it waits for a later run (`startQueued`).
+4. **The token.** `POST /v1/hosts/<id>/workers/<worker>/token`; the answer goes to
+   `/etc/sbx/workers/<worker>.token` (0600, root) and its times to `<worker>.token.times` (0600:
+   `<issuedAt> <expiresAt>`, epoch seconds), each written to a temporary file and renamed.
+5. **The install.** `install-host.sh --agent` with the bundle directory, `--token-file` with that
+   token, `--snapshot` with the record's snapshot and `--no-wait` (the command above), plus
+   `--no-egress` when the record says `egress: false`, and no `--budget-mb` (the record's
+   `min_budget_mb`, one session).
+6. **The reports.** `installed`, then `attached`, as a start reports, and an
+   `{"agent":"installed","worker":"<id>"}` line. The install counts as a start (`started` and
+   `installed` in the summary).
+
+**The back-off.** A failed install (a token refused or malformed, or `install-host.sh` failing; a
+`403 worker_tokens_off` is not one, but a `refused` with code `worker_tokens_off`, read as
+`not_installed`, and nor is a `403 forbidden`, below) is
+reported `install_failed` with the reason (`token refused: <status> <code>`, or `install-host.sh`'s
+last error line, redacted like a build's), logged as an error line
+(`install of <worker> failed: <reason>`), and written to `/srv/sbx/install-failed/<worker>` (0600,
+`<epoch s>` tab `<reason>`). The worker is not tried again for 300 s
+(`{"agent":"waiting","worker":"<id>","why":"install failed <n> s ago; retried after 300 s"}`); a
+stamp in the future (the clock went back) counts as expired. The file is removed by a successful
+install and by the build's removal.
+
+**A forbidden token.** A `403 forbidden` token answer (the worker id is not named from its build's
+handle, rule `W.id`; or the control plane's last inventory from this host does not hold the build)
+is no install failure: the agent tries no install and reports the build `refused` with code
+`not_agent_installable` and the control plane's message (redacted, at most 500 characters), read as
+`not_installed`, with a `{"agent":"refused","worker":"<id>","why":"worker token refused: <message>"}`
+line. It writes the same back-off file (reason `token refused: 403 forbidden: <message>`), so the
+token is asked for again no sooner than 300 s after
+(`"why":"worker token refused <n> s ago; retried after 300 s"`): a reason that clears (the next
+inventory holds the build) is retried, not asked every run.
+
+**The renewal.** In the same run, for each `agent-installed` worker that is installed and whose build
+this host still holds, the agent gets a new token once half its life is gone (from
+`.token.times`; a missing or malformed times file means now), and replaces both files. A refusal or
+no answer keeps the old token (the worker runs on with it, and reconnects with whatever the file
+holds), with an error line (`token renewal for <worker> refused: <status> <code>; the old token
+stays`), and is retried next run. A `403` or `404` (the deployment turned worker tokens off, or
+the control plane no longer issues for the build, as a retired build still running) is said once
+per worker until the answer changes (`/srv/sbx/renew-refused/<worker>` holds the answer said); no
+answer, or another status, is said every run. Each renewal is logged `{"agent":"renewed","worker":"<id>"}`.
+
+**An operator's worker is never touched** beyond the start and stop the agent already does (and
+the removal of a retired build, as before): it has
+no `agent-` manifest lines, so it is never installed over (`install-host.sh --agent` also refuses
+it), never renewed, and keeps its static relay token. That includes an operator's install of a store
+build. Builds registered before auto-install was on keep their image-digest worker ids; the control
+plane issues no token for them (`403 forbidden`, rule `W.id`), so one not installed by an operator
+is refused `not_agent_installable` with the control plane's message and reads `not_installed`.
+Install it as an operator, or have its owner make a new build.
+
+**What each reason means on a host, and how to clear it:**
+
+| `readinessReason` | On the host                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Clear it                                                                                                                                                                                                                                                                                                    |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `not_installed`   | the agent installs nothing: its `host-agent.env` says `SBX_AGENT_INSTALL=0` (or has no such line), or the control plane answered `403 worker_tokens_off` (its `SH_WORKER_TOKENS` is off: a bundle out of step with the deployment), or `403 forbidden` (code `not_agent_installable`: the journal's `worker token refused: <message>` says why: a digest-named build, above, or a control plane that has had no inventory from this host since it started, which clears itself at the retry 300 s after) | with auto-install on: merge `SBX_AGENT_INSTALL=1` into `/etc/sbx/host-agent.env`, copy `worker-defaults.env` (and `relay-ca.crt`) to `/etc/sbx/host-agent/`, restart the timers. With it off, or for `not_agent_installable`: install the worker as an operator (above), or have its owner make a new build |
+| `install_failed`  | an install failed: the agent's journal (`journalctl -u sbx-host-agent-wanted -u sbx-host-agent`) has `install of <worker> failed: <reason>`, and `/srv/sbx/install-failed/<worker>` holds the same reason                                                                                                                                                                                                                                                                                                | fix the cause the reason names (`404 unknown_build`: the build is not registered any more; a `403 forbidden` is not an install failure but `not_installed`, above), then wait 300 s, or delete `/srv/sbx/install-failed/<worker>` to retry at the next run                                                  |
+| `start_failed`    | `systemctl start sbx-worker@<worker>` failed (error line `start sbx-worker@<worker>.service failed`), or `no_record`: no template record of that build and worker under `/srv/sbx/templates/`                                                                                                                                                                                                                                                                                                            | `journalctl -u sbx-worker@<worker>`, fix the worker; the next run starts it again. For `no_record`, restore the record, or have the owner make a new build                                                                                                                                                  |
+
+**A changed `worker-defaults.env`.** Each `agent-installed` line records the sha256 of the
+`worker-defaults.env` it was installed with. When the bundle's copy differs (after a `setup.sh`
+change copied to the host), the agent, with `SBX_AGENT_INSTALL=1`, installs each such worker again
+(`install-host.sh --agent … --force`), with the new defaults. A reinstall restarts the worker, so it
+is counted as a start: it takes a start slot (`SBX_START_CONCURRENCY`), is reported `attached`, and
+is logged `{"agent":"reinstalled","worker":"<id>","why":"worker-defaults.env changed"}`.
+
+- **A stopped worker** is reinstalled only when its build is wanted (in `run`, not graced, its
+  memory file matching): the reinstall is its start. One not wanted is left alone until it is. One
+  that can't be reinstalled (no template record of the build wanted, no token file) is started as
+  it is, with the old defaults, and an error line says why.
+- **A running worker** is reinstalled only once it is idle: with a start slot free, the agent asks
+  it to drain (`drain-if-idle`, as for [preemption](#priority-and-preemption)); drained, it is
+  stopped and reinstalled in the same run. Busy, or with no slot free, it keeps running with the
+  old defaults, logged `{"agent":"waiting","worker":"<id>","why":"worker-defaults.env changed: reinstalled once idle"}`
+  (or `… when a start slot is free`), and is tried again at the next run. Unlike preemption, the
+  reinstall does not spare a worker a pinned Moca Pi session holds: idle between its turns, it is
+  drained and restarted, and a session turn that lands in that moment fails once (once per
+  `worker-defaults.env` change).
+- **A failed reinstall** leaves no worker (`install-host.sh` rolls an agent install back): a stop
+  it made is reported `detached`, and it is `install_failed` with the reason
+  `reinstall for changed worker-defaults.env: <why>` and the usual 300 s back-off. The worker is
+  then installed again, after the back-off, as any missing one is.
+- **With `SBX_AGENT_INSTALL=0`** nothing is reinstalled: agent-installed workers keep their old
+  defaults.
+
+**Turning auto-install off.** A `setup.sh` run with `SBX_TEMPLATE_AUTO_INSTALL` unset or `0` prunes
+`SH_WORKER_TOKENS` from `sbx-settings`, so the control plane issues no more worker tokens and the
+relay stops admitting them: the relay rolls with the change, and every agent-installed worker is
+refused when it reconnects, so its build stops serving sandboxes. Where the live
+`sbx-settings` has `SH_WORKER_TOKENS=1`, the run says so:
+`WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. …`
+It goes ahead: turning it off is the operator's decision. Copy each template host's bundle (its
+`SBX_AGENT_INSTALL=0`) as above. Then, on each template host, find the agent-installed workers
+(`grep '^agent-installed ' /etc/sbx/manifest`) and, once each one's sandboxes have ended, either:
+
+- uninstall it, `sudo deploy/sbx/install-host.sh --uninstall <worker> --keep-shared`: the agent,
+  which installs nothing now, reports its build `not_installed`; or
+- reinstall it as an operator's worker with a static relay token, as in
+  [Who installs a registered build's worker](#the-template-host-agent) (its
+  id in `SBX_WORKERS`, a `setup.sh` run, then `install-host.sh` with its bundle and
+  `--snapshot <snapshot>`).
+
+Turning auto-install on again needs neither: the agent renews the tokens of the workers it still
+holds, and installs again the ones uninstalled.
 
 ## Provenance records: export, verify and redact
 
@@ -2028,6 +2411,7 @@ whole seconds, and `subject` is who wrote it: a subject, `policy` (an automatic 
 | `build`                      | a host's `built` or `failed` report; a cancel                                                                                             |
 | `activate`, `deactivate`     | a lease taken or released; a host's `attached` or `refused` report (`activate`) and `detached` report (`deactivate`)                      |
 | `tag`, `visibility`, `owner` | a tag moved or removed, a visibility or description change, a transfer                                                                    |
+| `promote`                    | an admin's promotion to system-wide or demotion (`{from, to}`)                                                                            |
 | `retire`, `reject`           | a retire or a reject; a host's removal of a retired build (`retire` by `host:<id>`); a rebuild superseding a build (`retire` by `policy`) |
 | `sandbox`                    | a sandbox's create and end (deleted, or expired by the janitor); its egress events arriving after the end                                 |
 | `session`                    | a pinned Moca Pi session's create and delete                                                                                              |

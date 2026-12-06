@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.42.0
+  version: 1.48.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -136,10 +136,15 @@ components:
             - template_not_active
             - template_retired
             - build_in_use
+            - worker_tokens_off
+            - templates_not_enabled
+            - unknown_build
             - quota_changed
             - policy_changed
             - mode_not_allowed
             - self_attested
+            - not_shareable
+            - system_wide
             - bootstrap_subject
             - self_revoke
             - admin_granted
@@ -182,8 +187,11 @@ components:
           description: |
             sandbox_terminated: deleted | expired. no_active_slot: `memory` when no holder under its
             active limit has the memory for the worker (1.12.0; absent at the active limit, as
-            before). template_unavailable: `memfile_mismatch` when every holder reports the
-            snapshot's memory file is not the guest's size. template_not_active with readiness
+            before); (1.47.0) `not_held` when the build registered since its host's last inventory
+            (a wait: the host lists it at its next one). template_unavailable: `memfile_mismatch` when every holder reports the
+            snapshot's memory file is not the guest's size; (1.43.0) `not_installed`,
+            `start_failed` or `install_failed` when the host the build is placed on can't start
+            its worker (ReadinessReason). template_not_active with readiness
             `unavailable`: the build's readinessReason
         rule:
           type: string
@@ -195,10 +203,40 @@ components:
             X11, X12, X14, X15; deploy/sbx/template-onboarding/governance/GATING-RULES.md)
         quota:
           type: string
-          enum: [templates, buildsQueued, owned, active]
+          enum: [templates, buildsQueued, owned, active, memory]
           description: |
             quota_exceeded on a template create (`templates`, `buildsQueued`, `owned`) or an
-            activation (`active`): which quota
+            activation (`active`, or, 1.45.0, `memory`: the template owner's memory allowance,
+            with `owner`, `limitMib`, `usedMib`, `costMib` and `heldBy`): which quota
+        owner:
+          type: string
+          description: |
+            1.45.0, quota_exceeded with `quota: memory`: the template's owner, whose memory
+            allowance is full (the caller, or another subject when the caller is not the owner)
+        limitMib:
+          type: integer
+          minimum: 0
+          description: |
+            1.45.0, quota_exceeded with `quota: memory`: the owner's allowance, MiB
+        usedMib:
+          type: integer
+          minimum: 0
+          description: |
+            1.45.0, quota_exceeded with `quota: memory`: what the owner's charged builds hold now,
+            MiB, all of them (also those `heldBy` leaves out)
+        costMib:
+          type: integer
+          minimum: 0
+          description: |
+            1.45.0, quota_exceeded with `quota: memory`: what the asked-for build would add (its
+            guest RAM plus 128 MiB)
+        heldBy:
+          type: array
+          description: |
+            1.45.0, quota_exceeded with `quota: memory`: the owner's charged builds. A caller who is
+            not the owner sees only those of templates it can see, so their sum may be less than
+            `usedMib`
+          items: { $ref: '#/components/schemas/MemoryCharge' }
         readiness:
           type: string
           description: |
@@ -700,6 +738,15 @@ components:
             SH_SANDBOX_MAX_LIFETIME_SECONDS is configured (unset, `expiresAt` stays fixed). Never
             above SH_SANDBOX_MAX_LIFETIME_SECONDS as it is now; a sandbox made before idle lifetimes
             shows SH_SANDBOX_LIFETIME_SECONDS
+    SystemWideChange:
+      type: object
+      description: 1.46.0, a promotion or demotion (self-serve templates §6.1)
+      required: [templateId, systemWide, subject, record]
+      properties:
+        templateId: { type: string }
+        systemWide: { type: boolean }
+        subject: { type: string, description: the admin }
+        record: { type: [string, 'null'], description: the promote record; null if unchanged }
     Template:
       type: object
       description: A template (template lifecycle spec §3.2, §4)
@@ -721,6 +768,18 @@ components:
             `private`: listed and served only to its owner and admins. In effect: `private` while
             any registered build is self-attested now (a trust removal narrows a template on the
             next read), else as set
+        systemWide:
+          type: boolean
+          description: |
+            1.46.0, promoted to system-wide by an admin (self-serve templates §6.1): its builds, later ones
+            included, are charged to nobody, and a new build of it is not gated by its owner's
+            memory allowance. Changed only by POST /v1/templates/{id}/promote and /demote
+        kind:
+          type: string
+          enum: [built-in, system, personal]
+          description: |
+            1.46.0. `built-in`: no owner (declared or imported by the deployment), whatever `systemWide`
+            says; `system`: owned and system-wide; `personal`: owned, charged to its owner
         attestation:
           type: string
           enum: [deployment, self]
@@ -743,14 +802,47 @@ components:
           items: { $ref: '#/components/schemas/TemplateBuild' }
     ReadinessReason:
       type: string
-      enum: [not_held, no_slot, memory, memfile_mismatch]
+      enum:
+        [
+          not_held,
+          no_slot,
+          memory,
+          memfile_mismatch,
+          not_installed,
+          start_failed,
+          install_failed,
+          preempted,
+        ]
       description: |
-        present only with readiness `unavailable` (1.12.0): why placement left the build waiting.
-        `not_held` no host holds its snapshot; `no_slot` every holder is at its active limit;
-        `memory` a holder under its limit has no memory headroom for the worker now (template
-        lifecycle spec §6.2: its floor, a pressure brake, or an inventory older than 60 s);
-        `memfile_mismatch` every holder reports the snapshot's memory file is not the guest's size
-        (a rebuild clears it, not a wait)
+        present only with readiness `unavailable` (1.12.0): why placement left the build waiting,
+        or (1.43.0) why its host can't start its worker. `not_held` no host holds its snapshot;
+        `no_slot` every holder is at its active limit; `memory` a holder under its limit has no
+        memory headroom for the worker now (template lifecycle spec §6.2: its floor, a pressure
+        brake, or an inventory older than 60 s); `memfile_mismatch` every holder reports the
+        snapshot's memory file is not the guest's size (a rebuild clears it, not a wait).
+
+        1.43.0 (self-serve templates design §4.3): the build is placed, its worker not attached,
+        and the last `refused` report from the host it is placed on says its worker won't start
+        without someone acting. `not_installed` the worker is not installed on that host and the
+        host does not install it itself, or (1.47.0) it does but the control plane issues no worker
+        token for it (an operator installs it, or for a store build whose worker is not named from its
+        handle, its owner makes a new build); `start_failed` its start
+        failed (an operator must look at the host); `install_failed` the host's install of it
+        failed (the host tries again 5 minutes after; it appears only where the host agent
+        installs workers itself, with template auto-install). These come from the report's `code`
+        (hostWorkerReport), so a report from an older agent, with no code, gives none, and apply
+        whether template auto-install is on or off. A report from another host that holds the
+        build does not count. The worker's `attached` report clears the reason, as does an
+        inventory listing the build running, and an attached worker is `active` whatever its host
+        reported
+
+        `preempted` (1.48.0, self-serve templates design §7.3): a personal build, still leased,
+        whose worker its host stopped to make room for a system-wide build (the worker was idle:
+        no running command, no lease-mode VM), and which no holder has room for now (it would
+        otherwise read `memory` or `no_slot`). It reads so until its worker attaches again: it is
+        placed again, after the system-wide builds, as soon as a holder has room, and a sandbox on
+        it waits at its next token mint (mintSandboxToken). Its owner's charge stays while its
+        leases stand. Only a personal build is ever preempted
     TemplateBuild:
       type: object
       description: One build of a template, an immutable snapshot (template lifecycle spec §3.2, §3.3)
@@ -781,7 +873,12 @@ components:
             (draining: a worker is never stopped under a live sandbox); `inactive` no lease, not
             attached; `unavailable` leased, but no host that reports holds it, every holder is at
             its active limit, none has the memory for its worker, or every holder reports its
-            memory file wrong (`readinessReason` says which); `unknown` the relay's presence could
+            memory file wrong, or (1.43.0) it is placed and its host can't start its worker: not
+            installed, its start failed, or its install failed (`readinessReason` says which), or
+            (1.48.0) its worker was stopped to make room for a system-wide build
+            (`readinessReason: preempted`). A system-wide build that fits no holder, but that
+            stopping idle personal workers on one of its holders would let fit, reads `activating`
+            (1.48.0) and `queued`, not `unavailable`, while room is made; `unknown` the relay's presence could
             not be read; `retired` for a retired build (§5.1); null for any other build that is not
             registered. Before any host agent reports, readiness is the presence alone (`active` or
             `inactive`)
@@ -794,13 +891,21 @@ components:
             whose agent reports its start limit: true while the build waits for a start slot (its
             place in the host's start line is beyond the host's startConcurrency), false once its
             worker is starting. A queued build stays `activating` longer than before: poll with a
-            timeout sized for the host's whole start line
+            timeout sized for the host's whole start line.
+
+            1.48.0 (self-serve templates design §7.1): also true, with no `queuePosition`, for a
+            system-wide build waiting for room: it fits no holder now, and its holder's agent is
+            asked to stop idle personal workers for it (hostWanted `preempt`). It has no place in a
+            start line until that room shows; it is then placed, and starts as any other build.
+            Such a build is placed before every personal one
         queuePosition:
           type: integer
           minimum: 1
           description: |
             1.13.0, with `queued`: the build's 1-based place among its host's placed, wanted builds
-            not attached yet, first leased first; the first startConcurrency are starting
+            not attached yet, first leased first (1.48.0: system-wide builds before personal ones);
+            the first startConcurrency are starting. Absent for a system-wide build waiting for
+            room (`queued: true` alone)
         graced:
           type: boolean
           enum: [true]
@@ -1126,6 +1231,43 @@ components:
             template ids a subject owns in any status (a failed or cancelled-only template too),
             checked for a new id only; optional: a default without it is 200, an override without it
             has the default's
+        memoryMib:
+          type: integer
+          minimum: 0
+          description: >-
+            1.45.0, the memory allowance, MiB (self-serve templates design §5.1): what the active
+            builds of the personal templates a subject owns (not system-wide ones, 1.46.0) may hold at once, each at its guest RAM
+            plus 128 MiB, whoever uses them. A build is charged while anyone holds a live lease on
+            it, or its worker runs or is busy on a host. 0: the subject may not create templates
+            or add builds to the ones it owns (`403 templates_not_enabled`), except that a new
+            build of a system-wide template (1.46.0) is never refused so. Optional: an override
+            without it has the default's. With neither set it reads as 0 when worker tokens are on
+            (`SH_WORKER_TOKENS=1`), and when they are off no allowance applies and `active` counts
+            as before
+    QuotaWrite:
+      type: object
+      description: |
+        1.45.0, the body of `PUT /v1/quota/{subject}`: any of a Quota's counters, at least one; a
+        counter left out keeps the target's (see the route)
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        templates: { type: integer, minimum: 0 }
+        buildsQueued: { type: integer, minimum: 0 }
+        active: { type: integer, minimum: 0 }
+        owned: { type: integer, minimum: 0 }
+        memoryMib: { type: integer, minimum: 0 }
+    MemoryCharge:
+      type: object
+      description: 1.45.0, one build charged to its owner's memory allowance
+      required: [template, buildId, costMib]
+      properties:
+        template: { type: string, description: the template id }
+        buildId: { type: string }
+        costMib:
+          type: integer
+          minimum: 0
+          description: what it is charged, MiB (its guest RAM plus 128 MiB)
     PolicyView:
       type: object
       required: [policy, digest, record]
@@ -1880,7 +2022,11 @@ paths:
             `template_not_active` (Retry-After): the session's template is not active yet, its
             activation started (by an enrolled caller) unless `sandbox.activate` is false, or
             already started by another subject; `no_active_slot` (Retry-After),
-            `template_unavailable`: as activate (template lifecycle spec §6.4)
+            `template_unavailable`: as activate (template lifecycle spec §6.4); and (1.43.0)
+            `template_unavailable` with `readiness: unavailable` and `reason` (`not_installed`,
+            `start_failed`, `install_failed` with `Retry-After`, `memfile_mismatch`): the session's
+            template's worker won't start without someone acting; refused at once, no lease is
+            taken, as the sandbox create
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -2894,7 +3040,12 @@ paths:
       summary: Create a template (or a new build of your own), self-serve; policy decides
       description: |
         Template lifecycle spec §4, §8.1. Any enrolled client (sandbox profile) or logged-in
-        subject (harness profile). Needs SH_PROVENANCE_DIR (else `400 invalid_request`). The create
+        subject (harness profile). Needs SH_PROVENANCE_DIR (else `400 invalid_request`). First
+        (1.45.0, self-serve templates design §5.1): when the template's owner (the caller for a
+        new id) has a memory allowance (`quota.memoryMib`) of 0, the create is refused
+        `403 templates_not_enabled`, before any other check, with an audit-log line and no
+        record. A template with no owner (declared or imported) is never refused so, and neither
+        is a new build of a system-wide template (1.46.0). The create
         is checked against the deployment's policy (GET /v1/policy) before anything is queued: a
         refusal is `422 policy_refused` with `rule`, the gating rule's id
         (deploy/sbx/template-onboarding/governance/GATING-RULES.md), and a `check` record on the
@@ -2917,7 +3068,13 @@ paths:
         rejected, rule `T.unique`, instead when a fresh host other than the one that built it
         holds the snapshot by then, or when the host that claimed it already held the snapshot.
         Only such a rebuild supersedes: another build of the same snapshot (another profile or
-        gate record) is rejected `T.unique`. A failed or rejected build is never reused.
+        gate record) is rejected `T.unique`. A failed or rejected build is never reused. With
+        worker tokens on (`SH_WORKER_TOKENS=1`, 1.44.0), each build's worker is named from its
+        handle, so a rebuild's manifest hash is new: it registers under its own build id and
+        supersedes the old build by its `rebuildOf` link instead, on the same conditions, and the
+        tags that named the old build move to it. Registration then also rejects a build naming
+        another worker (`W.id`) or a declared template's worker (`W.declared`); see
+        `POST /v1/hosts/{host}/builds/{build}/report`.
       security: [{ sessionToken: [] }]
       requestBody:
         required: true
@@ -2941,7 +3098,14 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/NotEnrolled' }
+        '403':
+          description: |
+            `not_enrolled`, or `templates_not_enabled` (1.45.0): the template's owner has a memory
+            allowance of 0, so making templates isn't enabled for them (never for a new build of
+            a system-wide template, 1.46.0)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: "`template_not_found`: another subject's private template"
           content:
@@ -3054,7 +3218,8 @@ paths:
         '409':
           description: |
             `self_attested`: `visibility: deployment` for a template with a self-attested build,
-            registered or on its way there, until an admin trusts its gate record
+            registered or on its way there, until an admin trusts its gate record; or (1.46.0)
+            `system_wide`: `visibility: private` for a system-wide template ("demote it first")
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3091,7 +3256,10 @@ paths:
       description: |
         The template must exist (`404 template_not_found`) and be the caller's
         (`409 template_exists`; an admin may add a build to any template); otherwise exactly
-        POST /v1/templates, the body's `id` ignored, build reuse included.
+        POST /v1/templates, the body's `id` ignored, build reuse included. The
+        `403 templates_not_enabled` gate (1.45.0) judges the template's owner, so an admin adding
+        a build to another subject's template is refused when that owner's allowance is 0. A new
+        build of a system-wide template (1.46.0) is never refused so, whatever its owner's allowance.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       security: [{ sessionToken: [] }]
@@ -3117,7 +3285,14 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/NotEnrolled' }
+        '403':
+          description: |
+            `not_enrolled`, or `templates_not_enabled` (1.45.0): the template's owner has a memory
+            allowance of 0, so making templates isn't enabled for them (never for a new build of
+            a system-wide template, 1.46.0)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: "`template_not_found`: no such template, or another subject's private one"
           content:
@@ -3612,6 +3787,147 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /v1/template-owners:
+    get:
+      operationId: listTemplateOwners
+      summary: List template owners and the memory allowance each needs (an admin)
+      description: |
+        1.46.0, self-serve templates §8.2, §13. One entry per owner, sorted by subject: their templates that
+        have a registered default build (id, `kind` `personal` or `system`, build id, `costMib`),
+        `neededMib` and `allowance` (the owner's
+        memory allowance now, or null where no rule applies). Declared templates are not listed.
+        `neededMib` is what an allowance must cover so that writing it never leaves the owner over
+        it: the `costMib` of the union of each personal template's registered default build and
+        every build of the owner's personal templates charged now (leased, running or busy, a
+        superseded one included), each worker counted once.
+        Outside `/v1/templates/`, so no template id is reserved.
+      security: [{ sessionToken: [] }]
+      responses:
+        '200':
+          description: the owners
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owners]
+                properties:
+                  owners:
+                    type: array
+                    items:
+                      type: object
+                      required: [owner, templates, neededMib, allowance]
+                      properties:
+                        owner: { type: string }
+                        templates:
+                          type: array
+                          items:
+                            type: object
+                            required: [id, kind, buildId, costMib]
+                            properties:
+                              id: { type: string }
+                              kind: { type: string, enum: [personal, system] }
+                              buildId: { type: string }
+                              costMib: { type: integer }
+                        neededMib: { type: integer }
+                        allowance:
+                          oneOf:
+                            - type: 'null'
+                            - type: object
+                              required: [limitMib, source]
+                              properties:
+                                limitMib: { type: integer }
+                                source: { type: string, enum: [subject, default, unset] }
+        '400':
+          description: '`invalid_request`: this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/templates/{id}/promote:
+    post:
+      operationId: promoteTemplate
+      summary: Promote a template to system-wide (an admin)
+      description: |
+        1.46.0, self-serve templates §6.1. Admins only, idempotent: an unchanged state answers `record: null`.
+        Otherwise a `promote` record `{from, to}` names the admin on the template's stream, and an
+        audit line `template_promoted` is written. Only a shareable template is promoted: its
+        effective visibility is `deployment` and no build that is registered or on its way there
+        is self-attested now. A promotion covers every build of the template, later ones too: they
+        are charged to nobody (they leave the owner's `usedMib` at once, a build mid-lease
+        included), an activation of one checks no quota, and a new build of it is not refused
+        `templates_not_enabled` on either create route. Its builds still start on demand, by
+        lease, and stop when unleased. The owner keeps every owner action; while promoted, a
+        change to `private` visibility is refused `409 system_wide`.
+      security: [{ sessionToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: promoted (or already so)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemWideChange' }
+        '400':
+          description: '`invalid_request`: a built-in template, or this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`template_not_found`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`not_shareable`: the template is not deployment-visible and deployment-attested'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/templates/{id}/demote:
+    post:
+      operationId: demoteTemplate
+      summary: Demote a system-wide template (an admin)
+      description: |
+        1.46.0, self-serve templates §6.1. Admins only, idempotent: an unchanged state answers `record: null`.
+        Otherwise a `promote` record `{from, to}` names the admin on the template's stream, and an
+        audit line `template_demoted` is written. Never refused for the owner's allowance: a demotion
+        that puts the owner over it is allowed, running leases stay, and the owner's builds are
+        charged to them again, so a new activation over the allowance is refused.
+      security: [{ sessionToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: demoted (or already so)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemWideChange' }
+        '400':
+          description: '`invalid_request`: a built-in template, or this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`template_not_found`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/templates/{id}/activate:
     post:
       operationId: activateTemplate
@@ -3620,7 +3936,9 @@ paths:
         Template lifecycle spec §6.3. Body `{tag?, build?, leaseSeconds?}`: the build by tag
         (default `default`) or build id; the lease 60-86400 s (default the largest
         `idleLimitSeconds` of the hosts that hold it, clamped to 60-86400, else 3600), renewed by calling again, without limit.
-        A build is wanted running only while a lease stands, and a leased build is never evicted.
+        A build is wanted running only while a lease stands, and a leased build is never evicted,
+        except (1.48.0) an idle personal build's worker stopped to make room for a system-wide one
+        (below).
         An `activate` record on the template's stream; a sandbox created under the lease cites its
         digest as `lease`. One activation at a time: the quota and placement check, the record and
         the lease write run under one lock across all templates. Refusals keep no lease:
@@ -3629,9 +3947,40 @@ paths:
         wrong), `409 no_active_slot` with `Retry-After` (every holder at its active limit with
         leased builds, or a lease in the same second as a placed build; `reason: memory` when a
         holder under its limit has no memory headroom for the worker; Retry-After is the seconds
-        until a build placed on one of this build's holders loses its last live lease, else 60),
-        `429 quota_exceeded` with `quota: active`, `410 template_retired` (the build is retired,
-        §5.1). Needs SH_PROVENANCE_DIR.
+        until a build placed on one of this build's holders loses its last live lease, else 60;
+        (1.47.0) `reason: not_held` with Retry-After 15 for a build registered since its host's last
+        inventory, which lists it at its next one, up to HOST_STALE_S after the registration),
+        `429 quota_exceeded` with `quota: active` or `quota: memory`, `410 template_retired` (the
+        build is retired, §5.1). Needs SH_PROVENANCE_DIR.
+
+        Priority (1.48.0, self-serve templates design §7.1): placement puts system-wide builds
+        (owned and `systemWide`, and built-in ones) before personal ones, each class in lease
+        order, so a personal build placed but not yet started may lose its place to a system-wide
+        one leased later; a running one keeps it unless preempted. A personal lease never
+        displaces anything, first use included: where it doesn't fit it is refused
+        `409 no_active_slot` as before. A system-wide lease that doesn't fit (memory or the active
+        limit), or that would displace only personal builds, is kept when stopping idle personal
+        workers on one of its holders would let it fit: the answer is `200` with `host: null`,
+        `readiness: activating` and `queued: true`, and the holder's agent is asked to make room
+        (hostWanted `preempt`). It is refused `409 no_active_slot` only when it would fit on no
+        holder even with every such worker stopped. Only a holder whose agent reports
+        `limits.preempt: true` (hostInventory) can make room: a build only a host without it could
+        fit is refused `409 no_active_slot` with Retry-After, not kept.
+
+        Which quota (1.45.0, self-serve templates design §5.2): one rule per lease. When the
+        template has an owner whose quota has a memory allowance (`memoryMib`, its own or the
+        default's, or the 0 it reads as with `SH_WORKER_TOKENS=1`), the owner's allowance applies
+        and the caller's `active` does not: the build is charged to the owner, whoever activates
+        it, at its guest RAM plus 128 MiB. Over the allowance the activation is refused
+        `429 quota_exceeded` with `quota: memory`, `owner`, `limitMib`, `usedMib`, `costMib` and
+        `heldBy` (the owner's charged builds; a caller who is not the owner sees only those of
+        templates it can see, and its message says the owner's allowance is full). A build is
+        charged while anyone holds a live lease on it, or its worker runs (a graced one too) or is
+        busy (a live sandbox, a pinned session) on a fresh host; a lease on a build already
+        charged adds nothing and is never refused, even over the allowance. Otherwise (no
+        allowance rule for the owner) the caller's `active` applies as before, counting only its
+        leases on such builds. A declared or imported template (no owner) is charged to nobody,
+        and its activation checks no quota.
       security: [{ sessionToken: [] }]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
@@ -3659,7 +4008,22 @@ paths:
                   leaseUntil: { type: integer, description: epoch seconds }
                   host:
                     type: [string, 'null']
-                    description: the host it is placed on; null while no host agent has reported
+                    description: |
+                      the host it is placed on; null while no host agent has reported, and
+                      (1.48.0) for a system-wide build kept while room is made (`queued`)
+                  readiness:
+                    type: string
+                    enum: [activating]
+                    description: |
+                      1.48.0, only with `queued`: the build is kept while room is made for it
+                  queued:
+                    type: boolean
+                    enum: [true]
+                    description: |
+                      1.48.0 (self-serve templates design §7.1), present only for a system-wide
+                      build that fits no holder now and for which a holder's agent is asked to
+                      stop idle personal workers: a queued start, placed once the room shows.
+                      Absent for a build placed at once
         '400':
           description: |
             `invalid_request` (a lease outside 60-86400 s; a template imported from
@@ -3686,7 +4050,9 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '429':
-          description: '`quota_exceeded`, with `quota: active`'
+          description: |
+            `quota_exceeded`, with `quota: active`, or `quota: memory` (1.45.0) with `owner`,
+            `limitMib`, `usedMib`, `costMib` and `heldBy`
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3702,9 +4068,11 @@ paths:
       operationId: deactivateTemplate
       summary: Release your activation leases on a template; with none left, its worker drains and stops
       description: |
-        Template lifecycle spec §6.3. Drops the caller's live leases on the template's builds (an
-        admin with `{all: true}`, every subject's) and writes a `deactivate` record when it drops
-        any. A build stays wanted while another subject's lease stands; with none left its host
+        Template lifecycle spec §6.3. Drops the caller's live leases on the template's builds (with
+        `{all: true}`, every subject's: an admin's release, or, 1.45.0, the template's owner's,
+        which frees the memory allowance other subjects' leases hold) and writes a `deactivate`
+        record naming the caller when it drops any. Anyone else sending `all: true` is refused
+        `403 forbidden`. A build stays wanted while another subject's lease stands; with none left its host
         agent stops the worker once no live sandbox runs on it. Needs SH_PROVENANCE_DIR.
 
         On a host with an idle grace (SBX_IDLE_GRACE_S, 1.13.0, §6.5) the running worker of a build
@@ -3723,7 +4091,12 @@ paths:
             schema:
               type: object
               properties:
-                all: { type: boolean, description: admins only; ignored otherwise }
+                all:
+                  type: boolean
+                  description: |
+                    every subject's leases: the template's owner (1.45.0) or an admin; anyone else
+                    is `403 forbidden` (before 1.45.0 it was ignored for a non-admin); not a
+                    boolean is `400 invalid_request`
                 stopNow:
                   type: boolean
                   description: |
@@ -3741,12 +4114,20 @@ paths:
                   templateId: { type: string }
                   released: { type: integer, description: the leases dropped }
         '400':
-          description: '`invalid_request`: this deployment stores no templates'
+          description: |
+            `invalid_request`: `all` or `stopNow` not a boolean, or this deployment stores no
+            templates
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/NotEnrolled' }
+        '403':
+          description: |
+            `not_enrolled`, or `forbidden` (1.45.0): `all: true` from neither the template's owner
+            nor an admin
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: '`template_not_found`'
           content:
@@ -3866,7 +4247,10 @@ paths:
         way there), builds queued, building or probing, builds the caller holds a live activation
         lease on (§6.3), and template ids owned in any status (`owned`). On the sandbox profile,
         `sandboxes` is the sandbox service's per-subject cap on live sandboxes (`SH_SANDBOX_MAX_PER_SUBJECT`) and
-        the caller's live ones; absent elsewhere. Needs SH_PROVENANCE_DIR.
+        the caller's live ones; absent elsewhere. `memory` (1.45.0, self-serve templates design
+        §5.2) is the caller's memory allowance and the builds of its personal templates charged to
+        it, whoever uses them; null when no allowance rule applies (worker tokens off and no
+        `memoryMib` set). Needs SH_PROVENANCE_DIR.
       security: [{ sessionToken: [] }]
       responses:
         '200':
@@ -3876,7 +4260,16 @@ paths:
               schema:
                 type: object
                 required:
-                  [subject, templates, buildsQueued, active, owned, quotaSource, ownedSource]
+                  [
+                    subject,
+                    templates,
+                    buildsQueued,
+                    active,
+                    owned,
+                    quotaSource,
+                    ownedSource,
+                    memory,
+                  ]
                 properties:
                   subject: { type: string }
                   templates: { $ref: '#/components/schemas/LimitUse' }
@@ -3884,6 +4277,29 @@ paths:
                   active: { $ref: '#/components/schemas/LimitUse' }
                   owned: { $ref: '#/components/schemas/LimitUse' }
                   sandboxes: { $ref: '#/components/schemas/LimitUse' }
+                  memory:
+                    description: |
+                      1.45.0: the caller's memory allowance (`memoryMib`) and its use; null when no
+                      allowance rule applies
+                    oneOf:
+                      - type: 'null'
+                      - type: object
+                        required: [limitMib, usedMib, source, charged]
+                        properties:
+                          limitMib: { type: integer, minimum: 0 }
+                          usedMib:
+                            type: integer
+                            minimum: 0
+                            description: the sum of `charged`'s costMib
+                          source:
+                            type: string
+                            enum: [subject, default, unset]
+                            description: |
+                              the subject's override sets it, or the deployment default does;
+                              `unset`: neither does, so it reads as 0 (worker tokens on)
+                          charged:
+                            type: array
+                            items: { $ref: '#/components/schemas/MemoryCharge' }
                   quotaSource:
                     type: string
                     enum: [subject, default]
@@ -3909,9 +4325,15 @@ paths:
         Template lifecycle spec §5.2. `subject` is `default` (the deployment default) or a subject
         (`github:<numeric id>` or `oidc:<provider sub>`, an override); a body of `null` removes a
         subject's override, returning it to the default (the default itself is never removed). A
-        quota holds `templates`, `buildsQueued` and `active`, and optionally `owned`: another key is
-        refused, so nothing else is kept in the policy. A body without `owned` keeps the target's
-        `owned` as it is; an override without one has the default's. Each change is a policy change: a new `policy` record (the whole policy, `quotaBySubject`
+        quota holds `templates`, `buildsQueued` and `active`, and optionally `owned` and
+        `memoryMib` (1.45.0): another key is refused, so nothing else is kept in the policy. Since
+        1.45.0 a body names any non-empty subset of the five (an empty object is
+        `400 invalid_request`): `templates`, `buildsQueued` or `active` left out keeps the target
+        override's value, or, for a subject with no override yet, the default's; `owned` or
+        `memoryMib` left out keeps the target's own, so a new override does not copy the
+        default's and goes on falling back to it. An override without one has the default's.
+        There is no way to remove only `owned` or `memoryMib` from an override: remove the
+        override (`null`) and set it again. Each change is a policy change: a new `policy` record (the whole policy, `quotaBySubject`
         in it) naming the admin, whose digest is answered, so the chain shows who set which quota
         when. Enforced at once, on the next create, queued build and activation. Needs
         SH_PROVENANCE_DIR.
@@ -3925,8 +4347,10 @@ paths:
             A compare-and-set: the target's quota the client read, as JSON (a Quota, or `null` for
             a subject with no override), percent-encoded as a query value, e.g.
             `?expect=%7B%22templates%22%3A3%2C%22buildsQueued%22%3A1%2C%22active%22%3A1%7D` or
-            `?expect=null`. Key order and spacing do not matter; the four counters are compared (an
-            unset `owned` matches only an unset one), and another key is refused (`400
+            `?expect=null`. Key order and spacing do not matter; it is still the whole quota as
+            read (`templates`, `buildsQueued` and `active`, and `owned` and `memoryMib` when set),
+            not the body's subset; the counters are compared (an unset `owned` or `memoryMib`
+            matches only an unset one), and another key is refused (`400
             invalid_request`), so a client sends the counters alone. The write is made only if the quota is that value now; else `409 quota_changed`, with
             nothing written.
           schema: { type: string }
@@ -3936,7 +4360,7 @@ paths:
           application/json:
             schema:
               oneOf:
-                - $ref: '#/components/schemas/Quota'
+                - $ref: '#/components/schemas/QuotaWrite'
                 - type: 'null'
       responses:
         '200':
@@ -3955,7 +4379,7 @@ paths:
                   policy: { type: string, description: the new policy's digest }
                   record: { type: string, description: the policy record written }
         '400':
-          description: '`invalid_request`: a bad target or quota (also one with a key beyond the four), or this deployment stores no templates'
+          description: '`invalid_request`: a bad target or quota (also one with a key beyond the five, or none of them), or this deployment stores no templates'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3994,6 +4418,21 @@ paths:
         start line, and Retry-After is as before. `limits.idleGraceSeconds` (1.13.0, §6.5) is
         optional: SBX_IDLE_GRACE_S, a whole number of seconds, 0 (off) to 86400. Absent (an older
         agent), malformed or 0: no grace, as before.
+
+        `limits.agentInstall` (1.43.0, self-serve templates design §4.3) is optional: whether the
+        agent installs a missing worker itself. Absent (an older agent) or anything but `true`
+        reads `false`. The control plane treats a host as installing for itself only when its
+        agent says `true` and it can issue the host worker tokens; otherwise a `refused` report
+        with code `not_installed` gives the build `readinessReason: not_installed`.
+
+        `limits.preempt` (1.48.0, self-serve templates design §7.2, §7.3, §8.2) is optional:
+        whether the agent handles the wanted answer's `preempt` list (it asks each listed worker to
+        drain if idle, stops only one that drained, and reports `detached` with reason `preempted`
+        or `preempt_refused`). Absent (an older agent) or anything but `true` reads `false`. The
+        control plane asks a host to make room only when its last inventory says `true`: on any
+        other host no worker is ever asked, so nothing is stopped there, and a system-wide build
+        that only such a host could make room for is not kept: its activation (and a first use) is
+        refused `409 no_active_slot` with Retry-After, as before 1.48.0.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4042,6 +4481,19 @@ paths:
                       description: |
                         SBX_IDLE_GRACE_S (default 0, off), how long a released build's worker is
                         kept running (1.13.0)
+                    agentInstall:
+                      type: boolean
+                      default: false
+                      description: |
+                        1.43.0: the agent installs a missing worker itself; absent reads false
+                    preempt:
+                      type: boolean
+                      default: false
+                      description: |
+                        1.48.0: the agent handles the wanted answer's `preempt` list, so the
+                        control plane may ask this host to stop idle personal workers to make
+                        room for a system-wide build; absent (an older agent) reads false, and no
+                        worker on the host is ever asked
                 memory:
                   type: object
                   description: what the host agent reads of its memory (template lifecycle spec §6.2)
@@ -4199,6 +4651,25 @@ paths:
         create's request (§8.2: image, R's digest, manifest hash and version 2, size, gate
         record, X12) and registers the build (its id becomes the manifest hash; the template's
         first takes `default`) or rejects it naming the rule, writing a `check` record either way.
+
+        With worker tokens on (`SH_WORKER_TOKENS=1`, 1.44.0, self-serve templates design §3.3),
+        two more rules run: `W.id`, the template record's worker is
+        `sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">` (the host built it
+        with `template-build.sh --build-tag <those 12 hex>`), and `W.declared`, that worker is not
+        a declared template's worker. With the feature off, neither runs. With it on, a build with
+        `rebuildOf` (a `--build-tag` rebuild, whose manifest hash is always new) supersedes the
+        build its `rebuildOf` names, by that link, when that build is still registered, the host
+        that claimed the rebuild did not already hold the old build's snapshot when it claimed the
+        rebuild, and no fresh host, this one included, holds the old build's snapshot; another
+        build of this one's manifest hash is still a `T.unique` clash. The old build is retired
+        (`reason.step: superseded`), its live leases move to the new build, and each tag that
+        named it moves too, with a `tag` record by `policy` (`{tag, buildId, before}`). A rebuild
+        whose old build is still registered but cannot be superseded (the claiming host held the
+        old build's snapshot at the claim, or a fresh host still holds it, so the old build is
+        usable there) is no rebuild: it is rejected, rule `T.unique`, naming the old build, which
+        stays registered with its leases and tags. A rebuild whose old build is no longer
+        registered (retired, say) supersedes nothing and registers as a new build. With the
+        feature off, a rebuild supersedes only a build of the same manifest hash, as before.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4264,6 +4735,12 @@ paths:
         graced worker displaced for a wanted build is re-checked for a lease when the answer is
         made: a build leased since is left out of `stop` (its worker keeps running; it is in `run`
         from the next answer).
+
+        Priority (1.48.0, self-serve templates design §7.1): the wanted order is two classes,
+        system-wide builds first, then personal ones, each first leased first; `run` follows it.
+        `preempt` (1.48.0, §7.2) lists the idle personal workers this host is asked to stop to make
+        room for a system-wide build that fits none of its holders, for memory headroom or for the
+        active limit. See the `preempt` property for who is picked and what follows.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4308,6 +4785,53 @@ paths:
                       sandboxes' events (and `audit_dropped` reports), so the proxy's other clients'
                       events never leave the host. Absent from a control plane before 1.14.0: the agent
                       then sends nothing.
+                  preempt:
+                    type: array
+                    items:
+                      type: object
+                      required: [template, buildId, worker, for]
+                      properties:
+                        template: { type: string }
+                        buildId: { type: string, description: the personal build to stop }
+                        worker:
+                          type: string
+                          description: its worker, the relay sandbox id the agent asks to drain
+                        for:
+                          type: string
+                          description: the build id of the system-wide build it makes room for
+                    description: |
+                      1.48.0 (self-serve templates design §7.2, §7.3): the personal workers this
+                      host is asked to stop to make room for a waiting system-wide build (`for`);
+                      empty when there are none. Listed only for a host whose last inventory says
+                      `limits.preempt: true`.
+
+                      Who is asked: the running personal workers on the waiting build's holders,
+                      the fewest whose stop lets it fit (each frees one slot and its cost plus its
+                      running VMs' committed memory), the most recently started first; between
+                      holders, the fewest, then the most recently started. Never a system-wide or
+                      declared build's worker; one a session pinned to its build had a turn on
+                      within the hold (a live sandbox alone does not keep a worker: an idle one
+                      drains, and its sandbox's workspace is kept); one on a host whose inventory is stale or that is
+                      under memory pressure; one preemption stopped less than 600 s ago that has
+                      started again since; or one that answered busy (`preempt_refused`) less than
+                      60 s ago. A worker is asked for at most one waiting build at a time.
+
+                      Step by step: while an entry is listed, its personal build stays in `run`,
+                      and the system-wide build is not in `run` yet. The agent asks the worker to
+                      drain if idle (no running command, no lease-mode VM). Once it reports
+                      `detached` with reason `preempted` (hostWorkerReport), the personal build
+                      leaves `run` and keeps its leases (it reads `unavailable`,
+                      `readinessReason: preempted`, unless another holder has room for it), and the
+                      system-wide build enters `run` in the next answer. After `preempt_refused`
+                      nothing moves: the worker runs on, is not asked again for 60 s, and another
+                      candidate may be asked meanwhile. An ask ages from its first listing: one
+                      unanswered for 60 s stops counting, and its worker is not asked again for
+                      60 s. An ask the next answer no longer lists (the system-wide build's lease
+                      ended, or it was placed elsewhere) is over: a worker not yet stopped keeps
+                      running. While a worker is asked, a token mint for a sandbox on it answers a
+                      wait (mintSandboxToken), not a token. An agent that ignores this list (an
+                      older one, which does not report `limits.preempt`) is never sent an entry.
+                      Absent from a control plane before 1.48.0.
         '400':
           description: '`invalid_request`: this deployment stores no templates'
           content:
@@ -4317,22 +4841,58 @@ paths:
   /v1/hosts/{host}/workers/report:
     post:
       operationId: hostWorkerReport
-      summary: A host agent reports a worker attached, refused, detached or removed (provenance; readiness is the relay's)
+      summary: A host agent reports a worker attached, refused, installed, install_failed, detached, removed or preempt_refused (provenance; `active` is the relay's)
       description: |
         Template lifecycle spec §6.3. For a registered build this host holds: `attached` (its
         worker unit started) and `refused` (not started, with why: not installed, or the start
         failed) write an `activate` record, `detached` (stopped; also for a retired build, or one
         an admin rejected after the fact, whose worker `stop` lists) a `deactivate` record, each
         with the subject `host:<host>`. A `refused` that repeats this host's last one for the build
-        (the same reason) while the build stays in the host's `run` is not recorded again
-        (`recorded: null`): the agent retries every 15 s, and the stream is append-only. For a
+        (the same reason and the same `code`) while the build stays in the host's `run` is not
+        recorded again (`recorded: null`): the agent retries every 15 s, and the stream is
+        append-only. For a
         retired build this host holds, `removed` (since 1.19.0; its worker uninstalled, its snapshot
         and template record deleted, §6.1 step 7) writes a `retire` record by `host:<host>` with
         `event: removed` and `buildRecord`, the digest of the build's `build` record, and the host
         no longer holds the build (`heldBy` drops it); refused `409 build_in_use` for a build the
         wanted state leaves out because a build neither retired nor rejected shares its build id or
-        worker. An admin-rejected build takes no `removed`. Readiness never comes from a report:
-        `active` is the relay's attached record.
+        worker. An admin-rejected build takes no `removed`. `active` never comes from a report: it
+        is the relay's attached record.
+
+        `code` (1.43.0, self-serve templates design §4.3) is a `refused` report's machine-readable
+        why, kept in its `activate` record. The control plane keeps the host's last refusal for
+        each build it is asked to run, and a code that says the worker won't start without
+        someone acting gives the build, while placed on this host and not attached, readiness
+        `unavailable` with its readinessReason: `not_installed` reads `not_installed` unless the
+        host installs a missing worker itself; `worker_tokens_off` and (1.47.0)
+        `not_agent_installable` (an agent that installs workers was refused a worker token
+        `403 forbidden`: the reason is the control plane's message) always read `not_installed`,
+        whatever the host installs; `start_failed` and `no_record` read `start_failed`;
+        `install_failed` and `memfile_mismatch` read themselves; `busy` reads none. A report with
+        no code (an older agent) gives no reason, as before. Any
+        other report for the build (`attached` first) clears the refusal.
+
+        `installed` and `install_failed` (1.44.0, self-serve templates design §4.3) come from an
+        agent that installs workers itself. Each is an `activate` record by `host:<host>`, with
+        `event` set accordingly, as `attached` and `refused` are. `installed` (the worker
+        installed; `attached` follows when its unit starts) clears the host's stored refusal for
+        the build, as `attached` does. `install_failed` needs a `reason` (`400 invalid_request`
+        without one): it is stored as a refusal with code `install_failed`, so the build reads
+        `unavailable` with readinessReason `install_failed`, and a repeat (the same reason) is
+        answered `recorded: null` as a repeated `refused` is. Neither changes what the host is
+        counted as running.
+
+        Preemption (1.48.0, self-serve templates design §7.3), from an agent that reports
+        `limits.preempt: true`, for a worker the wanted answer's `preempt` lists. `detached` with
+        `reason: preempted`: the worker drained (it was idle) and its unit is stopped. It writes a
+        `deactivate` record by `host:<host>` with `event: preempted` and `for`, the system-wide
+        build it made room for (omitted when the control plane has restarted since it asked). The
+        build's leases stay, and so does its owner's charge; it reads `unavailable` with
+        `readinessReason: preempted` until its worker attaches again. `preempt_refused` (code
+        `busy`): the worker did not drain (it runs a command or a lease-mode VM, its control socket
+        did not answer, or its stop failed after it drained) and nothing was stopped. It is for a
+        registered build this host holds; it writes no record (`recorded: null`; the agent sends
+        it each run for a busy worker), ends the ask, and the worker is not asked again for 60 s.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4345,8 +4905,46 @@ paths:
               required: [buildId, event]
               properties:
                 buildId: { type: string }
-                event: { type: string, enum: [attached, refused, detached, removed] }
-                reason: { type: string, maxLength: 1024 }
+                event:
+                  type: string
+                  enum:
+                    [
+                      attached,
+                      refused,
+                      installed,
+                      install_failed,
+                      detached,
+                      removed,
+                      preempt_refused,
+                    ]
+                  description: |
+                    `preempt_refused` 1.48.0: a worker the wanted answer's `preempt` lists did not
+                    drain, and was not stopped
+                reason:
+                  type: string
+                  maxLength: 1024
+                  description: |
+                    why; required (non-empty) on `install_failed`. On `detached`, `preempted`
+                    (1.48.0) says the worker was stopped for preemption
+                code:
+                  type: string
+                  enum:
+                    [
+                      not_installed,
+                      no_record,
+                      memfile_mismatch,
+                      start_failed,
+                      install_failed,
+                      worker_tokens_off,
+                      not_agent_installable,
+                      busy,
+                    ]
+                  description: |
+                    1.43.0 (`not_agent_installable` 1.47.0), on `refused` only: why, for a control
+                    plane to branch on; `busy` (1.48.0) is also what an agent sends with
+                    `preempt_refused`. A code this
+                    control plane doesn't know is ignored, and so is a code on any other event: the
+                    report is still taken, as if it had none
       responses:
         '200':
           description: recorded
@@ -4371,6 +4969,66 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: '`build_in_use`: a `removed` for a retired build whose build id or worker a build neither retired nor rejected shares (the wanted state never lists it)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/workers/{worker}/token:
+    post:
+      operationId: hostWorkerToken
+      summary: A worker token for a store build's worker, issued only to the host that built it and still holds it
+      description: |
+        1.44.0, self-serve templates design §3.2. The host's own bearer; no body. The answer is a
+        `moca-worker+jwt` signed with the sandbox signing key: it admits one worker id to the relay
+        (claims `iss`, `aud: moca-relay-worker`, `sub` the worker id, `host`, `bld` the build id,
+        `iat`, `exp`, `jti`), and `expiresAt` is its `exp` in epoch seconds
+        (`SH_WORKER_TOKEN_TTL_SECONDS`, 7 days by default). The relay checks it only at attach.
+
+        A token is issued only when all of these hold. The control plane issues worker tokens
+        (`SH_WORKER_TOKENS=1`, on a profile with the sandbox service). The worker id has the
+        template-worker shape (`^sbx_[a-z0-9_]+_[0-9a-f]{12}$`) and is not a declared template's
+        worker (`SH_SANDBOX_TEMPLATES`, or a build imported from it). It is the worker of a
+        registered, host-managed build, and is named from that build's handle (rule `W.id`:
+        `sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">`), so a build with an
+        image-digest worker id gets none. The calling host is the one that built it (the build's
+        claim, the control plane's own record: listing another host's build in an inventory gets
+        nothing). And the host still holds it: its last inventory lists it, or it reported the
+        build `built` after that inventory (times are whole seconds: a build reported built in the
+        same second as the last inventory counts as built after it). A host that has sent no inventory since the control
+        plane started counts as not holding it, until its next inventory.
+
+        A refusal issues nothing. An issue writes an audit line, `worker_token_issued`, with the
+        host, the worker, the build id and the token's `jti`, never the token. It writes no
+        provenance record: a token is a credential, not a lifecycle event.
+      security: [{ hostToken: [] }]
+      parameters:
+        - { name: host, in: path, required: true, schema: { type: string } }
+        - { name: worker, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: the worker token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expiresAt]
+                properties:
+                  token: { type: string, description: 'a `moca-worker+jwt`' }
+                  expiresAt: { type: integer, description: "the token's `exp`, epoch seconds" }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `worker_tokens_off`: this control plane does not issue worker tokens (`SH_WORKER_TOKENS`
+            is off, or the profile has no sandbox service). `forbidden`: the worker id does not have
+            the template-worker shape, is a declared template's worker, or is not named from its
+            build's handle (`W.id`); this host did not build it; or this host's last inventory does
+            not hold it (or it has sent none). (1.47.0) An agent refused `forbidden` reports the build
+            `refused` with code `not_agent_installable` and this answer's message, and asks again
+            no sooner than 5 minutes after
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`unknown_build`: no registered, host-managed build has this worker'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4703,7 +5361,10 @@ paths:
         build in its host's idle grace (1.13.0) is served at once. With `activate: false` nothing is
         started. No sandbox record is kept while waiting, so a wait never uses the live-sandbox cap.
         The gate applies before any host has reported too: an attached worker serves, an absent one
-        is refused. Without template hosts the create succeeds as before, and so it does on a template
+        is refused. A build whose worker won't start without someone acting (1.43.0, self-serve
+        templates design §7.4: `readinessReason` `not_installed`, `start_failed`,
+        `install_failed` or `memfile_mismatch`) is refused at once with `409 template_unavailable`
+        rather than waited for: no lease is taken and nothing is stored. Without template hosts the create succeeds as before, and so it does on a template
         imported from SH_SANDBOX_TEMPLATES (no host holds it: the deployment runs its worker). The `sandbox` record's
         `lease` is the digest of the `activate` record of the caller's live lease on the build.
       security: [{ sessionToken: [] }]
@@ -4816,7 +5477,10 @@ paths:
             `template_not_active` (Retry-After), with `readiness`: the build is not active yet, its
             activation started unless `activate: false` (with readiness `unavailable`, `reason` is
             its readinessReason); `no_active_slot` (Retry-After) and
-            `template_unavailable`: as activate
+            `template_unavailable`: as activate; and (1.43.0) `template_unavailable` with
+            `readiness: unavailable` and `reason` (`not_installed`, `start_failed`,
+            `install_failed` with `Retry-After`, `memfile_mismatch`): the build's worker won't
+            start without someone acting; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4947,6 +5611,40 @@ paths:
         and the `idle_timeout_s` claim is clamped to SH_SANDBOX_IDLE_CEILING_S (lease-mode spec
         §8.1). The optional body `{ "activity": false }` mints without moving the deadline; a
         non-boolean `activity` is refused (400).
+
+        A sandbox whose worker won't come back without someone acting is refused (1.43.0,
+        self-serve templates design §7.4): on a deployment with template hosts, when the
+        sandbox's build is a host's, the relay's presence does not list its worker, and the build
+        reads `unavailable` with `readinessReason` `not_installed`, `start_failed`,
+        `install_failed` or `memfile_mismatch`, the mint answers `409 template_unavailable`
+        before it writes anything (no lease is taken, the deadline does not move), with
+        `activity: false` too. A mint whose presence cannot be read mints as before: it never
+        refuses on what it cannot read.
+
+        A sandbox whose worker is expected back waits (1.48.0, self-serve templates design §7.4):
+        on such a deployment, when the sandbox's build is a registered host's build, the mint was
+        not refused as above, and the relay's presence does not list its worker (stopped by
+        preemption, by a host restart, or after its leases ended), or lists it while it is asked
+        to make room for a system-wide build (hostWanted `preempt`: it may have drained, and
+        refuses new Execs until it stops), no token is minted. Unless the caller already holds a
+        live lease on the build, its lease is taken as on first use (an `activate` record with
+        `reason: first_use`, with activateTemplate's refusals and charge), so the host starts the
+        worker. The mint then answers `409 template_not_active` with `readiness` (and
+        `reason: preempted` when that is why) and `Retry-After` (the build's place in its host's
+        start line, else 30 s). A caller who already holds a live lease is only answered the wait
+        (no renewal, no record). A personal build that can't be placed (personal leases never
+        displace anything), or a system-wide one no holder can make room for, is refused
+        `409 no_active_slot` with `Retry-After`, and a lease over the quota `429 quota_exceeded`. A build no fresh host
+        holds yet (`not_held`, right after a build, until the next inventory lists it) is a wait
+        too, with no lease taken. Both 409s are waits: a client asks again after Retry-After
+        (`mocactl` waits up to 10 minutes, saying why). The workspace is kept: the command after
+        the wait sees it. A mint with `{ "activity": false }` (one that runs no command) never
+        waits and takes no lease: it mints as before 1.48.0.
+
+        A sandbox whose build a `--build-tag` rebuild superseded (1.44.0) answers `410
+        template_retired` once the superseded build's worker is not attached, before any wait:
+        the rebuild runs under its own worker id, so this sandbox's worker won't come back.
+        Create a new sandbox.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       requestBody:
@@ -4989,7 +5687,33 @@ paths:
         '403': { $ref: '#/components/responses/NotEnrolled' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: '`sandbox_terminated`, with `reason` (deleted | expired)'
+          description: |
+            `sandbox_terminated`, with `reason` (deleted | expired); `template_unavailable`
+            (1.43.0), with `readiness: unavailable` and `reason` (`not_installed`, `start_failed`,
+            `install_failed` with `Retry-After`, `memfile_mismatch`): the sandbox's worker won't
+            start without someone acting; no lease is taken. Retry-After for `install_failed` is
+            the seconds to the host's next install attempt, 5 minutes after the failed one.
+            `template_not_active` (1.48.0), with `readiness` (`activating`, or `unavailable` with
+            `reason`, e.g. `preempted`) and Retry-After: the sandbox's worker is not attached, or
+            is asked to make room; its start is under way (a first-use lease was taken, or the
+            caller's stands): retry after the wait. `no_active_slot` (1.48.0), with Retry-After:
+            the sandbox's build can't be placed now (a personal one: no slot or no memory on its
+            holders); retry after the wait
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: |
+            `quota_exceeded` (1.48.0), with `quota: active`, or `quota: memory` and the details
+            activateTemplate gives: the first-use lease the mint takes for a worker that is not
+            attached is over the quota
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '410':
+          description: >-
+            `template_retired` (1.44.0): a rebuild superseded the sandbox's build, and its worker
+            is gone
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5250,6 +5974,13 @@ paths:
         a KVM host's egress token. Returns the sandbox OWNER's `sandbox-egress` credentials whose
         destination matches `host`, rendered to header values, sorted by port, then path prefix
         length descending, then name. Header values are never logged or audited (egress-credentials spec §4.2).
+
+        The sandbox must be ready and on the calling host: its worker is one the host's
+        `SH_EGRESS_HOSTS` entry lists, or (1.44.0, #1146) it runs on a store build that asked for
+        egress (`egress: true`), is host-managed, and was built by the calling host, when that
+        host's id is also in `SH_TEMPLATE_HOSTS`. Such a host may list no worker at all in
+        `SH_EGRESS_HOSTS` (#1130). A sandbox on a build retired since keeps its egress until it
+        ends.
       security: [{ egress: [] }]
       requestBody:
         required: true

@@ -1277,6 +1277,40 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     expect(raw).not.toContain(TOKEN.token);
   });
 
+  it('a tool call waits a minute at most at the mint for its worker (§7.4)', async () => {
+    const { home, env, io } = setup();
+    const M = "template 'node22' is activating; its activation has started: retry after the wait";
+    const cp = fakeCp({
+      [`POST /v1/sandboxes/${SBX}/token`]: () => ({
+        status: 409,
+        body: { error: 'template_not_active', message: M, readiness: 'activating' },
+        headers: { 'retry-after': '25' },
+      }),
+      [`GET /v1/sandboxes/${SBX}`]: () => ({ status: 200, body: sandbox() }),
+    });
+    const x = fakeExec(() => res({ stdout: Buffer.from('hi\n'), stderr: Buffer.alloc(0) }));
+    const slept: number[] = [];
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    const served = sbxMain(['mcp', '--sandbox', SBX], env, io, {
+      home,
+      fetchImpl: cp.fetchImpl,
+      execFactory: x.factory,
+      mcpTransport: serverSide,
+      sleep: async (ms: number) => void slept.push(ms),
+    });
+    const client = new Client({ name: 't', version: '0' });
+    await client.connect(clientSide);
+    const r = (await client.callTool({ name: 'bash', arguments: { command: 'echo hi' } })) as {
+      content: { text: string }[];
+      isError?: boolean;
+    };
+    expect(r.isError).toBe(true);
+    expect(r.content[0]!.text).toContain('activating');
+    expect(slept).toEqual([25_000, 25_000, 10_000]);
+    await client.close();
+    expect(await served).toBe(0);
+  });
+
   it("names the sandbox's expiry when the sandbox turns out to have expired (reason carried)", async () => {
     const { home, env, io } = setup();
     const cp = cpWithSandbox();

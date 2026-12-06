@@ -22,7 +22,14 @@ import {
   type AgentopExec,
 } from './agentop.js';
 import { notEnrolledMessage, SBX_EXIT, type SbxCtx } from './commands.js';
-import { openExec, sandboxFailureText, type ExecFactory, type OpenedExec } from './exec.js';
+import {
+  mintWaitOf,
+  openExec,
+  sandboxFailureText,
+  SHORT_MINT_WAIT_MS,
+  type ExecFactory,
+  type OpenedExec,
+} from './exec.js';
 import { afterText, lifetimeText, validLifetime } from './lifetime.js';
 import { PushError, sandboxState } from './push.js';
 import { noticingExec } from './notices.js';
@@ -334,8 +341,13 @@ async function execChecks(
   let x: OpenedExec | undefined;
   let exec: Exec | undefined;
   try {
-    // Short, so a hung relay stalls doctor for about 30 s at most, not the 90 s default backstop.
-    x = await openExec(c, id, factory, { backstopMarginS: EXEC_BACKSTOP_S });
+    // Short, so a hung relay stalls doctor for about 30 s at most, not the 90 s default backstop;
+    // and a worker not attached is waited for as a read is (a minute), not as a command (§7.4).
+    x = await openExec(c, id, factory, {
+      ...mintWaitOf(c),
+      waitBudgetMs: SHORT_MINT_WAIT_MS,
+      backstopMarginS: EXEC_BACKSTOP_S,
+    });
     // Each Exec's lease events are said as they come, on stderr (plan-4 M2).
     exec = noticingExec(c, id, x.exec);
     const t0 = c.rt.now();

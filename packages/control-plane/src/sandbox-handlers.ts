@@ -26,7 +26,13 @@ import {
   type SandboxConfig,
 } from './sandbox-config.js';
 import {
+  alreadyCharged,
+  chargeable,
+  chargedTo,
+  costMib,
   hostManaged,
+  INSTALL_RETRY_S,
+  isPersonal,
   lastLeaseEnd,
   liveLeases,
   place,
@@ -35,16 +41,27 @@ import {
   readinessReasonOf,
   startQueue,
   startRetryAfterS,
+  type Charge,
   type HostView,
   type Placement,
   type StartQueue,
+  type WorkerFailure,
 } from './activation.js';
 import { activationLock } from './activation-lock.js';
-import { busyWorkers, freshHosts, heldFresh, hostViewsOf, liveSnapshots } from './host-handlers.js';
+import {
+  busyWorkers,
+  freshHosts,
+  heldFresh,
+  HOST_STALE_S,
+  hostViewsOf,
+  liveSnapshots,
+} from './host-handlers.js';
+import { planPreemption, type PreemptInputs } from './preemption.js';
 import { SubjectQueue } from './subject-document.js';
 import {
   checkCreate,
   DEFAULT_GATE_RECORD_SCHEMA,
+  memoryFor,
   normalizeSpec,
   ownedSource,
   policyDigest,
@@ -52,6 +69,7 @@ import {
   QUOTA_KEYS,
   quotaFor,
   TEMPLATE_ID_RE,
+  type MemoryAllowance,
   type Policy,
   type PolicyStore,
   type Profile,
@@ -760,8 +778,13 @@ interface ReadinessFacts {
    * per-worker time would report another build's use.
    */
   lastUsed: { byBuild: Map<string, number>; byWorker: Map<string, number> } | null;
-  /** Where wanted builds are placed (§6.2), when any host agent has reported; else null. */
+  /**
+   * Where wanted builds are placed (§6.2), when any host agent has reported; else null. With
+   * preemption's plan (`waiting`, `preempt`) filled in (self-serve templates §7.2).
+   */
   placement: Placement | null;
+  /** The host registry's preemption marks the plan read (readinessReasonOf's `preempted`). */
+  preempt: PreemptInputs | undefined;
   /**
    * The hosts' start lines (§6.5): placed, wanted builds not attached, per host that reports its
    * startConcurrency; null without placement or presence.
@@ -799,6 +822,8 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
   const all = docs ?? (await catalog(deps).list());
   const shared = liveSnapshots(all);
   const placement = hosts.length > 0 ? place(all, hosts, nowS, busy) : null;
+  const preempt = placement ? deps.hosts!.preemptInputs(nowS) : undefined;
+  if (placement) planPreemption(all, hosts, placement, nowS, preempt!);
   // Fresh hosts only for placement (HOST_STALE_S); every reported host for `heldBy`.
   const holders = viewsOrNull(
     deps,
@@ -825,6 +850,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       inUse: null,
       lastUsed: null,
       placement,
+      preempt,
       queue,
       hosts,
       holders,
@@ -841,7 +867,19 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     const [m, k] = r.buildId ? [lastUsed.byBuild, r.buildId] : [lastUsed.byWorker, r.worker];
     m.set(k, Math.max(m.get(k) ?? 0, r.createdAt));
   }
-  return { attached, inUse, lastUsed, placement, queue, hosts, holders, shared, nowS, trusted };
+  return {
+    attached,
+    inUse,
+    lastUsed,
+    placement,
+    preempt,
+    queue,
+    hosts,
+    holders,
+    shared,
+    nowS,
+    trusted,
+  };
 }
 
 /**
@@ -870,9 +908,12 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
       : b.status !== 'registered'
         ? null
         : readinessOf(b, f.nowS, f.placement, f.attached);
-  const readinessReason = readinessReasonOf(b, readiness, f.placement);
+  const readinessReason = readinessReasonOf(b, readiness, f.placement, f.preempt);
   // Waiting for a start slot on its host (§6.5): present only on an `activating` build.
   const line = readiness === 'activating' ? f.queue?.byBuild.get(b.buildId) : undefined;
+  // A system-wide build waiting for room preemption is making (self-serve templates §7.1): a
+  // queued start, with no place in a start line yet.
+  const waiting = readiness === 'activating' && f.placement?.waiting.has(b.buildId) === true;
   // In its host's idle grace (§6.5): no lease, its worker kept running until gracedUntil.
   const grace = b.status === 'registered' ? f.placement?.graced.get(b.buildId) : undefined;
   return {
@@ -880,9 +921,14 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     status: b.status,
     profile: b.profile,
     readiness,
-    // Why an `unavailable` build is not placed: present only then.
+    // Why an `unavailable` build is: not placed, or placed with a worker its host can't start
+    // (self-serve templates §4.3). Present only then.
     ...(readinessReason ? { readinessReason } : {}),
-    ...(line ? { queued: line.queued, queuePosition: line.position } : {}),
+    ...(line
+      ? { queued: line.queued, queuePosition: line.position }
+      : waiting
+        ? { queued: true }
+        : {}),
     ...(grace ? { graced: true, gracedUntil: grace.until } : {}),
     // For an active build; and for a retired one whose worker still holds a presence record (it
     // runs until its host stops it), so a client sees the stop. For a retired build whose
@@ -942,6 +988,11 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
   };
 }
 
+/** A template's kind (self-serve templates §6.1): declared (owner null), system-wide, or personal. */
+function templateKind(d: TemplateDoc): 'built-in' | 'system' | 'personal' {
+  return d.owner === null ? 'built-in' : d.systemWide === true ? 'system' : 'personal';
+}
+
 /** One template on the wire (openapi Template): today's three fields first, then its builds. */
 function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
   const def = resolveBuild(d, {});
@@ -953,6 +1004,10 @@ function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
     owner: d.owner,
     // In effect: private while any registered build is self-attested.
     visibility: effectiveVisibility(d, f.trusted),
+    // Self-serve templates §6.1: promoted by an admin, and the kind that follows (owner null is
+    // built-in, whatever the flag).
+    systemWide: d.systemWide === true,
+    kind: templateKind(d),
     // Self-attestation: `self` when any registered build is self-attested now.
     attestation: d.builds.some(
       (b) => b.status === 'registered' && attestationOf(b, f.trusted) === 'self',
@@ -1130,6 +1185,12 @@ function policyLock(store: PolicyStore): SubjectQueue {
 const OWNER_MOVED = new Error('the template changed owner');
 
 /**
+ * Thrown inside a create's write when the template's system-wide state is not the one the create
+ * gate judged (a promote or demote landed in between): the whole admission runs again, gate first.
+ */
+const GATE_MOVED = new Error("the template's system-wide state changed");
+
+/**
  * One create at a time per gate record sha256, per catalog, within this process: X1.self.scope's
  * lookup (who already self-attested the record) and the create's write run as one step, so two
  * subjects sending the same untrusted record at once can't both claim it. The catalog serializes
@@ -1170,7 +1231,22 @@ async function createBuild(ctx: RequestCtx, deps: CpDeps, existing: boolean) {
     throw new CpError('invalid_request', "visibility must be 'private' or 'deployment'");
   }
   const gateSha = gateRecordBytes ? `sha256:${sha256Hex(gateRecordBytes)}` : undefined;
-  const admit = () => admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha);
+  // A promote or demote between the create gate's read and the write runs the admission again,
+  // so the gate judges the state the write lands on (GATE_MOVED).
+  const admit = async () => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha);
+      } catch (err) {
+        if (err !== GATE_MOVED) throw err;
+        if (attempt >= 3)
+          throw new CpError(
+            'internal_error',
+            "the template's system-wide state kept changing; retry the create",
+          );
+      }
+    }
+  };
   return gateSha ? gateClaimQueue(cat).run(gateSha, admit) : admit();
 }
 
@@ -1187,11 +1263,52 @@ async function admitBuild(
 ) {
   const { cat, policy, prov } = writable(deps);
   const { policy: pol, record: policyRecord } = await policy.current();
+  // The create gate (§5.1), before any other check: an owner whose memory allowance is 0 may not
+  // make templates, a new build of an existing one included. It judges the template's owner, so
+  // an admin adding a build to another subject's template is gated by that owner's allowance. A
+  // template with no owner (declared or imported) is never gated for an admin. A caller who is
+  // neither the owner nor an admin is judged himself, so the gate is never an existence oracle for
+  // a private template: the checks below answer for one he may not see.
+  // The gate's owner is judged again inside the write: a transfer that lands in between makes the
+  // write throw OWNER_MOVED, and the create comes back through the gate under the new owner.
+  const judgedOwner = (cur: TemplateDoc | null | undefined): string | null =>
+    cur && (cur.owner === p.sub || isAdmin(p)) ? cur.owner : p.sub;
+  // A new build of a system-wide template is charged to nobody, so it is not gated (§5.1, §6.2),
+  // on either create route (POST /v1/templates on an existing id included). A system-wide template
+  // is deployment-visible, so skipping is no existence oracle either. `stored` is the template as
+  // read for this attempt; a promote or demote before the write throws GATE_MOVED there.
+  const gate = async (owner: string | null, stored: TemplateDoc | null): Promise<void> => {
+    if (
+      stored?.systemWide === true ||
+      owner === null ||
+      memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib !== 0
+    )
+      return;
+    // No stream is written for a refused create: one audit line, as a policy refusal on a new id.
+    if (TEMPLATE_ID_RE.test(id))
+      await auditBestEffort(deps, 'template_create_refused', id, {
+        subject: p.sub,
+        templateId: id,
+        decision: 'template_create_refused',
+        reason: 'templates_not_enabled',
+      });
+    // An admin refused because of the owner's allowance is told whose it is.
+    throw new CpError(
+      'templates_not_enabled',
+      owner === p.sub
+        ? "making templates isn't enabled for you on this deployment; ask an admin"
+        : `making templates isn't enabled for ${owner} on this deployment; ask an admin to give them a memory allowance`,
+    );
+  };
+  const current = existing ? await cat.get(id) : null;
+  let stored = existing ? current : TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
+  let gateOwner = judgedOwner(current);
+  await gate(gateOwner, stored);
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
   // self-attested record is refused there (X1.trusted).
-  const prior = existing && isAdmin(p) ? await cat.get(id) : null;
+  const prior = existing && isAdmin(p) ? current : null;
   const attester = prior && prior.owner !== p.sub ? prior.owner : p.sub;
   // Who already self-attested this record (keyed by subject and sha256), from the catalog: a build
   // self-attested at create (selfAttested) names its record's sha256, and its template the owner it
@@ -1305,6 +1422,11 @@ async function admitBuild(
           }
           // The owner charged is the one read before the lock; a transfer meanwhile runs it again.
           if ((cur?.owner ?? p.sub) !== charged) throw OWNER_MOVED;
+          // The gate judged the owner read before the write; a transfer since judges it again.
+          if (judgedOwner(cur) !== gateOwner) throw OWNER_MOVED;
+          // The create gate was judged on `stored`: skipped for a system-wide template. A promote
+          // or demote meanwhile runs the admission again through the gate.
+          if ((cur?.systemWide === true) !== (stored?.systemWide === true)) throw GATE_MOVED;
           // A self-attested build on a template others can see would reach them on its owner's own
           // gate (self-attestation): refused; the template must be private, or an admin trusts the
           // record.
@@ -1447,6 +1569,10 @@ async function admitBuild(
       if (err !== OWNER_MOVED) throw err;
       if (attempt >= 3)
         throw new CpError('internal_error', "the template's owner kept changing; retry the create");
+      const again = TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
+      stored = again;
+      gateOwner = judgedOwner(existing ? again : null);
+      await gate(gateOwner, stored);
     }
   }
   if (reused) {
@@ -1664,9 +1790,21 @@ function hostsBlock(deps: CpDeps, f: ReadinessFacts) {
   });
 }
 
-/** The builds `subject` holds a live lease on (§6.3): what the `active` quota counts. */
-const leasedBy = (docs: TemplateDoc[], subject: string, nowS: number): TemplateBuild[] =>
+/**
+ * The builds `subject` holds a live lease on (§6.3) that its `active` quota bounds: those of a
+ * personal template whose owner has no memory allowance rule (self-serve templates §5.2). A lease
+ * on a build its owner's allowance is charged with, or on a declared template's (charged to nobody,
+ * checked against no quota), takes no `active` slot, so every lease is bounded by one rule at most.
+ */
+const leasedBy = (
+  docs: TemplateDoc[],
+  subject: string,
+  nowS: number,
+  pol: Policy,
+  autoInstall: boolean,
+): TemplateBuild[] =>
   docs
+    .filter((d) => isPersonal(d) && memoryFor(pol, d.owner!, autoInstall) === null)
     .flatMap((d) => d.builds)
     // Only a registered build's lease counts: a retire or a reject drops its leases, and none is
     // written after (takeLeaseLocked), but a lease on an ended build never holds a quota slot.
@@ -1705,7 +1843,14 @@ async function activate(ctx: RequestCtx, deps: CpDeps) {
   const r = await takeLease(deps, p, d0, target, b.leaseSeconds, 'owner');
   return {
     status: 200,
-    body: { templateId: d0.id, buildId: target.buildId, leaseUntil: r.until, host: r.host },
+    body: {
+      templateId: d0.id,
+      buildId: target.buildId,
+      leaseUntil: r.until,
+      host: r.host,
+      // Kept while room is made for it (self-serve templates §7.1): a queued start.
+      ...(r.queued ? { readiness: 'activating', queued: true } : {}),
+    },
   };
 }
 
@@ -1747,7 +1892,7 @@ async function takeLease(
   target: TemplateBuild,
   leaseSeconds: unknown,
   reason: 'owner' | 'first_use',
-): Promise<{ until: number; host: string | null }> {
+): Promise<{ until: number; host: string | null; queued?: true }> {
   if (!hostManaged(target)) throw deploymentRun(d0.id);
   // Every lease -- the activate route's, and the one a sandbox or session create takes on first use
   // (requireActive) -- so maintenance stops a build being started on a host by any path.
@@ -1766,7 +1911,7 @@ async function takeLeaseLocked(
   target: TemplateBuild,
   leaseSeconds: unknown,
   reason: 'owner' | 'first_use',
-): Promise<{ until: number; host: string | null }> {
+): Promise<{ until: number; host: string | null; queued?: true }> {
   const { cat, policy, prov } = writable(deps);
   const nowS = seconds(deps);
   const DAY = 86_400;
@@ -1805,16 +1950,62 @@ async function takeLeaseLocked(
     throw new CpError('template_unavailable', 'this build is no longer registered', undefined, {
       readiness: 'unavailable',
     });
-  // A renewal does not count against itself.
-  const held = leasedBy(docs, p.sub, nowS).filter((x) => x.buildId !== target.buildId);
-  const activeLimit = quotaFor(pol, p.sub).active;
-  if (held.length >= activeLimit) {
-    throw new CpError(
-      'quota_exceeded',
-      `at most ${activeLimit} active templates per subject`,
-      undefined,
-      { quota: 'active' },
+  // A graced worker gives its slot up to this lease (it is not `placed`, so never "displaced"
+  // below); the workers with a live sandbox drain, keep their slot, and are never graced. Also what
+  // the memory allowance counts as charged (chargeable, alreadyCharged).
+  const busy = await busyWorkers(deps, nowS);
+  const autoInstall = deps.config.workerTokens === true;
+  // One rule per lease (self-serve templates §5.2): the owner's memory allowance when the owner's
+  // effective quota has one (the 0 it reads as with auto-install on included), else the caller's
+  // `active`, as before. A declared template (no owner) is charged to nobody and checks neither.
+  const owner = isPersonal(mineNow!) ? mineNow!.owner : null;
+  const allowance = owner ? memoryFor(pol, owner, autoInstall) : null;
+  if (owner && allowance) {
+    // A lease on a build already charged adds nothing: never refused, even over the allowance.
+    if (!alreadyCharged(fresh, docs, owner, nowS, hosts, busy)) {
+      const heldBy = chargedTo(docs, owner, nowS, hosts, busy);
+      const used = heldBy.reduce((n, x) => n + x.costMib, 0);
+      const cost = costMib(fresh);
+      if (used + cost > allowance.limitMib) {
+        // usedMib is the whole figure; heldBy names only the owner's templates the caller can see
+        // (canSee, as the catalog reads answer), so a refusal never discloses a private template.
+        const trusted = new Set(pol.trustedGateRecords);
+        const byId = new Map(docs.map((d) => [d.id, d]));
+        const shown =
+          owner === p.sub
+            ? heldBy
+            : heldBy.filter((x) => canSee(byId.get(x.template)!, p, trusted));
+        throw new CpError(
+          'quota_exceeded',
+          owner === p.sub
+            ? `your memory allowance (${allowance.limitMib} MiB) is full: ${used} MiB held by your active templates`
+            : `the owner's memory allowance is full (${owner}: ${used} of ${allowance.limitMib} MiB)`,
+          undefined,
+          {
+            quota: 'memory',
+            owner,
+            limitMib: allowance.limitMib,
+            usedMib: used,
+            costMib: cost,
+            heldBy: shown,
+          },
+        );
+      }
+    }
+  } else if (owner) {
+    // A renewal does not count against itself.
+    const held = leasedBy(docs, p.sub, nowS, pol, autoInstall).filter(
+      (x) => x.buildId !== target.buildId,
     );
+    const activeLimit = quotaFor(pol, p.sub).active;
+    if (held.length >= activeLimit) {
+      throw new CpError(
+        'quota_exceeded',
+        `at most ${activeLimit} active templates per subject`,
+        undefined,
+        { quota: 'active' },
+      );
+    }
   }
   const withLease = (x: TemplateBuild, record?: string): TemplateBuild => {
     const others = (x.leases ?? []).filter((l) => l.subject !== p.sub && l.until > nowS);
@@ -1836,36 +2027,66 @@ async function takeLeaseLocked(
   const trial = docs.map((d) =>
     d.id !== d0.id ? d : { ...d, builds: d.builds.map((x) => (x === fresh ? withLease(x) : x)) },
   );
-  // A graced worker gives its slot up to this lease (it is not `placed`, so never "displaced"
-  // below); the workers with a live sandbox drain, keep their slot, and are never graced.
-  const busy = await busyWorkers(deps, nowS);
   const pl = place(trial, hosts, nowS, busy);
   // A held build is never evicted to make room (§6.3): placement breaks a tie of equal `since` (whole
   // seconds) by buildId, so a lease taken in the same second as a placed one could otherwise sort
   // ahead of it and push it off its host. Such a lease waits, as one that does not fit.
   const before = place(docs, hosts, nowS, busy);
+  // A system-wide lease (self-serve templates §7.1) takes a placed personal build's place, which
+  // only a personal build not started yet can lose (a running one is sticky), and is kept when it
+  // doesn't fit while preemption can make room for it. A personal lease never displaces anything.
+  const systemWide = !isPersonal(mineNow!);
+  const personalIds = new Set(
+    docs.filter(isPersonal).flatMap((d) => d.builds.map((x) => x.buildId)),
+  );
   const displaced = [...before.placed.keys()].find(
-    (x) => x !== target.buildId && !pl.placed.has(x),
+    (x) => x !== target.buildId && !pl.placed.has(x) && !(systemWide && personalIds.has(x)),
   );
   const displaces = displaced !== undefined;
   // Displacing, the refusal's reason is the displaced build's: what would push it off.
   const why =
     displaced !== undefined ? pl.unplaced.get(displaced) : pl.unplaced.get(target.buildId);
   if (hosts.length > 0 && why === 'not_held') {
+    // Registered since its builder's last inventory: the host lists the snapshot at its next one
+    // (every wanted-state run, 15 s), so it is a wait, not a refusal, and `activate --wait` retries
+    // it. No lease is kept. Bounded by HOST_STALE_S from the registration: a snapshot still not
+    // listed by then is refused as below.
+    const builder = fresh?.claim ? hosts.find((h) => h.id === fresh.claim!.host) : undefined;
+    if (
+      !displaces &&
+      builder !== undefined &&
+      fresh?.builtAt !== undefined &&
+      builder.at !== undefined &&
+      builder.at <= fresh.builtAt &&
+      nowS - fresh.builtAt < HOST_STALE_S
+    ) {
+      throw new CpError(
+        'no_active_slot',
+        `its host has not listed this build's snapshot yet: it does at its next inventory`,
+        undefined,
+        { readiness: 'unavailable', reason: 'not_held' },
+        NOT_LISTED_RETRY_S,
+      );
+    }
     throw new CpError('template_unavailable', "no host holds this build's snapshot", undefined, {
       readiness: 'unavailable',
     });
   }
   // Every holder reports this build's memory file wrong: no wait clears it, a rebuild does.
   if (!displaces && why === 'memfile_mismatch') {
-    throw new CpError(
-      'template_unavailable',
-      "every host holding this build reports its memory file is not the guest's size",
-      undefined,
-      { readiness: 'unavailable', reason: 'memfile_mismatch' },
-    );
+    throw new CpError('template_unavailable', MEMFILE_MISMATCH_MESSAGE, undefined, {
+      readiness: 'unavailable',
+      reason: 'memfile_mismatch',
+    });
   }
-  if (why === 'no_slot' || why === 'memory' || displaces) {
+  // Kept while room is made: a system-wide build that doesn't fit, which stopping idle personal
+  // workers on its holders would let fit (planPreemption's `waiting`). Placed later, by itself.
+  let queued = false;
+  if (systemWide && !displaces && (why === 'no_slot' || why === 'memory')) {
+    planPreemption(trial, hosts, pl, nowS, deps.hosts!.preemptInputs(nowS));
+    queued = pl.waiting.has(target.buildId);
+  }
+  if (!queued && (why === 'no_slot' || why === 'memory' || displaces)) {
     // Retry-After: the soonest a slot (or the memory) on one of this build's holders can free, that
     // is the soonest another build placed on one of them loses its last live lease. Other hosts'
     // builds, and other subjects' leases on a build that stays leased, free nothing here. 60 s when
@@ -1879,12 +2100,16 @@ async function takeLeaseLocked(
         .filter((x) => x.buildId !== target.buildId && holders.has(pl.placed.get(x.buildId) ?? ''))
         .map((x) => Math.max(...liveLeases(x, nowS).map((l) => l.until)) - nowS),
     );
-    // A memory refusal says so; one at the active limit answers exactly as before.
+    // A memory refusal says so; one at the active limit answers exactly as before, except that a
+    // limit of 0 on every holder (SBX_ACTIVE_LIMIT unset) is named: no wait clears it.
+    const zero = hosts.every((h) => !holders.has(h.id) || h.activeLimit === 0);
     throw new CpError(
       'no_active_slot',
       why === 'memory'
         ? 'no host holding this build has the memory for its worker now (memory-aware placement)'
-        : 'every host holding this build is at its active limit with leased builds',
+        : zero
+          ? 'every host holding this build has an active limit of 0 (SBX_ACTIVE_LIMIT unset in its host-agent.env), so it runs no template worker: an operator sets it'
+          : 'every host holding this build is at its active limit with leased builds',
       undefined,
       why === 'memory'
         ? { readiness: 'unavailable', reason: 'memory' }
@@ -1915,12 +2140,13 @@ async function takeLeaseLocked(
       builds: cur!.builds.map((x) => (x === into ? withLease(x, rec.digest) : x)),
     };
   });
-  return { until: nowS + want, host };
+  return { until: nowS + want, host, ...(queued ? { queued: true as const } : {}) };
 }
 
 /**
- * Deactivate (§6.3): drop this subject's leases on the template's builds (an admin with
- * `all: true`, everyone's); a build stays wanted while another subject's lease stands. A drop is
+ * Deactivate (§6.3): drop this subject's leases on the template's builds (with `all: true`, an
+ * admin's or the template's owner's, everyone's; anyone else's `all: true` is forbidden); a build
+ * stays wanted while another subject's lease stands. A drop is
  * a `deactivate` record; one that drops nothing writes none. When none is left, the time is kept
  * as the build's lastLeaseEnd, from which a host's idle grace runs (§6.5). `stopNow: true` skips
  * that grace: a build left with no lease is stopped at the next wanted answer (forced cold), and
@@ -1934,33 +2160,43 @@ async function deactivate(ctx: RequestCtx, deps: CpDeps) {
   if (b.stopNow !== undefined && typeof b.stopNow !== 'boolean')
     throw new CpError('invalid_request', 'stopNow must be a boolean');
   const stopNow = b.stopNow === true;
+  if (b.all !== undefined && typeof b.all !== 'boolean')
+    throw new CpError('invalid_request', 'all must be a boolean');
+  const all = b.all === true;
   const nowS = seconds(deps);
-  const all = isAdmin(p) && b.all === true;
   let dropped = 0;
   // Builds whose idle grace this stopNow ends: unleased, with a lease end it had not covered yet.
   let ended = 0;
-  await cat.update(d0.id, async (cur) => ({
-    ...cur!,
-    builds: cur!.builds.map((x) => {
-      const live = (x.leases ?? []).filter((l) => l.until > nowS);
-      const keep = live.filter((l) => !(all || l.subject === p.sub));
-      dropped += live.length - keep.length;
-      // The end of its last lease: now when this drop leaves none, else what the expired leases
-      // this write clears said (lastLeaseEnd reads them before they go).
-      const prior = lastLeaseEnd(x, nowS);
-      const end = keep.length === 0 && live.length > 0 ? nowS : prior;
-      const out: TemplateBuild = {
-        ...x,
-        leases: keep,
-        ...(end !== undefined ? { lastLeaseEnd: end } : {}),
-      };
-      if (stopNow && keep.length === 0 && x.status === 'registered' && end !== undefined) {
-        if (x.stopNowAt === undefined || end > x.stopNowAt) ended += 1;
-        out.stopNowAt = nowS;
-      }
-      return out;
-    }),
-  }));
+  await cat.update(d0.id, async (cur) => {
+    // Everyone's leases: an admin's release, or the owner's on their own template, whose memory
+    // allowance other users' leases hold (self-serve templates §5.2). The owner is read here, in
+    // the write, so a transfer since the read above is judged as it now stands. The record names
+    // the caller.
+    if (all && !isAdmin(p) && cur!.owner !== p.sub)
+      throw new CpError('forbidden', "only the template's owner or an admin releases every lease");
+    return {
+      ...cur!,
+      builds: cur!.builds.map((x) => {
+        const live = (x.leases ?? []).filter((l) => l.until > nowS);
+        const keep = live.filter((l) => !(all || l.subject === p.sub));
+        dropped += live.length - keep.length;
+        // The end of its last lease: now when this drop leaves none, else what the expired leases
+        // this write clears said (lastLeaseEnd reads them before they go).
+        const prior = lastLeaseEnd(x, nowS);
+        const end = keep.length === 0 && live.length > 0 ? nowS : prior;
+        const out: TemplateBuild = {
+          ...x,
+          leases: keep,
+          ...(end !== undefined ? { lastLeaseEnd: end } : {}),
+        };
+        if (stopNow && keep.length === 0 && x.status === 'registered' && end !== undefined) {
+          if (x.stopNowAt === undefined || end > x.stopNowAt) ended += 1;
+          out.stopNowAt = nowS;
+        }
+        return out;
+      }),
+    };
+  });
   if (dropped > 0 || ended > 0) {
     await prov.append({
       stream: `template/${d0.id}`,
@@ -2221,39 +2457,43 @@ async function retireBuilds(
 }
 
 /**
- * A quota write's body (§5.2): exactly `templates`, `buildsQueued` and `active`, and `owned` when
- * given, returned as a new object of those, so nothing else the request carried reaches the
- * policy. Their values are policyProblems' to judge.
+ * A quota write's body (§5.1, §5.2): any of `templates`, `buildsQueued`, `active`, `owned` and
+ * `memoryMib`, at least one, returned as a new object of those given, so nothing else the request
+ * carried reaches the policy. A counter left out is putQuota's to fill; the values are
+ * policyProblems' to judge.
  */
-function quotaBody(v: unknown): Policy['quota'] {
+function quotaBody(v: unknown): Partial<Policy['quota']> {
   if (typeof v !== 'object' || v === null || Array.isArray(v))
-    throw new CpError(
-      'invalid_request',
-      'a quota is an object: templates, buildsQueued, active, optionally owned',
-    );
+    throw new CpError('invalid_request', `a quota is an object of any of ${QUOTA_KEYS.join(', ')}`);
   const extra = Object.keys(v).filter((k) => !(QUOTA_KEYS as readonly string[]).includes(k));
   if (extra.length > 0)
     throw new CpError(
       'invalid_request',
-      `a quota holds only templates, buildsQueued, active, owned (not ${extra.join(', ')})`,
+      `a quota holds only ${QUOTA_KEYS.join(', ')} (not ${extra.join(', ')})`,
     );
   const o = v as Record<string, unknown>;
-  return {
-    templates: o.templates,
-    buildsQueued: o.buildsQueued,
-    active: o.active,
-    ...(o.owned !== undefined ? { owned: o.owned } : {}),
-  } as Policy['quota'];
+  const out: Record<string, unknown> = {};
+  for (const k of QUOTA_KEYS) if (o[k] !== undefined) out[k] = o[k];
+  if (Object.keys(out).length === 0)
+    throw new CpError(
+      'invalid_request',
+      `a quota write names at least one of ${QUOTA_KEYS.join(', ')}`,
+    );
+  return out as Partial<Policy['quota']>;
 }
 
-/** Whether two quotas (or two absent overrides, null) hold the same four counters, owned unset alike. */
+/**
+ * Whether two quotas (or two absent overrides, null) hold the same counters, owned and memoryMib
+ * unset alike.
+ */
 const sameQuota = (a: Policy['quota'] | null, b: Policy['quota'] | null): boolean =>
   a === null || b === null
     ? a === b
     : a.templates === b.templates &&
       a.buildsQueued === b.buildsQueued &&
       a.active === b.active &&
-      a.owned === b.owned;
+      a.owned === b.owned &&
+      a.memoryMib === b.memoryMib;
 
 /** POST /v1/templates/{id}/retire (§5.1): every build of the template not yet retired. */
 async function retireTemplate(ctx: RequestCtx, deps: CpDeps) {
@@ -2303,6 +2543,196 @@ async function rejectTemplateBuild(ctx: RequestCtx, deps: CpDeps) {
 
 /** How long a client waits before retrying a create on a template still activating (§6.4). */
 const FIRST_USE_RETRY_S = 30;
+/** The wait for a build registered since its host's last inventory (the agent's next run). */
+const NOT_LISTED_RETRY_S = 15;
+
+/** The refusal of a build every holder reports a wrong memory file for: a rebuild clears it. */
+const MEMFILE_MISMATCH_MESSAGE =
+  "every host holding this build reports its memory file is not the guest's size";
+
+/**
+ * Why an `unavailable` build's worker won't start without someone acting: its placing host's
+ * failure (Placement.failed), or every holder reporting a wrong memory file (unplaced
+ * memfile_mismatch, as {reason: 'memfile_mismatch', host: '', detail: '', at: nowS}); else null.
+ */
+function goneOf(
+  build: TemplateBuild,
+  readiness: string,
+  p: Placement | null,
+  nowS: number,
+): WorkerFailure | null {
+  if (readiness !== 'unavailable' || !p) return null;
+  const failed = p.failed.get(build.buildId);
+  if (failed) return failed;
+  if (p.unplaced.get(build.buildId) === 'memfile_mismatch')
+    return { reason: 'memfile_mismatch', host: '', detail: '', at: nowS };
+  return null;
+}
+
+/**
+ * 409 template_unavailable for a build whose worker won't start without someone acting
+ * (self-serve templates §7.4): `readiness: unavailable` and the reason; for `install_failed`,
+ * Retry-After to the agent's next attempt (INSTALL_RETRY_S after the failed one, at least 1 s).
+ * The host's `detail` is its report's reason as sent (host-agent.sh's worker_report redacts it).
+ */
+function workerGone(id: string, buildId: string, f: WorkerFailure, nowS: number): CpError {
+  const retryAfter =
+    f.reason === 'install_failed' ? Math.max(1, f.at + INSTALL_RETRY_S - nowS) : undefined;
+  const head = `template '${id}' build ${buildId}`;
+  const message =
+    f.reason === 'not_installed'
+      ? `${head} cannot start: its worker is not installed on host ${f.host}; an operator installs it`
+      : f.reason === 'start_failed'
+        ? `${head} cannot start: its worker failed to start on host ${f.host} (${f.detail}); an operator must look at the host`
+        : f.reason === 'install_failed'
+          ? `${head} cannot start yet: installing its worker on host ${f.host} failed (${f.detail}); the host tries again in ${retryAfter} s`
+          : MEMFILE_MISMATCH_MESSAGE;
+  return new CpError(
+    'template_unavailable',
+    message,
+    undefined,
+    { readiness: 'unavailable', reason: f.reason },
+    retryAfter,
+  );
+}
+
+/**
+ * The token mint's refusal of a sandbox whose worker won't come back (self-serve templates §7.4):
+ * throws workerGone for a sandbox whose build is placed, its worker not attached, and failed (or
+ * unplaced for a wrong memory file); else returns, and the mint goes on as today. Cheapest first,
+ * it returns on the first of these that does not hold: the deployment has template hosts
+ * (configured, or reported); the record names its build; the relay's presence can be read and does
+ * not list the record's worker (unreadable: no refusal on what cannot be read), so an attached
+ * worker's mint costs one presence read and no catalog read; that build is registered and a host's
+ * (not imported); its readiness has a failure (goneOf). A build a rebuild superseded by its link
+ * is refused 410 template_retired: the rebuild runs under a new worker id. Writes nothing.
+ */
+async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number): Promise<void> {
+  const t = await unattachedBuild(deps, rec);
+  if (!t) return;
+  const { doc, build } = t;
+  const facts = await readinessFacts(deps);
+  const readiness = readinessOf(build, facts.nowS, facts.placement, facts.attached);
+  const gone = goneOf(build, readiness, facts.placement, facts.nowS);
+  if (gone) throw workerGone(doc.id, build.buildId, gone, nowS);
+}
+
+/**
+ * The token mint's sandbox build, when the mint is gated at all (self-serve templates §7.4): the
+ * deployment has template hosts (configured, or reported), the record names its build, the relay's
+ * presence can be read and does not list the record's worker, and that build is registered and a
+ * host's (not imported). Else null: the mint goes on as today. Cheapest first, so an attached
+ * worker's mint costs one presence read and no catalog read.
+ */
+async function unattachedBuild(
+  deps: CpDeps,
+  rec: SandboxRecord,
+): Promise<{ doc: TemplateDoc; build: TemplateBuild; asked: boolean } | null> {
+  if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return null;
+  if (!rec.buildId) return null;
+  if (!deps.presence) return null;
+  let listed: { sandboxId: string }[];
+  try {
+    listed = await deps.presence.list();
+  } catch {
+    return null;
+  }
+  // A worker asked to make room (a pending preempt ask, §7.2) is not attached for the mint: it
+  // may have drained already, and refuses every new Exec (`worker_stopping:`) until it detaches,
+  // so a token now would only send the caller's retry to the same refusal. preempt_refused and
+  // the `detached` report end the ask; so does PREEMPT_ASK_TTL_S from its first ask, unanswered
+  // (re-asks keep the first time, and its worker is then backed off PREEMPT_BUSY_S), and a wanted
+  // answer whose plan no longer lists it.
+  const asked = deps.hosts?.askedFor(rec.worker, seconds(deps)) !== undefined;
+  if (!asked && listed.some((r) => r.sandboxId === rec.worker)) return null;
+  const doc = await catalog(deps).get(rec.template);
+  const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
+  // A rebuild that superseded this build by its link (after the build's snapshot was lost from
+  // every host) has its own worker id: this sandbox's worker won't come back, and its files stay
+  // in that worker's workspace root on its host. Refused at once rather than left to wait.
+  const by =
+    doc && build?.status === 'retired' && build.reason?.step === 'superseded'
+      ? doc.builds.find(
+          (x) => x.rebuildOf === (build.handle ?? build.buildId) && x.worker !== build.worker,
+        )
+      : undefined;
+  if (doc && build && by)
+    throw new CpError(
+      'template_retired',
+      `template '${doc.id}' build ${build.buildId} was superseded by build ${by.buildId} after its ` +
+        `snapshot was lost from every host, so this sandbox's worker (${rec.worker}) won't come ` +
+        `back: create a new sandbox (its files stay on the old worker's host)`,
+    );
+  if (!doc || !build || build.status !== 'registered' || !hostManaged(build)) return null;
+  return { doc, build, asked };
+}
+
+/**
+ * The token mint's wait for a worker expected back (self-serve templates §7.4): on a sandbox whose
+ * build is host-managed and whose worker is not attached, or is asked to make room for a
+ * system-wide build (unattachedBuild), and which
+ * refuseWorkerGone did not refuse, no token: the caller's lease is taken as on first use
+ * (`reason: first_use`, takeLease's refusals and charge: `no_active_slot` with Retry-After for a
+ * personal build that can't be placed, `quota_exceeded` over the owner's allowance), so the host
+ * starts the worker, and the mint answers `409 template_not_active` with the readiness and
+ * Retry-After (firstUseWait). A caller already holding a live lease on the build is only answered
+ * the wait (no renewal, no record). A build no fresh host holds (`not_held`, right after a build,
+ * until the next inventory lists the snapshot) is a wait too, with no lease taken: none could be
+ * placed yet. Presence unreadable: unattachedBuild returns null, and the mint goes on as today.
+ */
+async function waitForWorker(
+  deps: CpDeps,
+  p: TokenClaims,
+  rec: SandboxRecord,
+  nowS: number,
+): Promise<void> {
+  const t = await unattachedBuild(deps, rec);
+  if (!t) return;
+  let facts = await readinessFacts(deps);
+  let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
+  // A worker asked to make room still reads active (it is attached and in `run`) until it
+  // detaches: a wait, for the start that follows (unattachedBuild).
+  if (t.asked && now === 'active') now = 'activating';
+  // Attached since the presence read, or presence unreadable now: as today.
+  if (now === 'active' || now === 'unknown') return;
+  const leased = liveLeases(t.build, nowS).some((l) => l.subject === p.sub);
+  // No fresh host holds its snapshot (placement's `not_held`, whether or not it is wanted).
+  const notHeld =
+    facts.placement !== null && !facts.hosts.some((h) => h.holds[t.build.buildId] !== undefined);
+  let started = false;
+  if (!leased && !notHeld) {
+    await takeLease(deps, p, t.doc, t.build, undefined, 'first_use');
+    // Placed, or kept waiting for room: its start line is read after the lease (§6.5).
+    now = 'activating';
+    started = true;
+    facts = await readinessFacts(deps);
+  }
+  const reason = readinessReasonOf(t.build, now, facts.placement, facts.preempt);
+  throw new CpError(
+    'template_not_active',
+    started
+      ? `template '${t.doc.id}' is ${now}; its activation has started: retry after the wait`
+      : `template '${t.doc.id}' is ${now}: retry after the wait`,
+    undefined,
+    { readiness: now, ...(reason ? { reason } : {}) },
+    now === 'activating' ? firstUseWait(facts, t.build) : FIRST_USE_RETRY_S,
+  );
+}
+
+/**
+ * Retry-After for a build `activating` (§6.5): on a host whose agent reports its start limit and
+ * time, the wait its place in the host's start line implies; else FIRST_USE_RETRY_S.
+ */
+function firstUseWait(facts: ReadinessFacts, build: TemplateBuild): number {
+  const line = facts.queue?.byBuild.get(build.buildId);
+  const estimate = line
+    ? startRetryAfterS(
+        line,
+        facts.hosts.find((h) => h.id === line.host),
+      )
+    : null;
+  return estimate ?? FIRST_USE_RETRY_S;
+}
 
 /**
  * Activation on first use (§6.4): on a deployment with host agents, a sandbox is created only on
@@ -2315,6 +2745,11 @@ const FIRST_USE_RETRY_S = 30;
  * host down), readiness is the worker's presence alone: an attached worker serves, and an absent one is refused rather
  * than left to wait at the relay. A build imported from SH_SANDBOX_TEMPLATES (no snapshot, so no
  * host ever holds it) is never gated: the deployment runs its worker.
+ *
+ * A build whose worker won't start without someone acting (its placing host refused it as not
+ * installed, failed to start or failed to install, or every holder reports a wrong memory file) is
+ * refused at once with `409 template_unavailable`, as the token mint refuses it (workerGone,
+ * self-serve templates §7.4): no wait would clear it, so no lease is taken and nothing is stored.
  *
  * `mayActivate` false (a session's create by a subject not enrolled for sandboxes, combined spec
  * §3.4) never takes a lease: activation is enrolled-only, as on the activate route. Such a caller
@@ -2335,6 +2770,10 @@ export async function requireActive(
   let facts = await readinessFacts(deps);
   const readiness = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
   if (readiness === 'active') return;
+  // A worker its host can't start without someone acting (or a build every holder reports a
+  // wrong memory file for) is refused at once, not waited for: no lease, no sandbox stored.
+  const gone = goneOf(t.build, readiness, facts.placement, facts.nowS);
+  if (gone) throw workerGone(t.doc.id, t.build.buildId, gone, facts.nowS);
   let now = readiness;
   let started = false;
   // A caller that already holds a live lease on the build (a retry of its own first use, say) is
@@ -2366,15 +2805,6 @@ export async function requireActive(
     // The lease may have placed it just now: its start line is read after it (§6.5).
     if (readiness !== 'activating') facts = await readinessFacts(deps);
   }
-  // On a host whose agent reports its start limit and time, the wait its place in the host's
-  // start line implies (§6.5); else FIRST_USE_RETRY_S, as before.
-  const line = now === 'activating' ? facts.queue?.byBuild.get(t.build.buildId) : undefined;
-  const estimate = line
-    ? startRetryAfterS(
-        line,
-        facts.hosts.find((h) => h.id === line.host),
-      )
-    : null;
   throw new CpError(
     'template_not_active',
     started
@@ -2389,7 +2819,9 @@ export async function requireActive(
         ? { reason: facts.placement.unplaced.get(t.build.buildId)! }
         : {}),
     },
-    estimate ?? FIRST_USE_RETRY_S,
+    // On a host whose agent reports its start limit and time, the wait its place in the host's
+    // start line implies (§6.5); else FIRST_USE_RETRY_S, as before.
+    now === 'activating' ? firstUseWait(facts, t.build) : FIRST_USE_RETRY_S,
   );
 }
 
@@ -2607,6 +3039,9 @@ async function updateTemplate(ctx: RequestCtx, deps: CpDeps) {
   const records: Record<string, string> = {};
   const after = await cat.update(d0.id, async (c) => {
     const cur = own(c);
+    // A system-wide template stays deployment-visible until an admin demotes it (§6.1).
+    if (visibility === 'private' && cur.systemWide === true)
+      throw new CpError('system_wide', 'demote it first');
     // Self-attestation (subject-trust spec §6): a template with a self-attested build, registered
     // or on its way there, stays private until an admin trusts the record; refused as at create.
     if (
@@ -2711,6 +3146,113 @@ async function transferTemplateOwner(ctx: RequestCtx, deps: CpDeps) {
     });
   }
   return { status: 200, body: { templateId: d0.id, subject: p.sub, owner, before, record } };
+}
+
+/**
+ * POST /v1/templates/{id}/promote | demote (§6.1): admins only, idempotent, a `promote` record.
+ *
+ * A promotion covers every build of the template, later ones too (§6.2): its builds are charged to
+ * nobody, and a new build of it is not gated by its owner's allowance. The owner keeps every owner
+ * action. Only a template others can already use is promoted: deployment-visible in effect, and no
+ * build on its way to use self-attested now. A demotion is refused for nothing (§13): running
+ * leases stay, and the owner's next activation is judged against their allowance.
+ */
+async function setSystemWide(ctx: RequestCtx, deps: CpDeps, to: boolean) {
+  const p = requireEnrolled(ctx, deps);
+  if (!isAdmin(p))
+    throw new CpError(
+      'forbidden',
+      "changing a template's system-wide state requires the admin role",
+    );
+  const { cat, prov } = writable(deps);
+  const d0 = await visibleTemplate(deps, p, ctx.params.id ?? '');
+  const trusted = await trustedSet(deps);
+  let from = false;
+  let record: string | null = null;
+  await cat.update(d0.id, async (cur) => {
+    if (!cur) throw new CpError('template_not_found', 'no such template');
+    if (cur.owner === null)
+      throw new CpError('invalid_request', 'a built-in template is already for everyone');
+    from = cur.systemWide === true;
+    if (from === to) return cur;
+    if (
+      to &&
+      (effectiveVisibility(cur, trusted) !== 'deployment' ||
+        cur.builds.some((x) => REUSABLE.has(x.status) && attestationOf(x, trusted) === 'self'))
+    )
+      throw new CpError(
+        'not_shareable',
+        'a system-wide template must be deployment-visible and deployment-attested',
+      );
+    [record] = await appendRecords(prov, [
+      { stream: `template/${d0.id}`, kind: 'promote', subject: p.sub, body: { from, to } },
+    ]);
+    return { ...cur, systemWide: to };
+  });
+  if (record !== null) {
+    const decision = to ? 'template_promoted' : 'template_demoted';
+    await auditBestEffort(deps, decision, d0.id, { subject: p.sub, decision });
+  }
+  return {
+    status: 200 as const,
+    body: { templateId: d0.id, systemWide: to, subject: p.sub, record },
+  };
+}
+
+/**
+ * GET /v1/template-owners (self-serve templates §8.2, §13): for admins, each owner's templates that
+ * have a registered default build, their kind and cost, and the memory allowance the owner needs
+ * to activate all of them (the sum over the personal ones: a system-wide template is charged to
+ * nobody). `allowance` is the owner's memoryFor now, or null where no allowance rule applies.
+ * Declared templates (no owner) are not listed, nor an owner with nothing to activate.
+ */
+async function listTemplateOwners(ctx: RequestCtx, deps: CpDeps) {
+  const p = requireEnrolled(ctx, deps);
+  if (!isAdmin(p))
+    throw new CpError('forbidden', 'listing template owners requires the admin role');
+  const { cat, policy } = writable(deps);
+  const { policy: pol } = await policy.current();
+  const autoInstall = deps.config.workerTokens === true;
+  type Owned = { id: string; kind: 'system' | 'personal'; buildId: string; costMib: number };
+  const byOwner = new Map<string, Owned[]>();
+  // neededMib (§8.2): what an allowance must cover so that --enable never writes one the owner
+  // already exceeds. It is the union of each personal template's registered default build and
+  // every personal build of the owner's that is chargeable now (a superseded one still leased or
+  // running included), each worker once (a build with no worker yet, once per template and build
+  // id), at its costMib.
+  const nowS = seconds(deps);
+  const hosts = hostViewsOf(deps);
+  const busy = await busyWorkers(deps, nowS);
+  const needed = new Map<string, Map<string, number>>();
+  const need = (owner: string, d: TemplateDoc, b: TemplateBuild) => {
+    const m = needed.get(owner) ?? new Map<string, number>();
+    m.set(b.worker !== '' ? `w:${b.worker}` : `b:${d.id}/${b.buildId}`, costMib(b));
+    needed.set(owner, m);
+  };
+  for (const d of await cat.list()) {
+    if (d.owner === null) continue;
+    if (isPersonal(d))
+      for (const b of d.builds)
+        if (hostManaged(b) && chargeable(b, nowS, hosts, busy)) need(d.owner, d, b);
+    const def = resolveBuild(d, {});
+    if (!def || def.status !== 'registered') continue;
+    // Agrees with templateKind: the owner-null (built-in) templates were skipped above.
+    const kind = isPersonal(d) ? 'personal' : 'system';
+    if (kind === 'personal') need(d.owner, d, def);
+    const list = byOwner.get(d.owner) ?? [];
+    list.push({ id: d.id, kind, buildId: def.buildId, costMib: costMib(def) });
+    byOwner.set(d.owner, list);
+  }
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const owners = [...byOwner.entries()]
+    .sort(([a], [b]) => cmp(a, b))
+    .map(([owner, templates]) => ({
+      owner,
+      templates: templates.sort((a, b) => cmp(a.id, b.id)),
+      neededMib: [...(needed.get(owner)?.values() ?? [])].reduce((n, c) => n + c, 0),
+      allowance: memoryFor(pol, owner, autoInstall),
+    }));
+  return { status: 200, body: { owners } };
 }
 
 /**
@@ -2907,6 +3449,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   removeTemplateTag,
   updateTemplate,
   transferTemplateOwner,
+  promoteTemplate: (ctx, deps) => setSystemWide(ctx, deps, true),
+  demoteTemplate: (ctx, deps) => setSystemWide(ctx, deps, false),
+  listTemplateOwners,
 
   // Activation leases (§6.3): take or renew, and release.
   activateTemplate: activate,
@@ -3016,8 +3561,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       );
     if (isDefault && ctx.body === null)
       throw new CpError('invalid_request', 'the default quota is set, never removed');
-    // Stored as the four counters alone: a key beyond them is refused, never kept in the policy.
-    // A body without owned leaves the target's owned as it is.
+    // Stored as the counters alone: a key beyond them is refused, never kept in the policy. A
+    // body may name only some (§5.1); change fills the others.
     const body = ctx.body === null ? null : quotaBody(ctx.body);
     // A compare-and-set (`?expect=`, JSON: the quota the client read, null for no override): the
     // write is made only if the target's quota is that value now, else 409 quota_changed with
@@ -3031,14 +3576,14 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       } catch {
         throw new CpError('invalid_request', 'expect must be a quota, or null, as JSON');
       }
-      expected = v === null ? null : quotaBody(v);
+      // Still a full quota, as read: the three counters, owned and memoryMib when set.
+      expected = v === null ? null : (quotaBody(v) as Policy['quota']);
+      const whole = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
       if (
         expected !== null &&
-        (![expected.templates, expected.buildsQueued, expected.active].every(
-          (n) => Number.isSafeInteger(n) && n >= 0,
-        ) ||
-          (expected.owned !== undefined &&
-            !(Number.isSafeInteger(expected.owned) && expected.owned >= 0)))
+        (![expected.templates, expected.buildsQueued, expected.active].every(whole) ||
+          (expected.owned !== undefined && !whole(expected.owned)) ||
+          (expected.memoryMib !== undefined && !whole(expected.memoryMib)))
       )
         throw new CpError('invalid_request', 'expect must hold whole numbers, as a quota does');
     }
@@ -3048,20 +3593,33 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     let next!: Policy;
     const change = (cur: Policy): Policy => {
       next = { ...cur, quotaBySubject: { ...(cur.quotaBySubject ?? {}) } };
-      // A body without owned keeps the target's owned, if it has one.
-      const keepOwned = (q: Policy['quota'], old: Policy['quota'] | undefined): Policy['quota'] =>
-        q.owned === undefined && old?.owned !== undefined ? { ...q, owned: old.owned } : q;
+      // A counter the body leaves out (§5.1): templates, buildsQueued and active keep the target's
+      // override's, else, for a subject with no override yet, the default's. owned and memoryMib
+      // keep the target's own only, so a new override never copies the default's: they go on
+      // falling back to it.
+      const target = isDefault ? cur.quota : cur.quotaBySubject?.[subject];
+      const fill = (b: Partial<Policy['quota']>): Policy['quota'] => {
+        const base = target ?? cur.quota;
+        // Given means present, a bad value (null too) included: policyProblems refuses it.
+        const or = <K extends keyof Policy['quota']>(k: K, from: Partial<Policy['quota']> = {}) =>
+          k in b ? b[k] : from[k];
+        const owned = or('owned', target);
+        const memoryMib = or('memoryMib', target);
+        return {
+          templates: or('templates', base) as number,
+          buildsQueued: or('buildsQueued', base) as number,
+          active: or('active', base) as number,
+          ...(owned !== undefined ? { owned } : {}),
+          ...(memoryMib !== undefined ? { memoryMib } : {}),
+        };
+      };
       if (isDefault) {
         before = cur.quota;
-        next.quota = keepOwned(body as Policy['quota'], cur.quota);
+        next.quota = fill(body!);
       } else {
-        before = cur.quotaBySubject?.[subject] ?? null;
+        before = target ?? null;
         if (body === null) delete next.quotaBySubject![subject];
-        else
-          next.quotaBySubject![subject] = keepOwned(
-            body as Policy['quota'],
-            cur.quotaBySubject?.[subject],
-          );
+        else next.quotaBySubject![subject] = fill(body);
       }
       if (expected !== undefined && !sameQuota(before as Policy['quota'] | null, expected))
         throw new CpError(
@@ -3098,8 +3656,33 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const quota = quotaFor(pol, p.sub);
     const u = await usage(cat, p.sub);
     const nowS = seconds(deps);
-    // The builds this subject holds a live lease on (§6.3), as activate counts them.
-    const active = leasedBy(await cat.list(), p.sub, nowS).length;
+    const docs = await cat.list();
+    const autoInstall = deps.config.workerTokens === true;
+    // The builds this subject holds a live lease on (§6.3) that `active` bounds, as activate counts.
+    const active = leasedBy(docs, p.sub, nowS, pol, autoInstall).length;
+    // The memory allowance (self-serve templates §5.2): null when no allowance rule applies.
+    const allowance = memoryFor(pol, p.sub, autoInstall);
+    let memory: {
+      limitMib: number;
+      usedMib: number;
+      source: MemoryAllowance['source'];
+      charged: Charge[];
+    } | null = null;
+    if (allowance) {
+      const charged = chargedTo(
+        docs,
+        p.sub,
+        nowS,
+        hostViewsOf(deps),
+        await busyWorkers(deps, nowS),
+      );
+      memory = {
+        limitMib: allowance.limitMib,
+        usedMib: charged.reduce((n, x) => n + x.costMib, 0),
+        source: allowance.source,
+        charged,
+      };
+    }
     // SBX0's live-sandbox cap: shown where it applies, so a client sees it before a create is
     // refused by it.
     let sandboxes: { limit: number; used: number } | undefined;
@@ -3119,6 +3702,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         // its own, as an override may leave it to the default.
         quotaSource: pol.quotaBySubject?.[p.sub] ? 'subject' : 'default',
         ownedSource: ownedSource(pol, p.sub),
+        memory,
         ...(sandboxes ? { sandboxes } : {}),
       },
     };
@@ -3430,6 +4014,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
    * Mint an exec token. An activity mint (the default; `activity: false` opts out) first slides the
    * sandbox's deadline to at least now plus its idle lifetime (idle-lifetime spec §4.2), and the
    * token is capped at that moved deadline, which the response reports as `sandboxExpiresAt`.
+   * Only an activity mint waits for a worker that is not attached (self-serve templates §7.4).
    */
   mintSandboxToken: async (ctx, deps) => {
     const read = await assertSandboxOwner(ctx, deps, { admin: false });
@@ -3437,6 +4022,13 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const now = seconds(deps);
     const activity = parseActivity(asRecord(ctx.body).activity);
     requireLive(read, now);
+    // A worker that won't come back without someone acting: refused before any write (§7.4).
+    await refuseWorkerGone(deps, read, now);
+    // One expected back (preempted, a host restart, a stop after its leases ended): a wait, its
+    // lease taken as on first use, and no token for an Exec the relay could not route (§7.4).
+    // An activity: false mint (sbx get, rm's end-on-worker step, sbx env) is not use: it takes no
+    // lease and never waits, and mints as it did before priority and preemption.
+    if (activity) await waitForWorker(deps, ctx.principal!, read, now);
     let rec = await underPolicy(deps, ctx.principal!.sub, read, now);
     if (activity) rec = await extend(deps, rec, now);
     const { token, exp } = mintSandboxToken(deps.signer, {

@@ -22,6 +22,7 @@ import {
   EXIT_BUSY,
   EXIT_KILLED,
   execFailed,
+  mintWaitOf,
   openExec,
   refusedBeforeStart,
   type ExecFactory,
@@ -162,7 +163,7 @@ export async function cmdRun(
 ): Promise<number> {
   let x;
   try {
-    x = await openExec(c, id, factory);
+    x = await openExec(c, id, factory, mintWaitOf(c));
   } catch (err) {
     return execFailed(c, err);
   }
@@ -293,7 +294,7 @@ export async function cmdPut(
   const parts = Math.max(1, Math.ceil(size / maxPart));
   let x;
   try {
-    x = await openExec(c, id, factory);
+    x = await openExec(c, id, factory, mintWaitOf(c));
   } catch (err) {
     return execFailed(c, err);
   }

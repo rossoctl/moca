@@ -26,7 +26,7 @@ import {
 import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import { createWaitingForActivation } from '../src/sbx/commands.js';
 import { readBoundSandbox } from '../src/sbx/state.js';
-import { LeaseControlError } from '@moca/sandbox-client';
+import { ExecMachineryError, LeaseControlError } from '@moca/sandbox-client';
 import type { ExecFactory } from '../src/sbx/exec.js';
 import {
   fakeCp,
@@ -210,7 +210,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
 
     it('two forms that share one description stay together (templates quota)', async () => {
       const out = await help('templates', 'quota');
-      expect(out).toContain('mocactl sbx templates quota TARGET --templates N');
+      expect(out).toContain('mocactl sbx templates quota TARGET [--templates N]');
       expect(out).toContain('mocactl sbx templates quota TARGET --clear');
       expect(out).toContain("set a subject's template quotas");
       expect(out).not.toContain('mocactl sbx quota [--json]');
@@ -282,6 +282,402 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       await main(['sbx', 'run', '--sandbox', SBX], env, io, { stdinIsTTY: false, readStdin }),
     ).toBe(2);
     expect(read).toBe(1);
+  });
+
+  it('run: reports a mint refused template_unavailable once, without retrying', async () => {
+    const { home, env, io } = setup();
+    const M =
+      "template 't1' build sha256:1 cannot start: its worker is not installed on host host-1; an operator installs it";
+    const cp = fakeCp({
+      [`POST /v1/sandboxes/${SBX}/token`]: () => ({
+        status: 409,
+        body: {
+          error: 'template_unavailable',
+          message: M,
+          readiness: 'unavailable',
+          reason: 'not_installed',
+        },
+      }),
+    });
+    let sent = 0;
+    const { leaseControl, leaseKeepalive } = fakeLease();
+    const execFactory: ExecFactory = (o) => ({
+      exec: async () => {
+        await o.token({ force: false, minValidS: 60, activity: true });
+        sent++;
+        throw new Error('the command never runs: the mint is refused');
+      },
+      close: () => {},
+      leaseControl,
+      leaseKeepalive,
+    });
+    expect(
+      await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+        execFactory,
+      }),
+    ).toBe(1);
+    expect(io.errs.join('\n')).toContain(M);
+    expect(cp.calls.filter((x) => x.path === `/v1/sandboxes/${SBX}/token`)).toHaveLength(1);
+    expect(sent).toBe(0);
+  });
+
+  describe('the token mint waits for a worker that is not attached (§7.4)', () => {
+    const MINT = `POST /v1/sandboxes/${SBX}/token`;
+    /** grpc-js's status.UNAVAILABLE. */
+    const GRPC_UNAVAILABLE = 14;
+    const ACTIVATING = "template 't1' is activating; its worker is starting";
+    /** A mint answered by `answers` in turn (the last one repeats), counted. */
+    function minting(
+      answers: (() => { status: number; body: unknown; headers?: Record<string, string> })[],
+    ) {
+      let n = 0;
+      const cp = fakeCp({ [MINT]: () => answers[Math.min(n++, answers.length - 1)]!() });
+      return { cp, mints: () => n };
+    }
+    const refused = (error: string, message: string, retryAfter?: string) => () => ({
+      status: 409,
+      body: { error, message, readiness: 'activating' },
+      ...(retryAfter !== undefined ? { headers: { 'retry-after': retryAfter } } : {}),
+    });
+    const minted = () => ({ status: 200, body: TOKEN });
+    /** An Exec that asks for its token, then runs (or does as `run` says), counted. */
+    function execs(run?: (n: number) => Promise<unknown>) {
+      let sent = 0;
+      const callIds: (string | undefined)[] = [];
+      const { leaseControl, leaseKeepalive } = fakeLease();
+      const execFactory: ExecFactory = (o) => ({
+        exec: async (_command, opts) => {
+          await o.token({ force: false, minValidS: 60, activity: true });
+          sent++;
+          callIds.push(opts?.callId);
+          if (run) return (await run(sent)) as never;
+          return {
+            stdout: Buffer.from('ran\n'),
+            stderr: Buffer.alloc(0),
+            exitCode: 0,
+            truncated: false,
+            lease: [],
+          };
+        },
+        close: () => {},
+        leaseControl,
+        leaseKeepalive,
+      });
+      return { execFactory, sent: () => sent, callIds };
+    }
+    function clock() {
+      const slept: number[] = [];
+      let t = 0;
+      return {
+        slept,
+        sleep: async (ms: number) => {
+          slept.push(ms);
+          t += ms;
+        },
+        now: () => t,
+      };
+    }
+
+    it("run waits out a mint's template_not_active, saying why, then runs", async () => {
+      const { home, env, io } = setup();
+      const m = minting([
+        refused('template_not_active', ACTIVATING, '20'),
+        refused('template_not_active', ACTIVATING, '20'),
+        minted,
+      ]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(m.mints()).toBe(3);
+      expect(k.slept).toEqual([20_000, 20_000]);
+      expect(x.sent()).toBe(1);
+      expect(Buffer.concat(io.outB).toString()).toBe('ran\n');
+      expect(
+        io.errs.filter((e) => e === `sbx: ${ACTIVATING}; waiting 20 s for the template's worker`),
+      ).toHaveLength(2);
+    });
+
+    it('waits out no_active_slot the same way', async () => {
+      const { home, env, io } = setup();
+      const FULL = "template 't1' has no active slot: every host holding it is at its limit";
+      const m = minting([refused('no_active_slot', FULL), minted]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      // No Retry-After: 30 s.
+      expect(k.slept).toEqual([30_000]);
+      expect(io.errs).toContain(`sbx: ${FULL}; waiting 30 s for the template's worker`);
+      expect(x.sent()).toBe(1);
+    });
+
+    it("says the refusal's reason while it waits: memory short, or stopped for a system-wide template", async () => {
+      const { home, env, io } = setup();
+      const NA = "template 't1' is unavailable: retry after the wait";
+      const why = (reason: string) => () => ({
+        status: 409,
+        body: { error: 'template_not_active', message: NA, readiness: 'unavailable', reason },
+        headers: { 'retry-after': '5' },
+      });
+      const m = minting([why('memory'), why('preempted'), why('no_such_reason'), minted]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      const waits = io.errs.filter((e) => e.endsWith("waiting 5 s for the template's worker"));
+      expect(waits).toEqual([
+        `sbx: ${NA} (no host holding it has the memory for its worker now); waiting 5 s for the template's worker`,
+        `sbx: ${NA} (stopped to make room for a system-wide template; it starts again when there is room); waiting 5 s for the template's worker`,
+        `sbx: ${NA}; waiting 5 s for the template's worker`,
+      ]);
+    });
+
+    it('gives up after 10 minutes with the last refusal', async () => {
+      const { home, env, io } = setup();
+      const m = minting([refused('template_not_active', ACTIVATING, '90')]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(1);
+      // 6 x 90 s, then the 60 s left: 600 s, and the mint after it is the last.
+      expect(k.slept).toEqual([90_000, 90_000, 90_000, 90_000, 90_000, 90_000, 60_000]);
+      expect(m.mints()).toBe(8);
+      expect(io.errs.at(-1)).toContain(ACTIVATING);
+      expect(io.errs.at(-1)).not.toContain('waiting');
+      expect(x.sent()).toBe(0);
+    });
+
+    it("rm's check before the delete waits at most 60 s, then refuses the delete", async () => {
+      const { home, env, io } = setup();
+      const m = minting([refused('template_not_active', ACTIVATING, '30')]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['rm', SBX], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(1);
+      expect(k.slept).toEqual([30_000, 30_000]);
+      expect(io.errs.at(-1)).toContain('nothing was deleted');
+      expect(x.sent()).toBe(0);
+    });
+
+    it('Ctrl-C during the wait ends it: exit 130, no Exec sent', async () => {
+      const { home, env, io } = setup();
+      const m = minting([refused('template_not_active', ACTIVATING, '30')]);
+      const x = execs();
+      const ac = new AbortController();
+      const slept: number[] = [];
+      // The user presses Ctrl-C while the command waits: a long sleep that only its signal ends.
+      const sleep = (ms: number, signal?: AbortSignal) =>
+        new Promise<void>((resolve) => {
+          slept.push(ms);
+          signal?.addEventListener('abort', () => resolve(), { once: true });
+          ac.abort();
+        });
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep,
+          signal: ac.signal,
+        }),
+      ).toBe(130);
+      expect(slept).toEqual([30_000]);
+      expect(m.mints()).toBe(1);
+      expect(x.sent()).toBe(0);
+    });
+
+    // sbx get's mint says activity: false, which the control plane never answers with a wait
+    // (§7.4): the minute's budget only bounds a control plane that does, and stays.
+    it('sbx get (a read) waits a minute at most', async () => {
+      const { home, env, io } = setup();
+      const cp = fakeCp({
+        [`GET /v1/sandboxes/${SBX}`]: () => ({ status: 200, body: sandbox({ mode: 'lease' }) }),
+        [MINT]: refused('template_not_active', ACTIVATING, '25'),
+      });
+      const x = execs();
+      const k = clock();
+      await sbxMain(['get', SBX], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+        execFactory: x.execFactory,
+        sleep: k.sleep,
+        now: k.now,
+      });
+      expect(k.slept).toEqual([25_000, 25_000, 10_000]);
+      // Its mints are activity: false ones.
+      const mints = cp.calls.filter((c) => c.path === `/v1/sandboxes/${SBX}/token`);
+      expect(mints.length).toBeGreaterThan(0);
+      expect(mints.every((c) => (c.body as { activity?: unknown })?.activity === false)).toBe(true);
+    });
+
+    it('sbx env prints its exports when the worker is stopped', async () => {
+      const { home, env, io } = setup();
+      // As the control plane answers a stopped worker's sandbox: an activity mint waits, an
+      // activity: false one mints.
+      const cp = fakeCp({
+        [MINT]: (req) =>
+          (req.body as { activity?: unknown } | undefined)?.activity === false
+            ? minted()
+            : refused('template_not_active', ACTIVATING, '30')(),
+      });
+      const k = clock();
+      expect(
+        await sbxMain(['env', SBX], env, io, {
+          home,
+          fetchImpl: cp.fetchImpl,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(io.outs.join('')).toContain("export SBX_SANDBOX_ID='sbx_node22'");
+      expect(k.slept).toEqual([]);
+      expect(cp.calls.filter((c) => c.path === `/v1/sandboxes/${SBX}/token`)).toHaveLength(1);
+    });
+
+    it('still does not retry template_unavailable', async () => {
+      const { home, env, io } = setup();
+      const m = minting([refused('template_unavailable', 'its worker is not installed', '5')]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(1);
+      expect(m.mints()).toBe(1);
+      expect(k.slept).toEqual([]);
+      expect(x.sent()).toBe(0);
+    });
+
+    it('retries an Exec refused worker_stopping once, after a fresh mint', async () => {
+      const STOPPING = 'worker_stopping: this worker is stopping; retry';
+      const stopping = () =>
+        new ExecMachineryError(
+          `sandbox failure: ${STOPPING}`,
+          GRPC_UNAVAILABLE,
+          'machinery',
+          false,
+          STOPPING,
+        );
+      // Refused once: the fresh mint is the wait the control plane answers while the drained
+      // worker is still attached (its preempt ask pending), then a token once it is back.
+      {
+        const { home, env, io } = setup();
+        const m = minting([minted, refused('template_not_active', ACTIVATING, '10'), minted]);
+        const x = execs(async (n) => {
+          if (n === 1) throw stopping();
+          return {
+            stdout: Buffer.from('ran\n'),
+            stderr: Buffer.alloc(0),
+            exitCode: 0,
+            truncated: false,
+            lease: [],
+          };
+        });
+        const k = clock();
+        expect(
+          await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+            home,
+            fetchImpl: m.cp.fetchImpl,
+            execFactory: x.execFactory,
+            sleep: k.sleep,
+            now: k.now,
+          }),
+        ).toBe(0);
+        expect(x.sent()).toBe(2);
+        expect(m.mints()).toBe(3);
+        expect(k.slept).toEqual([10_000]);
+        expect(io.errs).toContain(`sbx: ${ACTIVATING}; waiting 10 s for the template's worker`);
+        // One Exec of the command's: both tries under one correlation id.
+        expect(x.callIds).toHaveLength(2);
+        expect(x.callIds[0]).toBeDefined();
+        expect(x.callIds[1]).toBe(x.callIds[0]);
+        expect(Buffer.concat(io.outB).toString()).toBe('ran\n');
+      }
+      // Refused twice: once only, then the refusal is the failure (125).
+      {
+        const { home, env, io } = setup();
+        const m = minting([minted]);
+        const x = execs(async () => {
+          throw stopping();
+        });
+        expect(
+          await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+            home,
+            fetchImpl: m.cp.fetchImpl,
+            execFactory: x.execFactory,
+          }),
+        ).toBe(125);
+        expect(x.sent()).toBe(2);
+        expect(m.mints()).toBe(2);
+        expect(io.errs.join('\n')).toContain('worker_stopping');
+      }
+      // Any other UNAVAILABLE (a lost connection; the command may have run) is never sent again.
+      {
+        const { home, env, io } = setup();
+        const m = minting([minted]);
+        const x = execs(async () => {
+          throw new ExecMachineryError(
+            'sandbox failure: UNAVAILABLE: connection reset',
+            GRPC_UNAVAILABLE,
+            'machinery',
+            true,
+            'connection reset',
+          );
+        });
+        expect(
+          await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+            home,
+            fetchImpl: m.cp.fetchImpl,
+            execFactory: x.execFactory,
+          }),
+        ).toBe(125);
+        expect(x.sent()).toBe(1);
+        expect(m.mints()).toBe(1);
+      }
+    });
   });
 
   it('needs a control plane URL, and says how to give one', async () => {
@@ -1030,6 +1426,59 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     );
   });
 
+  it("waits out no_active_slot as well, and says a template_not_active wait's reason", async () => {
+    const { home, env, io } = setup();
+    const NOT_ACTIVE = "template 'node22' is unavailable: retry after the wait";
+    const NOT_LISTED = "its host has not listed this build's snapshot yet";
+    let n = 0;
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () =>
+        ++n === 1
+          ? {
+              status: 409,
+              body: {
+                error: 'template_not_active',
+                message: NOT_ACTIVE,
+                readiness: 'unavailable',
+                reason: 'memory',
+              },
+              headers: { 'retry-after': '15' },
+            }
+          : n === 2
+            ? {
+                status: 409,
+                body: {
+                  error: 'no_active_slot',
+                  message: NOT_LISTED,
+                  readiness: 'unavailable',
+                  reason: 'not_held',
+                },
+                headers: { 'retry-after': '15' },
+              }
+            : { status: 201, body: sandbox() },
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    let t = 0;
+    rt.sleep = async (ms: number) => {
+      slept.push(ms);
+      t += ms;
+    };
+    rt.now = () => t;
+    const s = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    );
+    expect(s.id).toBe(SBX);
+    expect(slept).toEqual([15_000, 15_000]);
+    const errs = io.errs.join('');
+    expect(errs).toContain(
+      `sbx: ${NOT_ACTIVE} (no host holding it has the memory for its worker now); retrying in 15 s`,
+    );
+    // no_active_slot's own message says why: nothing is added to it.
+    expect(errs).toContain(`sbx: ${NOT_LISTED}; retrying in 15 s`);
+  });
+
   it('gives up waiting for an activation after 10 minutes, with the refusal', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({
@@ -1059,7 +1508,12 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     const cp = fakeCp({
       'POST /v1/sandboxes': () => ({
         status: 409,
-        body: { error: 'no_active_slot', message: 'full', readiness: 'unavailable' },
+        body: {
+          error: 'template_unavailable',
+          message: 'its worker is not installed',
+          readiness: 'unavailable',
+          reason: 'not_installed',
+        },
         headers: { 'retry-after': '60' },
       }),
     });
@@ -1068,7 +1522,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       { rt, api, url: URL_, io, json: false },
       { template: 'node22' },
     ).catch((e: unknown) => e);
-    expect(err).toMatchObject({ status: 409, code: 'no_active_slot' });
+    expect(err).toMatchObject({ status: 409, code: 'template_unavailable' });
     expect(cp.calls.length).toBe(1);
   });
 
@@ -1328,6 +1782,22 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       await sbxMain(['hosts', '--include-deleted'], env, io, { home, fetchImpl: cp.fetchImpl }),
     ).toBe(2);
     expect(io.errs.join('\n')).toContain('--include-deleted only applies to ls');
+    expect(cp.calls).toEqual([]);
+  });
+
+  it('--all only applies to sbx ls and templates deactivate', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({});
+    const opts = { home, fetchImpl: cp.fetchImpl };
+    for (const argv of [
+      ['hosts', '--all'],
+      ['quota', '--all'],
+      ['templates', 'activate', 'my-python', '--all'],
+      ['templates', 'ls', '--all'],
+    ]) {
+      expect(await sbxMain(argv, env, io, opts), argv.join(' ')).toBe(2);
+    }
+    expect(io.errs.join('\n')).toContain('--all only applies to ls and templates deactivate');
     expect(cp.calls).toEqual([]);
   });
 
@@ -2419,6 +2889,46 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
     expect(cp.calls.at(-1)!.path).toBe(`/v1/quota/default${ifRead({ ...OLD, owned: 7 })}`);
   });
 
+  it('templates quota: --memory-mib alone sends only memoryMib', async () => {
+    const { home, env, io } = setup();
+    const OLD5 = { ...OLD, memoryMib: 1024 };
+    const cp = fakeCp({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({ quotaBySubject: { 'github:9': OLD5 } }),
+      }),
+      // As the control plane stores it: the counters left out keep the target's.
+      'PUT /v1/quota/github%3A9': (req) =>
+        answer('github:9', { ...OLD, ...(req.body as object) }, OLD5),
+    });
+    const opts = { home, fetchImpl: cp.fetchImpl };
+    expect(
+      await sbxMain(['templates', 'quota', 'github:9', '--memory-mib', '4096'], env, io, opts),
+    ).toBe(0);
+    expect(cp.calls.at(-1)!.path).toBe(`/v1/quota/github%3A9${ifRead(OLD5)}`);
+    expect(cp.calls.at(-1)!.body).toEqual({ memoryMib: 4096 });
+    expect(io.outs.join('')).toContain(
+      'github:9: templates 3, builds queued 1, active 1, memoryMib 1024 -> templates 3, builds queued 1, active 1, memoryMib 4096 ',
+    );
+    // Any one counter is enough, and only it is sent.
+    expect(await sbxMain(['templates', 'quota', 'github:9', '--active', '2'], env, io, opts)).toBe(
+      0,
+    );
+    expect(cp.calls.at(-1)!.body).toEqual({ active: 2 });
+  });
+
+  it('refuses a quota write with no flag', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({});
+    expect(
+      await sbxMain(['templates', 'quota', 'github:9'], env, io, { home, fetchImpl: cp.fetchImpl }),
+    ).toBe(2);
+    expect(io.errs.join('\n')).toContain(
+      'templates quota needs at least one of --templates, --builds-queued, --active, --owned, --memory-mib, or --clear',
+    );
+    expect(cp.calls).toEqual([]);
+  });
+
   it("refuses a login another deployment's control plane issued, before any read or write", async () => {
     const { home, env, io, paths } = setup();
     const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
@@ -2438,10 +2948,19 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
     const { home, env, io } = setup();
     const cp = fakeCp({});
     const opts = { home, fetchImpl: cp.fetchImpl };
-    expect(await sbxMain(['templates', 'quota', 'github:9', '--active', '1'], env, io, opts)).toBe(
-      2,
-    );
-    expect(io.errs.join('\n')).toMatch(/needs --templates, --builds-queued and --active/);
+    expect(
+      await sbxMain(['templates', 'quota', 'github:9', '--memory-mib', '1.5'], env, io, opts),
+    ).toBe(2);
+    expect(io.errs.join('\n')).toMatch(/--memory-mib must be a whole number/);
+    expect(await sbxMain(['ls', '--memory-mib', '1'], env, io, opts)).toBe(2);
+    expect(
+      await sbxMain(
+        ['templates', 'quota', 'github:9', '--clear', '--memory-mib', '1'],
+        env,
+        io,
+        opts,
+      ),
+    ).toBe(2);
     expect(
       await sbxMain(['templates', 'quota', 'github:9', '--clear', '--active', '1'], env, io, opts),
     ).toBe(2);

@@ -5,6 +5,8 @@ import {
   parseKeyset,
   verifySandboxToken,
   verifySetModeToken,
+  verifyWorkerToken,
+  workerTokensEnabled,
   type SandboxTokenClaims,
   type SetModeClaims,
 } from '@moca/control-plane';
@@ -86,6 +88,42 @@ export function makeSandboxTokenVerifier(env: NodeJS.ProcessEnv): SandboxVerifie
 export function makeSetModeTokenVerifier(env: NodeJS.ProcessEnv): SetModeVerifier | undefined {
   const cfg = sandboxKeys(env);
   return cfg && verifierOf((t) => verifySetModeToken(t, cfg.keys, { issuer: cfg.issuer }));
+}
+
+/** The verdict on a worker token; `reason` as SandboxVerdict's: fixed, never the token. */
+export type WorkerVerdict = { ok: true; reason?: undefined } | { ok?: false; reason: string };
+
+/**
+ * The relay's third attach check (self-serve templates spec §3.4): a `moca-worker+jwt` the control
+ * plane signed for a store build's worker, verified with the sandbox keyset and issuer, for the id
+ * the Hello names. Undefined unless SH_WORKER_TOKENS=1; on without a keyset is a boot error. A
+ * worker with a static token (`hasStaticToken`: its token file, unreadable included, or
+ * SH_RELAY_TOKEN_<id>) is admitted only by that token, never by a worker token. Expiry is checked
+ * here only, at attach, with the sandbox clock leeway. Never throws per call.
+ */
+export function makeWorkerTokenVerifier(
+  env: NodeJS.ProcessEnv,
+  hasStaticToken: (id: string) => boolean,
+): ((token: string | undefined, id: string) => WorkerVerdict) | undefined {
+  // The control plane's own parse rule: 1 on; unset, 0 or empty off; anything else a boot error.
+  if (!workerTokensEnabled(env)) return undefined;
+  const cfg = sandboxKeys(env);
+  if (!cfg) {
+    throw new Error(
+      `SH_WORKER_TOKENS=1 needs ${KEYSET_VAR}: the relay verifies worker tokens with the sandbox keyset`,
+    );
+  }
+  return (token, id) => {
+    if (hasStaticToken(id)) return { reason: 'a static token exists for this worker' };
+    if (!token) return { reason: 'no bearer token' };
+    try {
+      verifyWorkerToken(token, cfg.keys, { issuer: cfg.issuer, worker: id });
+      return { ok: true };
+    } catch (err) {
+      // As verifierOf: only the verifier's own fixed messages are logged.
+      return { reason: err instanceof CpError ? err.message : 'invalid worker token' };
+    }
+  };
 }
 
 /** SH_SANDBOX_TOKEN_PUBLIC_KEYS and its issuer, or undefined when the keyset is unset or blank. */

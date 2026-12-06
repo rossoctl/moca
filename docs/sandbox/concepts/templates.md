@@ -41,7 +41,8 @@ This page is the model behind `mocactl sbx templates`. To make and use a templat
   is a claim one subject holds on one build, granted for 60 s to one day and renewed by activating
   again, without limit. The control plane places a leased build on a host that holds its snapshot,
   within that host's active limit, memory headroom and start pacing. It never evicts a leased
-  build to make room.
+  build to make room, with one exception: an idle personal build's worker gives way to a
+  system-wide build ([When memory is short](#when-memory-is-short)).
 - **Every step is a record in a hash chain.** Each provenance record is canonical JSON, named by
   its sha256 and naming the digest of the record before it. Nothing is signed: integrity is the
   chain of digests, and an export verifies offline with a Python script that needs nothing but the
@@ -97,6 +98,9 @@ stateDiagram-v2
   `buildId` is then null). The diagram shows only the common paths. A retire cannot be undone: a
   new build is the way back. A rebuild of the same snapshot can also retire the build it replaces
   (`reason.step: superseded`). Its leases and tags, `default` included, then move to the rebuild.
+  Its sandboxes do not move. When the rebuild runs under its own worker (auto-install's per-build
+  workers), a sandbox on the superseded build answers `410 template_retired`, so create a new one.
+  Its files stay on the old worker's host.
 - **An admin reject** applies to a registered build only, so a retired build cannot be rejected.
   It cannot be undone either.
 - **On use**, a retired build answers `410 template_retired`, and a rejected one answers
@@ -104,15 +108,15 @@ stateDiagram-v2
 
 ## A registered build's readiness
 
-| `readiness`    | Means                                                                      | Extra fields                                                                         |
-| -------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `inactive`     | no lease, and no worker attached                                           |                                                                                      |
-| `activating`   | a lease stands and a host holding it is asked to run it; not attached yet  | `queued` and `queuePosition` while it waits for a start slot                         |
-| `active`       | its worker is attached to the relay: sandboxes and sessions can run        | `capacity {running, inUse}`                                                          |
-| `deactivating` | attached with no lease: draining, or kept running in the host's idle grace | `graced: true` and `gracedUntil` while graced                                        |
-| `unavailable`  | leased, but it cannot be placed                                            | `readinessReason`: `not_held`, `no_slot`, `memory` or `memfile_mismatch`             |
-| `unknown`      | the relay's presence could not be read                                     |                                                                                      |
-| `retired`      | the build is retired                                                       | `shared: true` when a build neither retired nor rejected uses its snapshot or worker |
+| `readiness`    | Means                                                                      | Extra fields                                                                                                                             |
+| -------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `inactive`     | no lease, and no worker attached                                           |                                                                                                                                          |
+| `activating`   | a lease stands and a host holding it is asked to run it; not attached yet  | `queued` and `queuePosition` while it waits for a start slot; `queued` alone while a system-wide build waits for room                    |
+| `active`       | its worker is attached to the relay: sandboxes and sessions can run        | `capacity {running, inUse}`                                                                                                              |
+| `deactivating` | attached with no lease: draining, or kept running in the host's idle grace | `graced: true` and `gracedUntil` while graced                                                                                            |
+| `unavailable`  | leased, but it can't be placed, or its host can't start its worker         | `readinessReason`: `not_held`, `no_slot`, `memory`, `memfile_mismatch`, `not_installed`, `start_failed`, `install_failed` or `preempted` |
+| `unknown`      | the relay's presence could not be read                                     |                                                                                                                                          |
+| `retired`      | the build is retired                                                       | `shared: true` when a build neither retired nor rejected uses its snapshot or worker                                                     |
 
 Readiness follows facts, not intent: `active` means the relay holds an attached record for the
 build's worker. Before any host agent reports, readiness is that presence alone (`active` or
@@ -124,6 +128,9 @@ stateDiagram-v2
   inactive --> unavailable: lease taken, cannot be placed
   unavailable --> activating: placement fits
   activating --> active: worker attaches
+  activating --> unavailable: the host can't start its worker
+  unavailable --> active: worker attaches
+  active --> unavailable: preempted (idle)
   active --> deactivating: last lease released or expired
   deactivating --> active: a lease taken during the idle grace
   deactivating --> inactive: worker stopped
@@ -133,20 +140,64 @@ stateDiagram-v2
   build that is not active. That create takes the lease for you and answers
   `409 template_not_active` with `Retry-After`: retry the same create after the wait. With
   `activate: false`, the create starts nothing.
-- **The worker starts** at the host agent's next wanted-state run (every 15 s). Readiness then
-  follows the relay's attached record, never the agent's reports.
-- **The worker stops** only when no lease is left and no live sandbox runs on it. On a host with
+- **The worker starts** at the host agent's next wanted-state run (every 15 s). On a deployment
+  with template auto-install, a registered build's worker is installed by the host that built it
+  in that same run, the first time a lease wants it: no operator step, and the build reads
+  `activating` until the worker attaches. `active` then
+  follows the relay's attached record, never the agent's reports. Why a build is `unavailable`
+  may come from its host's last report, as below.
+- **The worker stops** when no lease is left and no live sandbox runs on it, or, for a personal
+  template, when it is idle and a system-wide one needs its room
+  ([When memory is short](#when-memory-is-short)). On a host with
   an idle grace it is kept running that long first, so a use soon after is warm; a release with
   `--stop-now` skips the grace.
-- **Placement never evicts a leased build.** With no room, an activation answers
-  `409 no_active_slot` with `Retry-After` (`reason: memory` when memory, not slots, is short).
+- **Placement never evicts a leased build that is in use.** With no room, an activation of a
+  personal template answers `409 no_active_slot` with `Retry-After` (`reason: memory` when memory,
+  not slots, is short). A system-wide template is kept waiting instead, while idle personal
+  workers make room for it ([When memory is short](#when-memory-is-short)).
 - **No host can serve it.** An activation answers `409 template_unavailable`
   (`readiness: unavailable`) when the reference names no registered build, when no host holds the
   build's snapshot, or when every host holding it reports a memory file of the wrong size
   (`reason: memfile_mismatch`). No wait clears that last one; a rebuild does. Every activation
   refusal is listed in the [Template API](../reference/templates-api.md#error-codes).
+- **Its host can't start it.** A build placed on a host reads `unavailable` when that host's last
+  report says its worker won't start without someone acting: `not_installed` (the worker is not
+  installed on the host, on a deployment where an operator installs each build's worker),
+  `start_failed` (its start failed; an operator must look at the host) or `install_failed` (the
+  host's install of it failed; the host tries again every 5 minutes). A token mint or a create on such a build is refused at once
+  (`409 template_unavailable`) rather than waited for, and takes no lease. Once the worker starts
+  and attaches, the build is `active`.
   How hosts are sized, paced and filled is in
   [the runbook](../../operate/sandbox-service/runbook.md#the-template-host-agent).
+
+## When memory is short
+
+Hosts have a fixed amount of memory and a limit on how many workers run at once. When either is
+short, system-wide templates come first, and idle personal templates give way to them.
+
+- **System-wide first.** Builds are placed in two classes: [system-wide](#system-wide-templates)
+  and built-in templates first, then personal ones, each in the order their leases were taken. A
+  personal build that is placed but has not started yet can lose its place to a system-wide build
+  activated later. A personal activation never pushes anything else off a host.
+- **A system-wide build waits for room.** When one fits no host that holds it, but would fit once
+  some idle personal workers there stop, its activation is kept. It reads `activating` with
+  `queued: true`, and the host is asked to stop the fewest personal workers that make room, the
+  most recently started first. When it cannot fit even then, the activation answers
+  `409 no_active_slot` as a personal one does.
+- **Only idle workers give way.** The host agent asks each chosen worker to stop only if it is
+  idle. A worker that runs a command, or holds a lease-mode VM, says it is busy and keeps running.
+  A worker that answered busy is not asked again for a minute. A worker stopped this way that has
+  started again is not asked again for 10 minutes. A worker that a pinned Moca Pi session used
+  recently is never chosen.
+- **Your workspace is kept.** A sandbox whose worker was stopped keeps its workspace. Its build
+  reads `unavailable` with `readinessReason: preempted`, and it keeps its leases (and its charge
+  to its owner). Your next command waits while the worker starts again: the token mint answers
+  `409 template_not_active` with `Retry-After`, and `mocactl` waits for it, saying why. The
+  command then runs and sees the workspace as you left it. The worker is placed again, after the
+  system-wide builds, as soon as a host has room.
+
+Templates many people use are best promoted to system-wide, so they keep their place when memory
+is short ([ask an admin](../how-to/templates.md#ask-an-admin-to-make-your-template-system-wide)).
 
 ## How a sandbox picks its build
 
@@ -173,3 +224,68 @@ mocactl sbx create --template my-python@sha256:<64 hex>
   to a live build first.
 - A Moca Pi session names its template the same way
   ([Pin a session to a build](../how-to/templates.md#pin-a-session-to-a-build)).
+
+## Your memory allowance
+
+An admin enables you to make templates by giving you a **memory allowance** (`memoryMib` in your
+quota). It bounds the memory that the active builds of the templates you own may hold at once.
+
+- **What is charged.** Each of your templates' builds is charged at its guest RAM plus 128 MiB
+  while it is in use: while anyone holds an activation lease on it, or while its worker runs on a
+  host (kept in its idle grace, or still draining a live sandbox or a pinned session, included).
+  A retired build whose worker still runs counts until it stops.
+- **It is charged to you, whoever uses it.** A build of your template that another user activates
+  is charged to your allowance, not theirs. An activation that would take you over it is refused
+  (`429 quota_exceeded`, `quota: memory`) and names the builds that hold it; to the other user it
+  says the owner's allowance is full. A build already charged is never refused another lease. To
+  free your allowance, release everyone's leases on one of your templates
+  (`mocactl sbx templates deactivate ID --all`).
+- **Built-in templates cost nothing.** Templates with no owner (declared, or the deployment's own)
+  are charged to nobody, and their activation checks no quota; the templates imported from
+  `SH_SANDBOX_TEMPLATES` take no activation at all. An admin can make a template
+  [system-wide](#system-wide-templates), which then costs nobody's allowance either.
+- **0 means creation is off.** With an allowance of 0, a template create, or a new build of one you
+  own, is refused `403 templates_not_enabled`. Everything else stays open: you can still use the
+  templates you can see.
+- **One rule per lease.** While a template's owner has an allowance, that allowance bounds its
+  leases, and your `active` quota does not count them. With template auto-install on, an unset
+  allowance reads as 0, so it still bounds your leases: a new activation is refused unless its
+  build is already charged. With auto-install off and no allowance set, `active` bounds your leases
+  as before.
+
+`mocactl sbx quota` shows your allowance, its use and the builds it is charged with
+([Make your own templates](../how-to/templates.md#your-memory-allowance)). The quota fields are in
+the [Template API](../reference/templates-api.md#quotas).
+
+## System-wide templates
+
+An admin can **promote** a template to system-wide, to offer it to everyone without charging
+anyone's allowance for it. Every template has one of three kinds, shown in the `KIND` column of
+`mocactl sbx templates ls` and as `kind` in the API:
+
+| Kind       | What it is                                                                                    | Charged to            |
+| ---------- | --------------------------------------------------------------------------------------------- | --------------------- |
+| `built-in` | a template with no owner: one the deployment declares, or imports from `SH_SANDBOX_TEMPLATES` | nobody                |
+| `system`   | a template someone owns that an admin promoted to system-wide                                 | nobody                |
+| `personal` | any other template someone owns                                                               | its owner's allowance |
+
+- **Only an admin promotes, and only a shareable template.** A template must already be
+  deployment-visible, and no build of it may be self-attested (an admin trusts its gate record
+  first). Otherwise the promotion is refused `409 not_shareable`. A built-in template is already
+  for everyone, so it cannot be promoted.
+- **It costs nobody's allowance.** A promotion covers every build of the template, later ones too.
+  Its builds leave the owner's allowance at once, a build in use included, and an activation of one
+  checks no quota. A new build of it is never refused `403 templates_not_enabled`, even for an
+  owner with an allowance of 0.
+- **It still starts on demand.** A system-wide template's builds are activated by lease, start
+  when someone needs them and stop when no one holds a lease, as any store template's do.
+  Personal and system-wide templates run on the same hosts.
+- **The owner stays the owner.** They keep every owner action: tags, edits, new builds, retires.
+  The one exception is visibility: while it is system-wide, making it `private` is refused
+  `409 system_wide` ("demote it first").
+- **An admin can demote it again.** It is then a personal template, charged to its owner from then
+  on. A demotion is never refused, even when it puts the owner over their allowance: running
+  leases stay, and the owner's next activation over the allowance is refused.
+
+Each promotion and demotion is a `promote` provenance record naming the admin. To ask for one, see
+[Make your own templates](../how-to/templates.md#ask-an-admin-to-make-your-template-system-wide).

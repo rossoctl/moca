@@ -1,3 +1,4 @@
+import type { Ask, PreemptInputs } from './preemption.js';
 import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 
 /**
@@ -47,6 +48,29 @@ export interface HostMemory {
   memfileMismatch?: string[];
 }
 
+/**
+ * The machine-readable codes a host agent's `refused` report may carry (self-serve templates
+ * §4.3). A report with no code (an older agent), or with one not listed here, carries none.
+ */
+export const REPORT_CODES = [
+  'not_installed',
+  'no_record',
+  'memfile_mismatch',
+  'start_failed',
+  'install_failed',
+  'worker_tokens_off',
+  'not_agent_installable',
+  'busy',
+] as const;
+export type ReportCode = (typeof REPORT_CODES)[number];
+
+/** A host's last refusal for a build it is asked to run: why, its code, when (epoch s). */
+export interface HostRefusal {
+  reason: string;
+  code?: ReportCode;
+  at: number;
+}
+
 export interface HostView {
   id: string;
   /** manifest hash -> template id */
@@ -70,6 +94,19 @@ export interface HostView {
    * (off, and from an older agent): stopped as soon as it is not wanted.
    */
   idleGraceSeconds?: number;
+  /** buildId -> the host's last refusal for it (self-serve templates §4.3); absent: none. */
+  refused?: Record<string, HostRefusal>;
+  /**
+   * Whether the host installs a missing worker itself: its agent reports agentInstall and the
+   * control plane issues worker tokens (self-serve templates §8.1). Absent: off.
+   */
+  autoInstall?: boolean;
+  /**
+   * Whether the host's agent handles the wanted answer's `preempt` list (its inventory's
+   * `limits.preempt: true`; self-serve templates §7.3, §8.2). Absent or false: an older agent,
+   * whose workers are never asked to make room.
+   */
+  preempt?: boolean;
 }
 
 /** What a host's agent reports of its starts (§6.5). */
@@ -83,9 +120,65 @@ export interface HostStart {
 /**
  * Why a wanted build is not placed: no host holds it (not_held), every holder is at its
  * activeLimit (no_slot), a holder under its limit has no memory for it (memory), or every holder
- * reports its memory file wrong (memfile_mismatch).
+ * reports its memory file wrong (memfile_mismatch). An `unavailable` build may also be placed,
+ * with a worker its host can't start (WorkerFailureReason, Placement.failed).
  */
 export type Unplaced = 'not_held' | 'no_slot' | 'memory' | 'memfile_mismatch';
+
+/**
+ * Why a placed build's worker won't start without someone acting, from its host's last refusal
+ * (self-serve templates §4.3): not installed (and no install coming), its start failed, its
+ * install failed (the agent tries again), or its memory file is wrong.
+ */
+export type WorkerFailureReason =
+  'not_installed' | 'start_failed' | 'install_failed' | 'memfile_mismatch';
+
+/** A placed build's failure: why, on which host, the host's own reason text, and when (epoch s). */
+export interface WorkerFailure {
+  reason: WorkerFailureReason;
+  host: string;
+  detail: string;
+  at: number;
+}
+
+/**
+ * Why an `unavailable` build is: placement's reason, its placing host's failure, or `preempted`: a
+ * personal build whose worker preemption stopped to make room for a system-wide one, wanted still
+ * and waiting for room (self-serve templates §7.3).
+ */
+export type ReadinessReason =
+  Unplaced | 'not_installed' | 'start_failed' | 'install_failed' | 'preempted';
+
+/** The agent retries a failed install no sooner than this (§4.1). */
+export const INSTALL_RETRY_S = 300;
+
+/**
+ * A host refusal's readiness reason (self-serve templates §4.3): `not_installed` unless the host
+ * installs a missing worker itself (then a first install is expected: no reason);
+ * `worker_tokens_off` and `not_agent_installable` (the control plane refused the host a worker token
+ * for it `403 forbidden`: its agent cannot install it, whatever it says) are `not_installed`;
+ * `start_failed` and `no_record` are `start_failed`;
+ * `install_failed` and `memfile_mismatch` are themselves. Null: no reason (a first install
+ * expected, `busy`, or no code, as from an older agent).
+ */
+export function failureOfRefusal(r: HostRefusal, autoInstall: boolean): WorkerFailureReason | null {
+  switch (r.code) {
+    case 'not_installed':
+      return autoInstall ? null : 'not_installed';
+    case 'worker_tokens_off':
+    case 'not_agent_installable':
+      return 'not_installed';
+    case 'start_failed':
+    case 'no_record':
+      return 'start_failed';
+    case 'install_failed':
+      return 'install_failed';
+    case 'memfile_mismatch':
+      return 'memfile_mismatch';
+    default:
+      return null;
+  }
+}
 
 /** A memory-reporting host's figures after placement (the hosts block shows them). */
 export interface HostMemoryUse {
@@ -124,6 +217,23 @@ export interface Placement {
    * needed the slot or the memory, or the host is over its memory with them. Stopped.
    */
   displaced: Map<string, string>;
+  /**
+   * Placed builds whose host's last refusal says its worker won't start without someone acting
+   * (failureOfRefusal). They keep their place, so they stay in the host's `run` and its agent
+   * keeps trying; their readiness is `unavailable` until their worker attaches.
+   */
+  failed: Map<string, WorkerFailure>;
+  /**
+   * System-wide builds unplaced for memory or a slot that preemption can fit (self-serve templates
+   * §7.1-§7.2): their lease is kept, read `activating` and queued. Empty from place(); filled by
+   * planPreemption (preemption.ts).
+   */
+  waiting: Set<string>;
+  /**
+   * host id -> the idle personal workers to ask to give way (`drain-if-idle`), each with the
+   * system-wide build it makes room for (§7.2). Empty from place(); filled by planPreemption.
+   */
+  preempt: Map<string, Ask[]>;
 }
 
 /** A build kept in its host's idle grace. */
@@ -211,7 +321,12 @@ export const rejectedByAdmin = (b: TemplateBuild): boolean =>
 export const endedWithWorker = (b: TemplateBuild): boolean =>
   (b.status === 'retired' || rejectedByAdmin(b)) && b.worker !== '';
 
-/** The wanted builds, their leases' earliest start breaking ties: first leased, first placed. */
+/**
+ * The wanted builds in placement order (self-serve templates §7.1): two classes, system-wide
+ * builds before personal ones (isPersonal), and within a class their leases' earliest start, then
+ * the build id: first leased, first placed, within a class. A declared or imported build is never
+ * wanted (hostManaged).
+ */
 export function wantedBuilds(
   docs: TemplateDoc[],
   nowS: number,
@@ -225,14 +340,64 @@ export function wantedBuilds(
       out.push({ doc, build, since: Math.min(...live.map((l) => l.since ?? l.until)) });
     }
   }
-  return out.sort((a, b) => a.since - b.since || (a.build.buildId < b.build.buildId ? -1 : 1));
+  const cls = (d: TemplateDoc) => (isPersonal(d) ? 1 : 0);
+  return out.sort(
+    (a, b) =>
+      cls(a.doc) - cls(b.doc) || a.since - b.since || (a.build.buildId < b.build.buildId ? -1 : 1),
+  );
+}
+
+/** What each host runs, as place() reads it (runningOnHosts). */
+export interface RunningOnHosts {
+  /** buildId -> its worker, of the registered builds and the ended ones whose worker may run. */
+  workerOf: Map<string, string>;
+  /** worker -> its build: a registered build's, else an ended one's own. */
+  buildOfWorker: Map<string, string>;
+  /** host id -> the builds it runs. */
+  runningBuilds: Map<string, Set<string>>;
+  /** host id -> the workers it runs. */
+  runningWorkers: Map<string, Set<string>>;
+}
+
+/**
+ * What each host runs, by build and by worker: its held builds marked running, and its memory's
+ * runningWorkers, the union of both (one may be newer than the other between inventories).
+ */
+export function runningOnHosts(docs: TemplateDoc[], hosts: HostView[]): RunningOnHosts {
+  const workerOf = new Map<string, string>();
+  // A retired build's worker still draining a live sandbox keeps running too (§5.1), and so does
+  // one an admin rejected after the fact (§5.2), so it counts.
+  const buildOfWorker = new Map<string, string>();
+  for (const d of docs)
+    for (const b of d.builds)
+      if (b.status === 'registered' || endedWithWorker(b)) {
+        // A superseded build keeps its id, retired, beside the registered one that took it over
+        // (template-catalog.ts buildById): the registered one's worker is the id's.
+        if (b.status === 'registered' || !workerOf.has(b.buildId))
+          workerOf.set(b.buildId, b.worker);
+        // A worker a registered build shares is that build's; an ended one's own is its own.
+        if (b.worker && (b.status === 'registered' || !buildOfWorker.has(b.worker)))
+          buildOfWorker.set(b.worker, b.buildId);
+      }
+  const runningBuilds = new Map<string, Set<string>>();
+  const runningWorkers = new Map<string, Set<string>>();
+  for (const h of hosts) {
+    const rb = new Set(h.running ?? []);
+    const rw = new Set(h.memory?.running ?? []);
+    for (const w of rw) if (buildOfWorker.has(w)) rb.add(buildOfWorker.get(w)!);
+    for (const id of rb) if (workerOf.get(id)) rw.add(workerOf.get(id)!);
+    runningBuilds.set(h.id, rb);
+    runningWorkers.set(h.id, rw);
+  }
+  return { workerOf, buildOfWorker, runningBuilds, runningWorkers };
 }
 
 /**
  * Placement (§6.2, with its memory rule). Each host's count starts at the workers that stay
  * running on it whatever this pass decides: the wanted builds it runs, and the unleased ones it
  * runs whose worker has a live sandbox (`busy`: they drain, and are never stopped under one),
- * retired builds included. Then, in the wanted order (first leased, first placed), a build already
+ * retired builds included. Then, in the wanted order (wantedBuilds: system-wide builds before
+ * personal ones, and first leased, first placed within a class, §7.1), a build already
  * running on a holder stays there (the first by id, when more than one runs it), counted already
  * and paid for: no start at all (§6.5), and no displacement for it; any other goes to a holder
  * under its activeLimit, the one that fits without displacing a graced build first, then the
@@ -279,38 +444,12 @@ export function place(
   const unplaced = new Map<string, Unplaced>();
   const wanted = wantedBuilds(docs, nowS);
   const wantedIds = new Set(wanted.map((w) => w.build.buildId));
-  const workerOf = new Map<string, string>();
-  // A retired build's worker still draining a live sandbox keeps running too (§5.1), and so does
-  // one an admin rejected after the fact (§5.2), so it counts.
-  const buildOfWorker = new Map<string, string>();
-  for (const d of docs)
-    for (const b of d.builds)
-      if (b.status === 'registered' || endedWithWorker(b)) {
-        // A superseded build keeps its id, retired, beside the registered one that took it over
-        // (template-catalog.ts buildById): the registered one's worker is the id's.
-        if (b.status === 'registered' || !workerOf.has(b.buildId))
-          workerOf.set(b.buildId, b.worker);
-        // A worker a registered build shares is that build's; an ended one's own is its own.
-        if (b.worker && (b.status === 'registered' || !buildOfWorker.has(b.worker)))
-          buildOfWorker.set(b.worker, b.buildId);
-      }
+  const { workerOf, runningBuilds, runningWorkers } = runningOnHosts(docs, hosts);
   // Every build's cost by its worker, whatever its status: a draining or retired build's worker
   // that still runs holds its memfile as much as a wanted one's.
   const costByWorker = new Map<string, number>();
   for (const d of docs)
     for (const b of d.builds) if (b.worker) costByWorker.set(b.worker, costMib(b));
-  // What each host runs, by build and by worker: its held builds marked running, and its memory's
-  // runningWorkers, the union of both (one may be newer than the other between inventories).
-  const runningBuilds = new Map<string, Set<string>>();
-  const runningWorkers = new Map<string, Set<string>>();
-  for (const h of hosts) {
-    const rb = new Set(h.running ?? []);
-    const rw = new Set(h.memory?.running ?? []);
-    for (const w of rw) if (buildOfWorker.has(w)) rb.add(buildOfWorker.get(w)!);
-    for (const id of rb) if (workerOf.get(id)) rw.add(workerOf.get(id)!);
-    runningBuilds.set(h.id, rb);
-    runningWorkers.set(h.id, rw);
-  }
   const stays = (id: string) =>
     workerOf.has(id) && (wantedIds.has(id) || busy.has(workerOf.get(id)!));
   const used = new Map(
@@ -468,13 +607,146 @@ export function place(
     // A braked host has none for a new start, whatever the figures (the brake says why).
     if (u) u.headroomMib = u.brake === null ? Math.max(0, headroom(h)) : 0;
   }
-  return { placed, unplaced, used, memory: memUse, graced, displaced };
+  // A placed build whose host last refused it for a reason that needs someone to act: placement
+  // is unchanged (it keeps its place); only its readiness says so. Only the placing host counts.
+  const failed = new Map<string, WorkerFailure>();
+  const byId = new Map(hosts.map((h) => [h.id, h]));
+  for (const [buildId, hostId] of placed) {
+    const view = byId.get(hostId);
+    const r = view?.refused?.[buildId];
+    if (!r) continue;
+    const reason = failureOfRefusal(r, view!.autoInstall === true);
+    if (reason) failed.set(buildId, { reason, host: hostId, detail: r.reason, at: r.at });
+  }
+  return {
+    placed,
+    unplaced,
+    used,
+    memory: memUse,
+    graced,
+    displaced,
+    failed,
+    waiting: new Set(),
+    preempt: new Map(),
+  };
+}
+
+/**
+ * A store template charged to its owner (self-serve templates §5.2): one with an owner, not
+ * promoted to system-wide (§6.2). A declared or imported template (owner null), and a system-wide
+ * one, is charged to nobody and checked against no quota.
+ */
+export function isPersonal(d: TemplateDoc): boolean {
+  return d.owner !== null && d.systemWide !== true;
+}
+
+/**
+ * Whether a build holds memory the control plane counts against an allowance (self-serve
+ * templates §5.2): it has a live lease (anyone's); its worker runs on a fresh host (`hosts` are
+ * hostViewsOf's, so only fresh ones: the host's held builds marked running, or its memory's
+ * running workers, as placement reads them), a graced worker included; or its worker is busy (a
+ * live sandbox, or a pinned session's hold: busyWorkers). A retired build whose worker still runs
+ * counts too.
+ */
+export function chargeable(
+  b: TemplateBuild,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): boolean {
+  if (liveLeases(b, nowS).length > 0) return true;
+  if (b.worker !== '' && busy.has(b.worker)) return true;
+  return hosts.some(
+    (h) =>
+      (h.running ?? []).includes(b.buildId) ||
+      (b.worker !== '' && (h.memory?.running ?? []).includes(b.worker)),
+  );
+}
+
+/** One build charged to an owner's memory allowance, at its costMib. */
+export interface Charge {
+  template: string;
+  buildId: string;
+  costMib: number;
+}
+
+/**
+ * The personal, host-managed builds of `owner`'s templates that are chargeable, each at its
+ * costMib (self-serve templates §5.2). One worker is charged once, as placement costs it
+ * (costByWorker): two builds of a template from one image share a worker, and the charge is at
+ * the one with a live lease, else the first. A build id is charged once per template too: a
+ * superseded twin that keeps the id (template-catalog.ts buildById) is the same worker.
+ */
+export function chargedTo(
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): Charge[] {
+  return charges(docs, owner, nowS, hosts, busy).map((x) => x.charge);
+}
+
+/**
+ * Whether a lease on `b` (one of `owner`'s builds) adds nothing to `owner`'s charge: `b` is
+ * chargeable itself, or its worker is already charged through another build (chargedTo).
+ */
+export function alreadyCharged(
+  b: TemplateBuild,
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): boolean {
+  if (chargeable(b, nowS, hosts, busy)) return true;
+  return (
+    b.worker !== '' && charges(docs, owner, nowS, hosts, busy).some((x) => x.worker === b.worker)
+  );
+}
+
+function charges(
+  docs: TemplateDoc[],
+  owner: string,
+  nowS: number,
+  hosts: HostView[],
+  busy: ReadonlySet<string>,
+): { charge: Charge; worker: string; leased: boolean }[] {
+  const out: { charge: Charge; worker: string; leased: boolean }[] = [];
+  const byWorker = new Map<string, number>();
+  for (const d of docs) {
+    if (!isPersonal(d) || d.owner !== owner) continue;
+    const seen = new Set<string>();
+    for (const b of d.builds) {
+      if (!hostManaged(b) || seen.has(b.buildId) || !chargeable(b, nowS, hosts, busy)) continue;
+      seen.add(b.buildId);
+      const leased = liveLeases(b, nowS).length > 0;
+      const entry = {
+        charge: { template: d.id, buildId: b.buildId, costMib: costMib(b) },
+        worker: b.worker,
+        leased,
+      };
+      if (b.worker === '') {
+        out.push(entry);
+        continue;
+      }
+      const i = byWorker.get(b.worker);
+      if (i === undefined) {
+        byWorker.set(b.worker, out.length);
+        out.push(entry);
+      } else if (leased && !out[i]!.leased) out[i] = entry;
+    }
+  }
+  return out;
 }
 
 /**
  * Readiness of a registered build (§3.3), from what is wanted, placed and attached. `p` is null on
  * a deployment where no host agent has reported: readiness is then the worker's presence alone, as
- * it always is for a build no host can hold (hostManaged).
+ * it always is for a build no host can hold (hostManaged). A wanted build is `unavailable` when it
+ * is not placed, or when it is placed with a worker its host can't start (Placement.failed); an
+ * attached worker is `active` whatever its host said. A system-wide build unplaced but in
+ * `p.waiting` (preemption is making room for it, self-serve templates §7.1) is `activating`.
  */
 export function readinessOf(
   build: TemplateBuild,
@@ -487,19 +759,34 @@ export function readinessOf(
   const wanted = liveLeases(build, nowS).length > 0;
   if (!p || !hostManaged(build)) return isAttached ? 'active' : 'inactive';
   if (wanted) {
+    if (p.waiting.has(build.buildId)) return isAttached ? 'active' : 'activating';
     if (p.unplaced.has(build.buildId)) return isAttached ? 'active' : 'unavailable';
+    if (!isAttached && p.failed.has(build.buildId)) return 'unavailable';
     return isAttached ? 'active' : 'activating';
   }
   return isAttached ? 'deactivating' : 'inactive';
 }
 
-/** Why an `unavailable` build is (placement's reason); null for any other readiness. */
+/**
+ * Why an `unavailable` build is: placement's reason, else its placing host's failure; null for
+ * any other readiness. With the host registry's preemption marks (`inp`), a build unplaced for
+ * memory or a slot whose worker preemption stopped, and that has not attached since, is
+ * `preempted` (self-serve templates §7.3): only a personal worker is ever preempted.
+ */
 export function readinessReasonOf(
   build: TemplateBuild,
   readiness: string | null,
   p: Placement | null,
-): Unplaced | null {
-  return readiness === 'unavailable' ? (p?.unplaced.get(build.buildId) ?? null) : null;
+  inp?: PreemptInputs,
+): ReadinessReason | null {
+  if (readiness !== 'unavailable' || !p) return null;
+  const why = p.unplaced.get(build.buildId);
+  if ((why === 'memory' || why === 'no_slot') && inp && build.worker !== '') {
+    const stopped = inp.preemptedAt.get(build.worker);
+    if (stopped !== undefined && (inp.startedAt.get(build.worker) ?? -Infinity) <= stopped)
+      return 'preempted';
+  }
+  return why ?? p.failed.get(build.buildId)?.reason ?? null;
 }
 
 /** A build's place in its host's start line. */
@@ -519,9 +806,9 @@ export interface StartQueue {
 }
 
 /**
- * The builds placed and wanted whose worker is not attached to the relay, in the
- * wanted order (first leased first, the order the agent starts them in), with their host. This is
- * the wanted answer's `starting`: the agent counts those whose unit it runs as starting. Attachment
+ * The builds placed and wanted whose worker is not attached to the relay, in the wanted order
+ * (system-wide first, then first leased first: the order the agent starts them in), with their
+ * host. This is the wanted answer's `starting`: the agent counts those whose unit it runs as starting. Attachment
  * is the relay's presence, as readiness reads it.
  */
 export function unattachedPlaced(
@@ -542,7 +829,8 @@ export function unattachedPlaced(
 
 /**
  * Each host's start line (§6.5): of its placed, wanted builds not
- * attached, in the wanted order, the first startConcurrency are starting and the rest queued. Only
+ * attached and not failed (a worker its host can't start, Placement.failed, waits for no slot), in
+ * the wanted order, the first startConcurrency are starting and the rest queued. Only
  * for hosts whose agent reports its startConcurrency (an older agent's builds have no line). The
  * agent applies the limit; this is the control plane's view of it, for readiness and Retry-After.
  */
@@ -559,6 +847,9 @@ export function startQueue(
   const byHost = new Map<string, { starting: number; queued: number }>();
   for (const h of limit.keys()) byHost.set(h, { starting: 0, queued: 0 });
   for (const { buildId, host } of unattachedPlaced(docs, p, attached, nowS)) {
+    // A worker its host can't start (Placement.failed) is not starting: it holds no place, so the
+    // builds after it don't queue behind it.
+    if (p.failed.has(buildId)) continue;
     const n = limit.get(host);
     if (n === undefined) continue;
     const c = byHost.get(host)!;

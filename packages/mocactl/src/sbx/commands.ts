@@ -18,8 +18,9 @@ import type {
   SbxSandboxCreate,
   SbxSubject,
   SbxTemplate,
+  SbxTemplateOwner,
 } from './api.js';
-import { openExec, sandboxFailureText, type ExecFactory } from './exec.js';
+import { mintWaitOf, openExec, sandboxFailureText, type ExecFactory } from './exec.js';
 import {
   modeRank,
   pendingText,
@@ -32,6 +33,7 @@ import { afterText, lifetimeNotTakenText, relativeText } from './lifetime.js';
 import { forgetNotices } from './notices.js';
 import { SANDBOX_ID_RE } from './state.js';
 import { seedSandbox, type SeedResult } from './templates.js';
+import { whyUnavailable } from './unavailable.js';
 
 /**
  * `mocactl sbx`'s exit codes (SBX0 §6.1), as `mocactl auth token`'s beyond 0 and 2; 5 when a wait
@@ -177,6 +179,15 @@ function fail(
 export function refusalText(err: ApiError): string {
   const text = describeError(err);
   if (err.rule !== undefined) return `refused by policy rule ${sanitizeRemote(err.rule)}: ${text}`;
+  // A memory refusal's text says whose allowance it is (the caller's, or the owner's when an admin
+  // acts for them), so it takes no "over your" prefix; it names what holds the allowance
+  // (self-serve templates §1.2 item 3).
+  if (err.quota === 'memory') {
+    const held = err.heldBy?.length
+      ? ` (${err.heldBy.map((h) => `${sanitizeRemote(h.template)} ${h.costMib} MiB`).join(', ')})`
+      : '';
+    return `${text}${held}`;
+  }
   if (err.quota !== undefined) return `over your ${sanitizeRemote(err.quota)} quota: ${text}`;
   return text;
 }
@@ -436,6 +447,10 @@ function endedHint(t: SbxTemplate): string | undefined {
   return `${id}: build ${t.onboarding}${where} ${show}`;
 }
 
+/** A template's kind: the control plane's, else (an older one) built-in for owner null, or personal. */
+const templateKind = (t: SbxTemplate): string =>
+  t.kind ?? (t.owner === null || t.owner === undefined ? 'built-in' : 'personal');
+
 export async function cmdTemplates(c: SbxCtx): Promise<number> {
   try {
     const ts = await c.api.listTemplates();
@@ -451,11 +466,16 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
     // registered, and onboarding is what says a build is queued, building or failed. A column is
     // kept while the field is sent, even null in every row: a list of failed templates still
     // shows READINESS `-`, not a table that lost the column.
+    // KIND (self-serve spec §6.1) after the id: the control plane's, or, from one that sends no
+    // kind, built-in for owner null and personal for an owned one. Left out when no row says
+    // either (a control plane older than owners).
+    const withKind = ts.some((t) => t.kind !== undefined || t.owner !== undefined);
     const withOnboarding = ts.some((t) => t.onboarding !== undefined);
     const withReadiness = ts.some((t) => t.readiness !== undefined);
     const withTags = ts.some((t) => t.tags !== undefined);
     const header = [
       'ID',
+      ...(withKind ? ['KIND'] : []),
       ...(withOnboarding ? ['ONBOARDING'] : []),
       ...(withReadiness ? ['READINESS'] : []),
       ...(withTags ? ['TAGS'] : []),
@@ -464,6 +484,7 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
     const rows = ts.map((t) =>
       [
         t.id,
+        ...(withKind ? [templateKind(t)] : []),
         ...(withOnboarding ? [typeof t.onboarding === 'string' ? t.onboarding : '-'] : []),
         ...(withReadiness ? [typeof t.readiness === 'string' ? t.readiness : '-'] : []),
         ...(withTags
@@ -603,12 +624,22 @@ export async function createWaitingForActivation(
         body = named();
         continue;
       }
-      if (!(err instanceof ApiError && err.status === 409 && err.code === 'template_not_active'))
+      // Both 409s are waits (self-serve templates §7.4): an activation started, or a first-use
+      // lease waiting for room or for its host to list a new build (no_active_slot).
+      if (!(
+        err instanceof ApiError &&
+        err.status === 409 &&
+        (err.code === 'template_not_active' || err.code === 'no_active_slot')
+      ))
         throw err;
       const left = ACTIVATION_WAIT_MS - (c.rt.now() - start);
       if (left <= 0) throw err;
       const waitMs = Math.min(Math.max(1, err.retryAfterS ?? 30) * 1000, left);
-      c.io.err(`sbx: ${sanitizeRemote(err.message)}; retrying in ${Math.ceil(waitMs / 1000)} s`);
+      // no_active_slot's message says why; template_not_active's says only the readiness.
+      const why = err.code === 'template_not_active' ? whyUnavailable(err.reason) : '';
+      c.io.err(
+        `sbx: ${sanitizeRemote(err.message)}${why ? ` (${why})` : ''}; retrying in ${Math.ceil(waitMs / 1000)} s`,
+      );
       await c.rt.sleep(waitMs, c.signal);
       if (c.signal?.aborted) throw err;
     }
@@ -713,7 +744,7 @@ async function sendCreatedMode(
   id: string,
   factory: ExecFactory | undefined,
 ): Promise<SetModeOutcome> {
-  const x = await openExec(c, id, factory);
+  const x = await openExec(c, id, factory, mintWaitOf(c));
   try {
     const { setModeToken } = await c.api.mintSandboxModeToken(id);
     return await sendSetMode(x, c.api, id, setModeToken, c.signal);
@@ -1001,7 +1032,7 @@ async function endOnWorker(
   try {
     const leased = modeRank((await c.api.getSandbox(id, { signal })).mode) > 0;
     // Deleting is not use: the mint does not move the idle deadline.
-    const x = await openExec(c, id, factory, { signal, activity: false });
+    const x = await openExec(c, id, factory, { ...mintWaitOf(c), signal, activity: false });
     try {
       if (leased) {
         try {
@@ -1220,8 +1251,15 @@ async function loginMismatch(c: SbxCtx): Promise<string | undefined> {
 
 const quotaText = (q: SbxQuota | null | undefined) =>
   q
-    ? `templates ${q.templates}, builds queued ${q.buildsQueued}, active ${q.active}` +
-      (q.owned !== undefined ? `, owned ${q.owned}` : '')
+    ? [
+        q.templates !== undefined ? `templates ${q.templates}` : '',
+        q.buildsQueued !== undefined ? `builds queued ${q.buildsQueued}` : '',
+        q.active !== undefined ? `active ${q.active}` : '',
+        q.owned !== undefined ? `owned ${q.owned}` : '',
+        q.memoryMib !== undefined ? `memoryMib ${q.memoryMib}` : '',
+      ]
+        .filter((p) => p !== '')
+        .join(', ')
     : 'the default';
 
 /**
@@ -1235,16 +1273,17 @@ const quotaCounters = (q: SbxQuota | null): SbxQuota | null =>
     buildsQueued: q.buildsQueued,
     active: q.active,
     ...(q.owned !== undefined ? { owned: q.owned } : {}),
+    ...(q.memoryMib !== undefined ? { memoryMib: q.memoryMib } : {}),
   };
 
 /**
- * `sbx templates quota TARGET (--templates N --builds-queued N --active N [--owned N] | --clear)` (template
+ * `sbx templates quota TARGET ([--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] | --clear)` (template
  * lifecycle spec §5.2; admins). Names the control plane it writes to and refuses a login issued for
  * another deployment; reads the current value first (`GET /v1/policy`), then writes it as a
  * compare-and-set (`?expect=`, the counters read as percent-encoded JSON, `null` for no override):
  * if another admin changed the quota in between, the control plane writes nothing (`409 quota_changed`), and this reports the value now (exit 1).
- * Prints old -> new (new as the control plane stored it: without --owned, the target keeps its
- * owned) and the new policy's digest and record.
+ * Prints old -> new (new as the control plane stored it: a counter left out keeps the target's)
+ * and the new policy's digest and record.
  */
 export async function cmdSetQuota(
   c: SbxCtx,
@@ -1281,6 +1320,107 @@ export async function cmdSetQuota(
           ` (policy ${sanitizeRemote(r.policy)}, record ${sanitizeRemote(r.record)})\n`,
       );
     return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}
+
+/** One owner, for a person: `github:9  needs 4224 MiB  allowance 0 (unset)  t1:personal:4224`. */
+function ownerLine(o: SbxTemplateOwner): string {
+  const allowance = o.allowance
+    ? `allowance ${o.allowance.limitMib} (${sanitizeRemote(o.allowance.source)})`
+    : 'allowance none';
+  const ts = o.templates
+    .map((t) => `${sanitizeRemote(t.id)}:${sanitizeRemote(t.kind)}:${t.costMib}`)
+    .join(' ');
+  return [sanitizeRemote(o.owner), `needs ${o.neededMib} MiB`, allowance, ...(ts ? [ts] : [])].join(
+    '  ',
+  );
+}
+
+/** What `templates owners --enable` did for one owner (its `--json` `enable` entries). */
+type OwnerEnable =
+  | { owner: string; result: 'nothing_to_enable' | 'has_override' | 'covered' | 'quota_changed' }
+  | { owner: string; result: 'failed'; error: string }
+  | ({ owner: string; result: 'written' } & Awaited<ReturnType<SandboxApiClient['putQuota']>>);
+
+/**
+ * `sbx templates owners [--enable]` (self-serve spec §8.2 step 3; admins): one line per owner, its
+ * templates with a registered default build and the allowance that activates its personal ones.
+ * `--enable`, as `templates quota` does, names the control plane and refuses another deployment's
+ * login, then reads the policy (who has an override) and the owners, and, for each owner needing
+ * memory with no override and no allowance covering it (an allowance at or above `neededMib` is left
+ * alone, so a larger default is never lowered), writes one at `neededMib` (step 5's partial write:
+ * the default's other counters are copied) as a compare-and-set on "no override" (`?expect=null`). An override another
+ * admin wrote meanwhile is never overwritten (`409 quota_changed`): that owner is reported, the rest
+ * go on, and the command exits 1. Any other failed write is reported the same way
+ * (`<owner>: not written (<code>: <message>)`; `result: 'failed'` with its `error` code in `--json`).
+ */
+export async function cmdOwners(c: SbxCtx, enable: boolean): Promise<number> {
+  try {
+    if (!enable) {
+      const owners = await c.api.listTemplateOwners();
+      if (c.json) c.io.out(JSON.stringify({ owners }) + '\n');
+      else for (const o of owners) c.io.out(ownerLine(o) + '\n');
+      return SBX_EXIT.ok;
+    }
+    const mismatch = await loginMismatch(c);
+    if (mismatch) {
+      c.io.err(`sbx: refused: ${mismatch}`);
+      return SBX_EXIT.failed;
+    }
+    c.io.err(`sbx: admin write to ${sanitizeRemote(c.url)}`);
+    const overrides = (await c.api.getPolicy()).policy.quotaBySubject ?? {};
+    const owners = await c.api.listTemplateOwners();
+    if (!c.json) for (const o of owners) c.io.out(ownerLine(o) + '\n');
+    const done: OwnerEnable[] = [];
+    let code: number = SBX_EXIT.ok;
+    for (const o of owners) {
+      const who = sanitizeRemote(o.owner);
+      const say = (line: string) => {
+        if (!c.json) c.io.out(`${who}: ${line}\n`);
+      };
+      if (o.neededMib <= 0) {
+        done.push({ owner: o.owner, result: 'nothing_to_enable' });
+        say('nothing to enable');
+        continue;
+      }
+      if (Object.hasOwn(overrides, o.owner)) {
+        done.push({ owner: o.owner, result: 'has_override' });
+        say('has an override; not changed');
+        continue;
+      }
+      if (o.allowance && o.allowance.limitMib >= o.neededMib) {
+        // The default (or an allowance already in place) covers it: never lower it.
+        done.push({ owner: o.owner, result: 'covered' });
+        say(
+          `allowance ${o.allowance.limitMib} MiB (${sanitizeRemote(o.allowance.source)}) covers it; not changed`,
+        );
+        continue;
+      }
+      try {
+        const r = await c.api.putQuota(o.owner, { memoryMib: o.neededMib }, null);
+        done.push({ owner: o.owner, result: 'written', ...r });
+        say(
+          `the default -> ${r.quota ? quotaText(r.quota) : `memoryMib ${o.neededMib}`} (policy ${sanitizeRemote(r.policy)}, record ${sanitizeRemote(r.record)})`,
+        );
+      } catch (err) {
+        code = SBX_EXIT.failed;
+        if (err instanceof ApiError && err.code === 'quota_changed') {
+          done.push({ owner: o.owner, result: 'quota_changed' });
+          say('changed by someone else since the read; not written');
+          continue;
+        }
+        // Any other failure is this owner's: reported, and the other owners go on.
+        const errCode = err instanceof ApiError ? err.code : 'error';
+        done.push({ owner: o.owner, result: 'failed', error: errCode });
+        say(
+          `not written (${sanitizeRemote(errCode)}: ${sanitizeRemote(err instanceof Error ? err.message : String(err))})`,
+        );
+      }
+    }
+    if (c.json) c.io.out(JSON.stringify({ owners, enable: done }) + '\n');
+    return code;
   } catch (err) {
     return failed(c, err);
   }

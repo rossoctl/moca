@@ -69,15 +69,15 @@ service `SBX_TEMPLATE_STORE=1`); it keeps `members.json` in that directory.
 
 From most to least trusted:
 
-| Actor             | Comes from                                      | May                                                                                                                                                                                                                                                             |
-| ----------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Operator          | Access to the deployment's settings             | Edit the settings and re-deploy (`setup.sh`, a restart): the bootstrap lists, every setting below                                                                                                                                                               |
-| Settings admin    | `SH_ADMIN_SUBJECTS`                             | Everything an admin may, plus enroll, unenroll, grant and revoke through `/v1/subjects`, and widen the template policy                                                                                                                                          |
-| Installer token   | `SH_INSTALLER_TOKEN` (sandbox, combined)        | The `/v1/subjects*` routes only, as a settings admin: list, enroll, unenroll, grant, revoke. Nothing else                                                                                                                                                       |
-| API-granted admin | A grant on `/v1/subjects/{subject}/roles/admin` | Every admin route except changing enrollment or roles (`403 forbidden`) and widening the template policy (`403`): read the subject list, templates, quotas, owner transfers, narrowing the policy, another user's sessions (`?owner=`) and sandboxes (`?all=1`) |
-| Enrolled subject  | Any of the `enrolled(s)` terms                  | On `sandbox` and `combined`: sandboxes and template writes                                                                                                                                                                                                      |
-| Logged-in subject | A login                                         | On `harness` and `combined`: sessions, credentials, bundles, and reads of templates, policy and quota                                                                                                                                                           |
-| Anonymous         | Nothing                                         | `GET /v1/discovery` and the login routes                                                                                                                                                                                                                        |
+| Actor             | Comes from                                      | May                                                                                                                                                                                                                                                                                                                           |
+| ----------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Operator          | Access to the deployment's settings             | Edit the settings and re-deploy (`setup.sh`, a restart): the bootstrap lists, every setting below                                                                                                                                                                                                                             |
+| Settings admin    | `SH_ADMIN_SUBJECTS`                             | Everything an admin may, plus enroll, unenroll, grant and revoke through `/v1/subjects`, and widen the template policy                                                                                                                                                                                                        |
+| Installer token   | `SH_INSTALLER_TOKEN` (sandbox, combined)        | The `/v1/subjects*` routes only, as a settings admin: list, enroll, unenroll, grant, revoke. Nothing else                                                                                                                                                                                                                     |
+| API-granted admin | A grant on `/v1/subjects/{subject}/roles/admin` | Every admin route except changing enrollment or roles (`403 forbidden`) and widening the template policy (`403`): read the subject list, templates, quotas, owner transfers, promoting templates to system-wide, the template owners list, narrowing the policy, another user's sessions (`?owner=`) and sandboxes (`?all=1`) |
+| Enrolled subject  | Any of the `enrolled(s)` terms                  | On `sandbox` and `combined`: sandboxes and template writes                                                                                                                                                                                                                                                                    |
+| Logged-in subject | A login                                         | On `harness` and `combined`: sessions, credentials, bundles, and reads of templates, policy and quota                                                                                                                                                                                                                         |
+| Anonymous         | Nothing                                         | `GET /v1/discovery` and the login routes                                                                                                                                                                                                                                                                                      |
 
 No admin, of either kind, can mint a token for another user's sandbox (run code in it) or change
 its mode: those routes are owner-only (`sandbox-handlers.ts` `assertSandboxOwner`).
@@ -92,6 +92,41 @@ the settings (`server.ts`, `main.ts`, `identity.ts` `INSTALLER_SUBJECT`). On eve
 is not a token. On the sandbox service, `deploy/sbx/setup.sh` generates it once into the
 `moca-mu1` Secret; rotate it by deleting the key and re-running `setup.sh`, which rolls the control
 plane so the old token stops working. Treat it as you treat a settings admin's login.
+
+### Enabling a user to make templates
+
+Enrollment lets a user use sandboxes and the templates they can see. Making templates also needs a
+**memory allowance** (`memoryMib` in their template quota): the memory, in MiB, the active builds
+of the templates they own may hold at once, whoever uses them
+([Your memory allowance](../sandbox/concepts/templates.md#your-memory-allowance)). An admin, of
+either kind, gives one user an allowance, or sets a default for everyone:
+
+```bash
+mocactl sbx templates quota github:12345 --memory-mib 16384   # one user
+mocactl sbx templates quota default --memory-mib 8192         # everyone without their own
+mocactl sbx templates quota github:12345 --memory-mib 0       # that user may not make templates
+```
+
+`--memory-mib` alone is enough: the other counters keep the target's values (a user with no
+override yet gets the default's `templates`, `buildsQueued` and `active`). A quota write is not a
+policy widening, so any admin may make it. To return one user's allowance to the default, remove
+their override (`--clear`) and set the rest again.
+
+**Once auto-install is on, no allowance means none.** With template auto-install on
+(`SH_WORKER_TOKENS=1`), a user with no `memoryMib` in their own quota or in the default has an
+allowance of 0: their creates are refused `403 templates_not_enabled`, and an activation of one of
+their templates is refused, while everything else they do stays open. With it off and no
+`memoryMib` set anywhere, nothing changes: no allowance applies and the `active` quota bounds
+activations as before.
+
+**Before turning it on, review who owns templates.** Any admin, of either kind, may run `mocactl sbx
+templates owners`: one line per owner, with the allowance that activates all their personal
+templates and the one they have now. `--enable` gives that allowance to every owner who needs
+memory, has no override, and whose allowance now falls short, one compare-and-set per owner; an
+owner the default already covers is left alone. Any admin may also promote a template to system-wide
+(`mocactl sbx templates promote ID`), so that it costs nobody's allowance, and demote it again
+(`--demote`); neither is a policy widening
+([System-wide templates](../operate/sandbox-service/offer-templates.md#system-wide-templates)).
 
 ### A damaged `members.json`
 

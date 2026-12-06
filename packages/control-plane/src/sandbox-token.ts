@@ -103,13 +103,17 @@ function modeClaims(c: Partial<ModeClaims>, required: boolean): ModeClaims {
   };
 }
 
-/** iss, aud, the identity strings, iat, jti and exp: what every sandbox-key token carries. */
+/**
+ * iss, aud, the identity strings, iat, jti and exp: what every sandbox-key token carries. `aud` is
+ * the sandbox audience for the sandbox and set-mode tokens, the worker audience for the worker token.
+ */
 function commonClaims(
   c: Record<string, unknown>,
   fields: readonly string[],
   opts: { issuer: string; now?: number; leewayS?: number },
+  aud: string = SANDBOX_TOKEN_AUDIENCE,
 ): void {
-  if (c.aud !== SANDBOX_TOKEN_AUDIENCE) bad('wrong token audience');
+  if (c.aud !== aud) bad('wrong token audience');
   if (c.iss !== opts.issuer) bad('wrong token issuer');
   for (const f of fields) {
     const v = c[f];
@@ -240,4 +244,79 @@ export function verifySetModeToken(
   const c = verifyJws(token, keys, SANDBOX_MODE_TOKEN_TYP).claims;
   commonClaims(c, ['sub', 'sbx', 'wrk', 'wsk'], opts);
   return { ...c, ...modeClaims(c, true) } as unknown as SetModeClaims;
+}
+
+/**
+ * The worker token (self-serve templates spec §3.1): admits ONE store-built worker to the relay,
+ * minted by `POST /v1/hosts/{host}/workers/{worker}/token` for the host that built it, under the
+ * sandbox signing key, and verified by the relay with the same public keys
+ * (`SH_SANDBOX_TOKEN_PUBLIC_KEYS`). Its typ and audience are its own, so it can never run an Exec
+ * or set a mode, and no sandbox or set-mode token can attach a worker.
+ */
+export const WORKER_TOKEN_TYP = 'moca-worker+jwt';
+export const WORKER_TOKEN_AUDIENCE = 'moca-relay-worker';
+/** The shape of a template worker's id (§3.4): `sbx_<template id, - as _>_<12 hex>`. */
+export const TEMPLATE_WORKER_RE = /^sbx_[a-z0-9_]+_[0-9a-f]{12}$/;
+const BUILD_ID_RE = /^sha256:[0-9a-f]{64}$/;
+
+export interface WorkerTokenClaims {
+  iss: string;
+  aud: string;
+  /** The worker id (the relay's Hello sandbox_id). */
+  sub: string;
+  /** The host that built it. */
+  host: string;
+  /** The build id (`sha256:…`). */
+  bld: string;
+  iat: number;
+  exp: number;
+  jti: string;
+}
+
+export function mintWorkerToken(
+  signer: { signJws(typ: string, claims: object): string },
+  i: {
+    iss: string;
+    worker: string;
+    host: string;
+    buildId: string;
+    ttlSeconds: number;
+    now: number;
+  },
+): { token: string; exp: number; jti: string } {
+  const exp = i.now + i.ttlSeconds;
+  const jti = randomUUID();
+  const claims: WorkerTokenClaims = {
+    iss: i.iss,
+    aud: WORKER_TOKEN_AUDIENCE,
+    sub: i.worker,
+    host: i.host,
+    bld: i.buildId,
+    iat: i.now,
+    exp,
+    jti,
+  };
+  return { token: signer.signJws(WORKER_TOKEN_TYP, claims), exp, jti };
+}
+
+/** Every claim is required, and the token must be for the worker presenting it. */
+export function verifyWorkerToken(
+  token: string,
+  keys: Map<string, KeyObject>,
+  opts: { issuer: string; worker: string; now?: number; leewayS?: number },
+): WorkerTokenClaims {
+  const c = verifyJws(token, keys, WORKER_TOKEN_TYP).claims;
+  commonClaims(c, ['sub', 'host', 'bld'], opts, WORKER_TOKEN_AUDIENCE);
+  if (!BUILD_ID_RE.test(c.bld as string)) bad('token has no valid bld');
+  if (c.sub !== opts.worker) bad('token is for another worker');
+  return {
+    iss: c.iss as string,
+    aud: c.aud as string,
+    sub: c.sub as string,
+    host: c.host as string,
+    bld: c.bld as string,
+    iat: c.iat as number,
+    exp: c.exp as number,
+    jti: c.jti as string,
+  };
 }

@@ -18,8 +18,8 @@ admits or refuses each create; the rules it names are in
 [the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md). Every command
 below takes `--json` (the API's answer, never a token).
 
-**What you may do.** `mocactl sbx quota` shows your template quotas and use, and your live-sandbox
-cap; `mocactl sbx policy` the profiles a create can name, as a table of each one's size envelope,
+**What you may do.** `mocactl sbx quota` shows your template quotas and use, your memory allowance
+([below](#your-memory-allowance)), and your live-sandbox cap; `mocactl sbx policy` the profiles a create can name, as a table of each one's size envelope,
 egress, gate record and rules (each rule explained beneath it), and the registries an image may
 come from (`--verbose` adds the policy's digest); `mocactl sbx hosts` each KVM host's active slots,
 start line and memory.
@@ -61,7 +61,13 @@ mocactl sbx templates deactivate my-python --stop-now
 ```
 
 `activate --wait` prints why a start waits (queued at position N, no slot, memory, or a memory
-file to rebuild); a refusal other than a full slot fails at once.
+file to rebuild); a refusal other than a full slot fails at once. On a deployment with template
+auto-install, a registered build's worker is installed by its host the first time a lease wants it,
+with no operator step: the wait reads `activating` meanwhile, and keeps waiting when the install
+failed, since the host tries again every 5 minutes (tell an admin if it persists). It stops with
+exit 1 when the build's worker is not installed on its host (a deployment without auto-install,
+where an operator installs each build's worker) or failed to start, which only an operator can fix.
+`mocactl sbx templates show` says which, in a sentence (`why`).
 `create --template ID@BUILD` pins one build. `create --seed` runs the build's seed as the sandbox's
 first command, then checks that `/workspace` is a clean git tree; a failure keeps the sandbox, for
 you to look at. The seeded tree becomes the sandbox's baseline, so `sbx pull` returns only what
@@ -102,8 +108,94 @@ besides it).
 **For admins.** `mocactl sbx admin subjects enroll|unenroll|grant|revoke` reads the current value
 first and prints `old -> new` and the record written; if the value changed between that read and
 the write (another admin at the same time), it says so and exits 1: check it and write again.
-`mocactl sbx templates quota TARGET …` sets a subject's template quotas, and `templates transfer ID
-SUBJECT` hands a template to another owner.
+`mocactl sbx templates quota TARGET …` sets a subject's template quotas (one flag is enough, e.g.
+`--memory-mib 8192`), and `templates transfer ID SUBJECT` hands a template to another owner.
+`templates promote ID [--demote]` makes a template system-wide or personal again
+([below](#ask-an-admin-to-make-your-template-system-wide)), and `templates owners [--enable]` lists
+who owns templates and the allowance each needs
+([the runbook](../../operate/sandbox-service/offer-templates.md#system-wide-templates)).
+
+## Your memory allowance
+
+Making templates needs a memory allowance, which an admin gives you. The active builds of your
+templates are charged to it, whoever uses them
+([the model](../concepts/templates.md#your-memory-allowance)). `mocactl sbx quota` shows it, with
+one line per build charged to it (the template, the build id's first 12 hex, and its cost):
+
+```text
+memory         6400 of 16384 MiB (subject)
+  my-python 3f2a9c1d0b7e 4224 MiB
+  my-node 9e8d7c6b5a41 2176 MiB
+```
+
+`(subject)` means an admin set your allowance, `(default)` that it is the deployment's default,
+and `(unset)` that none is set, so it reads as 0. With no memory line, no allowance applies on this
+deployment, and your `active` quota bounds your activations as before. At `0 of 0 MiB` a create is
+refused `403 templates_not_enabled`: ask an admin.
+
+**Free your allowance.** When an activation is refused `429 quota_exceeded` with `quota: memory`,
+the answer lists the builds that hold it (`heldBy`). Another user's lease on your template holds
+your allowance too, so release everyone's leases on a template you no longer need:
+
+```bash
+mocactl sbx templates deactivate my-node --all              # every subject's leases, not only yours
+mocactl sbx templates deactivate my-node --all --stop-now   # and skip the host's idle grace
+```
+
+A build stays charged while its worker runs, so after the release it frees its memory once its
+worker stops: with `--stop-now` at the host's next poll (once no live sandbox runs on it), else
+after the host's idle grace. Only the template's owner or an admin may use `--all` (`403 forbidden` otherwise).
+
+## If your template was stopped to make room
+
+When a host is short of memory or of worker slots, an idle worker of a personal template may be
+stopped to make room for a system-wide one
+([When memory is short](../concepts/templates.md#when-memory-is-short)). It is stopped only while
+it runs no command and holds no lease-mode VM, and your sandboxes on it keep their workspaces.
+
+- **`mocactl sbx templates ls`** shows the build `unavailable (preempted)`, and
+  `templates activate --wait` says
+  `unavailable: stopped to make room for a system-wide template; it starts again when there is room`
+  while it waits (`readinessReason: preempted` in the API). Your leases stay. The worker starts again, on any
+  host that holds the build, as soon as there is room.
+- **Your next command waits.** `mocactl sbx run`, `exec` and `up` wait for the worker to start
+  again, for up to 10 minutes, and say why on stderr:
+
+  ```text
+  sbx: template 'my-python' is unavailable: retry after the wait; waiting 30 s for the template's worker
+  ```
+
+  The command then runs once, and sees your workspace as you left it. Ctrl-C ends the wait. An
+  agent's tool call through `mocactl sbx mcp` waits at most a minute, then reports the refusal.
+  `mocactl sbx get` and `mocactl sbx env` run no command: they never wait, and never start the
+  worker.
+
+- **To avoid it**, ask an admin to make a template many people use system-wide
+  ([below](#ask-an-admin-to-make-your-template-system-wide)): system-wide templates are placed
+  first, and never stopped to make room.
+
+## Ask an admin to make your template system-wide
+
+A template everyone uses need not be charged to you. An admin can promote it to system-wide: its
+builds, later ones included, are then charged to nobody, and you stay its owner
+([the model](../concepts/templates.md#system-wide-templates)). Before you ask, make it shareable:
+
+1. Make it deployment-visible: `mocactl sbx templates edit my-python --visibility deployment`. A
+   template with a self-attested build stays private until an admin trusts its gate record.
+2. Check it: `mocactl sbx templates ls` shows its `KIND` as `personal`.
+
+Then ask an admin to run:
+
+```bash
+mocactl sbx templates promote my-python            # prints: my-python: system-wide
+mocactl sbx templates promote my-python --demote   # personal again
+```
+
+A promotion of a template that is still private, or that has a self-attested build, is refused
+`409 not_shareable`. Running it again changes nothing and prints `(no change)`. Once it is
+promoted, `templates ls` shows `system`, `mocactl sbx quota` no longer lists its builds, and a new
+build of it is admitted even at an allowance of 0. You keep every owner action but one: making it
+`private` is refused `409 system_wide` until an admin demotes it.
 
 ## Pin a session to a build
 

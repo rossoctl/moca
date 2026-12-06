@@ -5,8 +5,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
-import { buildJobSpec, HostRegistry } from '../src/host-handlers.js';
-import { templateHostsFromEnv } from '../src/host-config.js';
+import { buildJobSpec, declaredWorkers, HostRegistry, workerIdOf } from '../src/host-handlers.js';
+import { verifyWorkerToken } from '../src/sandbox-token.js';
+import {
+  templateHostsFromEnv,
+  workerTokensEnabled,
+  workerTokensFromEnv,
+} from '../src/host-config.js';
 import { matchRoute, ROUTES } from '../src/routes.js';
 import { buildHandler } from '../src/server.js';
 import { ProvenanceStore, sha256Hex, verifyExport } from '../src/provenance.js';
@@ -40,7 +45,16 @@ async function setup(): Promise<TestDeps> {
     hosts: new HostRegistry(),
     config: { routeProfile: 'sandbox' },
   });
-  await d.policy!.set({ ...DEFAULT_POLICY, trustedGateRecords: [GATE_SHA] }, 'github:admin');
+  // A memory allowance, so the create gate (memoryMib, §5.1) admits alice's create in the tests that
+  // turn worker tokens (auto-install) on, where no memoryMib would read as 0.
+  await d.policy!.set(
+    {
+      ...DEFAULT_POLICY,
+      quota: { ...DEFAULT_POLICY.quota, memoryMib: 1_048_576 },
+      trustedGateRecords: [GATE_SHA],
+    },
+    'github:admin',
+  );
   await HANDLERS.createTemplate!(
     ctx({
       principal: alice,
@@ -342,6 +356,239 @@ describe('the host agent flow (§6.1, §8.2)', () => {
     expect((await createAgain(d)).body).toMatchObject({ reused: true, buildId: HASH });
   });
 
+  describe('with worker tokens on, a build-tag rebuild (self-serve templates §3.3)', () => {
+    const HASH_2 = `sha256:${'9'.repeat(64)}`;
+    /** b1 registered with its handle-based worker, held by host-1, leased, and tagged `stable`. */
+    async function registeredB1() {
+      const d = await setup();
+      d.config.workerTokens = true;
+      const b1 = await claimAndBuild(d);
+      const r = (
+        await HANDLERS.hostBuildReport!(
+          asHost(
+            'host-1',
+            { build: b1 },
+            { event: 'built', ...records({ t: { worker: workerIdOf(ID, b1) } }) },
+          ),
+          d,
+        )
+      ).body as Body;
+      expect(r).toEqual({ status: 'registered', buildId: HASH });
+      await inventory(d, 'host-1', [HASH]);
+      await HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id: ID }, body: {} }), d);
+      await HANDLERS.moveTemplateTags!(
+        ctx({ principal: alice, params: { id: ID }, body: { tags: ['stable'], build: HASH } }),
+        d,
+      );
+      // Handles are random: the rebuild's differs from b1's in its first 12 hex, as a real one does.
+      d.newId = () => `abcdef012345${'0'.repeat(20)}`;
+      return { d, b1 };
+    }
+    /** The rebuild's built report: its own worker and snapshot, so a new manifest hash. */
+    const reportB2 = async (d: TestDeps, b2: string) =>
+      (
+        await HANDLERS.hostBuildReport!(
+          asHost(
+            'host-1',
+            { build: b2 },
+            {
+              event: 'built',
+              ...records({
+                t: { worker: workerIdOf(ID, b2), manifest_hash: HASH_2 },
+                s: { hash: HASH_2 },
+              }),
+            },
+          ),
+          d,
+        )
+      ).body as Body;
+
+    it('supersedes the build it rebuilds by rebuildOf, its leases and tags moving to the new id', async () => {
+      const { d, b1 } = await registeredB1();
+      const lease = (await d.templates!.get(ID))!.builds[0]!.leases![0]!;
+      // Dropped from every inventory: the same inputs are admitted as a rebuild of b1.
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      const b2 = await claimAndBuild(d);
+      const y = (await d.templates!.get(ID))!.builds.find((x) => x.handle === b2)!;
+      expect(y).toMatchObject({ rebuildOf: b1 });
+      expect(y.claim?.held).toBeUndefined();
+      expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+      const t = (await d.templates!.get(ID))!;
+      const old = t.builds.find((x) => x.handle === b1)!;
+      const neu = t.builds.find((x) => x.handle === b2)!;
+      expect(old).toMatchObject({ status: 'retired', leases: [], buildId: HASH });
+      expect(old.reason).toEqual({
+        message: `superseded by build ${b2}: rebuilt, held by no fresh host`,
+        step: 'superseded',
+      });
+      expect(neu).toMatchObject({ status: 'registered', buildId: HASH_2 });
+      expect(neu.leases).toEqual([lease]);
+      expect(neu.leases![0]!.since).toBe(lease.since);
+      expect(t.tags).toEqual({ default: HASH_2, stable: HASH_2 });
+      // Both moves are the policy's, at this report.
+      expect(t.tagsMeta).toMatchObject({
+        default: { at: Math.floor(d.now() / 1000), by: null },
+        stable: { at: Math.floor(d.now() / 1000), by: null },
+      });
+      const chain = await d.provenance!.chain(`template/${ID}`);
+      expect(chain.slice(-5).map((x) => x.kind)).toEqual([
+        'build',
+        'check',
+        'retire',
+        'tag',
+        'tag',
+      ]);
+      expect((chain.at(-4)!.body as Body).results.find((x: Body) => x.rule === 'T.unique')).toEqual(
+        {
+          rule: 'T.unique',
+          passed: true,
+          message: `supersedes registered build ${b1}, whose snapshot no fresh host holds`,
+        },
+      );
+      expect(chain.at(-3)).toMatchObject({
+        subject: 'policy',
+        body: {
+          build: b1,
+          buildId: HASH,
+          from: 'registered',
+          supersededBy: b2,
+          reason: `superseded by build ${b2}: rebuilt, held by no fresh host`,
+          leasesMoved: 1,
+          tags: ['default', 'stable'],
+        },
+      });
+      expect(chain.slice(-2).map((x) => [x.subject, x.body])).toEqual([
+        ['policy', { tag: 'default', buildId: HASH_2, before: HASH }],
+        ['policy', { tag: 'stable', buildId: HASH_2, before: HASH }],
+      ]);
+      const exp = JSON.parse(JSON.stringify(await d.provenance!.export([`template/${ID}`])));
+      expect(verifyExport(exp)).toMatchObject({ ok: true });
+    });
+
+    it('rejects a rebuild of the same manifest hash as a build beside it (T.unique), superseding nothing', async () => {
+      const { d, b1 } = await registeredB1();
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      const b2 = await claimAndBuild(d);
+      // Its own worker, but b1's manifest hash: a same-hash twin is present.
+      const r = (
+        await HANDLERS.hostBuildReport!(
+          asHost(
+            'host-1',
+            { build: b2 },
+            { event: 'built', ...records({ t: { worker: workerIdOf(ID, b2) } }) },
+          ),
+          d,
+        )
+      ).body as Body;
+      expect(r).toEqual({ status: 'rejected', rule: 'T.unique' });
+      const t = (await d.templates!.get(ID))!;
+      expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'registered' });
+      expect(t.builds.find((x) => x.handle === b1)!.leases).toHaveLength(1);
+      expect(t.builds.find((x) => x.handle === b2)).toMatchObject({
+        status: 'rejected',
+        reason: {
+          rule: 'T.unique',
+          message: `another build of this template (${b1}, registered) already has this manifest hash`,
+        },
+      });
+      expect(t.tags).toEqual({ default: HASH, stable: HASH });
+      const kinds = (await d.provenance!.chain(`template/${ID}`)).map((x) => x.kind);
+      expect(kinds).not.toContain('retire');
+    });
+
+    it('supersedes nothing when the old build is retired: the rebuild registers as a new build', async () => {
+      const { d, b1 } = await registeredB1();
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      const b2 = await claimAndBuild(d);
+      expect((await d.templates!.get(ID))!.builds.find((x) => x.handle === b2)).toMatchObject({
+        rebuildOf: b1,
+      });
+      // b1 is retired between the admission and the report (by its owner, say).
+      await d.templates!.update!(ID, async (cur) => ({
+        ...cur!,
+        builds: cur!.builds.map((x) =>
+          x.handle === b1 ? { ...x, status: 'retired' as const, leases: [] } : x,
+        ),
+      }));
+      expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+      const t = (await d.templates!.get(ID))!;
+      const old = t.builds.find((x) => x.handle === b1)!;
+      expect(old).toMatchObject({ status: 'retired', buildId: HASH });
+      expect(old.reason).toBeUndefined();
+      expect(t.builds.find((x) => x.handle === b2)!.leases ?? []).toEqual([]);
+      // `default` named an ended build, so it takes the new one (#909); `stable` is not moved.
+      expect(t.tags).toEqual({ default: HASH_2, stable: HASH });
+      const chain = await d.provenance!.chain(`template/${ID}`);
+      expect(chain.map((x) => x.kind)).not.toContain('retire');
+      expect(chain.slice(-3).map((x) => x.kind)).toEqual(['build', 'check', 'tag']);
+      expect((chain.at(-2)!.body as Body).results.find((x: Body) => x.rule === 'T.unique')).toEqual(
+        { rule: 'T.unique', passed: true },
+      );
+    });
+
+    it.each([
+      ['another host', 'host-2'],
+      ['the reporting host', 'host-1'],
+    ])(
+      'does not supersede when a fresh host still holds the old snapshot (%s)',
+      async (_n, holder) => {
+        const { d, b1 } = await registeredB1();
+        await inventory(d, 'host-1', []);
+        expect((await createAgain(d)).status).toBe(202);
+        const b2 = await claimAndBuild(d);
+        // Reported after the claim: the reporting host's inventory no longer stands in for the
+        // new snapshot, whose hash differs.
+        await inventory(d, holder, [HASH]);
+        expect(await reportB2(d, b2)).toEqual({ status: 'rejected', rule: 'T.unique' });
+        const t = (await d.templates!.get(ID))!;
+        expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'registered' });
+        expect(t.builds.find((x) => x.handle === b1)!.leases).toHaveLength(1);
+        const message = `build ${b1} is still held by a fresh host: it is usable there, so this rebuild is not registered`;
+        expect(t.builds.find((x) => x.handle === b2)).toMatchObject({
+          status: 'rejected',
+          reason: { rule: 'T.unique', message },
+        });
+        expect(t.tags).toEqual({ default: HASH, stable: HASH });
+        const chain = await d.provenance!.chain(`template/${ID}`);
+        expect(chain.map((x) => x.kind)).not.toContain('retire');
+        expect(
+          (chain.at(-1)!.body as Body).results.find((x: Body) => x.rule === 'T.unique'),
+        ).toEqual({ rule: 'T.unique', passed: false, message });
+      },
+    );
+
+    it('does not supersede when the claiming host held it at the claim', async () => {
+      const { d, b1 } = await registeredB1();
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      await inventory(d, 'host-1', [HASH]);
+      const b2 = await claimAndBuild(d);
+      expect(
+        (await d.templates!.get(ID))!.builds.find((x) => x.handle === b2)!.claim,
+      ).toMatchObject({ held: true });
+      // It holds HASH no more by the report: only the claim's `held` keeps b1.
+      await inventory(d, 'host-1', []);
+      expect(await reportB2(d, b2)).toEqual({ status: 'rejected', rule: 'T.unique' });
+      const t = (await d.templates!.get(ID))!;
+      expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'registered' });
+      expect(t.builds.find((x) => x.handle === b1)!.leases).toHaveLength(1);
+      expect(t.builds.find((x) => x.handle === b2)).toMatchObject({
+        status: 'rejected',
+        reason: {
+          rule: 'T.unique',
+          message: `the host already held the snapshot of build ${b1} when it claimed this rebuild: it is no rebuild`,
+        },
+      });
+      expect(t.tags).toEqual({ default: HASH, stable: HASH });
+      expect((await d.provenance!.chain(`template/${ID}`)).map((x) => x.kind)).not.toContain(
+        'retire',
+      );
+    });
+  });
+
   it('addresses the build that took a superseded build id over: activate and reject by that id', async () => {
     const d = await setup();
     const first = await claimAndBuild(d);
@@ -534,6 +781,7 @@ describe('the host agent flow (§6.1, §8.2)', () => {
       buildConcurrency: 1,
       diskFreeGb: 200,
       diskFloorGb: 60,
+      agentInstall: false,
     };
     d.hosts!.set('host-2', { at: NOW_MS / 1000 - 400, holds: { [HASH]: ID }, running: [], limits });
     // host-1 reports, fresh, holding nothing of it: the snapshot is gone, so a rebuild.
@@ -760,6 +1008,451 @@ describe('the host agent flow (§6.1, §8.2)', () => {
   });
 });
 
+describe('worker tokens (self-serve templates §3.2)', () => {
+  const NOW_S = Math.floor(NOW_MS / 1000);
+  const ISSUER = 'sbx-control-plane';
+  const at = (d: TestDeps, s: number) => {
+    d.now = () => NOW_MS + s * 1000;
+  };
+  const tokenOf = (d: TestDeps, host: string, worker: string) =>
+    HANDLERS.hostWorkerToken!(asHost(host, { worker }), d);
+  /** The refusal's code and its fixed message: the message pins which rule refused. */
+  const refusal = async (d: TestDeps, host: string, worker: string) => {
+    try {
+      await tokenOf(d, host, worker);
+    } catch (e) {
+      const { code, message } = e as { code: string; message: string };
+      return { code, message };
+    }
+    throw new Error('expected a refusal');
+  };
+  const FORBIDDEN = {
+    id: { code: 'forbidden', message: 'no worker token is issued for this worker id' },
+    wId: {
+      code: 'forbidden',
+      message: "the worker is not named from its build's handle (W.id)",
+    },
+    host: { code: 'forbidden', message: 'this host did not build this worker' },
+    held: { code: 'forbidden', message: "this host's last inventory does not hold this build" },
+  };
+  const UNKNOWN = { code: 'unknown_build', message: 'no registered build has this worker' };
+  const OFF = {
+    code: 'worker_tokens_off',
+    message: 'this deployment does not issue worker tokens',
+  };
+  /** Set up with the feature on (or not), then claim by host-1 and report built. */
+  async function built(
+    opts: { on?: boolean; worker?: (handle: string) => string; t?: Record<string, unknown> } = {},
+  ) {
+    const d = await setup();
+    d.config.workerTokens = opts.on ?? true;
+    d.config.workerTokenTtlS = 604_800;
+    const build = await claimAndBuild(d);
+    const worker = opts.worker?.(build) ?? workerIdOf(ID, build);
+    const r = await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records({ t: { worker, ...opts.t } }) }),
+      d,
+    );
+    return { d, build, worker, status: (r.body as Body).status as string };
+  }
+
+  it('names a build tag worker from the template id and the handle', () => {
+    expect(workerIdOf('my-tpl', 'b-0123456789abcdef0123456789')).toBe('sbx_my_tpl_0123456789ab');
+  });
+
+  it('issues a token to the host that built it and holds it', async () => {
+    const { d, worker, status } = await built();
+    expect(status).toBe('registered');
+    at(d, 60);
+    await inventory(d, 'host-1', [HASH]);
+    const before = (await d.provenance!.chain(`template/${ID}`)).length;
+    const r = await tokenOf(d, 'host-1', worker);
+    expect(r.status).toBe(200);
+    const body = r.body as Body;
+    const c = verifyWorkerToken(body.token, d.verifyKeys, {
+      issuer: ISSUER,
+      worker,
+      now: NOW_S + 60,
+    });
+    expect(c).toMatchObject({ sub: worker, host: 'host-1', bld: HASH, iat: NOW_S + 60 });
+    expect(c.exp).toBe(NOW_S + 60 + 604_800);
+    expect(body.expiresAt).toBe(c.exp);
+    // Audited with the host, worker, build and jti, never the token; no provenance record.
+    const audited = [...d.streams.values()]
+      .flat()
+      .filter((e) => e.decision === 'worker_token_issued');
+    expect(audited).toEqual([
+      expect.objectContaining({ subject: 'host:host-1', worker, buildId: HASH, jti: c.jti }),
+    ]);
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({ decision: 'worker_token_issued', buildId: HASH, jti: c.jti }),
+    );
+    const everything = JSON.stringify([...d.streams.values(), d.logLines]);
+    expect(everything).not.toContain(body.token);
+    expect(everything).not.toContain(body.token.split('.')[2]);
+    expect((await d.provenance!.chain(`template/${ID}`)).length).toBe(before);
+  });
+
+  it("issues one for a build reported built after the host's last inventory", async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    d.config.workerTokenTtlS = 3600;
+    await inventory(d, 'host-1', []);
+    at(d, 60);
+    const build = await claimAndBuild(d);
+    const worker = workerIdOf(ID, build);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records({ t: { worker } }) }),
+      d,
+    );
+    const r = await tokenOf(d, 'host-1', worker);
+    expect(r.status).toBe(200);
+    expect((r.body as Body).expiresAt).toBe(NOW_S + 60 + 3600);
+  });
+
+  it('counts a build reported built in the same second as the last inventory as built after it', async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    d.config.workerTokenTtlS = 3600;
+    await inventory(d, 'host-1', []);
+    const build = await claimAndBuild(d);
+    const worker = workerIdOf(ID, build);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records({ t: { worker } }) }),
+      d,
+    );
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+  });
+
+  it('refuses a host with no inventory at all (host state is in memory: a restart forgets it)', async () => {
+    // builtAt is durable and the host registry is not: after a control-plane restart, "no
+    // inventory" must not read as "built after it". The next inventory (every poll) restores it.
+    const { d, worker } = await built();
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.held);
+    await inventory(d, 'host-1', [HASH]);
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+  });
+
+  it('refuses a host that lists in its inventory a build another host built', async () => {
+    const { d, worker } = await built();
+    at(d, 60);
+    await inventory(d, 'host-1', [HASH]);
+    await inventory(d, 'host-2', [HASH]);
+    expect(await refusal(d, 'host-2', worker)).toEqual(FORBIDDEN.host);
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+  });
+
+  it('refuses a build the host no longer holds', async () => {
+    const { d, worker } = await built();
+    at(d, 60);
+    await inventory(d, 'host-1', [HASH]);
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+    at(d, 120);
+    await inventory(d, 'host-1', []);
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.held);
+  });
+
+  it("refuses a declared template's worker", async () => {
+    const { d, worker } = await built();
+    await inventory(d, 'host-1', [HASH]);
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+    d.config.sandbox = {
+      ...d.config.sandbox!,
+      templates: [
+        ...d.config.sandbox!.templates,
+        { id: 'curated', worker, description: 'curated', tools: ['bash'] },
+      ],
+    };
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.id);
+  });
+
+  it('declaredWorkers lists the imported builds and SH_SANDBOX_TEMPLATES, not store builds', async () => {
+    const { d, worker } = await built();
+    const docs = await d.templates!.list();
+    const imported = {
+      ...docs[0]!,
+      id: 'imported',
+      builds: [{ ...docs[0]!.builds[0]!, buildId: 'imported:0123456789ab', worker: 'sbx_imp' }],
+    };
+    expect([...declaredWorkers(d, [...docs, imported])].sort()).toEqual([
+      'sbx_default',
+      'sbx_imp',
+      'sbx_node22',
+    ]);
+    expect(declaredWorkers(d, docs).has(worker)).toBe(false);
+  });
+
+  it('refuses a malformed worker id', async () => {
+    const { d } = await built();
+    await inventory(d, 'host-1', [HASH]);
+    for (const w of [
+      'sbx_default',
+      'SBX_X_0123456789ab',
+      'sbx_x_0123456789AB',
+      'sbx__0123456789ab0',
+      '',
+    ])
+      expect(await refusal(d, 'host-1', w), w).toEqual(FORBIDDEN.id);
+  });
+
+  it("refuses a digest-named build's worker", async () => {
+    // Registered with the feature off, as an operator-installed store build is today.
+    const { d, worker, status } = await built({
+      on: false,
+      // What template-build.sh names it without --build-tag: the image digest's first 12 hex.
+      worker: () =>
+        `sbx_${ID.replace(/-/g, '_')}_${DIGEST.slice('sha256:'.length, 'sha256:'.length + 12)}`,
+    });
+    expect(status).toBe('registered');
+    d.config.workerTokens = true;
+    await inventory(d, 'host-1', [HASH]);
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.wId);
+  });
+
+  it('picks the build whose handle names the worker, past a feature-off build that carries the same id', async () => {
+    // Build A, registered with the feature off, carries the worker id that build B's handle names.
+    // A is the newer build, so the catalog lists it first: a lookup by worker alone finds A.
+    const d = await setup();
+    d.config.workerTokens = false;
+    d.newId = () => `abcdef012345${'0'.repeat(20)}`;
+    await HANDLERS.createTemplate!(
+      ctx({
+        principal: alice,
+        body: {
+          id: ID,
+          image: IMAGE,
+          spec: { ...REST, source_record_digest: undefined, skip_git_identity_check: false },
+          profile: 'base',
+        },
+      }),
+      d,
+    );
+    const b = await claimAndBuild(d);
+    const a = await claimAndBuild(d);
+    expect(a.startsWith('b-abcdef012345')).toBe(true);
+    const worker = workerIdOf(ID, b);
+    expect(workerIdOf(ID, a)).not.toBe(worker);
+    const HASH_B = `sha256:${'c'.repeat(64)}`;
+    const report = async (build: string, over: Parameters<typeof records>[0]) =>
+      (
+        (
+          await HANDLERS.hostBuildReport!(
+            asHost('host-1', { build }, { event: 'built', ...records(over) }),
+            d,
+          )
+        ).body as Body
+      ).status;
+    expect(await report(a, { t: { worker } })).toBe('registered');
+    d.config.workerTokens = true;
+    await inventory(d, 'host-1', [HASH, HASH_B]);
+    // Only A carries the id, and A fails W.id: forbidden, not unknown_build.
+    expect(await refusal(d, 'host-1', worker)).toEqual(FORBIDDEN.wId);
+    expect(await report(b, { t: { worker, manifest_hash: HASH_B }, s: { hash: HASH_B } })).toBe(
+      'registered',
+    );
+    const r = await tokenOf(d, 'host-1', worker);
+    expect(r.status).toBe(200);
+    const c = verifyWorkerToken((r.body as Body).token, d.verifyKeys, {
+      issuer: ISSUER,
+      worker,
+      now: NOW_S,
+    });
+    expect(c.bld).toBe(HASH_B);
+  });
+
+  it('answers unknown_build for a retired or rejected build, and an unknown worker', async () => {
+    const rejected = await built({
+      t: { image: 'example.invalid/other@sha256:' + 'b'.repeat(64) },
+    });
+    expect(rejected.status).toBe('rejected');
+    await inventory(rejected.d, 'host-1', [HASH]);
+    expect(await refusal(rejected.d, 'host-1', rejected.worker)).toEqual(UNKNOWN);
+
+    const retired = await built();
+    await inventory(retired.d, 'host-1', [HASH]);
+    expect((await tokenOf(retired.d, 'host-1', retired.worker)).status).toBe(200);
+    await HANDLERS.retireTemplateBuild!(
+      ctx({ principal: alice, params: { id: ID, build: retired.build } }),
+      retired.d,
+    );
+    expect(await refusal(retired.d, 'host-1', retired.worker)).toEqual(UNKNOWN);
+
+    expect(await refusal(retired.d, 'host-1', 'sbx_nothing_0123456789ab')).toEqual(UNKNOWN);
+  });
+
+  it('answers worker_tokens_off with the feature off', async () => {
+    const { d, worker } = await built({ on: false });
+    await inventory(d, 'host-1', [HASH]);
+    expect(await refusal(d, 'host-1', worker)).toEqual(OFF);
+    d.config.workerTokens = true;
+    expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+    // With no sandbox config, there is no issuer to sign for.
+    d.config.sandbox = undefined;
+    expect(await refusal(d, 'host-1', worker)).toEqual(OFF);
+  });
+});
+
+describe('registration with worker tokens on (self-serve templates §3.3)', () => {
+  /** Reports `build` built by host-1 with these records; answers the report's body. */
+  const report = async (d: TestDeps, build: string, over: Parameters<typeof records>[0]) =>
+    (
+      await HANDLERS.hostBuildReport!(
+        asHost('host-1', { build }, { event: 'built', ...records(over) }),
+        d,
+      )
+    ).body as Body;
+  /** The registration check record's results, by rule. */
+  const checked = async (d: TestDeps) => {
+    const rec = (await d.provenance!.chain(`template/${ID}`)).at(-1)!;
+    expect(rec).toMatchObject({ kind: 'check', body: { at: 'registration' } });
+    return (rec.body as Body).results as { rule: string; passed: boolean; message?: string }[];
+  };
+  const DIGEST_WORKER = `sbx_${ID.replace(/-/g, '_')}_${DIGEST.slice('sha256:'.length, 'sha256:'.length + 12)}`;
+
+  it('rejects a record whose worker is not the handle-based id, with the feature on (W.id)', async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    const build = await claimAndBuild(d);
+    const r = await report(d, build, { t: { worker: DIGEST_WORKER } });
+    expect(r).toEqual({ status: 'rejected', rule: 'W.id' });
+    const hex12 = build.slice('b-'.length, 'b-'.length + 12);
+    expect((await checked(d)).find((x) => x.rule === 'W.id')).toEqual({
+      rule: 'W.id',
+      passed: false,
+      message: `the template record's worker is not ${workerIdOf(ID, build)}: build it with template-build.sh --build-tag ${hex12}`,
+    });
+    const t = (await d.templates!.get(ID))!;
+    expect(t.builds[0]).toMatchObject({ status: 'rejected', reason: { rule: 'W.id' } });
+    expect(t.tags).toEqual({});
+  });
+
+  it('rejects a declared worker (W.declared)', async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    const build = await claimAndBuild(d);
+    const worker = workerIdOf(ID, build);
+    d.config.sandbox = {
+      ...d.config.sandbox!,
+      templates: [
+        ...d.config.sandbox!.templates,
+        { id: 'curated', worker, description: 'curated', tools: ['bash'] },
+      ],
+    };
+    const r = await report(d, build, { t: { worker } });
+    expect(r).toEqual({ status: 'rejected', rule: 'W.declared' });
+    const results = await checked(d);
+    expect(results.find((x) => x.rule === 'W.id')).toEqual({ rule: 'W.id', passed: true });
+    expect(results.find((x) => x.rule === 'W.declared')).toEqual({
+      rule: 'W.declared',
+      passed: false,
+      message: "the template record's worker is a declared template's worker",
+    });
+    // Pushed after the T.*/S.* rules, before T.unique.
+    const rules = results.map((x) => x.rule);
+    expect(rules.slice(-3)).toEqual(['W.id', 'W.declared', 'T.unique']);
+  });
+
+  it('runs neither rule with the feature off', async () => {
+    const d = await setup();
+    d.config.workerTokens = false;
+    const build = await claimAndBuild(d);
+    expect(await report(d, build, { t: { worker: DIGEST_WORKER } })).toEqual({
+      status: 'registered',
+      buildId: HASH,
+    });
+    const rules = (await checked(d)).map((x) => x.rule);
+    expect(rules).not.toContain('W.id');
+    expect(rules).not.toContain('W.declared');
+    expect((await d.templates!.get(ID))!.builds[0]!.worker).toBe(DIGEST_WORKER);
+  });
+
+  it('two builds of one template from one image get two worker ids', async () => {
+    const d = await setup();
+    d.config.workerTokens = true;
+    // Handles are random: the second differs from the first in its first 12 hex, as a real one does.
+    d.newId = () => `abcdef012345${'0'.repeat(20)}`;
+    const again = await HANDLERS.createTemplate!(
+      ctx({
+        principal: alice,
+        body: {
+          id: ID,
+          image: IMAGE,
+          spec: {
+            ...REST,
+            vcpus: 4,
+            source_record_digest: undefined,
+            skip_git_identity_check: false,
+          },
+          profile: 'base',
+        },
+      }),
+      d,
+    );
+    expect(again.status).toBe(202);
+    const one = await claimAndBuild(d);
+    const two = await claimAndBuild(d);
+    expect(two).not.toBe(one);
+    const builds = (await d.templates!.get(ID))!.builds;
+    const fourCpus = builds.find((x) => x.request?.spec.vcpus === 4)!.handle!;
+    const HASH_2 = `sha256:${'f'.repeat(64)}`;
+    for (const build of [one, two]) {
+      const four = build === fourCpus;
+      const r = await report(
+        d,
+        build,
+        four
+          ? {
+              t: { worker: workerIdOf(ID, build), manifest_hash: HASH_2, vcpus: 4 },
+              s: { hash: HASH_2, vcpus: 4 },
+            }
+          : { t: { worker: workerIdOf(ID, build) } },
+      );
+      expect(r).toEqual({ status: 'registered', buildId: four ? HASH_2 : HASH });
+    }
+    const after = (await d.templates!.get(ID))!.builds;
+    expect(after.map((x) => x.status)).toEqual(['registered', 'registered']);
+    const workers = after.map((x) => x.worker);
+    expect(new Set(workers).size).toBe(2);
+    expect(workers.sort()).toEqual([workerIdOf(ID, one), workerIdOf(ID, two)].sort());
+  });
+});
+
+describe('worker token settings (self-serve templates §3.1)', () => {
+  it('reads SH_WORKER_TOKENS as 1 or 0, off when unset or empty', () => {
+    expect(workerTokensFromEnv({})).toEqual({ workerTokens: false, workerTokenTtlS: 604_800 });
+    expect(workerTokensFromEnv({ SH_WORKER_TOKENS: '1' }).workerTokens).toBe(true);
+    expect(workerTokensFromEnv({ SH_WORKER_TOKENS: '0' }).workerTokens).toBe(false);
+    expect(workerTokensFromEnv({ SH_WORKER_TOKENS: '' }).workerTokens).toBe(false);
+    expect(() => workerTokensFromEnv({ SH_WORKER_TOKENS: 'yes' })).toThrow(
+      'SH_WORKER_TOKENS must be 1 or 0',
+    );
+  });
+
+  // The one parse rule, which the relay imports too: it ignores the TTL.
+  it('workerTokensEnabled reads SH_WORKER_TOKENS alone, with the same rule and message', () => {
+    expect(workerTokensEnabled({})).toBe(false);
+    expect(workerTokensEnabled({ SH_WORKER_TOKENS: '0' })).toBe(false);
+    expect(workerTokensEnabled({ SH_WORKER_TOKENS: '' })).toBe(false);
+    expect(workerTokensEnabled({ SH_WORKER_TOKENS: '1', SH_WORKER_TOKEN_TTL_SECONDS: 'x' })).toBe(
+      true,
+    );
+    expect(() => workerTokensEnabled({ SH_WORKER_TOKENS: 'true' })).toThrow(
+      'SH_WORKER_TOKENS must be 1 or 0',
+    );
+  });
+
+  it('reads SH_WORKER_TOKEN_TTL_SECONDS as whole seconds from 3600 to 2592000', () => {
+    const ttl = (v: string) => workerTokensFromEnv({ SH_WORKER_TOKEN_TTL_SECONDS: v });
+    expect(ttl('3600').workerTokenTtlS).toBe(3600);
+    expect(ttl('2592000').workerTokenTtlS).toBe(2_592_000);
+    for (const v of ['3599', '2592001', '1e4', '7d']) {
+      expect(() => ttl(v), v).toThrow(
+        'SH_WORKER_TOKEN_TTL_SECONDS must be a whole number of seconds from 3600 to 2592000',
+      );
+    }
+  });
+});
+
 describe('host authentication', () => {
   const env = { SH_TEMPLATE_HOSTS: '[{"id":"host-1"}]', SH_HOST_TOKEN_HOST_1: 'f'.repeat(64) };
   it('reads hosts and their tokens, refusing a bad id, a short token and a reused one', () => {
@@ -785,6 +1478,7 @@ describe('host authentication', () => {
       'hostInventory',
       'hostWanted',
       'hostWorkerReport',
+      'hostWorkerToken',
     ]);
     for (const r of host) expect(r.path.startsWith('/v1/hosts/{host}/'), r.path).toBe(true);
     expect(matchRoute('POST', '/v1/hosts/host-1/builds/claim', 'harness')?.route.operationId).toBe(
@@ -830,6 +1524,7 @@ describe('host authentication through the router', () => {
       ['GET', `/v1/hosts/${h}/blobs/${GATE_SHA}`, undefined],
       ['POST', `/v1/hosts/${h}/builds/b-${'0'.repeat(26)}/log`, { entries: [] }],
       ['POST', `/v1/hosts/${h}/builds/b-${'0'.repeat(26)}/report`, { event: 'building' }],
+      ['POST', `/v1/hosts/${h}/workers/sbx_x_0123456789ab/token`, {}],
     ] as const;
   const send = (base: string, method: string, path: string, body: unknown, token?: string) =>
     fetch(base + path, {
@@ -885,6 +1580,23 @@ describe('host authentication through the router', () => {
         expect(await res.json()).toMatchObject({ error: 'unauthorized' });
       }
     }
+  });
+
+  it('issues a worker token to a POST with no body at all (the route takes none)', async () => {
+    const d = await hostDeps();
+    d.config.workerTokens = true;
+    d.config.workerTokenTtlS = 3600;
+    const build = await claimAndBuild(d);
+    const worker = workerIdOf(ID, build);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records({ t: { worker } }) }),
+      d,
+    );
+    await inventory(d, 'host-1', [HASH]);
+    const base = await serve(d);
+    const res = await send(base, 'POST', `/v1/hosts/host-1/workers/${worker}/token`, undefined, H1);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ token: expect.any(String) });
   });
 
   it('answers 401 on every host route with no SH_TEMPLATE_HOSTS', async () => {
@@ -996,5 +1708,60 @@ describe('the build job names the guest size template-build.sh reads (guest_mb)'
     expect(c.builds[0].template).toBe('gmb');
     expect(c.builds[0].spec.guest_ram_mb).toBe(g);
     expect(c.builds[0].spec.guest_mb).toBeUndefined();
+  });
+});
+
+describe('an activation right after registration (self-serve templates §4.3)', () => {
+  const at = (d: TestDeps, s: number) => {
+    d.now = () => NOW_MS + s * 1000;
+  };
+  const activate = (d: TestDeps) =>
+    HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id: ID }, body: {} }), d);
+  const refusal = async (d: TestDeps) => {
+    const e = (await activate(d).catch((x) => x)) as {
+      code: string;
+      message: string;
+      extra?: Record<string, string>;
+      retryAfterS?: number;
+    };
+    return { code: e.code, reason: e.extra?.reason, retryAfterS: e.retryAfterS };
+  };
+  const registered = async (d: TestDeps) => {
+    await inventory(d, 'host-1', []);
+    const build = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(asHost('host-1', { build }, { event: 'building' }), d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records() }),
+      d,
+    );
+  };
+  const leases = async (d: TestDeps) =>
+    (await d.templates!.get(ID))!.builds.flatMap((b) => b.leases ?? []);
+
+  it('waits (no_active_slot, Retry-After 15) until its host lists the snapshot, keeping no lease', async () => {
+    const d = await setup();
+    await registered(d);
+    at(d, 5);
+    expect(await refusal(d)).toEqual({
+      code: 'no_active_slot',
+      reason: 'not_held',
+      retryAfterS: 15,
+    });
+    expect(await leases(d)).toEqual([]);
+    // The host's next inventory lists it: the activation is taken.
+    await inventory(d, 'host-1', [HASH]);
+    expect((await activate(d)).status).toBe(200);
+  });
+
+  it('refuses as before once an inventory since the registration does not list it, or after HOST_STALE_S', async () => {
+    const d = await setup();
+    await registered(d);
+    at(d, 15);
+    await inventory(d, 'host-1', []);
+    expect((await refusal(d)).code).toBe('template_unavailable');
+    const d2 = await setup();
+    await registered(d2);
+    at(d2, 360);
+    expect((await refusal(d2)).code).toBe('template_unavailable');
   });
 });

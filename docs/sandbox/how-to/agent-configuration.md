@@ -150,5 +150,9 @@ worker is down), `rm` says so, deletes nothing, and needs `--force`:
 sbx: cannot check sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a for changes not yet pulled: sandbox failure: UNKNOWN: no live worker for sandbox 'sbx_default'; nothing was deleted. Pull them first if you can, or delete it anyway with mocactl sbx rm --force
 ```
 
-`mocactl sbx rm --force` deletes without checking. The same check applies to `rm ID` for a sandbox
-that is not bound here.
+When the template's worker was stopped to make room for another template, or after its leases
+ended, the check waits for it first, as any command does (up to 10 minutes, saying why), and so
+starts it again.
+
+`mocactl sbx rm --force` deletes without checking, and so without that wait. The same check
+applies to `rm ID` for a sandbox that is not bound here.
