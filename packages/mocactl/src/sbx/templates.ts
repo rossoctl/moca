@@ -1170,3 +1170,22 @@ export async function cmdRetire(
     return failed(c, err);
   }
 }
+
+/**
+ * `sbx templates promote ID [--demote]` (self-serve spec §6.1; admins): make a template system-wide,
+ * or personal again. Prints `<id>: system-wide` or `<id>: personal`, with ` (no change)` when the
+ * control plane changed nothing (`record` null); `--json`, the answer.
+ */
+export async function cmdPromote(c: SbxCtx, id: string, demote: boolean): Promise<number> {
+  try {
+    const r = demote ? await c.api.demoteTemplate(id) : await c.api.promoteTemplate(id);
+    if (c.json) c.io.out(JSON.stringify(r) + '\n');
+    else
+      c.io.out(
+        `${sanitizeRemote(r.templateId)}: ${r.systemWide ? 'system-wide' : 'personal'}${r.record === null ? ' (no change)' : ''}\n`,
+      );
+    return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}

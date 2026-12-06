@@ -658,6 +658,27 @@ describe.skipIf(!havePython)('verify-provenance.py agrees with verifyExport', ()
     expect(r.out).toMatch(/FAIL/);
   });
 
+  it('a chain with a promote record verifies', async () => {
+    const s = store();
+    await onboard(s);
+    // Self-serve templates §6.1: an admin promotes the template, then demotes it.
+    for (const [from, to] of [
+      [false, true],
+      [true, false],
+    ])
+      await s.append({
+        stream: 'template/demo-app',
+        kind: 'promote',
+        subject: 'github:admin',
+        body: { from, to },
+      });
+    const doc = JSON.parse(JSON.stringify(await s.export(['template/demo-app'])));
+    expect(verifyExport(doc).ok).toBe(true);
+    const r = runVerifier(doc);
+    expect(r.status).toBe(0);
+    expect(r.out).toContain('ok template/demo-app: 6 records');
+  });
+
   it('refuses a kind it does not know, as verifyExport does', async () => {
     const s = store();
     await onboard(s);

@@ -230,8 +230,9 @@ the credentials the host swaps in:
 
 templates: what a sandbox is created from:
   mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
-                                                 their onboarding state, readiness and tags, and
-                                                 where a failed or rejected build ended
+                                                 their kind (built-in, system or personal),
+                                                 onboarding state, readiness and tags, and where a
+                                                 failed or rejected build ended
   mocactl sbx quota [--json]                     your template quotas and use, your memory
                                                  allowance (what it is charged with, if one
                                                  applies), and your live-sandbox cap
@@ -327,6 +328,23 @@ admins only:
   mocactl sbx templates transfer ID SUBJECT [--json]
                                                  make SUBJECT (github:<id> or oidc:<sub>) its owner
                                                  (admins only)
+  mocactl sbx templates promote ID [--demote] [--json]
+                                                 make a shareable template system-wide (its builds
+                                                 charged to nobody, a new build not gated by its
+                                                 owner's allowance), or, with --demote, personal
+                                                 again; its owner keeps every owner action (admins
+                                                 only)
+  mocactl sbx templates owners [--enable] [--json]
+                                                 who owns templates: per owner, each template with
+                                                 a registered default build (id:kind:costMib), the
+                                                 memory allowance that activates all their
+                                                 personal ones, and the one they have. --enable:
+                                                 for each owner with no override who needs any and
+                                                 whose allowance does not cover it, an override at
+                                                 that allowance (the default's other counters),
+                                                 written only if still none: prints old -> new;
+                                                 the others go on after a failed one; exit 1 if
+                                                 one was not written (admins only)
   mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the

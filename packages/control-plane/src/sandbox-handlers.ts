@@ -27,6 +27,7 @@ import {
 } from './sandbox-config.js';
 import {
   alreadyCharged,
+  chargeable,
   chargedTo,
   costMib,
   hostManaged,
@@ -952,6 +953,11 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
   };
 }
 
+/** A template's kind (self-serve templates §6.1): declared (owner null), system-wide, or personal. */
+function templateKind(d: TemplateDoc): 'built-in' | 'system' | 'personal' {
+  return d.owner === null ? 'built-in' : d.systemWide === true ? 'system' : 'personal';
+}
+
 /** One template on the wire (openapi Template): today's three fields first, then its builds. */
 function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
   const def = resolveBuild(d, {});
@@ -963,6 +969,10 @@ function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
     owner: d.owner,
     // In effect: private while any registered build is self-attested.
     visibility: effectiveVisibility(d, f.trusted),
+    // Self-serve templates §6.1: promoted by an admin, and the kind that follows (owner null is
+    // built-in, whatever the flag).
+    systemWide: d.systemWide === true,
+    kind: templateKind(d),
     // Self-attestation: `self` when any registered build is self-attested now.
     attestation: d.builds.some(
       (b) => b.status === 'registered' && attestationOf(b, f.trusted) === 'self',
@@ -1140,6 +1150,12 @@ function policyLock(store: PolicyStore): SubjectQueue {
 const OWNER_MOVED = new Error('the template changed owner');
 
 /**
+ * Thrown inside a create's write when the template's system-wide state is not the one the create
+ * gate judged (a promote or demote landed in between): the whole admission runs again, gate first.
+ */
+const GATE_MOVED = new Error("the template's system-wide state changed");
+
+/**
  * One create at a time per gate record sha256, per catalog, within this process: X1.self.scope's
  * lookup (who already self-attested the record) and the create's write run as one step, so two
  * subjects sending the same untrusted record at once can't both claim it. The catalog serializes
@@ -1180,7 +1196,22 @@ async function createBuild(ctx: RequestCtx, deps: CpDeps, existing: boolean) {
     throw new CpError('invalid_request', "visibility must be 'private' or 'deployment'");
   }
   const gateSha = gateRecordBytes ? `sha256:${sha256Hex(gateRecordBytes)}` : undefined;
-  const admit = () => admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha);
+  // A promote or demote between the create gate's read and the write runs the admission again,
+  // so the gate judges the state the write lands on (GATE_MOVED).
+  const admit = async () => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha);
+      } catch (err) {
+        if (err !== GATE_MOVED) throw err;
+        if (attempt >= 3)
+          throw new CpError(
+            'internal_error',
+            "the template's system-wide state kept changing; retry the create",
+          );
+      }
+    }
+  };
   return gateSha ? gateClaimQueue(cat).run(gateSha, admit) : admit();
 }
 
@@ -1207,8 +1238,16 @@ async function admitBuild(
   // write throw OWNER_MOVED, and the create comes back through the gate under the new owner.
   const judgedOwner = (cur: TemplateDoc | null | undefined): string | null =>
     cur && (cur.owner === p.sub || isAdmin(p)) ? cur.owner : p.sub;
-  const gate = async (owner: string | null): Promise<void> => {
-    if (owner === null || memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib !== 0)
+  // A new build of a system-wide template is charged to nobody, so it is not gated (§5.1, §6.2),
+  // on either create route (POST /v1/templates on an existing id included). A system-wide template
+  // is deployment-visible, so skipping is no existence oracle either. `stored` is the template as
+  // read for this attempt; a promote or demote before the write throws GATE_MOVED there.
+  const gate = async (owner: string | null, stored: TemplateDoc | null): Promise<void> => {
+    if (
+      stored?.systemWide === true ||
+      owner === null ||
+      memoryFor(pol, owner, deps.config.workerTokens === true)?.limitMib !== 0
+    )
       return;
     // No stream is written for a refused create: one audit line, as a policy refusal on a new id.
     if (TEMPLATE_ID_RE.test(id))
@@ -1227,8 +1266,9 @@ async function admitBuild(
     );
   };
   const current = existing ? await cat.get(id) : null;
+  let stored = existing ? current : TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
   let gateOwner = judgedOwner(current);
-  await gate(gateOwner);
+  await gate(gateOwner, stored);
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
@@ -1349,6 +1389,9 @@ async function admitBuild(
           if ((cur?.owner ?? p.sub) !== charged) throw OWNER_MOVED;
           // The gate judged the owner read before the write; a transfer since judges it again.
           if (judgedOwner(cur) !== gateOwner) throw OWNER_MOVED;
+          // The create gate was judged on `stored`: skipped for a system-wide template. A promote
+          // or demote meanwhile runs the admission again through the gate.
+          if ((cur?.systemWide === true) !== (stored?.systemWide === true)) throw GATE_MOVED;
           // A self-attested build on a template others can see would reach them on its owner's own
           // gate (self-attestation): refused; the template must be private, or an admin trusts the
           // record.
@@ -1491,8 +1534,10 @@ async function admitBuild(
       if (err !== OWNER_MOVED) throw err;
       if (attempt >= 3)
         throw new CpError('internal_error', "the template's owner kept changing; retry the create");
-      gateOwner = judgedOwner(existing ? await cat.get(id) : null);
-      await gate(gateOwner);
+      const again = TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
+      stored = again;
+      gateOwner = judgedOwner(existing ? again : null);
+      await gate(gateOwner, stored);
     }
   }
   if (reused) {
@@ -2827,6 +2872,9 @@ async function updateTemplate(ctx: RequestCtx, deps: CpDeps) {
   const records: Record<string, string> = {};
   const after = await cat.update(d0.id, async (c) => {
     const cur = own(c);
+    // A system-wide template stays deployment-visible until an admin demotes it (§6.1).
+    if (visibility === 'private' && cur.systemWide === true)
+      throw new CpError('system_wide', 'demote it first');
     // Self-attestation (subject-trust spec §6): a template with a self-attested build, registered
     // or on its way there, stays private until an admin trusts the record; refused as at create.
     if (
@@ -2931,6 +2979,113 @@ async function transferTemplateOwner(ctx: RequestCtx, deps: CpDeps) {
     });
   }
   return { status: 200, body: { templateId: d0.id, subject: p.sub, owner, before, record } };
+}
+
+/**
+ * POST /v1/templates/{id}/promote | demote (§6.1): admins only, idempotent, a `promote` record.
+ *
+ * A promotion covers every build of the template, later ones too (§6.2): its builds are charged to
+ * nobody, and a new build of it is not gated by its owner's allowance. The owner keeps every owner
+ * action. Only a template others can already use is promoted: deployment-visible in effect, and no
+ * build on its way to use self-attested now. A demotion is refused for nothing (§13): running
+ * leases stay, and the owner's next activation is judged against their allowance.
+ */
+async function setSystemWide(ctx: RequestCtx, deps: CpDeps, to: boolean) {
+  const p = requireEnrolled(ctx, deps);
+  if (!isAdmin(p))
+    throw new CpError(
+      'forbidden',
+      "changing a template's system-wide state requires the admin role",
+    );
+  const { cat, prov } = writable(deps);
+  const d0 = await visibleTemplate(deps, p, ctx.params.id ?? '');
+  const trusted = await trustedSet(deps);
+  let from = false;
+  let record: string | null = null;
+  await cat.update(d0.id, async (cur) => {
+    if (!cur) throw new CpError('template_not_found', 'no such template');
+    if (cur.owner === null)
+      throw new CpError('invalid_request', 'a built-in template is already for everyone');
+    from = cur.systemWide === true;
+    if (from === to) return cur;
+    if (
+      to &&
+      (effectiveVisibility(cur, trusted) !== 'deployment' ||
+        cur.builds.some((x) => REUSABLE.has(x.status) && attestationOf(x, trusted) === 'self'))
+    )
+      throw new CpError(
+        'not_shareable',
+        'a system-wide template must be deployment-visible and deployment-attested',
+      );
+    [record] = await appendRecords(prov, [
+      { stream: `template/${d0.id}`, kind: 'promote', subject: p.sub, body: { from, to } },
+    ]);
+    return { ...cur, systemWide: to };
+  });
+  if (record !== null) {
+    const decision = to ? 'template_promoted' : 'template_demoted';
+    await auditBestEffort(deps, decision, d0.id, { subject: p.sub, decision });
+  }
+  return {
+    status: 200 as const,
+    body: { templateId: d0.id, systemWide: to, subject: p.sub, record },
+  };
+}
+
+/**
+ * GET /v1/template-owners (self-serve templates §8.2, §13): for admins, each owner's templates that
+ * have a registered default build, their kind and cost, and the memory allowance the owner needs
+ * to activate all of them (the sum over the personal ones: a system-wide template is charged to
+ * nobody). `allowance` is the owner's memoryFor now, or null where no allowance rule applies.
+ * Declared templates (no owner) are not listed, nor an owner with nothing to activate.
+ */
+async function listTemplateOwners(ctx: RequestCtx, deps: CpDeps) {
+  const p = requireEnrolled(ctx, deps);
+  if (!isAdmin(p))
+    throw new CpError('forbidden', 'listing template owners requires the admin role');
+  const { cat, policy } = writable(deps);
+  const { policy: pol } = await policy.current();
+  const autoInstall = deps.config.workerTokens === true;
+  type Owned = { id: string; kind: 'system' | 'personal'; buildId: string; costMib: number };
+  const byOwner = new Map<string, Owned[]>();
+  // neededMib (§8.2): what an allowance must cover so that --enable never writes one the owner
+  // already exceeds. It is the union of each personal template's registered default build and
+  // every personal build of the owner's that is chargeable now (a superseded one still leased or
+  // running included), each worker once (a build with no worker yet, once per template and build
+  // id), at its costMib.
+  const nowS = seconds(deps);
+  const hosts = hostViewsOf(deps);
+  const busy = await busyWorkers(deps, nowS);
+  const needed = new Map<string, Map<string, number>>();
+  const need = (owner: string, d: TemplateDoc, b: TemplateBuild) => {
+    const m = needed.get(owner) ?? new Map<string, number>();
+    m.set(b.worker !== '' ? `w:${b.worker}` : `b:${d.id}/${b.buildId}`, costMib(b));
+    needed.set(owner, m);
+  };
+  for (const d of await cat.list()) {
+    if (d.owner === null) continue;
+    if (isPersonal(d))
+      for (const b of d.builds)
+        if (hostManaged(b) && chargeable(b, nowS, hosts, busy)) need(d.owner, d, b);
+    const def = resolveBuild(d, {});
+    if (!def || def.status !== 'registered') continue;
+    // Agrees with templateKind: the owner-null (built-in) templates were skipped above.
+    const kind = isPersonal(d) ? 'personal' : 'system';
+    if (kind === 'personal') need(d.owner, d, def);
+    const list = byOwner.get(d.owner) ?? [];
+    list.push({ id: d.id, kind, buildId: def.buildId, costMib: costMib(def) });
+    byOwner.set(d.owner, list);
+  }
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const owners = [...byOwner.entries()]
+    .sort(([a], [b]) => cmp(a, b))
+    .map(([owner, templates]) => ({
+      owner,
+      templates: templates.sort((a, b) => cmp(a.id, b.id)),
+      neededMib: [...(needed.get(owner)?.values() ?? [])].reduce((n, c) => n + c, 0),
+      allowance: memoryFor(pol, owner, autoInstall),
+    }));
+  return { status: 200, body: { owners } };
 }
 
 /**
@@ -3127,6 +3282,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   removeTemplateTag,
   updateTemplate,
   transferTemplateOwner,
+  promoteTemplate: (ctx, deps) => setSystemWide(ctx, deps, true),
+  demoteTemplate: (ctx, deps) => setSystemWide(ctx, deps, false),
+  listTemplateOwners,
 
   // Activation leases (§6.3): take or renew, and release.
   activateTemplate: activate,

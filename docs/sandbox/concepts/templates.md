@@ -205,8 +205,8 @@ quota). It bounds the memory that the active builds of the templates you own may
   (`mocactl sbx templates deactivate ID --all`).
 - **Built-in templates cost nothing.** Templates with no owner (declared, or the deployment's own)
   are charged to nobody, and their activation checks no quota; the templates imported from
-  `SH_SANDBOX_TEMPLATES` take no activation at all. An admin can make a template system-wide
-  (coming with promotion), which then costs nobody's allowance either.
+  `SH_SANDBOX_TEMPLATES` take no activation at all. An admin can make a template
+  [system-wide](#system-wide-templates), which then costs nobody's allowance either.
 - **0 means creation is off.** With an allowance of 0, a template create, or a new build of one you
   own, is refused `403 templates_not_enabled`. Everything else stays open: you can still use the
   templates you can see.
@@ -219,3 +219,36 @@ quota). It bounds the memory that the active builds of the templates you own may
 `mocactl sbx quota` shows your allowance, its use and the builds it is charged with
 ([Make your own templates](../how-to/templates.md#your-memory-allowance)). The quota fields are in
 the [Template API](../reference/templates-api.md#quotas).
+
+## System-wide templates
+
+An admin can **promote** a template to system-wide, to offer it to everyone without charging
+anyone's allowance for it. Every template has one of three kinds, shown in the `KIND` column of
+`mocactl sbx templates ls` and as `kind` in the API:
+
+| Kind       | What it is                                                                                    | Charged to            |
+| ---------- | --------------------------------------------------------------------------------------------- | --------------------- |
+| `built-in` | a template with no owner: one the deployment declares, or imports from `SH_SANDBOX_TEMPLATES` | nobody                |
+| `system`   | a template someone owns that an admin promoted to system-wide                                 | nobody                |
+| `personal` | any other template someone owns                                                               | its owner's allowance |
+
+- **Only an admin promotes, and only a shareable template.** A template must already be
+  deployment-visible, and no build of it may be self-attested (an admin trusts its gate record
+  first). Otherwise the promotion is refused `409 not_shareable`. A built-in template is already
+  for everyone, so it cannot be promoted.
+- **It costs nobody's allowance.** A promotion covers every build of the template, later ones too.
+  Its builds leave the owner's allowance at once, a build in use included, and an activation of one
+  checks no quota. A new build of it is never refused `403 templates_not_enabled`, even for an
+  owner with an allowance of 0.
+- **It still starts on demand.** A system-wide template's builds are activated by lease, start
+  when someone needs them and stop when no one holds a lease, as any store template's do.
+  Personal and system-wide templates run on the same hosts.
+- **The owner stays the owner.** They keep every owner action: tags, edits, new builds, retires.
+  The one exception is visibility: while it is system-wide, making it `private` is refused
+  `409 system_wide` ("demote it first").
+- **An admin can demote it again.** It is then a personal template, charged to its owner from then
+  on. A demotion is never refused, even when it puts the owner over their allowance: running
+  leases stay, and the owner's next activation over the allowance is refused.
+
+Each promotion and demotion is a `promote` provenance record naming the admin. To ask for one, see
+[Make your own templates](../how-to/templates.md#ask-an-admin-to-make-your-template-system-wide).

@@ -35,18 +35,32 @@ their error codes, policy rule ids and quotas. The full contract, every field an
 
 ## Reads
 
-| Method | Path                                | Who    | What it does                                                                               | `mocactl sbx`         |
-| ------ | ----------------------------------- | ------ | ------------------------------------------------------------------------------------------ | --------------------- |
-| GET    | `/v1/templates`                     | client | the templates you can see, with their builds and readiness, and each host's limits and use | `templates`, `hosts`  |
-| GET    | `/v1/templates/{id}`                | client | one template; each build with its spec, the seed included                                  | `templates show ID`   |
-| GET    | `/v1/templates/{id}/builds`         | client | its builds, newest first                                                                   | `templates show ID`   |
-| GET    | `/v1/templates/{id}/builds/{build}` | client | one build, by its build id (URL-encoded) or by the `b-<26 hex>` handle its create answered | `templates follow ID` |
-| GET    | `/v1/templates/{id}/tags`           | client | its tags, each with its build and who set it when                                          |                       |
-| GET    | `/v1/policy`                        | client | the policy (profiles, registries, trusted gate records, quotas), its `digest` and `record` | `policy`              |
-| GET    | `/v1/quota`                         | client | your template quotas and use, where each comes from, and your live-sandbox cap             | `quota`               |
+| Method | Path                                | Who    | What it does                                                                                                                                                                         | `mocactl sbx`         |
+| ------ | ----------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------- |
+| GET    | `/v1/templates`                     | client | the templates you can see, with their builds and readiness, and each host's limits and use                                                                                           | `templates`, `hosts`  |
+| GET    | `/v1/templates/{id}`                | client | one template; each build with its spec, the seed included                                                                                                                            | `templates show ID`   |
+| GET    | `/v1/templates/{id}/builds`         | client | its builds, newest first                                                                                                                                                             | `templates show ID`   |
+| GET    | `/v1/templates/{id}/builds/{build}` | client | one build, by its build id (URL-encoded) or by the `b-<26 hex>` handle its create answered                                                                                           | `templates follow ID` |
+| GET    | `/v1/templates/{id}/tags`           | client | its tags, each with its build and who set it when                                                                                                                                    |                       |
+| GET    | `/v1/policy`                        | client | the policy (profiles, registries, trusted gate records, quotas), its `digest` and `record`                                                                                           | `policy`              |
+| GET    | `/v1/quota`                         | client | your template quotas and use, where each comes from, and your live-sandbox cap                                                                                                       | `quota`               |
+| GET    | `/v1/template-owners`               | admin  | each owner's templates with a registered default build (`id`, `kind`, `buildId`, `costMib`), the allowance that activates their personal ones (`neededMib`), and their allowance now | `templates owners`    |
 
 The `hosts` list in `GET /v1/templates` is empty until a host agent reports, which never means
 "no limit". Poll a build's `status` to follow it, and its `readiness` before a use.
+
+Each template carries `owner`, `systemWide` and `kind`: `built-in` (no owner: the deployment
+declared or imported it), `system` (owned, and promoted to system-wide by an admin) or `personal`
+(owned, charged to its owner's memory allowance).
+
+`GET /v1/template-owners` answers
+`{owners: [{owner, templates: [{id, kind, buildId, costMib}], neededMib, allowance}]}`, one entry per
+owner, sorted by subject. It lists only templates with a registered default build (one with none
+has nothing to activate), and no declared template. `neededMib` is what an allowance must cover so
+that writing it never leaves the owner over it: the `costMib` of the union of each `personal`
+template's registered default build and every build of the owner's personal templates charged now
+(leased, running or busy, a superseded one included), each worker counted once; `allowance` is `{limitMib, source}`, or `null` where no allowance rule applies. It sits outside
+`/v1/templates/`, so `owners` stays a valid template id.
 
 ## Create and builds
 
@@ -74,7 +88,7 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
 - **Not enabled.** When the template's owner (you, for a new id) has a memory allowance of 0, the
   create is refused `403 templates_not_enabled` before any other check. It judges the owner, so an
   admin adding a build to your template is refused when your allowance is 0
-  ([Quotas](#quotas)).
+  ([Quotas](#quotas)). A new build of a system-wide template is never refused so.
 - **A full queue.** On `429 quota_exceeded` with `quota: buildsQueued`, wait for a build to finish
   and send the same create again; `mocactl sbx templates create` does that by itself, up to its
   `--timeout`.
@@ -87,6 +101,8 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
 | DELETE | `/v1/templates/{id}/tags/{tag}`            | owner, admin | remove a tag; its build stays. `default` is moved, never removed (`400`)                         | `templates untag ID TAG`            |
 | PATCH  | `/v1/templates/{id}`                       | owner, admin | change `visibility` (`private` or `deployment`) or `description` (at most 1024 characters)       | `templates edit ID`                 |
 | PUT    | `/v1/templates/{id}/owner`                 | admin        | hand the template to another enrolled subject (`{owner}`: `github:<id>` or `oidc:<sub>`)         | `templates transfer ID SUBJECT`     |
+| POST   | `/v1/templates/{id}/promote`               | admin        | make the template system-wide: its builds, later ones included, are charged to nobody (no body)  | `templates promote ID`              |
+| POST   | `/v1/templates/{id}/demote`                | admin        | make a system-wide template personal again (no body)                                             | `templates promote ID --demote`     |
 | POST   | `/v1/templates/{id}/retire`                | owner, admin | retire every build (`{reason?}`, at most 1024 characters)                                        | `templates retire ID`               |
 | DELETE | `/v1/templates/{id}/builds/{build}`        | owner, admin | retire one build; the others stay; a `default` on it moves to the newest registered one          | `templates retire ID --build B`     |
 | POST   | `/v1/templates/{id}/builds/{build}/reject` | admin        | reject a registered build after the fact (`{reason}`, 1 to 1024 characters); it cannot be undone | none: call the route                |
@@ -100,6 +116,14 @@ The `hosts` list in `GET /v1/templates` is empty until a host agent reports, whi
   and then remove it.
 - `deployment` visibility, and a transfer, are refused `409 self_attested` for a template with a
   self-attested build until an admin trusts its gate record.
+- **Promote and demote** answer `{templateId, systemWide, subject, record}`. Each writes a
+  `promote` record, `{from, to}`, naming the admin; an unchanged state answers `record: null`. A
+  promotion is refused `409 not_shareable` unless the template is `deployment`-visible in effect
+  and no build of it, registered or on its way there, is self-attested now; a built-in template
+  is `400 invalid_request`. While promoted, the owner keeps every owner action, a new build of
+  it is never refused `403 templates_not_enabled`, and `visibility: private` is refused
+  `409 system_wide` ("demote it first"). A demotion is never refused: running leases stay, and
+  the builds are charged to the owner again from then on.
 
 ## Activation
 
@@ -173,11 +197,13 @@ operators find them in [the runbook](../../operate/sandbox-service/runbook.md#th
 | 400  | `invalid_request`       | a malformed body or field; a route that needs the template store on a deployment without one; a cancel of a build not `queued`, `building` or `probing`; removing `default`; a tag moved onto a build that is not registered                                                                         | fix the request; the message names the field                                                       |
 | 400  | `unknown_template`      | a sandbox or session names an unknown id, tag or build, one you cannot see, or a build that is not registered (a rejected one included)                                                                                                                                                              | check `mocactl sbx templates ls`                                                                   |
 | 403  | `not_enrolled`          | the caller is not enrolled for sandboxes                                                                                                                                                                                                                                                             | ask your operator to enroll you                                                                    |
-| 403  | `forbidden`             | not the template's owner or an admin, or an admin-only route; a `deactivate` with `all: true` from neither; a widening policy write by an admin not named in the settings                                                                                                                            |                                                                                                    |
-| 403  | `templates_not_enabled` | a create or a new build of a template whose owner has a memory allowance of 0: "making templates isn't enabled for you on this deployment; ask an admin"                                                                                                                                             | ask an admin for a memory allowance                                                                |
+| 403  | `forbidden`             | not the template's owner or an admin, or an admin-only route (a promote, a demote, `GET /v1/template-owners`); a `deactivate` with `all: true` from neither; a widening policy write by an admin not named in the settings                                                                           |                                                                                                    |
+| 403  | `templates_not_enabled` | a create or a new build of a template whose owner has a memory allowance of 0 (never a new build of a system-wide template): "making templates isn't enabled for you on this deployment; ask an admin"                                                                                               | ask an admin for a memory allowance                                                                |
 | 403  | `mode_not_allowed`      | a sandbox create or mode change asks for a lease mode the deployment does not allow                                                                                                                                                                                                                  | use `per-exec`                                                                                     |
 | 404  | `template_not_found`    | an unknown template or build, or another subject's `private` template                                                                                                                                                                                                                                | check the id                                                                                       |
 | 409  | `template_exists`       | the id is another subject's                                                                                                                                                                                                                                                                          | pick another id                                                                                    |
+| 409  | `not_shareable`         | a promotion of a template that is not `deployment`-visible, or that has a self-attested build                                                                                                                                                                                                        | make it `deployment`-visible (an admin trusts a self-attested build's gate record first)           |
+| 409  | `system_wide`           | `visibility: private` for a system-wide template: "demote it first"                                                                                                                                                                                                                                  | ask an admin to demote it, then change the visibility                                              |
 | 409  | `self_attested`         | `deployment` visibility or a transfer for a template with a self-attested build, or a self-attested build added to a deployment-visible template                                                                                                                                                     | keep it private until an admin trusts the record                                                   |
 | 409  | `template_not_active`   | a use on a build that is not active; its activation has started unless `activate: false`                                                                                                                                                                                                             | retry the same call after `Retry-After`                                                            |
 | 409  | `no_active_slot`        | every host holding the build is at its active limit with leased builds, or (`reason: memory`) has no memory for its worker                                                                                                                                                                           | retry after `Retry-After`                                                                          |
@@ -235,13 +261,13 @@ worker. With worker tokens off, neither runs. A failed build's reason leads with
 
 ## Quotas
 
-| Quota          | Default | Counts                                                                                       | Checked on                                                                 | Refusal                                                                  |
-| -------------- | ------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `templates`    | 100     | templates you own with a build registered or on its way there                                | a create of a template that holds no such build                            | `429 quota_exceeded`, `quota: templates`                                 |
-| `buildsQueued` | 10      | builds of your templates not yet built (`queued`, `building` or `probing`)                   | a create or new build that queues one                                      | `429 quota_exceeded`, `quota: buildsQueued`                              |
-| `active`       | 8       | builds you hold a live activation lease on, on templates whose owner has no memory allowance | an activation, and a first use that takes a lease                          | `429 quota_exceeded`, `quota: active`                                    |
-| `owned`        | 200     | template ids you own in any status, failed and retired ones included                         | a create of a new id                                                       | `429 quota_exceeded`, `quota: owned`                                     |
-| `memoryMib`    | not set | the memory, in MiB, your templates' charged builds hold, whoever uses them                   | an activation, and a first use that takes a lease; 0 also refuses a create | `429 quota_exceeded`, `quota: memory`; at 0, `403 templates_not_enabled` |
+| Quota          | Default | Counts                                                                                                | Checked on                                                                 | Refusal                                                                  |
+| -------------- | ------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `templates`    | 100     | templates you own with a build registered or on its way there                                         | a create of a template that holds no such build                            | `429 quota_exceeded`, `quota: templates`                                 |
+| `buildsQueued` | 10      | builds of your templates not yet built (`queued`, `building` or `probing`)                            | a create or new build that queues one                                      | `429 quota_exceeded`, `quota: buildsQueued`                              |
+| `active`       | 8       | builds you hold a live activation lease on, on personal templates whose owner has no memory allowance | an activation, and a first use that takes a lease                          | `429 quota_exceeded`, `quota: active`                                    |
+| `owned`        | 200     | template ids you own in any status, failed and retired ones included                                  | a create of a new id                                                       | `429 quota_exceeded`, `quota: owned`                                     |
+| `memoryMib`    | not set | the memory, in MiB, your templates' charged builds hold, whoever uses them                            | an activation, and a first use that takes a lease; 0 also refuses a create | `429 quota_exceeded`, `quota: memory`; at 0, `403 templates_not_enabled` |
 
 - The defaults are the default policy's; your deployment's may differ, and an admin may set
   yours apart (`mocactl sbx templates quota`). `mocactl sbx quota` (`GET /v1/quota`) shows the
@@ -250,8 +276,8 @@ worker. With worker tokens off, neither runs. A failed build's reason leads with
 - `memoryMib`, the **memory allowance**, is a whole number of MiB, 0 or more. A build of a
   template you own is charged at its guest RAM plus 128 MiB while anyone holds a live lease on it,
   or its worker runs or is busy on a host (in its idle grace, or with a live sandbox or a pinned
-  session). A template the deployment declares is charged to nobody, and its activation checks no
-  quota. An override without `memoryMib` has the default's. With neither set it reads as 0
+  session). A template the deployment declares, and a system-wide one (`kind: system`), is charged
+  to nobody, and its activation checks no quota: neither `memoryMib` nor `active`. An override without `memoryMib` has the default's. With neither set it reads as 0
   (`source: unset`) once auto-install is on, and with it off no allowance applies at all.
 - **One rule per lease.** While a template's owner has an allowance, it bounds the leases on that
   template's builds and `active` does not count them; otherwise your `active` applies as before.

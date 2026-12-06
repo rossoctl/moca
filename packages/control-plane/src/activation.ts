@@ -566,11 +566,12 @@ export function place(
 }
 
 /**
- * A store template charged to its owner (self-serve templates §5.2): one with an owner. A declared
- * or imported template (owner null) is charged to nobody. Step 6 adds: and not system-wide.
+ * A store template charged to its owner (self-serve templates §5.2): one with an owner, not
+ * promoted to system-wide (§6.2). A declared or imported template (owner null), and a system-wide
+ * one, is charged to nobody and checked against no quota.
  */
 export function isPersonal(d: TemplateDoc): boolean {
-  return d.owner !== null;
+  return d.owner !== null && d.systemWide !== true;
 }
 
 /**

@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { leaseNotice } from '@moca/sandbox-client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiError, errorFromResponse } from '../src/api/errors.js';
-import { openSbxRuntime, sbxMain } from '../src/sbx/cli.js';
+import { saveAuth } from '../src/config.js';
+import { openSbxRuntime, sbxMain, sbxPaths } from '../src/sbx/cli.js';
 import type { SbxHost } from '../src/sbx/api.js';
 import { refusalText, SBX_EXIT } from '../src/sbx/commands.js';
 import { dryRun } from '../src/sbx/dry-run.js';
@@ -27,6 +28,7 @@ import {
   URL_,
   workspaces,
   type Handler,
+  LOGIN,
   MADE_UP_NAME,
 } from './helpers/sbx.js';
 
@@ -122,9 +124,9 @@ describe('sbx templates: readiness and tags', () => {
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
     expect(w.out()).toBe(
-      'ID         ONBOARDING  READINESS  TAGS            DESCRIPTION\n' +
-        'my-python  registered  active     default,stable  Python 3.12\n' +
-        'node22     registered  unknown    default         Node 22\n',
+      'ID         KIND      ONBOARDING  READINESS  TAGS            DESCRIPTION\n' +
+        'my-python  personal  registered  active     default,stable  Python 3.12\n' +
+        'node22     personal  registered  unknown    default         Node 22\n',
     );
   });
 
@@ -195,11 +197,11 @@ describe('sbx templates: readiness and tags', () => {
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
     expect(w.out()).toBe(
-      'ID      ONBOARDING  READINESS  TAGS  DESCRIPTION\n' +
-        'mrw-2g  failed      -          -     Remote worker, 2 GiB\n' +
-        'strict  rejected    -          -     Python 3.12\n' +
-        'gone    failed      -          -     Python 3.12\n' +
-        'slow    building    -          -     Python 3.12\n' +
+      'ID      KIND      ONBOARDING  READINESS  TAGS  DESCRIPTION\n' +
+        'mrw-2g  personal  failed      -          -     Remote worker, 2 GiB\n' +
+        'strict  personal  rejected    -          -     Python 3.12\n' +
+        'gone    personal  failed      -          -     Python 3.12\n' +
+        'slow    personal  building    -          -     Python 3.12\n' +
         '\n' +
         'mrw-2g: build failed at build (mocactl sbx templates show mrw-2g)\n' +
         'strict: build rejected by rule X1.trusted (mocactl sbx templates show strict)\n' +
@@ -222,9 +224,9 @@ describe('sbx templates: readiness and tags', () => {
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
     expect(w.out()).toBe(
-      'ID                         ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
-        'my-python                  registered  inactive   -        Python 3.12\n' +
-        'a-much-longer-template-id  registered  -          default  Python 3.12\n',
+      'ID                         KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
+        'my-python                  personal  registered  inactive   -        Python 3.12\n' +
+        'a-much-longer-template-id  personal  registered  -          default  Python 3.12\n',
     );
     const empty = world({
       'GET /v1/templates': () => ({ status: 200, body: { templates: [], hosts: [] } }),
@@ -2158,5 +2160,357 @@ describe('templates create --dry-run', () => {
 describe('retire --wait default', () => {
   it("outlasts the 600 s a host keeps shipping an ended sandbox's egress before the removal", () => {
     expect(RETIRE_TIMEOUT_S).toBeGreaterThan(600);
+  });
+});
+
+describe('sbx templates promote and the kind in templates ls (self-serve §6.1)', () => {
+  const RECORD = `sha256:${'e'.repeat(64)}`;
+  const answer = (systemWide: boolean, record: string | null = RECORD) => ({
+    status: 200,
+    body: { templateId: 'my-python', systemWide, subject: 'github:1', record },
+  });
+
+  it('templates promote ID posts promote; --demote posts demote', async () => {
+    const w = world({
+      'POST /v1/templates/my-python/promote': () => answer(true),
+      'POST /v1/templates/my-python/demote': () => answer(false),
+    });
+    expect(await w.run(['templates', 'promote', 'my-python'])).toBe(0);
+    expect(w.cp.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/v1/templates/my-python/promote',
+    });
+    expect(w.out()).toBe('my-python: system-wide\n');
+    expect(await w.run(['templates', 'promote', 'my-python', '--demote'])).toBe(0);
+    expect(w.cp.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/v1/templates/my-python/demote',
+    });
+    expect(w.out()).toBe('my-python: personal\n');
+    expect(await w.run(['templates', 'promote', 'my-python', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toEqual(answer(true).body);
+  });
+
+  it('says (no change) for record null', async () => {
+    const w = world({
+      'POST /v1/templates/my-python/promote': () => answer(true, null),
+      'POST /v1/templates/my-python/demote': () => answer(false, null),
+    });
+    expect(await w.run(['templates', 'promote', 'my-python'])).toBe(0);
+    expect(w.out()).toBe('my-python: system-wide (no change)\n');
+    expect(await w.run(['templates', 'promote', 'my-python', '--demote'])).toBe(0);
+    expect(w.out()).toBe('my-python: personal (no change)\n');
+  });
+
+  it('fails a refused promotion, naming the refusal', async () => {
+    const w = world({
+      'POST /v1/templates/my-python/promote': () => ({
+        status: 409,
+        body: { error: 'not_shareable', message: 'a build of my-python is self-attested' },
+      }),
+    });
+    expect(await w.run(['templates', 'promote', 'my-python'])).toBe(1);
+    expect(w.err()).toContain('a build of my-python is self-attested');
+    expect(w.out()).toBe('');
+  });
+
+  it('--demote only applies to templates promote', async () => {
+    const w = world({});
+    expect(await w.run(['templates', 'show', 'my-python', '--demote'])).toBe(2);
+    expect(w.err()).toContain('--demote only applies to templates promote');
+    expect(await w.run(['ls', '--demote'])).toBe(2);
+    expect(await w.run(['templates', 'promote'])).toBe(2);
+    expect(w.err()).toContain('templates promote takes one template ID');
+    expect(await w.run(['templates', 'promote', 'a', 'b'])).toBe(2);
+    expect(w.cp.calls).toEqual([]);
+  });
+
+  it("ls shows built-in, system and personal, and personal for an older control plane's owned template", async () => {
+    const w = world({
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: {
+          templates: [
+            template({ id: 'node22', owner: null, kind: 'built-in', systemWide: false }),
+            template({ id: 'shared', kind: 'system', systemWide: true }),
+            template({ id: 'mine', kind: 'personal', systemWide: false }),
+            // An older control plane: no kind; owner null is built-in, an owner personal.
+            template({ id: 'old-own' }),
+            template({ id: 'old-decl', owner: null }),
+          ],
+          hosts: [],
+        },
+      }),
+    });
+    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(w.out()).toBe(
+      'ID        KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
+        'node22    built-in  registered  inactive   default  Python 3.12\n' +
+        'shared    system    registered  inactive   default  Python 3.12\n' +
+        'mine      personal  registered  inactive   default  Python 3.12\n' +
+        'old-own   personal  registered  inactive   default  Python 3.12\n' +
+        'old-decl  built-in  registered  inactive   default  Python 3.12\n',
+    );
+  });
+});
+
+describe('sbx templates owners [--enable] (self-serve §8.2; admins)', () => {
+  const BUILD2 = `sha256:${'2'.repeat(64)}`;
+  const OWNERS = {
+    owners: [
+      {
+        owner: 'github:7',
+        templates: [{ id: 'shared', kind: 'system', buildId: BUILD_ID, costMib: 2176 }],
+        neededMib: 0,
+        allowance: { limitMib: 0, source: 'unset' },
+      },
+      {
+        owner: 'github:8',
+        templates: [{ id: 'r8', kind: 'personal', buildId: BUILD_ID, costMib: 1024 }],
+        neededMib: 1024,
+        allowance: { limitMib: 2048, source: 'subject' },
+      },
+      {
+        owner: 'github:9',
+        templates: [
+          { id: 't1', kind: 'personal', buildId: BUILD_ID, costMib: 4224 },
+          { id: 't2', kind: 'system', buildId: BUILD2, costMib: 2176 },
+        ],
+        neededMib: 4224,
+        allowance: { limitMib: 0, source: 'unset' },
+      },
+      {
+        owner: 'oidc:abc',
+        templates: [{ id: 'o1', kind: 'personal', buildId: BUILD2, costMib: 2176 }],
+        neededMib: 2176,
+        allowance: null,
+      },
+    ],
+  };
+  const LINES =
+    'github:7  needs 0 MiB  allowance 0 (unset)  shared:system:2176\n' +
+    'github:8  needs 1024 MiB  allowance 2048 (subject)  r8:personal:1024\n' +
+    'github:9  needs 4224 MiB  allowance 0 (unset)  t1:personal:4224 t2:system:2176\n' +
+    'oidc:abc  needs 2176 MiB  allowance none  o1:personal:2176\n';
+  const POLICY = `sha256:${'5'.repeat(64)}`;
+  const REC = `sha256:${'6'.repeat(64)}`;
+  const written = (target: string, body: unknown) => ({
+    status: 200,
+    body: {
+      target,
+      subject: 'github:1',
+      quota: { templates: 100, buildsQueued: 10, active: 8, ...(body as object) },
+      before: null,
+      policy: POLICY,
+      record: REC,
+    },
+  });
+  const ifNone = `?${new URLSearchParams({ expect: 'null' })}`;
+  const routes = (over: Record<string, Handler> = {}): Record<string, Handler> => ({
+    'GET /v1/template-owners': () => ({ status: 200, body: OWNERS }),
+    'GET /v1/policy': () => ({
+      status: 200,
+      body: policyView({
+        quotaBySubject: {
+          'github:8': { templates: 3, buildsQueued: 1, active: 1, memoryMib: 2048 },
+        },
+      }),
+    }),
+    'PUT /v1/quota/github%3A9': (req) => written('github:9', req.body),
+    'PUT /v1/quota/oidc%3Aabc': (req) => written('oidc:abc', req.body),
+    ...over,
+  });
+
+  it('templates owners prints one line per owner', async () => {
+    const w = world(routes());
+    expect(await w.run(['templates', 'owners'])).toBe(0);
+    expect(w.out()).toBe(LINES);
+    expect(w.cp.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/template-owners']);
+    expect(await w.run(['templates', 'owners', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toEqual(OWNERS);
+  });
+
+  it('--enable writes an override for each owner with none, at the allowance printed', async () => {
+    const w = world(routes());
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(0);
+    expect(w.err()).toContain(`admin write to ${URL_}`);
+    const calls = w.cp.calls.map((c) => `${c.method} ${c.path}`);
+    expect(calls).toEqual([
+      'GET /v1/policy',
+      'GET /v1/template-owners',
+      `PUT /v1/quota/github%3A9${ifNone}`,
+      `PUT /v1/quota/oidc%3Aabc${ifNone}`,
+    ]);
+    // Step 5's partial write: the memory alone; a new override copies the default's counters.
+    expect(w.cp.calls[2]!.body).toEqual({ memoryMib: 4224 });
+    expect(w.cp.calls[3]!.body).toEqual({ memoryMib: 2176 });
+    expect(w.out()).toContain(LINES);
+    expect(w.out()).toContain(
+      `github:9: the default -> templates 100, builds queued 10, active 8, memoryMib 4224 (policy ${POLICY}, record ${REC})\n`,
+    );
+    expect(w.out()).toContain(
+      `oidc:abc: the default -> templates 100, builds queued 10, active 8, memoryMib 2176 (policy ${POLICY}, record ${REC})\n`,
+    );
+  });
+
+  it('--enable skips an owner with an override and one needing 0', async () => {
+    const w = world(routes());
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(0);
+    expect(w.out()).toContain('github:7: nothing to enable\n');
+    expect(w.out()).toContain('github:8: has an override; not changed\n');
+    expect(w.cp.calls.some((c) => c.path.startsWith('/v1/quota/github%3A7'))).toBe(false);
+    expect(w.cp.calls.some((c) => c.path.startsWith('/v1/quota/github%3A8'))).toBe(false);
+    expect(await w.run(['templates', 'owners', '--enable', '--json'])).toBe(0);
+    const j = JSON.parse(w.out());
+    expect(j.owners).toEqual(OWNERS.owners);
+    expect(j.enable.map((e: { owner: string; result: string }) => [e.owner, e.result])).toEqual([
+      ['github:7', 'nothing_to_enable'],
+      ['github:8', 'has_override'],
+      ['github:9', 'written'],
+      ['oidc:abc', 'written'],
+    ]);
+  });
+
+  it('--enable skips an owner whose default allowance already covers it (above or equal), writes one below', async () => {
+    const own = (owner: string, neededMib: number, limitMib: number) => ({
+      owner,
+      templates: [
+        { id: `${owner.slice(-1)}t`, kind: 'personal', buildId: BUILD_ID, costMib: neededMib },
+      ],
+      neededMib,
+      allowance: { limitMib, source: 'default' },
+    });
+    const body = {
+      owners: [
+        own('github:1', 2048, 4096),
+        own('github:2', 2048, 2048),
+        own('github:3', 2048, 1024),
+      ],
+    };
+    const w = world(
+      routes({
+        'GET /v1/template-owners': () => ({ status: 200, body }),
+        'PUT /v1/quota/github%3A3': (req) => written('github:3', req.body),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(0);
+    expect(w.out()).toContain('github:1: allowance 4096 MiB (default) covers it; not changed\n');
+    expect(w.out()).toContain('github:2: allowance 2048 MiB (default) covers it; not changed\n');
+    expect(w.cp.calls.filter((c) => c.method === 'PUT').map((c) => c.path)).toEqual([
+      `/v1/quota/github%3A3${ifNone}`,
+    ]);
+    expect(w.cp.calls.at(-1)!.body).toEqual({ memoryMib: 2048 });
+    expect(await w.run(['templates', 'owners', '--enable', '--json'])).toBe(0);
+    const j = JSON.parse(w.out());
+    expect(j.enable.map((e: { owner: string; result: string }) => [e.owner, e.result])).toEqual([
+      ['github:1', 'covered'],
+      ['github:2', 'covered'],
+      ['github:3', 'written'],
+    ]);
+  });
+
+  it('--enable reports a quota_changed owner, writes the rest, and exits 1', async () => {
+    const w = world(
+      routes({
+        'PUT /v1/quota/github%3A9': () => ({
+          status: 409,
+          body: { error: 'quota_changed', message: "github:9's quota changed since it was read" },
+        }),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(1);
+    expect(w.out()).toContain('github:9: changed by someone else since the read; not written\n');
+    expect(w.cp.calls.at(-1)).toMatchObject({
+      method: 'PUT',
+      path: `/v1/quota/oidc%3Aabc${ifNone}`,
+    });
+    expect(w.out()).toContain(
+      'oidc:abc: the default -> templates 100, builds queued 10, active 8, memoryMib 2176 ',
+    );
+  });
+
+  it('--enable falls back to memoryMib N when the answer carries no quota', async () => {
+    const w = world(
+      routes({
+        'PUT /v1/quota/github%3A9': () => ({
+          status: 200,
+          body: {
+            target: 'github:9',
+            subject: 'github:1',
+            before: null,
+            policy: POLICY,
+            record: REC,
+          },
+        }),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(0);
+    expect(w.out()).toContain(
+      `github:9: the default -> memoryMib 4224 (policy ${POLICY}, record ${REC})\n`,
+    );
+  });
+
+  it('--enable goes on after a failed write, reports it, and exits 1', async () => {
+    const w = world(
+      routes({
+        'PUT /v1/quota/github%3A9': () => ({
+          status: 403,
+          body: { error: 'forbidden', message: 'admins only' },
+        }),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(1);
+    expect(w.out()).toContain('github:9: not written (forbidden: admins only)\n');
+    // The owner after it is still written.
+    expect(w.cp.calls.at(-1)).toMatchObject({
+      method: 'PUT',
+      path: `/v1/quota/oidc%3Aabc${ifNone}`,
+    });
+    expect(w.out()).toContain('oidc:abc: the default -> ');
+  });
+
+  it('--enable --json records a failed write and the writes after it', async () => {
+    const w = world(
+      routes({
+        'PUT /v1/quota/github%3A9': () => ({
+          status: 403,
+          body: { error: 'forbidden', message: 'admins only' },
+        }),
+      }),
+    );
+    expect(await w.run(['templates', 'owners', '--enable', '--json'])).toBe(1);
+    const j = JSON.parse(w.out());
+    expect(j.owners).toEqual(OWNERS.owners);
+    expect(j.enable.map((e: { owner: string; result: string }) => [e.owner, e.result])).toEqual([
+      ['github:7', 'nothing_to_enable'],
+      ['github:8', 'has_override'],
+      ['github:9', 'failed'],
+      ['oidc:abc', 'written'],
+    ]);
+    expect(j.enable[2]).toEqual({ owner: 'github:9', result: 'failed', error: 'forbidden' });
+  });
+
+  it("--enable refuses another deployment's login, before any read or write", async () => {
+    const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const other = `${b64({ alg: 'EdDSA' })}.${b64({ iss: 'sh-control-plane', sub: 'github:1' })}.sig`;
+    const w = world(
+      routes({
+        'GET /v1/discovery': () => ({ status: 200, body: { profile: 'sandbox' } }),
+      }),
+    );
+    saveAuth(sbxPaths(w.paths), { ...LOGIN, apiToken: other });
+    expect(await w.run(['templates', 'owners', '--enable'])).toBe(1);
+    expect(w.err()).toContain("refused: the login was issued by 'sh-control-plane'");
+    expect(w.cp.calls.map((c) => c.path)).toEqual(['/v1/discovery']);
+  });
+
+  it('--enable only applies to templates owners', async () => {
+    const w = world({});
+    expect(await w.run(['templates', 'ls', '--enable'])).toBe(2);
+    expect(w.err()).toContain('--enable only applies to templates owners');
+    expect(await w.run(['ls', '--enable'])).toBe(2);
+    expect(await w.run(['templates', 'owners', 'github:9'])).toBe(2);
+    expect(w.err()).toContain('templates owners takes no argument');
+    expect(w.cp.calls).toEqual([]);
   });
 });

@@ -5590,6 +5590,68 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     expect((await quotaOf(d)).usedMib).toBe(2 * c);
   });
 
+  const promote = (d: TestDeps, id: string) =>
+    HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id } }), d);
+  const demote = (d: TestDeps, id: string) =>
+    HANDLERS.demoteTemplate!(ctx({ principal: admin, params: { id } }), d);
+
+  it("a promoted template is charged to nobody: its lease leaves the owner's usedMib at once", async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await activate(d, 't1', alice); // full
+    expect(await quotaOf(d)).toMatchObject({ usedMib: c });
+    expect(await refusal(() => activate(d, 't2', alice))).toMatchObject({
+      code: 'quota_exceeded',
+    });
+    // The promotion lands mid-lease: the charge leaves at once.
+    expect((await promote(d, 't1')).status).toBe(200);
+    expect((await d.templates!.get('t1'))!.builds[0]!.leases).toHaveLength(1);
+    expect(await quotaOf(d)).toEqual({ limitMib: c, usedMib: 0, source: 'subject', charged: [] });
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    expect((await quotaOf(d)).charged).toEqual([
+      { template: 't2', buildId: hash('2'), costMib: c },
+    ]);
+  });
+
+  it('an activation of a system-wide template checks no quota', async () => {
+    const d = await three();
+    d.config.workerTokens = true;
+    await allow(d, { [bob.sub]: 0 });
+    // alice reads as 0 too (auto-install on, no memoryMib): her personal t1 is refused to bob.
+    expect(await refusal(() => activate(d, 't1', bob))).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'memory', owner: alice.sub, limitMib: 0 },
+    });
+    await promote(d, 't1');
+    expect((await activate(d, 't1', bob)).status).toBe(200);
+    // No active slot either: bob's active is untouched.
+    expect(((await HANDLERS.getQuota!(ctx({ principal: bob }), d)).body as Body).active).toEqual({
+      limit: Q.active,
+      used: 0,
+    });
+  });
+
+  it('a demote that puts the owner over their allowance is allowed; their next activation is refused', async () => {
+    const d = await three();
+    const c = await cost(d, 't1');
+    await allow(d, { [alice.sub]: c });
+    await promote(d, 't1');
+    await activate(d, 't1', alice); // charged to nobody
+    await activate(d, 't2', alice); // her allowance, full
+    const r = await demote(d, 't1');
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ systemWide: false });
+    // Running leases stay: both charged now, over the allowance.
+    expect(await quotaOf(d)).toMatchObject({ limitMib: c, usedMib: 2 * c });
+    expect(await refusal(() => activate(d, 't3', alice))).toMatchObject({
+      code: 'quota_exceeded',
+      extra: { quota: 'memory', usedMib: 2 * c, limitMib: c },
+    });
+    // A renewal of a build already charged is never refused.
+    expect((await activate(d, 't1', alice)).status).toBe(200);
+  });
+
   it('GET /v1/quota shows memory, or null when no rule applies', async () => {
     const d = await three();
     const c = await cost(d, 't1');

@@ -49,6 +49,8 @@ export const CP_ERROR_CODES = [
   'policy_changed',
   'mode_not_allowed',
   'self_attested',
+  'not_shareable',
+  'system_wide',
   'bootstrap_subject',
   'self_revoke',
   'admin_granted',
@@ -161,6 +163,11 @@ const STATUS: Record<CpErrorCode, number> = {
   // 409: deployment visibility for a template with a self-attested build, until an admin trusts its
   // gate record (trustedGateRecords).
   self_attested: 409,
+  // 409: a promotion to system-wide of a template that is not deployment-visible and
+  // deployment-attested (self-serve templates §6.1).
+  not_shareable: 409,
+  // 409: a change to private visibility while the template is system-wide: demote it first (§6.1).
+  system_wide: 409,
   // 409: the subject is enrolled or an admin by the deployment's settings, which the API never edits.
   bootstrap_subject: 409,
   // 409: an admin may not revoke its own admin role.
