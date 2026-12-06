@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.49.0
+  version: 1.50.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -4165,6 +4165,9 @@ paths:
         record's sha256 from trustedGateRecords, the builds that become self-attested on a
         deployment-visible template make that template private on read; they are named as
         `narrowed` in the answer and in the `policy` record, so the narrowing is never silent.
+        A removal that would make a build of a system-wide (promoted) template self-attested is
+        refused `409 system_wide`, with `templates` naming them, and nothing is written (1.50.0):
+        an admin demotes them first.
         A change that widens it (adds to trustedGateRecords or allowedRegistries; adds to or
         drops a registry's allowedRepositories list; adds a profile; loosens one, by a rule dropped
         from requires, requireOfflineGate turned off, selfAttest or selfAttestEgress turned on, an
@@ -4226,7 +4229,8 @@ paths:
         '409':
           description: >-
             `policy_changed`: `expect` is not the policy's digest now; nothing written. The body's
-            `digest` is the policy's now
+            `digest` is the policy's now. `system_wide` (1.50.0): the trust removal would make a
+            system-wide template self-attested; `templates` names them; nothing written
           content:
             application/json:
               schema:

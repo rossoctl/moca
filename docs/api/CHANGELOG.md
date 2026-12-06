@@ -20,6 +20,17 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.50.0
+
+A trust removal never leaves a system-wide template self-attested
+([#1168](https://github.com/rossoctl/moca/issues/1168)):
+
+- `PUT /v1/policy` that removes a gate record's sha256 from `trustedGateRecords` is refused
+  `409 system_wide`, with `templates` naming them and nothing written, when a build of a
+  system-wide (promoted) template would become self-attested. Before, the template went private in
+  effect but stayed system-wide: charged to nobody and placed first, while only its owner could use
+  it. Demote it first; the removal then narrows it as it narrows any visible template.
+
 ## 1.49.0
 
 Test users take per-subject quotas ([#1170](https://github.com/rossoctl/moca/issues/1170)).

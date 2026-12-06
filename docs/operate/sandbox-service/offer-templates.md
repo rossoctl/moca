@@ -164,9 +164,10 @@ mocactl sbx templates promote ID --demote   # ID: personal
 - **A demotion is never refused.** The builds are charged to the owner again from then on, even
   over their allowance: running leases stay, and their next activation over it is refused.
 - **Demote before you untrust.** Removing a gate record's sha256 from `trustedGateRecords` makes the
-  templates it attested private at the next read, a promoted one included, which then stays
-  system-wide (`kind: system`) while no one else can see it. To withdraw a promoted template's
-  trust, demote it first, then change the policy.
+  templates it attested private at the next read. A promoted one would stay system-wide while no
+  one else could see it, so the policy write is refused `409 system_wide`, naming the templates,
+  with nothing written (since 1.50.0). To withdraw a promoted template's trust, demote it first,
+  then change the policy.
 
 `mocactl sbx templates ls` shows each template's kind: `built-in` (no owner), `system` or
 `personal`.
