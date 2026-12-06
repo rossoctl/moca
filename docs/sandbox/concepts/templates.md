@@ -213,8 +213,10 @@ quota). It bounds the memory that the active builds of the templates you own may
   own, is refused `403 templates_not_enabled`. Everything else stays open: you can still use the
   templates you can see.
 - **One rule per lease.** While a template's owner has an allowance, that allowance bounds its
-  leases, and your `active` quota does not count them. On a deployment that sets no allowance at
-  all, `active` bounds your leases as before.
+  leases, and your `active` quota does not count them. With template auto-install on, an unset
+  allowance reads as 0, so it still bounds your leases: a new activation is refused unless its
+  build is already charged. With auto-install off and no allowance set, `active` bounds your leases
+  as before.
 
 `mocactl sbx quota` shows your allowance, its use and the builds it is charged with
 ([Make your own templates](../how-to/templates.md#your-memory-allowance)). The quota fields are in
