@@ -2302,7 +2302,8 @@ setting:
 - `SBX_AGENT_EGRESS` (default `1`, as before): `0` installs no worker whose template record asks for
   egress (`egress` not `false`, or absent), so an agent install never reuses, starts or writes a
   `moca-egress.service` another install owns. **A host that serves no `egress: true` template sets
-  `SBX_AGENT_EGRESS=0`.**
+  `SBX_AGENT_EGRESS=0`.** An empty value is the default too:
+  write `0` to set the bound.
 - `SBX_AGENT_MAX_GUEST_MB`: no worker whose record's `guest_ram_mb` is larger (or missing).
 
 A stale worker (below) the bounds now refuse is neither drained, reinstalled nor started by the
