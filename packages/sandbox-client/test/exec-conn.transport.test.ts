@@ -1863,9 +1863,12 @@ describe('SandboxExecConn: what a client records (TRAJECTORY-JOINER §9)', () =>
       // A host:port leading a gRPC detail is never taken for a code.
       ['machinery', status.UNAVAILABLE, undefined],
     ]);
-    expect(JSON.stringify(attempts)).not.toContain('SECRET');
-    expect(JSON.stringify(attempts)).not.toContain('8443');
-    expect(JSON.stringify(attempts)).not.toContain('localhost');
+    // The req_id is random (newReqId), so it is left out: a chance run of its digits can hold the
+    // port the relay's detail named, which no address ever recorded would.
+    const recorded = JSON.stringify(attempts.map(({ reqId, ...a }) => a));
+    expect(recorded).not.toContain('SECRET');
+    expect(recorded).not.toContain('8443');
+    expect(recorded).not.toContain('localhost');
   });
 
   it("never pairs a command's end with a status that came after it", async () => {
