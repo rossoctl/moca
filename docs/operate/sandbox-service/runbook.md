@@ -2296,7 +2296,8 @@ start settings, `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY`, `GOFLAGS`, comments):
 
 It also installs `host-agent.token`, and `worker-defaults.env` and `relay-ca.crt` into
 `/etc/sbx/host-agent/` (each removed when the bundle has none). Both agent units are oneshot runs
-that read `host-agent.env` each time, so nothing needs a restart. `SBX_AGENT_INSTALL` lives only in
+that read `host-agent.env` each time, so nothing needs a restart (the installer enables the timers if
+they aren't). `SBX_AGENT_INSTALL` lives only in
 that file, which `setup.sh` never reaches: **a host that isn't re-installed with the new bundle
 keeps `SBX_AGENT_INSTALL=0`** and never installs, while the control plane
 has the feature on. Its builds then read `unavailable` with `readinessReason: not_installed` (its
