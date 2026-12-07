@@ -20,6 +20,17 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.52.0
+
+An activation names its build as the build routes do. Additive:
+
+- `POST /v1/templates/{id}/activate` takes `build` as the build's `b-<26 hex>` handle (the one
+  `POST /v1/templates` and `POST /v1/templates/{id}/builds` answer) as well as its build id, as
+  `/v1/templates/{id}/builds/{build}` (`GET`, `DELETE`, its `cancel` and `reject`) and
+  `POST /v1/templates/{id}/tags` already do. Before, a handle was refused `409 template_unavailable` ("no registered build of this
+  template under that reference"). A retired build is `410 template_retired` by either, and a
+  reference that names no registered build is refused as before.
+
 ## 1.51.0
 
 A template create no host can build is refused, and a queued build says why it waits
