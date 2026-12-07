@@ -265,14 +265,14 @@ describe('templates show', () => {
         'status      registered\n' +
         'readiness   active\n' +
         '\n' +
-        `${id('BUILD')}  STATUS      READINESS                      TAGS\n` +
-        `${BUILD_ID}  registered  active (capacity 3, in use 1)  default\n` +
-        `${id(IMPORTED)}  failed      -                              -\n`,
+        `${id('BUILD')}  STATUS      CREATED   READINESS                      TAGS\n` +
+        `${BUILD_ID}  registered  just now  active (capacity 3, in use 1)  default\n` +
+        `${id(IMPORTED)}  failed      just now  -                              -\n`,
     );
     expect(await w.run(['templates', 'show', 'my-python', '--build', BUILD_ID])).toBe(0);
     expect(w.out()).toBe(
-      `${id('BUILD')}  STATUS      READINESS  TAGS\n` +
-        `${BUILD_ID}  registered  inactive   default\n`,
+      `${id('BUILD')}  STATUS      CREATED   READINESS  TAGS\n` +
+        `${BUILD_ID}  registered  just now  inactive   default\n`,
     );
     expect(await w.run(['templates', 'show', 'my-python', '--build', BUILD_ID, '--json'])).toBe(0);
     expect(JSON.parse(w.out())).toMatchObject({ spec: { seed: 'true' } });
@@ -292,7 +292,7 @@ describe('templates show', () => {
     expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
     expect(w.out()).toContain('readiness   unavailable (memory)\n');
     expect(w.out()).not.toContain('why ');
-    expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (memory)  default\n`);
+    expect(w.out()).toContain(`${BUILD_ID}  registered  just now  unavailable (memory)  default\n`);
   });
 
   it('names not_installed, start_failed and install_failed, saying why in a sentence on the template', async () => {
@@ -318,7 +318,9 @@ describe('templates show', () => {
       expect(await w.run(['templates', 'show', 'my-python']), reason).toBe(0);
       expect(w.out()).toContain(`readiness   unavailable (${reason})\nwhy         ${sentence}\n`);
       // A build's row keeps the code only.
-      expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (${reason})  default\n`);
+      expect(w.out()).toContain(
+        `${BUILD_ID}  registered  just now  unavailable (${reason})  default\n`,
+      );
       expect(w.out().match(/its worker|installing its worker/g), reason).toHaveLength(1);
     }
   });
@@ -346,9 +348,9 @@ describe('templates show', () => {
     expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
     const graced = `deactivating (graced until ${new Date(1_800_000_600_000).toISOString()})`;
     expect(w.out()).toContain(
-      `${BUILD_ID}  registered  ${'activating (queued at 6)'.padEnd(graced.length)}  default\n`,
+      `${BUILD_ID}  registered  just now  ${'activating (queued at 6)'.padEnd(graced.length)}  default\n`,
     );
-    expect(w.out()).toContain(`${OTHER}  registered  ${graced}  -\n`);
+    expect(w.out()).toContain(`${OTHER}  registered  just now  ${graced}  -\n`);
   });
 
   it('reports 404 template_not_found as itself, not as a control plane without sandbox routes', async () => {
@@ -1883,9 +1885,9 @@ describe('templates create, build, follow, cancel', () => {
     expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
     const id = (b: string) => b.padEnd(`b-1 ${BUILD_ID}`.length);
     expect(w.out()).toContain(
-      `${id('BUILD')}  STATUS      READINESS  TAGS     REASON\n` +
-        `${id(HANDLE)}  rejected    -          -        rule X1.trusted: the gate record is not trusted\n` +
-        `b-1 ${BUILD_ID}  registered  inactive   default  -\n`,
+      `${id('BUILD')}  STATUS      CREATED   READINESS  TAGS     REASON\n` +
+        `${id(HANDLE)}  rejected    just now  -          -        rule X1.trusted: the gate record is not trusted\n` +
+        `b-1 ${BUILD_ID}  registered  just now  inactive   default  -\n`,
     );
   });
 
@@ -2062,6 +2064,45 @@ describe('a queued build says why it waits (#1142)', () => {
     expect(w.out()).toContain(
       'status      queued\n' +
         'why         every build host is below its disk floor; it is claimed once one has room (ask your operator if this lasts)\n',
+    );
+  });
+
+  it("show gives each build's age, so a build long queued is seen to be (and - for no number)", async () => {
+    // The fake clock is 1_800_000_000 epoch seconds.
+    const w = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          onboarding: 'queued',
+          readiness: null,
+          builds: [
+            handled({
+              buildId: HANDLE,
+              status: 'queued',
+              readiness: null,
+              tags: [],
+              createdAt: 1_800_000_000 - 3 * 3600 - 59,
+              waitingReason: 'hosts_busy',
+            }),
+            build({ createdAt: 1_800_000_000 - 2 * 86_400 }),
+            build({
+              buildId: IMPORTED,
+              status: 'failed',
+              readiness: null,
+              tags: [],
+              createdAt: null,
+            }),
+          ],
+        }),
+      }),
+    });
+    expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
+    const id = (b: string) => b.padEnd(BUILD_ID.length);
+    expect(w.out()).toContain(
+      `${id('BUILD')}  STATUS      CREATED  READINESS  TAGS\n` +
+        `${id(HANDLE)}  queued      3h ago   -          -\n` +
+        `${BUILD_ID}  registered  2d ago   inactive   default\n` +
+        `${id(IMPORTED)}  failed      -        -          -\n`,
     );
   });
 

@@ -14,6 +14,7 @@ import type {
   SbxTemplateFull,
 } from './api.js';
 import { columns, failed, refusalText, SBX_EXIT, type SbxCtx } from './commands.js';
+import { formatRelative } from '../views/format.js';
 import { dryRun } from './dry-run.js';
 import { mintWaitOf, openExec, type ExecFactory } from './exec.js';
 import { UNAVAILABLE } from './unavailable.js';
@@ -407,15 +408,32 @@ function buildLine(b: SbxBuild): string {
   ].join('  ');
 }
 
+/**
+ * A build's CREATED cell, relative (`3h ago`): how long a queued build has waited, or how old a
+ * registered one is. `-` for a value that is not a finite number (epoch seconds, openapi
+ * TemplateBuild.createdAt); `--json` keeps the exact value.
+ */
+function createdText(createdAt: number, nowMs: number): string {
+  return Number.isFinite(createdAt) ? formatRelative(createdAt * 1000, nowMs) : '-';
+}
+
 /** The build table's header, and a build's row in it (empty fields as `-`; REASON only if some build has one). */
-function buildTable(bs: SbxBuild[]): string {
+function buildTable(bs: SbxBuild[], nowMs: number): string {
   const withReason = bs.some((b) => b.reason);
-  const header = ['BUILD', 'STATUS', 'READINESS', 'TAGS', ...(withReason ? ['REASON'] : [])];
+  const header = [
+    'BUILD',
+    'STATUS',
+    'CREATED',
+    'READINESS',
+    'TAGS',
+    ...(withReason ? ['REASON'] : []),
+  ];
   const rows = bs.map((b) => [
     sanitizeRemote(
       b.handle === undefined || b.handle === b.buildId ? b.buildId : `${b.handle} ${b.buildId}`,
     ),
     sanitizeRemote(b.status),
+    createdText(b.createdAt, nowMs),
     (b.readiness !== null ? readinessText(b) : '') || '-',
     b.tags.map(sanitizeRemote).join(',') || '-',
     ...(withReason ? [b.reason ? reasonText(b.reason) : '-'] : []),
@@ -432,7 +450,7 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
   try {
     if (build !== undefined) {
       const b = await c.api.getTemplateBuild(id, build);
-      c.io.out(c.json ? JSON.stringify(b) + '\n' : buildTable([b]));
+      c.io.out(c.json ? JSON.stringify(b) + '\n' : buildTable([b], clock(c).now()));
       return SBX_EXIT.ok;
     }
     const t = await c.api.getTemplate(id);
@@ -465,7 +483,7 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
     ];
     const width = Math.max(...fields.map(([k]) => k.length));
     for (const [k, v] of fields) c.io.out(`${k.padEnd(width)}  ${v}\n`);
-    c.io.out('\n' + (t.builds.length ? buildTable(t.builds) : 'no builds\n'));
+    c.io.out('\n' + (t.builds.length ? buildTable(t.builds, clock(c).now()) : 'no builds\n'));
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);
