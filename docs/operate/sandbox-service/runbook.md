@@ -2065,10 +2065,12 @@ Either way a sandbox create or token mint on the build is refused at once
 (`409 template_unavailable`), until the next start attaches the worker. Only the last refusal from
 the host the build is placed on counts, and an older agent's refusal (no code) reads as before
 (`activating`). The inventory says `agentInstall: false`. A worker's relay token is then minted
-only by `setup.sh`, so for a new
-template: add a worker id to `SBX_WORKERS` and the template to `SBX_TEMPLATES_FILE`, re-run
-`setup.sh`, and install the worker on the host that built the snapshot, as in §5, with
-`--snapshot <snapshot>` (the record's `snapshot`, `$SBX_SRV/templates/<snapshot>.json`). Add
+only by `setup.sh`, so for a registered build: add its worker id (its template record's `worker`)
+to `SBX_WORKERS`, re-run `setup.sh` (it mints the worker's relay token and writes its bundle), and
+install the worker with that bundle on the host that built the snapshot, with `--snapshot
+<snapshot>` (the record's `snapshot`, `$SBX_SRV/templates/<snapshot>.json`). Do not add it to
+`SBX_TEMPLATES_FILE`: with a store, that list is imported only into an empty store at the control
+plane's first start ([Which way](offer-templates.md#which-way)). Add
 `--no-wait` unless a lease wants the worker now: the agent's next wanted-state run (every 15 s)
 stops a worker no lease wants, often before `install-host.sh`'s attach wait (§1 step 5) is over,
 so the install fails (`did not stay attached`) though it is complete, and an operator's install is
