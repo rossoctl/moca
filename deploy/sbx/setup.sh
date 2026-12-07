@@ -1935,7 +1935,7 @@ write_store_bundles() {
   for id in $STORE_HOSTS; do
     where="host-agent.env and host-agent.token as /etc/sbx/host-agent.env and /etc/sbx/host-agent.token"
     [[ -z "$AUTO_INSTALL" ]] || where+=", worker-defaults.env and relay-ca.crt (if present) into /etc/sbx/host-agent/; a host that keeps its old copy keeps SBX_AGENT_INSTALL=0 and never installs; merge the new line into its /etc/sbx/host-agent.env"
-    log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id: $where; install host-agent.sh as the runbook's (docs/operate/sandbox-service/runbook.md) host agent section says, or restart the agent's timers if it runs already; delete the copy)"
+    log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id: $where; then run install-host.sh --host-agent <copy> --kernel PATH there (the runbook's (docs/operate/sandbox-service/runbook.md) host agent section), which also re-installs it over a running agent; delete the copy)"
   done
 }
 
