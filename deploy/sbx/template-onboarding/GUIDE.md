@@ -198,19 +198,19 @@ This spec is `examples/default.json` in this folder:
 {
   "schema": "moca-sbx-template-spec/1",
   "id": "default",
-  "image": "ghcr.io/rossoctl/moca-remote-worker@sha256:eed901b838bf11e16054fccfb38af600a6e61d74dd52907af0750bba13ecbed3",
+  "image": "ghcr.io/rossoctl/moca-remote-worker@sha256:70f59799004e19c21ebfe55574bfc9face40238dff38e267ef27d75ffcd8b6c6",
   "guest_ram_mb": 256,
   "vcpus": 1,
   "egress": true,
   "seed": "",
   "probe": {
-    "cmd": "git --version && python3 -c 'print(6*7)' && rg --version | head -1",
+    "cmd": "git --version && python3 -c 'print(6*7)' && rg --version | head -1 && python3 -m pip --version && ls /usr/lib64/libatomic.so.1",
     "timeout_s": 120,
     "expect_rc": 0,
-    "expect": ["^git version ", "^42$", "^ripgrep "]
+    "expect": ["^git version ", "^42$", "^ripgrep ", "^pip ", "^/usr/lib64/libatomic\\.so\\.1$"]
   },
-  "description": "Moca's sandbox image: bash, git, Python 3, ripgrep",
-  "tools": ["bash", "git", "python3", "rg"]
+  "description": "Moca's sandbox image: bash, git, Python 3 with pip, ripgrep",
+  "tools": ["bash", "git", "python3", "pip3", "rg"]
 }
 ```
 
@@ -229,10 +229,10 @@ Expected output, ending:
 build-snapshot.sh: verify command exited 0; the last of its output:
 ...
 template-build: the probe passed
-==> built template default: snapshot default-eed901b838bf, worker sbx_default_eed901b838bf
-==> record: /srv/sbx/templates/default-eed901b838bf.json (copy it to the operator's machine for deploy/sbx/template-onboarding/template-register.sh)
-==> then, after setup.sh: sudo deploy/sbx/install-host.sh <bundle of sbx_default_eed901b838bf> --snapshot default-eed901b838bf --budget-mb <at least 1888>
-==> install-host.sh wires /srv/sbx/templates/default-eed901b838bf.json into the worker (SH_TEMPLATE_RECORD, SANDBOX_TEMPLATE=default), so the worker checks it at every start
+==> built template default: snapshot default-70f59799004e, worker sbx_default_70f59799004e
+==> record: /srv/sbx/templates/default-70f59799004e.json (copy it to the operator's machine for deploy/sbx/template-onboarding/template-register.sh)
+==> then, after setup.sh: sudo deploy/sbx/install-host.sh <bundle of sbx_default_70f59799004e> --snapshot default-70f59799004e --budget-mb <at least 1888>
+==> install-host.sh wires /srv/sbx/templates/default-70f59799004e.json into the worker (SH_TEMPLATE_RECORD, SANDBOX_TEMPLATE=default), so the worker checks it at every start
 ```
 
 A 256 MiB guest's snapshot is small; a 4 GiB one is about 7.3 GB (§9).
@@ -242,7 +242,7 @@ A 256 MiB guest's snapshot is small; a 4 GiB one is about 7.3 GB (§9).
 Copy the record over, then:
 
 ```bash
-deploy/sbx/template-onboarding/template-register.sh --env-file <env file> default-eed901b838bf.json --apply
+deploy/sbx/template-onboarding/template-register.sh --env-file <env file> default-70f59799004e.json --apply
 ```
 
 It adds the worker to `SBX_WORKERS` and the template to the templates file, then runs `setup.sh`.
@@ -251,14 +251,14 @@ Only the control plane restarts, so running commands on other templates are not 
 
 ### 4.4 Install the worker
 
-Copy the bundle `deploy/sbx/.generated/workers/sbx_default_eed901b838bf` to the host by path (it
+Copy the bundle `deploy/sbx/.generated/workers/sbx_default_70f59799004e` to the host by path (it
 holds a token: never print it), then:
 
 ```bash
-sudo deploy/sbx/install-host.sh <bundle dir> --snapshot default-eed901b838bf --budget-mb 8192
+sudo deploy/sbx/install-host.sh <bundle dir> --snapshot default-70f59799004e --budget-mb 8192
 ```
 
-Expected: `sbx-worker@sbx_default_eed901b838bf attached to the relay`. The worker first checks the snapshot against its
+Expected: `sbx-worker@sbx_default_70f59799004e attached to the relay`. The worker first checks the snapshot against its
 manifest and against the template record `template-build.sh` left in `$SBX_SRV/templates/`
 (`SH_TEMPLATE_RECORD`); a mismatch stops it at start, naming the field. The record's id also becomes
 the worker's `SANDBOX_TEMPLATE`, so Moca agent sessions naming the template find it (section 8).
@@ -765,9 +765,9 @@ templates file that `template-register.sh` wrote holds:
 [
   {
     "id": "default",
-    "worker": "sbx_default_eed901b838bf",
-    "description": "Moca's sandbox image: bash, git, Python 3, ripgrep",
-    "tools": ["bash", "git", "python3", "rg"]
+    "worker": "sbx_default_70f59799004e",
+    "description": "Moca's sandbox image: bash, git, Python 3 with pip, ripgrep",
+    "tools": ["bash", "git", "python3", "pip3", "rg"]
   },
   {
     "id": "django-django-11133",
@@ -787,7 +787,7 @@ mocactl sbx templates ls
 
 ```
 ID                   ONBOARDING  READINESS  TAGS     DESCRIPTION
-default              registered  active     default  Moca's sandbox image: bash, git, Python 3, ripgrep
+default              registered  active     default  Moca's sandbox image: bash, git, Python 3 with pip, ripgrep
 django-django-11133  registered  active     default  SWE-bench django__django-11133 (lite) at its baseline bc348023edb4; seed with: cp -a /opt/testbed-src/. /workspace/
 ```
 
