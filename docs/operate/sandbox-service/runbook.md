@@ -2285,7 +2285,11 @@ bundle's value by hand (add `SBX_AGENT_INSTALL=1` if it has none) and copy `host
 on a new host. `SBX_AGENT_INSTALL` lives only in that file, which `setup.sh` never reaches: **a host
 that keeps its old copy keeps `SBX_AGENT_INSTALL=0`** and never installs, while the control plane
 has the feature on. Its builds then read `unavailable` with `readinessReason: not_installed` (its
-inventory says `agentInstall: false`), never an endless `activating`. `SBX_AGENT_INSTALL=1` with no
+inventory says `agentInstall: false`), never an endless `activating`. A new build it claims is
+built without `--build-tag`, so its worker is named from the image digest, and it is `rejected` at
+registration under rule `W.id`. Re-install the host with the new bundle
+(`install-host.sh --host-agent`), and have the build's owner create it again (a rejected build is
+never reused). `SBX_AGENT_INSTALL=1` with no
 readable `/etc/sbx/host-agent/worker-defaults.env` is refused like any bad setting (exit 2, before
 any call: `SBX_AGENT_INSTALL=1 needs the host bundle`), so a host given the new env line without
 the bundle fails loudly rather than half-installing. `SBX_AGENT_BUNDLE` in `host-agent.env` moves
@@ -2360,7 +2364,8 @@ it), never renewed, and keeps its static relay token. That includes an operator'
 build. Builds registered before auto-install was on keep their image-digest worker ids; the control
 plane issues no token for them (`403 forbidden`, rule `W.id`), so one not installed by an operator
 is refused `not_agent_installable` with the control plane's message and reads `not_installed`.
-Install it as an operator, or have its owner make a new build.
+Install it as an operator, or have its owner make a new build from a changed spec or image (the
+same create again answers the old build, `reused`).
 
 **What each reason means on a host, and how to clear it:**
 

@@ -192,13 +192,15 @@ rule 5).
 
   **A host that isn't re-installed keeps `SBX_AGENT_INSTALL=0`** and never installs, while the
   control plane has the feature on: `setup.sh` does not reach the host's `host-agent.env`. Its builds
-  read `unavailable` with `readinessReason: not_installed`. Operator-installed workers keep running
-  and keep their static relay tokens throughout. Store builds registered before the switch keep
-  their image-digest worker ids and their operator installs; the agent cannot get a token for one
-  (`403 forbidden`), so one with no operator install reads `unavailable` with
+  read `unavailable` with `readinessReason: not_installed`, and a new build it claims is `rejected`
+  at registration under rule `W.id` (built without `--build-tag`, its worker is named from the image
+  digest): re-install it as in step 5, and the build's owner creates it again. Operator-installed
+  workers keep running and keep their static relay tokens throughout. Store builds registered
+  before the switch keep their image-digest worker ids and their operator installs; the agent cannot
+  get a token for one (`403 forbidden`), so one with no operator install reads `unavailable` with
   `readinessReason: not_installed` (the agent reports it `not_agent_installable`). An operator
-  installs it, or its owner makes a new build, which is the way to move such a template to
-  host-installed workers.
+  installs it, or its owner makes a new build from a changed spec or image (the same create again
+  answers the old build), which is the way to move such a template to host-installed workers.
 
 - **The memory allowance for personal templates
   ([#1139](https://github.com/rossoctl/moca/issues/1139)).** Template quotas gain `memoryMib`, a
