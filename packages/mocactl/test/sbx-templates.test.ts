@@ -2067,8 +2067,9 @@ describe('a queued build says why it waits (#1142)', () => {
     );
   });
 
-  it("show gives each build's age, so a build long queued is seen to be (and - for no number)", async () => {
+  it("show gives each build's age, so a build long queued is seen to be (and - for no number or 0)", async () => {
     // The fake clock is 1_800_000_000 epoch seconds.
+    const DECLARED = 'imported:fedcba987654';
     const w = world({
       'GET /v1/templates/my-python': () => ({
         status: 200,
@@ -2092,6 +2093,8 @@ describe('a queued build says why it waits (#1142)', () => {
               tags: [],
               createdAt: null,
             }),
+            // A declared build on a control plane without SH_PROVENANCE_DIR: createdAt 0, not 1970.
+            build({ buildId: DECLARED, tags: [], createdAt: 0 }),
           ],
         }),
       }),
@@ -2102,7 +2105,8 @@ describe('a queued build says why it waits (#1142)', () => {
       `${id('BUILD')}  STATUS      CREATED  READINESS  TAGS\n` +
         `${id(HANDLE)}  queued      3h ago   -          -\n` +
         `${BUILD_ID}  registered  2d ago   inactive   default\n` +
-        `${id(IMPORTED)}  failed      -        -          -\n`,
+        `${id(IMPORTED)}  failed      -        -          -\n` +
+        `${id(DECLARED)}  registered  -        inactive   -\n`,
     );
   });
 

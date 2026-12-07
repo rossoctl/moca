@@ -410,11 +410,15 @@ function buildLine(b: SbxBuild): string {
 
 /**
  * A build's CREATED cell, relative (`3h ago`): how long a queued build has waited, or how old a
- * registered one is. `-` for a value that is not a finite number (epoch seconds, openapi
- * TemplateBuild.createdAt); `--json` keeps the exact value.
+ * registered one is. `-` when the age is unknown, as `workloads`' age(): a value that is not a
+ * positive number (epoch seconds, openapi TemplateBuild.createdAt), including the 0 a control plane
+ * without SH_PROVENANCE_DIR gives every declared build (MemoryTemplateCatalog's nowS). `--json`
+ * keeps the exact value.
  */
 function createdText(createdAt: number, nowMs: number): string {
-  return Number.isFinite(createdAt) ? formatRelative(createdAt * 1000, nowMs) : '-';
+  return Number.isFinite(createdAt) && createdAt > 0
+    ? formatRelative(createdAt * 1000, nowMs)
+    : '-';
 }
 
 /** The build table's header, and a build's row in it (empty fields as `-`; REASON only if some build has one). */
