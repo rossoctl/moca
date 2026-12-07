@@ -68,8 +68,8 @@ failed, since the host tries again every 5 minutes (tell an admin if it persists
 exit 1 when the build's worker failed to start, which only an operator can fix, or is not installed
 on its host: on a deployment without auto-install, where an operator installs each build's worker,
 or for a build registered before the deployment turned auto-install on, whose worker its host never
-installs. For that one, an operator installs its worker, or you make a new build from a changed
-spec or image (`templates build ID --spec F`), whose worker the host installs.
+installs. For that one, retire the old build (`templates retire ID --build B`), then create it
+again with the same spec, or change the spec or image; or an operator installs its worker.
 `mocactl sbx templates show` says which, in a sentence (`why`).
 `create --template ID@BUILD` pins one build. `create --seed` runs the build's seed as the sandbox's
 first command, then checks that `/workspace` is a clean git tree; a failure keeps the sandbox, for

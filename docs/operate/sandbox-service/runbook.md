@@ -2366,8 +2366,10 @@ it), never renewed, and keeps its static relay token. That includes an operator'
 build. Builds registered before auto-install was on keep their image-digest worker ids; the control
 plane issues no token for them (`403 forbidden`, rule `W.id`), so one not installed by an operator
 is refused `not_agent_installable` with the control plane's message and reads `not_installed`.
-Install it as an operator, or have its owner make a new build from a changed spec or image (the
-same create again answers the old build, `reused`).
+Install it as an operator, or have its owner retire it (`mocactl sbx templates retire ID --build B`,
+refused `409 build_in_use` while a sandbox runs on it) and create it again with the same spec, or
+change the spec or image: while a fresh host holds the old snapshot, the same create answers the old
+build (`reused`), and once none does it is a rebuild that supersedes it.
 
 **What each reason means on a host, and how to clear it:**
 

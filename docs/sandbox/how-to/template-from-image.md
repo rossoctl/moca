@@ -242,9 +242,10 @@ On a deployment without template auto-install, `activate --wait` instead stops w
 not installed on its host_ (or _failed to start_): there the deployment's administrators install
 each build's worker, so tell one. It stops the same way for a build registered before the
 deployment turned auto-install on: its host gets no worker token for that build, so it never
-installs its worker. Make a new build, whose worker the host installs: change the spec or the image
-and run `mocactl sbx templates build my-python --spec my-python.json` (the same image, spec and
-profile answer the old build). Or ask an admin to install the old build's worker.
+installs its worker. Retire the old build (`mocactl sbx templates retire my-python --build <build
+id>`; refused `409 build_in_use` while a sandbox runs on it), then create it again with the same
+spec, or change the spec or the image: the host installs the new build's worker. The template has no
+usable build until the new one registers. Or ask an admin to install the old build's worker.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).
