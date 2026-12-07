@@ -32,6 +32,7 @@ import { FileTemplateCatalog, type TemplateDoc } from '../src/template-catalog.j
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY } from '../src/template-policy.js';
 import {
+  BUILD_HOST,
   admin,
   alice,
   bob,
@@ -72,7 +73,7 @@ async function setup(quotaActive = 8, declared: SandboxTemplate[] = []): Promise
         return attachedNow.map((w) => ({ sandboxId: w, labels: {}, capacityMax: 3 }));
       },
     },
-    config: { routeProfile: 'sandbox' },
+    config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
   });
   await d.policy!.set(
     { ...DEFAULT_POLICY, quota: { ...DEFAULT_POLICY.quota, active: quotaActive } },
@@ -2038,7 +2039,10 @@ describe('activation on first use (§6.4)', () => {
     const d = await setup();
     attachedNow = [];
     await registered(d, 't1', hash('1'), 'sbx_t1');
+    // A deployment without host agents: no registry and no configured host (the configured one
+    // only let the template be created, #1142).
     d.hosts = undefined;
+    d.config.templateHosts = undefined;
     expect((await createSandbox(d, { template: 't1' })).status).toBe(201);
   });
 });

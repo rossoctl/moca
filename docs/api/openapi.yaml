@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.50.0
+  version: 1.51.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -138,6 +138,7 @@ components:
             - build_in_use
             - worker_tokens_off
             - templates_not_enabled
+            - no_build_host
             - unknown_build
             - quota_changed
             - policy_changed
@@ -884,6 +885,17 @@ components:
             `inactive`)
         readinessReason:
           $ref: '#/components/schemas/ReadinessReason'
+        waitingReason:
+          type: string
+          enum: [no_build_host, no_fresh_host, disk_floor, hosts_busy]
+          description: |
+            1.51.0 (#1142), present only on a `queued` build, and only when no host could claim it
+            now: `no_build_host`, no template host is configured (a build queued before the hosts
+            were removed; a create is refused then); `no_fresh_host`, none has reported within
+            6 minutes (its agent isn't installed or is stopped, or the control plane has just
+            started); `disk_floor`, every fresh host is below its disk floor; `hosts_busy`, every
+            fresh host above its floor is building as many builds as its build concurrency. Absent,
+            a host can claim it, and it waits for that host's next poll, oldest first
         queued:
           type: boolean
           description: |
@@ -3131,6 +3143,15 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            1.51.0 (#1142): `no_build_host`, the deployment has no template host
+            (SH_TEMPLATE_HOSTS), so no host could ever build it. Judged right after
+            `templates_not_enabled`; nothing is queued, recorded or counted. No Retry-After: only an
+            operator adding a template host clears it
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/templates/{id}:
     get:
       operationId: getTemplate
@@ -3315,6 +3336,15 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '429':
           description: '`quota_exceeded`, with `quota`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            1.51.0 (#1142): `no_build_host`, the deployment has no template host
+            (SH_TEMPLATE_HOSTS), so no host could ever build it. Judged right after
+            `templates_not_enabled`; nothing is queued, recorded or counted. No Retry-After: only an
+            operator adding a template host clears it
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

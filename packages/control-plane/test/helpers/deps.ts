@@ -17,6 +17,13 @@ import { StubIdentity } from './stub-identity.js';
 export const NOW_MS = 1_757_000_000_000;
 
 /**
+ * One configured template host (SH_TEMPLATE_HOSTS), for the suites that create templates: a
+ * deployment with none refuses a create (no_build_host, #1142). No test reports as it, so it adds
+ * no placement and no egress host of its own.
+ */
+export const BUILD_HOST = [{ id: 'build-host', token: 'e'.repeat(64) }];
+
+/**
  * A paused leaf result EXACTLY as the harness stores one: `toResultRecord`
  * (`harness/src/leaf-result-store.ts`) nests the gate id under `gate`, and nothing writes a
  * top-level `gateId`. One helper rather than a literal per suite, because a fixture that invented

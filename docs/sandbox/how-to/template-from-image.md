@@ -187,7 +187,10 @@ mocactl sbx templates follow my-python
 ```
 
 It says each status it passes (`queued`, `building`, `probing`), and exits 0 once the build is
-`registered`, printing the build's id (`sha256:…`) and its `default` tag. It exits 1 on `failed`
+`registered`, printing the build's id (`sha256:…`) and its `default` tag. While it is `queued`, it
+also says why when no host can take it yet: no build host has reported, every one is low on disk,
+or every one is busy. The first two need your operator. A deployment with no build host at all
+refuses the create at once (`no_build_host`). It exits 1 on `failed`
 or `rejected`, with the reason, and 5 past its timeout (3600 s by default).
 
 ## 6. Activate it and try it
