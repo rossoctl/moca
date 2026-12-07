@@ -1833,7 +1833,7 @@ const leasedBy = (
 
 /**
  * Activate (§6.3): take or renew this subject's lease on a registered build, by `tag` (default
- * `default`) or `build`, `leaseSeconds` long (default the largest idle limit of the hosts that hold it, clamped
+ * `default`) or `build` (its handle or build id), `leaseSeconds` long (default the largest idle limit of the hosts that hold it, clamped
  * to 60-86400, else 3600; at most a day per grant, renewals unlimited). Refused with template_unavailable when no
  * registered build or no host holds it, no_active_slot (Retry-After) when every holder is full,
  * quota_exceeded over the subject's active quota; on a refusal no lease is kept.
@@ -1843,11 +1843,11 @@ async function activate(ctx: RequestCtx, deps: CpDeps) {
   writable(deps);
   const d0 = await visibleTemplate(deps, p, ctx.params.id ?? '');
   const b = asRecord(ctx.body);
-  const ref =
+  // `build` is the build's handle or its build id (buildByRef), as on every route that names a build.
+  const target =
     typeof b.build === 'string'
-      ? { build: b.build }
-      : { tag: typeof b.tag === 'string' ? b.tag : 'default' };
-  const target = resolveBuild(d0, ref);
+      ? (buildByRef(d0.builds, b.build) ?? null)
+      : resolveBuild(d0, { tag: typeof b.tag === 'string' ? b.tag : 'default' });
   if (target?.status === 'retired')
     throw new CpError('template_retired', `template '${d0.id}' build ${target.buildId} is retired`);
   if (!target || target.status !== 'registered') {
