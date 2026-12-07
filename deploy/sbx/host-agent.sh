@@ -75,7 +75,8 @@
 #                                                 free disk against SBX_DISK_FLOOR_GB and a registry
 #                                                 login for SBX_REGISTRY (warnings: the agent then
 #                                                 claims nothing, and says so), with SBX_AGENT_INSTALL=1
-#                                                 install-host.sh, SBX_WORKER_BIN and moca-egress, and
+#                                                 install-host.sh, SBX_WORKER_BIN and moca-egress (with
+#                                                 0, a warning that this host installs no worker), and
 #                                                 whether the two timers run (a warning). The token is
 #                                                 never printed.
 #
@@ -1551,6 +1552,10 @@ check_host() {
     if [[ -x "$SBX_INSTALL_HOST" ]]; then check_ok "auto-install: $SBX_INSTALL_HOST"; else check_fail "auto-install: no install-host.sh at $SBX_INSTALL_HOST"; fi
     if [[ -x "$wbin" ]]; then check_ok "auto-install: worker binary $wbin"; else check_fail "auto-install: no worker binary at $wbin (SBX_WORKER_BIN)"; fi
     if [[ -x "$egress" ]]; then check_ok "auto-install: $egress"; else check_warn "auto-install: no $egress: workers of templates with egress can't be installed"; fi
+  else
+    # A warning, not a failure: 0 is right on a deployment without auto-install, and --check cannot
+    # tell which (it asks the control plane nothing but the blob route).
+    check_warn 'auto-install: off (SBX_AGENT_INSTALL=0): this host installs no worker; with auto-install on at the control plane, its new builds are rejected (W.id)'
   fi
   if systemctl is-active --quiet sbx-host-agent.timer && systemctl is-active --quiet sbx-host-agent-wanted.timer; then
     check_ok 'timers: sbx-host-agent.timer and sbx-host-agent-wanted.timer run'

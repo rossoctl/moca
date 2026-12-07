@@ -164,6 +164,7 @@ for f in "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_ENV_DIR/host-agent-api-ca.cr
 done
 # The install ends with the check, which calls only the read-only blob route.
 grep -q '^ok .*control plane' "$TMP/out" || fail "the install did not end with a passing check: $(cat "$TMP/out")"
+! grep -q '^warn .*auto-install: off' "$TMP/out" || fail "an auto-install-on host was warned that auto-install is off: $(cat "$TMP/out")"
 [[ "$(sort -u "$MOCK_STATE/calls")" == "GET /v1/hosts/host-1/blobs/sha256:$(printf '0%.0s' {1..64})" ]] ||
   fail "the check called more than the blob route: $(cat "$MOCK_STATE/calls")"
 ! grep -q "$TOKEN" "$TMP/out" "$MOCK_LOG" || fail 'the token appeared in the output or on a command line'
@@ -185,6 +186,8 @@ pass "a re-run keeps the operator's own lines and SBX_KERNEL, takes the bundle's
 # As the install runs it: with the unit's PATH, so a tool only on this shell's PATH does not count.
 check() { (unset SBX_API_URL SBX_HOST_ID; PATH="$SBX_UNIT_PATH" bash "$AGENT" --check) >"$TMP/out" 2>&1; }
 check || fail "the check failed on a ready host: $(cat "$TMP/out")"
+# This host is at SBX_AGENT_INSTALL=0 (the re-run above): a warning, never a failure.
+grep -q '^warn .*auto-install: off (SBX_AGENT_INSTALL=0).*W.id' "$TMP/out" || fail "a host at SBX_AGENT_INSTALL=0 is not warned: $(cat "$TMP/out")"
 grep -q '^ok .*settings' "$TMP/out" && grep -q '^ok .*kvm' "$TMP/out" && grep -q '^ok .*tools' "$TMP/out" || fail "the check does not report each item: $(cat "$TMP/out")"
 MOCK_TOKEN=other check && fail 'the check passed with a token the control plane refuses'
 grep -q '^FAIL .*token' "$TMP/out" || fail "a refused token is not named: $(cat "$TMP/out")"
@@ -204,7 +207,7 @@ mv "$TMP/shell-only/jailer" "$TMP/bin/jailer"
 MOCK_TIMERS_INACTIVE=1 check || fail 'stopped timers failed the check (they are a warning: an install may not have enabled them yet)'
 grep -q '^warn .*timer' "$TMP/out" || fail "stopped timers are not reported: $(cat "$TMP/out")"
 ! grep -q "$TOKEN" "$TMP/out" || fail 'the check printed the token'
-pass 'the check reports each item, fails on a refused token, an unreachable control plane or a missing tool, warns on stopped timers'
+pass 'the check reports each item, fails on a refused token, an unreachable control plane or a missing tool, warns on stopped timers and on auto-install off'
 
 # --- the uninstall --------------------------------------------------------------------------------
 : >"$MOCK_LOG"
