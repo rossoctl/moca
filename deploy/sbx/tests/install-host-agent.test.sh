@@ -194,6 +194,13 @@ mv "$TMP/bin/jailer" "$TMP/jailer.away"
 check && fail 'the check passed without jailer'
 grep -q '^FAIL .*jailer' "$TMP/out" || fail "a missing tool is not named: $(cat "$TMP/out")"
 mv "$TMP/jailer.away" "$TMP/bin/jailer"
+# Run by hand from a shell whose PATH has a tool the unit's PATH lacks (a go only in
+# /usr/local/go/bin, say): the check probes the unit's PATH, so it still fails.
+mkdir -p "$TMP/shell-only"; mv "$TMP/bin/jailer" "$TMP/shell-only/jailer"
+(unset SBX_API_URL SBX_HOST_ID; PATH="$TMP/shell-only:$SBX_UNIT_PATH" bash "$AGENT" --check) >"$TMP/out" 2>&1 &&
+  fail 'the check passed with jailer only on the caller PATH, not the unit PATH'
+grep -q "^FAIL .*jailer.*$SBX_UNIT_PATH" "$TMP/out" || fail "the FAIL line does not name the unit PATH: $(cat "$TMP/out")"
+mv "$TMP/shell-only/jailer" "$TMP/bin/jailer"
 MOCK_TIMERS_INACTIVE=1 check || fail 'stopped timers failed the check (they are a warning: an install may not have enabled them yet)'
 grep -q '^warn .*timer' "$TMP/out" || fail "stopped timers are not reported: $(cat "$TMP/out")"
 ! grep -q "$TOKEN" "$TMP/out" || fail 'the check printed the token'

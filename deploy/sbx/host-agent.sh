@@ -65,7 +65,9 @@
 #                                                 sourced; a variable already set wins), and takes the
 #                                                 unit's defaults for what the unit sets. It checks
 #                                                 SBX_KVM_DEV (default /dev/kvm), podman, go,
-#                                                 firecracker and jailer on PATH, the agent's settings
+#                                                 firecracker and jailer on the units' PATH
+#                                                 (SBX_UNIT_PATH, default systemd's; not the caller's),
+#                                                 the agent's settings
 #                                                 (the checks every run makes), that the control plane
 #                                                 answers and accepts the host's token (through the
 #                                                 read-only blob route: a GET of an unknown digest,
@@ -1506,11 +1508,14 @@ check_host() {
   : "${REGISTRY_AUTH_FILE:=/run/containers/0/auth.json}"
   kvm="${SBX_KVM_DEV:-/dev/kvm}"
   if [[ -e "$kvm" ]]; then check_ok "kvm: $kvm"; else check_fail "kvm: no $kvm (a build boots its snapshot in a microVM)"; fi
-  for t in podman go firecracker jailer; do command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
+  # The units' PATH, not the caller's: run by hand from a shell whose PATH has /usr/local/go/bin, say,
+  # a go only there would pass here and fail every build. SBX_UNIT_PATH as install-host.sh's.
+  local unit_path="${SBX_UNIT_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+  for t in podman go firecracker jailer; do PATH="$unit_path" command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
   if ((${#missing[@]} == 0)); then
-    check_ok 'tools: podman, go, firecracker and jailer on PATH'
+    check_ok "tools: podman, go, firecracker and jailer on the units' PATH ($unit_path)"
   else
-    check_fail "tools: ${missing[*]} not on PATH ($PATH; the units run with systemd's default PATH: link each into /usr/local/bin)"
+    check_fail "tools: ${missing[*]} not on the units' PATH ($unit_path, systemd's default): link each into /usr/local/bin"
   fi
   if ! msg="$( (check_settings) 2>&1 >/dev/null)"; then
     check_fail "settings: ${msg#sbx-host-agent: } ($env)"
