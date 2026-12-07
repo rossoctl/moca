@@ -167,6 +167,7 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
       'shared',
       'reason',
       'tags',
+      'createdAt',
       'spec',
     ],
   },
