@@ -1755,9 +1755,10 @@ rm -rf ~/host-agent-bundle
   sudo /usr/local/libexec/sbx-host-agent.sh --check
   ```
 
-  It prints one `ok`, `warn` or `FAIL` line per item, never the token. A host at
-  `SBX_AGENT_INSTALL=0` gets a warning, `auto-install: off`, never a failure: under a control plane
-  with auto-install on, such a host installs no worker and its new builds are rejected (`W.id`).
+  It prints one `ok`, `warn` or `FAIL` line per item, never the token. A host whose
+  `/etc/sbx/host-agent/worker-defaults.env` (written only for auto-install on) sits beside
+  `SBX_AGENT_INSTALL=0` gets a warning, never a failure: it installs no worker, and its new builds
+  are rejected (`W.id`).
 
 - **A re-run** (a new bundle, a moved checkout) keeps your own lines in `host-agent.env`, such as
   `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY` or `GOFLAGS`, and the kernel when you don't give `--kernel`.
@@ -2289,9 +2290,9 @@ that keeps its old copy keeps `SBX_AGENT_INSTALL=0`** and never installs, while 
 has the feature on. Its builds then read `unavailable` with `readinessReason: not_installed` (its
 inventory says `agentInstall: false`), never an endless `activating`. A new build it claims is
 built without `--build-tag`, so its worker is named from the image digest, and it is `rejected` at
-registration under rule `W.id` (the host's `--check` warns `auto-install: off`). Re-install the
-host with the new bundle (`install-host.sh --host-agent`), and have the build's owner create it
-again (a rejected build is never reused). `SBX_AGENT_INSTALL=1` with no
+registration under rule `W.id` (`--check` warns of it when the bundle's `worker-defaults.env` was
+copied). Re-install the host with the new bundle (`install-host.sh --host-agent`), and have the
+build's owner create it again (a rejected build is never reused). `SBX_AGENT_INSTALL=1` with no
 readable `/etc/sbx/host-agent/worker-defaults.env` is refused like any bad setting (exit 2, before
 any call: `SBX_AGENT_INSTALL=1 needs the host bundle`), so a host given the new env line without
 the bundle fails loudly rather than half-installing. `SBX_AGENT_BUNDLE` in `host-agent.env` moves

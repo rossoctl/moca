@@ -76,7 +76,8 @@
 #                                                 login for SBX_REGISTRY (warnings: the agent then
 #                                                 claims nothing, and says so), with SBX_AGENT_INSTALL=1
 #                                                 install-host.sh, SBX_WORKER_BIN and moca-egress (with
-#                                                 0, a warning that this host installs no worker), and
+#                                                 0 and an auto-install bundle's worker-defaults.env,
+#                                                 a warning: this host installs no worker), and
 #                                                 whether the two timers run (a warning). The token is
 #                                                 never printed.
 #
@@ -1552,10 +1553,11 @@ check_host() {
     if [[ -x "$SBX_INSTALL_HOST" ]]; then check_ok "auto-install: $SBX_INSTALL_HOST"; else check_fail "auto-install: no install-host.sh at $SBX_INSTALL_HOST"; fi
     if [[ -x "$wbin" ]]; then check_ok "auto-install: worker binary $wbin"; else check_fail "auto-install: no worker binary at $wbin (SBX_WORKER_BIN)"; fi
     if [[ -x "$egress" ]]; then check_ok "auto-install: $egress"; else check_warn "auto-install: no $egress: workers of templates with egress can't be installed"; fi
-  else
-    # A warning, not a failure: 0 is right on a deployment without auto-install, and --check cannot
-    # tell which (it asks the control plane nothing but the blob route).
-    check_warn 'auto-install: off (SBX_AGENT_INSTALL=0): this host installs no worker; with auto-install on at the control plane, its new builds are rejected (W.id)'
+  elif [[ -f "$SBX_AGENT_BUNDLE/worker-defaults.env" ]]; then
+    # setup.sh writes worker-defaults.env into a host bundle only with auto-install on, and
+    # install-host.sh --host-agent removes it with a bundle that has none: here with
+    # SBX_AGENT_INSTALL=0, the bundle was copied without its env line. A warning, not a failure.
+    check_warn "auto-install: the bundle is for auto-install on ($SBX_AGENT_BUNDLE/worker-defaults.env), but SBX_AGENT_INSTALL=0: this host installs no worker and its new builds are rejected (W.id)"
   fi
   if systemctl is-active --quiet sbx-host-agent.timer && systemctl is-active --quiet sbx-host-agent-wanted.timer; then
     check_ok 'timers: sbx-host-agent.timer and sbx-host-agent-wanted.timer run'
