@@ -482,14 +482,17 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
       return SBX_EXIT.ok;
     }
     const t = await c.api.getTemplate(id);
-    // `?? {}`: a control plane that sends no tag map (the type says it does) has no default.
-    const tags: Record<string, string> = t.tags ?? {};
-    const defaultId = Object.hasOwn(tags, 'default') ? tags.default : undefined;
-    const def = t.builds.find((b) => b.buildId === defaultId);
     if (c.json) {
       c.io.out(JSON.stringify(t) + '\n');
       return SBX_EXIT.ok;
     }
+    // `?? {}`, `?? []`: an older control plane may send no tag map or builds (the type says it
+    // does); then there is no default. A default that is not a non-empty string names no build.
+    const tags: Record<string, unknown> = t.tags ?? {};
+    const builds: SbxBuild[] = t.builds ?? [];
+    const tagged = Object.hasOwn(tags, 'default') ? tags.default : undefined;
+    const defaultId = typeof tagged === 'string' && tagged !== '' ? tagged : undefined;
+    const def = builds.find((b) => b.buildId === defaultId);
     const fields: [string, string][] = [
       ['template', sanitizeRemote(t.id)],
       ['owner', sanitizeRemote(t.owner ?? 'the deployment')],
@@ -518,9 +521,9 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
     ];
     const width = Math.max(...fields.map(([k]) => k.length));
     for (const [k, v] of fields) c.io.out(`${k.padEnd(width)}  ${v}\n`);
-    if (!t.builds.length) c.io.out('\nno builds\n');
+    if (!builds.length) c.io.out('\nno builds\n');
     else {
-      c.io.out('\n' + buildTable(t.builds, clock(c).now(), def ? defaultId : undefined));
+      c.io.out('\n' + buildTable(builds, clock(c).now(), def ? defaultId : undefined));
       if (def) {
         c.io.out(
           `* the default build: the one mocactl sbx create --template ${sanitizeRemote(t.id)} starts\n`,

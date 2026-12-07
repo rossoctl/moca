@@ -336,6 +336,27 @@ describe('templates show', () => {
     );
   });
 
+  it('an older control plane with no builds or tag map, or a default tag not a string: no crash', async () => {
+    const { builds: _b, tags: _t, ...bare } = template();
+    const old = world({ 'GET /v1/templates/my-python': () => ({ status: 200, body: bare }) });
+    expect(await old.run(['templates', 'show', 'my-python', '--json'])).toBe(0);
+    expect(JSON.parse(old.out())).toEqual(bare);
+    expect(await old.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(old.out()).toContain('memory      -\nvcpus       -\n\nno builds\n');
+    for (const tagged of [null, '', 7]) {
+      const w = world({
+        'GET /v1/templates/my-python': () => ({
+          status: 200,
+          body: template({ tags: { default: tagged } }),
+        }),
+      });
+      expect(await w.run(['templates', 'show', 'my-python']), String(tagged)).toBe(0);
+      expect(w.out()).toContain('memory      -\n');
+      expect(w.out()).not.toContain('*');
+      expect(w.out()).not.toContain('is not in this list');
+    }
+  });
+
   it('names why an unavailable build waits (readinessReason), on the template and the build', async () => {
     const w = world({
       'GET /v1/templates/my-python': () => ({
