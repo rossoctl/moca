@@ -291,8 +291,10 @@ describe('templates show', () => {
     const noDefault = world({
       'GET /v1/templates/my-python': () => ({
         status: 200,
-        // A `default` tag on another build is not the template's: its tag map decides.
-        body: template({ tags: {}, builds: [build({ spec: { guest_mb: 2048, vcpus: 1 } })] }),
+        body: template({
+          tags: {},
+          builds: [build({ tags: ['large'], spec: { guest_mb: 2048, vcpus: 1 } })],
+        }),
       }),
     });
     expect(await noDefault.run(['templates', 'show', 'my-python'])).toBe(0);
@@ -347,7 +349,7 @@ describe('templates show', () => {
       const w = world({
         'GET /v1/templates/my-python': () => ({
           status: 200,
-          body: template({ tags: { default: tagged } }),
+          body: template({ tags: { default: tagged }, builds: [build({ tags: [] })] }),
         }),
       });
       expect(await w.run(['templates', 'show', 'my-python']), String(tagged)).toBe(0);
@@ -355,6 +357,35 @@ describe('templates show', () => {
       expect(w.out()).not.toContain('*');
       expect(w.out()).not.toContain('is not in this list');
     }
+  });
+
+  it('marks the build whose tags say default, as TAGS does, not another with its build id', async () => {
+    // A registered build a rebuild of the same snapshot superseded keeps its id, retired; the tag
+    // is the build's that took it over (the control plane's buildById).
+    const w = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          builds: [
+            build({
+              status: 'retired',
+              readiness: null,
+              tags: [],
+              spec: { guest_mb: 1024, vcpus: 1 },
+            }),
+            build({ spec: { guest_mb: 2048, vcpus: 2 } }),
+          ],
+        }),
+      }),
+    });
+    expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(w.out()).toContain(
+      "memory      2048 MiB (the default build's)\nvcpus       2 (the default build's)\n",
+    );
+    expect(w.out()).toContain(`\n  ${BUILD_ID}  retired `);
+    expect(w.out()).toContain(`\n* ${BUILD_ID}  registered`);
+    expect(w.out().match(/^\* sha256/gm)).toHaveLength(1);
+    expect(w.out()).not.toContain('is not in this list');
   });
 
   it('names why an unavailable build waits (readinessReason), on the template and the build', async () => {

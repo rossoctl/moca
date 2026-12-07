@@ -423,13 +423,13 @@ function createdText(createdAt: number, nowMs: number): string {
 
 /**
  * The build table's header, and a build's row in it (empty fields as `-`; REASON only if some build
- * has one). With `defaultBuild`, the build id the template's `default` tag names, that build's id is
- * marked `* ` (and every other `  `, so the ids stay aligned).
+ * has one). With `defaultBuild`, one of `bs`, that build's id is marked `* ` (and every other
+ * `  `, so the ids stay aligned).
  */
-function buildTable(bs: SbxBuild[], nowMs: number, defaultBuild?: string): string {
+function buildTable(bs: SbxBuild[], nowMs: number, defaultBuild?: SbxBuild): string {
   const withReason = bs.some((b) => b.reason);
   const mark = (b: SbxBuild | null): string =>
-    defaultBuild === undefined ? '' : b?.buildId === defaultBuild ? '* ' : '  ';
+    defaultBuild === undefined ? '' : b === defaultBuild ? '* ' : '  ';
   const header = [
     mark(null) + 'BUILD',
     'STATUS',
@@ -469,7 +469,7 @@ function specCount(n: unknown, after = ''): string {
  * `templates show ID [--build B]`: a template's fields, one labelled line each (with `why`, a
  * sentence, for a worker its host can't start: SAY_WHY), then a table of its builds (newest first);
  * or, with --build, that build's row alone. The fields end with the guest memory and vCPUs of the
- * default build (the one the `default` tag names, which `create --template ID` starts), and its row
+ * default build (the one whose tags have `default`, which `create --template ID` starts), and its row
  * in the table is marked `*`: `-` for either with no default build, or one whose spec
  * records no size (a build the deployment declared). A default tag on a build the list leaves out
  * is named under the table, so it doesn't read as no default build.
@@ -487,12 +487,15 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
       return SBX_EXIT.ok;
     }
     // `?? {}`, `?? []`: an older control plane may send no tag map or builds (the type says it
-    // does); then there is no default. A default that is not a non-empty string names no build.
+    // does); then there is no default. The default build is the one whose own tags say `default`,
+    // as its TAGS column does: the control plane resolved the tag to it (buildById, so of a
+    // superseded build and the one that kept its id, the one in use). The template's tag map only
+    // says a default exists that no listed build carries (a non-empty string names one).
     const tags: Record<string, unknown> = t.tags ?? {};
     const builds: SbxBuild[] = t.builds ?? [];
+    const def = builds.find((b) => Array.isArray(b.tags) && b.tags.includes('default'));
     const tagged = Object.hasOwn(tags, 'default') ? tags.default : undefined;
     const defaultId = typeof tagged === 'string' && tagged !== '' ? tagged : undefined;
-    const def = builds.find((b) => b.buildId === defaultId);
     const fields: [string, string][] = [
       ['template', sanitizeRemote(t.id)],
       ['owner', sanitizeRemote(t.owner ?? 'the deployment')],
@@ -523,7 +526,7 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
     for (const [k, v] of fields) c.io.out(`${k.padEnd(width)}  ${v}\n`);
     if (!builds.length) c.io.out('\nno builds\n');
     else {
-      c.io.out('\n' + buildTable(builds, clock(c).now(), def ? defaultId : undefined));
+      c.io.out('\n' + buildTable(builds, clock(c).now(), def));
       if (def) {
         c.io.out(
           `* the default build: the one mocactl sbx create --template ${sanitizeRemote(t.id)} starts\n`,
