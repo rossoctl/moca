@@ -126,6 +126,92 @@ that use a promoted bundle.
 Changes that alter a default or what a re-run of `setup.sh` writes ([change policy](../../reference/change-policy.md),
 rule 5).
 
+- **The default egress allowlist includes the UBI 9 package repositories
+  ([#1145](https://github.com/rossoctl/moca/issues/1145)).** `deploy/sbx/egress-allow.env` gains
+  `cdn-ubi.redhat.com`, so a sandbox can fetch UBI packages and their metadata. It doesn't make
+  `microdnf install` work in a sandbox, whose root filesystem is read-only.
+  - **The list only seeds a host's allowlist when it has none,** so an existing host keeps its
+    `/etc/sbx/moca-egress.env`. To take the new entry, copy the file over and restart `moca-egress`
+    (the commands are in the file's header):
+
+        sudo install -m 0644 deploy/sbx/egress-allow.env /etc/sbx/moca-egress.env
+        sudo systemctl restart moca-egress
+
+  - **Merge rather than copy** if you added hosts of your own to that file.
+
+- **The default sandbox image carries pip and libatomic
+  ([#1145](https://github.com/rossoctl/moca/issues/1145)).** Both leaf images
+  (`remote-worker/Dockerfile`, `remote-worker/Dockerfile.runtime`) install `python3-pip` and `libatomic`, so a
+  sandbox can install Python packages into `/workspace` and run a downloaded Node.js binary. A
+  sandbox gets them only from a template built on the new image: publish the new
+  `moca-remote-worker` image, then rebuild the default template from it. That means a new spec
+  digest, and a new worker for a declared template or a new build for a store template. Templates
+  built from the old image are unchanged.
+
+- **A template create no host can build is refused
+  ([#1142](https://github.com/rossoctl/moca/issues/1142)).** On a deployment with the template store
+  and no template host (`SBX_TEMPLATE_HOSTS` empty), `POST /v1/templates` and
+  `POST /v1/templates/{id}/builds` now answer `503 no_build_host`. Before, the build was queued and
+  stayed `queued` forever. Nothing changes where a template host is configured, except that a queued
+  build now says why it waits (`waitingReason`).
+
+- **Template auto-install: the host agent installs template workers itself
+  ([#1139](https://github.com/rossoctl/moca/issues/1139)).** `deploy/sbx/setup.sh` takes
+  `SBX_TEMPLATE_AUTO_INSTALL=1` (it was refused). Unset or `0`, an upgrade changes nothing: `setup.sh`
+  writes no `SH_WORKER_TOKENS` key, so no settings hash moves and nothing restarts, and each host
+  bundle's `host-agent.env` gains `SBX_AGENT_INSTALL=0`, which is the agent's default anyway. An
+  upgraded agent with `SBX_AGENT_INSTALL=0` installs nothing, as before. **It is opt-in, and a
+  re-run never turns it on**, because turning it on also turns template creation off for every user
+  without a memory allowance (the note below). To turn it on for an existing deployment, in order:
+  1. **Upgrade with `SBX_TEMPLATE_AUTO_INSTALL` unset.** Creation and installation do not change
+     yet; readiness and the token mint already report a worker that is not installed or failed to
+     start (`not_installed`, `start_failed`), in both modes.
+  2. **List who owns templates now**, and what each would cost: `mocactl sbx templates owners`
+     (admins only), one line per owner with their templates' ids, kinds and `costMib`, and the
+     allowance each would need to activate all of them.
+  3. **Enable those users, or promote the templates meant for everyone, or both:**
+     `mocactl sbx templates quota SUBJECT --memory-mib N` for one user,
+     `mocactl sbx templates promote ID` for a template, or `mocactl sbx templates owners --enable`,
+     which writes an override at the printed allowance for every listed owner that has none
+     ([Offer templates to every user](../sandbox-service/offer-templates.md#system-wide-templates)).
+  4. **Set `SBX_TEMPLATE_AUTO_INSTALL=1`, re-run `setup.sh`, and copy each regenerated host bundle**
+     (`.generated/host-agent/<id>/`) to its template host. The run sets `SH_WORKER_TOKENS=1` on the
+     control plane and the relay, which roll together.
+  5. **On each template host, re-run the installer** with the new bundle:
+     `sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle` (#1143).
+     - It writes `SBX_AGENT_INSTALL=1` and the bundle's other values into `/etc/sbx/host-agent.env`,
+       and keeps the lines you added there. It also keeps the installed kernel when you leave out
+       `--kernel`.
+     - It installs `worker-defaults.env` and `relay-ca.crt` into `/etc/sbx/host-agent/`, restarts
+       nothing that runs, and ends with the agent's check.
+     - Don't copy the bundle's `host-agent.env` over the host's: that would drop your lines
+       ([the runbook](../sandbox-service/runbook.md#the-template-host-agent)).
+
+     A host whose agent was installed by hand, before the installer existed, takes the same command:
+     it adopts the files in place.
+
+  **A host that isn't re-installed keeps `SBX_AGENT_INSTALL=0`** and never installs, while the
+  control plane has the feature on: `setup.sh` does not reach the host's `host-agent.env`. Its builds
+  read `unavailable` with `readinessReason: not_installed`. Operator-installed workers keep running
+  and keep their static relay tokens throughout. Store builds registered before the switch keep
+  their image-digest worker ids and their operator installs; the agent cannot get a token for one
+  (`403 forbidden`), so one with no operator install reads `unavailable` with
+  `readinessReason: not_installed` (the agent reports it `not_agent_installable`). An operator
+  installs it, or its owner makes a new build, which is the way to move such a template to
+  host-installed workers.
+
+- **The memory allowance for personal templates
+  ([#1139](https://github.com/rossoctl/moca/issues/1139)).** Template quotas gain `memoryMib`, a
+  per-user memory allowance that gates making templates and bounds their active builds
+  ([Enabling a user](../../reference/users-and-roles.md#enabling-a-user-to-make-templates)). With
+  auto-install off (`SBX_TEMPLATE_AUTO_INSTALL` unset, so `SH_WORKER_TOKENS` is unset, the default), an upgrade to this release changes
+  nothing: a stored policy without `memoryMib` applies no allowance, and the `active` quota counts
+  as before, except that leases on declared (owner-less) templates no longer take an `active`
+  slot. Once auto-install is on, a missing `memoryMib` reads as 0, so allowances are set before
+  auto-install is turned on (the note above). One change is not behind the
+  setting: a `deactivate` with `all: true` from a user who is neither the template's owner nor an
+  admin is now refused `403 forbidden` instead of releasing only their own leases.
+
 - **The sandbox service allows lease mode level 1 by default
   ([#844](https://github.com/rossoctl/moca/issues/844)).** `deploy/sbx/setup.sh` and the control plane
   now default `SBX_MODES_ALLOWED` / `SH_SANDBOX_MODES_ALLOWED` to `per-exec,lease` (it was `per-exec`).

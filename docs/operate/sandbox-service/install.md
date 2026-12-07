@@ -75,7 +75,7 @@ Optional inputs:
 | `SBX_MAX_PER_SUBJECT`, `SBX_MAX_TOTAL` | 3, 40                                   | live sandboxes per user, and in all                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `SBX_MAX_INFLIGHT`                     | 2                                       | 1-8: `Exec` calls one sandbox may have in flight at the relay                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `SBX_MAX_CONCURRENT_CREATES`           | 16                                      | sandbox creates one control-plane replica runs at once; past it a create answers `503 server_busy` with `Retry-After: 1` (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, #1094). Unset, no key is written and the control plane's default applies                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `SBX_WORKSPACE_IMAGE_MB`               | 2048                                    | each workspace's image size (`microvm-worker`'s `SH_WORKSPACE_IMAGE_MB`), at most 2048: the snapshot's workspace drive (#907)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `SBX_WORKSPACE_IMAGE_MB`               | 2048                                    | the per-sandbox workspace size the disk check below assumes (at most 65536); not a worker's size, which is its snapshot's workspace drive (`build-snapshot.sh --workspace-mb`, #907), set by `install-host.sh`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `SBX_{API,ATTACH,EXEC}_TLS_{CERT,KEY}` | none                                    | the Route's certificate; otherwise the router's (api) or a self-signed one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `SBX_JANITOR_WAIT_MINUTES`             | 60; raised when a lease mode is allowed | how long after a sandbox ends the janitor frees its workspace (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `SBX_API_CA_FILE`                      | none                                    | a PEM CA the host janitor trusts for the API Route (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -127,10 +127,13 @@ on bare metal (E17b), and none affects `per-exec` sandboxes:
   next command starts a new guest. `/workspace` is kept. A snapshot built from v0.12.0 on keeps the
   lease: the guest kills the aborted command and the next one runs in the same guest. Aborting a
   process command (level 2) still ends the lease.
-- **Workspaces stay at or below 2048 MiB.** The golden snapshot's workspace drive is 2 GiB, and a
-  restored guest cannot mount a larger image
-  ([#907](https://github.com/rossoctl/moca/issues/907)): `setup.sh` and `install-host.sh` refuse
-  a larger `SBX_WORKSPACE_IMAGE_MB`.
+- **A workspace is its snapshot's size.** A restored guest keeps the workspace drive its golden
+  snapshot was built with and cannot mount a larger image
+  ([#907](https://github.com/rossoctl/moca/issues/907)), so the size is chosen per snapshot at build
+  time: `build-snapshot.sh --workspace-mb N` (or `template-build.sh --workspace-mb N`), default 2048
+  MiB, recorded in the manifest as `workspace_mb`. `install-host.sh` sets each worker's
+  `SH_WORKSPACE_IMAGE_MB` from it (2048 for a snapshot built before the field) and logs, then
+  ignores, a bundle's differing value.
 
 **Keep `lease+processes` (level 2) off** until the security review's level-2 section,
 §7 of the [security review](../../notes/sandbox-security-review.md), is signed off (it is a
@@ -168,7 +171,9 @@ letters, digits and dashes, and unique; `tools` is what `mocactl sbx` shows:
 ```
 
 The run refuses, before applying anything, when `SBX_MAX_TOTAL` × `SBX_WORKSPACE_IMAGE_MB` exceeds
-80 % of `SBX_WORKSPACE_FS_GIB`: the quota is the disk control.
+80 % of `SBX_WORKSPACE_FS_GIB`: the quota is the disk control. `setup.sh` sees no snapshot, so the
+check assumes `SBX_WORKSPACE_IMAGE_MB` per sandbox; with templates built at other workspace sizes,
+set it to the largest.
 
 Re-run it after any change; tokens, the signing key and certificates are kept. A change to any
 setting, the public keyset or a route certificate rolls the control plane and the relay, which read
@@ -379,6 +384,79 @@ sessions and `mocactl sbx login --control-plane-url https://<api host>` for sand
 use the login's control plane. When a Route's certificate is self-signed (`moca-ca.crt` for the
 supervisor Route, in the generated folder) or the router's is not publicly trusted, set
 `NODE_EXTRA_CA_CERTS=<ca.pem>` for `mocactl`.
+
+### Self-serve templates: the template store and auto-install
+
+Users make their own templates from container images when the deployment has the **template
+store** and a **host agent** on each KVM host that builds them
+([the runbook's template host agent](runbook.md#the-template-host-agent)). A new deployment turns
+on **template auto-install** with them, so each host agent also installs the workers of the builds
+it made, and no operator step is left per template:
+
+    SBX_TEMPLATE_STORE=1
+    SBX_TEMPLATE_HOSTS="kvm-a"            # the hosts whose agents build and install templates
+    SBX_TEMPLATE_AUTO_INSTALL=1
+    SBX_WORKER_TOKEN_TTL_S=604800         # optional: a worker token's lifetime, 3600-2592000 s
+    SBX_HOST_ACTIVE_LIMIT=8               # optional: the most template workers one host runs, 1-9999
+    SBX_EGRESS_HOSTS="kvm-a=;kvm=sbx_default,sbx_py312"   # with SBX_EGRESS_CREDENTIALS=1: a template host may list no worker
+
+`SBX_TEMPLATE_AUTO_INSTALL=1` needs `SBX_TEMPLATE_STORE=1` and at least one host in
+`SBX_TEMPLATE_HOSTS`, or the run is refused. It turns worker tokens on in the control plane and the
+relay (`SH_WORKER_TOKENS=1`): the control plane signs a token for the worker of a build a host
+built, and the relay admits that worker with it. It is opt-in, and a re-run never turns it on by
+itself, because it also turns template creation off for every user without a memory allowance
+(below). An existing deployment turns it on in the order of
+[the upgrade notes](../day-2/upgrades.md#upgrade-notes).
+
+The run writes one bundle per template host, `deploy/sbx/.generated/host-agent/<id>/`:
+`host-agent.env` (the API URL, the host id and `SBX_AGENT_INSTALL=1`), `host-agent.token` (the
+host's bearer), `worker-defaults.env` (the settings every worker the agent installs gets),
+`relay-ca.crt` when the attach Route's certificate is self-signed, and `api-ca.crt` with
+`SBX_API_CA_FILE`. On each template host, once, from the moca checkout the agent builds from
+(`/srv/sbx/src` by default):
+
+1. **Copy the host bundle** to the host.
+2. **With egress credentials on** (`SBX_EGRESS_CREDENTIALS=1`), first run
+   `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>`. It installs `moca-egress`
+   on a host with no worker yet and creates the host's interception CA, which the agent builds
+   `egress: true` templates with
+   ([Credential injection](runbook.md#credential-injection---egress)). Do this before step 3: the
+   agent starts claiming builds as soon as it's installed.
+3. **Install the agent:**
+
+       sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle --kernel /path/to/vmlinux
+
+   - **Before writing anything,** it checks every prerequisite and names all the missing ones at once:
+     `/dev/kvm`; `podman`, `go`, `firecracker`, `jailer`, `jq`, `curl` and `flock` on systemd's
+     default PATH (link a `go` in `/usr/local/go/bin` into `/usr/local/bin`); the kernel; the
+     checkout; and, with auto-install on (`SBX_AGENT_INSTALL=1` in the bundle), the worker binary
+     and `moca-egress`.
+   - **It installs** the bundle into `/etc/sbx/` with its modes, the agent and its four units, then
+     enables both timers.
+   - **It ends with the agent's read-only check,** and exits 1 if the host isn't ready yet. Run the
+     check again any time with `sudo /usr/local/libexec/sbx-host-agent.sh --check`.
+
+   Delete the bundle copy afterwards. The details are in
+   [the runbook](runbook.md#the-template-host-agent).
+
+After a later `setup.sh` run that changes a host bundle, copy the new bundle and run the same
+command again. It takes the bundle's values, keeps the lines you added to `/etc/sbx/host-agent.env`,
+and keeps the installed kernel when you leave out `--kernel`.
+
+**Enable the first users.** With auto-install on, a user makes templates only with a memory
+allowance, which bounds what their templates' active builds hold. Until an admin sets one, nobody
+can create a template (`403 templates_not_enabled`):
+
+    mocactl sbx templates quota github:<id> --memory-mib 16384     # one user
+    mocactl sbx templates quota default --memory-mib 8192          # everyone without their own
+
+**Offer shared templates.** A template for everyone, charged to nobody's allowance, is one an admin
+promotes to system-wide: `mocactl sbx templates promote ID`
+([Offer templates to every user](offer-templates.md#system-wide-templates)).
+
+A registered build's worker is then installed by the host that built it, the first time a lease
+wants it: users go from an image to a running sandbox with nobody touching the deployment
+([Make a template from a container image](../../sandbox/how-to/template-from-image.md)).
 
 ## 3. Status
 

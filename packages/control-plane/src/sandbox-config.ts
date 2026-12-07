@@ -216,7 +216,7 @@ export function sessionTemplatesFromEnv(env: NodeJS.ProcessEnv): SandboxTemplate
 
 export function sandboxConfigFromEnv(
   env: NodeJS.ProcessEnv,
-  opts: { kekIsShared?: boolean } = {},
+  opts: { kekIsShared?: boolean; templateHosts?: string[] } = {},
 ): SandboxConfig {
   const allowedSubjects = (env.SH_ALLOWED_SUBJECTS ?? '')
     .split(',')

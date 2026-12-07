@@ -175,6 +175,37 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
     }
   });
 
+  it("waits at most a minute for a worker that isn't attached, as a read does (§7.4)", async () => {
+    const w = world();
+    const x = fakeExec();
+    const slept: number[] = [];
+    // Every mint answers the wait: a worker that won't be back soon.
+    const fetchImpl: typeof fetch = async (input, init) =>
+      String(input).endsWith(`/v1/sandboxes/${SBX}/token`)
+        ? new Response(
+            JSON.stringify({
+              error: 'template_not_active',
+              message: "template 't1' is unavailable: retry after the wait",
+              readiness: 'unavailable',
+              reason: 'memory',
+            }),
+            { status: 409, headers: { 'retry-after': '30' } },
+          )
+        : w.cp.fetchImpl(input, init);
+    const rt = openSbxRuntime(URL_, w.env, { home: w.home, fetchImpl });
+    const ctx: SbxCtx = {
+      ...rt,
+      rt: { ...rt.rt, sleep: async (ms: number) => void slept.push(ms) },
+      url: URL_,
+      io: w.io,
+      json: false,
+    };
+    const cs = await runDoctor(ctx, w.r, SBX, x.factory, CLAUDE_CURRENT, PI_CURRENT);
+    expect(slept).toEqual([30_000, 30_000]);
+    expect(byName(cs, 'exec').ok).toBe(false);
+    expect(x.sent).toEqual([]);
+  });
+
   it('fails the agent-config check when a built-in is allowed again, naming it (spec §10.3)', async () => {
     const w = world();
     const f = join(w.r, '.claude/settings.json');

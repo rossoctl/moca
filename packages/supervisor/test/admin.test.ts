@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { metricsBody, readiness, startAdminServer } from '../src/admin.js';
-import { harness } from './helpers/fake-worker.js';
+import { fakeSocket, harness } from './helpers/fake-worker.js';
 
 /** Task 6's harness, with both workers already `ready` — the steady state /metrics describes. */
 function ready(workers = 2): ReturnType<typeof harness> {
@@ -84,6 +84,15 @@ describe('metricsBody', () => {
     const h = ready();
     h.pool.noteHeadTruncated(20_000);
     expect(metricsBody(h.pool, {}).counters.head_truncations).toBe(1);
+  });
+
+  it('reports hand-offs, so the L4 1:1 check needs no socket table', () => {
+    // #430: counting established connections in /proc/net/tcp{,6} was the only way to check
+    // spec §10's passthrough risk. Additive, like head_truncations above: never a rename.
+    const h = ready();
+    h.pool.handOff(0, fakeSocket());
+    h.pool.handOff(1, fakeSocket());
+    expect(metricsBody(h.pool, {}).counters.handoffs).toBe(2);
   });
 
   it('echoes only the env vars a run record needs, never the whole environment', () => {

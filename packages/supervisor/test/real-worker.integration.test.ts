@@ -17,6 +17,7 @@ import {
 import { resultKey } from '@moca/harness/leaf-result-store';
 import { readConfig } from '../src/config.js';
 import { startSupervisor, DEFAULT_WORKER_ENTRY, type Supervisor } from '../src/main.js';
+import { until } from './helpers/until.js';
 
 /**
  * The only test that forks the REAL worker at `DEFAULT_WORKER_ENTRY`. Every other integration
@@ -92,9 +93,7 @@ async function withRealWorker(
 
 /** Waits for the single worker to report `ready`. */
 async function waitReady(sup: Supervisor): Promise<void> {
-  await vi.waitFor(() => expect(sup.pool.views().filter((v) => v.healthy)).toHaveLength(1), {
-    timeout: 30_000,
-  });
+  await until(() => expect(sup.pool.views().filter((v) => v.healthy)).toHaveLength(1));
 }
 
 /** One request on its own connection, read to completion. */
@@ -156,6 +155,7 @@ describe('the real worker, forked from DEFAULT_WORKER_ENTRY', () => {
     // a real worker. This is that test: every row crosses the boundary here.
     ({ sup, restore } = await withRealWorker(
       { SH_TURNS_PER_WORKER: '8' },
+      // timing: the real worker's stats interval: a child process, which no fake clock reaches
       { SH_STATS_INTERVAL_MS: '50' },
     ));
 
@@ -163,20 +163,18 @@ describe('the real worker, forked from DEFAULT_WORKER_ENTRY', () => {
     await waitReady(sup!);
 
     // 'stats' -- the advisory fourth row: recorded for /metrics, never routed on.
-    await vi.waitFor(() => expect(Number.isFinite(sup!.pool.telemetry()[0]!.rssBytes)).toBe(true), {
-      timeout: 15_000,
-    });
+    await until(() => expect(Number.isFinite(sup!.pool.telemetry()[0]!.rssBytes)).toBe(true));
     // ...and `views()` is still exactly §3.9's three fields, whatever telemetry arrived.
     expect(sup!.pool.views()[0]).toEqual({ id: 0, inFlight: 0, healthy: true });
 
     // 'load' -- from the served connection's close report.
     expect(await speak(sup!.port, HEALTH)).toContain('200 OK');
-    await vi.waitFor(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0));
+    await until(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0));
 
     // 'draining' -- the supervisor sends `drain`, the real worker answers `draining`, and the
     // pool stops routing to it without killing it.
     sup!.pool.drainAll();
-    await vi.waitFor(() => expect(sup!.pool.views()[0]!.healthy).toBe(false), { timeout: 15_000 });
+    await until(() => expect(sup!.pool.views()[0]!.healthy).toBe(false));
   }, 60_000);
 
   it('refuses to boot on a malformed keyset instead of 503ing every turn', async () => {
@@ -199,10 +197,8 @@ describe('the real worker, forked from DEFAULT_WORKER_ENTRY', () => {
 
     // exit 2, the boot-failure code this block already uses for SH_SANDBOX_DISCOVERY -- so systemd
     // sees a crashloop with the reason in the journal, via the pool's restart backoff.
-    await vi.waitFor(
-      () =>
-        expect(logs.filter((l) => l.event === 'worker_exit' && l.code === 2)).not.toHaveLength(0),
-      { timeout: 30_000 },
+    await until(() =>
+      expect(logs.filter((l) => l.event === 'worker_exit' && l.code === 2)).not.toHaveLength(0),
     );
     // And it must never have looked healthy on the way down.
     expect(sup!.pool.views().filter((v) => v.healthy)).toHaveLength(0);
@@ -224,7 +220,7 @@ describe('the real worker, forked from DEFAULT_WORKER_ENTRY', () => {
     for (let i = 1; i <= 4; i += 1) {
       expect(await speak(sup!.port, HEALTH), `connection ${i}`).toContain('200 OK');
       // The estimate must come back down, or connection i+1 is refused before hand-off.
-      await vi.waitFor(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0), { timeout: 5000 });
+      await until(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0));
     }
   }, 60_000);
 
@@ -249,7 +245,7 @@ describe('the real worker, forked from DEFAULT_WORKER_ENTRY', () => {
     await once(held, 'data'); // the response arrived, so the hand-off completed
     try {
       // The reconciliation must have happened on ACCEPT; there is no close to trigger it.
-      await vi.waitFor(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0), { timeout: 5000 });
+      await until(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0));
       // And the slot must still be usable, which is the property an operator actually notices.
       expect(await speak(sup!.port, HEALTH), 'second connection while the first is held').toContain(
         '200 OK',
@@ -304,7 +300,7 @@ describe.skipIf(!liveCrash)('async crash recovery, live (SH_ASYNC_LIVE_CRASH=1)'
         {
           SH_ASYNC_DRAIN: '1',
           REDIS_URL: redisUrl,
-          SH_STATS_INTERVAL_MS: '200',
+          SH_STATS_INTERVAL_MS: '200', // timing: the live worker's stats interval
         },
       ));
       await waitReady(sup!);
@@ -334,8 +330,9 @@ describe.skipIf(!liveCrash)('async crash recovery, live (SH_ASYNC_LIVE_CRASH=1)'
 
       // `running` means both halves happened: the loop claimed the entry AND the control plane
       // minted for it. Killing before that would test the queue, not the crash path.
+      // timing: a live run (real Redis, model, control plane); polled, as nothing signals across them
       await vi.waitFor(async () => expect((await turns.get(turnId))?.state).toBe('running'), {
-        timeout: 60_000,
+        timeout: 60_000, // timing: the live run's budget
         interval: 500,
       });
 
@@ -345,20 +342,22 @@ describe.skipIf(!liveCrash)('async crash recovery, live (SH_ASYNC_LIVE_CRASH=1)'
       process.kill(firstPid!, 'SIGKILL');
 
       // The supervisor's own job: fork a replacement. A new pid in the same slot is the proof.
+      // timing: the live run's poll, as above
       await vi.waitFor(
         () => {
           const pid = sup!.pool.telemetry()[0]!.pid;
           expect(pid).toBeGreaterThan(0);
           expect(pid).not.toBe(firstPid);
         },
-        { timeout: 60_000, interval: 500 },
+        { timeout: 60_000, interval: 500 }, // timing: the live run's budget
       );
       await waitReady(sup!);
 
       // Then the wait this test exists for: the entry is pending and unacked, and nothing can
       // happen until the PRODUCTION minIdleMs of 90 s elapses. No injected timing shortens it.
+      // timing: the live run waits out the production minIdleMs by design
       await vi.waitFor(async () => expect((await turns.get(turnId))?.state).toBe('done'), {
-        timeout: 300_000,
+        timeout: 300_000, // timing: past the production 90 s minIdleMs
         interval: 2_000,
       });
 

@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Tests for the template build host's installer, `install-host.sh --host-agent` and
+# `--uninstall-host-agent`, and the agent's read-only readiness check, `host-agent.sh --check`
+# (#1143), with systemctl and curl mocked. What must hold: every prerequisite is checked before
+# anything is written, and all the missing ones are named at once; the bundle setup.sh wrote is
+# installed with its modes, merged into host-agent.env so an operator's own lines survive a re-run;
+# the agent's script and four units are installed and its two timers enabled; every file is in the
+# manifest, and the uninstall removes exactly those; and the check reports each item, exits 1 on any
+# failure, never prints the token, and calls only the read-only blob route.
+set -euo pipefail
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+TMP="$(mktemp -d /tmp/iha.XXXX)"
+trap 'rm -rf "$TMP"' EXIT
+fail() { echo "FAIL: $*" >&2; [[ -f "$TMP/out" ]] && sed 's/^/  | /' "$TMP/out" >&2; exit 1; }
+pass() { echo "ok - $*"; }
+INSTALL="$SRC/deploy/sbx/install-host.sh"
+AGENT="$SRC/deploy/sbx/host-agent.sh"
+TOKEN="$(printf 'b%.0s' {1..64})"
+
+export MOCK_LOG="$TMP/mock.log" MOCK_STATE="$TMP/state" MOCK_TOKEN="$TOKEN"
+mkdir -p "$TMP/bin" "$MOCK_STATE"
+cat >"$TMP/bin/systemctl" <<'MOCK'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
+# MOCK_TIMERS_INACTIVE: is-active answers no for every unit.
+[[ "$1" == is-active ]] && { [[ -z "${MOCK_TIMERS_INACTIVE:-}" ]]; exit; }
+exit 0
+MOCK
+# curl: the control plane's blob route, the only one --check may call. 404 for the all-zero digest
+# when the bearer is MOCK_TOKEN, 401 otherwise; MOCK_CP_DOWN: no answer at all.
+cat >"$TMP/bin/curl" <<'MOCK'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >>"$MOCK_LOG"
+args=("$@") hdr='' url='' outf='' method=GET
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [[ "${args[$i]}" == -H && "${args[$((i + 1))]:-}" == @* ]] && hdr="${args[$((i + 1))]#@}"
+  [[ "${args[$i]}" == -X ]] && method="${args[$((i + 1))]}"
+  [[ "${args[$i]}" == https://* ]] && url="${args[$i]}"
+  [[ "${args[$i]}" == -o ]] && outf="${args[$((i + 1))]}"
+done
+[[ -z "${MOCK_CP_DOWN:-}" ]] || { echo 'curl: (7) Failed to connect' >&2; exit 7; }
+printf '%s %s\n' "$method" "${url#https://cp.example.invalid}" >>"$MOCK_STATE/calls"
+if [[ -n "$hdr" && "$(cat "$hdr")" == "Authorization: Bearer $MOCK_TOKEN" ]]; then code=404; else code=401; fi
+[[ -z "$outf" ]] || echo '{"error":"x"}' >"$outf"
+printf '%s' "$code"
+MOCK
+# The build's tools, on the unit's PATH (SBX_UNIT_PATH below): fakes, so a test can remove one.
+for t in podman go firecracker jailer curl flock; do
+  [[ -f "$TMP/bin/$t" ]] || { printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/$t"; }
+done
+# chmod the files written here, before any link below: a chmod through a link would reach the real
+# binary, which a CI runner's root owns.
+chmod +x "$TMP/bin"/*
+# The unit's PATH below is $TMP/bin:/usr/bin:/bin, so a test can remove a tool: what the agent needs
+# beyond that comes from here. sha256sum: macOS has only shasum. jq must really work: host-agent.sh
+# parses with it.
+if command -v sha256sum >/dev/null; then ln -s "$(command -v sha256sum)" "$TMP/bin/sha256sum"
+else printf '#!/usr/bin/env bash\nexec shasum -a 256 "$@"\n' >"$TMP/bin/sha256sum"; chmod +x "$TMP/bin/sha256sum"; fi
+command -v jq >/dev/null || fail 'these tests need jq on PATH'; ln -s "$(command -v jq)" "$TMP/bin/jq"
+
+export PATH="$TMP/bin:$PATH" SBX_UNIT_DIR="$TMP/units" SBX_ENV_DIR="$TMP/etc" SBX_SRV="$TMP/srv"
+export SBX_LIBEXEC_DIR="$TMP/libexec" SBX_SKIP_ROOT_CHECK=1 SBX_BIN_DIR="$TMP/usrbin"
+export SBX_UNIT_PATH="$TMP/bin:/usr/bin:/bin" SBX_KVM_DEV="$TMP/dev-kvm"
+export SBX_WORKER_BIN="$TMP/usrbin/microvm-worker"
+mkdir -p "$SBX_BIN_DIR" "$SBX_SRV"
+: >"$SBX_KVM_DEV"
+: >"$SBX_WORKER_BIN"; : >"$SBX_BIN_DIR/moca-egress"; chmod +x "$SBX_WORKER_BIN" "$SBX_BIN_DIR/moca-egress"
+KERNEL="$TMP/vmlinux"; : >"$KERNEL"
+# The checkout the agent runs template-build.sh and install-host.sh from: this repository.
+CHECKOUT="$SRC"
+
+bundle() { # bundle [AGENT_INSTALL] [EXTRA_ENV_LINE]: a host-agent bundle as setup.sh writes it
+  local d="$TMP/bundle" ai="${1:-1}"
+  rm -rf "$d"; mkdir -p "$d"
+  printf 'SBX_API_URL=https://cp.example.invalid\nSBX_HOST_ID=host-1\nSBX_ACTIVE_LIMIT=8\nSBX_AGENT_INSTALL=%s\n%s' "$ai" "${2:-}" >"$d/host-agent.env"
+  printf '%s' "$TOKEN" >"$d/host-agent.token"
+  if [[ "$ai" == 1 ]]; then
+    printf 'RELAY_ADDR=sbx-attach.example.invalid:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=216h\nSH_WORKSPACE_IMAGE_MB=2048\nSH_LEASE_IDLE_CEILING_S=1800\nSH_LEASE_CACHE_DROP_S=30\nSH_LEASE_CACHE_DROP_CEILING_S=1800\n' >"$d/worker-defaults.env"
+    printf -- '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n' >"$d/relay-ca.crt"
+  fi
+  chmod 600 "$d"/*
+  echo "$d"
+}
+mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+install_agent() { bash "$INSTALL" --host-agent "$@" >"$TMP/out" 2>&1; }
+
+# --- refusals, before anything is written ---------------------------------------------------------
+: >"$MOCK_LOG"
+! install_agent "$TMP/nothing" --kernel "$KERNEL" --src "$CHECKOUT" || fail 'installed from a directory with no bundle'
+grep -q 'host-agent.env and host-agent.token' "$TMP/out" || fail 'the missing-bundle refusal does not name the files'
+b="$(bundle 1 'SH_SECRET=hunter2')"
+! install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail 'installed a bundle with a line setup.sh never writes'
+grep -q 'SH_SECRET' "$TMP/out" && ! grep -q hunter2 "$TMP/out" || fail 'the bad-line refusal must name the key and never the value'
+b="$(bundle)"; printf 'short' >"$b/host-agent.token"
+! install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail 'installed a malformed token'
+! grep -q short "$TMP/out" || fail 'the token refusal printed the token'
+b="$(bundle)"
+! install_agent "$b" --src "$CHECKOUT" || fail 'a first install went ahead with no --kernel'
+grep -q -- '--kernel' "$TMP/out" || fail 'the no-kernel refusal does not name --kernel'
+! install_agent "$b" --kernel "$TMP/no-such-kernel" --src "$CHECKOUT" || fail 'installed with a missing kernel file'
+! install_agent "$b" --kernel "$KERNEL" --src "$TMP/no-checkout" || fail 'installed with no checkout'
+grep -q 'template-build.sh' "$TMP/out" || fail 'the checkout refusal does not name template-build.sh'
+[[ ! -e "$SBX_ENV_DIR/host-agent.env" && ! -d "$SBX_UNIT_DIR" ]] || fail 'a refused install wrote files'
+! grep -q '^systemctl' "$MOCK_LOG" || fail 'a refused install touched systemd'
+pass 'a bad bundle, token, kernel or checkout is refused before anything is written, naming it'
+
+# Every missing prerequisite at once: KVM, the build's tools on the unit's PATH, the worker binaries.
+# firecracker and jailer: tools no CI runner has in /usr/bin (podman and go may be there, and the
+# unit's PATH here includes it).
+mv "$SBX_KVM_DEV" "$TMP/kvm.away"; mv "$TMP/bin/firecracker" "$TMP/bin/jailer" "$TMP/"; rm -f "$SBX_BIN_DIR/moca-egress"
+! install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail 'installed with prerequisites missing'
+for want in "$SBX_KVM_DEV" firecracker jailer moca-egress; do
+  grep -q -- "$want" "$TMP/out" || fail "the prerequisite refusal does not name $want: $(cat "$TMP/out")"
+done
+grep -q 'SBX_UNIT_PATH\|the unit.s PATH' "$TMP/out" || fail 'a missing tool is not said to be missing from the unit PATH'
+[[ ! -e "$SBX_ENV_DIR/host-agent.env" ]] || fail 'the prerequisite refusal wrote files'
+mv "$TMP/kvm.away" "$SBX_KVM_DEV"; mv "$TMP/firecracker" "$TMP/jailer" "$TMP/bin/"; : >"$SBX_BIN_DIR/moca-egress"; chmod +x "$SBX_BIN_DIR/moca-egress"
+pass 'every missing prerequisite is named in one refusal, the unit PATH named for tools'
+
+# With auto-install off, no worker binary or worker-defaults is needed.
+rm -f "$SBX_WORKER_BIN"
+b0="$(bundle 0)"
+install_agent "$b0" --kernel "$KERNEL" --src "$CHECKOUT" || fail "an auto-install-off bundle needed the worker binary: $(cat "$TMP/out")"
+: >"$SBX_WORKER_BIN"; chmod +x "$SBX_WORKER_BIN"
+bash "$INSTALL" --uninstall-host-agent >"$TMP/out" 2>&1 || fail 'uninstall failed'
+pass 'with SBX_AGENT_INSTALL=0 the worker binary is not a prerequisite'
+
+# --- the install ----------------------------------------------------------------------------------
+b="$(bundle 1)"; printf -- '-----BEGIN CERTIFICATE-----\nAPI\n-----END CERTIFICATE-----\n' >"$b/api-ca.crt"
+: >"$MOCK_LOG"; rm -f "$MOCK_STATE/calls"
+install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail "the install failed: $(cat "$TMP/out")"
+E="$SBX_ENV_DIR/host-agent.env"
+[[ "$(mode "$E")" == 600 && "$(mode "$SBX_ENV_DIR/host-agent.token")" == 600 ]] || fail 'env or token not 0600'
+[[ "$(<"$SBX_ENV_DIR/host-agent.token")" == "$TOKEN" ]] || fail 'the token was not copied byte for byte'
+for line in SBX_API_URL=https://cp.example.invalid SBX_HOST_ID=host-1 SBX_ACTIVE_LIMIT=8 SBX_AGENT_INSTALL=1 \
+  "SBX_KERNEL=$KERNEL" "SBX_API_CA_FILE=$SBX_ENV_DIR/host-agent-api-ca.crt" \
+  "SBX_TEMPLATE_BUILD=$CHECKOUT/deploy/sbx/template-onboarding/template-build.sh" \
+  "SBX_INSTALL_HOST=$CHECKOUT/deploy/sbx/install-host.sh"; do
+  grep -qxF "$line" "$E" || fail "host-agent.env lacks $line"
+done
+! grep -q "$TOKEN" "$E" || fail 'the token is in host-agent.env'
+cmp -s "$b/api-ca.crt" "$SBX_ENV_DIR/host-agent-api-ca.crt" || fail 'the API CA was not installed'
+[[ "$(mode "$SBX_ENV_DIR/host-agent")" == 700 ]] || fail 'the agent bundle directory is not 0700'
+cmp -s "$b/worker-defaults.env" "$SBX_ENV_DIR/host-agent/worker-defaults.env" || fail 'worker-defaults.env was not installed'
+cmp -s "$b/relay-ca.crt" "$SBX_ENV_DIR/host-agent/relay-ca.crt" || fail 'relay-ca.crt was not installed'
+[[ "$(mode "$SBX_ENV_DIR/host-agent/worker-defaults.env")" == 600 ]] || fail 'worker-defaults.env is not 0600'
+cmp -s "$AGENT" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" && [[ "$(mode "$SBX_LIBEXEC_DIR/sbx-host-agent.sh")" == 755 ]] ||
+  fail 'the agent script was not installed 0755'
+for u in sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer; do
+  [[ -f "$SBX_UNIT_DIR/$u" ]] || fail "$u not installed"
+done
+grep -qxF "EnvironmentFile=$SBX_ENV_DIR/host-agent.env" "$SBX_UNIT_DIR/sbx-host-agent.service" ||
+  fail "the service does not read this host's env file: $(grep EnvironmentFile "$SBX_UNIT_DIR/sbx-host-agent.service")"
+grep -qxF "ExecStart=$SBX_LIBEXEC_DIR/sbx-host-agent.sh --once" "$SBX_UNIT_DIR/sbx-host-agent.service" &&
+  grep -qxF "ExecStart=$SBX_LIBEXEC_DIR/sbx-host-agent.sh --wanted-only" "$SBX_UNIT_DIR/sbx-host-agent-wanted.service" ||
+  fail 'the units do not run the installed script'
+grep -qxF "Environment=GOPATH=$SBX_SRV/go" "$SBX_UNIT_DIR/sbx-host-agent.service" || fail 'the service does not use this host SBX_SRV'
+[[ "$(mode "$SBX_SRV/go")" == 700 && "$(mode "$SBX_SRV/home")" == 700 ]] || fail 'the Go and home directories are not 0700'
+grep -qxF 'systemctl enable --now sbx-host-agent.timer sbx-host-agent-wanted.timer' "$MOCK_LOG" || fail 'the timers were not enabled'
+for f in "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_ENV_DIR/host-agent-api-ca.crt" \
+  "$SBX_ENV_DIR/host-agent/worker-defaults.env" "$SBX_ENV_DIR/host-agent/relay-ca.crt" \
+  "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" "$SBX_UNIT_DIR/sbx-host-agent.timer"; do
+  grep -qxF "host-agent $f" "$SBX_ENV_DIR/manifest" || fail "the manifest does not list $f"
+done
+# The install ends with the check, which calls only the read-only blob route.
+grep -q '^ok .*control plane' "$TMP/out" || fail "the install did not end with a passing check: $(cat "$TMP/out")"
+[[ "$(sort -u "$MOCK_STATE/calls")" == "GET /v1/hosts/host-1/blobs/sha256:$(printf '0%.0s' {1..64})" ]] ||
+  fail "the check called more than the blob route: $(cat "$MOCK_STATE/calls")"
+! grep -q "$TOKEN" "$TMP/out" "$MOCK_LOG" || fail 'the token appeared in the output or on a command line'
+pass 'the install writes the bundle with its modes, the script, four units and the manifest, enables both timers and checks'
+
+# --- a re-run --------------------------------------------------------------------------------------
+printf 'SBX_DISK_FLOOR_GB=100\nGOFLAGS=-buildvcs=false\n' >>"$E"
+b="$(bundle 0)"
+install_agent "$b" --src "$CHECKOUT" || fail "a re-run without --kernel failed: $(cat "$TMP/out")"
+grep -qxF SBX_DISK_FLOOR_GB=100 "$E" && grep -qxF GOFLAGS=-buildvcs=false "$E" || fail "a re-run dropped the operator's lines"
+grep -qxF "SBX_KERNEL=$KERNEL" "$E" || fail 'a re-run without --kernel dropped SBX_KERNEL'
+grep -qxF SBX_AGENT_INSTALL=0 "$E" && [[ "$(grep -c '^SBX_AGENT_INSTALL=' "$E")" == 1 ]] || fail "the bundle's value did not replace the old one, once"
+! grep -q '^SBX_API_CA_FILE=' "$E" && [[ ! -e "$SBX_ENV_DIR/host-agent-api-ca.crt" ]] || fail 'a bundle without api-ca.crt kept the old CA'
+[[ ! -e "$SBX_ENV_DIR/host-agent/worker-defaults.env" ]] || fail 'a bundle without worker-defaults.env kept the old copy'
+! grep -q "host-agent $SBX_ENV_DIR/host-agent/worker-defaults.env" "$SBX_ENV_DIR/manifest" || fail 'the manifest still lists a removed file'
+pass "a re-run keeps the operator's own lines and SBX_KERNEL, takes the bundle's values, and drops files the bundle no longer has"
+
+# --- --check ---------------------------------------------------------------------------------------
+# As the install runs it: with the unit's PATH, so a tool only on this shell's PATH does not count.
+check() { (unset SBX_API_URL SBX_HOST_ID; PATH="$SBX_UNIT_PATH" bash "$AGENT" --check) >"$TMP/out" 2>&1; }
+check || fail "the check failed on a ready host: $(cat "$TMP/out")"
+grep -q '^ok .*settings' "$TMP/out" && grep -q '^ok .*kvm' "$TMP/out" && grep -q '^ok .*tools' "$TMP/out" || fail "the check does not report each item: $(cat "$TMP/out")"
+MOCK_TOKEN=other check && fail 'the check passed with a token the control plane refuses'
+grep -q '^FAIL .*token' "$TMP/out" || fail "a refused token is not named: $(cat "$TMP/out")"
+MOCK_CP_DOWN=1 check && fail 'the check passed with the control plane down'
+grep -q '^FAIL .*reach' "$TMP/out" || fail "an unreachable control plane is not named: $(cat "$TMP/out")"
+mv "$TMP/bin/jailer" "$TMP/jailer.away"
+check && fail 'the check passed without jailer'
+grep -q '^FAIL .*jailer' "$TMP/out" || fail "a missing tool is not named: $(cat "$TMP/out")"
+mv "$TMP/jailer.away" "$TMP/bin/jailer"
+# Run by hand from a shell whose PATH has a tool the unit's PATH lacks (a go only in
+# /usr/local/go/bin, say): the check probes the unit's PATH, so it still fails.
+mkdir -p "$TMP/shell-only"; mv "$TMP/bin/jailer" "$TMP/shell-only/jailer"
+(unset SBX_API_URL SBX_HOST_ID; PATH="$TMP/shell-only:$SBX_UNIT_PATH" bash "$AGENT" --check) >"$TMP/out" 2>&1 &&
+  fail 'the check passed with jailer only on the caller PATH, not the unit PATH'
+grep -q "^FAIL .*jailer.*$SBX_UNIT_PATH" "$TMP/out" || fail "the FAIL line does not name the unit PATH: $(cat "$TMP/out")"
+mv "$TMP/shell-only/jailer" "$TMP/bin/jailer"
+MOCK_TIMERS_INACTIVE=1 check || fail 'stopped timers failed the check (they are a warning: an install may not have enabled them yet)'
+grep -q '^warn .*timer' "$TMP/out" || fail "stopped timers are not reported: $(cat "$TMP/out")"
+! grep -q "$TOKEN" "$TMP/out" || fail 'the check printed the token'
+pass 'the check reports each item, fails on a refused token, an unreachable control plane or a missing tool, warns on stopped timers'
+
+# --- the uninstall --------------------------------------------------------------------------------
+: >"$MOCK_LOG"
+bash "$INSTALL" --uninstall-host-agent >"$TMP/out" 2>&1 || fail "the uninstall failed: $(cat "$TMP/out")"
+grep -q 'systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer' "$MOCK_LOG" || fail 'the timers were not disabled'
+for f in "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" "$SBX_UNIT_DIR/sbx-host-agent.service" \
+  "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"; do
+  [[ ! -e "$f" ]] || fail "the uninstall left $f"
+done
+! grep -q '^host-agent ' "$SBX_ENV_DIR/manifest" || fail 'the manifest still lists host-agent files'
+[[ -d "$SBX_SRV/go" ]] || fail "the uninstall removed the agent's Go cache (state, kept like workspace data)"
+pass 'the uninstall disables the timers and removes exactly the files the manifest lists'

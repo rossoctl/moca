@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { viewOf, type SandboxRecord, type SandboxStore } from '../../src/sandbox-store.js';
 
-export type MakeStore = () => Promise<{ store: SandboxStore; done(): Promise<void> }>;
+export type MakeStore = () => Promise<{
+  store: SandboxStore;
+  done(): Promise<void>;
+  /**
+   * Moves the store's own clock on by `ms`, where it keeps one (Redis's key TTLs): what that much
+   * real time would do to its keys. Absent for a store that keeps time only by the caller's nowS.
+   */
+  pass?(ms: number): Promise<void>;
+}>;
 
 /**
  * SBX0 §5: the behaviour both stores must share. The Lua scripts and the TypeScript model disagreeing
@@ -223,10 +231,11 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
     });
 
     it('frees a name at expiry', async () => {
-      const { store, done } = await make();
-      // Real time: both the caller's clock and Redis's pass a 1 s expiry, so this one sleeps.
+      const { store, done, pass } = await make();
+      // The caller's nowS passes the 1 s expiry, which frees the name (its live score); pass keeps
+      // Redis's key TTLs in step with it.
       expect(await store.create(rec({ name: 'soon', expiresAt: T0 + 1 }), LIMITS, T0)).toBe('ok');
-      await new Promise((r) => setTimeout(r, (T0 + 2) * 1000 - Date.now() + 50));
+      await pass?.(2000); // at least to T0 + 2: T0 is the wall clock rounded down, at or before now
       expect(await store.create(rec({ name: 'soon' }), LIMITS, T0 + 2)).toBe('ok');
       await done();
     });
@@ -384,7 +393,7 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
     });
 
     it('claimRelease lets one caller send a release, until it is answered, dropped or lapses', async () => {
-      const { store, done } = await make();
+      const { store, done, pass } = await make();
       const live = rec();
       const gone = rec();
       for (const r of [live, gone]) expect(await store.create(r, LIMITS, T0)).toBe('ok');
@@ -397,8 +406,8 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       // Dropped after an unanswered release: the next one may send.
       await store.unclaimRelease(gone.id);
       expect(await store.claimRelease(gone.id, T0 + 1, 1)).toBe(true);
-      // A crashed sender's claim lapses (Redis by its key's real-time TTL, memory by nowS).
-      await new Promise((r) => setTimeout(r, 1100));
+      // A crashed sender's claim lapses (Redis by its key's TTL, memory by nowS).
+      await pass?.(1100);
       expect(await store.claimRelease(gone.id, T0 + 3, 60)).toBe(true);
       // Answered: nobody claims it again; the record itself is unchanged by the claims.
       await store.markReleased(gone.id, T0 + 3);

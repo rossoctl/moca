@@ -140,7 +140,7 @@ beforeEach(async () => {
     REDIS_URL,
   }))
     vi.stubEnv(key, value);
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
   if (!server.listening) await new Promise<void>((resolve) => server.once('listening', resolve));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });

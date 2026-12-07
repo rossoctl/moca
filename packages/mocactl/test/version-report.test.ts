@@ -22,7 +22,7 @@ describe('versionReport', () => {
             ),
         },
       ],
-      { timeoutMs: 10 },
+      { timeoutMs: 0 }, // the wait it reports on, spent at once
     );
     expect(lines).toEqual(['control plane: unreachable (http://cp)']);
     expect(aborted).toBe(true);

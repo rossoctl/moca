@@ -6,7 +6,8 @@ import { DoctorOverlay } from '../src/views/overlays/Doctor.js';
 import { HelpOverlay } from '../src/views/overlays/Help.js';
 import { LeaveTurnOverlay } from '../src/views/overlays/LeaveTurn.js';
 import { PaletteOverlay } from '../src/views/overlays/Palette.js';
-import { KEY, inputReady, tick, waitFor, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
+import { until } from './helpers/until.js';
 
 const host = () =>
   ({
@@ -48,9 +49,8 @@ describe('DoctorOverlay', () => {
     const { lastFrame, stdin } = render(withTheme(<DoctorOverlay run={run} onClose={vi.fn()} />));
     // run() resolves asynchronously; wait on its rendered results (and for useInput's listener
     // to attach, per test/helpers/ink.ts) rather than a fixed tick before writing 'r'.
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('session store (Redis) is down') && inputReady(stdin),
-      1000,
       lastFrame,
     );
     // The detail too, as `formatDiagnostics` prints it: it is how /doctor names the logged-in
@@ -62,7 +62,7 @@ describe('DoctorOverlay', () => {
     expect(lastFrame()).not.toContain('ECONNREFUSED');
     expect(lastFrame()).toContain('session store (Redis) is down');
     stdin.write('r');
-    await waitFor(() => run.mock.calls.length >= 2, 1000, lastFrame);
+    await until(() => run.mock.calls.length >= 2, lastFrame);
     expect(run).toHaveBeenCalledTimes(2);
   });
 });
@@ -77,9 +77,9 @@ describe('DoctorOverlay onError', () => {
           <DoctorOverlay run={() => Promise.reject(err)} onClose={vi.fn()} onError={onError} />,
         ),
       );
-      await waitFor(() => onError.mock.calls.length > 0, 1000, lastFrame);
+      await until(() => onError.mock.calls.length > 0, lastFrame);
       expect(onError).toHaveBeenCalledWith(err);
-      await waitFor(() => handled || (lastFrame() ?? '').includes('boom'), 1000, lastFrame);
+      await until(() => handled || (lastFrame() ?? '').includes('boom'), lastFrame);
       if (handled) expect(lastFrame()).not.toContain('boom');
       unmount();
     }
@@ -93,18 +93,14 @@ describe('PaletteOverlay', () => {
     const { stdin, lastFrame } = render(
       withTheme(<PaletteOverlay registry={registry} host={h} onClose={onClose} />),
     );
-    await waitFor(
-      () => (lastFrame() ?? '').includes('ctrl+x n') && inputReady(stdin),
-      1000,
-      lastFrame,
-    );
+    await until(() => (lastFrame() ?? '').includes('ctrl+x n') && inputReady(stdin), lastFrame);
     expect(lastFrame()).toContain('ctrl+x n');
     stdin.write('thinking');
-    await waitFor(() => (lastFrame() ?? '').includes('Toggle thinking'), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('Toggle thinking'), lastFrame);
     // Same SelectList instance (filtering as you type, no unmount), so no need to recheck
     // inputReady before Enter.
     stdin.write(KEY.enter);
-    await waitFor(() => onClose.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onClose.mock.calls.length > 0, lastFrame);
     expect(onClose).toHaveBeenCalled();
     expect(h.toggleThinking).toHaveBeenCalled();
   });
@@ -116,16 +112,15 @@ describe('HelpOverlay', () => {
     const { lastFrame, stdin } = render(
       withTheme(<HelpOverlay registry={registry} host={host()} onClose={onClose} />),
     );
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('/sessions, /resume') && inputReady(stdin),
-      1000,
       lastFrame,
     );
     expect(lastFrame()).toContain('/sessions, /resume');
     expect(lastFrame()).toContain('ctrl+x l');
     expect(lastFrame()).toContain('alt+enter newline');
     stdin.write('x');
-    await waitFor(() => onClose.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onClose.mock.calls.length > 0, lastFrame);
     expect(onClose).toHaveBeenCalled();
   });
 });
@@ -149,13 +144,12 @@ describe('LeaveTurnOverlay', () => {
         ),
       );
       // useInput attaches after the first paint (test/helpers/ink.ts); a key written earlier is lost.
-      await waitFor(
+      await until(
         () => (lastFrame() ?? '').includes('a turn is running') && inputReady(stdin),
-        1000,
         lastFrame,
       );
       stdin.write(key);
-      await tick();
+      await until(() => got.length > 0);
       expect(got).toEqual([expected]);
       unmount();
     }
@@ -178,12 +172,12 @@ describe('LeaveTurnOverlay', () => {
       );
 
     const withPending = overlay('fix the flaky test');
-    await waitFor(() => (withPending.lastFrame() ?? '').includes('a turn is running'), 1000);
+    await until(() => (withPending.lastFrame() ?? '').includes('a turn is running'));
     expect(withPending.lastFrame()).toContain('will not be sent');
     withPending.unmount();
 
     const without = overlay();
-    await waitFor(() => (without.lastFrame() ?? '').includes('a turn is running'), 1000);
+    await until(() => (without.lastFrame() ?? '').includes('a turn is running'));
     expect(without.lastFrame()).not.toContain('will not be sent');
     without.unmount();
   });

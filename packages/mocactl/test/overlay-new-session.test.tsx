@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CredentialDescriptor } from '../src/api/types.js';
 import { NewSessionOverlay } from '../src/views/overlays/NewSession.js';
 import { credential, fakeControlPlane } from './helpers/fakes.js';
-import { KEY, inputReady, tick, waitFor, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
+import { until, nextTurn } from './helpers/until.js';
 
 const cpWith = (...names: string[]) =>
   fakeControlPlane({ listCredentials: async () => names.map((n) => credential(n)) });
@@ -33,14 +34,13 @@ describe('NewSessionOverlay', () => {
     const { lastFrame } = setup(cpWith('a', 'b'), {
       bundle: { digest: 'sha256:' + 'a'.repeat(64), skills: 2, dropped: 1 },
     });
-    await tick();
-    expect(lastFrame()).toContain('config bundle sha256:aaaaaaaaaaaa');
+    await until(() => (lastFrame() ?? '').includes('config bundle sha256:aaaaaaaaaaaa'), lastFrame);
     expect(lastFrame()).toContain('2 skills, 1 dropped');
   });
 
   it('creates straight away with a single credential', async () => {
     const { onCreate, lastFrame } = setup();
-    await waitFor(() => onCreate.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onCreate.mock.calls.length > 0, lastFrame);
     expect(onCreate).toHaveBeenCalledWith(
       { credentials: { inference: 'a' } },
       { inferenceCredential: 'a' },
@@ -60,14 +60,14 @@ describe('NewSessionOverlay', () => {
         );
       }),
     });
-    await waitFor(() => onBlocked.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onBlocked.mock.calls.length > 0, lastFrame);
     expect(onBlocked).toHaveBeenCalledWith('add an inference credential to start');
     expect(onBlocked).toHaveBeenCalledTimes(1);
   });
 
   it('creates a session with no credential of its own when there is none, for the operator fallback (#368)', async () => {
     const { onCreate, onBlocked, lastFrame } = setup(cpWith());
-    await waitFor(() => onCreate.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onCreate.mock.calls.length > 0, lastFrame);
     expect(onCreate).toHaveBeenCalledWith({}, {});
     expect(onBlocked).not.toHaveBeenCalled();
   });
@@ -76,14 +76,13 @@ describe('NewSessionOverlay', () => {
     const { stdin, onCreate, lastFrame } = setup(cpWith('a', 'b'), {
       lastUsed: { inferenceCredential: 'b' },
     });
-    await waitFor(
+    await until(
       () => (lastFrame() ?? '').includes('Inference credential') && inputReady(stdin),
-      1000,
       lastFrame,
     );
     expect(lastFrame()).toContain('Inference credential');
     stdin.write(KEY.enter);
-    await waitFor(() => onCreate.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onCreate.mock.calls.length > 0, lastFrame);
     expect(onCreate).toHaveBeenCalledWith(
       { credentials: { inference: 'b' } },
       { inferenceCredential: 'b' },
@@ -95,10 +94,10 @@ describe('NewSessionOverlay', () => {
     const { stdin, onCreate, lastFrame } = setup(cpWith('a', 'b'), {
       presets: [{ name: 'work', values: { inferenceCredential: 'b', unknown: 'value' } }],
     });
-    await waitFor(() => (lastFrame() ?? '').includes('work') && inputReady(stdin), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('work') && inputReady(stdin), lastFrame);
     expect(lastFrame()).toContain('work');
     stdin.write(KEY.enter);
-    await waitFor(() => onCreate.mock.calls.length > 0, 1000, lastFrame);
+    await until(() => onCreate.mock.calls.length > 0, lastFrame);
     expect(onCreate).toHaveBeenCalledWith(
       { credentials: { inference: 'b' } },
       { inferenceCredential: 'b' },
@@ -112,7 +111,7 @@ describe('NewSessionOverlay', () => {
       throw new Error('credential_required');
     });
     const { lastFrame } = setup(cpWith('a'), { onCreate });
-    await waitFor(() => (lastFrame() ?? '').includes('credential_required'), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('credential_required'), lastFrame);
     expect(lastFrame()).toContain('credential_required');
   });
 
@@ -126,7 +125,7 @@ describe('NewSessionOverlay', () => {
       ],
     });
     const { stdin, lastFrame } = setup(cp);
-    await waitFor(() => (lastFrame() ?? '').includes('evil') && inputReady(stdin), 1000, lastFrame);
+    await until(() => (lastFrame() ?? '').includes('evil') && inputReady(stdin), lastFrame);
     expect(lastFrame()).not.toMatch(/\u001b|\u0007/);
     expect(lastFrame()).toContain('evil');
     expect(lastFrame()).toContain('https://x.example');
@@ -141,11 +140,11 @@ describe('NewSessionOverlay', () => {
         }),
     });
     const { unmount, onCreate } = setup(cp);
-    await tick();
-    expect(resolveList).toBeDefined();
+    await until(() => resolveList !== undefined);
     unmount();
     resolveList!([credential('a')]);
-    await tick();
+    // What the resolved listing sets off runs as microtasks, all of them before the next turn.
+    await nextTurn();
     expect(onCreate).not.toHaveBeenCalled();
   });
 });

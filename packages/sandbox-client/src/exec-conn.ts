@@ -518,7 +518,7 @@ const TEMPLATE_BUSY = /^(?:busy: queue full|memory-budget:|max-runs:)/;
  * that closed before End, a wait failure. Those may have run part of the command.
  */
 const NOT_STARTED =
-  /^(?:invalid-workspace-key:|empty-workspace-key:|spawn-failure:|req_id collision:|workspace \/|start bash:|stdin pipe:|stdout pipe:|stderr pipe:|vmpool: closed|vmpool: popped VM is bound|remote-worker is unix-only|stale_mode:|lease_unsupported:)/;
+  /^(?:invalid-workspace-key:|empty-workspace-key:|spawn-failure:|req_id collision:|workspace \/|start bash:|stdin pipe:|stdout pipe:|stderr pipe:|vmpool: closed|vmpool: popped VM is bound|remote-worker is unix-only|stale_mode:|lease_unsupported:|worker_stopping:)/;
 
 /** Random, unique per call, and below 2^53: the relay decodes the uint64 as a JavaScript number. */
 export function newReqId(): number {

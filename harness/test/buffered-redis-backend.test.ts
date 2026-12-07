@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { makeStoredEntry, type LogStore, type StoredEntry } from '@moca/session-backend';
 import type { FileEntry } from '@earendil-works/pi-coding-agent';
 import { BufferedRedisBackend } from '../src/buffered-redis-backend';
+import { nextTurn } from './helpers/until.js';
 
 // The decorator only reads `.type` / `.customType` at runtime, so minimal cast objects
 // stand in for full FileEntry values. Helpers keep the casts in one place.
@@ -19,7 +20,7 @@ class FakeStore implements LogStore<FileEntry> {
       this.failNext = false;
       throw new Error('boom');
     }
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTurn(); // a macrotask, so appends interleave as real I/O would
     const stored = makeStoredEntry({
       position: this.rows.length + 1,
       session_id: sid,

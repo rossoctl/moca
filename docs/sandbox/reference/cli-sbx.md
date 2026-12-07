@@ -109,9 +109,11 @@ a repository's sandbox, in the order you use it:
                                                  interrupted; --timeout: S seconds, by default and
                                                  at most the sandbox token's lifetime minus 60 s;
                                                  --sandbox: the sandbox to run it in)
-  mocactl sbx put PATH [--sandbox SANDBOX]       write stdin to PATH under /workspace
-                                                 (a refusal before start: retried, 75, as run's;
-                                                 --sandbox: the sandbox to write to)
+  mocactl sbx put PATH [--sandbox SANDBOX] [--fromfile FILE]   write stdin (or FILE) to PATH under /workspace
+                                                 (stdin: at most 14 MiB; --fromfile: a local file of
+                                                 any size, sent in 14 MiB parts and written to PATH
+                                                 whole; a refusal before start: retried, 75, as
+                                                 run's; --sandbox: the sandbox to write to)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
                                                  FILE (--apply: apply it here, then advance the
                                                  sandbox's baseline)
@@ -228,9 +230,12 @@ the credentials the host swaps in:
 
 templates: what a sandbox is created from:
   mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
-                                                 their onboarding state, readiness and tags, and
-                                                 where a failed or rejected build ended
-  mocactl sbx quota [--json]                     your template quotas and use, and your live-sandbox cap
+                                                 their kind (built-in, system or personal),
+                                                 onboarding state, readiness and tags, and where a
+                                                 failed or rejected build ended
+  mocactl sbx quota [--json]                     your template quotas and use, your memory
+                                                 allowance (what it is charged with, if one
+                                                 applies), and your live-sandbox cap
   mocactl sbx policy [--verbose] [--json]        the deployment's template policy: profiles (size,
                                                  egress, gate record, rules), what each rule means,
                                                  image registries, quotas; --verbose adds its digest
@@ -274,7 +279,10 @@ templates: what a sandbox is created from:
                                                  or build id, as this lists them
   mocactl sbx templates follow ID [--build BUILD] [--timeout S] [--json]
                                                  poll a build (--build; default: the newest) until
-                                                 registered, failed, rejected or cancelled; exit 0
+                                                 registered, failed, rejected or cancelled, saying
+                                                 each status, and why while it waits queued (no
+                                                 build host, none reported, disk floor, hosts
+                                                 busy); exit 0
                                                  only on registered, 1 on any other end, 5 past S
                                                  seconds (--timeout, default 3600), 130 on Ctrl-C
                                                  (the build goes on)
@@ -299,11 +307,15 @@ templates: what a sandbox is created from:
                                                  until it is active, saying why it waits (queued at
                                                  N, no slot, memory); --timeout default 1800 s,
                                                  raised from the host's start line when queued
-                                                 (at most 4 h); exit 5 on a timeout
-  mocactl sbx templates deactivate ID [--stop-now] [--json]
+                                                 (at most 4 h); exit 5 on a timeout; exit 1 at
+                                                 once if its worker is not installed or failed to
+                                                 start
+  mocactl sbx templates deactivate ID [--stop-now] [--all] [--json]
                                                  release your leases on a template; with none left,
                                                  its worker drains and stops (after the host's idle
-                                                 grace, if it has one; --stop-now skips the grace)
+                                                 grace, if it has one; --stop-now skips the grace).
+                                                 --all: everyone's leases on it (its owner, or an
+                                                 admin), freeing the owner's memory allowance
   mocactl sbx templates retire ID [--build BUILD] [--reason TEXT] [--wait [--timeout S]] [--json]
                                                  retire a template you own (every build), or one
                                                  build: never served again, refused while a sandbox
@@ -319,23 +331,45 @@ admins only:
   mocactl sbx templates transfer ID SUBJECT [--json]
                                                  make SUBJECT (github:<id> or oidc:<sub>) its owner
                                                  (admins only)
-  mocactl sbx templates quota TARGET --templates N --builds-queued N --active N [--owned N] [--json]
+  mocactl sbx templates promote ID [--demote] [--json]
+                                                 make a shareable template system-wide (its builds
+                                                 charged to nobody, a new build not gated by its
+                                                 owner's allowance), or, with --demote, personal
+                                                 again; its owner keeps every owner action (admins
+                                                 only)
+  mocactl sbx templates owners [--enable] [--json]
+                                                 who owns templates: per owner, each template with
+                                                 a registered default build (id:kind:costMib), the
+                                                 memory allowance that activates all their
+                                                 personal ones, and the one they have. --enable:
+                                                 for each owner with no override who needs any and
+                                                 whose allowance does not cover it, an override at
+                                                 that allowance (the default's other counters),
+                                                 written only if still none: prints old -> new;
+                                                 the others go on after a failed one; exit 1 if
+                                                 one was not written (admins only)
+  mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the
                                                  templates it owns with a build registered or on
                                                  its way; --builds-queued: its builds queued,
                                                  building or probing at once; --active: the
                                                  templates it holds active at once) (TARGET
-                                                 github:<numeric id> or oidc:<provider sub>) or the
-                                                 default (TARGET default); --clear removes a
+                                                 github:<numeric id> or oidc:<provider sub>, or
+                                                 test:<n> with test users) or the default (TARGET
+                                                 default); --clear removes a
                                                  subject's override (admins only). --owned: the
-                                                 template ids it may own in any status (without
-                                                 it, the target keeps its current owned: to
-                                                 return one subject's owned to the default,
-                                                 --clear, then set the quota again). Reads, then
-                                                 writes only if unchanged since the read: prints
-                                                 old -> new; exit 1, nothing written, if another
-                                                 admin changed it in between
+                                                 template ids it may own in any status.
+                                                 --memory-mib: the memory its personal templates'
+                                                 active builds may hold (0: it may not make
+                                                 templates). One flag is enough: a counter left
+                                                 out keeps the target's (a new override copies the
+                                                 default's templates, builds-queued and active; to
+                                                 return one subject's owned or memory-mib to the
+                                                 default, --clear, then set the quota again).
+                                                 Reads, then writes only if unchanged since the
+                                                 read: prints old -> new; exit 1, nothing written,
+                                                 if another admin changed it in between
   mocactl sbx admin subjects [--json]            every enrolled subject and its roles (admins only)
   mocactl sbx admin subjects enroll|unenroll SUBJECT [--json]
                                                  enroll SUBJECT (github:<id> or oidc:<sub>) or unenroll

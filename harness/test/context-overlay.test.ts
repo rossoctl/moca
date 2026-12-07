@@ -532,7 +532,8 @@ describe('a mounted context (workload sandboxes spec §5.3), run for real', () =
     expect(existsSync(join(base, 'runs', '.stage.dead-run'))).toBe(false);
     expect(existsSync(join(base, 'runs', 'live-run'))).toBe(true);
     const copy = sh(buildMountedContextScript('run-2', true), mount, base);
-    expect(Date.now() - statSync(copy).mtimeMs).toBeLessThan(3600_000);
+    // Touched fresh: newer than the two-day-old revision it copied, by more than a day.
+    expect(statSync(copy).mtimeMs).toBeGreaterThan(old.getTime() + 86400_000);
     // Another run's sweep leaves that copy alone.
     sh(buildMountedContextScript('run-3', true), mount, base);
     expect(existsSync(copy)).toBe(true);

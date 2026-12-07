@@ -22,7 +22,17 @@ import {
   EVENT_FIELDS,
   MemoryEgressStore,
 } from '../src/egress-log.js';
-import { admin, alice, bob, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import {
+  BUILD_HOST,
+  admin,
+  alice,
+  bob,
+  codeOf,
+  ctx,
+  makeDeps,
+  NOW_MS,
+  type TestDeps,
+} from './helpers/deps.js';
 
 // Per-sandbox egress records through the API
 // (docs/specs/2026-11-08-sandbox-egress-records-design.md).
@@ -108,7 +118,7 @@ async function setup(over: Partial<Parameters<typeof makeDeps>[0]> = {}): Promis
       list: async () =>
         ['sbx_t1', 'sbx_t2'].map((w) => ({ sandboxId: w, labels: {}, capacityMax: 3 })),
     },
-    config: { routeProfile: 'sandbox' },
+    config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
     ...over,
   });
   await d.policy!.set(DEFAULT_POLICY, 'github:admin');

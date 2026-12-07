@@ -76,6 +76,9 @@ describe('the route table', () => {
         'POST /v1/templates/{id}/builds/{build}/reject',
         'POST /v1/templates/{id}/activate',
         'POST /v1/templates/{id}/deactivate',
+        'POST /v1/templates/{id}/promote',
+        'GET /v1/template-owners',
+        'POST /v1/templates/{id}/demote',
         'GET /v1/policy',
         'PUT /v1/policy',
         'GET /v1/quota',
@@ -87,6 +90,7 @@ describe('the route table', () => {
         'POST /v1/hosts/{host}/builds/{build}/report',
         'GET /v1/hosts/{host}/wanted',
         'POST /v1/hosts/{host}/workers/report',
+        'POST /v1/hosts/{host}/workers/{worker}/token',
         'GET /v1/subjects',
         'PUT /v1/subjects/{subject}',
         'DELETE /v1/subjects/{subject}',
@@ -217,6 +221,16 @@ describe('matchRoute', () => {
       '/v1/sessions/{id}/resources',
     );
     expect(matchRoute('GET', '/v1/sessions/a/b/c')).toBeNull();
+  });
+
+  it('routes GET /v1/template-owners to its own route, and leaves owners a template id', () => {
+    // Self-serve templates §13: outside /v1/templates/, so no template id is reserved.
+    const m = matchRoute('GET', '/v1/template-owners');
+    expect(m?.route.operationId).toBe('listTemplateOwners');
+    expect(m?.route.path).toBe('/v1/template-owners');
+    const t = matchRoute('GET', '/v1/templates/owners');
+    expect(t?.route.path).toBe('/v1/templates/{id}');
+    expect(t?.params).toEqual({ id: 'owners' });
   });
 
   it('distinguishes methods on one path', () => {

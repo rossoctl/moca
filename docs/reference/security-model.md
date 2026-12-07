@@ -96,7 +96,8 @@ A `403 single_tenant_deployment` appears in specs and the VM README but not in t
 ### Relay tokens
 
 Attach is fail-closed: an empty or missing token never admits. The expected token is, in order, a file in
-`SH_RELAY_TOKEN_DIR`, then `SH_RELAY_TOKEN_<id>`, then `SH_RELAY_TOKEN`. The exec token is required, the relay refuses
+`SH_RELAY_TOKEN_DIR`, then `SH_RELAY_TOKEN_<id>`, then `SH_RELAY_TOKEN` (not for a template-worker id
+with worker tokens on: see [Worker tokens](#worker-tokens)). The exec token is required, the relay refuses
 to boot if it equals any sandbox token, and the exec listener is separate (loopback on a VM, the brain network in
 Compose, a cluster service on Kubernetes). Container sandbox ids contain dashes, so they use the shared token. Anyone
 holding it can attach under any id that is not currently attached and advertise its own tier label, and would then
@@ -114,6 +115,74 @@ check catches routing bugs, not a compromised worker: the worker fills in the fi
 ([workload sandboxes spec §3.3](../specs/2026-10-16-workload-sandboxes-design.md)). The relay ignores a sandbox
 caller's `workload` field, so its Exec is refused on every workload sandbox: by design, sandbox
 callers cannot reach workload sandboxes.
+
+### Worker tokens
+
+With `SH_WORKER_TOKENS=1` on the control plane and the relay (off by default; `deploy/sbx/setup.sh`
+sets it with `SBX_TEMPLATE_AUTO_INSTALL=1`),
+a store-built worker can attach with a worker token instead of a static relay token
+([self-serve templates design §3](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+It is a `moca-worker+jwt` signed with the sandbox signing key and verified by the relay with
+`SH_SANDBOX_TOKEN_PUBLIC_KEYS`, so no new key is added. Its own `typ` and audience
+(`moca-relay-worker`) keep it apart from the sandbox and set-mode tokens: it can't run an Exec or
+set a mode, and they can't attach a worker.
+
+- **Who can obtain one:** only a template host, with its own bearer
+  (`POST /v1/hosts/{host}/workers/{worker}/token`), and only for the worker of a registered store
+  build that host built (the build's claim, the control plane's own record, so listing another
+  host's build in an inventory gets nothing) and still holds. Never for a declared template's
+  worker, and never for a worker id not named from its build's handle (`W.id`). Each issue is
+  audited as `worker_token_issued` with its `jti`, never the token. A compromised host can
+  therefore impersonate the workers of builds it built, which it already runs as root, and no
+  other.
+- **What it admits:** one worker id, the token's `sub`, which must equal the id in the `Hello`.
+  That gives its holder the Execs routed to that worker: the commands and workspaces of that
+  build's sandboxes, the same as a stolen static token today.
+- **Expiry:** 7 days by default (`SH_WORKER_TOKEN_TTL_SECONDS`, 1 hour to 30 days), checked only at
+  attach with the relay's 30 s leeway. No timer closes a stream when the token expires, so an
+  attached worker keeps its stream, as with static tokens.
+- **Revocation:** there is no deny list. Retiring or rejecting a build stops new tokens for its
+  worker at once, and dropping a host from `SH_TEMPLATE_HOSTS` revokes its bearer, so it can't
+  renew. A token already issued stays valid until it expires: the TTL bounds the exposure.
+- **The shared fallback is closed:** with worker tokens on, `SH_RELAY_TOKEN` never admits an id of
+  the template-worker shape (`^sbx_[a-z0-9_]+_[0-9a-f]{12}$`), so the holder of the shared token
+  (the container sandbox, on the combined profile) can't attach under an agent-installed worker's
+  id first and lock the real one out. A worker with a static token (its `SH_RELAY_TOKEN_DIR` file,
+  or `SH_RELAY_TOKEN_<id>`) is an operator's and is admitted only by that token: an unreadable
+  token file counts as one, so the attach fails closed and the worker token is never tried. A
+  refusal logs a fixed reason, never the token.
+- **The agent installs as root, from its own values.** With template auto-install on, the host
+  agent (root, as it already is for builds and uninstalls) obtains the token and runs
+  `install-host.sh --agent`, which runs only what an operator's install would run. Every value comes
+  from the host itself: the snapshot from the host's own template record of that build and worker,
+  never a path the control plane sends; the worker settings from the host bundle
+  (`/etc/sbx/host-agent/worker-defaults.env`, `relay-ca.crt`) the operator copied. The only thing
+  taken from the control plane's answer is the token, checked for a three-part JWS shape and
+  written 0600 to `/etc/sbx/workers/<worker>.token`, never to argv or a log. The agent never
+  installs over or re-tokens an operator's worker
+  ([self-serve templates design §9](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+
+### The worker's control socket
+
+Each template worker serves one local call for the host agent, used to stop an idle personal
+worker that a system-wide template needs room for
+([self-serve templates design §7.3](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+
+- **Root only, local only.** It is a unix socket, `/run/sbx/workers/<worker>/control.sock`, mode
+  0600, in the unit's own runtime directory (0700). The worker refuses to listen when that
+  directory is a symlink, is owned by anyone but root or the worker, or is open to group or other.
+  Nothing listens on the network for it, and no token is involved: reaching the socket means being
+  root on the host, which the host agent already is.
+- **One call.** `POST /drain-if-idle` is the only route (any other path is `404`, any other method
+  `405`), with short read and write timeouts. Under the pool's lock, a worker that runs no command
+  and holds no lease-mode VM marks itself draining and answers `{"drained":true}`; any other answers
+  `{"drained":false,"inFlight":<n>,"leaseVMs":<n>}` and changes nothing.
+- **It can only make a worker refuse work, never run any.** A drained worker refuses each new Exec
+  (`worker_stopping:`) until it is stopped, or for 30 s, after which the drain undoes itself. The
+  call takes no input, runs no command, and reads or writes no workspace. Its worst misuse, by
+  someone already root on the host, is to make an idle worker turn Execs away for 30 s at a time.
+- **A worker without it** (installed before it, with no `SH_CONTROL_SOCKET`) has no listener at all;
+  the agent then reads it as busy, so it is never stopped to make room.
 
 ## Model credentials
 

@@ -48,8 +48,9 @@ async function req(method: string, path: string, body?: unknown) {
 // ADR-0041 removal: the KEDA drainer and its enqueue route are gone. A body asking for
 // async dispatch gets a named refusal, not a hang or a silent sync run.
 describe('async /runs rejection', () => {
-  beforeEach(() => {
-    server = startServer(0);
+  beforeEach(async () => {
+    server = startServer(0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${server.address().port}`;
   });
 

@@ -116,6 +116,11 @@ For a template id `ID` and an image digest `sha256:abcdef012345…`:
 | worker id | `sbx_<ID with - as _>_abcdef012345`                |
 | record    | `$SBX_SRV/templates/<snapshot>.json`               |
 
+`template-build.sh --build-tag HEX12` puts `HEX12` (12 lowercase hex) in place of the digest's in
+the snapshot and the worker id, so the names are per build, not per image, and "already built"
+means the same build again. The host agent passes it with auto-install on
+(`SBX_AGENT_INSTALL=1`); an operator never needs to.
+
 ## 2. The flow on one page
 
 | #   | Where    | Command                                                           | Check                                                                     |
@@ -128,6 +133,11 @@ For a template id `ID` and an image digest `sha256:abcdef012345…`:
 | 6   | client   | `mocactl sbx create --template ID`                                | the sandbox runs on that template's image                                 |
 | 7   | both     | new image: steps 1-5 again, then `--retire` the old worker        | its live sandboxes have ended                                             |
 
+A store build on a deployment with template auto-install (`SBX_TEMPLATE_AUTO_INSTALL=1`) skips
+steps 3-5: its host agent installs the worker itself with `install-host.sh --agent` and a worker
+token, so the operator does nothing per build
+([the runbook](../../../docs/operate/sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
+
 ## 3. The template spec
 
 A JSON file, schema `moca-sbx-template-spec/1`. Every field is checked before anything runs
@@ -138,6 +148,7 @@ A JSON file, schema `moca-sbx-template-spec/1`. Every field is checked before an
 | `id`                      | what clients ask for: `^[a-z0-9][a-z0-9-]{0,30}$`; the same across versions                                             |
 | `image`                   | `repository@sha256:<digest>`, never a tag; a repository with no host takes it from `--registry`                         |
 | `guest_ram_mb`, `vcpus`   | the guest's size, fixed in the snapshot                                                                                 |
+| `workspace_mb`            | optional, the `/workspace` drive in MiB (256-65536, default 2048), fixed in the snapshot (Firecracker)                  |
 | `guest_home`              | optional, a writable `HOME` under `/tmp` (the rootfs is read-only)                                                      |
 | `skip_git_identity_check` | `true` for an image that refuses agent commits on purpose                                                               |
 | `guest_home_gitconfig`    | optional, `true`: copy the image's `/root/.gitconfig` into `guest_home`; refused with `skip_git_identity_check`         |
@@ -187,19 +198,19 @@ This spec is `examples/default.json` in this folder:
 {
   "schema": "moca-sbx-template-spec/1",
   "id": "default",
-  "image": "ghcr.io/rossoctl/moca-remote-worker@sha256:eed901b838bf11e16054fccfb38af600a6e61d74dd52907af0750bba13ecbed3",
+  "image": "ghcr.io/rossoctl/moca-remote-worker@sha256:70f59799004e19c21ebfe55574bfc9face40238dff38e267ef27d75ffcd8b6c6",
   "guest_ram_mb": 256,
   "vcpus": 1,
   "egress": true,
   "seed": "",
   "probe": {
-    "cmd": "git --version && python3 -c 'print(6*7)' && rg --version | head -1",
+    "cmd": "git --version && python3 -c 'print(6*7)' && rg --version | head -1 && python3 -m pip --version && ls /usr/lib64/libatomic.so.1",
     "timeout_s": 120,
     "expect_rc": 0,
-    "expect": ["^git version ", "^42$", "^ripgrep "]
+    "expect": ["^git version ", "^42$", "^ripgrep ", "^pip ", "^/usr/lib64/libatomic\\.so\\.1$"]
   },
-  "description": "Moca's sandbox image: bash, git, Python 3, ripgrep",
-  "tools": ["bash", "git", "python3", "rg"]
+  "description": "Moca's sandbox image: bash, git, Python 3 with pip, ripgrep",
+  "tools": ["bash", "git", "python3", "pip3", "rg"]
 }
 ```
 
@@ -218,10 +229,10 @@ Expected output, ending:
 build-snapshot.sh: verify command exited 0; the last of its output:
 ...
 template-build: the probe passed
-==> built template default: snapshot default-eed901b838bf, worker sbx_default_eed901b838bf
-==> record: /srv/sbx/templates/default-eed901b838bf.json (copy it to the operator's machine for deploy/sbx/template-onboarding/template-register.sh)
-==> then, after setup.sh: sudo deploy/sbx/install-host.sh <bundle of sbx_default_eed901b838bf> --snapshot default-eed901b838bf --budget-mb <at least 1888>
-==> install-host.sh wires /srv/sbx/templates/default-eed901b838bf.json into the worker (SH_TEMPLATE_RECORD, SANDBOX_TEMPLATE=default), so the worker checks it at every start
+==> built template default: snapshot default-70f59799004e, worker sbx_default_70f59799004e
+==> record: /srv/sbx/templates/default-70f59799004e.json (copy it to the operator's machine for deploy/sbx/template-onboarding/template-register.sh)
+==> then, after setup.sh: sudo deploy/sbx/install-host.sh <bundle of sbx_default_70f59799004e> --snapshot default-70f59799004e --budget-mb <at least 1888>
+==> install-host.sh wires /srv/sbx/templates/default-70f59799004e.json into the worker (SH_TEMPLATE_RECORD, SANDBOX_TEMPLATE=default), so the worker checks it at every start
 ```
 
 A 256 MiB guest's snapshot is small; a 4 GiB one is about 7.3 GB (§9).
@@ -231,7 +242,7 @@ A 256 MiB guest's snapshot is small; a 4 GiB one is about 7.3 GB (§9).
 Copy the record over, then:
 
 ```bash
-deploy/sbx/template-onboarding/template-register.sh --env-file <env file> default-eed901b838bf.json --apply
+deploy/sbx/template-onboarding/template-register.sh --env-file <env file> default-70f59799004e.json --apply
 ```
 
 It adds the worker to `SBX_WORKERS` and the template to the templates file, then runs `setup.sh`.
@@ -240,14 +251,14 @@ Only the control plane restarts, so running commands on other templates are not 
 
 ### 4.4 Install the worker
 
-Copy the bundle `deploy/sbx/.generated/workers/sbx_default_eed901b838bf` to the host by path (it
+Copy the bundle `deploy/sbx/.generated/workers/sbx_default_70f59799004e` to the host by path (it
 holds a token: never print it), then:
 
 ```bash
-sudo deploy/sbx/install-host.sh <bundle dir> --snapshot default-eed901b838bf --budget-mb 8192
+sudo deploy/sbx/install-host.sh <bundle dir> --snapshot default-70f59799004e --budget-mb 8192
 ```
 
-Expected: `sbx-worker@sbx_default_eed901b838bf attached to the relay`. The worker first checks the snapshot against its
+Expected: `sbx-worker@sbx_default_70f59799004e attached to the relay`. The worker first checks the snapshot against its
 manifest and against the template record `template-build.sh` left in `$SBX_SRV/templates/`
 (`SH_TEMPLATE_RECORD`); a mismatch stops it at start, naming the field. The record's id also becomes
 the worker's `SANDBOX_TEMPLATE`, so Moca agent sessions naming the template find it (section 8).
@@ -264,10 +275,11 @@ mocactl sbx run -- python3 -c 'print(6*7)'
 
 For a **general user**: you have a Moca login and an image, and no operator access. Every step you
 take goes through the API (`POST /v1/templates`) and `mocactl sbx`. Moca builds and probes the
-template on a KVM host and registers it by policy; nobody approves it. One step is still an
-operator's: the host agent installs no worker, so an operator installs each registered build's
+template on a KVM host and registers it by policy; nobody approves it. On a deployment with
+template auto-install, the host that built it also installs its worker the first time a lease wants
+it, so no step is an operator's. Without auto-install, an operator installs each registered build's
 worker (its id in `SBX_WORKERS`, `setup.sh` for its relay token, then `install-host.sh` on the host
-that built it; [the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)). Until then an activation's host
+that built it; [the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)), and until then an activation's host
 reports it `refused` (`worker not installed`). Sections 4 and 5 are the operator's path for the same
 result.
 
@@ -425,7 +437,8 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
    succeeds once it's attached. Behind a host's start limit the build reads `activating` with
    `queued` and its `queuePosition`, and Retry-After estimates the wait; poll with a timeout sized
    for the queue. A Moca agent session names it with `--option sandboxTemplate=<id>@<build>`
-   (section 8).
+   (section 8). It becomes active only once an operator has installed the build's worker (§4b's
+   opening paragraph): tell your operator the template id when the build reads `registered`.
 
 6. **Update and retire:** a new build of the same id (`POST /v1/templates/<id>/builds`), then
    `mocactl sbx templates tag <id> default --build <new build>`; retire with
@@ -450,9 +463,9 @@ agent's work is right is **grading's** question, asked later and elsewhere. A ga
 does not try.
 
 The gate runs your image in an emulation of the guest: a read-only root file system, no network, root,
-an empty `/workspace` of the guest's size (2048 MiB) that it seeds from your work tree, your image's own
-`/var` made writable (as the guest's is), and a clean environment (`env -i`, the guest's `PATH`,
-`HOME=/tmp/home`). In that guest it checks:
+an empty `/workspace` of your template's drive size (`workspace_mb`, default 2048 MiB; §4b.5.3) that it
+seeds from your work tree, your image's own `/var` made writable (as the guest's is), and a clean
+environment (`env -i`, the guest's `PATH`, `HOME=/tmp/home`). In that guest it checks:
 
 | Check           | Passes when                                                                                                            |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -479,6 +492,7 @@ You describe your image in a small JSON file:
 | `probe`          | no       | `{"cmd": "…", "public": true}`: a shareable check, never a grading command                                                         |
 | `tools`          | no       | the tools your template will list (default `bash git python3 rg`)                                                                  |
 | `network_needed` | no       | `true` or absent: your test command cannot pass offline. **`general-self` only**                                                   |
+| `workspace_mb`   | no       | your template's `/workspace` drive in MiB (256-65536, default 2048), as the spec's `workspace_mb` (§3): the size gated             |
 
 Any other field is refused, and so is `network_needed` with any value but `true`.
 
@@ -491,6 +505,16 @@ python3 deploy/sbx/template-onboarding/gate-image.py contract.json --out gate.js
 
 It needs Python 3 and podman (or `--engine docker`), and nothing of Moca's beyond the file. A repository
 that names no registry host is pulled from `--registry HOST`, which the record never names.
+
+A template built with a larger `/workspace` drive is gated at its own size: a restored guest keeps the
+drive its snapshot was built with, so a work tree, seed or probe that needs 4096 MiB must be gated on
+4096 MiB. Give the size as the contract's `workspace_mb` or as `--workspace-mb N` (the same check as
+`template-build.sh --workspace-mb`; given both, they must agree, or the gate refuses before it pulls).
+The record says the size gated (`gate.workspace_mb`), and the spec it writes carries it as
+`workspace_mb`, so the template is built at the size it was gated at. Without either, the gate emulates
+`build-snapshot.sh`'s default, 2048 MiB, and the spec names no size. A Firecracker
+`template-build.sh --gate-record` refuses, before it pulls, a drive size other than the one the record
+gated (`gate.workspace_mb`, 2048 MiB for a record without it): re-gate at that size.
 
 It pulls your image by digest (linux/amd64, as Moca's guests run), and refuses if the digest it got is
 not the contract's. It writes the record whether or not the gate passed, prints the record's sha256,
@@ -632,19 +656,19 @@ names the builds it narrowed.
 
 ### 4b.7 When something's refused (what users hit)
 
-| You see                                           | Why                                                                                                                                        | Do                                                                        |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
-| `422 policy_refused`, rule `registry`             | the image's registry isn't in `allowedRegistries`                                                                                          | use an allowed registry; never another host name for the same registry    |
-| `422 policy_refused`, rule `registry.repository`  | that registry allows only listed repositories                                                                                              | ask an admin to list yours                                                |
-| `422 policy_refused`, rule `envelope`             | the spec is outside the profile's envelope                                                                                                 | fit the spec to the profile (`GET /v1/policy`)                            |
-| `422 policy_refused`, rule `M7.guest`, `M7.vcpus` | outside the absolute bounds: at least 128 MiB, 1-32 vCPUs                                                                                  | fix the spec's size                                                       |
-| `429 quota_exceeded`                              | your templates, queued builds or active templates are at your quota                                                                        | retire or wait (`GET /v1/quota`)                                          |
-| `429 quota_exceeded`, quota `owned`               | you own as many template ids as allowed, in any status (200 by default)                                                                    | retiring frees none; reuse an id you own, or ask an admin                 |
-| `409 template_exists`                             | the id is another subject's visible template, or one the deployment declares (another's private template answers `404 template_not_found`) | another id; an admin can hand a declared id to you (`templates transfer`) |
-| `409 no_active_slot` (with `Retry-After`)         | every host holding the build is at its active limit, or short of memory                                                                    | retry after the wait it gives                                             |
-| `409 template_unavailable`                        | no registered build, no host reports holding it, or `reason: memfile_mismatch`                                                             | follow the build until `registered`; ask the operator about the host      |
-| a build failed at `probe`                         | the probe printed something else, or `localhost` doesn't resolve                                                                           | the Moca minimum (§4b.3); match what the probe prints exactly             |
-| an operator's build refused for egress            | `template-build.sh --egress-ca` on a rootfs without `ca-certificates`'s tools                                                              | add `ca-certificates` to the layer                                        |
+| You see                                           | Why                                                                                                                                                                                                                                               | Do                                                                                                                                                                                                 |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `422 policy_refused`, rule `registry`             | the image's registry isn't in `allowedRegistries`                                                                                                                                                                                                 | use an allowed registry; never another host name for the same registry                                                                                                                             |
+| `422 policy_refused`, rule `registry.repository`  | that registry allows only listed repositories                                                                                                                                                                                                     | ask an admin to list yours                                                                                                                                                                         |
+| `422 policy_refused`, rule `envelope`             | the spec is outside the profile's envelope                                                                                                                                                                                                        | fit the spec to the profile (`GET /v1/policy`)                                                                                                                                                     |
+| `422 policy_refused`, rule `M7.guest`, `M7.vcpus` | outside the absolute bounds: at least 128 MiB, 1-32 vCPUs                                                                                                                                                                                         | fix the spec's size                                                                                                                                                                                |
+| `429 quota_exceeded`                              | your templates, queued builds or active templates are at your quota                                                                                                                                                                               | retire or wait (`GET /v1/quota`)                                                                                                                                                                   |
+| `429 quota_exceeded`, quota `owned`               | you own as many template ids as allowed, in any status (200 by default)                                                                                                                                                                           | retiring frees none; reuse an id you own, or ask an admin                                                                                                                                          |
+| `409 template_exists`                             | the id is another subject's visible template, or one the deployment declares (another's private template answers `404 template_not_found`)                                                                                                        | another id; an admin can hand a declared id to you (`templates transfer`)                                                                                                                          |
+| `409 no_active_slot` (with `Retry-After`)         | every host holding the build is at its active limit, or short of memory                                                                                                                                                                           | retry after the wait it gives                                                                                                                                                                      |
+| `409 template_unavailable`                        | no registered build, no host reports holding it, or `reason: memfile_mismatch`; on a sandbox create or token mint also `reason` `not_installed`, `start_failed` or `install_failed` (with `Retry-After`): the host can't start the build's worker | follow the build until `registered`; ask the operator about the host; after `install_failed` (only where the host agent installs workers itself, with template auto-install), retry after the wait |
+| a build failed at `probe`                         | the probe printed something else, or `localhost` doesn't resolve                                                                                                                                                                                  | the Moca minimum (§4b.3); match what the probe prints exactly                                                                                                                                      |
+| an operator's build refused for egress            | `template-build.sh --egress-ca` on a rootfs without `ca-certificates`'s tools                                                                                                                                                                     | add `ca-certificates` to the layer                                                                                                                                                                 |
 
 ## 5. Example 2: a SWE-bench instance (django\_\_django-11133)
 
@@ -741,9 +765,9 @@ templates file that `template-register.sh` wrote holds:
 [
   {
     "id": "default",
-    "worker": "sbx_default_eed901b838bf",
-    "description": "Moca's sandbox image: bash, git, Python 3, ripgrep",
-    "tools": ["bash", "git", "python3", "rg"]
+    "worker": "sbx_default_70f59799004e",
+    "description": "Moca's sandbox image: bash, git, Python 3 with pip, ripgrep",
+    "tools": ["bash", "git", "python3", "pip3", "rg"]
   },
   {
     "id": "django-django-11133",
@@ -763,7 +787,7 @@ mocactl sbx templates ls
 
 ```
 ID                   ONBOARDING  READINESS  TAGS     DESCRIPTION
-default              registered  active     default  Moca's sandbox image: bash, git, Python 3, ripgrep
+default              registered  active     default  Moca's sandbox image: bash, git, Python 3 with pip, ripgrep
 django-django-11133  registered  active     default  SWE-bench django__django-11133 (lite) at its baseline bc348023edb4; seed with: cp -a /opt/testbed-src/. /workspace/
 ```
 
@@ -840,8 +864,9 @@ token, a create of it was refused (`no such template`), and another template's s
 before kept running.
 
 **Self-serve, through the API** (a deployment with the template store and host agents; shown end to
-end): the template's owner does each step itself. A new build is a new snapshot and a new worker, so
-an operator still installs that worker, as for any registered build (§4b).
+end): the template's owner does each step itself. A new build is a new snapshot and a new worker,
+which its host installs with auto-install on, and an operator installs without it, as for any
+registered build (§4b).
 
 Point `default` at a new build (new creates use it), then retire the old build, or the whole
 template:

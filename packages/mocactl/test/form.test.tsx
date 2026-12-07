@@ -1,7 +1,8 @@
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
 import { Form, type FormField } from '../src/views/Form.js';
-import { KEY, inputReady, tick, waitFor, withTheme } from './helpers/ink.js';
+import { KEY, inputReady, withTheme } from './helpers/ink.js';
+import { type Rendered, until, typed } from './helpers/until.js';
 
 const fields: FormField[] = [
   { key: 'name', label: 'Name' },
@@ -9,20 +10,22 @@ const fields: FormField[] = [
   { key: 'token', label: 'Token', masked: true },
 ];
 
-async function type(stdin: { write: (s: string) => void }, ...chunks: string[]) {
-  for (const c of chunks) {
-    stdin.write(c);
-    await tick();
-  }
+/** Types each chunk once the form has repainted for the one before, as a person would. */
+async function type(r: Rendered, ...chunks: string[]) {
+  for (const c of chunks) await typed(r, c);
 }
+
+const called = (fn: { mock: { calls: unknown[] } }) => until(() => fn.mock.calls.length > 0);
 
 describe('Form', () => {
   it('walks the fields with Enter and submits on the last', async () => {
     const onSubmit = vi.fn();
-    const { stdin } = render(
+    const r = render(
       withTheme(<Form title="Add" fields={fields} onSubmit={onSubmit} onCancel={vi.fn()} />),
     );
-    await type(stdin, 'anthropic', KEY.enter, KEY.enter, 'sk-test', KEY.enter);
+    await type(r, 'anthropic', KEY.enter, KEY.enter, 'sk-test');
+    r.stdin.write(KEY.enter);
+    await called(onSubmit);
     expect(onSubmit).toHaveBeenCalledWith({ name: 'anthropic', kind: 'bearer', token: 'sk-test' }); // notsecret
   });
 
@@ -40,27 +43,30 @@ describe('Form', () => {
     const { stdin } = render(
       withTheme(<Form title="Add" fields={[fields[0]]} onSubmit={onSubmit} onCancel={vi.fn()} />),
     );
-    await waitFor(() => inputReady(stdin));
+    await until(() => inputReady(stdin));
     stdin.write('litellm\r');
-    await tick();
+    await called(onSubmit);
     expect(onSubmit).toHaveBeenCalledWith({ name: 'litellm' });
   });
 
   it('masks secret input', async () => {
-    const { stdin, lastFrame } = render(
+    const r = render(
       withTheme(<Form title="Add" fields={[fields[2]]} onSubmit={vi.fn()} onCancel={vi.fn()} />),
     );
-    await type(stdin, 'abc');
+    const { lastFrame } = r;
+    await type(r, 'abc');
     expect(lastFrame()).toContain('•••');
     expect(lastFrame()).not.toContain('abc');
   });
 
   it('cycles suggestions with Tab', async () => {
     const onSubmit = vi.fn();
-    const { stdin } = render(
+    const r = render(
       withTheme(<Form title="Add" fields={[fields[1]]} onSubmit={onSubmit} onCancel={vi.fn()} />),
     );
-    await type(stdin, KEY.tab, KEY.enter);
+    await type(r, KEY.tab);
+    r.stdin.write(KEY.enter);
+    await called(onSubmit);
     expect(onSubmit).toHaveBeenCalledWith({ kind: 'api-key' });
   });
 
@@ -69,14 +75,14 @@ describe('Form', () => {
     const { stdin, lastFrame } = render(
       withTheme(<Form title="Add" fields={[fields[0]]} onSubmit={onSubmit} onCancel={vi.fn()} />),
     );
-    await type(stdin, KEY.enter);
+    stdin.write(KEY.enter);
+    await until(() => (lastFrame() ?? '').includes('Name is required'), lastFrame);
     expect(onSubmit).not.toHaveBeenCalled();
-    expect(lastFrame()).toContain('Name is required');
   });
 
   it('shows a validate message instead of submitting', async () => {
     const onSubmit = vi.fn();
-    const { stdin, lastFrame } = render(
+    const rendered = render(
       withTheme(
         <Form
           title="Add"
@@ -87,9 +93,11 @@ describe('Form', () => {
         />,
       ),
     );
-    await type(stdin, 'BAD', KEY.enter);
+    const { stdin, lastFrame } = rendered;
+    await type(rendered, 'BAD');
+    stdin.write(KEY.enter);
+    await until(() => (lastFrame() ?? '').includes('lower-case only'), lastFrame);
     expect(onSubmit).not.toHaveBeenCalled();
-    expect(lastFrame()).toContain('lower-case only');
   });
 
   it('shows a server error under the form', () => {
@@ -117,34 +125,36 @@ describe('Form', () => {
       withTheme(<Form title="Add" fields={f} onSubmit={onSubmit} onCancel={vi.fn()} />),
     );
     expect(lastFrame()).not.toContain('Endpoint');
-    await type(stdin, KEY.enter);
+    stdin.write(KEY.enter);
+    await called(onSubmit);
     expect(onSubmit).toHaveBeenCalledWith({ consumer: 'sandbox-egress' });
   });
 
   it('calls onSubmit exactly once for a burst of two Enters on the last field', async () => {
     const onSubmit = vi.fn();
-    const { stdin } = render(
+    const r = render(
       withTheme(<Form title="Add" fields={[fields[0]]} onSubmit={onSubmit} onCancel={vi.fn()} />),
     );
-    await type(stdin, 'anthropic');
-    stdin.write(KEY.enter);
-    stdin.write(KEY.enter);
-    await tick();
+    await type(r, 'anthropic');
+    r.stdin.write(KEY.enter);
+    r.stdin.write(KEY.enter);
+    // Both Enters are handled as they are written (onSubmit runs in the input handler), so the
+    // count is final once the first call is in.
+    await called(onSubmit);
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit).toHaveBeenCalledWith({ name: 'anthropic' });
   });
 
   it('advances focus twice for a burst of two Enters mid-form', async () => {
     const onSubmit = vi.fn();
-    const { stdin, lastFrame } = render(
+    const r = render(
       withTheme(<Form title="Add" fields={fields} onSubmit={onSubmit} onCancel={vi.fn()} />),
     );
-    await type(stdin, 'anthropic');
-    stdin.write(KEY.enter);
-    stdin.write(KEY.enter);
-    await tick();
+    await type(r, 'anthropic');
+    r.stdin.write(KEY.enter);
+    r.stdin.write(KEY.enter);
+    await until(() => (r.lastFrame() ?? '').includes('› Token'), r.lastFrame);
     expect(onSubmit).not.toHaveBeenCalled();
-    expect(lastFrame()).toContain('› Token');
   });
 
   it('cycles suggestions twice for a burst of two Tabs', async () => {
@@ -157,9 +167,8 @@ describe('Form', () => {
     );
     stdin.write(KEY.tab);
     stdin.write(KEY.tab);
-    await tick();
-    stdin.write(KEY.enter);
-    await tick();
+    stdin.write(KEY.enter); // the burst is handled in order against the form's refs
+    await called(onSubmit);
     expect(onSubmit).toHaveBeenCalledWith({ kind: 'c' });
   });
 
@@ -169,7 +178,6 @@ describe('Form', () => {
       withTheme(<Form title="Add" fields={fields} onSubmit={vi.fn()} onCancel={onCancel} />),
     );
     stdin.write(KEY.escape);
-    await tick(80);
-    expect(onCancel).toHaveBeenCalled();
+    await called(onCancel);
   });
 });

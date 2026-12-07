@@ -56,3 +56,45 @@ export function templateHostsFromEnv(
     return { id, token };
   });
 }
+
+/**
+ * The worker token settings (self-serve templates spec §3.1):
+ *
+ *   SH_WORKER_TOKENS             1: the control plane signs a worker token for a store build's
+ *                                worker, for the host that built it. Unset, 0 or empty: off.
+ *   SH_WORKER_TOKEN_TTL_SECONDS  the token's lifetime, whole seconds from 3600 to 2592000;
+ *                                default 604800 (7 days).
+ *
+ * Any other value is a boot error, so a typo never leaves the feature silently off.
+ */
+export const DEFAULT_WORKER_TOKEN_TTL_S = 604_800;
+const WORKER_TOKEN_TTL_MIN_S = 3_600;
+const WORKER_TOKEN_TTL_MAX_S = 2_592_000;
+
+/**
+ * `SH_WORKER_TOKENS` alone: `1` is on; unset, `0` or empty is off; anything else is a boot error.
+ * The one parse rule, shared by the control plane and the relay (sandbox-auth.ts).
+ */
+export function workerTokensEnabled(env: NodeJS.ProcessEnv): boolean {
+  const on = env.SH_WORKER_TOKENS ?? '';
+  if (on !== '' && on !== '0' && on !== '1') throw new Error('SH_WORKER_TOKENS must be 1 or 0');
+  return on === '1';
+}
+
+export function workerTokensFromEnv(env: NodeJS.ProcessEnv): {
+  workerTokens: boolean;
+  workerTokenTtlS: number;
+} {
+  const workerTokens = workerTokensEnabled(env);
+  const raw = env.SH_WORKER_TOKEN_TTL_SECONDS ?? '';
+  let ttl = DEFAULT_WORKER_TOKEN_TTL_S;
+  if (raw !== '') {
+    ttl = /^[0-9]+$/.test(raw) ? Number(raw) : NaN;
+    if (!(ttl >= WORKER_TOKEN_TTL_MIN_S && ttl <= WORKER_TOKEN_TTL_MAX_S)) {
+      throw new Error(
+        'SH_WORKER_TOKEN_TTL_SECONDS must be a whole number of seconds from 3600 to 2592000',
+      );
+    }
+  }
+  return { workerTokens, workerTokenTtlS: ttl };
+}

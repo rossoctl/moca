@@ -1,5 +1,24 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { RedisLeaseStore } from '../src/sandbox-lease.js';
+
+/** Each answer of the store's reconnect strategy, in order: a delay to retry after, or a give-up. */
+const strategy = vi.hoisted(() => ({ answers: [] as unknown[] }));
+vi.mock('@moca/session-backend', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('@moca/session-backend')>();
+  return {
+    ...mod,
+    resilientClientOptions: (url: string, max?: number) => {
+      const o = mod.resilientClientOptions(url, max);
+      const inner = o.socket.reconnectStrategy;
+      o.socket.reconnectStrategy = (retries: number) => {
+        const answer = inner(retries);
+        strategy.answers.push(answer);
+        return answer;
+      };
+      return o;
+    },
+  };
+});
 
 /**
  * `close()` must not reject on the store whose connect FAILED — the one path that actually closes it.
@@ -25,7 +44,6 @@ import { RedisLeaseStore } from '../src/sandbox-lease.js';
 describe('RedisLeaseStore.close() on a store that never connected', () => {
   it('resolves rather than re-throwing the connect rejection', async () => {
     const store = new RedisLeaseStore('redis://127.0.0.1:6399', Date.now, 0);
-    const started = Date.now();
 
     // The command rejects loudly — that half is `resilientClientOptions`' bound doing its job.
     await expect(store.load('sandbox-0-0')).rejects.toThrow();
@@ -34,8 +52,9 @@ describe('RedisLeaseStore.close() on a store that never connected', () => {
     await expect(store.close()).resolves.toBeUndefined();
 
     // The seam is load-bearing for this file, not decoration: without it the two assertions above
-    // wait out the real ladder. Generous enough not to flake on a loaded CI box, tight enough to fail
-    // if the seam stops being honoured.
-    expect(Date.now() - started).toBeLessThan(2_000);
+    // wait out the real ladder. Honoured, the strategy gives up with no backoff at all: every answer
+    // before its last is an immediate retry.
+    expect(strategy.answers.at(-1)).toBeInstanceOf(Error);
+    expect(strategy.answers.slice(0, -1).every((a) => a === 0)).toBe(true);
   });
 });

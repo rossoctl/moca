@@ -33,7 +33,8 @@ export function testRuntime(over: Partial<Runtime> = {}): Runtime {
     now: () => 1_000_000_000_000,
     // A macrotask, not a resolved promise: the device-login poll loop awaits this between polls,
     // and an instantly-resolving sleep would spin it on microtasks forever and starve every timer.
-    sleep: () => new Promise<void>((r) => setTimeout(r, 5)),
+    // One event-loop turn is enough, and waits on no clock.
+    sleep: () => new Promise<void>((r) => setImmediate(r)),
     fetchImpl: fetch,
     ...over,
   };

@@ -20,10 +20,12 @@ import { claimTurn, deadLetterTurn } from '../src/turn-claim.js';
 import { asyncFinalizeState, ownerAdmission } from '../src/async-worker.js';
 import { TurnCounter } from '../src/worker.js';
 import { SubjectCounter } from '../src/subject-quota.js';
+import { until } from './helpers/until.js';
 
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 // Production timings make a faithful reclaim test wait 90 s+, which CI will not gate on. These are
 // the SAME parameters production passes, not a test seam (§9.2).
+// timing: real Redis XREADGROUP blocks and idle clocks; these are the production parameters, shortened
 const FAST = { minIdleMs: 50, heartbeatMs: 20, blockMs: 50, maxAttempts: 1 };
 const TTL = 600;
 
@@ -178,7 +180,9 @@ function jobFor(
   };
 }
 
-const settle = (ms = 150) => new Promise((r) => setTimeout(r, ms));
+// Redis measures an entry's idle time on its own clock: a test of reclaim after minIdleMs has
+// nothing to wait on but that much time passing.
+const idleFor = (ms: number) => new Promise((r) => setTimeout(r, ms)); // timing: Redis's idle clock
 
 /**
  * The key this run's store actually writes under. `keyTag` tags the id INSIDE the key --
@@ -201,7 +205,7 @@ describe('§8 — the drain under mixed load', () => {
     const finished: string[] = [];
     const loop = createLeafDrainLoop({
       job: jobFor(queue, 'w-drain', async (env) => {
-        await settle(30);
+        await idleFor(30); // timing: a leaf's run, so the interactive turns below arrive during it
         finished.push(env.sessionId);
         return { status: 'done' } as LeafResult;
       }),
@@ -213,12 +217,11 @@ describe('§8 — the drain under mixed load', () => {
     // Interactive /turn traffic, taking slots through the same counter the loop uses.
     for (let i = 0; i < 10; i++) {
       const release = counter.start();
-      await settle(10);
+      await idleFor(10); // timing: an interactive turn's run, spread across the drain's
       release();
     }
 
-    const deadline = Date.now() + 10_000;
-    while (finished.length < ids.length && Date.now() < deadline) await settle(50);
+    await until(() => finished.length >= ids.length);
     await loop.stop();
 
     expect(finished).toHaveLength(ids.length);
@@ -382,7 +385,7 @@ describe('§8 — crash recovery, with timings injected', () => {
     ).not.toBeNull();
     expect((await turns.get(turnId))?.state).toBe('running');
 
-    await settle(FAST.minIdleMs + 20); // its heartbeat died with it
+    await idleFor(FAST.minIdleMs + 20); // its heartbeat died with it
     const qb = await newQueue();
     let ran = 0;
     // maxAttempts: 2, not FAST's 1 -- XAUTOCLAIM increments deliveriesCounter to 2 on this very
@@ -417,7 +420,7 @@ describe('§8 — crash recovery, with timings injected', () => {
         return { status: 'done' } as LeafResult;
       }),
     );
-    await settle(FAST.minIdleMs * 3); // well past minIdleMs, heartbeat touching throughout
+    await idleFor(FAST.minIdleMs * 3); // well past minIdleMs, heartbeat touching throughout
 
     const qb = await newQueue();
     expect(await qb.claim('w-thief', { minIdleMs: FAST.minIdleMs, blockMs: 50 })).toBeNull();
@@ -436,7 +439,7 @@ describe('§8 — crash recovery, with timings injected', () => {
     // First delivery throws, so the entry is never acked; after minIdleMs it comes back with
     // deliveryCount 2, which is past maxAttempts: 1.
     await expect(processOne(job)).rejects.toThrow('leaf exploded');
-    await settle(FAST.minIdleMs + 20);
+    await idleFor(FAST.minIdleMs + 20);
     expect(await processOne(job)).toMatchObject({ kind: 'dead_lettered', turnId });
 
     expect((await turns.get(turnId))?.state).toBe('lost');
@@ -456,24 +459,25 @@ describe('§8 — crash recovery, with timings injected', () => {
     const queue = await newQueue();
     const counter = new TurnCounter(() => {});
     let started = false;
+    let finishLeaf!: () => void;
+    const leafHeld = new Promise<void>((r) => (finishLeaf = r));
     const loop = createLeafDrainLoop({
       job: jobFor(queue, 'w-drained', async () => {
         started = true;
-        await settle(5_000); // outlives the drain, as a real leaf would
+        await leafHeld; // outlives the drain, as a real leaf would
         return { status: 'done' } as LeafResult;
       }),
       counter,
       cap: 1,
     });
     loop.start();
-    const deadline = Date.now() + 5_000;
-    while (!started && Date.now() < deadline) await settle(20);
+    await until(() => started);
 
-    const t0 = Date.now();
+    // The leaf is held until after the stop: a stop that awaited it would never return (§6.3).
     await loop.stop();
-    expect(Date.now() - t0).toBeLessThan(1_000); // never awaits the leaf (§6.3)
     expect(counter.inFlight).toBe(0);
     expect(await queue.pending()).toBe(1); // abandoned UNACKED, not discarded
+    finishLeaf();
   });
 });
 
@@ -485,7 +489,7 @@ describe('§8 — two workers, one stale entry', () => {
     const qa = await newQueue();
     const claimed = await qa.claim('w-stale', { minIdleMs: FAST.minIdleMs, blockMs: 50 });
     expect(claimed?.turnId).toBe(turnId);
-    await settle(FAST.minIdleMs + 20);
+    await idleFor(FAST.minIdleMs + 20);
 
     const reapers = await Promise.all([newQueue(), newQueue()]);
     const reaped = await Promise.all(

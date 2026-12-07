@@ -52,11 +52,18 @@ export function grpcError(
  * a non-OK status instead of OK. INTERNAL (not UNKNOWN) because the failure is server-side
  * and not the caller's fault: `ExecEvent.error` means the exec machinery itself failed,
  * whereas a command that merely exited non-zero comes back as `ExecEvent.end{exitCode}`.
- * The worker's message travels as the status details so the cause is not lost.
+ * The worker's message travels as the status details so the cause is not lost. The one
+ * exception is a draining worker's refusal, which is UNAVAILABLE (below).
  */
 export function execStreamError(message: string): Error {
+  // A draining worker refuses a new Exec before it starts (`worker_stopping: <detail>`, the
+  // vmpool runner's wireError): retryable, so UNAVAILABLE. A caller re-mints and retries once.
+  if (message.startsWith(WORKER_STOPPING_PREFIX)) return grpcError(status.UNAVAILABLE, message);
   return grpcError(status.INTERNAL, message);
 }
+
+/** The message prefix of a draining worker's refusal of a new Exec (#1139 step 2). */
+export const WORKER_STOPPING_PREFIX = 'worker_stopping:';
 
 /** How a pumped Exec's events and failures reach its caller. The defaults are the harness's. */
 export interface PumpOpts {

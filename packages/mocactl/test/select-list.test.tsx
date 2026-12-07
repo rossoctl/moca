@@ -1,7 +1,8 @@
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
 import { SelectList, type ListItem } from '../src/views/SelectList.js';
-import { KEY, tick, withTheme } from './helpers/ink.js';
+import { KEY, withTheme } from './helpers/ink.js';
+import { until, typed as typeKey } from './helpers/until.js';
 
 const items: ListItem<string>[] = [
   { key: 'a', label: 'Fix payment bug', detail: '3h ago', value: 'a' },
@@ -23,76 +24,76 @@ function setup(props: Partial<Parameters<typeof SelectList<string>>[0]> = {}) {
       />,
     ),
   );
-  return { ...r, onSelect, onCancel };
+  // A key that moves the cursor or edits the filter repaints: wait for that frame before the next
+  // key, which is otherwise handled against the state from before this one.
+  const typed = (key: string) => typeKey(r, key);
+  const called = (fn: { mock: { calls: unknown[] } }) =>
+    until(() => fn.mock.calls.length > 0, r.lastFrame);
+  const shown = (text: string) => until(() => (r.lastFrame() ?? '').includes(text), r.lastFrame);
+  return { ...r, onSelect, onCancel, typed, called, shown };
 }
 
 describe('SelectList', () => {
   it('moves with the arrows and selects with Enter', async () => {
-    const { stdin, onSelect } = setup();
-    stdin.write(KEY.down);
-    await tick();
+    const { stdin, onSelect, typed, called } = setup();
+    await typed(KEY.down);
     stdin.write(KEY.enter);
-    await tick();
+    await called(onSelect);
     expect(onSelect).toHaveBeenCalledWith('b');
   });
 
   it('starts on initialKey', async () => {
-    const { stdin, onSelect } = setup({ initialKey: 'c' });
+    const { stdin, onSelect, called } = setup({ initialKey: 'c' });
     stdin.write(KEY.enter);
-    await tick();
+    await called(onSelect);
     expect(onSelect).toHaveBeenCalledWith('c');
   });
 
   it('cancels with Esc', async () => {
-    const { stdin, onCancel } = setup();
+    const { stdin, onCancel, called } = setup();
     stdin.write(KEY.escape);
-    await tick(80);
-    expect(onCancel).toHaveBeenCalled();
+    await called(onCancel);
   });
 
   it('dispatches single-letter keys to handlers in slash mode', async () => {
     const del = vi.fn();
-    const { stdin } = setup({ keys: { d: del } });
-    stdin.write(KEY.down);
-    await tick();
+    const { stdin, typed, called } = setup({ keys: { d: del } });
+    await typed(KEY.down);
     stdin.write('d');
-    await tick();
+    await called(del);
     expect(del).toHaveBeenCalledWith('b');
   });
 
   it('filters after / and leaves filter mode on the first Esc', async () => {
-    const { stdin, lastFrame, onCancel } = setup();
-    stdin.write('/');
-    await tick();
+    const { stdin, lastFrame, onCancel, typed, shown } = setup();
+    await typed('/');
     stdin.write('auth');
-    await tick();
+    await until(() => !(lastFrame() ?? '').includes('Write docs'), lastFrame);
     expect(lastFrame()).toContain('Refactor auth');
-    expect(lastFrame()).not.toContain('Write docs');
     stdin.write(KEY.escape);
-    await tick(80);
+    await shown('Write docs'); // the filter left
     expect(onCancel).not.toHaveBeenCalled();
-    expect(lastFrame()).toContain('Write docs');
   });
 
   it('always filters in palette mode', async () => {
-    const { stdin, onSelect } = setup({ filter: 'always' });
+    const { stdin, lastFrame, onSelect, called } = setup({ filter: 'always' });
     stdin.write('docs');
-    await tick();
+    await until(() => !(lastFrame() ?? '').includes('Refactor auth'), lastFrame);
     stdin.write(KEY.enter);
-    await tick();
+    await called(onSelect);
     expect(onSelect).toHaveBeenCalledWith('c');
   });
 
   it('shows emptyText and still runs key handlers with no items', async () => {
     const make = vi.fn();
-    const { stdin, lastFrame } = setup({
+    const { stdin, lastFrame, called } = setup({
       items: [],
       emptyText: 'no sessions yet',
       keys: { n: make },
     });
     expect(lastFrame()).toContain('no sessions yet');
     stdin.write('n');
-    await tick();
+    await called(make);
     expect(make).toHaveBeenCalledWith(undefined);
   });
 
@@ -102,10 +103,9 @@ describe('SelectList', () => {
       label: `item ${i}`,
       value: String(i),
     }));
-    const { stdin, lastFrame } = setup({ items: many, maxRows: 5 });
+    const { stdin, lastFrame, shown } = setup({ items: many, maxRows: 5 });
     for (let i = 0; i < 10; i++) stdin.write(KEY.down);
-    await tick();
-    expect(lastFrame()).toContain('item 10');
+    await shown('item 10');
     expect(lastFrame()).not.toContain('item 0\n');
   });
 });

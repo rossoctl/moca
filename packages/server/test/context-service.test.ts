@@ -10,6 +10,7 @@ import {
   evictContextBundles,
   publicBaseUrl,
 } from '../src/context-service.js';
+import { until } from './helpers/until.js';
 
 const grant = {
   uploadUrl: '/v1/uploads/abc_DEF-1',
@@ -297,8 +298,8 @@ describe('frozen bundle download', () => {
       const { fetch, releases } = heldFetch({ 'content-length': String(BUNDLE.length) });
       const first = downloadContextBundle('w-b1', REVISION, 'github:alice');
       const second = downloadContextBundle('w-b2', REVISION, 'github:alice');
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
-      await vi.waitFor(() => expect(contextDownloadBytesInFlight()).toBe(BUNDLE.length));
+      await until(() => expect(fetch).toHaveBeenCalledTimes(2));
+      await until(() => expect(contextDownloadBytesInFlight()).toBe(BUNDLE.length));
       // The second waits for the budget, so its body is not read yet.
       releases[0]!();
       await expect(first).resolves.toEqual(BUNDLE);
@@ -311,8 +312,8 @@ describe('frozen bundle download', () => {
       vi.stubEnv('MOCA_CONTEXT_BUNDLE_MAX_BYTES', '100000');
       const { fetch, releases } = heldFetch();
       const load = downloadContextBundle('w-b3', REVISION, 'github:alice');
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-      await vi.waitFor(() => expect(contextDownloadBytesInFlight()).toBe(100000));
+      await until(() => expect(fetch).toHaveBeenCalledTimes(1));
+      await until(() => expect(contextDownloadBytesInFlight()).toBe(100000));
       releases[0]!();
       await load;
       expect(contextDownloadBytesInFlight()).toBe(0);
@@ -320,10 +321,12 @@ describe('frozen bundle download', () => {
 
     it('fails clearly when no budget comes free within the export timeout, and releases on failure', async () => {
       vi.stubEnv('MOCA_CONTEXT_DOWNLOAD_BUDGET_BYTES', String(BUNDLE.length + 1));
+      // timing: the export deadline under test, with no clock seam: it cannot be 0 (positiveIntEnv), and
+      // the held first download is bounded by it too, so it must outlast that download's start
       vi.stubEnv('MOCA_CONTEXT_EXPORT_TIMEOUT_MS', '200');
       const { releases } = heldFetch({ 'content-length': String(BUNDLE.length) });
       const first = downloadContextBundle('w-b4', REVISION, 'github:alice');
-      await vi.waitFor(() => expect(contextDownloadBytesInFlight()).toBe(BUNDLE.length));
+      await until(() => expect(contextDownloadBytesInFlight()).toBe(BUNDLE.length));
       await expect(downloadContextBundle('w-b5', REVISION, 'github:alice')).rejects.toThrow(
         'no MOCA_CONTEXT_DOWNLOAD_BUDGET_BYTES came free within MOCA_CONTEXT_EXPORT_TIMEOUT_MS',
       );

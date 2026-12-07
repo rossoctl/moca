@@ -68,6 +68,11 @@ class Contract(unittest.TestCase):
             ({"absent_sha256": ["nothex"]}, "absent_sha256"),
             ({"probe": {"cmd": "pytest x"}}, "public"),
             ({"tools": ["bash", "bash"]}, "tools"),
+            ({"workspace_mb": 255}, "workspace_mb"),
+            ({"workspace_mb": 65537}, "workspace_mb"),
+            ({"workspace_mb": 4096.5}, "workspace_mb"),
+            ({"workspace_mb": "4096"}, "workspace_mb"),
+            ({"workspace_mb": True}, "workspace_mb"),
             ({"tools": ["rm -rf"]}, "tools"),
             ({"extra": 1}, "unknown"),
             ({"schema": "x"}, "schema"),
@@ -174,10 +179,30 @@ class Guest(unittest.TestCase):
         self.assertIn("cd /workspace && pytest -q", cmd)
 
     def test_the_workspace_is_the_guests_size(self):
-        # The guest's /workspace drive is at most the golden snapshot's (deploy/sbx/setup.sh).
+        # The guest's /workspace drive is the snapshot's, build-snapshot.sh's default --workspace-mb
+        # unless a build asks for another size.
         self.assertIn(f"{gg.WORKSPACE}:rw,exec,size=2048m", gg.EMULATION_FLAGS)
-        m = re.search(r"^SNAPSHOT_WORKSPACE_MB=(\d+)$", (TPL.parent / "setup.sh").read_text(), re.M)
+        m = re.search(r"^WORKSPACE_MB=(\d+)$", (TPL.parents[1] / "microvm" / "build-snapshot.sh").read_text(), re.M)
         self.assertEqual(int(m.group(1)), gg.WORKSPACE_MB)
+
+    def test_a_template_built_larger_is_gated_at_its_own_size(self):
+        # #907: a restored guest keeps its snapshot's drive, so a workspace_mb 4096 template gets 4096 MiB here.
+        self.assertIn(f"{gg.WORKSPACE}:rw,exec,size=4096m", gg.emulation_flags(4096))
+        self.assertEqual(gg.emulation_flags(), gg.EMULATION_FLAGS)
+        c = {**CONTRACT, "workspace_mb": 4096}
+        self.assertEqual(gg.asked_workspace_mb(c), 4096)
+        self.assertEqual(rec(c=c)["gate"]["workspace_mb"], 4096)
+        self.assertEqual(gg.template_spec(c, rec(c=c), "a")["workspace_mb"], 4096)
+
+    def test_no_workspace_mb_is_the_default_size_and_none_in_the_spec(self):
+        self.assertIsNone(gg.asked_workspace_mb(CONTRACT))
+        self.assertEqual(rec()["gate"]["workspace_mb"], gg.WORKSPACE_MB)
+        self.assertNotIn("workspace_mb", gg.template_spec(CONTRACT, rec(), "a"))   # template-build.sh's default
+
+    def test_the_option_sizes_the_record_and_the_spec(self):
+        r = gg.record(CONTRACT, good_obs(), [], builder={}, built_at="t", tool={}, workspace_mb=8192)
+        self.assertEqual(r["gate"]["workspace_mb"], 8192)
+        self.assertEqual(gg.template_spec(CONTRACT, r, "a", 8192)["workspace_mb"], 8192)
 
     def test_the_spec_quotes_its_seed(self):
         s = gg.template_spec({**CONTRACT, "workdir": "/my app"}, rec(), "a")
@@ -525,6 +550,59 @@ class Cli(unittest.TestCase):
         p = self.run_gate({**CONTRACT, "image": "team/app:latest"})
         self.assertEqual(p.returncode, 2)
         self.assertIn("pinned", p.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def workspace_flag(self):
+        guest = next(a for a in self.calls() if a[0] == "run")
+        return next(f for f in guest if f.startswith(f"{gg.WORKSPACE}:"))
+
+    def test_a_contract_with_workspace_mb_4096_is_gated_on_a_4096_mib_workspace(self):
+        spec = self.tmp / "spec.json"
+        p = self.run_gate({**CONTRACT, "floor": {"rc": 0}, "workspace_mb": 4096},
+                          extra=["--template-id", "big", "--spec-out", str(spec)])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.workspace_flag(), f"{gg.WORKSPACE}:rw,exec,size=4096m")
+        self.assertEqual(json.loads((self.tmp / "gate.json").read_text())["gate"]["workspace_mb"], 4096)
+        self.assertEqual(json.loads(spec.read_text())["workspace_mb"], 4096)
+
+    def test_no_workspace_mb_is_gated_at_build_snapshots_default(self):
+        spec = self.tmp / "spec.json"
+        p = self.run_gate({**CONTRACT, "floor": {"rc": 0}}, extra=["--template-id", "a", "--spec-out", str(spec)])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.workspace_flag(), f"{gg.WORKSPACE}:rw,exec,size=2048m")
+        self.assertEqual(json.loads((self.tmp / "gate.json").read_text())["gate"]["workspace_mb"], 2048)
+        self.assertNotIn("workspace_mb", json.loads(spec.read_text()))
+
+    def test_the_workspace_mb_option_sizes_the_workspace_and_keeps_the_contracts_hash(self):
+        c = {**CONTRACT, "floor": {"rc": 0}}
+        spec = self.tmp / "spec.json"
+        p = self.run_gate(c, extra=["--workspace-mb", "4096", "--template-id", "a", "--spec-out", str(spec)])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.workspace_flag(), f"{gg.WORKSPACE}:rw,exec,size=4096m")
+        r = json.loads((self.tmp / "gate.json").read_text())
+        self.assertEqual(r["gate"]["workspace_mb"], 4096)
+        self.assertEqual(r["contract_sha256"], hashlib.sha256(json.dumps(c, sort_keys=True).encode()).hexdigest())
+        self.assertEqual(json.loads(spec.read_text())["workspace_mb"], 4096)
+
+    def test_the_same_size_in_the_option_and_the_contract_is_accepted(self):
+        p = self.run_gate({**CONTRACT, "floor": {"rc": 0}, "workspace_mb": 4096}, extra=["--workspace-mb", "4096"])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.workspace_flag(), f"{gg.WORKSPACE}:rw,exec,size=4096m")
+
+    def test_a_workspace_mb_option_the_contract_disagrees_with_is_refused_before_any_engine_call(self):
+        p = self.run_gate({**CONTRACT, "workspace_mb": 4096}, extra=["--workspace-mb", "8192"])
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("workspace_mb 4096 and --workspace-mb 8192 differ", p.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_bad_workspace_mb_is_refused_before_any_engine_call(self):
+        for bad in ("255", "65537", "04096", "+4096", "4096m", "x"):
+            p = self.run_gate(CONTRACT, extra=["--workspace-mb", bad])
+            self.assertEqual(p.returncode, 2, bad)
+            self.assertIn("--workspace-mb must be a whole number of MiB, 256-65536", p.stderr)
+        p = self.run_gate({**CONTRACT, "workspace_mb": 100})
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("workspace_mb must be a whole number of MiB", p.stderr)
         self.assertEqual(self.calls(), [])
 
     def test_a_registry_host_from_the_command_line_is_pulled_but_never_recorded(self):

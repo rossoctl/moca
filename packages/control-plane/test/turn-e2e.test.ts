@@ -181,7 +181,7 @@ beforeEach(async () => {
   });
   await seedCredential(d, ALICE);
   await seedCredential(d, BOB);
-  server = startControlPlane(d, 0);
+  server = startControlPlane(d, 0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', () => r()));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });

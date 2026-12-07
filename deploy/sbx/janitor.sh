@@ -21,7 +21,10 @@
 #     and the worker is installed here;
 #   - an UNKNOWN directory (named as a workspace key, in neither list) whose newest mtime (the
 #     directory's or its workspace.img's) is older than that worker's SH_WORKSPACE_IDLE: no live
-#     sandbox can be that stale (spec §5.4.1), even if the control plane lost its records;
+#     sandbox can be that stale (spec §5.4.1), even if the control plane lost its records; and
+#     only when it is workspace-shaped, holding a regular file workspace.img (the Firecracker
+#     worker's drive, which sbx-worker@.service runs; the worker's startup sweep applies the same
+#     rule, #1125). An old unknown directory without one is reported (unknown_unshaped) and kept;
 #   - .reclaiming-* trees older than one hour, left by a crashed worker or janitor. The age is the
 #     time in the name (the janitor's .reclaiming-<wsk>-<s>, the worker's .reclaiming-<key>-<ns>-<n>),
 #     never the mtime, which a rename keeps; a name without one falls back to the ctime.
@@ -336,6 +339,10 @@ sweep_root() { # sweep_root WRK: every workspace-key entry of a validated root
     m="$(newest_mtime "$path")"
     if [[ -z "$m" ]]; then error "$wrk" "$wsk" 'unknown, and its mtime cannot be read; kept'; continue; fi
     if ((10#$m + IDLE_S[$wrk] < NOW)); then
+      if [[ -L "$path/workspace.img" || ! -f "$path/workspace.img" ]]; then
+        say "{\"janitor\":\"unknown_unshaped\",\"wrk\":\"$wrk\",\"wsk\":\"$wsk\",\"why\":\"no regular workspace.img; kept\"}"
+        continue
+      fi
       reclaim "$wrk" "$wsk" unknown_idle
     else
       say "{\"janitor\":\"unknown_kept\",\"wrk\":\"$wrk\",\"wsk\":\"$wsk\",\"idle_s\":$((NOW - 10#$m)),\"reclaim_after_s\":${IDLE_S[$wrk]}}"

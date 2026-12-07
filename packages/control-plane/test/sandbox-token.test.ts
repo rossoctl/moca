@@ -7,10 +7,15 @@ import {
   SANDBOX_MODE_TOKEN_TYP,
   SANDBOX_TOKEN_AUDIENCE,
   SANDBOX_TOKEN_TYP,
+  TEMPLATE_WORKER_RE,
+  WORKER_TOKEN_AUDIENCE,
+  WORKER_TOKEN_TYP,
   mintSandboxToken,
   mintSetModeToken,
+  mintWorkerToken,
   verifySandboxToken,
   verifySetModeToken,
+  verifyWorkerToken,
 } from '../src/sandbox-token.js';
 
 const NOW = 1_800_000_000;
@@ -438,5 +443,123 @@ describe('set-mode token (lease-mode spec §8.2)', () => {
     expect(() => verifySetModeToken(t, ring, { issuer: DEFAULT_SANDBOX_ISSUER, now: NOW })).toThrow(
       expect.objectContaining({ code: 'token_invalid', message: expect.stringContaining(field) }),
     );
+  });
+});
+
+describe('worker token (self-serve templates §3.1)', () => {
+  const WORKER = 'sbx_my_tpl_0123456789ab';
+  const BLD = `sha256:${'ab'.repeat(32)}`;
+  const workerInput = (over: Partial<Parameters<typeof mintWorkerToken>[1]> = {}) => ({
+    iss: DEFAULT_SANDBOX_ISSUER,
+    worker: WORKER,
+    host: 'host-1',
+    buildId: BLD,
+    ttlSeconds: 604_800,
+    now: NOW,
+    ...over,
+  });
+  const opts = { issuer: DEFAULT_SANDBOX_ISSUER, worker: WORKER, now: NOW + 1 };
+
+  it('mints a worker token the verifier accepts for its own worker', () => {
+    const { signer, ring } = keys();
+    const { token, exp, jti } = mintWorkerToken(signer, workerInput());
+    expect(header(token)).toEqual({ alg: 'EdDSA', typ: WORKER_TOKEN_TYP, kid: signer.kid });
+    expect(exp).toBe(NOW + 604_800);
+    const c = verifyWorkerToken(token, ring, opts);
+    expect(c).toEqual({
+      iss: DEFAULT_SANDBOX_ISSUER,
+      aud: WORKER_TOKEN_AUDIENCE,
+      sub: WORKER,
+      host: 'host-1',
+      bld: BLD,
+      iat: NOW,
+      exp: NOW + 604_800,
+      jti,
+    });
+    expect(TEMPLATE_WORKER_RE.test(WORKER)).toBe(true);
+  });
+
+  it('refuses it for another worker, a sandbox token, a set-mode token, a wrong aud or iss, an expired one past the leeway, a bad signature', () => {
+    const { signer, ring } = keys();
+    const other = keys();
+    const { token } = mintWorkerToken(signer, workerInput());
+    const invalid = (message: string | RegExp) =>
+      expect.objectContaining({
+        code: 'token_invalid',
+        message: typeof message === 'string' ? message : expect.stringMatching(message),
+      });
+    expect(() =>
+      verifyWorkerToken(token, ring, { ...opts, worker: 'sbx_other_0123456789ab' }),
+    ).toThrow(invalid('token is for another worker'));
+    const sandbox = mintSandboxToken(signer, input()).token;
+    expect(() => verifyWorkerToken(sandbox, ring, opts)).toThrow(invalid(/typ/));
+    const setMode = mintSetModeToken(signer, {
+      sub: 'github:1',
+      sbx: 'sbx-a',
+      wrk: WORKER,
+      wsk: 'sbx-a',
+      mode: 'lease',
+      modeEpoch: 1,
+      idleTimeoutS: 0,
+      notAfter: NOW + 86_400,
+      iss: DEFAULT_SANDBOX_ISSUER,
+      now: NOW,
+    });
+    expect(() => verifyWorkerToken(setMode, ring, opts)).toThrow(invalid(/typ/));
+    const [h, p, s] = token.split('.');
+    const claims = JSON.parse(Buffer.from(p!, 'base64url').toString());
+    const wrongAud = signer.signJws(WORKER_TOKEN_TYP, { ...claims, aud: SANDBOX_TOKEN_AUDIENCE });
+    expect(() => verifyWorkerToken(wrongAud, ring, opts)).toThrow(invalid('wrong token audience'));
+    expect(() => verifyWorkerToken(token, ring, { ...opts, issuer: 'someone-else' })).toThrow(
+      invalid('wrong token issuer'),
+    );
+    expect(() =>
+      verifyWorkerToken(token, ring, { ...opts, now: NOW + 604_800 + 30 }),
+    ).not.toThrow();
+    expect(() => verifyWorkerToken(token, ring, { ...opts, now: NOW + 604_800 + 31 })).toThrow(
+      expect.objectContaining({ code: 'token_expired' }),
+    );
+    expect(() => verifyWorkerToken(token, other.ring, opts)).toThrow(invalid(/key id/));
+    const forged = `${h}.${Buffer.from(JSON.stringify({ ...claims, sub: 'sbx_evil_0123456789ab' })).toString('base64url')}.${s}`;
+    expect(() =>
+      verifyWorkerToken(forged, ring, { ...opts, worker: 'sbx_evil_0123456789ab' }),
+    ).toThrow(invalid('bad token signature'));
+  });
+
+  it.each([
+    ['sub', { sub: '' }],
+    ['host', { host: undefined }],
+    ['bld', { bld: 7 }],
+    ['bld', { bld: 'sha256:abc' }],
+    ['iat', { iat: undefined }],
+    ['jti', { jti: 12 }],
+    ['expiry', { exp: undefined }],
+  ] as const)('refuses a missing or malformed %s claim (%j)', (field, over) => {
+    const { signer, ring } = keys();
+    const t = signer.signJws(WORKER_TOKEN_TYP, {
+      iss: DEFAULT_SANDBOX_ISSUER,
+      aud: WORKER_TOKEN_AUDIENCE,
+      sub: WORKER,
+      host: 'host-1',
+      bld: BLD,
+      iat: NOW,
+      exp: NOW + 60,
+      jti: 'j-1',
+      ...over,
+    });
+    expect(() => verifyWorkerToken(t, ring, { ...opts, worker: WORKER })).toThrow(
+      expect.objectContaining({ code: 'token_invalid', message: expect.stringContaining(field) }),
+    );
+  });
+
+  it('a worker token never verifies as a sandbox token', () => {
+    const { signer, ring } = keys();
+    const { token } = mintWorkerToken(signer, workerInput());
+    expect(() =>
+      verifySandboxToken(token, ring, { issuer: DEFAULT_SANDBOX_ISSUER, now: NOW }),
+    ).toThrow(expect.objectContaining({ code: 'token_invalid' }));
+    expect(() =>
+      verifySetModeToken(token, ring, { issuer: DEFAULT_SANDBOX_ISSUER, now: NOW }),
+    ).toThrow(expect.objectContaining({ code: 'token_invalid' }));
   });
 });

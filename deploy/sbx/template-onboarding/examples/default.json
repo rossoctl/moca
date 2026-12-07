@@ -1,17 +1,17 @@
 {
   "schema": "moca-sbx-template-spec/1",
   "id": "default",
-  "image": "ghcr.io/rossoctl/moca-remote-worker@sha256:eed901b838bf11e16054fccfb38af600a6e61d74dd52907af0750bba13ecbed3",
+  "image": "ghcr.io/rossoctl/moca-remote-worker@sha256:70f59799004e19c21ebfe55574bfc9face40238dff38e267ef27d75ffcd8b6c6",
   "guest_ram_mb": 256,
   "vcpus": 1,
   "egress": true,
   "seed": "",
   "probe": {
-    "cmd": "git --version && python3 -c 'print(6*7)' && rg --version | head -1",
+    "cmd": "git --version && python3 -c 'print(6*7)' && rg --version | head -1 && python3 -m pip --version && ls /usr/lib64/libatomic.so.1",
     "timeout_s": 120,
     "expect_rc": 0,
-    "expect": ["^git version ", "^42$", "^ripgrep "]
+    "expect": ["^git version ", "^42$", "^ripgrep ", "^pip ", "^/usr/lib64/libatomic\\.so\\.1$"]
   },
-  "description": "Moca's sandbox image: bash, git, Python 3, ripgrep",
-  "tools": ["bash", "git", "python3", "rg"]
+  "description": "Moca's sandbox image: bash, git, Python 3 with pip, ripgrep",
+  "tools": ["bash", "git", "python3", "pip3", "rg"]
 }

@@ -30,6 +30,7 @@ import { rolesFor, testUserSecretFromEnv, testUsersFromEnv } from '../src/identi
 import { isEnrolled } from '../src/sandbox-config.js';
 import { withCredentials } from '../src/systemd-credentials.js';
 import { codeOf, ctx } from './helpers/deps.js';
+import { until } from './helpers/until.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const PRIVATE_PEM = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
@@ -385,6 +386,65 @@ describe('async turn settings (async fan-out spec §4.3, §5.1, §9)', () => {
   });
 });
 
+describe('worker token settings in every profile (self-serve templates §3.1)', () => {
+  const sandboxEnv = {
+    ...baseEnv,
+    SH_CREDENTIAL_KEK: undefined,
+    SH_ROUTE_PROFILE: 'sandbox',
+    SH_ALLOWED_SUBJECTS: 'github:1',
+    SH_SANDBOX_TEMPLATES: JSON.stringify([
+      { id: 'default', worker: 'sbx_default', description: 'bash', tools: ['bash'] },
+    ]),
+    SH_SANDBOX_EXEC_ENDPOINT: 'sbx-exec.apps.example.invalid:443',
+  };
+  const on = { SH_WORKER_TOKENS: '1', SH_WORKER_TOKEN_TTL_SECONDS: '7200' };
+  it.each([
+    ['harness', baseEnv],
+    ['sandbox', sandboxEnv],
+    ['combined', { ...sandboxEnv, SH_CREDENTIAL_KEK: KEK, SH_ROUTE_PROFILE: 'combined' }],
+  ] as const)('the %s profile carries SH_WORKER_TOKENS and its TTL', (_p, env) => {
+    expect(configFromEnv(env as NodeJS.ProcessEnv)).toMatchObject({
+      workerTokens: false,
+      workerTokenTtlS: 604_800,
+    });
+    expect(configFromEnv({ ...env, ...on } as NodeJS.ProcessEnv)).toMatchObject({
+      workerTokens: true,
+      workerTokenTtlS: 7200,
+    });
+    expect(() => configFromEnv({ ...env, SH_WORKER_TOKENS: 'true' } as NodeJS.ProcessEnv)).toThrow(
+      'SH_WORKER_TOKENS must be 1 or 0',
+    );
+  });
+});
+
+describe('egress on a template host with no curated worker (#1130)', () => {
+  const egressEnv = {
+    ...baseEnv,
+    SH_CREDENTIAL_KEK: KEK,
+    SH_ROUTE_PROFILE: 'sandbox',
+    SH_ALLOWED_SUBJECTS: 'github:1',
+    SH_SANDBOX_TEMPLATES: JSON.stringify([
+      { id: 'default', worker: 'sbx_default', description: 'bash', tools: ['bash'] },
+    ]),
+    SH_SANDBOX_EXEC_ENDPOINT: 'sbx-exec.apps.example.invalid:443',
+    SH_EGRESS_HOSTS: '[{"id":"kvm","workers":[]}]',
+    SH_EGRESS_TOKEN_KVM: 'a'.repeat(64), // notsecret
+  };
+  const tpl = { SH_TEMPLATE_HOSTS: '[{"id":"kvm"}]', SH_HOST_TOKEN_KVM: 'b'.repeat(64) }; // notsecret
+  it.each(['sandbox', 'combined'])(
+    'the %s profile passes SH_TEMPLATE_HOSTS ids to the egress list',
+    (p) => {
+      const env = { ...egressEnv, SH_ROUTE_PROFILE: p };
+      expect(configFromEnv({ ...env, ...tpl } as NodeJS.ProcessEnv).sandbox?.egress?.hosts).toEqual(
+        [{ id: 'kvm', workers: [], token: 'a'.repeat(64) }],
+      );
+      expect(() => configFromEnv(env as NodeJS.ProcessEnv)).toThrow(
+        'workers must be a non-empty list of strings',
+      );
+    },
+  );
+});
+
 describe('verifyKeysFromEnv', () => {
   it('always includes the signer`s own public key', () => {
     const keys = verifyKeysFromEnv(baseEnv, publicKeyToBase64(publicKey));
@@ -703,15 +763,12 @@ describe('depsFromEnv against a Redis that starts AFTER the control plane (#423,
     let server: Server | undefined;
     const sockets = new Set<Socket>();
     try {
-      // Raced against a timer, so the old behaviour -- a readyz parked in the offline queue -- fails
-      // this assertion rather than hanging the suite.
-      const started = Date.now();
-      const code = await Promise.race([
-        codeOf(() => HANDLERS.readyz!(ctx(), deps)),
-        new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 1000).unref()),
-      ]);
-      expect(code).toBe('redis_unavailable');
-      expect(Date.now() - started).toBeLessThan(1000);
+      // Refused at once, before the index is read: a readyz that read it would be answered by its
+      // 500 ms probe bound instead, which the `get` spy rules out.
+      const get = vi.spyOn(deps.index, 'get');
+      expect(await codeOf(() => HANDLERS.readyz!(ctx(), deps))).toBe('redis_unavailable');
+      expect(get).not.toHaveBeenCalled();
+      get.mockRestore();
       expect(deps.redisReady?.()).toBe(false);
 
       // "Redis" comes up. It need not speak RESP: accepting and dropping every connection is enough
@@ -723,10 +780,7 @@ describe('depsFromEnv against a Redis that starts AFTER the control plane (#423,
         sock.destroy();
       });
       await new Promise<void>((resolve) => server!.listen(port, '127.0.0.1', resolve));
-      await vi.waitFor(() => expect(connections).toBeGreaterThanOrEqual(2), {
-        timeout: 5000,
-        interval: 50,
-      });
+      await until(() => connections >= 2);
 
       const logged = errors.mock.calls.map((c) => c.map(String).join(' ')).join('\n');
       expect(logged).toContain('[control-plane] redis client error');

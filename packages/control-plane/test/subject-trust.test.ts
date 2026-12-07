@@ -12,7 +12,17 @@ import {
   policyProblems,
   type Policy,
 } from '../src/template-policy.js';
-import { admin, alice, bob, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import {
+  BUILD_HOST,
+  admin,
+  alice,
+  bob,
+  codeOf,
+  ctx,
+  makeDeps,
+  NOW_MS,
+  type TestDeps,
+} from './helpers/deps.js';
 
 // Self-attestation: per-subject trust for gate records
 // (docs/specs/2026-11-08-subject-trust-gate-records-design.md).
@@ -69,7 +79,7 @@ async function setup(policy: Policy = DEFAULT_POLICY): Promise<TestDeps> {
     templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
     provenance,
     policy: new FilePolicyStore({ dir, provenance }),
-    config: { routeProfile: 'sandbox' },
+    config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
   });
   await d.policy!.set(policy, admin.sub);
   return d;
@@ -96,6 +106,9 @@ const rule = async (f: () => Promise<unknown>) => {
 };
 /** What a host's report does to the catalog on `built` (registration): status and build id. */
 async function register(d: TestDeps, id: string, h: string) {
+  // Registered by hand, with no host agent: from here on the deployment has none, so a sandbox on
+  // the build isn't gated by activation (the configured host only let the create in, #1142).
+  d.config.templateHosts = undefined;
   await d.templates!.update!(id, async (cur) => ({
     ...cur!,
     builds: cur!.builds.map((x, i) =>
@@ -547,6 +560,34 @@ describe('promotion and removal of trust (self-attestation)', () => {
     expect(listed.templates.map((x: Body) => x.id)).not.toContain('t-self');
     // Its owner still uses it.
     expect(await use(d, alice)).toBe(HASH);
+  });
+
+  it('refuses a removal that would leave a system-wide template self-attested; after a demote it narrows (#1168)', async () => {
+    const d = await setup();
+    await create(d);
+    await register(d, 't-self', HASH);
+    const trusting = { ...(await d.policy!.current()).policy, trustedGateRecords: [SHA] };
+    await putPolicy(d, trusting);
+    await makeVisible(d);
+    const asAdmin = { principal: admin, params: { id: 't-self' } };
+    await HANDLERS.promoteTemplate!(ctx(asAdmin), d);
+    const before = await d.policy!.current();
+    const records = (await d.provenance!.chain('policy')).length;
+    const e = await putPolicy(d, { ...trusting, trustedGateRecords: [] }).catch((x) => x);
+    expect(e).toMatchObject({
+      code: 'system_wide',
+      message:
+        'removing that trust would make system-wide template t-self self-attested: demote it first',
+      extra: { templates: ['t-self'] },
+    });
+    // Nothing written: the policy, its records and the template are as they were.
+    expect((await d.policy!.current()).policy).toEqual(before.policy);
+    expect((await d.provenance!.chain('policy')).length).toBe(records);
+    expect((await view(d, 't-self', bob)).visibility).toBe('deployment');
+    // Demoted first, the same removal goes through and narrows it, as for any visible template.
+    await HANDLERS.demoteTemplate!(ctx(asAdmin), d);
+    const r = (await putPolicy(d, { ...trusting, trustedGateRecords: [] })).body as Body;
+    expect(r.narrowed).toEqual([{ template: 't-self', buildId: HASH }]);
   });
 
   it("narrows on removal another subject's build made on a selfAttest profile while the record was trusted", async () => {

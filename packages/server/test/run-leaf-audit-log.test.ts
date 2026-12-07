@@ -40,7 +40,7 @@ let base: string;
 let captured: string[];
 let origConsoleLog: typeof console.log;
 
-beforeEach(() => {
+beforeEach(async () => {
   runLeaf.mockReset();
   captured = [];
   origConsoleLog = console.log;
@@ -49,7 +49,8 @@ beforeEach(() => {
     const s = String(args[0]);
     if (s.startsWith('{')) captured.push(s);
   };
-  server = startServer(0);
+  server = startServer(0, '127.0.0.1');
+  await new Promise<void>((r) => server.once('listening', () => r()));
   base = `http://127.0.0.1:${server.address().port}`;
 });
 

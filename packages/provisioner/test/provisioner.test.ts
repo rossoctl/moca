@@ -22,6 +22,8 @@ import {
 } from '../src/provisioner.js';
 import { BundleStore } from '../src/seed.js';
 import { FakeKube, workloadTemplate } from './fake-kube.js';
+import { until } from './helpers/until.js';
+import { quiet } from './helpers/quiet.js';
 
 const { privateKey } = generateKeyPairSync('ed25519');
 const signer = makeSigner(privateKey.export({ format: 'pem', type: 'pkcs8' }).toString());
@@ -411,12 +413,14 @@ describe('DELETE: sandboxes first, done once no pod remains', () => {
       return create(kind, obj);
     };
     const put = putWorkload(deps, r, { count: 2, tier: 'container' });
-    await vi.waitFor(() => expect(reached).toBe(true));
+    await until(() => reached);
     let deleted = false;
     const del = deleteWorkload(deps, r).then((v) => ((deleted = true), v));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    // Queued behind the PUT, not run beside it.
+    // Queued behind the PUT, not run beside it: once the fake kube goes quiet, a delete run beside
+    // the PUT would have made its calls.
+    await quiet(() => kube.calls.length);
     expect(deleted).toBe(false);
+    expect(kube.calls.filter((c) => c.startsWith('delete '))).toEqual([]);
     release();
     await put;
     expect(await del).toEqual({ remaining: 0 });
@@ -445,7 +449,7 @@ describe('DELETE: sandboxes first, done once no pod remains', () => {
       return replace(kind, obj);
     };
     const remint = remintExpiring(deps);
-    await vi.waitFor(() => expect(reached).toBe(true));
+    await until(() => reached);
     const del = deleteWorkload(deps, r);
     release();
     expect(await remint).toBe(1);

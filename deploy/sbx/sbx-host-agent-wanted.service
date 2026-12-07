@@ -19,6 +19,9 @@ Environment=SBX_TEMPLATE_BUILD=/srv/sbx/src/deploy/sbx/template-onboarding/templ
 # The removal of retired builds (§6.1 step 7) runs install-host.sh --uninstall; installed outside the
 # tree, the agent cannot find it from /usr/local/libexec, as with template-build.sh.
 Environment=SBX_INSTALL_HOST=/srv/sbx/src/deploy/sbx/install-host.sh
+# The host bundle setup.sh writes (worker-defaults.env, relay-ca.crt), which the agent passes to
+# install-host.sh --agent when SBX_AGENT_INSTALL=1. Overridable in host-agent.env.
+Environment=SBX_AGENT_BUNDLE=/etc/sbx/host-agent
 ExecStart=/usr/local/libexec/sbx-host-agent.sh --wanted-only
 TimeoutStartSec=5min
 NoNewPrivileges=no

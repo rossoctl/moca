@@ -14,6 +14,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { until } from './helpers/until.js';
 
 // Builds dist/mocactl.mjs the way the release workflow does, then runs it from a temp dir with no
 // node_modules in reach: a dependency left unbundled, or one that needs `require` (Ink's
@@ -149,7 +150,7 @@ describe('the bundle', () => {
             CONTINUOUS_INTEGRATION: 'false',
           }),
           encoding: 'utf8',
-          timeout: 15_000,
+          timeout: 15_000, // timing: spawnSync blocks the event loop, so only this ends a hung child
         },
       );
       expect(r.stdout).not.toContain('Dynamic require');
@@ -239,6 +240,8 @@ describe('the bundle', () => {
       let err = '';
       p.stdout.on('data', (d) => (out += d));
       p.stderr.on('data', (d) => (err += d));
+      let exited = false;
+      const exit = new Promise((r) => p.on('exit', (code) => ((exited = true), r(code))));
       const frames = () => out.split('\n').filter((l) => l.trim());
       const send = (m: object) => p.stdin.write(JSON.stringify(m) + '\n');
       send({
@@ -258,11 +261,13 @@ describe('the bundle', () => {
         method: 'tools/call',
         params: { name: 'sandbox_info', arguments: {} },
       });
-      const deadline = Date.now() + 10_000;
-      while (frames().length < 2 && Date.now() < deadline)
-        await new Promise((r) => setTimeout(r, 50));
+      // Both answers, as the child's stdout delivers them; a child that died first shows its stderr.
+      await until(
+        () => frames().length >= 2 || exited,
+        () => err,
+      );
       p.stdin.end();
-      const code = await new Promise((r) => p.on('exit', r));
+      const code = await exit;
       expect(code, err).toBe(0);
       const parsed = frames().map(
         (l) =>

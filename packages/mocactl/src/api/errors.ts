@@ -16,6 +16,8 @@ export class ApiError extends Error {
   readonly rule?: string;
   /** `quota_exceeded` on a template create: which quota (`templates` or `buildsQueued`). */
   readonly quota?: string;
+  /** `quota_exceeded` with `quota: memory`: the templates holding the allowance, and what each costs. */
+  readonly heldBy?: readonly HeldBy[];
   constructor(
     readonly source: ErrorSource,
     readonly status: number,
@@ -32,6 +34,7 @@ export class ApiError extends Error {
     if (reason !== undefined) this.reason = reason;
     if (details.rule !== undefined) this.rule = details.rule;
     if (details.quota !== undefined) this.quota = details.quota;
+    if (details.heldBy !== undefined) this.heldBy = details.heldBy;
   }
 }
 
@@ -39,6 +42,13 @@ export class ApiError extends Error {
 export interface ApiErrorDetails {
   rule?: string;
   quota?: string;
+  heldBy?: HeldBy[];
+}
+
+/** One entry of a memory refusal's `heldBy`: a charged template and its cost. */
+export interface HeldBy {
+  template: string;
+  costMib: number;
 }
 
 export class TurnCancelledError extends Error {
@@ -65,6 +75,14 @@ export async function errorFromResponse(source: ErrorSource, res: Response): Pro
     if (typeof body.message === 'string') message = body.message;
     if (typeof body.rule === 'string') details.rule = body.rule;
     if (typeof body.quota === 'string') details.quota = body.quota;
+    if (Array.isArray(body.heldBy)) {
+      details.heldBy = body.heldBy.flatMap((h: unknown) => {
+        const x = h as Record<string, unknown> | null;
+        return x && typeof x.template === 'string' && typeof x.costMib === 'number'
+          ? [{ template: x.template, costMib: x.costMib }]
+          : [];
+      });
+    }
   } catch {
     /* non-JSON body (e.g. a proxy's HTML page): keep http_<status>. */
   }
@@ -152,6 +170,9 @@ export function classify(err: ApiError): UiAction {
   // Before the >= 500 branch: a 502 here is not "try again shortly" -- retrying never helps (#405).
   if (err.code === 'identity_provider_misconfigured')
     return { kind: 'operator-misconfigured', message: err.message };
+  // A 503 no retry clears: the deployment has no template host (#1142). Shown as sent, since it
+  // says who can fix it.
+  if (err.code === 'no_build_host') return { kind: 'show', message: err.message };
   if (err.source === 'harness' && err.status === 503 && err.retryAfterS !== undefined) {
     return { kind: 'retry-after', seconds: err.retryAfterS };
   }

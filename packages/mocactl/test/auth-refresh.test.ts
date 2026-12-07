@@ -40,6 +40,7 @@ function setup(
     });
   }
   const calls: string[] = [];
+  const sleeps: number[] = []; // each lock wait between tries
   let now = NOW;
   const deps: EnsureDeps = {
     paths,
@@ -53,10 +54,15 @@ function setup(
         }),
     },
     now: () => now,
-    sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 20))),
-    lockWaitMs: 500,
+    // A macrotask, not a resolved promise: a waiter spinning on microtasks would starve the lock's
+    // holder. No duration: the holder, not a clock, ends the wait.
+    sleep: (ms) => {
+      sleeps.push(ms);
+      return new Promise<void>((r) => setImmediate(r));
+    },
+    lockWaitMs: 3_600_000, // a live lock is waited on until its holder lets go
   };
-  return { paths, deps, calls, advance: (ms: number) => void (now += ms) };
+  return { paths, deps, calls, sleeps, advance: (ms: number) => void (now += ms) };
 }
 
 const next = (): ApiLogin => ({
@@ -157,12 +163,14 @@ describe('ensureAuth', () => {
 
   it('two concurrent ensureAuth calls refresh once, and both get the new token (Review Focus 5)', async () => {
     let n = 0;
-    const { deps } = setup({}, async () => {
+    let waiting = 0;
+    const { deps, sleeps } = setup({}, async () => {
       n++;
-      await new Promise((r) => setTimeout(r, 80)); // hold the lock while the other one waits
+      waiting = sleeps.length; // the other one is already waiting on our lock
       return next();
     });
     const [a, b] = await Promise.all([ensureAuth(deps), ensureAuth(deps)]);
+    expect(waiting).toBeGreaterThanOrEqual(1);
     expect(n).toBe(1);
     expect(a).toMatchObject({ kind: 'ok', auth: { apiToken: 'api-new' } });
     expect(b).toMatchObject({ kind: 'ok', auth: { apiToken: 'api-new' } });
@@ -170,12 +178,14 @@ describe('ensureAuth', () => {
 
   it('three concurrent forced refreshes (several in-flight 401s) spend the refresh token once', async () => {
     let n = 0;
-    const { deps } = setup({ expiresAt: S(NOW) + 600 }, async () => {
+    let waiting = 0;
+    const { deps, sleeps } = setup({ expiresAt: S(NOW) + 600 }, async () => {
       n++;
-      await new Promise((r) => setTimeout(r, 80));
+      waiting = sleeps.length; // both others are already waiting on our lock
       return next();
     });
     const rs = await Promise.all([1, 2, 3].map(() => ensureAuth(deps, { force: true })));
+    expect(waiting).toBeGreaterThanOrEqual(2);
     expect(n).toBe(1);
     for (const r of rs) expect(r).toMatchObject({ kind: 'ok', auth: { apiToken: 'api-new' } });
   });
@@ -191,6 +201,7 @@ describe('ensureAuth', () => {
 
   it('gives up waiting on a live lock as unreachable, without refreshing', async () => {
     const { deps, paths, calls } = setup();
+    deps.lockWaitMs = 0; // the wait it gives up on, spent at once
     writeFileSync(authLockPath(paths), String(process.pid)); // fresh mtime: a live peer
     expect(await ensureAuth(deps)).toMatchObject({ kind: 'unreachable' });
     expect(calls).toEqual([]);
@@ -221,6 +232,7 @@ describe('ensureAuth', () => {
 
   it('a stale break does not remove a lock replaced after the age check', async () => {
     const { deps, paths, calls } = setup();
+    deps.lockWaitMs = 0; // it then gives up on the peer's live lock at once
     const lock = authLockPath(paths);
     writeFileSync(lock, 'old');
     const old = (Date.now() - 60_000) / 1000;
@@ -237,7 +249,7 @@ describe('ensureAuth', () => {
 
   it('a refresh that never answers is unreachable within the timeout, cache untouched', async () => {
     const { deps, paths } = setup({}, () => new Promise(() => {}));
-    deps.refreshTimeoutMs = 50;
+    deps.refreshTimeoutMs = 0; // the timeout under test, already spent
     expect(await ensureAuth(deps)).toMatchObject({ kind: 'unreachable' });
     expect(loadAuth(paths, CP)).toMatchObject({ apiToken: 'api-old', refreshToken: 'mrt_old' });
     expect(existsSync(authLockPath(paths))).toBe(false);

@@ -214,6 +214,7 @@ describe('prompt builders: trailing-slash strip on workspaceRef', () => {
     const evil = `/w${'/'.repeat(100_000)}x`;
     const started = performance.now();
     const prompt = buildLeafPrompt(item, evil);
+    // timing: linear against quadratic cost, which only the clock can tell apart
     expect(performance.now() - started).toBeLessThan(1_000);
     expect(prompt).toContain(`${evil}/a.py`);
   });

@@ -1,10 +1,11 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { connect, type Socket } from 'node:net';
 import { once } from 'node:events';
 import { readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { readConfig } from '../src/config.js';
 import { startSupervisor, type Supervisor } from '../src/main.js';
+import { until } from './helpers/until.js';
 
 const sseWorker = fileURLToPath(new URL('./fixtures/sse-worker.mjs', import.meta.url));
 
@@ -13,9 +14,7 @@ function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 }
 
 async function waitReady(sup: Supervisor, n: number): Promise<void> {
-  await vi.waitFor(() => expect(sup.pool.views().filter((v) => v.healthy)).toHaveLength(n), {
-    timeout: 5000,
-  });
+  await until(() => expect(sup.pool.views().filter((v) => v.healthy)).toHaveLength(n));
 }
 
 /** Descriptor count for this process; Linux-only, so the leak test skips elsewhere. */
@@ -132,7 +131,7 @@ describe('socket hand-off, end to end', () => {
       );
       expect(text, `connection ${i}`).toContain('"pid"');
       socket.destroy();
-      await vi.waitFor(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0));
+      await until(() => expect(sup!.pool.views()[0]!.inFlight).toBe(0));
     }
   }, 30_000);
 
@@ -209,7 +208,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
     await once(socket, 'connect');
     socket.on('error', () => {});
     socket.write(`GET /ping HTTP/1.1\r\nHost: x\r\nX-Pad: ${'y'.repeat(20_000)}\r\n`);
-    await vi.waitFor(() => expect(sup!.pool.counters.headTruncations).toBe(1));
+    await until(() => expect(sup!.pool.counters.headTruncations).toBe(1));
     socket.destroy();
     // Still handed off, not dropped: the supervisor does not adjudicate HTTP.
     expect(sup.pool.counters.handoffFailures).toBe(0);
@@ -257,12 +256,14 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
     abandoned.write('GET /ping HTTP/1.1\r\nHost: x\r\nX-SH-Session-Id: sess-gone\r\n');
     // Let the partial head actually reach the supervisor before the reset, so this exercises the
     // real shape (a peer that abandons a head already in flight) rather than an empty connection.
+    // timing: nothing in the supervisor reports a byte of a head arriving, only a whole head
     await new Promise((r) => setTimeout(r, 50));
     abandoned.resetAndDestroy();
 
     // Slept rather than polled: the property is that NOTHING happens, and a `waitFor` on a
     // negative passes on its first tick whether or not the route callback has run yet. 250ms is
     // comfortably past the restart backoff (250ms) a dying worker would schedule.
+    // timing: a worker's death is a child exit, and nothing signals that one is not coming
     await new Promise((r) => setTimeout(r, 250));
     // THE pin: no worker died over an abandoned connection.
     expect(sup.pool.counters.restarts).toBe(0);
@@ -294,7 +295,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
     const chunks: Buffer[] = [];
     socket.on('data', (c: Buffer) => chunks.push(c));
     const bodies = async (n: number): Promise<Array<{ pid: number; sid: string | null }>> => {
-      await vi.waitFor(() =>
+      await until(() =>
         expect(
           Buffer.concat(chunks)
             .toString()
@@ -333,9 +334,10 @@ describe('admission control end to end (§3.5)', () => {
     // Occupy the single slot with a stream that is deliberately not finished.
     const held = connect(sup.port, '127.0.0.1');
     await once(held, 'connect');
-    held.write('GET /stream HTTP/1.1\r\nHost: x\r\n\r\n');
+    // /hold, not /stream: /stream ends after three chunks, freeing the slot under a slow run.
+    held.write('GET /hold HTTP/1.1\r\nHost: x\r\n\r\n');
     await once(held, 'data');
-    await vi.waitFor(() => expect(sup!.pool.views()[0]!.inFlight).toBeGreaterThan(0));
+    await until(() => expect(sup!.pool.views()[0]!.inFlight).toBeGreaterThan(0));
 
     const { socket, text } = await speak(sup.port, 'GET /ping HTTP/1.1\r\nHost: x\r\n\r\n');
     expect(text).toContain('429 Too Many Requests');

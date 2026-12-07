@@ -25,3 +25,8 @@ spec:
               valueFrom: { configMapKeyRef: { name: sbx-settings, key: SH_SANDBOX_TOKEN_ISSUER } }
             - name: SH_SANDBOX_MAX_INFLIGHT
               valueFrom: { configMapKeyRef: { name: sbx-settings, key: SH_SANDBOX_MAX_INFLIGHT } }
+            # Worker tokens (template auto-install design §8.1): setup.sh writes 1 or 0. Optional, so a
+            # settings map from before them still renders; absent reads as off.
+            - name: SH_WORKER_TOKENS
+              valueFrom:
+                { configMapKeyRef: { name: sbx-settings, key: SH_WORKER_TOKENS, optional: true } }

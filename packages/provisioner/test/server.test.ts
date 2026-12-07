@@ -7,6 +7,7 @@ import { startSeedServer, startServer, type ServerDeps } from '../src/server.js'
 import { KubeError, RestKube } from '../src/kube.js';
 import { BundleStore } from '../src/seed.js';
 import { FakeKube, workloadTemplate } from './fake-kube.js';
+import { until } from './helpers/until.js';
 
 // The internal API end to end over HTTP: both credentials, the owner from the forwarded token,
 // and the status codes the worker relies on.
@@ -301,7 +302,12 @@ describe('the bundle hand-off and the seed port (spec §5.2)', () => {
     const gen = randomUUID();
     expect((await putBundle(gen, BUNDLE, { type: 'application/json' })).status).toBe(415);
     expect((await putBundle(gen, Buffer.alloc(0))).status).toBe(400);
-    expect((await putBundle(gen, Buffer.alloc(deps.maxBundleBytes + 1))).status).toBe(413);
+    // Refused from its Content-Length before any of the body is read. Headers only: a body sent
+    // after them races the server closing the connection, and loses as a reset, not a status.
+    const oversized = rawHandOff(gen, apiToken('github:alice'), deps.maxBundleBytes + 1);
+    oversized.req.flushHeaders();
+    expect((await oversized.answer).status).toBe(413);
+    oversized.req.destroy();
     // Fill the budget (1 MiB in these deps) with other owners' bundles first.
     const half = 512 * 1024;
     deps.bundles.put('w-' + '0'.repeat(32), {
@@ -344,10 +350,6 @@ describe('the bundle hand-off and the seed port (spec §5.2)', () => {
     });
     answer.catch(() => {});
     return { req, answer };
-  };
-  const until = async (cond: () => boolean) => {
-    for (let i = 0; i < 200 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
-    expect(cond()).toBe(true);
   };
 
   it('reserves the seed budget from Content-Length before reading a body: concurrent hand-offs past it get 503 at once', async () => {
