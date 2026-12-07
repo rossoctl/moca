@@ -12,7 +12,17 @@ import {
   policyProblems,
   type Policy,
 } from '../src/template-policy.js';
-import { admin, alice, bob, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import {
+  BUILD_HOST,
+  admin,
+  alice,
+  bob,
+  codeOf,
+  ctx,
+  makeDeps,
+  NOW_MS,
+  type TestDeps,
+} from './helpers/deps.js';
 
 // Self-attestation: per-subject trust for gate records
 // (docs/specs/2026-11-08-subject-trust-gate-records-design.md).
@@ -69,7 +79,7 @@ async function setup(policy: Policy = DEFAULT_POLICY): Promise<TestDeps> {
     templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
     provenance,
     policy: new FilePolicyStore({ dir, provenance }),
-    config: { routeProfile: 'sandbox' },
+    config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
   });
   await d.policy!.set(policy, admin.sub);
   return d;
@@ -96,6 +106,9 @@ const rule = async (f: () => Promise<unknown>) => {
 };
 /** What a host's report does to the catalog on `built` (registration): status and build id. */
 async function register(d: TestDeps, id: string, h: string) {
+  // Registered by hand, with no host agent: from here on the deployment has none, so a sandbox on
+  // the build isn't gated by activation (the configured host only let the create in, #1142).
+  d.config.templateHosts = undefined;
   await d.templates!.update!(id, async (cur) => ({
     ...cur!,
     builds: cur!.builds.map((x, i) =>

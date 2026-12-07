@@ -20,6 +20,20 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.51.0
+
+A template create no host can build is refused, and a queued build says why it waits
+([#1142](https://github.com/rossoctl/moca/issues/1142)):
+
+- `POST /v1/templates` and `POST /v1/templates/{id}/builds` answer `503 no_build_host` on a
+  deployment with no template host (`SH_TEMPLATE_HOSTS`), right after the `templates_not_enabled`
+  gate. Before, the build was queued and stayed `queued` forever. Nothing is queued, recorded or
+  counted against a quota.
+- A `queued` build gains `waitingReason` when no host could claim it now: `no_fresh_host` (none has
+  reported within `HOST_STALE_S`, 360 s today), `disk_floor` (every fresh host is below its disk floor) or
+  `hosts_busy` (every fresh host is building as many builds as it may), and `no_build_host` for a
+  build queued before the hosts were removed. Absent, a host can claim it at its next poll.
+
 ## 1.50.0
 
 A trust removal never leaves a system-wide template self-attested

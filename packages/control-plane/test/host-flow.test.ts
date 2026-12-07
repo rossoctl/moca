@@ -18,7 +18,16 @@ import { ProvenanceStore, sha256Hex, verifyExport } from '../src/provenance.js';
 import { FileTemplateCatalog } from '../src/template-catalog.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY } from '../src/template-policy.js';
-import { alice, bob, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import {
+  BUILD_HOST,
+  alice,
+  bob,
+  codeOf,
+  ctx,
+  makeDeps,
+  NOW_MS,
+  type TestDeps,
+} from './helpers/deps.js';
 
 const EX = resolve(__dirname, '../../../deploy/sbx/template-onboarding/examples');
 const SPEC = JSON.parse(readFileSync(join(EX, 'django__django-11133.json'), 'utf8')) as Record<
@@ -43,7 +52,7 @@ async function setup(): Promise<TestDeps> {
     provenance,
     policy: new FilePolicyStore({ dir, provenance }),
     hosts: new HostRegistry(),
-    config: { routeProfile: 'sandbox' },
+    config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
   });
   // A memory allowance, so the create gate (memoryMib, §5.1) admits alice's create in the tests that
   // turn worker tokens (auto-install) on, where no memoryMib would read as 0.

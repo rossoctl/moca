@@ -87,6 +87,10 @@ stateDiagram-v2
   rejected --> retired: retire
 ```
 
+- **A queued build says why it waits** when no host could claim it now (`waitingReason`): no
+  build host has reported recently (`no_fresh_host`), every one is below its disk
+  floor (`disk_floor`), or every one is busy with other builds (`hosts_busy`). A deployment with
+  no build host at all refuses the create instead (`503 no_build_host`).
 - **A create the policy refuses leaves no build.** It is `422 policy_refused`, naming the rule.
 - **`built` is brief.** The contract lists it, but the current control plane takes the host's
   `built` report and runs the registration check in one catalog update, so a reader sees `probing`

@@ -69,6 +69,18 @@ const WAITING: Record<string, string> = {
   unavailable: 'unavailable: no host that holds it has a free slot',
   unknown: "unknown: the relay's presence cannot be read",
 };
+/** Why a queued build waits (#1142), for a person; an unknown reason is shown as sent. */
+const QUEUED_WHY: Record<string, string> = {
+  no_build_host:
+    'this deployment has no host that builds templates; ask your operator to add a template host',
+  no_fresh_host:
+    'no build host has reported recently; its host agent may not be installed or running (ask your operator)',
+  disk_floor:
+    'every build host is below its disk floor; it is claimed once one has room (ask your operator if this lasts)',
+  hosts_busy: 'every build host is busy with other builds; it is claimed when one finishes',
+};
+const queuedWhy = (r: string) => QUEUED_WHY[r] ?? sanitizeRemote(r);
+
 /** A wait for a queue slot (`429 buildsQueued`) when the answer names no Retry-After. */
 const QUEUE_SLOT_WAIT_MS = 30_000;
 
@@ -376,6 +388,12 @@ function readinessText(
   return `${sanitizeRemote(b.readiness)}${cap}${extra.length ? ` (${extra.join(', ')})` : ''}`;
 }
 
+/** A `why` line for a template whose onboarding is `queued`, from its newest build (#1142). */
+function queuedNewest(t: { onboarding?: string | null; builds: SbxBuild[] }): [string, string][] {
+  const b = t.onboarding === 'queued' ? t.builds.find((x) => x.status === 'queued') : undefined;
+  return b?.waitingReason ? [['why', queuedWhy(b.waitingReason)]] : [];
+}
+
 /** One build, for a person: its handle beside its build id while they differ. */
 function buildLine(b: SbxBuild): string {
   const id =
@@ -442,6 +460,8 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
       ...(t.readiness === 'unavailable' && t.readinessReason && SAY_WHY.has(t.readinessReason)
         ? [['why', UNAVAILABLE[t.readinessReason]] as [string, string]]
         : []),
+      // Not yet registered and its newest build queued (#1142): why no host has claimed it.
+      ...queuedNewest(t),
     ];
     const width = Math.max(...fields.map(([k]) => k.length));
     for (const [k, v] of fields) c.io.out(`${k.padEnd(width)}  ${v}\n`);
@@ -527,9 +547,11 @@ async function pollBuild(
     try {
       const b = await c.api.getTemplateBuild(id, build);
       if (until(b)) return b;
-      if (b.status !== said)
-        c.io.err(`${sanitizeRemote(id)} ${sanitizeRemote(build)}: ${sanitizeRemote(b.status)}`);
-      said = b.status;
+      // A queued build's reason (#1142) is said with its status, and again when it changes.
+      const why = b.status === 'queued' && b.waitingReason ? queuedWhy(b.waitingReason) : '';
+      const state = `${sanitizeRemote(b.status)}${why ? `: ${why}` : ''}`;
+      if (state !== said) c.io.err(`${sanitizeRemote(id)} ${sanitizeRemote(build)}: ${state}`);
+      said = state;
     } catch (err) {
       if (!transient(err)) throw err;
       c.io.err(`sbx: ${describeError(err)}; polling again`);

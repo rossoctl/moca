@@ -170,6 +170,9 @@ export function classify(err: ApiError): UiAction {
   // Before the >= 500 branch: a 502 here is not "try again shortly" -- retrying never helps (#405).
   if (err.code === 'identity_provider_misconfigured')
     return { kind: 'operator-misconfigured', message: err.message };
+  // A 503 no retry clears: the deployment has no template host (#1142). Shown as sent, since it
+  // says who can fix it.
+  if (err.code === 'no_build_host') return { kind: 'show', message: err.message };
   if (err.source === 'harness' && err.status === 503 && err.retryAfterS !== undefined) {
     return { kind: 'retry-after', seconds: err.retryAfterS };
   }

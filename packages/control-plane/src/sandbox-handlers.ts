@@ -49,7 +49,9 @@ import {
 } from './activation.js';
 import { activationLock } from './activation-lock.js';
 import {
+  buildWaitReason,
   busyWorkers,
+  type BuildWaitReason,
   freshHosts,
   heldFresh,
   HOST_STALE_S,
@@ -806,6 +808,8 @@ interface ReadinessFacts {
   nowS: number;
   /** The current policy's trusted gate records (self-attestation: attestation and visibility in effect). */
   trusted: ReadonlySet<string>;
+  /** Why a queued build waits, the same for every queued build (#1142, buildWaitReason). */
+  buildWait: BuildWaitReason | undefined;
 }
 
 /** The host views, or null on a deployment without host agents (no `heldBy` to report). */
@@ -844,6 +848,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     }
   }
   const queue = placement && attached ? startQueue(all, hosts, placement, attached, nowS) : null;
+  const buildWait = buildWaitReason(deps, all);
   if ((deps.config.routeProfile ?? 'harness') === 'harness' || !deps.sandboxes) {
     return {
       attached,
@@ -857,6 +862,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       shared,
       nowS,
       trusted,
+      buildWait,
     };
   }
   const inUse = new Map<string, number>();
@@ -879,6 +885,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     shared,
     nowS,
     trusted,
+    buildWait,
   };
 }
 
@@ -924,6 +931,9 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     // Why an `unavailable` build is: not placed, or placed with a worker its host can't start
     // (self-serve templates §4.3). Present only then.
     ...(readinessReason ? { readinessReason } : {}),
+    // Why a `queued` build is still queued (#1142): no host could claim it now. Present only on a
+    // queued build, and only when something blocks it; absent, it waits for a host's next poll.
+    ...(b.status === 'queued' && f.buildWait ? { waitingReason: f.buildWait } : {}),
     ...(line
       ? { queued: line.queued, queuePosition: line.position }
       : waiting
@@ -1304,6 +1314,15 @@ async function admitBuild(
   let stored = existing ? current : TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
   let gateOwner = judgedOwner(current);
   await gate(gateOwner, stored);
+  // No host could ever claim the build (#1142): refused here, after the create gate and before
+  // anything is checked, queued or counted, so the answer says who can fix it. The configured hosts
+  // decide (SH_TEMPLATE_HOSTS), not the reported ones: a host that hasn't reported yet, after a
+  // restart say, may still claim it, and its queued build says so (waitingReason).
+  if (!deps.config.templateHosts?.length)
+    throw new CpError(
+      'no_build_host',
+      'this deployment has no host that builds templates, so a new template could never be built; ask your operator to add a template host',
+    );
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a

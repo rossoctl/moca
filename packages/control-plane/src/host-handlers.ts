@@ -450,6 +450,37 @@ export function freshHosts(deps: CpDeps): [string, HostState][] {
 }
 
 /**
+ * Why a queued build waits (#1142), the same for every queued build, so one read answers all:
+ * - `no_build_host`: no template host is configured (SH_TEMPLATE_HOSTS), so nothing will ever claim
+ *   it; a create is refused then, so only a build queued before the hosts were removed reads this;
+ * - `no_fresh_host`: hosts are configured, but none has reported within HOST_STALE_S (its agent is
+ *   not installed, stopped, or the control plane has just started and none has polled yet);
+ * - `disk_floor`: every fresh host is below its disk floor, where its agent claims nothing;
+ * - `hosts_busy`: every fresh host above its floor has as many claimed builds in flight (`building`
+ *   or `probing`) as its build concurrency, so none asks for another until one ends.
+ * Undefined when some fresh host can claim it: it waits for that host's next poll, in claim order.
+ */
+export type BuildWaitReason = 'no_build_host' | 'no_fresh_host' | 'disk_floor' | 'hosts_busy';
+export function buildWaitReason(
+  deps: CpDeps,
+  docs: readonly TemplateDoc[],
+): BuildWaitReason | undefined {
+  if (!deps.config.templateHosts?.length) return 'no_build_host';
+  const fresh = freshHosts(deps);
+  if (fresh.length === 0) return 'no_fresh_host';
+  const room = fresh.filter(([, h]) => h.limits.diskFreeGb >= h.limits.diskFloorGb);
+  if (room.length === 0) return 'disk_floor';
+  const inFlight = new Map<string, number>();
+  for (const d of docs)
+    for (const b of d.builds)
+      if ((b.status === 'building' || b.status === 'probing') && b.claim)
+        inFlight.set(b.claim.host, (inFlight.get(b.claim.host) ?? 0) + 1);
+  return room.every(([id, h]) => (inFlight.get(id) ?? 0) >= h.limits.buildConcurrency)
+    ? 'hosts_busy'
+    : undefined;
+}
+
+/**
  * Whether a fresh host's last inventory (freshHosts) holds this snapshot, by its manifest hash:
  * the hosts placement reads, so a host gone silent past HOST_STALE_S does not count.
  */

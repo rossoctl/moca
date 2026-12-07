@@ -8,7 +8,17 @@ import { ProvenanceStore, recordDigest, sha256Hex } from '../src/provenance.js';
 import { FileTemplateCatalog } from '../src/template-catalog.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY, type Policy } from '../src/template-policy.js';
-import { admin, alice, bob, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import {
+  BUILD_HOST,
+  admin,
+  alice,
+  bob,
+  codeOf,
+  ctx,
+  makeDeps,
+  NOW_MS,
+  type TestDeps,
+} from './helpers/deps.js';
 
 // Template lifecycle spec §5.1-§5.2: tags, edits and owner transfer, on the repository's own worked
 // example (a SWE-bench spec with its image builder's gate record).
@@ -37,7 +47,7 @@ function stored(
     templates: new FileTemplateCatalog({ dir, declared, provenance }),
     provenance,
     policy: new FilePolicyStore({ dir, provenance }),
-    config: { routeProfile: 'sandbox' },
+    config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
   });
   void d.policy!.set(policy, admin.sub);
   return d;
@@ -90,9 +100,22 @@ const tagsOf = async (d: TestDeps) =>
     (await HANDLERS.listTemplateTags!(ctx({ principal: alice, params: { id: ID } }), d))
       .body as Body
   ).tags as { tag: string; buildId: string; assignedBy: string | null }[];
-const servedBuild = async (d: TestDeps, template: string) =>
-  ((await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template } }), d)).body as Body)
-    .buildId;
+/**
+ * The build a new sandbox on `template` gets. Builds here are registered by hand, with no host
+ * agent, so the sandbox is created as on a deployment without one: no configured host, no
+ * activation gate (the configured host only lets the creates in, #1142).
+ */
+const servedBuild = async (d: TestDeps, template: string) => {
+  const hosts = d.config.templateHosts;
+  d.config.templateHosts = undefined;
+  try {
+    return (
+      (await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template } }), d)).body as Body
+    ).buildId;
+  } finally {
+    d.config.templateHosts = hosts;
+  }
+};
 const chain = (d: TestDeps, id = ID) => d.provenance!.chain(`template/${id}`);
 
 describe('tags (§3.2, §5.1)', () => {
@@ -599,6 +622,7 @@ describe('owner transfer (§5.2)', () => {
       policy: new FilePolicyStore({ dir, provenance }),
       config: {
         routeProfile: 'sandbox',
+        templateHosts: BUILD_HOST,
         sandbox: {
           ...base.config.sandbox!,
           allowedSubjects: [alice.sub, 'oidc:erin@example.test'],
@@ -625,7 +649,7 @@ describe('owner transfer (§5.2)', () => {
       provenance,
       policy: new FilePolicyStore({ dir, provenance }),
       members,
-      config: { routeProfile: 'sandbox' },
+      config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
     });
     await d.policy!.set(policy, admin.sub);
     await registered(d);

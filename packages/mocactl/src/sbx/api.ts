@@ -188,6 +188,9 @@ interface SbxEgressSummary {
   sha256: string;
 }
 
+/** Why a queued build waits (openapi TemplateBuild.waitingReason, #1142). */
+export type SbxBuildWaitReason = 'no_build_host' | 'no_fresh_host' | 'disk_floor' | 'hosts_busy';
+
 /** One build of a template (openapi TemplateBuild, template lifecycle spec §3.2, §3.3). */
 export interface SbxBuild {
   buildId: string;
@@ -198,6 +201,11 @@ export interface SbxBuild {
   readiness: string | null;
   /** Present only with readiness `unavailable`: why it is not placed. */
   readinessReason?: SbxReadinessReason;
+  /**
+   * Only on a `queued` build that no host could claim now (#1142): no host configured, none fresh,
+   * every one below its disk floor, or every one busy. Absent from an older control plane.
+   */
+  waitingReason?: SbxBuildWaitReason;
   /** Only while `activating` on a host that reports its start limit (§6.5): waiting for a start slot. */
   queued?: boolean;
   /** With `queued`: its 1-based place in the host's start line. */

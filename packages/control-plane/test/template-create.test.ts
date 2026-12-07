@@ -16,7 +16,17 @@ import {
   registryOf,
   type Policy,
 } from '../src/template-policy.js';
-import { admin, alice, bob, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import {
+  BUILD_HOST,
+  admin,
+  alice,
+  bob,
+  codeOf,
+  ctx,
+  makeDeps,
+  NOW_MS,
+  type TestDeps,
+} from './helpers/deps.js';
 
 // The repository's own worked examples: the default sandbox image's spec, and a SWE-bench spec with
 // its image builder's gate record.
@@ -45,7 +55,7 @@ function stored(policy: Policy = benchmarkPolicy): TestDeps {
     templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
     provenance,
     policy: new FilePolicyStore({ dir, provenance }),
-    config: { routeProfile: 'sandbox' },
+    config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
   });
   void d.policy!.set(policy, admin.sub);
   return d;
@@ -860,7 +870,7 @@ describe('the create gate: templates_not_enabled (§5.1)', () => {
       templates: new FileTemplateCatalog({ dir, declared, provenance }),
       provenance,
       policy: new FilePolicyStore({ dir, provenance }),
-      config: { routeProfile: 'sandbox', workerTokens },
+      config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST, workerTokens },
     });
     const policy: Policy = {
       ...benchmarkPolicy,

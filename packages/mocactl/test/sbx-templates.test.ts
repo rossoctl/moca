@@ -1986,6 +1986,104 @@ describe('templates create, build, follow, cancel', () => {
   });
 });
 
+describe('a queued build says why it waits (#1142)', () => {
+  it('follow prints the reason with queued, and again when it changes', async () => {
+    const seq = [
+      {
+        status: 200,
+        body: handled({
+          buildId: HANDLE,
+          status: 'queued',
+          readiness: null,
+          waitingReason: 'no_fresh_host',
+        }),
+      },
+      {
+        status: 200,
+        body: handled({
+          buildId: HANDLE,
+          status: 'queued',
+          readiness: null,
+          waitingReason: 'no_fresh_host',
+        }),
+      },
+      {
+        status: 200,
+        body: handled({
+          buildId: HANDLE,
+          status: 'queued',
+          readiness: null,
+          waitingReason: 'hosts_busy',
+        }),
+      },
+      { status: 200, body: handled({ buildId: HANDLE, status: 'queued', readiness: null }) },
+      { status: 200, body: handled({ status: 'registered' }) },
+    ];
+    let i = 0;
+    const w = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({ builds: [handled({ buildId: HANDLE, status: 'queued' })] }),
+      }),
+      [`GET ${BUILD_PATH}`]: () => seq[Math.min(i++, seq.length - 1)]!,
+    });
+    expect(await w.run(['templates', 'follow', 'my-python'])).toBe(0);
+    const lines = w
+      .err()
+      .split('\n')
+      .filter((l) => l.startsWith(`my-python ${HANDLE}:`));
+    expect(lines).toEqual([
+      `my-python ${HANDLE}: queued: no build host has reported recently; its host agent may not be installed or running (ask your operator)`,
+      `my-python ${HANDLE}: queued: every build host is busy with other builds; it is claimed when one finishes`,
+      `my-python ${HANDLE}: queued`,
+    ]);
+  });
+
+  it("show gives the newest queued build's reason as a why line", async () => {
+    const w = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          onboarding: 'queued',
+          readiness: null,
+          builds: [
+            handled({
+              buildId: HANDLE,
+              status: 'queued',
+              readiness: null,
+              tags: [],
+              waitingReason: 'disk_floor',
+            }),
+          ],
+        }),
+      }),
+    });
+    expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(w.out()).toContain(
+      'status      queued\n' +
+        'why         every build host is below its disk floor; it is claimed once one has room (ask your operator if this lasts)\n',
+    );
+  });
+
+  it('names the operator on a create no host can build', async () => {
+    const f = files({ 'spec.json': SPEC });
+    const w = world({
+      'POST /v1/templates': () => ({
+        status: 503,
+        body: {
+          error: 'no_build_host',
+          message:
+            'this deployment has no host that builds templates, so a new template could never be built; ask your operator to add a template host',
+        },
+      }),
+    });
+    expect(await w.run(['templates', 'create', '--spec', f['spec.json']!])).toBe(1);
+    expect(w.err()).toContain('ask your operator to add a template host');
+    // A 503 that can't clear is not retried.
+    expect(w.cp.calls.filter((x) => x.method === 'POST').length).toBe(1);
+  });
+});
+
 describe('templates create --dry-run', () => {
   const pol = policyView().policy;
   const ok: { id: string; image: string; spec: Record<string, unknown> } = {

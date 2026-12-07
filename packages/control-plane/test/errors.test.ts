@@ -48,6 +48,7 @@ const EXPECTED: Record<CpErrorCode, number> = {
   build_in_use: 409,
   worker_tokens_off: 403,
   templates_not_enabled: 403,
+  no_build_host: 503,
   unknown_build: 404,
   quota_changed: 409,
   policy_changed: 409,

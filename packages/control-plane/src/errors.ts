@@ -44,6 +44,7 @@ export const CP_ERROR_CODES = [
   'build_in_use',
   'worker_tokens_off',
   'templates_not_enabled',
+  'no_build_host',
   'unknown_build',
   'quota_changed',
   'policy_changed',
@@ -256,6 +257,10 @@ const STATUS: Record<CpErrorCode, number> = {
   maintenance: 503,
   // 503 with a Retry-After: too many concurrent sandbox creations are in flight (#1094).
   server_busy: 503,
+  // 503: a template create on a deployment with no template host (SH_TEMPLATE_HOSTS empty): no
+  // host could ever claim the build, so it is refused rather than left queued forever (#1142).
+  // No Retry-After: nothing clears it but an operator adding a build host.
+  no_build_host: 503,
   redis_unavailable: 503,
   internal_error: 500,
 };
