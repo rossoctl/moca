@@ -114,6 +114,15 @@ describe("a queued build's waitingReason (#1142)", () => {
     expect(b.waitingReason).toBe('no_fresh_host');
   });
 
+  it('is no_build_host for a build queued before the template hosts were removed', async () => {
+    const d = await setup(['kvm-1']);
+    await create(d);
+    d.config.templateHosts = undefined;
+    const b = await firstBuild(d);
+    expect(b.status).toBe('queued');
+    expect(b.waitingReason).toBe('no_build_host');
+  });
+
   it('is absent once a host with a free build slot and disk reports', async () => {
     const d = await setup(['kvm-1']);
     await create(d);

@@ -2033,7 +2033,7 @@ describe('a queued build says why it waits (#1142)', () => {
       .split('\n')
       .filter((l) => l.startsWith(`my-python ${HANDLE}:`));
     expect(lines).toEqual([
-      `my-python ${HANDLE}: queued: no build host has reported in the last 6 minutes; its host agent may not be installed or running (ask your operator)`,
+      `my-python ${HANDLE}: queued: no build host has reported recently; its host agent may not be installed or running (ask your operator)`,
       `my-python ${HANDLE}: queued: every build host is busy with other builds; it is claimed when one finishes`,
       `my-python ${HANDLE}: queued`,
     ]);

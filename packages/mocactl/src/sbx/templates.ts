@@ -74,7 +74,7 @@ const QUEUED_WHY: Record<string, string> = {
   no_build_host:
     'this deployment has no host that builds templates; ask your operator to add a template host',
   no_fresh_host:
-    'no build host has reported in the last 6 minutes; its host agent may not be installed or running (ask your operator)',
+    'no build host has reported recently; its host agent may not be installed or running (ask your operator)',
   disk_floor:
     'every build host is below its disk floor; it is claimed once one has room (ask your operator if this lasts)',
   hosts_busy: 'every build host is busy with other builds; it is claimed when one finishes',

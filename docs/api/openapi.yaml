@@ -891,8 +891,9 @@ components:
           description: |
             1.51.0 (#1142), present only on a `queued` build, and only when no host could claim it
             now: `no_build_host`, no template host is configured (a build queued before the hosts
-            were removed; a create is refused then); `no_fresh_host`, none has reported within
-            6 minutes (its agent isn't installed or is stopped, or the control plane has just
+            were removed; a create is refused then); `no_fresh_host`, none has reported within the
+            host staleness bound (the control plane's HOST_STALE_S, 360 s today; its agent isn't
+            installed or is stopped, or the control plane has just
             started); `disk_floor`, every fresh host is below its disk floor; `hosts_busy`, every
             fresh host above its floor is building as many builds as its build concurrency. Absent,
             a host can claim it, and it waits for that host's next poll, oldest first
