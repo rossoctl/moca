@@ -365,9 +365,12 @@ check_settings() {
   fi
   # The host's own bounds on what the agent installs (the control plane places; the host decides what
   # it runs): the templates, egress, and the guest size.
-  local t
+  local t ids=()
   if [[ -n "${SBX_AGENT_INSTALL_ONLY+set}" && "$SBX_AGENT_INSTALL_ONLY" != '*' ]]; then
-    for t in ${SBX_AGENT_INSTALL_ONLY//,/ }; do
+    # Split by read, never by an unquoted expansion: a `*` among the ids would glob (the agent's cwd
+    # is / under systemd) into names that look like template ids.
+    read -r -a ids <<<"${SBX_AGENT_INSTALL_ONLY//,/ }"
+    for t in ${ids[@]+"${ids[@]}"}; do
       [[ "$t" =~ $TEMPLATE_ID_RE ]] || refuse "SBX_AGENT_INSTALL_ONLY: '$t' is not a template id (or '*' alone for any)"
     done
   fi
@@ -381,10 +384,11 @@ check_settings() {
 # agent_guard RECORD: why this host's bounds (SBX_AGENT_INSTALL_ONLY, SBX_AGENT_EGRESS,
 # SBX_AGENT_MAX_GUEST_MB) refuse an agent install of RECORD's worker; nothing when they allow it.
 agent_guard() {
-  local id egress guest t ok=0
+  local id egress guest t ok=0 ids=()
   id="$(jq -r '.id | strings' "$1" 2>/dev/null)" || id=''
   if [[ -n "${SBX_AGENT_INSTALL_ONLY+set}" && "$SBX_AGENT_INSTALL_ONLY" != '*' ]]; then
-    for t in ${SBX_AGENT_INSTALL_ONLY//,/ }; do [[ "$t" != "$id" ]] || ok=1; done
+    read -r -a ids <<<"${SBX_AGENT_INSTALL_ONLY//,/ }"
+    for t in ${ids[@]+"${ids[@]}"}; do [[ -z "$id" || "$t" != "$id" ]] || ok=1; done
     ((ok)) || { printf 'template %s is not in SBX_AGENT_INSTALL_ONLY on this host' "${id:-?}"; return 0; }
   fi
   egress="$(jq -r '.egress' "$1" 2>/dev/null)" || egress=''

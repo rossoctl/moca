@@ -1883,6 +1883,17 @@ for bad in "SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY=Bad_Id" "SBX_AGENT_INSTAL
   [[ "$rc" == 2 ]] || fail "accepted $bad (rc $rc)"
   [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing $bad"
 done
+# A `*` among ids is refused, whatever the cwd holds (it must not glob into names like template ids).
+mkdir -p "$TMP/globdir/etc" "$TMP/globdir/srv"
+for v in 'tpl-a *' '* tpl-a' 'tpl-a, *'; do
+  rc=0; (cd "$TMP/globdir" && env SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY="$v" bash "$A" --wanted-only) >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted SBX_AGENT_INSTALL_ONLY='$v' in a directory with entries (rc $rc)"
+  grep -q "SBX_AGENT_INSTALL_ONLY: '\*' is not a template id" "$TMP/out" || fail "the '$v' refusal does not name '*': $(tail -1 "$TMP/out")"
+done
+# `*` alone: any.
+ai_setup false
+SBX_AGENT_INSTALL_ONLY='*' SBX_AGENT_EGRESS=0 ai || fail "the SBX_AGENT_INSTALL_ONLY='*' run failed"
+[[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress" ]] || fail "SBX_AGENT_INSTALL_ONLY='*' did not install tpl-a"
 # Unset: any template, as before.
 ai_setup false
 (unset SBX_AGENT_INSTALL_ONLY; rm -f "$TMP/state/token-requests" "$TMP/state/worker-reports"; : >"$TMP/state/worker-reports"
