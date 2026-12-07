@@ -13,7 +13,7 @@ import {
   TurnRegistry,
   watchKey,
 } from '../src/turn-registry.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 const URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 // timing: renewMs drives the registry's real renewal interval, and the follower's XREAD block

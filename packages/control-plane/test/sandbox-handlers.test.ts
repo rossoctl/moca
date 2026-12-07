@@ -11,6 +11,7 @@ import { isLive } from '../src/sandbox-store.js';
 import { publicKeyFromBase64 } from '../src/token.js';
 import { verifySandboxToken, verifySetModeToken } from '../src/sandbox-token.js';
 import { admin, alice, bob, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import { until } from '@moca/test-utils';
 
 const NOW = Math.floor(NOW_MS / 1000);
 const DAY_MS = 86_400_000;
@@ -1485,7 +1486,7 @@ describe('POST /v1/sandboxes Idempotency-Key (#1094)', () => {
       };
       const key = { principal: alice, idempotencyKey: 'queued', body: { template: 'default' } };
       const first = HANDLERS.createSandbox!(ctx(key), d);
-      while (calls < 1) await new Promise((r) => setImmediate(r));
+      await until(() => calls >= 1);
       // Three minutes in 20 s beats, each with the store's clock moved on with it.
       for (let i = 0; i < 9; i++) {
         clockMs += 20_000;
@@ -1577,7 +1578,7 @@ describe('bounded in-flight sandbox creation (#1094)', () => {
     const p1 = create(base, alice, { template: 'default' });
     const p2 = create(base, bob, { template: 'default' });
     // Wait until both have reached store.create, so they hold both in-flight slots.
-    while (calls < 2) await new Promise((r) => setImmediate(r));
+    await until(() => calls >= 2);
 
     const rejected = await create(base, alice, { template: 'default' }).catch((e: unknown) => e);
     expect(rejected).toMatchObject({ code: 'server_busy', retryAfterS: 1 });
@@ -1626,7 +1627,7 @@ describe('bounded in-flight sandbox creation (#1094)', () => {
       return origCreate(...args);
     };
     const first = create(d);
-    while (calls < 1) await new Promise((r) => setImmediate(r));
+    await until(() => calls >= 1);
     await d.policy!.update((cur) => ({ ...cur, maintenance: true }), admin.sub);
     expect(await create(d, bob).catch((e: unknown) => e)).toMatchObject({ code: 'maintenance' });
     release();

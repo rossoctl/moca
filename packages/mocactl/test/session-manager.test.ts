@@ -683,6 +683,8 @@ describe('detachable turns', () => {
     expect(harness.cancels).toEqual([
       { sessionId: 's1', turnId: 't1', token: expect.any(String), signal: expect.any(AbortSignal) },
     ]);
+    // The re-attach is waiting once its `wait` has handed out `release`; the cancel can land first.
+    await until(() => release !== undefined);
     release();
     await session.idle();
     expect(ends()).toEqual([{ kind: 'turn-end', outcome: 'cancelled' }]);

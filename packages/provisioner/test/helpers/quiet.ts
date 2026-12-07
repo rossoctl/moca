@@ -1,4 +1,4 @@
-import { nextTurn } from './until.js';
+import { nextTurn } from '@moca/test-utils';
 
 /**
  * Resolves once `activity` (a count of the fakes' calls) has not moved for three event-loop turns.

@@ -27,8 +27,8 @@ describe('leaseTimings', () => {
   it('reads valid overrides', () => {
     const t = leaseTimings({
       KAGENTI_SANDBOX_CAP: '4',
-      KAGENTI_SANDBOX_LEASE_TTL_MS: '90000',
-      KAGENTI_SANDBOX_HEARTBEAT_MS: '10000',
+      KAGENTI_SANDBOX_LEASE_TTL_MS: '90000', // timing: parsed, never waited on
+      KAGENTI_SANDBOX_HEARTBEAT_MS: '10000', // timing: parsed, never waited on
     });
     expect(t).toEqual({ cap: 4, ttlMs: 90000, heartbeatMs: 10000 });
   });
@@ -55,6 +55,7 @@ describe('leaseTimings', () => {
 
   it('clamps the heartbeat so a short TTL cannot expire before its first renewal', () => {
     // The reported case: TTL alone lowered, heartbeat left at its 20s default.
+    // timing: parsed, never waited on
     expect(leaseTimings({ KAGENTI_SANDBOX_LEASE_TTL_MS: '15000' }).heartbeatMs).toBe(5000);
   });
 
@@ -78,6 +79,7 @@ describe('leaseTimings', () => {
   it('accepts the floor itself, so the boundary is inclusive', () => {
     // 1000 is a real (if impractical) value, not a rejected one -- the floor is `>= min`, and getting
     // this edge wrong would silently widen the fallback to a range operators might actually set.
+    // timing: parsed, never waited on
     const t = leaseTimings({ KAGENTI_SANDBOX_LEASE_TTL_MS: '1000' });
     expect(t.ttlMs).toBe(1000);
     expect(t.heartbeatMs).toBe(333);
@@ -85,6 +87,7 @@ describe('leaseTimings', () => {
 
   it('leaves a heartbeat already inside ttl/3 alone', () => {
     expect(
+      // timing: parsed, never waited on
       leaseTimings({ KAGENTI_SANDBOX_LEASE_TTL_MS: '90000', KAGENTI_SANDBOX_HEARTBEAT_MS: '5000' })
         .heartbeatMs,
     ).toBe(5000);

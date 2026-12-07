@@ -6,7 +6,7 @@ import { GRANT_TYP } from '../src/grant.js';
 import { makeSigner, publicKeyFromBase64 } from '../src/token.js';
 import { TestUserProvider } from '../src/identity.js';
 import { makeDeps, seedCredential, type TestDeps } from './helpers/deps.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 let server: ReturnType<typeof startControlPlane>;
 let base: string;

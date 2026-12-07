@@ -79,11 +79,6 @@ func (h *countingHooks) peak() int {
 	return h.maxSeen
 }
 
-// beforeTimeout is testwait.BeforeTimeout.
-func beforeTimeout(t *testing.T) <-chan struct{} {
-	return testwait.BeforeTimeout(t)
-}
-
 func (h *countingHooks) FillStandbys(context.Context, string, int) error { return nil }
 func (h *countingHooks) DestroyAllStandbys(context.Context) (int, error) { return 0, nil }
 
@@ -102,7 +97,7 @@ func (v *countingVM) Run(context.Context, vmpool.Command, vmpool.Sink) (vmpool.R
 // per-restore latency reciprocal rather than a supply ceiling.
 func TestModeReplenishOverlapsRestoresAtTheRequestedConcurrency(t *testing.T) {
 	const iterations, concurrency = 12, 4
-	h := &countingHooks{want: concurrency, gate: make(chan struct{}), giveUp: beforeTimeout(t)}
+	h := &countingHooks{want: concurrency, gate: make(chan struct{}), giveUp: testwait.BeforeTimeout(t)}
 
 	var res runResult
 	samples, err := runReplenishMode(h, "run-a", iterations, 0, concurrency, &res)

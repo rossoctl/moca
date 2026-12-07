@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // A background child keeps an empty workspace, end to end with the real /proc scan
@@ -49,7 +50,7 @@ func TestSweepKeepsAnEmptyWorkspaceWithABackgroundChild(t *testing.T) {
 		defer unix.Close(pidfd)
 	}
 	_ = child.Signal(syscall.SIGKILL)
-	stop := giveUp(t)
+	stop := testwait.BeforeTimeout(t)
 	reclaimed := func(got []wexec.Reclaimed) bool {
 		return len(got) == 1 && got[0] == (wexec.Reclaimed{Key: "bg", Empty: true})
 	}

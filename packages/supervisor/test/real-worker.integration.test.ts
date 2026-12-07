@@ -17,7 +17,7 @@ import {
 import { resultKey } from '@moca/harness/leaf-result-store';
 import { readConfig } from '../src/config.js';
 import { startSupervisor, DEFAULT_WORKER_ENTRY, type Supervisor } from '../src/main.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 /**
  * The only test that forks the REAL worker at `DEFAULT_WORKER_ENTRY`. Every other integration

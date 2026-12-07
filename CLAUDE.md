@@ -79,6 +79,36 @@ pre-commit install
 - Redis required for session-backend and `@moca/server` workload tests
 - Live smoke tests gated by env vars (M3_LIVE_SMOKE, etc.)
 
+### Tests and time
+
+Tests wait on events, not the clock: a clock-bound test passes on a laptop and fails on a loaded
+CI runner.
+
+- **Block on the event that ends the wait**: a promise the fake resolves, a socket's `close`, a
+  channel the fake closes. No sleep, `vi.waitFor`, `expect.poll`, `Eventually` or hand-rolled
+  poll. Where nothing announces the change, use the shared waits: `until`/`nextTurn` from
+  `@moca/test-utils` (mocactl keeps its own, per ADR-0036) or Go's `internal/testwait`. `until`
+  needs real `setImmediate`: fake only what the code uses (`vi.useFakeTimers({ toFake: [...] })`).
+- **A hang is the failure.** No timer beside the wait: vitest's `testTimeout` and go test's
+  `-timeout` end a hung test.
+- **Assert outcomes, not durations.** To show a call does not wait for X, hold X until it returns.
+- **Choose a timer's value by what the test needs it to do:**
+  - _Never fire_ (it is not under test): an hour, and under 24 days, since Node fires a delay
+    above `2 ** 31 - 1` ms at once.
+  - _Have fired by the first check_ (its expiry is under test): 0 or a deadline already past, not
+    a short delay, which can still be pending when checked.
+  - _Fire at a chosen moment or more than once_ (a backoff, heartbeat or interval): fake or inject
+    it and advance it from the test, with vitest's fake timers or a seam such as sandbox-relay's
+    `RelayTimers` or `cmd/sbx`'s `now` and `sleep`; in Go, inject the clock or tick channel.
+- **Mutation-check each fix**: put the bug back and see the test fail.
+
+The `check-test-timing` hook (pre-commit and CI; not the `*_kvm_test.go` gates) flags a duration
+where it is written: timer calls, timeout/wait/deadline settings, timer-named options (`renewMs`,
+`minIdleMs`) and numeric `_MS` env values. It does not see a duration passed through a variable,
+so a passing hook is not proof. Elapsed time in a log and timeouts in a matcher's
+expected value are fine. A line that needs real time carries `// timing: <reason>`.
+`--self-check` tests the checker.
+
 ## Context Budget
 
 Redirect long command output to files — never pollute conversation context:

@@ -176,7 +176,7 @@ export function runConformance(
     it('rejects with timeout:<n> when the command exceeds the timeout', async () => {
       vi.useFakeTimers();
       const { transport } = make({ hang: true });
-      const p = transport.exec('sleep 999', { timeout: 2 });
+      const p = transport.exec('sleep 999', { timeout: 2 }); // timing: fake timers, advanced past it below
       const assertion = expect(p).rejects.toThrow('timeout:2');
       await vi.advanceTimersByTimeAsync(2000);
       await assertion;

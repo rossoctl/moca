@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // Lease end events, status, acknowledgement, downgrade and restart (Task 5).
@@ -132,48 +134,6 @@ func pinnedCount(p *pool, key string) int {
 		return rp.pinned
 	}
 	return 0
-}
-
-// parkedIn counts the goroutines parked in a select or channel send whose innermost frame
-// is fn (`(*pool).execLease`). Unlike pinnedCount, which counts an Exec from routeExec on,
-// one counted here is already queued on the channels it waits for, so it gets the gate
-// before any waiter that queues after it.
-func parkedIn(fn string) int {
-	return countGoroutines(func(header, frames string) bool {
-		top, _, _ := strings.Cut(frames, "\n")
-		return (strings.Contains(header, "[select") || strings.Contains(header, "[chan send")) &&
-			strings.Contains(top, "."+fn+"(")
-	})
-}
-
-// waitingIn counts the goroutines blocked in a sync.WaitGroup.Wait that fn called.
-func waitingIn(fn string) int {
-	return countGoroutines(func(header, frames string) bool {
-		return strings.Contains(header, "[sync.WaitGroup.Wait") && strings.Contains(frames, "."+fn+"(")
-	})
-}
-
-// blockedIn counts the goroutines blocked, on anything, with fn on their stack.
-func blockedIn(fn string) int {
-	return countGoroutines(func(header, frames string) bool {
-		return !strings.Contains(header, "[running") && !strings.Contains(header, "[runnable") &&
-			strings.Contains(frames, "."+fn+"(")
-	})
-}
-
-// countGoroutines counts the goroutines whose stack header and frames match.
-func countGoroutines(match func(header, frames string) bool) int {
-	buf := make([]byte, 1<<20)
-	for n := runtime.Stack(buf, true); n == len(buf); n = runtime.Stack(buf, true) {
-		buf = make([]byte, 2*len(buf))
-	}
-	count := 0
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		if header, frames, _ := strings.Cut(g, "\n"); match(header, frames) {
-			count++
-		}
-	}
-	return count
 }
 
 func secretLeaseExec() Exec { return leaseExec(secretCommand, 1) }
@@ -437,7 +397,7 @@ func TestDowngradeToPerExecWaitsForTheInFlightExec(t *testing.T) {
 	<-entered
 
 	setc := make(chan error, 1)
-	parked := parkedIn("(*pool).waitLeaseGate")
+	parked := testwait.ParkedIn("(*pool).waitLeaseGate")
 	go func() { setc <- setModeErr(p, "k", ModePerExec, 2) }()
 	waitParked(t, "(*pool).waitLeaseGate", parked+1, setc, errc) // SetMode must be waiting for the Exec
 	select {

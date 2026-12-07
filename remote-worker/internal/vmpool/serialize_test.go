@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // gateWaiter is the function an Exec parks in while it waits on its run's execGate: the
@@ -57,7 +59,7 @@ func TestExecSerializesRunsPerKeyWhenLauncherRequiresIt(t *testing.T) {
 		t.Fatalf("first entrant saw inFlight=%d, want 1", n)
 	}
 
-	parked := parkedIn(gateWaiter)
+	parked := testwait.ParkedIn(gateWaiter)
 	go func() {
 		_, _ = p.Exec(context.Background(), "run-a", Exec{ReqID: 2, Command: "two", TimeoutS: 5}, discardingSink{})
 		done <- struct{}{}
@@ -124,7 +126,7 @@ func TestAnExecWaitingOnTheRunGateCanStillBeCancelled(t *testing.T) {
 	// are as waitGoroutines takes them.
 	waitingOnTheGate := func(t *testing.T, start func(), past ...any) {
 		t.Helper()
-		parked := parkedIn(gateWaiter)
+		parked := testwait.ParkedIn(gateWaiter)
 		start()
 		waitParked(t, gateWaiter, parked+1, past...)
 	}

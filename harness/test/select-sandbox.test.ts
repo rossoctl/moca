@@ -119,7 +119,7 @@ const fakeExecClient: ExecClientLike = {
 };
 
 describe('selectPoolSandbox', () => {
-  const opts = { cap: 2, ttlMs: 60000, remoteSandbox: true };
+  const opts = { cap: 2, ttlMs: 3_600_000, remoteSandbox: true };
   const env = (extra: Record<string, string> = {}) =>
     ({ KAGENTI_SANDBOX_POOL_SELECTOR: 'app=sandbox', ...extra }) as NodeJS.ProcessEnv;
 
@@ -195,7 +195,7 @@ describe('selectPoolSandbox', () => {
         env(),
         '/head',
         'run-1',
-        { cap: 4, ttlMs: 60000 /* remoteSandbox omitted ⇒ false */ },
+        { cap: 4, ttlMs: 3_600_000 /* remoteSandbox omitted ⇒ false */ },
         { lease: fakeLease({}, 4), records },
       ),
     ).rejects.toThrow(/SH_REMOTE_SANDBOX/);
@@ -206,7 +206,7 @@ describe('selectPoolSandbox', () => {
 describe('selectPoolSandbox remote dispatch', () => {
   const env = (extra: Record<string, string> = {}) =>
     ({ KAGENTI_SANDBOX_POOL_SELECTOR: 'app=sbx', ...extra }) as NodeJS.ProcessEnv;
-  const opts = { cap: 4, ttlMs: 60000, remoteSandbox: true };
+  const opts = { cap: 4, ttlMs: 3_600_000, remoteSandbox: true };
 
   it('flag ON: a leased grpc record yields a GrpcRelayTransport', async () => {
     const lease = fakeLease({ 'sbx-remote-1': 0 }, opts.cap);
@@ -379,7 +379,7 @@ describe('selectPoolSandbox: the real defaultExecClient (MI1 R5)', () => {
   // test in this file bypasses via `makeExecClient: () => fakeExecClient`.
   const env = (extra: Record<string, string> = {}) =>
     ({ KAGENTI_SANDBOX_POOL_SELECTOR: 'app=sbx', ...extra }) as NodeJS.ProcessEnv;
-  const opts = { cap: 4, ttlMs: 60000, remoteSandbox: true };
+  const opts = { cap: 4, ttlMs: 3_600_000, remoteSandbox: true };
 
   it('throws naming MOCA_RELAY_EXEC_TOKEN when the token is unset, before a transport is built', async () => {
     const lease = fakeLease({ 'sbx-remote-1': 0 }, opts.cap);
@@ -530,7 +530,7 @@ describe('selectPoolSandbox: the real defaultExecClient (MI1 R5)', () => {
 describe('selectPoolSandbox remote dispatch: ad-hoc RedisRecordStore lifecycle', () => {
   const env = (extra: Record<string, string> = {}) =>
     ({ KAGENTI_SANDBOX_POOL_SELECTOR: 'app=sbx', ...extra }) as NodeJS.ProcessEnv;
-  const opts = { cap: 4, ttlMs: 60000, remoteSandbox: true };
+  const opts = { cap: 4, ttlMs: 3_600_000, remoteSandbox: true };
 
   it('REUSES one RedisRecordStore across selections instead of one per call', async () => {
     // This replaces an assertion that the store was constructed and closed per call. That was
@@ -680,7 +680,7 @@ describe('resolveDiscoverySource', () => {
 describe('selectPoolSandbox discovery source', () => {
   const env = (extra: Record<string, string> = {}) =>
     ({ KAGENTI_SANDBOX_POOL_SELECTOR: 'app=sbx', ...extra }) as NodeJS.ProcessEnv;
-  const opts = { cap: 4, ttlMs: 60000, remoteSandbox: true };
+  const opts = { cap: 4, ttlMs: 3_600_000, remoteSandbox: true };
 
   it('serves from mirrored records with no kubectl anywhere on the path', async () => {
     const lease = fakeLease({ 'sbx-remote-1': 0 }, 4);

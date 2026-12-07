@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { createClient, type RedisClientType } from 'redis';
+import { until } from '@moca/test-utils';
 import { RedisWorkQueue } from '../src/queue.js';
 
 const url = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
@@ -14,6 +15,9 @@ const put = (turnId: string) => client.xAdd(stream, '*', { turnId });
  * Ages a pending entry by `ms` on Redis's own idle clock, as that much time passing would: an
  * XCLAIM to its current owner with IDLE set to its idle time plus `ms`, JUSTID so its delivery count
  * stays as it was. What reads idle time (XAUTOCLAIM, XPENDING) then sees it `ms` older.
+ *
+ * Idle thresholds here are an hour or more, and only an age() crosses one: real time passing
+ * between commands never does.
  */
 async function age(entryId: string, ms: number): Promise<void> {
   const [e] = await client.xPendingRange(stream, 'leaf-workers', entryId, entryId, 1);
@@ -52,13 +56,31 @@ describe('RedisWorkQueue', () => {
 
   it('claims a fresh entry with the turn id, deliveryCount 1, reclaimed false', async () => {
     await put('t-abc');
-    const claimed = await queue.claim('c1', { minIdleMs: 50, blockMs: 50 });
+    const claimed = await queue.claim('c1', { minIdleMs: 3_600_000 });
     expect(claimed).toMatchObject({ turnId: 't-abc', deliveryCount: 1, reclaimed: false });
     expect(await queue.pending()).toBe(1);
   });
 
-  it('returns null when there is nothing to claim', async () => {
-    expect(await queue.claim('c1', { minIdleMs: 50, blockMs: 50 })).toBeNull();
+  // BLOCK waits for the next entry: a claim blocked on an empty queue returns the one written while
+  // it waits. The write comes once Redis reports the claim's connection blocked.
+  it('a blocking claim on an empty queue returns the entry written while it waits', async () => {
+    const writer = client.duplicate();
+    writer.on('error', () => {});
+    await writer.connect();
+    onTestFinished(async () => {
+      await writer.close();
+    });
+    const id = String(await client.sendCommand(['CLIENT', 'ID']));
+    const blocked = async () =>
+      /\bflags=\w*b/.test(String(await writer.sendCommand(['CLIENT', 'LIST', 'ID', id])));
+    let settled = false;
+    const claimed = queue
+      .claim('c1', { minIdleMs: 3_600_000, blockMs: 3_600_000 })
+      .finally(() => (settled = true));
+    await until(async () => settled || (await blocked()));
+    expect(settled, 'the claim returned before an entry was written').toBe(false);
+    await writer.xAdd(stream, '*', { turnId: 't-late' });
+    expect(await claimed).toMatchObject({ turnId: 't-late', deliveryCount: 1, reclaimed: false });
   });
 
   // An omitted blockMs must OMIT the option, not send `BLOCK 0` -- which to Redis means block
@@ -66,17 +88,12 @@ describe('RedisWorkQueue', () => {
   // pin that slot for the life of the process. A `BLOCK 0` regression hangs this claim, and the test
   // fails at its timeout.
   it('returns null promptly on an empty queue when blockMs is omitted', async () => {
-    expect(await queue.claim('c1', { minIdleMs: 50 })).toBeNull();
-  });
-
-  it('still claims a waiting entry when blockMs is omitted', async () => {
-    await put('t-abc');
-    expect(await queue.claim('c1', { minIdleMs: 50 })).toMatchObject({ turnId: 't-abc' });
+    expect(await queue.claim('c1', { minIdleMs: 3_600_000 })).toBeNull();
   });
 
   it('ack removes the entry from the PEL', async () => {
     await put('t-abc');
-    const claimed = await queue.claim('c1', { minIdleMs: 50, blockMs: 50 });
+    const claimed = await queue.claim('c1', { minIdleMs: 3_600_000 });
     await queue.ack(claimed!.entryId);
     expect(await queue.pending()).toBe(0);
   });
@@ -87,15 +104,15 @@ describe('RedisWorkQueue', () => {
   // turn for being busy.
   it('defer leaves the entry pending with its attempt budget unspent', async () => {
     await put('t-abc');
-    const claimed = await queue.claim('c1', { minIdleMs: 10_000 });
+    const claimed = await queue.claim('c1', { minIdleMs: 3_600_000 });
     expect(claimed!.deliveryCount).toBe(1);
 
     await queue.defer(claimed!.entryId, 'c1', claimed!.deliveryCount - 1);
     expect(await queue.pending()).toBe(1);
 
     // Redelivered later, still on its FIRST attempt as far as maxAttempts is concerned.
-    await age(claimed!.entryId, 60);
-    const again = await queue.claim('c2', { minIdleMs: 50 });
+    await age(claimed!.entryId, 7_200_000);
+    const again = await queue.claim('c2', { minIdleMs: 3_600_000 });
     expect(again).toMatchObject({ turnId: 't-abc', deliveryCount: 1, reclaimed: true });
   });
 
@@ -104,17 +121,17 @@ describe('RedisWorkQueue', () => {
   it('defer leaves the entry un-reclaimable for minIdleMs, so the queue moves past it', async () => {
     await put('t-busy');
     await put('t-other');
-    const first = await queue.claim('c1', { minIdleMs: 50 });
+    const first = await queue.claim('c1', { minIdleMs: 3_600_000 });
     await queue.defer(first!.entryId, 'c1', 0);
 
-    expect(await queue.claim('c1', { minIdleMs: 50 })).toMatchObject({ turnId: 't-other' });
+    expect(await queue.claim('c1', { minIdleMs: 3_600_000 })).toMatchObject({ turnId: 't-other' });
   });
 
   it('XAUTOCLAIM reclaims an abandoned entry for another consumer, flagged and counted', async () => {
     await put('t-abc');
-    const dead = await queue.claim('dead', { minIdleMs: 50, blockMs: 50 });
-    await age(dead!.entryId, 60);
-    const again = await queue.claim('live', { minIdleMs: 50, blockMs: 50 });
+    const dead = await queue.claim('dead', { minIdleMs: 3_600_000 });
+    await age(dead!.entryId, 7_200_000);
+    const again = await queue.claim('live', { minIdleMs: 3_600_000 });
     expect(again).toMatchObject({ turnId: 't-abc', reclaimed: true });
     expect(again!.deliveryCount).toBe(2);
   });
@@ -127,15 +144,15 @@ describe('RedisWorkQueue', () => {
     const ids: string[] = [];
     for (let i = 0; i < 11; i += 1) await put(`t-${i}`);
     for (let i = 0; i < 11; i += 1) {
-      const c = await queue.claim('holder', { minIdleMs: 10_000 });
+      const c = await queue.claim('holder', { minIdleMs: 3_600_000 });
       ids.push(c!.entryId);
     }
-    for (const id of ids) await age(id, 600);
+    for (const id of ids) await age(id, 7_200_000);
     // The ten oldest are alive; only the eleventh is past minIdleMs.
     for (const id of ids.slice(0, 10)) await queue.touch(id, 'holder');
 
-    expect(await queue.claim('live', { minIdleMs: 500 })).toBeNull(); // scan 1: the ten live ones
-    expect(await queue.claim('live', { minIdleMs: 500 })).toMatchObject({
+    expect(await queue.claim('live', { minIdleMs: 3_600_000 })).toBeNull(); // scan 1: the ten live ones
+    expect(await queue.claim('live', { minIdleMs: 3_600_000 })).toMatchObject({
       turnId: 't-10',
       reclaimed: true,
     });
@@ -143,12 +160,12 @@ describe('RedisWorkQueue', () => {
 
   it('touch resets idle time so a live holder is not reclaimed', async () => {
     await put('t-abc');
-    const claimed = await queue.claim('live', { minIdleMs: 80, blockMs: 50 });
-    await age(claimed!.entryId, 60);
+    const claimed = await queue.claim('live', { minIdleMs: 5_400_000 });
+    await age(claimed!.entryId, 3_600_000);
     expect(await queue.touch(claimed!.entryId, 'live')).toBe(true);
-    // 60 more: past minIdleMs only if the touch did not reset the idle time.
-    await age(claimed!.entryId, 60);
-    expect(await queue.claim('other', { minIdleMs: 80, blockMs: 50 })).toBeNull();
+    // An hour more: past minIdleMs only if the touch did not reset the idle time.
+    await age(claimed!.entryId, 3_600_000);
+    expect(await queue.claim('other', { minIdleMs: 5_400_000 })).toBeNull();
   });
 
   // A bare XCLAIM with min-idle 0 matches any entry, so a stalled worker's next beat would take the
@@ -156,9 +173,9 @@ describe('RedisWorkQueue', () => {
   // results, and the loser's ack retiring the winner's entry.
   it('touch does not steal the entry back once another consumer has reclaimed it', async () => {
     await put('t-abc');
-    const first = await queue.claim('stalled', { minIdleMs: 10_000 });
-    await age(first!.entryId, 60);
-    const second = await queue.claim('reclaimer', { minIdleMs: 50 });
+    const first = await queue.claim('stalled', { minIdleMs: 3_600_000 });
+    await age(first!.entryId, 7_200_000);
+    const second = await queue.claim('reclaimer', { minIdleMs: 3_600_000 });
     expect(second).toMatchObject({ reclaimed: true });
 
     expect(await queue.touch(first!.entryId, 'stalled')).toBe(false);
@@ -172,9 +189,11 @@ describe('RedisWorkQueue', () => {
   // new owner AND reset the delivery counter of a turn that worker is running.
   it('defer does not steal the entry back once another consumer has reclaimed it', async () => {
     await put('t-abc');
-    const first = await queue.claim('stalled', { minIdleMs: 10_000 });
-    await age(first!.entryId, 60);
-    expect(await queue.claim('reclaimer', { minIdleMs: 50 })).toMatchObject({ reclaimed: true });
+    const first = await queue.claim('stalled', { minIdleMs: 3_600_000 });
+    await age(first!.entryId, 7_200_000);
+    expect(await queue.claim('reclaimer', { minIdleMs: 3_600_000 })).toMatchObject({
+      reclaimed: true,
+    });
 
     await queue.defer(first!.entryId, 'stalled', 0);
     const pel = await client.xPendingRange(stream, 'leaf-workers', '-', '+', 10);
@@ -185,7 +204,7 @@ describe('RedisWorkQueue', () => {
 
   it('touch reports false for an entry that is no longer pending at all', async () => {
     await put('t-abc');
-    const claimed = await queue.claim('live', { minIdleMs: 50 });
+    const claimed = await queue.claim('live', { minIdleMs: 3_600_000 });
     await queue.ack(claimed!.entryId);
     expect(await queue.touch(claimed!.entryId, 'live')).toBe(false);
   });
@@ -193,10 +212,10 @@ describe('RedisWorkQueue', () => {
   it('reapDeadLetters returns only entries past maxAttempts and idle past minIdleMs', async () => {
     await put('t-dead');
     for (let i = 0; i < 4; i += 1) {
-      const c = await queue.claim(`c${i}`, { minIdleMs: 10, blockMs: 20 });
-      await age(c!.entryId, 15);
+      const c = await queue.claim(`c${i}`, { minIdleMs: 3_600_000 });
+      await age(c!.entryId, 7_200_000);
     }
-    const reaped = await queue.reapDeadLetters('reaper', { minIdleMs: 10, maxAttempts: 3 });
+    const reaped = await queue.reapDeadLetters('reaper', { minIdleMs: 3_600_000, maxAttempts: 3 });
     expect(reaped).toEqual([expect.objectContaining({ turnId: 't-dead' })]);
     // Still pending: the reap does NOT ack. The caller acks after the dead-letter write lands, so
     // an entry whose write fails is re-reaped instead of vanishing from the PEL.
@@ -208,22 +227,22 @@ describe('RedisWorkQueue', () => {
   it('reapDeadLetters leaves a reaped entry claimable again when the caller never acks', async () => {
     await put('t-dead');
     for (let i = 0; i < 4; i += 1) {
-      const c = await queue.claim(`c${i}`, { minIdleMs: 10, blockMs: 20 });
-      await age(c!.entryId, 15);
+      const c = await queue.claim(`c${i}`, { minIdleMs: 3_600_000 });
+      await age(c!.entryId, 7_200_000);
     }
-    expect(await queue.reapDeadLetters('reaper', { minIdleMs: 10, maxAttempts: 3 })).toHaveLength(
-      1,
-    );
-    await age((await client.xPendingRange(stream, 'leaf-workers', '-', '+', 1))[0]!.id, 15);
+    expect(
+      await queue.reapDeadLetters('reaper', { minIdleMs: 3_600_000, maxAttempts: 3 }),
+    ).toHaveLength(1);
+    await age((await client.xPendingRange(stream, 'leaf-workers', '-', '+', 1))[0]!.id, 7_200_000);
     // The second sweep sees it again: this is what makes a failed dead-letter write recoverable.
-    const again = await queue.reapDeadLetters('reaper', { minIdleMs: 10, maxAttempts: 3 });
+    const again = await queue.reapDeadLetters('reaper', { minIdleMs: 3_600_000, maxAttempts: 3 });
     expect(again).toEqual([expect.objectContaining({ turnId: 't-dead' })]);
   });
 
   it('gcIdleConsumers removes only consumers with no pending entries', async () => {
     await put('t-held');
-    await queue.claim('holder', { minIdleMs: 50, blockMs: 50 });
-    await queue.claim('empty', { minIdleMs: 50, blockMs: 20 }); // creates the consumer, claims nothing
+    await queue.claim('holder', { minIdleMs: 3_600_000 });
+    await queue.claim('empty', { minIdleMs: 3_600_000 }); // creates the consumer, claims nothing
     // Any idle time passes a 0 threshold: what decides here is the pending entry alone.
     expect(await queue.gcIdleConsumers(0)).toBe(1);
     // The holder kept its name AND its entry: DELCONSUMER would have discarded the entry with it.
@@ -235,19 +254,19 @@ describe('RedisWorkQueue', () => {
 
   it('gcIdleConsumers leaves a consumer whose pending entry is young but whose name is idle', async () => {
     await put('t-held');
-    await queue.claim('holder', { minIdleMs: 50, blockMs: 50 });
+    await queue.claim('holder', { minIdleMs: 3_600_000 });
     expect(await queue.gcIdleConsumers(0)).toBe(0); // idle enough, but it holds an entry
     expect(await queue.pending()).toBe(1);
   });
 
   it('gcIdleConsumers removes several idle consumers in one call', async () => {
-    for (const name of ['a', 'b', 'c']) await queue.claim(name, { minIdleMs: 50, blockMs: 20 });
+    for (const name of ['a', 'b', 'c']) await queue.claim(name, { minIdleMs: 3_600_000 });
     expect(await queue.gcIdleConsumers(0)).toBe(3);
   });
 
   it('gcIdleConsumers keeps a freshly active consumer', async () => {
-    await queue.claim('fresh', { minIdleMs: 50, blockMs: 20 });
-    expect(await queue.gcIdleConsumers(60_000)).toBe(0);
+    await queue.claim('fresh', { minIdleMs: 3_600_000 });
+    expect(await queue.gcIdleConsumers(3_600_000)).toBe(0);
   });
 
   it('depth reports undelivered entries and the age of the oldest', async () => {
@@ -256,7 +275,7 @@ describe('RedisWorkQueue', () => {
     const [sec, micros] = (await client.sendCommand(['TIME'])) as [string, string];
     const minuteAgo = Number(sec) * 1000 + Math.floor(Number(micros) / 1000) - 60_000;
     await client.xAdd(stream, `${minuteAgo - 1}-0`, { turnId: 't-1' });
-    await queue.claim('c1', { minIdleMs: 50, blockMs: 50 });
+    await queue.claim('c1', { minIdleMs: 3_600_000 });
     await client.xAdd(stream, `${minuteAgo}-0`, { turnId: 't-2' });
     const { depth, oldestAgeMs } = await queue.depth();
     expect(depth).toBe(1); // t-2 only: t-1 has been delivered
@@ -269,7 +288,7 @@ describe('RedisWorkQueue', () => {
 
   it('claim reports an empty turnId for a malformed entry rather than throwing', async () => {
     await client.xAdd(stream, '*', { note: 'not a turn' });
-    const claimed = await queue.claim('c1', { minIdleMs: 50, blockMs: 50 });
+    const claimed = await queue.claim('c1', { minIdleMs: 3_600_000 });
     expect(claimed!.turnId).toBe('');
   });
 });

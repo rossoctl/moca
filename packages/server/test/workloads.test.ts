@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { keyIdFor, makeSigner, publicKeyToBase64 } from '@moca/control-plane';
 import { startServer } from '../src/server.js';
 import { seedBytesNeeded } from '../src/workloads.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 // The workload lifecycle against a real Redis (its Lua compare-and-set is the point) and a fake
 // Context Service that implements the trusted API's observable rules.
@@ -727,7 +727,7 @@ describe('quota', () => {
   // The retry inside rollbackCreate absorbs the blip and lets the record reach `deleted`.
   it('absorbs a transient Context Service blip during rollback and frees the quota', async () => {
     vi.stubEnv('MOCA_CONTEXT_ROLLBACK_RETRY_ATTEMPTS', '3');
-    vi.stubEnv('MOCA_CONTEXT_ROLLBACK_RETRY_BACKOFF_MS', '10');
+    vi.stubEnv('MOCA_CONTEXT_ROLLBACK_RETRY_BACKOFF_MS', '10'); // timing: a real backoff nothing races; the failure counts decide the outcome
     cs.failures.set('grant', 500); // force the create to fail → rollback runs
     cs.unreachable.set('delete', 2); // first two rollback-delete attempts are unreachable
     expect(await create(alice, 'blip')).toEqual({
@@ -747,7 +747,7 @@ describe('quota', () => {
   // `deleting` so the owner-driven DELETE still finishes the cleanup once Context Service is back.
   it('leaves the record deleting when the Context Service stays unreachable past the retry budget', async () => {
     vi.stubEnv('MOCA_CONTEXT_ROLLBACK_RETRY_ATTEMPTS', '3');
-    vi.stubEnv('MOCA_CONTEXT_ROLLBACK_RETRY_BACKOFF_MS', '10');
+    vi.stubEnv('MOCA_CONTEXT_ROLLBACK_RETRY_BACKOFF_MS', '10'); // timing: a real backoff nothing races; the failure counts decide the outcome
     cs.failures.set('grant', 500);
     cs.unreachable.set('delete', 10); // more unreachables than retries: outage outlasts the budget
     expect(await create(alice, 'stuck')).toEqual({
@@ -959,7 +959,7 @@ describe('a workload with sandboxes of its own (phase 2)', () => {
       `http://127.0.0.1:${(prov.server.address() as { port: number }).port}`,
     );
     vi.stubEnv('MOCA_PROVISIONER_TOKEN', 'prov-service-token'); // notsecret
-    vi.stubEnv('MOCA_PROVISIONER_DELETE_WAIT_MS', '1');
+    vi.stubEnv('MOCA_PROVISIONER_DELETE_WAIT_MS', '1'); // timing: the smallest budget the knob takes; podsLeft changes only between calls, so a later give-up answers the same
   });
   afterEach(() => new Promise<void>((resolve) => prov.server.close(() => resolve())));
 

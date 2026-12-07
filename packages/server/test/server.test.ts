@@ -41,7 +41,7 @@ vi.mock('@moca/harness/run-leaf', () => ({
 
 import { startServer } from '../src/server.js';
 import { runTurn, executeTurn } from '@moca/harness/run-turn';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 const mockedRunTurn = vi.mocked(runTurn);
 const mockedExecuteTurn = vi.mocked(executeTurn);

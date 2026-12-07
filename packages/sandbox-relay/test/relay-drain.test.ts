@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { createRelay, type DetachMarks, type RelayTimers } from '../src/relay.js';
 import type { RecordStore, SandboxRecord } from '@moca/harness';
+import { nextTurn } from '@moca/test-utils';
 
 // #453: a graceful relay stop must run every parked session's teardown -- remove its presence
 // record and write its detach mark, both awaited -- so turns in the restart gap see an absent affine
@@ -73,8 +74,6 @@ function fakeTimers() {
   return { timers, pending };
 }
 
-const tick = () => new Promise((r) => setImmediate(r));
-
 describe('relay drain (#453)', () => {
   it('removes every record and writes every mark BEFORE it resolves, then ends the streams', async () => {
     const { calls, records, detach, held } = harness(true);
@@ -92,7 +91,7 @@ describe('relay drain (#453)', () => {
     // Every remove and mark is issued at once; the drain waits for them all to land.
     expect(held).toHaveLength(4);
     for (const land of held) {
-      await new Promise((r) => setImmediate(r));
+      await nextTurn();
       expect(drained).toBe(false);
       land();
     }
@@ -173,7 +172,7 @@ describe('relay drain (#453)', () => {
 
     let drained = false;
     const drain = relay.drain().then(() => void (drained = true));
-    await tick();
+    await nextTurn();
     expect(drained).toBe(false);
     expect(pending).toHaveLength(1); // the grace timer, still unfired
 
@@ -201,7 +200,7 @@ describe('relay drain (#453)', () => {
 
     let drained = false;
     const drain = relay.drain().then(() => void (drained = true));
-    await tick();
+    await nextTurn();
     expect(drained).toBe(false);
     pending[0]!.fn(); // the grace elapses with the worker still silent
     await drain;
@@ -220,7 +219,7 @@ describe('relay drain (#453)', () => {
     a.emitData(hello('sbx-n'));
     // Held removes, so the drain is still in progress when the exec arrives.
     const drain = relay.drain(0);
-    await tick();
+    await nextTurn();
 
     const it = relay.routeExec('sbx-n', { reqId: 4 } as never)[Symbol.asyncIterator]();
     await expect(it.next()).rejects.toMatchObject({ code: status.UNAVAILABLE });

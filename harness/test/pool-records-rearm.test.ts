@@ -1,7 +1,7 @@
 import net from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RedisRecordStore, recordsKey, type SandboxRecord } from '../src/pool-records.js';
-import { until } from './helpers/until.js';
+import { nextTurn, until } from '@moca/test-utils';
 
 /**
  * An ESTABLISHED store must survive Redis going away for longer than the reconnect bound (#423).
@@ -216,7 +216,7 @@ describe('RedisRecordStore re-arm clears only its own memo (#428)', () => {
     const second = store.put(rec);
     expect(client.connect).toHaveBeenCalledTimes(2);
     await expect(first).rejects.toThrow('redis unreachable');
-    await new Promise((r) => setImmediate(r)); // every microtask of the first attempt has run
+    await nextTurn(); // every microtask of the first attempt has run
 
     // A third caller must share the second attempt, not start a connect on its open socket.
     const third = store.put(rec);

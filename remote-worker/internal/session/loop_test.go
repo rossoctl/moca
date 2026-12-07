@@ -3,7 +3,6 @@ package session_test
 import (
 	"context"
 	"errors"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -211,18 +210,7 @@ func (sv *serveResult) wait(t *testing.T, why string) error {
 // watched state or a fake's (session.Changed). cond must only read.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	giveUp := testwait.BeforeTimeout(t)
-	for {
-		changed := session.NextChange()
-		if cond() {
-			return
-		}
-		select {
-		case <-changed:
-		case <-giveUp:
-			t.Fatalf("timed out waiting for %s", what)
-		}
-	}
+	session.WaitFor(t, what, cond)
 }
 
 // settle waits for s to free every exec slot, after a terminal frame has been observed on
@@ -331,20 +319,7 @@ func (r *scriptedRunner) runsFinished() int {
 // ready to hold.
 func waitParked(t *testing.T, what string, ready func() bool) {
 	t.Helper()
-	giveUp := testwait.BeforeTimeout(t)
-	buf := make([]byte, 1<<20)
-	for {
-		var parked int
-		if parked, buf = parkedInChunk(buf); parked > 0 && ready() {
-			return
-		}
-		select {
-		case <-giveUp:
-			t.Fatalf("%s did not happen", what)
-		default:
-		}
-		runtime.Gosched() // timing: parking has no event to wait on; yields, with no duration
-	}
+	testwait.PollUntil(t, what, func() bool { return parkedInChunk() > 0 && ready() })
 }
 
 // waitSaturated waits for outbound to be full of chunks behind the parked sender: r's
@@ -356,26 +331,13 @@ func waitSaturated(t *testing.T, r *scriptedRunner, what string) {
 	waitParked(t, what, func() bool { return r.chunksDelivered() >= session.QueueCap+1 })
 }
 
-// parkedInChunk counts goroutines blocked in a select or a channel send inside
-// frameSink.Chunk, reading the stacks into buf (grown if needed, and returned).
-func parkedInChunk(buf []byte) (int, []byte) {
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			buf = buf[:n]
-			break
-		}
-		buf = make([]byte, 2*len(buf))
-	}
-	parked := 0
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		header, _, _ := strings.Cut(g, "\n")
-		if (strings.Contains(header, "[select") || strings.Contains(header, "[chan send")) &&
-			strings.Contains(g, "session.(*frameSink).Chunk(") {
-			parked++
-		}
-	}
-	return parked, buf[:cap(buf)]
+// parkedInChunk counts goroutines blocked in a select or a channel send with frameSink.Chunk
+// anywhere on their stack (it parks in what Chunk calls, not in Chunk itself).
+func parkedInChunk() int {
+	return testwait.Goroutines(func(header, frames string) bool {
+		return (strings.Contains(header, "[select") || strings.Contains(header, "[chan send")) &&
+			strings.Contains(frames, "session.(*frameSink).Chunk(")
+	})
 }
 
 func testConfig() session.Config {

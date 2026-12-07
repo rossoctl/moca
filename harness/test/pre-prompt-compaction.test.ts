@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { compactIfOverflowing, promptWouldOverflow } from '../src/pre-prompt-compaction';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 // estimateTokens is chars/4: 16 000 characters is about 4 000 tokens.
 const big = [{ role: 'user', content: 'x'.repeat(16_000), timestamp: 0 }] as never[];

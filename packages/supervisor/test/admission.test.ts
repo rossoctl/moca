@@ -97,7 +97,7 @@ describe('refuse', () => {
 
     // Captured before close() can fire it.
     const listenerClosed = once(listener, 'close');
-    refuse(server, { lingerMs: 50 });
+    refuse(server, { lingerMs: 0 }); // the linger is what this test exercises: it expires at once
     // The client deliberately never reads and never closes: the misbehaving peer.
     listener.close();
     await listenerClosed;
@@ -126,10 +126,10 @@ describe('refuse', () => {
     // and REJECTS the promise, so the RST below would surface as a failure rather than being the
     // ordinary peer departure it is.
     const serverClosed = new Promise<void>((resolve) => server.once('close', () => resolve()));
-    refuse(server, { lingerMs: 60_000 });
+    refuse(server, { lingerMs: 3_600_000 });
     // A hard destroy: the 429 is still unread, so the peer's stack answers with RST.
     client.destroy();
-    // Destroyed by the peer's departure, long before a 60s linger could have done it.
+    // Destroyed by the peer's departure, long before an hour's linger could have done it.
     await serverClosed;
     expect(server.destroyed).toBe(true);
   }, 5000);

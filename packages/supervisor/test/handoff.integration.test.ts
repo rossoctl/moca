@@ -5,7 +5,7 @@ import { readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { readConfig } from '../src/config.js';
 import { startSupervisor, type Supervisor } from '../src/main.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 const sseWorker = fileURLToPath(new URL('./fixtures/sse-worker.mjs', import.meta.url));
 
@@ -64,8 +64,8 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      // Teardown does not wait for a turn left open: its drain gives up at once.
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
 
@@ -121,8 +121,7 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
     for (let i = 1; i <= 20; i += 1) {
@@ -140,8 +139,7 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '2' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
     const pids = new Set<number>();
@@ -162,8 +160,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
     const pidFor = async (sid: string): Promise<number> => {
@@ -195,7 +192,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '1', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
     expect(sup.pool.counters.headTruncations).toBe(0);
@@ -229,7 +226,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
 
@@ -285,8 +282,7 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
 
@@ -326,8 +322,7 @@ describe('admission control end to end (§3.5)', () => {
       config: readConfig(env({ SH_WORKERS: '1', SH_TURNS_PER_WORKER: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Tests must not wait out a real drain deadline in teardown.
-      shutdownGraceMs: 500,
+      shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
 

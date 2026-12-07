@@ -70,7 +70,8 @@ All PRs must pass:
 - **Typecheck**: `tsc --noEmit` across harness, k8s-sandbox, server
 - **Tests**: `pnpm -r test` (requires Redis for session-backend and `@moca/server`)
 - **Lint**: `make lint` -- every pre-commit hook over all files (Prettier, shellcheck,
-  hadolint, gitleaks, YAML and whitespace checks)
+  hadolint, gitleaks, YAML and whitespace checks, and the test timing check described in
+  `CLAUDE.md`, "Tests and time")
 - **DCO**: All commits must be signed off
 
 ## Commit Messages

@@ -20,7 +20,7 @@ import {
   SEED_WORKSPACE_DIR,
   SEED_WORKSPACE_SCRIPT,
 } from '../src/seed.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 // The two init containers' scripts, run for real in bash against a directory standing in for the
 // claim (spec §5.3). Each script sees only its own mounts, rewritten to paths under the claim; the

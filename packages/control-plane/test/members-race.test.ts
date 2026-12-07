@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { MembersStore } from '../src/members.js';
 import { ProvenanceStore } from '../src/provenance.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 // A reader of members.json outside the store's serial lock (every request's membershipNow) that
 // finishes late must not hand a stale doc to the next change() (enrollment and roles spec §8). The

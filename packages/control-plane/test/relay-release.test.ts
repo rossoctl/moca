@@ -455,7 +455,7 @@ describe("the janitor's sweep releases expired sandboxes (#338)", () => {
   it('answers the janitor within the bound when the relay never answers', async () => {
     quiet();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const d = sbxDeps({ releaseBoundMs: 100 });
+    const d = sbxDeps({ releaseBoundMs: 100 }); // timing: fake timers
     const aged = await create(d, NOW_MS - 7 * DAY_MS);
     const { releaser, calls } = fakeReleaser(() => 'hang');
     d.relayRelease = releaser;

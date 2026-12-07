@@ -57,6 +57,19 @@ repos:
       - id: hadolint-docker
         entry: ghcr.io/hadolint/hadolint:v2.12.0 hadolint
 
+  # Sleeps, polls and real-time bounds in tests (see CLAUDE.md, Tests and time).
+  - repo: local
+    hooks:
+      - id: check-test-timing
+        name: Check tests for sleeps, polls and real-time bounds
+        entry: python3 scripts/check-test-timing.py
+        language: system
+        # The tests, and the shared waits they are built on.
+        files: ((_test\.go|\.test\.tsx?|/test/.+\.tsx?)|^packages/test-utils/src/.+\.ts|^remote-worker/internal/testwait/.+\.go)$
+        # The KVM gate tests run only on the rig (SH_KVM=1); they are converted when they can be
+        # verified there, so until then the hook skips them rather than accept their timing.
+        exclude: (/gen/|_kvm_test\.go$)
+
   # Rewrite AI co-author trailers to Assisted-By (see CLAUDE.md, Commit Attribution).
   - repo: local
     hooks:

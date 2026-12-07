@@ -17,6 +17,7 @@
     "@grpc/grpc-js": "^1.14.7"
   },
   "devDependencies": {
+    "@moca/test-utils": "workspace:*",
     "@types/node": "^22.20.7",
     "redis": "^6.4.0",
     "tsx": "^4.23.15",

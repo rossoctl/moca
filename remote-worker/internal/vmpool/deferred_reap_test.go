@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // reapingLauncher is fakeLauncher with VMs that split their teardown the way
@@ -146,7 +148,7 @@ func TestDeferredReapOpensTheGateAtTheBarrierNotAfterTheReap(t *testing.T) {
 	// The first VM's reap is parked in Reap() right now. If the gate were still held for it,
 	// this Exec would block until the deferred close above -- i.e. forever within this test.
 	done := make(chan error, 1)
-	parked := parkedIn(gateWaiter)
+	parked := testwait.ParkedIn(gateWaiter)
 	go func() {
 		_, err := p.Exec(context.Background(), "run-a", Exec{ReqID: 2, Command: "two", TimeoutS: 5}, discardingSink{})
 		done <- err
@@ -172,7 +174,7 @@ func TestDeferredReapOpensTheGateAtTheBarrierNotAfterTheReap(t *testing.T) {
 				t.Fatalf("second Exec returned without entering Run: %v", err)
 			}
 		default:
-			if parkedIn(gateWaiter) > parked {
+			if testwait.ParkedIn(gateWaiter) > parked {
 				barriers, reaps, _ := lc.counts()
 				t.Fatalf("second Exec is waiting on the gate while a reap is outstanding: the gate is "+
 					"still held across the reap (barriers=%d reaps=%d)", barriers, reaps)

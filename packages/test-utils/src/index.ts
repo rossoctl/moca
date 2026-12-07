@@ -1,15 +1,10 @@
 import { onTestFailed, onTestFinished } from 'vitest';
 
 /**
- * Resolves once `check` holds: it returns anything but `false` without throwing, so it takes a
- * boolean condition or an assertion (`() => expect(x).toBe(1)`, which returns its Assertion) alike,
- * sync or async. So a check must return a boolean or assert: a stray value, such as
- * `arr.find(...)` or a block body with no `return`, holds at once. (mocactl's `until` takes
- * booleans only.) It rechecks after each event-loop turn, or once an async check settles, for its
- * first checks, then paces them, so a long wait does not take the CPU from the tests running beside
- * it. A wait that never holds fails at the test's timeout, which then prints where it was and the
- * last failure. Not for use while `setImmediate` or `setTimeout` is faked (a bare `vi.useFakeTimers()`
- * fakes both); faking only `setInterval` is fine.
+ * Resolves once `check`, a condition or an assertion, sync or async, returns anything but `false`
+ * without throwing: a stray value (`arr.find(...)`, a body with no `return`) holds at once. Rechecks
+ * each event-loop turn, then paced. At the test's timeout it prints where it waited and the last
+ * failure. Not while `setImmediate` or `setTimeout` is faked, as a bare `vi.useFakeTimers()` does.
  */
 export async function until(check: () => unknown): Promise<void> {
   let last: unknown;
@@ -25,8 +20,8 @@ export async function until(check: () => unknown): Promise<void> {
   let waiting = true;
   const at = new Error(`until: still waiting on ${String(check)}`);
   onTestFailed(() => {
-    if (waiting)
-      console.error(at.stack, last === undefined ? '' : `\nlast failure: ${String(last)}`);
+    if (!waiting) return;
+    console.error(at.stack + (last === undefined ? '' : `\nlast failure: ${String(last)}`));
   });
   // A test that timed out ends the wait by throwing, so neither this loop nor the rest of the
   // abandoned test runs on into the tests after it.

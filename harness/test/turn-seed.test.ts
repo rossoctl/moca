@@ -17,7 +17,7 @@ import {
   seedWorkspace,
 } from '../src/run-turn.js';
 import { buildLeafBindScript, configCacheDir } from '../src/config-overlay.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 /**
  * The template seed (session-templates spec ยง5), run through a fake transport that executes the
@@ -286,7 +286,7 @@ describe('acquireTurnSandbox seeds a templated session (session-templates spec ย
         SH_SANDBOX_DISCOVERY: 'records',
         SH_REMOTE_SANDBOX: '1',
         // The floor is 1 s, so a 3 s TTL renews every 1 s; the heartbeat knob caps it lower.
-        KAGENTI_SANDBOX_LEASE_TTL_MS: '3000',
+        KAGENTI_SANDBOX_LEASE_TTL_MS: '3000', // timing: the TTL whose renewal interval is under test
         KAGENTI_SANDBOX_HEARTBEAT_MS: '20', // timing: the renewal interval under test
       } as NodeJS.ProcessEnv,
       '/h',

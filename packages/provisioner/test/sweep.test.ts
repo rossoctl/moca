@@ -15,7 +15,7 @@ import {
 } from '../src/provisioner.js';
 import { BundleStore } from '../src/seed.js';
 import { FakeKube, workloadTemplate } from './fake-kube.js';
-import { until } from './helpers/until.js';
+import { nextTurn, until } from '@moca/test-utils';
 import { quiet } from './helpers/quiet.js';
 
 // The orphan sweep (spec §6.2): a workload's objects go once its Redis record is missing, deleted,
@@ -50,7 +50,7 @@ class Records implements RecordStore {
   reads: string[] = [];
   async get(key: string) {
     this.reads.push(key);
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     return this.map.get(key) ?? null;
   }
   put(r: WorkloadRef, status: string, generation = r.generation) {

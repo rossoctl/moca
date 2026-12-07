@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // Level 2's root tests: tracked processes (process_start, list, logs, stop, stop_all).
@@ -92,7 +94,7 @@ func procByID(ps []TrackedProcess, id string) (TrackedProcess, bool) {
 func waitProcExit(t *testing.T, a *Agent, id string) TrackedProcess {
 	t.Helper()
 	var p TrackedProcess
-	pollUntil(t, "process "+id+" to stop running", func() bool {
+	testwait.PollUntil(t, "process "+id+" to stop running", func() bool {
 		var ok bool
 		if p, ok = procByID(listProcs(t, a), id); !ok {
 			t.Fatalf("process %s is not in process_list", id)
@@ -114,7 +116,7 @@ func procLogs(t *testing.T, a *Agent, args ProcessArgs) (string, string) {
 func waitLog(t *testing.T, a *Agent, id, want string) string {
 	t.Helper()
 	var out string
-	pollUntil(t, fmt.Sprintf("process %s's log to show %q", id, want), func() bool {
+	testwait.PollUntil(t, fmt.Sprintf("process %s's log to show %q", id, want), func() bool {
 		var errMsg string
 		if out, errMsg = procLogs(t, a, ProcessArgs{ID: id, Tail: 10000}); errMsg != "" {
 			t.Fatalf("process_logs %s: %s", id, errMsg)
@@ -163,7 +165,7 @@ func pidsOf(t *testing.T, re *regexp.Regexp, uid int) []int {
 func waitPidOf(t *testing.T, re *regexp.Regexp, uid int) int {
 	t.Helper()
 	var ps []int
-	pollUntil(t, fmt.Sprintf("exactly one process matching %s as uid %d", re, uid), func() bool {
+	testwait.PollUntil(t, fmt.Sprintf("exactly one process matching %s as uid %d", re, uid), func() bool {
 		ps = pidsOf(t, re, uid)
 		return len(ps) == 1
 	}, func() string { return fmt.Sprintf("%v", ps) })
@@ -379,7 +381,7 @@ func TestExecCannotTouchTrackedProcess(t *testing.T) {
 	// Still printing, and only what it printed before: three more lines at least.
 	before, _ := procLogs(t, a, ProcessArgs{ID: p.ID, Tail: 100000})
 	var after string
-	pollUntil(t, "the tracked process to print three more lines", func() bool {
+	testwait.PollUntil(t, "the tracked process to print three more lines", func() bool {
 		after, _ = procLogs(t, a, ProcessArgs{ID: p.ID, Tail: 100000})
 		return strings.Count(after, "\n") >= strings.Count(before, "\n")+3
 	})

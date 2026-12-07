@@ -10,6 +10,7 @@ import {
   type LeafDrainLoopDeps,
 } from '../src/leaf-drain-loop.js';
 import { TurnCounter } from '../src/worker.js';
+import { nextTurn } from '@moca/test-utils';
 
 /**
  * A processOne stand-in. Each call resolves to the next scripted outcome. Typed against the
@@ -38,8 +39,6 @@ function loopDeps(over: Partial<LeafDrainLoopDeps> = {}): LeafDrainLoopDeps {
     ...over,
   };
 }
-
-const tick = () => new Promise((r) => setImmediate(r));
 
 describe('shouldArmAsync', () => {
   const full = {
@@ -114,7 +113,7 @@ describe('createLeafDrainLoop', () => {
     const processOneImpl = scripted([{ kind: 'idle' }], () => seen.push(counter.inFlight));
     const loop = createLeafDrainLoop(loopDeps({ counter, processOneImpl }));
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     expect(seen[0]).toBe(1); // held DURING the claim, not after it
     expect(counter.inFlight).toBe(0);
@@ -127,7 +126,7 @@ describe('createLeafDrainLoop', () => {
     const sleep = vi.fn(async () => {});
     const loop = createLeafDrainLoop(loopDeps({ counter, cap: 2, processOneImpl, sleep }));
     loop.start();
-    await tick();
+    await nextTurn();
     expect(processOneImpl).not.toHaveBeenCalled();
     expect(sleep).toHaveBeenCalled();
     held.forEach((end) => end());
@@ -142,7 +141,7 @@ describe('createLeafDrainLoop', () => {
       loopDeps({ counter, cap: 1, onCapDenied, processOneImpl: scripted([{ kind: 'idle' }]) }),
     );
     loop.start();
-    await tick();
+    await nextTurn();
     expect(onCapDenied).toHaveBeenCalled();
     held();
     await loop.stop();
@@ -154,7 +153,7 @@ describe('createLeafDrainLoop', () => {
       loopDeps({ onCapDenied, processOneImpl: scripted([{ kind: 'idle' }]) }),
     );
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     expect(onCapDenied).not.toHaveBeenCalled();
   });
@@ -165,10 +164,10 @@ describe('createLeafDrainLoop', () => {
     const processOneImpl = scripted([{ kind: 'idle' }]);
     const loop = createLeafDrainLoop(loopDeps({ counter, cap: 1, processOneImpl }));
     loop.start();
-    await tick();
+    await nextTurn();
     expect(processOneImpl).not.toHaveBeenCalled();
     end();
-    await tick();
+    await nextTurn();
     expect(processOneImpl).toHaveBeenCalled();
     await loop.stop();
   });
@@ -181,12 +180,12 @@ describe('createLeafDrainLoop', () => {
     const loop = createLeafDrainLoop(
       loopDeps({
         sleep,
-        idleBackoffMs: 250,
+        idleBackoffMs: 250, // timing: sleep is a stub; the value it is asserted to be called with
         processOneImpl: scripted([{ kind: 'deferred', turnId: 't1', reclaimed: false }]),
       }),
     );
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     expect(sleep).toHaveBeenCalledWith(250);
   });
@@ -202,7 +201,7 @@ describe('createLeafDrainLoop', () => {
       }),
     );
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     expect(sleep).not.toHaveBeenCalled();
   });
@@ -215,8 +214,8 @@ describe('createLeafDrainLoop', () => {
     ]);
     const loop = createLeafDrainLoop(loopDeps({ processOneImpl, onOutcome }));
     loop.start();
-    await tick();
-    await tick();
+    await nextTurn();
+    await nextTurn();
     await loop.stop();
     expect(onOutcome).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'completed', turnId: 't1' }),
@@ -236,7 +235,7 @@ describe('createLeafDrainLoop', () => {
       loopDeps({ counter, processOneImpl: scripted([{ kind: 'idle' }]), sleep }),
     );
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     expect(sleep).toHaveBeenCalledWith(expect.any(Number));
     expect(duringSleep[0]).toBe(0);
@@ -252,7 +251,7 @@ describe('createLeafDrainLoop', () => {
       loopDeps({ counter, processOneImpl: scripted([new Error('boom')]), sleep }),
     );
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     expect(duringSleep[0]).toBe(0);
   });
@@ -263,8 +262,8 @@ describe('createLeafDrainLoop', () => {
     const processOneImpl = scripted([new Error('control plane unreachable'), { kind: 'idle' }]);
     const loop = createLeafDrainLoop(loopDeps({ processOneImpl, sleep, log }));
     loop.start();
-    await tick();
-    await tick();
+    await nextTurn();
+    await nextTurn();
     await loop.stop();
     expect(sleep).toHaveBeenCalledWith(expect.any(Number));
     expect(processOneImpl.mock.calls.length).toBeGreaterThan(1);
@@ -277,7 +276,7 @@ describe('createLeafDrainLoop', () => {
       loopDeps({ counter, processOneImpl: scripted([new Error('boom')]) }),
     );
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     expect(counter.inFlight).toBe(0);
   });
@@ -289,7 +288,7 @@ describe('createLeafDrainLoop', () => {
     ) as never;
     const loop = createLeafDrainLoop(loopDeps({ processOneImpl }));
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop(); // must not hang on the pending leaf
     expect(loop.running).toBe(false);
     finish();
@@ -300,7 +299,7 @@ describe('createLeafDrainLoop', () => {
     const processOneImpl = vi.fn(() => new Promise(() => {})) as never; // never settles
     const loop = createLeafDrainLoop(loopDeps({ counter, processOneImpl }));
     loop.start();
-    await tick();
+    await nextTurn();
     expect(counter.inFlight).toBe(1);
     await loop.stop();
     expect(counter.inFlight).toBe(0);
@@ -312,7 +311,7 @@ describe('createLeafDrainLoop', () => {
       loopDeps({ job: { queue: { deleteConsumer } } as never, processOneImpl: scripted([]) }),
     );
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     expect(deleteConsumer).not.toHaveBeenCalled();
   });
@@ -321,11 +320,11 @@ describe('createLeafDrainLoop', () => {
     const processOneImpl = scripted([{ kind: 'idle' }]);
     const loop = createLeafDrainLoop(loopDeps({ processOneImpl }));
     loop.start();
-    await tick();
+    await nextTurn();
     await loop.stop();
     const after = processOneImpl.mock.calls.length;
-    await tick();
-    await tick();
+    await nextTurn();
+    await nextTurn();
     expect(processOneImpl.mock.calls.length).toBe(after);
   });
 
@@ -334,7 +333,7 @@ describe('createLeafDrainLoop', () => {
     const loop = createLeafDrainLoop(loopDeps({ processOneImpl }));
     loop.start();
     loop.start(); // second start must not run a second loop
-    await tick();
+    await nextTurn();
     await loop.stop();
     await loop.stop();
     expect(loop.running).toBe(false);
@@ -370,14 +369,14 @@ describe('createLeafDrainLoop', () => {
       loopDeps({ counter, cap: 1, onCapDenied, log, sleep, processOneImpl }),
     );
     loop.start();
-    await tick();
-    await tick();
+    await nextTurn();
+    await nextTurn();
     expect(onCapDenied).toHaveBeenCalled();
     expect(processOneImpl).not.toHaveBeenCalled();
     expect(loop.running).toBe(true); // a monitoring callback's bug must not kill the loop
     held(); // a sync /turn finishes and frees the only slot
-    await tick();
-    await tick();
+    await nextTurn();
+    await nextTurn();
     expect(processOneImpl).toHaveBeenCalled();
     await loop.stop();
   });
@@ -407,8 +406,8 @@ describe('createLeafDrainLoop', () => {
         }),
       );
       loop.start();
-      await tick();
-      await tick();
+      await nextTurn();
+      await nextTurn();
       expect(loop.running).toBe(false);
       held();
     } finally {

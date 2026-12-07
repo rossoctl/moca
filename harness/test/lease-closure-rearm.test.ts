@@ -81,7 +81,7 @@ vi.mock('../src/sandbox-lease.js', async (importOriginal) => {
 describe('a lease handle held as a closure recovers from a dropped shared store', () => {
   const env = () =>
     ({ KAGENTI_SANDBOX_POOL_SELECTOR: 'app=sbx', SH_REMOTE_SANDBOX: '1' }) as NodeJS.ProcessEnv;
-  const opts = { cap: 4, ttlMs: 60_000, remoteSandbox: true };
+  const opts = { cap: 4, ttlMs: 3_600_000, remoteSandbox: true };
   // One relay record whose id matches the pod name these tests' assertions always used; the
   // LEASE store is the (mocked) memo under test, so the record store and affinity are inert
   // stand-ins and the transport a stub (ADR-0041: candidates are records only).

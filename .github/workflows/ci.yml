@@ -368,6 +368,11 @@ jobs:
       - name: Check the test-user driver's baseline arithmetic
         run: python3 deploy/k8s/test-users.py --self-check
 
+      # The test-timing hook's own fixtures: a rule that stops firing, or fires on what it allows,
+      # fails here rather than letting timing-dependent tests through `make lint` unnoticed.
+      - name: Check the test-timing checker against its fixtures
+        run: python3 scripts/check-test-timing.py --self-check
+
       # rossoctl.dev publishes docs/ (less the design records) and skips its whole Moca section
       # when a published file matches docs/.publish-denylist: fail here first.
       - name: Check the published docs against the denylist

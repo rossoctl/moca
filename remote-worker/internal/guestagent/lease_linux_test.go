@@ -472,7 +472,7 @@ func newLeaseAgentWith(t *testing.T, opt func(*LeaseOptions)) (*Agent, string) {
 func removeCgroupTree(t *testing.T, root string) {
 	t.Helper()
 	var err error
-	if !pollFor(t, func() bool {
+	if !testwait.PollFor(t, func() bool {
 		subs, _ := filepath.Glob(filepath.Join(root, "e*"))
 		tracked, _ := filepath.Glob(filepath.Join(root, "tracked", "p[0-9]*"))
 		for _, s := range append(append(subs, tracked...), filepath.Join(root, "tracked")) {
@@ -614,7 +614,7 @@ func TestLeaseReapsOrphansAndKeepsTheExitCode(t *testing.T) {
 	// before exit_notify), so their SIGCHLD can land just after End: the reaper gets that
 	// moment to reap them.
 	var z []string
-	if !pollFor(t, func() bool { z = zombieChildren(t); return len(z) == 0 }) {
+	if !testwait.PollFor(t, func() bool { z = zombieChildren(t); return len(z) == 0 }) {
 		t.Fatalf("%d unreaped zombie children of the test process: %v", len(z), z)
 	}
 }
@@ -1096,12 +1096,12 @@ func TestLeaseConnectionCloseKillsTheExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	sleeps := regexp.MustCompile(`^sleep 3600$`) // outlive any bound: only a kill ends them
-	pollUntil(t, "both `sleep 3600`s running as 7000 before the close", func() bool {
+	testwait.PollUntil(t, "both `sleep 3600`s running as 7000 before the close", func() bool {
 		return len(procsMatching(t, sleeps, 7000)) == 2
 	})
 	_ = host.Close()
 
-	pollUntil(t, "the aborted Exec's processes to end", func() bool {
+	testwait.PollUntil(t, "the aborted Exec's processes to end", func() bool {
 		return len(procsMatching(t, sleeps, 7000)) == 0
 	})
 	select {
@@ -1131,7 +1131,7 @@ func TestLeaseAbortFrameKillsTheExecAndAnswersEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	sleeps := regexp.MustCompile(`^sleep 3600$`)
-	pollUntil(t, "both `sleep 3600`s running as 7000 before the abort", func() bool {
+	testwait.PollUntil(t, "both `sleep 3600`s running as 7000 before the abort", func() bool {
 		return len(procsMatching(t, sleeps, 7000)) == 2
 	})
 	if err := WriteFrame(host, KindAbort, nil); err != nil {
@@ -1209,7 +1209,7 @@ func TestLeaseCloseDoesNotWaitForARunningExec(t *testing.T) {
 	}()
 	seen := func() string { fmu.Lock(); defer fmu.Unlock(); return fmt.Sprint(frames) }
 	sleeps := regexp.MustCompile(`^sleep 3600$`)
-	pollUntil(t, "the Exec to start", func() bool {
+	testwait.PollUntil(t, "the Exec to start", func() bool {
 		fmu.Lock()
 		n := len(frames)
 		fmu.Unlock()
@@ -1619,7 +1619,7 @@ func TestLeaseIdleDropsThePageCacheAfterTheDelay(t *testing.T) {
 	if _, _, end, errMsg := drive(t, a, req, nil); errMsg != "" || end.ExitCode != 0 {
 		t.Fatalf("end %+v, err %q", end, errMsg)
 	}
-	drop := testwaitRecv(t, armed, "the request to arm a page-cache drop")
+	drop := testwait.Recv(t, armed, "the request to arm a page-cache drop")
 	if drop.d != time.Second {
 		t.Fatalf("drop armed for %v, want the request's cache_drop_after_s, 1 s", drop.d)
 	}
@@ -1644,7 +1644,7 @@ func TestLeaseRequestBeforeTheDelayDisarmsTheDrop(t *testing.T) {
 	if _, _, _, errMsg := drive(t, a, req, nil); errMsg != "" {
 		t.Fatal(errMsg)
 	}
-	first := testwaitRecv(t, armed, "the first request to arm a page-cache drop")
+	first := testwait.Recv(t, armed, "the first request to arm a page-cache drop")
 	if _, _, _, errMsg := drive(t, a, leaseReq(`true`), nil); errMsg != "" { // no delay: off
 		t.Fatal(errMsg)
 	}
@@ -1659,18 +1659,5 @@ func TestLeaseRequestBeforeTheDelayDisarmsTheDrop(t *testing.T) {
 	first.fire()
 	if got := written(); got != "" {
 		t.Fatalf("drop_caches written %q by a drop a later request disarmed, want nothing", got)
-	}
-}
-
-// testwaitRecv receives from c, or fails naming what did not happen.
-func testwaitRecv[T any](t *testing.T, c <-chan T, what string) T {
-	t.Helper()
-	select {
-	case v := <-c:
-		return v
-	case <-testwait.BeforeTimeout(t):
-		t.Fatalf("%s did not happen", what)
-		var zero T
-		return zero
 	}
 }

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { nextTurn, until } from './until.js';
+import { describe, expect, it, vi } from 'vitest';
+import { nextTurn, until } from '../src/index.js';
 
 describe('until', () => {
   it('waits for a condition that holds later, boolean or assertion, sync or async', async () => {
@@ -45,5 +45,22 @@ describe('until', () => {
     const at = polls;
     for (let i = 0; i < 100; i++) await nextTurn();
     expect(polls).toBe(at);
+  });
+
+  // A wait that never holds prints where it was, once its test fails.
+  const printed: unknown[][] = [];
+  it.fails(
+    'prints where it waited when its test fails',
+    { timeout: 100 }, // timing: the test timeout is what this test exercises
+    async () => {
+      vi.spyOn(console, 'error').mockImplementation((...args) => void printed.push(args));
+      await until(() => false);
+    },
+  );
+
+  // Runs after the test above, whose diagnostic it reads.
+  it('the diagnostic names the wait', () => {
+    vi.restoreAllMocks();
+    expect(printed.flat().join('\n')).toContain('until: still waiting on () => false');
   });
 });

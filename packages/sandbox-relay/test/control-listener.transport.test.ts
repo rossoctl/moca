@@ -202,7 +202,7 @@ describe('control listener: the release bearer alone (#338)', () => {
     const server = buildControlServer(relay, {
       validate: makeReleaseTokenValidator({ MOCA_RELAY_RELEASE_TOKEN: RELEASE }).validate,
       log: (l) => lines.push(l),
-      refusedLogIntervalMs: 300,
+      refusedLogIntervalMs: 300, // timing: Date is faked; the interval the advances below step across
     });
     const port = await listenControl(server, '127.0.0.1:0');
     closers.push(() => new Promise<void>((res) => server.close(() => res())));

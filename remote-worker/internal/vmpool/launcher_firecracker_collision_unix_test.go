@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // collisionLauncher builds a Firecracker launcher whose JailerBin is a script that
@@ -380,7 +381,7 @@ func TestRestoreKillsTheJailerItStartedWhenTheAPISocketNeverAppears(t *testing.T
 		_, _ = os.ReadFile(recorded)
 		cancel()
 	}()
-	giveUp := beforeTimeout(t)
+	giveUp := testwait.BeforeTimeout(t)
 	go func() {
 		select {
 		case <-giveUp:

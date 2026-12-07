@@ -22,7 +22,7 @@ import {
 } from '../src/provisioner.js';
 import { BundleStore } from '../src/seed.js';
 import { FakeKube, workloadTemplate } from './fake-kube.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 import { quiet } from './helpers/quiet.js';
 
 const { privateKey } = generateKeyPairSync('ed25519');

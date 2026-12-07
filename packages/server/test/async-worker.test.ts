@@ -34,7 +34,7 @@ const {
 } = await import('../src/async-worker.js');
 
 import { SubjectCounter } from '../src/subject-quota.js';
-import { nextTurn, until } from './helpers/until.js';
+import { nextTurn, until } from '@moca/test-utils';
 
 /** A port nothing listens on: a real socket target, with no real Redis needed. */
 async function closedPort(): Promise<number> {
@@ -352,7 +352,7 @@ describe('armAsyncReaper', () => {
       queue: q as never,
       consumerId: 'c',
       deadLetter: vi.fn(),
-      intervalMs: 1_000,
+      intervalMs: 1_000, // timing: fake timers
     });
     await vi.advanceTimersByTimeAsync(2_500);
     expect(q.reapDeadLetters.mock.calls.length).toBeGreaterThanOrEqual(3);
@@ -374,7 +374,7 @@ describe('armAsyncReaper', () => {
       queue: q as never,
       consumerId: 'c',
       deadLetter: vi.fn(),
-      intervalMs: 1_000,
+      intervalMs: 1_000, // timing: fake timers
       log,
     });
     await vi.advanceTimersByTimeAsync(2_500);

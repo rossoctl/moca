@@ -53,7 +53,7 @@ vi.mock('@moca/harness/run-leaf', () => ({
 
 import { startServer, armRunReaper } from '../src/server';
 import * as leafResultStore from '@moca/harness/leaf-result-store';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 /** The mocked store's shared Map — see the vi.mock factory above. */
 const memOf = () => (leafResultStore as unknown as { __mem: Map<string, string> }).__mem;
@@ -313,10 +313,10 @@ describe('POST /runs configRef with a token (#459)', () => {
 // Spec §4.3: the sync path must bound-wait with backoff on pool saturation, then 503 Retry-After.
 describe('POST /runs saturation (spec §4.3)', () => {
   beforeEach(async () => {
-    // Tiny budget keeps the test fast; the loop re-attempts pool acquisition every few ms.
-    process.env.KAGENTI_SYNC_SATURATION_WAIT_MS = '60';
-    process.env.KAGENTI_SYNC_SATURATION_BACKOFF_MS = '5';
-    process.env.KAGENTI_SYNC_SATURATION_MAX_BACKOFF_MS = '10';
+    // No backoff, and a budget no test outlasts: a test that needs it spent moves the clock.
+    process.env.KAGENTI_SYNC_SATURATION_WAIT_MS = '3600000';
+    process.env.KAGENTI_SYNC_SATURATION_BACKOFF_MS = '0';
+    process.env.KAGENTI_SYNC_SATURATION_MAX_BACKOFF_MS = '0';
     process.env.KAGENTI_SYNC_SATURATION_RETRY_AFTER_S = '7';
     server = startServer(0, '127.0.0.1');
     await new Promise<void>((r) => server.once('listening', () => r()));
@@ -331,15 +331,23 @@ describe('POST /runs saturation (spec §4.3)', () => {
   });
 
   it('returns 503 with Retry-After after the wait budget is exhausted', async () => {
-    runLeaf.mockResolvedValue({ status: 'failed', reason: 'saturated' });
+    // Only Date is faked: the budget reads the clock, and the request stays on real I/O.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const saturated = { status: 'failed', reason: 'saturated' } as const;
+    // The re-attempt finds the pool still saturated and the budget spent.
+    runLeaf.mockResolvedValueOnce(saturated).mockImplementationOnce(async () => {
+      vi.setSystemTime(Date.now() + 3_600_000);
+      return saturated;
+    });
     const r = await post('/runs', {
       sessionId: 'run/i1',
       item: { item_id: 'i1', file: 'f', pattern: 'p' },
     });
     expect(r.status).toBe(503);
     expect(r.headers.get('retry-after')).toBe('7');
-    // Bounded WAIT with BACKOFF means the pool was re-attempted at least once before giving up.
-    expect(runLeaf.mock.calls.length).toBeGreaterThan(1);
+    // Bounded WAIT: the pool was re-attempted before giving up, and not after.
+    expect(runLeaf).toHaveBeenCalledTimes(2);
     // A 503 means "retry", not a terminal failure — no result record must be persisted.
     expect(resultSet).not.toHaveBeenCalled();
   });
@@ -379,8 +387,8 @@ describe('POST /runs saturation env hardening', () => {
     // saturated first result becomes an immediate 503. With the fallback, WAIT_MS reverts to its
     // (ample) default, so a pod that frees on the second attempt is served a 200.
     process.env.KAGENTI_SYNC_SATURATION_WAIT_MS = 'abc';
-    process.env.KAGENTI_SYNC_SATURATION_BACKOFF_MS = '5';
-    process.env.KAGENTI_SYNC_SATURATION_MAX_BACKOFF_MS = '10';
+    process.env.KAGENTI_SYNC_SATURATION_BACKOFF_MS = '0';
+    process.env.KAGENTI_SYNC_SATURATION_MAX_BACKOFF_MS = '0';
     server = startServer(0, '127.0.0.1');
     await new Promise<void>((r) => server.once('listening', () => r()));
     base = `http://127.0.0.1:${server.address().port}`;
@@ -397,9 +405,8 @@ describe('POST /runs saturation env hardening', () => {
   });
 
   it('advertises the default Retry-After when the env value is malformed (never NaN)', async () => {
-    process.env.KAGENTI_SYNC_SATURATION_WAIT_MS = '30';
-    process.env.KAGENTI_SYNC_SATURATION_BACKOFF_MS = '5';
-    process.env.KAGENTI_SYNC_SATURATION_MAX_BACKOFF_MS = '10';
+    // A spent budget: the first saturated result is the answer.
+    process.env.KAGENTI_SYNC_SATURATION_WAIT_MS = '0';
     process.env.KAGENTI_SYNC_SATURATION_RETRY_AFTER_S = 'abc';
     server = startServer(0, '127.0.0.1');
     await new Promise<void>((r) => server.once('listening', () => r()));

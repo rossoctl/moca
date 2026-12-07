@@ -291,15 +291,9 @@ func TestAttachOnceTearsTheStreamDownWhenServeEndsItself(t *testing.T) {
 	}
 	select {
 	case <-c.Gone():
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("the relay's stream is still open after attachOnce returned: it refuses the re-dial")
 	}
-}
-
-// beforeTimeout is testwait.BeforeTimeout: a wait that only a defect leaves blocked selects on
-// it to name the defect.
-func beforeTimeout(t *testing.T) <-chan struct{} {
-	return testwait.BeforeTimeout(t)
 }
 
 // polls is rotateWhenIdle's newTicks for a test: each poll is a send on c, which returns once
@@ -328,7 +322,7 @@ func ended(t *testing.T, st pb.SandboxWorker_AttachClient, why string) {
 	t.Helper()
 	select {
 	case <-st.Context().Done():
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal(why)
 	}
 }
@@ -373,7 +367,7 @@ func TestRotateWhenIdleWaitsForIdleThenEndsTheStream(t *testing.T) {
 	select {
 	case p.c <- time.Time{}:
 	case <-st.Context().Done(): // a poll already in hand saw the idle moment
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("the rotation loop stopped polling without ending the stream")
 	}
 	ended(t, st, "a rotated token at an idle moment did not end the stream")
@@ -392,7 +386,7 @@ func TestPollEveryGivesEachStreamItsOwnTicker(t *testing.T) {
 	stopA()
 	select {
 	case <-b:
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("a stream's ticker stopped when another stream's was")
 	}
 }

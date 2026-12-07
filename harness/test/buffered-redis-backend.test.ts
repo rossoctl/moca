@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { makeStoredEntry, type LogStore, type StoredEntry } from '@moca/session-backend';
 import type { FileEntry } from '@earendil-works/pi-coding-agent';
 import { BufferedRedisBackend } from '../src/buffered-redis-backend';
-import { nextTurn } from './helpers/until.js';
+import { nextTurn } from '@moca/test-utils';
 
 // The decorator only reads `.type` / `.customType` at runtime, so minimal cast objects
 // stand in for full FileEntry values. Helpers keep the casts in one place.

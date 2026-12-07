@@ -20,7 +20,7 @@ import { claimTurn, deadLetterTurn } from '../src/turn-claim.js';
 import { asyncFinalizeState, ownerAdmission } from '../src/async-worker.js';
 import { TurnCounter } from '../src/worker.js';
 import { SubjectCounter } from '../src/subject-quota.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 // Production timings make a faithful reclaim test wait 90 s+, which CI will not gate on. These are
@@ -180,9 +180,42 @@ function jobFor(
   };
 }
 
-// Redis measures an entry's idle time on its own clock: a test of reclaim after minIdleMs has
-// nothing to wait on but that much time passing.
-const idleFor = (ms: number) => new Promise((r) => setTimeout(r, ms)); // timing: Redis's idle clock
+// A leaf's or an interactive turn's run, spread across the drain.
+const idleFor = (ms: number) => new Promise((r) => setTimeout(r, ms)); // timing: a run's length
+
+/** An entry's idle time on Redis's own clock, which reclaim compares with minIdleMs. */
+async function idleOf(entryId: string): Promise<number> {
+  const [e] = await client.xPendingRange(stream, LEAF_QUEUE_GROUP, entryId, entryId, 1);
+  if (!e) throw new Error(`idleOf: ${entryId} is not pending`);
+  return e.millisecondsSinceLastDelivery;
+}
+
+/**
+ * Ages a pending entry by `ms`, as that much time passing would: an XCLAIM to its current owner
+ * with IDLE set to its idle time plus `ms`, JUSTID so its delivery count stays as it was.
+ */
+async function age(entryId: string, ms: number): Promise<void> {
+  const [e] = await client.xPendingRange(stream, LEAF_QUEUE_GROUP, entryId, entryId, 1);
+  if (!e) throw new Error(`age: ${entryId} is not pending`);
+  await client.sendCommand([
+    'XCLAIM',
+    stream,
+    LEAF_QUEUE_GROUP,
+    String(e.consumer),
+    '0',
+    entryId,
+    'IDLE',
+    String(e.millisecondsSinceLastDelivery + ms),
+    'JUSTID',
+  ]);
+}
+
+/** The one entry pending on this test's stream. */
+async function onlyPending(): Promise<string> {
+  const pel = await client.xPendingRange(stream, LEAF_QUEUE_GROUP, '-', '+', 2);
+  if (pel.length !== 1) throw new Error(`${pel.length} entries pending, want 1`);
+  return pel[0]!.id;
+}
 
 /**
  * The key this run's store actually writes under. `keyTag` tags the id INSIDE the key --
@@ -265,7 +298,7 @@ describe('§5.3 — two owners on one drain (#391)', () => {
       admitOwner: ownerAdmission({ turns, subjects, subjectCap: cap }),
       // High on purpose: a deferred entry must not be reclaimed by the NEXT claim in this loop, or
       // the claim order under test would be A's entries coming back round rather than B's turn.
-      minIdleMs: 60_000,
+      minIdleMs: 3_600_000,
     };
 
     const outcomes = [];
@@ -330,7 +363,7 @@ describe('§5.3 — one owner across TWO drains (#391)', () => {
       admitOwner: admission(new SubjectCounter()),
       // High on purpose, as in the test above: worker 2 must claim a FRESH entry rather than
       // reclaim the one worker 1 is holding, or the deferral under test would be a reclaim.
-      minIdleMs: 60_000,
+      minIdleMs: 3_600_000,
     });
 
     const first = processOne(job(queue1, 'w-cw-1', true));
@@ -373,19 +406,19 @@ describe('§5.3 — one owner across TWO drains (#391)', () => {
   });
 });
 
-describe('§8 — crash recovery, with timings injected', () => {
+describe('§8 — crash recovery, with idle time aged on Redis', () => {
   it('reclaims an entry a dead worker never acked, and the second claim mints on `running`', async () => {
     const { turnId } = await submit();
     const qa = await newQueue();
     // Worker A claims and "dies": claimed, record flipped to running, never acked.
-    const first = await qa.claim('w-a', { minIdleMs: FAST.minIdleMs, blockMs: 50 });
+    const first = await qa.claim('w-a', { minIdleMs: FAST.minIdleMs });
     expect(first?.turnId).toBe(turnId);
     expect(
       await claimTurn(turnId, 1, { controlPlaneUrl: cpUrl, exchangeToken: 'stub', turns }),
     ).not.toBeNull();
     expect((await turns.get(turnId))?.state).toBe('running');
 
-    await idleFor(FAST.minIdleMs + 20); // its heartbeat died with it
+    await age(first!.entryId, 3_600_000); // its heartbeat died with it
     const qb = await newQueue();
     let ran = 0;
     // maxAttempts: 2, not FAST's 1 -- XAUTOCLAIM increments deliveriesCounter to 2 on this very
@@ -420,10 +453,14 @@ describe('§8 — crash recovery, with timings injected', () => {
         return { status: 'done' } as LeafResult;
       }),
     );
-    await idleFor(FAST.minIdleMs * 3); // well past minIdleMs, heartbeat touching throughout
+    // Two hours without a beat would make it reclaimable; the leaf's next beat makes it fresh again.
+    let entryId = '';
+    await until(async () => (entryId = await onlyPending())); // once the leaf has claimed it
+    await age(entryId, 7_200_000);
+    await until(async () => (await idleOf(entryId)) < 3_600_000);
 
     const qb = await newQueue();
-    expect(await qb.claim('w-thief', { minIdleMs: FAST.minIdleMs, blockMs: 50 })).toBeNull();
+    expect(await qb.claim('w-thief', { minIdleMs: 3_600_000 })).toBeNull();
 
     release();
     await slow;
@@ -436,10 +473,10 @@ describe('§8 — crash recovery, with timings injected', () => {
     const job = jobFor(queue, 'w-dl', async () => {
       throw new Error('leaf exploded');
     });
-    // First delivery throws, so the entry is never acked; after minIdleMs it comes back with
-    // deliveryCount 2, which is past maxAttempts: 1.
+    // First delivery throws, so the entry is never acked; once idle past minIdleMs it comes back
+    // with deliveryCount 2, which is past maxAttempts: 1.
     await expect(processOne(job)).rejects.toThrow('leaf exploded');
-    await idleFor(FAST.minIdleMs + 20);
+    await age(await onlyPending(), 3_600_000);
     expect(await processOne(job)).toMatchObject({ kind: 'dead_lettered', turnId });
 
     expect((await turns.get(turnId))?.state).toBe('lost');
@@ -487,9 +524,9 @@ describe('§8 — two workers, one stale entry', () => {
     // which is what makes arming the reaper on EVERY worker safe.
     const { turnId } = await submit();
     const qa = await newQueue();
-    const claimed = await qa.claim('w-stale', { minIdleMs: FAST.minIdleMs, blockMs: 50 });
+    const claimed = await qa.claim('w-stale', { minIdleMs: FAST.minIdleMs });
     expect(claimed?.turnId).toBe(turnId);
-    await idleFor(FAST.minIdleMs + 20);
+    await age(claimed!.entryId, 3_600_000);
 
     const reapers = await Promise.all([newQueue(), newQueue()]);
     const reaped = await Promise.all(

@@ -3,7 +3,7 @@ import { createServer, connect, type Socket } from 'node:net';
 import { once } from 'node:events';
 import { maxHeaderSize } from 'node:http';
 import { headerBlockEnd, sessionIdFromHead, readHead, MAX_HEAD_BYTES } from '../src/head.js';
-import { until } from './helpers/until.js';
+import { nextTurn, until } from '@moca/test-utils';
 
 async function socketPair(): Promise<[Socket, Socket, () => void]> {
   const listener = createServer();
@@ -81,7 +81,7 @@ describe('readHead', () => {
     const [server, client, cleanup] = await socketPair();
     client.write('POST /turn HTTP/1.1\r\nX-SH-Session-Id: sess-9\r');
     const pending = readHead(server);
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     client.write('\nHost: x\r\n\r\n');
     const head = await pending;
     expect(head.complete).toBe(true);

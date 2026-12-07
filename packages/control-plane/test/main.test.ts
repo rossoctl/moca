@@ -30,7 +30,7 @@ import { rolesFor, testUserSecretFromEnv, testUsersFromEnv } from '../src/identi
 import { isEnrolled } from '../src/sandbox-config.js';
 import { withCredentials } from '../src/systemd-credentials.js';
 import { codeOf, ctx } from './helpers/deps.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const PRIVATE_PEM = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();

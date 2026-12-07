@@ -7,7 +7,7 @@ import { startSeedServer, startServer, type ServerDeps } from '../src/server.js'
 import { KubeError, RestKube } from '../src/kube.js';
 import { BundleStore } from '../src/seed.js';
 import { FakeKube, workloadTemplate } from './fake-kube.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 // The internal API end to end over HTTP: both credentials, the owner from the forwarded token,
 // and the status codes the worker relies on.

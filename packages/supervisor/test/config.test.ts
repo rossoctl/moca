@@ -23,7 +23,7 @@ describe('readConfig', () => {
         SH_WORKERS: '3',
         SH_TURNS_PER_WORKER: '12',
         SH_ROUTING_POLICY: 'stickyBySession',
-        SH_WORKER_RESTART_BACKOFF_MS: '500',
+        SH_WORKER_RESTART_BACKOFF_MS: '500', // timing: parsed, never waited on
       }),
     );
     expect(c).toMatchObject({

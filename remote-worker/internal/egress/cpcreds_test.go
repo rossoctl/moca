@@ -252,7 +252,9 @@ func TestLookupErrorNotCachedAndWaitersRetry(t *testing.T) {
 	case <-testwait.BeforeTimeout(t):
 		t.Fatal("no fetch reached the control plane")
 	}
-	waitParked(t, "(*CPCredentials).Lookup", 50) // all 50 wait on it
+	testwait.PollUntil(t, "50 goroutines parked in (*CPCredentials).Lookup", // all 50 wait on it
+		func() bool { return testwait.ParkedIn("(*CPCredentials).Lookup") >= 50 },
+		func() string { return fmt.Sprint(testwait.ParkedIn("(*CPCredentials).Lookup")) })
 	if n := f.calls.Load(); n != 1 {
 		t.Fatalf("%d fetches for one key in flight, want 1", n)
 	}

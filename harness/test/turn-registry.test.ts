@@ -20,7 +20,7 @@ import {
   CANCEL_SKEW_MS,
 } from '../src/turn-registry.js';
 import type { TurnStreamFrame } from '../src/turn-stream.js';
-import { nextTurn, until } from './helpers/until.js';
+import { nextTurn, until } from '@moca/test-utils';
 
 const URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 // timing: renewMs drives the registry's real renewal interval, whose ticks the waits below count
@@ -413,6 +413,7 @@ describe('lease deadline', () => {
   });
 
   it('aborts at the deadline, not at the next tick, when the deadline falls between ticks', async () => {
+    // timing: fake timers
     const T25 = { ...P, leaseMs: 25_000 }; // deadline 15 s after a renew; ticks every 10 s
     const { turn, aborts } = stubTurn(T25, [async () => ({})]);
     await vi.advanceTimersByTimeAsync(10_000 + T25.leaseMs);
