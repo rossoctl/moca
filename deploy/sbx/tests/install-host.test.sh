@@ -458,20 +458,20 @@ pass 'an attach that ends and never comes back fails, naming the journal'
 
 # On a host agent's host the wanted-state run stops a registered build's worker no lease wants: a
 # failed wait whose worker is stopped says so, and only then (no agent's timer, or the worker running).
-HINT="or this host's agent stopped it, as no lease wants it"
+HINT="raise SBX_ATTACH_TIMEOUT). Or this host's agent stopped it, as no lease wants it: the install is complete; check it with mocactl sbx templates activate ID --wait, and pass --no-wait next time. The reason is in:"
 mkdir -p "$SBX_UNIT_DIR" && touch "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"
 ! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=3 SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
   fail 'a worker the agent stopped was reported as attached'
 grep -qF "$HINT" "$TMP/out" || fail "a failed wait on a host agent's host, its worker stopped, does not name the agent"
-grep -q 'pass --no-wait next time' "$TMP/out" || fail 'the agent hint does not name --no-wait'
 ! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=0 SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
   fail 'a worker that never attached was reported as attached'
-! grep -qF "$HINT" "$TMP/out" || fail 'named the agent for a worker still running'
+! grep -qF "agent stopped it" "$TMP/out" || fail 'named the agent for a worker still running'
 rm -f "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"
 ! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=3 SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
   fail 'a stopped worker was reported as attached'
 grep -q 'did not stay attached within 1s' "$TMP/out" || fail 'no attach failure'
-! grep -qF "$HINT" "$TMP/out" || fail 'named the agent on a host without one'
+! grep -qF "agent stopped it" "$TMP/out" || fail 'named the agent on a host without one'
+grep -qF 'raise SBX_ATTACH_TIMEOUT). The reason is in:' "$TMP/out" || fail 'the message without the hint changed'
 pass 'a failed wait names the host agent only on its host and only with the worker stopped'
 
 : >"$MOCK_LOG"

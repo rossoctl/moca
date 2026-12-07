@@ -1235,9 +1235,9 @@ wait_attached() {
   # that no lease wants: an operator's install is then complete, and only the wait failed.
   if [[ -z "$AGENT_DIR" && -f "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer" ]] &&
     ! systemctl is-active --quiet "sbx-worker@$id.service"; then
-    agent="; or this host's agent stopped it, as no lease wants it: the install is then complete, so check it with mocactl sbx templates activate ID --wait, and pass --no-wait next time"
+    agent=" Or this host's agent stopped it, as no lease wants it: the install is complete; check it with mocactl sbx templates activate ID --wait, and pass --no-wait next time."
   fi
-  die "sbx-worker@$id did not stay attached within ${SBX_ATTACH_TIMEOUT}s (a wrong or revoked token, TLS or DNS; a newly added worker's token can take about a minute to reach the relay, so re-run or raise SBX_ATTACH_TIMEOUT$agent). The reason is in: journalctl -u sbx-worker@$id _SYSTEMD_INVOCATION_ID=$inv"
+  die "sbx-worker@$id did not stay attached within ${SBX_ATTACH_TIMEOUT}s (a wrong or revoked token, TLS or DNS; a newly added worker's token can take about a minute to reach the relay, so re-run or raise SBX_ATTACH_TIMEOUT).$agent The reason is in: journalctl -u sbx-worker@$id _SYSTEMD_INVOCATION_ID=$inv"
 }
 
 drop_manifest_lines() { # drop_manifest_lines -e FIXED... : remove every manifest line containing one
