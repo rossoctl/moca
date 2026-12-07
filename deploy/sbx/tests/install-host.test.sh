@@ -456,6 +456,24 @@ journal "$TMP/j2" "$ATTACHED" "$ATTACHED|$ENDED"
 grep -q 'journalctl -u sbx-worker@sbx_default _SYSTEMD_INVOCATION_ID=abc123' "$TMP/out" || fail 'the failure does not name the journal'
 pass 'an attach that ends and never comes back fails, naming the journal'
 
+# On a host agent's host the wanted-state run stops a registered build's worker no lease wants: a
+# failed wait whose worker is stopped says so, and only then (no agent's timer, or the worker running).
+HINT="or this host's agent stopped it, as no lease wants it"
+mkdir -p "$SBX_UNIT_DIR" && touch "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"
+! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=3 SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
+  fail 'a worker the agent stopped was reported as attached'
+grep -qF "$HINT" "$TMP/out" || fail "a failed wait on a host agent's host, its worker stopped, does not name the agent"
+grep -q 'pass --no-wait next time' "$TMP/out" || fail 'the agent hint does not name --no-wait'
+! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=0 SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
+  fail 'a worker that never attached was reported as attached'
+! grep -qF "$HINT" "$TMP/out" || fail 'named the agent for a worker still running'
+rm -f "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"
+! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=3 SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
+  fail 'a stopped worker was reported as attached'
+grep -q 'did not stay attached within 1s' "$TMP/out" || fail 'no attach failure'
+! grep -qF "$HINT" "$TMP/out" || fail 'named the agent on a host without one'
+pass 'a failed wait names the host agent only on its host and only with the worker stopped'
+
 : >"$MOCK_LOG"
 ! SBX_ATTACH_SETTLE=0 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'accepted SBX_ATTACH_SETTLE=0'
 grep -q 'SBX_ATTACH_SETTLE' "$TMP/out" || fail 'the SBX_ATTACH_SETTLE refusal does not say why'
