@@ -250,8 +250,8 @@ def findings(path):
         start += len(line) + 1
         lit_start += len(literal[n]) + 1
     # A timer call's arguments may span lines; it is reported where it starts.
-    # A mark on any of its lines before a closure argument exempts it; one inside the closure is
-    # for what the closure does.
+    # A mark on any of its lines up to a closure argument's first exempts it, as a mark on a line
+    # does for all it reports; one further inside the closure is for what the closure does.
     for m in lang.TIMERS.finditer(src):
         n = src.count("\n", 0, m.start())
         end = call_end(src, m.end() - 1)
@@ -298,6 +298,7 @@ SELF_CHECK = [
     (".go", "ctx, c := context.WithTimeout(ctx,\n\ttime.Second, // timing: a real probe\n)", []),
     # A mark inside a closure argument is for the closure, not the timer.
     (".go", "time.AfterFunc(50*time.Millisecond, func() {\n\tdone() // timing: unrelated\n})", [1]),
+    (".go", "time.AfterFunc(50*time.Millisecond, func() { // timing: on the call's line\n\tdone()\n})", []),
     # A mark on the line or in the comment run just above it; a commented-out line is not code.
     (".ts", "f({ renewMs: 50 }); // timing: a real lease\n// timing: a real lease\nf({ renewMs: 50 });\n// f({ renewMs: 50 });", []),
 ]
