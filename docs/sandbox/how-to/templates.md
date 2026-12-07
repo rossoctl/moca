@@ -36,7 +36,9 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
   are the spec's own (`--id`, `--image` must equal them). `--profile P` names a policy profile,
   `--gate-record F` sends its gate record byte for byte (the `benchmark` profile needs one; at most
   1 MiB, with one `--spec`),
-  `--visibility private` keeps a new template to yourself.
+  `--visibility private` keeps a new template to yourself and admins; the default, `deployment`,
+  lets every user of this deployment list it and create sandboxes from it (`templates show` says
+  which).
 - `--dry-run` creates nothing: it reads the policy (`mocactl sbx policy`, so it needs your login
   and the control plane, exit 3 or 4 without them) and names the policy rule a create would fail
   (`M7.id`, `M1`, `X10`, …). Whether the policy trusts a gate record, whether the image's registry
@@ -51,6 +53,11 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
 - `follow` polls until the build is `registered` (exit 0), `failed` or `rejected` (exit 1, with
   its reason). `templates show ID` prints it once; `templates cancel ID --build B` withdraws one not
   yet built. `templates build ID --spec F` is a new build of your template.
+- Each build keeps its own spec, so builds of one template can differ in size. `create --template
+ID` starts the **default build**, the one the template's `default` tag names. `templates show ID`
+  marks it `*` in its builds table and gives its guest memory and vCPUs (`memory`, `vcpus`; `-` for
+  a template with no default build, or a build the deployment declared). `--json` gives every
+  build's `spec`.
 
 **Use it:**
 

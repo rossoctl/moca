@@ -365,10 +365,12 @@ templates: what a sandbox is created from:
                                                  checks, nothing built; --timeout: up to S seconds
                                                  waiting for a queue slot, default 3600)
   mocactl sbx templates show ID [--build BUILD] [--json]
-                                                 a template and its builds (status, age, readiness,
-                                                 tags, why a build failed), or, with --build, one
-                                                 build with its spec (--json); BUILD is a build's
-                                                 handle or build id, as this lists them
+                                                 a template, the guest memory and vCPUs of its
+                                                 default build (the one --template ID starts), and
+                                                 its builds (status, age, readiness, tags, why a
+                                                 build failed; * marks the default), or, with
+                                                 --build, one build with its spec (--json); BUILD
+                                                 is a build's handle or build id, as this lists them
   mocactl sbx templates follow ID [--build BUILD] [--timeout S] [--json]
                                                  poll a build (--build; default: the newest) until
                                                  registered, failed, rejected or cancelled, saying

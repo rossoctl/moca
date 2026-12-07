@@ -421,11 +421,17 @@ function createdText(createdAt: number, nowMs: number): string {
     : '-';
 }
 
-/** The build table's header, and a build's row in it (empty fields as `-`; REASON only if some build has one). */
-function buildTable(bs: SbxBuild[], nowMs: number): string {
+/**
+ * The build table's header, and a build's row in it (empty fields as `-`; REASON only if some build
+ * has one). With `defaultBuild`, the build id the template's `default` tag names, that build's id is
+ * marked `* ` (and every other `  `, so the ids stay aligned).
+ */
+function buildTable(bs: SbxBuild[], nowMs: number, defaultBuild?: string): string {
   const withReason = bs.some((b) => b.reason);
+  const mark = (b: SbxBuild | null): string =>
+    defaultBuild === undefined ? '' : b?.buildId === defaultBuild ? '* ' : '  ';
   const header = [
-    'BUILD',
+    mark(null) + 'BUILD',
     'STATUS',
     'CREATED',
     'READINESS',
@@ -433,9 +439,10 @@ function buildTable(bs: SbxBuild[], nowMs: number): string {
     ...(withReason ? ['REASON'] : []),
   ];
   const rows = bs.map((b) => [
-    sanitizeRemote(
-      b.handle === undefined || b.handle === b.buildId ? b.buildId : `${b.handle} ${b.buildId}`,
-    ),
+    mark(b) +
+      sanitizeRemote(
+        b.handle === undefined || b.handle === b.buildId ? b.buildId : `${b.handle} ${b.buildId}`,
+      ),
     sanitizeRemote(b.status),
     createdText(b.createdAt, nowMs),
     (b.readiness !== null ? readinessText(b) : '') || '-',
@@ -445,10 +452,26 @@ function buildTable(bs: SbxBuild[], nowMs: number): string {
   return columns(header, rows);
 }
 
+/** Who a visibility lets list and use the template, after its name; another value as sent. */
+const VISIBILITY_WHO: Record<string, string> = {
+  deployment: 'every user of this deployment',
+  private: 'only its owner and admins',
+};
+const visibilityText = (v: string): string =>
+  Object.hasOwn(VISIBILITY_WHO, v) ? `${v} (${VISIBILITY_WHO[v]})` : sanitizeRemote(v);
+
+/** A spec's whole, positive number as text, `after` following it; else `-`. */
+function specCount(n: unknown, after = ''): string {
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? `${n}${after}` : '-';
+}
+
 /**
  * `templates show ID [--build B]`: a template's fields, one labelled line each (with `why`, a
  * sentence, for a worker its host can't start: SAY_WHY), then a table of its builds (newest first);
- * or, with --build, that build's row alone.
+ * or, with --build, that build's row alone. The fields end with the guest memory and vCPUs of the
+ * default build (the one the `default` tag names, which `create --template ID` starts), and its row
+ * in the table is marked `*`: `-` for either with no default build, or one whose spec
+ * records no size (a build the deployment declared).
  */
 export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Promise<number> {
   try {
@@ -458,6 +481,8 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
       return SBX_EXIT.ok;
     }
     const t = await c.api.getTemplate(id);
+    const defaultId = Object.hasOwn(t.tags ?? {}, 'default') ? t.tags.default : undefined;
+    const def = t.builds.find((b) => b.buildId === defaultId);
     if (c.json) {
       c.io.out(JSON.stringify(t) + '\n');
       return SBX_EXIT.ok;
@@ -465,7 +490,7 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
     const fields: [string, string][] = [
       ['template', sanitizeRemote(t.id)],
       ['owner', sanitizeRemote(t.owner ?? 'the deployment')],
-      ['visibility', sanitizeRemote(t.visibility)],
+      ['visibility', visibilityText(t.visibility)],
       ['status', sanitizeRemote(t.onboarding ?? 'no build')],
       ...(t.readiness !== null
         ? [
@@ -484,10 +509,20 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
         : []),
       // Not yet registered and its newest build queued (#1142): why no host has claimed it.
       ...queuedNewest(t),
+      ['memory', specCount(def?.spec?.guest_mb, " MiB (the default build's)")],
+      ['vcpus', specCount(def?.spec?.vcpus)],
     ];
     const width = Math.max(...fields.map(([k]) => k.length));
     for (const [k, v] of fields) c.io.out(`${k.padEnd(width)}  ${v}\n`);
-    c.io.out('\n' + (t.builds.length ? buildTable(t.builds, clock(c).now()) : 'no builds\n'));
+    if (!t.builds.length) c.io.out('\nno builds\n');
+    else {
+      c.io.out('\n' + buildTable(t.builds, clock(c).now(), def ? defaultId : undefined));
+      if (def) {
+        c.io.out(
+          `* the default build: the one mocactl sbx create --template ${sanitizeRemote(t.id)} starts\n`,
+        );
+      }
+    }
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);
