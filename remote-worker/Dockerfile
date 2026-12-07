@@ -144,8 +144,15 @@ FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
 # turn of a session started with a config bundle failed "config overlay failed (exit 127)"
 # (ADR-0038); gzip and util-linux-core were inherited from the base and are listed so they stay.
 # The workload context overlay (harness/src/context-overlay.ts) needs the same three.
+#
+# python3-pip and libatomic are for what users run in a sandbox, not for the worker or the harness
+# (#1145). pip, because the guest's root filesystem is read-only: packages go into /workspace
+# (`python3 -m pip install --target /workspace/...`, or a venv there) and stay between commands.
+# libatomic (libatomic.so.1), because every official Node.js build links against it: without it, a
+# Node binary a user downloads into /workspace fails to load. Both are in the UBI 9 repositories
+# (libatomic in BaseOS, python3-pip in AppStream). dockerfile_parity_test.go pins them.
 # hadolint ignore=DL3041
-RUN microdnf install -y --nodocs bash coreutils-single findutils file git python3 curl-minimal ca-certificates tar gzip util-linux-core \
+RUN microdnf install -y --nodocs bash coreutils-single findutils file git python3 python3-pip curl-minimal ca-certificates tar gzip util-linux-core libatomic \
     && microdnf clean all
 COPY --from=build /out/remote-worker /usr/local/bin/remote-worker
 COPY --from=rg /usr/local/bin/rg /usr/local/bin/rg

@@ -177,6 +177,30 @@ func TestDockerfilesProvideConfigOverlayTools(t *testing.T) {
 	}
 }
 
+// userRuntimes are packages the image carries for what users commonly run in a sandbox, not for
+// anything the worker or the harness execs (#1145). They are not probed capabilities, so `probed`
+// doesn't list them; this is what keeps them from being dropped as unused.
+var userRuntimes = map[string]string{
+	// pip, to install Python packages into /workspace (the root filesystem is read-only in a microVM
+	// guest): `python3 -m pip install --target /workspace/...`, or a venv there.
+	"python3-pip": "pip for python3",
+	// libatomic.so.1, which every official Node.js build links against: without it a Node binary
+	// downloaded into /workspace (cspell, for example, needs Node >= 22.18) fails to load.
+	"libatomic": "libatomic.so.1 for official Node.js builds",
+}
+
+func TestDockerfilesProvideUserRuntimes(t *testing.T) {
+	for name, body := range dockerfiles(t) {
+		pkgs := runtimePackages(t, name, body)
+		for pkg, why := range userRuntimes {
+			if !slices.Contains(pkgs, pkg) {
+				t.Errorf("%s does not install %q (%s), which sandbox users rely on (#1145). "+
+					"Runtime install list: %v", name, pkg, why, pkgs)
+			}
+		}
+	}
+}
+
 // The two files are related only by a "see the same block in ./Dockerfile" comment, so nothing but a
 // test keeps their package sets in step. Drift here means one sandbox image silently differs from the
 // other depending on which build path an operator happened to use.

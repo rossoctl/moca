@@ -35,6 +35,13 @@ sidebar_position: 2
   `lease+processes` also keeps the processes you start with `mocactl sbx proc start`, for 4 hours
   by default plus up to 30 minutes' grace, and stays off until its security review is signed off. Your deployment may
   allow neither.
+- **Install packages into `/workspace`.** The guest's root filesystem is read-only, so system
+  package managers (`microdnf`, `dnf`) can't install anything in a sandbox. Python packages go
+  into `/workspace` with pip, which the default image carries:
+  `python3 -m pip install --target /workspace/.pylib PACKAGE`, then `PYTHONPATH=/workspace/.pylib`;
+  or a venv under `/workspace`. A Node.js binary downloaded into `/workspace` runs too: the default
+  image has the `libatomic` every official Node build needs. For anything that needs a system
+  package, [make a template](../how-to/template-from-image.md) whose image has it.
 - **Files over 12 MiB are not pushed** (`--max-file` sets another cap, sending a larger file in
   14 MiB pieces, one sandbox command each): `push` refuses and names them. Leave one out with
   `.git/info/exclude` (yours only) or `.gitignore` (shared); a tracked file is pushed even when

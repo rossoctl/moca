@@ -116,8 +116,9 @@ FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
 # fails if that regresses.
 # curl-minimal and ca-certificates: see the same block in ./Dockerfile (#368).
 # tar, gzip and util-linux-core: see the same block in ./Dockerfile (ADR-0038).
+# python3-pip and libatomic: see the same block in ./Dockerfile (#1145).
 # hadolint ignore=DL3041
-RUN microdnf install -y --nodocs bash coreutils-single findutils file git python3 curl-minimal ca-certificates tar gzip util-linux-core \
+RUN microdnf install -y --nodocs bash coreutils-single findutils file git python3 python3-pip curl-minimal ca-certificates tar gzip util-linux-core libatomic \
     && microdnf clean all
 COPY remote-worker /usr/local/bin/remote-worker
 COPY --from=rg /usr/local/bin/rg /usr/local/bin/rg
