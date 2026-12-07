@@ -128,10 +128,20 @@ type farT struct{ *fakeT }
 
 func (farT) Deadline() (time.Time, bool) { return time.Time{}, false }
 
-func parkedHere(ready chan<- struct{}, block <-chan struct{}) {
+// Two cases, so it parks in a select. parkedOnRecv's one-case select compiles to a plain receive.
+func parkedOnRecv(ready chan<- struct{}, block <-chan struct{}) {
 	close(ready)
 	select {
 	case <-block:
+	}
+}
+
+func parkedHere(ready chan<- struct{}, block <-chan struct{}) {
+	never := make(chan struct{})
+	close(ready)
+	select {
+	case <-block:
+	case <-never:
 	}
 }
 
@@ -149,6 +159,16 @@ func TestParkedInCountsAGoroutineParkedInThatFunction(t *testing.T) {
 	}
 	close(block)
 	PollUntil(t, "parkedHere to return", func() bool { return GoroutinesIn("parkedHere") == before })
+}
+
+func TestParkedInCountsAGoroutineParkedOnAChannelReceive(t *testing.T) {
+	before := ParkedIn("parkedOnRecv")
+	ready, block := make(chan struct{}), make(chan struct{})
+	go parkedOnRecv(ready, block)
+	<-ready
+	PollUntil(t, "one goroutine parked in parkedOnRecv", func() bool { return ParkedIn("parkedOnRecv") == before+1 })
+	close(block)
+	PollUntil(t, "parkedOnRecv to return", func() bool { return GoroutinesIn("parkedOnRecv") == before })
 }
 
 func waitsHere(wg *sync.WaitGroup) { wg.Wait() }

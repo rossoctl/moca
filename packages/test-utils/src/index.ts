@@ -4,7 +4,7 @@ import { onTestFailed, onTestFinished } from 'vitest';
  * Resolves once `check`, a condition or an assertion, sync or async, returns anything but `false`
  * without throwing: a stray value (`arr.find(...)`, a body with no `return`) holds at once. Rechecks
  * each event-loop turn, then paced. At the test's timeout it prints where it waited and the last
- * failure. Not while `setImmediate` or `setTimeout` is faked; faking `setInterval` is fine.
+ * failure. Not while `setImmediate` or `setTimeout` is faked, as a bare `vi.useFakeTimers()` does.
  */
 export async function until(check: () => unknown): Promise<void> {
   let last: unknown;

@@ -129,7 +129,7 @@ describe('refuse', () => {
     refuse(server, { lingerMs: 3_600_000 });
     // A hard destroy: the 429 is still unread, so the peer's stack answers with RST.
     client.destroy();
-    // Destroyed by the peer's departure, long before a 60s linger could have done it.
+    // Destroyed by the peer's departure, long before an hour's linger could have done it.
     await serverClosed;
     expect(server.destroyed).toBe(true);
   }, 5000);

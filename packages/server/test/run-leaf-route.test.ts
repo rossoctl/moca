@@ -346,7 +346,7 @@ describe('POST /runs saturation (spec §4.3)', () => {
     });
     expect(r.status).toBe(503);
     expect(r.headers.get('retry-after')).toBe('7');
-    // Bounded WAIT with BACKOFF: the pool was re-attempted before giving up, and not after.
+    // Bounded WAIT: the pool was re-attempted before giving up, and not after.
     expect(runLeaf).toHaveBeenCalledTimes(2);
     // A 503 means "retry", not a terminal failure — no result record must be persisted.
     expect(resultSet).not.toHaveBeenCalled();

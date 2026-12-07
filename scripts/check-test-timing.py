@@ -31,14 +31,15 @@ TIMER_WHY = (
 # A timeout, wait or deadline set as a field or by assignment.
 TIMEOUT_SET = re.compile(r"\b\w*([Tt]imeout|[Ww]ait|[Dd]eadline)(Ms)?\s*(:|:?=)(?![=>])\s*([^,;}]*)")
 # The same, for an option named for a timer: renewMs, minIdleMs, cancelPauseMs.
-DELAY_WORDS = "Idle Pause Cancel Backoff Interval Renew Lease Heartbeat Linger Grace Block Poll Retry Delay Ttl Settle Flush".split()
+DELAY_WORDS = "Refresh Bound Idle Pause Cancel Backoff Interval Renew Lease Heartbeat Linger Grace Block Poll Retry Delay Ttl Settle Flush".split()
 DELAY_SET = re.compile(
     r"\b(?:\w*(?:%s)|(?:%s))Ms\s*(:|:?=)(?![=>])\s*([^,;}]*)"
     % ("|".join(DELAY_WORDS), "|".join(w[0].lower() + w[1:] for w in DELAY_WORDS))
 )
-# A numeric `_MS` environment value however it is set (X_MS: '60', vi.stubEnv('X_MS', '60')),
+# A numeric `_MS` environment value however it is set (X_MS: '60', env['X_MS'] = '60',
+# vi.stubEnv('X_MS', '60')),
 # matched against the code with its strings kept.
-ENV_MS_SET = re.compile(r"\b[A-Z][A-Z0-9_]*_MS['\"]?\s*(?:[:=]|,)(?![=>])\s*['\"`]\s*([-+]?\d[\d_.]*)\s*['\"`]")
+ENV_MS_SET = re.compile(r"\b[A-Z][A-Z0-9_]*_MS['\"]?\]?\s*(?:[:=]|,)(?![=>])\s*['\"`]\s*([-+]?\d[\d_.]*)\s*['\"`]")
 EXEMPT = re.compile(r"\btiming:\s*\S")
 
 
@@ -271,11 +272,11 @@ SELF_CHECK = [
     (".go", "time.Sleep(time.Millisecond)\nselect { case <-time.After(time.Second): }\nruntime.Gosched()", [1, 2, 3]),
     # A real timeout; an hour, 0, a past deadline, and a matcher's expected value are not.
     (".ts", "f({ timeoutMs: 50 });\nf({ timeoutMs: 3_600_000 });\nf({ timeoutMs: 0 });\nf({ deadline: -1 });\nexpect(x).toEqual({ timeoutMs: 50 });", [1]),
-    (".go", "ctx, c := context.WithTimeout(ctx, time.Second)\nctx, c := context.WithTimeout(ctx, time.Hour)\nd := -time.Second", [1]),
+    (".go", "ctx, c := context.WithTimeout(ctx, time.Second)\nctx, c := context.WithTimeout(ctx, time.Hour)\nctx, c := context.WithTimeout(ctx, -time.Second)", [1]),
     # Names a timer goes by, after a prefix or alone; other names are not.
-    (".ts", "f({ cancelPauseMs: 30 });\nf({ renewMs: 50 });\nf({ heartbeatMs: 50, graceMs: 40 });\nf({ minIdleMs: 50 });\nf({ someMs: 50, releasedMs: 5 });", [1, 2, 3, 4]),
+    (".ts", "f({ cancelPauseMs: 30 });\nf({ renewMs: 50 });\nf({ heartbeatMs: 50, graceMs: 40 });\nf({ minIdleMs: 50 });\nf({ someMs: 50, releasedMs: 5 });\nexpect(x).toEqual({ renewMs: 50 });", [1, 2, 3, 4]),
     # An _MS environment value, however it is set; a non-number and an hour are not.
-    (".ts", "const e = { X_MS: '60' };\nprocess.env.X_MS = '60';\nvi.stubEnv('X_MS', ' 60 ');\nconst d = { X_MS: 'a knob (#439)' };\nconst h = { X_MS: '3600000' };", [1, 2, 3]),
+    (".ts", "const e = { X_MS: '60' };\nprocess.env.X_MS = '60';\nvi.stubEnv('X_MS', ' 60 ');\nprocess.env['X_MS'] = '60';\nconst d = { X_MS: 'a knob (#439)' };\nconst h = { X_MS: '3600000' };\nexpect(x).toEqual({ X_MS: '60' });", [1, 2, 3, 4]),
     # Node fires a delay above 2 ** 31 - 1 at once.
     (".ts", "f({ timeoutMs: 2 ** 31 });\nf({ timeoutMs: 2 ** 31 - 1 });", [1]),
     # Elapsed time, unless it is only logged.

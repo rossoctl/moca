@@ -1014,7 +1014,7 @@ describe('SH_TURN_REGISTRY_TIMEOUT_MS', () => {
     });
 
     it('a failure before the deadline keeps its status, and clears the flush timer', async () => {
-      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '4321'; // timing: a marker the spy picks out; the timer is cleared, never fired
+      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '3600001'; // a value the spy picks out
       // The timer's callback bails on an ended response, so a leak is invisible on the wire:
       // capture the flush timer itself and check it was cleared.
       const real = globalThis.setTimeout;
@@ -1025,7 +1025,7 @@ describe('SH_TURN_REGISTRY_TIMEOUT_MS', () => {
         ...rest: unknown[]
       ) => {
         const t = real(fn, ms, ...rest);
-        if (ms === 4321) flushTimers.push(t as unknown as { _destroyed?: boolean });
+        if (ms === 3_600_001) flushTimers.push(t as unknown as { _destroyed?: boolean });
         return t;
       }) as typeof setTimeout);
       vi.mocked(executeTurn).mockRejectedValueOnce(new Error('no session in backend for id x'));

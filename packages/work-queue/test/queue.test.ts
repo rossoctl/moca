@@ -16,8 +16,8 @@ const put = (turnId: string) => client.xAdd(stream, '*', { turnId });
  * XCLAIM to its current owner with IDLE set to its idle time plus `ms`, JUSTID so its delivery count
  * stays as it was. What reads idle time (XAUTOCLAIM, XPENDING) then sees it `ms` older.
  *
- * Idle thresholds here are an hour and ages two, so real time passing between commands never
- * crosses one: only an age() does.
+ * Idle thresholds here are an hour or more, and only an age() crosses one: real time passing
+ * between commands never does.
  */
 async function age(entryId: string, ms: number): Promise<void> {
   const [e] = await client.xPendingRange(stream, 'leaf-workers', entryId, entryId, 1);

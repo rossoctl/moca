@@ -287,7 +287,7 @@ describe('relay presence refresh (#1105)', () => {
       records: store,
       validateToken: () => true,
       timers: t.timers,
-      presenceRefreshMs: 30_000,
+      presenceRefreshMs: 30_000, // timing: injected timers
       random: () => 0,
     });
     const s = fakeAttach();
@@ -325,7 +325,7 @@ describe('relay presence refresh (#1105)', () => {
       records: store,
       validateToken: () => true,
       timers: t.timers,
-      presenceRefreshMs: 30_000,
+      presenceRefreshMs: 30_000, // timing: injected timers
       random: () => 0,
     });
     const s = fakeAttach();
@@ -362,7 +362,7 @@ describe('relay presence refresh (#1105)', () => {
       records: store,
       validateToken: () => true,
       timers: t.timers,
-      presenceRefreshMs: 30_000,
+      presenceRefreshMs: 30_000, // timing: injected timers
       random: () => draws.shift() ?? 0,
     });
     const s1 = fakeAttach();
