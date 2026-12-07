@@ -187,8 +187,8 @@ rule 5).
      - Don't copy the bundle's `host-agent.env` over the host's: that would drop your lines
        ([the runbook](../sandbox-service/runbook.md#the-template-host-agent)).
      - On a host shared with other work, add its bounds to `/etc/sbx/host-agent.env` (the
-       installer keeps them): `SBX_AGENT_INSTALL_ONLY`, and `SBX_AGENT_EGRESS=1` only if it serves
-       `egress: true` templates (the default 0 installs none)
+       installer keeps them): `SBX_AGENT_INSTALL_ONLY`, and `SBX_AGENT_EGRESS=0` if it serves no
+       `egress: true` template (the default, 1, installs them as before)
        ([the host's own bounds](../sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
 
      A host whose agent was installed by hand, before the installer existed, takes the same command:

@@ -210,10 +210,10 @@
 #   SBX_AGENT_INSTALL_ONLY   optional: the templates whose workers the agent may install, as template
 #                            ids (comma or space separated); empty names none. Unset (or `*`): any, as
 #                            before. A host shared with other work names its own
-#   SBX_AGENT_EGRESS         0 or 1, default 0: 0 installs no worker whose template record asks for
-#                            egress (its `egress` not false), so an agent install never reuses, starts or
-#                            writes a moca-egress.service; 1 installs them, as install-host.sh does (a
-#                            host serving egress templates, with egress credentials on, sets 1)
+#   SBX_AGENT_EGRESS         0 or 1, default 1 (as before): 0 installs no worker whose template record
+#                            asks for egress (its `egress` not false), so an agent install never reuses,
+#                            starts or writes a moca-egress.service; 1 installs them, as install-host.sh
+#                            does. A host that serves no egress template sets 0
 #   SBX_AGENT_MAX_GUEST_MB   optional, a whole number of MiB, at least 128: the agent installs no worker
 #                            whose template record's guest_ram_mb is larger (or missing)
 #   Each of the three refuses an install before any token is asked for: reported `refused` with code
@@ -374,7 +374,7 @@ check_settings() {
       [[ "$t" =~ $TEMPLATE_ID_RE ]] || refuse "SBX_AGENT_INSTALL_ONLY: '$t' is not a template id (or '*' alone for any)"
     done
   fi
-  : "${SBX_AGENT_EGRESS:=0}"
+  : "${SBX_AGENT_EGRESS:=1}"
   [[ "$SBX_AGENT_EGRESS" == 0 || "$SBX_AGENT_EGRESS" == 1 ]] ||
     refuse 'SBX_AGENT_EGRESS must be 0 (install no egress template) or 1 (install them)'
   [[ -z "${SBX_AGENT_MAX_GUEST_MB:-}" || ("$SBX_AGENT_MAX_GUEST_MB" =~ ^[1-9][0-9]{2,6}$ && "$SBX_AGENT_MAX_GUEST_MB" -ge 128) ]] ||

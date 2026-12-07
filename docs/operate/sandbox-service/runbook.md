@@ -2298,10 +2298,11 @@ install before any start slot or worker token is asked for, reported `refused` w
 setting:
 
 - `SBX_AGENT_INSTALL_ONLY`: the template ids whose workers the agent may install (comma or space
-  separated; empty names none; unset or `*`, any). A host shared with other work names its own.
-- `SBX_AGENT_EGRESS` (default `0`): `0` installs no worker whose template record asks for egress
-  (`egress` not `false`), so an agent install never reuses, starts or writes a `moca-egress.service`
-  another install owns. **A host serving `egress: true` templates sets `SBX_AGENT_EGRESS=1`.**
+  separated; set but empty, the agent installs nothing; unset or `*`, any). A host shared with other work names its own.
+- `SBX_AGENT_EGRESS` (default `1`, as before): `0` installs no worker whose template record asks for
+  egress (`egress` not `false`, or absent), so an agent install never reuses, starts or writes a
+  `moca-egress.service` another install owns. **A host that serves no `egress: true` template sets
+  `SBX_AGENT_EGRESS=0`.**
 - `SBX_AGENT_MAX_GUEST_MB`: no worker whose record's `guest_ram_mb` is larger (or missing).
 
 A stale worker (below) the bounds now refuse is neither drained, reinstalled nor started by the

@@ -1863,7 +1863,7 @@ printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/w
 pass "a wanted stale worker the agent can't reinstall still starts, and the reason is said"
 
 # 60. The host's own bounds on agent installs: SBX_AGENT_INSTALL_ONLY (unset: any; empty: none),
-#     SBX_AGENT_EGRESS (default 0) and SBX_AGENT_MAX_GUEST_MB. Each refusal is reported
+#     SBX_AGENT_EGRESS (default 1) and SBX_AGENT_MAX_GUEST_MB. Each refusal is reported
 #     not_agent_installable with the setting named, before any start slot or token is asked for.
 guard_refused() { # guard_refused WHAT PATTERN: refused, nothing asked for, nothing installed
   jq -e --arg h "$HA" --arg p "$2" '.event == "refused" and .buildId == $h and .code == "not_agent_installable" and (.reason | test($p))' "$W" >/dev/null ||
@@ -1910,12 +1910,18 @@ for only in 'tpl-a' 'tpl-b,tpl-a' 'tpl-b tpl-a'; do
   SBX_AGENT_INSTALL_ONLY="$only" ai || fail "the SBX_AGENT_INSTALL_ONLY='$only' run failed"
   [[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress" ]] || fail "SBX_AGENT_INSTALL_ONLY='$only' did not install tpl-a"
 done
-# An egress record: SBX_AGENT_EGRESS unset (0) or 0 refuses it; 1 installs it without --no-egress. A
-# record with no egress field asks for egress (install-host.sh's reading), so it is refused too.
-for e in '' 0; do
+# An egress record: SBX_AGENT_EGRESS=0 refuses it; unset, empty or 1 installs it without --no-egress
+# (the default is 1, as before). A record with no egress field asks for egress (install-host.sh's
+# reading), so it is refused under 0 too.
+ai_setup true
+SBX_AGENT_INSTALL_ONLY=tpl-a SBX_AGENT_EGRESS=0 ai || fail 'the SBX_AGENT_EGRESS=0 run failed'
+guard_refused 'SBX_AGENT_EGRESS=0' '^template tpl-a asks for egress and this host installs none \(SBX_AGENT_EGRESS=0\)$'
+for e in unset ''; do
   ai_setup true
-  SBX_AGENT_INSTALL_ONLY=tpl-a SBX_AGENT_EGRESS="$e" ai || fail "the SBX_AGENT_EGRESS='$e' run failed"
-  guard_refused "SBX_AGENT_EGRESS='$e'" '^template tpl-a asks for egress and this host installs none \(SBX_AGENT_EGRESS=0\)$'
+  (rm -f "$TMP/state/token-requests" "$TMP/state/worker-reports"; : >"$TMP/state/worker-reports"
+    if [[ "$e" == unset ]]; then unset SBX_AGENT_EGRESS; else export SBX_AGENT_EGRESS=''; fi
+    SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY=tpl-a wo) || fail "the SBX_AGENT_EGRESS $e run failed"
+  [[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV" ]] || fail "SBX_AGENT_EGRESS $e (the default, 1) did not install the egress record"
 done
 ai_setup false
 jq 'del(.egress)' "$TMP/srv/templates/tpl-a-0123456789ab.json" >"$TMP/rec" && mv "$TMP/rec" "$TMP/srv/templates/tpl-a-0123456789ab.json"
@@ -1949,6 +1955,6 @@ for state in running stopped; do
     fail "no line says why the $state stale worker was not reinstalled"
 done
 printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
-pass "the host's bounds: SBX_AGENT_INSTALL_ONLY (unset any, empty none), SBX_AGENT_EGRESS (default 0) and SBX_AGENT_MAX_GUEST_MB refuse an install not_agent_installable before any token; bad values refused at start; a stale worker they refuse is not reinstalled"
+pass "the host's bounds: SBX_AGENT_INSTALL_ONLY (unset any, empty none), SBX_AGENT_EGRESS (0 refuses, default 1) and SBX_AGENT_MAX_GUEST_MB refuse an install not_agent_installable before any token; bad values refused at start; a stale worker they refuse is not reinstalled"
 
 echo 'all host-agent.sh tests passed'
