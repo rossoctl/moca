@@ -421,11 +421,17 @@ function createdText(createdAt: number, nowMs: number): string {
     : '-';
 }
 
-/** The build table's header, and a build's row in it (empty fields as `-`; REASON only if some build has one). */
-function buildTable(bs: SbxBuild[], nowMs: number): string {
+/**
+ * The build table's header, and a build's row in it (empty fields as `-`; REASON only if some build
+ * has one). With `defaultBuild`, one of `bs`, that build's id is marked `* ` (and every other
+ * `  `, so the ids stay aligned).
+ */
+function buildTable(bs: SbxBuild[], nowMs: number, defaultBuild?: SbxBuild): string {
   const withReason = bs.some((b) => b.reason);
+  const mark = (b: SbxBuild | null): string =>
+    defaultBuild === undefined ? '' : b === defaultBuild ? '* ' : '  ';
   const header = [
-    'BUILD',
+    mark(null) + 'BUILD',
     'STATUS',
     'CREATED',
     'READINESS',
@@ -433,9 +439,10 @@ function buildTable(bs: SbxBuild[], nowMs: number): string {
     ...(withReason ? ['REASON'] : []),
   ];
   const rows = bs.map((b) => [
-    sanitizeRemote(
-      b.handle === undefined || b.handle === b.buildId ? b.buildId : `${b.handle} ${b.buildId}`,
-    ),
+    mark(b) +
+      sanitizeRemote(
+        b.handle === undefined || b.handle === b.buildId ? b.buildId : `${b.handle} ${b.buildId}`,
+      ),
     sanitizeRemote(b.status),
     createdText(b.createdAt, nowMs),
     (b.readiness !== null ? readinessText(b) : '') || '-',
@@ -445,10 +452,28 @@ function buildTable(bs: SbxBuild[], nowMs: number): string {
   return columns(header, rows);
 }
 
+/** Who a visibility lets list and use the template, after its name; another value as sent. */
+const VISIBILITY_WHO: Record<string, string> = {
+  deployment: 'every user of this deployment',
+  private: 'only its owner and admins',
+};
+const visibilityText = (v: string): string =>
+  Object.hasOwn(VISIBILITY_WHO, v) ? `${v} (${VISIBILITY_WHO[v]})` : sanitizeRemote(v);
+
+/** A spec's whole, positive number as text, `after` following it; else `-`. */
+function specCount(n: unknown, after = ''): string {
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? `${n}${after}` : '-';
+}
+
 /**
  * `templates show ID [--build B]`: a template's fields, one labelled line each (with `why`, a
  * sentence, for a worker its host can't start: SAY_WHY), then a table of its builds (newest first);
- * or, with --build, that build's row alone.
+ * or, with --build, that build's row alone. The fields end with the guest memory and vCPUs of the
+ * default build (the one whose tags have `default`, which `create --template ID` starts), and its row
+ * in the table is marked `*`: `-` for either with no default build, or one whose spec
+ * records no size (a build the deployment declared). The note under the table says create starts
+ * it only while it is registered. A default tag on a build the list leaves out is named under the
+ * table, so it doesn't read as no default build.
  */
 export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Promise<number> {
   try {
@@ -462,10 +487,20 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
       c.io.out(JSON.stringify(t) + '\n');
       return SBX_EXIT.ok;
     }
+    // `?? {}`, `?? []`: an older control plane may send no tag map or builds (the type says it
+    // does); then there is no default. The default build is the one whose own tags say `default`,
+    // as its TAGS column does: the control plane resolved the tag to it (buildById, so of a
+    // superseded build and the one that kept its id, the one in use). The template's tag map only
+    // says a default exists that no listed build carries (a non-empty string names one).
+    const tags: Record<string, unknown> = t.tags ?? {};
+    const builds: SbxBuild[] = t.builds ?? [];
+    const def = builds.find((b) => Array.isArray(b.tags) && b.tags.includes('default'));
+    const tagged = Object.hasOwn(tags, 'default') ? tags.default : undefined;
+    const defaultId = typeof tagged === 'string' && tagged !== '' ? tagged : undefined;
     const fields: [string, string][] = [
       ['template', sanitizeRemote(t.id)],
       ['owner', sanitizeRemote(t.owner ?? 'the deployment')],
-      ['visibility', sanitizeRemote(t.visibility)],
+      ['visibility', visibilityText(t.visibility)],
       ['status', sanitizeRemote(t.onboarding ?? 'no build')],
       ...(t.readiness !== null
         ? [
@@ -484,10 +519,34 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
         : []),
       // Not yet registered and its newest build queued (#1142): why no host has claimed it.
       ...queuedNewest(t),
+      // Both the default build's, said on each, so neither reads as the template's own.
+      ['memory', specCount(def?.spec?.guest_mb, " MiB (the default build's)")],
+      ['vcpus', specCount(def?.spec?.vcpus, " (the default build's)")],
     ];
     const width = Math.max(...fields.map(([k]) => k.length));
     for (const [k, v] of fields) c.io.out(`${k.padEnd(width)}  ${v}\n`);
-    c.io.out('\n' + (t.builds.length ? buildTable(t.builds, clock(c).now()) : 'no builds\n'));
+    if (!builds.length) c.io.out('\nno builds\n');
+    else {
+      c.io.out('\n' + buildTable(builds, clock(c).now(), def));
+      // create --template starts the default build only while it is registered: retiring the last
+      // registered build leaves the tag on it (a retire moves `default` only to another registered
+      // build), and create then refuses it (resolveForUse).
+      const cmd = `mocactl sbx create --template ${sanitizeRemote(t.id)}`;
+      if (def?.status === 'registered') {
+        c.io.out(`\n* the default build: the one ${cmd} starts\n`);
+      } else if (def) {
+        c.io.out(
+          `\n* the default build; it is ${sanitizeRemote(def.status)}, so ${cmd} refuses it until a new build registers\n`,
+        );
+      }
+    }
+    // A default tag on a build the list leaves out: say so, rather than look like a template with no
+    // default build (whether create can start it, this list can't tell).
+    if (defaultId !== undefined && !def) {
+      c.io.out(
+        `\nthe default tag names build ${sanitizeRemote(defaultId)}, which is not in this list\n`,
+      );
+    }
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);
