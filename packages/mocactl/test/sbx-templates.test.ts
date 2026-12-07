@@ -274,6 +274,7 @@ describe('templates show', () => {
         `  ${id('BUILD')}  STATUS      CREATED   READINESS                      TAGS\n` +
         `* ${BUILD_ID}  registered  just now  active (capacity 3, in use 1)  default\n` +
         `  ${id(IMPORTED)}  failed      just now  -                              -\n` +
+        '\n' +
         '* the default build: the one mocactl sbx create --template my-python starts\n',
     );
     // One build alone: no mark, as no other build is there to tell it from.
@@ -333,7 +334,7 @@ describe('templates show', () => {
     expect(unlisted.out()).not.toContain('*');
     expect(unlisted.out()).toMatch(
       new RegExp(
-        `\\nthe default build, ${OTHER}, is not in this list; mocactl sbx create --template my-python starts it\\n$`,
+        `\\n\\nthe default build, ${OTHER}, is not in this list; mocactl sbx create --template my-python starts it\\n$`,
       ),
     );
   });

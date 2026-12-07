@@ -529,7 +529,7 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
       c.io.out('\n' + buildTable(builds, clock(c).now(), def));
       if (def) {
         c.io.out(
-          `* the default build: the one mocactl sbx create --template ${sanitizeRemote(t.id)} starts\n`,
+          `\n* the default build: the one mocactl sbx create --template ${sanitizeRemote(t.id)} starts\n`,
         );
       }
     }
@@ -537,7 +537,7 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
     // rather than look like a template with no default build.
     if (defaultId !== undefined && !def) {
       c.io.out(
-        `the default build, ${sanitizeRemote(defaultId)}, is not in this list; mocactl sbx create --template ${sanitizeRemote(t.id)} starts it\n`,
+        `\nthe default build, ${sanitizeRemote(defaultId)}, is not in this list; mocactl sbx create --template ${sanitizeRemote(t.id)} starts it\n`,
       );
     }
     return SBX_EXIT.ok;
