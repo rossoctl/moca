@@ -471,7 +471,8 @@ function specCount(n: unknown, after = ''): string {
  * or, with --build, that build's row alone. The fields end with the guest memory and vCPUs of the
  * default build (the one the `default` tag names, which `create --template ID` starts), and its row
  * in the table is marked `*`: `-` for either with no default build, or one whose spec
- * records no size (a build the deployment declared).
+ * records no size (a build the deployment declared). A default tag on a build the list leaves out
+ * is named under the table, so it doesn't read as no default build.
  */
 export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Promise<number> {
   try {
@@ -511,8 +512,9 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
         : []),
       // Not yet registered and its newest build queued (#1142): why no host has claimed it.
       ...queuedNewest(t),
+      // Both the default build's, said on each, so neither reads as the template's own.
       ['memory', specCount(def?.spec?.guest_mb, " MiB (the default build's)")],
-      ['vcpus', specCount(def?.spec?.vcpus)],
+      ['vcpus', specCount(def?.spec?.vcpus, " (the default build's)")],
     ];
     const width = Math.max(...fields.map(([k]) => k.length));
     for (const [k, v] of fields) c.io.out(`${k.padEnd(width)}  ${v}\n`);
@@ -524,6 +526,13 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
           `* the default build: the one mocactl sbx create --template ${sanitizeRemote(t.id)} starts\n`,
         );
       }
+    }
+    // A default tag on a build the list leaves out: create --template still starts it, so say so
+    // rather than look like a template with no default build.
+    if (defaultId !== undefined && !def) {
+      c.io.out(
+        `the default build, ${sanitizeRemote(defaultId)}, is not in this list; mocactl sbx create --template ${sanitizeRemote(t.id)} starts it\n`,
+      );
     }
     return SBX_EXIT.ok;
   } catch (err) {

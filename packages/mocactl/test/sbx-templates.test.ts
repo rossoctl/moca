@@ -269,7 +269,7 @@ describe('templates show', () => {
         'status      registered\n' +
         'readiness   active\n' +
         "memory      2048 MiB (the default build's)\n" +
-        'vcpus       1\n' +
+        "vcpus       1 (the default build's)\n" +
         '\n' +
         `  ${id('BUILD')}  STATUS      CREATED   READINESS                      TAGS\n` +
         `* ${BUILD_ID}  registered  just now  active (capacity 3, in use 1)  default\n` +
@@ -315,6 +315,25 @@ describe('templates show', () => {
     expect(unsized.out()).toContain('memory      -\nvcpus       -\n');
     expect(unsized.out()).toContain(`\n  ${OTHER}  registered`);
     expect(unsized.out()).toContain(`\n* ${BUILD_ID}  registered`);
+    expect(unsized.out()).not.toContain('is not in this list');
+    // A default tag on a build not listed: named, as create --template still starts it.
+    const unlisted = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          tags: { default: OTHER },
+          builds: [build({ tags: [], spec: { guest_mb: 2048, vcpus: 1 } })],
+        }),
+      }),
+    });
+    expect(await unlisted.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(unlisted.out()).toContain('memory      -\nvcpus       -\n\nBUILD');
+    expect(unlisted.out()).not.toContain('*');
+    expect(unlisted.out()).toMatch(
+      new RegExp(
+        `\\nthe default build, ${OTHER}, is not in this list; mocactl sbx create --template my-python starts it\\n$`,
+      ),
+    );
   });
 
   it('names why an unavailable build waits (readinessReason), on the template and the build', async () => {

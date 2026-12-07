@@ -53,11 +53,12 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
 - `follow` polls until the build is `registered` (exit 0), `failed` or `rejected` (exit 1, with
   its reason). `templates show ID` prints it once; `templates cancel ID --build B` withdraws one not
   yet built. `templates build ID --spec F` is a new build of your template.
-- Each build keeps its own spec, so builds of one template can differ in size. `create --template
-ID` starts the **default build**, the one the template's `default` tag names. `templates show ID`
-  marks it `*` in its builds table and gives its guest memory and vCPUs (`memory`, `vcpus`; `-` for
-  a template with no default build, or a build the deployment declared). `--json` gives every
-  build's `spec`.
+- Each build keeps its own spec, so builds of one template can differ in size.
+  `mocactl sbx create --template ID` starts the **default build**, the one the template's `default`
+  tag names. `templates show ID` marks it `*` in its builds table and gives its guest memory and
+  vCPUs (`memory`, `vcpus`; `-` for a template with no default build, or a build the deployment
+  declared; a default build the builds list leaves out is named under the table). `--json` gives
+  every build's `spec`.
 
 **Use it:**
 
