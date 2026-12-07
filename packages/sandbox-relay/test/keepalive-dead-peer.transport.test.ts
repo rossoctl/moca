@@ -205,7 +205,7 @@ describe('relay keepalive detects a dead peer (#439)', () => {
     closers.push(relay.shutdown);
     const proxy = await freezableProxy(relay.port);
     const w = attach(`127.0.0.1:${proxy.port}`, 'sbx_pinger', {
-      'grpc.keepalive_time_ms': 100,
+      'grpc.keepalive_time_ms': 100, // timing: the worker's real keepalive pings, the thing under test
       'grpc.keepalive_timeout_ms': 1_000,
       'grpc.keepalive_permit_without_calls': 1,
     });

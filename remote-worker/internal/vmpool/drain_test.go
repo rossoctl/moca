@@ -220,7 +220,7 @@ func TestDrainNeverRacesAnAdmittedExec(t *testing.T) {
 			// Staggered by a few yields, so both orders occur: the Exec admitted first, and
 			// the drain first (an Exec does more work before its admission than a drain).
 			for range i % 16 {
-				runtime.Gosched()
+				runtime.Gosched() // timing: staggers the start so both orders occur; each is asserted
 			}
 			answer = p.DrainIfIdle()
 			close(ch)
@@ -411,7 +411,7 @@ func TestDrainNeverRacesALeaseExec(t *testing.T) {
 		go func() {
 			<-start
 			for range i % 16 {
-				runtime.Gosched()
+				runtime.Gosched() // timing: staggers the start so both orders occur; each is asserted
 			}
 			answer = p.DrainIfIdle()
 			close(ch)

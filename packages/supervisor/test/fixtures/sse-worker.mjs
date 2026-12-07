@@ -7,7 +7,8 @@ let inFlight = 0;
 const report = () => process.send({ type: 'load', inFlight });
 
 const server = createServer((req, res) => {
-  if (req.url === '/stream') {
+  // /stream sends three chunks and ends; /hold sends one and stays open until the client goes.
+  if (req.url === '/stream' || req.url === '/hold') {
     inFlight += 1;
     report();
     // Mirrors the real worker's `res.on('close', end)` with an idempotent end: 'close' covers a
@@ -27,6 +28,11 @@ const server = createServer((req, res) => {
       'cache-control': 'no-cache',
       connection: 'keep-alive',
     });
+    if (req.url === '/hold') {
+      res.write('data: held\n\n');
+      res.on('close', end);
+      return;
+    }
     let n = 0;
     const timer = setInterval(() => {
       n += 1;

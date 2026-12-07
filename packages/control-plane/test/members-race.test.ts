@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { MembersStore } from '../src/members.js';
 import { ProvenanceStore } from '../src/provenance.js';
+import { until } from './helpers/until.js';
 
 // A reader of members.json outside the store's serial lock (every request's membershipNow) that
 // finishes late must not hand a stale doc to the next change() (enrollment and roles spec §8). The
@@ -13,7 +14,8 @@ interface Hold {
   stat?: Promise<void>;
   close?: Promise<void>;
 }
-const holds = vi.hoisted(() => ({ next: [] as Hold[] }));
+/** `next`: the holds for the next opens, in order. `reached`: each held call, as it is entered. */
+const holds = vi.hoisted(() => ({ next: [] as Hold[], reached: [] as string[] }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs/promises')>();
@@ -26,10 +28,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     const close = fh.close.bind(fh);
     Object.assign(fh, {
       stat: async (...a: Parameters<typeof stat>) => {
+        if (hold.stat) holds.reached.push('stat');
         await hold.stat;
         return stat(...a);
       },
       close: async () => {
+        if (hold.close) holds.reached.push('close');
         await hold.close;
         return close();
       },
@@ -44,7 +48,6 @@ function gate(): { wait: Promise<void>; open: () => void } {
   const wait = new Promise<void>((r) => (open = r));
   return { wait, open };
 }
-const tick = () => new Promise((r) => setTimeout(r, 20));
 
 const enroll = (subject: string) => (doc: { members: Record<string, unknown> }) => {
   doc.members[subject] = { subject, enrolled: true, roles: [], since: 1, by: 'github:1' };
@@ -63,7 +66,7 @@ describe('members.json read outside the lock (spec §8)', () => {
     const readerStat = gate();
     holds.next.push({ stat: readerStat.wait });
     const reader = members.membershipNow('github:30', 0);
-    await tick();
+    await until(() => holds.reached.includes('stat'));
 
     // A change writes version N+1 meanwhile (its own read isn't held).
     holds.next.push({});
@@ -73,7 +76,7 @@ describe('members.json read outside the lock (spec §8)', () => {
     const changeClose = gate();
     holds.next.push({ close: changeClose.wait });
     const next = members.change(enroll('github:12'));
-    await tick();
+    await until(() => holds.reached.includes('close'));
     readerStat.open();
     await reader;
     changeClose.open();

@@ -1,9 +1,10 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { connect, createServer } from 'node:net';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { readConfig } from '../src/config.js';
 import { startSupervisor } from '../src/main.js';
+import { until } from './helpers/until.js';
 
 // A worker that comes up, reports ready, and serves nothing. Enough to prove the supervisor
 // binds, forks, and refuses when the pool is at cap.
@@ -189,7 +190,7 @@ describe('shutdown (§3.9)', () => {
       log: (l) => logs.push(l),
       shutdownGraceMs: 150,
     });
-    await vi.waitFor(() => expect(sup.pool.views()[0]!.healthy).toBe(true));
+    await until(() => expect(sup.pool.views()[0]!.healthy).toBe(true));
     // Occupy the estimate with no prospect of a reconciling `load`: inert-worker has no
     // 'message' handler at all, so the fd arrives and is simply never served. The socket comes
     // from a throwaway listener rather than the supervisor's own data port, so that the
@@ -203,13 +204,11 @@ describe('shutdown (§3.9)', () => {
     sup.pool.handOff(0, stuck);
     expect(sup.pool.views()[0]!.inFlight).toBe(1);
 
-    const started = Date.now();
+    // Bounded: the turn never finishes, so a close that waited for it would never return.
     await sup.close();
     const steps = logs.filter((l) => l.event === 'shutdown_step').map((l) => l.step);
     expect(steps).toContain('grace_expired');
     expect(steps).not.toContain('turns_finished');
-    // Bounded: nowhere near TimeoutStopSec=120.
-    expect(Date.now() - started).toBeLessThan(10_000);
     scratch.close();
   }, 20_000);
 });

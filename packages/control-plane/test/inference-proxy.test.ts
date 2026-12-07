@@ -29,10 +29,11 @@ async function upstream(): Promise<{ url: string; seen: Seen[]; close: () => Pro
       });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write('data: one\n\n');
-      setTimeout(() => {
+      // The second chunk on a later turn: two writes, not one.
+      setImmediate(() => {
         res.write('data: two\n\n');
         res.end();
-      }, 10);
+      });
     });
   });
   await new Promise<void>((r) => s.listen(0, '127.0.0.1', () => r()));

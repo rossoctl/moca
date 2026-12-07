@@ -1,7 +1,7 @@
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createClient } from 'redis';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { makeSigner, workloadKeyFor, workloadRecordKey } from '@moca/control-plane';
 import { orphanSweeper, redisRecords } from '../src/main.js';
 import {
@@ -15,6 +15,8 @@ import {
 } from '../src/provisioner.js';
 import { BundleStore } from '../src/seed.js';
 import { FakeKube, workloadTemplate } from './fake-kube.js';
+import { until } from './helpers/until.js';
+import { quiet } from './helpers/quiet.js';
 
 // The orphan sweep (spec §6.2): a workload's objects go once its Redis record is missing, deleted,
 // deleting or of another generation, and all of them are older than the grace; on a missing record
@@ -432,14 +434,16 @@ describe('the orphan sweep: isolation and ordering', () => {
     // The Service is gone, so the PUT re-creates it and blocks there, on Alice's queue.
     kube.objects.services.delete(wlOf(r));
     const put = putWorkload(deps, r, { count: 1, tier: 'container' });
-    await vi.waitFor(() => expect(reached).toBe(true));
+    await until(() => reached);
     records.map.clear();
     let swept = false;
     const sweep = sweepOrphans(deps, GRACE).then((v) => ((swept = true), v));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    // Its delete waits behind the PUT, not beside it.
+    // Its delete waits behind the PUT, not beside it: once the fakes go quiet, a delete run beside
+    // the PUT would have made its calls and removed the objects.
+    await quiet(() => kube.calls.length + records.reads.length);
     expect(swept).toBe(false);
     expect(left(r).sts).toBe(true);
+    expect(kube.calls.filter((c) => c.startsWith('delete '))).toEqual([]);
     // The PUT lands and the record is live again before the sweep's turn comes.
     records.put(r, 'ready');
     release();
@@ -491,14 +495,17 @@ describe('the orphan sweep: isolation and ordering', () => {
       return list(kind, selector);
     };
     const put = putWorkload(deps, r, { ...MOUNTED, count: 2 });
-    await vi.waitFor(() => expect(reached).toBe(true));
+    await until(() => reached);
     records.map.clear();
     let swept = false;
     const sweep = sweepOrphans(deps, GRACE).then((v) => ((swept = true), v));
     // The first look has read the record (missing) and the delete is waiting behind the PUT.
-    await vi.waitFor(() => expect(records.reads.length).toBe(1));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await until(() => records.reads.length >= 1);
+    expect(records.reads).toHaveLength(1);
+    // Once the fakes go quiet, a delete not waiting behind the PUT would have made its calls.
+    await quiet(() => kube.calls.length + records.reads.length);
     expect(swept).toBe(false);
+    expect(kube.calls.filter((c) => c.startsWith('delete '))).toEqual([]);
     records.put(r, 'ready');
     release();
     await put;
@@ -555,18 +562,21 @@ describe('the orphan sweep: a Redis that does not answer', () => {
       }
       return get(key);
     };
+    const armed = vi.spyOn(globalThis, 'setTimeout');
+    onTestFinished(() => armed.mockRestore());
     const sweep = orphanSweeper(
       { ...deps, records: Object.assign(records, { ready: () => true }) },
       GRACE,
-      100,
+      100, // timing: the read bound under test, the only thing that ends the hung read
     );
     const pass = sweep();
-    await vi.waitFor(() => expect(hung).toBe(true));
+    await until(() => hung);
     // Alice's DELETE queues behind the sweep's hung read, and runs once the timeout releases it.
-    const started = Date.now();
     const del = deleteWorkload(deps, r);
     expect(await del).toMatchObject({ remaining: expect.any(Number) });
-    expect(Date.now() - started).toBeLessThan(2000);
+    // The bound armed for the hung read is its own 100 ms, not some longer one; the error and the
+    // failed count below show it fired.
+    expect(armed.mock.calls.some(([, ms]) => ms === 100)).toBe(true);
     await pass;
     expect(errors).toContain(
       `provisioner: orphan check of workload ${wlOf(r)} failed: Redis read timed out after 100 ms`,
@@ -598,11 +608,15 @@ describe('the orphan sweep: a Redis that does not answer', () => {
       }
       return get(key);
     };
+    const armed = vi.spyOn(globalThis, 'setTimeout');
+    onTestFinished(() => armed.mockRestore());
+    // timing: the read bound under test, the only thing that ends the hung read
     const sweep = sweepOrphans(deps, GRACE, 100);
-    await vi.waitFor(() => expect(hung).toBe(true));
-    const started = Date.now();
+    await until(() => hung);
     await putWorkload(deps, r, { count: 1, tier: 'container' });
-    expect(Date.now() - started).toBeLessThan(2000);
+    // The bound armed for the hung read is its own 100 ms, not some longer one; the failed count
+    // below shows it fired.
+    expect(armed.mock.calls.some(([, ms]) => ms === 100)).toBe(true);
     expect(await sweep).toEqual({ swept: 0, skipped: 0, failed: 1, kept: 0 });
     expect(left(r)).toMatchObject({ sts: true, svc: true, secret: true });
   });
@@ -699,7 +713,7 @@ describe('the orphan sweep against a real Redis (redisRecords)', () => {
     const store = redisRecords(url);
     // Closed even when an assertion fails: its reconnect loop would keep the worker alive.
     try {
-      await vi.waitFor(() => expect(store.ready()).toBe(true));
+      await until(() => store.ready());
       const d = { ...deps, records: store };
       const owner = `github:sweep-${randomUUID()}`;
       const live = ref(owner, 'live');
@@ -773,7 +787,7 @@ describe("the orphan sweep as setup.sh's provisioner Redis user (#626)", () => {
     expect(rules, 'no REDIS_PROVISIONER_ACL in setup.sh').toBeDefined();
     const store = redisRecords(asUser);
     try {
-      await vi.waitFor(() => expect(store.ready()).toBe(true));
+      await until(() => store.ready());
       const d = { ...deps, records: store };
       const owner = `github:acl-${randomUUID()}`;
       const live = ref(owner, 'live');

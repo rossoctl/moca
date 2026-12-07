@@ -133,7 +133,7 @@ describe('fetchModelCatalog — LiteLLM', () => {
     const started = Date.now();
     await fetchModelCatalog({ ...litellm, baseUrl }, HOSTS, f);
     expect(calls[0]!.url).toBe(`${baseUrl}/model/info`);
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(Date.now() - started).toBeLessThan(2000); // timing: linear against quadratic cost, only the clock shows it
   });
 
   it('sends x-api-key when the binding says so', async () => {
@@ -358,7 +358,7 @@ describe('chooseModel', () => {
       expect(
         await codeOf(() => chooseModel(litellm, 'a'.repeat(256), 'litellm-prod', HOSTS, f)),
       ).toBe('model_unavailable');
-      expect(Date.now() - started).toBeLessThan(500);
+      expect(Date.now() - started).toBeLessThan(500); // timing: linear against backtracking cost, only the clock shows it
     });
     it('prefers the exact listing, with its limits', async () => {
       const body = { data: [...INFO.data, { model_name: '*', model_info: {} }] };

@@ -22,6 +22,15 @@ function isolated() {
       const keys = await client.keys(`${prefix}*`);
       if (keys.length) await client.del(keys);
     },
+    // Ages every expiring key of this store by ms, and drops one that would have expired by then.
+    pass: async (ms: number) => {
+      for (const k of await client.keys(`${prefix}*`)) {
+        const left = await client.pTTL(k);
+        if (left < 0) continue; // no TTL, or gone
+        if (left <= ms) await client.del(k);
+        else await client.pExpire(k, left - ms);
+      }
+    },
   };
 }
 

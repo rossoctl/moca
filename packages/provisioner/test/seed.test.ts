@@ -13,13 +13,14 @@ import {
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import {
   SEED_REVISION_DIR,
   SEED_REVISION_SCRIPT,
   SEED_WORKSPACE_DIR,
   SEED_WORKSPACE_SCRIPT,
 } from '../src/seed.js';
+import { until } from './helpers/until.js';
 
 // The two init containers' scripts, run for real in bash against a directory standing in for the
 // claim (spec §5.3). Each script sees only its own mounts, rewritten to paths under the claim; the
@@ -89,12 +90,12 @@ function run(
   let stderr = '';
   child.stdout.on('data', (d: Buffer) => (stdout += d));
   child.stderr.on('data', (d: Buffer) => (stderr += d));
-  const timer = setTimeout(() => child.kill('SIGKILL'), 15_000);
+  // A script that hangs is killed with its test, which then fails at its timeout.
+  onTestFinished(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
   return new Promise((resolve) =>
-    child.on('exit', (status) => {
-      clearTimeout(timer);
-      resolve({ status, stdout, stderr });
-    }),
+    child.on('exit', (status) => resolve({ status, stdout, stderr })),
   );
 }
 
@@ -124,11 +125,15 @@ describe('the revision seed (first init container)', () => {
   });
 
   it('another pod never writes: it waits until pod 0 has seeded, then exits 0', async () => {
-    const waiter = new Promise<number | null>((resolve) => {
-      const script = SEED_REVISION_SCRIPT.replaceAll(SEED_REVISION_DIR, join(claim, 'revision'));
-      execFileAsync(script, 'w-0123-1').on('exit', (code) => resolve(code));
-    });
-    await new Promise((r) => setTimeout(r, 500));
+    const script = SEED_REVISION_SCRIPT.replaceAll(SEED_REVISION_DIR, join(claim, 'revision'));
+    const child = execFileAsync(script, 'w-0123-1');
+    let out = '';
+    child.stdout!.on('data', (d: Buffer) => (out += d));
+    const waiter = new Promise<number | null>((resolve) =>
+      child.on('exit', (code) => resolve(code)),
+    );
+    // Into its wait loop, having written nothing on the way.
+    await until(() => out.includes('waiting for pod 0'));
     expect(existsSync(revDir())).toBe(false);
     expect(fetches).toBe(0);
     expect((await run('revision')).status).toBe(0);
@@ -199,10 +204,12 @@ describe('the workspace seed (second init container, writable mounts)', () => {
       SEED_WORKSPACE_DIR,
       ws(),
     );
-    const done = new Promise<number | null>((resolve) =>
-      execFileAsync(script, 'w-0123-1').on('exit', (code) => resolve(code)),
-    );
-    await new Promise((r) => setTimeout(r, 500));
+    const child = execFileAsync(script, 'w-0123-1');
+    let out = '';
+    child.stdout!.on('data', (d: Buffer) => (out += d));
+    const done = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+    // Into its wait loop, having written nothing on the way.
+    await until(() => out.includes('waiting for pod 0'));
     expect(execFileSync('ls', ['-A', ws()], { encoding: 'utf8' })).toBe('');
     expect((await run('workspace')).status).toBe(0);
     expect(await done).toBe(0);
@@ -220,7 +227,7 @@ function execFileAsync(script: string, pod: string) {
       SEED_URL: url,
       MAX_ENTRIES: '100',
     },
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'ignore'], // stdout says when it is waiting
   });
   children.push(child);
   return child;

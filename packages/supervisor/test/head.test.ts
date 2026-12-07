@@ -3,6 +3,7 @@ import { createServer, connect, type Socket } from 'node:net';
 import { once } from 'node:events';
 import { maxHeaderSize } from 'node:http';
 import { headerBlockEnd, sessionIdFromHead, readHead, MAX_HEAD_BYTES } from '../src/head.js';
+import { until } from './helpers/until.js';
 
 async function socketPair(): Promise<[Socket, Socket, () => void]> {
   const listener = createServer();
@@ -115,7 +116,7 @@ describe('readHead', () => {
 
   it('gives up on a silent client and forwards nothing', async () => {
     const [server, , cleanup] = await socketPair();
-    const head = await readHead(server, { timeoutMs: 25 });
+    const head = await readHead(server, { timeoutMs: 0 }); // the bound under test, spent at once
     expect(head).toEqual({ bytes: Buffer.alloc(0), complete: false, outcome: 'timeout' });
     cleanup();
   });
@@ -140,11 +141,15 @@ describe('readHead scans incrementally', () => {
     const [server, client, cleanup] = await socketPair();
     const pending = readHead(server);
     // Every byte of CRLFCRLF in its own packet, so the terminator exists only across four carries.
-    client.write('GET /turn HTTP/1.1\r\nX-SH-Session-Id: split-1\r');
-    await new Promise((r) => setTimeout(r, 10));
+    const first = 'GET /turn HTTP/1.1\r\nX-SH-Session-Id: split-1\r';
+    client.write(first);
+    // Each write is read before the next is sent, so each is its own 'data' event.
+    let sent = first.length;
+    await until(() => server.bytesRead >= sent);
     for (const b of ['\n', '\r', '\n']) {
       client.write(b);
-      await new Promise((r) => setTimeout(r, 5));
+      sent += b.length;
+      await until(() => server.bytesRead >= sent);
     }
     const head = await pending;
     expect(head.complete, 'a straddling terminator must still be found').toBe(true);
@@ -155,8 +160,9 @@ describe('readHead scans incrementally', () => {
   it('finds a terminator whose halves land in different packets', async () => {
     const [server, client, cleanup] = await socketPair();
     const pending = readHead(server);
-    client.write('GET /turn HTTP/1.1\r\nX-SH-Session-Id: split-2\r\n');
-    await new Promise((r) => setTimeout(r, 10));
+    const first = 'GET /turn HTTP/1.1\r\nX-SH-Session-Id: split-2\r\n';
+    client.write(first);
+    await until(() => server.bytesRead >= first.length); // read before the second half is sent
     client.write('\r\n'); // the second CRLF alone completes the block
     const head = await pending;
     expect(head.complete).toBe(true);
