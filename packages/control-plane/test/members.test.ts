@@ -287,6 +287,11 @@ describe('the admin role (spec §3, §6)', () => {
         ...base,
         allowedRepositories: { 'DOCKER.IO': ['library/node'], 'docker.io': ['library/python'] },
       },
+      // A registry dropped from allowedRegistries takes its list with it (policyProblems requires
+      // the key's registry to be allowed) -- but with `<default>` allowed the registry may be a
+      // deployment's own, whose images are admitted as `<default>` (#1141): its list is all that
+      // restricts them, so dropping both is a widening.
+      { ...base, allowedRegistries: ['<default>'], allowedRepositories: {} },
     ]) {
       expect(await codeOf(() => put(who(CAROL), wider))).toBe('forbidden');
       expect((await policy.current()).policy).toEqual(base);

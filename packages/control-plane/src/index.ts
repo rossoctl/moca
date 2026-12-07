@@ -318,6 +318,7 @@ export {
   TEMPLATE_ID_RE,
   checkCreate,
   normalizeOwnRegistry,
+  ownRegistryHostOf,
   policyDigest,
   policyProblems,
   registryHash,

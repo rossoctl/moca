@@ -108,7 +108,9 @@ that **widens** the policy is refused `403 forbidden` unless the admin is named 
   `PUT /v1/policy`.
 - **Allowed registries.** The default allows only `<default>`, the KVM host's own registry
   (`SBX_REGISTRY`). Add the registries users may bring images from to `allowedRegistries` (Docker
-  Hub is `docker.io`), and narrow one to named repositories with `allowedRepositories`.
+  Hub is `docker.io`), and narrow one to named repositories with `allowedRepositories`. The host's
+  own registry is `<default>`: an image written with its host is the same create as one without
+  it, admitted when either spelling is allowed and held to the repository lists of both.
 - **Quotas.** The default is 100 `templates`, 10 `buildsQueued`, 8 `active` and 200 `owned` per
   user. Set one user's with `mocactl sbx templates quota TARGET …`
   ([the Template API's quotas](../../sandbox/reference/templates-api.md#quotas)).

@@ -67,6 +67,7 @@ import {
   memoryFor,
   normalizeOwnRegistry,
   normalizeSpec,
+  ownRegistryHostOf,
   ownedSource,
   policyDigest,
   policyProblems,
@@ -1361,8 +1362,11 @@ async function admitBuild(
   // its registry (`leak_refused`), so an admitted create would build and fail at the report. It is
   // dropped here, before the policy reads the image and before anything keeps it (#1141). The
   // spec's own copy too (M7.spec_image compares them, and the build host writes the spec's into
-  // the template record), so the two forms are one create however the user writes them.
+  // the template record), so the two forms are one create however the user writes them. The host
+  // itself is kept for the policy: the pull still comes from that registry, so the keys written
+  // for its name -- an allowlist entry, a repository list -- keep binding the image.
   const own = ownRegistryHashes(deps);
+  const ownHost = typeof b.image === 'string' ? ownRegistryHostOf(b.image, own) : undefined;
   const image = typeof b.image === 'string' ? normalizeOwnRegistry(b.image, own) : '';
   const asked =
     typeof spec.image === 'string'
@@ -1379,9 +1383,12 @@ async function admitBuild(
       gateSelfSubmitters,
     },
     pol,
-    deps.config.sandbox?.gateRecordSchema
-      ? { gateRecordSchema: deps.config.sandbox.gateRecordSchema }
-      : {},
+    {
+      ...(deps.config.sandbox?.gateRecordSchema
+        ? { gateRecordSchema: deps.config.sandbox.gateRecordSchema }
+        : {}),
+      ...(ownHost !== undefined ? { ownRegistryHost: ownHost } : {}),
+    },
   );
   const stream = `template/${id}`;
   const checkBody = {
@@ -3360,7 +3367,10 @@ function policyWidens(cur: Policy, next: Policy): string[] {
   const now = repos(next.allowedRepositories);
   const nextRegs = lower(next.allowedRegistries);
   for (const [reg, list] of was) {
-    if (!nextRegs.has(reg)) continue;
+    // A registry dropped from allowedRegistries takes its list with it (policyProblems requires
+    // the key's registry to be allowed) -- unless `<default>` is allowed, because a deployment's
+    // own registry is admitted as `<default>` (#1141), so its images keep the list they had.
+    if (!nextRegs.has(reg) && !nextRegs.has('<default>')) continue;
     const n = now.get(reg);
     if (!n || [...n].some((x) => !list.has(x))) {
       out.push('allowedRepositories');
