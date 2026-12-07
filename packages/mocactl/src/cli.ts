@@ -296,7 +296,10 @@ export interface MainDeps {
   readStdinBytes?: (limit?: number) => Promise<Buffer>;
   /** `login`'s clipboard and browser; absent when nobody is at this machine's screen. */
   loginHelpers?: LoginHelpers;
-  /** The fetch every client uses; `run --record` and MOCACTL_DEBUG=http wrap it. Tests only. */
+  /**
+   * The fetch every client uses (default: the global one). Tests set it; `main` itself sets it for
+   * MOCACTL_DEBUG=http, and `run --record` wraps it. Nothing reads its presence as a sign of a test.
+   */
   fetchImpl?: typeof fetch;
 }
 

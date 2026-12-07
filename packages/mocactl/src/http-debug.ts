@@ -1,10 +1,17 @@
-import { errorName, STREAM_TYPE_RE, tapStream, type StreamEnd } from './sbx/call-record.js';
+import {
+  errorName,
+  secretLooking,
+  STREAM_TYPE_RE,
+  tapStream,
+  type StreamEnd,
+} from './sbx/call-record.js';
 
 /**
  * `MOCACTL_DEBUG=http`: one line per HTTP attempt on stderr while a command runs, so someone
  * watching it can see which APIs it calls. Each line: the method, the URL (its userinfo and fragment
- * dropped; its query kept), the status or the transport error, and the duration. No header and no
- * body is ever printed, so no token can appear and it is allowed on every command, `login` too.
+ * dropped; its query kept, a secret's value in it redacted), the status or the transport error, and
+ * the duration. No header and no body is ever printed, so no token can appear and it is allowed on
+ * every command, `login` too.
  *
  * A streamed answer (SSE or NDJSON) gets two lines: one when its headers arrive, and one when its
  * body ends (or fails, or the reader stops early), with its bytes and the duration from the request.
@@ -25,14 +32,53 @@ export function debugCategories(env: NodeJS.ProcessEnv): { on: Set<string>; unkn
   };
 }
 
-/** A request's URL as printed: no userinfo and no fragment; the query stays. */
+/**
+ * Query keys whose value is a secret, lowercased: OAuth's (a code, its state, a token of any kind)
+ * and a presigned URL's signature or key. No request mocactl makes today puts one in its query
+ * (tokens travel in headers and bodies); this keeps that true of the line if one ever does.
+ */
+const SECRET_QUERY_KEY_RE =
+  /^(code|state|token|secret|password|key|api_?key|sig|signature)$|token$|secret$|signature$|^x-amz-credential$|^x-amz-security-token$/;
+
+const decode = (s: string) => {
+  try {
+    return decodeURIComponent(s.replace(/\+/g, ' '));
+  } catch {
+    return s;
+  }
+};
+
+/** `search` (with its `?`) with each secret's value replaced by REDACTED; the rest as it was. */
+function redactQuery(search: string): string {
+  if (search === '') return '';
+  const parts = search
+    .slice(1)
+    .split('&')
+    .map((p) => {
+      const eq = p.indexOf('=');
+      if (eq < 0) return p;
+      const key = decode(p.slice(0, eq)).toLowerCase();
+      const value = decode(p.slice(eq + 1));
+      return SECRET_QUERY_KEY_RE.test(key) || secretLooking(value)
+        ? `${p.slice(0, eq)}=REDACTED`
+        : p;
+    });
+  return `?${parts.join('&')}`;
+}
+
+/**
+ * A request's URL as printed: no userinfo and no fragment; the query stays, with a secret's value
+ * (by its key, or a token by its shape) redacted.
+ */
 export function debugUrl(raw: string): string {
   try {
     const u = new URL(raw);
     u.username = '';
     u.password = '';
     u.hash = '';
-    return u.toString();
+    const query = redactQuery(u.search);
+    u.search = '';
+    return u.toString() + query;
   } catch {
     return raw;
   }

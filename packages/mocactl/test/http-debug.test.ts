@@ -52,6 +52,23 @@ describe('wrapHttpDebug', () => {
     expect(lines).toEqual(['[http] GET https://cp.example.invalid/v1/x?q=1 → 204 (1 ms)']);
   });
 
+  it("redacts a secret's value in the query, by its key or by its shape; keeps the rest", async () => {
+    const lines: string[] = [];
+    const fetchImpl = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1));
+    const rt = `mrt_${'z'.repeat(43)}`;
+    await f(`${URL_}/cb?code=abc&state=xyz&after=k1&limit=20`);
+    await f(
+      `${URL_}/up?X-Amz-Credential=AKIA1&X-Amz-Signature=deadbeef&access_token=t1&format=ndjson`,
+    );
+    await f(`${URL_}/v1/models?credential=gh&q=${encodeURIComponent(TOKEN.token)}&r=${rt}&flag`);
+    expect(lines).toEqual([
+      `[http] GET ${URL_}/cb?code=REDACTED&state=REDACTED&after=k1&limit=20 → 204 (1 ms)`,
+      `[http] GET ${URL_}/up?X-Amz-Credential=REDACTED&X-Amz-Signature=REDACTED&access_token=REDACTED&format=ndjson → 204 (1 ms)`,
+      `[http] GET ${URL_}/v1/models?credential=gh&q=REDACTED&r=REDACTED&flag → 204 (1 ms)`,
+    ]);
+  });
+
   it('prints no header and no body: no token, either way', async () => {
     const lines: string[] = [];
     const rt = `mrt_${'z'.repeat(43)}`;

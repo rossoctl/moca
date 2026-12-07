@@ -107,7 +107,8 @@ const sha256 = (s: string) => `sha256:${createHash('sha256').update(s).digest('h
 const lengthOf = (v: unknown) => ({
   length: typeof v === 'string' ? v.length : JSON.stringify(v ?? null).length,
 });
-const secretLooking = (s: string) =>
+/** A JWT or a refresh token anywhere in `s`. */
+export const secretLooking = (s: string) =>
   JWT_RE.test(s) || s.startsWith(REFRESH_TOKEN_PREFIX) || REFRESH_RE.test(s);
 
 /**
@@ -179,6 +180,10 @@ export interface StreamEnd {
  * (SSE events as the turn reader parses them, or NDJSON lines). `done` runs once: at the end, on a
  * failure (`error`), or when the reader stops early (`closedBy: 'reader'`, as a turn does after its
  * terminal frame; `error` instead when the request's signal aborted).
+ *
+ * The answer returned is a new Response: its status, statusText and headers are kept, but `url`,
+ * `redirected` and `type` take a constructed Response's defaults ('', false, 'default'). No
+ * client reads them; one that starts to must not take a streamed answer through here.
  */
 export function tapStream(
   res: Response,
