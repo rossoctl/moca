@@ -2139,12 +2139,13 @@ Known limits: a claimed build is not re-queued if the agent dies mid-build (canc
 /v1/templates/{id}/builds/{build}/cancel`, and create it again); one poll builds up to
 `SBX_BUILD_CONCURRENCY` builds, and builds are not scheduled across hosts.
 
-To remove the agent: `systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer`,
-delete the four units,
-`/usr/local/libexec/sbx-host-agent.sh`, `/etc/sbx/host-agent.env`, `/etc/sbx/host-agent.token` and
-`/etc/sbx/host-agent/`,
-and `systemctl daemon-reload`; drop the host from `SBX_TEMPLATE_HOSTS` and re-run `setup.sh` to
-revoke its token. The workers it installed stay installed: `install-host.sh --uninstall <worker>`
+To remove the agent: `sudo deploy/sbx/install-host.sh --uninstall-host-agent`. It disables both
+timers and removes exactly the files the installer recorded (`host-agent` lines of
+`/etc/sbx/manifest`): the env file, token, API CA, `/etc/sbx/host-agent/`'s files, the script and the
+four units. Then drop the host from `SBX_TEMPLATE_HOSTS` and re-run `setup.sh` to revoke its token.
+An agent installed by hand before the installer existed has no such lines: run
+`install-host.sh --host-agent` over it once first, or remove its files by hand (the list above).
+The workers it installed stay installed: `install-host.sh --uninstall <worker>`
 each one (their ids are the `agent-installed` lines of `/etc/sbx/manifest`).
 
 ### Priority and preemption
