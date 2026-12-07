@@ -16,7 +16,7 @@ import {
   type WorkerRuntime,
 } from '../src/worker.js';
 import { adoptTurnSlot } from '../src/turn-slot.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 /** A connected loopback socket pair. Returns [serverSide, clientSide, cleanup]. */
 async function socketPair(): Promise<[Socket, Socket, () => void]> {

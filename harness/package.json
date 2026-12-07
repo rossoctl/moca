@@ -40,6 +40,7 @@
     "redis": "^6.4.0"
   },
   "devDependencies": {
+    "@moca/test-utils": "workspace:*",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.0",

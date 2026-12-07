@@ -71,31 +71,12 @@ func (d *drainTimers) new(dur time.Duration) drainTimer {
 	return t
 }
 
-// beforeTimeout is testwait.BeforeTimeout: a wait that only a defect leaves blocked selects on
-// it to name the defect.
-func beforeTimeout(t *testing.T) <-chan struct{} {
-	return testwait.BeforeTimeout(t)
-}
-
-// await receives from c, or fails naming what did not happen.
-func await[T any](t *testing.T, c <-chan T, what string) T {
-	t.Helper()
-	select {
-	case v := <-c:
-		return v
-	case <-beforeTimeout(t):
-		t.Fatalf("%s did not happen", what)
-		var zero T
-		return zero
-	}
-}
-
 // armed returns watchDrain's ceiling and quiet timers once it has made both, which it
 // does only after runCtx ends.
 func (d *drainTimers) armed(t *testing.T) (hard, quiet *fakeTimer) {
 	t.Helper()
 	for range 2 {
-		f := await(t, d.made, "watchDrain arming its timers")
+		f := testwait.Recv(t, d.made, "watchDrain arming its timers")
 		switch f.d {
 		case testCeiling:
 			hard = f
@@ -116,7 +97,7 @@ func (f *fakeTimer) fire(t *testing.T) {
 	t.Helper()
 	select {
 	case f.c <- time.Time{}:
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatalf("watchDrain never waited on its %v timer", f.d)
 	}
 }
@@ -130,7 +111,7 @@ func (f *fakeTimer) rearmed(t *testing.T, returned <-chan struct{}) time.Duratio
 		return d
 	case <-returned:
 		t.Fatal("watchDrain force-closed the pipes and returned at an expiry that found progress: trailing output is lost")
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("the quiet timer re-arming after progress did not happen")
 	}
 	return 0
@@ -165,7 +146,7 @@ func TestWatchDrainClosesWhenPumpsGoQuiet(t *testing.T) {
 	cancel()
 	_, quiet := timers.armed(t)
 	quiet.fire(t) // a grace with no read
-	await(t, returned, "watchDrain returning after a quiet grace")
+	testwait.Recv(t, returned, "watchDrain returning after a quiet grace")
 
 	if !out.isClosed() {
 		t.Error("stdout pipe was never force-closed: a wedged pump would block Run forever")
@@ -198,7 +179,7 @@ func TestWatchDrainHoldsOffWhileReadsProgress(t *testing.T) {
 		}
 	}
 	close(done) // Run reached a return path
-	await(t, returned, "watchDrain returning once the exec finished")
+	testwait.Recv(t, returned, "watchDrain returning once the exec finished")
 	if pipe.isClosed() {
 		t.Error("the pipe was force-closed as the exec finished")
 	}
@@ -228,7 +209,7 @@ func TestWatchDrainClosesAtTwiceGraceAfterTheLastRead(t *testing.T) {
 		t.Fatalf("re-armed for %v, want a second full %v", d, testGrace)
 	}
 	quiet.fire(t) // the second window passes in silence
-	await(t, returned, "watchDrain returning after the second, silent grace")
+	testwait.Recv(t, returned, "watchDrain returning after the second, silent grace")
 	if !pipe.isClosed() {
 		t.Error("never closed after a single read followed by silence: the quiet period does not end")
 	}
@@ -259,7 +240,7 @@ func TestWatchDrainClosesAtCeilingDespiteProgress(t *testing.T) {
 		t.Fatalf("progress reset the ceiling %d times and stopped it %d: the activity reset has no ceiling", n, stops)
 	}
 	hard.fire(t) // ...until the ceiling, progress or not
-	await(t, returned, "watchDrain returning at the ceiling")
+	testwait.Recv(t, returned, "watchDrain returning at the ceiling")
 	if !pipe.isClosed() {
 		t.Fatal("the pipe was never force-closed despite reaching the ceiling: the activity reset has no ceiling")
 	}
@@ -276,7 +257,7 @@ func TestWatchDrainLeavesPipesAloneWhenExecFinishes(t *testing.T) {
 
 	returned := startDrain(context.Background(), done, &reads, timers, pipe)
 	close(done) // Run reached a return path
-	await(t, returned, "watchDrain returning when the exec finished (its goroutine leaks for every exec)")
+	testwait.Recv(t, returned, "watchDrain returning when the exec finished (its goroutine leaks for every exec)")
 	if pipe.isClosed() {
 		t.Error("a healthy exec's pipe was force-closed")
 	}
@@ -305,12 +286,12 @@ func TestWatchDrainWaitsForRunCtxBeforeAnyClose(t *testing.T) {
 	ctx := &watchedCtx{Context: context.Background(), waiting: make(chan struct{})}
 
 	returned := startDrain(ctx, done, &reads, timers, pipe)
-	await(t, ctx.waiting, "watchDrain waiting on the run context")
+	testwait.Recv(t, ctx.waiting, "watchDrain waiting on the run context")
 	if n := len(timers.made); n != 0 {
 		t.Fatalf("watchDrain armed %d timers while the run context was still live", n)
 	}
 	close(done)
-	await(t, returned, "watchDrain returning when the exec finished")
+	testwait.Recv(t, returned, "watchDrain returning when the exec finished")
 	if pipe.isClosed() {
 		t.Error("the pipe was force-closed while the run context was still live")
 	}

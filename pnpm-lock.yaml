@@ -39,6 +39,9 @@ importers:
         specifier: ^6.4.0
         version: 6.4.0
     devDependencies:
+      '@moca/test-utils':
+        specifier: workspace:*
+        version: link:../packages/test-utils
       tsx:
         specifier: ^4.23.15
         version: 4.23.15
@@ -76,6 +79,9 @@ importers:
         specifier: ^6.4.0
         version: 6.4.0
     devDependencies:
+      '@moca/test-utils':
+        specifier: workspace:*
+        version: link:../test-utils
       '@types/node':
         specifier: ^22.20.7
         version: 22.20.7
@@ -208,6 +214,9 @@ importers:
         specifier: ^6.4.0
         version: 6.4.0
     devDependencies:
+      '@moca/test-utils':
+        specifier: workspace:*
+        version: link:../test-utils
       '@types/node':
         specifier: ^22.20.7
         version: 22.20.7
@@ -267,6 +276,9 @@ importers:
         specifier: workspace:*
         version: link:../k8s-sandbox
     devDependencies:
+      '@moca/test-utils':
+        specifier: workspace:*
+        version: link:../test-utils
       '@types/node':
         specifier: ^22.20.7
         version: 22.20.7
@@ -307,6 +319,9 @@ importers:
         specifier: ^6.4.0
         version: 6.4.0
     devDependencies:
+      '@moca/test-utils':
+        specifier: workspace:*
+        version: link:../test-utils
       '@types/node':
         specifier: ^22.20.7
         version: 22.20.7
@@ -353,6 +368,9 @@ importers:
       '@moca/session-backend':
         specifier: workspace:*
         version: link:../session-backend
+      '@moca/test-utils':
+        specifier: workspace:*
+        version: link:../test-utils
       '@moca/work-queue':
         specifier: workspace:*
         version: link:../work-queue
@@ -378,12 +396,27 @@ importers:
         specifier: ^2.9.1
         version: 2.9.1
 
+  packages/test-utils:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.20.7
+        version: 22.20.7
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@22.20.7)(vite@8.4.0(@types/node@22.20.7)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+
   packages/work-queue:
     dependencies:
       redis:
         specifier: ^6.4.0
         version: 6.4.0
     devDependencies:
+      '@moca/test-utils':
+        specifier: workspace:*
+        version: link:../test-utils
       typescript:
         specifier: ^7.0.2
         version: 7.0.2

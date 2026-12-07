@@ -108,7 +108,7 @@ func ctx(t *testing.T) context.Context {
 
 func recv[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
-	return recvNamed(t, ch, "handler call")
+	return testwait.Recv(t, ch, "handler call")
 }
 
 func TestRegisterPassesAWorkingListener(t *testing.T) {
@@ -306,18 +306,6 @@ func acceptOne(t *testing.T, ln net.Listener) {
 	r.conn.Close()
 }
 
-// recvNamed is recv naming what it waits for.
-func recvNamed[T any](t *testing.T, ch <-chan T, what string) T {
-	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-testwait.BeforeTimeout(t):
-		t.Fatalf("timed out waiting for %s", what)
-		panic("unreachable")
-	}
-}
-
 // captureLog sends the log package's output to a buffer a test can wait on.
 func captureLog(t *testing.T) *syncBuffer {
 	t.Helper()
@@ -352,7 +340,7 @@ func TestClientReplaysWithoutFurtherCallsAfterServerRestart(t *testing.T) {
 	h2 := newRecorder()
 	startServer(t, ctlPath, []int{os.Getuid()}, h2)
 	// No client call from here on.
-	call := recvNamed(t, h2.regs, "the automatic replay")
+	call := testwait.Recv(t, h2.regs, "the automatic replay")
 	if call.vmID != "vm-1" || call.sid != "run-a" {
 		t.Fatalf("replayed %q %q", call.vmID, call.sid)
 	}
@@ -635,13 +623,13 @@ func TestCloseAbandonsAReaperMidAttempt(t *testing.T) {
 	wantAbandoned(t, c.Register(short, "vm-2", "s", nil, f))
 	h.release()
 	recv(t, h.regs) // bound server-side: an orphan for the reaper
-	pollUntil(t, "the reaper's Unregister to park in the handler", func() bool {
-		return parkedIn("(*gatedRecorder).Unregister") > 0
+	testwait.PollUntil(t, "the reaper's Unregister to park in the handler", func() bool {
+		return testwait.ParkedIn("(*gatedRecorder).Unregister") > 0
 	})
 
 	done := make(chan struct{})
 	go func() { _ = c.Close(); close(done) }()
-	recvNamed(t, done, "Close to end the reaper's attempt")
+	testwait.Recv(t, done, "Close to end the reaper's attempt")
 	c.mu.Lock()
 	reaping := c.reaping
 	c.mu.Unlock()
@@ -904,7 +892,7 @@ func TestCloseStopsTheHealLoop(t *testing.T) {
 	waitHealFailed(t, logs, ctlPath) // the loop is retrying
 	done := make(chan struct{})
 	go func() { _ = c.Close(); close(done) }()
-	recvNamed(t, done, "Close to stop the heal loop")
+	testwait.Recv(t, done, "Close to stop the heal loop")
 	c.mu.Lock()
 	healing := c.healing
 	c.mu.Unlock()
@@ -1050,7 +1038,7 @@ func TestClientClosesItsDupAfterUnregister(t *testing.T) {
 // the file may remain, but connecting must be refused.
 func assertSocketGone(t *testing.T, path string) {
 	t.Helper()
-	pollUntil(t, "the listening socket to go: an fd leaked", func() bool {
+	testwait.PollUntil(t, "the listening socket to go: an fd leaked", func() bool {
 		conn, err := net.Dial("unix", path)
 		if err != nil {
 			return true

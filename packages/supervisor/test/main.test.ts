@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { readConfig } from '../src/config.js';
 import { startSupervisor } from '../src/main.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 // A worker that comes up, reports ready, and serves nothing. Enough to prove the supervisor
 // binds, forks, and refuses when the pool is at cap.
@@ -145,7 +145,8 @@ describe('shutdown (§3.9)', () => {
       config: readConfig(shutdownEnv()),
       workerEntry: inertWorker,
       log: (l) => logs.push(l),
-      shutdownGraceMs: 250,
+      // An idle pool drains at once; a turn left open would show as a timeout, not as grace_expired.
+      shutdownGraceMs: 3_600_000,
     });
     await sup.close();
     expect(logs.filter((l) => l.event === 'shutdown_step').map((l) => l.step)).toEqual([
@@ -168,7 +169,8 @@ describe('shutdown (§3.9)', () => {
       config: readConfig(shutdownEnv()),
       workerEntry: inertWorker,
       log: () => {},
-      shutdownGraceMs: 250,
+      // An idle pool drains at once; a turn left open would show as a timeout, not as grace_expired.
+      shutdownGraceMs: 3_600_000,
     });
     const warm = connect(sup.adminPort, '127.0.0.1');
     await once(warm, 'connect');
@@ -188,7 +190,8 @@ describe('shutdown (§3.9)', () => {
       config: readConfig(shutdownEnv()),
       workerEntry: inertWorker,
       log: (l) => logs.push(l),
-      shutdownGraceMs: 150,
+      // The grace period is what this test exercises: it expires at once, with the turn still open.
+      shutdownGraceMs: 0,
     });
     await until(() => expect(sup.pool.views()[0]!.healthy).toBe(true));
     // Occupy the estimate with no prospect of a reconciling `load`: inert-worker has no

@@ -79,6 +79,39 @@ pre-commit install
 - Redis required for session-backend and `@moca/server` workload tests
 - Live smoke tests gated by env vars (M3_LIVE_SMOKE, etc.)
 
+### Tests and time
+
+A test that waits on the clock passes on a quiet laptop and fails on a loaded CI runner. Tests
+wait on events:
+
+- **Block on the event that ends the wait**: a promise the fake resolves, a write the store
+  announces, a socket's `close`; in Go, a channel the fake closes. No sleep, no `vi.waitFor`,
+  `expect.poll`, `Eventually` or polling loop.
+- **A hang is the failure.** No timer raced beside the wait. vitest's `testTimeout` ends a hung
+  test (5 s, 30 s in harness and mocactl); go test's `-timeout` ends a hung Go test.
+- **Assert on what happened, not how long it took.** `expect(Date.now() - t0).toBeLessThan(d)`
+  and `time.Since(start) > d` are flakes. To show a call does not wait for X, hold X until the
+  call has returned.
+- **Keep timers out with an hour, and make them expire with 0 or a deadline already past.** A
+  timeout that is the behaviour under test is an expired one, not a 200 ms one. Node fires a delay
+  above `2 ** 31 - 1` ms at once.
+- **Drive timers through a seam**: `vi.useFakeTimers()` for code on the global timers, or an
+  injected clock or timer. Existing seams to copy: sandbox-relay's `RelayTimers`, the `now` option
+  of harness's `select-sandbox` and `TurnRegistry`, and the `now` and `sleep` fields in
+  remote-worker's `cmd/sbx` and `internal/egress`.
+- **Mutation-check each fix.** Put the bug back and see the test fail or hang.
+
+The `check-test-timing` pre-commit hook flags these in every Go and TypeScript test file, in CI
+too, except the KVM gate tests (`*_kvm_test.go`), which wait for the rig that can verify them. It
+judges a duration where it is written: in a timer call's arguments; where a timeout, wait or
+deadline is set; in an option named for a timer (`cancelPauseMs`, `renewMs`, `heartbeatMs`); or
+in an `_MS` environment variable's value. A duration passed through any other variable is out of
+its sight. Shared waits: `until` and `nextTurn` from `@moca/test-utils` in TypeScript, and
+`internal/testwait` in Go.
+Reporting an elapsed time in a log call is fine, as is a timeout in a matcher's expected value. A
+line that needs real time, such as a live integration test or a `spawnSync` bound, carries
+`// timing: <reason>`.
+
 ## Context Budget
 
 Redirect long command output to files — never pollute conversation context:

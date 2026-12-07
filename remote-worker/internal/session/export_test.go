@@ -1,33 +1,25 @@
 package session
 
 import (
-	"sync"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
-// The change broadcast a test's wait blocks on: closed and replaced on every stateChanged
-// call and every Changed a test's fake makes, so a wait that took it before checking its
-// condition wakes on any change after that check.
-var (
-	changeMu sync.Mutex
-	changeCh = make(chan struct{})
-)
+// changes is the broadcast a test's wait blocks on: woken on every stateChanged call and every
+// Changed a test's fake makes, so a wait that took its channel before checking its condition
+// wakes on any change after that check.
+var changes testwait.Changes
 
-func init() { stateChanged = Changed }
+func init() { stateChanged = changes.Notify }
 
 // Changed wakes every wait on the state that changed. A fake calls it after each write.
-func Changed() {
-	changeMu.Lock()
-	close(changeCh)
-	changeCh = make(chan struct{})
-	changeMu.Unlock()
-}
+func Changed() { changes.Notify() }
 
-// NextChange is closed by the next change after it is taken.
-func NextChange() <-chan struct{} {
-	changeMu.Lock()
-	defer changeMu.Unlock()
-	return changeCh
+// WaitFor blocks until cond holds, rechecking it after each change (testwait.Changes.WaitFor).
+func WaitFor(t testwait.F, what string, cond func() bool) {
+	t.Helper()
+	changes.WaitFor(t, what, cond)
 }
 
 // SlotsHeld reports the exec slots s's connections hold: a slot is freed once its terminal

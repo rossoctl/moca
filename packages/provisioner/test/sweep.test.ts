@@ -15,7 +15,7 @@ import {
 } from '../src/provisioner.js';
 import { BundleStore } from '../src/seed.js';
 import { FakeKube, workloadTemplate } from './fake-kube.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 import { quiet } from './helpers/quiet.js';
 
 // The orphan sweep (spec §6.2): a workload's objects go once its Redis record is missing, deleted,

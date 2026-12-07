@@ -25,7 +25,7 @@ vi.mock('@moca/harness/run-turn', () => ({
 
 import { startServer } from '../src/server.js';
 import { executeTurn, runTurn } from '@moca/harness/run-turn';
-import { nextTurn, until } from './helpers/until.js';
+import { nextTurn, until } from '@moca/test-utils';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const signer = makeSigner(privateKey.export({ format: 'pem', type: 'pkcs8' }).toString());

@@ -205,6 +205,7 @@ describe('WorkerPool hand-off', () => {
 
 describe('WorkerPool restart', () => {
   it('marks the worker unhealthy and re-forks after the backoff', () => {
+    // timing: the harness's timers and clock are injected; the backoff is a value read back
     const h = harness({ restartBackoffMs: 250 });
     h.forked[0]!.ready();
     h.forked[0]!.exit(1);
@@ -219,6 +220,7 @@ describe('WorkerPool restart', () => {
   });
 
   it('backs off exponentially while it keeps crashing', () => {
+    // timing: the harness's timers and clock are injected; the backoff is a value read back
     const h = harness({ restartBackoffMs: 250 });
     for (let i = 0; i < 3; i += 1) {
       h.forked.at(-1)!.exit(1);
@@ -231,6 +233,7 @@ describe('WorkerPool restart', () => {
   });
 
   it('resets the exponent after a run that actually lasted', () => {
+    // timing: the harness's timers and clock are injected; the backoff is a value read back
     const h = harness({ restartBackoffMs: 250, healthyRunMs: 10_000 });
     h.forked[0]!.exit(1);
     h.runTimers();

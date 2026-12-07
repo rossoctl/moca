@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // PR #763 second review (G2): the ownership walk is a lease-start step of its own, as the
@@ -82,7 +84,7 @@ func TestLeaseNormaliseIsNotChargedToTheBudget(t *testing.T) {
 	var ph Phases
 	errc := make(chan error, 1)
 	early := make(chan bool, 1) // whether the Exec returned before its normalise step
-	execs := blockedIn("(*pool).ExecPhased")
+	execs := testwait.BlockedIn("(*pool).ExecPhased")
 	go func() {
 		e := Exec{Command: "one", TimeoutS: 10, Mode: ModeLease, ModeEpoch: 1}
 		_, err := p.ExecPhased(context.Background(), "k", e, &capturingSink{}, &ph)
@@ -99,7 +101,7 @@ func TestLeaseNormaliseIsNotChargedToTheBudget(t *testing.T) {
 	// The budget's timer fired inside Advance, readying an Exec that waits on it; the Exec must
 	// block on its normalise step again, not return.
 	waitGoroutines(t, "the Exec ended while its lease was still normalising",
-		func() int { return blockedIn("(*pool).ExecPhased") }, execs+1, early)
+		func() int { return testwait.BlockedIn("(*pool).ExecPhased") }, execs+1, early)
 	close(release)
 	err := <-errc
 	if <-early {

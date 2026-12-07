@@ -20,7 +20,7 @@ import {
   CANCEL_SKEW_MS,
 } from '../src/turn-registry.js';
 import type { TurnStreamFrame } from '../src/turn-stream.js';
-import { nextTurn, until } from './helpers/until.js';
+import { nextTurn, until } from '@moca/test-utils';
 
 const URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 // timing: renewMs drives the registry's real renewal interval, whose ticks the waits below count

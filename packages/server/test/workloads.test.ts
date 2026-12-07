@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { keyIdFor, makeSigner, publicKeyToBase64 } from '@moca/control-plane';
 import { startServer } from '../src/server.js';
 import { seedBytesNeeded } from '../src/workloads.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 // The workload lifecycle against a real Redis (its Lua compare-and-set is the point) and a fake
 // Context Service that implements the trusted API's observable rules.

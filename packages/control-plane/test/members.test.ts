@@ -23,7 +23,7 @@ import { buildHandler } from '../src/server.js';
 import { ctx, codeOf, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 import type { TokenClaims } from '../src/token.js';
 import { queuedOn } from './helpers/locks.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 // Enrollment and roles through the API (enrollment and roles spec §3-§6).
 

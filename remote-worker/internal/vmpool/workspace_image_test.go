@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // The image size every test below builds. Small on purpose: these tests are about the
@@ -208,7 +210,7 @@ func TestConcurrentWorkspaceImageBuildsNeverExposeAnUnformattedImage(t *testing.
 		t.Fatalf("a builder finished while the image was still being built: %v", err)
 	}
 	waitGoroutines(t, "a builder finished while the image was still being built",
-		func() int { return blockedIn("ensureWorkspaceImage") }, builders, errs)
+		func() int { return testwait.BlockedIn("ensureWorkspaceImage") }, builders, errs)
 	close(release)
 	wg.Wait()
 	close(errs)

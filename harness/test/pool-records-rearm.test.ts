@@ -1,7 +1,7 @@
 import net from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RedisRecordStore, recordsKey, type SandboxRecord } from '../src/pool-records.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 /**
  * An ESTABLISHED store must survive Redis going away for longer than the reconnect bound (#423).

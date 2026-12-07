@@ -62,7 +62,7 @@ func (s *recSink) waitEvent(t *testing.T, decision string) Event {
 	t.Helper()
 	giveUp := testwait.BeforeTimeout(t)
 	for {
-		changed := nextChange()
+		changed := changes.Next()
 		for _, e := range s.events() {
 			if e.Decision == decision {
 				return e
@@ -825,7 +825,8 @@ func TestUnregisterAbortsInFlightTunnels(t *testing.T) {
 		t.Fatalf("client not closed: %v", err)
 	}
 	h.sink.waitEvent(t, DecisionAborted)
-	waitNoneIn(t, "(*proxyConn).serve") // every event the conn would emit is out
+	testwait.PollUntil(t, "no goroutine in (*proxyConn).serve", // every event the conn would emit is out
+		func() bool { return testwait.GoroutinesIn("(*proxyConn).serve") == 0 })
 	for _, e := range h.sink.events() {
 		if e.Decision == DecisionTunnel {
 			t.Fatalf("aborted tunnel also logged as tunnel: %+v", h.sink.events())

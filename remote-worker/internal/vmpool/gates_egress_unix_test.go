@@ -19,6 +19,7 @@ import (
 	"github.com/rossoctl/moca/remote-worker/internal/egress"
 	"github.com/rossoctl/moca/remote-worker/internal/egress/control"
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // mapResolver resolves only the names it holds; anything else is NXDOMAIN-shaped.
@@ -196,7 +197,7 @@ func TestGateEgressThroughVsock(t *testing.T) {
 
 	// The audit event is emitted when the proxied connection finishes, which can trail the
 	// guest seeing EOF, so wait for it.
-	giveUp := beforeTimeout(t)
+	giveUp := testwait.BeforeTimeout(t)
 	for sawForward := false; !sawForward; {
 		ev, next := audit.eventsAndNext()
 		for _, e := range ev {

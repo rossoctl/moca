@@ -20,7 +20,7 @@ import { claimTurn, deadLetterTurn } from '../src/turn-claim.js';
 import { asyncFinalizeState, ownerAdmission } from '../src/async-worker.js';
 import { TurnCounter } from '../src/worker.js';
 import { SubjectCounter } from '../src/subject-quota.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 // Production timings make a faithful reclaim test wait 90 s+, which CI will not gate on. These are

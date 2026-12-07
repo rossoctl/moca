@@ -17,7 +17,7 @@ import {
   seedWorkspace,
 } from '../src/run-turn.js';
 import { buildLeafBindScript, configCacheDir } from '../src/config-overlay.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 /**
  * The template seed (session-templates spec §5), run through a fake transport that executes the

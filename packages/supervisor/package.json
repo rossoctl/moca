@@ -15,6 +15,7 @@
     "@moca/control-plane": "workspace:*",
     "@moca/harness": "workspace:*",
     "@moca/session-backend": "workspace:*",
+    "@moca/test-utils": "workspace:*",
     "@moca/work-queue": "workspace:*",
     "@types/node": "^22.20.7",
     "redis": "^6.4.0",

@@ -18,6 +18,7 @@ import (
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
 	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // recorder is a Sink that keeps every chunk, tagged by stream.
@@ -489,7 +490,7 @@ func TestStdinRoundTripsThroughBase64(t *testing.T) {
 	// Bound the run. If stdin is ever written-but-not-closed, `base64 -d` never
 	// sees EOF — the exact regression this test exists to catch — and without a
 	// bound that hangs until `go test`'s timeout instead of failing here by name.
-	ctx := beforeTimeout(t)
+	ctx := testwait.Context(t)
 
 	var r recorder
 	code, err := wexec.BashRunner{}.Run(ctx, wexec.Spec{
@@ -518,7 +519,7 @@ func TestStdinRoundTripsThroughBase64(t *testing.T) {
 func TestNoStdinStillTerminates(t *testing.T) {
 	// Bounded, so a regression cannot leak the `cat` child past the test.
 	var r recorder
-	_, err := wexec.BashRunner{}.Run(beforeTimeout(t), wexec.Spec{
+	_, err := wexec.BashRunner{}.Run(testwait.Context(t), wexec.Spec{
 		ReqID: 11, Command: "cat", Streaming: true,
 	}, &r)
 	if errors.Is(err, wexec.ErrTimeout) || errors.Is(err, wexec.ErrAborted) {
@@ -592,7 +593,7 @@ func TestAbortKillsGrandchild(t *testing.T) {
 	// test binary's timeout.
 	select {
 	case <-done:
-	case <-giveUp(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("Run did not return after the abort: the drain was not bounded")
 	}
 

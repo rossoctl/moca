@@ -44,7 +44,7 @@ import {
 } from './helpers/deps.js';
 import { activationLock } from '../src/activation-lock.js';
 import { lockOn, queuedOn } from './helpers/locks.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 const EX = resolve(__dirname, '../../../deploy/sbx/template-onboarding/examples');
 const SPEC = JSON.parse(readFileSync(join(EX, 'django__django-11133.json'), 'utf8')) as Record<

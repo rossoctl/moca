@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // syncBuffer is a bytes.Buffer safe to share between the log package and the test.
@@ -55,7 +57,7 @@ func TestHealLogsAFirstTryReconnect(t *testing.T) {
 	h2 := newRecorder()
 	s1.Close()
 	startServer(t, ctlPath, []int{os.Getuid()}, h2)
-	recvNamed(t, h2.regs, "the automatic replay")
+	testwait.Recv(t, h2.regs, "the automatic replay")
 
 	waitFor(t, "a reconnect line after a first-try heal", func() bool {
 		return strings.Contains(buf.String(), "replayed 1 registrations")

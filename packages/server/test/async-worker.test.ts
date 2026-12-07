@@ -34,7 +34,7 @@ const {
 } = await import('../src/async-worker.js');
 
 import { SubjectCounter } from '../src/subject-quota.js';
-import { nextTurn, until } from './helpers/until.js';
+import { nextTurn, until } from '@moca/test-utils';
 
 /** A port nothing listens on: a real socket target, with no real Redis needed. */
 async function closedPort(): Promise<number> {

@@ -53,7 +53,7 @@ vi.mock('@moca/harness/run-leaf', () => ({
 
 import { startServer, armRunReaper } from '../src/server';
 import * as leafResultStore from '@moca/harness/leaf-result-store';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 /** The mocked store's shared Map — see the vi.mock factory above. */
 const memOf = () => (leafResultStore as unknown as { __mem: Map<string, string> }).__mem;

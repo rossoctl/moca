@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // leaseLauncher wraps the fake launcher so its VMs also implement leaseCgrouper and
@@ -405,7 +407,7 @@ func TestLeaseExecsSerialise(t *testing.T) {
 	}
 	go run("a")
 	<-entered
-	parked := parkedIn("(*pool).execLease")
+	parked := testwait.ParkedIn("(*pool).execLease")
 	go run("b")
 	// b must be parked on the gate, not in Run, while a runs.
 	waitParked(t, "(*pool).execLease", parked+1, entered, errs)
@@ -1051,7 +1053,7 @@ func TestLeaseExecDuringIdleEndGetsAFreshVM(t *testing.T) {
 		err error
 	}
 	done := make(chan out, 1)
-	parked := parkedIn("(*pool).execLease")
+	parked := testwait.ParkedIn("(*pool).execLease")
 	go func() {
 		var ph Phases
 		_, err := p.ExecPhased(context.Background(), "k", leaseExec("two", 1), &capturingSink{}, &ph)

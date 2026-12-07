@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"testing"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // TestCloseWaitsForAnInFlightReplenishmentWarm pins the leak that made E10 rung 4's
@@ -49,13 +51,13 @@ func TestCloseWaitsForAnInFlightReplenishmentWarm(t *testing.T) {
 	<-entered
 
 	closed := make(chan error, 1)
-	waiting := waitingIn("(*pool).Close")
+	waiting := testwait.WaitingIn("(*pool).Close")
 	go func() { closed <- p.Close() }()
 
 	// The property: Close must not return while a warm whose VM it is responsible for
 	// destroying is still in flight. Close blocks on the warm's WaitGroup; the unfixed
 	// Close never waits there, so this hangs or Close has returned below.
-	waitGoroutines(t, "Close waiting on the warm", func() int { return waitingIn("(*pool).Close") }, waiting+1, closed)
+	waitGoroutines(t, "Close waiting on the warm", func() int { return testwait.WaitingIn("(*pool).Close") }, waiting+1, closed)
 	select {
 	case err := <-closed:
 		t.Fatalf("Close returned (err=%v) while a replenishment warm was still in flight — "+

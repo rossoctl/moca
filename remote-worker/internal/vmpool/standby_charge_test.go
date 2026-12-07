@@ -7,6 +7,8 @@ import (
 	"math"
 	"sync"
 	"testing"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // This file pins #644: paused standbys are charged at dirty-page cost (their
@@ -210,7 +212,7 @@ func TestEvictionShedsAsMuchDirtyChargeAsAdmissionNeeds(t *testing.T) {
 	case <-entered: // run-z's own Run started: the admission went through
 	case err := <-done:
 		t.Fatalf("new run against a standby-heavy host: %v — eviction must shed enough dirty charge to fund it", err)
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("run-z neither reached Run nor returned — admission stuck")
 	}
 	if evicted := p.Stats().BudgetEvictions - before; evicted != 8 {
@@ -351,7 +353,7 @@ func TestSequentialWarmAcquiresOnOneRunShedIdleStandbys(t *testing.T) {
 	case <-entered: // the second warm acquire reached Run: the promotion was funded
 	case err := <-done:
 		t.Fatalf("second warm acquire on run-z: %v — the promotion must be funded from other runs' standbys", err)
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("second warm acquire neither reached Run nor returned — promotion stuck")
 	}
 	// 2816 - 32 + 288 = 3072 > 2880, short 192 MiB = six floor-charged standbys.
@@ -416,7 +418,7 @@ func TestPromotionEvictionSparesThePromotingRun(t *testing.T) {
 	case err = <-done:
 	case <-entered:
 		t.Fatal("run-y's warm acquire was admitted instead of refused — it is now parked in hold's gate, which is exactly what spending the promoting run's own standbys would buy")
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("run-y's warm acquire neither reached Run nor returned — admission stuck")
 	}
 	if ReasonOf(err) != RefuseMemoryBudget {

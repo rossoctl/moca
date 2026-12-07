@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // fakeVMPrivDirtyKB is what every fakeVM reports: a fixed figure, so an Exec's peak and
@@ -110,7 +112,7 @@ func TestVMMPeakKeepsTheMaximumAndTheLastReading(t *testing.T) {
 	p := startVMMPeak(vm, time.Millisecond) // timing: paces the samples; the feed orders them
 	// The VMM's cost rises to 900 and falls back before the Exec ends: the peak is what a
 	// template must cover, the last reading is what the VM settled at.
-	giveUp := beforeTimeout(t)
+	giveUp := testwait.BeforeTimeout(t)
 	for i, kb := range []int64{100, 900, 400} {
 		select {
 		case vm.kb <- kb:

@@ -261,7 +261,7 @@ describe('guardSchemaVersion (#509)', () => {
         component: 'cp',
         url: 'redis://x',
         retryMs: 100,
-        maxBackoffMs: 400,
+        maxBackoffMs: 400, // timing: fake timers; the cap the advances below step through
         newClient,
         exit: () => undefined,
         ...quiet,

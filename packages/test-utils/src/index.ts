@@ -4,14 +4,17 @@ import { onTestFailed, onTestFinished } from 'vitest';
  * Resolves once `check` holds: it returns anything but `false` without throwing, so it takes a
  * boolean condition or an assertion (`() => expect(x).toBe(1)`, which returns its Assertion) alike,
  * sync or async. So a check must return a boolean or assert: a stray value, such as
- * `arr.find(...)` or a block body with no `return`, holds at once. (mocactl's `until` takes
- * booleans only.) It rechecks after each event-loop turn, or once an async check settles, for its
- * first checks, then paces them, so a long wait does not take the CPU from the tests running beside
- * it. A wait that never holds fails at the test's timeout, which then prints where it was and the
- * last failure. Not for use while `setImmediate` or `setTimeout` is faked (a bare `vi.useFakeTimers()`
- * fakes both); faking only `setInterval` is fine.
+ * `arr.find(...)` or a block body with no `return`, holds at once. It rechecks after each event-loop
+ * turn, or once an async check settles, for its first checks, then paces them, so a long wait does
+ * not take the CPU from the tests running beside it. A wait that never holds fails at the test's
+ * timeout, which then prints where it was, the last failure and `lastFrame` (a rendered view, say).
+ * Not for use while `setImmediate` or `setTimeout` is faked (a bare `vi.useFakeTimers()` fakes
+ * both); faking only `setInterval` is fine.
  */
-export async function until(check: () => unknown): Promise<void> {
+export async function until(
+  check: () => unknown,
+  lastFrame?: () => string | undefined,
+): Promise<void> {
   let last: unknown;
   const holds = async () => {
     try {
@@ -25,8 +28,13 @@ export async function until(check: () => unknown): Promise<void> {
   let waiting = true;
   const at = new Error(`until: still waiting on ${String(check)}`);
   onTestFailed(() => {
-    if (waiting)
-      console.error(at.stack, last === undefined ? '' : `\nlast failure: ${String(last)}`);
+    if (!waiting) return;
+    const frame = lastFrame?.();
+    console.error(
+      at.stack +
+        (last === undefined ? '' : `\nlast failure: ${String(last)}`) +
+        (frame === undefined ? '' : `\n--- last frame ---\n${frame}\n------------------`),
+    );
   });
   // A test that timed out ends the wait by throwing, so neither this loop nor the rest of the
   // abandoned test runs on into the tests after it.

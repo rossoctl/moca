@@ -11,6 +11,7 @@ import type { RecordStore, SandboxRecord } from '@moca/harness';
 import { installShutdownSignals, startRelay } from '../src/main.js';
 import type { DetachMarks } from '../src/relay.js';
 import { conditions } from './helpers/conditions.js';
+import { nextTurn } from '@moca/test-utils';
 
 // #453 acceptance: a graceful stop with two attached workers removes both presence records and writes
 // both detach marks BEFORE the relay is down. Real grpc-js transport, so tryShutdown's wait on the
@@ -101,8 +102,6 @@ const settled = (p: Promise<unknown>) => {
   void p.then(() => (done = true));
   return () => done;
 };
-/** Lets every pending callback run, so a settle that is due has happened. */
-const flush = () => new Promise((r) => setImmediate(r));
 
 describe('relay graceful shutdown (#453)', () => {
   for (const split of [false, true]) {
@@ -131,7 +130,7 @@ describe('relay graceful shutdown (#453)', () => {
       void w1.ended.then(() => (w1Ended = true));
       // Two removes and two marks, held: the stop waits on them.
       await untilLength(held, 4);
-      await flush();
+      await nextTurn();
       expect(done()).toBe(false);
       // sbx-2's land and its stream ends; sbx-1's stream, its writes still held, is still open.
       // Ended before its writes landed, it would have ended first.

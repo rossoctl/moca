@@ -13,6 +13,7 @@ import (
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
 	ga "github.com/rossoctl/moca/remote-worker/internal/guestagent"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // Level 2 in the pool (plan 5, Task 5): process-kind routing, the tracked mirror, process
@@ -1030,7 +1031,7 @@ func TestDowngradeWaitsForInFlightExec(t *testing.T) {
 		err     error
 	}
 	setc := make(chan setResult, 1)
-	parked := parkedIn("(*pool).waitLeaseGate")
+	parked := testwait.ParkedIn("(*pool).waitLeaseGate")
 	go func() {
 		stopped, err := p.SetMode("k", ModeLease, 2)
 		setc <- setResult{stopped, err}
@@ -1154,7 +1155,7 @@ func TestDowngradeGraceDoesNotCutAfterAnExecStopped(t *testing.T) {
 
 	errA := execAsync(p, "k", Exec{Command: "a", TimeoutS: MaxExecTimeoutS, Mode: ModeLeaseProcesses, ModeEpoch: 1})
 	<-enteredA
-	parked := parkedIn("(*pool).execLease") // any that another test left parked
+	parked := testwait.ParkedIn("(*pool).execLease") // any that another test left parked
 	errB := execAsync(p, "k", Exec{Command: "b", TimeoutS: MaxExecTimeoutS, Mode: ModeLease, ModeEpoch: 2})
 	waitParked(t, "(*pool).execLease", parked+1, errB) // B queued on the gate
 	type setResult struct {
@@ -1502,7 +1503,7 @@ func TestLeaseEndSyncEndsAtItsBound(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EndLease: %v", err)
 		}
-	case <-beforeTimeout(t):
+	case <-testwait.BeforeTimeout(t):
 		t.Fatal("EndLease is still waiting on its sync past LeaseEndSyncTimeout")
 	}
 	if l := logs.String(); !strings.Contains(l, "lease end sync") || !strings.Contains(l, context.DeadlineExceeded.Error()) {
@@ -1565,7 +1566,7 @@ func TestCloseSyncsLeasesConcurrentlyUnderOneBound(t *testing.T) {
 	go func() { closed <- p.Close() }()
 	// Close arms its bound before it starts a sync. Every sync starts before the bound fires:
 	// one that started after it would follow its VM's destroy.
-	giveUp := beforeTimeout(t)
+	giveUp := testwait.BeforeTimeout(t)
 	for n := range len(keys) {
 		select {
 		case <-entered:

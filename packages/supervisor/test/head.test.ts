@@ -3,7 +3,7 @@ import { createServer, connect, type Socket } from 'node:net';
 import { once } from 'node:events';
 import { maxHeaderSize } from 'node:http';
 import { headerBlockEnd, sessionIdFromHead, readHead, MAX_HEAD_BYTES } from '../src/head.js';
-import { until } from './helpers/until.js';
+import { until } from '@moca/test-utils';
 
 async function socketPair(): Promise<[Socket, Socket, () => void]> {
   const listener = createServer();
