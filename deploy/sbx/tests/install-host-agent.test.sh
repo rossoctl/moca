@@ -45,16 +45,18 @@ if [[ -n "$hdr" && "$(cat "$hdr")" == "Authorization: Bearer $MOCK_TOKEN" ]]; th
 printf '%s' "$code"
 MOCK
 # The build's tools, on the unit's PATH (SBX_UNIT_PATH below): fakes, so a test can remove one.
-for t in podman go firecracker jailer jq curl flock; do
+for t in podman go firecracker jailer curl flock; do
   [[ -f "$TMP/bin/$t" ]] || { printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/$t"; }
 done
-# The unit's PATH below is $TMP/bin:/usr/bin:/bin, so a test can remove a tool: what the agent needs
-# beyond that comes from here. sha256sum: macOS has only shasum.
-if command -v sha256sum >/dev/null; then ln -s "$(command -v sha256sum)" "$TMP/bin/sha256sum"
-else printf '#!/usr/bin/env bash\nexec shasum -a 256 "$@"\n' >"$TMP/bin/sha256sum"; fi
-# jq must really work: host-agent.sh parses with it.
-rm -f "$TMP/bin/jq"; command -v jq >/dev/null || fail 'these tests need jq on PATH'; ln -s "$(command -v jq)" "$TMP/bin/jq"
+# chmod the files written here, before any link below: a chmod through a link would reach the real
+# binary, which a CI runner's root owns.
 chmod +x "$TMP/bin"/*
+# The unit's PATH below is $TMP/bin:/usr/bin:/bin, so a test can remove a tool: what the agent needs
+# beyond that comes from here. sha256sum: macOS has only shasum. jq must really work: host-agent.sh
+# parses with it.
+if command -v sha256sum >/dev/null; then ln -s "$(command -v sha256sum)" "$TMP/bin/sha256sum"
+else printf '#!/usr/bin/env bash\nexec shasum -a 256 "$@"\n' >"$TMP/bin/sha256sum"; chmod +x "$TMP/bin/sha256sum"; fi
+command -v jq >/dev/null || fail 'these tests need jq on PATH'; ln -s "$(command -v jq)" "$TMP/bin/jq"
 
 export PATH="$TMP/bin:$PATH" SBX_UNIT_DIR="$TMP/units" SBX_ENV_DIR="$TMP/etc" SBX_SRV="$TMP/srv"
 export SBX_LIBEXEC_DIR="$TMP/libexec" SBX_SKIP_ROOT_CHECK=1 SBX_BIN_DIR="$TMP/usrbin"
@@ -103,14 +105,16 @@ grep -q 'template-build.sh' "$TMP/out" || fail 'the checkout refusal does not na
 pass 'a bad bundle, token, kernel or checkout is refused before anything is written, naming it'
 
 # Every missing prerequisite at once: KVM, the build's tools on the unit's PATH, the worker binaries.
-mv "$SBX_KVM_DEV" "$TMP/kvm.away"; mv "$TMP/bin/firecracker" "$TMP/bin/go" "$TMP/"; rm -f "$SBX_BIN_DIR/moca-egress"
+# firecracker and jailer: tools no CI runner has in /usr/bin (podman and go may be there, and the
+# unit's PATH here includes it).
+mv "$SBX_KVM_DEV" "$TMP/kvm.away"; mv "$TMP/bin/firecracker" "$TMP/bin/jailer" "$TMP/"; rm -f "$SBX_BIN_DIR/moca-egress"
 ! install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail 'installed with prerequisites missing'
-for want in "$SBX_KVM_DEV" firecracker go moca-egress; do
+for want in "$SBX_KVM_DEV" firecracker jailer moca-egress; do
   grep -q -- "$want" "$TMP/out" || fail "the prerequisite refusal does not name $want: $(cat "$TMP/out")"
 done
 grep -q 'SBX_UNIT_PATH\|the unit.s PATH' "$TMP/out" || fail 'a missing tool is not said to be missing from the unit PATH'
 [[ ! -e "$SBX_ENV_DIR/host-agent.env" ]] || fail 'the prerequisite refusal wrote files'
-mv "$TMP/kvm.away" "$SBX_KVM_DEV"; mv "$TMP/firecracker" "$TMP/go" "$TMP/bin/"; : >"$SBX_BIN_DIR/moca-egress"; chmod +x "$SBX_BIN_DIR/moca-egress"
+mv "$TMP/kvm.away" "$SBX_KVM_DEV"; mv "$TMP/firecracker" "$TMP/jailer" "$TMP/bin/"; : >"$SBX_BIN_DIR/moca-egress"; chmod +x "$SBX_BIN_DIR/moca-egress"
 pass 'every missing prerequisite is named in one refusal, the unit PATH named for tools'
 
 # With auto-install off, no worker binary or worker-defaults is needed.
@@ -186,10 +190,10 @@ MOCK_TOKEN=other check && fail 'the check passed with a token the control plane 
 grep -q '^FAIL .*token' "$TMP/out" || fail "a refused token is not named: $(cat "$TMP/out")"
 MOCK_CP_DOWN=1 check && fail 'the check passed with the control plane down'
 grep -q '^FAIL .*reach' "$TMP/out" || fail "an unreachable control plane is not named: $(cat "$TMP/out")"
-mv "$TMP/bin/podman" "$TMP/podman.away"
-check && fail 'the check passed without podman'
-grep -q '^FAIL .*podman' "$TMP/out" || fail "a missing tool is not named: $(cat "$TMP/out")"
-mv "$TMP/podman.away" "$TMP/bin/podman"
+mv "$TMP/bin/jailer" "$TMP/jailer.away"
+check && fail 'the check passed without jailer'
+grep -q '^FAIL .*jailer' "$TMP/out" || fail "a missing tool is not named: $(cat "$TMP/out")"
+mv "$TMP/jailer.away" "$TMP/bin/jailer"
 MOCK_TIMERS_INACTIVE=1 check || fail 'stopped timers failed the check (they are a warning: an install may not have enabled them yet)'
 grep -q '^warn .*timer' "$TMP/out" || fail "stopped timers are not reported: $(cat "$TMP/out")"
 ! grep -q "$TOKEN" "$TMP/out" || fail 'the check printed the token'
