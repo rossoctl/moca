@@ -1,4 +1,5 @@
 import {
+  abortName,
   errorName,
   secretLooking,
   STREAM_TYPE_RE,
@@ -13,8 +14,10 @@ import {
  * the duration. No header and no body is ever printed, so no token can appear and it is allowed on
  * every command, `login` too.
  *
- * A streamed answer (SSE or NDJSON) gets two lines: one when its headers arrive, and one when its
- * body ends (or fails, or the reader stops early), with its bytes and the duration from the request.
+ * The duration runs from the request until the answer's headers arrive; its body is not timed (a
+ * JSON answer's is read at once, after them). A streamed answer (SSE or NDJSON) gets two lines: one
+ * when its headers arrive, and one when its body ends (or fails, or the reader stops early), with
+ * its bytes and the duration from the request to its last byte.
  */
 
 /** The categories `MOCACTL_DEBUG` knows (a comma-separated list). */
@@ -113,7 +116,7 @@ export function wrapHttpDebug(
     } catch (err) {
       const signal = init?.signal ?? req?.signal;
       write(
-        `${head} ${signal?.aborted ? 'AbortError' : String(errorName(err))} (${ms(start, now())})`,
+        `${head} ${signal?.aborted ? abortName(signal) : errorName(err)} (${ms(start, now())})`,
       );
       throw err;
     }

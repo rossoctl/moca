@@ -103,6 +103,43 @@ describe('wrapHttpDebug', () => {
     ]);
   });
 
+  it("names an abort by its signal's reason, and a nameless thrown value as Error", async () => {
+    const lines: string[] = [];
+    const rejecting = (async (_i: unknown, init?: RequestInit) => {
+      if (init?.signal?.aborted) throw init.signal.reason;
+      throw 'not an Error';
+    }) as unknown as typeof fetch;
+    const f = wrapHttpDebug(rejecting, (l) => lines.push(l), ticking(1));
+    const timedOut = new AbortController();
+    timedOut.abort(new DOMException('timed out', 'TimeoutError'));
+    await expect(f(`${URL_}/v1/a`, { signal: timedOut.signal })).rejects.toBeDefined();
+    const custom = new AbortController();
+    custom.abort('no name');
+    await expect(f(`${URL_}/v1/b`, { signal: custom.signal })).rejects.toBeDefined();
+    await expect(f(`${URL_}/v1/c`)).rejects.toBe('not an Error');
+    expect(lines).toEqual([
+      `[http] GET ${URL_}/v1/a → TimeoutError (1 ms)`,
+      `[http] GET ${URL_}/v1/b → AbortError (1 ms)`,
+      `[http] GET ${URL_}/v1/c → Error (1 ms)`,
+    ]);
+  });
+
+  it('says a stream failed when its body throws a value with no name', async () => {
+    const lines: string[] = [];
+    const b = pushedBody();
+    const fetchImpl = (async () =>
+      new Response(b.body, {
+        headers: { 'content-type': 'text/event-stream' },
+      })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1));
+    const res = await f(`${URL_}/v1/turn`, { method: 'POST' });
+    b.fail({});
+    await expect(res.text()).rejects.toBeDefined();
+    expect(lines.at(-1)).toBe(
+      `[http] POST ${URL_}/v1/turn → 200 stream failed: Error after 0 bytes (2 ms)`,
+    );
+  });
+
   it('labels a stream when its headers arrive and again when it ends, with its bytes', async () => {
     const lines: string[] = [];
     const b = pushedBody();

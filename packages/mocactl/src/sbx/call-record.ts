@@ -161,10 +161,25 @@ const iso = (ms: number) => new Date(ms).toISOString();
 /** A streamed answer: Server-Sent Events (a turn) or NDJSON (an egress export). */
 export const STREAM_TYPE_RE = /^\s*(text\/event-stream|application\/(x-)?ndjson)\b/i;
 
-/** A transport error as the record names it: its code or class, never its message (a host). */
-export const errorName = (err: unknown) =>
-  (err as { cause?: { code?: unknown } } | undefined)?.cause?.code ??
-  (err as Error | undefined)?.name;
+/**
+ * A transport error as the record names it: its code or class, never its message (a host); 'Error'
+ * for a thrown value with neither, so a failure is never written as no error at all.
+ */
+export const errorName = (err: unknown): string => {
+  const code = (err as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+  if (code !== undefined && code !== null && code !== '') return String(code);
+  const name = (err as { name?: unknown } | undefined)?.name;
+  return typeof name === 'string' && name !== '' ? name : 'Error';
+};
+
+/**
+ * An aborted signal's cause, by its reason's name: AbortError for a plain abort() (Ctrl-C),
+ * TimeoutError for AbortSignal.timeout(), or a reason's own class.
+ */
+export const abortName = (signal: AbortSignal): string => {
+  const name = (signal.reason as { name?: unknown } | undefined)?.name;
+  return typeof name === 'string' && name !== '' ? name : 'AbortError';
+};
 
 /** How a tapped stream ended: its bytes, their sha256 and frames; an error or an early close. */
 export interface StreamEnd {
@@ -179,7 +194,7 @@ export interface StreamEnd {
  * A streamed answer with its body passed through as it arrives, counted: bytes, their sha256, frames
  * (SSE events as the turn reader parses them, or NDJSON lines). `done` runs once: at the end, on a
  * failure (`error`), or when the reader stops early (`closedBy: 'reader'`, as a turn does after its
- * terminal frame; `error` instead when the request's signal aborted).
+ * terminal frame; `error` instead when the request's signal aborted: its reason's name).
  *
  * The answer returned is a new Response: its status, statusText and headers are kept, but `url`,
  * `redirected` and `type` take a constructed Response's defaults ('', false, 'default'). No
@@ -230,7 +245,7 @@ export function tapStream(
       try {
         r = await reader.read();
       } catch (err) {
-        end({ error: signal?.aborted ? 'AbortError' : errorName(err) });
+        end({ error: signal?.aborted ? abortName(signal) : errorName(err) });
         if (!cancelled) controller.error(err);
         return;
       }
@@ -247,7 +262,7 @@ export function tapStream(
     },
     async cancel(reason) {
       cancelled = true;
-      end(signal?.aborted ? { error: 'AbortError' } : { closedBy: 'reader' });
+      end(signal?.aborted ? { error: abortName(signal) } : { closedBy: 'reader' });
       await reader.cancel(reason).catch(() => undefined);
     },
   });
