@@ -281,7 +281,8 @@ templates: what a sandbox is created from:
                                                  poll a build (--build; default: the newest) until
                                                  registered, failed, rejected or cancelled, saying
                                                  each status, and why while it waits queued (no
-                                                 host reported, disk floor, hosts busy); exit 0
+                                                 build host, none reported, disk floor, hosts
+                                                 busy); exit 0
                                                  only on registered, 1 on any other end, 5 past S
                                                  seconds (--timeout, default 3600), 130 on Ctrl-C
                                                  (the build goes on)

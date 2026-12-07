@@ -60,6 +60,8 @@ Other messages:
 - **A template build stays `queued`**: `mocactl sbx templates show ID` and `templates follow` say why
   when no host can take it now. With no reason shown, a host takes it at its next poll, within
   about 2 minutes.
+  - **this deployment has no host that builds templates**: its build hosts were removed after
+    your build was queued. Tell your operator, or cancel it (`templates cancel ID --build B`).
   - **no build host has reported recently**: the host agent may not be installed or running. Tell
     your operator.
   - **every build host is below its disk floor**: tell your operator if it lasts.

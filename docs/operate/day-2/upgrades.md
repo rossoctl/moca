@@ -141,7 +141,7 @@ rule 5).
 
 - **The default sandbox image carries pip and libatomic
   ([#1145](https://github.com/rossoctl/moca/issues/1145)).** Both leaf images
-  (`remote-worker/Dockerfile`, `Dockerfile.runtime`) install `python3-pip` and `libatomic`, so a
+  (`remote-worker/Dockerfile`, `remote-worker/Dockerfile.runtime`) install `python3-pip` and `libatomic`, so a
   sandbox can install Python packages into `/workspace` and run a downloaded Node.js binary. A
   sandbox gets them only from a template built on the new image: publish the new
   `moca-remote-worker` image, then rebuild the default template from it. That means a new spec

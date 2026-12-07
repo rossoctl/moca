@@ -429,7 +429,8 @@ host's bearer), `worker-defaults.env` (the settings every worker the agent insta
    - **Before writing anything,** it checks every prerequisite and names all the missing ones at once:
      `/dev/kvm`; `podman`, `go`, `firecracker`, `jailer`, `jq`, `curl` and `flock` on systemd's
      default PATH (link a `go` in `/usr/local/go/bin` into `/usr/local/bin`); the kernel; the
-     checkout; and the worker binary and `moca-egress`.
+     checkout; and, with auto-install on (`SBX_AGENT_INSTALL=1` in the bundle), the worker binary
+     and `moca-egress`.
    - **It installs** the bundle into `/etc/sbx/` with its modes, the agent and its four units, then
      enables both timers.
    - **It ends with the agent's read-only check,** and exits 1 if the host isn't ready yet. Run the
