@@ -59,7 +59,8 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
   vCPUs (`memory`, `vcpus`), or `-` when no default build's size is known: there is no default
   build, its spec records no size (a build the deployment declared), or the builds list leaves it
   out (then a line under the table names it). `templates show ID --build B` shows one build's row,
-  with no `*`; its TAGS column says `default` when it is the default. `--json` gives every build's `spec`.
+  with no `*`; its TAGS column says `default` when it is the default. `--json` gives every build's
+  `spec`.
 
 **Use it:**
 
