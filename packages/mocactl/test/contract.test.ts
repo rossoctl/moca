@@ -271,7 +271,7 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   { method: 'delete', path: '/v1/subjects/{subject}/roles/admin' },
 ];
 
-// The fields of each Sandbox and template `mocactl sbx ls` / `templates` print.
+// The fields of each Sandbox and template `mocactl sbx list` / `templates list` print.
 const SBX_SANDBOX_READS = ['id', 'owner', 'name', 'template', 'state', 'reason', 'expiresAt'];
 const SBX_TEMPLATE_READS = ['id', 'description', 'tools', 'readiness', 'tags'];
 

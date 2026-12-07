@@ -309,7 +309,7 @@ describe('mocactl sbx credentials add --host', () => {
   });
 
   it('refuses --host outside credentials add', async () => {
-    const r = run(['ls', '--host', 'a.example'], {});
+    const r = run(['list', '--host', 'a.example'], {});
     expect(await r.code).toBe(2);
   });
 });
@@ -351,7 +351,7 @@ describe('mocactl sbx credentials list and delete', () => {
   };
 
   it('lists names and destinations, never a secret', async () => {
-    const r = run(['credentials', 'ls'], {
+    const r = run(['credentials', 'list'], {
       'GET /v1/credentials': () => ({
         status: 200,
         body: { credentials: [{ ...listed.credentials[0], secret: { password: PAT } }] },
@@ -364,26 +364,29 @@ describe('mocactl sbx credentials list and delete', () => {
     expect(out).not.toContain(PAT);
   });
 
-  it('lists with `credentials list` as with `ls`; both refuse extra arguments', async () => {
-    const r = run(['credentials', 'list'], {
-      'GET /v1/credentials': () => ({ status: 200, body: listed }),
-    });
-    expect(await r.code).toBe(0);
-    expect(r.s.io.outs.join('')).toContain('github.com,api.github.com');
-    for (const sub of ['ls', 'list']) {
+  it('lists with `credentials ls` (the old name) as with `list`; both refuse extra arguments', async () => {
+    for (const sub of ['list', 'ls']) {
+      const r = run(['credentials', sub], {
+        'GET /v1/credentials': () => ({ status: 200, body: listed }),
+      });
+      expect(await r.code).toBe(0);
+      expect(r.s.io.outs.join('')).toContain('github.com,api.github.com');
+      expect(r.s.io.errs.join('')).toBe('');
+    }
+    for (const sub of ['list', 'ls']) {
       const bad = run(['credentials', sub, 'extra'], {});
       expect(await bad.code).toBe(2);
       expect(bad.cp.calls).toEqual([]);
     }
   });
 
-  it('bare credentials points at credentials ls and prints its subcommands, with no request', async () => {
+  it('bare credentials points at credentials list and prints its subcommands, with no request', async () => {
     for (const argv of [['credentials'], ['credentials', '--json']]) {
       const r = run(argv, {});
       expect(await r.code).toBe(2);
       const err = r.s.io.errs.join('');
       expect(err).toMatch(
-        /^sbx: credentials needs a subcommand; to list the credentials, use 'mocactl sbx credentials ls'\nusage:\n/,
+        /^sbx: credentials needs a subcommand; to list the credentials, use 'mocactl sbx credentials list'\nusage:\n/,
       );
       expect(err).toContain('mocactl sbx credentials add NAME');
       expect(err).not.toContain('mocactl sbx templates');
@@ -407,7 +410,7 @@ describe('mocactl sbx credentials list and delete', () => {
   it('needs only the sandbox login, not a harness', async () => {
     const s = setup({ loggedIn: false });
     const cp = fakeCp({});
-    const code = await sbxMain(['credentials', 'ls'], s.env, s.io, {
+    const code = await sbxMain(['credentials', 'list'], s.env, s.io, {
       home: s.home,
       fetchImpl: cp.fetchImpl,
     });
@@ -418,7 +421,7 @@ describe('mocactl sbx credentials list and delete', () => {
 describe('mocactl sbx credentials, errors', () => {
   it('reports an unmounted route (404 not_found) as not offered, exit 2, on every route', async () => {
     for (const [argv, stdin] of [
-      [['credentials', 'ls'], ''],
+      [['credentials', 'list'], ''],
       [['credentials', 'delete', 'g'], ''],
       [['credentials', 'add', 'g', '--preset', 'github'], PAT],
     ] as const) {

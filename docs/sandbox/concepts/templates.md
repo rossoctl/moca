@@ -265,7 +265,7 @@ the [Template API](../reference/templates-api.md#quotas).
 
 An admin can **promote** a template to system-wide, to offer it to everyone without charging
 anyone's allowance for it. Every template has one of three kinds, shown in the `KIND` column of
-`mocactl sbx templates ls` and as `kind` in the API:
+`mocactl sbx templates list` and as `kind` in the API:
 
 | Kind       | What it is                                                                                    | Charged to            |
 | ---------- | --------------------------------------------------------------------------------------------- | --------------------- |

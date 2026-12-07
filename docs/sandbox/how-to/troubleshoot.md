@@ -48,7 +48,7 @@ Other messages:
 - **"sandbox failure: … no live worker for sandbox …"** (this is what "template unavailable" looks
   like today): the template's worker is not attached, usually because the KVM host is down or being
   maintained. Nothing you can fix; tell your operator, and wait.
-- **"at most 3 live sandboxes per user"** or **"the sandbox service is at capacity"**: `mocactl sbx ls`
+- **"at most 3 live sandboxes per user"** or **"the sandbox service is at capacity"**: `mocactl sbx list`
   shows yours; pull and `mocactl sbx rm` one you no longer need.
 - **"template busy; retry later"**: too many users on that template at once. Retry in a while.
 - **"refused by policy rule …"** (a template create): the rule the create failed and why;
@@ -56,7 +56,7 @@ Other messages:
   `mocactl sbx policy` lists the profiles' envelopes. **"over your … quota"**: `mocactl sbx quota`.
 - **"this deployment has no host that builds templates"** (a template create): the deployment
   has no build host, so nothing could ever build your template. Nothing was queued. Ask your
-  operator to add one, or use the templates it already has (`mocactl sbx templates ls`).
+  operator to add one, or use the templates it already has (`mocactl sbx templates list`).
 - **A template build stays `queued`**: `mocactl sbx templates show ID` and `templates follow` say why
   when no host can take it now. With no reason shown, a host takes it at its next poll, within
   about 2 minutes.
@@ -106,7 +106,7 @@ Other messages:
   `--trust`. Prefer the former: `--trust` takes the default grant without showing you what it is.
 - **Bob reports a missing compiler** (`go: command not found` and the like): the templates carry
   only the Pi toolchain, and anything more installs only on a template with egress, from a host on
-  the allowlist. See `mocactl sbx templates ls`, and [IBM Bob](connect-agents.md#ibm-bob).
+  the allowlist. See `mocactl sbx templates list`, and [IBM Bob](connect-agents.md#ibm-bob).
 - **Codex edits files on your laptop instead of in the sandbox**: check you started it with
   `mocactl sbx codex` (or the `-c mcp_servers.sandbox=…` line), and that `/mcp` in the TUI lists
   the `sandbox` tools. Note `mocactl sbx doctor`'s `agent config` check covers Claude Code,

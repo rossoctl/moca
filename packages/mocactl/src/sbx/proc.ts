@@ -34,12 +34,12 @@ import { printNotices } from './notices.js';
  * diagnostics to stderr. Exit 0, 1 on a refusal or failure, 130 on Ctrl-C (P5-R31).
  */
 
-const PROC_SUBS = ['start', 'ls', 'logs', 'stop'] as const;
+const PROC_SUBS = ['start', 'list', 'logs', 'stop'] as const;
 export type ProcSub = (typeof PROC_SUBS)[number];
 
 export type ProcArgs =
   | { sub: 'start'; command: string; name?: string; cwd?: string }
-  | { sub: 'ls' }
+  | { sub: 'list' }
   | { sub: 'logs'; process: ProcessSelector; tail?: number; raw?: boolean }
   | { sub: 'stop'; process: ProcessSelector; signal?: string };
 
@@ -55,7 +55,7 @@ export const PROC_FLAG_OWNER = {
 /** ProcessArgs.tail is a uint32: the most lines `--tail` may ask for (PR #814 review). */
 const MAX_TAIL = 0xffffffff;
 
-/** One process as `proc ls`, `proc stop` and `get` show it: `processRow`, sanitized. */
+/** One process as `proc list`, `proc stop` and `get` show it: `processRow`, sanitized. */
 export const processRowText = (v: TrackedProcessView): string => sanitizeRemote(processRow(v));
 
 /**
@@ -94,7 +94,7 @@ export function parseProcArgs(
       return `--${flag} only applies to proc ${owner}`;
     }
   }
-  if (v.json && s !== 'ls') return `proc ${s} has no --json output`;
+  if (v.json && s !== 'list') return `proc ${s} has no --json output`;
   if (s !== 'start' && command !== undefined) return `too many arguments for proc ${s}`;
   const tooMany = `too many arguments for proc ${s}`;
   const one = (xs: string[]) => (xs[0] !== undefined ? { sandbox: xs[0] } : {});
@@ -117,8 +117,8 @@ export function parseProcArgs(
         ...one(rest),
       };
     }
-    case 'ls':
-      return rest.length > 1 ? tooMany : { args: { sub: 'ls' }, ...one(rest) };
+    case 'list':
+      return rest.length > 1 ? tooMany : { args: { sub: 'list' }, ...one(rest) };
     case 'logs':
     case 'stop': {
       const [who, ...sandbox] = rest;
@@ -176,7 +176,7 @@ function procFailed(c: SbxCtx, id: string, sub: ProcSub, err: unknown, sent: boo
   if (c.signal?.aborted) {
     if (sub === 'start' || sub === 'stop') {
       c.io.err(
-        `sbx: interrupted: the process may have ${sub === 'start' ? 'started' : 'stopped'}; mocactl sbx proc ls shows it`,
+        `sbx: interrupted: the process may have ${sub === 'start' ? 'started' : 'stopped'}; mocactl sbx proc list shows it`,
       );
     }
     return SBX_EXIT.interrupted;
@@ -237,7 +237,7 @@ export async function cmdProc(
         c.io.out(`${sanitizeRemote(startedProcessText(p))} pid ${p.pid}\n`);
         return SBX_EXIT.ok;
       }
-      case 'ls': {
+      case 'list': {
         sent = true;
         const r = await x.process('list', {}, opts);
         printNotices(c, id, r.lease);

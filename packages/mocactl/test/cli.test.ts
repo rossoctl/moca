@@ -94,7 +94,7 @@ describe('main', () => {
   // `mocactl sbx` is dispatched before the flag table, and MOCACTL_PROFILE is how it picks a
   // profile, so the name has to be refused before that -- resolvePaths would throw inside it.
   it('refuses an unusable MOCACTL_PROFILE before the sbx dispatch', async () => {
-    for (const argv of [['sbx', 'ls'], ['sessions'], []]) {
+    for (const argv of [['sbx', 'list'], ['sessions'], []]) {
       const o = io();
       const build = vi.fn(fakeBuild);
       expect(await main(argv, { MOCACTL_PROFILE: '../bad' }, o, { buildRuntime: build })).toBe(2);

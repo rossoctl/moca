@@ -133,7 +133,7 @@ async function sandboxCheck(
         name,
         ok: false,
         detail: `${id}: ${describeError(err)}`,
-        fix: 'check the control plane is reachable (mocactl sbx ls), then run mocactl sbx doctor again',
+        fix: 'check the control plane is reachable (mocactl sbx list), then run mocactl sbx doctor again',
       },
       live: false,
     };

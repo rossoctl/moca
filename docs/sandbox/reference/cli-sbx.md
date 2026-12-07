@@ -124,7 +124,7 @@ a repository's sandbox, in the order you use it:
                                                  id_* stay behind unless --include-secrets;
                                                  --max-push: refuse a tree over MiB, default 256;
                                                  --max-file: refuse a file over MiB, default 12)
-  mocactl sbx ls [--all] [--include-deleted] [--json]
+  mocactl sbx list [--all] [--include-deleted] [--json]
                                                  your sandboxes (--all: everyone's; admins only;
                                                  --include-deleted: also those ended by sbx rm)
   mocactl sbx doctor [--sandbox SANDBOX] [--json]
@@ -146,7 +146,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                      [--lifetime DURATION] [--json]
                                                  create a sandbox; prints its id; --template: its
                                                  template, at a TAG or one BUILD (default: default,
-                                                 at its default tag); --name: a name sbx ls shows
+                                                 at its default tag); --name: a name sbx list shows
                                                  (a-z, 0-9 and -, not first; at most 63; unique
                                                  among your live sandboxes; default: a made-up
                                                  adjective-surname, such as eager-hopper);
@@ -188,7 +188,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  command (lease+processes only; CMD quoted as run's;
                                                  --cwd: D, inside /workspace; --name: N, unique
                                                  among the running ones); prints its id, name and pid
-  mocactl sbx proc ls [SANDBOX] [--json]         the tracked processes: id, name, pid, state
+  mocactl sbx proc list [SANDBOX] [--json]       the tracked processes: id, name, pid, state
                                                  (running, exited(code) or killed(signal)), age and
                                                  memory; an exited one stays until the lease ends
   mocactl sbx proc logs (NAME|ID) [--tail N] [--raw] [SANDBOX]
@@ -215,7 +215,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  10 minutes after the end, it is final)
 
 the credentials the host swaps in:
-  mocactl sbx credentials ls|list [--json]      the credentials the host swaps into your sandboxes' HTTPS requests
+  mocactl sbx credentials list [--json]         the credentials the host swaps into your sandboxes' HTTPS requests
   mocactl sbx credentials add NAME (--host DEST ... [--kind K] | --preset ID)
                                                  store one (the secret is read from stdin, never argv);
                                                  --host: where it is swapped in, DEST is
@@ -229,7 +229,7 @@ the credentials the host swaps in:
   mocactl sbx credentials delete NAME            delete one
 
 templates: what a sandbox is created from:
-  mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
+  mocactl sbx templates list [--json]            the templates a sandbox can be created from, with
                                                  their kind (built-in, system or personal),
                                                  onboarding state, readiness and tags, and where a
                                                  failed or rejected build ended

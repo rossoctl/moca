@@ -789,7 +789,9 @@ export async function resolveSandboxName(c: SbxCtx, name: string): Promise<strin
     return SBX_EXIT.failed;
   }
   if (live.length === 0) {
-    c.io.err(`sbx: you have no live sandbox named '${sanitizeRemote(name)}' (see mocactl sbx ls)`);
+    c.io.err(
+      `sbx: you have no live sandbox named '${sanitizeRemote(name)}' (see mocactl sbx list)`,
+    );
   } else {
     const ids = live.map((s) => sanitizeRemote(s.id)).join(', ');
     c.io.err(
@@ -814,7 +816,7 @@ function expiryText(s: SbxSandbox, nowS: number): string {
 }
 
 /**
- * `sbx ls`. A deleted sandbox is left out, in the table and in --json alike, unless
+ * `sbx list`. A deleted sandbox is left out, in the table and in --json alike, unless
  * `includeDeleted`: it was ended on purpose, so it is noise in a list of what one has. An expired
  * one stays, since nobody chose to end it. EXPIRES is relative: a live sandbox's deadline, an
  * ended one's end. The idle lifetime is `sbx get`'s.

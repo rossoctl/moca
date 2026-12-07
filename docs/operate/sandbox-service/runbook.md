@@ -290,7 +290,7 @@ Edit the list and re-run `setup.sh`. The control plane rolls with the new list:
   its next refresh. A sandbox token already issued keeps working until it expires: **within one
   token lifetime plus 30 s** (`SBX_TOKEN_TTL_MINUTES`, 15 minutes by default), and a command still
   running then is cancelled. The user's sandboxes are not deleted; delete them as an admin
-  (`mocactl sbx ls --all`, `mocactl sbx rm --force <sandbox id>`) if their work must go. The
+  (`mocactl sbx list --all`, `mocactl sbx rm --force <sandbox id>`) if their work must go. The
   `--force` is needed: `rm` first checks a sandbox for work not yet pulled, which takes a sandbox
   token, and an admin is never minted one for another user's sandbox.
 
@@ -381,7 +381,7 @@ sandboxes at another snapshot, or their commands change environment mid-work. In
 4. Re-run `setup.sh`, install the new worker (steps 4-5 above), and check it (step 6). New sandboxes
    of the template go to the new worker; existing ones stay on the old.
 5. Retire the old worker once it serves no live sandbox: `GET /v1/janitor/sandboxes` (the janitor's
-   token) lists each live sandbox with its `wrk`, and `mocactl sbx ls --all` (an admin) shows their
+   token) lists each live sandbox with its `wrk`, and `mocactl sbx list --all` (an admin) shows their
    templates. Then remove it as below.
 
 Both workers hold their snapshot's memory file in RAM (it is the guest's whole RAM image) until the
@@ -884,12 +884,12 @@ logged for that sandbox in that window. Every query below was checked against th
 the code it names; none has been run against a live deployment yet. The `jq` filters run on your
 machine (status.sh needs `jq` too); the host's commands run over ssh as in §8.
 
-**Which sandbox, whose, and when.** Get the sandbox id from the member (`mocactl sbx ls`, or
+**Which sandbox, whose, and when.** Get the sandbox id from the member (`mocactl sbx list`, or
 `.sbx/sandbox.json` in their repository), then, as an admin:
 
 ```bash
 SBX=sbx-…                   # the sandbox id
-mocactl sbx ls --all --include-deleted --json | jq --arg id "$SBX" '.[] | select(.id == $id)
+mocactl sbx list --all --include-deleted --json | jq --arg id "$SBX" '.[] | select(.id == $id)
   | {id, owner, template, state, created: (.createdAt | todate),
      ended: (if .terminatedAt then (.terminatedAt | todate) else null end)}'
 SUB=github:…                # its owner
@@ -1424,7 +1424,7 @@ ships the same lines.
 
 **What users see.** Every sandbox whose template runs on the host fails: `mocactl sbx run` and the
 agents' tools report `sandbox failure: … no live worker for sandbox <worker id>`, and
-`mocactl sbx doctor` fails its `exec` check. Login, `ls` and `create` still work, because the
+`mocactl sbx doctor` fails its `exec` check. Login, `list` and `create` still work, because the
 control plane runs in the cluster; a new sandbox fails the same way until the host is back.
 
 **What to tell them.** The service is best effort, business hours. Their laptops keep the original
@@ -1461,7 +1461,7 @@ worker runs: its `pool-N` cgroups then hold its live sandboxes' VMs.
 2. If the janitor is `skipped` on every run, or its timer is not `active`, nothing is being freed:
    fix that first (§7).
 3. If it runs but frees nothing, the disk is live sandboxes: `status.sh`'s `sandboxes live`, and
-   `mocactl sbx ls --all` as an admin to see whose. Ask users to `mocactl sbx rm` what they no
+   `mocactl sbx list --all` as an admin to see whose. Ask users to `mocactl sbx rm` what they no
    longer need.
 4. Lower `SBX_MAX_TOTAL` (and `SBX_MAX_PER_SUBJECT`) and re-run `setup.sh`, so fewer sandboxes can
    exist; existing ones are not affected.
@@ -1667,7 +1667,7 @@ What each step does:
    `python3 -m http.server 8080 --bind 127.0.0.1` must print `p<id> web pid <n>`. A later `sbx run`
    of `curl -s --max-time 5 http://127.0.0.1:8080/` must get the directory listing: the tracked
    process outlived the command that started it (10 tries, 1 s apart (each try up to 5 s), while
-   the server binds). `sbx proc ls` must show `web` running with that pid, and `sbx mode lease`
+   the server binds). `sbx proc list` must show `web` running with that pid, and `sbx mode lease`
    must print `stopped 1 tracked process: web (pid <n>)` on stdout. The same `curl` must then
    fail. Then it deletes the sandbox.
 

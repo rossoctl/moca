@@ -39,7 +39,7 @@ handling](concepts/isolation.md).
 | [Run your coding agent](how-to/connect-agents.md)                         | Claude Code, OpenCode, Codex CLI, IBM Bob and Pi against the sandbox          |
 | [Take the work back, and send more](how-to/push-and-pull.md)              | `sbx pull`, `pull --apply`, and what a patch may not touch                    |
 | [What `sbx up` changes in your repository](how-to/agent-configuration.md) | the agent configuration it writes, `--cortex`, and undoing it with `sbx rm`   |
-| [Work with a sandbox](how-to/work-with-a-sandbox.md)                      | `push`, `run`, `put`, `ls`, the shell, and what persists between calls        |
+| [Work with a sandbox](how-to/work-with-a-sandbox.md)                      | `push`, `run`, `put`, `list`, the shell, and what persists between calls      |
 | [Use credentials](how-to/egress-credentials.md)                           | egress credentials for GitHub and other allowlisted services                  |
 | [Make a template from a container image](how-to/template-from-image.md)   | a first template, step by step, from `python:3.12-slim`                       |
 | [Make your own templates](how-to/templates.md)                            | a template from an image pinned by digest                                     |
