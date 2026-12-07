@@ -486,8 +486,9 @@ inventory() {
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
   secs="$(start_seconds)"
   # The hash of this host's registry, not its name: enough for the control plane to recognise an
-  # image written with it (#1141), and it carries no account id, so the rule that the registry
-  # name never leaves the host still holds.
+  # image written with it (#1141). It is a hash of the name, not the name -- the inventory
+  # carries no registry host as text -- though it is unsalted, so a reader of host state can
+  # test a guessed name against it.
   [[ -z "${SBX_REGISTRY:-}" ]] ||
     reg="$(printf '%s' "$SBX_REGISTRY" | tr '[:upper:]' '[:lower:]' | sha256sum | cut -d' ' -f1)"
   {

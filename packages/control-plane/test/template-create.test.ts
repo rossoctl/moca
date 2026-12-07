@@ -946,6 +946,22 @@ describe("the deployment's own registry (#1141)", () => {
     });
   });
 
+  // The mirror of that: the bare spelling is pulled from the host's SBX_REGISTRY -- the very
+  // registry the name-keyed list restricts -- and the control plane never holds the name. A
+  // policy key that hashes to a reported hash names one, so its list binds the bare spelling
+  // too: one image, one verdict, however it is written.
+  it("holds the bare form to the allowedRepositories written for the registry's own name", async () => {
+    const d = withOwnRegistry('ghcr.io', {
+      ...benchmarkPolicy,
+      allowedRegistries: ['<default>', 'ghcr.io'],
+      allowedRepositories: { 'ghcr.io': ['team/*'] },
+    });
+    await expect(create(d, bareForm())).rejects.toMatchObject({
+      code: 'policy_refused',
+      message: `image repository images/moca-microvm is not allowed from registry ghcr.io (policy allowedRepositories)`,
+    });
+  });
+
   it("admits the host form under a policy that allows only the registry's own name", async () => {
     const d = withOwnRegistry('ghcr.io', {
       ...benchmarkPolicy,

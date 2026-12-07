@@ -454,6 +454,13 @@ export interface CheckOptions {
    * keys written for its name keep binding the image (#1141).
    */
   ownRegistryHost?: string;
+  /**
+   * Every registry the deployment's hosts call their own, by hash (ownRegistryHashes). A bare
+   * image is pulled from one of them -- the control plane never holds their names, but a policy
+   * key that hashes to a reported hash names one, so its repository list binds the bare spelling
+   * too (#1141).
+   */
+  ownRegistryHashes?: ReadonlySet<string>;
 }
 
 export function checkCreate(
@@ -525,7 +532,23 @@ export function checkCreate(
         .filter(([k]) => k.toLowerCase() === r)
         .map(([, l]) => l)
         .flat();
-    const regs = ownHost !== undefined && ownHost !== reg ? [reg, ownHost] : [reg];
+    // A bare image is pulled from a build host's own registry, whose name the control plane never
+    // holds -- but a policy key that hashes to a reported hash names one, so its list binds the
+    // bare spelling too: one image, one verdict, however it is written. Every own registry a
+    // policy names binds (a fleet's hosts may own several): the build host is not chosen at
+    // create, so the strict reading holds. An image written with a host is bound by that host
+    // alone (ownHost): the pull comes from no other registry.
+    const ownNamed =
+      ownHost === undefined && reg === '<default>' && opts.ownRegistryHashes !== undefined
+        ? [
+            ...new Set(
+              Object.keys(policy.allowedRepositories ?? {})
+                .map((k) => k.toLowerCase())
+                .filter((k) => opts.ownRegistryHashes!.has(registryHash(k))),
+            ),
+          ]
+        : [];
+    const regs = [...new Set([reg, ...(ownHost !== undefined ? [ownHost] : []), ...ownNamed])];
     const lists = regs
       .map((r) => ({ reg: r, list: listsOf(r) }))
       .filter(({ list }) => list.length > 0);

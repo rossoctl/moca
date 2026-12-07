@@ -73,6 +73,7 @@ import {
   policyProblems,
   QUOTA_KEYS,
   quotaFor,
+  registryHash,
   TEMPLATE_ID_RE,
   type MemoryAllowance,
   type Policy,
@@ -1388,6 +1389,7 @@ async function admitBuild(
         ? { gateRecordSchema: deps.config.sandbox.gateRecordSchema }
         : {}),
       ...(ownHost !== undefined ? { ownRegistryHost: ownHost } : {}),
+      ownRegistryHashes: own,
     },
   );
   const stream = `template/${id}`;
@@ -3331,7 +3333,7 @@ function profileWidens(cur: Profile, next: Profile): string[] {
  * than the one it replaces. Registries and their keys compare case-insensitively, as the policy
  * reads them. A profile removed, and every quota change, is not a widening.
  */
-function policyWidens(cur: Policy, next: Policy): string[] {
+function policyWidens(cur: Policy, next: Policy, own: ReadonlySet<string>): string[] {
   const out: string[] = [];
   for (const [name, n] of Object.entries(next.profiles)) {
     const c = Object.hasOwn(cur.profiles, name) ? cur.profiles[name] : undefined;
@@ -3368,9 +3370,11 @@ function policyWidens(cur: Policy, next: Policy): string[] {
   const nextRegs = lower(next.allowedRegistries);
   for (const [reg, list] of was) {
     // A registry dropped from allowedRegistries takes its list with it (policyProblems requires
-    // the key's registry to be allowed) -- unless `<default>` is allowed, because a deployment's
-    // own registry is admitted as `<default>` (#1141), so its images keep the list they had.
-    if (!nextRegs.has(reg) && !nextRegs.has('<default>')) continue;
+    // the key's registry to be allowed), and the list keeps binding only where a host owns the
+    // registry (`own`, by hash): its images are admitted as `<default>` (#1141), so the list is
+    // all that restricts them. With no host owning it -- or `<default>` itself no longer allowed
+    // -- dropping both is a pure narrowing.
+    if (!nextRegs.has(reg) && (!nextRegs.has('<default>') || !own.has(registryHash(reg)))) continue;
     const n = now.get(reg);
     if (!n || [...n].some((x) => !list.has(x))) {
       out.push('allowedRepositories');
@@ -3544,7 +3548,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       // roles spec, decision 1): an admin by an API grant may narrow the policy and change its
       // quotas, but adding a trusted gate record, a registry or a repository needs an admin named
       // in the settings. Without a members store every admin is one.
-      const widened = policyWidens(before, ctx.body as Policy);
+      const widened = policyWidens(before, ctx.body as Policy, ownRegistryHashes(deps));
       if (widened.length && deps.members && !deps.members.bootstrap.admins.includes(p.sub))
         throw new CpError(
           'forbidden',
