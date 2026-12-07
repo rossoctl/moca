@@ -1,0 +1,83 @@
+import { errorName, STREAM_TYPE_RE, tapStream, type StreamEnd } from './sbx/call-record.js';
+
+/**
+ * `MOCACTL_DEBUG=http`: one line per HTTP attempt on stderr while a command runs, so someone
+ * watching it can see which APIs it calls. Each line: the method, the URL (its userinfo and fragment
+ * dropped; its query kept), the status or the transport error, and the duration. No header and no
+ * body is ever printed, so no token can appear and it is allowed on every command, `login` too.
+ *
+ * A streamed answer (SSE or NDJSON) gets two lines: one when its headers arrive, and one when its
+ * body ends (or fails, or the reader stops early), with its bytes and the duration from the request.
+ */
+
+/** The categories `MOCACTL_DEBUG` knows (a comma-separated list). */
+export const DEBUG_CATEGORIES: readonly string[] = ['http'];
+
+/** `MOCACTL_DEBUG`'s categories: the known ones turned on, and any it does not know. */
+export function debugCategories(env: NodeJS.ProcessEnv): { on: Set<string>; unknown: string[] } {
+  const words = (env.MOCACTL_DEBUG ?? '')
+    .split(',')
+    .map((w) => w.trim())
+    .filter(Boolean);
+  return {
+    on: new Set(words.filter((w) => DEBUG_CATEGORIES.includes(w))),
+    unknown: words.filter((w) => !DEBUG_CATEGORIES.includes(w)),
+  };
+}
+
+/** A request's URL as printed: no userinfo and no fragment; the query stays. */
+export function debugUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    u.username = '';
+    u.password = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
+const ms = (start: number, end: number) => `${Math.max(0, Math.round(end - start))} ms`;
+
+function streamEnd(e: StreamEnd): string {
+  const bytes = `${e.bytes} bytes`;
+  if (e.error !== undefined) return `stream failed: ${String(e.error)} after ${bytes}`;
+  if (e.closedBy === 'reader') return `stream closed by reader after ${bytes}`;
+  return `stream ended: ${bytes}`;
+}
+
+/**
+ * `fetch`, printing each attempt with `write` (one line, no newline). `now` is a monotonic clock in
+ * ms (default `performance.now`).
+ */
+export function wrapHttpDebug(
+  fetchImpl: typeof fetch,
+  write: (line: string) => void,
+  now: () => number = () => performance.now(),
+): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const req = input instanceof Request ? input : undefined;
+    const method = init?.method ?? req?.method ?? 'GET';
+    const head = `[http] ${method} ${debugUrl(req ? req.url : String(input))} →`;
+    const start = now();
+    let res: Response;
+    try {
+      res = await fetchImpl(input, init);
+    } catch (err) {
+      const signal = init?.signal ?? req?.signal;
+      write(
+        `${head} ${signal?.aborted ? 'AbortError' : String(errorName(err))} (${ms(start, now())})`,
+      );
+      throw err;
+    }
+    if (res.body && STREAM_TYPE_RE.test(res.headers.get('content-type') ?? '')) {
+      write(`${head} ${res.status} streaming (${ms(start, now())})`);
+      return tapStream(res, init?.signal ?? req?.signal ?? undefined, (e) =>
+        write(`${head} ${res.status} ${streamEnd(e)} (${ms(start, now())})`),
+      );
+    }
+    write(`${head} ${res.status} (${ms(start, now())})`);
+    return res;
+  }) as typeof fetch;
+}

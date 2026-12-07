@@ -158,12 +158,100 @@ function bodyOf(text: string | undefined, request: boolean, more: ReadonlySet<st
 const iso = (ms: number) => new Date(ms).toISOString();
 
 /** A streamed answer: Server-Sent Events (a turn) or NDJSON (an egress export). */
-const STREAM_TYPE_RE = /^\s*(text\/event-stream|application\/(x-)?ndjson)\b/i;
+export const STREAM_TYPE_RE = /^\s*(text\/event-stream|application\/(x-)?ndjson)\b/i;
 
 /** A transport error as the record names it: its code or class, never its message (a host). */
-const errorName = (err: unknown) =>
+export const errorName = (err: unknown) =>
   (err as { cause?: { code?: unknown } } | undefined)?.cause?.code ??
   (err as Error | undefined)?.name;
+
+/** How a tapped stream ended: its bytes, their sha256 and frames; an error or an early close. */
+export interface StreamEnd {
+  bytes: number;
+  sha256: string;
+  frames: number;
+  error?: unknown;
+  closedBy?: 'reader';
+}
+
+/**
+ * A streamed answer with its body passed through as it arrives, counted: bytes, their sha256, frames
+ * (SSE events as the turn reader parses them, or NDJSON lines). `done` runs once: at the end, on a
+ * failure (`error`), or when the reader stops early (`closedBy: 'reader'`, as a turn does after its
+ * terminal frame; `error` instead when the request's signal aborted).
+ */
+export function tapStream(
+  res: Response,
+  signal: AbortSignal | undefined,
+  done: (end: StreamEnd) => void,
+): Response {
+  const sse = /event-stream/i.test(res.headers.get('content-type') ?? '');
+  const reader = res.body!.getReader();
+  const hash: Hash = createHash('sha256');
+  const decoder = new TextDecoder();
+  const parser = new SseParser();
+  let bytes = 0;
+  let frames = 0;
+  let partial = false; // NDJSON: the current line has bytes
+  let ended = false;
+  let cancelled = false;
+  const count = (chunk: Uint8Array) => {
+    if (sse) {
+      frames += parser.push(decoder.decode(chunk, { stream: true })).length;
+      return;
+    }
+    for (const b of chunk) {
+      if (b === 0x0a) {
+        if (partial) frames++;
+        partial = false;
+      } else if (b !== 0x0d) partial = true;
+    }
+  };
+  const end = (extra: { error?: unknown; closedBy?: 'reader' }) => {
+    if (ended) return;
+    ended = true;
+    if (sse) frames += parser.push(decoder.decode()).length + parser.end().length;
+    else if (partial) frames++;
+    done({
+      bytes,
+      sha256: `sha256:${hash.digest('hex')}`,
+      frames,
+      ...extra,
+    });
+  };
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      let r: ReadableStreamReadResult<Uint8Array>;
+      try {
+        r = await reader.read();
+      } catch (err) {
+        end({ error: signal?.aborted ? 'AbortError' : errorName(err) });
+        if (!cancelled) controller.error(err);
+        return;
+      }
+      if (cancelled) return;
+      if (r.done) {
+        end({});
+        controller.close();
+        return;
+      }
+      bytes += r.value.byteLength;
+      hash.update(r.value);
+      count(r.value);
+      controller.enqueue(r.value);
+    },
+    async cancel(reason) {
+      cancelled = true;
+      end(signal?.aborted ? { error: 'AbortError' } : { closedBy: 'reader' });
+      await reader.cancel(reason).catch(() => undefined);
+    },
+  });
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
 
 /** One endpoint a record spans: its name on the line and its base URL (never written). */
 interface RecordEndpoint {
@@ -286,8 +374,18 @@ export function openCallRecord(
           answerAt: iso(now()),
           ...(retryAfter !== null ? { retryAfter } : {}),
         });
-        return passThrough(res, init?.signal ?? undefined, (end) =>
-          write({ command, invocation, seq: rec.seq, event: 'stream_end', ...end }),
+        return tapStream(res, init?.signal ?? undefined, ({ bytes, sha256, frames, ...how }) =>
+          write({
+            command,
+            invocation,
+            seq: rec.seq,
+            event: 'stream_end',
+            bytes,
+            sha256,
+            frames,
+            endedAt: iso(now()),
+            ...how,
+          }),
         );
       }
       const text = await res
@@ -303,86 +401,6 @@ export function openCallRecord(
       });
       return res;
     }) as typeof fetch;
-
-  /**
-   * The answer with its body passed through as it arrives, counted: bytes, their sha256, frames
-   * (SSE events as the turn reader parses them, or NDJSON lines). `done` runs once: at the end, on a
-   * failure (`error`), or when the reader stops early (`closedBy: 'reader'`, as a turn does after its
-   * terminal frame; `error` instead when the request's signal aborted).
-   */
-  const passThrough = (
-    res: Response,
-    signal: AbortSignal | undefined,
-    done: (end: Record<string, unknown>) => void,
-  ): Response => {
-    const sse = /event-stream/i.test(res.headers.get('content-type') ?? '');
-    const reader = res.body!.getReader();
-    const hash: Hash = createHash('sha256');
-    const decoder = new TextDecoder();
-    const parser = new SseParser();
-    let bytes = 0;
-    let frames = 0;
-    let partial = false; // NDJSON: the current line has bytes
-    let ended = false;
-    let cancelled = false;
-    const count = (chunk: Uint8Array) => {
-      if (sse) {
-        frames += parser.push(decoder.decode(chunk, { stream: true })).length;
-        return;
-      }
-      for (const b of chunk) {
-        if (b === 0x0a) {
-          if (partial) frames++;
-          partial = false;
-        } else if (b !== 0x0d) partial = true;
-      }
-    };
-    const end = (extra: Record<string, unknown>) => {
-      if (ended) return;
-      ended = true;
-      if (sse) frames += parser.push(decoder.decode()).length + parser.end().length;
-      else if (partial) frames++;
-      done({
-        bytes,
-        sha256: `sha256:${hash.digest('hex')}`,
-        frames,
-        endedAt: iso(now()),
-        ...extra,
-      });
-    };
-    const body = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        let r: ReadableStreamReadResult<Uint8Array>;
-        try {
-          r = await reader.read();
-        } catch (err) {
-          end({ error: signal?.aborted ? 'AbortError' : errorName(err) });
-          if (!cancelled) controller.error(err);
-          return;
-        }
-        if (cancelled) return;
-        if (r.done) {
-          end({});
-          controller.close();
-          return;
-        }
-        bytes += r.value.byteLength;
-        hash.update(r.value);
-        count(r.value);
-        controller.enqueue(r.value);
-      },
-      async cancel(reason) {
-        cancelled = true;
-        end(signal?.aborted ? { error: 'AbortError' } : { closedBy: 'reader' });
-        await reader.cancel(reason).catch(() => undefined);
-      },
-    });
-    return new Response(body, {
-      status: res.status,
-      statusText: res.statusText,
-      headers: res.headers,
-    });
-  };
 
   return {
     invocation,

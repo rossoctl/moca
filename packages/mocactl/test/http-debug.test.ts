@@ -1,0 +1,240 @@
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { main } from '../src/cli.js';
+import { debugCategories, wrapHttpDebug } from '../src/http-debug.js';
+import { cleanupTmp, fakeCp, setup, TOKEN, URL_ } from './helpers/sbx.js';
+
+// MOCACTL_DEBUG=http: one stderr line per HTTP attempt: method, URL, status or error, duration.
+// No header and no body. example.invalid hosts only.
+
+afterEach(cleanupTmp);
+
+const JWT_RE = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/;
+
+/** A clock that advances `step` ms on each read. */
+const ticking = (step: number) => {
+  let t = 1000;
+  return () => (t += step);
+};
+
+/** A body whose chunks the test pushes, and which it ends or fails. */
+function pushedBody() {
+  let c!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (ctl) => void (c = ctl) });
+  return {
+    body,
+    push: (s: string) => c.enqueue(new TextEncoder().encode(s)),
+    close: () => c.close(),
+    fail: (err: unknown) => c.error(err),
+  };
+}
+
+describe('wrapHttpDebug', () => {
+  it('prints the method, the URL with its query, the status and the duration', async () => {
+    const lines: string[] = [];
+    const fetchImpl = (async () => Response.json({ ok: true })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(85));
+    await f(`${URL_}/v1/sandboxes?all=1&after=x`);
+    await f(`${URL_}/v1/sandboxes`, { method: 'POST', body: '{}' });
+    await f(new Request(`${URL_}/v1/things`, { method: 'DELETE' }));
+    expect(lines).toEqual([
+      `[http] GET ${URL_}/v1/sandboxes?all=1&after=x → 200 (85 ms)`,
+      `[http] POST ${URL_}/v1/sandboxes → 200 (85 ms)`,
+      `[http] DELETE ${URL_}/v1/things → 200 (85 ms)`,
+    ]);
+  });
+
+  it('drops the userinfo and the fragment', async () => {
+    const lines: string[] = [];
+    const fetchImpl = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1));
+    await f('https://ana:hunter2@cp.example.invalid/v1/x?q=1#frag');
+    expect(lines).toEqual(['[http] GET https://cp.example.invalid/v1/x?q=1 → 204 (1 ms)']);
+  });
+
+  it('prints no header and no body: no token, either way', async () => {
+    const lines: string[] = [];
+    const rt = `mrt_${'z'.repeat(43)}`;
+    const fetchImpl = (async () =>
+      Response.json({ token: TOKEN.token, refreshToken: rt })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1));
+    await f(`${URL_}/v1/auth/token`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN.token}` },
+      body: JSON.stringify({ refresh_token: rt }),
+    });
+    expect(lines).toEqual([`[http] POST ${URL_}/v1/auth/token → 200 (1 ms)`]);
+    expect(lines.join('\n')).not.toMatch(JWT_RE);
+    expect(lines.join('\n')).not.toContain('mrt_');
+  });
+
+  it("prints a transport failure's code, or AbortError when the request was aborted", async () => {
+    const lines: string[] = [];
+    const failing = (async () => {
+      throw Object.assign(new TypeError('fetch failed'), {
+        cause: { code: 'UND_ERR_CONNECT_TIMEOUT' },
+      });
+    }) as unknown as typeof fetch;
+    const f = wrapHttpDebug(failing, (l) => lines.push(l), ticking(10));
+    await expect(f(`${URL_}/v1/sandboxes`)).rejects.toThrow('fetch failed');
+    const ac = new AbortController();
+    ac.abort();
+    await expect(f(`${URL_}/v1/sandboxes`, { signal: ac.signal })).rejects.toThrow();
+    expect(lines).toEqual([
+      `[http] GET ${URL_}/v1/sandboxes → UND_ERR_CONNECT_TIMEOUT (10 ms)`,
+      `[http] GET ${URL_}/v1/sandboxes → AbortError (10 ms)`,
+    ]);
+  });
+
+  it('labels a stream when its headers arrive and again when it ends, with its bytes', async () => {
+    const lines: string[] = [];
+    const b = pushedBody();
+    const fetchImpl = (async () =>
+      new Response(b.body, {
+        headers: { 'content-type': 'application/x-ndjson' },
+      })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(5));
+    const res = await f(`${URL_}/v1/export?format=ndjson`);
+    expect(lines).toEqual([`[http] GET ${URL_}/v1/export?format=ndjson → 200 streaming (5 ms)`]);
+    b.push('{"a":1}\n');
+    b.push('{"secret":"mrt_x"}\n');
+    b.close();
+    expect(await res.text()).toBe('{"a":1}\n{"secret":"mrt_x"}\n');
+    expect(lines).toEqual([
+      `[http] GET ${URL_}/v1/export?format=ndjson → 200 streaming (5 ms)`,
+      `[http] GET ${URL_}/v1/export?format=ndjson → 200 stream ended: 27 bytes (10 ms)`,
+    ]);
+  });
+
+  it('says when a stream fails, or when its reader stops early', async () => {
+    const lines: string[] = [];
+    const bodies = [pushedBody(), pushedBody()];
+    let n = 0;
+    const fetchImpl = (async () =>
+      new Response(bodies[n++]!.body, {
+        headers: { 'content-type': 'text/event-stream' },
+      })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1));
+
+    const failed = await f(`${URL_}/v1/turn`, { method: 'POST' });
+    bodies[0]!.push('data: x\n\n');
+    bodies[0]!.fail(Object.assign(new Error('terminated'), { cause: { code: 'ECONNRESET' } }));
+    await expect(failed.text()).rejects.toThrow();
+
+    const early = await f(`${URL_}/v1/turn`, { method: 'POST' });
+    const reader = early.body!.getReader();
+    bodies[1]!.push('data: y\n\n');
+    await reader.read();
+    await reader.cancel();
+
+    expect(lines.filter((l) => !l.includes('streaming'))).toEqual([
+      `[http] POST ${URL_}/v1/turn → 200 stream failed: ECONNRESET after 9 bytes (2 ms)`,
+      `[http] POST ${URL_}/v1/turn → 200 stream closed by reader after 9 bytes (2 ms)`,
+    ]);
+  });
+});
+
+describe('debugCategories', () => {
+  it('reads a comma-separated list, and names what it does not know', () => {
+    expect(debugCategories({})).toEqual({ on: new Set(), unknown: [] });
+    expect(debugCategories({ MOCACTL_DEBUG: '' })).toEqual({ on: new Set(), unknown: [] });
+    expect(debugCategories({ MOCACTL_DEBUG: 'http' })).toEqual({
+      on: new Set(['http']),
+      unknown: [],
+    });
+    expect(debugCategories({ MOCACTL_DEBUG: ' http , exec,,htp' })).toEqual({
+      on: new Set(['http']),
+      unknown: ['exec', 'htp'],
+    });
+  });
+});
+
+describe('mocactl with MOCACTL_DEBUG=http', () => {
+  /** setup()'s login, found through XDG paths: main() has no `home` of its own. */
+  const at = (home: string) => ({
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_STATE_HOME: join(home, '.local', 'state'),
+  });
+
+  it('prints each call of `sbx ls`, the refresh included; off, stderr is unchanged', async () => {
+    const run = async (debug: boolean) => {
+      const { home, env, io } = setup({ loggedIn: true, expired: true });
+      const cp = fakeCp({
+        'POST /v1/auth/token': () => ({
+          status: 200,
+          body: {
+            token: TOKEN.token,
+            subject: 'github:1',
+            roles: [],
+            expiresAt: 4_000_000_000,
+            refreshToken: `mrt_${'z'.repeat(43)}`,
+            refreshExpiresAt: 4_000_000_000,
+          },
+        }),
+        'GET /v1/sandboxes': () => ({ status: 200, body: { sandboxes: [] } }),
+      });
+      const e = { ...env, ...at(home), ...(debug ? { MOCACTL_DEBUG: 'http' } : {}) };
+      expect(await main(['sbx', 'ls'], e, io, { fetchImpl: cp.fetchImpl })).toBe(0);
+      return { errs: io.errs, outs: io.outs };
+    };
+    const off = await run(false);
+    const on = await run(true);
+    const http = on.errs.filter((l) => l.startsWith('[http] '));
+    expect(http.map((l) => l.replace(/\(\d+ ms\)$/, '(N ms)'))).toEqual([
+      `[http] POST ${URL_}/v1/auth/token → 200 (N ms)`,
+      `[http] GET ${URL_}/v1/sandboxes → 200 (N ms)`,
+    ]);
+    expect(on.errs.filter((l) => !l.startsWith('[http] '))).toEqual(off.errs);
+    expect(on.outs).toEqual(off.outs);
+    expect(off.errs.some((l) => l.startsWith('[http] '))).toBe(false);
+    expect(on.errs.join('\n')).not.toMatch(JWT_RE);
+    expect(on.errs.join('\n')).not.toContain('mrt_');
+  });
+
+  it('is allowed on `sbx login`, and prints no secret', async () => {
+    const { home, io } = setup({ loggedIn: false });
+    const secret = 's'.repeat(32); // notsecret
+    const cp = fakeCp({
+      'GET /v1/discovery': () => ({
+        status: 200,
+        body: { profile: 'sandbox', execEndpoint: 'sbx-exec.example.invalid:443' },
+      }),
+      'POST /v1/auth/test-token': () => ({
+        status: 200,
+        body: {
+          token: TOKEN.token,
+          subject: 'test:3',
+          roles: [],
+          expiresAt: 4_000_000_000,
+          refreshToken: `mrt_${'z'.repeat(43)}`,
+          refreshExpiresAt: 4_000_000_000,
+        },
+      }),
+    });
+    const env = {
+      HOME: home,
+      ...at(home),
+      MOCACTL_SBX_URL: URL_,
+      MOCA_TEST_USER_SECRET: secret,
+      MOCACTL_DEBUG: 'http',
+    };
+    expect(
+      await main(['sbx', 'login', '--test-user', '3'], env, io, { fetchImpl: cp.fetchImpl }),
+    ).toBe(0);
+    const http = io.errs.filter((l) => l.startsWith('[http] '));
+    expect(http.map((l) => l.replace(/\(\d+ ms\)$/, '(N ms)'))).toEqual([
+      `[http] GET ${URL_}/v1/discovery → 200 (N ms)`,
+      `[http] POST ${URL_}/v1/auth/test-token → 200 (N ms)`,
+    ]);
+    const all = io.errs.join('\n');
+    expect(all).not.toContain(secret);
+    expect(all).not.toMatch(JWT_RE);
+    expect(all).not.toContain('mrt_');
+  });
+
+  it('warns once about a category it does not know', async () => {
+    const { io } = setup({ loggedIn: false });
+    expect(await main(['--help'], { MOCACTL_DEBUG: 'htp' }, io)).toBe(0);
+    expect(io.errs).toEqual(['MOCACTL_DEBUG: unknown category "htp" (known: http)']);
+  });
+});
