@@ -11,8 +11,10 @@ import {
   checkCreate,
   DEFAULT_OWNED,
   DEFAULT_POLICY,
+  normalizeOwnRegistry,
   policyProblems,
   PROFILE_RULES,
+  registryHash,
   registryOf,
   type Policy,
 } from '../src/template-policy.js';
@@ -840,6 +842,161 @@ describe('the rules alone', () => {
         'X15',
       ]),
     );
+  });
+});
+
+// #1141: a user wrote their deployment's own registry out in full and was refused as if they had
+// named a registry nobody allowed, and told to ask an admin to allow it -- which would not have
+// worked either: the host refuses to send a template record naming its registry (`leak_refused`),
+// so the create would have been admitted and the build failed at the report. The host now reports
+// the hash of its SBX_REGISTRY, which is enough to know the image is one of the deployment's own.
+describe("the deployment's own registry (#1141)", () => {
+  const LIMITS = {
+    activeLimit: 4,
+    idleLimitSeconds: 3600,
+    buildConcurrency: 1,
+    diskFreeGb: 200,
+    diskFloorGb: 60,
+    agentInstall: false,
+  };
+  /** Deps whose one host reports `reg` as the registry it pulls from, by hash. */
+  const withOwnRegistry = (reg: string | undefined, policy: Policy = benchmarkPolicy): TestDeps => {
+    const d = stored(policy);
+    const hosts = new HostRegistry();
+    d.hosts = hosts;
+    hosts.set('host-1', {
+      at: NOW_MS / 1000,
+      holds: {},
+      running: [],
+      limits: LIMITS,
+      ...(reg ? { registrySha256: registryHash(reg) } : {}),
+    });
+    return d;
+  };
+  const hosted = (image: string) => `ghcr.io/${image}`;
+  const DIGEST = `@sha256:${'a'.repeat(64)}`;
+  /** The create as the host form and as the bare form, spec's copy of the image included. */
+  const hostForm = () => body({ image: hosted(IMAGE), spec: { ...spec, image: hosted(IMAGE) } });
+  const bareForm = () => body({ spec: { ...spec, image: IMAGE } });
+
+  it('admits the host form, and keeps the image without the host', async () => {
+    const d = withOwnRegistry('ghcr.io');
+    const r = await create(d, hostForm());
+    expect(r.status).toBe(202);
+    // Stored without the host, so the record the host builds never names its registry.
+    const t = (await d.templates!.get(ID))!;
+    expect(t.builds[0].request?.image).toBe(IMAGE);
+    expect(t.builds[0].request?.spec).toMatchObject({ image: IMAGE });
+    const chain = await d.provenance!.chain(`template/${ID}`);
+    expect(chain[0].body).toMatchObject({ image: IMAGE });
+    expect(JSON.stringify(chain)).not.toContain('ghcr.io');
+  });
+
+  it('is the same create either way: the host form reuses the build the bare form queued', async () => {
+    const d = withOwnRegistry('ghcr.io');
+    await create(d, bareForm());
+    expect((await create(d, hostForm())).body).toMatchObject({ reused: true });
+    expect((await d.templates!.get(ID))!.builds).toHaveLength(1);
+  });
+
+  it('refuses it where no host reports that registry, with the hint that fixes it', async () => {
+    const d = withOwnRegistry(undefined);
+    await expect(create(d, hostForm())).rejects.toMatchObject({
+      code: 'policy_refused',
+      // The whole point of the hint: the user is told what to write, not to go and ask an admin
+      // to allow ghcr.io (which would admit the create and fail the build).
+      message: `image registry ghcr.io is not allowed (policy allowedRegistries). If this is your deployment's own registry, write the image without its host: ${IMAGE}`,
+    });
+  });
+
+  it('still refuses a registry no host calls its own', async () => {
+    const d = withOwnRegistry('ghcr.io');
+    const evil = IMAGE.replace('images/', 'evil.example.com/x/');
+    expect(await refusal(d, body({ image: evil, spec: { ...spec, image: evil } }))).toEqual({
+      code: 'policy_refused',
+      rule: 'registry',
+    });
+  });
+
+  it('hashes the registry host case-insensitively, and leaves every other image alone', () => {
+    const own = new Set([registryHash('ghcr.io')]);
+    expect(normalizeOwnRegistry(`GHCR.io/team/x${DIGEST}`, own)).toBe(`team/x${DIGEST}`);
+    expect(normalizeOwnRegistry(`team/x${DIGEST}`, own)).toBe(`team/x${DIGEST}`);
+    expect(normalizeOwnRegistry(`other.example/team/x${DIGEST}`, own)).toBe(
+      `other.example/team/x${DIGEST}`,
+    );
+    // No host has reported one: nothing is its own registry, so nothing is rewritten.
+    expect(normalizeOwnRegistry(`ghcr.io/team/x${DIGEST}`, new Set())).toBe(
+      `ghcr.io/team/x${DIGEST}`,
+    );
+  });
+
+  // The review of this pull: an operator who had worked around #1141 by allowing the own registry
+  // under its own name, with a repository restriction under that name, must not see that
+  // restriction bypassed by the normalisation -- the pull still comes from that registry.
+  it("holds the host form to the allowedRepositories written for the registry's own name", async () => {
+    const d = withOwnRegistry('ghcr.io', {
+      ...benchmarkPolicy,
+      allowedRegistries: ['<default>', 'ghcr.io'],
+      allowedRepositories: { 'ghcr.io': ['team/*'] },
+    });
+    await expect(create(d, hostForm())).rejects.toMatchObject({
+      code: 'policy_refused',
+      message: `image repository images/moca-microvm is not allowed from registry ghcr.io (policy allowedRepositories)`,
+    });
+  });
+
+  // The mirror of that: the bare spelling is pulled from the host's SBX_REGISTRY -- the very
+  // registry the name-keyed list restricts -- and the control plane never holds the name. A
+  // policy key that hashes to a reported hash names one, so its list binds the bare spelling
+  // too: one image, one verdict, however it is written.
+  it("holds the bare form to the allowedRepositories written for the registry's own name", async () => {
+    const d = withOwnRegistry('ghcr.io', {
+      ...benchmarkPolicy,
+      allowedRegistries: ['<default>', 'ghcr.io'],
+      allowedRepositories: { 'ghcr.io': ['team/*'] },
+    });
+    await expect(create(d, bareForm())).rejects.toMatchObject({
+      code: 'policy_refused',
+      message: `image repository images/moca-microvm is not allowed from registry ghcr.io (policy allowedRepositories)`,
+    });
+  });
+
+  it("admits the host form under a policy that allows only the registry's own name", async () => {
+    const d = withOwnRegistry('ghcr.io', {
+      ...benchmarkPolicy,
+      allowedRegistries: ['ghcr.io'],
+      allowedRepositories: { 'ghcr.io': ['images/*'] },
+    });
+    const r = await create(d, hostForm());
+    expect(r.status).toBe(202);
+    // Still stored without the host: the record the host builds never names its registry.
+    expect((await d.templates!.get(ID))!.builds[0].request?.image).toBe(IMAGE);
+  });
+
+  // Both spellings' lists bind the host form: a restriction written under `<default>` is not
+  // dropped because the image also matches the registry's own name.
+  it("holds the host form to both spellings' lists: <default>'s and the registry's own", async () => {
+    const d = withOwnRegistry('ghcr.io', {
+      ...benchmarkPolicy,
+      allowedRegistries: ['<default>', 'ghcr.io'],
+      allowedRepositories: { 'ghcr.io': ['images/*'], '<default>': ['other/*'] },
+    });
+    expect(await refusal(d, hostForm())).toEqual({
+      code: 'policy_refused',
+      rule: 'registry.repository',
+    });
+  });
+
+  it('names the registry the user wrote when neither spelling of it is allowed', async () => {
+    const d = withOwnRegistry('ghcr.io', {
+      ...benchmarkPolicy,
+      allowedRegistries: ['docker.io'],
+    });
+    await expect(create(d, hostForm())).rejects.toMatchObject({
+      code: 'policy_refused',
+      message: 'image registry ghcr.io is not allowed (policy allowedRegistries)',
+    });
   });
 });
 

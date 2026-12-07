@@ -199,7 +199,10 @@
 #                            its --uninstall (the units set it to /srv/sbx/src/..., as SBX_TEMPLATE_BUILD)
 #   SBX_REGISTRY             optional; template-build.sh --registry. With it set, no build is claimed
 #                            until REGISTRY_AUTH_FILE (default /run/containers/0/auth.json) holds a
-#                            login for it
+#                            login for it. Its sha256 (lower-cased) goes in the inventory as
+#                            registrySha256, never its name: the control plane then recognises an
+#                            image written with this registry's host as one of its own and stores
+#                            it without the host, which is the only form a record may carry (#1141)
 #   SBX_SYS_ROOT             default /: where /proc and /sys/fs/cgroup are read from (a test seam)
 #   SBX_AGENT_INSTALL        0 or 1, default 0: 1 installs the `run` workers this host lacks (see
 #                            Workers above), builds with --build-tag, and reports agentInstall true in
@@ -479,9 +482,15 @@ memory_report() {
 # not_installed, while it does). preempt is always true: this agent handles the wanted answer's
 # `preempt` list (preemption()), so the control plane may ask this host to make room.
 inventory() {
-  local f w r out="$WORK/inventory.json" mem='{}' secs
+  local f w r out="$WORK/inventory.json" mem='{}' secs reg=''
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
   secs="$(start_seconds)"
+  # The hash of this host's registry, not its name: enough for the control plane to recognise an
+  # image written with it (#1141). It is a hash of the name, not the name -- the inventory
+  # carries no registry host as text -- though it is unsalted, so a reader of host state can
+  # test a guessed name against it.
+  [[ -z "${SBX_REGISTRY:-}" ]] ||
+    reg="$(printf '%s' "$SBX_REGISTRY" | tr '[:upper:]' '[:lower:]' | sha256sum | cut -d' ' -f1)"
   {
     printf '{"holds":['
     local sep=''
@@ -491,9 +500,10 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":true%s}}' \
+    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":true%s}%s}' \
       "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
-      "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}"
+      "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
+      "${reg:+,\"registrySha256\":\"$reg\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null
 }

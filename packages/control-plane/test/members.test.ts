@@ -15,8 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
+import { HostRegistry } from '../src/host-handlers.js';
 import { MembersStore } from '../src/members.js';
-import { DEFAULT_POLICY, type Policy } from '../src/template-policy.js';
+import { DEFAULT_POLICY, registryHash, type Policy } from '../src/template-policy.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { ProvenanceStore, verifyExport } from '../src/provenance.js';
 import { buildHandler } from '../src/server.js';
@@ -263,18 +264,37 @@ describe('the admin role (spec §3, §6)', () => {
     });
     const base: Policy = {
       ...DEFAULT_POLICY,
-      allowedRegistries: ['<default>', 'docker.io'],
-      allowedRepositories: { 'docker.io': ['library/python'] },
+      allowedRegistries: ['<default>', 'docker.io', 'quay.io'],
+      allowedRepositories: { 'docker.io': ['library/python'], 'quay.io': ['team/app'] },
       trustedGateRecords: [`sha256:${'a'.repeat(64)}`],
     };
     await policy.set(base, ENV_ADMIN);
     (d as { policy?: FilePolicyStore }).policy = policy;
+    // The deployment's one host owns docker.io, by hash (#1141): its images are admitted as
+    // `<default>`, so a repository list written for docker.io is all that restricts them. No host
+    // owns quay.io.
+    const hosts = new HostRegistry();
+    d.hosts = hosts;
+    hosts.set('host-1', {
+      at: NOW_MS / 1000,
+      holds: {},
+      running: [],
+      limits: {
+        activeLimit: 4,
+        idleLimitSeconds: 3600,
+        buildConcurrency: 1,
+        diskFreeGb: 200,
+        diskFloorGb: 60,
+        agentInstall: false,
+      },
+      registrySha256: registryHash('docker.io'),
+    });
     await call(d, 'grantAdmin', who(ENV_ADMIN), { subject: CAROL }, {});
     const put = (p: TokenClaims, body: Policy) => call(d, 'putPolicy', p, {}, body);
     // Each widening, by CAROL (an admin by an API grant): refused, the policy unchanged.
     for (const wider of [
       { ...base, trustedGateRecords: [...base.trustedGateRecords, `sha256:${'b'.repeat(64)}`] },
-      { ...base, allowedRegistries: [...base.allowedRegistries, 'quay.io'] },
+      { ...base, allowedRegistries: [...base.allowedRegistries, 'gcr.io'] },
       { ...base, allowedRepositories: { 'docker.io': ['library/python', 'library/node'] } },
       { ...base, allowedRepositories: {} },
       // A second key in another case: the registry's list is the union of both, so it widens,
@@ -287,15 +307,36 @@ describe('the admin role (spec §3, §6)', () => {
         ...base,
         allowedRepositories: { 'DOCKER.IO': ['library/node'], 'docker.io': ['library/python'] },
       },
+      // A registry dropped from allowedRegistries takes its list with it (policyProblems requires
+      // the key's registry to be allowed) -- but a registry a host owns is the deployment's own,
+      // whose images are admitted as `<default>` (#1141): its list is all that restricts them,
+      // so dropping both is a widening. docker.io is that registry here; quay.io, which no host
+      // owns, is dropped below as the narrowing it is.
+      {
+        ...base,
+        allowedRegistries: ['<default>', 'quay.io'],
+        allowedRepositories: { 'quay.io': ['team/app'] },
+      },
     ]) {
       expect(await codeOf(() => put(who(CAROL), wider))).toBe('forbidden');
       expect((await policy.current()).policy).toEqual(base);
     }
+    // A registry no host owns, dropped with its list: a pure narrowing -- its images are refused
+    // outright once the registry is gone -- so it is CAROL's to make.
+    const dropped = {
+      ...base,
+      allowedRegistries: ['<default>', 'docker.io'],
+      allowedRepositories: { 'docker.io': ['library/python'] },
+    };
+    await put(who(CAROL), dropped);
+    expect((await policy.current()).policy).toEqual(dropped);
+    await put(who(ENV_ADMIN), base);
     // Narrowing and quotas are CAROL's to change.
     const narrower = {
       ...base,
       trustedGateRecords: [],
       allowedRegistries: ['<default>', 'DOCKER.IO'],
+      allowedRepositories: { 'docker.io': ['library/python'] },
       quota: { ...base.quota, templates: base.quota.templates + 1 },
     };
     await put(who(CAROL), narrower);

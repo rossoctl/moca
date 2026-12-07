@@ -257,7 +257,7 @@ jq -e '.event == "built" and (.templateRecord | fromjson | .manifest_hash == "sh
   and (.manifest | fromjson | .hash_version == 2)' "$R" >/dev/null || fail 'the built report does not carry T and S as files'
 grep -q -- "--gate-record $TMP" "$MOCK_LOG" || grep -q -- '--gate-record /' "$MOCK_LOG" || fail 'the build was not given its gate record'
 grep -q -- "$TOKEN" "$MOCK_LOG" "$TMP/out" && fail 'the token reached argv or output'
-jq -e '.limits.diskFloorGb == 0 and .limits.agentInstall == false and (.holds | length) == 0' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'inventory'
+jq -e '.limits.diskFloorGb == 0 and .limits.agentInstall == false and (.holds | length) == 0 and (has("registrySha256") | not)' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'inventory'
 pass 'a claimed build is built and reported built with its template record and manifest; the token stays in a 0600 header file'
 
 # 2. The next poll's inventory names the snapshot it now holds.
@@ -394,7 +394,14 @@ printf '{"auths":{"reg.example.invalid":{"auth":"x"}}}' >"$TMP/auth.json"
 SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 || fail 'logged-in poll failed'
 grep -q 'builds/claim' "$MOCK_LOG" || fail 'did not claim with a registry login'
 ! grep -q 'reg.example.invalid' "$TMP/out" || fail 'the registry host reached the output'
+# The inventory carries the registry's hash, so the control plane can recognise an image written
+# with this host (#1141), and never the name itself.
+INV_REG="$TMP/state/POST_v1_hosts_host-1_inventory"
+jq -e --arg h "$(printf 'reg.example.invalid' | sha256sum | cut -d' ' -f1)" '.registrySha256 == $h' "$INV_REG" >/dev/null ||
+  fail 'the inventory does not carry the registry hash'
+! grep -q 'reg.example.invalid' "$INV_REG" || fail 'the registry name reached the inventory'
 pass 'with SBX_REGISTRY, claims wait for a login in REGISTRY_AUTH_FILE, and the host is never printed'
+pass 'the inventory reports the registry by hash, never by name'
 
 # 9. SBX_REGISTRY is redacted exactly, whatever its shape (a bare name with an
 #    uncommon suffix passed the patterns), and a built report whose template record or manifest

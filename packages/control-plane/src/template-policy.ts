@@ -348,6 +348,53 @@ export function registryOf(image: string): string {
   return r === 'index.docker.io' ? 'docker.io' : r;
 }
 
+/**
+ * sha256 of a registry host, lower-cased: what a build host reports for its `SBX_REGISTRY` in its
+ * inventory instead of the name (#1141), so the control plane can recognise its own registry
+ * without ever holding it. A hash confirms a name the control plane already has -- the one in the
+ * image a user is creating -- and the name itself is not sent: no client or provenance record
+ * carries it. It is an unsalted sha256, though, so a reader of host state can test a guessed host
+ * against it offline (an ECR host names its cloud account); keying it with a deployment secret is
+ * the step that would make even that hold.
+ */
+export const registryHash = (host: string): string =>
+  createHash('sha256').update(host.toLowerCase()).digest('hex');
+
+/**
+ * The own-registry host `normalizeOwnRegistry` strips from `image`, as written, when a build host
+ * reported that registry's hash (ownRegistryHashes): undefined when the image names no registry
+ * the deployment owns. The policy still holds the image to the keys written for that host
+ * (checkCreate reads it), so an operator's allowlist entry for the registry's own name is never
+ * bypassed by writing the host out.
+ */
+export function ownRegistryHostOf(
+  image: string,
+  ownRegistryHashes: ReadonlySet<string>,
+): string | undefined {
+  const host = registryHostOf(image);
+  return host !== '<default>' && ownRegistryHashes.has(registryHash(host)) ? host : undefined;
+}
+
+/**
+ * The image with the deployment's own registry host removed, when a build host reported that
+ * registry's hash (ownRegistryHashes): `ghcr.io/team/x@sha256:...` and `team/x@sha256:...` are the
+ * same image on a deployment whose hosts pull from `ghcr.io`, and the policy calls that registry
+ * `<default>` -- an image with no host. Only the host-less form can be stored: the agent refuses
+ * to send a template record that names its registry (`leak_refused`), so a create admitted with
+ * the host would build and then fail at the report (#1141).
+ *
+ * shortcut: the host is compared as written, so `index.docker.io` and `docker.io` hash apart. A
+ * deployment whose `SBX_REGISTRY` is one of those two and whose users write the other gets the old
+ * refusal, with the hint; normalise both to `docker.io` here if that ever comes up.
+ */
+export function normalizeOwnRegistry(
+  image: string,
+  ownRegistryHashes: ReadonlySet<string>,
+): string {
+  const host = ownRegistryHostOf(image, ownRegistryHashes);
+  return host === undefined ? image : image.slice(host.length + 1);
+}
+
 function registryHostOf(image: string): string {
   const first = image.split('/')[0] ?? '';
   return image.includes('/') &&
@@ -401,6 +448,19 @@ const int = (v: unknown): v is number => typeof v === 'number' && Number.isSafeI
 export interface CheckOptions {
   /** The general-gate record schema (`SH_GATE_RECORD_SCHEMA`); absent: DEFAULT_GATE_RECORD_SCHEMA. */
   gateRecordSchema?: string;
+  /**
+   * The deployment's own registry host stripped from the image before this check
+   * (ownRegistryHostOf), when one was: the pull still comes from that registry, so the policy
+   * keys written for its name keep binding the image (#1141).
+   */
+  ownRegistryHost?: string;
+  /**
+   * Every registry the deployment's hosts call their own, by hash (ownRegistryHashes). A bare
+   * image is pulled from one of them -- the control plane never holds their names, but a policy
+   * key that hashes to a reported hash names one, so its repository list binds the bare spelling
+   * too (#1141).
+   */
+  ownRegistryHashes?: ReadonlySet<string>;
 }
 
 export function checkCreate(
@@ -437,30 +497,78 @@ export function checkCreate(
     'image must be pinned by digest, [host[:port]/]path@sha256:<64 hex> (lowercase path, no tag)',
   );
   const allowed = policy.allowedRegistries.map((r) => r.toLowerCase());
+  // The own-registry host stripped from the image, lower-cased for the policy's keys. The pull
+  // still comes from that registry, so a policy that allows it by name admits the image, and its
+  // repository list still binds it: neither control is lost to the spelling (#1141).
+  const ownHost = opts.ownRegistryHost?.toLowerCase();
+  // A deployment's own registry is `<default>` here, and its name is a build-host setting the
+  // control plane may not know (SBX_REGISTRY, normalizeOwnRegistry), so an image written with that
+  // host is refused as a registry nobody allowed. The hint names the one fix a user has, instead
+  // of sending them to an admin to allow a registry that would not help (#1141).
+  const ownHint =
+    allowed.includes('<default>') && pinned && registryOf(input.image) !== '<default>'
+      ? ". If this is your deployment's own registry, write the image without its host: " +
+        // The host is everything before the first `/`, so the rest is the image a user can retry.
+        input.image.slice(input.image.indexOf('/') + 1)
+      : '';
   rule(
     'registry',
-    pinned && allowed.includes(registryOf(input.image)),
-    `image registry ${pinned ? registryOf(input.image) : '?'} is not allowed (policy allowedRegistries)`,
+    pinned &&
+      (allowed.includes(registryOf(input.image)) ||
+        (ownHost !== undefined && allowed.includes(ownHost))),
+    // The registry the user wrote, when the stripped host names it: the refusal names what they
+    // sent, not the `<default>` the normalised image reads as.
+    `image registry ${pinned ? (ownHost ?? registryOf(input.image)) : '?'} is not allowed (policy allowedRegistries)${ownHint}`,
   );
   if (pinned) {
     const reg = registryOf(input.image);
     // Hosts compare case-insensitively, as in allowedRegistries: every key naming this registry
     // in any case contributes its list, so a key in another case never leaves the registry open.
-    const lists = Object.entries(policy.allowedRepositories ?? {})
-      .filter(([k]) => k.toLowerCase() === reg)
-      .map(([, l]) => l);
-    const list = lists.length > 0 ? lists.flat() : undefined;
-    if (list) {
+    // The stripped own-registry host is a second key the pull answers to, and its list binds the
+    // image on its own: a restriction written for either spelling is never bypassed by writing
+    // the other.
+    const listsOf = (r: string) =>
+      Object.entries(policy.allowedRepositories ?? {})
+        .filter(([k]) => k.toLowerCase() === r)
+        .map(([, l]) => l)
+        .flat();
+    // A bare image is pulled from a build host's own registry, whose name the control plane never
+    // holds -- but a policy key that hashes to a reported hash names one, so its list binds the
+    // bare spelling too: one image, one verdict, however it is written. Every own registry a
+    // policy names binds (a fleet's hosts may own several): the build host is not chosen at
+    // create, so the strict reading holds. An image written with a host is bound by that host
+    // alone (ownHost): the pull comes from no other registry.
+    const ownNamed =
+      ownHost === undefined && reg === '<default>' && opts.ownRegistryHashes !== undefined
+        ? [
+            ...new Set(
+              Object.keys(policy.allowedRepositories ?? {})
+                .map((k) => k.toLowerCase())
+                .filter((k) => opts.ownRegistryHashes!.has(registryHash(k))),
+            ),
+          ]
+        : [];
+    const regs = [...new Set([reg, ...(ownHost !== undefined ? [ownHost] : []), ...ownNamed])];
+    const lists = regs
+      .map((r) => ({ reg: r, list: listsOf(r) }))
+      .filter(({ list }) => list.length > 0);
+    if (lists.length > 0) {
       const repo = repositoryOf(input.image);
       // The image's path is held to the entries' grammar first: lowercase, no empty, `.` or `..`
       // segment. The matcher and the build host's puller then read one path the same way.
       const wellFormed = REPOSITORY_RE.test(repo);
+      // Each spelling's list must admit the repository on its own; the first that does not names
+      // its registry in the refusal.
+      const failed = lists.find(
+        ({ list }) => !(wellFormed && list.some((e) => repositoryAllowed(repo, e))),
+      );
+      const named = failed?.reg ?? reg;
       rule(
         'registry.repository',
-        wellFormed && list.some((e) => repositoryAllowed(repo, e)),
+        failed === undefined,
         wellFormed
-          ? `image repository ${repo} is not allowed from registry ${reg} (policy allowedRepositories)`
-          : `image repository ${repo} is malformed (lowercase path segments of letters and digits, separated by '.', '_' or '-'), from registry ${reg}, which lists its repositories (policy allowedRepositories)`,
+          ? `image repository ${repo} is not allowed from registry ${named} (policy allowedRepositories)`
+          : `image repository ${repo} is malformed (lowercase path segments of letters and digits, separated by '.', '_' or '-'), from registry ${named}, which lists its repositories (policy allowedRepositories)`,
       );
     }
   }

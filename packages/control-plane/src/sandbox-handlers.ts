@@ -57,6 +57,7 @@ import {
   HOST_STALE_S,
   hostViewsOf,
   liveSnapshots,
+  ownRegistryHashes,
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { SubjectQueue } from './subject-document.js';
@@ -64,12 +65,15 @@ import {
   checkCreate,
   DEFAULT_GATE_RECORD_SCHEMA,
   memoryFor,
+  normalizeOwnRegistry,
   normalizeSpec,
+  ownRegistryHostOf,
   ownedSource,
   policyDigest,
   policyProblems,
   QUOTA_KEYS,
   quotaFor,
+  registryHash,
   TEMPLATE_ID_RE,
   type MemoryAllowance,
   type Policy,
@@ -1354,20 +1358,39 @@ async function admitBuild(
           ),
         ]
       : [];
+  // The deployment's own registry host, written out, is the same image as one with no host at all,
+  // and only the host-less form can be stored: the agent refuses to send a template record naming
+  // its registry (`leak_refused`), so an admitted create would build and fail at the report. It is
+  // dropped here, before the policy reads the image and before anything keeps it (#1141). The
+  // spec's own copy too (M7.spec_image compares them, and the build host writes the spec's into
+  // the template record), so the two forms are one create however the user writes them. The host
+  // itself is kept for the policy: the pull still comes from that registry, so the keys written
+  // for its name -- an allowlist entry, a repository list -- keep binding the image.
+  const own = ownRegistryHashes(deps);
+  const ownHost = typeof b.image === 'string' ? ownRegistryHostOf(b.image, own) : undefined;
+  const image = typeof b.image === 'string' ? normalizeOwnRegistry(b.image, own) : '';
+  const asked =
+    typeof spec.image === 'string'
+      ? { ...spec, image: normalizeOwnRegistry(spec.image, own) }
+      : spec;
   const result = checkCreate(
     {
       id,
-      image: typeof b.image === 'string' ? b.image : '',
-      spec,
+      image,
+      spec: asked,
       ...(typeof b.profile === 'string' ? { profile: b.profile } : {}),
       ...(gateRecordBytes ? { gateRecordBytes } : {}),
       ...(attester ? { subject: attester } : {}),
       gateSelfSubmitters,
     },
     pol,
-    deps.config.sandbox?.gateRecordSchema
-      ? { gateRecordSchema: deps.config.sandbox.gateRecordSchema }
-      : {},
+    {
+      ...(deps.config.sandbox?.gateRecordSchema
+        ? { gateRecordSchema: deps.config.sandbox.gateRecordSchema }
+        : {}),
+      ...(ownHost !== undefined ? { ownRegistryHost: ownHost } : {}),
+      ownRegistryHashes: own,
+    },
   );
   const stream = `template/${id}`;
   const checkBody = {
@@ -1414,8 +1437,8 @@ async function admitBuild(
     );
   const now = seconds(deps);
   const handle = buildHandle(deps.newId());
-  const built = normalizeSpec(spec);
-  const want = reuseKey(b.image as string, built, result.profile, result.gateRecordSha256);
+  const built = normalizeSpec(asked);
+  const want = reuseKey(image, built, result.profile, result.gateRecordSha256);
   let reused: TemplateBuild | undefined;
   // The quota is the template's owner's: an admin adding a build to another's template uses the
   // owner's buildsQueued, not its own. The owner's lock is held around the check and the write
@@ -1513,7 +1536,7 @@ async function admitBuild(
             kind: 'create',
             subject: p.sub,
             body: {
-              image: b.image as string,
+              image,
               // A round trip through JSON: what the client sent, as the wire carries it (no
               // undefined), with the guest size under the key the build reads (normalizeSpec).
               spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
@@ -1557,7 +1580,7 @@ async function admitBuild(
             queuedAtMs: deps.now(),
             provenance: created.digest,
             request: {
-              image: b.image as string,
+              image,
               spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
               ...(result.gateRecordSha256 ? { gateRecordSha256: result.gateRecordSha256 } : {}),
             },
@@ -3310,7 +3333,7 @@ function profileWidens(cur: Profile, next: Profile): string[] {
  * than the one it replaces. Registries and their keys compare case-insensitively, as the policy
  * reads them. A profile removed, and every quota change, is not a widening.
  */
-function policyWidens(cur: Policy, next: Policy): string[] {
+function policyWidens(cur: Policy, next: Policy, own: ReadonlySet<string>): string[] {
   const out: string[] = [];
   for (const [name, n] of Object.entries(next.profiles)) {
     const c = Object.hasOwn(cur.profiles, name) ? cur.profiles[name] : undefined;
@@ -3346,7 +3369,12 @@ function policyWidens(cur: Policy, next: Policy): string[] {
   const now = repos(next.allowedRepositories);
   const nextRegs = lower(next.allowedRegistries);
   for (const [reg, list] of was) {
-    if (!nextRegs.has(reg)) continue;
+    // A registry dropped from allowedRegistries takes its list with it (policyProblems requires
+    // the key's registry to be allowed), and the list keeps binding only where a host owns the
+    // registry (`own`, by hash): its images are admitted as `<default>` (#1141), so the list is
+    // all that restricts them. With no host owning it -- or `<default>` itself no longer allowed
+    // -- dropping both is a pure narrowing.
+    if (!nextRegs.has(reg) && (!nextRegs.has('<default>') || !own.has(registryHash(reg)))) continue;
     const n = now.get(reg);
     if (!n || [...n].some((x) => !list.has(x))) {
       out.push('allowedRepositories');
@@ -3520,7 +3548,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       // roles spec, decision 1): an admin by an API grant may narrow the policy and change its
       // quotas, but adding a trusted gate record, a registry or a repository needs an admin named
       // in the settings. Without a members store every admin is one.
-      const widened = policyWidens(before, ctx.body as Policy);
+      const widened = policyWidens(before, ctx.body as Policy, ownRegistryHashes(deps));
       if (widened.length && deps.members && !deps.members.bootstrap.admins.includes(p.sub))
         throw new CpError(
           'forbidden',

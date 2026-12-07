@@ -30,7 +30,9 @@ What a template, a build and a tag are is in
   ```
 
   The `Images` section lists them. `without a registry host` is your operator's own registry: an
-  image written with no registry host (`team/image@sha256:…`) is pulled from it. Write a Docker Hub
+  image written with no registry host (`team/image@sha256:…`) is pulled from it, so write an image
+  of theirs that way — `ghcr.io/team/image@sha256:…` goes in the spec as `team/image@sha256:…`
+  (write the host out and the server drops it, or tells you to). Write a Docker Hub
   image with its host, `docker.io/library/python@sha256:…`. Only listed registries are accepted
   (rule `registry`).
   A registry may also admit only some repositories (rule `registry.repository`); ask an admin if
@@ -276,14 +278,14 @@ refused `409 self_attested` until an admin trusts its gate record, and then it m
 A create the policy refuses is `422 policy_refused`, and names the first rule it failed. Nothing
 is created. The common ones:
 
-| Rule                  | What it means                                 | What to change                                                                               |
-| --------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `registry`            | the image's registry is not in the policy     | push to a registry `mocactl sbx policy` lists; never another host name for the same registry |
-| `registry.repository` | that registry admits only listed repositories | ask an admin to list yours                                                                   |
-| `M1`                  | the image is not pinned by digest             | write `repository@sha256:<64 hex>`, with no tag                                              |
-| `M7.id`               | the id is not well formed                     | lower-case letters, digits and dashes, at most 31 characters                                 |
-| `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb`, `vcpus` and `workspace_mb` to the profile (`mocactl sbx policy`)         |
-| `X12`                 | `skip_git_identity_check` with no gate record | drop the field                                                                               |
+| Rule                  | What it means                                 | What to change                                                                                                                     |
+| --------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `registry`            | the image's registry is not in the policy     | push to a registry `mocactl sbx policy` lists; for your operator's own, write the image with no registry host, as the refusal says |
+| `registry.repository` | that registry admits only listed repositories | ask an admin to list yours                                                                                                         |
+| `M1`                  | the image is not pinned by digest             | write `repository@sha256:<64 hex>`, with no tag                                                                                    |
+| `M7.id`               | the id is not well formed                     | lower-case letters, digits and dashes, at most 31 characters                                                                       |
+| `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb`, `vcpus` and `workspace_mb` to the profile (`mocactl sbx policy`)                                               |
+| `X12`                 | `skip_git_identity_check` with no gate record | drop the field                                                                                                                     |
 
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
 `409 template_exists` when the id is someone else's. A build that fails later, on the host, is
