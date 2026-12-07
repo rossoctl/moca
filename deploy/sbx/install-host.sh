@@ -8,6 +8,8 @@
 #   sudo deploy/sbx/install-host.sh --janitor JANITOR_BUNDLE_DIR
 #   sudo deploy/sbx/install-host.sh --uninstall-janitor
 #   sudo deploy/sbx/install-host.sh --egress EGRESS_BUNDLE_DIR | --uninstall-egress | --egress-ca-out
+#   sudo deploy/sbx/install-host.sh --host-agent HOST_BUNDLE_DIR [--kernel PATH] [--src DIR]
+#   sudo deploy/sbx/install-host.sh --uninstall-host-agent
 #
 # BUNDLE_DIR is deploy/sbx/.generated/workers/<id> from deploy/sbx/setup.sh. IMAGE names a golden
 # snapshot under $SBX_SRV/snapshots (deploy/microvm/build-snapshot.sh --out $SBX_SRV/snapshots/IMAGE).
@@ -122,6 +124,31 @@
 # manifest kind, `janitor <path>`, so uninstalling the last worker leaves the janitor running (it
 # still has workspaces to free); --uninstall-janitor removes exactly them.
 #
+# --host-agent (#1143) sets a KVM host up as a template build host: it takes the host bundle
+# deploy/sbx/.generated/host-agent/<host id> (host-agent.env, host-agent.token [+ api-ca.crt]
+# [+ worker-defaults.env, relay-ca.crt with template auto-install on]) and installs the template host
+# agent (the runbook's "The template host agent"). First it checks every prerequisite and names all the
+# missing ones in one refusal, before anything is written: SBX_KVM_DEV (default /dev/kvm); podman, go,
+# firecracker, jailer, jq, curl and flock on the unit's PATH (SBX_UNIT_PATH, default systemd's,
+# /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin: build-snapshot.sh runs `go build`, and a
+# go only on an operator's shell PATH, /usr/local/go/bin say, is not on the unit's); the guest kernel
+# (--kernel, needed on the first install; a re-run keeps the installed one); the moca checkout the agent
+# builds from (--src, default $SBX_SRV/src: its template-build.sh, install-host.sh and
+# remote-worker/cmd/guest-agent); and with SBX_AGENT_INSTALL=1, SBX_WORKER_BIN and
+# $SBX_BIN_DIR/moca-egress, which the workers it installs run. Then it writes $SBX_ENV_DIR/host-agent.env
+# (0600): the bundle's four lines, SBX_KERNEL, SBX_API_CA_FILE (with api-ca.crt, installed as
+# host-agent-api-ca.crt), SBX_TEMPLATE_BUILD and SBX_INSTALL_HOST (from --src), followed by the lines of
+# an existing file with any other key, so an operator's own settings (SBX_DISK_FLOOR_GB, SBX_REGISTRY,
+# GOFLAGS, ...) survive a re-run; host-agent.token (0600); worker-defaults.env and relay-ca.crt into
+# $SBX_ENV_DIR/host-agent (0700; each removed when the bundle has none); host-agent.sh as
+# $SBX_LIBEXEC_DIR/sbx-host-agent.sh; the four units (sbx-host-agent.service and .timer,
+# sbx-host-agent-wanted.service and .timer) with this host's paths; and $SBX_SRV/go and $SBX_SRV/home
+# (0700) for the unit's Go caches. It enables both timers, then runs the agent's read-only check
+# (host-agent.sh --check) and exits 1 when that finds the host not ready yet (the install itself is done;
+# fix what the check names and run it again). Its files are the manifest kind `host-agent <path>`;
+# --uninstall-host-agent disables the timers and removes exactly them. The agent's state under $SBX_SRV
+# (snapshots, records, logs, the Go caches) and any worker it installed are left in place.
+#
 # Snapshot read-ahead: a worker install also sets the kernel read-ahead of the block device holding
 # $SBX_SRV to SBX_READ_AHEAD_KB (default 512; 0 leaves the device alone), so a cold start reads its
 # snapshot's memory file in larger requests. A sysfs write does not survive a reboot, so it installs
@@ -152,6 +179,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${SBX_ATTACH_TIMEOUT:=120}"
 : "${SBX_ATTACH_SETTLE:=5}"
 : "${SBX_BIN_DIR:=/usr/local/bin}"
+# --host-agent: the PATH the agent's units run with (systemd's default; the tools must be on it) and
+# the KVM device a build needs. Overridable for tests.
+: "${SBX_UNIT_PATH:=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+: "${SBX_KVM_DEV:=/dev/kvm}"
 # Only an unset value defaults (no colon): an explicit empty one is refused in main, not read as 1.
 : "${SBX_WORKER_AT_BOOT=1}"
 # The worker binary the template unit runs: SBX0's own build, never deploy/microvm's /usr/local/bin
@@ -216,6 +247,7 @@ env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-
 
 BUNDLE='' SNAPSHOT='' BUDGET_MB="$DEFAULT_BUDGET_MB" BUDGET_GIVEN='' FORCE='' UNINSTALL='' KEEP_SHARED='' JANITOR='' UNINSTALL_JANITOR='' NO_EGRESS='' EGRESS_BUNDLE='' UNINSTALL_EGRESS='' EGRESS_CA_OUT=''
 AGENT_DIR='' TOKEN_FILE='' NO_WAIT='' AGENT_ENABLED='' AGENT_ROLLBACK_ID=''
+HOST_AGENT='' UNINSTALL_HOST_AGENT='' KERNEL='' AGENT_SRC=''
 parse_args() {
   while (($#)); do
     case "$1" in
@@ -233,6 +265,10 @@ parse_args() {
     --agent) [[ $# -ge 2 && -n "$2" ]] || die '--agent needs the host bundle directory'; AGENT_DIR="$2"; shift 2 ;;
     --token-file) [[ $# -ge 2 && -n "$2" ]] || die '--token-file needs a path'; TOKEN_FILE="$2"; shift 2 ;;
     --no-wait) NO_WAIT=1; shift ;;
+    --host-agent) [[ $# -ge 2 && -n "$2" ]] || die '--host-agent needs the host bundle directory'; HOST_AGENT="$2"; shift 2 ;;
+    --uninstall-host-agent) UNINSTALL_HOST_AGENT=1; shift ;;
+    --kernel) [[ $# -ge 2 && -n "$2" ]] || die '--kernel needs the guest kernel file'; KERNEL="$2"; shift 2 ;;
+    --src) [[ $# -ge 2 && -n "$2" ]] || die '--src needs the moca checkout directory'; AGENT_SRC="$2"; shift 2 ;;
     -*) die "unknown flag: $1" ;;
     *) [[ -z "$BUNDLE" ]] || die 'one bundle directory at a time'; BUNDLE="$1"; shift ;;
     esac
@@ -1354,6 +1390,149 @@ uninstall_janitor() {
   log "the janitor is removed; workspace data under $SBX_SRV/workspaces is left in place"
 }
 
+# The keys of the host bundle's host-agent.env, exactly what setup.sh's write_store_bundles writes, and
+# the ones --host-agent manages besides: an existing host-agent.env line with any other key is the
+# operator's, and is kept.
+HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL'
+HOST_AGENT_MANAGED_KEYS="$HOST_AGENT_BUNDLE_KEYS SBX_KERNEL SBX_API_CA_FILE SBX_TEMPLATE_BUILD SBX_INSTALL_HOST"
+HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer'
+
+# check_host_agent_prereqs BUNDLE SRC KERNEL AGENT_INSTALL: every prerequisite of a build host, all the
+# missing ones named in one refusal (see the header), before anything is written.
+check_host_agent_prereqs() {
+  local b="$1" src="$2" kernel="$3" ai="$4" t missing=() tools=()
+  [[ -e "$SBX_KVM_DEV" ]] || missing+=("$SBX_KVM_DEV (KVM: a build boots its snapshot in a microVM)")
+  for t in podman go firecracker jailer jq curl flock; do
+    PATH="$SBX_UNIT_PATH" command -v "$t" >/dev/null 2>&1 || tools+=("$t")
+  done
+  ((${#tools[@]} == 0)) || missing+=("${tools[*]} on the unit's PATH (SBX_UNIT_PATH=$SBX_UNIT_PATH; link each into /usr/local/bin)")
+  [[ -n "$kernel" && -f "$kernel" ]] || missing+=("the guest kernel ${kernel:-(none given: pass --kernel PATH)}")
+  [[ -x "$src/deploy/sbx/template-onboarding/template-build.sh" && -x "$src/deploy/sbx/install-host.sh" &&
+    -d "$src/remote-worker/cmd/guest-agent" ]] ||
+    missing+=("the moca checkout at $src (its deploy/sbx/template-onboarding/template-build.sh, deploy/sbx/install-host.sh and remote-worker/cmd/guest-agent; --src names another)")
+  if [[ "$ai" == 1 ]]; then
+    [[ -f "$b/worker-defaults.env" ]] || missing+=("$b/worker-defaults.env (SBX_AGENT_INSTALL=1: re-run setup.sh with SBX_TEMPLATE_AUTO_INSTALL=1 and copy the new bundle)")
+    [[ -x "$SBX_WORKER_BIN" ]] || missing+=("$SBX_WORKER_BIN (SBX_WORKER_BIN: the microvm-worker the agent's workers run)")
+    [[ -x "$SBX_BIN_DIR/moca-egress" ]] || missing+=("$SBX_BIN_DIR/moca-egress (the egress proxy a worker install starts)")
+  fi
+  ((${#missing[@]} == 0)) && return 0
+  {
+    echo "deploy/sbx/install-host.sh: this host is not ready to be a template build host; missing:"
+    for t in "${missing[@]}"; do echo "  - $t"; done
+  } >&2
+  DIE_SAID=1
+  exit 1
+}
+
+install_host_agent() {
+  local b="$HOST_AGENT" e="$SBX_ENV_DIR/host-agent.env" line key ai kernel src v ca='' f tmp
+  for v in SBX_ENV_DIR SBX_SRV SBX_LIBEXEC_DIR SBX_UNIT_DIR; do
+    [[ "${!v}" =~ $PLAIN_PATH_RE ]] || die "$v='${!v}' must be a plain absolute path"
+  done
+  [[ -f "$b/host-agent.env" && -f "$b/host-agent.token" ]] ||
+    die "no $b/host-agent.env and host-agent.token: pass the host bundle directory deploy/sbx/setup.sh wrote (host-agent/<host id>)"
+  # Only setup.sh's keys: the token belongs in host-agent.token alone, never an env line.
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" ]] && continue
+    key="${line%%=*}"
+    [[ " $HOST_AGENT_BUNDLE_KEYS " == *" $key "* && "$line" == *=* ]] ||
+      die "$b/host-agent.env has a line setup.sh does not write ($key): re-run deploy/sbx/setup.sh and copy the new bundle"
+  done <"$b/host-agent.env"
+  [[ "$(<"$b/host-agent.token")" =~ ^[0-9a-f]{64}$ ]] || die "$b/host-agent.token does not hold 64 hex characters: copy the bundle again"
+  ai="$(env_value SBX_AGENT_INSTALL "$b/host-agent.env")"
+  [[ "$ai" == 0 || "$ai" == 1 ]] || die "SBX_AGENT_INSTALL in $b/host-agent.env must be 0 or 1"
+  if [[ -f "$b/api-ca.crt" ]]; then
+    grep -q -- '-----BEGIN CERTIFICATE-----' "$b/api-ca.crt" || die "$b/api-ca.crt holds no PEM certificate"
+    ca="$SBX_ENV_DIR/host-agent-api-ca.crt"
+  fi
+  # The kernel: given, or the one a previous install wrote.
+  kernel="${KERNEL:-$(env_value SBX_KERNEL "$e")}"
+  [[ -n "$KERNEL" || -n "$kernel" ]] || die 'a first install needs --kernel PATH (the guest kernel builds boot)'
+  [[ -z "$kernel" || "$kernel" =~ $PLAIN_PATH_RE ]] || die "--kernel '$kernel' must be a plain absolute path"
+  src="${AGENT_SRC:-$SBX_SRV/src}"
+  [[ "$src" =~ $PLAIN_PATH_RE ]] || die "--src '$src' must be a plain absolute path"
+  check_host_agent_prereqs "$b" "$src" "$kernel" "$ai"
+
+  install -d -m 0700 "$SBX_ENV_DIR" "$SBX_ENV_DIR/host-agent" "$SBX_SRV/go" "$SBX_SRV/home"
+  install -d -m 0755 "$SBX_LIBEXEC_DIR" "$SBX_UNIT_DIR"
+  tmp="$(umask 077 && mktemp "$SBX_ENV_DIR/.host-agent.env.XXXXXX")"
+  {
+    grep -v '^[[:space:]]*$' "$b/host-agent.env"
+    printf 'SBX_KERNEL=%s\n' "$kernel"
+    [[ -z "$ca" ]] || printf 'SBX_API_CA_FILE=%s\n' "$ca"
+    printf 'SBX_TEMPLATE_BUILD=%s\nSBX_INSTALL_HOST=%s\n' "$src/deploy/sbx/template-onboarding/template-build.sh" "$src/deploy/sbx/install-host.sh"
+    # The operator's own lines (any other key, comments too), as they were.
+    if [[ -f "$e" ]]; then
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        key="${line%%=*}"
+        [[ "$line" == *=* && " $HOST_AGENT_MANAGED_KEYS " == *" $key "* ]] || printf '%s\n' "$line"
+      done <"$e"
+    fi
+  } >"$tmp"
+  chmod 0600 "$tmp"
+  mv "$tmp" "$e"
+  install -m 0600 "$b/host-agent.token" "$SBX_ENV_DIR/host-agent.token"
+  record "host-agent $e"
+  record "host-agent $SBX_ENV_DIR/host-agent.token"
+  if [[ -n "$ca" ]]; then
+    install -m 0644 "$b/api-ca.crt" "$ca"
+    record "host-agent $ca"
+  else
+    rm -f "$SBX_ENV_DIR/host-agent-api-ca.crt"
+    drop_manifest_lines -x -e "host-agent $SBX_ENV_DIR/host-agent-api-ca.crt"
+  fi
+  for f in worker-defaults.env relay-ca.crt; do
+    if [[ -f "$b/$f" ]]; then
+      install -m 0600 "$b/$f" "$SBX_ENV_DIR/host-agent/$f"
+      record "host-agent $SBX_ENV_DIR/host-agent/$f"
+    else
+      rm -f "$SBX_ENV_DIR/host-agent/$f"
+      drop_manifest_lines -x -e "host-agent $SBX_ENV_DIR/host-agent/$f"
+    fi
+  done
+  install -m 0755 "$SCRIPT_DIR/host-agent.sh" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh"
+  record "host-agent $SBX_LIBEXEC_DIR/sbx-host-agent.sh"
+  # The installed units drop the source's comments (they name the default paths) and take this
+  # host's, as the janitor's do: the validated paths hold no sed metacharacter.
+  for f in $HOST_AGENT_UNITS; do
+    {
+      printf '# Installed by deploy/sbx/install-host.sh --host-agent from deploy/sbx/%s.\n' "$f"
+      sed -e '/^#/d' -e "s#/etc/sbx#$SBX_ENV_DIR#g" -e "s#/srv/sbx#$SBX_SRV#g"         -e "s#/usr/local/libexec#$SBX_LIBEXEC_DIR#g" "$SCRIPT_DIR/$f"
+    } >"$SBX_UNIT_DIR/$f"
+    chmod 0644 "$SBX_UNIT_DIR/$f"
+    record "host-agent $SBX_UNIT_DIR/$f"
+  done
+  systemctl daemon-reload
+  # shellcheck disable=SC2086 # two unit names
+  systemctl enable --now sbx-host-agent.timer sbx-host-agent-wanted.timer
+  log "sbx-host-agent.timer (every 2 min) and sbx-host-agent-wanted.timer (every 15 s) enabled; their runs: journalctl -u sbx-host-agent -u sbx-host-agent-wanted -o cat"
+  log "checking the host (host-agent.sh --check):"
+  if ! SBX_ENV_DIR="$SBX_ENV_DIR" SBX_SRV="$SBX_SRV" SBX_UNIT_DIR="$SBX_UNIT_DIR" PATH="$SBX_UNIT_PATH" \
+    "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" --check; then
+    echo "deploy/sbx/install-host.sh: the host agent is installed, but the host is not ready yet: fix what the check names, then run $SBX_LIBEXEC_DIR/sbx-host-agent.sh --check again" >&2
+    exit 1
+  fi
+}
+
+# Exactly the files the manifest lists as `host-agent <path>`, as uninstall_janitor does. The agent's
+# state under $SBX_SRV and the workers it installed stay.
+uninstall_host_agent() {
+  local kind path
+  systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer || true
+  systemctl stop sbx-host-agent.service sbx-host-agent-wanted.service || true
+  if [[ -f "$SBX_ENV_DIR/manifest" ]]; then
+    while read -r kind path; do
+      [[ "$kind" == host-agent && -n "$path" ]] || continue
+      rm -f "$path"
+      drop_manifest_lines -x -e "host-agent $path"
+      log "removed $path"
+    done < <(grep '^host-agent ' "$SBX_ENV_DIR/manifest" || true)
+  fi
+  rmdir "$SBX_ENV_DIR/host-agent" 2>/dev/null || true
+  systemctl daemon-reload
+  log "the host agent is removed; its state under $SBX_SRV (snapshots, records, logs, Go caches) and the workers it installed are left in place"
+}
+
 # agent_rollback ID RC: the EXIT trap of an --agent install (see the header). On a failed exit it
 # removes what the install wrote for ID, the worker's own part of --uninstall --keep-shared, and exits
 # 1. Every step is best effort: a rollback that stops half way would leave the files it was meant to
@@ -1417,8 +1596,9 @@ main() {
   parse_args "$@"
   [[ -n "${SBX_SKIP_ROOT_CHECK:-}" || "$(id -u)" == 0 ]] || die 'must run as root'
   local modes=0 m
-  for m in "$BUNDLE" "$AGENT_DIR" "$UNINSTALL" "$JANITOR" "$UNINSTALL_JANITOR" "$EGRESS_BUNDLE" "$UNINSTALL_EGRESS" "$EGRESS_CA_OUT"; do [[ -z "$m" ]] || modes=$((modes + 1)); done
-  ((modes <= 1)) || die 'one of BUNDLE_DIR, --agent, --uninstall, --janitor, --uninstall-janitor, --egress, --uninstall-egress or --egress-ca-out at a time'
+  for m in "$BUNDLE" "$AGENT_DIR" "$UNINSTALL" "$JANITOR" "$UNINSTALL_JANITOR" "$EGRESS_BUNDLE" "$UNINSTALL_EGRESS" "$EGRESS_CA_OUT" "$HOST_AGENT" "$UNINSTALL_HOST_AGENT"; do [[ -z "$m" ]] || modes=$((modes + 1)); done
+  ((modes <= 1)) || die 'one of BUNDLE_DIR, --agent, --uninstall, --janitor, --uninstall-janitor, --egress, --uninstall-egress, --egress-ca-out, --host-agent or --uninstall-host-agent at a time'
+  [[ -z "$KERNEL$AGENT_SRC" || -n "$HOST_AGENT" ]] || die '--kernel and --src go with --host-agent'
   [[ -z "$KEEP_SHARED" || -n "$UNINSTALL" ]] || die '--keep-shared goes with --uninstall'
   [[ -z "$FORCE" || -n "$BUNDLE" || -n "$AGENT_DIR" ]] || die '--force goes with BUNDLE_DIR or --agent'
   [[ -z "$TOKEN_FILE" || -n "$AGENT_DIR" ]] || die '--token-file goes with --agent'
@@ -1427,6 +1607,8 @@ main() {
   if [[ -n "$UNINSTALL" ]]; then uninstall_worker "$UNINSTALL"; return; fi
   if [[ -n "$UNINSTALL_JANITOR" ]]; then uninstall_janitor; return; fi
   if [[ -n "$JANITOR" ]]; then install_janitor; return; fi
+  if [[ -n "$UNINSTALL_HOST_AGENT" ]]; then uninstall_host_agent; return; fi
+  if [[ -n "$HOST_AGENT" ]]; then install_host_agent; return; fi
   if [[ -n "$EGRESS_CA_OUT" ]]; then
     [[ "$SBX_ENV_DIR" =~ $PLAIN_PATH_RE ]] || die "SBX_ENV_DIR='$SBX_ENV_DIR' must be a plain absolute path"
     ensure_host_ca
@@ -1449,7 +1631,7 @@ main() {
     die "SBX_SAMPLER_INTERVAL_S='$SBX_SAMPLER_INTERVAL_S' must be whole seconds from 5 to 3600, or 0 (no host sampler)"
   [[ "$SBX_WORKER_AT_BOOT" =~ ^[01]$ ]] ||
     die "SBX_WORKER_AT_BOOT='$SBX_WORKER_AT_BOOT' must be 1 (start the worker at boot, the default) or 0 (do not; under a host agent)"
-  [[ -n "$BUNDLE" || -n "$AGENT_DIR" ]] || die 'usage: install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] [--no-wait] | --agent DIR --token-file PATH --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] [--no-wait] | --uninstall ID [--keep-shared] | --janitor DIR | --uninstall-janitor | --egress DIR | --uninstall-egress | --egress-ca-out'
+  [[ -n "$BUNDLE" || -n "$AGENT_DIR" ]] || die 'usage: install-host.sh BUNDLE_DIR --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] [--no-wait] | --agent DIR --token-file PATH --snapshot IMAGE [--budget-mb N] [--no-egress] [--force] [--no-wait] | --uninstall ID [--keep-shared] | --janitor DIR | --uninstall-janitor | --egress DIR | --uninstall-egress | --egress-ca-out | --host-agent DIR [--kernel PATH] [--src DIR] | --uninstall-host-agent'
   if [[ -n "$AGENT_DIR" ]]; then validate_agent_worker; else validate_worker; fi
   [[ -n "$NO_EGRESS" ]] || install_egress
   install_units

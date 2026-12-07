@@ -1722,7 +1722,49 @@ agent: it reports what the host holds, claims queued template builds (clients cr
 `POST /v1/templates`), runs `template-build.sh` on each with its gate record, and reports the
 result; then it starts and stops installed workers by the host's wanted state, and removes the
 retired builds it is told to (worker and snapshot). The control plane
-registers or rejects each built build by policy; nobody approves it. It needs:
+registers or rejects each built build by policy; nobody approves it.
+
+**Setting a host up (#1143).** On the control plane, run `setup.sh` with
+`SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='<host id> ...'`. Copy the host's bundle,
+`deploy/sbx/.generated/host-agent/<host id>/`, to the host, then run the installer from a moca checkout
+there (by default at `/srv/sbx/src`, which the agent builds from):
+
+```bash
+sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle --kernel /path/to/vmlinux
+rm -rf ~/host-agent-bundle
+```
+
+- **Before anything is written,** it checks every prerequisite, and names all the missing ones at once:
+  - `/dev/kvm`;
+  - `podman`, `go`, `firecracker`, `jailer`, `jq`, `curl` and `flock` on the units' PATH, which is
+    systemd's default: a `go` only in `/usr/local/go/bin` must be linked into `/usr/local/bin`;
+  - the kernel;
+  - the checkout (`--src DIR` names another one);
+  - with auto-install on, the worker binary and `moca-egress`.
+- **What it installs:**
+  - the bundle's files with their modes, and `SBX_KERNEL`, `SBX_API_CA_FILE` and the checkout's
+    script paths merged into `/etc/sbx/host-agent.env`;
+  - the agent script, its four units and its Go directories.
+
+  Then it enables both timers.
+
+- **It ends by running the agent's check** and exits 1 if the host isn't ready yet. Run the check
+  again at any time, read-only:
+
+  ```bash
+  sudo /usr/local/libexec/sbx-host-agent.sh --check
+  ```
+
+  It prints one `ok`, `warn` or `FAIL` line per item, never the token.
+
+- **A re-run** (a new bundle, a moved checkout) keeps your own lines in `host-agent.env`, such as
+  `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY` or `GOFLAGS`, and the kernel when you don't give `--kernel`.
+- **`--uninstall-host-agent`** removes exactly what the installer wrote. The agent's state under
+  `/srv/sbx` and the workers it installed stay.
+- **A checkout another user owns,** for example a non-root clone, needs `GOFLAGS=-buildvcs=false` in
+  `host-agent.env`, since the agent builds as root.
+
+What the installer sets up, item by item, for reference or a manual install:
 
 - on the control plane, the template store and this host's bearer: run `setup.sh` with
   `SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='<host id> ...'`. It adds the store's PVC

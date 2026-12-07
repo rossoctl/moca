@@ -56,6 +56,28 @@
 #                                                 no build (sbx-host-agent-wanted's timer, every 15 s,
 #                                                 so an activation waits seconds, not behind a build);
 #                                                 then the egress step below
+#   sudo deploy/sbx/host-agent.sh --check         is this host ready to build templates? (#1143) Read
+#                                                 only: one line per item, ok, warn or FAIL, and exit 1
+#                                                 on any FAIL. Run outside the unit (install-host.sh
+#                                                 --host-agent runs it last), it reads
+#                                                 $SBX_ENV_DIR/host-agent.env itself, as systemd's
+#                                                 EnvironmentFile would (KEY=VALUE lines, never
+#                                                 sourced; a variable already set wins), and takes the
+#                                                 unit's defaults for what the unit sets. It checks
+#                                                 SBX_KVM_DEV (default /dev/kvm), podman, go,
+#                                                 firecracker and jailer on the units' PATH
+#                                                 (SBX_UNIT_PATH, default systemd's; not the caller's),
+#                                                 the agent's settings
+#                                                 (the checks every run makes), that the control plane
+#                                                 answers and accepts the host's token (through the
+#                                                 read-only blob route: a GET of an unknown digest,
+#                                                 404 once the bearer is accepted, writes nothing),
+#                                                 free disk against SBX_DISK_FLOOR_GB and a registry
+#                                                 login for SBX_REGISTRY (warnings: the agent then
+#                                                 claims nothing, and says so), with SBX_AGENT_INSTALL=1
+#                                                 install-host.sh, SBX_WORKER_BIN and moca-egress, and
+#                                                 whether the two timers run (a warning). The token is
+#                                                 never printed.
 #
 # The wanted state (GET /v1/hosts/<id>/wanted): `run` lists the leased builds placed on this host,
 # `stop` the ones it holds with no lease and no live sandbox (or that another host is placed on). The
@@ -254,6 +276,9 @@
 # "memfileMismatch":<n>; then "startQueued":<n> when the start limit left wanted workers for a later
 # run; then "graced":<n> when the idle grace keeps any. A refusal of its own settings is exit 2.
 set -euo pipefail
+# The variables the caller exported, before this script sets any default: for --check, which reads
+# host-agent.env as the unit would, so the file's values beat the defaults below but not the caller's.
+CALLER_ENV=" $(compgen -e | tr '\n' ' ') "
 export LC_ALL=C
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -1454,11 +1479,95 @@ summary() { # summary [MORE]: MORE follows "errors" in the line (the egress coun
   say "{\"agent\":\"summary\",\"claimed\":$CLAIMED,\"built\":$BUILT,\"failed\":$FAILED,\"started\":$STARTED,\"stopped\":$STOPPED,\"removed\":$REMOVED,\"errors\":$ERRORS,\"installed\":$INSTALLED,\"preempted\":$PREEMPTED${1:-}$MEM_SUMMARY$START_SUMMARY$GRACE_SUMMARY}"
 }
 
+# load_env_file FILE: its KEY=VALUE lines into the environment, as systemd's EnvironmentFile reads them
+# (comments and other lines skipped), never sourcing it. One the caller exported wins (CALLER_ENV);
+# the file's value beats this script's own defaults, as it does in the unit. For --check.
+load_env_file() {
+  local line k
+  [[ -r "$1" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    k="${BASH_REMATCH[1]}"
+    [[ "$CALLER_ENV" == *" $k "* ]] || export "$k=${BASH_REMATCH[2]}"
+  done <"$1"
+}
+
+CHECK_FAILS=0
+check_ok() { say "ok    $*"; }
+check_warn() { say "warn  $*"; }
+check_fail() { say "FAIL  $*"; CHECK_FAILS=$((CHECK_FAILS + 1)); }
+
+# check_host: --check (see the header). Every line is ok, warn or FAIL; the last says ready or not.
+check_host() {
+  local env="${SBX_ENV_DIR:-/etc/sbx}/host-agent.env" kvm msg t missing=() code free
+  load_env_file "$env"
+  : "${SBX_SRV:=/srv/sbx}"
+  # What the units set (sbx-host-agent.service): host-agent.env overrides each, as it does there.
+  : "${SBX_TEMPLATE_BUILD:=$SBX_SRV/src/deploy/sbx/template-onboarding/template-build.sh}"
+  : "${SBX_INSTALL_HOST:=$SBX_SRV/src/deploy/sbx/install-host.sh}"
+  : "${REGISTRY_AUTH_FILE:=/run/containers/0/auth.json}"
+  kvm="${SBX_KVM_DEV:-/dev/kvm}"
+  if [[ -e "$kvm" ]]; then check_ok "kvm: $kvm"; else check_fail "kvm: no $kvm (a build boots its snapshot in a microVM)"; fi
+  # The units' PATH, not the caller's: run by hand from a shell whose PATH has /usr/local/go/bin, say,
+  # a go only there would pass here and fail every build. SBX_UNIT_PATH as install-host.sh's.
+  local unit_path="${SBX_UNIT_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+  for t in podman go firecracker jailer; do PATH="$unit_path" command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
+  if ((${#missing[@]} == 0)); then
+    check_ok "tools: podman, go, firecracker and jailer on the units' PATH ($unit_path)"
+  else
+    check_fail "tools: ${missing[*]} not on the units' PATH ($unit_path, systemd's default): link each into /usr/local/bin"
+  fi
+  if ! msg="$( (check_settings) 2>&1 >/dev/null)"; then
+    check_fail "settings: ${msg#sbx-host-agent: } ($env)"
+    say "not ready: $CHECK_FAILS check(s) failed; the rest need the settings first"
+    return 1
+  fi
+  check_settings
+  check_ok "settings: $env (host $SBX_HOST_ID)"
+  WORK="$(umask 077 && mktemp -d)"
+  HDR="$WORK/hdr"
+  # shellcheck disable=SC2064 # expand now: the trap must remove exactly this directory
+  trap "rm -rf '$WORK'" EXIT
+  (umask 077 && printf 'Authorization: Bearer %s\n' "$(<"$SBX_HOST_TOKEN_FILE")" >"$HDR")
+  code="$(api_status GET "/v1/hosts/$SBX_HOST_ID/blobs/sha256:$(printf '0%.0s' {1..64})" '' "$WORK/blob")"
+  case "$code" in
+  200 | 404) check_ok "control plane: $SBX_API_URL answers and accepts this host's token" ;;
+  401 | 403) check_fail "control plane: $SBX_API_URL refused this host's token (HTTP $code): copy host-agent.token from setup.sh's host bundle again; the host must be in SBX_TEMPLATE_HOSTS" ;;
+  000) check_fail "control plane: cannot reach $SBX_API_URL (the network, DNS, or SBX_API_CA_FILE for a self-signed certificate)" ;;
+  *) check_fail "control plane: $SBX_API_URL answered HTTP $code" ;;
+  esac
+  free="$(free_gb)"
+  if [[ -n "$free" ]] && ((free >= SBX_DISK_FLOOR_GB)); then
+    check_ok "disk: $free GB free on $SBX_SRV (floor $SBX_DISK_FLOOR_GB GB)"
+  else
+    check_warn "disk: ${free:-?} GB free on $SBX_SRV, below the floor $SBX_DISK_FLOOR_GB GB: no build is claimed until there is room"
+  fi
+  if [[ -n "${SBX_REGISTRY:-}" ]]; then
+    if registry_logged_in; then check_ok "registry: a login for $SBX_REGISTRY in $REGISTRY_AUTH_FILE"
+    else check_warn "registry: no login for $SBX_REGISTRY in $REGISTRY_AUTH_FILE: no build is claimed until one (podman login --authfile $REGISTRY_AUTH_FILE $SBX_REGISTRY)"; fi
+  fi
+  if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
+    local wbin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" egress="${SBX_BIN_DIR:-/usr/local/bin}/moca-egress"
+    if [[ -x "$SBX_INSTALL_HOST" ]]; then check_ok "auto-install: $SBX_INSTALL_HOST"; else check_fail "auto-install: no install-host.sh at $SBX_INSTALL_HOST"; fi
+    if [[ -x "$wbin" ]]; then check_ok "auto-install: worker binary $wbin"; else check_fail "auto-install: no worker binary at $wbin (SBX_WORKER_BIN)"; fi
+    if [[ -x "$egress" ]]; then check_ok "auto-install: $egress"; else check_warn "auto-install: no $egress: workers of templates with egress can't be installed"; fi
+  fi
+  if systemctl is-active --quiet sbx-host-agent.timer && systemctl is-active --quiet sbx-host-agent-wanted.timer; then
+    check_ok 'timers: sbx-host-agent.timer and sbx-host-agent-wanted.timer run'
+  else
+    check_warn 'timers: sbx-host-agent.timer or sbx-host-agent-wanted.timer is not running (systemctl enable --now sbx-host-agent.timer sbx-host-agent-wanted.timer)'
+  fi
+  if ((CHECK_FAILS == 0)); then say 'ready: this host can claim template builds'; return 0; fi
+  say "not ready: $CHECK_FAILS check(s) failed"
+  return 1
+}
+
 main() {
-  [[ $# -eq 1 && ( "$1" == --once || "$1" == --wanted-only ) ]] ||
-    { echo 'usage: host-agent.sh --once | --wanted-only' >&2; exit 2; }
+  [[ $# -eq 1 && ( "$1" == --once || "$1" == --wanted-only || "$1" == --check ) ]] ||
+    { echo 'usage: host-agent.sh --once | --wanted-only | --check' >&2; exit 2; }
   local mode="$1"
   command -v jq >/dev/null || refuse 'needs jq on PATH'
+  if [[ "$mode" == --check ]]; then check_host; return; fi
   check_settings
   WORK="$(umask 077 && mktemp -d)"
   HDR="$WORK/hdr"
