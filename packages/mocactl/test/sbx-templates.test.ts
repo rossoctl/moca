@@ -318,7 +318,7 @@ describe('templates show', () => {
     expect(unsized.out()).toContain('memory      -\nvcpus       -\n');
     expect(unsized.out()).toContain(`\n  ${OTHER}  registered`);
     expect(unsized.out()).toContain(`\n* ${BUILD_ID}  registered`);
-    expect(unsized.out()).not.toContain('is not in this list');
+    expect(unsized.out()).not.toContain('not in this list');
     // A default tag on a build not listed: named, as create --template still starts it.
     const unlisted = world({
       'GET /v1/templates/my-python': () => ({
@@ -333,9 +333,7 @@ describe('templates show', () => {
     expect(unlisted.out()).toContain('memory      -\nvcpus       -\n\nBUILD');
     expect(unlisted.out()).not.toContain('*');
     expect(unlisted.out()).toMatch(
-      new RegExp(
-        `\\n\\nthe default build, ${OTHER}, is not in this list; mocactl sbx create --template my-python starts it\\n$`,
-      ),
+      new RegExp(`\\n\\nthe default tag names build ${OTHER}, which is not in this list\\n$`),
     );
   });
 
@@ -356,7 +354,7 @@ describe('templates show', () => {
       expect(await w.run(['templates', 'show', 'my-python']), String(tagged)).toBe(0);
       expect(w.out()).toContain('memory      -\n');
       expect(w.out()).not.toContain('*');
-      expect(w.out()).not.toContain('is not in this list');
+      expect(w.out()).not.toContain('not in this list');
     }
   });
 
@@ -386,7 +384,29 @@ describe('templates show', () => {
     expect(w.out()).toContain(`\n  ${BUILD_ID}  retired `);
     expect(w.out()).toContain(`\n* ${BUILD_ID}  registered`);
     expect(w.out().match(/^\* sha256/gm)).toHaveLength(1);
-    expect(w.out()).not.toContain('is not in this list');
+    expect(w.out()).not.toContain('not in this list');
+  });
+
+  it('a default build no longer registered is marked, and its note says create refuses it', async () => {
+    const w = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        // Retiring the last registered build leaves the default tag on it.
+        body: template({
+          onboarding: 'retired',
+          readiness: null,
+          builds: [
+            build({ status: 'retired', readiness: null, spec: { guest_mb: 2048, vcpus: 1 } }),
+          ],
+        }),
+      }),
+    });
+    expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(w.out()).toContain(`\n* ${BUILD_ID}  retired `);
+    expect(w.out()).toMatch(
+      /\n\n\* the default build; it is retired, so mocactl sbx create --template my-python refuses it until a new build registers\n$/,
+    );
+    expect(w.out()).not.toContain('starts');
   });
 
   it('names why an unavailable build waits (readinessReason), on the template and the build', async () => {

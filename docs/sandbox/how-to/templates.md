@@ -55,7 +55,9 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
   yet built. `templates build ID --spec F` is a new build of your template.
 - Each build keeps its own spec, so builds of one template can differ in size.
   `mocactl sbx create --template ID` starts the **default build**, the one the template's `default`
-  tag names. `templates show ID` marks it `*` in its builds table and gives its guest memory and
+  tag names, while it is registered (retiring a template's last registered build leaves the tag on
+  it, and create refuses it until a new build registers; the note under `templates show`'s table
+  says so). `templates show ID` marks it `*` in its builds table and gives its guest memory and
   vCPUs (`memory`, `vcpus`), or `-` when no default build's size is known: there is no default
   build, its spec records no size (a build the deployment declared), or the builds list leaves it
   out (then a line under the table names it). `templates show ID --build B` shows one build's row,

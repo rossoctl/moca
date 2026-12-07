@@ -471,8 +471,9 @@ function specCount(n: unknown, after = ''): string {
  * or, with --build, that build's row alone. The fields end with the guest memory and vCPUs of the
  * default build (the one whose tags have `default`, which `create --template ID` starts), and its row
  * in the table is marked `*`: `-` for either with no default build, or one whose spec
- * records no size (a build the deployment declared). A default tag on a build the list leaves out
- * is named under the table, so it doesn't read as no default build.
+ * records no size (a build the deployment declared). The note under the table says create starts
+ * it only while it is registered. A default tag on a build the list leaves out is named under the
+ * table, so it doesn't read as no default build.
  */
 export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Promise<number> {
   try {
@@ -527,17 +528,23 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
     if (!builds.length) c.io.out('\nno builds\n');
     else {
       c.io.out('\n' + buildTable(builds, clock(c).now(), def));
-      if (def) {
+      // create --template starts the default build only while it is registered: retiring the last
+      // registered build leaves the tag on it (a retire moves `default` only to another registered
+      // build), and create then refuses it (resolveForUse).
+      const cmd = `mocactl sbx create --template ${sanitizeRemote(t.id)}`;
+      if (def?.status === 'registered') {
+        c.io.out(`\n* the default build: the one ${cmd} starts\n`);
+      } else if (def) {
         c.io.out(
-          `\n* the default build: the one mocactl sbx create --template ${sanitizeRemote(t.id)} starts\n`,
+          `\n* the default build; it is ${sanitizeRemote(def.status)}, so ${cmd} refuses it until a new build registers\n`,
         );
       }
     }
-    // A default tag on a build the list leaves out: create --template still starts it, so say so
-    // rather than look like a template with no default build.
+    // A default tag on a build the list leaves out: say so, rather than look like a template with no
+    // default build (whether create can start it, this list can't tell).
     if (defaultId !== undefined && !def) {
       c.io.out(
-        `\nthe default build, ${sanitizeRemote(defaultId)}, is not in this list; mocactl sbx create --template ${sanitizeRemote(t.id)} starts it\n`,
+        `\nthe default tag names build ${sanitizeRemote(defaultId)}, which is not in this list\n`,
       );
     }
     return SBX_EXIT.ok;
