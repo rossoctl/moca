@@ -2305,7 +2305,8 @@ setting:
 - `SBX_AGENT_MAX_GUEST_MB`: no worker whose record's `guest_ram_mb` is larger (or missing).
 
 A stale worker (below) the bounds now refuse is neither drained, reinstalled nor started by the
-reinstall step; an error line says so. A bad value stops the agent at start (exit 2).
+reinstall step; an error line says so. A bad value stops the agent at start (exit 2). `install-host.sh --host-agent` keeps
+these three lines: they're not among the keys the bundle writes.
 
 **With credential injection on**, run `install-host.sh --egress .generated/egress/<host id>` once on
 the template host before its first `egress: true` build
