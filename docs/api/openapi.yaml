@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.51.0
+  version: 1.52.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -3967,7 +3967,8 @@ paths:
       summary: Take or renew your activation lease on a registered build; a host agent starts its worker
       description: |
         Template lifecycle spec §6.3. Body `{tag?, build?, leaseSeconds?}`: the build by tag
-        (default `default`) or build id; the lease 60-86400 s (default the largest
+        (default `default`) or `build`, its build id or (1.52.0) the `b-<26 hex>` handle its create
+        answered, as on the build routes; the lease 60-86400 s (default the largest
         `idleLimitSeconds` of the hosts that hold it, clamped to 60-86400, else 3600), renewed by calling again, without limit.
         A build is wanted running only while a lease stands, and a leased build is never evicted,
         except (1.48.0) an idle personal build's worker stopped to make room for a system-wide one
@@ -4025,7 +4026,10 @@ paths:
               type: object
               properties:
                 tag: { type: string }
-                build: { type: string }
+                build:
+                  type: string
+                  description: |
+                    the build's id, or (1.52.0) the `b-<26 hex>` handle its create answered
                 leaseSeconds: { type: integer, minimum: 60, maximum: 86400 }
       responses:
         '200':

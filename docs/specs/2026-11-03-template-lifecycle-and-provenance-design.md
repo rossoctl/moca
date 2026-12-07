@@ -707,7 +707,8 @@ counts memory, on a host whose agent reports it:
 
 - **Leases:** an activation is a **lease** held by its subject, `leaseSeconds` long (60 s to a day a
   grant; default the largest `idleLimitSeconds` of the hosts that hold it, clamped to 60-86400,
-  else 3600), renewed by
+  else 3600), on the build its `tag` (default `default`) or its `build` (the build's id or handle)
+  names, renewed by
   `POST /v1/templates/{id}/activate` again, without a cap, while the subject still needs the build
   (for the life of a batch, say). `POST /v1/templates/{id}/deactivate` drops the subject's leases.
   Each grant is an `activate` record, and the lease stores its digest (§7.1). This activation lease

@@ -419,6 +419,39 @@ describe('activation (§6.2-§6.3)', () => {
     expect(await activate(d, 'draft').catch((x) => x.code)).toBe('template_unavailable');
   });
 
+  it('activates a build by its handle or its build id, as every route that names a build', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't1', hash('2'), 'sbx_t1_b2', alice, { another: true, vcpus: 4 });
+    await registered(d, 't1', hash('3'), 'sbx_t1_b3', alice, { another: true, vcpus: 8 });
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't1', [hash('3')]: 't1' }, 3);
+    const builds = (await d.templates!.get('t1'))!.builds;
+    const [two, three] = [2, 3].map((n) => builds.find((b) => b.buildId === hash(`${n}`)));
+    expect(two!.handle).toMatch(/^b-[0-9a-f]{26}$/);
+    // The handle `templates create` answers (the route's `build`), and the registered build's id.
+    const byHandle = (await activate(d, 't1', alice, { build: two!.handle })).body as Body;
+    expect(byHandle).toMatchObject({ templateId: 't1', buildId: hash('2'), host: 'host-1' });
+    const byId = (await activate(d, 't1', alice, { build: hash('1') })).body as Body;
+    expect(byId).toMatchObject({ templateId: 't1', buildId: hash('1'), host: 'host-1' });
+    // A reference that names no build is refused as before.
+    for (const build of [`b-${'0'.repeat(26)}`, hash('9'), 'nope'])
+      expect(await activate(d, 't1', alice, { build }).catch((x) => x.code)).toBe(
+        'template_unavailable',
+      );
+    // A retired build is gone, by its handle as by its build id.
+    await HANDLERS.retireTemplateBuild!(
+      ctx({ principal: alice, params: { id: 't1', build: three!.handle! } }),
+      d,
+    );
+    expect(await activate(d, 't1', alice, { build: three!.handle }).catch((x) => x.code)).toBe(
+      'template_retired',
+    );
+    expect(await activate(d, 't1', alice, { build: hash('3') }).catch((x) => x.code)).toBe(
+      'template_retired',
+    );
+  });
+
   it('names an active limit of 0 on every holder (SBX_ACTIVE_LIMIT unset) in its refusal', async () => {
     const d = await setup();
     await registered(d, 't1', hash('1'), 'sbx_t1');
