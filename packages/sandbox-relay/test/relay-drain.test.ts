@@ -91,7 +91,7 @@ describe('relay drain (#453)', () => {
     // Every remove and mark is issued at once; the drain waits for them all to land.
     expect(held).toHaveLength(4);
     for (const land of held) {
-      await new Promise((r) => setImmediate(r));
+      await nextTurn();
       expect(drained).toBe(false);
       land();
     }

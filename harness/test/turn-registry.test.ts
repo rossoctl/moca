@@ -413,6 +413,7 @@ describe('lease deadline', () => {
   });
 
   it('aborts at the deadline, not at the next tick, when the deadline falls between ticks', async () => {
+    // timing: fake timers
     const T25 = { ...P, leaseMs: 25_000 }; // deadline 15 s after a renew; ticks every 10 s
     const { turn, aborts } = stubTurn(T25, [async () => ({})]);
     await vi.advanceTimersByTimeAsync(10_000 + T25.leaseMs);

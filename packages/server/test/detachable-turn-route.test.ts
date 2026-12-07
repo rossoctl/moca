@@ -1014,7 +1014,7 @@ describe('SH_TURN_REGISTRY_TIMEOUT_MS', () => {
     });
 
     it('a failure before the deadline keeps its status, and clears the flush timer', async () => {
-      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '4321';
+      process.env.SH_TURN_STREAM_FIRST_FRAME_FLUSH_MS = '4321'; // timing: a marker the spy picks out; the timer is cleared, never fired
       // The timer's callback bails on an ended response, so a leak is invisible on the wire:
       // capture the flush timer itself and check it was cleared.
       const real = globalThis.setTimeout;

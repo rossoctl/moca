@@ -73,7 +73,7 @@ const select = (sid: string, template?: string) =>
     env,
     '/h',
     sid,
-    { cap: 8, ttlMs: 60_000, remoteSandbox: true, ...(template ? { template } : {}) },
+    { cap: 8, ttlMs: 3_600_000, remoteSandbox: true, ...(template ? { template } : {}) },
     { makeExecClient: () => ({}) as never, makeTransport: () => fakeTransport, records: ours },
   );
 

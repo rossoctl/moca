@@ -64,7 +64,8 @@ repos:
         name: Check tests for sleeps, polls and real-time bounds
         entry: python3 scripts/check-test-timing.py
         language: system
-        files: (_test\.go|\.test\.tsx?|/test/.+\.tsx?)$
+        # The tests, and the shared waits they are built on.
+        files: ((_test\.go|\.test\.tsx?|/test/.+\.tsx?)|^packages/test-utils/src/.+\.ts|^remote-worker/internal/testwait/.+\.go)$
         # The KVM gate tests run only on the rig (SH_KVM=1); they are converted when they can be
         # verified there, so until then the hook skips them rather than accept their timing.
         exclude: (/gen/|_kvm_test\.go$)

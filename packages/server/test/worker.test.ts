@@ -368,7 +368,7 @@ describe('startStatsReporter', () => {
     const sent: unknown[] = [];
     const stop = startStatsReporter({
       send: (m) => sent.push(m),
-      intervalMs: 5,
+      intervalMs: 5, // timing: fake timers
       lag: () => 3.5,
       rss: () => 1_000,
     });
@@ -385,7 +385,7 @@ describe('startStatsReporter', () => {
     const sent: unknown[] = [];
     const stop = startStatsReporter({
       send: (m) => sent.push(m),
-      intervalMs: 5,
+      intervalMs: 5, // timing: fake timers
       lag: () => 1,
       rss: () => 1,
     });
@@ -400,7 +400,7 @@ describe('startStatsReporter', () => {
     const sent: WorkerToSupervisor[] = [];
     const stop = startStatsReporter({
       send: (m) => sent.push(m),
-      intervalMs: 5,
+      intervalMs: 5, // timing: fake timers
       lag: () => 1,
       rss: () => 1,
       asyncStats: () => ({
@@ -431,7 +431,7 @@ describe('startStatsReporter', () => {
     const sent: WorkerToSupervisor[] = [];
     const stop = startStatsReporter({
       send: (m) => sent.push(m),
-      intervalMs: 5,
+      intervalMs: 5, // timing: fake timers
       lag: () => 1,
       rss: () => 1,
       asyncStats: () => undefined,
@@ -480,6 +480,7 @@ describe('statsIntervalMs', () => {
   });
 
   it('accepts a positive integer', () => {
+    // timing: parsed, never waited on
     expect(statsIntervalMs({ SH_STATS_INTERVAL_MS: '250' } as NodeJS.ProcessEnv)).toBe(250);
   });
 

@@ -352,7 +352,7 @@ describe('armAsyncReaper', () => {
       queue: q as never,
       consumerId: 'c',
       deadLetter: vi.fn(),
-      intervalMs: 1_000,
+      intervalMs: 1_000, // timing: fake timers
     });
     await vi.advanceTimersByTimeAsync(2_500);
     expect(q.reapDeadLetters.mock.calls.length).toBeGreaterThanOrEqual(3);
@@ -374,7 +374,7 @@ describe('armAsyncReaper', () => {
       queue: q as never,
       consumerId: 'c',
       deadLetter: vi.fn(),
-      intervalMs: 1_000,
+      intervalMs: 1_000, // timing: fake timers
       log,
     });
     await vi.advanceTimersByTimeAsync(2_500);

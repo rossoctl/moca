@@ -121,7 +121,6 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown does not wait for a turn left open: its drain gives up at once.
       shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
@@ -140,7 +139,6 @@ describe('socket hand-off, end to end', () => {
       config: readConfig(env({ SH_WORKERS: '2' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown does not wait for a turn left open: its drain gives up at once.
       shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
@@ -162,7 +160,6 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown does not wait for a turn left open: its drain gives up at once.
       shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
@@ -195,7 +192,6 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '1', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown does not wait for a turn left open: its drain gives up at once.
       shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);
@@ -230,7 +226,6 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown does not wait for a turn left open: its drain gives up at once.
       shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
@@ -287,7 +282,6 @@ describe('sticky routing is connection-scoped (§3.4, §7)', () => {
       config: readConfig(env({ SH_WORKERS: '2', SH_ROUTING_POLICY: 'stickyBySession' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown does not wait for a turn left open: its drain gives up at once.
       shutdownGraceMs: 0,
     });
     await waitReady(sup, 2);
@@ -328,7 +322,6 @@ describe('admission control end to end (§3.5)', () => {
       config: readConfig(env({ SH_WORKERS: '1', SH_TURNS_PER_WORKER: '1' })),
       workerEntry: sseWorker,
       log: () => {},
-      // Teardown does not wait for a turn left open: its drain gives up at once.
       shutdownGraceMs: 0,
     });
     await waitReady(sup, 1);

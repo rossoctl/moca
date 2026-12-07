@@ -78,6 +78,7 @@ describe('runLeaseTimings', () => {
     expect(runLeaseTimings({})).toEqual({ heartbeatMs: 10_000, staleMs: 60_000 });
   });
   it('reads SH_RUN_HEARTBEAT_MS and SH_RUN_STALE_MS overrides', () => {
+    // timing: parsed, never waited on
     expect(runLeaseTimings({ SH_RUN_HEARTBEAT_MS: '2000', SH_RUN_STALE_MS: '9000' })).toEqual({
       heartbeatMs: 2000,
       staleMs: 9000,
@@ -92,6 +93,7 @@ describe('runLeaseTimings', () => {
   it('clamps staleMs to at least twice the heartbeat interval', () => {
     // 60000/60000 would make every live run read as dead between beats; the clamp keeps
     // the reaper from failing them all.
+    // timing: parsed, never waited on
     expect(runLeaseTimings({ SH_RUN_HEARTBEAT_MS: '60000', SH_RUN_STALE_MS: '60000' })).toEqual({
       heartbeatMs: 60_000,
       staleMs: 120_000,
@@ -109,7 +111,7 @@ describe('beginRunLease', () => {
       owner: 'pod-1:42',
       rawSessionId: 'run/1/i1',
       ttlSeconds: 86400,
-      timings: { heartbeatMs: 1000, staleMs: 5000 },
+      timings: { heartbeatMs: 1000, staleMs: 5000 }, // timing: fake timers
     });
     await lease.ready;
     expect(JSON.parse(store.data.get(runMarkerKey('run-1-i1'))!)).toMatchObject({
@@ -125,7 +127,7 @@ describe('beginRunLease', () => {
       owner: 'pod-1:42',
       rawSessionId: 'run/1/i1',
       ttlSeconds: 86400,
-      timings: { heartbeatMs: 1000, staleMs: 5000 },
+      timings: { heartbeatMs: 1000, staleMs: 5000 }, // timing: fake timers
     });
     await lease.ready;
     // Past one stale window with heartbeats landing: still alive.
@@ -143,7 +145,7 @@ describe('beginRunLease', () => {
       owner: 'pod-1:42',
       rawSessionId: 'run/1/i1',
       ttlSeconds: 86400,
-      timings: { heartbeatMs: 1000, staleMs: 5000 },
+      timings: { heartbeatMs: 1000, staleMs: 5000 }, // timing: fake timers
     });
     await lease.release();
     expect(store.data.get(runMarkerKey('run-1-i1'))).toBeUndefined();

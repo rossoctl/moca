@@ -286,7 +286,7 @@ describe('acquireTurnSandbox seeds a templated session (session-templates spec Â
         SH_SANDBOX_DISCOVERY: 'records',
         SH_REMOTE_SANDBOX: '1',
         // The floor is 1 s, so a 3 s TTL renews every 1 s; the heartbeat knob caps it lower.
-        KAGENTI_SANDBOX_LEASE_TTL_MS: '3000',
+        KAGENTI_SANDBOX_LEASE_TTL_MS: '3000', // timing: the TTL whose renewal interval is under test
         KAGENTI_SANDBOX_HEARTBEAT_MS: '20', // timing: the renewal interval under test
       } as NodeJS.ProcessEnv,
       '/h',

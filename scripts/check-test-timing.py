@@ -7,8 +7,8 @@ A line that needs real time carries `// timing: <reason>`, on it or in the
 comment lines directly above it.
 
 A duration is judged where it is written: in a timer call's arguments, which may
-span lines, or where a timeout, wait or deadline is set. A duration passed
-through any other variable is out of the hook's sight.
+span lines; where a timeout, wait or deadline is set; in a timer-named option;
+or in an `_MS` environment value. One passed through a variable is not seen.
 
 The rules are in CLAUDE.md, "Tests and time".
 """
@@ -30,17 +30,15 @@ TIMER_WHY = (
 
 # A timeout, wait or deadline set as a field or by assignment.
 TIMEOUT_SET = re.compile(r"\b\w*([Tt]imeout|[Ww]ait|[Dd]eadline)(Ms)?\s*(:|:?=)(?![=>])\s*([^,;}]*)")
-# The same, for the other names a real delay goes by: an option ending in Ms after a word that
-# names a timer (cancelPauseMs, renewMs, heartbeatMs), and an `_MS` environment variable however
-# it is set ({ X_MS: '60' }, process.env.X_MS = '60', vi.stubEnv('X_MS', '60')): its value is a
-# string, which tells it from a constant.
-DELAY_WORDS = "Pause Cancel Backoff Interval Renew Lease Heartbeat Linger Grace Block Poll Retry Delay Ttl Settle Flush".split()
+# The same, for an option named for a timer: renewMs, minIdleMs, cancelPauseMs.
+DELAY_WORDS = "Idle Pause Cancel Backoff Interval Renew Lease Heartbeat Linger Grace Block Poll Retry Delay Ttl Settle Flush".split()
 DELAY_SET = re.compile(
     r"\b(?:\w*(?:%s)|(?:%s))Ms\s*(:|:?=)(?![=>])\s*([^,;}]*)"
     % ("|".join(DELAY_WORDS), "|".join(w[0].lower() + w[1:] for w in DELAY_WORDS))
 )
-# Matched against the code with its strings kept, since the value is a string.
-ENV_MS_SET = re.compile(r"\b[A-Z][A-Z0-9_]*_MS['\"]?\s*(?:[:=]|,)(?![=>])\s*['\"`]([^'\"`]*)['\"`]")
+# A numeric `_MS` environment value however it is set (X_MS: '60', vi.stubEnv('X_MS', '60')),
+# matched against the code with its strings kept.
+ENV_MS_SET = re.compile(r"\b[A-Z][A-Z0-9_]*_MS['\"]?\s*(?:[:=]|,)(?![=>])\s*['\"`]\s*([-+]?\d[\d_.]*)\s*['\"`]")
 EXEMPT = re.compile(r"\btiming:\s*\S")
 
 
@@ -265,6 +263,45 @@ def findings(path):
                 yield path, n + 1, why, lines[n].strip()
 
 
+# Each fixture: an extension, a source, and the lines it must report. --self-check runs them, and
+# CI does, so a rule that stops firing (or starts firing on what it allows) fails there.
+SELF_CHECK = [
+    # Sleeps, polls, and a timer beside a wait.
+    (".ts", "await sleep(10);\nawait new Promise((r) => setTimeout(r, 5));\nawait vi.waitFor(() => x);", [1, 2, 3]),
+    (".go", "time.Sleep(time.Millisecond)\nselect { case <-time.After(time.Second): }\nruntime.Gosched()", [1, 2, 3]),
+    # A real timeout; an hour, 0, a past deadline, and a matcher's expected value are not.
+    (".ts", "f({ timeoutMs: 50 });\nf({ timeoutMs: 3_600_000 });\nf({ timeoutMs: 0 });\nf({ deadline: -1 });\nexpect(x).toEqual({ timeoutMs: 50 });", [1]),
+    (".go", "ctx, c := context.WithTimeout(ctx, time.Second)\nctx, c := context.WithTimeout(ctx, time.Hour)\nd := -time.Second", [1]),
+    # Names a timer goes by, after a prefix or alone; other names are not.
+    (".ts", "f({ cancelPauseMs: 30 });\nf({ renewMs: 50 });\nf({ heartbeatMs: 50, graceMs: 40 });\nf({ minIdleMs: 50 });\nf({ someMs: 50, releasedMs: 5 });", [1, 2, 3, 4]),
+    # An _MS environment value, however it is set; a non-number and an hour are not.
+    (".ts", "const e = { X_MS: '60' };\nprocess.env.X_MS = '60';\nvi.stubEnv('X_MS', ' 60 ');\nconst d = { X_MS: 'a knob (#439)' };\nconst h = { X_MS: '3600000' };", [1, 2, 3]),
+    # Node fires a delay above 2 ** 31 - 1 at once.
+    (".ts", "f({ timeoutMs: 2 ** 31 });\nf({ timeoutMs: 2 ** 31 - 1 });", [1]),
+    # Elapsed time, unless it is only logged.
+    (".ts", "const ms = Date.now() - start;\nconsole.log(Date.now() - start);", [1]),
+    # A mark on the line or in the comment run just above it; a commented-out line is not code.
+    (".ts", "f({ renewMs: 50 }); // timing: a real lease\n// timing: a real lease\nf({ renewMs: 50 });\n// f({ renewMs: 50 });", []),
+]
+
+
+def self_check():
+    import tempfile
+
+    failed = 0
+    with tempfile.TemporaryDirectory() as d:
+        for i, (ext, src, want) in enumerate(SELF_CHECK):
+            path = os.path.join(d, f"f{i}{ext}")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src + "\n")
+            got = sorted({n for _, n, _, _ in findings(path)})
+            if got != want:
+                failed += 1
+                print(f"self-check: fixture {i} ({ext}) reports lines {got}, want {want}")
+    print("self-check: ok" if not failed else f"self-check: {failed} fixture(s) failed")
+    return 1 if failed else 0
+
+
 def main(paths):
     found = [f for path in paths for f in findings(path)]
     for path, n, why, line in found:
@@ -286,4 +323,4 @@ def main(paths):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(self_check() if sys.argv[1:] == ["--self-check"] else main(sys.argv[1:]))

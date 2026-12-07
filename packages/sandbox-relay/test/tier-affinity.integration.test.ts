@@ -98,7 +98,7 @@ const select = (sid: string, tier: string, env = baseEnv, cap = 8) =>
     env,
     '/h',
     sid,
-    { cap, ttlMs: 60_000, remoteSandbox: true, tier },
+    { cap, ttlMs: 3_600_000, remoteSandbox: true, tier },
     {
       makeExecClient: () => ({}) as never,
       makeTransport: () => fakeTransport,

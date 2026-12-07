@@ -64,7 +64,7 @@ const env = (extra: Record<string, string> = {}) =>
 const TIERS = { SH_SANDBOX_TIERS: 'container,microvm', SH_SANDBOX_DEFAULT_TIER: 'container' };
 const opts = (o: Record<string, unknown> = {}) => ({
   cap: 2,
-  ttlMs: 60_000,
+  ttlMs: 3_600_000,
   remoteSandbox: true,
   ...o,
 });

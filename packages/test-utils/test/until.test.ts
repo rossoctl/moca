@@ -47,25 +47,20 @@ describe('until', () => {
     expect(polls).toBe(at);
   });
 
-  // A wait that never holds prints where it was and the frame it was given, once its test fails.
+  // A wait that never holds prints where it was, once its test fails.
   const printed: unknown[][] = [];
   it.fails(
-    'prints the last frame when its test fails',
+    'prints where it waited when its test fails',
     { timeout: 100 }, // timing: the test timeout is what this test exercises
     async () => {
       vi.spyOn(console, 'error').mockImplementation((...args) => void printed.push(args));
-      await until(
-        () => false,
-        () => 'the view as drawn',
-      );
+      await until(() => false);
     },
   );
 
   // Runs after the test above, whose diagnostic it reads.
-  it('the diagnostic names the wait and carries the frame', () => {
+  it('the diagnostic names the wait', () => {
     vi.restoreAllMocks();
-    const text = printed.flat().join('\n');
-    expect(text).toContain('until: still waiting on');
-    expect(text).toContain('the view as drawn');
+    expect(printed.flat().join('\n')).toContain('until: still waiting on () => false');
   });
 });

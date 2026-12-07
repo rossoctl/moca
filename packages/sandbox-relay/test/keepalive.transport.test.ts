@@ -198,10 +198,11 @@ describe('relay keepalive (SBX0 §3.4)', () => {
     ).toEqual(RELAY_KEEPALIVE);
     expect(
       relayKeepalive({
-        MOCA_RELAY_KEEPALIVE_TIME_MS: ' 15000 ',
-        MOCA_RELAY_KEEPALIVE_TIMEOUT_MS: '5000',
+        MOCA_RELAY_KEEPALIVE_TIME_MS: ' 15000 ', // timing: parsed, never waited on
+        MOCA_RELAY_KEEPALIVE_TIMEOUT_MS: '5000', // timing: parsed, never waited on
       }),
     ).toEqual({ timeMs: 15_000, timeoutMs: 5_000 });
+    // timing: parsed, never waited on
     expect(relayKeepalive({ MOCA_RELAY_KEEPALIVE_TIMEOUT_MS: '3000' })).toEqual({
       timeMs: 20_000,
       timeoutMs: 3_000,

@@ -260,7 +260,7 @@ describe('guardSchemaVersion (#509)', () => {
       const done = guardSchemaVersion({
         component: 'cp',
         url: 'redis://x',
-        retryMs: 100,
+        retryMs: 100, // timing: fake timers; the first delay the advances below step through
         maxBackoffMs: 400, // timing: fake timers; the cap the advances below step through
         newClient,
         exit: () => undefined,

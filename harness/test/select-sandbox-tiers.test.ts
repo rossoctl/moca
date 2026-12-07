@@ -98,7 +98,7 @@ export const TIERS = {
 };
 export const opts = (o: Record<string, unknown> = {}) => ({
   cap: 2,
-  ttlMs: 60_000,
+  ttlMs: 3_600_000,
   remoteSandbox: true,
   ...o,
 });

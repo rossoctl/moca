@@ -28,10 +28,8 @@ func Recv[V any](t F, c <-chan V, what string) V {
 	}
 }
 
-// PollFor rechecks cond until it holds, and reports false if it still does not just before the
-// test binary's timeout. It is for a change with no event to wait on (an OS change, a goroutine
-// parking or exiting): it yields between the first checks, then paces them, since a check can
-// cost a request or a stack scan.
+// PollFor rechecks cond until it holds, or reports false just before the test binary's timeout.
+// It is for a change with no event (an OS change, a goroutine parking): it yields, then paces.
 func PollFor(t T, cond func() bool) bool {
 	giveUp := BeforeTimeout(t)
 	for i := 0; !cond(); i++ {
