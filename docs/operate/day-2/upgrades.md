@@ -126,6 +126,35 @@ that use a promoted bundle.
 Changes that alter a default or what a re-run of `setup.sh` writes ([change policy](../../reference/change-policy.md),
 rule 5).
 
+- **The default egress allowlist includes the UBI 9 package repositories
+  ([#1145](https://github.com/rossoctl/moca/issues/1145)).** `deploy/sbx/egress-allow.env` gains
+  `cdn-ubi.redhat.com`, so a sandbox can fetch UBI packages and their metadata. It doesn't make
+  `microdnf install` work in a sandbox, whose root filesystem is read-only.
+  - **The list only seeds a host's allowlist when it has none,** so an existing host keeps its
+    `/etc/sbx/moca-egress.env`. To take the new entry, copy the file over and restart `moca-egress`
+    (the commands are in the file's header):
+
+        sudo install -m 0644 deploy/sbx/egress-allow.env /etc/sbx/moca-egress.env
+        sudo systemctl restart moca-egress
+
+  - **Merge rather than copy** if you added hosts of your own to that file.
+
+- **The default sandbox image carries pip and libatomic
+  ([#1145](https://github.com/rossoctl/moca/issues/1145)).** Both leaf images
+  (`remote-worker/Dockerfile`, `remote-worker/Dockerfile.runtime`) install `python3-pip` and `libatomic`, so a
+  sandbox can install Python packages into `/workspace` and run a downloaded Node.js binary. A
+  sandbox gets them only from a template built on the new image: publish the new
+  `moca-remote-worker` image, then rebuild the default template from it. That means a new spec
+  digest, and a new worker for a declared template or a new build for a store template. Templates
+  built from the old image are unchanged.
+
+- **A template create no host can build is refused
+  ([#1142](https://github.com/rossoctl/moca/issues/1142)).** On a deployment with the template store
+  and no template host (`SBX_TEMPLATE_HOSTS` empty), `POST /v1/templates` and
+  `POST /v1/templates/{id}/builds` now answer `503 no_build_host`. Before, the build was queued and
+  stayed `queued` forever. Nothing changes where a template host is configured, except that a queued
+  build now says why it waits (`waitingReason`).
+
 - **Template auto-install: the host agent installs template workers itself
   ([#1139](https://github.com/rossoctl/moca/issues/1139)).** `deploy/sbx/setup.sh` takes
   `SBX_TEMPLATE_AUTO_INSTALL=1` (it was refused). Unset or `0`, an upgrade changes nothing: `setup.sh`
@@ -145,17 +174,23 @@ rule 5).
      `mocactl sbx templates promote ID` for a template, or `mocactl sbx templates owners --enable`,
      which writes an override at the printed allowance for every listed owner that has none
      ([Offer templates to every user](../sandbox-service/offer-templates.md#system-wide-templates)).
-  4. **Set `SBX_TEMPLATE_AUTO_INSTALL=1`, re-run `setup.sh`, copy each regenerated host bundle**
-     (`.generated/host-agent/<id>/`) to its template host, and restart the agent's timers
-     (`systemctl restart sbx-host-agent.timer sbx-host-agent-wanted.timer`). The run sets
-     `SH_WORKER_TOKENS=1` on the control plane and the relay, which roll together. On each host,
-     put `worker-defaults.env` and `relay-ca.crt` (if the bundle has it) into
-     `/etc/sbx/host-agent/`, and **merge** `SBX_AGENT_INSTALL=1` into the host's own
-     `/etc/sbx/host-agent.env` rather than copying the bundle's file over it, which would drop the
-     lines you added (`SBX_KERNEL` and the rest)
-     ([the runbook](../sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
+  4. **Set `SBX_TEMPLATE_AUTO_INSTALL=1`, re-run `setup.sh`, and copy each regenerated host bundle**
+     (`.generated/host-agent/<id>/`) to its template host. The run sets `SH_WORKER_TOKENS=1` on the
+     control plane and the relay, which roll together.
+  5. **On each template host, re-run the installer** with the new bundle:
+     `sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle` (#1143).
+     - It writes `SBX_AGENT_INSTALL=1` and the bundle's other values into `/etc/sbx/host-agent.env`,
+       and keeps the lines you added there. It also keeps the installed kernel when you leave out
+       `--kernel`.
+     - It installs `worker-defaults.env` and `relay-ca.crt` into `/etc/sbx/host-agent/`, restarts
+       nothing that runs, and ends with the agent's check.
+     - Don't copy the bundle's `host-agent.env` over the host's: that would drop your lines
+       ([the runbook](../sandbox-service/runbook.md#the-template-host-agent)).
 
-  **A host that keeps its old bundle keeps `SBX_AGENT_INSTALL=0`** and never installs, while the
+     A host whose agent was installed by hand, before the installer existed, takes the same command:
+     it adopts the files in place.
+
+  **A host that isn't re-installed keeps `SBX_AGENT_INSTALL=0`** and never installs, while the
   control plane has the feature on: `setup.sh` does not reach the host's `host-agent.env`. Its builds
   read `unavailable` with `readinessReason: not_installed`. Operator-installed workers keep running
   and keep their static relay tokens throughout. Store builds registered before the switch keep

@@ -412,26 +412,36 @@ The run writes one bundle per template host, `deploy/sbx/.generated/host-agent/<
 `host-agent.env` (the API URL, the host id and `SBX_AGENT_INSTALL=1`), `host-agent.token` (the
 host's bearer), `worker-defaults.env` (the settings every worker the agent installs gets),
 `relay-ca.crt` when the attach Route's certificate is self-signed, and `api-ca.crt` with
-`SBX_API_CA_FILE`. On each template host, once:
+`SBX_API_CA_FILE`. On each template host, once, from the moca checkout the agent builds from
+(`/srv/sbx/src` by default):
 
-1. **Copy the host bundle.** `host-agent.env` and `host-agent.token` go to
-   `/etc/sbx/host-agent.env` and `/etc/sbx/host-agent.token` (0600, root); add `SBX_KERNEL` (and
-   `SBX_API_CA_FILE`, with an API CA) to the env file. `worker-defaults.env` and `relay-ca.crt` go
-   into `/etc/sbx/host-agent/` (`install -d -m 0700 /etc/sbx/host-agent`; 0600 each), the agent's
-   `SBX_AGENT_BUNDLE`. The agent refuses to run with `SBX_AGENT_INSTALL=1` and no
-   `worker-defaults.env` there. Delete the copy.
-2. **With egress credentials on** (`SBX_EGRESS_CREDENTIALS=1`), run
-   `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>` once, before the first
-   build with `egress: true`: it installs `moca-egress` on a host with no worker yet and creates the
-   host's interception CA, which the agent builds those templates with
-   ([Credential injection](runbook.md#credential-injection---egress)).
-3. **Install the agent** and enable its two timers, as
-   [the runbook](runbook.md#the-template-host-agent) lists.
+1. **Copy the host bundle** to the host.
+2. **With egress credentials on** (`SBX_EGRESS_CREDENTIALS=1`), first run
+   `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>`. It installs `moca-egress`
+   on a host with no worker yet and creates the host's interception CA, which the agent builds
+   `egress: true` templates with
+   ([Credential injection](runbook.md#credential-injection---egress)). Do this before step 3: the
+   agent starts claiming builds as soon as it's installed.
+3. **Install the agent:**
 
-After a later `setup.sh` run that changes a host bundle, copy it again and restart the agent's
-timers; merge `SBX_AGENT_INSTALL` into the host's `host-agent.env` rather than overwrite the
-file, which holds the lines you added
-([Template auto-install](runbook.md#template-auto-install-the-agent-installs-the-workers)).
+       sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle --kernel /path/to/vmlinux
+
+   - **Before writing anything,** it checks every prerequisite and names all the missing ones at once:
+     `/dev/kvm`; `podman`, `go`, `firecracker`, `jailer`, `jq`, `curl` and `flock` on systemd's
+     default PATH (link a `go` in `/usr/local/go/bin` into `/usr/local/bin`); the kernel; the
+     checkout; and, with auto-install on (`SBX_AGENT_INSTALL=1` in the bundle), the worker binary
+     and `moca-egress`.
+   - **It installs** the bundle into `/etc/sbx/` with its modes, the agent and its four units, then
+     enables both timers.
+   - **It ends with the agent's read-only check,** and exits 1 if the host isn't ready yet. Run the
+     check again any time with `sudo /usr/local/libexec/sbx-host-agent.sh --check`.
+
+   Delete the bundle copy afterwards. The details are in
+   [the runbook](runbook.md#the-template-host-agent).
+
+After a later `setup.sh` run that changes a host bundle, copy the new bundle and run the same
+command again. It takes the bundle's values, keeps the lines you added to `/etc/sbx/host-agent.env`,
+and keeps the installed kernel when you leave out `--kernel`.
 
 **Enable the first users.** With auto-install on, a user makes templates only with a memory
 allowance, which bounds what their templates' active builds hold. Until an admin sets one, nobody
