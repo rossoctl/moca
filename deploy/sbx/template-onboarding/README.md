@@ -74,10 +74,10 @@ These are part of the same flow but live with the code they belong to.
 sudo deploy/sbx/template-onboarding/template-build.sh deploy/sbx/template-onboarding/examples/default.json --kernel /path/to/vmlinux
 
 # 2. operator machine: register (with the record copied from the host), then setup.sh
-deploy/sbx/template-onboarding/template-register.sh --env-file <env file> default-eed901b838bf.json --apply
+deploy/sbx/template-onboarding/template-register.sh --env-file <env file> default-70f59799004e.json --apply
 
 # 3. KVM host: install the worker from its bundle
-sudo deploy/sbx/install-host.sh <bundle dir> --snapshot default-eed901b838bf --budget-mb 8192
+sudo deploy/sbx/install-host.sh <bundle dir> --snapshot default-70f59799004e --budget-mb 8192
 
 # 4. client: choose it
 mocactl sbx templates ls
