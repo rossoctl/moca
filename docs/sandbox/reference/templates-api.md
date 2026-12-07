@@ -127,10 +127,10 @@ template's registered default build and every build of the owner's personal temp
 
 ## Activation
 
-| Method | Path                            | Who                                     | What it does                                                                                               | `mocactl sbx`                     |
-| ------ | ------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| POST   | `/v1/templates/{id}/activate`   | anyone who can see the template         | take or renew your lease on a registered build (`{tag?, build?, leaseSeconds?}`)                           | `templates activate ID [--wait]`  |
-| POST   | `/v1/templates/{id}/deactivate` | lease holder; owner or admin with `all` | release your leases (`{stopNow?, all?}`); the owner's or an admin's `{all: true}` releases every subject's | `templates deactivate ID [--all]` |
+| Method | Path                            | Who                                     | What it does                                                                                                        | `mocactl sbx`                     |
+| ------ | ------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| POST   | `/v1/templates/{id}/activate`   | anyone who can see the template         | take or renew your lease on a registered build (`{tag?, build?, leaseSeconds?}`; `build` is its handle or build id) | `templates activate ID [--wait]`  |
+| POST   | `/v1/templates/{id}/deactivate` | lease holder; owner or admin with `all` | release your leases (`{stopNow?, all?}`); the owner's or an admin's `{all: true}` releases every subject's          | `templates deactivate ID [--all]` |
 
 - **The lease** is 60 to 86400 s (`leaseSeconds`). Without it, it is the largest
   `idleLimitSeconds` of the hosts that hold the build, clamped to that range, else 3600 s.
