@@ -1759,6 +1759,11 @@ rm -rf ~/host-agent-bundle
 
 - **A re-run** (a new bundle, a moved checkout) keeps your own lines in `host-agent.env`, such as
   `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY` or `GOFLAGS`, and the kernel when you don't give `--kernel`.
+  It rewrites eight keys: the bundle's `SBX_API_URL`, `SBX_HOST_ID`, `SBX_ACTIVE_LIMIT` and
+  `SBX_AGENT_INSTALL`, and `SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_TEMPLATE_BUILD` and
+  `SBX_INSTALL_HOST`, which it manages itself
+  ([Template auto-install](#template-auto-install-the-agent-installs-the-workers) has the details).
+  So set a host's active limit through `setup.sh`'s `SBX_HOST_ACTIVE_LIMIT`, not by hand.
 - **`--uninstall-host-agent`** removes exactly what the installer wrote. The agent's state under
   `/srv/sbx` and the workers it installed stay.
 - **A checkout another user owns,** for example a non-root clone, needs `GOFLAGS=-buildvcs=false` in
@@ -2262,28 +2267,38 @@ turns it on, because it also turns template creation off for every user without 
   be a declared template's worker in `SBX_WORKERS`, every declared template's worker is owned by
   exactly one host, and a host that is not a template host must list at least one.
 
-**Copy the host bundle to each template host.** Once at host setup, and again after every
-`setup.sh` run that changes it (turning auto-install on or off, a change to `SBX_API_HOST`,
-`SBX_API_CA_FILE`, `SBX_ATTACH_HOST`, `SBX_WORKSPACE_IMAGE_MB`, `SBX_MAX_LIFETIME_DAYS`,
-`SBX_IDLE_CEILING_S`, `SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S` or the attach
-certificate):
+**Re-run the installer on each template host with the new bundle.** Once at host setup, and again
+after every `setup.sh` run that changes the bundle (turning auto-install on or off, a change to
+`SBX_API_HOST`, `SBX_API_CA_FILE`, `SBX_HOST_ACTIVE_LIMIT`, `SBX_ATTACH_HOST`,
+`SBX_WORKSPACE_IMAGE_MB`, `SBX_MAX_LIFETIME_DAYS`, `SBX_IDLE_CEILING_S`, `SBX_LEASE_CACHE_DROP_S`,
+`SBX_LEASE_CACHE_DROP_CEILING_S` or the attach certificate), copy the bundle to the host and run
+`install-host.sh --host-agent` on the copy, as in
+[The template host agent](#the-template-host-agent) (a first install also needs `--kernel`):
 
 ```bash
-scp -r deploy/sbx/.generated/host-agent/<id> <host>:sbx-host-agent
+scp -r deploy/sbx/.generated/host-agent/<id> <host>:host-agent-bundle
 ssh <host>
-sudo install -d -m 0700 /etc/sbx/host-agent
-sudo install -m 0600 sbx-host-agent/worker-defaults.env /etc/sbx/host-agent/
-sudo install -m 0600 sbx-host-agent/relay-ca.crt /etc/sbx/host-agent/      # if the bundle has it
-sudo systemctl restart sbx-host-agent.timer sbx-host-agent-wanted.timer
-rm -r sbx-host-agent
+sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle
+rm -rf ~/host-agent-bundle
 ```
 
-**Merge `host-agent.env`, do not overwrite it.** The host's `/etc/sbx/host-agent.env` holds lines
-the operator added (`SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_ACTIVE_LIMIT`, the memory and start
-settings); copying the bundle's file over it drops them. Set its `SBX_AGENT_INSTALL=` line to the
-bundle's value by hand (add `SBX_AGENT_INSTALL=1` if it has none) and copy `host-agent.token` only
-on a new host. `SBX_AGENT_INSTALL` lives only in that file, which `setup.sh` never reaches: **a host
-that keeps its old copy keeps `SBX_AGENT_INSTALL=0`** and never installs, while the control plane
+**It merges `host-agent.env`; don't copy the bundle's file over it.** The installer rewrites eight
+keys in the host's `/etc/sbx/host-agent.env` and keeps every other line as it was (the memory and
+start settings, `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY`, `GOFLAGS`, comments):
+
+- the bundle's four, `SBX_API_URL`, `SBX_HOST_ID`, `SBX_ACTIVE_LIMIT` and `SBX_AGENT_INSTALL`, take
+  the bundle's values on every run. A host's active limit is set through `setup.sh`'s
+  `SBX_HOST_ACTIVE_LIMIT`, which every host bundle gets: an `SBX_ACTIVE_LIMIT` set by hand is
+  replaced at the next re-run;
+- the four it manages itself: `SBX_KERNEL` (`--kernel`, or the installed kernel when you don't give
+  it), `SBX_API_CA_FILE` (written when the bundle has `api-ca.crt`, dropped when it has none),
+  `SBX_TEMPLATE_BUILD` and `SBX_INSTALL_HOST` (the checkout's scripts, from `--src`).
+
+It also installs `host-agent.token`, and `worker-defaults.env` and `relay-ca.crt` into
+`/etc/sbx/host-agent/` (each removed when the bundle has none). Both agent units are oneshot runs
+that read `host-agent.env` each time, so nothing needs a restart. `SBX_AGENT_INSTALL` lives only in
+that file, which `setup.sh` never reaches: **a host that isn't re-installed with the new bundle
+keeps `SBX_AGENT_INSTALL=0`** and never installs, while the control plane
 has the feature on. Its builds then read `unavailable` with `readinessReason: not_installed` (its
 inventory says `agentInstall: false`), never an endless `activating`. `SBX_AGENT_INSTALL=1` with no
 readable `/etc/sbx/host-agent/worker-defaults.env` is refused like any bad setting (exit 2, before
