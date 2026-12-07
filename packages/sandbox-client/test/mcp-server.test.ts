@@ -1777,12 +1777,12 @@ describe('execFailureText for a process refusal', () => {
   it('points a person at the sbx proc commands, not the model tools (plan 5 Task 10)', () => {
     const nf = new ProcessError('process_not_found', 'web', '');
     expect(execFailureText(nf, { audience: 'cli' })).toBe(
-      'no tracked process web; mocactl sbx proc ls shows them',
+      'no tracked process web; mocactl sbx proc list shows them',
     );
     expect(execFailureText(nf)).toBe('no tracked process web; process_list shows them');
     const byId = new ProcessError('process_not_found', '3', 'process_not_found: 3');
     expect(execFailureText(byId, { audience: 'cli' })).toBe(
-      'no tracked process p3; mocactl sbx proc ls shows them',
+      'no tracked process p3; mocactl sbx proc list shows them',
     );
     const lim = new ProcessError('process_limit', '4 running (SH_LEASE_MAX_PROCESSES)', '');
     expect(execFailureText(lim, { audience: 'cli' })).toBe(

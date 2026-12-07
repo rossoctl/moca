@@ -291,8 +291,8 @@ describe('mocactl sbx egress', () => {
     const run = (argv: string[]) => sbxMain(argv, env, io, { home, fetchImpl: cp.fetchImpl });
     expect(await run(['egress', SBX, '--json', '--ndjson'])).toBe(2);
     expect(await run(['egress', SBX, '--verify', '--ndjson'])).toBe(2);
-    expect(await run(['ls', '--verify'])).toBe(2);
-    expect(await run(['ls', '--ndjson'])).toBe(2);
+    expect(await run(['list', '--verify'])).toBe(2);
+    expect(await run(['list', '--ndjson'])).toBe(2);
     expect(await run(['egress', '../../etc'])).toBe(2);
     expect(await run(['egress', SBX, 'extra'])).toBe(2);
     expect(cp.calls.filter((c) => c.path.startsWith('/v1/sandboxes'))).toEqual([]);

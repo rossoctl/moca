@@ -147,7 +147,7 @@ describe('a sandbox named by its name rather than its id', () => {
   it('every id-position command looks a name up: an unknown one is exit 1, nothing else asked', async () => {
     for (const argv of [
       ['mode', 'per-exec', 'nope'],
-      ['proc', 'ls', 'nope'],
+      ['proc', 'list', 'nope'],
       ['get', 'nope'],
       ['reset', 'nope'],
       ['rm', 'nope'],

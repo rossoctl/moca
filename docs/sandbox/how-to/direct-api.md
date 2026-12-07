@@ -69,7 +69,7 @@ ExecRequest { sandbox_id, exec: Exec { req_id, command, stdin, timeout_s, stream
 
 ```bash
 mocactl sbx login --control-plane-url https://<api host>   # GitHub device flow, once
-mocactl sbx templates ls                                   # what a sandbox can be created from
+mocactl sbx templates list                                 # what a sandbox can be created from
 mocactl sbx create --template <id>                         # prints the sandbox id and its expiry
 eval "$(mocactl sbx env <sandbox id>)"
 ```
@@ -406,7 +406,7 @@ returns.
 - **A sandbox lives 7 days past its last use by default**, then it is gone with its workspace.
   Each mint that counts as activity moves its deadline (see [Tokens](#tokens)), on a deployment
   that sets a maximum lifetime, as `deploy/sbx` does by default; without one the deadline stays
-  fixed at create. Pull your work out before the deadline. `mocactl sbx ls` shows each sandbox's
+  fixed at create. Pull your work out before the deadline. `mocactl sbx list` shows each sandbox's
   expiry.
 
 ## The stability promise

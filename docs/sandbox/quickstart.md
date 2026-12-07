@@ -106,7 +106,7 @@ configured Claude Code, OpenCode, IBM Bob and Pi: .mcp.json, .claude/settings.js
 What `up` does:
 
 - It creates the sandbox from the `default` template. To list the other templates, run
-  `mocactl sbx templates ls`. To select one, add `--template <id>`.
+  `mocactl sbx templates list`. To select one, add `--template <id>`.
 - It pushes your working tree. It does not push files that can hold secrets (`.env*`, `*.pem`,
   `*.key`, `id_*`).
 - It writes the agent configuration. It also records the binding in `.sbx/sandbox.json`.

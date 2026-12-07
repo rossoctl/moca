@@ -24,7 +24,7 @@
 #                           direct-client checks (the cross-template refusal)
 #
 # Checks, each printing `ok N - ...`, `ok N - ... # SKIP why` or `not ok N - ...: why`:
-#   1. list: `sbx templates ls --json` names every template in SBX_CHECK_TEMPLATES, and no worker id.
+#   1. list: `sbx templates list --json` names every template in SBX_CHECK_TEMPLATES, and no worker id.
 #   2. create: user A creates one sandbox of each template; each record's template is the one asked.
 #      A create with an unknown template is refused, naming unknown_template, and creates nothing.
 #   3. routing: each sandbox's token (`sbx env`) names a worker; the templates' workers all differ,
@@ -102,7 +102,7 @@ cleanup() {
   for id in $CREATED_B; do as b rm --force "$id" >>"$LOGS/cleanup.log" 2>&1 </dev/null || { echo "# cleanup: could not delete $id (user B)"; rc=1; }; done
   # A create that succeeded but whose answer was lost: every name this run gives starts with $RUN-.
   for u in a b; do
-    for id in $(as "$u" ls --json 2>/dev/null </dev/null | jq -r --arg p "$RUN-" '.[] | select((.name // "") | startswith($p)) | select(.state != "terminated") | .id' 2>/dev/null); do
+    for id in $(as "$u" list --json 2>/dev/null </dev/null | jq -r --arg p "$RUN-" '.[] | select((.name // "") | startswith($p)) | select(.state != "terminated") | .id' 2>/dev/null); do
       as "$u" rm --force "$id" >>"$LOGS/cleanup.log" 2>&1 </dev/null || { echo "# cleanup: could not delete stray $id"; rc=1; }
     done
   done
@@ -127,9 +127,9 @@ x() { local n="$1"; shift; RC=0; "$@" >"$LOGS/$n.out" 2>"$LOGS/$n.err" </dev/nul
 echo "# SBX0 templates check: $SBX_API_URL, templates ${TEMPLATES[*]}, exec $EXEC, run $RUN"
 
 # 1. list ------------------------------------------------------------------------------------
-x templates as a templates ls --json
+x templates as a templates list --json
 if [[ "$RC" != 0 ]]; then
-  notok 'list: sbx templates ls' "$(lastline "$LOGS/templates.err")"
+  notok 'list: sbx templates list' "$(lastline "$LOGS/templates.err")"
   exit 1
 fi
 missing=''
@@ -161,9 +161,9 @@ for i in "${!TEMPLATES[@]}"; do
   SBX1[i]="$SBX_ID"
 done
 if [[ -n "$bad" ]]; then notok 'create: one sandbox per template, each recording its template' "$bad"; exit 1; fi
-before="$(as a ls --json </dev/null | jq length)"
+before="$(as a list --json </dev/null | jq length)"
 x create-unknown as a create --template "no-such-template-$$" --name "$RUN-unknown" --json
-after="$(as a ls --json </dev/null | jq length)"
+after="$(as a list --json </dev/null | jq length)"
 if [[ "$RC" == 0 ]]; then
   notok 'create: an unknown template is refused' 'it was accepted'
 elif ! grep -q 'unknown_template\|no such template' "$LOGS/create-unknown.err" "$LOGS/create-unknown.out"; then

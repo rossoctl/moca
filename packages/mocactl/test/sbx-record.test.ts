@@ -126,7 +126,7 @@ describe('the record file', () => {
   it('writes a line past PIPE_BUF whole, under a lock it removes', async () => {
     const dir = tmp('sbx-rec-');
     const f = join(dir, 'r.ndjson');
-    const rec = openCallRecord(f, 'sbx ls');
+    const rec = openCallRecord(f, 'sbx list');
     if ('error' in rec) throw new Error(rec.error);
     const big = { sandboxes: Array.from({ length: 200 }, (_, i) => sandbox({ name: `w${i}` })) };
     const wrapped = rec.wrap((async () => Response.json(big)) as unknown as typeof fetch, URL_);
@@ -147,13 +147,13 @@ describe('the record file', () => {
     writeFileSync(f, '');
     chmodSync(f, 0o644);
     const deps = { home, fetchImpl: cp.fetchImpl };
-    expect(await sbxMain(['ls', '--record', f], env, io, deps)).toBe(2);
+    expect(await sbxMain(['list', '--record', f], env, io, deps)).toBe(2);
     expect(io.errs.join('\n')).toContain('mode 644: it must be 0600');
-    expect(await sbxMain(['ls', '--record', dir], env, io, deps)).toBe(2);
+    expect(await sbxMain(['list', '--record', dir], env, io, deps)).toBe(2);
     expect(cp.calls).toEqual([]);
     chmodSync(f, 0o600);
-    expect(await sbxMain(['ls', '--record', f], env, io, deps)).toBe(0);
-    expect(await sbxMain(['ls', '--record', f], env, io, deps)).toBe(0);
+    expect(await sbxMain(['list', '--record', f], env, io, deps)).toBe(0);
+    expect(await sbxMain(['list', '--record', f], env, io, deps)).toBe(0);
     const l = lines(f);
     expect(l.map((x) => x.seq)).toEqual([1, 1]);
     expect(l[0]!.invocation).not.toBe(l[1]!.invocation);
@@ -222,7 +222,7 @@ describe('mocactl sbx --record F', () => {
       ['token', SBX],
       ['login'],
       ['logout'],
-      ['credentials', 'ls'],
+      ['credentials', 'list'],
       ['credentials', 'delete', 'gh'],
     ])
       expect(await sbxMain([...argv, '--record', f], env, io, deps)).toBe(2);
@@ -251,9 +251,9 @@ describe('mocactl sbx --record F', () => {
       });
     const seen: string[] = [];
     for (const argv of [
-      ['templates', 'ls'],
+      ['templates', 'list'],
       ['up', '--no-agent-config'],
-      ['ls'],
+      ['list'],
       ['create', '--name', 'other'],
       ['env'],
       ['run', '--', 'true'],

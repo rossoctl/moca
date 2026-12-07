@@ -251,7 +251,7 @@ describe('mocactl sbx create --mode (lease-mode spec §8.1, §8.2)', () => {
         expect(m.puts()).toEqual([]);
       }
       const w = world();
-      expect(await w.run(['ls', flag, '900'])).toBe(2);
+      expect(await w.run(['list', flag, '900'])).toBe(2);
       expect(w.err()).toContain(`${flag} only applies to create and mode`);
     });
   }
@@ -261,7 +261,7 @@ describe('mocactl sbx create --mode (lease-mode spec §8.1, §8.2)', () => {
     expect(await w.run(['create', '--mode', 'bogus'])).toBe(2);
     expect(w.err()).toContain('--mode must be one of per-exec, lease, lease+processes');
     expect(w.cp.calls).toEqual([]);
-    expect(await w.run(['ls', '--mode', 'lease'])).toBe(2);
+    expect(await w.run(['list', '--mode', 'lease'])).toBe(2);
     expect(w.err()).toContain('--mode only applies to create');
   });
 

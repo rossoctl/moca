@@ -24,7 +24,7 @@ mkdir -p "$MOCK_DIR/sb" "$TMP/home-a" "$TMP/home-b" "$TMP/bin"
 echo a >"$TMP/home-a/.user"
 echo b >"$TMP/home-b/.user"
 
-# mocactl sbx: templates, create, ls, rm, env, token, run, up. A sandbox is $MOCK_DIR/sb/<id>.json.
+# mocactl sbx: templates, create, list, rm, env, token, run, up. A sandbox is $MOCK_DIR/sb/<id>.json.
 # MOCK_ONE_WORKER=1 puts both templates on one worker; MOCK_ACCEPT_UNKNOWN=1 accepts any template;
 # MOCK_B_SEES=1 lets user B read user A's sandboxes.
 cat >"$TMP/mocactl.mjs" <<'MOCK'
@@ -56,7 +56,7 @@ const [, cmd] = argv;
 if (argv[0] !== 'sbx') err('not sbx');
 if (cmd === 'templates') out(JSON.stringify(Object.keys(TEMPLATES).map((id) => ({ id, description: id, tools: ['bash'] }))));
 else if (cmd === 'create') { const s = create(flag('--template'), flag('--name')); out(JSON.stringify({ id: s.id, template: s.template, name: s.name, state: s.state })); }
-else if (cmd === 'ls') out(JSON.stringify(all().filter((s) => s.owner === user).map(({ id, name, template, state }) => ({ id, name, template, state }))));
+else if (cmd === 'list') out(JSON.stringify(all().filter((s) => s.owner === user).map(({ id, name, template, state }) => ({ id, name, template, state }))));
 else if (cmd === 'rm') { const id = argv.find((a) => a.startsWith('sbx-')); const s = get(id); s.state = 'terminated'; fs.writeFileSync(path.join(D, 'sb', `${id}.json`), JSON.stringify(s)); out(`deleted ${id}`); }
 else if (cmd === 'env') { const s = get(argv[2]); out(`export SBX_ADDR='exec.example.invalid:443'\nexport SBX_TLS='1'\nexport SBX_SANDBOX_ID='${s.worker}'\nexport SBX_WORKSPACE_KEY='${s.id}'\nexport SBX_CA_FILE=''`); }
 else if (cmd === 'token') { const s = get(argv[2]); out(`${process.env.TOKEN_CANARY}.${s.worker}.${s.id}`); }

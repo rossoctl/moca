@@ -184,10 +184,10 @@ describe('mocactl sbx proc start (spec §7, P5-R31)', () => {
     expect(await w.run(['proc', 'start', '--', 'true'])).toBe(0);
     expect(w.out()).toBe('p3 web pid 412\n');
     const f = world();
-    expect(await f.run(['proc', 'ls', '--sandbox', SBX])).toBe(0);
+    expect(await f.run(['proc', 'list', '--sandbox', SBX])).toBe(0);
     // Neither: a usage error, before any request.
     const n = world();
-    expect(await n.run(['proc', 'ls'])).toBe(2);
+    expect(await n.run(['proc', 'list'])).toBe(2);
     expect(n.err()).toContain(
       'sbx: proc needs a sandbox id or name (or a .sbx/sandbox.json in this repository)',
     );
@@ -208,30 +208,37 @@ describe('mocactl sbx proc start (spec §7, P5-R31)', () => {
   });
 });
 
-describe('mocactl sbx proc ls', () => {
-  it('ls prints one row per process, ids as p<id>; --json the TrackedProcessView[] array', async () => {
+describe('mocactl sbx proc list', () => {
+  it('list prints one row per process, ids as p<id>; --json the TrackedProcessView[] array', async () => {
     const list = [
       row(),
       row({ id: '4', name: 'p4', pid: 9, state: 'exited', code: 1, ageMs: 4_999, memoryBytes: 0 }),
     ];
     const w = world({ answer: () => list });
-    expect(await w.run(['proc', 'ls', SBX])).toBe(0);
+    expect(await w.run(['proc', 'list', SBX])).toBe(0);
     expect(w.calls).toEqual([{ op: 'list', args: {}, signal: true }]);
     expect(w.out()).toBe(
       'p3 web (pid 412): running, 2m10s, 12.5 MiB\np4 (pid 9): exited(1), 0.0 MiB\n',
     );
-    expect(await w.run(['proc', 'ls', SBX, '--json'])).toBe(0);
+    expect(await w.run(['proc', 'list', SBX, '--json'])).toBe(0);
     expect(JSON.parse(w.out())).toEqual(list);
     const e = world({ answer: () => [] });
-    expect(await e.run(['proc', 'ls', SBX])).toBe(0);
+    expect(await e.run(['proc', 'list', SBX])).toBe(0);
     expect(e.out()).toBe('no tracked processes\n');
-    expect(await e.run(['proc', 'ls', SBX, '--json'])).toBe(0);
+    expect(await e.run(['proc', 'list', SBX, '--json'])).toBe(0);
     expect(JSON.parse(e.out())).toEqual([]);
+  });
+
+  it('proc ls, the old name of proc list, still lists (#1183)', async () => {
+    const w = world({ answer: () => [row()] });
+    expect(await w.run(['proc', 'ls', SBX])).toBe(0);
+    expect(w.calls).toEqual([{ op: 'list', args: {}, signal: true }]);
+    expect(w.out()).toBe('p3 web (pid 412): running, 2m10s, 12.5 MiB\n');
   });
 
   it('a name from the worker is sanitized before it reaches the terminal', async () => {
     const w = world({ answer: () => [row({ name: 'we\u001b[2Jb' })] });
-    expect(await w.run(['proc', 'ls', SBX])).toBe(0);
+    expect(await w.run(['proc', 'list', SBX])).toBe(0);
     expect(w.out()).not.toContain('\u001b');
   });
 });
@@ -298,7 +305,7 @@ describe('mocactl sbx proc logs and stop (P5-R6, P5-R31)', () => {
     const piped = world({ stdoutIsTTY: false, answer: () => hostile });
     expect(await piped.run(['proc', 'logs', 'web', SBX])).toBe(0);
     expect(piped.out()).toBe(hostile);
-    expect(await piped.run(['proc', 'ls', '--raw', SBX])).toBe(2);
+    expect(await piped.run(['proc', 'list', '--raw', SBX])).toBe(2);
     expect(piped.err()).toContain('--raw only applies to proc logs');
   });
 
@@ -325,7 +332,7 @@ describe('mocactl sbx proc: usage', () => {
   it('an unknown or missing subcommand is a usage error', async () => {
     const w = world();
     expect(await w.run(['proc'])).toBe(2);
-    expect(w.err()).toContain('sbx: proc needs a subcommand: start, ls, logs or stop');
+    expect(w.err()).toContain('sbx: proc needs a subcommand: start, list, logs or stop');
     expect(await w.run(['proc', 'kill', 'web'])).toBe(2);
     expect(w.err()).toContain("sbx: unknown proc command 'kill'");
     expect(w.cp.calls).toEqual([]);
@@ -334,13 +341,13 @@ describe('mocactl sbx proc: usage', () => {
   it('each flag belongs to its subcommand; --json to ls only', async () => {
     const w = world();
     for (const [argv, text] of [
-      [['proc', 'ls', SBX, '--name', 'web'], '--name only applies to proc start'],
-      [['proc', 'ls', SBX, '--cwd', 'x'], '--cwd only applies to proc start'],
+      [['proc', 'list', SBX, '--name', 'web'], '--name only applies to proc start'],
+      [['proc', 'list', SBX, '--cwd', 'x'], '--cwd only applies to proc start'],
       [['proc', 'start', '--tail', '5', SBX, '--', 'true'], '--tail only applies to proc logs'],
       [['proc', 'logs', 'web', '--signal', 'INT', SBX], '--signal only applies to proc stop'],
       [['proc', 'start', '--json', SBX, '--', 'true'], 'sbx: proc start has no --json output'],
       [['proc', 'stop', 'web', '--json', SBX], 'sbx: proc stop has no --json output'],
-      [['ls', '--cwd', 'x'], '--cwd only applies to proc start'],
+      [['list', '--cwd', 'x'], '--cwd only applies to proc start'],
       [['run', '--signal', 'INT', '--', 'true'], '--signal only applies to proc stop'],
       [['get', SBX, '--tail', '5'], '--tail only applies to proc logs'],
       [['run', '--raw', '--', 'true'], '--raw only applies to proc logs'],
@@ -356,7 +363,7 @@ describe('mocactl sbx proc: usage', () => {
     // `sbx --help` gives proc one line; `sbx proc --help` lists its commands.
     expect(await w.run(['proc', '--help'])).toBe(0);
     expect(w.out()).toContain('mocactl sbx proc start [--name N] [--cwd D] [SANDBOX] -- CMD ...');
-    expect(w.out()).toContain('mocactl sbx proc ls [SANDBOX] [--json]');
+    expect(w.out()).toContain('mocactl sbx proc list [SANDBOX] [--json]');
     expect(w.out()).toContain('mocactl sbx proc logs (NAME|ID) [--tail N] [--raw] [SANDBOX]');
     expect(w.out()).toContain('control sequences are removed (--raw keeps them;');
     expect(w.out()).toContain('mocactl sbx proc stop (NAME|ID) [--signal S] [SANDBOX]');
@@ -375,7 +382,7 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
   it('below lease+processes: the CLI §7 text, exit 1, and nothing is sent', async () => {
     for (const mode of ['per-exec', 'lease']) {
       const w = world({ mode });
-      expect(await w.run(['proc', 'ls', SBX])).toBe(1);
+      expect(await w.run(['proc', 'list', SBX])).toBe(1);
       expect(w.err()).toBe(
         `sbx: processes not enabled for this sandbox; run: mocactl sbx mode lease+processes ${SBX}`,
       );
@@ -388,12 +395,12 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
     for (const [err, text] of [
       [
         new ProcessError('process_not_found', 'web', 'process_not_found: web'),
-        'sbx: no tracked process web; mocactl sbx proc ls shows them',
+        'sbx: no tracked process web; mocactl sbx proc list shows them',
       ],
       [
         // The guest's bare id, shown as the rows show ids (final review M2).
         new ProcessError('process_not_found', '3', 'process_not_found: 3'),
-        'sbx: no tracked process p3; mocactl sbx proc ls shows them',
+        'sbx: no tracked process p3; mocactl sbx proc list shows them',
       ],
       [
         // A call that queued behind a running command on the sandbox's run gate (final review M4).
@@ -448,7 +455,7 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
       }),
     });
     expect(
-      await sbxMain(['proc', 'ls', SBX], s.env, s.io, { home: s.home, fetchImpl: cp.fetchImpl }),
+      await sbxMain(['proc', 'list', SBX], s.env, s.io, { home: s.home, fetchImpl: cp.fetchImpl }),
     ).toBe(1);
     expect(s.io.errs.join('\n')).toContain('sandbox was deleted');
   });
@@ -456,9 +463,9 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
   it('the lease events a call carries are said first, on stderr, once; a failure says them too', async () => {
     const end = ev({ reason: 'idle' });
     const w = world({ lease: [end] });
-    expect(await w.run(['proc', 'ls', SBX])).toBe(0);
+    expect(await w.run(['proc', 'list', SBX])).toBe(0);
     expect(w.io.errs).toEqual([leaseNotice(end, Date.now())]);
-    expect(await w.run(['proc', 'ls', SBX])).toBe(0);
+    expect(await w.run(['proc', 'list', SBX])).toBe(0);
     expect(w.io.errs).toEqual([]);
     const later = ev({ reason: 'memory_reclaim', atUnixMs: end.atUnixMs + 60_000 });
     const f = world({
@@ -467,7 +474,7 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
     expect(await f.run(['proc', 'logs', 'web', SBX])).toBe(1);
     expect(f.io.errs).toEqual([
       leaseNotice(later, Date.now()),
-      'sbx: no tracked process web; mocactl sbx proc ls shows them',
+      'sbx: no tracked process web; mocactl sbx proc list shows them',
     ]);
   });
 
@@ -483,7 +490,7 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
     w.ac.abort();
     expect(await p).toBe(130);
     expect(w.err()).toContain(
-      'sbx: interrupted: the process may have started; mocactl sbx proc ls shows it',
+      'sbx: interrupted: the process may have started; mocactl sbx proc list shows it',
     );
     expect(w.out()).toBe('');
     expect(w.closed()).toBe(1);
@@ -491,11 +498,11 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
 
   it('Ctrl-C during ls, logs or stop exits 130: silent for ls and logs, "may have stopped" for stop', async () => {
     for (const [argv, said] of [
-      [['proc', 'ls', SBX], undefined],
+      [['proc', 'list', SBX], undefined],
       [['proc', 'logs', 'web', SBX], undefined],
       [
         ['proc', 'stop', 'web', SBX],
-        'sbx: interrupted: the process may have stopped; mocactl sbx proc ls shows it',
+        'sbx: interrupted: the process may have stopped; mocactl sbx proc list shows it',
       ],
     ] as const) {
       const w = world({
@@ -555,7 +562,7 @@ describe('mocactl sbx proc: refusals, failures, notices', () => {
   it('ls --json stdout stays pure JSON when the call carries a lease event: the notice is on stderr', async () => {
     const end = ev({ reason: 'idle' });
     const w = world({ lease: [end] });
-    expect(await w.run(['proc', 'ls', SBX, '--json'])).toBe(0);
+    expect(await w.run(['proc', 'list', SBX, '--json'])).toBe(0);
     expect(JSON.parse(w.out())).toEqual([row()]);
     expect(w.io.errs).toEqual([leaseNotice(end, Date.now())]);
   });

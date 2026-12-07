@@ -90,7 +90,7 @@
 #      8080 --bind 127.0.0.1` prints `p<id> web pid <n>`; a later `sbx run -- curl` of
 #      http://127.0.0.1:8080/ gets the directory listing (10 tries, 1 s apart (each try up to 5 s),
 #      while it binds);
-#      `sbx proc ls` shows web running with that pid; `sbx mode lease` prints
+#      `sbx proc list` shows web running with that pid; `sbx mode lease` prints
 #      `stopped 1 tracked process: web (pid <n>)`; the same curl then fails. A create refused as not
 #      allowed (403 mode_not_allowed: lease+processes is off, the default) is a SKIP. Needs `script`.
 #
@@ -235,8 +235,8 @@ cleanup() {
   if [[ "$rc" != 0 || "$FAILS" -gt 0 ]]; then echo "# logs kept in $LOGS"; else rm -rf "$LOGS"; fi
   exit "$rc"
 }
-strays() { # strays a|b: the live sandboxes of that user named by this run, from `sbx ls --json`
-  as "$1" ls --json 2>/dev/null </dev/null | "$PY" -c '
+strays() { # strays a|b: the live sandboxes of that user named by this run, from `sbx list --json`
+  as "$1" list --json 2>/dev/null </dev/null | "$PY" -c '
 import json, sys
 for s in json.load(sys.stdin):
     if str(s.get("name") or "").startswith(sys.argv[1]) and s.get("state") != "terminated":
@@ -504,10 +504,10 @@ in_repo() { local r="$1" old="$PWD"; shift; cd "$r" || { RC=1; return 0; }; "$@"
 
 # --- Preflight: both logins work, and are two users -----------------------------------------
 
-x ls-a as a ls
+x ls-a as a list
 [[ "$RC" == 0 ]] || die "user A (SBX_SMOKE_HOME_A) cannot list sandboxes: $(lastline "$LOGS/ls-a.err") (see docs/operate/sandbox-service/runbook.md, Live smoke)"
 if want 2 || ((CRED_B)); then
-  x ls-b as b ls
+  x ls-b as b list
   [[ "$RC" == 0 ]] || die "user B (SBX_SMOKE_HOME_B) cannot list sandboxes: $(lastline "$LOGS/ls-b.err")"
   # The login's subject only; the file's tokens are never read out.
   subject() { "$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("subject", ""))' "$1/.config/mocactl/sbx-auth.json" 2>/dev/null || true; }
@@ -958,9 +958,9 @@ step9() {
   done
   listed procs-reach ||
     fail "a later command did not reach the tracked server on $PROCS_URL in 10 tries (exit $RC, stdout '$(lastline "$LOGS/procs-reach.out")', stderr '$(lastline "$LOGS/procs-reach.err")')" || return 1
-  x procs-ls as a proc ls "$id"
+  x procs-ls as a proc list "$id"
   [[ "$RC" == 0 ]] && grep -qE "^p[0-9]+ web \(pid $pid\): running, " "$LOGS/procs-ls.out" ||
-    fail "sbx proc ls (exit $RC) does not show web (pid $pid) running: $(lastline "$LOGS/procs-ls.out") $(lastline "$LOGS/procs-ls.err")" || return 1
+    fail "sbx proc list (exit $RC) does not show web (pid $pid) running: $(lastline "$LOGS/procs-ls.out") $(lastline "$LOGS/procs-ls.err")" || return 1
   # The downgrade keeps the lease and stops the tracked processes; mode says which, on stdout.
   x procs-down as a mode lease "$id"
   [[ "$RC" == 0 ]] && grep -qxF "stopped 1 tracked process: web (pid $pid)" "$LOGS/procs-down.out" ||

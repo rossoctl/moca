@@ -24,7 +24,7 @@
 # One worker serving many sandboxes also splits the workspace: `sbx push` lands in the worker's
 # shared root (/workspace/app.py) while an Exec for that sandbox starts in /workspace/<sandbox-id>,
 # so `sbx up` configures an agent that then sees an empty tree. Measured on avek2 with a correct,
-# non-empty token `wsk`. `login`, `create`, `run`, `ls` and `rm` are unaffected.
+# non-empty token `wsk`. `login`, `create`, `run`, `list` and `rm` are unaffected.
 #
 # Written in its ocp-single form, because a component's objects are not reached by this overlay's
 # patches: no explicit UID/GID/fsGroup (patch-strip-uids.yaml) and /workspace + /home/sandbox as

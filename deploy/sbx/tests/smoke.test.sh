@@ -150,12 +150,12 @@ credentials)
     rm -f "$MOCK_DIR/cred-${args[1]}"
     # MOCK_CRED_STALE=1: the proxy keeps serving the credential after its delete (a broken revocation).
     [[ "${MOCK_CRED_STALE:-}" != 1 ]] || : >"$MOCK_DIR/cred-stale-${args[1]}" ;;
-  # `credentials ls|list [--json]`: the names this user owns, in cmdCredentials' JSON shape (bare
-  # `credentials` is a usage error, as in mocactl, so a caller on the old bare form fails here). The
-  # cleanup reads this to tell a credential that is not there from a delete that failed.
+  # `credentials list [--json]`: the names this user owns, in cmdCredentials' JSON shape. Only
+  # `list`, not mocactl's alias `ls`, so a script on the old name fails here; bare `credentials` is a
+  # usage error, as in mocactl, so a caller on the old bare form fails too. The cleanup reads this to tell a credential that is not there from a delete that failed.
   # MOCK_CRED_LIST_FAIL=1: the listing itself fails (a refused connection, an expired session, a
   # proxy error page), which the cleanup must not read as "nothing is stored".
-  ls | list)
+  list)
     # Like mocactl, the listing takes no argument but --json: a caller passing a name fails here.
     for a in "${args[@]:1}"; do
       [[ "$a" == --json ]] || { echo "sbx: too many arguments for credentials" >&2; exit 2; }
@@ -170,12 +170,12 @@ credentials)
     done
     echo "$out]}" ;;
   # Bare `credentials` (or with only --json) is mocactl's usage error, exit 2.
-  '' | --json) echo "sbx: credentials needs a subcommand; to list the credentials, use 'mocactl sbx credentials ls'" >&2; exit 2 ;;
+  '' | --json) echo "sbx: credentials needs a subcommand; to list the credentials, use 'mocactl sbx credentials list'" >&2; exit 2 ;;
   *) echo "mock mocactl: unexpected: credentials ${args[*]}" >&2; exit 99 ;;
   esac ;;
 --help) echo 'An sbx sandbox is a copy of a local git repository on the sandbox service, ...'; echo
   echo 'usage (the sandbox service):'; echo '  mocactl sbx login ...' ;;
-ls)
+list)
   if [[ " ${args[*]:-} " == *' --json '* ]]; then
     sep='' out='['
     for f in "$MOCK_DIR"/sb/*; do
@@ -249,7 +249,7 @@ mode)
     ((n == 0)) || { w=processes; ((n > 1)) || w=process; echo "stopped $n tracked $w: $shown"; }
   fi ;;
 proc)
-  # proc start [--name N] ID -- CMD... / proc ls ID: at lease+processes only; a start starts the
+  # proc start [--name N] ID -- CMD... / proc list ID: at lease+processes only; a start starts the
   # lease when there is none.
   sub="${args[0]:-}" id="${args[1]:-}"
   live "$id"; readmode "$id"; idle_check "$id"; take_end "$id" || true
@@ -263,7 +263,7 @@ proc)
     [[ "${MOCK_PROC_DIES:-}" != 1 ]] || st='exited(1)'
     echo "$n ${CREATE_NAME:-p$n} $((4200 + n)) $st" >>"$P"
     echo "p$n ${CREATE_NAME:-p$n} pid $((4200 + n))" ;;
-  ls)
+  list)
     [[ -s "$P" ]] || { echo 'no tracked processes'; exit 0; }
     # An exited row has no age, as processRow shows it.
     while read -r pi pn pp ps; do
@@ -1124,7 +1124,7 @@ for flavor in bsd util-linux; do
   calls="$(procs_calls)"
   [[ "$calls" == "proc start --name web ID -- python3 -m http.server 8080 --bind 127.0.0.1
 $REACH
-proc ls ID
+proc list ID
 mode lease ID
 $REACH
 rm --force ID" ]] || fail "step 9's calls, in order, were: $(printf '%s' "$calls" | tr '\n' '|')"
@@ -1132,7 +1132,7 @@ rm --force ID" ]] || fail "step 9's calls, in order, were: $(printf '%s' "$calls
   ! grep -qE '^script .* sbx (proc|run|mode) ' "$MOCK_LOG" || fail 'a call after the create ran under script'
   for secret in tok. api-secret; do hasnt "$secret"; done
 done
-pass 'step 9: a lease+processes create under script (BSD and util-linux), proc start, a later command reaches the server, proc ls, the downgrade stops it, the next reach fails, rm'
+pass 'step 9: a lease+processes create under script (BSD and util-linux), proc start, a later command reaches the server, proc list, the downgrade stops it, the next reach fails, rm'
 
 # A server still binding: the reach is polled, one second apart, until it answers.
 reset_state

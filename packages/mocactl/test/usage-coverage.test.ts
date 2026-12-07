@@ -12,7 +12,7 @@ function commandLines(usage: string, head: string): string[] {
   return usage.split('\n').filter((l) => l.startsWith(head));
 }
 
-/** A head line's command words, as typed for `COMMAND --help` (`credentials ls|list`: `credentials ls`). */
+/** A head line's command words, as typed for `COMMAND --help` (`admin subjects enroll|unenroll`: `admin subjects enroll`). */
 function typed(line: string, head: string): string[] {
   const words: string[] = [];
   for (const w of line.slice(head.length).split(/ {2,}/)[0]!.split(' ')) {
@@ -45,7 +45,7 @@ describe('every command line is in its own COMMAND --help', () => {
     // The parser stops at the first non-indented line that is not a heading (the notes): a note
     // written mid-list drops every command below it, which the check above then reports.
     const lines = SBX_USAGE.split('\n');
-    const at = lines.findIndex((l) => l.startsWith('  mocactl sbx ls'));
+    const at = lines.findIndex((l) => l.startsWith('  mocactl sbx list'));
     const broken = [...lines.slice(0, at), 'a note mid-list', ...lines.slice(at)].join('\n');
     const head = '  mocactl sbx ';
     const missing = commandLines(broken, head).filter(

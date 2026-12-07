@@ -344,7 +344,7 @@ function processFailureText(
       // The guest names an id bare; no name is shaped like one (P5-R33), so a decimal detail is
       // an id, shown as the rows show it (final review M2).
       const who = /^\d+$/.test(d) ? shownProcessId(d) : d;
-      return `no tracked process ${who}; ${o.audience === 'cli' ? 'mocactl sbx proc ls' : 'process_list'} shows them`;
+      return `no tracked process ${who}; ${o.audience === 'cli' ? 'mocactl sbx proc list' : 'process_list'} shows them`;
     }
     case 'process_limit':
       return `too many tracked processes: ${d}; stop one with ${o.audience === 'cli' ? 'mocactl sbx proc stop' : 'process_stop'} first`;

@@ -95,7 +95,7 @@ background (`&`, `nohup`, `setsid`) still dies when the command ends.
 
 ```bash
 mocactl sbx proc start --name web -- python3 -m http.server 8000   # prints its id, name and pid
-mocactl sbx proc ls                                                # id, name, pid, state, age and memory
+mocactl sbx proc list                                              # id, name, pid, state, age and memory
 mocactl sbx proc logs web --tail 50                                # the last lines of its stdout and stderr
 mocactl sbx proc stop web                                          # TERM, then a kill after 10 s
 ```

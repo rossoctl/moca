@@ -153,7 +153,7 @@ stopped to make room for a system-wide one
 ([When memory is short](../concepts/templates.md#when-memory-is-short)). It is stopped only while
 it runs no command and holds no lease-mode VM, and your sandboxes on it keep their workspaces.
 
-- **`mocactl sbx templates ls`** shows the build `unavailable (preempted)`, and
+- **`mocactl sbx templates list`** shows the build `unavailable (preempted)`, and
   `templates activate --wait` says
   `unavailable: stopped to make room for a system-wide template; it starts again when there is room`
   while it waits (`readinessReason: preempted` in the API). Your leases stay. The worker starts again, on any
@@ -182,7 +182,7 @@ builds, later ones included, are then charged to nobody, and you stay its owner
 
 1. Make it deployment-visible: `mocactl sbx templates edit my-python --visibility deployment`. A
    template with a self-attested build stays private until an admin trusts its gate record.
-2. Check it: `mocactl sbx templates ls` shows its `KIND` as `personal`.
+2. Check it: `mocactl sbx templates list` shows its `KIND` as `personal`.
 
 Then ask an admin to run:
 
@@ -193,7 +193,7 @@ mocactl sbx templates promote my-python --demote   # personal again
 
 A promotion of a template that is still private, or that has a self-attested build, is refused
 `409 not_shareable`. Running it again changes nothing and prints `(no change)`. Once it is
-promoted, `templates ls` shows `system`, `mocactl sbx quota` no longer lists its builds, and a new
+promoted, `templates list` shows `system`, `mocactl sbx quota` no longer lists its builds, and a new
 build of it is admitted even at an allowance of 0. You keep every owner action but one: making it
 `private` is refused `409 system_wide` until an admin demotes it.
 

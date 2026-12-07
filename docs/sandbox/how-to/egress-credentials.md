@@ -37,7 +37,7 @@ egress allowlist: the operator must add it, or the preset gets `403 destination_
 ## List and delete
 
 ```bash
-mocactl sbx credentials ls         # names and destinations, never the secret (--json for scripts)
+mocactl sbx credentials list       # names and destinations, never the secret (--json for scripts)
 mocactl sbx credentials delete github
 ```
 

@@ -529,7 +529,7 @@ untouched.
 # The URL on the first login only: a new profile has no config.json yet.
 mocactl --profile alice login --control-plane-url http://cp.example:8090
 mocactl --profile alice doctor    # check 3 names the subject and the profile
-MOCACTL_PROFILE=alice mocactl sbx ls
+MOCACTL_PROFILE=alice mocactl sbx list
 ```
 
 A new profile starts with no `config.json`, so its **first** login needs the control-plane URL —

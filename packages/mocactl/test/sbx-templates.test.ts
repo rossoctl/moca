@@ -122,7 +122,7 @@ describe('sbx templates: readiness and tags', () => {
         },
       }),
     });
-    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(await w.run(['templates', 'list'])).toBe(0);
     expect(w.out()).toBe(
       'ID         KIND      ONBOARDING  READINESS  TAGS            DESCRIPTION\n' +
         'my-python  personal  registered  active     default,stable  Python 3.12\n' +
@@ -195,7 +195,7 @@ describe('sbx templates: readiness and tags', () => {
         },
       }),
     });
-    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(await w.run(['templates', 'list'])).toBe(0);
     expect(w.out()).toBe(
       'ID      KIND      ONBOARDING  READINESS  TAGS  DESCRIPTION\n' +
         'mrw-2g  personal  failed      -          -     Remote worker, 2 GiB\n' +
@@ -222,7 +222,7 @@ describe('sbx templates: readiness and tags', () => {
         },
       }),
     });
-    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(await w.run(['templates', 'list'])).toBe(0);
     expect(w.out()).toBe(
       'ID                         KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
         'my-python                  personal  registered  inactive   -        Python 3.12\n' +
@@ -231,7 +231,7 @@ describe('sbx templates: readiness and tags', () => {
     const empty = world({
       'GET /v1/templates': () => ({ status: 200, body: { templates: [], hosts: [] } }),
     });
-    expect(await empty.run(['templates', 'ls'])).toBe(0);
+    expect(await empty.run(['templates', 'list'])).toBe(0);
     expect(empty.out()).toBe('');
   });
 });
@@ -372,9 +372,9 @@ describe('templates show', () => {
       ['templates', 'show', 'a', 'b'],
       ['templates', 'nope'],
       ['templates', '--build', BUILD_ID],
-      ['ls', '--build', BUILD_ID],
+      ['list', '--build', BUILD_ID],
       ['templates', 'show', 'a', '--build', ' '],
-      ['ls', '--seed'],
+      ['list', '--seed'],
     ]) {
       expect(await w.run(argv), argv.join(' ')).toBe(2);
     }
@@ -1443,7 +1443,7 @@ describe('sbx quota, policy', () => {
         `Policy digest           sha256:${'d'.repeat(64)}\n` +
         `Policy record           sha256:${'e'.repeat(64)}\n`,
     );
-    expect(await w.run(['ls', '--verbose'])).toBe(2);
+    expect(await w.run(['list', '--verbose'])).toBe(2);
     expect(w.err()).toContain('sbx: --verbose only applies to policy');
   });
 
@@ -1708,7 +1708,7 @@ describe('templates create, build, follow, cancel', () => {
       ['templates', 'show', 'my-python', '--timeout', '9'],
       /--timeout only applies to run and templates follow, create, build/,
     );
-    await usage(['ls', '--timeout', '9'], /--timeout only applies to run and templates/);
+    await usage(['list', '--timeout', '9'], /--timeout only applies to run and templates/);
     await usage(['templates', 'follow'], /templates follow takes one template ID/);
     await usage(['quota', 'x'], /too many arguments for quota/);
     expect(w.cp.calls).toEqual([]);
@@ -2360,7 +2360,7 @@ describe('retire --wait default', () => {
   });
 });
 
-describe('sbx templates promote and the kind in templates ls (self-serve §6.1)', () => {
+describe('sbx templates promote and the kind in templates list (self-serve §6.1)', () => {
   const RECORD = `sha256:${'e'.repeat(64)}`;
   const answer = (systemWide: boolean, record: string | null = RECORD) => ({
     status: 200,
@@ -2415,7 +2415,7 @@ describe('sbx templates promote and the kind in templates ls (self-serve §6.1)'
     const w = world({});
     expect(await w.run(['templates', 'show', 'my-python', '--demote'])).toBe(2);
     expect(w.err()).toContain('--demote only applies to templates promote');
-    expect(await w.run(['ls', '--demote'])).toBe(2);
+    expect(await w.run(['list', '--demote'])).toBe(2);
     expect(await w.run(['templates', 'promote'])).toBe(2);
     expect(w.err()).toContain('templates promote takes one template ID');
     expect(await w.run(['templates', 'promote', 'a', 'b'])).toBe(2);
@@ -2439,7 +2439,7 @@ describe('sbx templates promote and the kind in templates ls (self-serve §6.1)'
         },
       }),
     });
-    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(await w.run(['templates', 'list'])).toBe(0);
     expect(w.out()).toBe(
       'ID        KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
         'node22    built-in  registered  inactive   default  Python 3.12\n' +
@@ -2703,9 +2703,9 @@ describe('sbx templates owners [--enable] (self-serve §8.2; admins)', () => {
 
   it('--enable only applies to templates owners', async () => {
     const w = world({});
-    expect(await w.run(['templates', 'ls', '--enable'])).toBe(2);
+    expect(await w.run(['templates', 'list', '--enable'])).toBe(2);
     expect(w.err()).toContain('--enable only applies to templates owners');
-    expect(await w.run(['ls', '--enable'])).toBe(2);
+    expect(await w.run(['list', '--enable'])).toBe(2);
     expect(await w.run(['templates', 'owners', 'github:9'])).toBe(2);
     expect(w.err()).toContain('templates owners takes no argument');
     expect(w.cp.calls).toEqual([]);

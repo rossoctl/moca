@@ -171,7 +171,7 @@ mocactl sbx templates promote ID --demote   # ID: personal
   with nothing written (since 1.50.0). To withdraw a promoted template's trust, demote it first,
   then change the policy.
 
-`mocactl sbx templates ls` shows each template's kind: `built-in` (no owner), `system` or
+`mocactl sbx templates list` shows each template's kind: `built-in` (no owner), `system` or
 `personal`.
 
 **Review who owns what.** `mocactl sbx templates owners` (admins; `GET /v1/template-owners`) prints
@@ -208,7 +208,7 @@ error: <code>}`), and the others go on too.
 
 ## How users see and use it
 
-- `mocactl sbx templates ls` lists the templates a user can see: declared ones, deployment-visible
+- `mocactl sbx templates list` lists the templates a user can see: declared ones, deployment-visible
   ones, and their own private ones, each with its readiness and tags.
 - `mocactl sbx create --template ID` (or `sbx up --template ID`) uses the build the template's
   **`default`** tag names. A template's first registered build takes `default`, and later builds do

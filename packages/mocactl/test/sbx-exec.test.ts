@@ -576,7 +576,7 @@ describe('mocactl sbx run (SBX0 §6.1, §6.5)', () => {
 
   it('refuses options that do not apply (exit 2)', async () => {
     const { home, env, io } = setup();
-    expect(await sbxMain(['ls', '--sandbox', SBX], env, io, { home })).toBe(2);
+    expect(await sbxMain(['list', '--sandbox', SBX], env, io, { home })).toBe(2);
     expect(await sbxMain(['put', 'a', '--sandbox', SBX, '--timeout', '9'], env, io, { home })).toBe(
       2,
     );

@@ -106,7 +106,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
   });
 
   it('keeps the definition out of a usage error, which shows the error and the usage (#599)', async () => {
-    for (const argv of [['nope'], ['ls', '--bogus'], ['egress', '--json', '--ndjson']]) {
+    for (const argv of [['nope'], ['list', '--bogus'], ['egress', '--json', '--ndjson']]) {
       const { env, io, home } = setup();
       expect(await sbxMain(argv, env, io, { home })).toBe(2);
       const text = io.errs.join('\n');
@@ -124,7 +124,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     const order = words.filter((w, i) => w !== words[i - 1]);
     expect(order).toEqual([
       // A repository's sandbox, from login to logout.
-      ...['login', 'up', 'claude', 'codex', 'mcp', 'run', 'put', 'pull', 'push', 'ls'],
+      ...['login', 'up', 'claude', 'codex', 'mcp', 'run', 'put', 'pull', 'push', 'list'],
       ...['doctor', 'rm', 'logout'],
       // By hand, credentials, templates, then the admins' commands.
       ...['create', 'get', 'mode', 'reset', 'proc', 'token', 'env', 'egress', 'credentials'],
@@ -167,10 +167,10 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(out).toContain('--no-browser: only print the sign-in URL and code');
     expect(out).not.toMatch(/copies|clipboard|opens the browser/);
     expect(out).toContain('The control plane comes from --control-plane-url, MOCACTL_SBX_URL');
-    // login takes no --record (it would record a secret); ls does.
+    // login takes no --record (it would record a secret); list does.
     expect(out).not.toContain('--record F');
     const ls = setup();
-    expect(await main(['sbx', 'ls', '--help'], ls.env, ls.io)).toBe(0);
+    expect(await main(['sbx', 'list', '--help'], ls.env, ls.io)).toBe(0);
     expect(ls.io.outs.join('')).toContain('--record F: append one NDJSON line');
   });
 
@@ -184,7 +184,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     it('credentials --help: every credentials form, and nothing else', async () => {
       const out = await help('credentials');
       for (const form of [
-        'credentials ls|list',
+        'credentials list',
         'credentials add NAME',
         'credentials presets',
         'credentials delete NAME',
@@ -216,10 +216,10 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(out).not.toContain('mocactl sbx quota [--json]');
     });
 
-    it('a subcommand narrows too, by either of its names: credentials ls and list', async () => {
-      for (const sub of ['ls', 'list']) {
+    it('a subcommand narrows too, by list or its old name ls (#1183)', async () => {
+      for (const sub of ['list', 'ls']) {
         const list = await help('credentials', sub);
-        expect(list).toContain('mocactl sbx credentials ls|list [--json]');
+        expect(list).toContain('mocactl sbx credentials list [--json]');
         expect(list).not.toContain('mocactl sbx credentials add');
         expect(list).not.toContain('mocactl sbx credentials delete');
       }
@@ -236,10 +236,10 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     it("a usage error shows the failed command's help, not every command's", async () => {
       const { env, io } = setup();
       // An unknown flag: the parse fails, yet the help is still the command's own.
-      expect(await main(['sbx', 'credentials', 'ls', '--jsn'], env, io)).toBe(2);
+      expect(await main(['sbx', 'credentials', 'list', '--jsn'], env, io)).toBe(2);
       const err = io.errs.join('\n');
       expect(err).toMatch(/--jsn/);
-      expect(err).toContain('mocactl sbx credentials ls|list [--json]');
+      expect(err).toContain('mocactl sbx credentials list [--json]');
       expect(err).not.toContain('mocactl sbx credentials add');
       expect(err).not.toContain('mocactl sbx up');
       // The error is the exit code: no list of the others, no Ctrl-C.
@@ -250,7 +250,9 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       // A misused flag after a parse that succeeded, with a string flag's value before the word.
       const { io: io2 } = setup();
       expect(await main(['sbx', '--sandbox', SBX, 'ls', '--timeout', '5'], env, io2)).toBe(2);
-      expect(io2.errs.join('\n')).toContain('mocactl sbx ls [--all] [--include-deleted] [--json]');
+      expect(io2.errs.join('\n')).toContain(
+        'mocactl sbx list [--all] [--include-deleted] [--json]',
+      );
       expect(io2.errs.join('\n')).not.toContain('mocactl sbx run');
       // No command, or an unknown one: the whole usage, as before.
       const { io: io3 } = setup();
@@ -683,7 +685,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
   it('needs a control plane URL, and says how to give one', async () => {
     // No login either: a login's own controlPlaneUrl is the last fallback (a login file alone).
     const { home, io } = setup({ loggedIn: false });
-    expect(await sbxMain(['ls'], { HOME: home }, io, { home })).toBe(2);
+    expect(await sbxMain(['list'], { HOME: home }, io, { home })).toBe(2);
     expect(io.errs.join('\n')).toMatch(/--control-plane-url|MOCACTL_SBX_URL/);
   });
 
@@ -691,14 +693,14 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     // sbx-auth.json alone, no MOCACTL_SBX_URL, no config (a login file copied without config.json).
     const { home, io } = setup();
     const cp = fakeCp({ 'GET /v1/sandboxes': () => ({ status: 200, body: { sandboxes: [] } }) });
-    expect(await sbxMain(['ls'], { HOME: home }, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(await sbxMain(['list'], { HOME: home }, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
     expect(cp.calls.map((c) => `${c.method} ${c.path}`)).toContain('GET /v1/sandboxes');
   });
 
   it('asks for a login first (exit 3)', async () => {
     const { home, env, io } = setup({ loggedIn: false });
     const cp = fakeCp({});
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(3);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(3);
     expect(io.errs.join('\n')).toContain('mocactl sbx login');
     expect(cp.calls).toEqual([]);
   });
@@ -857,7 +859,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     it('applies to login only', async () => {
       const { home, io } = setup();
       expect(
-        await sbxMain(['ls', '--test-user', '1'], { HOME: home, MOCACTL_SBX_URL: URL_ }, io, {
+        await sbxMain(['list', '--test-user', '1'], { HOME: home, MOCACTL_SBX_URL: URL_ }, io, {
           home,
         }),
       ).toBe(2);
@@ -896,7 +898,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(loadConfig(paths).config.sbxControlPlaneUrl).toBe(NEW);
       // The next command targets the new URL (and asks for a login there).
       const next = setup({ loggedIn: false }).io;
-      expect(await sbxMain(['ls'], { HOME: home }, next, { home, fetchImpl: cp.fetchImpl })).toBe(
+      expect(await sbxMain(['list'], { HOME: home }, next, { home, fetchImpl: cp.fetchImpl })).toBe(
         3,
       );
     });
@@ -1018,7 +1020,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     // A command sends the sbx login, never MOCA's.
     const ls = fakeCp({ 'GET /v1/sandboxes': () => ({ status: 200, body: { sandboxes: [] } }) });
     expect(
-      await sbxMain(['ls'], { HOME: home, MOCACTL_SBX_URL: URL_ }, io, {
+      await sbxMain(['list'], { HOME: home, MOCACTL_SBX_URL: URL_ }, io, {
         home,
         fetchImpl: ls.fetchImpl,
       }),
@@ -1138,20 +1140,20 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         },
       }),
     });
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(1);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(1);
     expect(io.errs.join('\n')).toMatch(/(not|no longer) enrolled.*operator/s);
     expect(io.errs.join('\n')).not.toMatch(/cannot reach/);
     expect(cp.calls.map((c) => c.path)).toEqual(['/v1/auth/token']);
     // The server revoked the login; sbx-auth.json must never present that refresh token again.
     expect(readFileSync(sbxPaths(paths).authFile, 'utf8')).not.toContain('refreshToken');
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(3);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(3);
     expect(cp.calls.map((c) => c.path)).toEqual(['/v1/auth/token']);
   });
 
   it('says the control plane is unreachable only for a network failure (exit 4)', async () => {
     const { home, env, io } = setup({ expired: true });
     const cp = fakeCp({ 'POST /v1/auth/token': () => new TypeError('fetch failed') });
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(4);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(4);
     expect(io.errs.join('\n')).toMatch(/cannot reach the sandbox control plane/);
   });
 
@@ -1159,7 +1161,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     const { home, env, io } = setup();
     const cause = Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
     const cp = fakeCp({ 'GET /v1/sandboxes': () => new TypeError('fetch failed', { cause }) });
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(4);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(4);
     expect(io.errs.at(-1)).toBe(
       `sbx: cannot reach the sandbox control plane at ${URL_}: fetch failed ` +
         '(UND_ERR_CONNECT_TIMEOUT); run `mocactl sbx doctor` to diagnose',
@@ -1174,13 +1176,15 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         body: { templates: [{ id: 'node22', description: 'Node 22', tools: ['node'] }] },
       }),
     });
-    expect(await sbxMain(['templates', 'ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(await sbxMain(['templates', 'list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      0,
+    );
     // An older control plane sends no readiness or tags: those columns are left out.
     expect(io.outs.join('')).toBe('ID      DESCRIPTION\nnode22  Node 22\n');
     expect(cp.calls[0]!.auth).toBe('Bearer api-1');
     io.outs.length = 0;
     expect(
-      await sbxMain(['templates', 'ls', '--json'], env, io, { home, fetchImpl: cp.fetchImpl }),
+      await sbxMain(['templates', 'list', '--json'], env, io, { home, fetchImpl: cp.fetchImpl }),
     ).toBe(0);
     expect(JSON.parse(io.outs.join(''))).toEqual([
       { id: 'node22', description: 'Node 22', tools: ['node'] },
@@ -1194,9 +1198,9 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     const err = io.errs.join('');
     // A pointer for an old script or habit first: bare `templates` once listed the templates.
     expect(err).toMatch(
-      /^sbx: templates needs a subcommand; to list the templates, use 'mocactl sbx templates ls'\nusage:\n/,
+      /^sbx: templates needs a subcommand; to list the templates, use 'mocactl sbx templates list'\nusage:\n/,
     );
-    expect(err).toContain('mocactl sbx templates ls [--json]');
+    expect(err).toContain('mocactl sbx templates list [--json]');
     expect(err).toContain('mocactl sbx templates create --spec F');
     expect(err).not.toContain('mocactl sbx credentials');
     expect(io.outs.join('')).toBe('');
@@ -1205,13 +1209,13 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(await sbxMain(['templates', '--json'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
       2,
     );
-    expect(io.errs.join('')).toContain("use 'mocactl sbx templates ls'");
+    expect(io.errs.join('')).toContain("use 'mocactl sbx templates list'");
     expect(io.outs.join('')).toBe('');
     expect(cp.calls).toEqual([]);
     expect(
-      await sbxMain(['templates', 'ls', 'x'], env, io, { home, fetchImpl: cp.fetchImpl }),
+      await sbxMain(['templates', 'list', 'x'], env, io, { home, fetchImpl: cp.fetchImpl }),
     ).toBe(2);
-    expect(io.errs.join('')).toContain('sbx: templates ls takes no argument');
+    expect(io.errs.join('')).toContain('sbx: templates list takes no argument');
   });
 
   it('moves tags onto a build and removes one, saying what changed (lifecycle §5.1)', async () => {
@@ -1350,7 +1354,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       await sbxMain(['templates', 'edit', 'node22', '--visibility', 'public'], env, io, opts),
     ).toBe(2);
     expect(io.errs.join('\n')).toMatch(/--visibility must be private or deployment/);
-    expect(await sbxMain(['ls', '--visibility', 'private'], env, io, opts)).toBe(2);
+    expect(await sbxMain(['list', '--visibility', 'private'], env, io, opts)).toBe(2);
     expect(await sbxMain(['templates', 'show', 'x', '--description', 'd'], env, io, opts)).toBe(2);
     expect(await sbxMain(['templates', 'transfer', 'node22'], env, io, opts)).toBe(2);
     expect(
@@ -1657,11 +1661,11 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(io.errs.join('\n')).toContain('idleLifetimeS must be an integer from 3600 to 2592000');
   });
 
-  it('--lifetime is not a flag of ls (#770)', async () => {
+  it('--lifetime is not a flag of list (#770)', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({});
     expect(
-      await sbxMain(['ls', '--lifetime', '7d'], env, io, { home, fetchImpl: cp.fetchImpl }),
+      await sbxMain(['list', '--lifetime', '7d'], env, io, { home, fetchImpl: cp.fetchImpl }),
     ).toBe(2);
     expect(io.errs.join('\n')).toContain('--lifetime only applies to create and up');
   });
@@ -1683,7 +1687,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
   it('says so when the URL is a control plane without sandbox routes', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({}); // every route 404 not_found, as on a MOCA (harness profile) control plane
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(1);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(1);
     expect(io.errs.join('\n')).toMatch(/no sandbox routes/);
   });
 
@@ -1710,7 +1714,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       }),
     });
     const deps = { home, fetchImpl: cp.fetchImpl, now: () => LS_NOW_MS };
-    expect(await sbxMain(['ls'], env, io, deps)).toBe(0);
+    expect(await sbxMain(['list'], env, io, deps)).toBe(0);
     const lines = io.outs.join('').trimEnd().split('\n');
     expect(lines[0]).toMatch(/^ID\s+NAME\s+TEMPLATE\s+MODE\s+STATE\s+EXPIRES$/);
     expect(lines[1]).toMatch(
@@ -1723,14 +1727,34 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(lines[1]!.indexOf('in 6 d')).toBe(lines[0]!.indexOf('EXPIRES'));
     // No ISO timestamp, and no idle lifetime: that is sbx get's.
     expect(io.outs.join('')).not.toMatch(/\d{4}-\d\d-\d\dT|\(7 d\)/);
-    await sbxMain(['ls', '--all'], env, io, deps);
+    await sbxMain(['list', '--all'], env, io, deps);
     expect(cp.calls.at(-1)!.path).toBe('/v1/sandboxes?all=1');
+  });
+
+  it('ls, the old name of list, still lists, with no notice (#1183)', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({
+      'GET /v1/sandboxes': () => ({ status: 200, body: { sandboxes: [] } }),
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: { templates: [{ id: 'node22', description: 'Node 22', tools: ['node'] }] },
+      }),
+    });
+    expect(await sbxMain(['ls', '--json'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(JSON.parse(io.outs.join(''))).toEqual([]);
+    io.outs.length = 0;
+    expect(await sbxMain(['templates', 'ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(io.outs.join('')).toBe('ID      DESCRIPTION\nnode22  Node 22\n');
+    expect(io.errs).toEqual([]);
+    // Its flags and usage errors are list's.
+    expect(await sbxMain(['ls', '--timeout', '5'], env, io, { home })).toBe(2);
+    expect(io.errs.join('\n')).toContain('mocactl sbx list [--all] [--include-deleted] [--json]');
   });
 
   it('ls prints no header for an empty list', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({ 'GET /v1/sandboxes': () => ({ status: 200, body: { sandboxes: [] } }) });
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
     expect(io.outs.join('')).toBe('');
   });
 
@@ -1759,33 +1783,33 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       }),
     });
     const deps = { home, fetchImpl: cp.fetchImpl, now: () => LS_NOW_MS };
-    expect(await sbxMain(['ls'], env, io, deps)).toBe(0);
+    expect(await sbxMain(['list'], env, io, deps)).toBe(0);
     expect(io.outs.join('')).not.toContain('sbx-gone');
     expect(io.outs.join('')).toContain('sbx-old');
     io.outs.length = 0;
-    expect(await sbxMain(['ls', '--json'], env, io, deps)).toBe(0);
+    expect(await sbxMain(['list', '--json'], env, io, deps)).toBe(0);
     expect(JSON.parse(io.outs.join('')).map((s: { id: string }) => s.id)).toEqual([SBX, 'sbx-old']);
     io.outs.length = 0;
-    expect(await sbxMain(['ls', '--include-deleted'], env, io, deps)).toBe(0);
+    expect(await sbxMain(['list', '--include-deleted'], env, io, deps)).toBe(0);
     expect(io.outs.join('')).toMatch(
       /sbx-gone\s+web\s+node22\s+per-exec\s+terminated \(deleted\)\s+ended 23 h ago/,
     );
     io.outs.length = 0;
-    expect(await sbxMain(['ls', '--include-deleted', '--json'], env, io, deps)).toBe(0);
+    expect(await sbxMain(['list', '--include-deleted', '--json'], env, io, deps)).toBe(0);
     expect(JSON.parse(io.outs.join(''))).toHaveLength(3);
   });
 
-  it('refuses --include-deleted on any command but ls', async () => {
+  it('refuses --include-deleted on any command but list', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({});
     expect(
       await sbxMain(['hosts', '--include-deleted'], env, io, { home, fetchImpl: cp.fetchImpl }),
     ).toBe(2);
-    expect(io.errs.join('\n')).toContain('--include-deleted only applies to ls');
+    expect(io.errs.join('\n')).toContain('--include-deleted only applies to list');
     expect(cp.calls).toEqual([]);
   });
 
-  it('--all only applies to sbx ls and templates deactivate', async () => {
+  it('--all only applies to sbx list and templates deactivate', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({});
     const opts = { home, fetchImpl: cp.fetchImpl };
@@ -1793,11 +1817,11 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       ['hosts', '--all'],
       ['quota', '--all'],
       ['templates', 'activate', 'my-python', '--all'],
-      ['templates', 'ls', '--all'],
+      ['templates', 'list', '--all'],
     ]) {
       expect(await sbxMain(argv, env, io, opts), argv.join(' ')).toBe(2);
     }
-    expect(io.errs.join('\n')).toContain('--all only applies to ls and templates deactivate');
+    expect(io.errs.join('\n')).toContain('--all only applies to list and templates deactivate');
     expect(cp.calls).toEqual([]);
   });
 
@@ -1815,7 +1839,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         },
       }),
     });
-    await sbxMain(['ls', '--all'], env, io, {
+    await sbxMain(['list', '--all'], env, io, {
       home,
       fetchImpl: cp.fetchImpl,
       now: () => LS_NOW_MS,
@@ -1856,7 +1880,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         },
       }),
     });
-    await sbxMain(['ls', '--all'], env, io, {
+    await sbxMain(['list', '--all'], env, io, {
       home,
       fetchImpl: cp.fetchImpl,
       now: () => LS_NOW_MS,
@@ -2299,7 +2323,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         },
       }),
     });
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
     const lines = io.outs.join('').split('\n').slice(1);
     expect(lines[0]).toMatch(new RegExp(`^${SBX}\\s+web\\s+node22\\s+per-exec\\s+ready\\s`));
     expect(lines[1]).toMatch(/^sbx-lease\s+l\s+node22\s+lease\+processes\s+ready\s/);
@@ -2376,7 +2400,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     // Only on token, and only a whole number of seconds, at least 1: refused before any request.
     const calls = cp.calls.length;
     const d = { home, fetchImpl: cp.fetchImpl };
-    expect(await sbxMain(['ls', '--renew-every', '5'], env, io, d)).toBe(2);
+    expect(await sbxMain(['list', '--renew-every', '5'], env, io, d)).toBe(2);
     expect(await sbxMain(['token', SBX, '--renew-every', '0'], env, io, d)).toBe(2);
     expect(await sbxMain(['token', SBX, '--renew-every', '1.5'], env, io, d)).toBe(2);
     expect(io.errs.join('\n')).toContain('--renew-every must be a whole number of seconds');
@@ -2553,7 +2577,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     it('a network failure: exit 4', async () => {
       const { home, env, io } = setup();
       const cp = rejectedThenRefresh(() => new TypeError('fetch failed'));
-      expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(4);
+      expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(4);
       expect(io.errs.join('\n')).toMatch(/cannot reach the sandbox control plane/);
       expect(cp.calls.map((c) => c.path)).toEqual(['/v1/sandboxes', '/v1/auth/token']);
     });
@@ -2564,7 +2588,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         status: 403,
         body: { error: 'not_enrolled', message: 'this account (github:1) is no longer enrolled' },
       }));
-      expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(1);
+      expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(1);
       expect(io.errs.join('\n')).toMatch(/(not|no longer) enrolled.*operator/s);
       expect(io.errs.join('\n')).toContain('(github:1)');
     });
@@ -2575,7 +2599,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         status: 400,
         body: { error: 'invalid_grant', message: 'refresh token refused: revoked' },
       }));
-      expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(3);
+      expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(3);
       expect(io.errs.join('\n')).toContain('mocactl sbx login');
     });
 
@@ -2589,7 +2613,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
             : { status: 200, body: { sandboxes: [] } },
         'POST /v1/auth/token': () => ({ status: 200, body: loginBody('api-2', 'github:1') }),
       });
-      expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+      expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
       expect(cp.calls.at(-1)!.auth).toBe('Bearer api-2');
     });
   });
@@ -2690,7 +2714,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         body: { sandboxes: [sandbox({ state: 'terminated', reason: null })] },
       }),
     });
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
     const out = io.outs.join('');
     // No terminatedAt and a deadline still ahead: it ended, but when is not known.
     expect(out).toMatch(/node22\s+per-exec\s+terminated\s+ended\n/);
@@ -2707,7 +2731,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         },
       }),
     });
-    expect(await sbxMain(['ls'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(await sbxMain(['list'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
     const [h, a, b] = io.outs.join('').trimEnd().split('\n');
     expect(a).not.toContain('\u001b');
     expect(a!.indexOf('node22')).toBe(b!.indexOf('node22'));
@@ -2857,7 +2881,7 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
     expect(
       await sbxMain(['templates', 'quota', 'github:9', '--clear', '--owned', '1'], env, io, opts),
     ).toBe(2);
-    expect(await sbxMain(['ls', '--owned', '1'], env, io, opts)).toBe(2);
+    expect(await sbxMain(['list', '--owned', '1'], env, io, opts)).toBe(2);
   });
 
   it('expects no override when the subject has none', async () => {
@@ -2952,7 +2976,7 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
       await sbxMain(['templates', 'quota', 'github:9', '--memory-mib', '1.5'], env, io, opts),
     ).toBe(2);
     expect(io.errs.join('\n')).toMatch(/--memory-mib must be a whole number/);
-    expect(await sbxMain(['ls', '--memory-mib', '1'], env, io, opts)).toBe(2);
+    expect(await sbxMain(['list', '--memory-mib', '1'], env, io, opts)).toBe(2);
     expect(
       await sbxMain(
         ['templates', 'quota', 'github:9', '--clear', '--memory-mib', '1'],
@@ -2966,7 +2990,7 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
     ).toBe(2);
     expect(await sbxMain(['templates', 'quota', 'default', '--clear'], env, io, opts)).toBe(2);
     expect(await sbxMain([...ARGS.slice(0, 2), ...ARGS.slice(3)], env, io, opts)).toBe(2);
-    expect(await sbxMain(['ls', '--active', '1'], env, io, opts)).toBe(2);
+    expect(await sbxMain(['list', '--active', '1'], env, io, opts)).toBe(2);
     expect(
       await sbxMain([...ARGS.slice(0, 3), '--templates', '-1', ...ARGS.slice(5)], env, io, opts),
     ).toBe(2);

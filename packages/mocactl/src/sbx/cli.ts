@@ -216,7 +216,7 @@ a repository's sandbox, in the order you use it:
                                                  id_* stay behind unless --include-secrets;
                                                  --max-push: refuse a tree over MiB, default 256;
                                                  --max-file: refuse a file over MiB, default 12)
-  mocactl sbx ls [--all] [--include-deleted] [--json]
+  mocactl sbx list [--all] [--include-deleted] [--json]
                                                  your sandboxes (--all: everyone's; admins only;
                                                  --include-deleted: also those ended by sbx rm)
   mocactl sbx doctor [--sandbox SANDBOX] [--json]
@@ -238,7 +238,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                      [--lifetime DURATION] [--json]
                                                  create a sandbox; prints its id; --template: its
                                                  template, at a TAG or one BUILD (default: default,
-                                                 at its default tag); --name: a name sbx ls shows
+                                                 at its default tag); --name: a name sbx list shows
                                                  (a-z, 0-9 and -, not first; at most 63; unique
                                                  among your live sandboxes; default: a made-up
                                                  adjective-surname, such as eager-hopper);
@@ -280,7 +280,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  command (lease+processes only; CMD quoted as run's;
                                                  --cwd: D, inside /workspace; --name: N, unique
                                                  among the running ones); prints its id, name and pid
-  mocactl sbx proc ls [SANDBOX] [--json]         the tracked processes: id, name, pid, state
+  mocactl sbx proc list [SANDBOX] [--json]       the tracked processes: id, name, pid, state
                                                  (running, exited(code) or killed(signal)), age and
                                                  memory; an exited one stays until the lease ends
   mocactl sbx proc logs (NAME|ID) [--tail N] [--raw] [SANDBOX]
@@ -307,7 +307,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  10 minutes after the end, it is final)
 
 the credentials the host swaps in:
-  mocactl sbx credentials ls|list [--json]      the credentials the host swaps into your sandboxes' HTTPS requests
+  mocactl sbx credentials list [--json]         the credentials the host swaps into your sandboxes' HTTPS requests
   mocactl sbx credentials add NAME (--host DEST ... [--kind K] | --preset ID)
                                                  store one (the secret is read from stdin, never argv);
                                                  --host: where it is swapped in, DEST is
@@ -321,7 +321,7 @@ the credentials the host swaps in:
   mocactl sbx credentials delete NAME            delete one
 
 templates: what a sandbox is created from:
-  mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
+  mocactl sbx templates list [--json]            the templates a sandbox can be created from, with
                                                  their kind (built-in, system or personal),
                                                  onboarding state, readiness and tags, and where a
                                                  failed or rejected build ended
@@ -504,7 +504,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   put: 'write a file under /workspace',
   pull: "the sandbox's changes as a patch, or applied here",
   push: 'send local edits to the sandbox',
-  ls: 'list your sandboxes',
+  list: 'list your sandboxes',
   doctor: 'check the login, sandbox, agent config and exec',
   rm: 'delete the sandbox and its agent config',
   logout: 'log out',
@@ -836,7 +836,7 @@ const TEMPLATE_ADMIN_SUBS = ['tag', 'untag', 'edit', 'transfer', 'promote'];
 /** The `templates` subcommands; their arguments are checked one by one in sbxMain (`quota`: one
  * TARGET). */
 const TEMPLATE_SUBS = [
-  'ls',
+  'list',
   'create',
   'build',
   'show',
@@ -1069,6 +1069,19 @@ const SBX_OPTIONS = {
   help: { type: 'boolean', short: 'h' },
 } satisfies ParseArgsConfig['options'];
 
+/** The commands whose `ls` subcommand is now `list` (#1183). */
+const LS_PARENTS = new Set(['proc', 'templates', 'credentials']);
+
+/**
+ * The typed words with `ls`, these listings' first name, read as `list` (#1183): `sbx ls`,
+ * `sbx proc ls`, `sbx templates ls` and `sbx credentials ls` keep working, silently, for the
+ * scripts and habits that use them, while usage and help name only `list`.
+ */
+function listForLs(words: string[]): string[] {
+  const at = words[0] === 'ls' ? 0 : LS_PARENTS.has(words[0]!) && words[1] === 'ls' ? 1 : -1;
+  return at < 0 ? words : [...words.slice(0, at), 'list', ...words.slice(at + 1)];
+}
+
 async function sbxMainWith(
   argv: string[],
   env: NodeJS.ProcessEnv,
@@ -1077,7 +1090,7 @@ async function sbxMainWith(
   record: { recorder?: CallRecorder },
 ): Promise<number> {
   // A usage error shows the help of the command it is about (sbxCommandUsage), as --help does.
-  const words = typedWords(argv, SBX_OPTIONS);
+  const words = listForLs(typedWords(argv, SBX_OPTIONS));
   const usage = sbxCommandUsage(words, { forError: true }) ?? SBX_OVERVIEW;
   let parsed;
   try {
@@ -1093,7 +1106,8 @@ async function sbxMainWith(
     io.err(`${(err as Error).message}\n${usage}`);
     return SBX_EXIT.usage;
   }
-  const { values, positionals } = parsed;
+  const { values } = parsed;
+  const positionals = listForLs(parsed.positionals);
   // The positionals after `--` (undefined without one): they are the tail of `positionals`.
   const dash = parsed.tokens.find((t) => t.kind === 'option-terminator');
   const afterDash = dash ? argv.slice(dash.index + 1) : undefined;
@@ -1114,7 +1128,7 @@ async function sbxMainWith(
     'templates',
     'hosts',
     'create',
-    'ls',
+    'list',
     'rm',
     'token',
     'env',
@@ -1305,14 +1319,14 @@ async function sbxMainWith(
   }
   if (
     values.all !== undefined &&
-    command !== 'ls' &&
+    command !== 'list' &&
     !(command === 'templates' && arg === 'deactivate')
   ) {
-    io.err(`sbx: --all only applies to ls and templates deactivate\n${usage}`);
+    io.err(`sbx: --all only applies to list and templates deactivate\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values['include-deleted'] !== undefined && command !== 'ls') {
-    io.err(`sbx: --include-deleted only applies to ls\n${usage}`);
+  if (values['include-deleted'] !== undefined && command !== 'list') {
+    io.err(`sbx: --include-deleted only applies to list\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (values.record !== undefined && NO_RECORD.has(command)) {
@@ -1333,7 +1347,7 @@ async function sbxMainWith(
     return SBX_EXIT.usage;
   }
   if (values.template !== undefined && !values.template.trim()) {
-    io.err(`sbx: --template needs a template id (see mocactl sbx templates ls)\n${usage}`);
+    io.err(`sbx: --template needs a template id (see mocactl sbx templates list)\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (
@@ -1349,7 +1363,7 @@ async function sbxMainWith(
     return SBX_EXIT.usage;
   }
   // `templates SUB ...` (template lifecycle spec §4), the owner's and admin's actions (§5.1-§5.2,
-  // retire among them; quota TARGET: §5.2), and activate and deactivate (§6.3); `templates ls`
+  // retire among them; quota TARGET: §5.2), and activate and deactivate (§6.3); `templates list`
   // lists the templates.
   if (sub !== undefined && !TEMPLATE_SUBS.includes(sub)) {
     io.err(`sbx: unknown templates command '${sanitizeRemote(sub)}'\n${usage}`);
@@ -1359,7 +1373,7 @@ async function sbxMainWith(
     io.err(`sbx: templates ${sub} takes no empty argument\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if ((sub === 'ls' || sub === 'owners') && extra.length > 0) {
+  if ((sub === 'list' || sub === 'owners') && extra.length > 0) {
     io.err(`sbx: templates ${sub} takes no argument\n${usage}`);
     return SBX_EXIT.usage;
   }
@@ -1451,10 +1465,10 @@ async function sbxMainWith(
   }
   const { 'max-push': maxPush, 'max-file': maxFile } = sizes;
   // Bare `templates` and `credentials` list their subcommands, as bare `sbx` does, first pointing an
-  // old script or habit (bare, each once listed its own) at `templates ls` or `credentials ls`.
+  // old script or habit (bare, each once listed its own) at `templates list` or `credentials list`.
   if ((command === 'templates' || command === 'credentials') && arg === undefined) {
     io.err(
-      `sbx: ${command} needs a subcommand; to list the ${command}, use 'mocactl sbx ${command} ls'\n${usage}`,
+      `sbx: ${command} needs a subcommand; to list the ${command}, use 'mocactl sbx ${command} list'\n${usage}`,
     );
     return SBX_EXIT.usage;
   }
@@ -1473,8 +1487,7 @@ async function sbxMainWith(
         (extra.length === 0 ||
           (['enroll', 'unenroll', 'grant', 'revoke'].includes(extra[0]!) && extra.length === 2))
       : command === 'credentials'
-        ? // `ls` and `list` both list (`list` is the name scripts already use).
-          ['ls', 'list', 'presets'].includes(arg!)
+        ? ['list', 'presets'].includes(arg!)
           ? extra.length === 0
           : ['add', 'delete'].includes(arg!) && extra.length === 1
         : command === 'put'
@@ -1901,7 +1914,7 @@ async function sbxMainWith(
         seed: values.seed === true,
         ...(deps.execFactory ? { factory: deps.execFactory } : {}),
       });
-    case 'ls':
+    case 'list':
       return cmdLs(ctx, values.all === true, {
         includeDeleted: values['include-deleted'] === true,
       });

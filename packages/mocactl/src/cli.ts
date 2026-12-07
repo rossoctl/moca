@@ -960,7 +960,7 @@ async function mainWith(
         noAnimation: values['no-animation'] === true,
       });
     default:
-      // `sbx` is only a command as argv[0], so `mocactl --profile x sbx ls` lands here: say where
+      // `sbx` is only a command as argv[0], so `mocactl --profile x sbx list` lands here: say where
       // the flag goes instead of letting "unknown command" stand (#404).
       if (command === 'sbx') {
         io.err(

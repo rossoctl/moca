@@ -1333,7 +1333,7 @@ Three things this does **not** give you, all dev/test-only by design:
   root (`/workspace/app.py`), while an Exec for that sandbox starts in `/workspace/<sandbox-id>` --
   the per-key directory `WorkspaceRunner` derives from the token's `wsk`, which is correct and
   non-empty. So `push`, `pull` and an Exec disagree about the workspace, and an agent pointed at
-  this sandbox sees an empty tree. `login`, `create`, `run`, `ls` and `rm` are unaffected. Only
+  this sandbox sees an empty tree. `login`, `create`, `run`, `list` and `rm` are unaffected. Only
   reproduced with one worker serving many sandboxes, which is what this component installs.
 
 ### 12.7 The file credential store, opt-in (`SH_CREDENTIAL_STORE=file`)
