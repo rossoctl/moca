@@ -481,7 +481,9 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
       return SBX_EXIT.ok;
     }
     const t = await c.api.getTemplate(id);
-    const defaultId = Object.hasOwn(t.tags ?? {}, 'default') ? t.tags.default : undefined;
+    // `?? {}`: a control plane that sends no tag map (the type says it does) has no default.
+    const tags: Record<string, string> = t.tags ?? {};
+    const defaultId = Object.hasOwn(tags, 'default') ? tags.default : undefined;
     const def = t.builds.find((b) => b.buildId === defaultId);
     if (c.json) {
       c.io.out(JSON.stringify(t) + '\n');
