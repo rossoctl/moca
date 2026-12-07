@@ -4,6 +4,7 @@ import type { ClaimedEntry, WorkQueue } from '@moca/work-queue';
 import type { LeafEnvelope, LeafResult } from '../src/run-leaf.js';
 import type { TurnConfig } from '../src/run-turn.js';
 import { DEADLINE_ABORT } from '../src/stop-reason.js';
+import { nextTurn } from '@moca/test-utils';
 
 const ENV = {
   sessionId: 'c0ffee00-0000-4000-8000-000000000001',
@@ -269,7 +270,7 @@ describe('processOne', () => {
     const log = vi.fn();
     await processOne(deps({ log }));
     timers[0]!();
-    for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+    for (let i = 0; i < 3; i++) await nextTurn();
     expect(log.mock.calls.flat().join(' ')).toContain('1-0');
   });
 
@@ -286,7 +287,7 @@ describe('processOne', () => {
         // has to be discovered while runLeaf is still running for the flag to matter.
         runLeaf: async () => {
           timers[0]!();
-          for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+          for (let i = 0; i < 3; i++) await nextTurn();
           return { status: 'done' } as LeafResult;
         },
       }),
@@ -302,7 +303,7 @@ describe('processOne', () => {
     const log = vi.fn();
     await processOne(deps({ log }));
     timers[0]!();
-    for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+    for (let i = 0; i < 3; i++) await nextTurn();
     expect(log).not.toHaveBeenCalled();
   });
 
@@ -325,7 +326,7 @@ describe('processOne', () => {
       timers[0]!();
       // Flush several microtask turns: an unguarded rejection surfaces as 'unhandledRejection'
       // once nothing has attached a handler by the end of the current tick.
-      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      for (let i = 0; i < 5; i++) await nextTurn();
       expect(unhandled).not.toHaveBeenCalled();
     } finally {
       process.off('unhandledRejection', unhandled);
@@ -466,7 +467,7 @@ describe('processOne', () => {
     /** The real loop's tick, fired by hand, then its fire-and-forget poll flushed. */
     const tick = async (i: number) => {
       timers[i]!();
-      for (let n = 0; n < 3; n++) await new Promise((r) => setImmediate(r));
+      for (let n = 0; n < 3; n++) await nextTurn();
     };
 
     it('arms no watchdog when nothing can abort the leaf', async () => {

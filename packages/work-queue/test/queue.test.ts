@@ -83,6 +83,11 @@ describe('RedisWorkQueue', () => {
     expect(await claimed).toMatchObject({ turnId: 't-late', deliveryCount: 1, reclaimed: false });
   });
 
+  it('a blocking claim on an empty queue returns null once its BLOCK expires', async () => {
+    // timing: a real BLOCK that nothing races: no entry is ever written, so null is the one outcome
+    expect(await queue.claim('c1', { minIdleMs: 3_600_000, blockMs: 1 })).toBeNull();
+  });
+
   // An omitted blockMs must OMIT the option, not send `BLOCK 0` -- which to Redis means block
   // forever. The drain loop holds an admission slot across this call (§5.3), so a hang here would
   // pin that slot for the life of the process. A `BLOCK 0` regression hangs this claim, and the test

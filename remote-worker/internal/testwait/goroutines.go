@@ -10,11 +10,13 @@ import (
 // to wait on: a goroutine parking, blocking or exiting.
 func Goroutines(match func(header, frames string) bool) int {
 	buf := make([]byte, 1<<20)
-	for n := runtime.Stack(buf, true); n == len(buf); n = runtime.Stack(buf, true) {
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
 		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
 	}
 	count := 0
-	for _, g := range strings.Split(string(buf), "\n\n") {
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
 		if header, frames, _ := strings.Cut(g, "\n"); match(header, frames) {
 			count++
 		}
