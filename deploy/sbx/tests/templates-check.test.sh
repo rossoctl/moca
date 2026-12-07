@@ -56,7 +56,7 @@ const [, cmd] = argv;
 if (argv[0] !== 'sbx') err('not sbx');
 if (cmd === 'templates') out(JSON.stringify(Object.keys(TEMPLATES).map((id) => ({ id, description: id, tools: ['bash'] }))));
 else if (cmd === 'create') { const s = create(flag('--template'), flag('--name')); out(JSON.stringify({ id: s.id, template: s.template, name: s.name, state: s.state })); }
-else if (cmd === 'list' || cmd === 'ls') out(JSON.stringify(all().filter((s) => s.owner === user).map(({ id, name, template, state }) => ({ id, name, template, state }))));
+else if (cmd === 'list') out(JSON.stringify(all().filter((s) => s.owner === user).map(({ id, name, template, state }) => ({ id, name, template, state }))));
 else if (cmd === 'rm') { const id = argv.find((a) => a.startsWith('sbx-')); const s = get(id); s.state = 'terminated'; fs.writeFileSync(path.join(D, 'sb', `${id}.json`), JSON.stringify(s)); out(`deleted ${id}`); }
 else if (cmd === 'env') { const s = get(argv[2]); out(`export SBX_ADDR='exec.example.invalid:443'\nexport SBX_TLS='1'\nexport SBX_SANDBOX_ID='${s.worker}'\nexport SBX_WORKSPACE_KEY='${s.id}'\nexport SBX_CA_FILE=''`); }
 else if (cmd === 'token') { const s = get(argv[2]); out(`${process.env.TOKEN_CANARY}.${s.worker}.${s.id}`); }

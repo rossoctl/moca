@@ -236,7 +236,7 @@ cleanup() {
   exit "$rc"
 }
 strays() { # strays a|b: the live sandboxes of that user named by this run, from `sbx list --json`
-  as "$1" ls --json 2>/dev/null </dev/null | "$PY" -c '
+  as "$1" list --json 2>/dev/null </dev/null | "$PY" -c '
 import json, sys
 for s in json.load(sys.stdin):
     if str(s.get("name") or "").startswith(sys.argv[1]) and s.get("state") != "terminated":

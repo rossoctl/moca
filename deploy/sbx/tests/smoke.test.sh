@@ -150,12 +150,12 @@ credentials)
     rm -f "$MOCK_DIR/cred-${args[1]}"
     # MOCK_CRED_STALE=1: the proxy keeps serving the credential after its delete (a broken revocation).
     [[ "${MOCK_CRED_STALE:-}" != 1 ]] || : >"$MOCK_DIR/cred-stale-${args[1]}" ;;
-  # `credentials list [--json]` (or its old name, ls): the names this user owns, in cmdCredentials' JSON shape (bare
-  # `credentials` is a usage error, as in mocactl, so a caller on the old bare form fails here). The
-  # cleanup reads this to tell a credential that is not there from a delete that failed.
+  # `credentials list [--json]`: the names this user owns, in cmdCredentials' JSON shape. Only
+  # `list`, not mocactl's alias `ls`, so a script on the old name fails here; bare `credentials` is a
+  # usage error, as in mocactl, so a caller on the old bare form fails too. The cleanup reads this to tell a credential that is not there from a delete that failed.
   # MOCK_CRED_LIST_FAIL=1: the listing itself fails (a refused connection, an expired session, a
   # proxy error page), which the cleanup must not read as "nothing is stored".
-  ls | list)
+  list)
     # Like mocactl, the listing takes no argument but --json: a caller passing a name fails here.
     for a in "${args[@]:1}"; do
       [[ "$a" == --json ]] || { echo "sbx: too many arguments for credentials" >&2; exit 2; }
@@ -175,7 +175,7 @@ credentials)
   esac ;;
 --help) echo 'An sbx sandbox is a copy of a local git repository on the sandbox service, ...'; echo
   echo 'usage (the sandbox service):'; echo '  mocactl sbx login ...' ;;
-list | ls)
+list)
   if [[ " ${args[*]:-} " == *' --json '* ]]; then
     sep='' out='['
     for f in "$MOCK_DIR"/sb/*; do
@@ -263,7 +263,7 @@ proc)
     [[ "${MOCK_PROC_DIES:-}" != 1 ]] || st='exited(1)'
     echo "$n ${CREATE_NAME:-p$n} $((4200 + n)) $st" >>"$P"
     echo "p$n ${CREATE_NAME:-p$n} pid $((4200 + n))" ;;
-  list | ls)
+  list)
     [[ -s "$P" ]] || { echo 'no tracked processes'; exit 0; }
     # An exited row has no age, as processRow shows it.
     while read -r pi pn pp ps; do

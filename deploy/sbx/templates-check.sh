@@ -102,7 +102,7 @@ cleanup() {
   for id in $CREATED_B; do as b rm --force "$id" >>"$LOGS/cleanup.log" 2>&1 </dev/null || { echo "# cleanup: could not delete $id (user B)"; rc=1; }; done
   # A create that succeeded but whose answer was lost: every name this run gives starts with $RUN-.
   for u in a b; do
-    for id in $(as "$u" ls --json 2>/dev/null </dev/null | jq -r --arg p "$RUN-" '.[] | select((.name // "") | startswith($p)) | select(.state != "terminated") | .id' 2>/dev/null); do
+    for id in $(as "$u" list --json 2>/dev/null </dev/null | jq -r --arg p "$RUN-" '.[] | select((.name // "") | startswith($p)) | select(.state != "terminated") | .id' 2>/dev/null); do
       as "$u" rm --force "$id" >>"$LOGS/cleanup.log" 2>&1 </dev/null || { echo "# cleanup: could not delete stray $id"; rc=1; }
     done
   done
@@ -161,9 +161,9 @@ for i in "${!TEMPLATES[@]}"; do
   SBX1[i]="$SBX_ID"
 done
 if [[ -n "$bad" ]]; then notok 'create: one sandbox per template, each recording its template' "$bad"; exit 1; fi
-before="$(as a ls --json </dev/null | jq length)"
+before="$(as a list --json </dev/null | jq length)"
 x create-unknown as a create --template "no-such-template-$$" --name "$RUN-unknown" --json
-after="$(as a ls --json </dev/null | jq length)"
+after="$(as a list --json </dev/null | jq length)"
 if [[ "$RC" == 0 ]]; then
   notok 'create: an unknown template is refused' 'it was accepted'
 elif ! grep -q 'unknown_template\|no such template' "$LOGS/create-unknown.err" "$LOGS/create-unknown.out"; then
