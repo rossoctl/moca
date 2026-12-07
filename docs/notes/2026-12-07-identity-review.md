@@ -2,7 +2,7 @@
 
 - **Status:** For review. Nothing here is agreed work.
 - **Date of review:** 2026-12-07
-- **Tree:** `main` at `c59685be`
+- **Tree:** `main` at `60acd81e`, the upstream `main` this branch is based on
 - **Reviewers wanted:** the security owner, plus one reader for each of the control plane, the
   egress proxy and the documentation.
 
@@ -34,16 +34,24 @@ Terminology in this document:
 
 ## 0. What moca already does correctly
 
-Moca's identity design is stronger than the request assumed. The following items work today.
-They change which proposals are useful, so read them first.
+The following items work today. They change which proposals are useful, so read them first.
 
 - **Every capability is signed. No part of the system trusts an unsigned assertion.** Moca uses
-  Ed25519 JWS for five token types. Each type has its own `typ` and `aud` value
-  (`token.ts:25-32`, `sandbox-token.ts:11-13`, `grant.ts:24-41`). Therefore no token can pass
-  as a token of a different type.
-- **`makeSigner()` refuses a public key** (`token.ts:182-188`). Therefore the statement "the
-  data plane cannot create identity" is a property of the type system, not a rule that a
-  developer must remember.
+  Ed25519 JWS for five token types. Each type has its own `typ`, and each verifier pins the `typ`
+  it accepts, because `verifyJws`'s `typ` argument is not optional (`token.ts:25-32`,
+  `sandbox-token.ts:11-13`, `grant.ts:24-41`). Therefore no token can pass as a token of a
+  different type.
+
+  **`aud` does not separate every pair.** `SANDBOX_GRANT_AUDIENCE` is deliberately the same
+  string as `SANDBOX_TOKEN_AUDIENCE`, `moca-sandbox`, because both name one enforcement point
+  (`grant.ts:26-34`). Only `typ` separates a sandbox grant from a sandbox token. That comment
+  asks for this to be carried to whoever writes the Go verifier, so repeat it in any page that
+  takes this text.
+
+- **`makeSigner()` refuses a public key** (`token.ts:173-176`, `:189-201`). The refusal is a
+  runtime check: `createPrivateKey` throws, and the error names the variable. The source states
+  the intent precisely, and this review uses its wording: "the harness cannot mint" is "a
+  property of this API rather than of its callers' discipline".
 - **No token contains a credential** (`token.ts:22-24`). The control plane reads the credential
   from storage once per turn. The exchange runs on the control path only. It never reads a
   prompt or a model response (`exchange.ts:14-23`).
@@ -89,8 +97,10 @@ A sandbox token contains `sub`, `tenant`, `sbx`, `wrk` and `wsk`. It cannot outl
 a compromised relay can route a call but cannot create a token (`sandbox-auth.ts:22-27`).
 
 **Gap A. ADR-0010 specifies SPIFFE identity. The tree contains no SPIFFE code.**
-The command `grep -rn 'spiffe\|SPIRE' packages/ remote-worker/ deploy/ harness/` returns no
-results. The ADR status is still Accepted. The tree records the cost of the absence
+The command `grep -rniE 'spiffe|SPIRE' packages/ remote-worker/ deploy/ harness/` returns two
+results, and both are comments: `packages/control-plane/src/exchange.ts:220`, quoted below, and
+`remote-worker/DESIGN.md:242`. No implementation exists.
+The ADR status is still Accepted. The tree records the cost of the absence
 (`exchange.ts:220-224`): "until then this hop's weakness is that any code in the harness pod can
 call the exchange." The Ed25519 token chain supplies most of what ADR-0010 wanted. However, the
 ADR and the code disagree. A new reader will believe a control exists when it does not.
@@ -138,13 +148,20 @@ The audit log records the subject and the session id for each decision. The cont
 writes each record to stdout, so an incident response does not need Redis access (ADR-0044). A
 field whitelist and three tests control the content.
 
-**Gap E. De-enrollment does not revoke access immediately.** The function `revokeAllFor` exists
+**Gap E. De-enrollment leaves the refresh family in place.** The function `revokeAllFor` exists
 (`refresh-redis.ts:293`). Only one caller uses it, and that caller passes the caller's own
 subject (`handlers.ts:1135`). The unenroll handler does not call the refresh store
-(`member-handlers.ts`). Therefore a removed user keeps a valid API token for up to 15 minutes.
-The refresh family stays in Redis, and Redis refuses it only at the next refresh attempt.
-ADR-0039 already lists "an operator revocation surface" as absent work. This gap is the smallest
-part of that work.
+(`member-handlers.ts`).
+
+**What de-enrollment does stop.** With a members store, the control plane re-reads enrollment on
+every request and discards any `enrolled` claim the token carries (`server.ts:252-260`).
+`requireEnrolledPrincipal` then refuses the sandbox routes (`handler-util.ts:106-115`). So the
+removed user's token still verifies, but it opens nothing that enrollment gates.
+
+**What it does not stop.** The refresh family stays in Redis. The control plane refuses it at the
+next refresh attempt (`handlers.ts:1109-1118`), not at unenroll, so an operator has no immediate
+revocation. ADR-0039 lists "an operator revocation surface" as absent work. This gap is the
+smallest part of that work.
 
 ### 1.4 Requirement: validate user identity. Result: satisfied
 
@@ -168,33 +185,48 @@ an active SSO session, and receives a verified login as that user. Moca requires
 confirmation code that appears only in the terminal, and a confirmation token that appears only
 in the provider redirect. The attacker never sees the second value.
 
-**Gap F. The `harness` profile allows any GitHub account to log in.** `isEnrolled` returns
-`true` for every profile except `sandbox` (`sandbox-config.ts:323`).
+**Gap F. Login is open on the `harness` and `combined` profiles.** `isEnrolled` returns `true`
+for every profile except `sandbox` (`sandbox-config.ts:329`, with the doc comment at `:320-321`).
+Both profiles are affected, not `harness` alone.
 
 The effect is narrower than the code first suggests. On the `combined` profile, each sandbox
 route calls `isEnrolledForSandbox`, which does apply the allowed-subject list
 (`sandbox-config.ts:351-359`, `handler-util.ts:106-115`). The `harness` profile mounts no
 sandbox routes. Therefore the gap permits token issue, not sandbox access. An internet-facing
-harness deployment still needs an allowed-subject list.
+deployment of either profile still needs an allowed-subject list.
 
 **Gap G. The control plane does not validate the format of `SH_ADMIN_SUBJECTS`.** The code
-records this (`sandbox-config.ts:327-329`). A typing error grants no role. The failure is safe
-but silent.
+records this in the `isEnrolledForSandbox` doc comment (`sandbox-config.ts:341`): the variable
+"is not format-checked at all". A typing error grants no role. The failure is safe but silent.
 
 ### 1.5 Requirement: grant tool access only when authorized, and only as much as the task needs. Result: not satisfied
 
 This requirement is the largest gap. It is also the only one of the five that moca's own
 documents do not already bound.
 
-**Gap H. Authorization applies to a sandbox, never to a task.** The MCP tool set is fixed at
-nine tools (`sandbox-client/src/tools.ts:757`): `bash`, `read`, `write`, `edit`, `grep`, `find`,
-`ls`, `sandbox_info` and `reset`. No mechanism issues a sandbox that can read but not write, or
-that can reach one host but not another. A holder of an exec token holds all nine tools.
+**Gap H. Authorization applies to a sandbox, never to a task.** The MCP tool set is fixed, but it
+is not one list. `sandbox-client/src/tools.ts:757-758` returns nine tools, and at lease level 2 it
+appends the process tools:
+
+```
+const nine = [bash, read, write, edit, grep, find, ls, sandboxInfo, reset];
+return level2 ? [...nine, ...processTools(ws)] : nine;
+```
+
+So a level-2 sandbox has 13 tools: the nine, plus `process_start`, `process_list`, `process_logs`
+and `process_stop`. No mechanism issues a sandbox that can read but not write, or that can reach
+one host but not another. A holder of an exec token holds every tool its lease level offers.
+
+**A scope design must cover the process tools.** A design built from the list of nine would leave
+process control unclassified, so a token labelled read-only could still start and stop processes.
+Proposal 7 therefore names the process tools explicitly.
 
 **Gap I. The token has a scope field, but moca uses one value.** `SandboxTokenClaims.scope` is a
 `string[]`, and the relay verifies it (`sandbox-token.ts:29`, `166-167`). The only value that
 moca creates is `SANDBOX_SCOPE_EXEC = 'exec'`. The command
-`grep -rn 'SANDBOX_SCOPE' packages/` returns three results in one file.
+`grep -rn 'SANDBOX_SCOPE' packages/` returns 6 results in 3 files:
+`control-plane/src/sandbox-token.ts` (3), `control-plane/src/index.ts` (1) and
+`sandbox-relay/test/helpers/sandbox-relay.ts` (2).
 
 This result is favorable. Narrower scopes are an addition to a verified field. They do not
 require a new design.
@@ -210,7 +242,8 @@ tool-level authorization point in the tree. Therefore moca today has no working 
 point for this requirement.
 
 **Gap K. The egress proxy accepts `MOCA_EGRESS_ALLOW=*`** (`egress/config.go:73-74`). ADR-0050
-decides that the proxy must refuse this value when `MOCA_TENANCY=multi`. The refusal does not
+proposes that the proxy must refuse this value when `MOCA_TENANCY=multi`. That ADR's status is
+Proposed, so the rule is not yet agreed. The refusal does not
 exist, because the proxy refuses `multi` itself today (`config.go:60-62`). The current state is
 consistent. However, the order of work matters: the change that enables `multi` must also add
 the refusal of `*`.
@@ -256,16 +289,23 @@ The four groups run in order. Each item is one action.
    operator revocation surface that ADR-0039 lists as absent. (Gap E)
 5. Validate `SH_ADMIN_SUBJECTS` against `SUBJECT_RE` at start-up. Refuse to start on a bad
    value. Use the method that `tenancy.ts` applies to near-miss variable names. (Gap G)
-6. Replace ADR-0010 with a new ADR. Record the Ed25519 token chain as the identity design that
-   moca built. List SPIFFE as possible later work. Alternatively, change the ADR status to
-   Proposed. (Gap A)
+6. Write a new ADR that records the Ed25519 token chain as the identity design moca built, and
+   lists SPIFFE as possible later work. Then mark ADR-0010 "Superseded by ADR-NNNN", naming that
+   new ADR, and add a Revisions section to it. Do not set ADR-0010 back to Proposed: the
+   lifecycle runs Proposed to Accepted to Superseded or Deprecated
+   (`docs/adrs/0050-multi-tenant-egress-in-moca-egress-first.md:3`,
+   `docs/CONTRIBUTING-DOCS.md:76-79`). (Gap A)
 
 ### Group 2: limit access to what each task needs
 
 This group closes the requirement in §1.5. Each item adds to a field that the relay already
 verifies.
 
-7. Define the scope values `exec:read` and `exec:write`. (Gaps H, I)
+7. Define the scope values `exec:read`, `exec:write` and `exec:process`. Assign every tool of
+   both lists to one of them, so that no tool is unclassified: `read`, `grep`, `find`, `ls` and
+   `sandbox_info` to `exec:read`; `write`, `edit`, `bash` and `reset` to `exec:write`; and
+   `process_start`, `process_list`, `process_logs` and `process_stop` to `exec:process`. A design
+   that omits the process tools would let a read-only token start a process. (Gaps H, I)
 8. Enforce the new scope values in the relay, next to the existing `wrk` and `wsk` checks.
 9. Enforce the new scope values in the MCP server. Build the tool list from the scope.
    `mcp-server.ts:595` already builds the tool list per mode, so the code has a place to accept
@@ -294,10 +334,12 @@ verifies.
     `2026-10-26-sbx-egress-credentials-design.md` §4.2 defines. The resolver replaces a stored
     static PAT with a short-lived token that names one audience. This change affects neither the
     lookup protocol nor `moca-egress`.
-18. Complete ADR-0046 phase 2, as ADR-0050 decides. This closes the recorded risk that one
+18. Complete ADR-0046 phase 2, as ADR-0050 proposes. That ADR's status is Proposed, so agree it
+    first. This closes the recorded risk that one
     stolen host egress token releases the `sandbox-egress` credentials of every owner who has a
     live sandbox on that host. This is the largest recorded confidentiality risk that is still
-    open. The review in cortex#2042 reaches the same conclusion.
+    open. cortex#2042's D10 risk finding agrees (ADR-0050 line 108). Note that ADR-0050 rejects
+    that issue's D1, which proposes the opposite build order.
 19. Add client certificates at the ghostunnel sidecar (#441).
 20. Change the Go worker default to `RELAY_TLS=true` after item 19 works. (§1.7)
 
@@ -309,9 +351,9 @@ verifies.
     secrets (signing key, key-encryption key, exchange token, per-host egress token) and a
     pointer to the limit on each. This item gives the largest result for the time it needs,
     because an external reviewer has no single entry point today.
-22. Add an allowed-subject list option to the `harness` profile login. (Gap F)
-23. State in the documentation that the `harness` profile permits any GitHub account to log in.
-    (Gap F)
+22. Add an allowed-subject list option to login on the `harness` and `combined` profiles. (Gap F)
+23. State in the documentation that login is open on the `harness` and `combined` profiles, and
+    that on `combined` the sandbox routes still apply the allowed-subject list. (Gap F)
 24. Change the default of `SH_REQUIRE_AUTH` to `true`. Add an explicit option to turn it off.
     This item has a lower priority than its position suggests: `deploy/k8s` and `deploy/vm`
     already set `true`, and `MOCA_TENANCY=multi` refuses to start without it
@@ -322,8 +364,8 @@ verifies.
 
 ## 3. How other platforms solve the same problems
 
-A subagent researched this section from vendor documentation and published specifications. The
-reviewer verified two statements directly against the sources: the E2B subject format and the
+This section comes from vendor documentation and published specifications. Two statements were
+verified directly against the primary sources: the E2B subject format and the
 Anthropic guidance against personal access tokens. Both appear below as quotations.
 
 The main result: **the field has reached the same architecture that moca uses.** NVIDIA
@@ -341,17 +383,16 @@ this document does not state them: the E2B envd token lifetime, the E2B JWT-SVID
 Daytona default API key lifetime, the Daytona audit retention period, and the 1Password biometric
 session lifetime. Treat each as unknown, not as short. This matters, because a short lifetime was
 part of the reason those designs appeared strong. Details of Tailscale tailnet lock come from
-third-party pages only, because `tailscale.com` did not answer from this sandbox; therefore this
-document omits them. The E2B engineering articles about Firecracker were not retrieved, so this
+third-party pages only, because `tailscale.com` did not answer when this review was written;
+therefore this document omits them. The E2B engineering articles about Firecracker were not retrieved, so this
 section uses E2B product documentation only.
 
 ### 3.1 The closest comparable system: NVIDIA OpenShell
 
 The relevant OpenShell project is [ai-openshell/openshell](https://github.com/ai-openshell/openshell),
 with documentation at [docs.nvidia.com/openshell](https://docs.nvidia.com/openshell/about/architecture).
-The domain `openshell.dev` answered 403 from this sandbox, so this document makes no statement
-about it. If the request referred to a different project at that domain, this section does not
-describe that project.
+The domain `openshell.dev` answered 403 when this review was written, so this document makes no
+statement about it, and this section describes only the NVIDIA project named above.
 
 OpenShell uses three trust levels. They correspond to moca's three levels:
 
@@ -362,8 +403,8 @@ OpenShell uses three trust levels. They correspond to moca's three levels:
 | Sandbox    | No. "never makes policy decisions"         | Guest           |
 
 OpenShell is the only system in this survey that ships RFC 8693 token exchange with SPIFFE
-JWT-SVIDs as the OAuth client assertion. That combination is moca's Z1 and M13 design, built and
-running. Two features apply to moca directly:
+JWT-SVIDs as the OAuth client assertion. OpenShell has built and runs what moca's Z1 and M13
+specify. Two features apply to moca directly:
 
 - **A `token_grant` credential never enters the sandbox environment.** The supervisor reads a
   JWT-SVID from the Workload API and performs the exchange for each request. This is the function
@@ -413,29 +454,40 @@ provider credentials never enter the workspace". Coder also publishes the cleare
 moca's egress-first approach: process-level restrictions "are evadable through aliases, scripts,
 or substitute tools", and network controls "operate below the process layer".
 
-**The strongest external support for this project's read-only `gh` plus host broker** is
-Anthropic's own guidance in `claude-code-action/docs/security.md`, verified word for word:
+**On the lifetime of a credential that an agent can read**, Anthropic's guidance in
+`claude-code-action/docs/security.md` states, word for word:
 
 > "**Do not use a personal access token** — a static token does not rotate between runs and
 > could be partially or fully recovered over time via prompt injection. Restricting allowed
 > tools ... reduces the rate of recovery but may not eliminate the risk."
 
-This statement concerns the lifetime and reach of a credential. It does not concern trust in the
-agent. It is the reason this sandbox holds a read-only `gh` credential and sends every write to a
-host broker.
+This statement concerns the lifetime and reach of a credential, not trust in the agent. It
+supports moca's rule that no credential enters a guest (§0), and it argues against any later
+proposal to place a long-lived token inside a sandbox.
 
 ### 3.3 Where moca goes further than the surveyed platforms
 
-1. **The identity contains the user.** ADR-0010 specifies `.../user/alice/session/<id>`. E2B's
-   subject contains project, sandbox and execution, but no user. OpenShell derives sandbox
-   identity from a Kubernetes object UID, with no user component. Moca's design is the only one
-   in the survey in which the human appears inside the workload identity.
-2. **An orchestrator owns the binding store, and the harness cannot write to it** (Z1 §6). No
-   surveyed system has an equivalent.
-3. **The egress credential lifetime is 60 seconds by default**, limited to the range 5 to 300
+Items 1 and 2 are **built**. Items 3 and 4 are **designs that moca has not built**, listed
+because the survey found no equivalent design elsewhere. Do not read them as controls that are
+running. §4 recommends against building item 3 as written.
+
+Built:
+
+1. **The egress credential lifetime is 60 seconds by default**, limited to the range 5 to 300
    (`egress-config.ts:19`). No surveyed platform publishes a shorter figure.
-4. **Mutation tests confirm the authentication checks, and a named owner signs off releases.**
-   No surveyed platform documents an equivalent practice.
+2. **Mutation tests confirm the authentication checks, and a named owner signs off releases**
+   (`docs/notes/sandbox-security-review.md` §1.1, §6.5). No surveyed platform documents an
+   equivalent practice.
+
+Designed, not built:
+
+3. **The identity contains the user.** ADR-0010 specifies `.../user/alice/session/<id>`. E2B's
+   subject contains project, sandbox and execution, but no user. OpenShell derives sandbox
+   identity from a Kubernetes object UID, with no user component. So the design is the only one in
+   the survey in which the human appears inside the workload identity. **No code implements it**
+   (Gap A), and §4 recommends against building it as SPIFFE.
+4. **An orchestrator owns the binding store, and the harness cannot write to it** (Z1 §6). No
+   surveyed system has an equivalent design. **This appears only in `docs/specs/`.**
 
 ### 3.4 Standards: what to rely on, and what to avoid citing
 
@@ -545,7 +597,14 @@ Three further findings:
   ([#6235](https://github.com/external-secrets/external-secrets/issues/6235)). Neither component
   attests a workload. This supports proposal 15: use Vault with workload identity.
 
-### 3.7 Rating the fingerprint broker
+### 3.7 Human approval: what the research says, and what moca has
+
+Moca's only human-approval feature is the human gate of
+[ADR-0016](../adrs/0016-human-gate.md): a `request_approval` tool ends the turn, the session parks
+in durable state, and an external caller resumes it with a `decisionRef` file. The gate controls
+**whether a session continues**. It does not approve an individual tool call or an outbound
+request, and this review does not propose that it should. The research below is recorded for
+whoever later designs an approval step for the per-task authorization of §1.5.
 
 Approval mechanisms divide into three levels by what the approval applies to:
 
@@ -555,25 +614,18 @@ Approval mechanisms divide into three levels by what the approval applies to:
 | 2     | A credential with a lifetime | Until expiry, for any holder           |
 | 3     | **The operation**            | None. The signature covers the payload |
 
-Only level 3 stops a compromised agent from reusing an approval for a different action.
+Only level 3 stops a compromised agent from reusing an approval for a different action. Two
+methods reach level 3: a third-party macaroon caveat that refers to an approval service, as
+Fly.io uses; or a signature over the payload hash from a YubiKey with `touch-policy=on`.
 
-This project's `gh-request` broker applies policy on the host. That placement is correct, and it
-is stronger than the helpers in Coder, Gitpod and DevPod. Those helpers answer any request from
-inside the sandbox, so any code in the sandbox can read a credential, with no per-operation
-limit, approval or record. The rule in this project's CLAUDE.md that "Bodies and payloads must be
-files inside this project" is also correct: an approval interface that cannot show the request
-body reduces the reviewer to a liveness check.
+Do not model an approval step on AWS MFA. AWS states that the temporary credentials from
+`AssumeRole` "do not include MFA information", and that "no further MFA checks are made". Those
+credentials replay for their whole lifetime.
 
-The broker is not yet at level 3, because the approval does not cover the request payload. Two
-methods would reach level 3:
-
-- Use a third-party macaroon caveat, as Fly.io does. The caveat refers to an approval service,
-  and that service issues a discharge macaroon.
-- Sign the payload hash with a YubiKey that has `touch-policy=on`.
-
-Do not model this on AWS MFA. AWS states that the temporary credentials from `AssumeRole` "do not
-include MFA information", and that "no further MFA checks are made". Those credentials replay for
-their whole lifetime.
+**What the reviewer sees is the common weak point.** Of the surveyed mechanisms, only Vault
+Control Groups and gitsign show the request itself. An approval interface that cannot show the
+request body reduces the reviewer to a liveness check. The MCP elicitation rules in §3.4 are a
+specification for avoiding that.
 
 **One structural point from Google.** Binary Authorization for Borg does not require a human to
 approve a production action. It requires a second engineer to approve _code_, binds that approval
@@ -581,11 +633,10 @@ to the artifact, and derives the runtime identity from the deployed code. Google
 human intervention to our infrastructure should be by exception, not routine." Per-action
 approval produces unexamined approvals. GitHub's OIDC design makes the same point in the
 difference between `job_workflow_ref` and `workflow_ref`: trust the reviewed harness at a pinned
-version, not the sandbox that called it.
+version, not the caller that invoked it.
 
-Therefore consider two changes to this project's broker: require a fingerprint for a policy
-change and for a harness version, and require a fingerprint for each write only when the write
-cannot be reversed.
+For moca this argues against a design that asks a human to approve each tool call. It argues for
+approving a policy, and for pinning the version of the component that the policy governs.
 
 ### 3.8 Anti-patterns that moca avoids, and two to confirm
 
@@ -606,7 +657,9 @@ Confirm these two against the tree:
    `{"rules": []}` as unrestricted; the Fly token `--expiry` default is 20 years; Coder's
    `CODER_MAX_TOKEN_LIFETIME` default is about 100 years; GitHub enables administrator bypass of
    environment protection by default. Moca's two equivalents are `MOCA_EGRESS_ALLOW=*` (Gap K)
-   and the `SH_REQUIRE_AUTH` default (proposal 24). Close both before `multi` ships.
+   and the `SH_REQUIRE_AUTH` default (proposal 24). Only `MOCA_EGRESS_ALLOW=*` blocks `multi`:
+   `MOCA_TENANCY=multi` already refuses to start unless `SH_REQUIRE_AUTH=true`
+   (`server-process.ts:70-71`), so that default is a separate matter.
 
 ---
 
