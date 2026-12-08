@@ -14,6 +14,12 @@ gates the image by these rules. Every deployed image and template is provenance-
 provenance is persistent, verifiable offline, and hosted in the **control plane**. The workload plane
 (the KVM host, the worker) is only where the evidence comes from.
 
+This document is the normative text of each rule. For a template's author, the published page
+[The image gate and its rules](../../../../docs/sandbox/reference/image-gate.md) says in user terms
+when a profile needs a gate record, what `gate-image.py` checks, how a refusal shows up, and what to
+change for each rule a gated create can fail. It links here for each rule's text, and this document
+does not repeat its fixes.
+
 ## How to read a rule
 
 | Column       | Meaning                                                                                                                                                                         |
