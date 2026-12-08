@@ -555,6 +555,10 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
   }
 }
 
+/** Whether a profile's gate record needs its floor checked offline (absent: it does). */
+const offlineFloor = (o: Record<string, unknown>) =>
+  o.requireOfflineGate === false ? '(offline floor not required)' : '(offline floor required)';
+
 /** A profile entry's value (`policy.profiles.<name>`): its size envelope, rules and switches. */
 function profileSetting(o: Record<string, unknown>): string {
   const env = o.envelope as SbxPolicyProfile['envelope'];
@@ -565,9 +569,16 @@ function profileSetting(o: Record<string, unknown>): string {
     requires.length ? `requires ${requires.join(', ')}` : 'requires no rule',
     // X15 checks the exact size only where the envelope pins one.
     ...(requires.includes('X15') && o.exactSizeChecked === false ? ['X15 size unchecked'] : []),
+    // A gate record's floor must have been checked offline unless the profile says not
+    // (checkCreate's X1.offline): shown beside the gate record a create on it takes.
     ...(o.selfAttest === true
-      ? [o.selfAttestEgress === true ? 'own gate record ok, egress ok' : 'own gate record ok']
-      : []),
+      ? [
+          `own gate record ok ${offlineFloor(o)}` +
+            (o.selfAttestEgress === true ? ', egress ok' : ''),
+        ]
+      : requires.includes('X1')
+        ? [`admin-trusted gate record ${offlineFloor(o)}`]
+        : []),
     ...(o.default === true ? ['default'] : []),
   ];
   return parts.join('; ');
