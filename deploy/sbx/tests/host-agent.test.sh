@@ -402,6 +402,40 @@ jq -e --arg h "$(printf 'reg.example.invalid' | sha256sum | cut -d' ' -f1)" '.re
 ! grep -q 'reg.example.invalid' "$INV_REG" || fail 'the registry name reached the inventory'
 pass 'with SBX_REGISTRY, claims wait for a login in REGISTRY_AUTH_FILE, and the host is never printed'
 pass 'the inventory reports the registry by hash, never by name'
+# SBX_AGENT_REPORT_REGISTRY (#1215): unset, empty or 1 reports the hash; 0 leaves it out, and
+# nothing else about SBX_REGISTRY changes (the login gate holds, the build still gets --registry).
+REG_H="$(printf 'reg.example.invalid' | sha256sum | cut -d' ' -f1)"
+for v in 1 ''; do
+  : >"$MOCK_LOG"
+  rm -f "$INV_REG"
+  SBX_AGENT_REPORT_REGISTRY="$v" SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 ||
+    fail "the SBX_AGENT_REPORT_REGISTRY='$v' poll failed"
+  jq -e --arg h "$REG_H" '.registrySha256 == $h' "$INV_REG" >/dev/null || fail "SBX_AGENT_REPORT_REGISTRY='$v' left the registry hash out"
+done
+: >"$MOCK_LOG"
+rm -f "$INV_REG"
+SBX_AGENT_REPORT_REGISTRY=0 SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 ||
+  fail 'the SBX_AGENT_REPORT_REGISTRY=0 poll failed'
+[[ -s "$INV_REG" ]] || fail 'SBX_AGENT_REPORT_REGISTRY=0 sent no inventory'
+jq -e 'has("registrySha256") | not' "$INV_REG" >/dev/null || fail 'SBX_AGENT_REPORT_REGISTRY=0 still reported registrySha256'
+! grep -q 'reg.example.invalid' "$INV_REG" || fail 'the registry name reached the inventory'
+grep -q 'builds/claim' "$MOCK_LOG" || fail 'SBX_AGENT_REPORT_REGISTRY=0 changed the claim'
+grep -q -- '--registry reg.example.invalid' "$MOCK_LOG" || fail 'SBX_AGENT_REPORT_REGISTRY=0 dropped --registry from the build'
+rm -f "$TMP/auth.json.off"; mv "$TMP/auth.json" "$TMP/auth.json.off"
+: >"$MOCK_LOG"
+SBX_AGENT_REPORT_REGISTRY=0 SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 ||
+  fail 'the SBX_AGENT_REPORT_REGISTRY=0 no-login poll failed'
+grep -q 'builds/claim' "$MOCK_LOG" && fail 'SBX_AGENT_REPORT_REGISTRY=0 claimed a build with no registry login'
+mv "$TMP/auth.json.off" "$TMP/auth.json"
+# A value other than 0 or 1 is refused at start (rc 2), before any call.
+for bad in 2 yes true ' 1'; do
+  : >"$MOCK_LOG"
+  rc=0; SBX_AGENT_REPORT_REGISTRY="$bad" SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted SBX_AGENT_REPORT_REGISTRY='$bad' (rc $rc)"
+  grep -q 'SBX_AGENT_REPORT_REGISTRY must be 0' "$TMP/out" || fail "the SBX_AGENT_REPORT_REGISTRY='$bad' refusal does not name the setting"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing SBX_AGENT_REPORT_REGISTRY='$bad'"
+done
+pass 'SBX_AGENT_REPORT_REGISTRY: unset, empty or 1 reports registrySha256; 0 leaves it out (the login gate and --registry unchanged); other values refused at start'
 
 # 9. SBX_REGISTRY is redacted exactly, whatever its shape (a bare name with an
 #    uncommon suffix passed the patterns), and a built report whose template record or manifest
