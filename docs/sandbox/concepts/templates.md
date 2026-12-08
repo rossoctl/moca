@@ -166,7 +166,9 @@ stateDiagram-v2
   refusal is listed in the [Template API](../reference/templates-api.md#error-codes).
 - **Its host can't start it.** A build placed on a host reads `unavailable` when that host's last
   report says its worker won't start without someone acting: `not_installed` (the worker is not
-  installed on the host, on a deployment where an operator installs each build's worker),
+  installed on the host: on a deployment where an operator installs each build's worker, or for a
+  build registered before the deployment turned auto-install on, whose worker its host never
+  installs; its owner retires it and creates it again, or an operator installs it),
   `start_failed` (its start failed; an operator must look at the host) or `install_failed` (the
   host's install of it failed; the host tries again every 5 minutes). A token mint or a create on such a build is refused at once
   (`409 template_unavailable`) rather than waited for, and takes no lease. Once the worker starts

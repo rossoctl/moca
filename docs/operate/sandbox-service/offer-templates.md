@@ -68,8 +68,11 @@ the host agent that built a registered build installs its worker the first time 
 with a worker token from the control plane, and renews that token at half its life. There is no
 operator step per build: the activation reads `activating` while the host installs and starts the
 worker, then `active` once it attaches. A failed install reads `unavailable` with
-`readinessReason: install_failed`, and the host tries again after 5 minutes; a host whose bundle
-still says `SBX_AGENT_INSTALL=0` reads `not_installed`
+`readinessReason: install_failed`, and the host tries again after 5 minutes. A host whose bundle
+still says `SBX_AGENT_INSTALL=0` installs nothing: the builds it holds read `not_installed`, and a
+new build it claims is `rejected` at registration under rule `W.id`, its worker named from the image
+digest; re-install the host with the new bundle (`install-host.sh --host-agent`), and the build's
+owner creates it again
 ([Template auto-install](runbook.md#template-auto-install-the-agent-installs-the-workers) has the
 files, the back-off and how to clear each reason).
 

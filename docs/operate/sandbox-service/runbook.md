@@ -1755,7 +1755,10 @@ rm -rf ~/host-agent-bundle
   sudo /usr/local/libexec/sbx-host-agent.sh --check
   ```
 
-  It prints one `ok`, `warn` or `FAIL` line per item, never the token.
+  It prints one `ok`, `warn` or `FAIL` line per item, never the token. A host whose
+  `/etc/sbx/host-agent/worker-defaults.env` (written only for auto-install on) sits beside
+  `SBX_AGENT_INSTALL=0` gets a warning, never a failure: it installs no worker, and its new builds
+  are rejected (`W.id`).
 
 - **A re-run** (a new bundle, a moved checkout) keeps your own lines in `host-agent.env`, such as
   `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY` or `GOFLAGS`, and the kernel when you don't give `--kernel`.
@@ -2301,7 +2304,11 @@ they aren't). `SBX_AGENT_INSTALL` lives only in
 that file, which `setup.sh` never reaches: **a host that isn't re-installed with the new bundle
 keeps `SBX_AGENT_INSTALL=0`** and never installs, while the control plane
 has the feature on. Its builds then read `unavailable` with `readinessReason: not_installed` (its
-inventory says `agentInstall: false`), never an endless `activating`. `SBX_AGENT_INSTALL=1` with no
+inventory says `agentInstall: false`), never an endless `activating`. A new build it claims is
+built without `--build-tag`, so its worker is named from the image digest, and it is `rejected` at
+registration under rule `W.id` (`--check` warns of it when the bundle's `worker-defaults.env` was
+copied). Re-install the host with the new bundle (`install-host.sh --host-agent`), and have the
+build's owner create it again (a rejected build is never reused). `SBX_AGENT_INSTALL=1` with no
 readable `/etc/sbx/host-agent/worker-defaults.env` is refused like any bad setting (exit 2, before
 any call: `SBX_AGENT_INSTALL=1 needs the host bundle`), so a host given the new env line without
 the bundle fails loudly rather than half-installing. `SBX_AGENT_BUNDLE` in `host-agent.env` moves
@@ -2376,7 +2383,11 @@ it), never renewed, and keeps its static relay token. That includes an operator'
 build. Builds registered before auto-install was on keep their image-digest worker ids; the control
 plane issues no token for them (`403 forbidden`, rule `W.id`), so one not installed by an operator
 is refused `not_agent_installable` with the control plane's message and reads `not_installed`.
-Install it as an operator, or have its owner make a new build.
+Install it as an operator, or have its owner retire it (`mocactl sbx templates retire ID --build B`,
+refused `409 build_in_use` while a sandbox runs on it) and create it again with the same spec (a
+retired build is never reused, so this queues a fresh build), or change the spec or image. A create
+with the same inputs sent without a retire answers the old build (`reused`) while a fresh host holds
+its snapshot, and once none does it is a rebuild that supersedes it.
 
 **What each reason means on a host, and how to clear it:**
 
