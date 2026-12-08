@@ -60,7 +60,10 @@ interface SettingRow {
   env?: string;
   /** A policy field (source `policy:<field>`). */
   policyField?: keyof Policy;
-  /** A host-reported value (source `host-report:<id>`). */
+  /**
+   * A host-reported value (source `host-report:<id>` for a host in the registry, `no-report:<id>`
+   * for a configured host that never reported).
+   */
   hostReported?: true;
   writeRole: string;
   writer: string;
@@ -524,9 +527,11 @@ const envName = (env: string, id: string) =>
 
 function sourceOf(row: SettingRow, i: SettingsInput, id: string, raw: unknown): string {
   if (row.policyField) return `policy:${row.policyField}`;
-  // A configured host that never reported has no report to cite: its reportedAt null says so,
-  // and so does the source (`no-report:`, never a host id's `host-report:`).
-  if (row.hostReported) return raw === null ? `no-report:${id}` : `host-report:${id}`;
+  // A configured host that never reported has no report to cite: the source says so (`no-report:`,
+  // never a host id's `host-report:`). Taken from the registry (has this replica heard from the
+  // host?), not from the value, so a host field that may be null is not read as never reported.
+  if (row.hostReported)
+    return i.hosts.some(([h]) => h === id) ? `host-report:${id}` : `no-report:${id}`;
   const env = envName(row.env ?? '', id);
   // A per-host bearer is set exactly when the host is configured; a row with no set-list (a
   // control plane built without settingsEnv, as in a test) names its variable.

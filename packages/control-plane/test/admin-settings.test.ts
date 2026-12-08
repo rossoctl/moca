@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
-import { HostRegistry } from '../src/host-handlers.js';
+import { HostRegistry, type HostState } from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import {
   PUBLIC_SETTINGS,
@@ -207,6 +207,34 @@ describe('GET /v1/admin/settings (effective settings spec)', () => {
       source: 'no-report:kvm-2',
     });
     expect(entry(b, 'host.kvm-2.agentInstall')).toBeUndefined();
+  });
+
+  it("sources a host row by the registry, not by its value: a reported host's null is host-report", () => {
+    const d = setup();
+    const host = { at: NOW_MS / 1000 } as unknown as HostState;
+    const input = {
+      config: d.config,
+      stored: false,
+      hosts: [['kvm-1', host]] as [string, HostState][],
+    };
+    const rows = [
+      {
+        key: 'host.{id}.someField',
+        scope: 'host' as const,
+        hostReported: true as const,
+        writeRole: 'host agent',
+        writer: 'w',
+        each: () => [
+          { id: 'kvm-1', raw: null },
+          { id: 'kvm-9', raw: 5 },
+        ],
+      },
+    ];
+    const out = effectiveSettings(input, rows, new Set(['host.{id}.someField']));
+    expect(out.map((e) => [e.key, e.value, e.source])).toEqual([
+      ['host.kvm-1.someField', null, 'host-report:kvm-1'],
+      ['host.kvm-9.someField', 5, 'no-report:kvm-9'],
+    ]);
   });
 
   it('leaves the sandbox rows out on a control plane without the sandbox settings', async () => {

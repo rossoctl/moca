@@ -4232,7 +4232,7 @@ paths:
         (policy scope, with the policy's digest and record), and, per template host, what its
         agent last reported (host scope, as this replica last heard from each host; empty until
         each host's next inventory after a restart; `reportedAt` shows the age; a configured host
-        that never reported answers only `reportedAt: null`). A token, key or CA is answered
+        that never reported answers only `reportedAt: null`, with `source: no-report:<id>`). A token, key or CA is answered
         `set: true|false`, never a value: only the settings on an allowlist answer `value`. Each entry names its `source`, who may
         change it (`writeRole`) and how (`writer`).
       security: [{ sessionToken: [] }]
