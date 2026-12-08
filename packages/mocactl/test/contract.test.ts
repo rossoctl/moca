@@ -270,6 +270,8 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   { method: 'delete', path: '/v1/subjects/{subject}' },
   { method: 'put', path: '/v1/subjects/{subject}/roles/admin', sends: ['until'] },
   { method: 'delete', path: '/v1/subjects/{subject}/roles/admin' },
+  // `sbx admin settings`: the effective settings (admins).
+  { method: 'get', path: '/v1/admin/settings', reads: ['schema', 'policy', 'settings'] },
 ];
 
 // The fields of each Sandbox and template `mocactl sbx list` / `templates list` print.
@@ -465,6 +467,12 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     expect(Object.keys(op.responses['200'].content)).toContain('application/x-ndjson');
   });
 
+  it('a setting holds the fields sbx admin settings prints', () => {
+    const s = resolveSchema(openapi.components.schemas.SettingEntry);
+    for (const f of ['key', 'scope', 'value', 'set', 'source', 'writeRole', 'writer'])
+      expect(Object.keys(s.properties)).toContain(f);
+  });
+
   it('the Sandbox items and templates hold the fields ls and templates print', () => {
     const sandbox = resolveSchema(openapi.components.schemas.Sandbox);
     for (const f of SBX_SANDBOX_READS) expect(Object.keys(sandbox.properties)).toContain(f);
@@ -506,7 +514,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 36 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 37 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -544,6 +552,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.unenrollSubject('SUBJ');
     await c.grantAdmin('SUBJ', 1);
     await c.revokeAdmin('SUBJ');
+    await c.getAdminSettings();
     const seen = calls.map(
       (k) =>
         `${k.method.toLowerCase()} ${new URL(k.url).pathname
@@ -595,6 +604,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'unenrollSubject',
         'grantAdmin',
         'revokeAdmin',
+        'getAdminSettings',
       ]),
     );
   });

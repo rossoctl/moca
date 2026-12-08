@@ -386,6 +386,47 @@ describe('async turn settings (async fan-out spec §4.3, §5.1, §9)', () => {
   });
 });
 
+describe('the settings variables set at boot (effective settings spec)', () => {
+  it('records their names, never their values, for the read to tell a default', () => {
+    const c = configFromEnv({
+      ...baseEnv,
+      SH_CREDENTIAL_KEK: undefined,
+      SH_ROUTE_PROFILE: 'sandbox',
+      SH_ALLOWED_SUBJECTS: 'github:1',
+      SH_SANDBOX_TEMPLATES: JSON.stringify([
+        { id: 'default', worker: 'sbx_default', description: 'bash', tools: ['bash'] },
+      ]),
+      SH_SANDBOX_EXEC_ENDPOINT: 'sbx-exec.apps.example.invalid:443',
+      SH_SANDBOX_IDLE_CEILING_S: '600',
+      SH_SANDBOX_MAX_TOTAL: '',
+    });
+    expect(c.settingsEnv).toEqual(
+      expect.arrayContaining([
+        'SH_ROUTE_PROFILE',
+        'SH_ALLOWED_SUBJECTS',
+        'SH_SANDBOX_TEMPLATES',
+        'SH_SANDBOX_IDLE_CEILING_S',
+      ]),
+    );
+    // Empty is unset, as the parsers read it.
+    expect(c.settingsEnv).not.toContain('SH_SANDBOX_MAX_TOTAL');
+    expect(c.settingsEnv).not.toContain('SH_SANDBOX_CACHE_DROP_CEILING_S');
+    expect(JSON.stringify(c.settingsEnv)).not.toContain('600');
+  });
+
+  it('records whether REDIS_URL carries a credential, never the URL', () => {
+    const pw = 'planted-redis-'.padEnd(30, 'p'); // notsecret
+    const c = configFromEnv({
+      ...baseEnv,
+      REDIS_URL: `redis://default:${pw}@redis.example.invalid:6379`,
+    });
+    expect(c.redisCredential).toBe(true);
+    expect(c.settingsEnv).toContain('REDIS_URL');
+    expect(JSON.stringify(c)).not.toContain(pw);
+    expect(configFromEnv(baseEnv).redisCredential).toBe(false);
+  });
+});
+
 describe('worker token settings in every profile (self-serve templates §3.1)', () => {
   const sandboxEnv = {
     ...baseEnv,
