@@ -88,6 +88,7 @@ import {
   type RelayReleaseTarget,
 } from './relay-release.js';
 import { SANDBOX_HANDLERS, requireActive, resolveForUse } from './sandbox-handlers.js';
+import { MY_SETTINGS_HANDLERS } from './my-settings.js';
 import type { TemplateHost } from './host-config.js';
 import { HOST_HANDLERS, type HostRegistry } from './host-handlers.js';
 import { MEMBER_HANDLERS } from './member-handlers.js';
@@ -1780,6 +1781,7 @@ export const HANDLERS: Record<string, Handler> = {
 
   // SBX0 §5.1: the sandbox resource (sandbox-handlers.ts), mounted on the sandbox profile only.
   ...SANDBOX_HANDLERS,
+  ...MY_SETTINGS_HANDLERS,
   ...HOST_HANDLERS,
   ...MEMBER_HANDLERS,
   ...EGRESS_HANDLERS,
