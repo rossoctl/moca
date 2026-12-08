@@ -191,16 +191,18 @@ a non-OK status. There is no exit status to report. Two have a sandbox-service m
 
 **gRPC status codes:**
 
-| Code                                                                     | Cause                                                                                                                                  |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `UNAUTHENTICATED`                                                        | Missing, expired or invalid token. Refresh once, as above                                                                              |
-| `PERMISSION_DENIED`                                                      | `sandbox_id` is not the token's worker; `workspace_key` is not its workspace; or `Abort` of an Exec that is not yours, or has finished |
-| `ALREADY_EXISTS`                                                         | The `req_id` is already in flight in this sandbox                                                                                      |
-| `RESOURCE_EXHAUSTED`                                                     | The sandbox is busy                                                                                                                    |
-| `DEADLINE_EXCEEDED`                                                      | The token expired during the Exec                                                                                                      |
-| `INVALID_ARGUMENT`                                                       | No `exec` in the request, or `req_id` out of range                                                                                     |
-| `UNKNOWN` today (`UNAVAILABLE` is reserved) with `no live worker for...` | The template's worker is not attached: the template is unavailable (`Exec`; `LeaseControl` answers `UNAVAILABLE`)                      |
-| `INTERNAL`                                                               | An `error` event, as above, including a timeout                                                                                        |
+| Code                                           | Cause                                                                                                                                  |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `UNAUTHENTICATED`                              | Missing, expired or invalid token. Refresh once, as above                                                                              |
+| `PERMISSION_DENIED`                            | `sandbox_id` is not the token's worker; `workspace_key` is not its workspace; or `Abort` of an Exec that is not yours, or has finished |
+| `ALREADY_EXISTS`                               | The `req_id` is already in flight in this sandbox                                                                                      |
+| `RESOURCE_EXHAUSTED`                           | The sandbox is busy                                                                                                                    |
+| `DEADLINE_EXCEEDED`                            | The token expired during the Exec                                                                                                      |
+| `INVALID_ARGUMENT`                             | No `exec` in the request, or `req_id` out of range                                                                                     |
+| `UNKNOWN` with `no live worker for...`         | The template's worker is not attached: the template is unavailable (`Exec`; `LeaseControl` answers `UNAVAILABLE`)                      |
+| `UNAVAILABLE` with `worker_stopping:`          | The worker is draining before it stops and refused the new Exec; nothing ran. Mint a new token and send it again once                  |
+| `UNAVAILABLE` with `sandbox-relay is draining` | The relay is shutting down and refused the new Exec; nothing ran. Send it again                                                        |
+| `INTERNAL`                                     | An `error` event, as above, including a timeout                                                                                        |
 
 ## Lease mode
 
