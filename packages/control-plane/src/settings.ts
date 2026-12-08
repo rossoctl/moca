@@ -25,7 +25,10 @@ export interface SettingEntry {
   scope: SettingScope;
   value?: unknown;
   set?: boolean;
-  /** `env:<NAME>`, `default` (the env name unset), `policy:<field>` or `host-report:<host id>`. */
+  /**
+   * `env:<NAME>`, `default` (the env name unset), `policy:<field>` or `host-report:<host id>`: the
+   * last, as this replica last heard from each host; empty until each host's next inventory after a restart (`reportedAt` shows the age).
+   */
   source: string;
   /**
    * Who may change it: operator (runs setup.sh), host operator (root on a KVM host), admin (the

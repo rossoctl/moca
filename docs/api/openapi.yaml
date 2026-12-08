@@ -1339,7 +1339,7 @@ components:
           description: |
             `env:<NAME>` (read from that variable at boot), `default` (the variable was unset),
             `policy:<field>` (the stored policy) or `host-report:<host id>` (as that host's agent
-            last reported to the replica that answered)
+            last reported: as this replica last heard from each host; empty until each host's next inventory after a restart; `reportedAt` shows the age)
         writeRole:
           type: string
           description: who may change it (operator, host operator, admin, settings admin)
@@ -4228,9 +4228,10 @@ paths:
         grant). A read only: no setting is changed through it. One entry per setting: the control
         plane's own settings as loaded at boot (deployment scope), the template policy's fields
         (policy scope, with the policy's digest and record), and, per template host, what its
-        agent last reported (host scope; a configured host that never reported answers only
-        `reportedAt: null`). A token, key or CA is answered `set: true|false`, never a value: only
-        the settings on an allowlist answer `value`. Each entry names its `source`, who may
+        agent last reported (host scope, as this replica last heard from each host; empty until
+        each host's next inventory after a restart; `reportedAt` shows the age; a configured host
+        that never reported answers only `reportedAt: null`). A token, key or CA is answered
+        `set: true|false`, never a value: only the settings on an allowlist answer `value`. Each entry names its `source`, who may
         change it (`writeRole`) and how (`writer`).
       security: [{ sessionToken: [] }]
       responses:

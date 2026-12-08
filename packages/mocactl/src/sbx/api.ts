@@ -163,7 +163,10 @@ export interface SbxSetting {
   scope: 'deployment' | 'policy' | 'host';
   value?: unknown;
   set?: boolean;
-  /** `env:<NAME>`, `default`, `policy:<field>` or `host-report:<host id>`. */
+  /**
+   * `env:<NAME>`, `default`, `policy:<field>` or `host-report:<host id>`: the last, as this replica last heard from each host; empty until each host's next inventory after a restart
+   * (`reportedAt` shows the age).
+   */
   source: string;
   writeRole: string;
   writer: string;
