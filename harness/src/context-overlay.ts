@@ -173,7 +173,8 @@ export function buildContextAcquireScript(
     `  mkdir -p "${BASE}/refs/${rev}"`,
     `  : > "${BASE}/refs/${rev}/${sid}"`,
     `  touch "${BASE}/used/${rev}"`,
-    `  if [ -d "$CACHE" ]; then ${VIEW_SOURCE}; ln -sfn "$SRC" "$ROOT"; printf hit; else printf miss; fi`,
+    // A populate killed between its rename and its chmod left the top writable; lock it on a hit.
+    `  if [ -d "$CACHE" ]; then chmod a-w "$CACHE"; ${VIEW_SOURCE}; ln -sfn "$SRC" "$ROOT"; printf hit; else printf miss; fi`,
     `) 9>"${LOCK}"`,
   ].join('\n');
 }
@@ -182,8 +183,9 @@ export function buildContextAcquireScript(
  * Verify the assembled upload against the digest Moca computed (transport integrity: the bytes are
  * the ones Moca sent), refuse it when it holds more than `maxEntries` entries, extract it outside the
  * lock into a private staging dir beside the cache, make it read-only (write bits removed, exec bits
- * kept, so a bundled script stays runnable), then publish it with one
- * same-directory rename under the lock. A concurrent run that published first wins and this copy is
+ * kept, so a bundled script stays runnable), then publish it with one same-directory rename under
+ * the lock. Its top directory stays writable until after the rename, which macOS requires, and is
+ * locked under the same lock. A concurrent run that published first wins and this copy is
  * discarded, so a published revision is never partial.
  */
 export function buildContextPopulateScript(
@@ -211,9 +213,13 @@ export function buildContextPopulateScript(
     'tar -xzf "$ARCHIVE" --no-same-owner --no-same-permissions -C "$STAGE"',
     // `X` keeps every directory traversable; files keep their exec bits.
     'chmod -R u+rX,a-w "$STAGE"',
+    // macOS refuses to rename a directory it cannot write (Linux checks only the parent), so the top
+    // stays writable until it is published.
+    'chmod u+w "$STAGE"',
     '(',
     '  flock 9',
     '  [ -d "$CACHE" ] || mv "$STAGE" "$CACHE"',
+    '  chmod a-w "$CACHE"',
     `  ${VIEW_SOURCE}`,
     '  ln -sfn "$SRC" "$ROOT"',
     `) 9>"${LOCK}"`,
