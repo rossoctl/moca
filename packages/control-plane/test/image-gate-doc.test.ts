@@ -11,6 +11,9 @@ import { DEFAULT_POLICY, PROFILE_RULES } from '../src/template-policy.js';
  * `requires` may name (PROFILE_RULES), and the ones DEFAULT_POLICY's gated profiles require. A
  * new rule id in any of them fails here until the page explains it, so no rule a refusal names
  * lands undocumented. GATING-RULES.md stays the normative text; this checks the user-facing page.
+ *
+ * Scope: the ids of the gate's record and of the create rules only. Rules that live only in
+ * GATING-RULES.md, enforced elsewhere (X16, by template-build.sh), are not required here.
  */
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const read = (p: string) => readFileSync(resolve(REPO_ROOT, p), 'utf8');
