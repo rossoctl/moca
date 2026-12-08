@@ -1076,7 +1076,8 @@ export async function cmdActivate(
  * `templates deactivate ID [--stop-now] [--all]` (§6.3): release the caller's leases on the
  * template; --stop-now skips the host's idle grace (§6.5), so the worker stops at the host's next
  * poll. --all releases everyone's (the template's owner or an admin; anyone else gets 403
- * forbidden), which frees the owner's memory allowance (self-serve spec §5.2).
+ * forbidden). The owner's memory allowance is freed only once the worker stops: a build stays
+ * charged while its worker runs on a host, graced or busy (self-serve spec §5.2).
  */
 export async function cmdDeactivate(
   c: SbxCtx,

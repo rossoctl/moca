@@ -4107,8 +4107,8 @@ paths:
       description: |
         Template lifecycle spec §6.3. Drops the caller's live leases on the template's builds (with
         `{all: true}`, every subject's: an admin's release, or, 1.45.0, the template's owner's,
-        which frees the memory allowance other subjects' leases hold) and writes a `deactivate`
-        record naming the caller when it drops any. Anyone else sending `all: true` is refused
+        whose memory allowance other subjects' leases hold; it is freed once the worker stops) and
+        writes a `deactivate` record naming the caller when it drops any. Anyone else sending `all: true` is refused
         `403 forbidden`. A build stays wanted while another subject's lease stands; with none left its host
         agent stops the worker once no live sandbox runs on it. Needs SH_PROVENANCE_DIR.
 
