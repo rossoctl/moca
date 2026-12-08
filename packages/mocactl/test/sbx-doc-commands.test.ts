@@ -65,7 +65,10 @@ function invocations(md: string): Invocation[] {
   for (let i = 0; i < lines.length; i++) {
     const m = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/.exec(lines[i]!);
     if (m && !fence) {
-      const before = lines.slice(0, i).findLast((l) => l.trim() !== '');
+      const before = lines
+        .slice(0, i)
+        .reverse()
+        .find((l) => l.trim() !== '');
       fence = { marker: m[1]!, check: SHELL.has(m[2]!) && before?.trim() !== SKIP };
       continue;
     }
