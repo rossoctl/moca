@@ -110,9 +110,19 @@ describe('the revision seed (first init container)', () => {
     const mode = lstatSync(join(revDir(), 'workspace', 'test.sh')).mode & 0o777;
     expect(mode & 0o222).toBe(0);
     expect(mode & 0o100).toBe(0o100);
+    expect(lstatSync(revDir()).mode & 0o222).toBe(0);
     expect(execFileSync('ls', ['-A', join(claim, 'revision')], { encoding: 'utf8' }).trim()).toBe(
       REV,
     );
+  });
+
+  it('locks a revision left writable by a crash between the rename and its chmod', async () => {
+    expect((await run('revision')).status).toBe(0);
+    execFileSync('chmod', ['u+w', revDir()]);
+    const r = await run('revision');
+    expect(r.stdout).toContain('already seeded');
+    expect(lstatSync(revDir()).mode & 0o222).toBe(0);
+    expect(fetches).toBe(1);
   });
 
   it('does nothing without the seed annotation, and nothing again once seeded', async () => {
