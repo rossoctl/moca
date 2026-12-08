@@ -61,6 +61,7 @@ import {
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { SubjectQueue } from './subject-document.js';
+import { effectiveSettings, SETTINGS_SCHEMA } from './settings.js';
 import {
   checkCreate,
   DEFAULT_GATE_RECORD_SCHEMA,
@@ -3515,6 +3516,29 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     return {
       status: 200,
       body: { policy, digest: policyDigest(policy), record, gateRecordSchema },
+    };
+  },
+
+  // Effective settings spec §2: admins only, on both profiles. The policy is read as getPolicy reads
+  // it (its digest and record), only where a template store is kept; the hosts as their agents last
+  // reported to this replica. Every value goes through effectiveSettings' secret rule.
+  getAdminSettings: async (ctx, deps) => {
+    const p = requireEnrolled(ctx, deps);
+    if (!isAdmin(p)) throw new CpError('forbidden', 'reading the settings requires the admin role');
+    const cur = deps.policy ? await deps.policy.current() : undefined;
+    const settings = effectiveSettings({
+      config: deps.config,
+      stored: deps.policy !== undefined && deps.provenance !== undefined,
+      ...(cur ? { policy: cur.policy } : {}),
+      hosts: deps.hosts?.all() ?? [],
+    });
+    return {
+      status: 200,
+      body: {
+        schema: SETTINGS_SCHEMA,
+        policy: cur ? { digest: policyDigest(cur.policy), record: cur.record } : null,
+        settings,
+      },
     };
   },
 

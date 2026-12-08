@@ -53,6 +53,8 @@ const SHARED = [
   // Self-serve templates §8.2, §13: an admin's list of template owners.
   'GET /v1/template-owners',
   'GET /v1/policy',
+  // Effective settings spec: an admin's read of the settings.
+  'GET /v1/admin/settings',
   'PUT /v1/policy',
   'GET /v1/quota',
   'PUT /v1/quota/{subject}',

@@ -80,6 +80,7 @@ describe('the route table', () => {
         'GET /v1/template-owners',
         'POST /v1/templates/{id}/demote',
         'GET /v1/policy',
+        'GET /v1/admin/settings',
         'PUT /v1/policy',
         'GET /v1/quota',
         'PUT /v1/quota/{subject}',

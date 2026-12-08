@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.52.0
+  version: 1.53.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1297,6 +1297,55 @@ components:
             `moca-gate-record/1`): a record of it needs `gate.floor_checked_offline: true` for
             X1.offline. On GET /v1/policy only; absent from an older control plane, read as the
             default
+    EffectiveSettings:
+      type: object
+      required: [schema, policy, settings]
+      description: |
+        1.53.0, effective settings spec. The settings this control plane runs with, in a fixed
+        order. A setting that is a token, key or CA answers `set` only, never its value.
+      properties:
+        schema: { type: string, enum: [moca-settings/1] }
+        policy:
+          description: |
+            The policy's digest and record, as GET /v1/policy answers them; null without a
+            template store (SH_PROVENANCE_DIR), when no `policy` entries are listed
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [digest, record]
+              properties:
+                digest: { type: string }
+                record: { type: string }
+        settings:
+          type: array
+          items: { $ref: '#/components/schemas/SettingEntry' }
+    SettingEntry:
+      type: object
+      required: [key, scope, source, writeRole, writer]
+      description: |
+        Exactly one of `value` and `set`: `value` for a setting on the control plane's allowlist of
+        public settings, `set` (true when configured) for every other one.
+      properties:
+        key:
+          type: string
+          description: |
+            e.g. `sandbox.idleCeilingS`, `policy.quota`, `templates.hosts.<id>.token`,
+            `host.<id>.agentInstall`
+        scope: { type: string, enum: [deployment, policy, host] }
+        value: { description: the effective value (any JSON) }
+        set: { type: boolean }
+        source:
+          type: string
+          description: |
+            `env:<NAME>` (read from that variable at boot), `default` (the variable was unset),
+            `policy:<field>` (the stored policy) or `host-report:<host id>` (as that host's agent
+            last reported to the replica that answered)
+        writeRole:
+          type: string
+          description: who may change it (operator, host operator, admin, settings admin)
+        writer:
+          type: string
+          description: how it is changed (a mocactl command, a route, or a deploy step)
     Subject:
       type: object
       required: [subject, enrolled, source, storeEnrolled, roles]
@@ -4167,6 +4216,32 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: '`template_not_found`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/admin/settings:
+    get:
+      operationId: getAdminSettings
+      summary: The settings this control plane runs with, their sources and writers (an admin)
+      description: |
+        1.53.0, effective settings spec. Both profiles; any admin (by the settings or an API
+        grant). A read only: no setting is changed through it. One entry per setting: the control
+        plane's own settings as loaded at boot (deployment scope), the template policy's fields
+        (policy scope, with the policy's digest and record), and, per template host, what its
+        agent last reported (host scope; a configured host that never reported answers only
+        `reportedAt: null`). A token, key or CA is answered `set: true|false`, never a value: only
+        the settings on an allowlist answer `value`. Each entry names its `source`, who may
+        change it (`writeRole`) and how (`writer`).
+      security: [{ sessionToken: [] }]
+      responses:
+        '200':
+          description: the settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EffectiveSettings' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
