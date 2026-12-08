@@ -451,8 +451,10 @@ and keeps the installed kernel when you leave out `--kernel`.
 allowance, which bounds what their templates' active builds hold. Until an admin sets one, nobody
 can create a template (`403 templates_not_enabled`):
 
-    mocactl sbx templates quota github:<id> --memory-mib 16384     # one user
-    mocactl sbx templates quota default --memory-mib 8192          # everyone without their own
+```bash
+mocactl sbx templates quota github:<id> --memory-mib 16384     # one user
+mocactl sbx templates quota default --memory-mib 8192          # everyone without their own
+```
 
 **Offer shared templates.** A template for everyone, charged to nobody's allowance, is one an admin
 promotes to system-wide: `mocactl sbx templates promote ID`
@@ -475,7 +477,9 @@ Users log in with GitHub, then bring a repository up in a sandbox; [the user gui
 covers it end to end. Who may log in, and who can change that, is in
 [Users, enrollment and roles](../../reference/users-and-roles.md):
 
-    mocactl sbx login --control-plane-url https://<api host>
-    cd <repository> && mocactl sbx up
+```bash
+mocactl sbx login --control-plane-url https://<api host>
+cd <repository> && mocactl sbx up
+```
 
 To call the gRPC API directly, see [the direct-client guide](../../sandbox/how-to/direct-api.md).
