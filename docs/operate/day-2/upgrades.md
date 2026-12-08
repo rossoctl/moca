@@ -199,9 +199,10 @@ rule 5).
   before the switch keep their image-digest worker ids and their operator installs; the agent cannot
   get a token for one (`403 forbidden`), so one with no operator install reads `unavailable` with
   `readinessReason: not_installed` (the agent reports it `not_agent_installable`). An operator
-  installs it, or its owner retires it and creates it again with the same spec, or changes the spec
-  or image (while a fresh host holds the old snapshot, the same create answers the old build), which
-  is the way to move such a template to host-installed workers.
+  installs it, or its owner retires it and creates it again with the same spec (a retired build is
+  never reused, so this queues a fresh build) or changes the spec or image, which is the way to move
+  such a template to host-installed workers. A create with the same inputs sent without a retire
+  answers the old build while a fresh host holds its snapshot.
 
 - **The memory allowance for personal templates
   ([#1139](https://github.com/rossoctl/moca/issues/1139)).** Template quotas gain `memoryMib`, a

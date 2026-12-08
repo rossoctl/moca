@@ -2368,9 +2368,10 @@ build. Builds registered before auto-install was on keep their image-digest work
 plane issues no token for them (`403 forbidden`, rule `W.id`), so one not installed by an operator
 is refused `not_agent_installable` with the control plane's message and reads `not_installed`.
 Install it as an operator, or have its owner retire it (`mocactl sbx templates retire ID --build B`,
-refused `409 build_in_use` while a sandbox runs on it) and create it again with the same spec, or
-change the spec or image: while a fresh host holds the old snapshot, the same create answers the old
-build (`reused`), and once none does it is a rebuild that supersedes it.
+refused `409 build_in_use` while a sandbox runs on it) and create it again with the same spec (a
+retired build is never reused, so this queues a fresh build), or change the spec or image. A create
+with the same inputs sent without a retire answers the old build (`reused`) while a fresh host holds
+its snapshot, and once none does it is a rebuild that supersedes it.
 
 **What each reason means on a host, and how to clear it:**
 
