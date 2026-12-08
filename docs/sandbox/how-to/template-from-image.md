@@ -281,7 +281,13 @@ a few retries, tell an admin of the deployment: something on the host needs fixi
 
 On a deployment without template auto-install, `activate --wait` instead stops with _its worker is
 not installed on its host_ (or _failed to start_): there the deployment's administrators install
-each build's worker, so tell one.
+each build's worker, so tell one. It stops the same way for a build registered before the
+deployment turned auto-install on: its host gets no worker token for that build, so it never
+installs its worker. Retire the old build
+(`mocactl sbx templates retire my-python --build <build id>`; refused `409 build_in_use` while a
+sandbox runs on it), then create it again with the same spec, or change the spec or the image: the
+host installs the new build's worker. The retired build serves nothing until the new one registers.
+Or ask an admin to install the old build's worker.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).
@@ -329,7 +335,10 @@ is created. The common ones:
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
 `409 template_exists` when the id is someone else's. A build that fails later, on the host, is
 `failed` with a reason: `probe_failed` when the probe printed something else (match its output
-exactly, and check the moca-ready list above). Every rule id and error code is in the
+exactly, and check the moca-ready list above). A build `rejected` at registration with rule `W.id`
+was built by a host that isn't set up to install workers itself, on a deployment with
+auto-install: tell an admin, and once the host is fixed, create it again (a rejected build is never
+reused, so the same create queues a new one). Every rule id and error code is in the
 [Template API](../reference/templates-api.md#policy-rule-ids).
 
 ## Next
