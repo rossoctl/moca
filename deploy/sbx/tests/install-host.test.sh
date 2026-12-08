@@ -456,6 +456,32 @@ journal "$TMP/j2" "$ATTACHED" "$ATTACHED|$ENDED"
 grep -q 'journalctl -u sbx-worker@sbx_default _SYSTEMD_INVOCATION_ID=abc123' "$TMP/out" || fail 'the failure does not name the journal'
 pass 'an attach that ends and never comes back fails, naming the journal'
 
+# On a host agent's host the wanted-state run stops a registered build's worker no lease wants: a
+# failed wait whose worker is cleanly stopped (ActiveState inactive) says so, and only then: not for a
+# failed (crashed) or activating (between restarts) worker, nor one running, nor without the agent's
+# timer. is-active answers 3 for all three non-active states, so each case sets it so.
+HINT="raise SBX_ATTACH_TIMEOUT). Or, for a registered build's worker, this host's agent stopped it, as no lease wants it: the install is complete; check it with mocactl sbx templates activate ID --wait, and pass --no-wait next time. The reason is in:"
+mkdir -p "$SBX_UNIT_DIR" && touch "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"
+! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=3 MOCK_ACTIVE_STATE=inactive SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
+  fail 'a worker the agent stopped was reported as attached'
+grep -qF "$HINT" "$TMP/out" || fail "a failed wait on a host agent's host, its worker inactive, does not name the agent"
+for st in failed activating; do
+  ! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=3 MOCK_ACTIVE_STATE=$st SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
+    fail "a worker in state $st was reported as attached"
+  ! grep -qF "agent stopped it" "$TMP/out" || fail "named the agent for a worker in state $st"
+  grep -qF 'raise SBX_ATTACH_TIMEOUT). The reason is in:' "$TMP/out" || fail "the message for a worker in state $st changed"
+done
+! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=0 MOCK_ACTIVE_STATE=active SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
+  fail 'a worker that never attached was reported as attached'
+! grep -qF "agent stopped it" "$TMP/out" || fail 'named the agent for a worker still running'
+rm -f "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"
+! MOCK_NO_ATTACH=1 MOCK_ACTIVE_RC=3 MOCK_ACTIVE_STATE=inactive SBX_ATTACH_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 ||
+  fail 'a stopped worker was reported as attached'
+grep -q 'did not stay attached within 1s' "$TMP/out" || fail 'no attach failure'
+! grep -qF "agent stopped it" "$TMP/out" || fail 'named the agent on a host without one'
+grep -qF 'raise SBX_ATTACH_TIMEOUT). The reason is in:' "$TMP/out" || fail 'the message without the hint changed'
+pass 'a failed wait names the host agent only on its host and only with the worker inactive (not failed, activating or active)'
+
 : >"$MOCK_LOG"
 ! SBX_ATTACH_SETTLE=0 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'accepted SBX_ATTACH_SETTLE=0'
 grep -q 'SBX_ATTACH_SETTLE' "$TMP/out" || fail 'the SBX_ATTACH_SETTLE refusal does not say why'

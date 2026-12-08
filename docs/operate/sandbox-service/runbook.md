@@ -69,6 +69,10 @@ gitignored).
    On a host run by a host agent, run it as `sudo SBX_WORKER_AT_BOOT=0 <checkout>/deploy/sbx/install-host.sh ...`:
    the worker is started once but not enabled for boot, so a reboot leaves starting workers to the
    agent's wanted state instead of starting all of them.
+   The agent starts and stops only the workers of host-built builds (one no lease wants is
+   stopped): a worker that serves only templates in `SBX_TEMPLATES_FILE` takes no lease and is never
+   stopped, so the attach wait still applies to it. Install a registered build's worker with
+   `--no-wait` ([Who installs a registered build's worker](#the-template-host-agent)).
 
 6. **The janitor,** once per KVM host:
 
@@ -2069,10 +2073,17 @@ Either way a sandbox create or token mint on the build is refused at once
 (`409 template_unavailable`), until the next start attaches the worker. Only the last refusal from
 the host the build is placed on counts, and an older agent's refusal (no code) reads as before
 (`activating`). The inventory says `agentInstall: false`. A worker's relay token is then minted
-only by `setup.sh`, so for a new
-template: add a worker id to `SBX_WORKERS` and the template to `SBX_TEMPLATES_FILE`, re-run
-`setup.sh`, and install the worker on the host that built the snapshot, as in §5, with
-`--snapshot <snapshot>` (the record's `snapshot`, `$SBX_SRV/templates/<snapshot>.json`).
+only by `setup.sh`, so for a registered build: add its worker id (its template record's `worker`)
+to `SBX_WORKERS`, re-run `setup.sh` (it mints the worker's relay token and writes its bundle), and
+install the worker with that bundle on the host that built the snapshot, with `--snapshot
+<snapshot>` (the record's `snapshot`, `$SBX_SRV/templates/<snapshot>.json`). Do not add it to
+`SBX_TEMPLATES_FILE`: with a store, that list is imported only into an empty store at the control
+plane's first start ([Which way](offer-templates.md#which-way)). Add
+`--no-wait` unless a lease wants the worker now: the agent's next wanted-state run (every 15 s)
+stops a worker no lease wants, often before `install-host.sh`'s attach wait (§1 step 5) is over,
+so the install fails (`did not stay attached`) though it is complete, and an operator's install is
+never rolled back. Check the worker with `mocactl sbx templates activate ID --wait` instead: its
+lease makes the agent start the worker, and it returns once the worker attaches.
 `install-host.sh` then names the record in the worker's env (`SH_TEMPLATE_RECORD`) and its id as
 `SANDBOX_TEMPLATE`, and the worker checks the record against its snapshot and its own id at every
 start, refusing a mismatch. The worker runs the sandbox service's own binary, `SBX_WORKER_BIN` (default

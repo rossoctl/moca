@@ -111,6 +111,9 @@
 # --no-wait (with BUNDLE_DIR or --agent) restarts the worker and does not wait for it to attach. Without
 # it, a worker that does not stay attached within SBX_ATTACH_TIMEOUT fails the install: an --agent
 # install is then rolled back like any other failure.
+# On a host agent's host (sbx-host-agent-wanted.timer in SBX_UNIT_DIR), the agent stops a registered
+# build's worker that no lease wants within about 15 s; an operator's failed wait whose worker is
+# then stopped says so (the install is complete): such an install takes --no-wait.
 #
 # SBX_WORKER_AT_BOOT (0 or 1, default 1) says whether the worker's unit is enabled for boot. With 1 a
 # host boot starts every installed worker, as before. With 0 the unit is installed and started now but
@@ -1209,7 +1212,7 @@ attach_state() {
 # exit can SIGPIPE journalctl, and a negated check would then read as success. Bounded by the wall
 # clock: polls start until SBX_ATTACH_TIMEOUT has passed, and the first one always runs.
 wait_attached() {
-  local id="$1" inv='' now out first deadline=$((SECONDS + SBX_ATTACH_TIMEOUT))
+  local id="$1" inv='' now out first agent='' deadline=$((SECONDS + SBX_ATTACH_TIMEOUT))
   while :; do
     inv="$(invocation "$id")"
     if [[ -n "$inv" ]]; then
@@ -1228,7 +1231,15 @@ wait_attached() {
     ((SECONDS < deadline)) || break
     sleep 1
   done
-  die "sbx-worker@$id did not stay attached within ${SBX_ATTACH_TIMEOUT}s (a wrong or revoked token, TLS or DNS; a newly added worker's token can take about a minute to reach the relay, so re-run or raise SBX_ATTACH_TIMEOUT). The reason is in: journalctl -u sbx-worker@$id _SYSTEMD_INVOCATION_ID=$inv"
+  # On a host with a host agent, its wanted-state run (every 15 s) stops a registered build's worker
+  # that no lease wants: an operator's install is then complete, and only the wait failed. Only for a
+  # cleanly stopped unit (ActiveState inactive): a failed one crashed, an activating one is between
+  # Restart=on-failure attempts, and is-active's non-zero exit covers both.
+  if [[ -z "$AGENT_DIR" && -f "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer" &&
+    "$(systemctl show -p ActiveState --value "sbx-worker@$id.service" 2>/dev/null)" == inactive ]]; then
+    agent=" Or, for a registered build's worker, this host's agent stopped it, as no lease wants it: the install is complete; check it with mocactl sbx templates activate ID --wait, and pass --no-wait next time."
+  fi
+  die "sbx-worker@$id did not stay attached within ${SBX_ATTACH_TIMEOUT}s (a wrong or revoked token, TLS or DNS; a newly added worker's token can take about a minute to reach the relay, so re-run or raise SBX_ATTACH_TIMEOUT).$agent The reason is in: journalctl -u sbx-worker@$id _SYSTEMD_INVOCATION_ID=$inv"
 }
 
 drop_manifest_lines() { # drop_manifest_lines -e FIXED... : remove every manifest line containing one
