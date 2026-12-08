@@ -32,8 +32,10 @@
 #                           optional, with oidc only; live OIDC login starts one client address may
 #                           hold; empty (the default) is the control plane's 20, 0 turns it off
 #   SBX_ALLOWED_SUBJECTS    required; comma-separated github:<numeric id> or oidc:<provider sub>,
-#                           who may log in
-#   SBX_ADMIN_SUBJECTS      optional; comma-separated github:<numeric id> or oidc:<provider sub>
+#                           who may log in; also test:<n> with SBX_TEST_USERS (each n the count
+#                           mints)
+#   SBX_ADMIN_SUBJECTS      optional; comma-separated github:<numeric id> or oidc:<provider sub>;
+#                           also test:<n> with SBX_TEST_USERS (each n the count mints)
 #   SBX_TEST_USERS          optional; 1-1000: how many synthetic test:<n> logins the control plane
 #                           serves behind a shared secret (ADR-0045, dev/test only), so
 #                           `mocactl sbx login --test-user N` (#1004) works browser-free. The secret
@@ -277,13 +279,21 @@ USAGE='setup.sh [--env-file FILE]'
 # shellcheck source=deploy/sbx/lib.sh
 . "$SBX_DIR/lib.sh"
 
-# The control plane's MEMBER_SUBJECT_RE (packages/control-plane/src/identity.ts): github:<numeric
-# id> or oidc:<provider sub>, the sub per OIDC_SUB_PATTERN. A comma list of either form, no spaces.
+# The control plane's SUBJECT_RE (packages/control-plane/src/identity.ts): github:<numeric id>,
+# oidc:<provider sub> (the sub per OIDC_SUB_PATTERN), or test:<n> (ADR-0045). The member routes'
+# MEMBER_SUBJECT_RE admits only the first two — a test user is enrolled by configuration, never
+# through the API (#701) — but the settings lists themselves are read as written: identity.ts
+# enrols a test user named in SH_ALLOWED_SUBJECTS and gives one named in SH_ADMIN_SUBJECTS the
+# admin role, so both lists here may name a test:<n> SBX_TEST_USERS mints (the count bounds
+# each n below). A comma list of any of the three forms, no spaces.
 # Locale-proof classes, not [0-9]/[A-Za-z0-9] ranges: the same UTF-8-collation bug class as the
-# [!-~] fix below (a range can misbehave where a POSIX class cannot).
+# [!-~] fix below (a range can misbehave where a POSIX class cannot). test:<n> takes the count's
+# own bound (1..1000, as SBX_TEST_USERS below), so a longer digit run is a grammar refusal
+# before any shell arithmetic could wrap it.
 GITHUB_SUBJECT='github:[[:digit:]]+'
 OIDC_SUBJECT='oidc:[[:alnum:]][[:alnum:]._@+-]{0,127}'
-SUBJECTS_RE="^($GITHUB_SUBJECT|$OIDC_SUBJECT)(,($GITHUB_SUBJECT|$OIDC_SUBJECT))*$"
+TEST_SUBJECT='test:([1-9][[:digit:]]{0,2}|1000)'
+SUBJECTS_RE="^($GITHUB_SUBJECT|$OIDC_SUBJECT|$TEST_SUBJECT)(,($GITHUB_SUBJECT|$OIDC_SUBJECT|$TEST_SUBJECT))*$"
 # Positive whole numbers. The disk check multiplies SBX_MAX_TOTAL x SBX_WORKSPACE_IMAGE_MB x 10 and
 # SBX_WORKSPACE_FS_GIB x 1024 x 8 in 64-bit shell arithmetic: six digits for the factors of the first
 # (< 10^13) and nine for the filesystem size (< 10^13) keep both far from wrapping.
@@ -362,9 +372,9 @@ validate() {
     done
   fi
   [[ "${SBX_ALLOWED_SUBJECTS:-}" =~ $SUBJECTS_RE ]] ||
-    die 'SBX_ALLOWED_SUBJECTS is required: comma-separated github:<numeric id> or oidc:<provider sub>, no spaces'
+    die 'SBX_ALLOWED_SUBJECTS is required: comma-separated github:<numeric id>, oidc:<provider sub> or test:<n> (with SBX_TEST_USERS), no spaces'
   [[ -z "${SBX_ADMIN_SUBJECTS:-}" || "$SBX_ADMIN_SUBJECTS" =~ $SUBJECTS_RE ]] ||
-    die 'SBX_ADMIN_SUBJECTS must be comma-separated github:<numeric id> or oidc:<provider sub>, no spaces'
+    die 'SBX_ADMIN_SUBJECTS must be comma-separated github:<numeric id>, oidc:<provider sub> or test:<n> (with SBX_TEST_USERS), no spaces'
 
   # ADR-0045 test users (SBX_TEST_USERS, SBX_TEST_USERS_ENROLLED). Sets TEST_USERS and
   # TEST_USERS_ENROLLED. identity.ts caps the count (TEST_USERS_MAX=1000) and the control plane
@@ -388,13 +398,36 @@ validate() {
   if [[ "$TEST_USERS" -gt 0 && "${SBX_TEST_USERS_ACK:-}" != 'i-know-this-is-not-for-production' ]]; then
     die "SBX_TEST_USERS=$TEST_USERS: test users are a dev/test feature and this is a shared-cluster deployment. Re-run with SBX_TEST_USERS_ACK=i-know-this-is-not-for-production to confirm, or SBX_TEST_USERS= (or unset) to turn them off"
   fi
+  # A test:<n> in either subjects list must name a login SBX_TEST_USERS mints: the control
+  # plane takes both settings as written (identity.ts enrols a listed test user from
+  # SH_ALLOWED_SUBJECTS and gives one in SH_ADMIN_SUBJECTS the admin role), so a number the
+  # count does not mint would silently configure a subject no login can ever be — refuse it
+  # here, before anything applies. SBX_ADMIN_SUBJECTS is optional, so it is read through the
+  # same default the rest of the file uses, never bare (set -u).
+  LIST_NAMES_TEST=false
+  admin_subjects="${SBX_ADMIN_SUBJECTS:-}"
+  if [[ "${SBX_ALLOWED_SUBJECTS:-}" == *test:* || "$admin_subjects" == *test:* ]]; then
+    LIST_NAMES_TEST=true
+    [[ "$TEST_USERS" -gt 0 ]] ||
+      die 'a test:<n> subject in SBX_ALLOWED_SUBJECTS or SBX_ADMIN_SUBJECTS needs SBX_TEST_USERS'
+    for s in ${SBX_ALLOWED_SUBJECTS//,/ } ${admin_subjects//,/ }; do
+      # the grammar has already bounded the digit run to the count's own range, so the
+      # arithmetic below cannot wrap
+      [[ "$s" =~ ^test:([[:digit:]]+)$ ]] || continue
+      (( BASH_REMATCH[1] >= 1 && BASH_REMATCH[1] <= TEST_USERS )) ||
+        die "subject $s is outside SBX_TEST_USERS=1..$TEST_USERS"
+    done
+  fi
   # And the other direction, which the control plane also refuses at boot (sandboxProfileConfig):
-  # on the sandbox profile enrollment is the login gate, and SUBJECTS_RE below admits no test:<n>
-  # subjects, so a count nothing enrols installs a stack whose control plane crash-loops. Refuse it
-  # here, before anything applies, rather than report success and leave wait_ready to time out.
+  # on the sandbox profile enrollment is the login gate, and with neither this flag nor a
+  # bounded test:<n> in a settings list (the check above) nothing enrols the range, so such a
+  # count installs a stack whose control plane crash-loops. A list-named test user counts as
+  # an enrolment: the control plane's boot guard passes on namesEnrolledTestUser of either
+  # list, and onAllowList admits the named subject at login. Refuse it here, before anything
+  # applies, rather than report success and leave wait_ready to time out.
   # After the acknowledgement: the risk gate speaks first, then the configuration it gates.
-  [[ "$TEST_USERS" -eq 0 || -n "$TEST_USERS_ENROLLED" ]] ||
-    die "SBX_TEST_USERS=$TEST_USERS needs SBX_TEST_USERS_ENROLLED=1: on the sandbox profile enrollment is the login gate, and the control plane refuses a count nothing enrols"
+  [[ "$TEST_USERS" -eq 0 || -n "$TEST_USERS_ENROLLED" || "$LIST_NAMES_TEST" == true ]] ||
+    die "SBX_TEST_USERS=$TEST_USERS needs SBX_TEST_USERS_ENROLLED=1, or a test:<n> subject in SBX_ALLOWED_SUBJECTS or SBX_ADMIN_SUBJECTS: on the sandbox profile enrollment is the login gate, and the control plane refuses a count nothing enrols"
   if [[ -n "$TEST_USERS_ENROLLED" ]]; then
     log "WARNING: SBX_TEST_USERS_ENROLLED=1: test:1..test:$TEST_USERS may log in and use sandboxes (dev/test only, ADR-0045)"
   fi
