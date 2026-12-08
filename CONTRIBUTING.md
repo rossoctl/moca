@@ -67,7 +67,7 @@ moca/
 
 All PRs must pass:
 
-- **Typecheck**: `tsc --noEmit` across harness, k8s-sandbox, server
+- **Typecheck**: `pnpm -r typecheck` (`tsc --noEmit` in every package)
 - **Tests**: `pnpm -r test` (requires Redis for session-backend and `@moca/server`)
 - **Lint**: `make lint` -- every pre-commit hook over all files (Prettier, shellcheck,
   hadolint, gitleaks, YAML and whitespace checks, and the test timing check described in
@@ -114,4 +114,5 @@ Markdown.
 
 ## Code of Conduct
 
-This project follows the [Kagenti Code of Conduct](https://github.com/kagenti/kagenti/blob/main/CODE_OF_CONDUCT.md).
+This project follows the
+[Rossoctl Code of Conduct](https://github.com/rossoctl/rossoctl/blob/main/CODE_OF_CONDUCT.md).

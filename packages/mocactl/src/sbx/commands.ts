@@ -6,7 +6,7 @@ import { q } from '@moca/sandbox-client';
 import { ApiError, TOKEN_CODES } from '../api/errors.js';
 import { deviceLogin, toCachedAuth } from '../core/auth.js';
 import { describeError, describeLoginError, displayUrl } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import { sameControlPlane, saveConfig, storedLoginUrl } from '../config.js';
 import { deviceLoginEnd, devicePrompt, type Io, type LoginHelpers } from '../headless.js';
 import { setAuth, type RefreshFailure, type Runtime } from '../runtime.js';
@@ -16,6 +16,7 @@ import type {
   SbxQuota,
   SbxSandbox,
   SbxSandboxCreate,
+  SbxSetting,
   SbxSubject,
   SbxTemplate,
   SbxTemplateOwner,
@@ -410,14 +411,124 @@ export async function cmdLogout(c: SbxCtx): Promise<number> {
 const when = (epochS: number) => new Date(epochS * 1000).toISOString();
 
 /**
+ * Whether a code point takes two terminal columns: a range check over the East Asian Width W and F
+ * code points (Unicode's EastAsianWidth.txt), not the whole width algorithm. Every W and F code
+ * point counts two (checked by a sweep of U+0000-3FFFF against get-east-asian-width 1.7.0, the
+ * table string-width uses): the BMP wide and fullwidth blocks and the W symbols in U+2300-2BFF
+ * (BMP_WIDE_SYMBOLS); the astral ones: Ideographic Symbols, Tangut, Khitan, Kana Supplement and
+ * Extensions, Nushu, Tai Xuan Jing, the wide mahjong, card and enclosed symbols, the CJK
+ * extensions; and 0x1F300-0x1FAFF taken as wide whole (the emoji blocks: the few text-presentation
+ * symbols in them count as two). Some ranges are taken whole, so a few unassigned or narrow code
+ * points inside them count two as well. Code-point based: a combining mark counts as one, and
+ * each part of a ZWJ emoji sequence or of a flag counts on its own.
+ */
+/**
+ * The East Asian Width W symbols in U+2300-2BFF (Miscellaneous Technical to Miscellaneous Symbols
+ * and Arrows), mostly the emoji-presentation ones a name can hold: watch, hourglass, coffee, the
+ * zodiac signs, check and cross marks, star. Ranges as [first, last].
+ */
+const BMP_WIDE_SYMBOLS: ReadonlySet<number> = new Set(
+  (
+    [
+      [0x231a, 0x231b],
+      [0x2329, 0x232a],
+      [0x23e9, 0x23ec],
+      [0x23f0, 0x23f0],
+      [0x23f3, 0x23f3],
+      [0x25fd, 0x25fe],
+      [0x2614, 0x2615],
+      [0x2630, 0x2637],
+      [0x2648, 0x2653],
+      [0x267f, 0x267f],
+      [0x268a, 0x268f],
+      [0x2693, 0x2693],
+      [0x26a1, 0x26a1],
+      [0x26aa, 0x26ab],
+      [0x26bd, 0x26be],
+      [0x26c4, 0x26c5],
+      [0x26ce, 0x26ce],
+      [0x26d4, 0x26d4],
+      [0x26ea, 0x26ea],
+      [0x26f2, 0x26f3],
+      [0x26f5, 0x26f5],
+      [0x26fa, 0x26fa],
+      [0x26fd, 0x26fd],
+      [0x2705, 0x2705],
+      [0x270a, 0x270b],
+      [0x2728, 0x2728],
+      [0x274c, 0x274c],
+      [0x274e, 0x274e],
+      [0x2753, 0x2755],
+      [0x2757, 0x2757],
+      [0x2795, 0x2797],
+      [0x27b0, 0x27b0],
+      [0x27bf, 0x27bf],
+      [0x2b1b, 0x2b1c],
+      [0x2b50, 0x2b50],
+      [0x2b55, 0x2b55],
+    ] as const
+  ).flatMap(([a, b]) => Array.from({ length: b - a + 1 }, (_, i) => a + i)),
+);
+
+function isWide(cp: number): boolean {
+  if (cp < 0x10000) {
+    return (
+      (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo initials
+      (cp >= 0x2300 && cp <= 0x2bff && BMP_WIDE_SYMBOLS.has(cp)) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xa960 && cp <= 0xa97c) || // Hangul Jamo Extended-A
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) || // vertical forms
+      (cp >= 0xfe30 && cp <= 0xfe52) || // CJK compatibility forms, small forms
+      (cp >= 0xfe54 && cp <= 0xfe66) ||
+      (cp >= 0xfe68 && cp <= 0xfe6b) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6)
+    );
+  }
+  return (
+    (cp >= 0x16fe0 && cp <= 0x16fe4) ||
+    (cp >= 0x16ff0 && cp <= 0x16ff6) ||
+    (cp >= 0x17000 && cp <= 0x191d2) || // Tangut, Tangut Components, Khitan, Tangut Supplement
+    (cp >= 0x1aff0 && cp <= 0x1affe) || // Kana Extended-B
+    (cp >= 0x1b000 && cp <= 0x1b2fb) || // Kana Supplement, Kana Extended-A, Small Kana, Nushu
+    (cp >= 0x1d300 && cp <= 0x1d376) || // Tai Xuan Jing, Counting Rod Numerals
+    cp === 0x1f004 || // mahjong red dragon
+    cp === 0x1f0cf || // playing card black joker
+    cp === 0x1f18e ||
+    (cp >= 0x1f191 && cp <= 0x1f19a) ||
+    cp === 0x1f1ae ||
+    (cp >= 0x1f200 && cp <= 0x1f202) ||
+    (cp >= 0x1f210 && cp <= 0x1f23b) ||
+    (cp >= 0x1f240 && cp <= 0x1f248) ||
+    (cp >= 0x1f250 && cp <= 0x1f251) ||
+    (cp >= 0x1f260 && cp <= 0x1f265) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+/** The columns a string takes in a terminal: by code point, two for a wide one (isWide). */
+export function displayWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) w += isWide(ch.codePointAt(0)!) ? 2 : 1;
+  return w;
+}
+
+/**
  * A table: the header, then the rows (cells already sanitized), each column as wide as its widest
  * cell so a long value cannot shift the columns after it, two spaces apart; the last column is not
- * padded, so no line ends in spaces.
+ * padded, so no line ends in spaces. Widths are displayWidth's (code points, two for an East Asian
+ * wide one), not UTF-16 lengths, so a wide or astral cell does not shift the columns after it.
  */
 export function columns(header: string[], rows: string[][]): string {
-  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i]!.length)));
+  const widths = header.map((h, i) =>
+    Math.max(displayWidth(h), ...rows.map((r) => displayWidth(r[i]!))),
+  );
+  const pad = (v: string, w: number) => v + ' '.repeat(Math.max(0, w - displayWidth(v)));
   const line = (cells: string[]) =>
-    cells.map((v, i) => (i < cells.length - 1 ? v.padEnd(widths[i]!) : v)).join('  ') + '\n';
+    cells.map((v, i) => (i < cells.length - 1 ? pad(v, widths[i]!) : v)).join('  ') + '\n';
   return [header, ...rows].map(line).join('');
 }
 
@@ -1542,6 +1653,72 @@ export async function cmdSubjectChange(
         r.record === null ? 'already so' : 'changed by this write',
         state(r),
       );
+    return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}
+
+/** The widest value cell; a longer one (a profile, the quotas) is cut, and `--json` has it whole. */
+const SETTING_CELL = 48;
+
+/** The largest epoch (s) a Date holds; past it (or NaN) the value prints as sent. */
+const MAX_EPOCH_S = 8.64e12;
+
+/** A host's `reportedAt` (an epoch in seconds), which the table prints as an ISO time. */
+const isReportedAt = (st: SbxSetting) =>
+  st.scope === 'host' && st.key.startsWith('host.') && st.key.endsWith('.reportedAt');
+
+/**
+ * A setting's value in one table cell: `set`/`unset` for a secret, a host's `reportedAt` as an ISO
+ * time, JSON past a scalar, one line (sanitizeCell), cut short. `--json` has the value as sent.
+ */
+function settingCell(st: SbxSetting): string {
+  if (st.set !== undefined) return st.set ? 'set' : 'unset';
+  const v = st.value;
+  const text =
+    v === null || v === undefined
+      ? '-'
+      : typeof v === 'number' && isReportedAt(st) && Math.abs(v) <= MAX_EPOCH_S
+        ? when(v)
+        : typeof v === 'string'
+          ? v
+          : Array.isArray(v) && v.every((x) => typeof x === 'string')
+            ? v.join(',') || '-'
+            : JSON.stringify(v);
+  // One line first (a newline in a value would forge a row), then by code point, so a cut never
+  // splits a surrogate pair.
+  const points = [...sanitizeCell(text)];
+  return points.length > SETTING_CELL
+    ? `${points.slice(0, SETTING_CELL - 1).join('')}…`
+    : points.join('');
+}
+
+/**
+ * `sbx admin settings` (effective settings spec): the settings the control plane runs with, one
+ * line each: its value (a token, key or CA only as set or unset), where the value came from, who
+ * may change it and how. `--json` prints the answer as sent.
+ */
+export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
+  try {
+    const v = await c.api.getAdminSettings();
+    if (c.json) {
+      c.io.out(JSON.stringify(v) + '\n');
+      return SBX_EXIT.ok;
+    }
+    const rows = v.settings.map((st) => [
+      sanitizeCell(st.key),
+      settingCell(st),
+      sanitizeCell(st.source),
+      sanitizeCell(st.writeRole),
+      sanitizeCell(st.writer),
+    ]);
+    c.io.out(columns(['KEY', 'VALUE', 'SOURCE', 'WHO', 'HOW'], rows));
+    c.io.out(
+      v.policy
+        ? `policy ${sanitizeRemote(v.policy.digest)} (record ${sanitizeRemote(v.policy.record)})\n`
+        : 'no template store: no policy\n',
+    );
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);

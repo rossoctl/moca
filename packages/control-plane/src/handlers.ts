@@ -123,10 +123,13 @@ export interface CpConfig {
   /** Which routes this control plane mounts (SBX0 §4.1). Absent means `harness`. */
   routeProfile?: RouteProfile;
   /**
-   * The settings variables (my-settings.ts MY_SETTINGS_ENV_NAMES) set at boot, by NAME only, so
-   * the my-settings read can say a value is the default. Absent: every entry names its variable.
+   * The settings variables (settings.ts SETTINGS_ENV_NAMES and my-settings.ts
+   * MY_SETTINGS_ENV_NAMES) set at boot, by NAME only, so the effective-settings and my-settings
+   * reads can say a value is the default. Absent: every row and entry names its variable.
    */
   settingsEnv?: string[];
+  /** Whether REDIS_URL carries a user or password (settings.ts redisUrlHasCredential); never the URL. */
+  redisCredential?: boolean;
   /** The template hosts (SH_TEMPLATE_HOSTS, template lifecycle spec §6.1); absent or empty: none. */
   templateHosts?: TemplateHost[];
   /**

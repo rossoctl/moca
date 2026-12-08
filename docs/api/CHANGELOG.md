@@ -20,7 +20,7 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
-## 1.53.0
+## 1.54.0
 
 "My settings": a user reads what applies to them, with who may change each. Additive:
 
@@ -35,6 +35,20 @@ that shipped it ("The data plane's twin … goes to"):
   `GET /v1/templates` lists, whether it runs an egress proxy). `policy` is the digest and record of
   the policy read. Only the caller's values: no other subject's quota, and never `quotaBySubject`,
   is answered.
+
+## 1.53.0
+
+An admin reads the settings the control plane runs with. Additive:
+
+- New route `GET /v1/admin/settings` (`getAdminSettings`, any admin; `mocactl sbx admin settings`):
+  one entry per setting, `{key, scope, value | set, source, writeRole, writer}`. The deployment
+  scope is the control plane's own settings as loaded at boot (`source` `env:<NAME>`, or `default`
+  when the variable was unset); the policy scope is the template policy's fields
+  (`policy:<field>`), with the policy's `digest` and `record` beside them; the host scope is what
+  each template host's agent last reported (`host-report:<id>`; `no-report:<id>` for a
+  configured host that never reported). A token, key or CA answers
+  `set: true|false` and never its value; only an allowlist of public settings answers `value`. A
+  read only: settings change on the routes and deploy steps each entry's `writer` names.
 
 ## 1.52.0
 

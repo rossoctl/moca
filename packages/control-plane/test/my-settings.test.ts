@@ -384,7 +384,10 @@ describe('GET /v1/me/settings: env or default (§6.2.1)', () => {
     const config = configFromEnv(
       bootEnv({ SH_SANDBOX_IDLE_CEILING_S: '600', SH_SANDBOX_MAX_PER_SUBJECT: '' }),
     );
-    expect(config.settingsEnv).toEqual(['SH_SANDBOX_IDLE_CEILING_S']);
+    // settingsEnv also carries the admin settings read's names (settings.ts): only this read's.
+    expect(config.settingsEnv?.filter((n) => MY_SETTINGS_ENV_NAMES.includes(n))).toEqual([
+      'SH_SANDBOX_IDLE_CEILING_S',
+    ]);
     const v = await read(makeDeps({ config }), user);
     expect(entry(v, 'sandbox.idleCeilingS')).toMatchObject({
       value: 600,

@@ -22,7 +22,7 @@ import type { ControlPlaneApi } from '../src/api/types.js';
 import { toolSummary } from '../src/render/tools.js';
 import { testRuntime } from './helpers/runtime.js';
 import { credential, doneFrame, fakeControlPlane, fakeHarness } from './helpers/fakes.js';
-import { until } from './helpers/until.js';
+import { nextTurn, until } from './helpers/until.js';
 
 function io(): Io & { stdout: string; stderr: string[] } {
   const o = {
@@ -764,7 +764,7 @@ describe('cmdLogin', () => {
       openUrl: (u: string) => void steps.push(`open ${u}`),
     };
     expect(await cmdLogin(rt, o, undefined, helpers)).toBe(0);
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     expect(steps).toEqual(['copy ABCD-1234', 'open https://github.com/login/device']);
     expect(o.stderr.join('\n')).toContain('copied to the clipboard');
   });
@@ -790,7 +790,7 @@ describe('cmdLogin', () => {
       openUrl: (u: string) => void opened.push(u),
     };
     expect(await cmdLogin(rt, o, undefined, helpers)).toBe(0);
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     expect(opened).toEqual(['https://github.com/login/device']);
     expect(o.stderr.join('\n')).not.toContain('clipboard');
     expect(o.stderr.join('\n')).toContain('Opening the browser');
@@ -804,7 +804,6 @@ describe('cmdLogin', () => {
       interval: 5,
       expiresIn: 900,
     });
-    const flush = () => new Promise((r) => setImmediate(r));
 
     it('opens the browser after COPY_TIMEOUT_MS when the clipboard helper hangs', async () => {
       vi.useFakeTimers();
@@ -832,7 +831,7 @@ describe('cmdLogin', () => {
         copy: async (t) => void steps.push(`copy ${t}`),
         openUrl: (u) => void steps.push(`open ${u}`),
       })(start('ABCD-1234\nrm -rf ~\n'), 1);
-      await flush();
+      await nextTurn();
       expect(steps).toEqual(['open https://github.com/login/device']);
       expect(o.stderr.join('\n')).not.toContain('clipboard');
     });
@@ -844,7 +843,7 @@ describe('cmdLogin', () => {
         copy: async (t) => void steps.push(`copy ${t}`),
         openUrl: (u) => void steps.push(`open ${u}`),
       })({ ...start(), verificationUri: 'file:///etc/passwd' }, 1);
-      await flush();
+      await nextTurn();
       expect(steps).toEqual(['copy ABCD-1234']);
       expect(o.stderr.join('\n')).not.toContain('browser');
       expect(o.stderr.at(-1)).toBe('The code is copied to the clipboard.');
@@ -862,8 +861,8 @@ describe('cmdLogin', () => {
             throw new Error('spawn failed');
           },
         })(start(), 1);
-        await flush();
-        await flush();
+        await nextTurn();
+        await nextTurn();
         expect(unhandled).toEqual([]);
       } finally {
         process.off('unhandledRejection', onUnhandled);

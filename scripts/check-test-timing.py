@@ -41,6 +41,7 @@ DELAY_SET = re.compile(
 # matched against the code with its strings kept.
 ENV_MS_SET = re.compile(r"\b[A-Z][A-Z0-9_]*_MS['\"]?\]?\s*(?:[:=]|,)(?![=>])\s*['\"`]\s*([-+]?\d[\d_.]*)\s*['\"`]")
 EXEMPT = re.compile(r"\btiming:\s*\S")
+CLOSURE = re.compile(r"\bfunc\s*\(|=>")
 
 
 class Go:
@@ -62,8 +63,9 @@ class Go:
         ),
     ]
     TIMERS = re.compile(r"\b(WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause|NewTimer|NewTicker|AfterFunc)\(")
-    LOG_CALL = re.compile(r"\.(Log|Logf|Error|Errorf|Fatal|Fatalf|Skip|Skipf)\(")
-    ASSERT_CALL = None
+    LOG_CALL = re.compile(r"\.(Log|Logf|Error|Errorf|Fatal|Fatalf|Skip|Skipf|Print|Printf|Println)\(|\bslog\.\w+\(")
+    # A timeout in a value compared against sets nothing.
+    ASSERT_CALL = re.compile(r"\breflect\.DeepEqual\(")
     # Go's backquoted strings are raw: a backslash escapes nothing.
     RAW = "`"
 
@@ -248,9 +250,16 @@ def findings(path):
         start += len(line) + 1
         lit_start += len(literal[n]) + 1
     # A timer call's arguments may span lines; it is reported where it starts.
+    # A mark on any of its lines up to a closure argument's first exempts it, as a mark on a line
+    # does for all it reports; one further inside the closure is for what the closure does.
     for m in lang.TIMERS.finditer(src):
         n = src.count("\n", 0, m.start())
-        if lang.real_duration(src[m.end() : call_end(src, m.end() - 1)]) and TIMER_WHY not in found[n]:
+        end = call_end(src, m.end() - 1)
+        closure = CLOSURE.search(src, m.end(), end)
+        last = src.count("\n", 0, closure.start() if closure else end)
+        if any(EXEMPT.search(comment[k]) for k in range(n, last + 1)):
+            continue
+        if lang.real_duration(src[m.end() : end]) and TIMER_WHY not in found[n]:
             found[n].append(TIMER_WHY)
     # An elapsed time inside a log call's arguments is only reported.
     logged = spans(lang.LOG_CALL, src)
@@ -281,6 +290,15 @@ SELF_CHECK = [
     (".ts", "f({ timeoutMs: 2 ** 31 });\nf({ timeoutMs: 2 ** 31 - 1 });", [1]),
     # Elapsed time, unless it is only logged.
     (".ts", "const ms = Date.now() - start;\nconsole.log(Date.now() - start);", [1]),
+    (".go", "d := time.Since(start)\nlog.Printf(\"took %v\", time.Since(start))\nt.Logf(\"took %v\", time.Since(start))\nfmt.Println(time.Since(start))\nslog.Info(\"took\", \"d\", time.Since(start))\ns := fmt.Sprint(time.Since(start) > time.Second)", [1, 6]),
+    # A timeout in a value compared against.
+    (".go", "if !reflect.DeepEqual(got, Config{Timeout: time.Second}) {\nc := Config{Timeout: time.Second}", [2]),
+    # A timer call over several lines is reported where it starts, unless a line of it is marked.
+    (".ts", "f(AbortSignal.timeout(\n  5000,\n));\nf(AbortSignal.timeout(\n  5000, // timing: a real probe\n));", [1]),
+    (".go", "ctx, c := context.WithTimeout(ctx,\n\ttime.Second, // timing: a real probe\n)", []),
+    # A mark inside a closure argument is for the closure, not the timer.
+    (".go", "time.AfterFunc(50*time.Millisecond, func() {\n\tdone() // timing: unrelated\n})", [1]),
+    (".go", "time.AfterFunc(50*time.Millisecond, func() { // timing: on the call's line\n\tdone()\n})", []),
     # A mark on the line or in the comment run just above it; a commented-out line is not code.
     (".ts", "f({ renewMs: 50 }); // timing: a real lease\n// timing: a real lease\nf({ renewMs: 50 });\n// f({ renewMs: 50 });", []),
 ]

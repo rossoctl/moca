@@ -694,6 +694,16 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'getPolicy',
   },
+  // Effective settings spec: an admin reads the settings this control plane runs with, each with
+  // its source and its writer; secrets as set/unset only. A read: nothing is changed through it.
+  {
+    method: 'GET',
+    path: '/v1/admin/settings',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'getAdminSettings',
+  },
   {
     method: 'PUT',
     path: '/v1/policy',

@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { TOKEN_MARGIN_S, WORKSPACE } from '@moca/sandbox-client';
 import { ApiError } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import type {
   SbxBuild,
   SbxHost,
@@ -171,11 +171,10 @@ type SbxPolicyProfile = SbxPolicy['profiles'][string];
 
 /**
  * A server value as one line of text safe to print in a padded column (a number the server sent as
- * anything else, too). sanitizeRemote keeps `\n` and `\t`, which suit free text; in a cell, a
- * newline would forge an output line and a tab would break the alignment, so each run of them is
- * one space here.
+ * anything else, too): sanitizeCell. sanitizeRemote keeps `\n` and `\t`, which suit free text; in
+ * a cell each run of them is one space.
  */
-const cell = (v: unknown) => sanitizeRemote(String(v)).replace(/[\n\t]+/g, ' ');
+const cell = (v: unknown) => sanitizeCell(String(v));
 
 /** An envelope limit: `= N` where the profile pins the size exactly, else `<= N`. */
 const limit = (max: number, exact: number | undefined) =>
@@ -1238,7 +1237,8 @@ export async function cmdActivate(
  * `templates deactivate ID [--stop-now] [--all]` (§6.3): release the caller's leases on the
  * template; --stop-now skips the host's idle grace (§6.5), so the worker stops at the host's next
  * poll. --all releases everyone's (the template's owner or an admin; anyone else gets 403
- * forbidden), which frees the owner's memory allowance (self-serve spec §5.2).
+ * forbidden). The owner's memory allowance is freed only once the worker stops: a build stays
+ * charged while its worker runs on a host, graced or busy (self-serve spec §5.2).
  */
 export async function cmdDeactivate(
   c: SbxCtx,

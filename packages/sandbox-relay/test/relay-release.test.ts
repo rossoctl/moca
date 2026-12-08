@@ -3,6 +3,7 @@ import { status } from '@grpc/grpc-js';
 import { describe, expect, it } from 'vitest';
 import type { RecordStore } from '@moca/harness';
 import { RELEASE_CAPABILITY, WORKER_WITHOUT_RELEASE, createRelay } from '../src/relay.js';
+import { nextTurn } from '@moca/test-utils';
 
 // Relay.routeRelease's bookkeeping against a hand-driven attach stream, as routeLeaseControl's:
 // every way a call settles removes its pending entry at once, and nothing is sent to a worker
@@ -114,7 +115,7 @@ describe('relay routeRelease bookkeeping', () => {
       () => (settled = true),
     );
     s.emit('data', { leaseResult: { ctlId, error: '' } });
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     expect(settled).toBe(false);
     s.emit('data', { releaseResult: { ctlId, outcome: 3, error: '' } });
     await expect(p).resolves.toMatchObject({ outcome: 3 });
