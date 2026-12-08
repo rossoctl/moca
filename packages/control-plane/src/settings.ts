@@ -26,8 +26,10 @@ export interface SettingEntry {
   value?: unknown;
   set?: boolean;
   /**
-   * `env:<NAME>`, `default` (the env name unset), `policy:<field>` or `host-report:<host id>`: the
-   * last, as this replica last heard from each host; empty until each host's next inventory after a restart (`reportedAt` shows the age).
+   * `env:<NAME>`, `default` (the env name unset), `policy:<field>`, `host-report:<host id>` (as
+   * this replica last heard from each host; empty until each host's next inventory after a
+   * restart; `reportedAt` shows the age) or `no-report:<host id>` (a configured host that never
+   * reported to this replica).
    */
   source: string;
   /**
@@ -522,7 +524,9 @@ const envName = (env: string, id: string) =>
 
 function sourceOf(row: SettingRow, i: SettingsInput, id: string, raw: unknown): string {
   if (row.policyField) return `policy:${row.policyField}`;
-  if (row.hostReported) return `host-report:${id}`;
+  // A configured host that never reported has no report to cite: its reportedAt null says so,
+  // and so does the source (`no-report:`, never a host id's `host-report:`).
+  if (row.hostReported) return raw === null ? `no-report:${id}` : `host-report:${id}`;
   const env = envName(row.env ?? '', id);
   // A per-host bearer is set exactly when the host is configured; a row with no set-list (a
   // control plane built without settingsEnv, as in a test) names its variable.

@@ -29,7 +29,8 @@ An admin reads the settings the control plane runs with. Additive:
   scope is the control plane's own settings as loaded at boot (`source` `env:<NAME>`, or `default`
   when the variable was unset); the policy scope is the template policy's fields
   (`policy:<field>`), with the policy's `digest` and `record` beside them; the host scope is what
-  each template host's agent last reported (`host-report:<id>`). A token, key or CA answers
+  each template host's agent last reported (`host-report:<id>`; `no-report:<id>` for a
+  configured host that never reported). A token, key or CA answers
   `set: true|false` and never its value; only an allowlist of public settings answers `value`. A
   read only: settings change on the routes and deploy steps each entry's `writer` names.
 

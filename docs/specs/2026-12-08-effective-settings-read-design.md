@@ -43,8 +43,9 @@ may change it, or how.
     (`source: host-report:<id>`): when (`reportedAt`), whether it installs workers itself
     (`agentInstall`) and its active limit (`activeLimit`). Only limits, flags and times; never a
     path, a token file or a credential the host holds. A host in `SH_TEMPLATE_HOSTS` that never
-    reported answers `reportedAt: null` and nothing else. The values are as this replica last heard from each host; empty until each host's next inventory after a restart: the host
-    registry is per replica and in memory, as for the `hosts` block of `GET /v1/templates`, so two
+    reported answers `reportedAt: null` with `source: no-report:<id>`, and nothing else. The values
+    are as this replica last heard from each host; empty until each host's next inventory after a
+    restart: the host registry is per replica and in memory, as for the `hosts` block of `GET /v1/templates`, so two
     replicas may answer differently, and `reportedAt` shows each value's age.
   - `writeRole` and `writer` name who may change it (operator, host operator, admin, settings
     admin) and how (a mocactl command, a route, or the deploy step: `deploy/sbx/setup.sh` re-run,

@@ -1338,8 +1338,10 @@ components:
           type: string
           description: |
             `env:<NAME>` (read from that variable at boot), `default` (the variable was unset),
-            `policy:<field>` (the stored policy) or `host-report:<host id>` (as that host's agent
-            last reported: as this replica last heard from each host; empty until each host's next inventory after a restart; `reportedAt` shows the age)
+            `policy:<field>` (the stored policy), `host-report:<host id>` (as that host's agent
+            last reported: as this replica last heard from each host; empty until each host's
+            next inventory after a restart; `reportedAt` shows the age) or `no-report:<host id>`
+            (a configured host that never reported to this replica: its `reportedAt` is null)
         writeRole:
           type: string
           description: who may change it (operator, host operator, admin, settings admin)

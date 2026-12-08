@@ -200,7 +200,12 @@ describe('GET /v1/admin/settings (effective settings spec)', () => {
     });
     expect(entry(b, 'host.kvm-1.activeLimit')?.value).toBe(4);
     expect(entry(b, 'host.kvm-1.reportedAt')?.value).toBe(NOW_MS / 1000);
-    expect(entry(b, 'host.kvm-2.reportedAt')?.value).toBeNull();
+    expect(entry(b, 'host.kvm-1.reportedAt')?.source).toBe('host-report:kvm-1');
+    // Never reported: no report to cite, and the source says so.
+    expect(entry(b, 'host.kvm-2.reportedAt')).toMatchObject({
+      value: null,
+      source: 'no-report:kvm-2',
+    });
     expect(entry(b, 'host.kvm-2.agentInstall')).toBeUndefined();
   });
 
