@@ -34,6 +34,17 @@ sandbox, `git clone`, `git push` and `gh pr create` then work against those repo
 same PAT works, and `.mcp.json` needs no token. `api.githubcopilot.com` is not on the default
 egress allowlist: the operator must add it, or the preset gets `403 destination_denied`.
 
+To test if this works, run the following:
+
+```bash
+mocactl sbx run -- sh -c 'curl -s -o /dev/null -w "%{http_code}\n" \
+  -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user'
+```
+
+`401` before the credential is stored, `200` after. A request made before the store is answered
+from a cached _no-credential_ for up to 60 s by default, so the first retry right after
+`credentials add` may still say `401`. Wait out the minute; there is nothing to re-add.
+
 ## List and delete
 
 ```bash
