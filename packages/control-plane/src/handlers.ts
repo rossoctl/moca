@@ -126,6 +126,8 @@ export interface CpConfig {
    * effective-settings read can say a value is the default. Absent: every row names its variable.
    */
   settingsEnv?: string[];
+  /** Whether REDIS_URL carries a user or password (settings.ts redisUrlHasCredential); never the URL. */
+  redisCredential?: boolean;
   /** The template hosts (SH_TEMPLATE_HOSTS, template lifecycle spec §6.1); absent or empty: none. */
   templateHosts?: TemplateHost[];
   /**

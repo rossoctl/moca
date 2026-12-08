@@ -413,6 +413,18 @@ describe('the settings variables set at boot (effective settings spec)', () => {
     expect(c.settingsEnv).not.toContain('SH_SANDBOX_CACHE_DROP_CEILING_S');
     expect(JSON.stringify(c.settingsEnv)).not.toContain('600');
   });
+
+  it('records whether REDIS_URL carries a credential, never the URL', () => {
+    const pw = 'planted-redis-'.padEnd(30, 'p'); // notsecret
+    const c = configFromEnv({
+      ...baseEnv,
+      REDIS_URL: `redis://default:${pw}@redis.example.invalid:6379`,
+    });
+    expect(c.redisCredential).toBe(true);
+    expect(c.settingsEnv).toContain('REDIS_URL');
+    expect(JSON.stringify(c)).not.toContain(pw);
+    expect(configFromEnv(baseEnv).redisCredential).toBe(false);
+  });
 });
 
 describe('worker token settings in every profile (self-serve templates §3.1)', () => {

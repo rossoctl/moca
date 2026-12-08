@@ -1330,7 +1330,7 @@ components:
           type: string
           description: |
             e.g. `sandbox.idleCeilingS`, `policy.quota`, `templates.hosts.<id>.token`,
-            `host.<id>.agentInstall`
+            `auth.installerToken`, `redis.urlCredential`, `host.<id>.agentInstall`
         scope: { type: string, enum: [deployment, policy, host] }
         value: { description: the effective value (any JSON) }
         set: { type: boolean }

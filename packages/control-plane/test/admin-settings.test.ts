@@ -10,6 +10,7 @@ import {
   SETTINGS,
   SETTINGS_ENV_NAMES,
   effectiveSettings,
+  redisUrlHasCredential,
   settingsEnvSet,
   type SettingEntry,
 } from '../src/settings.js';
@@ -211,6 +212,66 @@ describe('GET /v1/admin/settings (effective settings spec)', () => {
   });
 });
 
+describe('the secrets outside the config (effective settings spec §3)', () => {
+  // Planted as a deployment's environment would carry them; the read gets only their names (and,
+  // for REDIS_URL, whether it carries a credential), as main.ts's configFromEnv takes them.
+  const ENV_SECRETS = {
+    SH_SESSION_TOKEN_PRIVATE_KEY: 'planted-signing-'.padEnd(40, 's'), // notsecret
+    MOCA_GRANT_SIGNING_KEY: 'planted-grant-'.padEnd(40, 'g'), // notsecret
+    SH_EXCHANGE_TOKEN: 'planted-exchange-'.padEnd(40, 'x'), // notsecret
+    SH_INSTALLER_TOKEN: 'planted-installer-'.padEnd(40, 'i'), // notsecret
+    SH_TEST_USER_SECRET: 'planted-testuser-'.padEnd(40, 't'), // notsecret
+    SH_OIDC_CLIENT_SECRET: 'planted-oidc-'.padEnd(40, 'o'), // notsecret
+    SH_CREDENTIAL_KEK: 'planted-kek-'.padEnd(40, 'k'), // notsecret
+    SH_OPERATOR_INFERENCE_TOKEN: 'planted-inference-'.padEnd(40, 'n'), // notsecret
+  };
+  const REDIS_PASSWORD = 'planted-redis-'.padEnd(30, 'p'); // notsecret
+  const REDIS_URL = `redis://default:${REDIS_PASSWORD}@redis.example.invalid:6379`;
+  const KEYS: Record<string, string> = {
+    SH_SESSION_TOKEN_PRIVATE_KEY: 'auth.sessionSigningKey',
+    MOCA_GRANT_SIGNING_KEY: 'auth.grantSigningKey',
+    SH_EXCHANGE_TOKEN: 'auth.exchangeToken',
+    SH_INSTALLER_TOKEN: 'auth.installerToken',
+    SH_TEST_USER_SECRET: 'auth.testUserSecret',
+    SH_OIDC_CLIENT_SECRET: 'auth.oidcClientSecret',
+    SH_CREDENTIAL_KEK: 'credentials.kek',
+    SH_OPERATOR_INFERENCE_TOKEN: 'inference.operatorToken',
+  };
+
+  it('answers each as set, from its name, and never its value', async () => {
+    const d = setup();
+    const env = { ...ENV_SECRETS, REDIS_URL };
+    d.config.settingsEnv = [...d.config.settingsEnv!, ...settingsEnvSet(env)];
+    d.config.redisCredential = redisUrlHasCredential(env.REDIS_URL);
+    const b = await read(d);
+    for (const [name, key] of Object.entries(KEYS)) {
+      const e = entry(b, key);
+      expect(e, key).toMatchObject({ set: true, source: `env:${name}` });
+      expect(e, key).not.toHaveProperty('value');
+    }
+    expect(entry(b, 'redis.urlCredential')).toMatchObject({ set: true, source: 'env:REDIS_URL' });
+    expect(entry(b, 'redis.urlCredential')).not.toHaveProperty('value');
+    const json = JSON.stringify(b);
+    for (const v of [...Object.values(ENV_SECRETS), REDIS_PASSWORD, REDIS_URL, ...PLANTED])
+      expect(json).not.toContain(v);
+    expect(json).not.toContain('redis.example.invalid');
+  });
+
+  it('answers each as unset when its variable was not set', async () => {
+    const b = await read(setup());
+    for (const key of [...Object.values(KEYS), 'redis.urlCredential'])
+      expect(entry(b, key), key).toMatchObject({ set: false, source: 'default' });
+  });
+
+  it('tells a Redis URL with a credential from one without', () => {
+    expect(redisUrlHasCredential(REDIS_URL)).toBe(true);
+    expect(redisUrlHasCredential('redis://user@redis.example.invalid:6379')).toBe(true);
+    expect(redisUrlHasCredential('redis://redis.example.invalid:6379')).toBe(false);
+    expect(redisUrlHasCredential(undefined)).toBe(false);
+    expect(redisUrlHasCredential('not a url')).toBe(false);
+  });
+});
+
 describe('the secret rule is structural', () => {
   it('answers a row that is not allowlisted as set/unset only', () => {
     const d = setup();
@@ -251,6 +312,15 @@ describe('the secret rule is structural', () => {
       'sandbox.janitorToken',
       'sandbox.execCa',
       'relay.releaseToken',
+      'auth.sessionSigningKey',
+      'auth.grantSigningKey',
+      'auth.exchangeToken',
+      'auth.installerToken',
+      'auth.testUserSecret',
+      'auth.oidcClientSecret',
+      'credentials.kek',
+      'inference.operatorToken',
+      'redis.urlCredential',
       'templates.hosts.{id}.token',
       'egress.hosts.{id}.token',
     ]) {

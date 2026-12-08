@@ -61,10 +61,21 @@ and in any log.
 The rule is structural. Every setting is a row of one table (`settings.ts` `SETTINGS`); an entry
 shows its `value` only when its key is on a separate allowlist (`PUBLIC_SETTINGS`). Every other
 row answers `set`. A row added later for a secret is therefore hidden by default: forgetting the
-allowlist hides a value, it never shows one. The tests plant a value for each secret the first cut
-holds (the janitor token, the exec CA, each template host's and egress host's bearer, the relay's
-release token) and assert that none appears in the answer; that no allowlisted key is shaped like
-a secret; and that a row left off the allowlist answers `set` only.
+allowlist hides a value, it never shows one.
+
+The secrets the control plane holds outside its config (the session signing key
+`SH_SESSION_TOKEN_PRIVATE_KEY`, the grant signing key `MOCA_GRANT_SIGNING_KEY`, the shared bearers
+`SH_EXCHANGE_TOKEN` and `SH_INSTALLER_TOKEN`, `SH_TEST_USER_SECRET`, the OIDC client secret
+`SH_OIDC_CLIENT_SECRET`, the credential KEK `SH_CREDENTIAL_KEK`, `SH_OPERATOR_INFERENCE_TOKEN`)
+are answered from the names `settingsEnv` took at boot, and a Redis URL's user or password
+(`redis.urlCredential`) from a boolean taken at boot: the read never receives their values at all.
+The GitHub provider has no client secret (the device flow), and the relay's and workers' own tokens
+are not the control plane's.
+
+The tests plant a value for each secret the first cut holds (the janitor token, the exec CA, each
+template host's and egress host's bearer, the relay's release token, every secret above, a Redis
+password) and assert that none appears in the answer; that no allowlisted key is shaped like a
+secret; and that a row left off the allowlist answers `set` only.
 
 ## 4. Out of scope
 

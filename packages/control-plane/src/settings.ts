@@ -280,6 +280,49 @@ export const SETTINGS: readonly SettingRow[] = [
     writer: `${SETUP} (SBX_RELEASE_CONTROL; generated once)`,
     read: (i) => i.config.relayRelease?.token,
   },
+  // The control plane's own secrets that live outside CpConfig (the signer's key, the KEK, the
+  // shared bearers): set/unset from the names settingsEnv took at boot, never a value. None is on
+  // PUBLIC_SETTINGS.
+  ...(
+    [
+      ['auth.sessionSigningKey', 'SH_SESSION_TOKEN_PRIVATE_KEY', `${SETUP} (generated once)`],
+      [
+        'auth.grantSigningKey',
+        'MOCA_GRANT_SIGNING_KEY',
+        "the control plane's Secret (multi tenancy)",
+      ],
+      ['auth.exchangeToken', 'SH_EXCHANGE_TOKEN', "the control plane's Secret (harness profile)"],
+      ['auth.installerToken', 'SH_INSTALLER_TOKEN', `${SETUP} (generated once)`],
+      ['auth.testUserSecret', 'SH_TEST_USER_SECRET', `${SETUP} (SBX_TEST_USERS)`],
+      [
+        'auth.oidcClientSecret',
+        'SH_OIDC_CLIENT_SECRET',
+        "the control plane's Secret (SH_IDENTITY_PROVIDER=oidc)",
+      ],
+      ['credentials.kek', 'SH_CREDENTIAL_KEK', `${SETUP} (SBX_EGRESS_CREDENTIALS; generated once)`],
+      [
+        'inference.operatorToken',
+        'SH_OPERATOR_INFERENCE_TOKEN',
+        "the control plane's Secret (harness profile)",
+      ],
+    ] as const
+  ).map(([key, env, writer]): SettingRow => ({
+    key,
+    scope: 'deployment',
+    env,
+    writeRole: OPERATOR,
+    writer,
+    read: (i) => i.config.settingsEnv?.includes(env) === true,
+  })),
+  {
+    key: 'redis.urlCredential',
+    scope: 'deployment',
+    env: 'REDIS_URL',
+    writeRole: OPERATOR,
+    writer: "the control plane's REDIS_URL (its user and password part)",
+    // Whether the URL carries a user or password (taken at boot), never the URL.
+    read: (i) => i.config.redisCredential === true,
+  },
   {
     key: 'egress.credentials',
     scope: 'deployment',
@@ -511,4 +554,18 @@ export function effectiveSettings(
     }
   }
   return out;
+}
+
+/**
+ * Whether a Redis URL carries a user or a password (the redis.urlCredential row), taken at boot so
+ * the URL itself is never kept for the read. An unparsable URL answers false: node-redis refuses it.
+ */
+export function redisUrlHasCredential(url: string | undefined): boolean {
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    return u.username !== '' || u.password !== '';
+  } catch {
+    return false;
+  }
 }
