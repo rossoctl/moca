@@ -193,7 +193,8 @@ A replayed refresh token that was superseded more than the grace window ago revo
 the server records that, and the client sees only `400 invalid_grant`.
 
 The control plane's remaining codes (`grant_invalid`, `turn_not_claimable`, `worker_tokens_off`,
-`unknown_build`, `no_credential`, `credential_unsafe` and `destination_ambiguous`) answer only
+`unknown_build`, `no_credential`, `credential_unsafe`, `destination_ambiguous`, and also
+`turn_not_found`, on the harness's dequeue exchange) answer only
 the deployment's own components: the harness, the template host agents and the egress proxy. Every
 code is in the `Error` schema of [`openapi.yaml`](openapi.yaml).
 
@@ -201,14 +202,15 @@ code is in the `Error` schema of [`openapi.yaml`](openapi.yaml).
 [Outcomes versus failures](../sandbox/how-to/direct-api.md#outcomes-versus-failures). What a client
 does about them:
 
-| Status                                                                     | What a client should do                                                                                               |
-| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `UNAUTHENTICATED`                                                          | mint a new sandbox token once and retry with the same `req_id`, only if no event of the call had arrived              |
-| `RESOURCE_EXHAUSTED` "sandbox busy"                                        | nothing ran: send it again as a new Exec with a new `req_id`, after a backoff                                         |
-| `UNAVAILABLE` "worker_stopping: ..." or "sandbox-relay is draining; retry" | nothing ran: send it again once as a new Exec, after a new sandbox token for `worker_stopping:`                       |
-| `DEADLINE_EXCEEDED` "sandbox token expired during the Exec"                | never retry as is: shorten or split the command                                                                       |
-| `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `ALREADY_EXISTS`                  | fix the request (`sandbox_id`, `workspace_key`, `req_id`); a `LeaseControl set_mode` re-mints its set-mode token once |
-| an `error` event or a non-OK status after the first event                  | the command may have run: report it, never run it again                                                               |
+| Status                                                      | What a client should do                                                                                                                                                                                                                   |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UNAUTHENTICATED`                                           | mint a new sandbox token once and retry with the same `req_id`, only if no event of the call had arrived                                                                                                                                  |
+| `RESOURCE_EXHAUSTED` "sandbox busy"                         | nothing ran: send it again as a new Exec with a new `req_id`, after a backoff                                                                                                                                                             |
+| `UNAVAILABLE` after an `error` event `worker_stopping: ...` | the refusal arrives as the call's first event, an `error` whose message starts `worker_stopping:`, then `UNAVAILABLE`; it is the one `error` event that is safe to resend: mint a new sandbox token and send it again as a new Exec, once |
+| `UNAVAILABLE` "sandbox-relay is draining; retry"            | nothing ran (no event arrives): send it again as a new Exec                                                                                                                                                                               |
+| `DEADLINE_EXCEEDED` "sandbox token expired during the Exec" | never retry as is: shorten or split the command                                                                                                                                                                                           |
+| `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `ALREADY_EXISTS`   | fix the request (`sandbox_id`, `workspace_key`, `req_id`); a `LeaseControl set_mode` re-mints its set-mode token once                                                                                                                     |
+| an `error` event or a non-OK status after the first event   | the command may have run: report it, never run it again                                                                                                                                                                                   |
 
 ## Exit codes
 
