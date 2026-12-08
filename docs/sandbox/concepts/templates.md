@@ -245,7 +245,7 @@ quota). It bounds the memory that the active builds of the templates you own may
   (`429 quota_exceeded`, `quota: memory`) and names the builds that hold it; to the other user it
   says the owner's allowance is full. A build already charged is never refused another lease. To
   free your allowance, release everyone's leases on one of your templates
-  (`mocactl sbx templates deactivate ID --all`).
+  (`mocactl sbx templates deactivate ID --all`); it is freed once its worker stops.
 - **Built-in templates cost nothing.** Templates with no owner (declared, or the deployment's own)
   are charged to nobody, and their activation checks no quota; the templates imported from
   `SH_SANDBOX_TEMPLATES` take no activation at all. An admin can make a template

@@ -413,7 +413,8 @@ templates: what a sandbox is created from:
                                                  its worker drains and stops (after the host's idle
                                                  grace, if it has one; --stop-now skips the grace).
                                                  --all: everyone's leases on it (its owner, or an
-                                                 admin), freeing the owner's memory allowance
+                                                 admin); the owner's memory allowance is freed once
+                                                 its worker stops
   mocactl sbx templates retire ID [--build BUILD] [--reason TEXT] [--wait [--timeout S]] [--json]
                                                  retire a template you own (every build), or one
                                                  build: never served again, refused while a sandbox
