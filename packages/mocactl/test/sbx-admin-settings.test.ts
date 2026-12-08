@@ -128,6 +128,26 @@ describe('mocactl sbx admin settings', () => {
     expect(at('b.astral')).toBe(at('c.ascii'));
   });
 
+  it('counts the BMP East Asian wide symbols two: watch, coffee, check mark, star, zodiac', () => {
+    for (const cp of [
+      0x231a, 0x23f0, 0x2615, 0x2648, 0x2653, 0x2705, 0x274c, 0x2b50, 0xa960, 0xa97c, 0xfe10,
+      0xfe19, 0xfe50, 0xfe6b,
+    ])
+      expect(displayWidth(String.fromCodePoint(cp)), cp.toString(16)).toBe(2);
+    // Their narrow neighbors: keyboard (N), black sun (N), small form unassigned gap, Jamo Ext-A end.
+    for (const cp of [0x2328, 0x2600, 0x2704, 0xfe53, 0xa97d])
+      expect(displayWidth(String.fromCodePoint(cp)), cp.toString(16)).toBe(1);
+    expect(
+      columns(
+        ['ID', 'NAME', 'TEMPLATE'],
+        [
+          ['sbx-1', '\u231a\u231a', 'tmpl-a'],
+          ['sbx-2', 'plain', 'tmpl-b'],
+        ],
+      ),
+    ).toBe('ID     NAME   TEMPLATE\nsbx-1  \u231a\u231a   tmpl-a\nsbx-2  plain  tmpl-b\n');
+  });
+
   it('pads columns by display width, a wide character counting two', () => {
     expect(displayWidth('abc')).toBe(3);
     expect(displayWidth('漢字')).toBe(4);

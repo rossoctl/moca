@@ -412,21 +412,77 @@ const when = (epochS: number) => new Date(epochS * 1000).toISOString();
 
 /**
  * Whether a code point takes two terminal columns: a range check over the East Asian Width W and F
- * code points (Unicode's EastAsianWidth.txt), not the whole width algorithm. The BMP wide and
- * fullwidth blocks; the astral ones: Ideographic Symbols, Tangut, Khitan, Kana Supplement and
+ * code points (Unicode's EastAsianWidth.txt), not the whole width algorithm. Every W and F code
+ * point counts two (checked by a sweep of U+0000-3FFFF against get-east-asian-width 1.7.0, the
+ * table string-width uses): the BMP wide and fullwidth blocks and the W symbols in U+2300-2BFF
+ * (BMP_WIDE_SYMBOLS); the astral ones: Ideographic Symbols, Tangut, Khitan, Kana Supplement and
  * Extensions, Nushu, Tai Xuan Jing, the wide mahjong, card and enclosed symbols, the CJK
  * extensions; and 0x1F300-0x1FAFF taken as wide whole (the emoji blocks: the few text-presentation
- * symbols in them count as two). Code-point based: a combining mark counts as one, and each part
- * of a ZWJ emoji sequence or of a flag counts on its own.
+ * symbols in them count as two). Some ranges are taken whole, so a few unassigned or narrow code
+ * points inside them count two as well. Code-point based: a combining mark counts as one, and
+ * each part of a ZWJ emoji sequence or of a flag counts on its own.
  */
+/**
+ * The East Asian Width W symbols in U+2300-2BFF (Miscellaneous Technical to Miscellaneous Symbols
+ * and Arrows), mostly the emoji-presentation ones a name can hold: watch, hourglass, coffee, the
+ * zodiac signs, check and cross marks, star. Ranges as [first, last].
+ */
+const BMP_WIDE_SYMBOLS: ReadonlySet<number> = new Set(
+  (
+    [
+      [0x231a, 0x231b],
+      [0x2329, 0x232a],
+      [0x23e9, 0x23ec],
+      [0x23f0, 0x23f0],
+      [0x23f3, 0x23f3],
+      [0x25fd, 0x25fe],
+      [0x2614, 0x2615],
+      [0x2630, 0x2637],
+      [0x2648, 0x2653],
+      [0x267f, 0x267f],
+      [0x268a, 0x268f],
+      [0x2693, 0x2693],
+      [0x26a1, 0x26a1],
+      [0x26aa, 0x26ab],
+      [0x26bd, 0x26be],
+      [0x26c4, 0x26c5],
+      [0x26ce, 0x26ce],
+      [0x26d4, 0x26d4],
+      [0x26ea, 0x26ea],
+      [0x26f2, 0x26f3],
+      [0x26f5, 0x26f5],
+      [0x26fa, 0x26fa],
+      [0x26fd, 0x26fd],
+      [0x2705, 0x2705],
+      [0x270a, 0x270b],
+      [0x2728, 0x2728],
+      [0x274c, 0x274c],
+      [0x274e, 0x274e],
+      [0x2753, 0x2755],
+      [0x2757, 0x2757],
+      [0x2795, 0x2797],
+      [0x27b0, 0x27b0],
+      [0x27bf, 0x27bf],
+      [0x2b1b, 0x2b1c],
+      [0x2b50, 0x2b50],
+      [0x2b55, 0x2b55],
+    ] as const
+  ).flatMap(([a, b]) => Array.from({ length: b - a + 1 }, (_, i) => a + i)),
+);
+
 function isWide(cp: number): boolean {
   if (cp < 0x10000) {
     return (
-      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo initials
+      (cp >= 0x2300 && cp <= 0x2bff && BMP_WIDE_SYMBOLS.has(cp)) ||
       (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xa960 && cp <= 0xa97c) || // Hangul Jamo Extended-A
       (cp >= 0xac00 && cp <= 0xd7a3) ||
       (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xfe30 && cp <= 0xfe4f) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) || // vertical forms
+      (cp >= 0xfe30 && cp <= 0xfe52) || // CJK compatibility forms, small forms
+      (cp >= 0xfe54 && cp <= 0xfe66) ||
+      (cp >= 0xfe68 && cp <= 0xfe6b) ||
       (cp >= 0xff00 && cp <= 0xff60) ||
       (cp >= 0xffe0 && cp <= 0xffe6)
     );
