@@ -6,6 +6,8 @@ import { sanitizeRemote } from '../core/sanitize.js';
 import type {
   SbxBuild,
   SbxHost,
+  SbxMySetting,
+  SbxMySettingsView,
   SbxPolicyView,
   SbxQueued,
   SbxQuotaView,
@@ -547,6 +549,91 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
         `\nthe default tag names build ${sanitizeRemote(defaultId)}, which is not in this list\n`,
       );
     }
+    return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}
+
+/** A profile entry's value (`policy.profiles.<name>`): its size envelope, rules and switches. */
+function profileSetting(o: Record<string, unknown>): string {
+  const env = o.envelope as SbxPolicyProfile['envelope'];
+  const requires = Array.isArray(o.requires) ? o.requires.map(String) : [];
+  const parts = [
+    `guest ${limit(env.maxGuestMb, env.exact?.guestMb)} MiB, vcpus ${limit(env.maxVcpus, env.exact?.vcpus)}, ` +
+      `workspace <= ${cell(env.maxWorkspaceMb)} MiB`,
+    requires.length ? `requires ${requires.join(', ')}` : 'requires no rule',
+    // X15 checks the exact size only where the envelope pins one.
+    ...(requires.includes('X15') && o.exactSizeChecked === false ? ['X15 size unchecked'] : []),
+    ...(o.selfAttest === true
+      ? [o.selfAttestEgress === true ? 'own gate record ok, egress ok' : 'own gate record ok']
+      : []),
+    ...(o.default === true ? ['default'] : []),
+  ];
+  return parts.join('; ');
+}
+
+/**
+ * One `sbx settings` value as text: `3 of 10`, `2432 of 4096 MiB`, a list, on/off, a profile, a
+ * map (`quay.io: team/*`; per host `kvm-a yes`).
+ */
+function settingValue(key: string, v: unknown): string {
+  if (v === null || v === undefined) return 'none';
+  if (typeof v === 'boolean') return v ? 'on' : 'off';
+  if (typeof v === 'number') return key.endsWith('S') ? `${v} s` : String(v);
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v)) return v.length ? v.map(String).join(', ') : 'none';
+  const o = v as Record<string, unknown>;
+  if (typeof o.limit === 'number' && typeof o.used === 'number') return `${o.used} of ${o.limit}`;
+  if (typeof o.limitMib === 'number' && typeof o.usedMib === 'number')
+    return `${o.usedMib} of ${o.limitMib} MiB`;
+  const env = o.envelope as SbxPolicyProfile['envelope'] | undefined;
+  if (env && typeof env.maxGuestMb === 'number') return profileSetting(o);
+  const entries = Object.entries(o);
+  if (entries.length === 0) return 'none';
+  if (entries.every(([, x]) => typeof x === 'boolean'))
+    return entries.map(([k, x]) => `${k} ${x ? 'yes' : 'no'}`).join(', ');
+  if (entries.every(([, x]) => Array.isArray(x)))
+    return entries.map(([k, x]) => `${k}: ${(x as unknown[]).map(String).join(', ')}`).join('; ');
+  return JSON.stringify(v);
+}
+
+/** The default profile's row: its name, and that a create without --profile is checked under it. */
+function defaultProfileSetting(name: unknown, settings: SbxMySetting[]): string {
+  const pr = settings.find((s) => s.key === `policy.profiles.${String(name)}`)?.value as
+    { requires?: unknown } | undefined;
+  const none = Array.isArray(pr?.requires) && pr.requires.length === 0;
+  return `${String(name)} (used without --profile${none ? '; requires no rule' : ''})`;
+}
+
+/**
+ * `sbx settings` (§6.2.1): the settings that apply to the caller (its quotas and use, the limits
+ * its sandboxes are created under, the profiles a template may name) with where each comes from
+ * and who may change it. Only the caller's: the control plane answers no one else's.
+ */
+export async function cmdSettings(c: SbxCtx): Promise<number> {
+  try {
+    const v: SbxMySettingsView = await c.api.getMySettings();
+    if (c.json) {
+      c.io.out(JSON.stringify(v) + '\n');
+      return SBX_EXIT.ok;
+    }
+    const rows = v.settings.map((s: SbxMySetting) => [
+      cell(s.key),
+      cell(
+        s.key === 'policy.defaultProfile'
+          ? defaultProfileSetting(s.value, v.settings)
+          : settingValue(s.key, s.value),
+      ),
+      cell(s.source),
+      cell(s.writer),
+    ]);
+    c.io.out(
+      `${sanitizeRemote(v.subject)}\n` +
+        (rows.length
+          ? columns(['SETTING', 'VALUE', 'SOURCE', 'CHANGED BY'], rows)
+          : 'no settings apply on this deployment\n'),
+    );
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);
