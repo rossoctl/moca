@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -157,6 +158,17 @@ describe('buildCachePopulateScript', () => {
     expect(chmodReadonlyIdx).toBeLessThan(mvIdx);
   });
 
+  it('keeps the staged top writable across the mv (macOS needs it), then locks it under the flock', () => {
+    // Linux renames a read-only directory, so CI cannot see a missing `chmod u+w`; pin the order.
+    const unlockIdx = s.indexOf('chmod u+w "$TMP"\n');
+    const mvIdx = s.lastIndexOf('mv "$TMP" "$DIR"');
+    const lockIdx = s.indexOf('chmod a-w "$DIR"');
+    expect(unlockIdx).toBeGreaterThan(s.indexOf('chmod -R a-w "$TMP"'));
+    expect(unlockIdx).toBeLessThan(mvIdx);
+    expect(lockIdx).toBeGreaterThan(mvIdx);
+    expect(lockIdx).toBeLessThan(s.indexOf('9>"$LOCK"'));
+  });
+
   it('documents the tolerated undrained-stdin race next to the early exit', () => {
     // A future reader "fixing" this race would either reintroduce the transfer the probe avoids or
     // re-extract over a populated cache, so the reasoning has to live in the source.
@@ -170,6 +182,47 @@ describe('buildCachePopulateScript', () => {
     // The `sq()` helper itself is still covered structurally by every other test in this file
     // (they all pass a valid DIGEST through, and `sq()` is applied unconditionally).
     expect(() => buildCachePopulateScript("x'; rm -rf /; '")).toThrow(/invalid digest/i);
+  });
+});
+
+describe('cache scripts, executed', () => {
+  let root: string;
+  let bin: string;
+  const sh = (script: string, input?: Buffer) =>
+    execFileSync('bash', ['-c', script.replaceAll('/workspace', `${root}/workspace`)], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      input,
+    }).toString();
+  const cache = () => `${root}${CACHE}`;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'overlay-cache-'));
+    bin = join(root, 'bin');
+    mkdirSync(bin);
+    mkdirSync(join(root, 'workspace'));
+    // No flock(1) on macOS; it is not under test here.
+    writeFileSync(join(bin, 'flock'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  });
+  afterEach(() => {
+    execFileSync('chmod', ['-R', 'u+w', root]);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('populate publishes the bundle read-only from its top down', () => {
+    const src = join(root, 'src');
+    mkdirSync(join(src, 'memory'), { recursive: true });
+    writeFileSync(join(src, 'CLAUDE.md'), 'promoted');
+    const bundle = execFileSync('tar', ['-c', '-z', '-C', src, '.']);
+    expect(sh(buildCachePopulateScript(DIGEST), Buffer.from(bundle.toString('base64')))).toBe('ok');
+    for (const p of [cache(), join(cache(), 'memory'), join(cache(), 'CLAUDE.md')]) {
+      expect(statSync(p).mode & 0o222).toBe(0);
+    }
+  });
+
+  it('a hit locks a cache a killed populate left writable at its top', () => {
+    mkdirSync(cache(), { recursive: true });
+    expect(sh(buildCacheAcquireScript(DIGEST, 'leaf-1'))).toBe('hit');
+    expect(statSync(cache()).mode & 0o222).toBe(0);
   });
 });
 

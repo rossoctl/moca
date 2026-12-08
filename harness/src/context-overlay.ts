@@ -183,9 +183,9 @@ export function buildContextAcquireScript(
  * Verify the assembled upload against the digest Moca computed (transport integrity: the bytes are
  * the ones Moca sent), refuse it when it holds more than `maxEntries` entries, extract it outside the
  * lock into a private staging dir beside the cache, make it read-only (write bits removed, exec bits
- * kept, so a bundled script stays runnable), then publish it with one
- * same-directory rename under the lock. Its top directory stays writable until after the rename,
- * which macOS requires, and is locked under the same lock. A concurrent run that published first wins and this copy is
+ * kept, so a bundled script stays runnable), then publish it with one same-directory rename under
+ * the lock. Its top directory stays writable until after the rename, which macOS requires, and is
+ * locked under the same lock. A concurrent run that published first wins and this copy is
  * discarded, so a published revision is never partial.
  */
 export function buildContextPopulateScript(

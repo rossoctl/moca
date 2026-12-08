@@ -178,6 +178,14 @@ describe('P6 context overlay', () => {
     expect(one.indexOf('  chmod a-w "$CACHE"')).toBeGreaterThan(one.indexOf('mv "$STAGE"'));
   });
 
+  it('keeps the staged top writable across the rename, which macOS needs', () => {
+    // Linux renames a read-only directory, so CI cannot see a missing `chmod u+w`; pin the order.
+    const one = buildContextPopulateScript(revision, 'run-a', digest);
+    const unlock = one.indexOf('\nchmod u+w "$STAGE"\n');
+    expect(unlock).toBeGreaterThan(one.indexOf('chmod -R u+rX,a-w "$STAGE"'));
+    expect(unlock).toBeLessThan(one.indexOf('mv "$STAGE" "$CACHE"'));
+  });
+
   it('removes its partial upload when a transfer fails', async () => {
     const exec = vi
       .fn()
