@@ -24,6 +24,7 @@ import { DiscoveringHarness } from './api/discovery.js';
 import { buildRuntime, ensureRuntimeAuth, type Runtime } from './runtime.js';
 import { openCallRecord, RUN_LENGTH_FIELDS, type CallRecorder } from './sbx/call-record.js';
 import { defaultSbxUrl, openSbxRuntime, sbxMain } from './sbx/cli.js';
+import { DEBUG_CATEGORIES, debugCategories, wrapHttpDebug } from './http-debug.js';
 import { stdioTransport } from './sbx/mcp.js';
 import {
   cmdCancel,
@@ -295,7 +296,10 @@ export interface MainDeps {
   readStdinBytes?: (limit?: number) => Promise<Buffer>;
   /** `login`'s clipboard and browser; absent when nobody is at this machine's screen. */
   loginHelpers?: LoginHelpers;
-  /** The fetch every client uses; `run --record` wraps it. Tests only. */
+  /**
+   * The fetch every client uses (default: the global one). Tests set it; `main` itself sets it for
+   * MOCACTL_DEBUG=http, and `run --record` wraps it. Nothing reads its presence as a sign of a test.
+   */
   fetchImpl?: typeof fetch;
 }
 
@@ -306,6 +310,15 @@ export async function main(
   deps: MainDeps = {},
 ): Promise<number> {
   const opened: { recorder?: CallRecorder } = {};
+  // MOCACTL_DEBUG=http: every HTTP attempt on stderr. Every client, `mocactl sbx`'s too, takes
+  // its fetch from deps.fetchImpl, so wrapping it here covers every command.
+  const debug = debugCategories(env);
+  for (const c of debug.unknown) {
+    io.err(`MOCACTL_DEBUG: unknown category "${c}" (known: ${DEBUG_CATEGORIES.join(', ')})`);
+  }
+  if (debug.on.has('http')) {
+    deps = { ...deps, fetchImpl: wrapHttpDebug(deps.fetchImpl ?? fetch, (l) => io.err(l)) };
+  }
   try {
     return await mainWith(argv, env, io, deps, opened);
   } finally {
@@ -384,6 +397,7 @@ async function mainWith(
       readStdin: deps.readStdin,
       readStdinBytes: deps.readStdinBytes,
       loginHelpers: deps.loginHelpers,
+      fetchImpl: deps.fetchImpl,
     });
   }
   // A usage error shows the help of the command it is about, as --help does.

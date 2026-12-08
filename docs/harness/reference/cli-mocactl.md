@@ -514,8 +514,16 @@ id, and deletes the session. `--json` is an array of `{id,name,status,fix?,detai
 | `XDG_CONFIG_HOME`       | Default `~/.config`. Holds `mocactl/config.json` and `auth.json` (tokens, mode 0600) |
 | `XDG_STATE_HOME`        | Default `~/.local/state`. Holds `mocactl/transcripts/` and `mocactl/exports/`        |
 | `MOCACTL_PROFILE`       | A second login on this machine; same as `--profile NAME` (see below)                 |
+| `MOCACTL_DEBUG`         | `http` logs each HTTP request's method, URL, status and duration to stderr           |
 | `NO_COLOR`              | Any non-empty value turns colour off                                                 |
 | `VISUAL`, then `EDITOR` | External editor for `/editor` and `/export`; `vi` if neither is set                  |
+
+`MOCACTL_DEBUG` is a comma-separated list of categories; `http` is the only one. Any other value
+(`1`, `true`) prints a warning and turns nothing on. A line's duration runs until the answer's
+headers arrive; a streamed answer gets a second line when it ends, timed to its last byte. A line
+shows the method, the URL and the status or error. The URL keeps its query, but a value that looks
+secret (under a key such as `code` or `token`, or shaped like a token) is printed as `REDACTED`,
+and no header or body is ever printed.
 
 ### Profiles
 
