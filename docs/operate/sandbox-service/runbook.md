@@ -2325,6 +2325,25 @@ any call: `SBX_AGENT_INSTALL=1 needs the host bundle`), so a host given the new 
 the bundle fails loudly rather than half-installing. `SBX_AGENT_BUNDLE` in `host-agent.env` moves
 the bundle directory (the units set `/etc/sbx/host-agent`).
 
+**The host's own bounds.** The control plane places builds; the host decides which it installs.
+Three `host-agent.env` lines bound the agent's installs (host-agent.sh's header). Each refuses an
+install before any start slot or worker token is asked for, reported `refused` with code
+`not_agent_installable` (so the build reads `unavailable`, `not_installed`) and a reason naming the
+setting:
+
+- `SBX_AGENT_INSTALL_ONLY`: the template ids whose workers the agent may install (comma or space
+  separated; set but empty, the agent installs nothing; unset or `*`, any). A host shared with other work names its own.
+- `SBX_AGENT_EGRESS` (default `1`, as before): `0` installs no worker whose template record asks for
+  egress (`egress` not `false`, or absent), so an agent install never reuses, starts or writes a
+  `moca-egress.service` another install owns. **A host that serves no `egress: true` template sets
+  `SBX_AGENT_EGRESS=0`.** An empty value is the default too:
+  write `0` to set the bound.
+- `SBX_AGENT_MAX_GUEST_MB`: no worker whose record's `guest_ram_mb` is larger (or missing).
+
+A stale worker (below) the bounds now refuse is neither drained, reinstalled nor started by the
+reinstall step; an error line says so. A bad value stops the agent at start (exit 2). `install-host.sh --host-agent` keeps
+these three lines: they're not among the keys the bundle writes.
+
 **With credential injection on**, run `install-host.sh --egress .generated/egress/<host id>` once on
 the template host before its first `egress: true` build
 ([Credential injection](#credential-injection---egress), "Fresh host"): it installs `moca-egress`

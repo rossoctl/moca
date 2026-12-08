@@ -212,6 +212,17 @@
 #   SBX_AGENT_BUNDLE         default $SBX_ENV_DIR/host-agent: the host bundle setup.sh writes
 #                            (worker-defaults.env, relay-ca.crt), passed to install-host.sh --agent.
 #                            SBX_AGENT_INSTALL=1 without a readable worker-defaults.env in it is refused
+#   SBX_AGENT_INSTALL_ONLY   optional: the templates whose workers the agent may install, as template
+#                            ids (comma or space separated); empty names none. Unset (or `*`): any, as
+#                            before. A host shared with other work names its own
+#   SBX_AGENT_EGRESS         0 or 1, default 1 (as before): 0 installs no worker whose template record
+#                            asks for egress (its `egress` not false), so an agent install never reuses,
+#                            starts or writes a moca-egress.service; 1 installs them, as install-host.sh
+#                            does. A host that serves no egress template sets 0
+#   SBX_AGENT_MAX_GUEST_MB   optional, a whole number of MiB, at least 128: the agent installs no worker
+#                            whose template record's guest_ram_mb is larger (or missing)
+#   Each of the three refuses an install before any token is asked for: reported `refused` with code
+#   not_agent_installable (the control plane reads it not_installed), the reason naming the setting.
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -356,6 +367,45 @@ check_settings() {
   if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
     [[ -f "$SBX_AGENT_BUNDLE/worker-defaults.env" && -r "$SBX_AGENT_BUNDLE/worker-defaults.env" ]] ||
       refuse "SBX_AGENT_INSTALL=1 needs the host bundle: no readable $SBX_AGENT_BUNDLE/worker-defaults.env (copy setup.sh's host bundle to SBX_AGENT_BUNDLE)"
+  fi
+  # The host's own bounds on what the agent installs (the control plane places; the host decides what
+  # it runs): the templates, egress, and the guest size.
+  local t ids=()
+  if [[ -n "${SBX_AGENT_INSTALL_ONLY+set}" && "$SBX_AGENT_INSTALL_ONLY" != '*' ]]; then
+    # Split by read, never by an unquoted expansion: a `*` among the ids would glob (the agent's cwd
+    # is / under systemd) into names that look like template ids.
+    read -r -a ids <<<"${SBX_AGENT_INSTALL_ONLY//,/ }"
+    for t in ${ids[@]+"${ids[@]}"}; do
+      [[ "$t" =~ $TEMPLATE_ID_RE ]] || refuse "SBX_AGENT_INSTALL_ONLY: '$t' is not a template id (or '*' alone for any)"
+    done
+  fi
+  : "${SBX_AGENT_EGRESS:=1}"
+  [[ "$SBX_AGENT_EGRESS" == 0 || "$SBX_AGENT_EGRESS" == 1 ]] ||
+    refuse 'SBX_AGENT_EGRESS must be 0 (install no egress template) or 1 (install them)'
+  [[ -z "${SBX_AGENT_MAX_GUEST_MB:-}" || ("$SBX_AGENT_MAX_GUEST_MB" =~ ^[1-9][0-9]{2,6}$ && "$SBX_AGENT_MAX_GUEST_MB" -ge 128) ]] ||
+    refuse 'SBX_AGENT_MAX_GUEST_MB must be a whole number of MiB, at least 128, without a leading zero'
+}
+
+# agent_guard RECORD: why this host's bounds (SBX_AGENT_INSTALL_ONLY, SBX_AGENT_EGRESS,
+# SBX_AGENT_MAX_GUEST_MB) refuse an agent install of RECORD's worker; nothing when they allow it.
+agent_guard() {
+  local id egress guest t ok=0 ids=()
+  id="$(jq -r '.id | strings' "$1" 2>/dev/null)" || id=''
+  if [[ -n "${SBX_AGENT_INSTALL_ONLY+set}" && "$SBX_AGENT_INSTALL_ONLY" != '*' ]]; then
+    read -r -a ids <<<"${SBX_AGENT_INSTALL_ONLY//,/ }"
+    for t in ${ids[@]+"${ids[@]}"}; do [[ -z "$id" || "$t" != "$id" ]] || ok=1; done
+    ((ok)) || { printf 'template %s is not in SBX_AGENT_INSTALL_ONLY on this host' "${id:-?}"; return 0; }
+  fi
+  egress="$(jq -r '.egress' "$1" 2>/dev/null)" || egress=''
+  if [[ "$SBX_AGENT_EGRESS" != 1 && "$egress" != false ]]; then
+    printf 'template %s asks for egress and this host installs none (SBX_AGENT_EGRESS=0)' "${id:-?}"
+    return 0
+  fi
+  if [[ -n "${SBX_AGENT_MAX_GUEST_MB:-}" ]]; then
+    guest="$(jq -r '.guest_ram_mb | numbers' "$1" 2>/dev/null)" || guest=''
+    if ! [[ "$guest" =~ ^[1-9][0-9]{0,6}$ ]] || ((guest > SBX_AGENT_MAX_GUEST_MB)); then
+      printf 'template %s guest_ram_mb %s is over SBX_AGENT_MAX_GUEST_MB %s on this host' "${id:-?}" "${guest:-unknown}" "$SBX_AGENT_MAX_GUEST_MB"
+    fi
   fi
 }
 
@@ -846,6 +896,13 @@ install_worker_agent() {
     say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"memfile mismatch\"}"
     return 0
   fi
+  # This host's own bounds, before a slot or a token: a refused install asks for nothing.
+  why="$(agent_guard "$rec")"
+  if [[ -n "$why" ]]; then
+    worker_report "$b" refused "$why" not_agent_installable
+    say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":$(jq -n --arg m "$why" '$m')}"
+    return 0
+  fi
   # An install starts the worker: it takes a start slot, or waits for a later run.
   if ((slots <= 0)); then
     queued=$((queued + 1))
@@ -1094,6 +1151,12 @@ reinstall_stale() {
     fi
     rec="$(record_of_worker "$w")" snap='' b='' tf="$SBX_ENV_DIR/workers/$w.token" why=''
     [[ -z "$rec" ]] || { snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''; b="$(jq -r '.manifest_hash | strings' "$rec" 2>/dev/null)" || b=''; }
+    # This host's bounds now refuse it (agent_guard; with no record, no template id is allowed unless
+    # '*'): never reinstalled, nor started by this path.
+    if [[ -n "$rec" ]] && why="$(agent_guard "$rec")" && [[ -n "$why" ]]; then
+      error "worker $w: worker-defaults.env changed, but $why; not reinstalled"
+      continue
+    fi
     if ! [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$rec" == "$SBX_SRV/templates/$snap.json" && "$b" =~ $DIGEST_RE ]]; then
       why='no template record to reinstall it from'
     elif ((!was)) && [[ "$b" != "$wb" ]]; then

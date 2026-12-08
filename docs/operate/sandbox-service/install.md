@@ -422,6 +422,10 @@ host's bearer), `worker-defaults.env` (the settings every worker the agent insta
    `egress: true` templates with
    ([Credential injection](runbook.md#credential-injection---egress)). Do this before step 3: the
    agent starts claiming builds as soon as it's installed.
+   The agent installs `egress: true` workers unless the host's `host-agent.env` sets
+   `SBX_AGENT_EGRESS=0` (default 1;
+   [the host's own bounds](runbook.md#template-auto-install-the-agent-installs-the-workers), with
+   `SBX_AGENT_INSTALL_ONLY` and `SBX_AGENT_MAX_GUEST_MB`; the installer keeps these lines).
 3. **Install the agent:**
 
        sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle --kernel /path/to/vmlinux
