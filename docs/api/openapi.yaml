@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.54.0
+  version: 1.53.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -4361,9 +4361,9 @@ paths:
   /v1/me/settings:
     get:
       operationId: getMySettings
-      summary: The settings that apply to the caller, with who may change each (1.54.0)
+      summary: The settings that apply to the caller, with who may change each (1.53.0)
       description: |
-        1.54.0 (template lifecycle spec §6.2.1): "my settings", what applies to the caller only,
+        1.53.0 (template lifecycle spec §6.2.1): "my settings", what applies to the caller only,
         as an app's settings page shows its user. Read-only; the same reader check as
         `GET /v1/quota` (enrolled on the sandbox profile, any login elsewhere).
 

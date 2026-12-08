@@ -20,7 +20,7 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
-## 1.54.0
+## 1.53.0
 
 "My settings": a user reads what applies to them, with who may change each. Additive:
 
