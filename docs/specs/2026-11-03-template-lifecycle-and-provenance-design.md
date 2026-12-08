@@ -721,8 +721,9 @@ check as `GET /v1/quota` and changes nothing.
   runs an egress proxy (never its allowlist). The answer carries the policy's digest and record,
   as `GET /v1/policy` does.
 - **Where each comes from, and who changes it.** `source` is `policy:quotaBySubject` (the caller's
-  override), `policy:quota` (the default), `policy:<field>` or `env:<KEY>` (a deployment setting,
-  or its default when unset). `writeRole` is `admin` (changed at runtime) or `operator` (a
+  override), `policy:quota` (the default), `policy:<field>`, `env:<KEY>` (a deployment setting
+  whose variable was set at boot) or `default` (its variable unset, so the built-in default
+  applies). `writeRole` is `admin` (changed at runtime) or `operator` (a
   `deploy/sbx/setup.sh` run); `writer` names the mocactl command and role, or says the admin or
   the operator sets it.
 - **Only the caller's values.** The caller's override is folded into its counters; no other

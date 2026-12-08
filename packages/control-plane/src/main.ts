@@ -48,6 +48,7 @@ import { resolveVersion } from './version.js';
 import { VaultCredentialStore, vaultTokenSource } from './vault-store.js';
 import { withCredentials } from './systemd-credentials.js';
 import { relayReleaseFromEnv } from './relay-release.js';
+import { mySettingsEnvSet } from './my-settings.js';
 import { parseSandboxTiers } from './sandbox-tiers.js';
 import {
   routeProfileFromEnv,
@@ -393,7 +394,9 @@ function grantTtlsFromEnv(env: NodeJS.ProcessEnv): Pick<CpConfig, 'grantTtlS' | 
 
 export function configFromEnv(env: NodeJS.ProcessEnv): CpConfig {
   // #338: the relay's control listener, on every profile; checked here, at boot, like the rest.
-  return withRelayRelease(env, profileConfigFromEnv(env));
+  const config = withRelayRelease(env, profileConfigFromEnv(env));
+  // The my-settings read's `default` source: which settings variables were set (names only).
+  return { ...config, settingsEnv: mySettingsEnvSet(env) };
 }
 
 /**

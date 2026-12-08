@@ -4436,8 +4436,9 @@ paths:
                           description: |
                             `policy:quotaBySubject` (the caller's own override), `policy:quota`
                             (the deployment default), `policy:<field>`, `env:<KEY>` (the deployment
-                            setting, or its default when unset), `unset` (a memory allowance no
-                            quota sets, read as 0) or `none` (no allowance rule applies)
+                            setting, set at boot), `default` (its variable unset, so the built-in
+                            default applies), `unset` (a memory allowance no quota sets, read as 0)
+                            or `none` (no allowance rule applies)
                         writeRole:
                           type: string
                           enum: [admin, operator]

@@ -37,8 +37,8 @@ export interface MySetting {
   /**
    * Where the value comes from: `policy:quotaBySubject` (the caller's own override),
    * `policy:quota` (the deployment default), `policy:<field>`, `env:<KEY>` (the deployment
-   * setting, or its default when unset), `unset` (a memory allowance read as 0), `none` (no rule
-   * applies).
+   * setting, set at boot), `default` (its variable unset, so the built-in default applies), `unset`
+   * (a memory allowance read as 0), `none` (no rule applies).
    */
   source: string;
   writeRole: WriteRole;
@@ -115,17 +115,45 @@ function quotaEntries(q: QuotaView): MySetting[] {
   return out;
 }
 
+/** The deployment variables the entries below read: the names `settingsEnv` is taken from. */
+export const MY_SETTINGS_ENV_NAMES: readonly string[] = [
+  'SH_SANDBOX_MODES_ALLOWED',
+  'SH_SANDBOX_IDLE_CEILING_S',
+  'SH_SANDBOX_CACHE_DROP_CEILING_S',
+  'SH_SANDBOX_LIFETIME_SECONDS',
+  'SH_SANDBOX_MAX_LIFETIME_SECONDS',
+  'SH_SANDBOX_MAX_PER_SUBJECT',
+  'SH_SANDBOX_MAX_CONCURRENT_CREATES',
+  'SH_EGRESS_HOSTS',
+];
+
+/**
+ * Which of MY_SETTINGS_ENV_NAMES are set (non-empty) in `env`: names only, never a value. Taken at
+ * boot (main.ts configFromEnv), so an entry can say `default` when its variable was unset.
+ */
+export function mySettingsEnvSet(env: NodeJS.ProcessEnv): string[] {
+  return MY_SETTINGS_ENV_NAMES.filter((n) => (env[n] ?? '') !== '');
+}
+
+/**
+ * `env:<KEY>` when the variable was set at boot, `default` when it was not. A config built without
+ * `settingsEnv` (not from the environment, as in a test) names its variable.
+ */
+const envSource = (env: string, settingsEnv: readonly string[] | undefined) =>
+  settingsEnv === undefined || settingsEnv.includes(env) ? `env:${env}` : 'default';
+
 /** The sandbox limits a create is checked against (sandbox-handlers' parseMode .. the create cap). */
 function sandboxEntries(
   cfg: SandboxConfig,
   live: QuotaView['sandboxes'],
   reportingHosts: readonly string[],
+  settingsEnv: readonly string[] | undefined,
 ): MySetting[] {
   const op = (key: string, value: unknown, env: string, input: string): MySetting => ({
     key,
     scope: 'deployment',
     value,
-    source: `env:${env}`,
+    source: envSource(env, settingsEnv),
     writeRole: 'operator',
     writer: byOperator(input),
   });
@@ -274,6 +302,7 @@ export const MY_SETTINGS_HANDLERS: Record<string, Handler> = {
           deps.config.sandbox,
           live,
           freshHosts(deps).map(([id]) => id),
+          deps.config.settingsEnv,
         ),
       );
     }

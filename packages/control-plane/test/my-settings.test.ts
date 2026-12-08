@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -5,8 +6,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
+import { configFromEnv } from '../src/main.js';
 import { HostRegistry } from '../src/host-handlers.js';
-import { MY_SETTINGS_SCHEMA, type MySetting, type MySettingsView } from '../src/my-settings.js';
+import {
+  MY_SETTINGS_SCHEMA,
+  mySettingsEnvSet,
+  type MySetting,
+  type MySettingsView,
+} from '../src/my-settings.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import { buildHandler } from '../src/server.js';
 import { FileTemplateCatalog } from '../src/template-catalog.js';
@@ -351,5 +358,65 @@ describe('GET /v1/me/settings over HTTP', () => {
     const body = await res.text();
     expect(body).not.toContain(OTHER);
     expect((await fetch(`${url}/v1/me`)).status).toBe(401);
+  });
+});
+
+describe('GET /v1/me/settings: env or default (§6.2.1)', () => {
+  const KEY = generateKeyPairSync('ed25519')
+    .privateKey.export({ format: 'pem', type: 'pkcs8' })
+    .toString();
+  const bootEnv = (over: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => ({
+    SH_ROUTE_PROFILE: 'sandbox',
+    SH_SESSION_TOKEN_PRIVATE_KEY: KEY,
+    SH_GITHUB_CLIENT_ID: 'Iv1.test',
+    SH_ALLOWED_SUBJECTS: 'github:1',
+    SH_SANDBOX_TEMPLATES: JSON.stringify([
+      { id: 'default', worker: 'sbx_default', description: 'd', tools: [] },
+    ]),
+    SH_SANDBOX_EXEC_ENDPOINT: 'sbx-exec.apps.example.invalid:443',
+    ...over,
+  });
+  const user = { ...alice, sub: 'github:1', tenant: 'github:1' };
+
+  it('says env:<KEY> for a variable set at boot, and default for one left unset', async () => {
+    // Set: the idle ceiling. Empty counts as unset, as configFromEnv reads it.
+    const config = configFromEnv(
+      bootEnv({ SH_SANDBOX_IDLE_CEILING_S: '600', SH_SANDBOX_MAX_PER_SUBJECT: '' }),
+    );
+    expect(config.settingsEnv).toEqual(['SH_SANDBOX_IDLE_CEILING_S']);
+    const v = await read(makeDeps({ config }), user);
+    expect(entry(v, 'sandbox.idleCeilingS')).toMatchObject({
+      value: 600,
+      source: 'env:SH_SANDBOX_IDLE_CEILING_S',
+    });
+    // Unset: the built-in default applies, and the entry says so rather than naming a variable.
+    expect(entry(v, 'sandbox.maxPerSubject')).toMatchObject({
+      value: { limit: 3, used: 0 },
+      source: 'default',
+    });
+    for (const key of [
+      'sandbox.modesAllowed',
+      'sandbox.cacheDropCeilingS',
+      'sandbox.lifetimeS',
+      'sandbox.maxLifetimeS',
+      'sandbox.maxConcurrentCreates',
+      'egress.credentials',
+      'egress.byHost',
+    ])
+      expect(entry(v, key)?.source, key).toBe('default');
+    // The writer still names the setup.sh input that would set it.
+    expect(entry(v, 'sandbox.maxPerSubject')?.writer).toBe(
+      'set by your operator (deploy/sbx/setup.sh SBX_MAX_PER_SUBJECT)',
+    );
+  });
+
+  it('takes the names only, never a value', () => {
+    expect(
+      mySettingsEnvSet({
+        SH_SANDBOX_MODES_ALLOWED: 'per-exec,lease',
+        SH_SANDBOX_LIFETIME_SECONDS: '',
+      }),
+    ).toEqual(['SH_SANDBOX_MODES_ALLOWED']);
+    expect(mySettingsEnvSet({})).toEqual([]);
   });
 });

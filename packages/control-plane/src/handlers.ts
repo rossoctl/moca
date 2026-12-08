@@ -122,6 +122,11 @@ export function apiIssuer(config: Pick<CpConfig, 'routeProfile'>): string {
 export interface CpConfig {
   /** Which routes this control plane mounts (SBX0 §4.1). Absent means `harness`. */
   routeProfile?: RouteProfile;
+  /**
+   * The settings variables (my-settings.ts MY_SETTINGS_ENV_NAMES) set at boot, by NAME only, so
+   * the my-settings read can say a value is the default. Absent: every entry names its variable.
+   */
+  settingsEnv?: string[];
   /** The template hosts (SH_TEMPLATE_HOSTS, template lifecycle spec §6.1); absent or empty: none. */
   templateHosts?: TemplateHost[];
   /**
