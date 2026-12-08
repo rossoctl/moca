@@ -205,6 +205,14 @@
 #                            registrySha256, never its name: the control plane then recognises an
 #                            image written with this registry's host as one of its own and stores
 #                            it without the host, which is the only form a record may carry (#1141)
+#   SBX_AGENT_REPORT_REGISTRY 0 or 1, default 1 (as before; empty is the default too): 0 leaves
+#                            registrySha256 out of the inventory even with SBX_REGISTRY set, for a
+#                            host that would rather not send an unsalted hash of its registry host,
+#                            which a reader of host state can match offline against guessed names
+#                            (#1215). The trade-off: the control plane then no longer recognizes an
+#                            image written with this host's registry, and refuses it as before #1141,
+#                            with the hint to write it without the host. Nothing else changes:
+#                            SBX_REGISTRY still feeds template-build.sh --registry and the login gate
 #   SBX_SYS_ROOT             default /: where /proc and /sys/fs/cgroup are read from (a test seam)
 #   SBX_AGENT_INSTALL        0 or 1, default 0: 1 installs the `run` workers this host lacks (see
 #                            Workers above), builds with --build-tag, and reports agentInstall true in
@@ -382,6 +390,10 @@ check_settings() {
   : "${SBX_AGENT_EGRESS:=1}"
   [[ "$SBX_AGENT_EGRESS" == 0 || "$SBX_AGENT_EGRESS" == 1 ]] ||
     refuse 'SBX_AGENT_EGRESS must be 0 (install no egress template) or 1 (install them)'
+  # Whether the inventory carries the own-registry hash (#1215); empty is the default, as above.
+  : "${SBX_AGENT_REPORT_REGISTRY:=1}"
+  [[ "$SBX_AGENT_REPORT_REGISTRY" == 0 || "$SBX_AGENT_REPORT_REGISTRY" == 1 ]] ||
+    refuse 'SBX_AGENT_REPORT_REGISTRY must be 0 (leave registrySha256 out of the inventory) or 1 (report it)'
   [[ -z "${SBX_AGENT_MAX_GUEST_MB:-}" || ("$SBX_AGENT_MAX_GUEST_MB" =~ ^[1-9][0-9]{2,6}$ && "$SBX_AGENT_MAX_GUEST_MB" -ge 128) ]] ||
     refuse 'SBX_AGENT_MAX_GUEST_MB must be a whole number of MiB, at least 128, without a leading zero'
 }
@@ -540,8 +552,8 @@ inventory() {
   # The hash of this host's registry, not its name: enough for the control plane to recognise an
   # image written with it (#1141). It is a hash of the name, not the name -- the inventory
   # carries no registry host as text -- though it is unsalted, so a reader of host state can
-  # test a guessed name against it.
-  [[ -z "${SBX_REGISTRY:-}" ]] ||
+  # test a guessed name against it. SBX_AGENT_REPORT_REGISTRY=0 leaves it out (#1215).
+  [[ -z "${SBX_REGISTRY:-}" || "$SBX_AGENT_REPORT_REGISTRY" == 0 ]] ||
     reg="$(printf '%s' "$SBX_REGISTRY" | tr '[:upper:]' '[:lower:]' | sha256sum | cut -d' ' -f1)"
   {
     printf '{"holds":['
@@ -1620,6 +1632,8 @@ check_host() {
   if [[ -n "${SBX_REGISTRY:-}" ]]; then
     if registry_logged_in; then check_ok "registry: a login for $SBX_REGISTRY in $REGISTRY_AUTH_FILE"
     else check_warn "registry: no login for $SBX_REGISTRY in $REGISTRY_AUTH_FILE: no build is claimed until one (podman login --authfile $REGISTRY_AUTH_FILE $SBX_REGISTRY)"; fi
+    if [[ "$SBX_AGENT_REPORT_REGISTRY" == 1 ]]; then check_ok 'registry hash: reported in the inventory (registrySha256): an image written with its host is recognized as its own'
+    else check_ok 'registry hash: not reported (SBX_AGENT_REPORT_REGISTRY=0): an image written with its host is refused (write it without the host)'; fi
   fi
   if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
     local wbin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" egress="${SBX_BIN_DIR:-/usr/local/bin}/moca-egress"

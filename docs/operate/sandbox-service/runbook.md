@@ -1796,7 +1796,7 @@ What the installer sets up, item by item, for reference or a manual install:
   `SBX_API_CA_FILE`, `SBX_DISK_FLOOR_GB`, `SBX_BUILD_CONCURRENCY`, `SBX_ACTIVE_LIMIT`,
   `SBX_IDLE_LIMIT_S`, `SBX_MEM_FLOOR_MIB`, `SBX_MEM_PRESSURE_LIMIT` (see "Memory-aware placement"
   below), `SBX_START_CONCURRENCY`, `SBX_START_WINDOW_S`, `SBX_IDLE_GRACE_S` (see "Cold-start
-  pacing" below), `SBX_REGISTRY`), the token alone in `/etc/sbx/host-agent.token` (0600, root),
+  pacing" below), `SBX_REGISTRY`, `SBX_AGENT_REPORT_REGISTRY` (see "The registry hash" below)), the token alone in `/etc/sbx/host-agent.token` (0600, root),
   the script at `/usr/local/libexec/sbx-host-agent.sh`, and in `/etc/systemd/system`
   `sbx-host-agent.service` with its timer (every 2 minutes) and `sbx-host-agent-wanted.service`
   with its timer (every 15 s, the wanted state alone); then `systemctl daemon-reload` and
@@ -1838,6 +1838,20 @@ fixed wording and its step (`gate`: a gate record it could not fetch, or whose b
 build), so it does not stay `building`. Text that
 reached the store before a redaction rule existed is removed offline with
 `template-onboarding/redact-provenance.py` (its `--catalog-only` mode for a build's stored log).
+
+**The registry hash.** With `SBX_REGISTRY` set, the inventory carries `registrySha256`, the SHA-256
+of the lower-cased registry host, never the host itself. The control plane uses it to recognize an
+image written with that host as the deployment's own (`<default>`) and stores it without the host.
+The hash is unsalted: anyone who can read the control plane's host state can test a guessed host
+name against it offline, and many registry host names embed an account or tenant identifier. A host
+that would rather not send it sets `SBX_AGENT_REPORT_REGISTRY=0` in `host-agent.env` (default `1`,
+as before; an empty value is the default too, so write `0` to turn it off; any other value is
+refused at start, exit 2). **The trade-off:** with `0`, the control plane no longer recognizes an
+image written with that host's registry host, and refuses it as it did before this normalization
+existed, with the hint to write the image without its host. Images written without the host are
+unaffected. Nothing else about `SBX_REGISTRY` changes: builds still get `--registry`, and no build is
+claimed without its login. `host-agent.sh --check` says which way the host is set (`registry hash:
+reported` or `not reported`). It is a host-local line: `install-host.sh --host-agent` keeps it.
 
 **Activation: the agent runs the workers the control plane wants.** A client takes a lease on a
 registered build (`POST /v1/templates/{id}/activate`, or `mocactl sbx templates activate ID`), or a

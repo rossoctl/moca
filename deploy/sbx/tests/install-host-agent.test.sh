@@ -171,10 +171,12 @@ grep -q '^ok .*control plane' "$TMP/out" || fail "the install did not end with a
 pass 'the install writes the bundle with its modes, the script, four units and the manifest, enables both timers and checks'
 
 # --- a re-run --------------------------------------------------------------------------------------
-printf 'SBX_DISK_FLOOR_GB=100\nGOFLAGS=-buildvcs=false\n' >>"$E"
+printf 'SBX_DISK_FLOOR_GB=100\nGOFLAGS=-buildvcs=false\nSBX_AGENT_REPORT_REGISTRY=0\n' >>"$E"
 b="$(bundle 0)"
 install_agent "$b" --src "$CHECKOUT" || fail "a re-run without --kernel failed: $(cat "$TMP/out")"
 grep -qxF SBX_DISK_FLOOR_GB=100 "$E" && grep -qxF GOFLAGS=-buildvcs=false "$E" || fail "a re-run dropped the operator's lines"
+# SBX_AGENT_REPORT_REGISTRY is host-local, not a bundle key: the re-run keeps it.
+grep -qxF SBX_AGENT_REPORT_REGISTRY=0 "$E" || fail 'a re-run dropped SBX_AGENT_REPORT_REGISTRY'
 grep -qxF "SBX_KERNEL=$KERNEL" "$E" || fail 'a re-run without --kernel dropped SBX_KERNEL'
 grep -qxF SBX_AGENT_INSTALL=0 "$E" && [[ "$(grep -c '^SBX_AGENT_INSTALL=' "$E")" == 1 ]] || fail "the bundle's value did not replace the old one, once"
 ! grep -q '^SBX_API_CA_FILE=' "$E" && [[ ! -e "$SBX_ENV_DIR/host-agent-api-ca.crt" ]] || fail 'a bundle without api-ca.crt kept the old CA'
@@ -213,7 +215,23 @@ grep -q "^FAIL .*jailer.*$SBX_UNIT_PATH" "$TMP/out" || fail "the FAIL line does 
 mv "$TMP/shell-only/jailer" "$TMP/bin/jailer"
 MOCK_TIMERS_INACTIVE=1 check || fail 'stopped timers failed the check (they are a warning: an install may not have enabled them yet)'
 grep -q '^warn .*timer' "$TMP/out" || fail "stopped timers are not reported: $(cat "$TMP/out")"
+# The registry hash's state, with SBX_REGISTRY set (no login here: a warning, not a failure):
+# reported by default, not reported at SBX_AGENT_REPORT_REGISTRY=0; any other value is a FAIL settings
+# line, as every bad setting is in the check (not ready, exit 1; the agent's runs refuse it, exit 2).
+cp "$E" "$TMP/env.saved"
+grep -v '^SBX_AGENT_REPORT_REGISTRY=' "$TMP/env.saved" >"$E"; printf 'SBX_REGISTRY=reg.example.invalid\n' >>"$E"
+check || fail "SBX_REGISTRY without a login failed the check: $(cat "$TMP/out")"
+grep -q '^ok .*registry hash: reported in the inventory' "$TMP/out" || fail "the default registry hash state is not reported: $(cat "$TMP/out")"
+printf 'SBX_AGENT_REPORT_REGISTRY=0\n' >>"$E"
+check || fail "SBX_AGENT_REPORT_REGISTRY=0 failed the check: $(cat "$TMP/out")"
+grep -q '^ok .*registry hash: not reported (SBX_AGENT_REPORT_REGISTRY=0)' "$TMP/out" || fail "SBX_AGENT_REPORT_REGISTRY=0 is not reported: $(cat "$TMP/out")"
+grep -v '^SBX_AGENT_REPORT_REGISTRY=' "$TMP/env.saved" >"$E"; printf 'SBX_REGISTRY=reg.example.invalid\nSBX_AGENT_REPORT_REGISTRY=yes\n' >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] || fail "the check accepted SBX_AGENT_REPORT_REGISTRY=yes (rc $rc): $(cat "$TMP/out")"
+grep -q '^FAIL  settings: SBX_AGENT_REPORT_REGISTRY must be 0' "$TMP/out" || fail "the refusal does not name SBX_AGENT_REPORT_REGISTRY: $(cat "$TMP/out")"
+mv "$TMP/env.saved" "$E"
 ! grep -q "$TOKEN" "$TMP/out" || fail 'the check printed the token'
+pass 'the check reports the registry hash state (reported, or not at SBX_AGENT_REPORT_REGISTRY=0) and refuses another value'
 pass 'the check reports each item, fails on a refused token, an unreachable control plane or a missing tool, warns on stopped timers and on an auto-install bundle at SBX_AGENT_INSTALL=0'
 
 # --- the uninstall --------------------------------------------------------------------------------
