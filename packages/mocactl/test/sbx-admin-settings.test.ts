@@ -1,0 +1,146 @@
+import { describe, expect, it } from 'vitest';
+import { sbxMain } from '../src/sbx/cli.js';
+import { fakeCp, setup } from './helpers/sbx.js';
+
+// `mocactl sbx admin settings`: the effective-settings read (GET /v1/admin/settings).
+
+const VIEW = {
+  schema: 'moca-settings/1',
+  policy: { digest: `sha256:${'d'.repeat(64)}`, record: `sha256:${'e'.repeat(64)}` },
+  settings: [
+    {
+      key: 'sandbox.idleCeilingS',
+      scope: 'deployment',
+      value: 900,
+      source: 'env:SH_SANDBOX_IDLE_CEILING_S',
+      writeRole: 'operator',
+      writer: 'deploy/sbx/setup.sh re-run (SBX_IDLE_CEILING_S)',
+    },
+    {
+      key: 'sandbox.modesAllowed',
+      scope: 'deployment',
+      value: ['per-exec', 'lease'],
+      source: 'default',
+      writeRole: 'operator',
+      writer: 'deploy/sbx/setup.sh re-run (SBX_MODES_ALLOWED)',
+    },
+    {
+      key: 'sandbox.janitorToken',
+      scope: 'deployment',
+      set: true,
+      source: 'env:SH_JANITOR_TOKEN',
+      writeRole: 'operator',
+      writer: 'deploy/sbx/setup.sh re-run (generated once)',
+    },
+    {
+      key: 'relay.releaseToken',
+      scope: 'deployment',
+      set: false,
+      source: 'default',
+      writeRole: 'operator',
+      writer: 'deploy/sbx/setup.sh re-run (SBX_RELEASE_CONTROL)',
+    },
+    {
+      key: 'policy.quota',
+      scope: 'policy',
+      value: { templates: 100, buildsQueued: 10, active: 8, owned: 200, memoryMib: 8192 },
+      source: 'policy:quota',
+      writeRole: 'admin',
+      writer: 'mocactl sbx templates quota default --templates N',
+    },
+    {
+      key: 'host.kvm-1.agentInstall',
+      scope: 'host',
+      value: true,
+      source: 'host-report:kvm-1',
+      writeRole: 'host operator',
+      writer: "the host's host-agent.env (SBX_AGENT_INSTALL)",
+    },
+    {
+      key: 'host.kvm-2.reportedAt',
+      scope: 'host',
+      value: null,
+      source: 'host-report:kvm-2',
+      writeRole: 'host agent',
+      writer: "the host agent's inventory, at every poll",
+    },
+  ],
+};
+
+describe('mocactl sbx admin settings', () => {
+  it('prints the settings as a table: value or set/unset, source, who and how', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body: VIEW }) });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      0,
+    );
+    expect(cp.calls.map((k) => `${k.method} ${k.path}`)).toEqual(['GET /v1/admin/settings']);
+    const lines = io.outs.join('').split('\n');
+    expect(lines[0]).toMatch(/^KEY +VALUE +SOURCE +WHO +HOW$/);
+    const row = (key: string) => lines.find((l) => l.startsWith(`${key} `))!.split(/ {2,}/);
+    expect(row('sandbox.idleCeilingS')).toEqual([
+      'sandbox.idleCeilingS',
+      '900',
+      'env:SH_SANDBOX_IDLE_CEILING_S',
+      'operator',
+      'deploy/sbx/setup.sh re-run (SBX_IDLE_CEILING_S)',
+    ]);
+    expect(row('sandbox.modesAllowed').slice(1, 3)).toEqual(['per-exec,lease', 'default']);
+    expect(row('sandbox.janitorToken')[1]).toBe('set');
+    expect(row('relay.releaseToken')[1]).toBe('unset');
+    // An object past the cell's width is cut; --json has it whole.
+    expect(row('policy.quota')[1]).toMatch(/^\{"templates":100,.*…$/);
+    expect(row('host.kvm-1.agentInstall').slice(1, 3)).toEqual(['true', 'host-report:kvm-1']);
+    expect(row('host.kvm-2.reportedAt')[1]).toBe('-');
+    expect(lines).toContain(`policy sha256:${'d'.repeat(64)} (record sha256:${'e'.repeat(64)})`);
+  });
+
+  it('prints the answer as sent with --json', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body: VIEW }) });
+    const opts = { home, fetchImpl: cp.fetchImpl };
+    expect(await sbxMain(['admin', 'settings', '--json'], env, io, opts)).toBe(0);
+    expect(JSON.parse(io.outs.join(''))).toEqual(VIEW);
+  });
+
+  it('says so without a template store', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({
+      'GET /v1/admin/settings': () => ({ status: 200, body: { ...VIEW, policy: null } }),
+    });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      0,
+    );
+    expect(io.outs.join('')).toContain('no template store: no policy\n');
+  });
+
+  it('fails with the control plane message for a non-admin (403)', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({
+      'GET /v1/admin/settings': () => ({
+        status: 403,
+        body: { error: 'forbidden', message: 'reading the settings requires the admin role' },
+      }),
+    });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      1,
+    );
+    expect(io.errs.join('')).toContain('reading the settings requires the admin role');
+    expect(io.outs.join('')).toBe('');
+  });
+
+  it('takes no argument, and sends nothing for a usage error', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({});
+    const opts = { home, fetchImpl: cp.fetchImpl };
+    expect(await sbxMain(['admin', 'settings', 'extra'], env, io, opts)).toBe(2);
+    expect(await sbxMain(['admin', 'settingz'], env, io, opts)).toBe(2);
+    expect(cp.calls).toEqual([]);
+  });
+
+  it('names the command in the admin help', async () => {
+    const { home, env, io } = setup();
+    expect(await sbxMain(['admin', '--help'], env, io, { home })).toBe(0);
+    expect(io.outs.join('') + io.errs.join('')).toContain('mocactl sbx admin settings [--json]');
+  });
+});

@@ -16,6 +16,7 @@ import type {
   SbxQuota,
   SbxSandbox,
   SbxSandboxCreate,
+  SbxSetting,
   SbxSubject,
   SbxTemplate,
   SbxTemplateOwner,
@@ -1542,6 +1543,56 @@ export async function cmdSubjectChange(
         r.record === null ? 'already so' : 'changed by this write',
         state(r),
       );
+    return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}
+
+/** The widest value cell; a longer one (a profile, the quotas) is cut, and `--json` has it whole. */
+const SETTING_CELL = 48;
+
+/** A setting's value in one table cell: `set`/`unset` for a secret, JSON past a scalar, cut short. */
+function settingCell(st: SbxSetting): string {
+  if (st.set !== undefined) return st.set ? 'set' : 'unset';
+  const v = st.value;
+  const text =
+    v === null || v === undefined
+      ? '-'
+      : typeof v === 'string'
+        ? v
+        : Array.isArray(v) && v.every((x) => typeof x === 'string')
+          ? v.join(',') || '-'
+          : JSON.stringify(v);
+  const clean = sanitizeRemote(text);
+  return clean.length > SETTING_CELL ? `${clean.slice(0, SETTING_CELL - 1)}…` : clean;
+}
+
+/**
+ * `sbx admin settings` (effective settings spec): the settings the control plane runs with, one
+ * line each: its value (a token, key or CA only as set or unset), where the value came from, who
+ * may change it and how. `--json` prints the answer as sent.
+ */
+export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
+  try {
+    const v = await c.api.getAdminSettings();
+    if (c.json) {
+      c.io.out(JSON.stringify(v) + '\n');
+      return SBX_EXIT.ok;
+    }
+    const rows = v.settings.map((st) => [
+      sanitizeRemote(st.key),
+      settingCell(st),
+      sanitizeRemote(st.source),
+      sanitizeRemote(st.writeRole),
+      sanitizeRemote(st.writer),
+    ]);
+    c.io.out(columns(['KEY', 'VALUE', 'SOURCE', 'WHO', 'HOW'], rows));
+    c.io.out(
+      v.policy
+        ? `policy ${sanitizeRemote(v.policy.digest)} (record ${sanitizeRemote(v.policy.record)})\n`
+        : 'no template store: no policy\n',
+    );
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);
