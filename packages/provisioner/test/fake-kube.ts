@@ -1,4 +1,5 @@
 import type { Kind, KubeApi, KubeObject } from '../src/kube.js';
+import { nextTurn } from '@moca/test-utils';
 
 /**
  * An in-memory namespace with the API's observable rules: create of an existing name is a
@@ -28,7 +29,7 @@ export class FakeKube implements KubeApi {
 
   private async enter(call: string, kind: Kind, read = false): Promise<void> {
     this.calls.push(call);
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     if (read && kind === 'secrets') throw new Error(`forbidden: ${call}`);
   }
 

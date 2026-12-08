@@ -40,6 +40,7 @@ import {
   type Handler,
   MADE_UP_NAME,
 } from './helpers/sbx.js';
+import { nextTurn } from './helpers/until.js';
 
 const MOCA_URL = 'https://moca-api.example.invalid';
 
@@ -974,7 +975,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         loginHelpers,
       }),
     ).toBe(0);
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     expect(steps).toEqual(expected);
   });
 

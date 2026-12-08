@@ -10,6 +10,7 @@ import { ApiError } from '../src/api/errors.js';
 import { loadAuth, saveAuth } from '../src/config.js';
 import { fakeControlPlane } from './helpers/fakes.js';
 import { testRuntime } from './helpers/runtime.js';
+import { nextTurn } from './helpers/until.js';
 
 const io = (): Io & { outs: string[]; errs: string[] } => {
   const o = {
@@ -536,7 +537,7 @@ describe('login --no-browser', () => {
       openUrl: (u: string) => void steps.push(`open ${u}`),
     };
     const code = await main(argv, {}, io(), { buildRuntime: () => rt, loginHelpers });
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     return { code, steps };
   };
 

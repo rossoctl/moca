@@ -12,6 +12,7 @@ import {
   type RelayReleaser,
 } from '../src/relay-release.js';
 import { alice, ctx, makeDeps, NOW_MS, seedCredential, type TestDeps } from './helpers/deps.js';
+import { nextTurn } from '@moca/test-utils';
 
 // #338: the control plane releases an ended sandbox's (or session's) workspace on its worker
 // through the relay's control listener. `releasedAt` only on a terminal answer (released,
@@ -382,7 +383,7 @@ describe('a sandbox delete releases its workspace (#338)', () => {
       expect(errors).toHaveBeenCalledTimes(4);
       expect(w.unclaimed()).toBe(3);
       // A rejection nobody handles is reported once the promises settled: by the next macrotask.
-      await new Promise(setImmediate);
+      await nextTurn();
       expect(unhandled).toEqual([]);
       for (const x of [a, b]) expect((await record(d, x.id))?.releasedAt).toBeUndefined();
       // A failed releasedAt write is not audited: the release will be sent, and audited, again.
@@ -596,7 +597,7 @@ describe('a session delete releases its workspace (#338)', () => {
         expect(lines(d)[0]).toMatchObject({ outcome: 'not_answered' });
       }
       // A rejection nobody handles is reported once the promises settled: by the next macrotask.
-      await new Promise(setImmediate);
+      await nextTurn();
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
@@ -612,7 +613,7 @@ describe('a session delete releases its workspace (#338)', () => {
     };
     await expect(del(d)).rejects.toThrow('redis down');
     // Anything the failed DELETE started runs on promises only: done by the next macrotask.
-    await new Promise(setImmediate);
+    await nextTurn();
     expect(calls).toEqual([]);
   });
 

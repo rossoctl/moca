@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRelay } from '../src/relay.js';
 import type { SandboxRecord, RecordStore } from '@moca/harness';
 import { conditions } from './helpers/conditions.js';
+import { nextTurn } from '@moca/test-utils';
 
 /**
  * Defect A (#423, Task 16b): a presence put that failed once -- Redis not yet reachable when the
@@ -144,7 +145,7 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
     expect(t.pending.size).toBe(0); // teardown cancelled the retry
 
     stale(); // and a retry that fires anyway is a no-op: identity guard
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     expect(store.put).toHaveBeenCalledTimes(1);
     const removeOrder = vi.mocked(store.remove).mock.invocationCallOrder[0]!;
     for (const order of vi.mocked(store.put).mock.invocationCallOrder) {
@@ -172,7 +173,7 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
     expect(store.put).toHaveBeenCalledTimes(2);
 
     stale(); // the first session's retry: the session map holds a different object now
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     expect(store.put).toHaveBeenCalledTimes(2);
     s2.end();
   });
@@ -200,7 +201,7 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
 
       if (outcome === 'rejects') settle[0]!.reject(new Error('redis unreachable'));
       else settle[0]!.resolve();
-      await new Promise((r) => setImmediate(r));
+      await nextTurn();
 
       expect(store.put).toHaveBeenCalledTimes(1);
       expect(t.delays).toEqual([]); // nothing was ever scheduled ...
@@ -233,7 +234,7 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
     expect(t.pending.size).toBe(1);
 
     s1.emit('error', new Error('stream reset')); // the old stream's late second event
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     expect(relay.parked()).toEqual(['sbx-1']);
     expect(store.remove).toHaveBeenCalledTimes(1);
     expect(t.pending.size).toBe(1); // the new session's retry survives
@@ -271,7 +272,7 @@ describe('relay presence put retry (#423 Task 16b, defect A)', () => {
       s.end();
       expect(store.remove).toHaveBeenCalledTimes(1);
       expect(t.pending.size).toBe(0);
-      await new Promise((r) => setImmediate(r));
+      await nextTurn();
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
@@ -398,7 +399,7 @@ describe('relay presence refresh (#1105)', () => {
     const s = fakeAttach();
     relay.onAttach(s as never);
     s.emitData(hello('sbx-1'));
-    await new Promise((r) => setImmediate(r));
+    await nextTurn();
     expect(store.put).toHaveBeenCalledTimes(1);
     expect(t.pending.size).toBe(0);
     s.end();

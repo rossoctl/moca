@@ -48,6 +48,7 @@ import {
   setup,
   URL_,
 } from './helpers/sbx.js';
+import { nextTurn } from './helpers/until.js';
 
 const res = (over: Partial<ExecResult> = {}): ExecResult => ({
   stdout: Buffer.from('out\n'),
@@ -1025,8 +1026,8 @@ describe('the sandbox token source (SBX0 §6.5)', () => {
         const ac = new AbortController();
         ac.abort(reason);
         await expect(call(t, ac.signal)).rejects.toBe(reason);
-        await new Promise((r) => setImmediate(r));
-        await new Promise((r) => setImmediate(r));
+        await nextTurn();
+        await nextTurn();
         expect(calls).toHaveLength(0);
         expect(seen).toEqual([]);
       } finally {
@@ -1112,7 +1113,7 @@ describe('the sandbox token source (SBX0 §6.5)', () => {
       gates[0]!({ ...TOKEN, token: 'quiet' });
       await quiet;
       // Let the abandoned waiter run on, if it is going to: it waits on promises only.
-      await new Promise((r) => setImmediate(r));
+      await nextTurn();
       expect(calls).toEqual([false]);
       // An unrelated ask mints normally.
       const next = t.force();

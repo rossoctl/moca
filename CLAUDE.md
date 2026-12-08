@@ -14,10 +14,11 @@ removed in November 2026 (ADR-0041).
 moca/
 ├── harness/              # Core harness runtime (@moca/harness)
 ├── packages/
-│   ├── k8s-sandbox/      # Sandbox transports over the gRPC relay (@moca/k8s-sandbox; name historical)
+│   ├── k8s-sandbox/      # Sandbox transports over the gRPC relay (@moca/k8s-sandbox; old name)
 │   ├── server/           # HTTP server + P6 worker entrypoints (@moca/server)
 │   ├── session-backend/  # Redis session storage (@moca/session-backend)
-│   ├── sandbox-relay/    # gRPC relay between control plane and remote-worker sandboxes (@moca/sandbox-relay)
+│   ├── sandbox-relay/    # gRPC relay from the control plane to remote-worker sandboxes
+│   │                     # (@moca/sandbox-relay)
 │   ├── supervisor/       # P6 VM process manager / socket-handoff supervisor (@moca/supervisor)
 │   ├── control-plane/    # Multi-user control plane, credential issuance (@moca/control-plane)
 │   ├── config-bundle/    # Promoted config bundle loading (@moca/config-bundle)
@@ -104,10 +105,10 @@ CI runner.
 
 The `check-test-timing` hook (pre-commit and CI; not the `*_kvm_test.go` gates) flags a duration
 where it is written: timer calls, timeout/wait/deadline settings, timer-named options (`renewMs`,
-`minIdleMs`) and numeric `_MS` env values. It does not see a duration passed through a variable,
-so a passing hook is not proof. Elapsed time in a log and timeouts in a matcher's
-expected value are fine. A line that needs real time carries `// timing: <reason>`.
-`--self-check` tests the checker.
+`minIdleMs`) and numeric `_MS` env values. It does not see a duration passed through a variable, so
+a passing hook is not proof. Elapsed time in a log is fine, as is a timeout in a matcher's expected
+value (in Go, an argument of `reflect.DeepEqual`). A line that needs real time carries
+`// timing: <reason>`. `--self-check` tests the checker.
 
 ## Context Budget
 

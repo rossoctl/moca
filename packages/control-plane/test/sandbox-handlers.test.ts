@@ -11,7 +11,7 @@ import { isLive } from '../src/sandbox-store.js';
 import { publicKeyFromBase64 } from '../src/token.js';
 import { verifySandboxToken, verifySetModeToken } from '../src/sandbox-token.js';
 import { admin, alice, bob, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
-import { until } from '@moca/test-utils';
+import { nextTurn, until } from '@moca/test-utils';
 
 const NOW = Math.floor(NOW_MS / 1000);
 const DAY_MS = 86_400_000;
@@ -1453,7 +1453,7 @@ describe('POST /v1/sandboxes Idempotency-Key (#1094)', () => {
         body: { template: 'default' },
       };
       void HANDLERS.createSandbox!(ctx(key), d);
-      await new Promise((r) => setImmediate(r));
+      await nextTurn();
       hang = false;
 
       clockMs += 30_000;

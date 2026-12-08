@@ -190,3 +190,9 @@ func TestWaitingInAndLockingInCountWhatTheyName(t *testing.T) {
 	wg.Done()
 	PollUntil(t, "both to return", func() bool { return GoroutinesIn("locksHere")+GoroutinesIn("waitsHere") == 0 })
 }
+
+func TestGoroutinesReadsOnlyTheStacksWritten(t *testing.T) {
+	if n := Goroutines(func(header, frames string) bool { return strings.ContainsRune(header+frames, 0) }); n != 0 {
+		t.Fatalf("%d goroutines' stacks hold the buffer's unwritten bytes", n)
+	}
+}
