@@ -6,12 +6,13 @@ import { usageEntries, wordMatches } from '../src/core/usage.js';
 import { SBX_USAGE } from '../src/sbx/cli.js';
 
 /**
- * Every `mocactl sbx ...` a reader is told to run must name a command SBX_USAGE has (#1012). #999
+ * Every `mocactl sbx ...` in a fenced shell block must name a command SBX_USAGE has (#1012). #999
  * and #1000 made bare `sbx templates` and `sbx credentials` usage errors, and a how-to kept each
  * bare form; reviewers caught them, nothing failed. sbx-reference.test.ts pins only the reference
  * page's generated block.
  *
- * Checked: the fenced shell blocks of the docs people follow. Specs, ADRs, notes, plans and the
+ * Checked: the fenced shell blocks of the docs people follow, blockquoted ones included. Inline code
+ * in prose is not checked, and neither are indented code blocks. Specs, ADRs, notes, plans and the
  * archive are dated records, left as they were written. A block that shows a wrong form on purpose
  * (a troubleshooting page showing the error) opts out with `<!-- usage-check: skip -->` as the last
  * line before its fence.
@@ -60,7 +61,8 @@ interface Invocation {
  */
 function invocations(md: string): Invocation[] {
   const found: Invocation[] = [];
-  const lines = md.split('\n');
+  // A blockquote's `>` markers come off first, so a fence (and its skip marker) inside one is seen.
+  const lines = md.split('\n').map((l) => l.replace(/^(?:[ \t]*>[ \t]?)+/, ''));
   let fence: { marker: string; check: boolean } | undefined;
   for (let i = 0; i < lines.length; i++) {
     const m = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/.exec(lines[i]!);
@@ -160,5 +162,21 @@ describe('the mocactl sbx commands in the docs', () => {
       '```',
     ].join('\n');
     expect(wrong(md, 'x.md')).toEqual(['x.md:11: mocactl sbx proc']);
+  });
+
+  it('reads a shell block inside a blockquote, and its skip marker', () => {
+    const md = [
+      '> Note:',
+      '>',
+      '> ```bash',
+      '> mocactl sbx credentials',
+      '> ```',
+      '>',
+      `> ${SKIP}`,
+      '> ```bash',
+      '> mocactl sbx templates',
+      '> ```',
+    ].join('\n');
+    expect(wrong(md, 'x.md')).toEqual(['x.md:4: mocactl sbx credentials']);
   });
 });
