@@ -84,23 +84,36 @@ function redactQuery(search: string): string {
 /**
  * A request's URL as printed: no userinfo and no fragment; the query stays, with a secret's value
  * (by its key, or a token by its shape) redacted. A string `new URL` rejects (a mistyped base URL,
- * which fetch will then refuse too) is cut at its `?` or `#`, with any `user:password@` dropped.
+ * which fetch will then refuse too) loses everything up to its last `@` and from its `?` or `#`.
  */
 export function debugUrl(raw: string): string {
+  let u: URL | undefined;
   try {
-    const u = new URL(raw);
-    u.username = '';
-    u.password = '';
-    u.hash = '';
-    const query = redactQuery(u.search);
-    u.search = '';
-    return u.toString() + query;
+    u = new URL(raw);
   } catch {
-    const cut = raw.search(/[?#]/);
-    const head = cut < 0 ? raw : raw.slice(0, cut);
-    const bare = head.replace(/^([a-z][a-z0-9+.-]*:)?\/\/[^/@]*@/i, '$1//');
-    return cut < 0 ? bare : `${bare}${raw[cut]}REDACTED`;
+    u = undefined;
   }
+  // Only http(s) has userinfo the URL parser finds: `ana:pw@host` parses, as scheme `ana`.
+  if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:')) return unparsedUrl(raw);
+  u.username = '';
+  u.password = '';
+  u.hash = '';
+  const query = redactQuery(u.search);
+  u.search = '';
+  return u.toString() + query;
+}
+
+/**
+ * A URL the parser rejects (or gives a scheme other than http(s)). Where its authority ends is then
+ * unknown: a password may hold `/`, `?`, `#` or `@`. So everything from the scheme to the LAST `@`
+ * goes (a path's `@` costs the host too, which is fine on this path), then the query or fragment.
+ */
+function unparsedUrl(raw: string): string {
+  const scheme = /^[a-z][a-z0-9+.-]*:(\/\/)?/i.exec(raw)?.[0] ?? (raw.startsWith('//') ? '//' : '');
+  const at = raw.lastIndexOf('@');
+  const rest = at < 0 ? raw.slice(scheme.length) : raw.slice(at + 1);
+  const cut = rest.search(/[?#]/);
+  return cut < 0 ? scheme + rest : `${scheme}${rest.slice(0, cut)}${rest[cut]}REDACTED`;
 }
 
 const ms = (start: number, end: number) => `${Math.max(0, Math.round(end - start))} ms`;

@@ -94,6 +94,22 @@ describe('wrapHttpDebug', () => {
     expect(debugUrl('not a url')).toBe('not a url');
   });
 
+  it('keeps no part of a password in a URL it cannot parse, whatever the password holds', () => {
+    const cases: [string, string][] = [
+      ['https://ana:pa/ss@cp.example.invalid:443/v1', 'https://cp.example.invalid:443/v1'],
+      ['https://ana:p?ss@cp.example.invalid', 'https://cp.example.invalid'],
+      ['https://ana:p#ss@cp.example.invalid:99999/', 'https://cp.example.invalid:99999/'],
+      ['https://ana:p@ss@cp.example.invalid:99999/', 'https://cp.example.invalid:99999/'],
+      ['ana:pw@cp.example.invalid', 'ana:cp.example.invalid'],
+    ];
+    for (const [raw, want] of cases) {
+      expect(debugUrl(raw)).toBe(want);
+      for (const part of ['pa/ss', 'p?ss', 'p#ss', 'p@ss', 'ana:p', 'pw']) {
+        expect(debugUrl(raw)).not.toContain(part);
+      }
+    }
+  });
+
   it('prints no header and no body: no token, either way', async () => {
     const lines: string[] = [];
     const rt = `mrt_${'z'.repeat(43)}`;
