@@ -144,6 +144,36 @@ describe('mocactl sbx admin settings', () => {
     ).toBe('K   V\n漢  x\nab  y\n');
   });
 
+  it('counts the astral East Asian wide code points two, beyond the emoji blocks', () => {
+    // Mahjong red dragon (W), Tangut, Khitan, Kana Supplement, Nushu, Ideographic Symbols.
+    for (const ch of ['\u{1F004}', '\u{17000}', '\u{18B00}', '\u{1B000}', '\u{1B170}', '\u{16FE0}'])
+      expect(displayWidth(ch)).toBe(2);
+    // Narrow astral: mahjong east wind (N), mathematical bold A.
+    expect(displayWidth('\u{1F000}')).toBe(1);
+    expect(displayWidth('\u{1D400}')).toBe(1);
+  });
+
+  it('keeps the column after a mahjong or Tangut NAME aligned with a plain row', () => {
+    expect(
+      columns(
+        ['ID', 'NAME', 'TEMPLATE'],
+        [
+          ['sbx-1', '\u{1F004}\u{1F004}', 'tmpl-a'],
+          ['sbx-2', 'plain', 'tmpl-b'],
+        ],
+      ),
+    ).toBe('ID     NAME   TEMPLATE\nsbx-1  \u{1F004}\u{1F004}   tmpl-a\nsbx-2  plain  tmpl-b\n');
+    expect(
+      columns(
+        ['NAME', 'TEMPLATE'],
+        [
+          ['\u{17000}\u{1B170}\u{1B171}', 'tmpl-a'],
+          ['plain', 'tmpl-b'],
+        ],
+      ),
+    ).toBe('NAME    TEMPLATE\n\u{17000}\u{1B170}\u{1B171}  tmpl-a\nplain   tmpl-b\n');
+  });
+
   it('prints the answer as sent with --json', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body: VIEW }) });

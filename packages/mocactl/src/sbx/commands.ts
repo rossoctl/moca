@@ -411,19 +411,43 @@ export async function cmdLogout(c: SbxCtx): Promise<number> {
 const when = (epochS: number) => new Date(epochS * 1000).toISOString();
 
 /**
- * Whether a code point takes two terminal columns: the East Asian wide and fullwidth blocks and
- * the emoji planes. A cheap range check, not the whole Unicode width table; a combining mark is
- * still counted as one.
+ * Whether a code point takes two terminal columns: a range check over the East Asian Width W and F
+ * code points (Unicode's EastAsianWidth.txt), not the whole width algorithm. The BMP wide and
+ * fullwidth blocks; the astral ones: Ideographic Symbols, Tangut, Khitan, Kana Supplement and
+ * Extensions, Nushu, Tai Xuan Jing, the wide mahjong, card and enclosed symbols, the CJK
+ * extensions; and 0x1F300-0x1FAFF taken as wide whole (the emoji blocks: the few text-presentation
+ * symbols in them count as two). Code-point based: a combining mark counts as one, and each part
+ * of a ZWJ emoji sequence or of a flag counts on its own.
  */
 function isWide(cp: number): boolean {
+  if (cp < 0x10000) {
+    return (
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe30 && cp <= 0xfe4f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6)
+    );
+  }
   return (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe30 && cp <= 0xfe4f) ||
-    (cp >= 0xff00 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x16fe0 && cp <= 0x16fe4) ||
+    (cp >= 0x16ff0 && cp <= 0x16ff6) ||
+    (cp >= 0x17000 && cp <= 0x191d2) || // Tangut, Tangut Components, Khitan, Tangut Supplement
+    (cp >= 0x1aff0 && cp <= 0x1affe) || // Kana Extended-B
+    (cp >= 0x1b000 && cp <= 0x1b2fb) || // Kana Supplement, Kana Extended-A, Small Kana, Nushu
+    (cp >= 0x1d300 && cp <= 0x1d376) || // Tai Xuan Jing, Counting Rod Numerals
+    cp === 0x1f004 || // mahjong red dragon
+    cp === 0x1f0cf || // playing card black joker
+    cp === 0x1f18e ||
+    (cp >= 0x1f191 && cp <= 0x1f19a) ||
+    cp === 0x1f1ae ||
+    (cp >= 0x1f200 && cp <= 0x1f202) ||
+    (cp >= 0x1f210 && cp <= 0x1f23b) ||
+    (cp >= 0x1f240 && cp <= 0x1f248) ||
+    (cp >= 0x1f250 && cp <= 0x1f251) ||
+    (cp >= 0x1f260 && cp <= 0x1f265) ||
     (cp >= 0x1f300 && cp <= 0x1faff) ||
     (cp >= 0x20000 && cp <= 0x3fffd)
   );
@@ -439,8 +463,8 @@ export function displayWidth(s: string): number {
 /**
  * A table: the header, then the rows (cells already sanitized), each column as wide as its widest
  * cell so a long value cannot shift the columns after it, two spaces apart; the last column is not
- * padded, so no line ends in spaces. Widths are display widths (displayWidth), not UTF-16 lengths,
- * so a non-ASCII cell does not shift the columns after it.
+ * padded, so no line ends in spaces. Widths are displayWidth's (code points, two for an East Asian
+ * wide one), not UTF-16 lengths, so a wide or astral cell does not shift the columns after it.
  */
 export function columns(header: string[], rows: string[][]): string {
   const widths = header.map((h, i) =>
