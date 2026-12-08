@@ -97,7 +97,8 @@ export function buildCacheAcquireScript(digest: string, refId: string): string {
     `  mkdir -p "$REFS"`,
     `  find "$REFS" -maxdepth 1 -type f -mmin +${REF_STALE_MINUTES} -delete 2>/dev/null || true`,
     `  : > "$REFS/${assertSafeSessionId(refId)}"`,
-    `  if [ -d "$DIR" ]; then printf 'hit'; else printf 'miss'; fi`,
+    // A populate killed between its rename and its chmod left the top writable; lock it on a hit.
+    `  if [ -d "$DIR" ]; then chmod a-w "$DIR"; printf 'hit'; else printf 'miss'; fi`,
     `) 9>"$LOCK"`,
   ].join('\n');
 }
@@ -143,10 +144,14 @@ export function buildCachePopulateScript(digest: string): string {
     // ADR-0031: promoted memory (and skill bodies) must be read-only, because this cache is
     // shared by every leaf on the pod and nothing else prevents one leaf's write from mutating
     // what every later leaf on this pod reads. Drop write AFTER the +x pass (so the scripts this
-    // cache ships stay executable) and BEFORE the mv (so the canonical path is never briefly
-    // writable).
+    // cache ships stay executable) and BEFORE the mv (so nothing under the canonical path is ever
+    // writable). The top keeps u+w across the mv, since macOS refuses to rename a directory it
+    // cannot write (Linux checks only the parent), and is locked right after it. That is still
+    // inside this flock, which the acquire takes too, so no leaf can reach $DIR while it is open.
     `  chmod -R a-w "$TMP"`,
+    `  chmod u+w "$TMP"`,
     `  mv "$TMP" "$DIR"`,
+    `  chmod a-w "$DIR"`,
     `) 9>"$LOCK"`,
     `printf 'ok'`,
   ].join('\n');
