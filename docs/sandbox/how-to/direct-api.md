@@ -189,8 +189,9 @@ a non-OK status. There is no exit status to report. Four have a sandbox-service 
   its cap of Execs in flight (2 by default: one running, one waiting). Nothing ran; retry once one
   finishes.
 - **`FAILED_PRECONDITION`, "processes_not_enabled: ...":** a process Exec (not a plain command) on
-  a sandbox whose token's mode is not `lease+processes`. Nothing ran. A token minted before a
-  mode change carries the old mode: mint a fresh one and retry once
+  a sandbox whose token's mode is not `lease+processes`. Nothing ran. If the sandbox's mode was
+  changed to `lease+processes`, mint a fresh token and retry once; otherwise the sandbox isn't in
+  that mode (`lease+processes` is off unless the deployment allows it)
   ([Tracked processes](#tracked-processes-leaseprocesses)).
 - **`UNAVAILABLE` after an `error` event whose message starts `worker_stopping:`:** the worker is
   draining before it stops, and refused the new Exec. The refusal arrives as the call's first
@@ -199,19 +200,19 @@ a non-OK status. There is no exit status to report. Four have a sandbox-service 
 
 **gRPC status codes:**
 
-| Code                                                    | Cause                                                                                                                                  |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `UNAUTHENTICATED`                                       | Missing, expired or invalid token. Refresh once, as above                                                                              |
-| `PERMISSION_DENIED`                                     | `sandbox_id` is not the token's worker; `workspace_key` is not its workspace; or `Abort` of an Exec that is not yours, or has finished |
-| `ALREADY_EXISTS`                                        | The `req_id` is already in flight in this sandbox                                                                                      |
-| `RESOURCE_EXHAUSTED`                                    | The sandbox is busy                                                                                                                    |
-| `DEADLINE_EXCEEDED`                                     | The token expired during the Exec                                                                                                      |
-| `INVALID_ARGUMENT`                                      | No `exec` in the request, or `req_id` out of range                                                                                     |
-| `FAILED_PRECONDITION` with `processes_not_enabled:`     | A process Exec on a sandbox whose token's mode is not `lease+processes`, as above                                                      |
-| `UNKNOWN` with `no live worker for...`                  | The template's worker is not attached: the template is unavailable (`Exec`; `LeaseControl` answers `UNAVAILABLE`)                      |
-| `UNAVAILABLE` after an `error` event `worker_stopping:` | The worker is draining and refused the new Exec; nothing ran, as above                                                                 |
-| `UNAVAILABLE` with `sandbox-relay is draining`          | The relay is shutting down and refused the new Exec; nothing ran. Send it again                                                        |
-| `INTERNAL`                                              | An `error` event, as above, including a timeout                                                                                        |
+| Code                                                    | Cause                                                                                                                                                                                                                     |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UNAUTHENTICATED`                                       | Missing, expired or invalid token. Refresh once, as above                                                                                                                                                                 |
+| `PERMISSION_DENIED`                                     | `sandbox_id` is not the token's worker; `workspace_key` is not its workspace; or `Abort` of an Exec that is not yours, or has finished                                                                                    |
+| `ALREADY_EXISTS`                                        | The `req_id` is already in flight in this sandbox                                                                                                                                                                         |
+| `RESOURCE_EXHAUSTED`                                    | The sandbox is busy                                                                                                                                                                                                       |
+| `DEADLINE_EXCEEDED`                                     | The token expired during the Exec                                                                                                                                                                                         |
+| `INVALID_ARGUMENT`                                      | No `exec` in the request, or `req_id` out of range                                                                                                                                                                        |
+| `FAILED_PRECONDITION` with `processes_not_enabled:`     | A process Exec on a sandbox whose token's mode is not `lease+processes`. If the mode was changed to it, mint a fresh token and retry once; otherwise the sandbox isn't in that mode (off unless the deployment allows it) |
+| `UNKNOWN` with `no live worker for...`                  | The template's worker is not attached: the template is unavailable (`Exec`; `LeaseControl` answers `UNAVAILABLE`)                                                                                                         |
+| `UNAVAILABLE` after an `error` event `worker_stopping:` | The worker is draining and refused the new Exec; nothing ran, as above                                                                                                                                                    |
+| `UNAVAILABLE` with `sandbox-relay is draining`          | The relay is shutting down and refused the new Exec; nothing ran. Send it again                                                                                                                                           |
+| `INTERNAL`                                              | An `error` event, as above, including a timeout                                                                                                                                                                           |
 
 ## Lease mode
 
