@@ -372,7 +372,10 @@ export interface SbxMySetting {
   /** `user` (the caller's own), `policy` or `deployment`. */
   scope: string;
   value: unknown;
-  /** `policy:quotaBySubject`, `policy:quota`, `policy:<field>`, `env:<KEY>`, `unset` or `none`. */
+  /**
+   * `policy:quotaBySubject`, `policy:quota`, `policy:<field>`, `env:<KEY>`, `default` (its variable
+   * unset, so the built-in default applies), `unset` or `none`.
+   */
   source: string;
   writeRole: string;
   /** The mocactl command and the role, or "set by your admin/operator". */
