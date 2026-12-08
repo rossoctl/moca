@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
+import { HostRegistry } from '../src/host-handlers.js';
 import { MY_SETTINGS_SCHEMA, type MySetting, type MySettingsView } from '../src/my-settings.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import { buildHandler } from '../src/server.js';
@@ -249,26 +250,62 @@ describe('GET /v1/me/settings (§6.2.1)', () => {
     });
   });
 
-  it('answers per host only whether it runs an egress proxy, never its workers or bearer', async () => {
+  it('answers per reporting host only whether it runs an egress proxy, never its workers or bearer', async () => {
     const egressToken = 'f'.repeat(64);
     const d = await setup({
       sandbox: {
         egress: {
-          hosts: [{ id: 'kvm-a', workers: ['sbx_egress_only'], token: egressToken }],
+          // kvm-a is also a template host; `kvm` (setup.sh's default id) is an egress host only.
+          hosts: [
+            { id: 'kvm-a', workers: ['sbx_egress_only'], token: egressToken },
+            { id: 'kvm', workers: ['sbx_default'], token: 'c'.repeat(64) },
+          ],
           ttlSeconds: 60,
         },
       },
+      // kvm-silent is configured but never reports.
       templateHosts: [
         { id: 'kvm-a', token: 'a'.repeat(64) },
         { id: 'kvm-b', token: 'b'.repeat(64) },
+        { id: 'kvm-silent', token: 'd'.repeat(64) },
       ],
     });
+    d.hosts = new HostRegistry();
+    for (const host of ['kvm-a', 'kvm-b'])
+      await HANDLERS.hostInventory!(
+        {
+          ...ctx({
+            params: { host },
+            body: { holds: [], limits: { activeLimit: 4, idleLimitSeconds: 3600 } },
+          }),
+          host,
+        } as ReturnType<typeof ctx>,
+        d,
+      );
     const v = await read(d);
     expect(entry(v, 'egress.credentials')?.value).toBe(true);
     expect(entry(v, 'egress.byHost')?.value).toEqual({ 'kvm-a': true, 'kvm-b': false });
+    // The same hosts `sbx hosts` lists (GET /v1/templates' hosts block): no id it does not show.
+    const listed = (
+      (await HANDLERS.listTemplates!(ctx({ principal: alice }), d)).body as {
+        hosts: { id: string }[];
+      }
+    ).hosts.map((h) => h.id);
+    expect(Object.keys(entry(v, 'egress.byHost')!.value as object).sort()).toEqual(listed.sort());
     const json = JSON.stringify(v);
-    for (const secret of [egressToken, 'a'.repeat(64), 'b'.repeat(64), 'sbx_egress_only'])
+    expect(json).not.toContain('kvm-silent');
+    expect(json).not.toContain('"kvm"');
+    for (const secret of [
+      egressToken,
+      'a'.repeat(64),
+      'b'.repeat(64),
+      'c'.repeat(64),
+      'sbx_egress_only',
+    ])
       expect(json).not.toContain(secret);
+    // Once kvm-a's report is stale, it is left out here as it is from the hosts block.
+    d.hosts.get('kvm-a')!.at -= 400;
+    expect(entry(await read(d), 'egress.byHost')?.value).toEqual({ 'kvm-b': false });
   });
 
   it('answers the sandbox limits alone on a deployment that stores no templates', async () => {

@@ -1,4 +1,5 @@
 import { requireReader } from './handler-util.js';
+import { freshHosts } from './host-handlers.js';
 import type { CpDeps, Handler } from './handlers.js';
 import type { SandboxConfig } from './sandbox-config.js';
 import { liveSandboxCap, quotaView, type QuotaView } from './sandbox-handlers.js';
@@ -118,7 +119,7 @@ function quotaEntries(q: QuotaView): MySetting[] {
 function sandboxEntries(
   cfg: SandboxConfig,
   live: QuotaView['sandboxes'],
-  templateHosts: readonly { id: string }[],
+  reportingHosts: readonly string[],
 ): MySetting[] {
   const op = (key: string, value: unknown, env: string, input: string): MySetting => ({
     key,
@@ -163,16 +164,13 @@ function sandboxEntries(
       'SBX_MAX_CONCURRENT_CREATES',
     ),
     op('egress.credentials', cfg.egress !== undefined, 'SH_EGRESS_HOSTS', 'SBX_EGRESS_CREDENTIALS'),
-    // Per host, only whether it runs an egress proxy: never its allowlist, workers or bearer.
+    // Per host, only whether it runs an egress proxy: never its allowlist, workers or bearer. Only
+    // the hosts reporting now, the ones `GET /v1/templates`' hosts block (`sbx hosts`) already
+    // lists, so this read names no host id that one does not.
     op(
       'egress.byHost',
       Object.fromEntries(
-        [
-          ...new Set([
-            ...templateHosts.map((h) => h.id),
-            ...(cfg.egress?.hosts ?? []).map((h) => h.id),
-          ]),
-        ]
+        [...reportingHosts]
           .sort()
           .map((id) => [id, cfg.egress?.hosts.some((h) => h.id === id) === true]),
       ),
@@ -271,7 +269,13 @@ export const MY_SETTINGS_HANDLERS: Record<string, Handler> = {
     }
     if (deps.config.sandbox) {
       live ??= await liveSandboxCap(deps, p.sub);
-      settings.push(...sandboxEntries(deps.config.sandbox, live, deps.config.templateHosts ?? []));
+      settings.push(
+        ...sandboxEntries(
+          deps.config.sandbox,
+          live,
+          freshHosts(deps).map(([id]) => id),
+        ),
+      );
     }
     const body: MySettingsView = { schema: MY_SETTINGS_SCHEMA, subject: p.sub, policy, settings };
     return { status: 200, body };

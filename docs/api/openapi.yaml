@@ -4386,9 +4386,9 @@ paths:
           `sandbox.cacheDropCeilingS`, `sandbox.lifetimeS` (the default idle lifetime),
           `sandbox.maxLifetimeS`, `sandbox.maxPerSubject` (`{limit, used}`: the caller's live
           sandboxes), `sandbox.maxConcurrentCreates` (per replica), `egress.credentials`
-          (whether user-scoped egress credentials are on) and `egress.byHost` (per template
-          or egress host id, whether it runs an egress proxy; never its allowlist, workers or
-          bearer).
+          (whether user-scoped egress credentials are on) and `egress.byHost` (per template host
+          reporting now, the hosts `GET /v1/templates`' `hosts` block lists, whether it runs an
+          egress proxy; never another host id, nor an allowlist, workers or a bearer).
 
         Only the caller's resolved values: an admin-set override is folded into the counters
         (`source: policy:quotaBySubject`), and no other subject's quota, nor `quotaBySubject`

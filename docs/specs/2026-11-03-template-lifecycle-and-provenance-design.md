@@ -717,8 +717,9 @@ check as `GET /v1/quota` and changes nothing.
   on the sandbox profile the limits `POST /v1/sandboxes` checks: the modes allowed, the
   idle-timeout and cache-drop ceilings, the default and maximum idle lifetime, the live-sandbox
   cap with the caller's use, the per-replica create cap, whether egress credentials are on, and
-  per host only whether it runs an egress proxy (never its allowlist). The answer carries the
-  policy's digest and record, as `GET /v1/policy` does.
+  per template host reporting now (the ones the hosts block lists, no other id) only whether it
+  runs an egress proxy (never its allowlist). The answer carries the policy's digest and record,
+  as `GET /v1/policy` does.
 - **Where each comes from, and who changes it.** `source` is `policy:quotaBySubject` (the caller's
   override), `policy:quota` (the default), `policy:<field>` or `env:<KEY>` (a deployment setting,
   or its default when unset). `writeRole` is `admin` (changed at runtime) or `operator` (a
