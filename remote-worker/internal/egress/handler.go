@@ -180,6 +180,14 @@ func (pc *proxyConn) serve() {
 	}
 }
 
+// protoAccepted: HTTP/1.1, and for a CONNECT HTTP/1.0 too. Python's http.client
+// (pip, requests, urllib3) opens every proxy tunnel with `CONNECT host:port
+// HTTP/1.0`; a CONNECT has no body and its tunnel is the same at either version.
+// A forwarded request stays 1.1 only: its keep-alive and framing are 1.1's.
+func protoAccepted(r *http.Request, connect bool) bool {
+	return r.ProtoMajor == 1 && (r.ProtoMinor == 1 || (connect && r.ProtoMinor == 0))
+}
+
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
@@ -218,7 +226,7 @@ func (pc *proxyConn) handle(r *http.Request, br *bufio.Reader) bool {
 	if !pc.p.countRequest(pc.caller.SessionID) {
 		return refuse(http.StatusTooManyRequests, DecisionRequestCap)
 	}
-	if t.bad || r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+	if t.bad || !protoAccepted(r, t.connect) {
 		return refuse(http.StatusBadRequest, DecisionBadRequest)
 	}
 	if !pc.p.cfg.AllowAll && !Allowed(pc.p.cfg.Allow, t.host, t.port, t.connect) {
