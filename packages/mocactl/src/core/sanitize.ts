@@ -16,3 +16,12 @@ const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 export function sanitizeRemote(s: string): string {
   return stripVTControlCharacters(s).replace(CONTROLS, '');
 }
+
+/**
+ * A server string as one line of text safe to print in a padded table column: sanitizeRemote, then
+ * each run of `\n` and `\t` as one space (in a cell, a newline would forge an output line and a
+ * tab would break the alignment).
+ */
+export function sanitizeCell(s: string): string {
+  return sanitizeRemote(s).replace(/[\n\t]+/g, ' ');
+}

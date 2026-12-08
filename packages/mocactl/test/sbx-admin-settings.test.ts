@@ -58,10 +58,18 @@ const VIEW = {
       writer: "the host's host-agent.env (SBX_AGENT_INSTALL)",
     },
     {
+      key: 'host.kvm-1.reportedAt',
+      scope: 'host',
+      value: 1765224000,
+      source: 'host-report:kvm-1',
+      writeRole: 'host agent',
+      writer: "the host agent's inventory, at every poll",
+    },
+    {
       key: 'host.kvm-2.reportedAt',
       scope: 'host',
       value: null,
-      source: 'host-report:kvm-2',
+      source: 'no-report:kvm-2',
       writeRole: 'host agent',
       writer: "the host agent's inventory, at every poll",
     },
@@ -92,7 +100,12 @@ describe('mocactl sbx admin settings', () => {
     // An object past the cell's width is cut; --json has it whole.
     expect(row('policy.quota')[1]).toMatch(/^\{"templates":100,.*…$/);
     expect(row('host.kvm-1.agentInstall').slice(1, 3)).toEqual(['true', 'host-report:kvm-1']);
-    expect(row('host.kvm-2.reportedAt')[1]).toBe('-');
+    // A host's reportedAt as an ISO time (--json keeps the epoch); a host that never reported: -.
+    expect(row('host.kvm-1.reportedAt').slice(1, 3)).toEqual([
+      '2025-12-08T20:00:00.000Z',
+      'host-report:kvm-1',
+    ]);
+    expect(row('host.kvm-2.reportedAt').slice(1, 3)).toEqual(['-', 'no-report:kvm-2']);
     expect(lines).toContain(`policy sha256:${'d'.repeat(64)} (record sha256:${'e'.repeat(64)})`);
   });
 
@@ -126,6 +139,28 @@ describe('mocactl sbx admin settings', () => {
     };
     expect(at('a.wide')).toBe(at('c.ascii'));
     expect(at('b.astral')).toBe(at('c.ascii'));
+  });
+
+  it('collapses a newline or tab in a value, so a value cannot forge a row', async () => {
+    const { home, env, io } = setup();
+    const forged = 'ok\nhost.kvm-1.token  set  env:SH_HOST_TOKEN_KVM_1  operator  forged';
+    const view = {
+      ...VIEW,
+      settings: [
+        { ...VIEW.settings[0]!, key: 'policy.allowedRegistries', value: ['quay.io', forged] },
+        { ...VIEW.settings[0]!, key: 'relay.releaseControlUrl', value: 'https://r.local\n\tx' },
+      ],
+    };
+    const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body: view }) });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      0,
+    );
+    const lines = io.outs.join('').split('\n');
+    // The header, the two rows, the policy line, and the final newline's empty string.
+    expect(lines).toHaveLength(5);
+    expect(lines.filter((l) => l.startsWith('host.'))).toEqual([]);
+    expect(lines[1]).toMatch(/^policy\.allowedRegistries +quay\.io,ok host\.kvm-1\.token {2}set/);
+    expect(lines[2]).toMatch(/^relay\.releaseControlUrl +https:\/\/r\.local x +env:/);
   });
 
   it('counts the BMP East Asian wide symbols two: watch, coffee, check mark, star, zodiac', () => {

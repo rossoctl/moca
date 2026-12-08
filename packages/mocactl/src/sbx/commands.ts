@@ -6,7 +6,7 @@ import { q } from '@moca/sandbox-client';
 import { ApiError, TOKEN_CODES } from '../api/errors.js';
 import { deviceLogin, toCachedAuth } from '../core/auth.js';
 import { describeError, describeLoginError, displayUrl } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import { sameControlPlane, saveConfig, storedLoginUrl } from '../config.js';
 import { deviceLoginEnd, devicePrompt, type Io, type LoginHelpers } from '../headless.js';
 import { setAuth, type RefreshFailure, type Runtime } from '../runtime.js';
@@ -1662,20 +1662,33 @@ export async function cmdSubjectChange(
 /** The widest value cell; a longer one (a profile, the quotas) is cut, and `--json` has it whole. */
 const SETTING_CELL = 48;
 
-/** A setting's value in one table cell: `set`/`unset` for a secret, JSON past a scalar, cut short. */
+/** The largest epoch (s) a Date holds; past it (or NaN) the value prints as sent. */
+const MAX_EPOCH_S = 8.64e12;
+
+/** A host's `reportedAt` (an epoch in seconds), which the table prints as an ISO time. */
+const isReportedAt = (st: SbxSetting) =>
+  st.scope === 'host' && st.key.startsWith('host.') && st.key.endsWith('.reportedAt');
+
+/**
+ * A setting's value in one table cell: `set`/`unset` for a secret, a host's `reportedAt` as an ISO
+ * time, JSON past a scalar, one line (sanitizeCell), cut short. `--json` has the value as sent.
+ */
 function settingCell(st: SbxSetting): string {
   if (st.set !== undefined) return st.set ? 'set' : 'unset';
   const v = st.value;
   const text =
     v === null || v === undefined
       ? '-'
-      : typeof v === 'string'
-        ? v
-        : Array.isArray(v) && v.every((x) => typeof x === 'string')
-          ? v.join(',') || '-'
-          : JSON.stringify(v);
-  // By code point, so a cut never splits a surrogate pair.
-  const points = [...sanitizeRemote(text)];
+      : typeof v === 'number' && isReportedAt(st) && Math.abs(v) <= MAX_EPOCH_S
+        ? when(v)
+        : typeof v === 'string'
+          ? v
+          : Array.isArray(v) && v.every((x) => typeof x === 'string')
+            ? v.join(',') || '-'
+            : JSON.stringify(v);
+  // One line first (a newline in a value would forge a row), then by code point, so a cut never
+  // splits a surrogate pair.
+  const points = [...sanitizeCell(text)];
   return points.length > SETTING_CELL
     ? `${points.slice(0, SETTING_CELL - 1).join('')}…`
     : points.join('');
@@ -1694,11 +1707,11 @@ export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
       return SBX_EXIT.ok;
     }
     const rows = v.settings.map((st) => [
-      sanitizeRemote(st.key),
+      sanitizeCell(st.key),
       settingCell(st),
-      sanitizeRemote(st.source),
-      sanitizeRemote(st.writeRole),
-      sanitizeRemote(st.writer),
+      sanitizeCell(st.source),
+      sanitizeCell(st.writeRole),
+      sanitizeCell(st.writer),
     ]);
     c.io.out(columns(['KEY', 'VALUE', 'SOURCE', 'WHO', 'HOW'], rows));
     c.io.out(

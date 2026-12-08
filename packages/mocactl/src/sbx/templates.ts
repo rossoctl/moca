@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { TOKEN_MARGIN_S, WORKSPACE } from '@moca/sandbox-client';
 import { ApiError } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import type {
   SbxBuild,
   SbxHost,
@@ -169,11 +169,10 @@ type SbxPolicyProfile = SbxPolicy['profiles'][string];
 
 /**
  * A server value as one line of text safe to print in a padded column (a number the server sent as
- * anything else, too). sanitizeRemote keeps `\n` and `\t`, which suit free text; in a cell, a
- * newline would forge an output line and a tab would break the alignment, so each run of them is
- * one space here.
+ * anything else, too): sanitizeCell. sanitizeRemote keeps `\n` and `\t`, which suit free text; in
+ * a cell each run of them is one space.
  */
-const cell = (v: unknown) => sanitizeRemote(String(v)).replace(/[\n\t]+/g, ' ');
+const cell = (v: unknown) => sanitizeCell(String(v));
 
 /** An envelope limit: `= N` where the profile pins the size exactly, else `<= N`. */
 const limit = (max: number, exact: number | undefined) =>
