@@ -378,8 +378,9 @@ admins only:
   mocactl sbx admin settings [--json]            the settings the control plane runs with: per
                                                  setting its value (a token, key or CA only as set
                                                  or unset), its source (env:NAME, default,
-                                                 policy:FIELD, host-report:HOST), who may change it
-                                                 and how (admins only; a read, changes nothing)
+                                                 policy:FIELD, host-report:HOST, no-report:HOST
+                                                 for a host that never reported), who may change
+                                                 it and how (admins only; a read, changes nothing)
   mocactl sbx admin subjects [--json]            every enrolled subject and its roles (admins only)
   mocactl sbx admin subjects enroll|unenroll SUBJECT [--json]
                                                  enroll SUBJECT (github:<id> or oidc:<sub>) or unenroll

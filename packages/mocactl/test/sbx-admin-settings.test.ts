@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { sbxMain } from '../src/sbx/cli.js';
+import { columns, displayWidth } from '../src/sbx/commands.js';
 import { fakeCp, setup } from './helpers/sbx.js';
 
 // `mocactl sbx admin settings`: the effective-settings read (GET /v1/admin/settings).
@@ -93,6 +94,54 @@ describe('mocactl sbx admin settings', () => {
     expect(row('host.kvm-1.agentInstall').slice(1, 3)).toEqual(['true', 'host-report:kvm-1']);
     expect(row('host.kvm-2.reportedAt')[1]).toBe('-');
     expect(lines).toContain(`policy sha256:${'d'.repeat(64)} (record sha256:${'e'.repeat(64)})`);
+  });
+
+  it('cuts a non-ASCII value by code point and keeps the columns aligned', async () => {
+    const { home, env, io } = setup();
+    // 60 astral code points (each a surrogate pair in UTF-16): a cut by .length would split one.
+    const long = '\u{1F600}'.repeat(60);
+    const view = {
+      ...VIEW,
+      settings: [
+        { ...VIEW.settings[0]!, key: 'a.wide', value: '漢字' },
+        { ...VIEW.settings[0]!, key: 'b.astral', value: long },
+        { ...VIEW.settings[0]!, key: 'c.ascii', value: 'plain' },
+      ],
+    };
+    const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body: view }) });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      0,
+    );
+    const lines = io.outs.join('').split('\n');
+    const cell = lines.find((l) => l.startsWith('b.astral '))!.split(/ {2,}/)[1]!;
+    expect([...cell]).toHaveLength(48);
+    expect(cell.endsWith('…')).toBe(true);
+    expect(cell).not.toMatch(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+    );
+    // The SOURCE column starts at the same display column on every row.
+    const at = (key: string) => {
+      const l = lines.find((x) => x.startsWith(`${key} `))!;
+      return displayWidth(l.slice(0, l.indexOf('env:')));
+    };
+    expect(at('a.wide')).toBe(at('c.ascii'));
+    expect(at('b.astral')).toBe(at('c.ascii'));
+  });
+
+  it('pads columns by display width, a wide character counting two', () => {
+    expect(displayWidth('abc')).toBe(3);
+    expect(displayWidth('漢字')).toBe(4);
+    expect(displayWidth('\u{1F600}')).toBe(2);
+    expect(displayWidth('é')).toBe(1);
+    expect(
+      columns(
+        ['K', 'V'],
+        [
+          ['漢', 'x'],
+          ['ab', 'y'],
+        ],
+      ),
+    ).toBe('K   V\n漢  x\nab  y\n');
   });
 
   it('prints the answer as sent with --json', async () => {

@@ -164,8 +164,9 @@ export interface SbxSetting {
   value?: unknown;
   set?: boolean;
   /**
-   * `env:<NAME>`, `default`, `policy:<field>` or `host-report:<host id>`: the last, as this replica last heard from each host; empty until each host's next inventory after a restart
-   * (`reportedAt` shows the age).
+   * `env:<NAME>`, `default`, `policy:<field>`, `host-report:<host id>` (as this replica last heard
+   * from each host; empty until each host's next inventory after a restart; `reportedAt` shows
+   * the age) or `no-report:<host id>` (a configured host that never reported).
    */
   source: string;
   writeRole: string;

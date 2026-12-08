@@ -411,14 +411,44 @@ export async function cmdLogout(c: SbxCtx): Promise<number> {
 const when = (epochS: number) => new Date(epochS * 1000).toISOString();
 
 /**
+ * Whether a code point takes two terminal columns: the East Asian wide and fullwidth blocks and
+ * the emoji planes. A cheap range check, not the whole Unicode width table; a combining mark is
+ * still counted as one.
+ */
+function isWide(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe4f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+/** The columns a string takes in a terminal: by code point, two for a wide one (isWide). */
+export function displayWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) w += isWide(ch.codePointAt(0)!) ? 2 : 1;
+  return w;
+}
+
+/**
  * A table: the header, then the rows (cells already sanitized), each column as wide as its widest
  * cell so a long value cannot shift the columns after it, two spaces apart; the last column is not
- * padded, so no line ends in spaces.
+ * padded, so no line ends in spaces. Widths are display widths (displayWidth), not UTF-16 lengths,
+ * so a non-ASCII cell does not shift the columns after it.
  */
 export function columns(header: string[], rows: string[][]): string {
-  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i]!.length)));
+  const widths = header.map((h, i) =>
+    Math.max(displayWidth(h), ...rows.map((r) => displayWidth(r[i]!))),
+  );
+  const pad = (v: string, w: number) => v + ' '.repeat(Math.max(0, w - displayWidth(v)));
   const line = (cells: string[]) =>
-    cells.map((v, i) => (i < cells.length - 1 ? v.padEnd(widths[i]!) : v)).join('  ') + '\n';
+    cells.map((v, i) => (i < cells.length - 1 ? pad(v, widths[i]!) : v)).join('  ') + '\n';
   return [header, ...rows].map(line).join('');
 }
 
@@ -1564,8 +1594,11 @@ function settingCell(st: SbxSetting): string {
         : Array.isArray(v) && v.every((x) => typeof x === 'string')
           ? v.join(',') || '-'
           : JSON.stringify(v);
-  const clean = sanitizeRemote(text);
-  return clean.length > SETTING_CELL ? `${clean.slice(0, SETTING_CELL - 1)}…` : clean;
+  // By code point, so a cut never splits a surrogate pair.
+  const points = [...sanitizeRemote(text)];
+  return points.length > SETTING_CELL
+    ? `${points.slice(0, SETTING_CELL - 1).join('')}…`
+    : points.join('');
 }
 
 /**
