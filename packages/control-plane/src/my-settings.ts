@@ -115,16 +115,32 @@ function quotaEntries(q: QuotaView): MySetting[] {
   return out;
 }
 
-/** The deployment variables the entries below read: the names `settingsEnv` is taken from. */
+/**
+ * Each deployment entry's variable and the deploy/sbx/setup.sh input that sets it: the one table
+ * sandboxEntries reads and MY_SETTINGS_ENV_NAMES is derived from, so an entry cannot read a
+ * variable the names miss.
+ */
+const DEPLOYMENT_ENV = {
+  'sandbox.modesAllowed': ['SH_SANDBOX_MODES_ALLOWED', 'SBX_MODES_ALLOWED'],
+  'sandbox.idleCeilingS': ['SH_SANDBOX_IDLE_CEILING_S', 'SBX_IDLE_CEILING_S'],
+  'sandbox.cacheDropCeilingS': [
+    'SH_SANDBOX_CACHE_DROP_CEILING_S',
+    'SBX_LEASE_CACHE_DROP_CEILING_S',
+  ],
+  'sandbox.lifetimeS': ['SH_SANDBOX_LIFETIME_SECONDS', 'SBX_LIFETIME_DAYS'],
+  'sandbox.maxLifetimeS': ['SH_SANDBOX_MAX_LIFETIME_SECONDS', 'SBX_MAX_LIFETIME_DAYS'],
+  'sandbox.maxPerSubject': ['SH_SANDBOX_MAX_PER_SUBJECT', 'SBX_MAX_PER_SUBJECT'],
+  'sandbox.maxConcurrentCreates': [
+    'SH_SANDBOX_MAX_CONCURRENT_CREATES',
+    'SBX_MAX_CONCURRENT_CREATES',
+  ],
+  'egress.credentials': ['SH_EGRESS_HOSTS', 'SBX_EGRESS_CREDENTIALS'],
+  'egress.byHost': ['SH_EGRESS_HOSTS', 'SBX_EGRESS_HOSTS'],
+} as const satisfies Record<string, readonly [env: string, input: string]>;
+
+/** The deployment variables the entries read: the names `settingsEnv` is taken from. */
 export const MY_SETTINGS_ENV_NAMES: readonly string[] = [
-  'SH_SANDBOX_MODES_ALLOWED',
-  'SH_SANDBOX_IDLE_CEILING_S',
-  'SH_SANDBOX_CACHE_DROP_CEILING_S',
-  'SH_SANDBOX_LIFETIME_SECONDS',
-  'SH_SANDBOX_MAX_LIFETIME_SECONDS',
-  'SH_SANDBOX_MAX_PER_SUBJECT',
-  'SH_SANDBOX_MAX_CONCURRENT_CREATES',
-  'SH_EGRESS_HOSTS',
+  ...new Set(Object.values(DEPLOYMENT_ENV).map(([env]) => env)),
 ];
 
 /**
@@ -149,49 +165,30 @@ function sandboxEntries(
   reportingHosts: readonly string[],
   settingsEnv: readonly string[] | undefined,
 ): MySetting[] {
-  const op = (key: string, value: unknown, env: string, input: string): MySetting => ({
-    key,
-    scope: 'deployment',
-    value,
-    source: envSource(env, settingsEnv),
-    writeRole: 'operator',
-    writer: byOperator(input),
-  });
+  const op = (key: keyof typeof DEPLOYMENT_ENV, value: unknown): MySetting => {
+    const [env, input] = DEPLOYMENT_ENV[key];
+    return {
+      key,
+      scope: 'deployment',
+      value,
+      source: envSource(env, settingsEnv),
+      writeRole: 'operator',
+      writer: byOperator(input),
+    };
+  };
   return [
     // per-exec is always allowed (lease-mode spec §8.1, ruling R7); the setting governs the leases.
-    op(
-      'sandbox.modesAllowed',
-      ['per-exec', ...[...cfg.modesAllowed].filter((m) => m !== 'per-exec').sort()],
-      'SH_SANDBOX_MODES_ALLOWED',
-      'SBX_MODES_ALLOWED',
-    ),
-    op('sandbox.idleCeilingS', cfg.idleCeilingS, 'SH_SANDBOX_IDLE_CEILING_S', 'SBX_IDLE_CEILING_S'),
-    op(
-      'sandbox.cacheDropCeilingS',
-      cfg.cacheDropCeilingS,
-      'SH_SANDBOX_CACHE_DROP_CEILING_S',
-      'SBX_LEASE_CACHE_DROP_CEILING_S',
-    ),
-    op('sandbox.lifetimeS', cfg.lifetimeS, 'SH_SANDBOX_LIFETIME_SECONDS', 'SBX_LIFETIME_DAYS'),
-    op(
-      'sandbox.maxLifetimeS',
-      cfg.maxLifetimeS,
-      'SH_SANDBOX_MAX_LIFETIME_SECONDS',
-      'SBX_MAX_LIFETIME_DAYS',
-    ),
-    op(
-      'sandbox.maxPerSubject',
-      live ?? { limit: cfg.maxPerSubject, used: 0 },
-      'SH_SANDBOX_MAX_PER_SUBJECT',
-      'SBX_MAX_PER_SUBJECT',
-    ),
-    op(
-      'sandbox.maxConcurrentCreates',
-      cfg.maxConcurrentCreates,
-      'SH_SANDBOX_MAX_CONCURRENT_CREATES',
-      'SBX_MAX_CONCURRENT_CREATES',
-    ),
-    op('egress.credentials', cfg.egress !== undefined, 'SH_EGRESS_HOSTS', 'SBX_EGRESS_CREDENTIALS'),
+    op('sandbox.modesAllowed', [
+      'per-exec',
+      ...[...cfg.modesAllowed].filter((m) => m !== 'per-exec').sort(),
+    ]),
+    op('sandbox.idleCeilingS', cfg.idleCeilingS),
+    op('sandbox.cacheDropCeilingS', cfg.cacheDropCeilingS),
+    op('sandbox.lifetimeS', cfg.lifetimeS),
+    op('sandbox.maxLifetimeS', cfg.maxLifetimeS),
+    op('sandbox.maxPerSubject', live ?? { limit: cfg.maxPerSubject, used: 0 }),
+    op('sandbox.maxConcurrentCreates', cfg.maxConcurrentCreates),
+    op('egress.credentials', cfg.egress !== undefined),
     // Per host, only whether it runs an egress proxy: never its allowlist, workers or bearer. Only
     // the hosts reporting now, the ones `GET /v1/templates`' hosts block (`sbx hosts`) already
     // lists, so this read names no host id that one does not.
@@ -202,8 +199,6 @@ function sandboxEntries(
           .sort()
           .map((id) => [id, cfg.egress?.hosts.some((h) => h.id === id) === true]),
       ),
-      'SH_EGRESS_HOSTS',
-      'SBX_EGRESS_HOSTS',
     ),
   ];
 }

@@ -9,6 +9,7 @@ import { HANDLERS } from '../src/handlers.js';
 import { configFromEnv } from '../src/main.js';
 import { HostRegistry } from '../src/host-handlers.js';
 import {
+  MY_SETTINGS_ENV_NAMES,
   MY_SETTINGS_SCHEMA,
   mySettingsEnvSet,
   type MySetting,
@@ -408,6 +409,19 @@ describe('GET /v1/me/settings: env or default (§6.2.1)', () => {
     expect(entry(v, 'sandbox.maxPerSubject')?.writer).toBe(
       'set by your operator (deploy/sbx/setup.sh SBX_MAX_PER_SUBJECT)',
     );
+  });
+
+  it('takes settingsEnv from the variable of every deployment entry', async () => {
+    // Every name in MY_SETTINGS_ENV_NAMES set at boot: an entry whose variable the list lacked
+    // would say `default` here, as it would for an operator who set it.
+    const config = { ...configFromEnv(bootEnv()), settingsEnv: [...MY_SETTINGS_ENV_NAMES] };
+    const v = await read(makeDeps({ config }), user);
+    const deployment = v.settings.filter((s) => s.scope === 'deployment');
+    expect(deployment.length).toBeGreaterThan(0);
+    for (const s of deployment) {
+      expect(s.source, s.key).toMatch(/^env:/);
+      expect(MY_SETTINGS_ENV_NAMES, s.key).toContain(s.source.slice('env:'.length));
+    }
   });
 
   it('takes the names only, never a value', () => {
