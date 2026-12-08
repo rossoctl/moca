@@ -1446,6 +1446,277 @@ describe('errors keep the rule and the quota', () => {
   });
 });
 
+describe('sbx settings (§6.2.1)', () => {
+  const view = {
+    schema: 'moca-my-settings/1',
+    subject: 'github:1',
+    policy: { digest: 'sha256:abc', record: 'r-1' },
+    settings: [
+      {
+        key: 'quota.templates',
+        scope: 'user',
+        value: { limit: 5, used: 2 },
+        source: 'policy:quotaBySubject',
+        writeRole: 'admin',
+        writer: 'mocactl sbx templates quota github:1 --templates N (an admin)',
+      },
+      {
+        key: 'quota.memoryMib',
+        scope: 'user',
+        value: { limitMib: 4096, usedMib: 1152, source: 'subject', charged: [] },
+        source: 'policy:quotaBySubject',
+        writeRole: 'admin',
+        writer: 'mocactl sbx templates quota github:1 --memory-mib N (an admin)',
+      },
+      {
+        key: 'policy.maintenance',
+        scope: 'policy',
+        value: false,
+        source: 'policy:maintenance',
+        writeRole: 'admin',
+        writer: 'set by your admin (PUT /v1/policy)',
+      },
+      {
+        key: 'policy.defaultProfile',
+        scope: 'policy',
+        value: 'base',
+        source: 'policy:defaultProfile',
+        writeRole: 'admin',
+        writer: 'set by your admin (PUT /v1/policy)',
+      },
+      {
+        key: 'policy.allowedRepositories',
+        scope: 'policy',
+        value: { 'quay.io': ['team/*', 'library/python'] },
+        source: 'policy:allowedRepositories',
+        writeRole: 'admin',
+        writer: 'set by your admin (PUT /v1/policy; adding one needs a settings admin)',
+      },
+      {
+        key: 'policy.profiles.base',
+        scope: 'policy',
+        value: {
+          default: true,
+          requires: [],
+          envelope: { maxGuestMb: 16384, maxVcpus: 8, maxWorkspaceMb: 16384 },
+          exactSizeChecked: false,
+          selfAttest: false,
+          selfAttestEgress: false,
+          requireOfflineGate: true,
+        },
+        source: 'policy:profiles',
+        writeRole: 'admin',
+        writer: 'set by your admin (PUT /v1/policy)',
+      },
+      {
+        key: 'policy.profiles.team',
+        scope: 'policy',
+        value: {
+          default: false,
+          requires: ['X1', 'X15'],
+          envelope: { maxGuestMb: 8192, maxVcpus: 4, maxWorkspaceMb: 8192 },
+          exactSizeChecked: false,
+          selfAttest: true,
+          selfAttestEgress: true,
+          requireOfflineGate: false,
+        },
+        source: 'policy:profiles',
+        writeRole: 'admin',
+        writer: 'set by your admin (PUT /v1/policy)',
+      },
+      {
+        key: 'policy.profiles.benchmark',
+        scope: 'policy',
+        value: {
+          default: false,
+          requires: ['X1', 'X15'],
+          envelope: {
+            maxGuestMb: 4096,
+            maxVcpus: 2,
+            maxWorkspaceMb: 8192,
+            exact: { guestMb: 4096, vcpus: 2 },
+          },
+          exactSizeChecked: true,
+          selfAttest: false,
+          selfAttestEgress: false,
+          requireOfflineGate: true,
+        },
+        source: 'policy:profiles',
+        writeRole: 'admin',
+        writer: 'set by your admin (PUT /v1/policy)',
+      },
+      {
+        key: 'sandbox.modesAllowed',
+        scope: 'deployment',
+        value: ['per-exec', 'lease'],
+        source: 'env:SH_SANDBOX_MODES_ALLOWED',
+        writeRole: 'operator',
+        writer: 'set by your operator (deploy/sbx/setup.sh SBX_MODES_ALLOWED)',
+      },
+      {
+        key: 'sandbox.idleCeilingS',
+        scope: 'deployment',
+        value: 1800,
+        source: 'env:SH_SANDBOX_IDLE_CEILING_S',
+        writeRole: 'operator',
+        writer: 'set by your operator (deploy/sbx/setup.sh SBX_IDLE_CEILING_S)',
+      },
+      {
+        key: 'sandbox.maxPerSubject',
+        scope: 'deployment',
+        value: { limit: 3, used: 1 },
+        source: 'env:SH_SANDBOX_MAX_PER_SUBJECT',
+        writeRole: 'operator',
+        writer: 'set by your operator (deploy/sbx/setup.sh SBX_MAX_PER_SUBJECT)',
+      },
+      {
+        key: 'egress.byHost',
+        scope: 'deployment',
+        value: { 'kvm-a': true, 'kvm-b': false },
+        source: 'env:SH_EGRESS_HOSTS',
+        writeRole: 'operator',
+        writer: 'set by your operator (deploy/sbx/setup.sh SBX_EGRESS_HOSTS)',
+      },
+    ],
+  };
+
+  it('prints a table of each setting, its value, source and who changes it; --json as sent', async () => {
+    const w = world({ 'GET /v1/me/settings': () => ({ status: 200, body: view }) });
+    expect(await w.run(['settings'])).toBe(0);
+    expect(w.out()).toBe(
+      'github:1\n' +
+        'SETTING                     VALUE                                                                                                                                                   SOURCE                          CHANGED BY\n' +
+        'quota.templates             2 of 5                                                                                                                                                  policy:quotaBySubject           mocactl sbx templates quota github:1 --templates N (an admin)\n' +
+        'quota.memoryMib             1152 of 4096 MiB                                                                                                                                        policy:quotaBySubject           mocactl sbx templates quota github:1 --memory-mib N (an admin)\n' +
+        'policy.maintenance          off                                                                                                                                                     policy:maintenance              set by your admin (PUT /v1/policy)\n' +
+        'policy.defaultProfile       base (used without --profile; requires no rule)                                                                                                         policy:defaultProfile           set by your admin (PUT /v1/policy)\n' +
+        'policy.allowedRepositories  quay.io: team/*, library/python                                                                                                                         policy:allowedRepositories      set by your admin (PUT /v1/policy; adding one needs a settings admin)\n' +
+        'policy.profiles.base        guest <= 16384 MiB, vcpus <= 8, workspace <= 16384 MiB; requires no rule (a gate record you send must have its floor checked offline); default          policy:profiles                 set by your admin (PUT /v1/policy)\n' +
+        'policy.profiles.team        guest <= 8192 MiB, vcpus <= 4, workspace <= 8192 MiB; requires X1, X15; X15 size unchecked; own gate record ok (offline floor not required), egress ok  policy:profiles                 set by your admin (PUT /v1/policy)\n' +
+        'policy.profiles.benchmark   guest = 4096 MiB, vcpus = 2, workspace <= 8192 MiB; requires X1, X15; admin-trusted gate record (offline floor required)                                policy:profiles                 set by your admin (PUT /v1/policy)\n' +
+        'sandbox.modesAllowed        per-exec, lease                                                                                                                                         env:SH_SANDBOX_MODES_ALLOWED    set by your operator (deploy/sbx/setup.sh SBX_MODES_ALLOWED)\n' +
+        'sandbox.idleCeilingS        1800 s                                                                                                                                                  env:SH_SANDBOX_IDLE_CEILING_S   set by your operator (deploy/sbx/setup.sh SBX_IDLE_CEILING_S)\n' +
+        'sandbox.maxPerSubject       1 of 3                                                                                                                                                  env:SH_SANDBOX_MAX_PER_SUBJECT  set by your operator (deploy/sbx/setup.sh SBX_MAX_PER_SUBJECT)\n' +
+        'egress.byHost               kvm-a yes, kvm-b no                                                                                                                                     env:SH_EGRESS_HOSTS             set by your operator (deploy/sbx/setup.sh SBX_EGRESS_HOSTS)\n',
+    );
+    expect(w.cp.calls.map((k) => `${k.method} ${k.path}`)).toContain('GET /v1/me/settings');
+    expect(await w.run(['settings', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toEqual(view);
+  });
+
+  it("says beside a profile's gate record, or one a create sends, whether its floor must be checked offline", async () => {
+    const profile = (value: Record<string, unknown>) => ({
+      ...view,
+      settings: [
+        {
+          key: 'policy.profiles.p',
+          scope: 'policy',
+          value: {
+            default: false,
+            requires: ['X1'],
+            envelope: { maxGuestMb: 4096, maxVcpus: 2, maxWorkspaceMb: 8192 },
+            exactSizeChecked: false,
+            selfAttest: true,
+            selfAttestEgress: false,
+            ...value,
+          },
+          source: 'policy:profiles',
+          writeRole: 'admin',
+          writer: 'set by your admin (PUT /v1/policy)',
+        },
+      ],
+    });
+    for (const [value, text] of [
+      [{ requireOfflineGate: true }, 'own gate record ok (offline floor required)'],
+      [{ requireOfflineGate: false }, 'own gate record ok (offline floor not required)'],
+      // Absent, as from a control plane that does not send it: required, checkCreate's default.
+      [{}, 'own gate record ok (offline floor required)'],
+      [
+        { selfAttest: false, requireOfflineGate: false },
+        'admin-trusted gate record (offline floor not required)',
+      ],
+    ] as const) {
+      const w = world({ 'GET /v1/me/settings': () => ({ status: 200, body: profile(value) }) });
+      expect(await w.run(['settings'])).toBe(0);
+      expect(w.out(), JSON.stringify(value)).toContain(`; requires X1; ${text}  `);
+    }
+    // A profile that requires no gate record still checks the floor of one a create sends
+    // (checkCreate's X1.offline runs whenever a gate record is sent), unless it says not.
+    for (const [value, text] of [
+      [
+        { requireOfflineGate: true },
+        '; requires no rule (a gate record you send must have its floor checked offline)  ',
+      ],
+      [{}, '; requires no rule (a gate record you send must have its floor checked offline)  '],
+      [
+        { requires: ['X15'] },
+        '; requires X15 (a gate record you send must have its floor checked offline); X15 size unchecked  ',
+      ],
+    ] as const) {
+      const w = world({
+        'GET /v1/me/settings': () => ({
+          status: 200,
+          body: profile({ requires: [], selfAttest: false, ...value }),
+        }),
+      });
+      expect(await w.run(['settings'])).toBe(0);
+      expect(w.out(), JSON.stringify(value)).toContain(text);
+    }
+    const n = world({
+      'GET /v1/me/settings': () => ({
+        status: 200,
+        body: profile({ requires: [], selfAttest: false, requireOfflineGate: false }),
+      }),
+    });
+    expect(await n.run(['settings'])).toBe(0);
+    expect(n.out()).toContain('; requires no rule  ');
+    expect(n.out()).not.toContain('offline');
+  });
+
+  it('says so when nothing applies, and shows a null value as none', async () => {
+    const w = world({
+      'GET /v1/me/settings': () => ({
+        status: 200,
+        body: { ...view, policy: null, settings: [] },
+      }),
+    });
+    expect(await w.run(['settings'])).toBe(0);
+    expect(w.out()).toBe('github:1\nno settings apply on this deployment\n');
+    const n = world({
+      'GET /v1/me/settings': () => ({
+        status: 200,
+        body: { ...view, settings: [{ ...view.settings[1]!, value: null, source: 'none' }] },
+      }),
+    });
+    expect(await n.run(['settings'])).toBe(0);
+    expect(n.out()).toContain('quota.memoryMib  none   none');
+  });
+
+  it('keeps a server value from forging an output line', async () => {
+    const w = world({
+      'GET /v1/me/settings': () => ({
+        status: 200,
+        body: { ...view, settings: [{ ...view.settings[2]!, writer: 'x\nforged line' }] },
+      }),
+    });
+    expect(await w.run(['settings'])).toBe(0);
+    expect(w.out().split('\n').filter(Boolean)).toHaveLength(3);
+  });
+
+  it('takes no argument, and reports a refusal as any read does', async () => {
+    const w = world({
+      'GET /v1/me/settings': () => ({
+        status: 403,
+        body: { error: 'not_enrolled', message: 'github:1 is not enrolled' },
+      }),
+    });
+    expect(await w.run(['settings', 'extra'])).toBe(2);
+    expect(w.cp.calls).toEqual([]);
+    expect(await w.run(['settings'])).toBe(1);
+    expect(w.err()).toContain('not enrolled');
+  });
+});
+
 describe('sbx quota, policy', () => {
   it('quota: limit and use, and --json', async () => {
     const q = {

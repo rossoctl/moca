@@ -3436,6 +3436,80 @@ function sandboxCreateFingerprint(input: {
   return sha256Hex(canonicalJson(input));
 }
 
+/** `GET /v1/quota`'s answer (template lifecycle spec §6.2; self-serve templates §5.2). */
+export interface QuotaView {
+  subject: string;
+  templates: { limit: number; used: number };
+  buildsQueued: { limit: number; used: number };
+  active: { limit: number; used: number };
+  owned: { limit: number; used: number };
+  quotaSource: 'subject' | 'default';
+  ownedSource: 'subject' | 'default';
+  memory: {
+    limitMib: number;
+    usedMib: number;
+    source: MemoryAllowance['source'];
+    charged: Charge[];
+  } | null;
+  sandboxes?: { limit: number; used: number };
+}
+
+/**
+ * SBX0's live-sandbox cap and `sub`'s live sandboxes: shown where it applies (the sandbox
+ * profile), so a client sees it before a create is refused by it; undefined elsewhere.
+ */
+export async function liveSandboxCap(
+  deps: CpDeps,
+  sub: string,
+): Promise<{ limit: number; used: number } | undefined> {
+  if (!deps.config.sandbox || !deps.sandboxes) return undefined;
+  const nowS = seconds(deps);
+  const live = (await deps.sandboxes.listByOwner(sub, nowS)).filter((r) => isLive(r, nowS));
+  return { limit: deps.config.sandbox.maxPerSubject, used: live.length };
+}
+
+/**
+ * One subject's quotas and their use under the policy `pol`: what `GET /v1/quota` answers, and
+ * what `GET /v1/me/settings` reads its quota entries from, so the two never disagree. Only `sub`'s
+ * own values: its override (if any) is resolved here, and no other subject's is read out.
+ */
+export async function quotaView(deps: CpDeps, sub: string, pol: Policy): Promise<QuotaView> {
+  const { cat } = writable(deps);
+  const quota = quotaFor(pol, sub);
+  const u = await usage(cat, sub);
+  const nowS = seconds(deps);
+  const docs = await cat.list();
+  const autoInstall = deps.config.workerTokens === true;
+  // The builds this subject holds a live lease on (§6.3) that `active` bounds, as activate counts.
+  const active = leasedBy(docs, sub, nowS, pol, autoInstall).length;
+  // The memory allowance (self-serve templates §5.2): null when no allowance rule applies.
+  const allowance = memoryFor(pol, sub, autoInstall);
+  let memory: QuotaView['memory'] = null;
+  if (allowance) {
+    const charged = chargedTo(docs, sub, nowS, hostViewsOf(deps), await busyWorkers(deps, nowS));
+    memory = {
+      limitMib: allowance.limitMib,
+      usedMib: charged.reduce((n, x) => n + x.costMib, 0),
+      source: allowance.source,
+      charged,
+    };
+  }
+  const sandboxes = await liveSandboxCap(deps, sub);
+  return {
+    subject: sub,
+    templates: { limit: quota.templates, used: u.templates },
+    buildsQueued: { limit: quota.buildsQueued, used: u.buildsQueued },
+    active: { limit: quota.active, used: active },
+    owned: { limit: quota.owned, used: u.owned },
+    // Whether this subject has an admin-set quota (§5.2) or the deployment default; owned has
+    // its own, as an override may leave it to the default.
+    quotaSource: pol.quotaBySubject?.[sub] ? 'subject' : 'default',
+    ownedSource: ownedSource(pol, sub),
+    memory,
+    ...(sandboxes ? { sandboxes } : {}),
+  };
+}
+
 export const SANDBOX_HANDLERS: Record<string, Handler> = {
   // The template reads (template lifecycle spec §4), on every route profile (§4.1): on `harness`
   // and `combined` requireReader admits any logged-in subject. The worker id is deployment
@@ -3757,61 +3831,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
 
   getQuota: async (ctx, deps) => {
     const p = requireReader(ctx, deps.config);
-    const { cat, policy } = writable(deps);
+    const { policy } = writable(deps);
     const { policy: pol } = await policy.current();
-    const quota = quotaFor(pol, p.sub);
-    const u = await usage(cat, p.sub);
-    const nowS = seconds(deps);
-    const docs = await cat.list();
-    const autoInstall = deps.config.workerTokens === true;
-    // The builds this subject holds a live lease on (§6.3) that `active` bounds, as activate counts.
-    const active = leasedBy(docs, p.sub, nowS, pol, autoInstall).length;
-    // The memory allowance (self-serve templates §5.2): null when no allowance rule applies.
-    const allowance = memoryFor(pol, p.sub, autoInstall);
-    let memory: {
-      limitMib: number;
-      usedMib: number;
-      source: MemoryAllowance['source'];
-      charged: Charge[];
-    } | null = null;
-    if (allowance) {
-      const charged = chargedTo(
-        docs,
-        p.sub,
-        nowS,
-        hostViewsOf(deps),
-        await busyWorkers(deps, nowS),
-      );
-      memory = {
-        limitMib: allowance.limitMib,
-        usedMib: charged.reduce((n, x) => n + x.costMib, 0),
-        source: allowance.source,
-        charged,
-      };
-    }
-    // SBX0's live-sandbox cap: shown where it applies, so a client sees it before a create is
-    // refused by it.
-    let sandboxes: { limit: number; used: number } | undefined;
-    if (deps.config.sandbox && deps.sandboxes) {
-      const live = (await deps.sandboxes.listByOwner(p.sub, nowS)).filter((r) => isLive(r, nowS));
-      sandboxes = { limit: deps.config.sandbox.maxPerSubject, used: live.length };
-    }
-    return {
-      status: 200,
-      body: {
-        subject: p.sub,
-        templates: { limit: quota.templates, used: u.templates },
-        buildsQueued: { limit: quota.buildsQueued, used: u.buildsQueued },
-        active: { limit: quota.active, used: active },
-        owned: { limit: quota.owned, used: u.owned },
-        // Whether this subject has an admin-set quota (§5.2) or the deployment default; owned has
-        // its own, as an override may leave it to the default.
-        quotaSource: pol.quotaBySubject?.[p.sub] ? 'subject' : 'default',
-        ownedSource: ownedSource(pol, p.sub),
-        memory,
-        ...(sandboxes ? { sandboxes } : {}),
-      },
-    };
+    return { status: 200, body: await quotaView(deps, p.sub, pol) };
   },
 
   createSandbox: async (ctx, deps) => {

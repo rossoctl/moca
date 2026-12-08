@@ -720,6 +720,16 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'getQuota',
   },
+  // Template lifecycle spec §6.2.1: the caller's own settings (quotas, sandbox limits, profiles),
+  // with who may change each. On BOTH profiles, with GET /v1/quota's reader check.
+  {
+    method: 'GET',
+    path: '/v1/me/settings',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'getMySettings',
+  },
   // Template lifecycle spec §5.2: an admin sets the default quota, or one subject's override.
   {
     method: 'PUT',

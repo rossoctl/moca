@@ -236,6 +236,12 @@ templates: what a sandbox is created from:
   mocactl sbx quota [--json]                     your template quotas and use, your memory
                                                  allowance (what it is charged with, if one
                                                  applies), and your live-sandbox cap
+  mocactl sbx settings [--json]                  the settings that apply to you: your quotas and
+                                                 use, the limits your sandboxes are created under
+                                                 (modes, idle and cache-drop ceilings, lifetimes,
+                                                 caps), the image registries and the profiles a
+                                                 template may name; each with its source and who
+                                                 may change it
   mocactl sbx policy [--verbose] [--json]        the deployment's template policy: profiles (size,
                                                  egress, gate record, rules), what each rule means,
                                                  image registries, quotas; --verbose adds its digest

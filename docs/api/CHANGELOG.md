@@ -20,6 +20,22 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.54.0
+
+"My settings": a user reads what applies to them, with who may change each. Additive:
+
+- `GET /v1/me/settings` (any reader, as `GET /v1/quota`) answers the caller's own settings as a
+  list of `{key, scope, value, source, writeRole, writer}`: its template quotas and use and its
+  memory allowance (as `GET /v1/quota` computes them); from the policy as stored, the maintenance
+  flag, the default profile, the allowed registries and repositories, and each profile with its
+  rules, envelope and whether X15 checks an exact size; and on the sandbox profile the limits a
+  sandbox create is checked against (modes allowed, the idle-timeout and cache-drop ceilings, the
+  default and maximum lifetime, the live-sandbox cap with the caller's use, the per-replica create
+  cap, whether egress credentials are on, and, per template host reporting now, the ones
+  `GET /v1/templates` lists, whether it runs an egress proxy). `policy` is the digest and record of
+  the policy read. Only the caller's values: no other subject's quota, and never `quotaBySubject`,
+  is answered.
+
 ## 1.53.0
 
 An admin reads the settings the control plane runs with. Additive:

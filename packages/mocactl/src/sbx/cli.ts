@@ -90,6 +90,7 @@ import {
   cmdPromote,
   cmdQuota,
   cmdRetire,
+  cmdSettings,
   cmdShowTemplate,
   readCreateInputs,
 } from './templates.js';
@@ -329,6 +330,12 @@ templates: what a sandbox is created from:
   mocactl sbx quota [--json]                     your template quotas and use, your memory
                                                  allowance (what it is charged with, if one
                                                  applies), and your live-sandbox cap
+  mocactl sbx settings [--json]                  the settings that apply to you: your quotas and
+                                                 use, the limits your sandboxes are created under
+                                                 (modes, idle and cache-drop ceilings, lifetimes,
+                                                 caps), the image registries and the profiles a
+                                                 template may name; each with its source and who
+                                                 may change it
   mocactl sbx policy [--verbose] [--json]        the deployment's template policy: profiles (size,
                                                  egress, gate record, rules), what each rule means,
                                                  image registries, quotas; --verbose adds its digest
@@ -532,6 +539,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   credentials: 'list, add or delete them',
   templates: 'list, create, build and manage templates',
   quota: 'your template quotas and live-sandbox cap',
+  settings: 'the settings that apply to you, and who changes each',
   policy: "the deployment's template policy",
   hosts: 'per KVM host: slots, memory, disk',
   admin: 'read the settings, enroll subjects, and grant or revoke the admin role',
@@ -1157,6 +1165,7 @@ async function sbxMainWith(
     'credentials',
     'egress',
     'quota',
+    'settings',
     'policy',
     'admin',
     'get',
@@ -1868,6 +1877,8 @@ async function sbxMainWith(
       return cmdLogout(ctx);
     case 'quota':
       return cmdQuota(ctx);
+    case 'settings':
+      return cmdSettings(ctx);
     case 'policy':
       return cmdPolicy(ctx, { verbose: values.verbose === true });
     case 'templates':

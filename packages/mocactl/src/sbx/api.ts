@@ -392,6 +392,30 @@ export interface SbxQuotaView {
   sandboxes?: SbxLimitUse;
 }
 
+/** One entry of `GET /v1/me/settings`: a value that applies to the caller, and who changes it. */
+export interface SbxMySetting {
+  key: string;
+  /** `user` (the caller's own), `policy` or `deployment`. */
+  scope: string;
+  value: unknown;
+  /**
+   * `policy:quotaBySubject`, `policy:quota`, `policy:<field>`, `env:<KEY>`, `default` (its variable
+   * unset, so the built-in default applies), `unset` or `none`.
+   */
+  source: string;
+  writeRole: string;
+  /** The mocactl command and the role, or "set by your admin/operator". */
+  writer: string;
+}
+
+/** `GET /v1/me/settings` (template lifecycle spec §6.2.1): the caller's own settings, no one else's. */
+export interface SbxMySettingsView {
+  schema: string;
+  subject: string;
+  policy: { digest: string; record: string } | null;
+  settings: SbxMySetting[];
+}
+
 /** A policy profile (openapi Policy.profiles). */
 interface SbxProfile {
   requires: string[];
@@ -567,6 +591,11 @@ export class SandboxApiClient extends ControlPlaneClient {
   /** The caller's template quotas and use, and the live-sandbox cap (§6.2). */
   getQuota(): Promise<SbxQuotaView> {
     return this.json('GET', '/v1/quota');
+  }
+
+  /** The settings that apply to the caller, with who may change each (§6.2.1). */
+  getMySettings(): Promise<SbxMySettingsView> {
+    return this.json('GET', '/v1/me/settings');
   }
 
   /** The deployment's template policy (§8): profiles, registries, quotas, and its digest. */

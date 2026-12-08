@@ -256,6 +256,8 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
     // `sbx quota` prints owned and the memory allowance's line (self-serve spec §5.2).
     reads: ['subject', 'templates', 'buildsQueued', 'active', 'owned', 'memory', 'sandboxes'],
   },
+  // `sbx settings` (§6.2.1): the caller's own settings, each with its source and writer.
+  { method: 'get', path: '/v1/me/settings', reads: ['subject', 'settings'] },
   { method: 'get', path: '/v1/policy', reads: ['policy', 'digest', 'record'] },
   // `sbx templates quota` (template lifecycle spec §5.2): read the policy (above), then write it as
   // a compare-and-set (`?expect=`), refused 409 quota_changed if it changed in between.
@@ -514,7 +516,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 37 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 38 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -545,6 +547,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.createTemplateBuild('TID', { image: 'i', spec: {} });
     await c.cancelTemplateBuild('TID', 'BID');
     await c.getQuota();
+    await c.getMySettings();
     await c.getPolicy();
     await c.putQuota('SUBJ', null);
     await c.listSubjects();
@@ -597,6 +600,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'createTemplateBuild',
         'cancelTemplateBuild',
         'getQuota',
+        'getMySettings',
         'getPolicy',
         'putQuota',
         'listSubjects',

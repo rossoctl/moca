@@ -703,6 +703,32 @@ counts memory, on a host whose agent reports it:
   per-worker reclaim and this floor act on different things (VMs and whole workers), and on one host
   the floor should be at or above lease mode's reclaim target.
 
+#### 6.2.1 My settings: what applies to the caller
+
+`GET /v1/me/settings` (`mocactl sbx settings`) is a user's settings page: one read of what applies
+to the caller, so a user learns a limit before a create is refused by it. It takes the same reader
+check as `GET /v1/quota` and changes nothing.
+
+- **What it lists.** One entry per value, `{key, scope, value, source, writeRole, writer}`: the template
+  quotas and their use, and the memory allowance, computed as `GET /v1/quota` computes them; from
+  the policy as stored, `maintenance`, `defaultProfile` (the profile a create without one is
+  checked under), the allowed registries and repositories, and each profile with its rules, its
+  envelope and whether X15 checks an exact size (only where the envelope has `exact`, §8.1); and
+  on the sandbox profile the limits `POST /v1/sandboxes` checks: the modes allowed, the
+  idle-timeout and cache-drop ceilings, the default and maximum idle lifetime, the live-sandbox
+  cap with the caller's use, the per-replica create cap, whether egress credentials are on, and
+  per template host reporting now (the ones the hosts block lists, no other id) only whether it
+  runs an egress proxy (never its allowlist). The answer carries the policy's digest and record,
+  as `GET /v1/policy` does.
+- **Where each comes from, and who changes it.** `source` is `policy:quotaBySubject` (the caller's
+  override), `policy:quota` (the default), `policy:<field>`, `env:<KEY>` (a deployment setting
+  whose variable was set at boot) or `default` (its variable unset, so the built-in default
+  applies). `writeRole` is `admin` (changed at runtime) or `operator` (a
+  `deploy/sbx/setup.sh` run); `writer` names the mocactl command and role, or says the admin or
+  the operator sets it.
+- **Only the caller's values.** The caller's override is folded into its counters; no other
+  subject's quota, and never `quotaBySubject`, is answered. `GET /v1/policy` is unchanged.
+
 ### 6.3 Leases, aging and the wanted state
 
 - **Leases:** an activation is a **lease** held by its subject, `leaseSeconds` long (60 s to a day a

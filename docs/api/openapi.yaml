@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.53.0
+  version: 1.54.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -4434,6 +4434,96 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/NotEnrolled' }
+  /v1/me/settings:
+    get:
+      operationId: getMySettings
+      summary: The settings that apply to the caller, with who may change each (1.54.0)
+      description: |
+        1.54.0 (template lifecycle spec §6.2.1): "my settings", what applies to the caller only,
+        as an app's settings page shows its user. Read-only; the same reader check as
+        `GET /v1/quota` (enrolled on the sandbox profile, any login elsewhere).
+
+        `settings` lists one entry per value, `{key, scope, value, source, writeRole, writer}`
+        (the admin read's entry shape without `set`: a user read carries no secret), each with its
+        `source` and who may change it
+        (`writeRole`, and `writer`: the mocactl command and the role, or "set by your admin" /
+        "set by your operator"):
+        - With a template store (SH_PROVENANCE_DIR): `quota.templates`, `quota.buildsQueued`,
+          `quota.active`, `quota.owned` (each `{limit, used}`, as `GET /v1/quota` computes them) and
+          `quota.memoryMib` (`GET /v1/quota`'s `memory`, null when no allowance rule applies); then,
+          from the policy as stored, `policy.maintenance`, `policy.defaultProfile` (the profile a
+          create without one is checked under), `policy.allowedRegistries`,
+          `policy.allowedRepositories`, and one `policy.profiles.<name>` per profile a create may
+          name: `{default, requires, envelope, exactSizeChecked, selfAttest, selfAttestEgress,
+          requireOfflineGate}`, where `exactSizeChecked` says whether X15 checks an exact size (it
+          requires X15 and the envelope has `exact`).
+        - On the sandbox profile: the limits a `POST /v1/sandboxes` is checked against,
+          `sandbox.modesAllowed` (`per-exec` always), `sandbox.idleCeilingS`,
+          `sandbox.cacheDropCeilingS`, `sandbox.lifetimeS` (the default idle lifetime),
+          `sandbox.maxLifetimeS`, `sandbox.maxPerSubject` (`{limit, used}`: the caller's live
+          sandboxes), `sandbox.maxConcurrentCreates` (per replica), `egress.credentials`
+          (whether user-scoped egress credentials are on) and `egress.byHost` (per template host
+          reporting now, the hosts `GET /v1/templates`' `hosts` block lists, whether it runs an
+          egress proxy; never another host id, nor an allowlist, workers or a bearer).
+
+        Only the caller's resolved values: an admin-set override is folded into the counters
+        (`source: policy:quotaBySubject`), and no other subject's quota, nor `quotaBySubject`
+        itself, is ever answered. A key not listed here may be added in a later minor version; a
+        client ignores keys it does not know.
+      security: [{ sessionToken: [] }]
+      responses:
+        '200':
+          description: the caller's settings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema, subject, policy, settings]
+                properties:
+                  schema: { type: string, enum: [moca-my-settings/1] }
+                  subject: { type: string }
+                  policy:
+                    description: |
+                      the policy these values were read from (`GET /v1/policy`'s `digest` and
+                      `record`); null on a deployment that stores no templates
+                    oneOf:
+                      - type: 'null'
+                      - type: object
+                        required: [digest, record]
+                        properties:
+                          digest: { type: string }
+                          record: { type: string }
+                  settings:
+                    type: array
+                    items:
+                      type: object
+                      required: [key, scope, value, source, writeRole, writer]
+                      properties:
+                        key: { type: string }
+                        scope:
+                          type: string
+                          enum: [user, policy, deployment]
+                          description: |
+                            the caller's own (`user`), the template policy's, or the deployment's
+                        value:
+                          description: a number, boolean, string, list or object, per key
+                        source:
+                          type: string
+                          description: |
+                            `policy:quotaBySubject` (the caller's own override), `policy:quota`
+                            (the deployment default), `policy:<field>`, `env:<KEY>` (the deployment
+                            setting, set at boot), `default` (its variable unset, so the built-in
+                            default applies), `unset` (a memory allowance no quota sets, read as 0)
+                            or `none` (no allowance rule applies)
+                        writeRole:
+                          type: string
+                          enum: [admin, operator]
+                          description: |
+                            `admin`: an admin changes it at runtime; `operator`: it is a deployment
+                            setting, changed by re-running deploy/sbx/setup.sh
+                        writer: { type: string, description: how it is changed, for a person }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/NotEnrolled' }
   /v1/quota/{subject}:
