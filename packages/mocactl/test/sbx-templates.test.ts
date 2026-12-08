@@ -1591,7 +1591,7 @@ describe('sbx settings (§6.2.1)', () => {
         'policy.maintenance          off                                                                                                                                                     policy:maintenance              set by your admin (PUT /v1/policy)\n' +
         'policy.defaultProfile       base (used without --profile; requires no rule)                                                                                                         policy:defaultProfile           set by your admin (PUT /v1/policy)\n' +
         'policy.allowedRepositories  quay.io: team/*, library/python                                                                                                                         policy:allowedRepositories      set by your admin (PUT /v1/policy; adding one needs a settings admin)\n' +
-        'policy.profiles.base        guest <= 16384 MiB, vcpus <= 8, workspace <= 16384 MiB; requires no rule; default                                                                       policy:profiles                 set by your admin (PUT /v1/policy)\n' +
+        'policy.profiles.base        guest <= 16384 MiB, vcpus <= 8, workspace <= 16384 MiB; requires no rule (a gate record you send must have its floor checked offline); default          policy:profiles                 set by your admin (PUT /v1/policy)\n' +
         'policy.profiles.team        guest <= 8192 MiB, vcpus <= 4, workspace <= 8192 MiB; requires X1, X15; X15 size unchecked; own gate record ok (offline floor not required), egress ok  policy:profiles                 set by your admin (PUT /v1/policy)\n' +
         'policy.profiles.benchmark   guest = 4096 MiB, vcpus = 2, workspace <= 8192 MiB; requires X1, X15; admin-trusted gate record (offline floor required)                                policy:profiles                 set by your admin (PUT /v1/policy)\n' +
         'sandbox.modesAllowed        per-exec, lease                                                                                                                                         env:SH_SANDBOX_MODES_ALLOWED    set by your operator (deploy/sbx/setup.sh SBX_MODES_ALLOWED)\n' +
@@ -1604,7 +1604,7 @@ describe('sbx settings (§6.2.1)', () => {
     expect(JSON.parse(w.out())).toEqual(view);
   });
 
-  it("says beside a profile's gate record whether its floor must be checked offline", async () => {
+  it("says beside a profile's gate record, or one a create sends, whether its floor must be checked offline", async () => {
     const profile = (value: Record<string, unknown>) => ({
       ...view,
       settings: [
@@ -1640,15 +1640,37 @@ describe('sbx settings (§6.2.1)', () => {
       expect(await w.run(['settings'])).toBe(0);
       expect(w.out(), JSON.stringify(value)).toContain(`; requires X1; ${text}  `);
     }
-    // A profile that requires no gate record says nothing of one.
+    // A profile that requires no gate record still checks the floor of one a create sends
+    // (checkCreate's X1.offline runs whenever a gate record is sent), unless it says not.
+    for (const [value, text] of [
+      [
+        { requireOfflineGate: true },
+        '; requires no rule (a gate record you send must have its floor checked offline)  ',
+      ],
+      [{}, '; requires no rule (a gate record you send must have its floor checked offline)  '],
+      [
+        { requires: ['X15'] },
+        '; requires X15 (a gate record you send must have its floor checked offline); X15 size unchecked  ',
+      ],
+    ] as const) {
+      const w = world({
+        'GET /v1/me/settings': () => ({
+          status: 200,
+          body: profile({ requires: [], selfAttest: false, ...value }),
+        }),
+      });
+      expect(await w.run(['settings'])).toBe(0);
+      expect(w.out(), JSON.stringify(value)).toContain(text);
+    }
     const n = world({
       'GET /v1/me/settings': () => ({
         status: 200,
-        body: profile({ requires: [], selfAttest: false, requireOfflineGate: true }),
+        body: profile({ requires: [], selfAttest: false, requireOfflineGate: false }),
       }),
     });
     expect(await n.run(['settings'])).toBe(0);
-    expect(n.out()).not.toContain('offline floor');
+    expect(n.out()).toContain('; requires no rule  ');
+    expect(n.out()).not.toContain('offline');
   });
 
   it('says so when nothing applies, and shows a null value as none', async () => {

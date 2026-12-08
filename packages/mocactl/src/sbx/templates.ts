@@ -566,7 +566,12 @@ function profileSetting(o: Record<string, unknown>): string {
   const parts = [
     `guest ${limit(env.maxGuestMb, env.exact?.guestMb)} MiB, vcpus ${limit(env.maxVcpus, env.exact?.vcpus)}, ` +
       `workspace <= ${cell(env.maxWorkspaceMb)} MiB`,
-    requires.length ? `requires ${requires.join(', ')}` : 'requires no rule',
+    (requires.length ? `requires ${requires.join(', ')}` : 'requires no rule') +
+      // checkCreate runs X1.offline on any gate record a create sends, not only where X1 is
+      // required: said here where the profile names no gate record of its own.
+      (!requires.includes('X1') && o.selfAttest !== true && o.requireOfflineGate !== false
+        ? ' (a gate record you send must have its floor checked offline)'
+        : ''),
     // X15 checks the exact size only where the envelope pins one.
     ...(requires.includes('X15') && o.exactSizeChecked === false ? ['X15 size unchecked'] : []),
     // A gate record's floor must have been checked offline unless the profile says not
