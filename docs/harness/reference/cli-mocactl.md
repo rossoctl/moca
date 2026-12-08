@@ -520,7 +520,10 @@ id, and deletes the session. `--json` is an array of `{id,name,status,fix?,detai
 
 `MOCACTL_DEBUG` is a comma-separated list of categories; `http` is the only one. Any other value
 (`1`, `true`) prints a warning and turns nothing on. A line's duration runs until the answer's
-headers arrive; a streamed answer gets a second line when it ends, timed to its last byte.
+headers arrive; a streamed answer gets a second line when it ends, timed to its last byte. A line
+shows the method, the URL and the status or error. The URL keeps its query, but a value that looks
+secret (under a key such as `code` or `token`, or shaped like a token) is printed as `REDACTED`,
+and no header or body is ever printed.
 
 ### Profiles
 

@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { main } from '../src/cli.js';
-import { debugCategories, wrapHttpDebug } from '../src/http-debug.js';
+import { debugCategories, debugUrl, wrapHttpDebug } from '../src/http-debug.js';
 import { cleanupTmp, fakeCp, setup, TOKEN, URL_ } from './helpers/sbx.js';
 
 // MOCACTL_DEBUG=http: one stderr line per HTTP attempt: method, URL, status or error, duration.
@@ -67,6 +67,31 @@ describe('wrapHttpDebug', () => {
       `[http] GET ${URL_}/up?X-Amz-Credential=REDACTED&X-Amz-Signature=REDACTED&access_token=REDACTED&format=ndjson → 204 (1 ms)`,
       `[http] GET ${URL_}/v1/models?credential=gh&q=REDACTED&r=REDACTED&flag → 204 (1 ms)`,
     ]);
+  });
+
+  it('redacts API-key names, the PKCE verifier and a bare token; keeps look-alike keys', async () => {
+    const lines: string[] = [];
+    const fetchImpl = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1));
+    const rt = `mrt_${'z'.repeat(43)}`;
+    await f(`${URL_}/a?x-api-key=AKIA1&api-key=k2&x-goog-api-key=k3&private_key=k4&apikey=k5`);
+    await f(`${URL_}/b?code_verifier=abc123&monkey=banana&keyboard=qwerty`);
+    await f(`${URL_}/c?${rt}&flag`);
+    expect(lines).toEqual([
+      `[http] GET ${URL_}/a?x-api-key=REDACTED&api-key=REDACTED&x-goog-api-key=REDACTED&private_key=REDACTED&apikey=REDACTED → 204 (1 ms)`,
+      `[http] GET ${URL_}/b?code_verifier=REDACTED&monkey=banana&keyboard=qwerty → 204 (1 ms)`,
+      `[http] GET ${URL_}/c?REDACTED&flag → 204 (1 ms)`,
+    ]);
+  });
+
+  it('prints a URL it cannot parse without its userinfo, query or fragment', () => {
+    expect(debugUrl('http://ana:hunter2@cp.example.invalid:99999/v1/x?token=t#f')).toBe(
+      'http://cp.example.invalid:99999/v1/x?REDACTED',
+    );
+    expect(debugUrl('//ana:pw@cp.example.invalid:99999/v1#frag')).toBe(
+      '//cp.example.invalid:99999/v1#REDACTED',
+    );
+    expect(debugUrl('not a url')).toBe('not a url');
   });
 
   it('prints no header and no body: no token, either way', async () => {
@@ -284,6 +309,21 @@ describe('mocactl with MOCACTL_DEBUG=http', () => {
     expect(all).not.toContain(secret);
     expect(all).not.toMatch(JWT_RE);
     expect(all).not.toContain('mrt_');
+  });
+
+  it('prints the calls of a command outside `sbx` too: --version asks the control plane', async () => {
+    const { home, io } = setup({ loggedIn: false });
+    const cp = fakeCp({
+      'GET /v1/discovery': () => ({
+        status: 200,
+        body: { harnessUrl: null, sandboxTiers: null, version: 'v1.2.3' },
+      }),
+    });
+    const env = { ...at(home), SH_CONTROL_PLANE_URL: URL_, MOCACTL_DEBUG: 'http' };
+    expect(await main(['--version'], env, io, { fetchImpl: cp.fetchImpl })).toBe(0);
+    expect(io.errs.map((l) => l.replace(/\(\d+ ms\)$/, '(N ms)'))).toEqual([
+      `[http] GET ${URL_}/v1/discovery → 200 (N ms)`,
+    ]);
   });
 
   it('warns once about a category it does not know', async () => {

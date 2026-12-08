@@ -36,12 +36,23 @@ export function debugCategories(env: NodeJS.ProcessEnv): { on: Set<string>; unkn
 }
 
 /**
- * Query keys whose value is a secret, lowercased: OAuth's (a code, its state, a token of any kind)
- * and a presigned URL's signature or key. No request mocactl makes today puts one in its query
- * (tokens travel in headers and bodies); this keeps that true of the line if one ever does.
+ * Query keys whose value is a secret, lowercased: OAuth's (a code, its state and PKCE verifier, a
+ * token of any kind), an API or private key (`apikey`, `x-api-key`, `x-goog-api-key`,
+ * `private_key`; not a bare `key` suffix, which `monkey` has too) and a presigned URL's signature
+ * or credential. No request mocactl makes today puts one in its query (tokens travel in headers and
+ * bodies); this keeps that true of the line if one ever does.
  */
-const SECRET_QUERY_KEY_RE =
-  /^(code|state|token|secret|password|key|api_?key|sig|signature)$|token$|secret$|signature$|^x-amz-credential$|^x-amz-security-token$/;
+const SECRET_QUERY_KEY_RE = new RegExp(
+  [
+    '^(code|code_verifier|state|token|secret|password|key|sig|signature)$',
+    '(^|[-_])api[-_]?key$',
+    '^private[-_]?key$',
+    'token$',
+    'secret$',
+    'signature$',
+    '^x-amz-(credential|security-token)$',
+  ].join('|'),
+);
 
 const decode = (s: string) => {
   try {
@@ -59,7 +70,8 @@ function redactQuery(search: string): string {
     .split('&')
     .map((p) => {
       const eq = p.indexOf('=');
-      if (eq < 0) return p;
+      // A bare part (`?flag`) has no key to go by: only its shape (a token passed as `?mrt_…`).
+      if (eq < 0) return secretLooking(decode(p)) ? 'REDACTED' : p;
       const key = decode(p.slice(0, eq)).toLowerCase();
       const value = decode(p.slice(eq + 1));
       return SECRET_QUERY_KEY_RE.test(key) || secretLooking(value)
@@ -71,7 +83,8 @@ function redactQuery(search: string): string {
 
 /**
  * A request's URL as printed: no userinfo and no fragment; the query stays, with a secret's value
- * (by its key, or a token by its shape) redacted.
+ * (by its key, or a token by its shape) redacted. A string `new URL` rejects (a mistyped base URL,
+ * which fetch will then refuse too) is cut at its `?` or `#`, with any `user:password@` dropped.
  */
 export function debugUrl(raw: string): string {
   try {
@@ -83,7 +96,10 @@ export function debugUrl(raw: string): string {
     u.search = '';
     return u.toString() + query;
   } catch {
-    return raw;
+    const cut = raw.search(/[?#]/);
+    const head = cut < 0 ? raw : raw.slice(0, cut);
+    const bare = head.replace(/^([a-z][a-z0-9+.-]*:)?\/\/[^/@]*@/i, '$1//');
+    return cut < 0 ? bare : `${bare}${raw[cut]}REDACTED`;
   }
 }
 
