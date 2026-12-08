@@ -432,7 +432,10 @@ send it as a compare-and-set: `?expect=` the `digest` of the `GET /v1/policy` it
 If another admin changed anything since (a quota too), nothing is written and the answer is
 `409 policy_changed`: read the policy again, redo the change on it, and write with the new digest.
 A write without `expect` replaces whatever was set meanwhile. Quotas alone are simpler to set with
-`mocactl sbx templates quota`, which does the same.
+`mocactl sbx templates quota`, which does the same. A profile whose `requires` lists X15 must set
+`envelope.exact` (the size X15 checks): a write without it is refused `400 invalid_request`. A
+policy stored before that check with such a profile still loads, but every create on that profile
+fails X15 until a write sets `exact` or drops X15 from `requires`.
 
 ```bash
 # CP: the control plane's URL; HDR: a 0600 file with one line,

@@ -36,6 +36,16 @@ that shipped it ("The data plane's twin … goes to"):
   the policy read. Only the caller's values: no other subject's quota, and never `quotaBySubject`,
   is answered.
 
+Fix (the policy fails closed, [#1081](https://github.com/rossoctl/moca/issues/1081)):
+
+- A profile whose `requires` lists X15 but that sets no `envelope.exact` skipped X15 at create, so
+  any size inside the envelope was admitted. A create on such a profile now fails X15
+  (`422 policy_refused`, rule `X15`, naming the missing `envelope.exact`), and `PUT /v1/policy`
+  refuses a policy with such a profile (`400 invalid_request`). A policy already stored with one is
+  still read, and its quotas are still written, so nothing else breaks: set `exact` on the profile,
+  or drop X15 from its `requires`, with one `PUT /v1/policy`. `exactSizeChecked: false` on such a
+  profile (`GET /v1/me/settings`) now means its creates fail X15.
+
 ## 1.53.0
 
 An admin reads the settings the control plane runs with. Additive:

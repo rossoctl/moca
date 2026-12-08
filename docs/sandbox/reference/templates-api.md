@@ -267,7 +267,7 @@ an image is in
 | `X11`                                                                       | `egress: false`, on a profile that requires it                                                                                                                                                               |
 | `X12`                                                                       | `skip_git_identity_check` only with a gate record showing commits refused, under every profile                                                                                                               |
 | `X14`                                                                       | `probe_status` is `vm` or `emulation`                                                                                                                                                                        |
-| `X15`                                                                       | the exact guest size and vCPUs, where the profile sets them                                                                                                                                                  |
+| `X15`                                                                       | the exact guest size and vCPUs the profile sets (`envelope.exact`); a profile that requires X15 and sets none fails it                                                                                       |
 
 A build refused later, at registration, is `rejected` with `reason.rule` naming a field of its
 template record or snapshot manifest (`T.…`, `S.…`; `T.unique` when another build already has

@@ -4276,10 +4276,14 @@ paths:
       summary: Set the template policy (an admin); recorded
       description: |
         The policy is stored as sent, after validation (each problem named), and a new `policy`
-        record names the admin who set it. Enforced on the next create. When it removes a gate
-        record's sha256 from trustedGateRecords, the builds that become self-attested on a
-        deployment-visible template make that template private on read; they are named as
-        `narrowed` in the answer and in the `policy` record, so the narrowing is never silent.
+        record names the admin who set it. Enforced on the next create. A profile whose `requires`
+        lists X15 must set `envelope.exact`, the size X15 checks; one without it is refused `400
+        invalid_request` here. A policy stored before this check that has such a profile is still
+        read and its quotas still written, and a create on that profile fails X15.
+        When it removes a gate record's sha256 from trustedGateRecords, the builds that become
+        self-attested on a deployment-visible template make that template private on read; they
+        are named as `narrowed` in the answer and in the `policy` record, so the narrowing is never
+        silent.
         A removal that would make a build of a system-wide (promoted) template self-attested is
         refused `409 system_wide`, with `templates` naming them, and nothing is written (1.50.0):
         an admin demotes them first.
@@ -4331,7 +4335,7 @@ paths:
                             template: { type: string }
                             buildId: { type: string }
         '400':
-          description: '`invalid_request`: the policy or `expect` is malformed, or this deployment stores no templates'
+          description: '`invalid_request`: the policy or `expect` is malformed (a profile requiring X15 without `envelope.exact` included), or this deployment stores no templates'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4458,7 +4462,8 @@ paths:
           `policy.allowedRepositories`, and one `policy.profiles.<name>` per profile a create may
           name: `{default, requires, envelope, exactSizeChecked, selfAttest, selfAttestEgress,
           requireOfflineGate}`, where `exactSizeChecked` says whether X15 checks an exact size (it
-          requires X15 and the envelope has `exact`).
+          requires X15 and the envelope has `exact`); a profile that requires X15 without `exact`
+          answers false, and a create on it fails X15.
         - On the sandbox profile: the limits a `POST /v1/sandboxes` is checked against,
           `sandbox.modesAllowed` (`per-exec` always), `sandbox.idleCeilingS`,
           `sandbox.cacheDropCeilingS`, `sandbox.lifetimeS` (the default idle lifetime),

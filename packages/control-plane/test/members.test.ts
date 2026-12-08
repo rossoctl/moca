@@ -387,9 +387,11 @@ describe('the admin role (spec §3, §6)', () => {
       ],
       ['a raised bound', withProfile('benchmark', { ...bench, envelope: { ...env, maxVcpus: 4 } })],
       [
+        // With X15 dropped too: a profile requiring X15 without exact is no valid policy (#1081).
         'exact removed',
         withProfile('benchmark', {
           ...bench,
+          requires: bench.requires.filter((r) => r !== 'X15'),
           envelope: {
             maxGuestMb: env.maxGuestMb,
             maxVcpus: env.maxVcpus,
@@ -414,6 +416,14 @@ describe('the admin role (spec §3, §6)', () => {
       });
       expect((await policy.current()).policy).toEqual(base);
     }
+    // Exact removed while X15 stays required: invalid for any admin, before the widening check.
+    const { exact: _exact, ...noExact } = env;
+    expect(
+      await codeOf(() =>
+        put(who(ENV_ADMIN), withProfile('benchmark', { ...bench, envelope: noExact })),
+      ),
+    ).toBe('invalid_request');
+    expect((await policy.current()).policy).toEqual(base);
     const { 'general-self': _gone, ...withoutGeneralSelf } = base.profiles;
     const narrowings: [string, Policy][] = [
       ['requires added', withProfile('base', { ...P.base!, requires: ['X10'] })],

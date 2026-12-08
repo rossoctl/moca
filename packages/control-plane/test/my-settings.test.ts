@@ -238,7 +238,7 @@ describe('GET /v1/me/settings (§6.2.1)', () => {
       default: false,
       requires: ['X1', 'X15'],
       envelope: { maxGuestMb: 8192, maxVcpus: 4, maxWorkspaceMb: 16_384 },
-      // X15 checks an exact size only where the envelope pins one.
+      // X15 checks an exact size only where the envelope pins one: here none, so X15 fails.
       exactSizeChecked: false,
       selfAttest: false,
       selfAttestEgress: false,

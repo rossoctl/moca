@@ -253,13 +253,21 @@ export function dryRun(input: DryRunInput, policy: SbxPolicyView['policy']): Dry
       s.probe_status === 'vm' || s.probe_status === 'emulation',
       "spec.probe_status must be 'vm' or 'emulation' (X14)",
     );
-  if (req.has('X15') && profile?.envelope.exact) {
-    const e = profile.envelope.exact;
-    rule(
-      'X15',
-      guest === e.guestMb && s.vcpus === e.vcpus,
-      `a ${profileName} template is ${e.guestMb} MiB, ${e.vcpus} vCPUs (X15)`,
-    );
+  if (req.has('X15')) {
+    // As checkCreate: a profile that requires X15 and pins no exact size fails X15 (#1081).
+    const e = profile?.envelope.exact;
+    if (e)
+      rule(
+        'X15',
+        guest === e.guestMb && s.vcpus === e.vcpus,
+        `a ${profileName} template is ${e.guestMb} MiB, ${e.vcpus} vCPUs (X15)`,
+      );
+    else
+      rule(
+        'X15',
+        false,
+        `the ${profileName} profile requires X15 but sets no envelope.exact (X15)`,
+      );
   }
   // A profile that requires no gate (base) checks a record sent (it passed, for this image) but does
   // not trust it: said, not refused, since the server admits it too.
