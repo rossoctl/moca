@@ -434,8 +434,9 @@ If another admin changed anything since (a quota too), nothing is written and th
 A write without `expect` replaces whatever was set meanwhile. Quotas alone are simpler to set with
 `mocactl sbx templates quota`, which does the same. A profile whose `requires` lists X15 must set
 `envelope.exact` (the size X15 checks): a write without it is refused `400 invalid_request`. A
-policy stored before that check with such a profile still loads, but every create on that profile
-fails X15 until a write sets `exact` or drops X15 from `requires`.
+policy stored before that check with such a profile still loads, and quota writes on it keep working,
+but every create on that profile fails X15, and the next policy write must fix that profile in the same
+body (the `400` names it): set `exact` or drop X15 from `requires`.
 
 ```bash
 # CP: the control plane's URL; HDR: a 0600 file with one line,
