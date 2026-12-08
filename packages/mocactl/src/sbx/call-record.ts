@@ -196,9 +196,10 @@ export interface StreamEnd {
  * failure (`error`), or when the reader stops early (`closedBy: 'reader'`, as a turn does after its
  * terminal frame; `error` instead when the request's signal aborted: its reason's name).
  *
- * The answer returned is a new Response: its status, statusText and headers are kept, but `url`,
- * `redirected` and `type` take a constructed Response's defaults ('', false, 'default'). No
- * client reads them; one that starts to must not take a streamed answer through here.
+ * The answer returned is a new Response with the answer's status, statusText, headers, `url`,
+ * `redirected` and `type`. Two differences remain, and nothing in mocactl meets either: its headers
+ * are a mutable copy (the answer's are immutable), and its `clone()` has the defaults ('', false,
+ * 'default'), since a clone copies internal state, not the instance's own properties.
  */
 export function tapStream(
   res: Response,
@@ -266,11 +267,17 @@ export function tapStream(
       await reader.cancel(reason).catch(() => undefined);
     },
   });
-  return new Response(body, {
+  const out = new Response(body, {
     status: res.status,
     statusText: res.statusText,
     headers: res.headers,
   });
+  // A constructed Response has url '', redirected false and type 'default'; give it the answer's.
+  // Each is a getter on Response.prototype, so an own property on the instance shadows it.
+  for (const k of ['url', 'redirected', 'type'] as const) {
+    Object.defineProperty(out, k, { value: res[k], enumerable: true });
+  }
+  return out;
 }
 
 /** One endpoint a record spans: its name on the line and its base URL (never written). */

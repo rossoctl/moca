@@ -201,6 +201,25 @@ describe('wrapHttpDebug', () => {
     ]);
   });
 
+  it("passes a stream on with the answer's url, redirected and type", async () => {
+    const lines: string[] = [];
+    const b = pushedBody();
+    const answer = new Response(b.body, { headers: { 'content-type': 'text/event-stream' } });
+    // A fetched answer's; a constructed one has '', false and 'default'.
+    Object.defineProperty(answer, 'url', { value: `${URL_}/v1/turn/final` });
+    Object.defineProperty(answer, 'redirected', { value: true });
+    Object.defineProperty(answer, 'type', { value: 'basic' });
+    const fetchImpl = (async () => answer) as unknown as typeof fetch;
+    const res = await wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1))(`${URL_}/v1/turn`);
+    expect(res).not.toBe(answer);
+    expect([res.url, res.redirected, res.type]).toEqual([`${URL_}/v1/turn/final`, true, 'basic']);
+    expect([res.status, res.headers.get('content-type')]).toEqual([200, 'text/event-stream']);
+    b.push('data: x\n\n');
+    b.close();
+    expect(await res.text()).toBe('data: x\n\n');
+    expect(lines.at(-1)).toBe(`[http] GET ${URL_}/v1/turn → 200 stream ended: 9 bytes (2 ms)`);
+  });
+
   it('says when a stream fails, or when its reader stops early', async () => {
     const lines: string[] = [];
     const bodies = [pushedBody(), pushedBody()];
