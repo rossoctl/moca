@@ -328,7 +328,7 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
     ...(validLifetime(s.idleLifetimeS)
       ? [['lifetime', `${lifetimeText(s.idleLifetimeS)} without use`] as [string, string]]
       : []),
-    ['mode', `${s.mode} (${MODE_TEXT[s.mode]})`],
+    ['mode', `${sanitizeRemote(s.mode)} (${MODE_TEXT[s.mode] ?? 'unknown mode'})`],
     ['epoch', `${s.modeEpoch} (raised by each mode change)`],
     ['idle timeout', leaseSetting(s.idleTimeoutS)],
     ['cache drop', leaseSetting(s.cacheDropS)],
@@ -348,15 +348,21 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
 }
 
 /** What each mode keeps between commands, for `sbx get`'s mode row (#1255). */
-const MODE_TEXT: Record<SandboxModeName, string> = {
+const MODE_TEXT: Partial<Record<SandboxModeName, string>> = {
   'per-exec': 'a fresh VM for every command; only /workspace is kept',
   lease: 'one VM kept between commands until the idle timeout',
   'lease+processes': 'one VM kept between commands, background processes too',
 };
 
-/** An epoch-seconds time in UTC with how long ago or ahead it is: `2027-01-15T08:00:00Z (2 d ago)`. */
+/**
+ * An epoch-seconds time in UTC with how long ago or ahead it is: `2027-01-15T08:00:00Z (2 d ago)`.
+ * One the record leaves out, or that is not a date (null, NaN, out of Date's range), is `(unknown)`,
+ * never a thrown RangeError: an older control plane may not send it.
+ */
 function timeText(epochS: number, relative: string): string {
-  return `${new Date(epochS * 1000).toISOString().replace('.000Z', 'Z')} (${relative})`;
+  const d = new Date(epochS * 1000);
+  if (typeof epochS !== 'number' || Number.isNaN(d.getTime())) return '(unknown)';
+  return `${d.toISOString().replace('.000Z', 'Z')} (${relative})`;
 }
 
 /**

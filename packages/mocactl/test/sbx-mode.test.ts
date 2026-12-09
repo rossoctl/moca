@@ -1117,6 +1117,21 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     );
   });
 
+  it('get prints (unknown) for a time the record leaves out or that is not a date (#1257)', async () => {
+    // An older control plane may leave createdAt out: get worked before it printed times. NaN goes
+    // over the wire as null, as JSON has no NaN.
+    for (const bad of [undefined, null, Number.NaN, 1e20]) {
+      const w = leaseWorld({ record: { mode: 'per-exec', createdAt: bad, expiresAt: bad } });
+      expect(await w.run(['get', SBX])).toBe(0);
+      expect(w.out()).toContain('created       (unknown)\nexpires       (unknown)\n');
+    }
+    const t = leaseWorld({
+      record: { mode: 'per-exec', state: 'terminated', reason: 'deleted', terminatedAt: 1e20 },
+    });
+    expect(await t.run(['get', SBX])).toBe(0);
+    expect(t.out()).toContain('ended         (unknown)\n');
+  });
+
   it('get shows an unnamed sandbox, and an ended one by its end rather than its deadline (#1255)', async () => {
     const n = leaseWorld({ record: { mode: 'per-exec', name: null } });
     expect(await n.run(['get', SBX])).toBe(0);
