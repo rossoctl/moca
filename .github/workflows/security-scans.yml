@@ -44,6 +44,9 @@ jobs:
           exit-code: 1
           format: sarif
           output: trivy-results.sarif
+          # Without this, sarif format scans every severity and exit-code trips on
+          # UNKNOWN/LOW findings, ignoring the CRITICAL,HIGH gate above.
+          limit-severities-for-sarif: true
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         if: always()
         with:
