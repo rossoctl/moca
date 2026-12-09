@@ -75,7 +75,15 @@ import {
 } from './run.js';
 import { PushError, repoRoot } from './push.js';
 import { findSandboxFile, readBinding, readBoundSandbox, SANDBOX_ID_RE } from './state.js';
-import { checkBeforeRm, cmdPull, cmdPush, cmdUp, DEFAULT_TEMPLATE, unbind } from './sync.js';
+import {
+  checkBeforeRm,
+  cmdPull,
+  cmdPush,
+  cmdStatus,
+  cmdUp,
+  DEFAULT_TEMPLATE,
+  unbind,
+} from './sync.js';
 import { type AgentopExec } from './agentop.js';
 import { openCallRecord, type CallRecorder } from './call-record.js';
 import {
@@ -208,9 +216,12 @@ a repository's sandbox, in the order you use it:
                                                  any size, sent in 14 MiB parts and written to PATH
                                                  whole; a refusal before start: retried, 75, as
                                                  run's; --sandbox: the sandbox to write to)
+  mocactl sbx status [--sandbox SANDBOX]         the files the sandbox has changed since the last
+                                                 pull, with their line counts (changes nothing;
+                                                 --sandbox: the sandbox to look at)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
-                                                 FILE (--apply: apply it here, then advance the
-                                                 sandbox's baseline)
+                                                 FILE (--apply: apply it here, list the files it
+                                                 changed, then advance the sandbox's baseline)
   mocactl sbx push [--force] [--include-secrets] [--max-push MiB] [--max-file MiB]
                                                  push the working tree again
                                                  (refused while the sandbox has changes not yet
@@ -522,6 +533,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   mcp: 'the stdio MCP server for your agent',
   run: 'run a command in /workspace',
   put: 'write a file under /workspace',
+  status: 'the files the sandbox has changed since the last pull',
   pull: "the sandbox's changes as a patch, or applied here",
   push: 'send local edits to the sandbox',
   list: 'list your sandboxes',
@@ -841,6 +853,7 @@ const NO_JSON = new Set([
   'codex',
   'up',
   'push',
+  'status',
   'pull',
   'mode',
   'reset',
@@ -897,6 +910,7 @@ const TAKES_SANDBOX_FLAG = new Set([
   'claude',
   'codex',
   'push',
+  'status',
   'pull',
   'doctor',
   'mode',
@@ -1160,6 +1174,7 @@ async function sbxMainWith(
     'codex',
     'up',
     'push',
+    'status',
     'pull',
     'doctor',
     'credentials',
@@ -2080,6 +2095,8 @@ async function sbxMainWith(
         },
         deps.execFactory,
       );
+    case 'status':
+      return cmdStatus(ctx, id!, deps.execFactory);
     case 'pull':
       return cmdPull(
         ctx,

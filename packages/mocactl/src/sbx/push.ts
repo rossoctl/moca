@@ -766,6 +766,8 @@ interface SyncOpts {
   signal?: AbortSignal;
   /** Each Exec's timeout, if not SYNC_TIMEOUT_S (doctor's state check: a short one). */
   timeoutS?: number;
+  /** For `status`, which only lists the changes: a refusal says so, not that nothing was pulled. */
+  listing?: boolean;
 }
 
 function outcome(r: ExecResult): string {
@@ -1012,8 +1014,11 @@ export async function capture(
   }
   if (r.truncated) {
     throw new PushError(
-      "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so nothing was " +
-        'pulled; pull them in parts: mocactl sbx run -- git diff --binary sbx/baseline -- PATH ...',
+      o.listing
+        ? "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so they " +
+            'cannot be listed here; list them in the sandbox: mocactl sbx run -- git diff --stat sbx/baseline'
+        : "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so nothing was " +
+            'pulled; pull them in parts: mocactl sbx run -- git diff --binary sbx/baseline -- PATH ...',
     );
   }
   const nl = r.stdout.indexOf(0x0a);
@@ -1101,6 +1106,89 @@ async function patchPaths(root: string, file: string): Promise<string[]> {
   out.push(...patchSourcePaths(readFileSync(file, 'utf8')));
   // `dev/null` is how numstat names the missing side of a creation or a deletion, not a path.
   return [...new Set(out.filter((p) => p && p !== 'dev/null'))];
+}
+
+/** One file a patch changes, as `sbx status` and `sbx pull --apply` list it. */
+export interface FileChange {
+  /** Added, modified, deleted, renamed or copied; `?` when the headers could not be matched up. */
+  status: 'A' | 'M' | 'D' | 'R' | 'C' | '?';
+  /** The path the change leaves: the new one of a rename or copy. */
+  path: string;
+  /** A rename's or copy's old path. */
+  from?: string;
+  /** Lines added and deleted; undefined for a binary file. */
+  added?: number;
+  deleted?: number;
+}
+
+/**
+ * The files a patch changes, in its order, with their line counts: from git's own reading
+ * (`git apply --numstat`, which touches nothing), each one's status from its `diff --git` block's
+ * headers. Run in an empty directory, where git finds no repository, so it needs none: in a
+ * repository's subdirectory, git apply leaves out paths outside it.
+ */
+export async function patchChanges(patch: Buffer): Promise<FileChange[]> {
+  if (patch.length === 0) return [];
+  const dir = mkdtempSync(join(tmpdir(), 'sbx-status-'));
+  try {
+    const f = join(dir, 'sbx.patch');
+    writeFileSync(f, patch, { mode: 0o600 });
+    let raw: Buffer;
+    try {
+      raw = await git(dir, ['apply', '--numstat', '-z', f], undefined, {
+        GIT_CEILING_DIRECTORIES: dirname(dir),
+      });
+    } catch (err) {
+      throw new PushError(`the patch is not one git can read (${gitText(err)})`);
+    }
+    const t = raw.toString('utf8').split('\0');
+    const out: FileChange[] = [];
+    for (let i = 0; i < t.length; i++) {
+      const m = /^(\d+|-)\t(\d+|-)\t(.*)$/s.exec(t[i]!);
+      if (!m) continue;
+      const counts = m[1] === '-' ? {} : { added: Number(m[1]), deleted: Number(m[2]) };
+      // git apply names only a rename's new path; should it ever give `old\0new`, take the new.
+      let path = m[3]!;
+      if (!path) {
+        i += 2;
+        path = t[i]!;
+      }
+      out.push({ status: 'M', path, ...counts });
+    }
+    const blocks = patchBlocks(patch.toString('utf8'));
+    // One numstat entry per `diff --git` block, in order; if they ever differ, claim nothing.
+    if (blocks.length !== out.length) return out.map((c) => ({ ...c, status: '?' }));
+    return out.map((c, i) => ({ ...c, ...blocks[i]! }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Each `diff --git` block's kind, and a rename's or copy's old path, from its extended headers
+ * (those before its first hunk or `---`).
+ */
+function patchBlocks(patch: string): Pick<FileChange, 'status' | 'from'>[] {
+  const blocks: Pick<FileChange, 'status' | 'from'>[] = [];
+  let inHeader = false;
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      blocks.push({ status: 'M' });
+      inHeader = true;
+      continue;
+    }
+    if (!inHeader) continue;
+    const b = blocks[blocks.length - 1]!;
+    const from = /^(rename|copy) from (.+)$/.exec(line);
+    if (/^(?:--- |@@ |GIT binary patch|Binary files )/.test(line)) inHeader = false;
+    else if (line.startsWith('new file mode ')) b.status = 'A';
+    else if (line.startsWith('deleted file mode ')) b.status = 'D';
+    else if (from) {
+      b.status = from[1] === 'rename' ? 'R' : 'C';
+      b.from = headerPath(from[2]!);
+    }
+  }
+  return blocks;
 }
 
 /** A path as git writes it in a patch header: bare, or C-quoted ("…" with \-escapes and octal). */
