@@ -1998,4 +1998,38 @@ done
 printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
 pass "the host's bounds: SBX_AGENT_INSTALL_ONLY (unset any, empty none), SBX_AGENT_EGRESS (0 refuses, default 1) and SBX_AGENT_MAX_GUEST_MB refuse an install not_agent_installable before any token; bad values refused at start; a stale worker they refuse is not reinstalled"
 
+# 61. Token renewal and the install switches (#1212): renewal is not an install, so SBX_AGENT_INSTALL=0
+#     and the install bounds leave it on: a running agent-installed worker keeps its token renewed.
+#     SBX_AGENT_RENEW=0 renews nothing (the token and its times stay, nothing said or reported, the
+#     worker left running); unset, empty or 1 renews; another value is refused at start, before any call.
+renew_setup
+rm -f "$TMP/state/token-requests"
+SBX_AGENT_INSTALL=0 SBX_AGENT_INSTALL_ONLY=tpl-b SBX_AGENT_EGRESS=0 SBX_AGENT_MAX_GUEST_MB=128 MOCK_NOW=500 wo ||
+  fail 'the installs-off renewal run failed'
+[[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" && "$(cat "$TF.times")" == '500 1500' ]] ||
+  fail 'SBX_AGENT_INSTALL=0 with tightened bounds did not renew the running agent-installed worker'
+grep -q "\"agent\":\"renewed\",\"worker\":\"$WA\"" "$TMP/out" || fail 'the installs-off renewal is not said'
+for v in 1 ''; do
+  renew_setup
+  SBX_AGENT_RENEW="$v" MOCK_NOW=500 ai || fail "the SBX_AGENT_RENEW='$v' run failed"
+  [[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" ]] || fail "SBX_AGENT_RENEW='$v' did not renew"
+done
+renew_setup
+SBX_AGENT_RENEW=0 MOCK_NOW=900 ai || fail 'the SBX_AGENT_RENEW=0 run failed'
+[[ ! -e "$TMP/state/token-requests" ]] || fail 'SBX_AGENT_RENEW=0 requested a worker token'
+cmp -s "$TF" "$TMP/token.before" && [[ "$(cat "$TF.times")" == '0 1000' ]] || fail 'SBX_AGENT_RENEW=0 changed the token or its times'
+grep -q '"agent":"renewed"' "$TMP/out" && fail 'SBX_AGENT_RENEW=0 said a renewal'
+grep -q '"errors":0' "$TMP/out" || fail 'SBX_AGENT_RENEW=0 counted an error'
+[[ -z "$(reports)" ]] || fail "SBX_AGENT_RENEW=0 reported: $(reports)"
+grep -q 'systemctl stop' "$MOCK_LOG" && fail 'SBX_AGENT_RENEW=0 stopped the worker'
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" ]] || fail 'SBX_AGENT_RENEW=0: the worker no longer runs'
+for bad in 2 yes true ' 1'; do
+  : >"$MOCK_LOG"
+  rc=0; SBX_AGENT_RENEW="$bad" bash "$A" --wanted-only >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted SBX_AGENT_RENEW='$bad' (rc $rc)"
+  grep -q 'SBX_AGENT_RENEW must be 0' "$TMP/out" || fail "the SBX_AGENT_RENEW='$bad' refusal does not name the setting"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing SBX_AGENT_RENEW='$bad'"
+done
+pass 'renewal runs with SBX_AGENT_INSTALL=0 and tightened bounds; SBX_AGENT_RENEW=0 renews nothing and stops nothing; unset, empty or 1 renews; other values refused at start'
+
 echo 'all host-agent.sh tests passed'
