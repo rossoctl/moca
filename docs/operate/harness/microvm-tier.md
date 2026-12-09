@@ -491,9 +491,11 @@ the end less the one at the start. A command killed for memory shows `oom_kills=
 not measure it (an agent older than this field), since `0` is a measured "none". The memory figures
 and `oom_kills` are reported on a failed Exec too (a timeout, or a shell that died), from an agent
 that answers errors with them; an older agent reports `0` and `-1` there. The same agent also
-reports a failed Exec's dropped output: when a timed-out Exec, or one whose shell died, had its
-output capped, the client now gets the `Dropped` notice for that stream, as after a success. Before,
-a failed Exec sent none.
+sends a failed Exec's dropped byte counts, and the worker's session now receives them, but nothing
+changes on the wire: a timeout or a guest error still reaches the client as an `error` event, which
+has no `truncated` field. What changes is the worker's journal: a failed Exec whose stderr was cut
+now logs `session: req_id <n> dropped <bytes> bytes of stderr at the buffer cap; …`, as a success
+does. A cut stdout on a failed Exec is not logged.
 
 `template` and `manifest` name the build the worker serves: its `SANDBOX_TEMPLATE` (`""` when it
 serves none) and its snapshot manifest's hash, the build id, so a line joins to its build without
