@@ -170,9 +170,10 @@ a sandbox by hand: create one, its lease and processes, a direct client:
   mocactl sbx get [SANDBOX] [--json]             a sandbox's name, owner, state and times; its
                                                  mode; its epoch (raised by each accepted mode
                                                  change, so the worker can tell it has the latest);
-                                                 its idle timeout and cache drop (lease modes
-                                                 only); and its lease's state (a lease mode the
-                                                 worker has not taken yet is sent again)
+                                                 its idle timeout and cache drop (always shown,
+                                                 used only in a lease mode); and its lease's state
+                                                 (a lease mode the worker has not taken yet is
+                                                 sent again)
   mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S] [--cache-drop S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle

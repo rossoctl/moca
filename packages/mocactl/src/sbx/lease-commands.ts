@@ -333,12 +333,15 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
       'state',
       cellText(ended && typeof s.reason === 'string' ? `terminated (${s.reason})` : s.state),
     ],
-    ['created', timeText(s.createdAt, agoText(s.createdAt, nowS))],
+    ['created', timeText(s.createdAt, (t) => agoText(t, nowS))],
     ...endRows(s, nowS),
     ...(validLifetime(s.idleLifetimeS)
       ? [['lifetime', `${lifetimeText(s.idleLifetimeS)} without use`] as [string, string]]
       : []),
-    ['mode', `${cellText(s.mode)} (${MODE_TEXT[s.mode] ?? 'unknown mode'})`],
+    [
+      'mode',
+      `${cellText(s.mode)} (${Object.hasOwn(MODE_TEXT, s.mode) ? MODE_TEXT[s.mode] : 'unknown mode'})`,
+    ],
     ['epoch', `${s.modeEpoch} (raised by each accepted mode change)`],
     ['idle timeout', leaseSetting(s.idleTimeoutS)],
     ['cache drop', leaseSetting(s.cacheDropS)],
@@ -367,11 +370,12 @@ const MODE_TEXT: Partial<Record<SandboxModeName, string>> = {
 /**
  * An epoch-seconds time in UTC with how long ago or ahead it is: `2027-01-15T08:00:00Z (2 d ago)`.
  * One the record leaves out, or that is not a date (null, NaN, out of Date's range), is `(unknown)`,
- * never a thrown RangeError: an older control plane may not send it.
+ * never a thrown RangeError: an older control plane may not send it. `relative` is asked only for a
+ * time that passed that check.
  */
-function timeText(epochS: number, relative: string): string {
+function timeText(epochS: unknown, relative: (t: number) => string): string {
   if (!isTime(epochS)) return '(unknown)';
-  return `${new Date(epochS * 1000).toISOString().replace('.000Z', 'Z')} (${relative})`;
+  return `${new Date(epochS * 1000).toISOString().replace('.000Z', 'Z')} (${relative(epochS)})`;
 }
 
 /** Whether a record's time is a date: a number (not null, which counts as 0), in Date's range. */
@@ -393,7 +397,7 @@ const cellText = (v: unknown): string => (typeof v === 'string' ? sanitizeCell(v
  */
 function endRows(s: SbxSandbox, nowS: number): Array<[string, string]> {
   if (s.state !== 'terminated') {
-    return [['expires', timeText(s.expiresAt, relativeText(s.expiresAt, nowS))]];
+    return [['expires', timeText(s.expiresAt, (t) => relativeText(t, nowS))]];
   }
   // isTime, not `??`: a null deadline counts as 0 in `<=`, and a bad end time falls back to the
   // deadline rather than printing (unknown).
@@ -402,7 +406,7 @@ function endRows(s: SbxSandbox, nowS: number): Array<[string, string]> {
     : isTime(s.expiresAt) && s.expiresAt <= nowS
       ? s.expiresAt
       : undefined;
-  return end === undefined ? [] : [['ended', timeText(end, agoText(end, nowS))]];
+  return end === undefined ? [] : [['ended', timeText(end, (t) => agoText(t, nowS))]];
 }
 
 function leaseText(lease: LeaseInfo): string {

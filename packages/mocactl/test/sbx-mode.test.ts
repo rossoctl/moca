@@ -1162,7 +1162,8 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     const w = leaseWorld({
       record: {
         mode: 'per-exec',
-        name: 'x\nlease         none',
+        // A terminal escape too: sanitizeCell strips it (it is sanitizeRemote, then one line).
+        name: 'x\nlease         none\x1b]0;pwned\x07\x1b[2J',
         owner: 'github:1\tx',
         template: 'node22\nmode          lease',
       },
