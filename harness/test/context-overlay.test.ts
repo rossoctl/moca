@@ -174,6 +174,16 @@ describe('P6 context overlay', () => {
     const lock = one.indexOf('flock 9');
     expect(lock).toBeGreaterThan(one.indexOf('tar -xzf'));
     expect(one.indexOf('[ -d "$CACHE" ] || mv "$STAGE" "$CACHE"')).toBeGreaterThan(lock);
+    // Locked under the same lock, after the rename, whichever run published.
+    expect(one.indexOf('  chmod a-w "$CACHE"')).toBeGreaterThan(one.indexOf('mv "$STAGE"'));
+  });
+
+  it('keeps the staged top writable across the rename, which macOS needs', () => {
+    // Linux renames a read-only directory, so CI cannot see a missing `chmod u+w`; pin the order.
+    const one = buildContextPopulateScript(revision, 'run-a', digest);
+    const unlock = one.indexOf('\nchmod u+w "$STAGE"\n');
+    expect(unlock).toBeGreaterThan(one.indexOf('chmod -R u+rX,a-w "$STAGE"'));
+    expect(unlock).toBeLessThan(one.indexOf('mv "$STAGE" "$CACHE"'));
   });
 
   it('removes its partial upload when a transfer fails', async () => {
@@ -332,7 +342,9 @@ describe('P6 context overlay', () => {
       expect(script).not.toContain('ln -sfn "$CACHE"');
       expect(script).not.toContain('cp -a "$CACHE"');
     }
-    expect(acquire).toContain(`then ${pick}; ln -sfn "$SRC" "$ROOT"; printf hit;`);
+    expect(acquire).toContain(
+      `then chmod a-w "$CACHE"; ${pick}; ln -sfn "$SRC" "$ROOT"; printf hit;`,
+    );
     // Picked after publication, under the lock, from whichever copy won.
     expect(populate.indexOf(pick)).toBeGreaterThan(
       populate.indexOf('[ -d "$CACHE" ] || mv "$STAGE" "$CACHE"'),
@@ -464,10 +476,37 @@ describe('P6 context overlay', () => {
         join(base, 'cache', revision, 'workspace'),
       );
       expect(execFileSync('ls', [root]).toString()).toBe('src\n');
+      // The published revision is read-only from its top down.
+      for (const p of [join(base, 'cache', revision), join(root, 'src', 'greet.py')]) {
+        expect(statSync(p).mode & 0o222).toBe(0);
+      }
     } finally {
       execFileSync('chmod', ['-R', 'u+w', base]);
       rmSync(base, { recursive: true, force: true });
       rmSync(src, { recursive: true, force: true });
+    }
+  });
+
+  it('in a real shell, a hit locks a revision a killed populate left writable at its top', () => {
+    const base = mkdtempSync(join(tmpdir(), 'moca-context-acquire-'));
+    const cache = join(base, 'cache', revision);
+    try {
+      mkdirSync(join(cache, 'src'), { recursive: true });
+      writeFileSync(join(cache, 'src', 'a.txt'), 'frozen');
+      // Another run references the revision, so the sweep before the check keeps it.
+      mkdirSync(join(base, 'refs', revision), { recursive: true });
+      writeFileSync(join(base, 'refs', revision, 'other'), '');
+      // No flock(1) on macOS; it is not under test here.
+      const out = execFileSync('bash', [
+        '-c',
+        'flock() { :; }\n' +
+          buildContextAcquireScript(revision, 'run-h').replaceAll('/workspace/.moca-context', base),
+      ]).toString();
+      expect(out).toBe('hit');
+      expect(statSync(cache).mode & 0o222).toBe(0);
+    } finally {
+      execFileSync('chmod', ['-R', 'u+w', base]);
+      rmSync(base, { recursive: true, force: true });
     }
   });
 

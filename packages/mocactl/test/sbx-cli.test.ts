@@ -130,7 +130,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       // By hand, credentials, templates, then the admins' commands.
       ...['create', 'get', 'mode', 'reset', 'proc', 'token', 'env', 'egress', 'credentials'],
       // (the admins' `templates transfer` and `quota` are in the one templates line).
-      ...['templates', 'quota', 'policy', 'hosts', 'admin'],
+      ...['templates', 'quota', 'settings', 'policy', 'hosts', 'admin'],
     ]);
   });
 

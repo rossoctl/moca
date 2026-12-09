@@ -63,14 +63,17 @@ Your image must be pinned by digest in the spec: `repository@sha256:<64 hex>`, n
 The **profile** you name is the gate your template must pass. `mocactl sbx policy` lists the ones
 your deployment has, each with its size limits and whether it allows egress.
 
-| You want                                              | Profile                          | You bring                                       |
-| ----------------------------------------------------- | -------------------------------- | ----------------------------------------------- |
-| A toolchain or an app, available quickly              | `base` (the default)             | the image and a spec                            |
-| moca to hold the template to a test result you proved | `general-self`, `benchmark-self` | a gate record too, from an image builder's gate |
-| A benchmark image your deployment curates             | `benchmark`                      | a gate record an admin already trusts           |
+| You want                                              | Profile                          | You bring                                |
+| ----------------------------------------------------- | -------------------------------- | ---------------------------------------- |
+| A toolchain or an app, available quickly              | `base` (the default)             | the image and a spec                     |
+| moca to hold the template to a test result you proved | `general-self`, `benchmark-self` | a gate record too, from the general gate |
+| A benchmark image your deployment curates             | `benchmark`                      | a gate record an admin already trusts    |
 
 Most templates use `base`, and the rest of this page does. With the default policy, `base` allows
-a guest of up to 16384 MiB and 8 vCPUs. The gate-record path is
+a guest of up to 16384 MiB and 8 vCPUs. For the gated profiles,
+[The image gate and its rules](../reference/image-gate.md) says who makes the record (you, with the
+general gate `gate-image.py`, on the self-attested ones), what the gate checks, and how to fix each
+rule it and the create refuse; the long form is
 [the guide's §4b.5](../../../deploy/sbx/template-onboarding/GUIDE.md#4b5-path-b-your-own-gate-record-general-self-benchmark-self).
 
 ## 3. Make the image moca-ready
@@ -332,6 +335,12 @@ is created. The common ones:
 | `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb`, `vcpus` and `workspace_mb` to the profile (`mocactl sbx policy`)                                               |
 | `X12`                 | `skip_git_identity_check` with no gate record | drop the field                                                                                                                     |
 
+On a gated profile (`general-self`, `benchmark-self`, `benchmark`), the create also checks the gate
+record and the spec against the `X` rules (`X1`, `X1.offline`, `X10`, `X11`, `X14`, `X15` and the
+rest): each, with what to change, is in
+[The image gate and its rules](../reference/image-gate.md#the-create-time-rules-for-a-gated-create),
+and so is what to do when the gate itself refuses your image.
+
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
 `409 template_exists` when the id is someone else's. A build that fails later, on the host, is
 `failed` with a reason: `probe_failed` when the probe printed something else (match its output
@@ -348,3 +357,5 @@ reused, so the same create queues a new one). Every rule id and error code is in
 - [Templates, builds and activation](../concepts/templates.md): build statuses, readiness and
   leases.
 - [Template API](../reference/templates-api.md): the routes, error codes, rule ids and quotas.
+- [The image gate and its rules](../reference/image-gate.md): the gate record the gated profiles
+  need, and every rule it and the create check.

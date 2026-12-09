@@ -2,10 +2,12 @@ import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { TOKEN_MARGIN_S, WORKSPACE } from '@moca/sandbox-client';
 import { ApiError } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import type {
   SbxBuild,
   SbxHost,
+  SbxMySetting,
+  SbxMySettingsView,
   SbxPolicyView,
   SbxQueued,
   SbxQuotaView,
@@ -169,11 +171,10 @@ type SbxPolicyProfile = SbxPolicy['profiles'][string];
 
 /**
  * A server value as one line of text safe to print in a padded column (a number the server sent as
- * anything else, too). sanitizeRemote keeps `\n` and `\t`, which suit free text; in a cell, a
- * newline would forge an output line and a tab would break the alignment, so each run of them is
- * one space here.
+ * anything else, too): sanitizeCell. sanitizeRemote keeps `\n` and `\t`, which suit free text; in
+ * a cell each run of them is one space.
  */
-const cell = (v: unknown) => sanitizeRemote(String(v)).replace(/[\n\t]+/g, ' ');
+const cell = (v: unknown) => sanitizeCell(String(v));
 
 /** An envelope limit: `= N` where the profile pins the size exactly, else `<= N`. */
 const limit = (max: number, exact: number | undefined) =>
@@ -547,6 +548,109 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
         `\nthe default tag names build ${sanitizeRemote(defaultId)}, which is not in this list\n`,
       );
     }
+    return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}
+
+/** Whether a profile's gate record needs its floor checked offline (absent: it does). */
+const offlineFloor = (o: Record<string, unknown>) =>
+  o.requireOfflineGate === false ? '(offline floor not required)' : '(offline floor required)';
+
+/** A profile entry's value (`policy.profiles.<name>`): its size envelope, rules and switches. */
+function profileSetting(o: Record<string, unknown>): string {
+  const env = o.envelope as SbxPolicyProfile['envelope'];
+  const requires = Array.isArray(o.requires) ? o.requires.map(String) : [];
+  const parts = [
+    `guest ${limit(env.maxGuestMb, env.exact?.guestMb)} MiB, vcpus ${limit(env.maxVcpus, env.exact?.vcpus)}, ` +
+      `workspace <= ${cell(env.maxWorkspaceMb)} MiB`,
+    (requires.length ? `requires ${requires.join(', ')}` : 'requires no rule') +
+      // checkCreate runs X1.offline on any gate record a create sends, not only where X1 is
+      // required: said here where the profile names no gate record of its own.
+      (!requires.includes('X1') && o.selfAttest !== true && o.requireOfflineGate !== false
+        ? ' (a gate record you send must have its floor checked offline)'
+        : ''),
+    // X15 is the envelope's exact size: without one, X15 fails every create on the profile.
+    ...(requires.includes('X15') && o.exactSizeChecked === false
+      ? ['X15 fails: no exact size']
+      : []),
+    // A gate record's floor must have been checked offline unless the profile says not
+    // (checkCreate's X1.offline): shown beside the gate record a create on it takes.
+    ...(o.selfAttest === true
+      ? [
+          `own gate record ok ${offlineFloor(o)}` +
+            (o.selfAttestEgress === true ? ', egress ok' : ''),
+        ]
+      : requires.includes('X1')
+        ? [`admin-trusted gate record ${offlineFloor(o)}`]
+        : []),
+    ...(o.default === true ? ['default'] : []),
+  ];
+  return parts.join('; ');
+}
+
+/**
+ * One `sbx settings` value as text: `3 of 10`, `2432 of 4096 MiB`, a list, on/off, a profile, a
+ * map (`quay.io: team/*`; per host `kvm-a yes`).
+ */
+function settingValue(key: string, v: unknown): string {
+  if (v === null || v === undefined) return 'none';
+  if (typeof v === 'boolean') return v ? 'on' : 'off';
+  if (typeof v === 'number') return key.endsWith('S') ? `${v} s` : String(v);
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v)) return v.length ? v.map(String).join(', ') : 'none';
+  const o = v as Record<string, unknown>;
+  if (typeof o.limit === 'number' && typeof o.used === 'number') return `${o.used} of ${o.limit}`;
+  if (typeof o.limitMib === 'number' && typeof o.usedMib === 'number')
+    return `${o.usedMib} of ${o.limitMib} MiB`;
+  const env = o.envelope as SbxPolicyProfile['envelope'] | undefined;
+  if (env && typeof env.maxGuestMb === 'number') return profileSetting(o);
+  const entries = Object.entries(o);
+  if (entries.length === 0) return 'none';
+  if (entries.every(([, x]) => typeof x === 'boolean'))
+    return entries.map(([k, x]) => `${k} ${x ? 'yes' : 'no'}`).join(', ');
+  if (entries.every(([, x]) => Array.isArray(x)))
+    return entries.map(([k, x]) => `${k}: ${(x as unknown[]).map(String).join(', ')}`).join('; ');
+  return JSON.stringify(v);
+}
+
+/** The default profile's row: its name, and that a create without --profile is checked under it. */
+function defaultProfileSetting(name: unknown, settings: SbxMySetting[]): string {
+  const pr = settings.find((s) => s.key === `policy.profiles.${String(name)}`)?.value as
+    { requires?: unknown } | undefined;
+  const none = Array.isArray(pr?.requires) && pr.requires.length === 0;
+  return `${String(name)} (used without --profile${none ? '; requires no rule' : ''})`;
+}
+
+/**
+ * `sbx settings` (§6.2.1): the settings that apply to the caller (its quotas and use, the limits
+ * its sandboxes are created under, the profiles a template may name) with where each comes from
+ * and who may change it. Only the caller's: the control plane answers no one else's.
+ */
+export async function cmdSettings(c: SbxCtx): Promise<number> {
+  try {
+    const v: SbxMySettingsView = await c.api.getMySettings();
+    if (c.json) {
+      c.io.out(JSON.stringify(v) + '\n');
+      return SBX_EXIT.ok;
+    }
+    const rows = v.settings.map((s: SbxMySetting) => [
+      cell(s.key),
+      cell(
+        s.key === 'policy.defaultProfile'
+          ? defaultProfileSetting(s.value, v.settings)
+          : settingValue(s.key, s.value),
+      ),
+      cell(s.source),
+      cell(s.writer),
+    ]);
+    c.io.out(
+      `${sanitizeRemote(v.subject)}\n` +
+        (rows.length
+          ? columns(['SETTING', 'VALUE', 'SOURCE', 'CHANGED BY'], rows)
+          : 'no settings apply on this deployment\n'),
+    );
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);
@@ -1135,7 +1239,8 @@ export async function cmdActivate(
  * `templates deactivate ID [--stop-now] [--all]` (§6.3): release the caller's leases on the
  * template; --stop-now skips the host's idle grace (§6.5), so the worker stops at the host's next
  * poll. --all releases everyone's (the template's owner or an admin; anyone else gets 403
- * forbidden), which frees the owner's memory allowance (self-serve spec §5.2).
+ * forbidden). The owner's memory allowance is freed only once the worker stops: a build stays
+ * charged while its worker runs on a host, graced or busy (self-serve spec §5.2).
  */
 export async function cmdDeactivate(
   c: SbxCtx,

@@ -81,9 +81,10 @@ Optional inputs:
 | `SBX_API_CA_FILE`                      | none                                    | a PEM CA the host janitor trusts for the API Route (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `SBX_PROFILE`                          | sandbox                                 | `combined`: one control plane for Moca Pi sessions and sandboxes ([below](#one-control-plane-for-sessions-and-sandboxes))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-**Lease mode** has two policy inputs
+**Lease mode** has four inputs
 ([lease-mode spec](../../specs/2026-11-08-sbx-lease-mode-design.md) §8.1). `setup.sh` writes
-them to `sbx-settings`, which the control plane reads:
+them to `sbx-settings`, which the control plane reads, except `SBX_LEASE_CACHE_DROP_S`, which goes only
+to the worker bundles:
 
 | Variable                         | Default          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | -------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -91,6 +92,13 @@ them to `sbx-settings`, which the control plane reads:
 | `SBX_IDLE_CEILING_S`             | 1800             | 300-86400: the longest lease idle timeout an owner may set, in seconds (`SH_SANDBOX_IDLE_CEILING_S`). An owner who sets none gets the worker's default, 300 s. It also goes into every worker bundle as `SH_LEASE_IDLE_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old ceiling)                                                                    |
 | `SBX_LEASE_CACHE_DROP_S`         | 30               | 0-86400: how long a lease stays idle, in seconds, before its guest drops its clean page cache, so the worker charges the lease its working set; 0 turns the drop off. Only the workers read it, from every bundle as `SH_LEASE_CACHE_DROP_S`: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old value). A lease's next command after a drop rereads its files, about 1.2-1.3× slower in E17c |
 | `SBX_LEASE_CACHE_DROP_CEILING_S` | 1800             | 30-86400: the longest page-cache drop delay an owner may set (`--cache-drop`, `cacheDropS`), in seconds (`SH_SANDBOX_CACHE_DROP_CEILING_S`). An owner who sets none gets `SBX_LEASE_CACHE_DROP_S`, and a worker with its drop off ignores an owner's. It also goes into every worker bundle as `SH_LEASE_CACHE_DROP_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host                |
+
+**Where each input lands.** `setup.sh` writes the control plane's identity and admin keys to the
+ConfigMap `moca-settings`, the sandbox profile's and the relay's to `sbx-settings`, its generated
+tokens and keys to Secrets, and the workers' settings to each worker bundle. The
+[configuration reference](../../reference/configuration.md#sandbox-service-deploysbx-where-each-key-lives)
+maps every input to its runtime key, names the ConfigMap, Secret or bundle it lives in, and says what
+a change restarts. `mocactl sbx admin settings` shows what a running control plane uses.
 
 **Lease mode level 1 is allowed by default from v0.12.0.** Its live smoke test
 ([the runbook](runbook.md) §13, step 8) passed, and §6 of the
@@ -451,8 +459,10 @@ and keeps the installed kernel when you leave out `--kernel`.
 allowance, which bounds what their templates' active builds hold. Until an admin sets one, nobody
 can create a template (`403 templates_not_enabled`):
 
-    mocactl sbx templates quota github:<id> --memory-mib 16384     # one user
-    mocactl sbx templates quota default --memory-mib 8192          # everyone without their own
+```bash
+mocactl sbx templates quota github:<id> --memory-mib 16384     # one user
+mocactl sbx templates quota default --memory-mib 8192          # everyone without their own
+```
 
 **Offer shared templates.** A template for everyone, charged to nobody's allowance, is one an admin
 promotes to system-wide: `mocactl sbx templates promote ID`
@@ -475,7 +485,9 @@ Users log in with GitHub, then bring a repository up in a sandbox; [the user gui
 covers it end to end. Who may log in, and who can change that, is in
 [Users, enrollment and roles](../../reference/users-and-roles.md):
 
-    mocactl sbx login --control-plane-url https://<api host>
-    cd <repository> && mocactl sbx up
+```bash
+mocactl sbx login --control-plane-url https://<api host>
+cd <repository> && mocactl sbx up
+```
 
 To call the gRPC API directly, see [the direct-client guide](../../sandbox/how-to/direct-api.md).

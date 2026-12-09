@@ -74,7 +74,8 @@ export function usageEntries(usage: string, head: string): UsageEntry[] {
   return entries;
 }
 
-const wordMatches = (head: string, typed: string): boolean => head.split('|').includes(typed);
+export const wordMatches = (head: string, typed: string): boolean =>
+  head.split('|').includes(typed);
 
 /**
  * The entries of `usage` (whose head lines start with `head`) for the command `words` names,

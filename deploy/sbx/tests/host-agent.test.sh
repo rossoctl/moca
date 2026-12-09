@@ -402,6 +402,40 @@ jq -e --arg h "$(printf 'reg.example.invalid' | sha256sum | cut -d' ' -f1)" '.re
 ! grep -q 'reg.example.invalid' "$INV_REG" || fail 'the registry name reached the inventory'
 pass 'with SBX_REGISTRY, claims wait for a login in REGISTRY_AUTH_FILE, and the host is never printed'
 pass 'the inventory reports the registry by hash, never by name'
+# SBX_AGENT_REPORT_REGISTRY (#1215): unset, empty or 1 reports the hash; 0 leaves it out, and
+# nothing else about SBX_REGISTRY changes (the login gate holds, the build still gets --registry).
+REG_H="$(printf 'reg.example.invalid' | sha256sum | cut -d' ' -f1)"
+for v in 1 ''; do
+  : >"$MOCK_LOG"
+  rm -f "$INV_REG"
+  SBX_AGENT_REPORT_REGISTRY="$v" SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 ||
+    fail "the SBX_AGENT_REPORT_REGISTRY='$v' poll failed"
+  jq -e --arg h "$REG_H" '.registrySha256 == $h' "$INV_REG" >/dev/null || fail "SBX_AGENT_REPORT_REGISTRY='$v' left the registry hash out"
+done
+: >"$MOCK_LOG"
+rm -f "$INV_REG"
+SBX_AGENT_REPORT_REGISTRY=0 SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 ||
+  fail 'the SBX_AGENT_REPORT_REGISTRY=0 poll failed'
+[[ -s "$INV_REG" ]] || fail 'SBX_AGENT_REPORT_REGISTRY=0 sent no inventory'
+jq -e 'has("registrySha256") | not' "$INV_REG" >/dev/null || fail 'SBX_AGENT_REPORT_REGISTRY=0 still reported registrySha256'
+! grep -q 'reg.example.invalid' "$INV_REG" || fail 'the registry name reached the inventory'
+grep -q 'builds/claim' "$MOCK_LOG" || fail 'SBX_AGENT_REPORT_REGISTRY=0 changed the claim'
+grep -q -- '--registry reg.example.invalid' "$MOCK_LOG" || fail 'SBX_AGENT_REPORT_REGISTRY=0 dropped --registry from the build'
+rm -f "$TMP/auth.json.off"; mv "$TMP/auth.json" "$TMP/auth.json.off"
+: >"$MOCK_LOG"
+SBX_AGENT_REPORT_REGISTRY=0 SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 ||
+  fail 'the SBX_AGENT_REPORT_REGISTRY=0 no-login poll failed'
+grep -q 'builds/claim' "$MOCK_LOG" && fail 'SBX_AGENT_REPORT_REGISTRY=0 claimed a build with no registry login'
+mv "$TMP/auth.json.off" "$TMP/auth.json"
+# A value other than 0 or 1 is refused at start (rc 2), before any call.
+for bad in 2 yes true ' 1'; do
+  : >"$MOCK_LOG"
+  rc=0; SBX_AGENT_REPORT_REGISTRY="$bad" SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted SBX_AGENT_REPORT_REGISTRY='$bad' (rc $rc)"
+  grep -q 'SBX_AGENT_REPORT_REGISTRY must be 0' "$TMP/out" || fail "the SBX_AGENT_REPORT_REGISTRY='$bad' refusal does not name the setting"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing SBX_AGENT_REPORT_REGISTRY='$bad'"
+done
+pass 'SBX_AGENT_REPORT_REGISTRY: unset, empty or 1 reports registrySha256; 0 leaves it out (the login gate and --registry unchanged); other values refused at start'
 
 # 9. SBX_REGISTRY is redacted exactly, whatever its shape (a bare name with an
 #    uncommon suffix passed the patterns), and a built report whose template record or manifest
@@ -1963,5 +1997,43 @@ for state in running stopped; do
 done
 printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
 pass "the host's bounds: SBX_AGENT_INSTALL_ONLY (unset any, empty none), SBX_AGENT_EGRESS (0 refuses, default 1) and SBX_AGENT_MAX_GUEST_MB refuse an install not_agent_installable before any token; bad values refused at start; a stale worker they refuse is not reinstalled"
+
+# 61. SBX_AGENT_PREEMPT (#1211): unset, empty or 1 takes part in preemption (limits.preempt true, as
+#     in 50); 0 opts the host out: limits.preempt false, and a `preempt` entry sent anyway is refused
+#     `preempt_refused` (code busy, the reason naming the setting) with no drain-if-idle and no stop,
+#     whatever the worker would answer; another value is refused at start, before any call.
+for v in 1 ''; do
+  pe_setup
+  printf '{"drained":true}' >"$TMP/state/drain-$WA"
+  SBX_AGENT_PREEMPT="$v" ai || fail "the SBX_AGENT_PREEMPT='$v' run failed"
+  jq -e '.limits.preempt == true' "$INV" >/dev/null || fail "SBX_AGENT_PREEMPT='$v': limits.preempt is not true: $(jq -c .limits "$INV")"
+  grep -q '"preempted":1' "$TMP/out" || fail "SBX_AGENT_PREEMPT='$v' did not preempt"
+done
+pe_setup
+printf '{"drained":true}' >"$TMP/state/drain-$WA"
+touch "$TMP/state/active-sbx-worker@$WB.service"
+jq --arg h "$HB" --arg w "$WB" --arg f "$SYS_FOR" '.preempt += [{template: "tpl-b", buildId: $h, worker: $w, for: $f}]' \
+  "$TMP/state/wanted-answer" >"$TMP/wa.tmp" && mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
+rm -f "$TMP/state/drain-calls"
+SBX_AGENT_PREEMPT=0 ai || fail 'the SBX_AGENT_PREEMPT=0 run failed'
+jq -e '.limits.preempt == false' "$INV" >/dev/null || fail "SBX_AGENT_PREEMPT=0: limits.preempt is not false: $(jq -c .limits "$INV")"
+[[ ! -e "$TMP/state/drain-calls" ]] || fail "SBX_AGENT_PREEMPT=0 asked a worker to drain: $(cat "$TMP/state/drain-calls")"
+grep -q 'systemctl stop' "$MOCK_LOG" && fail 'SBX_AGENT_PREEMPT=0 stopped a worker'
+[[ -f "$TMP/state/active-sbx-worker@$WA.service" && -f "$TMP/state/active-sbx-worker@$WB.service" ]] || fail 'SBX_AGENT_PREEMPT=0: a worker no longer runs'
+for hb in "$HA" "$HB"; do
+  [[ "$(reports_full "$hb")" == "[{\"buildId\":\"$hb\",\"event\":\"preempt_refused\",\"reason\":\"preemption is off on this host (SBX_AGENT_PREEMPT=0)\",\"code\":\"busy\"}]" ]] ||
+    fail "SBX_AGENT_PREEMPT=0: the reports for $hb: $(reports_full "$hb")"
+done
+[[ "$(grep -c '"agent":"preempt_refused","worker":"[^"]*","why":"SBX_AGENT_PREEMPT=0"' "$TMP/out")" == 2 ]] || fail 'SBX_AGENT_PREEMPT=0: the refusals are not said'
+grep -q '"stopped":0,.*"errors":0,"installed":0,"preempted":0' "$TMP/out" || fail 'SBX_AGENT_PREEMPT=0: a refusal is counted as a stop, a preemption or an error'
+rm -f "$TMP/state/active-sbx-worker@$WB.service"
+for bad in 2 yes true ' 0'; do
+  : >"$MOCK_LOG"
+  rc=0; SBX_AGENT_PREEMPT="$bad" bash "$A" --wanted-only >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted SBX_AGENT_PREEMPT='$bad' (rc $rc)"
+  grep -q 'SBX_AGENT_PREEMPT must be 0' "$TMP/out" || fail "the SBX_AGENT_PREEMPT='$bad' refusal does not name the setting"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing SBX_AGENT_PREEMPT='$bad'"
+done
+pass 'SBX_AGENT_PREEMPT: unset, empty or 1 reports preempt true and preempts; 0 reports preempt false and refuses every preempt entry, draining and stopping nothing; other values refused at start'
 
 echo 'all host-agent.sh tests passed'

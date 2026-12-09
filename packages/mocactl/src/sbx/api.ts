@@ -154,6 +154,32 @@ export interface SbxSubject {
   roles: { role: string; source: 'env' | 'api'; until: number | null; by: string | null }[];
 }
 
+/**
+ * One setting as `GET /v1/admin/settings` answers it (effective settings spec): `value` for a public
+ * setting, `set` for a token, key or CA, whose value is never sent.
+ */
+export interface SbxSetting {
+  key: string;
+  scope: 'deployment' | 'policy' | 'host';
+  value?: unknown;
+  set?: boolean;
+  /**
+   * `env:<NAME>`, `default`, `policy:<field>`, `host-report:<host id>` (as this replica last heard
+   * from each host; empty until each host's next inventory after a restart; `reportedAt` shows
+   * the age) or `no-report:<host id>` (a configured host that never reported).
+   */
+  source: string;
+  writeRole: string;
+  writer: string;
+}
+
+/** `GET /v1/admin/settings`: the settings, with the policy's digest and record (null: no store). */
+export interface SbxSettingsView {
+  schema: string;
+  policy: { digest: string; record: string } | null;
+  settings: SbxSetting[];
+}
+
 /** Why placement left a wanted build waiting (openapi ReadinessReason, template lifecycle spec §6.2). */
 export type SbxReadinessReason =
   | 'not_held'
@@ -366,6 +392,30 @@ export interface SbxQuotaView {
   sandboxes?: SbxLimitUse;
 }
 
+/** One entry of `GET /v1/me/settings`: a value that applies to the caller, and who changes it. */
+export interface SbxMySetting {
+  key: string;
+  /** `user` (the caller's own), `policy` or `deployment`. */
+  scope: string;
+  value: unknown;
+  /**
+   * `policy:quotaBySubject`, `policy:quota`, `policy:<field>`, `env:<KEY>`, `default` (its variable
+   * unset, so the built-in default applies), `unset` or `none`.
+   */
+  source: string;
+  writeRole: string;
+  /** The mocactl command and the role, or "set by your admin/operator". */
+  writer: string;
+}
+
+/** `GET /v1/me/settings` (template lifecycle spec §6.2.1): the caller's own settings, no one else's. */
+export interface SbxMySettingsView {
+  schema: string;
+  subject: string;
+  policy: { digest: string; record: string } | null;
+  settings: SbxMySetting[];
+}
+
 /** A policy profile (openapi Policy.profiles). */
 interface SbxProfile {
   requires: string[];
@@ -543,6 +593,11 @@ export class SandboxApiClient extends ControlPlaneClient {
     return this.json('GET', '/v1/quota');
   }
 
+  /** The settings that apply to the caller, with who may change each (§6.2.1). */
+  getMySettings(): Promise<SbxMySettingsView> {
+    return this.json('GET', '/v1/me/settings');
+  }
+
   /** The deployment's template policy (§8): profiles, registries, quotas, and its digest. */
   getPolicy(): Promise<SbxPolicyView> {
     return this.json('GET', '/v1/policy');
@@ -665,6 +720,11 @@ export class SandboxApiClient extends ControlPlaneClient {
     return this.json('POST', `/v1/sandboxes/${encodeURIComponent(id)}/mode-token`, {
       ...(opts.activity === false ? { body: { activity: false } } : {}),
     });
+  }
+
+  /** The settings the control plane runs with, their sources and writers (admins). */
+  getAdminSettings(): Promise<SbxSettingsView> {
+    return this.json('GET', '/v1/admin/settings');
   }
 
   /** Every enrolled subject, with its roles (enrollment and roles spec §4; admins). */

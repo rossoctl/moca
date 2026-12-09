@@ -236,6 +236,12 @@ templates: what a sandbox is created from:
   mocactl sbx quota [--json]                     your template quotas and use, your memory
                                                  allowance (what it is charged with, if one
                                                  applies), and your live-sandbox cap
+  mocactl sbx settings [--json]                  the settings that apply to you: your quotas and
+                                                 use, the limits your sandboxes are created under
+                                                 (modes, idle and cache-drop ceilings, lifetimes,
+                                                 caps), the image registries and the profiles a
+                                                 template may name; each with its source and who
+                                                 may change it
   mocactl sbx policy [--verbose] [--json]        the deployment's template policy: profiles (size,
                                                  egress, gate record, rules), what each rule means,
                                                  image registries, quotas; --verbose adds its digest
@@ -320,7 +326,8 @@ templates: what a sandbox is created from:
                                                  its worker drains and stops (after the host's idle
                                                  grace, if it has one; --stop-now skips the grace).
                                                  --all: everyone's leases on it (its owner, or an
-                                                 admin), freeing the owner's memory allowance
+                                                 admin); the owner's memory allowance is freed once
+                                                 its worker stops
   mocactl sbx templates retire ID [--build BUILD] [--reason TEXT] [--wait [--timeout S]] [--json]
                                                  retire a template you own (every build), or one
                                                  build: never served again, refused while a sandbox
@@ -375,6 +382,12 @@ admins only:
                                                  Reads, then writes only if unchanged since the
                                                  read: prints old -> new; exit 1, nothing written,
                                                  if another admin changed it in between
+  mocactl sbx admin settings [--json]            the settings the control plane runs with: per
+                                                 setting its value (a token, key or CA only as set
+                                                 or unset), its source (env:NAME, default,
+                                                 policy:FIELD, host-report:HOST, no-report:HOST
+                                                 for a host that never reported), who may change
+                                                 it and how (admins only; a read, changes nothing)
   mocactl sbx admin subjects [--json]            every enrolled subject and its roles (admins only)
   mocactl sbx admin subjects enroll|unenroll SUBJECT [--json]
                                                  enroll SUBJECT (github:<id> or oidc:<sub>) or unenroll

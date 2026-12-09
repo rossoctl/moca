@@ -44,6 +44,7 @@ their error codes, policy rule ids and quotas. The full contract, every field an
 | GET    | `/v1/templates/{id}/tags`           | client | its tags, each with its build and who set it when                                                                                                                                    |                       |
 | GET    | `/v1/policy`                        | client | the policy (profiles, registries, trusted gate records, quotas), its `digest` and `record`                                                                                           | `policy`              |
 | GET    | `/v1/quota`                         | client | your template quotas and use, where each comes from, and your live-sandbox cap                                                                                                       | `quota`               |
+| GET    | `/v1/me/settings`                   | client | the settings that apply to you (quotas, sandbox limits, profiles), each with its source and who changes it                                                                           | `settings`            |
 | GET    | `/v1/template-owners`               | admin  | each owner's templates with a registered default build (`id`, `kind`, `buildId`, `costMib`), the allowance that activates their personal ones (`neededMib`), and their allowance now | `templates owners`    |
 
 The `hosts` list in `GET /v1/templates` is empty until a host agent reports, which never means
@@ -241,8 +242,9 @@ The complete list of the control plane's codes is the `Error` schema in
 
 A `422 policy_refused` names the first rule the create failed in `rule`. `mocactl sbx templates
 create --dry-run` runs the checks that need only the inputs; whether a gate record is trusted, the
-registry is allowed and the quotas, only the server decides. What the `M` and `X` rules require of
-an image is in
+registry is allowed and the quotas, only the server decides. The `X` rules a gated profile adds,
+what the image gate checks, and what to change for each are in
+[The image gate and its rules](image-gate.md); the normative text of the `M` and `X` rules is in
 [the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md).
 
 | Rule                                                                        | Checks                                                                                                                                                                                                       |
@@ -267,7 +269,10 @@ an image is in
 | `X11`                                                                       | `egress: false`, on a profile that requires it                                                                                                                                                               |
 | `X12`                                                                       | `skip_git_identity_check` only with a gate record showing commits refused, under every profile                                                                                                               |
 | `X14`                                                                       | `probe_status` is `vm` or `emulation`                                                                                                                                                                        |
-| `X15`                                                                       | the exact guest size and vCPUs, where the profile sets them                                                                                                                                                  |
+| `X15`                                                                       | the exact guest size and vCPUs the profile sets (`envelope.exact`); a profile that requires X15 and sets none fails it                                                                                       |
+
+What to change for each `X` rule, and what the image gate checks before a create, is in
+[The image gate and its rules](image-gate.md#the-create-time-rules-for-a-gated-create).
 
 A build refused later, at registration, is `rejected` with `reason.rule` naming a field of its
 template record or snapshot manifest (`T.…`, `S.…`; `T.unique` when another build already has
@@ -291,7 +296,8 @@ worker. With worker tokens off, neither runs. A failed build's reason leads with
 - The defaults are the default policy's; your deployment's may differ, and an admin may set
   yours apart (`mocactl sbx templates quota`). `mocactl sbx quota` (`GET /v1/quota`) shows the
   limits that apply to you, your use, and whether each comes from the default or your own
-  override (`quotaSource`, `ownedSource`).
+  override (`quotaSource`, `ownedSource`). `mocactl sbx settings` (`GET /v1/me/settings`) shows the same values beside
+  the sandbox limits and the profiles, each with who may change it; it shows only yours.
 - `memoryMib`, the **memory allowance**, is a whole number of MiB, 0 or more. A build of a
   template you own is charged at its guest RAM plus 128 MiB while anyone holds a live lease on it,
   or its worker runs or is busy on a host (in its idle grace, or with a live sandbox or a pinned

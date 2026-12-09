@@ -191,7 +191,9 @@ const PREAMBLE = [
  * refuses anything in `revision/` but its own leftover temp dirs, which it removes; fetches the
  * bundle with the attach token; refuses one over MAX_ENTRIES entries; extracts it into a fresh
  * `mktemp` dir; removes write permission; and renames it into place, so a crash never leaves a
- * half-seeded tree under the revision's name.
+ * half-seeded tree under the revision's name. The top directory stays writable until after the
+ * rename, since macOS refuses to rename a directory it cannot write (Linux checks only the parent);
+ * a crash before it is locked leaves it writable, so pod 0 locks it again when it finds it seeded.
  */
 export const SEED_REVISION_SCRIPT = [
   ...PREAMBLE,
@@ -200,7 +202,7 @@ export const SEED_REVISION_SCRIPT = [
   '  until [ -d "$SEED_REVISION" ]; do echo "seed: waiting for pod 0 to seed revision $SEED_REVISION"; sleep 2; done',
   '  exit 0',
   'fi',
-  '[ ! -d "$SEED_REVISION" ] || { echo "seed: revision $SEED_REVISION already seeded"; exit 0; }',
+  '[ ! -d "$SEED_REVISION" ] || { chmod a-w "$SEED_REVISION"; echo "seed: revision $SEED_REVISION already seeded"; exit 0; }',
   'for e in * .[!.]* ..?*; do',
   '  [ -e "$e" ] || [ -L "$e" ] || continue',
   '  case "$e" in .seed-*) ;; *) echo "seed: refusing: revision/ holds $e" >&2; exit 1 ;; esac',
@@ -216,9 +218,11 @@ export const SEED_REVISION_SCRIPT = [
   'rm -f "$T.bundle"',
   // `X` keeps every directory traversable; files keep their exec bits.
   'chmod -R u+rX,a-w "$T"',
+  'chmod u+w "$T"',
   // Absent, checked above, so this is a rename and never a move into it.
   'mv "$T" "$SEED_REVISION"',
   'trap - EXIT',
+  'chmod a-w "$SEED_REVISION"',
   'echo "seed: revision $SEED_REVISION seeded ($ENTRIES entries)"',
 ].join('\n');
 

@@ -88,6 +88,7 @@ import {
   type RelayReleaseTarget,
 } from './relay-release.js';
 import { SANDBOX_HANDLERS, requireActive, resolveForUse } from './sandbox-handlers.js';
+import { MY_SETTINGS_HANDLERS } from './my-settings.js';
 import type { TemplateHost } from './host-config.js';
 import { HOST_HANDLERS, type HostRegistry } from './host-handlers.js';
 import { MEMBER_HANDLERS } from './member-handlers.js';
@@ -121,6 +122,14 @@ export function apiIssuer(config: Pick<CpConfig, 'routeProfile'>): string {
 export interface CpConfig {
   /** Which routes this control plane mounts (SBX0 §4.1). Absent means `harness`. */
   routeProfile?: RouteProfile;
+  /**
+   * The settings variables (settings.ts SETTINGS_ENV_NAMES and my-settings.ts
+   * MY_SETTINGS_ENV_NAMES) set at boot, by NAME only, so the effective-settings and my-settings
+   * reads can say a value is the default. Absent: every row and entry names its variable.
+   */
+  settingsEnv?: string[];
+  /** Whether REDIS_URL carries a user or password (settings.ts redisUrlHasCredential); never the URL. */
+  redisCredential?: boolean;
   /** The template hosts (SH_TEMPLATE_HOSTS, template lifecycle spec §6.1); absent or empty: none. */
   templateHosts?: TemplateHost[];
   /**
@@ -1780,6 +1789,7 @@ export const HANDLERS: Record<string, Handler> = {
 
   // SBX0 §5.1: the sandbox resource (sandbox-handlers.ts), mounted on the sandbox profile only.
   ...SANDBOX_HANDLERS,
+  ...MY_SETTINGS_HANDLERS,
   ...HOST_HANDLERS,
   ...MEMBER_HANDLERS,
   ...EGRESS_HANDLERS,

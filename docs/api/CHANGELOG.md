@@ -20,6 +20,46 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.54.0
+
+"My settings": a user reads what applies to them, with who may change each. Additive:
+
+- `GET /v1/me/settings` (any reader, as `GET /v1/quota`) answers the caller's own settings as a
+  list of `{key, scope, value, source, writeRole, writer}`: its template quotas and use and its
+  memory allowance (as `GET /v1/quota` computes them); from the policy as stored, the maintenance
+  flag, the default profile, the allowed registries and repositories, and each profile with its
+  rules, envelope and whether X15 checks an exact size; and on the sandbox profile the limits a
+  sandbox create is checked against (modes allowed, the idle-timeout and cache-drop ceilings, the
+  default and maximum lifetime, the live-sandbox cap with the caller's use, the per-replica create
+  cap, whether egress credentials are on, and, per template host reporting now, the ones
+  `GET /v1/templates` lists, whether it runs an egress proxy). `policy` is the digest and record of
+  the policy read. Only the caller's values: no other subject's quota, and never `quotaBySubject`,
+  is answered.
+
+Fix (the policy fails closed, [#1081](https://github.com/rossoctl/moca/issues/1081)):
+
+- A profile whose `requires` lists X15 but that sets no `envelope.exact` skipped X15 at create, so
+  any size inside the envelope was admitted. A create on such a profile now fails X15
+  (`422 policy_refused`, rule `X15`, naming the missing `envelope.exact`), and `PUT /v1/policy`
+  refuses a policy with such a profile (`400 invalid_request`). A policy already stored with one is
+  still read, and its quotas are still written, so nothing else breaks: set `exact` on the profile,
+  or drop X15 from its `requires`, with one `PUT /v1/policy`. `exactSizeChecked: false` on such a
+  profile (`GET /v1/me/settings`) now means its creates fail X15.
+
+## 1.53.0
+
+An admin reads the settings the control plane runs with. Additive:
+
+- New route `GET /v1/admin/settings` (`getAdminSettings`, any admin; `mocactl sbx admin settings`):
+  one entry per setting, `{key, scope, value | set, source, writeRole, writer}`. The deployment
+  scope is the control plane's own settings as loaded at boot (`source` `env:<NAME>`, or `default`
+  when the variable was unset); the policy scope is the template policy's fields
+  (`policy:<field>`), with the policy's `digest` and `record` beside them; the host scope is what
+  each template host's agent last reported (`host-report:<id>`; `no-report:<id>` for a
+  configured host that never reported). A token, key or CA answers
+  `set: true|false` and never its value; only an allowlist of public settings answers `value`. A
+  read only: settings change on the routes and deploy steps each entry's `writer` names.
+
 ## 1.52.0
 
 An activation names its build as the build routes do. Additive:

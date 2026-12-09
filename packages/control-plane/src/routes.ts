@@ -694,6 +694,16 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'getPolicy',
   },
+  // Effective settings spec: an admin reads the settings this control plane runs with, each with
+  // its source and its writer; secrets as set/unset only. A read: nothing is changed through it.
+  {
+    method: 'GET',
+    path: '/v1/admin/settings',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'getAdminSettings',
+  },
   {
     method: 'PUT',
     path: '/v1/policy',
@@ -709,6 +719,16 @@ export const ROUTES: readonly RouteSpec[] = [
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'getQuota',
+  },
+  // Template lifecycle spec §6.2.1: the caller's own settings (quotas, sandbox limits, profiles),
+  // with who may change each. On BOTH profiles, with GET /v1/quota's reader check.
+  {
+    method: 'GET',
+    path: '/v1/me/settings',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'getMySettings',
   },
   // Template lifecycle spec §5.2: an admin sets the default quota, or one subject's override.
   {
