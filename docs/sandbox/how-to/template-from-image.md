@@ -50,12 +50,14 @@ What a template, a build and a tag are is in
   [Template API's quota table](../reference/templates-api.md#quotas).
 
 - **A memory allowance**, which an admin gives you. `mocactl sbx quota` shows it as
-  `memory U of L MiB`. Each active build of your templates is charged its `guest_ram_mb` plus
-  128 MiB, so the example on this page needs at least 4224 MiB: with less, the build registers,
-  but its activation is refused `429 quota_exceeded` (`quota: memory`). At `0 of 0 MiB` the create
-  itself is refused `403 templates_not_enabled`. With no `memory` line, no allowance applies on
-  your deployment. Ask an admin for one
-  ([Your memory allowance](templates.md#your-memory-allowance)).
+  `memory U of L MiB (source)`. Each active build of your templates is charged its `guest_ram_mb`
+  plus 128 MiB, so activating the example on this page needs 4224 MiB free in your allowance (for
+  your first, an allowance of at least 4224 MiB). With less free, the build registers, but its
+  activation is refused `429 quota_exceeded` (`quota: memory`); a build already charged is never
+  refused. At an allowance of 0 (`U of 0 MiB`) the create itself is refused
+  `403 templates_not_enabled`: ask an admin for one
+  ([Your memory allowance](templates.md#your-memory-allowance)). With no `memory` line, no
+  allowance applies on your deployment (or its control plane predates allowances).
 
 - **An operator, once per build, unless your deployment has template auto-install.** With
   auto-install on, the host that built your template installs its worker the first time it is
