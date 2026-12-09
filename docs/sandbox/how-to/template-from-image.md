@@ -29,12 +29,16 @@ What a template, a build and a tag are is in
   mocactl sbx policy
   ```
 
-  The `Images` section lists them. `without a registry host` is your operator's own registry: an
-  image written with no registry host (`team/image@sha256:…`) is pulled from it, so write an image
-  of theirs that way — `ghcr.io/team/image@sha256:…` goes in the spec as `team/image@sha256:…`
-  (write the host out and the server drops it, or tells you to). Write a Docker Hub
-  image with its host, `docker.io/library/python@sha256:…`. Only listed registries are accepted
-  (rule `registry`).
+  The `Images` section lists them. `without a registry host` is your operator's own registry
+  (`SBX_REGISTRY`; when that is unset, the host's short-name default, Docker Hub): only an image
+  that actually lives there may be written with no host (`team/image@sha256:…`), and the server
+  stores it host-less. An image from any other registry must keep its host, and the policy must
+  list that host: `ghcr.io/team/image@sha256:…` is the same create as `team/image@sha256:…` only
+  when the operator's own registry is `ghcr.io`; on a Docker-Hub-backed deployment it is refused
+  (rule `registry`) until an admin adds `ghcr.io` to `allowedRegistries`. The refusal's hint to
+  write the image without its host applies only to an image in the operator's own registry. Write
+  a Docker Hub image with its host, `docker.io/library/python@sha256:…`. Only listed registries
+  are accepted.
   A registry may also admit only some repositories (rule `registry.repository`); ask an admin if
   yours is not among them.
 
@@ -97,8 +101,8 @@ published images need a small layer on top first. Check:
 - [ ] **The guest agent's tools are there:** `bash`, `ls`, `cat`, `base64` and `file`. Slim images
       often lack `file`.
 - [ ] **Every tool your spec's `tools` lists is there.** The build refuses an image missing one.
-- [ ] **`ca-certificates` is installed** if the template will use egress (`egress: true`), so HTTPS
-      works.
+- [ ] **`ca-certificates` is installed.** The example below uses egress (`egress: true`), and HTTPS
+      clients in the guest need the system trust store.
 - [ ] **Every tool runs from the guest's fixed `PATH`** ([below](#what-your-image-gets-in-the-guest)):
       an `ENV PATH` in the image is not applied. Put a tool under `/opt` there with a relative link
       (`ln -s ../../../opt/foo/bin/foo /usr/local/bin/foo`) or a small wrapper script: an absolute
@@ -175,7 +179,7 @@ Save this as `my-python.json`, with your image and its digest in `image`:
   "image": "registry.example.com/me/python-moca-min@sha256:<64 hex>",
   "guest_ram_mb": 4096,
   "vcpus": 2,
-  "egress": false,
+  "egress": true,
   "seed": "",
   "probe": {
     "cmd": "python3 -c 'import sys; print(sys.version_info[:2])'",
@@ -197,8 +201,9 @@ Field by field:
   within your profile's limits. They are fixed in the build.
 - **`workspace_mb`** (optional): the size of the sandbox's `/workspace` in MiB, 256 to 65536 and
   within your profile's limit (default 2048). It is fixed in the build too.
-- **`egress`**: `false` gives the sandbox no network at all. `true` gives it the KVM host's
-  allowlisted egress.
+- **`egress`**: `true` (the example's setting) gives the sandbox the KVM host's allowlisted egress:
+  the hosts the operator allows, not the open internet. It needs `ca-certificates` in the image.
+  `false` gives the sandbox no network at all.
 - **`seed`**: a bash command that fills a new sandbox's empty `/workspace` (a `git clone`, say), or
   `""` for none.
 - **`probe`**: the build's own check, run in a microVM restored from the new snapshot, after the

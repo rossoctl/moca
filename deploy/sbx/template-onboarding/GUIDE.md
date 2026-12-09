@@ -286,7 +286,10 @@ result.
 The commands that go through the API are as recorded in validation runs (answers abridged; their
 ids replaced by placeholders). **Both paths below ran end to end on a KVM host from a user's own
 images**, from create to retire, and so did the failures shown with them. Those runs had egress
-off: a self-serve template with `egress: true` is _(unverified)_ on these paths.
+off. A self-serve template with `egress: true` has since run end to end on a v0.12.0 deployment
+with auto-install and egress credentials: the host built it with the host's CA (`--egress-ca`,
+added automatically when the credentials drop-in exists), and a sandbox from it reached an
+allowlisted host. Egress is still only the host's allowlist, never the open internet.
 
 ### 4b.1 What you need, and what you get
 
@@ -372,7 +375,7 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
      "spec": {
        "guest_ram_mb": 4096,
        "vcpus": 2,
-       "egress": false,
+       "egress": true,
        "seed": "",
        "skip_git_identity_check": true,
        "tools": ["bash", "python3"],
@@ -387,8 +390,8 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
    }
    ```
 
-   - **`egress: false`** is how it ran; `true` gives the sandbox the host's allowlisted egress
-     (§4b.3's `ca-certificates`, and §4b.6's egress records).
+   - **`egress: true`** gives the sandbox the host's allowlisted egress (§4b.3's `ca-certificates`,
+     and §4b.6's egress records); `false` gives it no network at all.
    - **`skip_git_identity_check: true`** is how it ran, because this image has no git and the build
      host's snapshot check then failed a git-less image. With the build tooling's check for git-less
      images (an image with no git has no commit to fail), it passes by itself: leave the field out.
