@@ -114,9 +114,12 @@ a repository's sandbox, in the order you use it:
                                                  any size, sent in 14 MiB parts and written to PATH
                                                  whole; a refusal before start: retried, 75, as
                                                  run's; --sandbox: the sandbox to write to)
+  mocactl sbx status [--sandbox SANDBOX]         the files the sandbox has changed since the last
+                                                 pull, with their line counts (changes nothing;
+                                                 --sandbox: the sandbox to look at)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
-                                                 FILE (--apply: apply it here, then advance the
-                                                 sandbox's baseline)
+                                                 FILE (--apply: apply it here, list the files it
+                                                 changed, then advance the sandbox's baseline)
   mocactl sbx push [--force] [--include-secrets] [--max-push MiB] [--max-file MiB]
                                                  push the working tree again
                                                  (refused while the sandbox has changes not yet

@@ -2,7 +2,7 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ApiError, TOKEN_CODES } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import {
   CLAUDE_PROMPT_PICK,
   ConfigConflict,
@@ -44,18 +44,20 @@ import {
   bindingUrl,
   capture,
   hasUnpulled,
+  patchChanges,
   planPush,
   pushTree,
   repoId,
   UnpulledError,
   writeBinding,
+  type FileChange,
   type PushPlan,
 } from './push.js';
 
 /**
  * `mocactl sbx up`, `push` and `pull` (SBX0 §6.1, §6.2): the commands over push.ts. Every message
  * is on stderr; stdout carries only what a script reads (the sandbox id from `up`, the patch from
- * `pull`).
+ * `pull`), and `status`'s list, which is what it was asked for.
  */
 
 /** The template `up` and `create` use when none is given (spec §6.1). */
@@ -220,7 +222,8 @@ export async function cmdPull(
       else c.io.out(patch.toString());
     }
     if (!f.apply) return SBX_EXIT.ok;
-    const touched = await applyPatch(f.root!, patch, { warn: (w) => say(c, w) });
+    const changes = await patchChanges(patch);
+    await applyPatch(f.root!, patch, { warn: (w) => say(c, w) });
     try {
       await advanceBaseline(x.exec, undefined, tree, { signal: c.signal });
     } catch (err) {
@@ -232,12 +235,69 @@ export async function cmdPull(
       );
       return SBX_EXIT.failed;
     }
-    c.io.err(
-      `applied the sandbox's changes to ${touched.length} ${touched.length === 1 ? 'file' : 'files'} ` +
-        `(${patch.length} bytes of patch)`,
-    );
+    c.io.err(`applied the sandbox's changes to ${changesHead(changes)}:\n${changesText(changes)}`);
     return SBX_EXIT.ok;
   });
+}
+
+/**
+ * `mocactl sbx status`: the files the sandbox has changed since the last pull, one a line, as
+ * `pull --apply` would change them here. Read-only: nothing is applied and the baseline stays.
+ */
+export async function cmdStatus(c: SbxCtx, id: string, factory?: ExecFactory): Promise<number> {
+  return withExec(c, id, factory, async (x) => {
+    const { patch } = await capture(x.exec, undefined, { signal: c.signal });
+    if (patch.length === 0) {
+      c.io.out('no changes in the sandbox since the last pull');
+      return SBX_EXIT.ok;
+    }
+    const changes = await patchChanges(patch);
+    c.io.out(`the sandbox has changed ${changesHead(changes)} since the last pull:`);
+    c.io.out(changesText(changes));
+    c.io.out('mocactl sbx pull --apply applies them here; mocactl sbx pull prints the patch');
+    return SBX_EXIT.ok;
+  });
+}
+
+/** How many files a list names before it says how many more. */
+export const MAX_LISTED = 50;
+
+/** `3 files (+14 -5)`: the count, and the lines added and deleted in the text files. */
+function changesHead(changes: FileChange[]): string {
+  const sum = (k: 'added' | 'deleted') => changes.reduce((n, ch) => n + (ch[k] ?? 0), 0);
+  const files = `${changes.length} ${changes.length === 1 ? 'file' : 'files'}`;
+  return `${files} (+${sum('added')} -${sum('deleted')})`;
+}
+
+/**
+ * One line per file: its status (A, M, D, R, C), its path (a rename's `old -> new`) and its line
+ * counts. Every path is the sandbox's to choose, so each is made safe for a terminal and kept to
+ * one line; the list stops at MAX_LISTED.
+ */
+export function changesText(changes: FileChange[]): string {
+  const shown = changes.slice(0, MAX_LISTED);
+  const names = shown.map((ch) =>
+    ch.from === undefined
+      ? sanitizeCell(ch.path)
+      : `${sanitizeCell(ch.from)} -> ${sanitizeCell(ch.path)}`,
+  );
+  const width = Math.min(60, Math.max(...names.map((n) => n.length)));
+  const lines = shown.map((ch, i) =>
+    `  ${ch.status} ${names[i]!.padEnd(width)}  ${countText(ch)}`.trimEnd(),
+  );
+  if (changes.length > MAX_LISTED) {
+    lines.push(
+      `  and ${changes.length - MAX_LISTED} more (mocactl sbx pull prints the whole patch)`,
+    );
+  }
+  return lines.join('\n');
+}
+
+function countText(ch: FileChange): string {
+  if (ch.added === undefined || ch.deleted === undefined) return '(binary)';
+  return [ch.added ? `+${ch.added}` : '', ch.deleted ? `-${ch.deleted}` : '']
+    .filter(Boolean)
+    .join(' ');
 }
 
 export interface UpFlags extends PushFlags {

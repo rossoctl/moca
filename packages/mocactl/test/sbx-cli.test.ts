@@ -125,7 +125,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     const order = words.filter((w, i) => w !== words[i - 1]);
     expect(order).toEqual([
       // A repository's sandbox, from login to logout.
-      ...['login', 'up', 'claude', 'codex', 'mcp', 'run', 'put', 'pull', 'push', 'list'],
+      ...['login', 'up', 'claude', 'codex', 'mcp', 'run', 'put', 'status', 'pull', 'push', 'list'],
       ...['doctor', 'rm', 'logout'],
       // By hand, credentials, templates, then the admins' commands.
       ...['create', 'get', 'mode', 'reset', 'proc', 'token', 'env', 'egress', 'credentials'],

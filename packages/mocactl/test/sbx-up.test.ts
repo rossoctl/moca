@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -23,6 +24,7 @@ import { DEFAULT_CONFIG, saveAuth, saveConfig } from '../src/config.js';
 import { SBX_USAGE, sbxMain, sbxPaths } from '../src/sbx/cli.js';
 import { checkAgentConfig } from '../src/sbx/agent-config.js';
 import { hasUnpulled, MAX_FILE, repoId } from '../src/sbx/push.js';
+import { changesText, MAX_LISTED } from '../src/sbx/sync.js';
 import {
   LOGIN,
   NEW,
@@ -442,7 +444,11 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(readFileSync(join(h.r, 'src/app.py'), 'utf8')).toBe('print(1)\n'); // pull alone changes nothing
     expect(await h.run(['pull', '--apply'])).toBe(0);
     expect(h.io.outB).toEqual([]); // --apply prints no patch
-    expect(h.err()).toMatch(/applied the sandbox's changes to 2 files \(\d+ bytes of patch\)/);
+    expect(h.err()).toBe(
+      "applied the sandbox's changes to 2 files (+2 -2):\n" +
+        '  M build/keep.txt  +1 -1\n' +
+        '  M src/app.py      +1 -1',
+    );
     expect(readFileSync(join(h.r, 'src/app.py'), 'utf8')).toBe('print(2)\n');
     expect(readFileSync(join(h.r, 'build/keep.txt'), 'utf8')).toBe('agent edit\n');
     expect(await h.run(['pull'])).toBe(0);
@@ -450,6 +456,81 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(h.err()).toBe('nothing to pull');
     // And so a push is no longer refused.
     expect(await h.run(['push'])).toBe(0);
+  });
+
+  it('status lists what the sandbox changed, changes nothing, and pull --apply lists the same', async () => {
+    const h = harness();
+    expect(await h.run(['up'])).toBe(0);
+    expect(await h.run(['status'])).toBe(0);
+    expect(h.io.outs).toEqual(['no changes in the sandbox since the last pull']);
+    const ws = h.ws.get(NEW).ws;
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\nprint(3)\n');
+    writeFileSync(join(ws, 'new.txt'), 'a\nb\n');
+    rmSync(join(ws, 'bin/run.sh'));
+    renameSync(join(ws, 'dir with space/ünï.txt'), join(ws, 'dir with space/renamed.txt'));
+    writeFileSync(join(ws, 'logo.bin'), Buffer.from([0, 1, 2, 255]));
+    const rows =
+      '  D bin/run.sh                                            -2\n' +
+      '  R dir with space/ünï.txt -> dir with space/renamed.txt\n' +
+      '  A logo.bin                                              (binary)\n' +
+      '  A new.txt                                               +2\n' +
+      '  M src/app.py                                            +2 -1';
+    expect(await h.run(['status'])).toBe(0);
+    expect(h.io.outs).toEqual([
+      'the sandbox has changed 5 files (+4 -3) since the last pull:',
+      rows,
+      'mocactl sbx pull --apply applies them here; mocactl sbx pull prints the patch',
+    ]);
+    expect(h.err()).toBe('');
+    // Nothing applied here, and the baseline stayed: asked again, the same answer.
+    expect(readFileSync(join(h.r, 'src/app.py'), 'utf8')).toBe('print(1)\n');
+    expect(await h.run(['status'])).toBe(0);
+    expect(h.io.outs[1]).toBe(rows);
+    expect(await h.run(['pull', '--apply'])).toBe(0);
+    expect(h.err()).toBe(`applied the sandbox's changes to 5 files (+4 -3):\n${rows}`);
+    expect(existsSync(join(h.r, 'dir with space/renamed.txt'))).toBe(true);
+    expect(await h.run(['status'])).toBe(0);
+    expect(h.io.outs).toEqual(['no changes in the sandbox since the last pull']);
+  });
+
+  it('status shows a path the sandbox chose as one row, with no terminal controls', async () => {
+    const h = harness();
+    expect(await h.run(['up'])).toBe(0);
+    writeFileSync(join(h.ws.get(NEW).ws, 'evil\x1b]0;pwned\x07\x1b[2J\nM forged.txt'), 'x\n');
+    expect(await h.run(['status'])).toBe(0);
+    expect(h.io.outs[1]).toBe('  A evil M forged.txt  +1');
+  });
+
+  it('status --sandbox works outside a repository; status takes no --json and no argument', async () => {
+    const h = harness();
+    expect(await h.run(['up'])).toBe(0);
+    writeFileSync(join(h.ws.get(NEW).ws, 'src/app.py'), 'print(2)\n');
+    const plain = realpathSync(mkdtempSync(join(tmpdir(), 'sbx-norepo-')));
+    try {
+      expect(await h.run(['status', '--sandbox', NEW], { cwd: plain })).toBe(0);
+      expect(h.io.outs[1]).toBe('  M src/app.py  +1 -1');
+      expect(await h.run(['status'], { cwd: plain })).toBe(2);
+      expect(h.err()).toContain('status needs --sandbox SANDBOX');
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+    expect(await h.run(['status', '--json'])).toBe(2);
+    expect(h.err()).toMatch(/^sbx: status has no --json output/);
+    expect(await h.run(['status', NEW])).toBe(2);
+    expect(h.err()).toMatch(/^sbx: too many arguments for status/);
+  });
+
+  it('a list of changes stops at MAX_LISTED files and says how many more', () => {
+    const many = Array.from({ length: MAX_LISTED + 2 }, (_, i) => ({
+      status: 'A' as const,
+      path: `f${i}`,
+      added: 1,
+      deleted: 0,
+    }));
+    const lines = changesText(many).split('\n');
+    expect(lines).toHaveLength(MAX_LISTED + 1);
+    expect(lines[0]).toBe('  A f0   +1');
+    expect(lines[MAX_LISTED]).toBe('  and 2 more (mocactl sbx pull prints the whole patch)');
   });
 
   it('pull -o FILE writes the patch there; pull --sandbox works outside a repository', async () => {

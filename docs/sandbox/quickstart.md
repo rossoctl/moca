@@ -205,7 +205,10 @@ mocactl sbx pull --apply
 ```
 
 ```
-applied the sandbox's changes to 3 files (2814 bytes of patch)
+applied the sandbox's changes to 3 files (+24 -6):
+  M src/app.py        +18 -6
+  A src/test_app.py   +5
+  A requirements.txt  +1
 ```
 
 `pull --apply` writes the patch to your working tree, not to your index. To examine the patch, run
