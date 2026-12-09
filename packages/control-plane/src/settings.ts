@@ -458,6 +458,16 @@ export const SETTINGS: readonly SettingRow[] = [
     each: (i) => i.hosts.map(([id, h]) => ({ id, raw: h.limits.agentInstall })),
   },
   {
+    // Whether the host takes part in preemption (self-serve templates §7.3): false from an agent
+    // at SBX_AGENT_PREEMPT=0 (#1211) or one older than preemption; such a host is never asked.
+    key: 'host.{id}.preempt',
+    scope: 'host',
+    hostReported: true,
+    writeRole: 'host operator',
+    writer: "the host's host-agent.env (SBX_AGENT_PREEMPT; host-local, not in the bundle)",
+    each: (i) => i.hosts.map(([id, h]) => ({ id, raw: h.limits.preempt })),
+  },
+  {
     key: 'host.{id}.activeLimit',
     scope: 'host',
     hostReported: true,
@@ -503,6 +513,7 @@ export const PUBLIC_SETTINGS: ReadonlySet<string> = new Set([
   'policy.quotaBySubject',
   'host.{id}.reportedAt',
   'host.{id}.agentInstall',
+  'host.{id}.preempt',
   'host.{id}.activeLimit',
 ]);
 

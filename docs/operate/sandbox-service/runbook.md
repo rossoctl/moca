@@ -1796,7 +1796,8 @@ What the installer sets up, item by item, for reference or a manual install:
   `SBX_API_CA_FILE`, `SBX_DISK_FLOOR_GB`, `SBX_BUILD_CONCURRENCY`, `SBX_ACTIVE_LIMIT`,
   `SBX_IDLE_LIMIT_S`, `SBX_MEM_FLOOR_MIB`, `SBX_MEM_PRESSURE_LIMIT` (see "Memory-aware placement"
   below), `SBX_START_CONCURRENCY`, `SBX_START_WINDOW_S`, `SBX_IDLE_GRACE_S` (see "Cold-start
-  pacing" below), `SBX_REGISTRY`, `SBX_AGENT_REPORT_REGISTRY` (see "The registry hash" below)), the token alone in `/etc/sbx/host-agent.token` (0600, root),
+  pacing" below), `SBX_REGISTRY`, `SBX_AGENT_REPORT_REGISTRY` (see "The registry hash" below),
+  `SBX_AGENT_PREEMPT` (see [Priority and preemption](#priority-and-preemption))), the token alone in `/etc/sbx/host-agent.token` (0600, root),
   the script at `/usr/local/libexec/sbx-host-agent.sh`, and in `/etc/systemd/system`
   `sbx-host-agent.service` with its timer (every 2 minutes) and `sbx-host-agent-wanted.service`
   with its timer (every 15 s, the wanted state alone); then `systemctl daemon-reload` and
@@ -2208,6 +2209,17 @@ first, and idle personal workers give way to them
   stopped there, and a system-wide build only such a host could make room for is refused
   `409 no_active_slot` with `Retry-After`, as before 1.48.0. Upgrade the agents to have
   preemption.
+- **A host can opt out.** A host shared with other work, or whose operator-installed personal
+  workers should be left alone, sets `SBX_AGENT_PREEMPT=0` in `/etc/sbx/host-agent.env` (default
+  `1`; an empty value is the default too; any other value is refused at start, exit 2). Its agent
+  then reports `limits.preempt: false`, so the control plane never lists its workers in `preempt`,
+  as for an older agent. An entry it is sent anyway is refused: the agent reports `preempt_refused`
+  (code `busy`, reason `preemption is off on this host (SBX_AGENT_PREEMPT=0)`), calls no
+  `drain-if-idle` and stops nothing. **The trade-off:** a system-wide build that only this host
+  could make room for is not placed there and waits for room elsewhere (`409 no_active_slot` with
+  `Retry-After`). `host-agent.sh --check` says which way the host is set (`preemption: on` or
+  `off`), and an admin sees it as `host.<id>.preempt` in `mocactl sbx admin settings`. It is a
+  host-local line: `install-host.sh --host-agent` keeps it.
 - **`drain-if-idle`.** After the run's stops and before its starts, the agent asks each listed
   worker whose unit is active, over its control socket (root only, local):
 
@@ -2245,7 +2257,8 @@ first, and idle personal workers give way to them
   `sbx env`) never waits and starts nothing.
 - **The agent's journal** (`journalctl -u sbx-host-agent-wanted -u sbx-host-agent`):
   `{"agent":"preempted","worker":"<id>"}` for each stop,
-  `{"agent":"preempt_refused","worker":"<id>","why":"busy"}` for a busy one, the error line
+  `{"agent":"preempt_refused","worker":"<id>","why":"busy"}` for a busy one (`"why":"SBX_AGENT_PREEMPT=0"`
+  on a host that opted out), the error line
   `stop sbx-worker@<id>.service failed after it drained: not preempted (its drain undoes itself)`
   for a failed stop, and `"preempted":<n>` in the summary line (also counted in `stopped`).
 - **Making memory short on purpose, for a test.** On a test host, set `SBX_MEM_FLOOR_MIB` in
