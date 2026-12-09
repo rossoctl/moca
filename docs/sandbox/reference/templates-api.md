@@ -241,8 +241,9 @@ The complete list of the control plane's codes is the `Error` schema in
 
 A `422 policy_refused` names the first rule the create failed in `rule`. `mocactl sbx templates
 create --dry-run` runs the checks that need only the inputs; whether a gate record is trusted, the
-registry is allowed and the quotas, only the server decides. What the `M` and `X` rules require of
-an image is in
+registry is allowed and the quotas, only the server decides. The `X` rules a gated profile adds,
+what the image gate checks, and what to change for each are in
+[The image gate and its rules](image-gate.md); the normative text of the `M` and `X` rules is in
 [the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md).
 
 | Rule                                                                        | Checks                                                                                                                                                                                                       |
@@ -267,7 +268,10 @@ an image is in
 | `X11`                                                                       | `egress: false`, on a profile that requires it                                                                                                                                                               |
 | `X12`                                                                       | `skip_git_identity_check` only with a gate record showing commits refused, under every profile                                                                                                               |
 | `X14`                                                                       | `probe_status` is `vm` or `emulation`                                                                                                                                                                        |
-| `X15`                                                                       | the exact guest size and vCPUs, where the profile sets them                                                                                                                                                  |
+| `X15`                                                                       | the exact guest size and vCPUs the profile sets (`envelope.exact`); a profile that requires X15 and sets none fails it                                                                                       |
+
+What to change for each `X` rule, and what the image gate checks before a create, is in
+[The image gate and its rules](image-gate.md#the-create-time-rules-for-a-gated-create).
 
 A build refused later, at registration, is `rejected` with `reason.rule` naming a field of its
 template record or snapshot manifest (`T.…`, `S.…`; `T.unique` when another build already has

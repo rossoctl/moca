@@ -867,6 +867,27 @@ func TestDiagStatsMemoryPeakFieldsOnlyWhenMeasured(t *testing.T) {
 	}
 }
 
+// The per-build OOM kills (#1117) are omitempty like the peaks: absent when no Exec
+// reported a count, and the total travels with its sample count.
+func TestDiagStatsOOMKillFieldsOnlyWhenMeasured(t *testing.T) {
+	b, err := json.Marshal(toDiagStats(vmpool.Stats{}, 4))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, k := range []string{"oomKills", "oomKillSamples"} {
+		if strings.Contains(string(b), `"`+k+`"`) {
+			t.Errorf("an unmeasured /stats carries %q: %s", k, b)
+		}
+	}
+	b, err = json.Marshal(toDiagStats(vmpool.Stats{OOMKills: 3, OOMKillSamples: 120}, 4))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"oomKills":3`) || !strings.Contains(string(b), `"oomKillSamples":120`) {
+		t.Errorf("/stats %s lacks oomKills 3 over oomKillSamples 120", b)
+	}
+}
+
 // TestSettleSweepWaitsForHeldJailsBeforeTheProbe pins #797's wait between the orphan sweep and
 // Probe: after a sweep that removed anything, the worker asks whether any jail's API socket is
 // still held, with sweptJailWait as the bound, and goes on only when none is.

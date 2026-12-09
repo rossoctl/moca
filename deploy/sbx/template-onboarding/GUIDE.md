@@ -452,7 +452,8 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
 
 A gate record is the file that says your image's environment works. You make it yourself with Moca's
 general gate, [`gate-image.py`](gate-image.py) in this folder (4b.5.1-4); 4b.5.5-6 are the control
-plane's side.
+plane's side. Its user-facing summary, with the fix for each rule, is published as
+[The image gate and its rules](../../../docs/sandbox/reference/image-gate.md).
 
 #### 1. What a gate checks: the environment, not the answer
 
@@ -655,6 +656,10 @@ names the builds it narrowed.
   these paths.
 
 ### 4b.7 When something's refused (what users hit)
+
+The gate's own refusals and the `X` rules a gated create can fail (`X1`, `X1.offline`, `X10`, `X11`,
+`X12.self`, `X14`, `X15` and the rest), each with what to change, are on the published page
+[The image gate and its rules](../../../docs/sandbox/reference/image-gate.md). The common others:
 
 | You see                                           | Why                                                                                                                                                                                                                                               | Do                                                                                                                                                                                                 |
 | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

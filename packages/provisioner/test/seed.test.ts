@@ -110,9 +110,29 @@ describe('the revision seed (first init container)', () => {
     const mode = lstatSync(join(revDir(), 'workspace', 'test.sh')).mode & 0o777;
     expect(mode & 0o222).toBe(0);
     expect(mode & 0o100).toBe(0o100);
+    expect(lstatSync(revDir()).mode & 0o222).toBe(0);
     expect(execFileSync('ls', ['-A', join(claim, 'revision')], { encoding: 'utf8' }).trim()).toBe(
       REV,
     );
+  });
+
+  it('keeps the staged top writable across the rename, which macOS needs, then locks it', () => {
+    // Linux renames a read-only directory, so CI cannot see a missing `chmod u+w`; pin the order.
+    const s = SEED_REVISION_SCRIPT;
+    const unlock = s.indexOf('\nchmod u+w "$T"\n');
+    const mv = s.indexOf('mv "$T" "$SEED_REVISION"');
+    expect(unlock).toBeGreaterThan(s.indexOf('chmod -R u+rX,a-w "$T"'));
+    expect(unlock).toBeLessThan(mv);
+    expect(s.indexOf('\nchmod a-w "$SEED_REVISION"\n')).toBeGreaterThan(mv);
+  });
+
+  it('locks a revision left writable by a crash between the rename and its chmod', async () => {
+    expect((await run('revision')).status).toBe(0);
+    execFileSync('chmod', ['u+w', revDir()]);
+    const r = await run('revision');
+    expect(r.stdout).toContain('already seeded');
+    expect(lstatSync(revDir()).mode & 0o222).toBe(0);
+    expect(fetches).toBe(1);
   });
 
   it('does nothing without the seed annotation, and nothing again once seeded', async () => {

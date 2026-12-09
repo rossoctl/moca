@@ -321,6 +321,7 @@ export {
   ownRegistryHostOf,
   policyDigest,
   policyProblems,
+  policyWriteProblems,
   registryHash,
   registryOf,
   repositoryAllowed,

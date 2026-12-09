@@ -324,7 +324,9 @@ func (a *Agent) runLease(req Request, stdin []byte, w *frameWriter, conn io.Read
 		return End{}, fmt.Errorf("lease_unsupported: unknown kind %s", clip(req.Kind))
 	}
 	if err != nil {
-		return End{}, err
+		// What the failed request measured (runLeaseCommand's OOM kills on a timeout) rides
+		// on the error End when the host asked for one (#1117); nothing else of end does.
+		return End{OOMKills: end.OOMKills}, err
 	}
 	a.pruneTracked()
 	end.Tracked = a.trackedView()
@@ -468,14 +470,19 @@ func (a *Agent) runLeaseCommand(req Request, stdin []byte, w *frameWriter, conn 
 	wg.Wait()
 	_ = stdoutR.Close()
 	_ = stderrR.Close()
-	// Read before the cgroup goes: its memory.events goes with it.
-	oomKills := c.oomKills()
+	// Read before the cgroup goes: its memory.events goes with it. The cgroup was created
+	// for this Exec, so its count is this Exec's, and it rides on End (#1117).
+	oomKills, oomOK := c.readOOMKills()
+	var oomKillsP *int64
+	if oomOK {
+		oomKillsP = &oomKills
+	}
 	// The cgroup is empty, so rmdir succeeds; if it somehow does not, the leftover is
 	// an empty, unused directory and the next Exec gets a fresh e<seq> regardless.
 	_ = c.remove()
 	if polite {
 		// The cgroup is empty and gone: the VM is as fit for the next Exec as after an exit.
-		return End{ExitCode: -1, Aborted: true}, nil
+		return End{ExitCode: -1, Aborted: true, OOMKills: oomKillsP}, nil
 	}
 	if aborted {
 		// The host is gone; ServeConn's write of this fails harmlessly.
@@ -491,8 +498,9 @@ func (a *Agent) runLeaseCommand(req Request, stdin []byte, w *frameWriter, conn 
 	if timedOut {
 		// Not dead, unlike the parked shell's timeout: there is no long-lived shell
 		// whose state the timeout could corrupt, and the cgroup is gone.
-		return End{}, errors.New(TimeoutMessage(req.TimeoutS))
+		return End{OOMKills: oomKillsP}, errors.New(TimeoutMessage(req.TimeoutS))
 	}
+	end.OOMKills = oomKillsP
 	return end, nil
 }
 
@@ -617,19 +625,20 @@ func (c *execCgroup) kill() error {
 	return os.WriteFile(filepath.Join(c.path, "cgroup.kill"), []byte("1"), 0)
 }
 
-// oomKills is the cgroup's memory.events oom_kill count: how many of its processes the
+// readOOMKills is the cgroup's memory.events oom_kill count: how many of its processes the
 // OOM killer took, whichever cgroup's limit was hit (the event is charged to the victim's
-// cgroup). 0 when it cannot be read: the count only feeds a hint (leaseMemoryHintFor).
-func (c *execCgroup) oomKills() int64 {
+// cgroup). ok is false when it cannot be read or parsed: the hint (leaseMemoryHintFor)
+// then has nothing to say, and End reports "not measured" rather than no kills (#1117).
+func (c *execCgroup) readOOMKills() (int64, bool) {
 	raw, err := os.ReadFile(filepath.Join(c.path, "memory.events"))
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	n, err := parseMemoryEventsOOMKill(raw)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	return n
+	return n, true
 }
 
 // leaseMemoryHintFor is leaseMemoryHint (lease_caps.go) over the cgroup root's

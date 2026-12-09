@@ -648,6 +648,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	// recorded too -- they are real readings of what this build asked for, and dropping
 	// them would hide exactly the Exec that ran the host out of memory.
 	p.counters.memPeaked(res.GuestPeakKB, mem.stampAndStop(ph))
+	p.counters.oomKilled(res.OOMKills)
 	if runErr != nil {
 		logConsoleTail(key, vm, "run")
 	}

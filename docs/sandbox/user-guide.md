@@ -56,3 +56,5 @@ handling](concepts/isolation.md).
   code, generated from the CLI.
 - [Template API](reference/templates-api.md): the template routes, error codes, policy rule ids and
   quotas.
+- [The image gate and its rules](reference/image-gate.md): the gate record the gated profiles need,
+  what the gate checks, and the fix for each rule.
