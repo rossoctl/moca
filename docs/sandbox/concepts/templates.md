@@ -147,7 +147,9 @@ stateDiagram-v2
 Readiness is worked out from three facts each time it is read: whether a lease stands, where the
 build is placed, and whether its worker is attached. So any change of those moves it, and an
 attached worker reads `active` while a lease stands, whatever its host reported. Any state becomes
-`retired` when the build is retired.
+`retired` when the build is retired. A worker is stopped to make room only on a host whose agent
+takes part in preemption; an operator can turn that off per host
+([Priority and preemption](../../operate/sandbox-service/runbook.md#priority-and-preemption)).
 
 - **A lease is taken** by `mocactl sbx templates activate`, or by a sandbox or session create on a
   build that is not active. That create takes the lease for you and answers
