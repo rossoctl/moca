@@ -17,9 +17,9 @@ import { SETTINGS_ENV_NAMES } from '../src/settings.js';
  * are not seen. The page entry is the key in backticks, alone or as `KEY=...`.
  *
  * Its limits: a key counts as documented anywhere on the page it is in backticks, not only in its
- * reader's table. It does not read the control plane's main.ts or host-config.ts, keys without the
- * SH_ or MOCA_ prefix (the workers' WORKER_*, RELAY_*, SANDBOX_*), or destructured reads
- * (`const { SH_X } = env`).
+ * reader's table. It does not read the control plane's main.ts or host-config.ts, the worker's
+ * remote-worker/internal/* packages (vmpool/diag.go, say), keys without the SH_ or MOCA_ prefix
+ * (the workers' WORKER_*, RELAY_*, SANDBOX_*), or destructured reads (`const { SH_X } = env`).
  */
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const PAGE = 'docs/reference/configuration.md';

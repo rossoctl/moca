@@ -510,6 +510,12 @@ With `SBX_PROFILE=combined`, the harness's keys join `moca-mu1` (`SH_SESSION_TOK
 `SH_CREDENTIAL_KEK`, `SH_EXCHANGE_TOKEN`), and egress credentials are refused. The OIDC client secret,
 `SH_OIDC_CLIENT_SECRET`, is the operator's own Secret `moca-oidc`; `setup.sh` never writes it.
 
+A worker bundle's `worker.env` holds a secret, `SANDBOX_TOKEN` (the worker's relay attach token),
+beside `RELAY_ADDR`, `RELAY_TLS`, `SANDBOX_ID` and the keys above; `setup.sh` writes it under
+`umask 077`. A host-agent bundle's `worker-defaults.env` holds no secret (its keys are the ones above
+and `RELAY_ADDR`, `RELAY_TLS`); the bundle's secret is `host-agent.token`, the host's bearer
+(`SH_HOST_TOKEN_<ID>`). Copy each bundle straight to its host and delete the copy.
+
 On a KVM host, `install-host.sh` writes each worker's env from the bundle and the snapshot. The
 workspace image, `SH_WORKSPACE_IMAGE_MB`, is the snapshot's own drive (`workspace_mb` in its
 `manifest.json`, from `build-snapshot.sh --workspace-mb`), since a restored guest cannot mount a larger
@@ -532,17 +538,22 @@ what each one reads on its pod template, so the apply rolls the pod whose inputs
 - **Neither** rolls for a worker's attach token: the relay reads them at each attach, so a dropped
   worker's revoked token acts at once.
 - **A worker** keeps the values it was installed with until `install-host.sh` is re-run on its host
-  with the new bundle; a store-built worker the host agent installs takes them from its host-agent
-  bundle's `worker-defaults.env` (with auto-install), so that bundle must be copied to the host too. `setup.sh` warns when `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S` or
-  `SH_LEASE_CACHE_DROP_CEILING_S` changes, and refuses a `SH_WORKSPACE_IDLE` change without
-  `SBX_ACK_HOSTS=1`. A lowered maximum lifetime keeps the higher idle in the bundles until
+  with the new bundle. A store-built worker the host agent installs (with auto-install) takes them
+  from the host-agent bundle's `worker-defaults.env`, installed with `install-host.sh --host-agent`
+  (into `/etc/sbx/host-agent/`); the agent then reinstalls each worker installed with other defaults
+  once it drains idle, with no manual worker step. `setup.sh` warns when `SH_LEASE_IDLE_CEILING_S`,
+  `SH_LEASE_CACHE_DROP_S` or `SH_LEASE_CACHE_DROP_CEILING_S` changes, and refuses a
+  `SH_WORKSPACE_IDLE` change without `SBX_ACK_HOSTS=1`. A lowered maximum lifetime keeps the higher idle in the bundles until
   `SBX_LOWER_WORKSPACE_IDLE=1`, as sandboxes keep the deadlines set under the old maximum.
 
 **Who may change what.** The two settings reads name a writer for each entry: the operator, by
 editing the `SBX_*` inputs and re-running `setup.sh` (every row above); an admin, at runtime, for the
 template policy (`PUT /v1/policy`, the quotas through `mocactl sbx templates quota`), with a settings
-admin (an admin named in `SH_ADMIN_SUBJECTS`) needed to widen it; the host operator, in a host's own
-`host-agent.env` (`SBX_AGENT_INSTALL`, `SBX_ACTIVE_LIMIT`). Enrollment beside `SH_ALLOWED_SUBJECTS` is
+admin (an admin named in `SH_ADMIN_SUBJECTS`) needed to widen it. A host's `SBX_AGENT_INSTALL` and
+`SBX_ACTIVE_LIMIT` are the operator's too, through `setup.sh`'s `SBX_TEMPLATE_AUTO_INSTALL` and
+`SBX_HOST_ACTIVE_LIMIT` in each host-agent bundle, installed with `install-host.sh --host-agent`; a hand
+edit of the host's `host-agent.env` lasts until the next install, which keeps only the lines of other
+keys. Enrollment beside `SH_ALLOWED_SUBJECTS` is
 a settings admin's or the installer token's, through `mocactl sbx admin subjects enroll` or
 `/v1/subjects` ([Users, enrollment and roles](users-and-roles.md#who-can-change-what)).
 
