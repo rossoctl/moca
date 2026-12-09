@@ -95,8 +95,11 @@ running, clears the refusal.
 **A host-built template's worker runs only under an activation lease.** Anyone who can see the template
 takes or renews one with `mocactl sbx templates activate ID`, or by creating a sandbox on it, which
 takes one and answers `409 template_not_active` with `Retry-After`. A lease lasts 60 to 86400 s and
-is renewed by activating again, without limit; it counts against the activating user's `active`
-quota. There is no setting that keeps a host-built template always running. To keep a released worker
+is renewed by activating again, without limit. A lease on a personal template is charged to its
+owner's memory allowance, whoever takes it; where no allowance applies (auto-install off, and no
+`memoryMib` set for the owner or as the default), it counts against the activating user's
+`active` quota instead. A lease on a system-wide template checks neither. There is no setting that
+keeps a host-built template always running. To keep a released worker
 warm for a while, set the host's idle grace, `SBX_IDLE_GRACE_S` in `host-agent.env` (default 0,
 off); see [the runbook's idle grace](runbook.md#the-template-host-agent).
 
