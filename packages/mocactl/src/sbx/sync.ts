@@ -21,6 +21,7 @@ import {
 import type { SbxSandbox } from './api.js';
 import {
   createWaitingForActivation,
+  displayWidth,
   failed,
   namedText,
   SBX_EXIT,
@@ -57,7 +58,7 @@ import {
 /**
  * `mocactl sbx up`, `push` and `pull` (SBX0 §6.1, §6.2): the commands over push.ts. Every message
  * is on stderr; stdout carries only what a script reads (the sandbox id from `up`, the patch from
- * `pull`), and `status`'s list, which is what it was asked for.
+ * `pull`, the file list from `status`).
  */
 
 /** The template `up` and `create` use when none is given (spec §6.1). */
@@ -222,7 +223,6 @@ export async function cmdPull(
       else c.io.out(patch.toString());
     }
     if (!f.apply) return SBX_EXIT.ok;
-    const changes = await patchChanges(patch);
     await applyPatch(f.root!, patch, { warn: (w) => say(c, w) });
     try {
       await advanceBaseline(x.exec, undefined, tree, { signal: c.signal });
@@ -235,26 +235,48 @@ export async function cmdPull(
       );
       return SBX_EXIT.failed;
     }
-    c.io.err(`applied the sandbox's changes to ${changesHead(changes)}:\n${changesText(changes)}`);
+    // Listed only once applied and recorded, so a listing that fails can neither block the
+    // apply nor change what its refusals say.
+    let changes: FileChange[];
+    try {
+      changes = await patchChanges(patch);
+    } catch (err) {
+      c.io.err(
+        `applied the sandbox's changes (listing them failed: ` +
+          `${sanitizeRemote(err instanceof Error ? err.message : String(err))})`,
+      );
+      return SBX_EXIT.ok;
+    }
+    const more = moreText(changes, MAX_LISTED);
+    c.io.err(
+      `applied the sandbox's changes to ${changesHead(changes)}:\n` +
+        changesText(changes.slice(0, MAX_LISTED)) +
+        (more ? `\n${more}` : ''),
+    );
     return SBX_EXIT.ok;
   });
 }
 
 /**
- * `mocactl sbx status`: the files the sandbox has changed since the last pull, one a line, as
- * `pull --apply` would change them here. Read-only: nothing is applied and the baseline stays.
+ * `mocactl sbx status`: every file in the sandbox's patch since the last pull, one a line, on
+ * stdout (empty when there is none); the heading and the hint are on stderr. It runs none of
+ * `pull --apply`'s checks, which may still refuse the patch whole (agent configuration, hooks,
+ * .git, .sbx, a nested repository). Read-only: nothing is applied and the baseline stays.
  */
 export async function cmdStatus(c: SbxCtx, id: string, factory?: ExecFactory): Promise<number> {
   return withExec(c, id, factory, async (x) => {
-    const { patch } = await capture(x.exec, undefined, { signal: c.signal });
+    const { patch } = await capture(x.exec, undefined, { signal: c.signal, listing: true });
     if (patch.length === 0) {
-      c.io.out('no changes in the sandbox since the last pull');
+      c.io.err('no changes in the sandbox since the last pull');
       return SBX_EXIT.ok;
     }
     const changes = await patchChanges(patch);
-    c.io.out(`the sandbox has changed ${changesHead(changes)} since the last pull:`);
+    c.io.err(`the sandbox has changed ${changesHead(changes)} since the last pull:`);
     c.io.out(changesText(changes));
-    c.io.out('mocactl sbx pull --apply applies them here; mocactl sbx pull prints the patch');
+    c.io.err(
+      'mocactl sbx pull prints the patch; mocactl sbx pull --apply applies it here, unless it ' +
+        'writes files a pull never changes',
+    );
     return SBX_EXIT.ok;
   });
 }
@@ -272,25 +294,28 @@ function changesHead(changes: FileChange[]): string {
 /**
  * One line per file: its status (A, M, D, R, C), its path (a rename's `old -> new`) and its line
  * counts. Every path is the sandbox's to choose, so each is made safe for a terminal and kept to
- * one line; the list stops at MAX_LISTED.
+ * one line, and padded by its display width (displayWidth), not its UTF-16 length.
  */
 export function changesText(changes: FileChange[]): string {
-  const shown = changes.slice(0, MAX_LISTED);
-  const names = shown.map((ch) =>
+  const names = changes.map((ch) =>
     ch.from === undefined
       ? sanitizeCell(ch.path)
       : `${sanitizeCell(ch.from)} -> ${sanitizeCell(ch.path)}`,
   );
-  const width = Math.min(60, Math.max(...names.map((n) => n.length)));
-  const lines = shown.map((ch, i) =>
-    `  ${ch.status} ${names[i]!.padEnd(width)}  ${countText(ch)}`.trimEnd(),
-  );
-  if (changes.length > MAX_LISTED) {
-    lines.push(
-      `  and ${changes.length - MAX_LISTED} more (mocactl sbx pull prints the whole patch)`,
-    );
-  }
-  return lines.join('\n');
+  const width = Math.min(60, Math.max(...names.map(displayWidth)));
+  const pad = (s: string) => s + ' '.repeat(Math.max(0, width - displayWidth(s)));
+  return changes
+    .map((ch, i) => `  ${ch.status} ${pad(names[i]!)}  ${countText(ch)}`.trimEnd())
+    .join('\n');
+}
+
+/**
+ * After `pull --apply`, a list cut to `max` files: the line that says how many more, or undefined.
+ * They are in the working tree by then, so git lists them.
+ */
+export function moreText(changes: FileChange[], max: number): string | undefined {
+  if (changes.length <= max) return undefined;
+  return `  and ${changes.length - max} more (git status lists them all)`;
 }
 
 function countText(ch: FileChange): string {

@@ -24,7 +24,7 @@ import { DEFAULT_CONFIG, saveAuth, saveConfig } from '../src/config.js';
 import { SBX_USAGE, sbxMain, sbxPaths } from '../src/sbx/cli.js';
 import { checkAgentConfig } from '../src/sbx/agent-config.js';
 import { hasUnpulled, MAX_FILE, repoId } from '../src/sbx/push.js';
-import { changesText, MAX_LISTED } from '../src/sbx/sync.js';
+import { MAX_LISTED } from '../src/sbx/sync.js';
 import {
   LOGIN,
   NEW,
@@ -461,8 +461,10 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
   it('status lists what the sandbox changed, changes nothing, and pull --apply lists the same', async () => {
     const h = harness();
     expect(await h.run(['up'])).toBe(0);
+    // Nothing to pull: stdout stays empty, so `[ -z "$(mocactl sbx status)" ]` holds.
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs).toEqual(['no changes in the sandbox since the last pull']);
+    expect(h.io.outs).toEqual([]);
+    expect(h.err()).toBe('no changes in the sandbox since the last pull');
     const ws = h.ws.get(NEW).ws;
     writeFileSync(join(ws, 'src/app.py'), 'print(2)\nprint(3)\n');
     writeFileSync(join(ws, 'new.txt'), 'a\nb\n');
@@ -476,29 +478,49 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
       '  A new.txt                                               +2\n' +
       '  M src/app.py                                            +2 -1';
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs).toEqual([
+    // The rows alone on stdout; the heading and the hint on stderr.
+    expect(h.io.outs).toEqual([rows]);
+    expect(h.io.errs).toEqual([
       'the sandbox has changed 5 files (+4 -3) since the last pull:',
-      rows,
-      'mocactl sbx pull --apply applies them here; mocactl sbx pull prints the patch',
+      'mocactl sbx pull prints the patch; mocactl sbx pull --apply applies it here, unless it ' +
+        'writes files a pull never changes',
     ]);
-    expect(h.err()).toBe('');
     // Nothing applied here, and the baseline stayed: asked again, the same answer.
     expect(readFileSync(join(h.r, 'src/app.py'), 'utf8')).toBe('print(1)\n');
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs[1]).toBe(rows);
+    expect(h.io.outs).toEqual([rows]);
     expect(await h.run(['pull', '--apply'])).toBe(0);
     expect(h.err()).toBe(`applied the sandbox's changes to 5 files (+4 -3):\n${rows}`);
     expect(existsSync(join(h.r, 'dir with space/renamed.txt'))).toBe(true);
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs).toEqual(['no changes in the sandbox since the last pull']);
+    expect(h.io.outs).toEqual([]);
   });
 
   it('status shows a path the sandbox chose as one row, with no terminal controls', async () => {
     const h = harness();
     expect(await h.run(['up'])).toBe(0);
-    writeFileSync(join(h.ws.get(NEW).ws, 'evil\x1b]0;pwned\x07\x1b[2J\nM forged.txt'), 'x\n');
+    const ws = h.ws.get(NEW).ws;
+    writeFileSync(join(ws, 'evil\x1b]0;pwned\x07\x1b[2J\nM forged.txt'), 'x\n');
+    // A right-to-left override would show src/‮hs.txt as src/txt.sh; a zero-width space
+    // would make zw​.txt look like zw.txt.
+    writeFileSync(join(ws, 'src/‮hs.txt'), 'x\n');
+    writeFileSync(join(ws, 'zw​.txt'), 'x\n');
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs[1]).toBe('  A evil M forged.txt  +1');
+    expect(h.io.outs).toEqual([
+      '  A evil M forged.txt  +1\n' + '  A src/?hs.txt        +1\n' + '  A zw?.txt            +1',
+    ]);
+  });
+
+  it('status pads a wide name by the columns it takes, not its UTF-16 length', async () => {
+    const h = harness();
+    expect(await h.run(['up'])).toBe(0);
+    const ws = h.ws.get(NEW).ws;
+    writeFileSync(join(ws, 'ab.txt'), 'x\n');
+    writeFileSync(join(ws, '日本.txt'), 'x\n');
+    writeFileSync(join(ws, '😀.txt'), 'x\n');
+    expect(await h.run(['status'])).toBe(0);
+    // 日本.txt takes 8 columns, though its UTF-16 length is 6; 😀.txt, a surrogate pair, takes 6.
+    expect(h.io.outs).toEqual(['  A ab.txt    +1\n' + '  A 日本.txt  +1\n' + '  A 😀.txt    +1']);
   });
 
   it('status --sandbox works outside a repository; status takes no --json and no argument', async () => {
@@ -508,7 +530,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     const plain = realpathSync(mkdtempSync(join(tmpdir(), 'sbx-norepo-')));
     try {
       expect(await h.run(['status', '--sandbox', NEW], { cwd: plain })).toBe(0);
-      expect(h.io.outs[1]).toBe('  M src/app.py  +1 -1');
+      expect(h.io.outs).toEqual(['  M src/app.py  +1 -1']);
       expect(await h.run(['status'], { cwd: plain })).toBe(2);
       expect(h.err()).toContain('status needs --sandbox SANDBOX');
     } finally {
@@ -520,17 +542,34 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(h.err()).toMatch(/^sbx: too many arguments for status/);
   });
 
-  it('a list of changes stops at MAX_LISTED files and says how many more', () => {
-    const many = Array.from({ length: MAX_LISTED + 2 }, (_, i) => ({
-      status: 'A' as const,
-      path: `f${i}`,
-      added: 1,
-      deleted: 0,
-    }));
-    const lines = changesText(many).split('\n');
-    expect(lines).toHaveLength(MAX_LISTED + 1);
-    expect(lines[0]).toBe('  A f0   +1');
-    expect(lines[MAX_LISTED]).toBe('  and 2 more (mocactl sbx pull prints the whole patch)');
+  it('status over the 8 MiB output cap says the changes cannot be listed, not that none were pulled', async () => {
+    const h = harness({ ws: { capBytes: 300 } });
+    expect(await h.run(['up'])).toBe(0);
+    writeFileSync(join(h.ws.get(NEW).ws, 'src/app.py'), 'x'.repeat(2000));
+    expect(await h.run(['status'])).toBe(1);
+    expect(h.err()).toBe(
+      "sbx: the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so they " +
+        'cannot be listed here; list them in the sandbox: mocactl sbx run -- git diff --stat sbx/baseline',
+    );
+    expect(h.io.outs).toEqual([]);
+  });
+
+  it('status lists every file; pull --apply lists MAX_LISTED and says how many more', async () => {
+    const h = harness();
+    expect(await h.run(['up'])).toBe(0);
+    const ws = h.ws.get(NEW).ws;
+    mkdirSync(join(ws, 'many'));
+    const n = MAX_LISTED + 2;
+    for (let i = 0; i < n; i++)
+      writeFileSync(join(ws, `many/f${String(i).padStart(2, '0')}`), 'x\n');
+    expect(await h.run(['status'])).toBe(0);
+    expect(h.io.outs.join('\n').split('\n')).toHaveLength(n);
+    expect(await h.run(['pull', '--apply'])).toBe(0);
+    const lines = h.err().split('\n');
+    expect(lines[0]).toBe(`applied the sandbox's changes to ${n} files (+${n} -0):`);
+    expect(lines).toHaveLength(1 + MAX_LISTED + 1);
+    expect(lines[1]).toBe('  A many/f00  +1');
+    expect(lines.at(-1)).toBe('  and 2 more (git status lists them all)');
   });
 
   it('pull -o FILE writes the patch there; pull --sandbox works outside a repository', async () => {

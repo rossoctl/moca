@@ -766,6 +766,8 @@ interface SyncOpts {
   signal?: AbortSignal;
   /** Each Exec's timeout, if not SYNC_TIMEOUT_S (doctor's state check: a short one). */
   timeoutS?: number;
+  /** For `status`, which only lists the changes: a refusal says so, not that nothing was pulled. */
+  listing?: boolean;
 }
 
 function outcome(r: ExecResult): string {
@@ -1012,8 +1014,11 @@ export async function capture(
   }
   if (r.truncated) {
     throw new PushError(
-      "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so nothing was " +
-        'pulled; pull them in parts: mocactl sbx run -- git diff --binary sbx/baseline -- PATH ...',
+      o.listing
+        ? "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so they " +
+            'cannot be listed here; list them in the sandbox: mocactl sbx run -- git diff --stat sbx/baseline'
+        : "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so nothing was " +
+            'pulled; pull them in parts: mocactl sbx run -- git diff --binary sbx/baseline -- PATH ...',
     );
   }
   const nl = r.stdout.indexOf(0x0a);

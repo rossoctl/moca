@@ -20,8 +20,13 @@ export function sanitizeRemote(s: string): string {
 /**
  * A server string as one line of text safe to print in a padded table column: sanitizeRemote, then
  * each run of `\n` and `\t` as one space (in a cell, a newline would forge an output line and a
- * tab would break the alignment).
+ * tab would break the alignment), and each Unicode format character (category Cf: bidi overrides
+ * and isolates, zero-width spaces and joiners, the BOM) as `?`, as `ls` shows what it cannot print.
+ * Shown rather than dropped: `src/\u202Ehs.txt` would otherwise read as `src/txt.sh`, and a
+ * zero-width space would make two different names look the same.
  */
 export function sanitizeCell(s: string): string {
-  return sanitizeRemote(s).replace(/[\n\t]+/g, ' ');
+  return sanitizeRemote(s)
+    .replace(/[\n\t]+/g, ' ')
+    .replace(/\p{Cf}/gu, '?');
 }
