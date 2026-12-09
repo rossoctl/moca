@@ -232,6 +232,20 @@ grep -q '^FAIL  settings: SBX_AGENT_REPORT_REGISTRY must be 0' "$TMP/out" || fai
 mv "$TMP/env.saved" "$E"
 ! grep -q "$TOKEN" "$TMP/out" || fail 'the check printed the token'
 pass 'the check reports the registry hash state (reported, or not at SBX_AGENT_REPORT_REGISTRY=0) and refuses another value'
+# The preemption state (#1211): on by default, off at SBX_AGENT_PREEMPT=0; another value is a FAIL
+# settings line.
+cp "$E" "$TMP/env.saved"
+check || fail "the default preemption state failed the check: $(cat "$TMP/out")"
+grep -q '^ok .*preemption: on (limits.preempt true)' "$TMP/out" || fail "the default preemption state is not reported: $(cat "$TMP/out")"
+printf 'SBX_AGENT_PREEMPT=0\n' >>"$E"
+check || fail "SBX_AGENT_PREEMPT=0 failed the check: $(cat "$TMP/out")"
+grep -q '^ok .*preemption: off (SBX_AGENT_PREEMPT=0, limits.preempt false)' "$TMP/out" || fail "SBX_AGENT_PREEMPT=0 is not reported: $(cat "$TMP/out")"
+cp "$TMP/env.saved" "$E"; printf 'SBX_AGENT_PREEMPT=yes\n' >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] || fail "the check accepted SBX_AGENT_PREEMPT=yes (rc $rc): $(cat "$TMP/out")"
+grep -q '^FAIL  settings: SBX_AGENT_PREEMPT must be 0' "$TMP/out" || fail "the refusal does not name SBX_AGENT_PREEMPT: $(cat "$TMP/out")"
+mv "$TMP/env.saved" "$E"
+pass 'the check reports the preemption state (on, or off at SBX_AGENT_PREEMPT=0) and refuses another value'
 pass 'the check reports each item, fails on a refused token, an unreachable control plane or a missing tool, warns on stopped timers and on an auto-install bundle at SBX_AGENT_INSTALL=0'
 
 # --- the uninstall --------------------------------------------------------------------------------

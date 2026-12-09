@@ -256,7 +256,8 @@ function policyEntries(pol: Policy): MySetting[] {
         default: name === pol.defaultProfile,
         requires,
         envelope: pr.envelope,
-        // X15 checks the exact size only where the envelope pins one (checkCreate).
+        // X15 checks the exact size the envelope pins; a profile that requires X15 and pins none
+        // fails X15 on every create (checkCreate, #1081), and answers false here.
         exactSizeChecked: requires.includes('X15') && pr.envelope.exact !== undefined,
         selfAttest: pr.selfAttest === true,
         selfAttestEgress: pr.selfAttestEgress === true,

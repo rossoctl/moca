@@ -1585,19 +1585,19 @@ describe('sbx settings (§6.2.1)', () => {
     expect(await w.run(['settings'])).toBe(0);
     expect(w.out()).toBe(
       'github:1\n' +
-        'SETTING                     VALUE                                                                                                                                                   SOURCE                          CHANGED BY\n' +
-        'quota.templates             2 of 5                                                                                                                                                  policy:quotaBySubject           mocactl sbx templates quota github:1 --templates N (an admin)\n' +
-        'quota.memoryMib             1152 of 4096 MiB                                                                                                                                        policy:quotaBySubject           mocactl sbx templates quota github:1 --memory-mib N (an admin)\n' +
-        'policy.maintenance          off                                                                                                                                                     policy:maintenance              set by your admin (PUT /v1/policy)\n' +
-        'policy.defaultProfile       base (used without --profile; requires no rule)                                                                                                         policy:defaultProfile           set by your admin (PUT /v1/policy)\n' +
-        'policy.allowedRepositories  quay.io: team/*, library/python                                                                                                                         policy:allowedRepositories      set by your admin (PUT /v1/policy; adding one needs a settings admin)\n' +
-        'policy.profiles.base        guest <= 16384 MiB, vcpus <= 8, workspace <= 16384 MiB; requires no rule (a gate record you send must have its floor checked offline); default          policy:profiles                 set by your admin (PUT /v1/policy)\n' +
-        'policy.profiles.team        guest <= 8192 MiB, vcpus <= 4, workspace <= 8192 MiB; requires X1, X15; X15 size unchecked; own gate record ok (offline floor not required), egress ok  policy:profiles                 set by your admin (PUT /v1/policy)\n' +
-        'policy.profiles.benchmark   guest = 4096 MiB, vcpus = 2, workspace <= 8192 MiB; requires X1, X15; admin-trusted gate record (offline floor required)                                policy:profiles                 set by your admin (PUT /v1/policy)\n' +
-        'sandbox.modesAllowed        per-exec, lease                                                                                                                                         env:SH_SANDBOX_MODES_ALLOWED    set by your operator (deploy/sbx/setup.sh SBX_MODES_ALLOWED)\n' +
-        'sandbox.idleCeilingS        1800 s                                                                                                                                                  env:SH_SANDBOX_IDLE_CEILING_S   set by your operator (deploy/sbx/setup.sh SBX_IDLE_CEILING_S)\n' +
-        'sandbox.maxPerSubject       1 of 3                                                                                                                                                  env:SH_SANDBOX_MAX_PER_SUBJECT  set by your operator (deploy/sbx/setup.sh SBX_MAX_PER_SUBJECT)\n' +
-        'egress.byHost               kvm-a yes, kvm-b no                                                                                                                                     env:SH_EGRESS_HOSTS             set by your operator (deploy/sbx/setup.sh SBX_EGRESS_HOSTS)\n',
+        'SETTING                     VALUE                                                                                                                                                         SOURCE                          CHANGED BY\n' +
+        'quota.templates             2 of 5                                                                                                                                                        policy:quotaBySubject           mocactl sbx templates quota github:1 --templates N (an admin)\n' +
+        'quota.memoryMib             1152 of 4096 MiB                                                                                                                                              policy:quotaBySubject           mocactl sbx templates quota github:1 --memory-mib N (an admin)\n' +
+        'policy.maintenance          off                                                                                                                                                           policy:maintenance              set by your admin (PUT /v1/policy)\n' +
+        'policy.defaultProfile       base (used without --profile; requires no rule)                                                                                                               policy:defaultProfile           set by your admin (PUT /v1/policy)\n' +
+        'policy.allowedRepositories  quay.io: team/*, library/python                                                                                                                               policy:allowedRepositories      set by your admin (PUT /v1/policy; adding one needs a settings admin)\n' +
+        'policy.profiles.base        guest <= 16384 MiB, vcpus <= 8, workspace <= 16384 MiB; requires no rule (a gate record you send must have its floor checked offline); default                policy:profiles                 set by your admin (PUT /v1/policy)\n' +
+        'policy.profiles.team        guest <= 8192 MiB, vcpus <= 4, workspace <= 8192 MiB; requires X1, X15; X15 fails: no exact size; own gate record ok (offline floor not required), egress ok  policy:profiles                 set by your admin (PUT /v1/policy)\n' +
+        'policy.profiles.benchmark   guest = 4096 MiB, vcpus = 2, workspace <= 8192 MiB; requires X1, X15; admin-trusted gate record (offline floor required)                                      policy:profiles                 set by your admin (PUT /v1/policy)\n' +
+        'sandbox.modesAllowed        per-exec, lease                                                                                                                                               env:SH_SANDBOX_MODES_ALLOWED    set by your operator (deploy/sbx/setup.sh SBX_MODES_ALLOWED)\n' +
+        'sandbox.idleCeilingS        1800 s                                                                                                                                                        env:SH_SANDBOX_IDLE_CEILING_S   set by your operator (deploy/sbx/setup.sh SBX_IDLE_CEILING_S)\n' +
+        'sandbox.maxPerSubject       1 of 3                                                                                                                                                        env:SH_SANDBOX_MAX_PER_SUBJECT  set by your operator (deploy/sbx/setup.sh SBX_MAX_PER_SUBJECT)\n' +
+        'egress.byHost               kvm-a yes, kvm-b no                                                                                                                                           env:SH_EGRESS_HOSTS             set by your operator (deploy/sbx/setup.sh SBX_EGRESS_HOSTS)\n',
     );
     expect(w.cp.calls.map((k) => `${k.method} ${k.path}`)).toContain('GET /v1/me/settings');
     expect(await w.run(['settings', '--json'])).toBe(0);
@@ -1650,7 +1650,7 @@ describe('sbx settings (§6.2.1)', () => {
       [{}, '; requires no rule (a gate record you send must have its floor checked offline)  '],
       [
         { requires: ['X15'] },
-        '; requires X15 (a gate record you send must have its floor checked offline); X15 size unchecked  ',
+        '; requires X15 (a gate record you send must have its floor checked offline); X15 fails: no exact size  ',
       ],
     ] as const) {
       const w = world({
@@ -2664,6 +2664,24 @@ describe('templates create --dry-run', () => {
     expect(base.notes.join('\n')).toContain(
       'the base profile requires no gate record (X1): it is checked and stored with the build, not trusted',
     );
+  });
+
+  it('fails X15, as the server does, on a profile that requires X15 and pins no exact size (#1081)', () => {
+    const sized = {
+      ...pol,
+      profiles: {
+        ...pol.profiles,
+        sized: {
+          requires: ['X15'],
+          envelope: { maxGuestMb: 8192, maxVcpus: 4, maxWorkspaceMb: 16_384 },
+        },
+      },
+    } as typeof pol;
+    const r = dryRun({ ...ok, profile: 'sized' }, sized);
+    expect(r.failed).toMatchObject({
+      rule: 'X15',
+      message: 'the sized profile requires X15 but sets no envelope.exact (X15)',
+    });
   });
 
   it('passes the onboarding examples, each under the profile it is made for', () => {

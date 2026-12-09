@@ -769,6 +769,10 @@ type diagStats struct {
 	PrivDirtyPeakMaxKB int64  `json:"privDirtyPeakMaxKB,omitempty"`
 	PrivDirtyPeakP95KB int64  `json:"privDirtyPeakP95KB,omitempty"`
 	PrivDirtySamples   uint64 `json:"privDirtySamples,omitempty"`
+	// OOM kills over the build's Execs (#1117), omitempty likewise: the total, and the Execs
+	// that reported a count; read the total against the count, absent meaning not measured.
+	OOMKills       uint64 `json:"oomKills,omitempty"`
+	OOMKillSamples uint64 `json:"oomKillSamples,omitempty"`
 	// The relay session's own counters (#705), apart from the pool's: refusals at the
 	// connection's admission limit (MaxConcurrent running + session.QueueCap queued) left no
 	// trace before, so a density run could hit that cap without any figure naming it.
@@ -821,6 +825,8 @@ func toDiagStats(st vmpool.Stats, maxConcurrent int) diagStats {
 		PrivDirtyPeakMaxKB:    st.PrivDirtyPeakMaxKB,
 		PrivDirtyPeakP95KB:    st.PrivDirtyPeakP95KB,
 		PrivDirtySamples:      st.PrivDirtySamples,
+		OOMKills:              st.OOMKills,
+		OOMKillSamples:        st.OOMKillSamples,
 	}
 	if len(st.LeaseEnds) > 0 {
 		out.LeaseEnds = make(map[string]uint64, len(st.LeaseEnds))
@@ -1113,7 +1119,11 @@ func main() {
 	}, vmpool.Runner{Pool: pool,
 		// SH_EXEC_TIMING=1: one exec-timing line per Exec, the container worker's format plus the
 		// VM phases and CPU, for benchmarks comparing the tiers. Off unless exactly 1.
-		Timing: get("SH_EXEC_TIMING") == "1"})
+		Timing: get("SH_EXEC_TIMING") == "1",
+		// The exec line's template= and manifest= (#1117): the Hello's template label and
+		// the manifest hash verified above, so a line joins to its build without the unit's
+		// environment.
+		Template: labels[session.TemplateLabelKey], Manifest: man.Hash})
 	sessForStats.Store(sess)
 
 	// slots is in the banner because this tier's default is 16 while the shipped unit sets

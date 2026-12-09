@@ -92,7 +92,8 @@
 # Preemption (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §7.3): the
 # wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
 # room for a system-wide build (`for`). The control plane asks only a host whose inventory's limits
-# say `preempt: true`, as this agent's do. After the stops and before the starts, the agent asks each
+# say `preempt: true`, as this agent's do unless SBX_AGENT_PREEMPT=0 (then `preempt: false`, and any
+# entry it is sent anyway is refused, below). After the stops and before the starts, the agent asks each
 # listed worker whose unit is active, over its control socket (curl --unix-socket
 # /run/sbx/workers/<id>/control.sock POST /drain-if-idle), to drain if it runs no command and no
 # lease-mode VM. Only a worker that answers
@@ -100,8 +101,10 @@
 # socket, an error or a timeout is `preempt_refused` with code busy, and nothing is stopped. A drained
 # worker whose stop fails is `preempt_refused` too (an error line): its drain undoes itself after
 # 30 s. A worker stopped for preemption is not started again in the same run (the answer still lists
-# it in `run`). A control plane that sends no `preempt` asks nothing. Readiness is the relay's attached record; a
-# refusal with a code can make a placed build read unavailable. A
+# it in `run`). A control plane that sends no `preempt` asks nothing. With SBX_AGENT_PREEMPT=0 every
+# entry is `preempt_refused` (code busy, the reason naming the setting): no drain-if-idle, no stop.
+# Readiness is the relay's attached record; a refusal with a code can make a placed build read
+# unavailable. A
 # lock ($SBX_SRV/.activation.lock, flock) keeps a build poll and a --wanted-only run from applying
 # the wanted state at once: the one that does not get it skips, saying so.
 #
@@ -213,6 +216,12 @@
 #                            image written with this host's registry, and refuses it as before #1141,
 #                            with the hint to write it without the host. Nothing else changes:
 #                            SBX_REGISTRY still feeds template-build.sh --registry and the login gate
+#   SBX_AGENT_PREEMPT        0 or 1, default 1 (as before; empty is the default too): 0 opts this host
+#                            out of preemption (#1211): the inventory's limits say `preempt: false`,
+#                            so the control plane never asks it to stop a worker, and an entry it is
+#                            sent anyway is refused (`preempt_refused`), nothing stopped. The
+#                            trade-off: a system-wide build that only this host could make room for
+#                            is not placed here, and waits for room elsewhere
 #   SBX_SYS_ROOT             default /: where /proc and /sys/fs/cgroup are read from (a test seam)
 #   SBX_AGENT_INSTALL        0 or 1, default 0: 1 installs the `run` workers this host lacks (see
 #                            Workers above), builds with --build-tag, and reports agentInstall true in
@@ -394,6 +403,10 @@ check_settings() {
   : "${SBX_AGENT_REPORT_REGISTRY:=1}"
   [[ "$SBX_AGENT_REPORT_REGISTRY" == 0 || "$SBX_AGENT_REPORT_REGISTRY" == 1 ]] ||
     refuse 'SBX_AGENT_REPORT_REGISTRY must be 0 (leave registrySha256 out of the inventory) or 1 (report it)'
+  # Whether this host takes part in preemption (#1211); empty is the default, as above.
+  : "${SBX_AGENT_PREEMPT:=1}"
+  [[ "$SBX_AGENT_PREEMPT" == 0 || "$SBX_AGENT_PREEMPT" == 1 ]] ||
+    refuse 'SBX_AGENT_PREEMPT must be 0 (opt this host out of preemption) or 1 (take part, the default)'
   [[ -z "${SBX_AGENT_MAX_GUEST_MB:-}" || ("$SBX_AGENT_MAX_GUEST_MB" =~ ^[1-9][0-9]{2,6}$ && "$SBX_AGENT_MAX_GUEST_MB" -ge 128) ]] ||
     refuse 'SBX_AGENT_MAX_GUEST_MB must be a whole number of MiB, at least 128, without a leading zero'
 }
@@ -543,8 +556,9 @@ memory_report() {
 # SBX_ACTIVE_LIMIT and keeps a running build on this host); its limits, with its start limit,
 # measured start time and idle grace; and its memory. agentInstall is SBX_AGENT_INSTALL: whether this
 # agent installs the run workers it lacks (a build placed here then reads `activating`, not
-# not_installed, while it does). preempt is always true: this agent handles the wanted answer's
-# `preempt` list (preemption()), so the control plane may ask this host to make room.
+# not_installed, while it does). preempt is SBX_AGENT_PREEMPT: true (the default) says this agent
+# handles the wanted answer's `preempt` list (preemption()), so the control plane may ask this host to
+# make room; false (SBX_AGENT_PREEMPT=0, #1211) opts the host out, and it is never asked.
 inventory() {
   local f w r out="$WORK/inventory.json" mem='{}' secs reg=''
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
@@ -564,9 +578,10 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":true%s}%s}' \
+    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s}%s}' \
       "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
-      "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
+      "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
+      "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
       "${reg:+,\"registrySha256\":\"$reg\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null
@@ -952,8 +967,11 @@ install_worker_agent() {
   fi
   rm -f -- "$ans"
   [[ "$(jq -r '.egress' "$rec" 2>/dev/null)" != false ]] || eg=(--no-egress)
-  # No --budget-mb: install-host.sh takes the record's min_budget_mb. No stdin: activation()'s run
-  # list is this loop's stdin, and anything install-host.sh read of it would be starts never made.
+  # No --budget-mb: install-host.sh uses 8192 MiB, or the snapshot's one-session minimum,
+  # (guest + 32) x 3 + 1024, when that is larger; it computes that from the manifest's
+  # guest_ram_mb (the formula the record's min_budget_mb records; install-host.sh never reads that
+  # field). No stdin: activation()'s run list is this loop's stdin, and anything install-host.sh
+  # read of it would be starts never made.
   "$SBX_INSTALL_HOST" --agent "$SBX_AGENT_BUNDLE" --token-file "$tf" --snapshot "$snap" --no-wait ${eg[@]+"${eg[@]}"} \
     </dev/null >"$WORK/install-$w.log" 2>&1 || rc=$?
   if ((rc == 0)); then
@@ -1073,12 +1091,20 @@ drain_if_idle() {
 # busy, and left running; so is one that drained and whose stop failed (an error line too: its drain
 # undoes itself after 30 s, so nothing is half-stopped). The workers stopped here go to
 # $WORK/preempted: the start loop never starts them in this run, though the answer it applies still
-# lists them in `run`. A control plane that sends no `preempt` (older) asks nothing.
+# lists them in `run`. A control plane that sends no `preempt` (older) asks nothing. With
+# SBX_AGENT_PREEMPT=0 the inventory said `preempt: false`, so a control plane sends none; an entry
+# sent anyway is refused: `preempt_refused` (code busy, the one code the report takes for it, and a
+# reason naming the setting), with no drain-if-idle and no stop, whatever its unit's state (#1211).
 preemption() {
   local w b unit
   : >"$WORK/preempted"
   while IFS=$'\t' read -r w b; do
     [[ "$w" =~ $WORKER_RE && "$b" =~ $BUILD_ID_RE ]] || { error 'a worker or build id to preempt is malformed'; continue; }
+    if [[ "$SBX_AGENT_PREEMPT" == 0 ]]; then
+      worker_report "$b" preempt_refused 'preemption is off on this host (SBX_AGENT_PREEMPT=0)' busy
+      say "{\"agent\":\"preempt_refused\",\"worker\":\"$w\",\"why\":\"SBX_AGENT_PREEMPT=0\"}"
+      continue
+    fi
     unit="sbx-worker@$w.service"
     systemctl is-active --quiet "$unit" || continue
     if [[ "$(drain_if_idle "$w")" != drained ]]; then
@@ -1635,6 +1661,8 @@ check_host() {
     if [[ "$SBX_AGENT_REPORT_REGISTRY" == 1 ]]; then check_ok 'registry hash: reported in the inventory (registrySha256): an image written with its host is recognized as its own'
     else check_ok 'registry hash: not reported (SBX_AGENT_REPORT_REGISTRY=0): an image written with its host is refused (write it without the host)'; fi
   fi
+  if [[ "$SBX_AGENT_PREEMPT" == 1 ]]; then check_ok 'preemption: on (limits.preempt true): the control plane may ask this host to stop idle personal workers for a system-wide build'
+  else check_ok 'preemption: off (SBX_AGENT_PREEMPT=0, limits.preempt false): this host is never asked to stop a worker, and refuses an ask'; fi
   if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
     local wbin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" egress="${SBX_BIN_DIR:-/usr/local/bin}/moca-egress"
     if [[ -x "$SBX_INSTALL_HOST" ]]; then check_ok "auto-install: $SBX_INSTALL_HOST"; else check_fail "auto-install: no install-host.sh at $SBX_INSTALL_HOST"; fi

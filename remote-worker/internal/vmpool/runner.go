@@ -23,6 +23,11 @@ type Runner struct {
 	// worker's per-Exec line, plus the VM phases and the VM's CPU. cmd/microvm-worker sets it
 	// from SH_EXEC_TIMING=1; off by default.
 	Timing bool
+	// Template and Manifest name the build this worker serves, on every exec line (#1117):
+	// its SANDBOX_TEMPLATE (empty when it serves none) and its snapshot manifest's hash,
+	// the build id. cmd/microvm-worker sets both; empty values log as "".
+	Template string
+	Manifest string
 }
 
 // execLog is the per-Exec audit line: which workspace (the session id), which kind and which VM. Always on --
@@ -31,8 +36,11 @@ type Runner struct {
 // values as the opt-in exec-timing line, so per-Exec timing needs no SH_EXEC_TIMING, and the
 // guest's own memory peak for the Exec (guest_peak_kb, #1064), 0 when the guest did not measure
 // it, beside the host side of the same Exec: the VMM process's Private_Dirty at its peak and at
-// the end (priv_dirty_peak_kb / priv_dirty_end_kb, 0 when the VM does not report it). A variable
-// so tests can capture it.
+// the end (priv_dirty_peak_kb / priv_dirty_end_kb, 0 when the VM does not report it). Then the
+// guest's OOM-kill count for the Exec (oom_kills, #1117), -1 when the guest did not measure it,
+// since 0 is a measured "none"; and the build: template= and manifest= (Runner's fields). The
+// memory figures and oom_kills are reported on a guest error too, from an agent that answers
+// errors with an End. A variable so tests can capture it.
 var execLog = log.Printf
 
 func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, error) {
@@ -79,10 +87,10 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 		logKind = s.Kind // an unknown kind is logged as the session spelled it, never as a command
 	}
 	execLog("vmpool: exec req=%d workspace_key=%q kind=%s vm=%s cold=%q exit=%d err=%v start_ms=%d dur_ms=%.1f"+
-		" guest_peak_kb=%d priv_dirty_peak_kb=%d priv_dirty_end_kb=%d",
+		" guest_peak_kb=%d priv_dirty_peak_kb=%d priv_dirty_end_kb=%d oom_kills=%d template=%q manifest=%q",
 		s.ReqID, s.WorkspaceKey, logKind, ph.VMID, string(ph.Cold), res.ExitCode, err,
 		start.UnixMilli(), float64(dur.Microseconds())/1000, res.GuestPeakKB,
-		ph.PrivDirtyPeakKB, ph.PrivDirtyEndKB)
+		ph.PrivDirtyPeakKB, ph.PrivDirtyEndKB, oomKillsForLog(res.OOMKills), r.Template, r.Manifest)
 
 	// Report dropped bytes even on a failure path: an aborted exec still delivered
 	// whatever the guest had already sent, and declaring that untruncated is a false
@@ -120,6 +128,14 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 		// errors take their wire strings (wireError).
 		return 0, wireError(err)
 	}
+}
+
+// oomKillsForLog is the exec line's oom_kills: the count, or -1 for not measured.
+func oomKillsForLog(n *int64) int64 {
+	if n == nil {
+		return -1
+	}
+	return *n
 }
 
 // specMode is the Spec's mode as the pool's: "" is per-exec, and a string vmpool cannot

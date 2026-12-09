@@ -337,6 +337,15 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 	// Sampled across every dispatch path below, the lease kinds included, and stopped
 	// before the terminal frame goes out either way (#1064).
 	peak := startMemPeak(memPeakInterval)
+	// A per-Exec VM's OOM kills over this Exec (#1117): the guest-wide count, read at the
+	// start and the end, is this Exec's because the VM serves one Exec in its life. A lease
+	// Exec counts its own cgroup's instead (runLeaseCommand), and the latch's refusal runs
+	// nothing, so neither reads it.
+	perExec := !req.Lease && !a.leaseOn.Load()
+	var vmOOM vmOOMKills
+	if perExec {
+		vmOOM = startVMOOMKills()
+	}
 
 	var end End
 	if req.Lease {
@@ -358,6 +367,9 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 		end, err = a.runOnParkedShell(req, w)
 	}
 	end.GuestPeakKB = peak.stopAndPeak()
+	if perExec {
+		end.OOMKills = vmOOM.stop()
+	}
 	// Both terminal frames go out through w, never straight to rw. From the moment the
 	// first drain goroutine starts, w's mutex is the ONLY thing serialising writes to
 	// this connection, and a frame is two Writes (header, then payload — see
@@ -375,10 +387,32 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 	// instead, under the same mutex, and any bytes an orphaned drain produces after
 	// that are counted, not written. The drop counts are read under that mutex too;
 	// reading them here without it was a plain data race against the drains.
+	//
+	// An error goes out as a KindError with the message only, unless the host asked for
+	// an End on errors (Request.ErrorEnd, #1117): then the End carries the same message
+	// and what was measured, so a timeout or a dead shell still reports the Exec's guest
+	// peak and OOM kills. Never both: the host returns at the first terminal frame.
 	if err != nil {
+		if req.ErrorEnd {
+			return w.sealAndWriteEnd(errorEnd(err, end))
+		}
 		return w.sealAndWriteFrame(KindError, []byte(err.Error()))
 	}
 	return w.sealAndWriteEnd(end)
+}
+
+// errorEnd is the End that answers err when the host set ErrorEnd: err's message, clipped
+// to maxEndError, and the figures measured, with none of measured's success-only fields.
+// A message that is empty after all still makes a failure.
+func errorEnd(err error, measured End) End {
+	msg := err.Error()
+	if len(msg) > maxEndError {
+		msg = strings.ToValidUTF8(msg[:maxEndError], "")
+	}
+	if msg == "" {
+		msg = "guest-agent: error"
+	}
+	return End{Error: msg, GuestPeakKB: measured.GuestPeakKB, OOMKills: measured.OOMKills}
 }
 
 // readStdin drains stdin frames until KindStdinEOF, regardless of whether the request

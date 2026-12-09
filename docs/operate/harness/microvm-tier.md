@@ -482,7 +482,22 @@ image and the snapshot's shared, reclaimable pages. This is the figure `guest_pe
 a guest that has handed pages back through the balloon still costs the host whatever it touched, so
 a template's **host** footprint is set from `priv_dirty_peak_kb` and its **guest** size from
 `guest_peak_kb`. Both are `0` for a VM that does not report them (a CHV VM, or a VM built outside
-the launcher), which again reads as "not measured". Per Exec for a lease VM too:
+the launcher), which again reads as "not measured". Per Exec for a lease VM too.
+
+`oom_kills` is how many processes the guest's OOM killer took during the Exec: a lease Exec's own
+cgroup count (`memory.events`), and on a per-Exec VM the guest's `/proc/vmstat` `oom_kill` count at
+the end less the one at the start. A command killed for memory shows `oom_kills=1` or more beside its
+`exit=137`, or beside the error of a shell that died before answering. It is `-1` when the guest did
+not measure it (an agent older than this field), since `0` is a measured "none". The memory figures
+and `oom_kills` are reported on a failed Exec too (a timeout, or a shell that died), from an agent
+that answers errors with them; an older agent reports `0` and `-1` there. The same agent also
+reports a failed Exec's dropped output: when a timed-out Exec, or one whose shell died, had its
+output capped, the client now gets the `Dropped` notice for that stream, as after a success. Before,
+a failed Exec sent none.
+
+`template` and `manifest` name the build the worker serves: its `SANDBOX_TEMPLATE` (`""` when it
+serves none) and its snapshot manifest's hash, the build id, so a line joins to its build without
+the unit's environment:
 
 ```bash
 sudo journalctl -u microvm-worker | grep 'vmpool: exec' | grep "workspace_key=\"$S\""
@@ -490,8 +505,8 @@ sudo ls /srv/workspaces/   # one directory per session
 ```
 
 ```
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688 priv_dirty_peak_kb=541696 priv_dirty_end_kb=539904
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808
+vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688 priv_dirty_peak_kb=541696 priv_dirty_end_kb=539904 oom_kills=0 template="<template>" manifest="sha256:…"
+vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808 oom_kills=0 template="<template>" manifest="sha256:…"
 ```
 
 **Per build, without reading every line:** a worker that runs with `SH_DIAG_STATS_ADDR`
@@ -505,10 +520,11 @@ when one of the two sides does not report — a CHV VM has no host figure, an ol
 guest one). Every field is absent from `/stats` when its figure was never measured, so a worker
 that reports neither serves exactly the keys it served before. The maxima are exact; the p95s are
 nearest-rank and rounded **up** to a 16 MiB bucket, never interpolated, because a size set from
-one must not come out below what the build needed:
+one must not come out below what the build needed. `oomKills` is the total of the Execs'
+`oom_kills`, read against `oomKillSamples`, the Execs that reported a count:
 
 ```bash
-curl -sS http://127.0.0.1:9901/stats | jq '{guestPeakMaxKB, guestPeakP95KB, guestPeakSamples, privDirtyPeakMaxKB, privDirtyPeakP95KB, privDirtySamples}'
+curl -sS http://127.0.0.1:9901/stats | jq '{guestPeakMaxKB, guestPeakP95KB, guestPeakSamples, privDirtyPeakMaxKB, privDirtyPeakP95KB, privDirtySamples, oomKills, oomKillSamples}'
 ```
 
 **When the guest dies:** a failed Exec or resume adds one `vmpool: console` line with the VM's

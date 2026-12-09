@@ -964,14 +964,22 @@ func chvFakeVirtiofsdScript(t *testing.T, dir, name string) string {
 // whose specific missing capability is root, not KVM, and it is named that way
 // here and in the task-16 report specifically so the two are not conflated.
 //
-// chvPrepareOwnership, chvCheckWorkspaceReachable, and chvCheckSocketDirWritable
-// are all stubbed to a no-op success, mirroring TestRestoreFailsWhenSocketDirNotWritable's
-// and TestRestoreCallsCheckSocketDirWritable's own documented reason for doing
-// the same: this test is about the cloud-hypervisor output-capture path
-// downstream of them, not about re-litigating checks three other tests already
-// cover, and their REAL implementations would need root of their own kind (a
-// real chown to uid 65534) that has nothing to do with the claim under test
-// here.
+// chvPrepareOwnership, chvCheckWorkspaceReachable and chvCheckSocketDirWritable
+// run for real: the test already needs root, which is all their chown needs, and
+// the fake virtiofsd needs what they provide. It runs as uid 65534, so it must
+// be able to reach its script and to bind its socket in the run dir, which only
+// the real chvPrepareOwnership makes its own. Stubbing that step left the run dir
+// root-owned, and the fake's bind failed with EACCES.
+//
+// Every path lives under one short base directory (chvShortTestDir), not under
+// t.TempDir(), for two reasons. t.TempDir() makes root-owned 0700 directories,
+// which uid 65534 cannot traverse to reach the script ("fork/exec ...: permission
+// denied"). And its path carries this test's long name, which put the run dir's
+// vfsd.sock at 108 bytes, past AF_UNIX's 107-byte limit ("AF_UNIX path too long").
+// The run dir is sameDeviceSiblingDir's, beside the snapshot dir, because Restore
+// hardlinks the golden files into it. That helper takes its parent from
+// SH_CHROOT_BASE when the environment sets it, which would move the run dir out of
+// base, so the test clears it: it does not depend on a gate host's environment.
 func TestRestoreFoldsCloudHypervisorsOwnLogIntoTimeoutError(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root: chvIsolateAndDropPrivilegesPlatform sets SysProcAttr.Credential " +
@@ -982,21 +990,11 @@ func TestRestoreFoldsCloudHypervisorsOwnLogIntoTimeoutError(t *testing.T) {
 		t.Skipf("python3 not installed: %v", err)
 	}
 
-	origPrepare := chvPrepareOwnership
-	origReachable := chvCheckWorkspaceReachable
-	origWritable := chvCheckSocketDirWritable
-	defer func() {
-		chvPrepareOwnership = origPrepare
-		chvCheckWorkspaceReachable = origReachable
-		chvCheckSocketDirWritable = origWritable
-	}()
-	chvPrepareOwnership = func(runDir, workspaceDir string, uid, gid int) error { return nil }
-	chvCheckWorkspaceReachable = func(path string, uid, gid uint32) error { return nil }
-	chvCheckSocketDirWritable = func(path string, uid, gid uint32) error { return nil }
-
 	const marker = "ROUND12-FAKE-CLOUD-HYPERVISOR-SAYS-THIS-DISTINCTIVE-MARKER"
 
-	scriptDir := t.TempDir()
+	t.Setenv("SH_CHROOT_BASE", "") // envOr reads empty as unset: the run dir stays in base
+	base := chvShortTestDir(t)
+	scriptDir := chvTestSubdir(t, base, "s", 0o755)
 	fakeVirtiofsd := chvFakeVirtiofsdScript(t, scriptDir, "fake-virtiofsd.py")
 	fakeCHV := chvFakeVMMScript(t, scriptDir, "fake-cloud-hypervisor.py", marker)
 
@@ -1006,7 +1004,7 @@ func TestRestoreFoldsCloudHypervisorsOwnLogIntoTimeoutError(t *testing.T) {
 	// (chvGoldenVMState/chvGoldenMemFile/chvGoldenConfigFile), the same synthetic
 	// shape TestRestoreStagesCHNativeNamesFromGoldenNames already uses, and must
 	// never risk writing into a real shared snapshot directory.
-	snapshotDir := t.TempDir()
+	snapshotDir := chvTestSubdir(t, base, "g", 0o700)
 	goldenConfig := `{
 		"vsock": {"cid": 3, "socket": "/golden/vsock.sock"},
 		"fs": [{"tag": "workspace", "socket": "/golden/vfsd.sock", "num_queues": 1, "queue_size": 1024}],
@@ -1040,7 +1038,7 @@ func TestRestoreFoldsCloudHypervisorsOwnLogIntoTimeoutError(t *testing.T) {
 	}
 
 	vm, err := lc.Restore(context.Background(), RestoreRequest{
-		ID: "vm-chv-fake-log", Key: "run-a", WorkspaceDir: t.TempDir(), GuestRAMBytes: 256 << 20,
+		ID: "vm-chv-fake-log", Key: "run-a", WorkspaceDir: chvTestSubdir(t, base, "w", 0o700), GuestRAMBytes: 256 << 20,
 	})
 	if err == nil {
 		defer func() { _ = vm.Destroy() }()
@@ -1598,4 +1596,38 @@ func TestChvScopeCgroupDir(t *testing.T) {
 		"/sys/fs/cgroup/microvm.slice/microvm-vms.slice/vm-vm-7.scope"; got != want {
 		t.Fatalf("chvScopeCgroupDir = %q, want %q", got, want)
 	}
+}
+
+// chvShortTestDir is a fresh directory with a short path (os.MkdirTemp with a short
+// prefix, so a socket nested a few levels below it stays within AF_UNIX's 107
+// bytes), mode 0711 so an unprivileged virtiofsd can traverse it (as
+// sameDeviceSiblingDir does), and removed when the test ends.
+func chvShortTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "chv")
+	if err != nil {
+		t.Fatalf("short test dir: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Logf("cleanup %s: %v", dir, err)
+		}
+	})
+	if err := os.Chmod(dir, 0o711); err != nil {
+		t.Fatalf("chmod %s: %v", dir, err)
+	}
+	return dir
+}
+
+// chvTestSubdir makes base/name with mode perm (chmod'ed, so the umask cannot narrow it).
+func chvTestSubdir(t *testing.T, base, name string, perm os.FileMode) string {
+	t.Helper()
+	dir := filepath.Join(base, name)
+	if err := os.Mkdir(dir, perm); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	if err := os.Chmod(dir, perm); err != nil {
+		t.Fatalf("chmod %s: %v", dir, err)
+	}
+	return dir
 }

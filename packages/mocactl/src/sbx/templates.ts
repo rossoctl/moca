@@ -571,8 +571,10 @@ function profileSetting(o: Record<string, unknown>): string {
       (!requires.includes('X1') && o.selfAttest !== true && o.requireOfflineGate !== false
         ? ' (a gate record you send must have its floor checked offline)'
         : ''),
-    // X15 checks the exact size only where the envelope pins one.
-    ...(requires.includes('X15') && o.exactSizeChecked === false ? ['X15 size unchecked'] : []),
+    // X15 is the envelope's exact size: without one, X15 fails every create on the profile.
+    ...(requires.includes('X15') && o.exactSizeChecked === false
+      ? ['X15 fails: no exact size']
+      : []),
     // A gate record's floor must have been checked offline unless the profile says not
     // (checkCreate's X1.offline): shown beside the gate record a create on it takes.
     ...(o.selfAttest === true
