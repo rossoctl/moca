@@ -90,7 +90,8 @@ stateDiagram-v2
 - **A queued build says why it waits** when no host could claim it now (`waitingReason`): no
   build host has reported recently (`no_fresh_host`), every one is below its disk
   floor (`disk_floor`), or every one is busy with other builds (`hosts_busy`). A deployment with
-  no build host at all refuses the create instead (`503 no_build_host`).
+  no build host at all refuses the create instead (`503 no_build_host`); a build queued before
+  its build hosts were removed reads `waitingReason: no_build_host`.
 - **A create the policy refuses leaves no build.** It is `422 policy_refused`, naming the rule.
 - **`built` is brief.** The contract lists it, but the current control plane takes the host's
   `built` report and runs the registration check in one catalog update, so a reader sees `probing`
@@ -128,17 +129,27 @@ build's worker. Before any host agent reports, readiness is that presence alone 
 
 ```mermaid
 stateDiagram-v2
-  inactive --> activating: lease taken, and placed
-  inactive --> unavailable: lease taken, cannot be placed
-  unavailable --> activating: placement fits
+  inactive --> activating: lease taken, and placed (or kept waiting for room)
+  inactive --> unavailable: lease taken, but its host can't start its worker
   activating --> active: worker attaches
-  activating --> unavailable: the host can't start its worker
+  activating --> unavailable: its host can't start its worker, or it loses its place
+  unavailable --> activating: placed, and its host can start it
   unavailable --> active: worker attaches
-  active --> unavailable: preempted (idle)
+  activating --> inactive: last lease released or expired first
+  unavailable --> inactive: last lease released or expired
+  active --> activating: worker detaches while leased
+  active --> unavailable: worker stopped to make room (preempted)
   active --> deactivating: last lease released or expired
-  deactivating --> active: a lease taken during the idle grace
+  deactivating --> active: a lease taken while it still runs
   deactivating --> inactive: worker stopped
 ```
+
+Readiness is worked out from three facts each time it is read: whether a lease stands, where the
+build is placed, and whether its worker is attached. So any change of those moves it, and an
+attached worker reads `active` while a lease stands, whatever its host reported. Any state becomes
+`retired` when the build is retired. A worker is stopped to make room only on a host whose agent
+takes part in preemption; an operator can turn that off per host
+([Priority and preemption](../../operate/sandbox-service/runbook.md#priority-and-preemption)).
 
 - **A lease is taken** by `mocactl sbx templates activate`, or by a sandbox or session create on a
   build that is not active. That create takes the lease for you and answers
