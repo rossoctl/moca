@@ -490,7 +490,10 @@ the end less the one at the start. A command killed for memory shows `oom_kills=
 `exit=137`, or beside the error of a shell that died before answering. It is `-1` when the guest did
 not measure it (an agent older than this field), since `0` is a measured "none". The memory figures
 and `oom_kills` are reported on a failed Exec too (a timeout, or a shell that died), from an agent
-that answers errors with them; an older agent reports `0` and `-1` there.
+that answers errors with them; an older agent reports `0` and `-1` there. The same agent also
+reports a failed Exec's dropped output: when a timed-out Exec, or one whose shell died, had its
+output capped, the client now gets the `Dropped` notice for that stream, as after a success. Before,
+a failed Exec sent none.
 
 `template` and `manifest` name the build the worker serves: its `SANDBOX_TEMPLATE` (`""` when it
 serves none) and its snapshot manifest's hash, the build id, so a line joins to its build without
