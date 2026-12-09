@@ -4278,8 +4278,11 @@ paths:
         The policy is stored as sent, after validation (each problem named), and a new `policy`
         record names the admin who set it. Enforced on the next create. A profile whose `requires`
         lists X15 must set `envelope.exact`, the size X15 checks; one without it is refused `400
-        invalid_request` here. A policy stored before this check that has such a profile is still
-        read and its quotas still written, and a create on that profile fails X15.
+        invalid_request` here. A profile's `envelope.exact` must fit within its maximums
+        (`exact.guestMb <= maxGuestMb`, `exact.vcpus <= maxVcpus`); one above is refused `400
+        invalid_request` here, naming the profile and the field. A policy stored before these checks
+        that has such a profile is still read and its quotas still written; a create on that profile
+        fails X15 (or, for an `exact` above a maximum, X15 or `envelope`).
         When it removes a gate record's sha256 from trustedGateRecords, the builds that become
         self-attested on a deployment-visible template make that template private on read; they
         are named as `narrowed` in the answer and in the `policy` record, so the narrowing is never
@@ -4335,7 +4338,7 @@ paths:
                             template: { type: string }
                             buildId: { type: string }
         '400':
-          description: '`invalid_request`: the policy or `expect` is malformed (a profile requiring X15 without `envelope.exact` included), or this deployment stores no templates'
+          description: '`invalid_request`: the policy or `expect` is malformed (a profile requiring X15 without `envelope.exact`, or with an `envelope.exact` above its maximums, included), or this deployment stores no templates'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
