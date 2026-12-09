@@ -1432,6 +1432,18 @@ check "verify_restore_cloud_hypervisor links out of \$PENDING, not \$OUT" \
   "$([ "$(fn_body verify_restore_cloud_hypervisor | grep -cF 'link_snapshot_file "$PENDING/')" -ge 4 ] && [ "$(fn_body verify_restore_cloud_hypervisor | grep -cF 'link_snapshot_file "$OUT/')" -eq 0 ] && echo yes || echo no)" "yes"
 check "cleanup_on_exit removes the unpublished snapshot on any exit path" \
   "$([ "$(fn_body cleanup_on_exit | grep -cF 'CLEANUP_PENDING_DIR')" -ge 1 ] && echo yes || echo no)" "yes"
+# macOS 15 refuses a non-root rename of a directory without write permission on it; Linux and
+# root do not, so no CI job would see these lines go missing. Pin where they sit.
+pub_line() { fn_body publish_snapshot | grep -nF "$1" | head -n1 | cut -d: -f1; }
+in_order() {
+  local a b c
+  a="$(pub_line "$1")" b="$(pub_line "$2")" c="$(pub_line "$3")"
+  [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && echo yes || echo no
+}
+check "publish_snapshot unlocks \$PENDING just for its rename into \$OUT, then reseals \$OUT 0555" \
+  "$(in_order 'chmod u+w "$PENDING"' 'mv "$PENDING" "$OUT"' 'chmod 0555 "$OUT"')" "yes"
+check "publish_snapshot unlocks the previous \$OUT just for its rename aside" \
+  "$(in_order 'rm_rf_jail "$retired"' 'chmod u+w "$OUT"' 'mv "$OUT" "$retired"')" "yes"
 
 # Behavioural: run the REAL main(), publish_snapshot and cleanup_on_exit against real
 # directories, with the phases that need KVM and root stubbed out.
@@ -1459,11 +1471,12 @@ pub_snippet="$pub_tmproot/publish_snippet.sh"
 
 # $1 = verify outcome (0 or 1), $2 = "pre" to seed a previously-good $OUT, $3 = the mock
 # microvm-worker's exit code for the verify-cache seed ("none": no binary at all).
-# Echoes "<exit code>|<manifest contents or MISSING>|<leftover pending/retired dirs>|<seed>",
+# Echoes "<exit code>|<manifest contents or MISSING>|<mode>|<leftover pending/retired dirs>|<seed>",
+# <mode> being ro or rw for $OUT's owner write bit, or - when there is no $OUT,
 # <seed> being the mock's argv and what $OUT held when it ran (manifest), or NONE.
 run_publish_scenario() {
   local verify_rc="$1" seed="$2" worker_rc="${3:-0}"
-  local root out rc manifest leftovers seeded
+  local root out rc manifest mode leftovers seeded
   root="$(mktemp -d "$pub_tmproot/scenario.XXXXXX")"
   out="$root/snapshots/default"
   if [ "$worker_rc" != none ]; then
@@ -1478,6 +1491,9 @@ run_publish_scenario() {
   if [ "$seed" = "pre" ]; then
     mkdir -p "$out"
     printf 'PREVIOUS-GOOD\n' >"$out/manifest.json"
+    # Sealed, as lock_down and publish_snapshot leave a published one.
+    chmod 0444 "$out/manifest.json"
+    chmod 0555 "$out"
   fi
   rc=0
   (
@@ -1541,35 +1557,41 @@ run_publish_scenario() {
   else
     manifest="MISSING"
   fi
+  # Published, $OUT must be as lock_down sealed it: not writable even by its owner.
+  mode="-"
+  if [ -d "$out" ]; then
+    # The owner's write bit, not `[ -w ]`, which is always true for root.
+    case "$(ls -ld "$out")" in d?w*) mode="rw" ;; *) mode="ro" ;; esac
+  fi
   leftovers="$(find "$root/snapshots" -maxdepth 1 -name '.build-snapshot-*' 2>/dev/null | wc -l | tr -d ' ')"
   seeded="NONE"
   if [ -f "$root/seed.log" ]; then
     seeded="$(sed -e "s#$root/microvm-worker#BIN#" -e "s#$out#OUT#" "$root/seed.log")"
   fi
-  printf '%s|%s|%s|%s\n' "$rc" "$manifest" "$leftovers" "$seeded"
+  printf '%s|%s|%s|%s|%s\n' "$rc" "$manifest" "$mode" "$leftovers" "$seeded"
 }
 
 got="$(run_publish_scenario 0 pre)"
 check "verify passes, previous snapshot present: main succeeds, \$OUT holds the NEW snapshot, nothing left behind, the verify cache is seeded from the published \$OUT with a cleared environment" \
-  "$got" "0|FRESHLY-BUILT|0|BIN -verify-snapshot FRESHLY-BUILT snapdir=unset|"
+  "$got" "0|FRESHLY-BUILT|ro|0|BIN -verify-snapshot FRESHLY-BUILT snapdir=unset|"
 got="$(run_publish_scenario 0 nopre)"
 check "verify passes, no previous snapshot: main succeeds, \$OUT is created, nothing left behind, seeded" \
-  "$got" "0|FRESHLY-BUILT|0|BIN -verify-snapshot FRESHLY-BUILT snapdir=unset|"
+  "$got" "0|FRESHLY-BUILT|ro|0|BIN -verify-snapshot FRESHLY-BUILT snapdir=unset|"
 # The verify-cache seed is best-effort: a failing (e.g. older) or missing worker binary never fails a
 # build that would otherwise succeed.
 got="$(run_publish_scenario 0 pre 1)"
 check "the seed fails (an older microvm-worker): the build still succeeds and \$OUT is published" \
-  "$got" "0|FRESHLY-BUILT|0|BIN -verify-snapshot FRESHLY-BUILT snapdir=unset|"
+  "$got" "0|FRESHLY-BUILT|ro|0|BIN -verify-snapshot FRESHLY-BUILT snapdir=unset|"
 got="$(run_publish_scenario 0 pre none)"
-check "no microvm-worker binary: the build still succeeds, no seed" "$got" "0|FRESHLY-BUILT|0|NONE"
+check "no microvm-worker binary: the build still succeeds, no seed" "$got" "0|FRESHLY-BUILT|ro|0|NONE"
 # The two that would have gone green on the pre-fix order, with $OUT holding a sealed,
 # self-consistent snapshot that does not restore:
 got="$(run_publish_scenario 1 pre)"
 check "verify FAILS: main fails, the PREVIOUS good snapshot is untouched, the unverified one is removed, nothing seeded" \
-  "$got" "1|PREVIOUS-GOOD|0|NONE"
+  "$got" "1|PREVIOUS-GOOD|ro|0|NONE"
 got="$(run_publish_scenario 1 nopre)"
 check "verify FAILS with no previous snapshot: main fails and \$OUT is never created" \
-  "$got" "1|MISSING|0|NONE"
+  "$got" "1|MISSING|-|0|NONE"
 chmod -R u+rwX "$pub_tmproot" 2>/dev/null
 rm -rf "$pub_tmproot"
 trap - EXIT

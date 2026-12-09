@@ -2683,19 +2683,24 @@ verify_restore_cloud_hypervisor() {
 # first rather than deleted in place, so the only moment $OUT does not exist is between
 # two renames, and it is removed only once the new snapshot is in place.
 #
-# rename(2) needs write permission on the PARENT of each path, not on the directories
-# being moved, so $PENDING's own 0555 and root ownership (set by lock_down, verified by
-# verify_restore) survive publication untouched -- which is the point: what lands in
-# $OUT is the exact artifact that was proven to restore.
+# What lands in $OUT is the exact artifact that was proven to restore: the same files,
+# root-owned, the directory 0555 (set by lock_down, verified by verify_restore). On Linux,
+# and for root anywhere, rename(2) needs write permission only on the parent. macOS 15
+# also wants it on a directory being moved when the caller is not root, which is how
+# build-snapshot.test.sh runs this function. So each directory gets u+w just for its
+# rename, and $OUT is set back to 0555 once it is in place; nothing inside is touched.
 publish_snapshot() {
   log "publishing the verified snapshot to $OUT"
   local retired=""
   if [ -e "$OUT" ]; then
     retired="$(dirname "$OUT")/.build-snapshot-retired.$$"
     rm_rf_jail "$retired"
+    chmod u+w "$OUT"
     mv "$OUT" "$retired"
   fi
+  chmod u+w "$PENDING"
   mv "$PENDING" "$OUT"
+  chmod 0555 "$OUT"
   # $PENDING no longer exists under that name; clearing this keeps cleanup_on_exit from
   # trying to remove a path that is now $OUT.
   CLEANUP_PENDING_DIR=""
