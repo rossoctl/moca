@@ -304,7 +304,16 @@ host installs the new build's worker. The retired build serves nothing until the
 Or ask an admin to install the old build's worker.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
-the sandbox (`mocactl sbx rm <sandbox id>`).
+the sandbox (`mocactl sbx rm <sandbox id>`). To remove the template for good, retire it once no
+sandbox runs on it and no active session is pinned to it (else `409 build_in_use`):
+
+```bash
+mocactl sbx templates retire my-python --wait
+```
+
+Its host stops the worker at its next poll, which frees your memory allowance, and removes the
+worker and its snapshot once 10 minutes have passed since the build's last sandbox ended;
+`--wait` returns then (it waits up to 900 s by default).
 
 **A long job runs in steps.** Each command runs for at most the sandbox token's lifetime minus
 60 s (14 minutes by default, 59 minutes at most), and in the default `per-exec` mode only
