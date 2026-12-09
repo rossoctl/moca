@@ -81,8 +81,8 @@ const read = async (d: TestDeps, principal = admin) =>
   (await HANDLERS.getAdminSettings!(ctx({ principal }), d)).body as Body;
 const entry = (b: Body, key: string) => b.settings.find((s) => s.key === key);
 
-/** An inventory from `host`, as its agent sends one. */
-const inventory = (d: TestDeps, host: string) =>
+/** An inventory from `host`, as its agent sends one; `limits` adds to (or replaces) its limits. */
+const inventory = (d: TestDeps, host: string, limits: Record<string, unknown> = {}) =>
   HANDLERS.hostInventory!(
     {
       ...ctx({
@@ -96,6 +96,7 @@ const inventory = (d: TestDeps, host: string) =>
             diskFreeGb: 200,
             diskFloorGb: 60,
             agentInstall: true,
+            ...limits,
           },
         },
       }),
@@ -207,6 +208,25 @@ describe('GET /v1/admin/settings (effective settings spec)', () => {
       source: 'no-report:kvm-2',
     });
     expect(entry(b, 'host.kvm-2.agentInstall')).toBeUndefined();
+  });
+
+  it('answers whether each host takes part in preemption, false unless its agent says true (#1211)', async () => {
+    const d = setup();
+    // An agent at SBX_AGENT_PREEMPT=0 reports false.
+    await inventory(d, 'kvm-1', { preempt: false });
+    expect(entry(await read(d), 'host.kvm-1.preempt')).toMatchObject({
+      scope: 'host',
+      value: false,
+      source: 'host-report:kvm-1',
+      writer: "the host's host-agent.env (SBX_AGENT_PREEMPT; host-local, not in the bundle)",
+    });
+    await inventory(d, 'kvm-1', { preempt: true });
+    expect(entry(await read(d), 'host.kvm-1.preempt')?.value).toBe(true);
+    // An agent older than preemption says nothing: false, as the control plane reads it.
+    await inventory(d, 'kvm-1');
+    const b = await read(d);
+    expect(entry(b, 'host.kvm-1.preempt')?.value).toBe(false);
+    expect(entry(b, 'host.kvm-2.preempt')).toBeUndefined();
   });
 
   it("sources a host row by the registry, not by its value: a reported host's null is host-report", () => {

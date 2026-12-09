@@ -41,7 +41,8 @@ may change it, or how.
     policy entry is listed.
   - `scope: host`: per template host, what its agent last reported to the replica that answered
     (`source: host-report:<id>`): when (`reportedAt`), whether it installs workers itself
-    (`agentInstall`) and its active limit (`activeLimit`). Only limits, flags and times; never a
+    (`agentInstall`), whether it takes part in preemption (`preempt`) and its active limit
+    (`activeLimit`). Only limits, flags and times; never a
     path, a token file or a credential the host holds. A host in `SH_TEMPLATE_HOSTS` that never
     reported answers `reportedAt: null` with `source: no-report:<id>`, and nothing else. The values
     are as this replica last heard from each host; empty until each host's next inventory after a
