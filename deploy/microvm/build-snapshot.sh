@@ -431,9 +431,10 @@ CLEANUP_FS_PID=""
 # artifact instead of leaving a root-owned, read-only, self-consistent snapshot lying
 # next to $OUT for someone to find and deploy.
 CLEANUP_PENDING_DIR=""
-# The published $OUT between its rename into place and its 0555 seal, set and cleared by
-# publish_snapshot, so an exit in between (an interrupt, a failed chmod) leaves it sealed
-# rather than writable.
+# An $OUT that publish_snapshot has unlocked and not yet sealed again: the previous one
+# until it is renamed aside, the new one between its rename into place and its 0555 seal.
+# Set and cleared by publish_snapshot, so an exit in between (an interrupt, a failed mv or
+# chmod) leaves it sealed rather than writable.
 CLEANUP_UNSEALED_OUT=""
 
 cleanup_on_exit() {
@@ -456,8 +457,12 @@ cleanup_on_exit() {
   if [ -n "${CLEANUP_JAIL:-}" ]; then
     jail_unmount_dev "$CLEANUP_JAIL"
   fi
-  if [ -n "${CLEANUP_UNSEALED_OUT:-}" ] && ! chmod 0555 "$CLEANUP_UNSEALED_OUT"; then
-    log "$CLEANUP_UNSEALED_OUT is published but still writable by its owner: chmod 0555 it"
+  # Nested, not one &&-chain split over lines: the suite counts lines ending in & as
+  # backgrounded VMM launches.
+  if [ -n "${CLEANUP_UNSEALED_OUT:-}" ] && [ -e "$CLEANUP_UNSEALED_OUT" ]; then
+    if ! chmod 0555 "$CLEANUP_UNSEALED_OUT"; then
+      log "$CLEANUP_UNSEALED_OUT is published but still writable by its owner: chmod 0555 it"
+    fi
   fi
   local rm_targets=("$STAGE")
   if [ -n "${CLEANUP_EXTRA_DIR:-}" ]; then
@@ -2473,9 +2478,9 @@ verify_restore_firecracker() {
   # under -- if it still baked in an absolute, build-time path, this jail would
   # never see it and LoadSnapshot would fail exactly like the original bug this
   # round fixes. The bytes come from $PENDING rather than $OUT: they are the same
-  # bytes with the same permissions (publish_snapshot only renames the
-  # directory), and verifying BEFORE publishing is what stops a snapshot that
-  # cannot restore from ever appearing at $OUT at all.
+  # bytes with the same permissions (publish_snapshot renames the directory and
+  # restores its 0555 mode), and verifying BEFORE publishing is what stops a
+  # snapshot that cannot restore from ever appearing at $OUT at all.
   # Fix-round-7 item 1: the verify jail can no longer live under $STAGE (tmpfs)
   # if it is going to hard-link vmstate/memfile/rootfs out of the sealed
   # snapshot (ext4, or whatever device --out points at) -- ln across
@@ -2708,15 +2713,20 @@ publish_snapshot() {
   if [ -e "$OUT" ]; then
     retired="$(dirname "$OUT")/.build-snapshot-retired.$$"
     rm_rf_jail "$retired"
+    # Registered before it is unlocked: a failed rename aside leaves it at $OUT, sealed.
+    CLEANUP_UNSEALED_OUT="$OUT"
     chmod u+w "$OUT"
     mv "$OUT" "$retired"
+    CLEANUP_UNSEALED_OUT=""
   fi
   if ! mv "$PENDING" "$OUT"; then
     if [ -n "$retired" ]; then
-      if mv "$retired" "$OUT" && chmod 0555 "$OUT"; then
-        log "the previous snapshot is back in $OUT"
-      else
+      if ! mv "$retired" "$OUT"; then
         log "the previous snapshot is in $retired: move it back to $OUT and chmod 0555 it"
+      elif ! chmod 0555 "$OUT"; then
+        log "the previous snapshot is back in $OUT, but still writable by its owner: chmod 0555 it"
+      else
+        log "the previous snapshot is back in $OUT"
       fi
     fi
     log "publishing failed: $PENDING could not be renamed to $OUT"
