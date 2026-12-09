@@ -1071,7 +1071,7 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
       [
         HEAD_ROWS,
         'mode          lease (one VM kept between commands until the idle timeout)',
-        'epoch         3',
+        'epoch         3 (raised by each mode change)',
         'idle timeout  900 s',
         'cache drop    worker default',
         'lease         active (age 42 s)',
@@ -1108,7 +1108,7 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
       [
         HEAD_ROWS,
         'mode          per-exec (a fresh VM for every command; only /workspace is kept)',
-        'epoch         0',
+        'epoch         0 (raised by each mode change)',
         'idle timeout  n/a (per-exec)',
         'cache drop    n/a (per-exec)',
         'lease         none (per-exec sandboxes have no lease)',
@@ -1190,7 +1190,7 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
       [
         HEAD_ROWS,
         'mode          lease+processes (one VM kept between commands, background processes too)',
-        'epoch         3',
+        'epoch         3 (raised by each mode change)',
         'idle timeout  worker default',
         'cache drop    worker default',
         'lease         active (age 42 s)',

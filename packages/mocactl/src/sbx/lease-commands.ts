@@ -329,7 +329,7 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
       ? [['lifetime', `${lifetimeText(s.idleLifetimeS)} without use`] as [string, string]]
       : []),
     ['mode', `${s.mode} (${MODE_TEXT[s.mode]})`],
-    ['epoch', String(s.modeEpoch)],
+    ['epoch', `${s.modeEpoch} (raised by each mode change)`],
     ['idle timeout', leaseSetting(s.idleTimeoutS)],
     ['cache drop', leaseSetting(s.cacheDropS)],
     ['lease', leaseText(lease)],
