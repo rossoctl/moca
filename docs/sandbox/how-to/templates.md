@@ -15,7 +15,9 @@ Beyond the ones your operator provides, you can make your own from an image pinn
 (`repository@sha256:<64 hex>`) and a spec (`moca-sbx-template-spec/1`; samples in
 [the onboarding examples](../../../deploy/sbx/template-onboarding/examples)). A policy, not a person,
 admits or refuses each create; the rules it names are in
-[the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md). Every command
+[the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md), and the gate
+record a gated profile needs, with the fix for each of its rules, in
+[The image gate and its rules](../reference/image-gate.md). Every command
 below takes `--json` (the API's answer, never a token).
 
 **What you may do.** `mocactl sbx quota` shows your template quotas and use, your memory allowance
