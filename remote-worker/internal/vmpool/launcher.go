@@ -110,6 +110,11 @@ type Result struct {
 	// lease VM too, so a lease's figure is the max over its Execs rather than one number for
 	// the VM's whole life.
 	GuestPeakKB int64
+	// OOMKills is the guest's End.OOMKills: the OOM kills during this Exec (its lease
+	// cgroup's, or a per-Exec VM's whole guest's), nil when the guest did not measure it
+	// (an older agent, or an unreadable count), never read as 0 (#1117). Set on a guest
+	// error too, when the agent answered it with an End.
+	OOMKills *int64
 	// ProcessesStopped is the pool's, never a launcher's: the processes_stopped notice of
 	// a lease Exec before which a downgrade's stop ran (execLease). Runner sends it on
 	// that Exec's response, and nothing acknowledges or stores it (ruling P5-R19).

@@ -694,6 +694,55 @@ func TestLeaseTimeoutKillsTheCgroupAndKeepsTheAgent(t *testing.T) {
 	}
 }
 
+// #1117: a new host (ErrorEnd) gets the lease timeout as an End whose Error is exactly
+// timeout:N, the text that keeps the lease, with the Exec cgroup's OOM-kill count; an old
+// host's KindError is the test above. The agent keeps serving either way.
+func TestLeaseTimeoutAnswersAnEndWithTheOOMCountWhenAsked(t *testing.T) {
+	a, _ := newLeaseAgent(t)
+	req := leaseReq(`sleep 30`)
+	req.TimeoutS, req.ErrorEnd = 1, true
+	_, _, end, errMsg := drive(t, a, req, nil)
+	if errMsg != "" || end.Error != "timeout:1" {
+		t.Fatalf("KindError %q, End.Error %q; want an End with exactly timeout:1", errMsg, end.Error)
+	}
+	if end.OOMKills == nil || *end.OOMKills != 0 {
+		t.Errorf("End.OOMKills = %v, want a measured 0", end.OOMKills)
+	}
+	if out, _, end, errMsg := drive(t, a, leaseReq(`echo ok`), nil); errMsg != "" || end.ExitCode != 0 || out != "ok\n" {
+		t.Fatalf("lease request after a timeout: end %+v, err %q, stdout %q", end, errMsg, out)
+	}
+}
+
+// #1117's acceptance: a command that triggers the OOM killer in a lease reports
+// oom_kills >= 1 on its End. memory.max is MemTotal less 64 MiB (fakeMemInfo), and swap is
+// turned off on the root so the kill cannot be postponed by swapping.
+func TestLeaseExecKilledForMemoryReportsOOMKills(t *testing.T) {
+	a, root := newLeaseAgent(t)
+	fakeMemInfo(t, 192<<20)
+	if _, stderr, end, errMsg := drive(t, a, leaseReq(`true`), nil); errMsg != "" || end.ExitCode != 0 {
+		t.Fatalf("end %+v, err %q, stderr %q", end, errMsg, stderr)
+	}
+	if end := filepath.Join(root, "memory.swap.max"); fileExists(end) {
+		if err := os.WriteFile(end, []byte("0"), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, end, errMsg := drive(t, a, leaseReq(`x=$(head -c 400m /dev/zero | tr '\0' a); echo ${#x}`), nil)
+	if errMsg != "" {
+		t.Fatalf("agent error %q", errMsg)
+	}
+	if end.OOMKills == nil || *end.OOMKills < 1 {
+		t.Fatalf("End %+v: OOMKills = %v, want at least 1", end, end.OOMKills)
+	}
+	if out, _, end, errMsg := drive(t, a, leaseReq(`echo ok`), nil); errMsg != "" || end.ExitCode != 0 || out != "ok\n" {
+		t.Fatalf("lease request after an OOM kill: end %+v, err %q, stdout %q", end, errMsg, out)
+	} else if end.OOMKills == nil || *end.OOMKills != 0 {
+		t.Errorf("the next Exec's OOMKills = %v, want 0: the count is per Exec", end.OOMKills)
+	}
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
 func TestLeaseTeardownFailureMarksTheAgentDead(t *testing.T) {
 	a, _ := newLeaseAgent(t)
 	orig := waitCgroupEmpty
@@ -1422,11 +1471,11 @@ func TestLeaseMemoryHintReadsTheCgroupFiles(t *testing.T) {
 		}
 	}
 	write(filepath.Join(e, "memory.events"), "low 0\nhigh 0\nmax 4\noom 1\noom_kill 1\noom_group_kill 0\n")
-	if n := (&execCgroup{path: e}).oomKills(); n != 1 {
-		t.Fatalf("oomKills = %d, want 1", n)
+	if n, ok := (&execCgroup{path: e}).readOOMKills(); n != 1 || !ok {
+		t.Fatalf("readOOMKills = %d, %v, want 1, true", n, ok)
 	}
-	if n := (&execCgroup{path: filepath.Join(root, "e2")}).oomKills(); n != 0 {
-		t.Fatalf("oomKills of a cgroup with no memory.events = %d, want 0", n)
+	if n, ok := (&execCgroup{path: filepath.Join(root, "e2")}).readOOMKills(); n != 0 || ok {
+		t.Fatalf("readOOMKills of a cgroup with no memory.events = %d, %v, want 0, false (not measured)", n, ok)
 	}
 
 	write(filepath.Join(root, "memory.current"), "314572800\n")

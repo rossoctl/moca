@@ -92,6 +92,14 @@ type Request struct {
 	// it back to the host and the lease's charge falls toward its working set. 0: never.
 	// omitempty: an old agent ignores it, and an old host's request is byte-identical.
 	CacheDropAfterS uint32 `json:"cache_drop_after_s,omitempty"`
+	// ErrorEnd asks the agent to answer an error with an End that carries the error
+	// (End.Error) and the Exec's figures, instead of a KindError that carries the message
+	// only (#1117): a command that timed out or whose shell died still reports its guest
+	// peak and OOM-kill count. Only the terminal frame changes, never the outcome: the
+	// error's text is the KindError payload it replaces. omitempty: an old host's request
+	// is byte-identical, and an old agent ignores the key and keeps sending KindError,
+	// which a new host still reads.
+	ErrorEnd bool `json:"error_end,omitempty"`
 }
 
 // Request kinds. RequestKindProcessStopAll is host-only: the worker sends it on a
@@ -158,7 +166,23 @@ type End struct {
 	// from its use. omitempty: a guest that cannot read /proc/meminfo, and an old agent,
 	// add no key, which the host reads as "not measured" rather than as zero used.
 	GuestPeakKB int64 `json:"guest_peak_kb,omitempty"`
+	// OOMKills is how many processes the guest's OOM killer took while the command ran
+	// (#1117): a lease Exec's cgroup memory.events oom_kill count (the cgroup is the
+	// Exec's own, created for it), and on a per-Exec VM the /proc/vmstat oom_kill delta
+	// between the Exec's start and end (one Exec per VM). A pointer so 0 kills is sent
+	// as 0: nil (no key) is "not measured", from an old agent, a guest that could not
+	// read the file, or a request that ran no command.
+	OOMKills *int64 `json:"oom_kills,omitempty"`
+	// Error, when set, makes this End a failure: the agent's error message, exactly the
+	// KindError payload it replaces (a timeout keeps its TimeoutMessage form). Sent only
+	// when the request set ErrorEnd. ExitCode, TeardownFailed, Aborted and Tracked are
+	// unset on such an End; GuestPeakKB, OOMKills and the drop counts are the Exec's.
+	Error string `json:"error,omitempty"`
 }
+
+// maxEndError bounds End.Error, so the End frame stays within MaxFrame whatever the
+// message's JSON escaping does to it (at most six bytes per byte, \u00XX).
+const maxEndError = 4096
 
 func WriteFrame(w io.Writer, k Kind, payload []byte) error {
 	if len(payload) > MaxFrame {

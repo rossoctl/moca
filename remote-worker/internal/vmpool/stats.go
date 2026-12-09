@@ -92,6 +92,12 @@ type Stats struct {
 	PrivDirtyPeakMaxKB int64
 	PrivDirtyPeakP95KB int64
 	PrivDirtySamples   uint64
+
+	// OOM kills over this worker's Execs (#1117), per build for the same reason: OOMKills is
+	// the total the guests reported (Result.OOMKills), OOMKillSamples the Execs that reported
+	// one. 0 samples means not measured (older guest agents), not "no kills".
+	OOMKills       uint64
+	OOMKillSamples uint64
 }
 
 // counters is the mutable half. A mutex over two small maps rather than atomics
@@ -111,6 +117,8 @@ type counters struct {
 	releases          map[ReleaseOutcome]uint64
 	guestPeak         memPeaks
 	privDirtyPeak     memPeaks
+	oomKills          uint64
+	oomKillSamples    uint64
 }
 
 func newCounters() *counters {
@@ -149,6 +157,18 @@ func (c *counters) memPeaked(guestKB, privDirtyKB int64) {
 	c.mu.Unlock()
 }
 
+// oomKilled records one Exec's OOM-kill count, from the same site as memPeaked. nil is
+// "not measured", and not a sample.
+func (c *counters) oomKilled(n *int64) {
+	if n == nil || *n < 0 {
+		return
+	}
+	c.mu.Lock()
+	c.oomKills += uint64(*n)
+	c.oomKillSamples++
+	c.mu.Unlock()
+}
+
 // evicted is called with pool.mu HELD (evictForBudgetLocked). Safe, and the only
 // counter that is: counters has its own mutex and never reaches back into the pool, so
 // the two locks are always taken in this order and never the other.
@@ -166,6 +186,7 @@ func (c *counters) snapshot(into *Stats) {
 	into.BudgetEvictions = c.budgetEvictions
 	into.GuestPeakMaxKB, into.GuestPeakP95KB, into.GuestPeakSamples = c.guestPeak.max, c.guestPeak.p95(), c.guestPeak.n
 	into.PrivDirtyPeakMaxKB, into.PrivDirtyPeakP95KB, into.PrivDirtySamples = c.privDirtyPeak.max, c.privDirtyPeak.p95(), c.privDirtyPeak.n
+	into.OOMKills, into.OOMKillSamples = c.oomKills, c.oomKillSamples
 	into.ColdAcquires = make(map[ColdCause]uint64, len(c.cold))
 	for k, v := range c.cold {
 		into.ColdAcquires[k] = v
