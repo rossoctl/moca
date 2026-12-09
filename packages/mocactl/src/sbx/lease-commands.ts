@@ -329,7 +329,7 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
       ? [['lifetime', `${lifetimeText(s.idleLifetimeS)} without use`] as [string, string]]
       : []),
     ['mode', `${sanitizeRemote(s.mode)} (${MODE_TEXT[s.mode] ?? 'unknown mode'})`],
-    ['epoch', `${s.modeEpoch} (raised by each mode change)`],
+    ['epoch', `${s.modeEpoch} (raised by each accepted mode change)`],
     ['idle timeout', leaseSetting(s.idleTimeoutS)],
     ['cache drop', leaseSetting(s.cacheDropS)],
     ['lease', leaseText(lease)],
@@ -366,13 +366,14 @@ function timeText(epochS: number, relative: string): string {
 }
 
 /**
- * A live sandbox's deadline, or an ended one's end, as sbx list's EXPIRES reads them: a live record
- * past its deadline is clock skew (the control plane's state wins), and an ended one with no end
- * time and a deadline still ahead says no time rather than one it cannot know.
+ * A live sandbox's deadline, or an ended one's end. The control plane's state says which, so a
+ * live record past its deadline (clock skew) keeps its expires row, the relative text matching the
+ * time printed beside it (sbx list, which prints no time, says `in <1 min` instead). An ended one
+ * with no end time and a deadline still ahead says no time rather than one it cannot know.
  */
 function endRows(s: SbxSandbox, nowS: number): Array<[string, string]> {
   if (s.state !== 'terminated') {
-    return [['expires', timeText(s.expiresAt, relativeText(Math.max(s.expiresAt, nowS), nowS))]];
+    return [['expires', timeText(s.expiresAt, relativeText(s.expiresAt, nowS))]];
   }
   const end = s.terminatedAt ?? (s.expiresAt <= nowS ? s.expiresAt : undefined);
   return end === undefined ? [] : [['ended', timeText(end, agoText(end, nowS))]];
