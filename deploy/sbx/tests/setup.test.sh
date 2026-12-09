@@ -61,6 +61,11 @@ case "$1 $2" in
   f="$MOCK_STATE/pvc-$3.json"
   [[ ! -f "$f" ]] || cat "$f"
   exit 0 ;;
+'get storageclass')
+  # A StorageClass's volumeBindingMode in MOCK_STATE/storageclass-NAME.mode (none by default: the
+  # read answers empty, so the store's Immediate-binding warning does not fire).
+  [[ ! -f "$MOCK_STATE/storageclass-$3.mode" ]] || cat "$MOCK_STATE/storageclass-$3.mode"
+  exit 0 ;;
 'create secret')
   # create secret tls NAME -n NS --cert=F --key=F --dry-run=client -o json
   name="$4" cert='' key=''
@@ -277,6 +282,8 @@ refusals=(
   'export SBX_MAX_PER_SUBJECT=999999999 => SBX_MAX_PER_SUBJECT must be'
   'export SBX_MAX_TOTAL=1000000 => SBX_MAX_TOTAL must be'
   'export SBX_STORAGE_CLASS=Not_A_Class => SBX_STORAGE_CLASS must be a storage class name'
+  'export SBX_TEMPLATE_STORAGE_CLASS=metro-class => SBX_TEMPLATE_STORAGE_CLASS needs SBX_TEMPLATE_STORE=1'
+  'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm SBX_TEMPLATE_STORAGE_CLASS=Not_A_Class => SBX_TEMPLATE_STORAGE_CLASS must be a storage class name'
   'unset SBX_TEMPLATES_FILE => SBX_TEMPLATES_FILE is required'
   "export SBX_TEMPLATES_FILE=\$TMP/bad-worker.json => template worker 'sbx_other' is not in SBX_WORKERS"
   'export SBX_TEMPLATES_FILE=$TMP/bad-two.json => serves two templates'
@@ -1235,6 +1242,53 @@ for pvc in moca-sbx-templates moca-sbx-credentials; do
 done
 pass 'SBX_STORAGE_CLASS lands on the redis templates and every PVC the run renders'
 
+# 13c-bis. SBX_TEMPLATE_STORAGE_CLASS: the store's own class. A multi-zone cluster puts only the
+# store on a WaitForFirstConsumer class (both block claims then bind in the pod's zone) without
+# moving the claims that already exist onto it. Unset, it follows SBX_STORAGE_CLASS as before.
+reset_state
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 ||
+  { cat "$TMP/out" >&2; fail 'the SBX_TEMPLATE_STORAGE_CLASS run failed'; }
+render
+KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json 2>/dev/null | jq -s . >"$TMP/render.json"
+[[ "$(jq -r '.[] | select(.kind == "StatefulSet" and .metadata.name == "redis") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == ocs-storagecluster-ceph-rbd ]] ||
+  fail 'SBX_TEMPLATE_STORAGE_CLASS leaked into the redis volumeClaimTemplates'
+for pvc in moca-sbx-templates:metro-class moca-sbx-credentials:ocs-storagecluster-ceph-rbd; do
+  [[ "$(jq -r --arg n "${pvc%%:*}" '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == $n) | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == "${pvc#*:}" ]] ||
+    fail "SBX_TEMPLATE_STORAGE_CLASS gave ${pvc%%:*} the wrong class"
+done
+reset_state
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORE=1 ||
+  { cat "$TMP/out" >&2; fail 'the store run without the template class failed'; }
+render
+KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json 2>/dev/null | jq -s . >"$TMP/render.json"
+[[ "$(jq -r '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == "moca-sbx-templates") | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == ocs-storagecluster-ceph-rbd ]] ||
+  fail 'an unset SBX_TEMPLATE_STORAGE_CLASS did not default to SBX_STORAGE_CLASS'
+pass 'SBX_TEMPLATE_STORAGE_CLASS lands on the store PVC alone; unset, it follows SBX_STORAGE_CLASS'
+
+# 13c-bis. The multi-zone warning: it fires only when a second block claim is rendered (egress
+# credentials or combined) and the store's class binds Immediately. With one block claim an
+# Immediate class is harmless, and a WaitForFirstConsumer class is the fix the warning names.
+reset_state
+printf 'Immediate\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the Immediate-class store run failed'; }
+grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail "the immediate-binding warning did not fire with a second block claim: $(tail -2 "$TMP/out")"
+reset_state
+printf 'WaitForFirstConsumer\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the WaitForFirstConsumer store run failed'; }
+! grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail 'a WaitForFirstConsumer store class warned about zones'
+# Egress credentials off: the store is the only block claim, so an Immediate class changes nothing.
+reset_state
+printf 'Immediate\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the store-only run failed'; }
+! grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail 'a single block claim warned about zones'
+pass 'the immediate-binding warning fires only with a second block claim; WaitForFirstConsumer and a single claim stay quiet'
+
 # 13c'. The knob against a deployment that already exists: a live redis StatefulSet's
 # volumeClaimTemplates are immutable (the API forbids the change in place), so a mismatching run
 # is refused BEFORE anything is applied, and a matching one passes.
@@ -1355,6 +1409,29 @@ run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd ||
 ! grep -q 'get pvc moca-sbx-templates' "$MOCK_LOG" ||
   fail 'the preflight read a PVC this run does not render'
 pass 'SBX_STORAGE_CLASS against existing component PVCs: both mismatch directions refused before anything applies, match, classless and default-class-filled pass, unrendered claims unread'
+
+# 13c-bis. The store's own knob against a live claim: it pins the store PVC while the other
+# claims keep SBX_STORAGE_CLASS, and a mismatch either way is refused naming the template knob.
+reset_state
+pvc_class moca-sbx-templates metro-class
+pvc_class moca-sbx-credentials ocs-storagecluster-ceph-rbd
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 ||
+  { cat "$TMP/out" >&2; fail 'the store on its own class beside a matching credentials claim was refused'; }
+reset_state
+pvc_class moca-sbx-templates old-class
+! run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 ||
+  fail 'a differing template class on an existing store PVC was not refused'
+grep -q 'SBX_TEMPLATE_STORAGE_CLASS=metro-class' "$TMP/out" ||
+  fail "the store-class refusal does not name its knob: $(tail -2 "$TMP/out")"
+# The knob unset falls back to SBX_STORAGE_CLASS; a live store class from an earlier template-knob
+# run is then a mismatch, and the refusal names the template knob as the way to keep it.
+reset_state
+pvc_class moca-sbx-templates metro-class
+! run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORE=1 ||
+  fail 'a store PVC on the template class passed a run with the template knob unset'
+grep -q 'SBX_TEMPLATE_STORAGE_CLASS=metro-class' "$TMP/out" ||
+  fail "the reverse store-class refusal does not name the fix: $(tail -2 "$TMP/out")"
+pass 'SBX_TEMPLATE_STORAGE_CLASS pins the store claim alone: match passes, a mismatch either way is refused naming the template knob'
 
 
 # 13c''. Combined renders its own third claim (moca-credentials, the harness's file credential

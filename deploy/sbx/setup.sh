@@ -114,7 +114,8 @@
 #   SBX_EGRESS_CREDENTIAL_TTL_SECONDS   optional; 5-300 (the control plane's default is 60)
 #   SBX_STORAGE_CLASS       optional; the storageClassName written into every claim this deployment
 #                           renders (the redis StatefulSet's volumeClaimTemplates, the template
-#                           store's PVC, the egress credential store's PVC, and combined's
+#                           store's PVC (overridden by SBX_TEMPLATE_STORAGE_CLASS), the egress
+#                           credential store's PVC, and combined's
 #                           moca-credentials) -- for a cluster with NO default StorageClass, where
 #                           each claim would otherwise pend until patched by hand. Fresh claims
 #                           only: the class of anything that already exists is immutable (a redis
@@ -135,6 +136,16 @@
 #                           (no SBX_STORAGE_CLASS run applied it) is left alone with the knob unset.
 #                           With SBX_CREDENTIAL_STORE=vault there is no egress credential PVC to
 #                           carry a class: the ciphertext is in Vault.
+#   SBX_TEMPLATE_STORAGE_CLASS
+#                           optional; a storage-class name, as SBX_STORAGE_CLASS: the class for the
+#                           template store's claim alone (moca-sbx-templates). On a multi-zone
+#                           cluster a class that binds Immediately provisions each claim in a fixed
+#                           zone, so the store and the credentials claim can land in different
+#                           zones and the second never attaches to the control plane's node; a
+#                           WaitForFirstConsumer class binds each claim in the scheduling pod's
+#                           zone. Unset: SBX_STORAGE_CLASS. Needs SBX_TEMPLATE_STORE=1 (or
+#                           SBX_PROFILE=combined) and is checked like SBX_STORAGE_CLASS: a live
+#                           claim carrying another class is refused, never changed in place.
 #   SBX_CREDENTIAL_STORE    optional, with SBX_EGRESS_CREDENTIALS=1: file (default) or vault (moca#823).
 #                           file is the PVC store as before. vault points the control plane at a Vault
 #                           KV v2 instead -- no PVC and no Recreate, because the ciphertext is not on a
@@ -328,6 +339,8 @@ validate() {
   # API's own validation; refusing anything else here names the typo before a pend does.
   [[ -z "${SBX_STORAGE_CLASS:-}" || "$SBX_STORAGE_CLASS" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] ||
     die "SBX_STORAGE_CLASS must be a storage class name (lower-case alphanumerics, '-' and '.'), got '$SBX_STORAGE_CLASS'"
+  [[ -z "${SBX_TEMPLATE_STORAGE_CLASS:-}" || "$SBX_TEMPLATE_STORAGE_CLASS" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] ||
+    die "SBX_TEMPLATE_STORAGE_CLASS must be a storage class name (lower-case alphanumerics, '-' and '.'), got '$SBX_TEMPLATE_STORAGE_CLASS'"
   [[ -n "${SBX_WORKERS:-}" ]] || die 'SBX_WORKERS is required: the template worker ids, space-separated'
   local seen=' ' w
   for w in $SBX_WORKERS; do
@@ -611,6 +624,7 @@ validate_store() {
       [[ -z "$AUTO_INSTALL" ]] || die 'SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS'
       [[ -z "${SBX_HOST_ACTIVE_LIMIT:-}" ]] || die 'SBX_HOST_ACTIVE_LIMIT needs SBX_TEMPLATE_STORE=1'
       [[ -z "${SBX_TEMPLATE_HOSTS:-}" ]] || die 'SBX_TEMPLATE_HOSTS needs SBX_TEMPLATE_STORE=1'
+      [[ -z "${SBX_TEMPLATE_STORAGE_CLASS:-}" ]] || die 'SBX_TEMPLATE_STORAGE_CLASS needs SBX_TEMPLATE_STORE=1'
       return 0
       ;;
     1) STORE_ON=1 ;;
@@ -993,8 +1007,9 @@ check_redis_image() {
   die "StatefulSet redis in $NS runs $image, not Valkey, and Valkey 9 (the default without SBX_REDIS_IMAGE) cannot read the RDB format 12 Redis 7.4 writes: redis-0 would crash-loop. Until the data is migrated, set SBX_REDIS_IMAGE to that image pinned by digest (repository[:tag]@sha256:<digest>; the running digest: kubectl -n $NS get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}'). See docs/operate/sandbox-service/runbook.md §2"
 }
 
-# Every PVC this run writes SBX_STORAGE_CLASS into (write_overlay emits one patch per name here; the
-# conditions mirror its, so a claim this run does not render is neither patched nor checked -- applying
+# Every PVC whose class this run writes (write_overlay emits one patch per name here; the template
+# store follows its own knob, the rest SBX_STORAGE_CLASS; the conditions mirror write_overlay's, so a
+# claim this run does not render is neither patched nor checked -- applying
 # it could not change the claim, and kustomize SKIPS a patch whose target nothing matches, silently and
 # with exit 0, so the class would simply never be applied rather than failing the build).
 rendered_pvc_claims() {
@@ -1027,6 +1042,24 @@ check_storage_class() {
   for claim in $(rendered_pvc_claims); do
     check_claim_class "$claim"
   done
+  [[ -z "$STORE_ON" && -z "$COMBINED" ]] || warn_immediate_store_class
+}
+
+# The store is a second block claim on the control plane, and the two must attach to the same node.
+# An Immediate class provisions in a fixed zone: on a multi-zone cluster the store and the
+# credential claim can land in different zones and the second never attaches. Only warn when a
+# second block claim is actually rendered -- with egress credentials off (or the Vault store) the
+# store is the control plane's only block claim, and an Immediate class is harmless there. Best
+# effort: the class may be unreadable with this operator's rights, and a single-zone cluster is
+# fine with it.
+warn_immediate_store_class() {
+  local class mode
+  [[ -n "$COMBINED" || (-n "$EGRESS_ON" && "$EGRESS_STORE" != vault) ]] || return 0
+  class="$(pvc_expected_class moca-sbx-templates)"
+  [[ -n "$class" ]] || return 0
+  mode="$(kc get storageclass "$class" -o jsonpath='{.volumeBindingMode}' 2>/dev/null || true)"
+  [[ "$mode" == Immediate ]] || return 0
+  log "WARNING: storage class $class (the template store's) binds immediately; on a cluster with more than one zone the control plane's two block claims (the credential store and the template store) can land in different zones and the second never attaches. Use a WaitForFirstConsumer class for SBX_TEMPLATE_STORAGE_CLASS, or keep the deployment single-zone."
 }
 
 # The redis half: $1 is the live StatefulSet's JSON, captured before anything else runs.
@@ -1048,40 +1081,65 @@ check_sts_class() {
   fi
 }
 
+# The class a rendered claim must carry, and the knob that sets it. The template store has its own
+# knob (SBX_TEMPLATE_STORAGE_CLASS) so a multi-zone cluster can bind it in the pod's zone without
+# moving the claims that already exist onto that class (their classes are immutable); every other
+# claim follows SBX_STORAGE_CLASS.
+pvc_expected_class() {
+  case "$1" in
+    moca-sbx-templates) printf '%s' "${SBX_TEMPLATE_STORAGE_CLASS:-${SBX_STORAGE_CLASS:-}}" ;;
+    *) printf '%s' "${SBX_STORAGE_CLASS:-}" ;;
+  esac
+}
+pvc_class_knob() {
+  case "$1" in
+    moca-sbx-templates)
+      if [[ -n "${SBX_TEMPLATE_STORAGE_CLASS:-}" ]]; then printf '%s' SBX_TEMPLATE_STORAGE_CLASS
+      else printf '%s' SBX_STORAGE_CLASS; fi ;;
+    *) printf '%s' SBX_STORAGE_CLASS ;;
+  esac
+}
+
 # The claim half (review round 3): PVC.spec.storageClassName is immutable once set (the API allows
 # only nil -> set), and apply_stack applies the claims in the same client-side apply of the overlay
 # as the StatefulSet, so a run whose knob disagrees with a live claim this run renders is the same
 # Forbidden one object later in the stream -- redis applies, then the claim fails, partway through.
 # A claim with NO class
 # passes in both directions: nil -> set is the one transition the API allows, and a knob-unset run
-# writes nothing. A knob-unset run is refused only when an earlier SBX_STORAGE_CLASS run applied the
-# live class, since only then does the apply drop it (#935). The claims come from the overlay,
+# writes nothing. A knob-unset run is refused only when an earlier run of the claim's knob applied
+# the live class, since only then does the apply drop it (#935). The claims come from the overlay,
 # which apply_stack applies client-side (`kc apply -k`): its three-way merge removes a field only
 # when the last-applied-configuration annotation has it and the new config does not. On a cluster
 # with a default StorageClass, the DefaultStorageClass admission plugin fills the class in when the
 # claim is created, so it is on the claim but not in last-applied, and a knob-unset apply leaves it
 # alone. The StatefulSet half above has no such case: admission does not fill volumeClaimTemplates.
 check_claim_class() {
-  local json live
+  local json live want knob hint=''
   # Captured first (errexit), as in check_redis_image: a failing get must not read as "no PVC".
   json="$(kc get pvc "$1" -n "$NS" --ignore-not-found -o json)"
   [[ -n "$json" ]] || return 0
   live="$(jq -r '.spec.storageClassName // empty' <<<"$json")"
   [[ -z "$live" ]] && return 0
-  if [[ -z "${SBX_STORAGE_CLASS:-}" ]]; then
+  want="$(pvc_expected_class "$1")"
+  knob="$(pvc_class_knob "$1")"
+  # The store has a second knob: when it is the one that must be set, name it too, so an operator
+  # whose other claims cannot move is not sent to migrate them.
+  [[ "$1" != moca-sbx-templates || "$knob" == SBX_TEMPLATE_STORAGE_CLASS ]] ||
+    hint=" (or set SBX_TEMPLATE_STORAGE_CLASS=$live to pin only the store)"
+  if [[ -z "$want" ]]; then
     case "$(claim_class_owner "$json")" in
       none)
-        log "PVC $1 carries storageClassName '$live' that no SBX_STORAGE_CLASS run applied (the cluster's default class); kept"
+        log "PVC $1 carries storageClassName '$live' that no $knob run applied (the cluster's default class); kept"
         return 0 ;;
       unknown)
-        die "PVC $1 in $NS carries storageClassName '$live', and its kubectl.kubernetes.io/last-applied-configuration annotation is not valid JSON, so this run cannot tell whether an earlier SBX_STORAGE_CLASS run applied the class (a knob-unset apply would then remove it, which the API refuses on a set class). Set SBX_STORAGE_CLASS=$live (the claim keeps that class either way)" ;;
+        die "PVC $1 in $NS carries storageClassName '$live', and its kubectl.kubernetes.io/last-applied-configuration annotation is not valid JSON, so this run cannot tell whether an earlier $knob run applied the class (a knob-unset apply would then remove it, which the API refuses on a set class). Set $knob=$live (the claim keeps that class either way)" ;;
     esac
   fi
-  if [[ -n "${SBX_STORAGE_CLASS:-}" ]]; then
-    [[ "$live" == "$SBX_STORAGE_CLASS" ]] ||
-      die "PVC $1 in $NS already exists with storageClassName '$live', which the API refuses to change in place (PVC.spec.storageClassName is immutable, apart from nil to set), so SBX_STORAGE_CLASS=$SBX_STORAGE_CLASS cannot be applied: keep SBX_STORAGE_CLASS=$live for this deployment (the claim keeps the class it was created with), or, to change it, kubectl -n $NS delete pvc $1 (its contents do not survive) and re-run"
+  if [[ -n "$want" ]]; then
+    [[ "$live" == "$want" ]] ||
+      die "PVC $1 in $NS already exists with storageClassName '$live', which the API refuses to change in place (PVC.spec.storageClassName is immutable, apart from nil to set), so $knob=$want cannot be applied: keep $knob=$live for this deployment (the claim keeps the class it was created with), or, to change it, kubectl -n $NS delete pvc $1 (its contents do not survive) and re-run$hint"
   else
-    die "PVC $1 in $NS carries storageClassName '$live' an earlier SBX_STORAGE_CLASS run set, and this run has SBX_STORAGE_CLASS unset: the apply would remove the field (the client-side merge drops what the last applied configuration had and this one lacks), which the API refuses on a set class. Set SBX_STORAGE_CLASS=$live (the claim keeps that class either way)"
+    die "PVC $1 in $NS carries storageClassName '$live' an earlier $knob run set, and this run has $knob unset: the apply would remove the field (the client-side merge drops what the last applied configuration had and this one lacks), which the API refuses on a set class. Set $knob=$live (the claim keeps that class either way)$hint"
   fi
 }
 
@@ -1733,18 +1791,19 @@ write_overlay() {
     printf '      - { op: add, path: /spec/template/metadata/annotations/sbx.moca.dev~1settings-hash, value: "%s" }\n' "$RELAY_HASH"
     # SBX_STORAGE_CLASS: one storageClassName on every claim this run renders, for a cluster with
     # no default StorageClass (without one, each PVC pends until an operator patches it by hand).
-    # Each patch targets a resource this run actually renders: a patch naming an absent PVC fails
-    # the kustomize build, so each component's is emitted only when that component is on. The
-    # value is quoted like the settings hashes above: a name the regex accepts but YAML would read
-    # as a non-string (123, 1e3) must fail the render, not silently change type. Fresh claims
-    # only -- a claim that already exists keeps the class it was created with, and the redis
-    # StatefulSet's templates cannot change at all once it exists (check_storage_class refuses
-    # that before anything is applied).
+    # The template store's own knob (SBX_TEMPLATE_STORAGE_CLASS, defaulting to SBX_STORAGE_CLASS)
+    # overrides it for that claim alone, so a multi-zone cluster can put the store on a
+    # WaitForFirstConsumer class without changing the classes of claims that already exist. Each
+    # patch targets a resource this run actually renders: a patch naming an absent PVC fails the
+    # kustomize build, so each component's is emitted only when that component is on. The value is
+    # quoted like the settings hashes above: a name the regex accepts but YAML would read as a
+    # non-string (123, 1e3) must fail the render, not silently change type. Fresh claims only -- a
+    # claim that already exists keeps the class it was created with, and the redis StatefulSet's
+    # templates cannot change at all once it exists (check_storage_class refuses that before
+    # anything is applied).
+    local store_class="${SBX_TEMPLATE_STORAGE_CLASS:-${SBX_STORAGE_CLASS:-}}"
     if [[ -n "${SBX_STORAGE_CLASS:-}" ]]; then
       printf '  - target: { kind: StatefulSet, name: redis }\n    patch: |-\n      - { op: add, path: /spec/volumeClaimTemplates/0/spec/storageClassName, value: "%s" }\n' "$SBX_STORAGE_CLASS"
-      if [[ -n "$STORE_ON" || -n "$COMBINED" ]]; then
-        printf '  - target: { kind: PersistentVolumeClaim, name: moca-sbx-templates }\n    patch: |-\n      - { op: add, path: /spec/storageClassName, value: "%s" }\n' "$SBX_STORAGE_CLASS"
-      fi
       # Mirrors rendered_pvc_claims: the vault store renders no credential PVC, so emitting the patch
       # would leave a target kustomize matches nothing for (it tolerates that silently, which is worse
       # than refusing -- the class would simply never be applied anywhere).
@@ -1754,6 +1813,9 @@ write_overlay() {
       # ocp-combined's own claim (pvc-credentials.yaml): the harness's file credential store.
       [[ -z "$COMBINED" ]] ||
         printf '  - target: { kind: PersistentVolumeClaim, name: moca-credentials }\n    patch: |-\n      - { op: add, path: /spec/storageClassName, value: "%s" }\n' "$SBX_STORAGE_CLASS"
+    fi
+    if [[ (-n "$STORE_ON" || -n "$COMBINED") && -n "$store_class" ]]; then
+      printf '  - target: { kind: PersistentVolumeClaim, name: moca-sbx-templates }\n    patch: |-\n      - { op: add, path: /spec/storageClassName, value: "%s" }\n' "$store_class"
     fi
     printf 'images:\n'
     image_entry ghcr.io/rossoctl/moca "$SBX_IMAGE"

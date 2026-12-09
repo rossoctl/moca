@@ -1736,6 +1736,17 @@ result; then it starts and stops installed workers by the host's wanted state, a
 retired builds it is told to (worker and snapshot). The control plane
 registers or rejects each built build by policy; nobody approves it.
 
+**The store's claim and multi-zone clusters.** With egress credentials on (or
+`SBX_PROFILE=combined`), turning the store on adds a second block claim to the control plane (the
+credential PVC beside `moca-sbx-templates`), and both must attach to the same node. An `Immediate`
+block class provisions each claim in a fixed zone, so on a multi-zone cluster the second claim can
+never attach (`FailedAttachVolume ... different zone than the vsi`). Put the store's claim on a `WaitForFirstConsumer` class with
+`SBX_TEMPLATE_STORAGE_CLASS` (for example `ibmc-vpc-block-metro-10iops-tier` on VPC);
+`SBX_STORAGE_CLASS` keeps the other claims on their existing class, so nothing has to be migrated.
+`setup.sh` warns when the store's class binds immediately. A VPC VSI also caps at 12 secondary
+volumes: if the node the control plane lands on is full, pin the Deployment to a zone-mate with
+slots (a `nodeSelector`, documented in `sbx:upgrade`'s skill notes) or free volumes first.
+
 **Setting a host up (#1143).** On the control plane, run `setup.sh` with
 `SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='<host id> ...'`. Copy the host's bundle,
 `deploy/sbx/.generated/host-agent/<host id>/`, to the host, then run the installer from a moca checkout
