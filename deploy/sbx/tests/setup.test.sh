@@ -2100,15 +2100,20 @@ refuse_each reset_state '' \
   'export SBX_TEST_USERS_ENROLLED=yes => SBX_TEST_USERS_ENROLLED must be unset or 1' \
   'export SBX_TEST_USERS_ENROLLED=1 => SBX_TEST_USERS_ENROLLED needs SBX_TEST_USERS' \
   'export SBX_TEST_USERS=5 => SBX_TEST_USERS_ACK=i-know-this-is-not-for-production' \
-  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production => SBX_TEST_USERS=5 needs SBX_TEST_USERS_ENROLLED=1'
-pass 'the test-user knobs are refused before anything applies: a bad count, a near-miss switch, the flag without a count, the count without the flag'
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production => SBX_TEST_USERS=5 needs SBX_TEST_USERS_ENROLLED=1' \
+  'export SBX_ADMIN_SUBJECTS=test:1 => a test:<n> subject in SBX_ALLOWED_SUBJECTS or SBX_ADMIN_SUBJECTS needs SBX_TEST_USERS' \
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=test:6 => subject test:6 is outside SBX_TEST_USERS=1..5' \
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ALLOWED_SUBJECTS=github:1,github:2,test:0 => SBX_ALLOWED_SUBJECTS is required' \
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=github:1,test => SBX_ADMIN_SUBJECTS must be'
+pass 'the test-user knobs are refused before anything applies: a bad count, a near-miss switch, the flag without a count, the count without the flag, a test subject without a count or outside it'
 
 reset_state
-run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail "test users on failed: $(cat "$TMP/out")"
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=github:1,test:2 || fail "test users on failed: $(cat "$TMP/out")"
 [[ -f "$MOCK_STATE/secret-moca-test-users.json" ]] || fail 'no moca-test-users Secret'
 [[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" =~ ^[[:graph:]]{32,}$ ]] || fail 'no kept 32+ printable test-user secret'
 ! grep -qF -- "$(secret_val moca-test-users SH_TEST_USER_SECRET)" "$MOCK_LOG" "$TMP/out" || fail 'the test-user secret reached argv or the log'
 [[ "$(cm moca-settings SH_TEST_USERS)" == 5 ]] || fail 'SH_TEST_USERS is not in moca-settings'
+[[ "$(cm moca-settings SH_ADMIN_SUBJECTS)" == 'github:1,test:2' ]] || fail 'SH_ADMIN_SUBJECTS did not keep its test subject'
 [[ "$(cm sbx-settings SH_SANDBOX_TEST_USERS_ENROLLED)" == true ]] || fail 'the enrollment flag is not in sbx-settings'
 grep -q -- '- ../../k8s/overlays/ocp-sbx/test-users' "$K" || fail 'the test-users Component is not listed'
 render; render_json
@@ -2119,13 +2124,14 @@ cp_hash="$(pod_hash moca-control-plane)"
 sec="$(secret_val moca-test-users SH_TEST_USER_SECRET)"
 pass 'test users on: a kept secret in moca-test-users alone, the count and the flag in the ConfigMaps, the Component listed and rendered'
 
+
 # A re-run keeps the secret and the hashes; rotating it (the Secret deleted) rolls the control plane.
-run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail 'the test-users re-run failed'
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=github:1,test:2 || fail 'the test-users re-run failed'
 [[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" == "$sec" ]] || fail 'a re-run rotated the test-user secret'
 render
 [[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'a re-run rolled the control plane'
 rm "$MOCK_STATE/secret-moca-test-users.json"
-run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail 'the rotation run failed'
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=github:1,test:2 || fail 'the rotation run failed'
 [[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" != "$sec" ]] || fail 'a deleted Secret was not regenerated'
 render
 [[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'a rotated test-user secret did not roll the control plane'
@@ -2142,6 +2148,17 @@ run_setup true || fail 'the off run failed'
 render
 ! grep -q 'SH_SANDBOX_TEST_USERS_ENROLLED' "$TMP/render.yaml" || fail 'test users off left the enrollment env rendered'
 pass 'test users off: the Secret deleted, both keys pruned, the Component and its env gone'
+
+# A test subject named in a settings list enrols itself: the flag is not needed, and an unset
+# SBX_ADMIN_SUBJECTS (optional, set by base_env) must not crash the run under set -u — the
+# non-admin test user this feature exists for.
+reset_state
+run_setup eval 'unset SBX_ADMIN_SUBJECTS; export SBX_ALLOWED_SUBJECTS=github:1,test:2 SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production' \
+  || fail "a list-named test user failed: $(cat "$TMP/out")"
+[[ "$(cm sbx-settings SH_ALLOWED_SUBJECTS)" == 'github:1,test:2' ]] || fail 'SH_ALLOWED_SUBJECTS did not keep its test subject'
+[[ "$(cm moca-settings SH_ADMIN_SUBJECTS)" == '' ]] || fail 'SH_ADMIN_SUBJECTS should be empty'
+[[ "$(cm sbx-settings SH_SANDBOX_TEST_USERS_ENROLLED)" != true ]] || fail 'the enrollment flag was set without SBX_TEST_USERS_ENROLLED'
+pass 'a test:<n> in SBX_ALLOWED_SUBJECTS enrols itself: no SBX_TEST_USERS_ENROLLED needed, and an unset SBX_ADMIN_SUBJECTS is fine'
 
 # On combined the knobs are refused (this installer keeps test users off there), before anything
 # is applied.
