@@ -410,7 +410,7 @@ check_settings() {
   # Whether the agent renews the worker tokens it issued (#1212); empty is the default, as above.
   : "${SBX_AGENT_RENEW:=1}"
   [[ "$SBX_AGENT_RENEW" == 0 || "$SBX_AGENT_RENEW" == 1 ]] ||
-    refuse 'SBX_AGENT_RENEW must be 0 (renew no worker token: agent-installed workers end at expiry) or 1 (renew them, the default)'
+    refuse 'SBX_AGENT_RENEW must be 0 (renew no worker token: each agent-installed worker is refused at its first attach after its token expires) or 1 (renew them, the default)'
   [[ -z "${SBX_AGENT_MAX_GUEST_MB:-}" || ("$SBX_AGENT_MAX_GUEST_MB" =~ ^[1-9][0-9]{2,6}$ && "$SBX_AGENT_MAX_GUEST_MB" -ge 128) ]] ||
     refuse 'SBX_AGENT_MAX_GUEST_MB must be a whole number of MiB, at least 128, without a leading zero'
 }
