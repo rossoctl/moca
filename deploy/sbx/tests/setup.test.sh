@@ -61,6 +61,11 @@ case "$1 $2" in
   f="$MOCK_STATE/pvc-$3.json"
   [[ ! -f "$f" ]] || cat "$f"
   exit 0 ;;
+'get storageclass')
+  # A StorageClass's volumeBindingMode in MOCK_STATE/storageclass-NAME.mode (none by default: the
+  # read answers empty, so the store's Immediate-binding warning does not fire).
+  [[ ! -f "$MOCK_STATE/storageclass-$3.mode" ]] || cat "$MOCK_STATE/storageclass-$3.mode"
+  exit 0 ;;
 'create secret')
   # create secret tls NAME -n NS --cert=F --key=F --dry-run=client -o json
   name="$4" cert='' key=''
@@ -1259,6 +1264,30 @@ KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-ren
 [[ "$(jq -r '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == "moca-sbx-templates") | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == ocs-storagecluster-ceph-rbd ]] ||
   fail 'an unset SBX_TEMPLATE_STORAGE_CLASS did not default to SBX_STORAGE_CLASS'
 pass 'SBX_TEMPLATE_STORAGE_CLASS lands on the store PVC alone; unset, it follows SBX_STORAGE_CLASS'
+
+# 13c-bis. The multi-zone warning: it fires only when a second block claim is rendered (egress
+# credentials or combined) and the store's class binds Immediately. With one block claim an
+# Immediate class is harmless, and a WaitForFirstConsumer class is the fix the warning names.
+reset_state
+printf 'Immediate\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the Immediate-class store run failed'; }
+grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail "the immediate-binding warning did not fire with a second block claim: $(tail -2 "$TMP/out")"
+reset_state
+printf 'WaitForFirstConsumer\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the WaitForFirstConsumer store run failed'; }
+! grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail 'a WaitForFirstConsumer store class warned about zones'
+# Egress credentials off: the store is the only block claim, so an Immediate class changes nothing.
+reset_state
+printf 'Immediate\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the store-only run failed'; }
+! grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail 'a single block claim warned about zones'
+pass 'the immediate-binding warning fires only with a second block claim; WaitForFirstConsumer and a single claim stay quiet'
 
 # 13c'. The knob against a deployment that already exists: a live redis StatefulSet's
 # volumeClaimTemplates are immutable (the API forbids the change in place), so a mismatching run

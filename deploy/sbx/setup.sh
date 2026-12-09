@@ -112,7 +112,8 @@
 #   SBX_EGRESS_CREDENTIAL_TTL_SECONDS   optional; 5-300 (the control plane's default is 60)
 #   SBX_STORAGE_CLASS       optional; the storageClassName written into every claim this deployment
 #                           renders (the redis StatefulSet's volumeClaimTemplates, the template
-#                           store's PVC, the egress credential store's PVC, and combined's
+#                           store's PVC (overridden by SBX_TEMPLATE_STORAGE_CLASS), the egress
+#                           credential store's PVC, and combined's
 #                           moca-credentials) -- for a cluster with NO default StorageClass, where
 #                           each claim would otherwise pend until patched by hand. Fresh claims
 #                           only: the class of anything that already exists is immutable (a redis
@@ -1013,15 +1014,19 @@ check_storage_class() {
 
 # The store is a second block claim on the control plane, and the two must attach to the same node.
 # An Immediate class provisions in a fixed zone: on a multi-zone cluster the store and the
-# credentials claim can land in different zones and the second never attaches. Best effort -- the
-# class may be unreadable with this operator's rights, and a single-zone cluster is fine with it.
+# credential claim can land in different zones and the second never attaches. Only warn when a
+# second block claim is actually rendered -- with egress credentials off (or the Vault store) the
+# store is the control plane's only block claim, and an Immediate class is harmless there. Best
+# effort: the class may be unreadable with this operator's rights, and a single-zone cluster is
+# fine with it.
 warn_immediate_store_class() {
   local class mode
+  [[ -n "$COMBINED" || (-n "$EGRESS_ON" && "$EGRESS_STORE" != vault) ]] || return 0
   class="$(pvc_expected_class moca-sbx-templates)"
   [[ -n "$class" ]] || return 0
   mode="$(kc get storageclass "$class" -o jsonpath='{.volumeBindingMode}' 2>/dev/null || true)"
   [[ "$mode" == Immediate ]] || return 0
-  log "WARNING: storage class $class (the template store's) binds immediately; on a cluster with more than one zone the control plane's two block claims (credentials and store) can land in different zones and the second never attaches. Use a WaitForFirstConsumer class for SBX_TEMPLATE_STORAGE_CLASS, or keep the deployment single-zone."
+  log "WARNING: storage class $class (the template store's) binds immediately; on a cluster with more than one zone the control plane's two block claims (the credential store and the template store) can land in different zones and the second never attaches. Use a WaitForFirstConsumer class for SBX_TEMPLATE_STORAGE_CLASS, or keep the deployment single-zone."
 }
 
 # The redis half: $1 is the live StatefulSet's JSON, captured before anything else runs.

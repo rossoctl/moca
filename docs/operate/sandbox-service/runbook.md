@@ -1728,11 +1728,11 @@ result; then it starts and stops installed workers by the host's wanted state, a
 retired builds it is told to (worker and snapshot). The control plane
 registers or rejects each built build by policy; nobody approves it.
 
-**The store's claim and multi-zone clusters.** Turning the store on adds a second block claim to
-the control plane (the egress credential PVC beside `moca-sbx-templates`), and both must attach to
-the same node. An `Immediate` block class provisions each claim in a fixed zone, so on a
-multi-zone cluster the second claim can never attach (`FailedAttachVolume ... different zone than
-the vsi`). Put the store's claim on a `WaitForFirstConsumer` class with
+**The store's claim and multi-zone clusters.** With egress credentials on (or
+`SBX_PROFILE=combined`), turning the store on adds a second block claim to the control plane (the
+credential PVC beside `moca-sbx-templates`), and both must attach to the same node. An `Immediate`
+block class provisions each claim in a fixed zone, so on a multi-zone cluster the second claim can
+never attach (`FailedAttachVolume ... different zone than the vsi`). Put the store's claim on a `WaitForFirstConsumer` class with
 `SBX_TEMPLATE_STORAGE_CLASS` (for example `ibmc-vpc-block-metro-10iops-tier` on VPC);
 `SBX_STORAGE_CLASS` keeps the other claims on their existing class, so nothing has to be migrated.
 `setup.sh` warns when the store's class binds immediately. A VPC VSI also caps at 12 secondary
