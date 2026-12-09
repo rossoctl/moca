@@ -15,6 +15,11 @@ import { SETTINGS_ENV_NAMES } from '../src/settings.js';
  * exactly the key (`positive(env, 'KEY', 3)`, Go's `get("KEY")`); comment lines are left out, so
  * a key a comment mentions in passing is not required. Keys built at runtime (`SH_EGRESS_TOKEN_<ID>`)
  * are not seen. The page entry is the key in backticks, alone or as `KEY=...`.
+ *
+ * Its limits: a key counts as documented anywhere on the page it is in backticks, not only in its
+ * reader's table. It does not read the control plane's main.ts or host-config.ts, keys without the
+ * SH_ or MOCA_ prefix (the workers' WORKER_*, RELAY_*, SANDBOX_*), or destructured reads
+ * (`const { SH_X } = env`).
  */
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const PAGE = 'docs/reference/configuration.md';
@@ -71,6 +76,8 @@ describe(`${PAGE} lists every sandbox-service setting`, () => {
   }
 
   it('has an entry for each key the effective-settings read reports (settings.ts)', () => {
+    // An empty list would pass over nothing, as a renamed reader would above.
+    expect(SETTINGS_ENV_NAMES.length).toBeGreaterThan(0);
     expect(SETTINGS_ENV_NAMES.filter((k) => !documented(k))).toEqual([]);
   });
 });

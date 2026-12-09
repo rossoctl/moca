@@ -952,11 +952,11 @@ install_worker_agent() {
   fi
   rm -f -- "$ans"
   [[ "$(jq -r '.egress' "$rec" 2>/dev/null)" != false ]] || eg=(--no-egress)
-  # No --budget-mb: install-host.sh raises its 8192 MiB default to the snapshot's one-session
-  # minimum, (guest + 32) x 3 + 1024, which it computes from the manifest's guest_ram_mb (the
-  # formula the record's min_budget_mb records; install-host.sh never reads that field). No stdin:
-  # activation()'s run list is this loop's stdin, and anything install-host.sh read of it would be
-  # starts never made.
+  # No --budget-mb: install-host.sh uses 8192 MiB, or the snapshot's one-session minimum,
+  # (guest + 32) x 3 + 1024, when that is larger; it computes that from the manifest's
+  # guest_ram_mb (the formula the record's min_budget_mb records; install-host.sh never reads that
+  # field). No stdin: activation()'s run list is this loop's stdin, and anything install-host.sh
+  # read of it would be starts never made.
   "$SBX_INSTALL_HOST" --agent "$SBX_AGENT_BUNDLE" --token-file "$tf" --snapshot "$snap" --no-wait ${eg[@]+"${eg[@]}"} \
     </dev/null >"$WORK/install-$w.log" 2>&1 || rc=$?
   if ((rc == 0)); then

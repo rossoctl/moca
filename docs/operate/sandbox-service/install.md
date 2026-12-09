@@ -83,7 +83,8 @@ Optional inputs:
 
 **Lease mode** has two policy inputs
 ([lease-mode spec](../../specs/2026-11-08-sbx-lease-mode-design.md) §8.1). `setup.sh` writes
-them to `sbx-settings`, which the control plane reads:
+them to `sbx-settings`, which the control plane reads, except `SBX_LEASE_CACHE_DROP_S`, which goes only
+to the worker bundles:
 
 | Variable                         | Default          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | -------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
