@@ -268,7 +268,7 @@ what the image gate checks, and what to change for each are in
 | `X11`                                                                       | `egress: false`, on a profile that requires it                                                                                                                                                               |
 | `X12`                                                                       | `skip_git_identity_check` only with a gate record showing commits refused, under every profile                                                                                                               |
 | `X14`                                                                       | `probe_status` is `vm` or `emulation`                                                                                                                                                                        |
-| `X15`                                                                       | the exact guest size and vCPUs, where the profile sets them                                                                                                                                                  |
+| `X15`                                                                       | the exact guest size and vCPUs the profile sets (`envelope.exact`); a profile that requires X15 and sets none fails it                                                                                       |
 
 What to change for each `X` rule, and what the image gate checks before a create, is in
 [The image gate and its rules](image-gate.md#the-create-time-rules-for-a-gated-create).

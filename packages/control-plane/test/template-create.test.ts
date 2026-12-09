@@ -13,6 +13,7 @@ import {
   DEFAULT_POLICY,
   normalizeOwnRegistry,
   policyProblems,
+  policyWriteProblems,
   PROFILE_RULES,
   registryHash,
   registryOf,
@@ -721,6 +722,92 @@ describe('policy and quota routes', () => {
     await expect(store.current()).rejects.toThrow(/policy.json is invalid: .*requires/);
     await store.set(DEFAULT_POLICY, admin.sub);
     expect((await store.current()).policy).toEqual(DEFAULT_POLICY);
+  });
+
+  // #1081: a profile that requires X15 but pins no exact size. PUT refuses it; a policy stored
+  // with one before still loads, and a create on it fails X15 instead of skipping it.
+  const noExact: Policy = {
+    ...benchmarkPolicy,
+    profiles: {
+      ...benchmarkPolicy.profiles,
+      sized: {
+        requires: ['X1', 'X15'],
+        requireOfflineGate: false,
+        envelope: { maxGuestMb: 8192, maxVcpus: 4, maxWorkspaceMb: 16_384 },
+      },
+    },
+  };
+  /** Deps whose policy.json already holds `policy`, written without PUT's checks. */
+  const legacy = (policy: Policy): TestDeps => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-legacy-'));
+    writeFileSync(join(dir, 'policy.json'), JSON.stringify({ policy, record: 'sha256:x' }));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    return makeDeps({
+      newId: () => `${(++seq).toString(16).padStart(26, '0')}000000`,
+      templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
+      provenance,
+      policy: new FilePolicyStore({ dir, provenance }),
+      config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
+    });
+  };
+
+  it('PUT /v1/policy refuses a profile that requires X15 and sets no envelope.exact (#1081)', async () => {
+    const d = stored();
+    const before = (await d.policy!.current()).record;
+    await expect(
+      HANDLERS.putPolicy!(ctx({ principal: admin, body: noExact }), d),
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      message: 'sized.requires X15 needs envelope.exact, the size X15 checks (X15)',
+    });
+    expect((await d.policy!.current()).record).toBe(before);
+    expect(policyWriteProblems(DEFAULT_POLICY)).toEqual([]);
+    // policyProblems, which every read and quota write checks, still accepts it.
+    expect(policyProblems(noExact)).toEqual([]);
+    // With the exact size set, or X15 dropped, the same PUT is accepted.
+    const sized = noExact.profiles.sized!;
+    for (const fixed of [
+      { ...sized, envelope: { ...sized.envelope, exact: { guestMb: 2048, vcpus: 2 } } },
+      { ...sized, requires: ['X1'] },
+    ])
+      expect(
+        policyWriteProblems({ ...noExact, profiles: { ...noExact.profiles, sized: fixed } }),
+      ).toEqual([]);
+  });
+
+  it('fails X15 at create on a stored profile that requires X15 and sets no envelope.exact (#1081)', async () => {
+    const d = legacy(noExact);
+    const b = body({ profile: 'sized' });
+    expect(await refusal(d, b)).toEqual({ code: 'policy_refused', rule: 'X15' });
+    await expect(create(d, b)).rejects.toMatchObject({
+      message: expect.stringContaining(
+        'the sized profile requires X15 but sets no envelope.exact (X15)',
+      ),
+    });
+    const r = checkCreate(
+      { id: ID, image: IMAGE, spec, profile: 'sized', gateRecordBytes: Buffer.from(GATE) },
+      noExact,
+    );
+    expect(r.failed).toMatchObject({ rule: 'X15', passed: false });
+  });
+
+  it('still reads a stored policy with such a profile, and writes quotas on it (#1081)', async () => {
+    const d = legacy(noExact);
+    expect((await HANDLERS.getPolicy!(ctx({ principal: alice }), d)).body).toMatchObject({
+      policy: { profiles: { sized: { requires: ['X1', 'X15'] } } },
+    });
+    const q = await HANDLERS.putQuota!(
+      ctx({
+        principal: admin,
+        params: { subject: alice.sub },
+        body: { templates: 5, buildsQueued: 2, active: 1 },
+      }),
+      d,
+    );
+    expect(q.status).toBe(200);
+    expect((await d.policy!.current()).policy.profiles.sized).toEqual(noExact.profiles.sized);
+    // The default profile's creates are unaffected.
+    expect((await create(d)).status).toBe(202);
   });
 
   it("GET /v1/quota shows the limits and the caller's use", async () => {

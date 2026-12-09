@@ -72,6 +72,7 @@ import {
   ownedSource,
   policyDigest,
   policyProblems,
+  policyWriteProblems,
   QUOTA_KEYS,
   quotaFor,
   registryHash,
@@ -3620,7 +3621,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const p = requireEnrolled(ctx, deps);
     if (!isAdmin(p)) throw new CpError('forbidden', 'setting the policy requires the admin role');
     const store = policyStore(deps);
-    const bad = policyProblems(ctx.body);
+    // policyWriteProblems: policyProblems, and the checks a new policy must pass that a stored one
+    // need not (a profile requiring X15 sets envelope.exact, #1081).
+    const bad = policyWriteProblems(ctx.body);
     if (bad.length) throw new CpError('invalid_request', bad.join('; '));
     // A compare-and-set (`?expect=`, the `digest` GET /v1/policy answered): the policy is written
     // only if it is still the one the client read, else 409 policy_changed with nothing written or

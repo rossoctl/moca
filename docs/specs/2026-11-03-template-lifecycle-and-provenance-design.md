@@ -713,7 +713,8 @@ check as `GET /v1/quota` and changes nothing.
   quotas and their use, and the memory allowance, computed as `GET /v1/quota` computes them; from
   the policy as stored, `maintenance`, `defaultProfile` (the profile a create without one is
   checked under), the allowed registries and repositories, and each profile with its rules, its
-  envelope and whether X15 checks an exact size (only where the envelope has `exact`, §8.1); and
+  envelope and whether X15 checks an exact size (only where the envelope has `exact`, §8.1;
+  without it X15 fails a create); and
   on the sandbox profile the limits `POST /v1/sandboxes` checks: the modes allowed, the
   idle-timeout and cache-drop ceilings, the default and maximum idle lifetime, the live-sandbox
   cap with the caller's use, the per-replica create cap, whether egress credentials are on, and
