@@ -950,6 +950,32 @@ export function policyProblems(p: unknown): string[] {
 }
 
 /**
+ * Validates a policy an admin writes with PUT /v1/policy: policyProblems, and a profile's
+ * `envelope.exact` fits within its maximums (`exact.guestMb <= maxGuestMb`,
+ * `exact.vcpus <= maxVcpus`), since an exact size above a maximum gives a profile that admits no
+ * spec when it requires X15 (#1206). Checked on that write only, not in policyProblems: the store
+ * checks every read and every quota write with policyProblems, and a policy stored before this
+ * check that has such a profile must stay readable (its creates are refused instead).
+ */
+export function policyWriteProblems(p: unknown): string[] {
+  const out = policyProblems(p);
+  if (out.length) return out;
+  for (const [n, pr] of Object.entries((p as Policy).profiles)) {
+    const e = pr.envelope;
+    if (e.exact === undefined) continue;
+    if (e.exact.guestMb > e.maxGuestMb)
+      out.push(
+        `${n}.envelope.exact.guestMb (${e.exact.guestMb}) must not exceed ${n}.envelope.maxGuestMb (${e.maxGuestMb})`,
+      );
+    if (e.exact.vcpus > e.maxVcpus)
+      out.push(
+        `${n}.envelope.exact.vcpus (${e.exact.vcpus}) must not exceed ${n}.envelope.maxVcpus (${e.maxVcpus})`,
+      );
+  }
+  return out;
+}
+
+/**
  * The deployment's policy, kept beside the catalog (<SH_PROVENANCE_DIR>/policy.json) and recorded:
  * every change is a `policy` record in the provenance store, whose digest every `check` cites.
  * Until an admin sets one, DEFAULT_POLICY applies, and the first read records it, so a `check`

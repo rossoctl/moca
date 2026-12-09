@@ -36,6 +36,15 @@ that shipped it ("The data plane's twin … goes to"):
   the policy read. Only the caller's values: no other subject's quota, and never `quotaBySubject`,
   is answered.
 
+Fix (a profile's exact size within its maximums, [#1206](https://github.com/rossoctl/moca/issues/1206)):
+
+- `PUT /v1/policy` refuses a profile whose `envelope.exact` is above its maximums
+  (`exact.guestMb` above `maxGuestMb`, or `exact.vcpus` above `maxVcpus`): `400 invalid_request`,
+  naming the profile and the field. Such a profile admits no spec under X15. A policy already
+  stored with one is still read, and its quotas are still written; a create on that profile under
+  X15 stays refused (`422 policy_refused`, rule `X15` or `envelope`). Fix it with one
+  `PUT /v1/policy` that lowers `exact` or raises the maximums.
+
 ## 1.53.0
 
 An admin reads the settings the control plane runs with. Additive:
