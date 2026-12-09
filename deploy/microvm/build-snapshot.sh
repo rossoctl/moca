@@ -431,6 +431,10 @@ CLEANUP_FS_PID=""
 # artifact instead of leaving a root-owned, read-only, self-consistent snapshot lying
 # next to $OUT for someone to find and deploy.
 CLEANUP_PENDING_DIR=""
+# The published $OUT between its rename into place and its 0555 seal, set and cleared by
+# publish_snapshot, so an exit in between (an interrupt, a failed chmod) leaves it sealed
+# rather than writable.
+CLEANUP_UNSEALED_OUT=""
 
 cleanup_on_exit() {
   # Runs once, however deep whatever phase was mid-flight when the script exited
@@ -451,6 +455,9 @@ cleanup_on_exit() {
   wait "${CLEANUP_FS_PID:-}" 2>/dev/null || true
   if [ -n "${CLEANUP_JAIL:-}" ]; then
     jail_unmount_dev "$CLEANUP_JAIL"
+  fi
+  if [ -n "${CLEANUP_UNSEALED_OUT:-}" ] && ! chmod 0555 "$CLEANUP_UNSEALED_OUT"; then
+    log "$CLEANUP_UNSEALED_OUT is published but still writable by its owner: chmod 0555 it"
   fi
   local rm_targets=("$STAGE")
   if [ -n "${CLEANUP_EXTRA_DIR:-}" ]; then
@@ -2689,25 +2696,47 @@ verify_restore_cloud_hypervisor() {
 # also wants it on a directory being moved when the caller is not root, which is how
 # build-snapshot.test.sh runs this function. So each directory gets u+w just for its
 # rename, and $OUT is set back to 0555 once it is in place; nothing inside is touched.
+#
+# $PENDING is unlocked before the previous $OUT is moved aside, so nothing but the rename
+# itself can fail between the two renames; if that rename fails, the previous snapshot is
+# moved back and sealed again. A failed seal fails the build, and cleanup_on_exit seals an
+# $OUT left unsealed by any exit between the rename and the seal.
 publish_snapshot() {
   log "publishing the verified snapshot to $OUT"
   local retired=""
+  chmod u+w "$PENDING"
   if [ -e "$OUT" ]; then
     retired="$(dirname "$OUT")/.build-snapshot-retired.$$"
     rm_rf_jail "$retired"
     chmod u+w "$OUT"
     mv "$OUT" "$retired"
   fi
-  chmod u+w "$PENDING"
-  mv "$PENDING" "$OUT"
-  chmod 0555 "$OUT"
+  if ! mv "$PENDING" "$OUT"; then
+    if [ -n "$retired" ]; then
+      if mv "$retired" "$OUT" && chmod 0555 "$OUT"; then
+        log "the previous snapshot is back in $OUT"
+      else
+        log "the previous snapshot is in $retired: move it back to $OUT and chmod 0555 it"
+      fi
+    fi
+    log "publishing failed: $PENDING could not be renamed to $OUT"
+    exit 1
+  fi
+  CLEANUP_UNSEALED_OUT="$OUT"
   # $PENDING no longer exists under that name; clearing this keeps cleanup_on_exit from
   # trying to remove a path that is now $OUT.
   CLEANUP_PENDING_DIR=""
   PENDING=""
+  local sealed=yes
+  chmod 0555 "$OUT" || sealed=no
   if [ -n "$retired" ]; then
     rm_rf_jail "$retired"
   fi
+  if [ "$sealed" = no ]; then
+    log "sealing the published $OUT (chmod 0555) failed"
+    exit 1
+  fi
+  CLEANUP_UNSEALED_OUT=""
 }
 
 # ---------------------------------------------------------------------------
