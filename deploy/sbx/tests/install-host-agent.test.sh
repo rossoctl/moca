@@ -246,6 +246,20 @@ rc=0; check || rc=$?
 grep -q '^FAIL  settings: SBX_AGENT_PREEMPT must be 0' "$TMP/out" || fail "the refusal does not name SBX_AGENT_PREEMPT: $(cat "$TMP/out")"
 mv "$TMP/env.saved" "$E"
 pass 'the check reports the preemption state (on, or off at SBX_AGENT_PREEMPT=0) and refuses another value'
+# The token renewal state (#1212): on by default, off at SBX_AGENT_RENEW=0; another value is a FAIL
+# settings line.
+cp "$E" "$TMP/env.saved"
+check || fail "the default renewal state failed the check: $(cat "$TMP/out")"
+grep -q '^ok .*token renewal: on' "$TMP/out" || fail "the default renewal state is not reported: $(cat "$TMP/out")"
+printf 'SBX_AGENT_RENEW=0\n' >>"$E"
+check || fail "SBX_AGENT_RENEW=0 failed the check: $(cat "$TMP/out")"
+grep -q '^ok .*token renewal: off (SBX_AGENT_RENEW=0)' "$TMP/out" || fail "SBX_AGENT_RENEW=0 is not reported: $(cat "$TMP/out")"
+cp "$TMP/env.saved" "$E"; printf 'SBX_AGENT_RENEW=yes\n' >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] || fail "the check accepted SBX_AGENT_RENEW=yes (rc $rc): $(cat "$TMP/out")"
+grep -q '^FAIL  settings: SBX_AGENT_RENEW must be 0' "$TMP/out" || fail "the refusal does not name SBX_AGENT_RENEW: $(cat "$TMP/out")"
+mv "$TMP/env.saved" "$E"
+pass 'the check reports the token renewal state (on, or off at SBX_AGENT_RENEW=0) and refuses another value'
 pass 'the check reports each item, fails on a refused token, an unreachable control plane or a missing tool, warns on stopped timers and on an auto-install bundle at SBX_AGENT_INSTALL=0'
 
 # --- the uninstall --------------------------------------------------------------------------------

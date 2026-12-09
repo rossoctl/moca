@@ -960,11 +960,15 @@ export function policyProblems(p: unknown): string[] {
 }
 
 /**
- * Validates a policy an admin writes with PUT /v1/policy: policyProblems, and a profile that requires
- * X15 must set `envelope.exact` (#1081), since X15 is that exact size and fails every create
- * without it. Checked on that write only, not in policyProblems: the store checks every read and
- * every quota write with policyProblems, and a policy stored before this check that has such a
- * profile must stay readable (its creates fail X15 instead).
+ * Validates a policy an admin writes with PUT /v1/policy: policyProblems, then
+ * - a profile that requires X15 must set `envelope.exact` (#1081), since X15 is that exact size and
+ *   fails every create without it;
+ * - a profile's `envelope.exact` fits within its maximums (`exact.guestMb <= maxGuestMb`,
+ *   `exact.vcpus <= maxVcpus`), since an exact size above a maximum gives a profile that admits no
+ *   spec when it requires X15 (#1206).
+ * Checked on that write only, not in policyProblems: the store checks every read and every quota
+ * write with policyProblems, and a policy stored before these checks that has such a profile must
+ * stay readable (its creates are refused instead).
  */
 export function policyWriteProblems(p: unknown): string[] {
   const out = policyProblems(p);
@@ -972,6 +976,18 @@ export function policyWriteProblems(p: unknown): string[] {
   for (const [n, pr] of Object.entries((p as Policy).profiles))
     if (pr.requires.includes('X15') && pr.envelope.exact === undefined)
       out.push(`${n}.requires X15 needs envelope.exact, the size X15 checks (X15)`);
+  for (const [n, pr] of Object.entries((p as Policy).profiles)) {
+    const e = pr.envelope;
+    if (e.exact === undefined) continue;
+    if (e.exact.guestMb > e.maxGuestMb)
+      out.push(
+        `${n}.envelope.exact.guestMb (${e.exact.guestMb}) must not exceed ${n}.envelope.maxGuestMb (${e.maxGuestMb})`,
+      );
+    if (e.exact.vcpus > e.maxVcpus)
+      out.push(
+        `${n}.envelope.exact.vcpus (${e.exact.vcpus}) must not exceed ${n}.envelope.maxVcpus (${e.maxVcpus})`,
+      );
+  }
   return out;
 }
 

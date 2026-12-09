@@ -433,10 +433,14 @@ If another admin changed anything since (a quota too), nothing is written and th
 `409 policy_changed`: read the policy again, redo the change on it, and write with the new digest.
 A write without `expect` replaces whatever was set meanwhile. Quotas alone are simpler to set with
 `mocactl sbx templates quota`, which does the same. A profile whose `requires` lists X15 must set
-`envelope.exact` (the size X15 checks): a write without it is refused `400 invalid_request`. A
-policy stored before that check with such a profile still loads, and quota writes on it keep working,
-but every create on that profile fails X15, and the next policy write must fix that profile in the same
-body (the `400` names it): set `exact` or drop X15 from `requires`.
+`envelope.exact` (the size X15 checks), and a profile's `envelope.exact` must fit within its
+maximums (`exact.guestMb` at most `maxGuestMb`, `exact.vcpus` at most `maxVcpus`): a write that
+breaks either is refused `400 invalid_request`, naming the profile (and, for `exact`, the field). A
+policy stored before these checks with such a profile still loads, and quota writes on it keep
+working, but a create on that profile is refused: without `exact` every create fails X15; with an
+`exact` above a maximum, a create under X15 fails (no spec is both the exact size and within the
+maximums). The next policy write must fix that profile in the same body (the `400` names it): set
+`exact`, lower it or raise the maximums, or drop X15 from `requires`.
 
 ```bash
 # CP: the control plane's URL; HDR: a 0600 file with one line,
@@ -1732,6 +1736,17 @@ result; then it starts and stops installed workers by the host's wanted state, a
 retired builds it is told to (worker and snapshot). The control plane
 registers or rejects each built build by policy; nobody approves it.
 
+**The store's claim and multi-zone clusters.** With egress credentials on (or
+`SBX_PROFILE=combined`), turning the store on adds a second block claim to the control plane (the
+credential PVC beside `moca-sbx-templates`), and both must attach to the same node. An `Immediate`
+block class provisions each claim in a fixed zone, so on a multi-zone cluster the second claim can
+never attach (`FailedAttachVolume ... different zone than the vsi`). Put the store's claim on a `WaitForFirstConsumer` class with
+`SBX_TEMPLATE_STORAGE_CLASS` (for example `ibmc-vpc-block-metro-10iops-tier` on VPC);
+`SBX_STORAGE_CLASS` keeps the other claims on their existing class, so nothing has to be migrated.
+`setup.sh` warns when the store's class binds immediately. A VPC VSI also caps at 12 secondary
+volumes: if the node the control plane lands on is full, pin the Deployment to a zone-mate with
+slots (a `nodeSelector`, documented in `sbx:upgrade`'s skill notes) or free volumes first.
+
 **Setting a host up (#1143).** On the control plane, run `setup.sh` with
 `SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='<host id> ...'`. Copy the host's bundle,
 `deploy/sbx/.generated/host-agent/<host id>/`, to the host, then run the installer from a moca checkout
@@ -1801,7 +1816,8 @@ What the installer sets up, item by item, for reference or a manual install:
   `SBX_IDLE_LIMIT_S`, `SBX_MEM_FLOOR_MIB`, `SBX_MEM_PRESSURE_LIMIT` (see "Memory-aware placement"
   below), `SBX_START_CONCURRENCY`, `SBX_START_WINDOW_S`, `SBX_IDLE_GRACE_S` (see "Cold-start
   pacing" below), `SBX_REGISTRY`, `SBX_AGENT_REPORT_REGISTRY` (see "The registry hash" below),
-  `SBX_AGENT_PREEMPT` (see [Priority and preemption](#priority-and-preemption))), the token alone in `/etc/sbx/host-agent.token` (0600, root),
+  `SBX_AGENT_PREEMPT` (see [Priority and preemption](#priority-and-preemption)),
+  `SBX_AGENT_RENEW` (see [Template auto-install](#template-auto-install-the-agent-installs-the-workers))), the token alone in `/etc/sbx/host-agent.token` (0600, root),
   the script at `/usr/local/libexec/sbx-host-agent.sh`, and in `/etc/systemd/system`
   `sbx-host-agent.service` with its timer (every 2 minutes) and `sbx-host-agent-wanted.service`
   with its timer (every 15 s, the wanted state alone); then `systemctl daemon-reload` and
@@ -2373,7 +2389,8 @@ setting:
 
 A stale worker (below) the bounds now refuse is neither drained, reinstalled nor started by the
 reinstall step; an error line says so. A bad value stops the agent at start (exit 2). `install-host.sh --host-agent` keeps
-these three lines: they're not among the keys the bundle writes.
+these three lines: they're not among the keys the bundle writes. The bounds govern installs only: a
+worker already installed keeps its token renewed (see "Installs off, renewals on" below).
 
 **With credential injection on**, run `install-host.sh --egress .generated/egress/<host id>` once on
 the template host before its first `egress: true` build
@@ -2436,6 +2453,20 @@ stays`), and is retried next run. A `403` or `404` (the deployment turned worker
 the control plane no longer issues for the build, as a retired build still running) is said once
 per worker until the answer changes (`/srv/sbx/renew-refused/<worker>` holds the answer said); no
 answer, or another status, is said every run. Each renewal is logged `{"agent":"renewed","worker":"<id>"}`.
+
+**Installs off, renewals on.** The renewal is not an install: it runs whatever `SBX_AGENT_INSTALL`
+says, and the three bounds above are not checked for it. So `SBX_AGENT_INSTALL=0`, or a tightened
+bound, stops new installs (and reinstalls), but an agent-installed worker already running keeps its
+token renewed and keeps running: its sandboxes are not cut off. To drain a host of its
+agent-installed workers, also set `SBX_AGENT_RENEW=0` in `/etc/sbx/host-agent.env` (default `1`;
+an empty value is the default too; any other value is refused at start, exit 2). The agent then
+renews no token, and each agent-installed worker's token lapses at its expiry
+(`SH_WORKER_TOKEN_TTL_SECONDS`, `setup.sh`'s `SBX_WORKER_TOKEN_TTL_S`; `<worker>.token.times` says
+when). The relay checks a worker token only at attach: a worker attached before the expiry runs on,
+and is refused at its first attach after it (a restart or a reconnect). To end one sooner, stop or
+uninstall it once its sandboxes have ended, as in "Turning auto-install off" below. The switch only
+stops renewals: it never starts an install. `host-agent.sh --check` says which way the host is set
+(`token renewal: on` or `off`). It is a host-local line: `install-host.sh --host-agent` keeps it.
 
 **An operator's worker is never touched** beyond the start and stop the agent already does (and
 the removal of a retired build, as before): it has
