@@ -45,9 +45,10 @@ Other messages:
   token and the service refused it. Mint a fresh token and store it again under the same name; if
   the answer is `502 upstream_unverified` instead, that is your operator's to fix (the service's
   CA is not trusted upstream). See [Use credentials](egress-credentials.md).
-- **"sandbox failure: … no live worker for sandbox …"** (this is what "template unavailable" looks
-  like today): the template's worker is not attached, usually because the KVM host is down or being
-  maintained. Nothing you can fix; tell your operator, and wait.
+- **"sandbox failure: … no live worker for sandbox …"**: the template's worker is not attached.
+  For a template made with `mocactl sbx templates create`, `mocactl sbx templates show ID` says
+  why, when its host has reported a reason; otherwise, as for a template your operator provides,
+  the KVM host is usually down or being maintained. Nothing you can fix; tell your operator, and wait.
 - **"at most 3 live sandboxes per user"** or **"the sandbox service is at capacity"**: `mocactl sbx list`
   shows yours; pull and `mocactl sbx rm` one you no longer need.
 - **"template busy; retry later"**: too many users on that template at once. Retry in a while.
@@ -66,8 +67,32 @@ Other messages:
     your operator.
   - **every build host is below its disk floor**: tell your operator if it lasts.
   - **every build host is busy with other builds**: it's claimed when one finishes.
-- **Exit 5**: a `templates follow`, or a create waiting for a queue slot, ran out of time, with what
-  it was waiting for; nothing was undone. Run it again, or with a longer `--timeout`.
+- **"making templates isn't enabled for you on this deployment; ask an admin"** (a template create,
+  `403 templates_not_enabled`): you have no memory allowance (`mocactl sbx quota` shows
+  `0 of 0 MiB`). Nothing was queued. Ask an admin for an allowance
+  ([Your memory allowance](templates.md#your-memory-allowance)).
+- **"your memory allowance (N MiB) is full: …"** (an activation, `429 quota_exceeded` with
+  `quota: memory`): the active builds of your templates, whoever uses them, hold it all, and the
+  parenthesis names them. Release everyone's leases on one you no longer need
+  (`mocactl sbx templates deactivate ID --all`, with `--stop-now` to skip the host's idle grace);
+  its memory is freed once its worker stops. Or ask an admin for a larger allowance. **"the owner's
+  memory allowance is full (…)"** is the same on another user's template: its owner frees it.
+- **"… cannot become active: unavailable: its worker is not installed on its host"** (exit 1 from
+  `templates activate --wait`), or **"template '…' build … cannot start: its worker is not installed
+  on host …"** (a create, `run` or `exec`, `409 template_unavailable`): the host won't start the
+  worker until someone acts, so nothing waits. On a deployment without template auto-install, an
+  operator installs each build's worker: tell one. For a build registered before auto-install was
+  turned on, retire it and create it again
+  ([step 6 of Make a template from a container image](template-from-image.md#6-activate-it-and-try-it)).
+  The same with _its worker failed to start_ instead: an operator must look at the host.
+- **"waiting: unavailable: installing its worker failed; the host tries again every 5 minutes"**
+  (`templates activate --wait`): the host retries on its own, and the wait goes on. If it still
+  says so after a few retries, tell an admin: something on the host needs fixing.
+- **Exit 5**: a `templates follow`, `templates activate --wait` or `templates retire --wait`, or a
+  create waiting for a queue slot, ran out of time, with what it was waiting for; nothing was
+  undone. Run it again, or with a longer `--timeout`. A `retire --wait` waits until each host has
+  stopped the build's worker and removed it, which a host does only once 10 minutes have passed
+  since the build's last sandbox ended.
 - **Exit 130**: Ctrl-C stopped a `templates follow`, or a create waiting for a queue slot. A build
   already queued goes on (`templates cancel ID --build B` withdraws it); a spec not yet posted was
   not.
