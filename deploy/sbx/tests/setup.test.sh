@@ -61,6 +61,11 @@ case "$1 $2" in
   f="$MOCK_STATE/pvc-$3.json"
   [[ ! -f "$f" ]] || cat "$f"
   exit 0 ;;
+'get storageclass')
+  # A StorageClass's volumeBindingMode in MOCK_STATE/storageclass-NAME.mode (none by default: the
+  # read answers empty, so the store's Immediate-binding warning does not fire).
+  [[ ! -f "$MOCK_STATE/storageclass-$3.mode" ]] || cat "$MOCK_STATE/storageclass-$3.mode"
+  exit 0 ;;
 'create secret')
   # create secret tls NAME -n NS --cert=F --key=F --dry-run=client -o json
   name="$4" cert='' key=''
@@ -277,6 +282,8 @@ refusals=(
   'export SBX_MAX_PER_SUBJECT=999999999 => SBX_MAX_PER_SUBJECT must be'
   'export SBX_MAX_TOTAL=1000000 => SBX_MAX_TOTAL must be'
   'export SBX_STORAGE_CLASS=Not_A_Class => SBX_STORAGE_CLASS must be a storage class name'
+  'export SBX_TEMPLATE_STORAGE_CLASS=metro-class => SBX_TEMPLATE_STORAGE_CLASS needs SBX_TEMPLATE_STORE=1'
+  'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm SBX_TEMPLATE_STORAGE_CLASS=Not_A_Class => SBX_TEMPLATE_STORAGE_CLASS must be a storage class name'
   'unset SBX_TEMPLATES_FILE => SBX_TEMPLATES_FILE is required'
   "export SBX_TEMPLATES_FILE=\$TMP/bad-worker.json => template worker 'sbx_other' is not in SBX_WORKERS"
   'export SBX_TEMPLATES_FILE=$TMP/bad-two.json => serves two templates'
@@ -1235,6 +1242,53 @@ for pvc in moca-sbx-templates moca-sbx-credentials; do
 done
 pass 'SBX_STORAGE_CLASS lands on the redis templates and every PVC the run renders'
 
+# 13c-bis. SBX_TEMPLATE_STORAGE_CLASS: the store's own class. A multi-zone cluster puts only the
+# store on a WaitForFirstConsumer class (both block claims then bind in the pod's zone) without
+# moving the claims that already exist onto it. Unset, it follows SBX_STORAGE_CLASS as before.
+reset_state
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 ||
+  { cat "$TMP/out" >&2; fail 'the SBX_TEMPLATE_STORAGE_CLASS run failed'; }
+render
+KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json 2>/dev/null | jq -s . >"$TMP/render.json"
+[[ "$(jq -r '.[] | select(.kind == "StatefulSet" and .metadata.name == "redis") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == ocs-storagecluster-ceph-rbd ]] ||
+  fail 'SBX_TEMPLATE_STORAGE_CLASS leaked into the redis volumeClaimTemplates'
+for pvc in moca-sbx-templates:metro-class moca-sbx-credentials:ocs-storagecluster-ceph-rbd; do
+  [[ "$(jq -r --arg n "${pvc%%:*}" '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == $n) | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == "${pvc#*:}" ]] ||
+    fail "SBX_TEMPLATE_STORAGE_CLASS gave ${pvc%%:*} the wrong class"
+done
+reset_state
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORE=1 ||
+  { cat "$TMP/out" >&2; fail 'the store run without the template class failed'; }
+render
+KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json 2>/dev/null | jq -s . >"$TMP/render.json"
+[[ "$(jq -r '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == "moca-sbx-templates") | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == ocs-storagecluster-ceph-rbd ]] ||
+  fail 'an unset SBX_TEMPLATE_STORAGE_CLASS did not default to SBX_STORAGE_CLASS'
+pass 'SBX_TEMPLATE_STORAGE_CLASS lands on the store PVC alone; unset, it follows SBX_STORAGE_CLASS'
+
+# 13c-bis. The multi-zone warning: it fires only when a second block claim is rendered (egress
+# credentials or combined) and the store's class binds Immediately. With one block claim an
+# Immediate class is harmless, and a WaitForFirstConsumer class is the fix the warning names.
+reset_state
+printf 'Immediate\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the Immediate-class store run failed'; }
+grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail "the immediate-binding warning did not fire with a second block claim: $(tail -2 "$TMP/out")"
+reset_state
+printf 'WaitForFirstConsumer\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the WaitForFirstConsumer store run failed'; }
+! grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail 'a WaitForFirstConsumer store class warned about zones'
+# Egress credentials off: the store is the only block claim, so an Immediate class changes nothing.
+reset_state
+printf 'Immediate\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the store-only run failed'; }
+! grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail 'a single block claim warned about zones'
+pass 'the immediate-binding warning fires only with a second block claim; WaitForFirstConsumer and a single claim stay quiet'
+
 # 13c'. The knob against a deployment that already exists: a live redis StatefulSet's
 # volumeClaimTemplates are immutable (the API forbids the change in place), so a mismatching run
 # is refused BEFORE anything is applied, and a matching one passes.
@@ -1355,6 +1409,29 @@ run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd ||
 ! grep -q 'get pvc moca-sbx-templates' "$MOCK_LOG" ||
   fail 'the preflight read a PVC this run does not render'
 pass 'SBX_STORAGE_CLASS against existing component PVCs: both mismatch directions refused before anything applies, match, classless and default-class-filled pass, unrendered claims unread'
+
+# 13c-bis. The store's own knob against a live claim: it pins the store PVC while the other
+# claims keep SBX_STORAGE_CLASS, and a mismatch either way is refused naming the template knob.
+reset_state
+pvc_class moca-sbx-templates metro-class
+pvc_class moca-sbx-credentials ocs-storagecluster-ceph-rbd
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 ||
+  { cat "$TMP/out" >&2; fail 'the store on its own class beside a matching credentials claim was refused'; }
+reset_state
+pvc_class moca-sbx-templates old-class
+! run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 ||
+  fail 'a differing template class on an existing store PVC was not refused'
+grep -q 'SBX_TEMPLATE_STORAGE_CLASS=metro-class' "$TMP/out" ||
+  fail "the store-class refusal does not name its knob: $(tail -2 "$TMP/out")"
+# The knob unset falls back to SBX_STORAGE_CLASS; a live store class from an earlier template-knob
+# run is then a mismatch, and the refusal names the template knob as the way to keep it.
+reset_state
+pvc_class moca-sbx-templates metro-class
+! run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORE=1 ||
+  fail 'a store PVC on the template class passed a run with the template knob unset'
+grep -q 'SBX_TEMPLATE_STORAGE_CLASS=metro-class' "$TMP/out" ||
+  fail "the reverse store-class refusal does not name the fix: $(tail -2 "$TMP/out")"
+pass 'SBX_TEMPLATE_STORAGE_CLASS pins the store claim alone: match passes, a mismatch either way is refused naming the template knob'
 
 
 # 13c''. Combined renders its own third claim (moca-credentials, the harness's file credential
@@ -2100,15 +2177,20 @@ refuse_each reset_state '' \
   'export SBX_TEST_USERS_ENROLLED=yes => SBX_TEST_USERS_ENROLLED must be unset or 1' \
   'export SBX_TEST_USERS_ENROLLED=1 => SBX_TEST_USERS_ENROLLED needs SBX_TEST_USERS' \
   'export SBX_TEST_USERS=5 => SBX_TEST_USERS_ACK=i-know-this-is-not-for-production' \
-  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production => SBX_TEST_USERS=5 needs SBX_TEST_USERS_ENROLLED=1'
-pass 'the test-user knobs are refused before anything applies: a bad count, a near-miss switch, the flag without a count, the count without the flag'
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production => SBX_TEST_USERS=5 needs SBX_TEST_USERS_ENROLLED=1' \
+  'export SBX_ADMIN_SUBJECTS=test:1 => a test:<n> subject in SBX_ALLOWED_SUBJECTS or SBX_ADMIN_SUBJECTS needs SBX_TEST_USERS' \
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=test:6 => subject test:6 is outside SBX_TEST_USERS=1..5' \
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ALLOWED_SUBJECTS=github:1,github:2,test:0 => SBX_ALLOWED_SUBJECTS is required' \
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=github:1,test => SBX_ADMIN_SUBJECTS must be'
+pass 'the test-user knobs are refused before anything applies: a bad count, a near-miss switch, the flag without a count, the count without the flag, a test subject without a count or outside it'
 
 reset_state
-run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail "test users on failed: $(cat "$TMP/out")"
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=github:1,test:2 || fail "test users on failed: $(cat "$TMP/out")"
 [[ -f "$MOCK_STATE/secret-moca-test-users.json" ]] || fail 'no moca-test-users Secret'
 [[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" =~ ^[[:graph:]]{32,}$ ]] || fail 'no kept 32+ printable test-user secret'
 ! grep -qF -- "$(secret_val moca-test-users SH_TEST_USER_SECRET)" "$MOCK_LOG" "$TMP/out" || fail 'the test-user secret reached argv or the log'
 [[ "$(cm moca-settings SH_TEST_USERS)" == 5 ]] || fail 'SH_TEST_USERS is not in moca-settings'
+[[ "$(cm moca-settings SH_ADMIN_SUBJECTS)" == 'github:1,test:2' ]] || fail 'SH_ADMIN_SUBJECTS did not keep its test subject'
 [[ "$(cm sbx-settings SH_SANDBOX_TEST_USERS_ENROLLED)" == true ]] || fail 'the enrollment flag is not in sbx-settings'
 grep -q -- '- ../../k8s/overlays/ocp-sbx/test-users' "$K" || fail 'the test-users Component is not listed'
 render; render_json
@@ -2119,13 +2201,14 @@ cp_hash="$(pod_hash moca-control-plane)"
 sec="$(secret_val moca-test-users SH_TEST_USER_SECRET)"
 pass 'test users on: a kept secret in moca-test-users alone, the count and the flag in the ConfigMaps, the Component listed and rendered'
 
+
 # A re-run keeps the secret and the hashes; rotating it (the Secret deleted) rolls the control plane.
-run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail 'the test-users re-run failed'
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=github:1,test:2 || fail 'the test-users re-run failed'
 [[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" == "$sec" ]] || fail 'a re-run rotated the test-user secret'
 render
 [[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'a re-run rolled the control plane'
 rm "$MOCK_STATE/secret-moca-test-users.json"
-run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail 'the rotation run failed'
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 SBX_ADMIN_SUBJECTS=github:1,test:2 || fail 'the rotation run failed'
 [[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" != "$sec" ]] || fail 'a deleted Secret was not regenerated'
 render
 [[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'a rotated test-user secret did not roll the control plane'
@@ -2142,6 +2225,17 @@ run_setup true || fail 'the off run failed'
 render
 ! grep -q 'SH_SANDBOX_TEST_USERS_ENROLLED' "$TMP/render.yaml" || fail 'test users off left the enrollment env rendered'
 pass 'test users off: the Secret deleted, both keys pruned, the Component and its env gone'
+
+# A test subject named in a settings list enrols itself: the flag is not needed, and an unset
+# SBX_ADMIN_SUBJECTS (optional, set by base_env) must not crash the run under set -u — the
+# non-admin test user this feature exists for.
+reset_state
+run_setup eval 'unset SBX_ADMIN_SUBJECTS; export SBX_ALLOWED_SUBJECTS=github:1,test:2 SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production' \
+  || fail "a list-named test user failed: $(cat "$TMP/out")"
+[[ "$(cm sbx-settings SH_ALLOWED_SUBJECTS)" == 'github:1,test:2' ]] || fail 'SH_ALLOWED_SUBJECTS did not keep its test subject'
+[[ "$(cm moca-settings SH_ADMIN_SUBJECTS)" == '' ]] || fail 'SH_ADMIN_SUBJECTS should be empty'
+[[ "$(cm sbx-settings SH_SANDBOX_TEST_USERS_ENROLLED)" != true ]] || fail 'the enrollment flag was set without SBX_TEST_USERS_ENROLLED'
+pass 'a test:<n> in SBX_ALLOWED_SUBJECTS enrols itself: no SBX_TEST_USERS_ENROLLED needed, and an unset SBX_ADMIN_SUBJECTS is fine'
 
 # On combined the knobs are refused (this installer keeps test users off there), before anything
 # is applied.
