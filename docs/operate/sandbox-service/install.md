@@ -92,6 +92,13 @@ them to `sbx-settings`, which the control plane reads:
 | `SBX_LEASE_CACHE_DROP_S`         | 30               | 0-86400: how long a lease stays idle, in seconds, before its guest drops its clean page cache, so the worker charges the lease its working set; 0 turns the drop off. Only the workers read it, from every bundle as `SH_LEASE_CACHE_DROP_S`: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old value). A lease's next command after a drop rereads its files, about 1.2-1.3× slower in E17c |
 | `SBX_LEASE_CACHE_DROP_CEILING_S` | 1800             | 30-86400: the longest page-cache drop delay an owner may set (`--cache-drop`, `cacheDropS`), in seconds (`SH_SANDBOX_CACHE_DROP_CEILING_S`). An owner who sets none gets `SBX_LEASE_CACHE_DROP_S`, and a worker with its drop off ignores an owner's. It also goes into every worker bundle as `SH_LEASE_CACHE_DROP_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host                |
 
+**Where each input lands.** `setup.sh` writes the control plane's identity and admin keys to the
+ConfigMap `moca-settings`, the sandbox profile's and the relay's to `sbx-settings`, its generated
+tokens and keys to Secrets, and the workers' settings to each worker bundle. The
+[configuration reference](../../reference/configuration.md#sandbox-service-deploysbx-where-each-key-lives)
+maps every input to its runtime key, names the ConfigMap, Secret or bundle it lives in, and says what
+a change restarts. `mocactl sbx admin settings` shows what a running control plane uses.
+
 **Lease mode level 1 is allowed by default from v0.12.0.** Its live smoke test
 ([the runbook](runbook.md) §13, step 8) passed, and §6 of the
 [SBX security review](../../notes/sandbox-security-review.md) is signed off (lease-mode spec §11).
