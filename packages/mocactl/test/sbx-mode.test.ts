@@ -1109,8 +1109,8 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
         HEAD_ROWS,
         'mode          per-exec (a fresh VM for every command; only /workspace is kept)',
         'epoch         0 (raised by each accepted mode change)',
-        'idle timeout  n/a (per-exec)',
-        'cache drop    n/a (per-exec)',
+        'idle timeout  900 s (used once in a lease mode)',
+        'cache drop    120 s (used once in a lease mode)',
         'lease         none (per-exec sandboxes have no lease)',
         '',
       ].join('\n'),
@@ -1125,11 +1125,53 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
       expect(await w.run(['get', SBX])).toBe(0);
       expect(w.out()).toContain('created       (unknown)\nexpires       (unknown)\n');
     }
+    // An older control plane that leaves out owner and state: (unknown), not a TypeError.
+    const o = leaseWorld({ record: { mode: 'per-exec', owner: undefined, state: undefined } });
+    expect(await o.run(['get', SBX])).toBe(0);
+    expect(o.out()).toContain('owner         (unknown)\n');
+    expect(o.out()).toContain('state         (unknown)\n');
+    // An end time that is not a date falls back to a deadline that has passed...
     const t = leaseWorld({
-      record: { mode: 'per-exec', state: 'terminated', reason: 'deleted', terminatedAt: 1e20 },
+      record: {
+        mode: 'per-exec',
+        state: 'terminated',
+        reason: 'expired',
+        terminatedAt: 1e20,
+        expiresAt: GET_NOW_S - 3600,
+      },
     });
     expect(await t.run(['get', SBX])).toBe(0);
-    expect(t.out()).toContain('ended         (unknown)\n');
+    expect(t.out()).toContain('ended         2027-01-17T07:00:00Z (1 h ago)\n');
+    // ...and with neither a valid end time nor a deadline (null counts as 0 in `<=`), no ended row.
+    for (const terminatedAt of [null, 1e20]) {
+      const n = leaseWorld({
+        record: {
+          mode: 'per-exec',
+          state: 'terminated',
+          reason: 'deleted',
+          terminatedAt,
+          expiresAt: null,
+        },
+      });
+      expect(await n.run(['get', SBX])).toBe(0);
+      expect(n.out()).not.toMatch(/^(ended|expires) /m);
+    }
+  });
+
+  it('get keeps each server string on its own row, so a name cannot forge one (#1257)', async () => {
+    const w = leaseWorld({
+      record: {
+        mode: 'per-exec',
+        name: 'x\nlease         none',
+        owner: 'github:1\tx',
+        template: 'node22\nmode          lease',
+      },
+    });
+    expect(await w.run(['get', SBX])).toBe(0);
+    expect(w.out()).toContain('name          x lease         none\nowner         github:1 x\n');
+    expect(w.out()).toContain('template      node22 mode          lease\n');
+    expect(w.out().match(/^lease /gm)).toHaveLength(1);
+    expect(w.out().match(/^mode /gm)).toHaveLength(1);
   });
 
   it('get shows an unnamed sandbox, and an ended one by its end rather than its deadline (#1255)', async () => {

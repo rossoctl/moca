@@ -6,7 +6,7 @@ import {
 } from '@moca/sandbox-client';
 import { ApiError } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import { rulesFor } from './agent-config.js';
 import type { SbxSandbox } from './api.js';
 import { failed, SBX_EXIT, type SbxCtx } from './commands.js';
@@ -314,21 +314,31 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
   }
   const nowS = Math.floor((c.now ?? c.rt.now)() / 1000);
   const ended = s.state === 'terminated';
-  // The idle timeout and cache drop are a lease's: a per-exec sandbox stores them, unused (#1255).
+  // The idle timeout and cache drop are a lease's: a per-exec sandbox keeps one it was given, unused
+  // until an upgrade (sbx mode keeps it), so it is shown with that said (#1255).
   const leaseSetting = (v: number): string =>
-    modeRank(s.mode) === 0 ? 'n/a (per-exec)' : v > 0 ? `${v} s` : 'worker default';
+    modeRank(s.mode) === 0
+      ? v > 0
+        ? `${v} s (used once in a lease mode)`
+        : 'n/a (per-exec)'
+      : v > 0
+        ? `${v} s`
+        : 'worker default';
   const rows: Array<[string, string]> = [
-    ['id', sanitizeRemote(s.id)],
-    ['name', s.name ? sanitizeRemote(s.name) : '(none)'],
-    ['owner', sanitizeRemote(s.owner)],
-    ['template', sanitizeRemote(s.template)],
-    ['state', sanitizeRemote(ended && s.reason ? `terminated (${s.reason})` : s.state)],
+    ['id', cellText(s.id)],
+    ['name', typeof s.name === 'string' && s.name !== '' ? sanitizeCell(s.name) : '(none)'],
+    ['owner', cellText(s.owner)],
+    ['template', cellText(s.template)],
+    [
+      'state',
+      cellText(ended && typeof s.reason === 'string' ? `terminated (${s.reason})` : s.state),
+    ],
     ['created', timeText(s.createdAt, agoText(s.createdAt, nowS))],
     ...endRows(s, nowS),
     ...(validLifetime(s.idleLifetimeS)
       ? [['lifetime', `${lifetimeText(s.idleLifetimeS)} without use`] as [string, string]]
       : []),
-    ['mode', `${sanitizeRemote(s.mode)} (${MODE_TEXT[s.mode] ?? 'unknown mode'})`],
+    ['mode', `${cellText(s.mode)} (${MODE_TEXT[s.mode] ?? 'unknown mode'})`],
     ['epoch', `${s.modeEpoch} (raised by each accepted mode change)`],
     ['idle timeout', leaseSetting(s.idleTimeoutS)],
     ['cache drop', leaseSetting(s.cacheDropS)],
@@ -360,22 +370,38 @@ const MODE_TEXT: Partial<Record<SandboxModeName, string>> = {
  * never a thrown RangeError: an older control plane may not send it.
  */
 function timeText(epochS: number, relative: string): string {
-  const d = new Date(epochS * 1000);
-  if (typeof epochS !== 'number' || Number.isNaN(d.getTime())) return '(unknown)';
-  return `${d.toISOString().replace('.000Z', 'Z')} (${relative})`;
+  if (!isTime(epochS)) return '(unknown)';
+  return `${new Date(epochS * 1000).toISOString().replace('.000Z', 'Z')} (${relative})`;
 }
+
+/** Whether a record's time is a date: a number (not null, which counts as 0), in Date's range. */
+const isTime = (v: unknown): v is number =>
+  typeof v === 'number' && !Number.isNaN(new Date(v * 1000).getTime());
+
+/**
+ * A server string as one table cell: one line (sanitizeCell, so a `\n` in it cannot forge a row
+ * below), or `(unknown)` for a field an older control plane leaves out.
+ */
+const cellText = (v: unknown): string => (typeof v === 'string' ? sanitizeCell(v) : '(unknown)');
 
 /**
  * A live sandbox's deadline, or an ended one's end. The control plane's state says which, so a
  * live record past its deadline (clock skew) keeps its expires row, the relative text matching the
  * time printed beside it (sbx list, which prints no time, says `in <1 min` instead). An ended one
- * with no end time and a deadline still ahead says no time rather than one it cannot know.
+ * ended at its end time, else at its deadline if that has passed; with neither (missing, null, not a
+ * date, or a deadline still ahead) it has no ended row rather than a time it cannot know.
  */
 function endRows(s: SbxSandbox, nowS: number): Array<[string, string]> {
   if (s.state !== 'terminated') {
     return [['expires', timeText(s.expiresAt, relativeText(s.expiresAt, nowS))]];
   }
-  const end = s.terminatedAt ?? (s.expiresAt <= nowS ? s.expiresAt : undefined);
+  // isTime, not `??`: a null deadline counts as 0 in `<=`, and a bad end time falls back to the
+  // deadline rather than printing (unknown).
+  const end = isTime(s.terminatedAt)
+    ? s.terminatedAt
+    : isTime(s.expiresAt) && s.expiresAt <= nowS
+      ? s.expiresAt
+      : undefined;
   return end === undefined ? [] : [['ended', timeText(end, agoText(end, nowS))]];
 }
 
