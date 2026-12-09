@@ -240,11 +240,12 @@ const errorCode = (err: unknown): string =>
   err instanceof LeaseControlError || err instanceof ApiError ? err.code : 'failed';
 
 /**
- * `mocactl sbx get [SANDBOX] [--json]`: the record's id, name, owner, template, state, created time,
- * expires or ended time, idle lifetime, mode, epoch, idle timeout and cache drop, and the lease as
- * the worker has it (with its tracked processes). A per-exec sandbox has no lease to ask about (P4-R9). A lease record whose epoch
- * the worker does not know (a set_mode that was pending) gets its set_mode again, with a mode
- * token minted now (spec §8.2). A failed status is shown, not a failed get.
+ * `mocactl sbx get [SANDBOX] [--json]`: the record's id, name, owner, template, state, created
+ * time, expires or ended time, idle lifetime, mode, epoch, idle timeout and cache drop, and the
+ * lease as the worker has it, with its tracked processes. A per-exec sandbox has no lease to ask
+ * about (P4-R9). A lease record whose epoch the worker does not know (a set_mode that was pending)
+ * gets its set_mode again, with a mode token minted now (spec §8.2). A failed status is shown, not
+ * a failed get.
  */
 export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Promise<number> {
   let s: SbxSandbox;
