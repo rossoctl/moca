@@ -138,6 +138,18 @@ func runOverConn(ctx context.Context, rw io.ReadWriteCloser, c Command, out Sink
 			if err := ga.DecodeJSON(payload, &e); err != nil {
 				return Result{}, refusal(RefuseShortResponse, "%v: undecodable End: %v", ErrShortResponse, err)
 			}
+			if e.Error != "" {
+				// The agent's answer to an error when asked for an End (ErrorEnd, #1117): the
+				// same guestError a KindError makes, with the same text, so every caller
+				// (guestTimedOut, guestKeepsLease, the lease's end reasons) reads it as it
+				// did, plus what the guest measured. None of an End's success-only fields.
+				return Result{
+					DroppedStdout: e.DroppedStdout,
+					DroppedStderr: e.DroppedStderr,
+					GuestPeakKB:   e.GuestPeakKB,
+					OOMKills:      e.OOMKills,
+				}, &guestError{msg: e.Error}
+			}
 			return Result{
 				ExitCode:       e.ExitCode,
 				DroppedStdout:  e.DroppedStdout,
@@ -146,6 +158,7 @@ func runOverConn(ctx context.Context, rw io.ReadWriteCloser, c Command, out Sink
 				Tracked:        trackedFromGuest(e.Tracked),
 				Aborted:        e.Aborted,
 				GuestPeakKB:    e.GuestPeakKB,
+				OOMKills:       e.OOMKills,
 			}, nil
 		case ga.KindError:
 			return Result{}, &guestError{msg: string(payload)}
@@ -175,7 +188,8 @@ func guestTimedOut(err error) bool {
 }
 
 // guestRequest is the request frame's content for c. A command sets no kind, process or
-// max_processes key (all omitempty), so its request is byte-identical to an older host's.
+// max_processes key (all omitempty), so its request carries only the keys an older host's
+// did, plus error_end, which an older agent ignores.
 func guestRequest(c Command, capBytes int64, now time.Time) ga.Request {
 	req := ga.Request{
 		Command:            c.Command,
@@ -187,6 +201,9 @@ func guestRequest(c Command, capBytes int64, now time.Time) ga.Request {
 		Lease:              c.Lease,
 		NormaliseWorkspace: c.NormaliseWorkspace,
 		CacheDropAfterS:    c.CacheDropAfterS,
+		// Always: an agent that knows it answers an error with an End carrying the Exec's
+		// figures (#1117); an older one ignores the key and sends KindError, read above.
+		ErrorEnd: true,
 	}
 	if c.Kind != ExecKindCommand {
 		a := c.Process

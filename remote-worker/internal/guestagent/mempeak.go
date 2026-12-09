@@ -107,3 +107,47 @@ func (p *memPeak) stopAndPeak() int64 {
 	close(p.stop)
 	return <-p.done
 }
+
+// vmstatPath is the guest's /proc/vmstat, whose oom_kill line (Linux 4.13 and later)
+// counts every OOM kill since boot. A package variable so a test can point it at a
+// scratch file, as memInfoPath is; off Linux the read fails, and the count is "not
+// measured".
+var vmstatPath = "/proc/vmstat"
+
+// readVMStatOOMKill returns /proc/vmstat's oom_kill count. Its line has memory.events'
+// shape, `oom_kill <n>`, so the one parser serves both.
+func readVMStatOOMKill() (int64, bool) {
+	b, err := os.ReadFile(vmstatPath)
+	if err != nil {
+		return 0, false
+	}
+	n, err := parseMemoryEventsOOMKill(b)
+	return n, err == nil
+}
+
+// vmOOMKills counts a per-Exec VM's OOM kills over one Exec (#1117): the VM serves one
+// Exec in its life, so the guest-wide /proc/vmstat delta between the Exec's start and
+// its end is that Exec's. Two reads, no sampling.
+type vmOOMKills struct {
+	start int64
+	ok    bool
+}
+
+func startVMOOMKills() vmOOMKills {
+	n, ok := readVMStatOOMKill()
+	return vmOOMKills{start: n, ok: ok}
+}
+
+// stop returns the delta, or nil ("not measured") when either read failed or the
+// counter went backwards.
+func (v vmOOMKills) stop() *int64 {
+	if !v.ok {
+		return nil
+	}
+	n, ok := readVMStatOOMKill()
+	if !ok || n < v.start {
+		return nil
+	}
+	d := n - v.start
+	return &d
+}
