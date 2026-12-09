@@ -273,6 +273,12 @@ what the image gate checks, and what to change for each are in
 What to change for each `X` rule, and what the image gate checks before a create, is in
 [The image gate and its rules](image-gate.md#the-create-time-rules-for-a-gated-create).
 
+A profile's `envelope.exact`, the size X15 checks, must fit within its maximums: `PUT /v1/policy`
+refuses an `exact.guestMb` above `maxGuestMb` or an `exact.vcpus` above `maxVcpus`
+(`400 invalid_request`, naming the profile and the field). On a policy stored before that check
+with such a profile, a create on it that requires X15 fails `X15`, or `envelope` for a spec at the
+exact size: no spec passes both.
+
 A build refused later, at registration, is `rejected` with `reason.rule` naming a field of its
 template record or snapshot manifest (`T.…`, `S.…`; `T.unique` when another build already has
 that snapshot). On a deployment with worker tokens on (`SH_WORKER_TOKENS=1`), two more rules check

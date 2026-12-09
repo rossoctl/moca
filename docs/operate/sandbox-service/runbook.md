@@ -433,10 +433,14 @@ If another admin changed anything since (a quota too), nothing is written and th
 `409 policy_changed`: read the policy again, redo the change on it, and write with the new digest.
 A write without `expect` replaces whatever was set meanwhile. Quotas alone are simpler to set with
 `mocactl sbx templates quota`, which does the same. A profile whose `requires` lists X15 must set
-`envelope.exact` (the size X15 checks): a write without it is refused `400 invalid_request`. A
-policy stored before that check with such a profile still loads, and quota writes on it keep working,
-but every create on that profile fails X15, and the next policy write must fix that profile in the same
-body (the `400` names it): set `exact` or drop X15 from `requires`.
+`envelope.exact` (the size X15 checks), and a profile's `envelope.exact` must fit within its
+maximums (`exact.guestMb` at most `maxGuestMb`, `exact.vcpus` at most `maxVcpus`): a write that
+breaks either is refused `400 invalid_request`, naming the profile (and, for `exact`, the field). A
+policy stored before these checks with such a profile still loads, and quota writes on it keep
+working, but a create on that profile is refused: without `exact` every create fails X15; with an
+`exact` above a maximum, a create under X15 fails (no spec is both the exact size and within the
+maximums). The next policy write must fix that profile in the same body (the `400` names it): set
+`exact`, lower it or raise the maximums, or drop X15 from `requires`.
 
 ```bash
 # CP: the control plane's URL; HDR: a 0600 file with one line,
