@@ -294,7 +294,7 @@ Or ask an admin to install the old build's worker.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`). To remove the template for good, retire it once no
-sandbox runs on it (else `409 build_in_use`):
+sandbox runs on it and no active session is pinned to it (else `409 build_in_use`):
 
 ```bash
 mocactl sbx templates retire my-python --wait

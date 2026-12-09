@@ -48,11 +48,13 @@ sidebar_position: 2
     of 0 a create is refused ([Your memory allowance](templates.md#your-memory-allowance)).
   - An activation lease lasts 60 s to one day (by default, the longest idle limit of the hosts
     that hold the build, or 1 hour when none reports one), and is renewed by activating again.
-  - A failed install of a build's worker is retried by its host every 5 minutes.
+  - A failed install of a build's worker is retried by its host, while the build is still wanted,
+    no sooner than 5 minutes after it failed.
   - A build registered before the deployment turned template auto-install on never gets a worker
     its host installs: retire it and create it again.
-  - A retired build's worker stops once no sandbox runs on it, and its host removes the worker and
-    its snapshot once 10 minutes have passed since the build's last sandbox ended.
+  - A retired build's worker stops once no sandbox runs on it and no active Moca Pi session is
+    pinned to it, and its host removes the worker and its snapshot once 10 minutes have passed
+    since the build's last sandbox ended.
   - A build is not queued again if its host's agent stops in the middle of building it: cancel it
     (`mocactl sbx templates cancel ID --build B`) and create it again.
 - **Files over 12 MiB are not pushed** (`--max-file` sets another cap, sending a larger file in
