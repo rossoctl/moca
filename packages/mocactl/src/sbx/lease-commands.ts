@@ -10,7 +10,7 @@ import { sanitizeRemote } from '../core/sanitize.js';
 import { rulesFor } from './agent-config.js';
 import type { SbxSandbox } from './api.js';
 import { failed, SBX_EXIT, type SbxCtx } from './commands.js';
-import { lifetimeText, validLifetime } from './lifetime.js';
+import { agoText, lifetimeText, relativeText, validLifetime } from './lifetime.js';
 import {
   jwtMode,
   mintWaitOf,
@@ -312,16 +312,26 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
     c.io.out(JSON.stringify({ sandbox: s, lease, ...(setMode ? { setMode } : {}) }) + '\n');
     return code;
   }
+  const nowS = Math.floor((c.now ?? c.rt.now)() / 1000);
+  const ended = s.state === 'terminated';
+  // The idle timeout and cache drop are a lease's: a per-exec sandbox stores them, unused (#1255).
+  const leaseSetting = (v: number): string =>
+    modeRank(s.mode) === 0 ? 'n/a (per-exec)' : v > 0 ? `${v} s` : 'worker default';
   const rows: Array<[string, string]> = [
     ['id', sanitizeRemote(s.id)],
+    ['name', s.name ? sanitizeRemote(s.name) : '(none)'],
+    ['owner', sanitizeRemote(s.owner)],
     ['template', sanitizeRemote(s.template)],
-    ['mode', s.mode],
-    ['epoch', String(s.modeEpoch)],
-    ['idle timeout', s.idleTimeoutS > 0 ? `${s.idleTimeoutS} s` : 'worker default'],
-    ['cache drop', s.cacheDropS > 0 ? `${s.cacheDropS} s` : 'worker default'],
+    ['state', sanitizeRemote(ended && s.reason ? `terminated (${s.reason})` : s.state)],
+    ['created', timeText(s.createdAt, agoText(s.createdAt, nowS))],
+    ...endRows(s, nowS),
     ...(validLifetime(s.idleLifetimeS)
       ? [['lifetime', `${lifetimeText(s.idleLifetimeS)} without use`] as [string, string]]
       : []),
+    ['mode', `${s.mode} (${MODE_TEXT[s.mode]})`],
+    ['epoch', String(s.modeEpoch)],
+    ['idle timeout', leaseSetting(s.idleTimeoutS)],
+    ['cache drop', leaseSetting(s.cacheDropS)],
     ['lease', leaseText(lease)],
   ];
   // The tracked processes, exited ones included (P5-R16): at lease+processes, or whenever the
@@ -337,8 +347,33 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
   return code;
 }
 
+/** What each mode keeps between commands, for `sbx get`'s mode row (#1255). */
+const MODE_TEXT: Record<SandboxModeName, string> = {
+  'per-exec': 'a fresh VM for every command; only /workspace is kept',
+  lease: 'one VM kept between commands until the idle timeout',
+  'lease+processes': 'one VM kept between commands, background processes too',
+};
+
+/** An epoch-seconds time in UTC with how long ago or ahead it is: `2027-01-15T08:00:00Z (2 d ago)`. */
+function timeText(epochS: number, relative: string): string {
+  return `${new Date(epochS * 1000).toISOString().replace('.000Z', 'Z')} (${relative})`;
+}
+
+/**
+ * A live sandbox's deadline, or an ended one's end, as sbx list's EXPIRES reads them: a live record
+ * past its deadline is clock skew (the control plane's state wins), and an ended one with no end
+ * time and a deadline still ahead says no time rather than one it cannot know.
+ */
+function endRows(s: SbxSandbox, nowS: number): Array<[string, string]> {
+  if (s.state !== 'terminated') {
+    return [['expires', timeText(s.expiresAt, relativeText(Math.max(s.expiresAt, nowS), nowS))]];
+  }
+  const end = s.terminatedAt ?? (s.expiresAt <= nowS ? s.expiresAt : undefined);
+  return end === undefined ? [] : [['ended', timeText(end, agoText(end, nowS))]];
+}
+
 function leaseText(lease: LeaseInfo): string {
-  if (lease === null) return 'none (per-exec)';
+  if (lease === null) return 'none (per-exec sandboxes have no lease)';
   if ('error' in lease) return `unknown (${sanitizeRemote(lease.error)})`;
   if (lease.state === 'none') return 'none';
   return `${lease.state} (age ${Math.floor(lease.ageMs / 1000)} s)`;
