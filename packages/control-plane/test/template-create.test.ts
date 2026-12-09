@@ -737,6 +737,21 @@ describe('policy and quota routes', () => {
       },
     },
   };
+  // #1206: a profile whose envelope.exact is above its maximums admits no spec under X15. PUT
+  // refuses it; a policy stored with one before still loads, takes quota writes, and refuses
+  // creates on that profile.
+  const bench = benchmarkPolicy.profiles.benchmark!;
+  const withSized = (exact: { guestMb: number; vcpus: number }): Policy => ({
+    ...benchmarkPolicy,
+    profiles: {
+      ...benchmarkPolicy.profiles,
+      sized: { ...bench, envelope: { ...bench.envelope, exact } },
+    },
+  });
+  const over = withSized({
+    guestMb: bench.envelope.maxGuestMb * 2,
+    vcpus: bench.envelope.maxVcpus,
+  });
   /** Deps whose policy.json already holds `policy`, written without PUT's checks. */
   const legacy = (policy: Policy): TestDeps => {
     const dir = mkdtempSync(join(tmpdir(), 'cp-legacy-'));
@@ -806,6 +821,73 @@ describe('policy and quota routes', () => {
     );
     expect(q.status).toBe(200);
     expect((await d.policy!.current()).policy.profiles.sized).toEqual(noExact.profiles.sized);
+    // The default profile's creates are unaffected.
+    expect((await create(d)).status).toBe(202);
+  });
+
+  it('PUT /v1/policy refuses an envelope.exact above the maximums, naming the profile and field (#1206)', async () => {
+    const { maxGuestMb, maxVcpus } = bench.envelope;
+    const d = stored();
+    const before = (await d.policy!.current()).record;
+    await expect(
+      HANDLERS.putPolicy!(ctx({ principal: admin, body: over }), d),
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      message: `sized.envelope.exact.guestMb (${maxGuestMb * 2}) must not exceed sized.envelope.maxGuestMb (${maxGuestMb})`,
+    });
+    const both = withSized({ guestMb: maxGuestMb + 1, vcpus: maxVcpus + 1 });
+    await expect(
+      HANDLERS.putPolicy!(ctx({ principal: admin, body: both }), d),
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      message:
+        `sized.envelope.exact.guestMb (${maxGuestMb + 1}) must not exceed sized.envelope.maxGuestMb (${maxGuestMb}); ` +
+        `sized.envelope.exact.vcpus (${maxVcpus + 1}) must not exceed sized.envelope.maxVcpus (${maxVcpus})`,
+    });
+    expect((await d.policy!.current()).record).toBe(before);
+    // policyProblems, which every read and quota write checks, still accepts both.
+    expect(policyProblems(over)).toEqual([]);
+    expect(policyProblems(both)).toEqual([]);
+  });
+
+  it('PUT /v1/policy accepts an envelope.exact equal to the maximums, or below them (#1206)', async () => {
+    const { maxGuestMb, maxVcpus } = bench.envelope;
+    expect(policyWriteProblems(DEFAULT_POLICY)).toEqual([]);
+    expect(policyWriteProblems(withSized({ guestMb: maxGuestMb / 2, vcpus: 1 }))).toEqual([]);
+    const atMax = withSized({ guestMb: maxGuestMb, vcpus: maxVcpus });
+    const d = stored();
+    const r = await HANDLERS.putPolicy!(ctx({ principal: admin, body: atMax }), d);
+    expect(r.status).toBe(200);
+    expect((await d.policy!.current()).policy.profiles.sized).toEqual(atMax.profiles.sized);
+  });
+
+  it('still reads a stored policy whose envelope.exact exceeds a maximum, writes quotas, and refuses creates on it (#1206)', async () => {
+    const d = legacy(over);
+    expect((await HANDLERS.getPolicy!(ctx({ principal: alice }), d)).body).toMatchObject({
+      policy: { profiles: { sized: { envelope: over.profiles.sized!.envelope } } },
+    });
+    const q = await HANDLERS.putQuota!(
+      ctx({
+        principal: admin,
+        params: { subject: alice.sub },
+        body: { templates: 5, buildsQueued: 2, active: 1 },
+      }),
+      d,
+    );
+    expect(q.status).toBe(200);
+    expect((await d.policy!.current()).policy.profiles.sized).toEqual(over.profiles.sized);
+    // A create on that profile fails closed: a spec inside the maximums fails X15, and one at the
+    // exact size is outside the envelope.
+    expect(await refusal(d, body({ profile: 'sized' }))).toEqual({
+      code: 'policy_refused',
+      rule: 'X15',
+    });
+    expect(
+      await refusal(
+        d,
+        body({ profile: 'sized', spec: { ...spec, guest_ram_mb: bench.envelope.maxGuestMb * 2 } }),
+      ),
+    ).toEqual({ code: 'policy_refused', rule: 'envelope' });
     // The default profile's creates are unaffected.
     expect((await create(d)).status).toBe(202);
   });

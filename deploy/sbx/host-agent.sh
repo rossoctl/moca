@@ -44,6 +44,13 @@
 #     A 403 or 404 refusal (worker tokens off, forbidden, a build no longer issued for) is said once
 #     per worker until the answer changes: $SBX_SRV/renew-refused/<id> holds the answer said
 #     (`<status> <code>`), removed by a renewal or another answer; no answer is said every run.
+#   - Renewal is not an install: it runs whatever SBX_AGENT_INSTALL says, and the install bounds
+#     (SBX_AGENT_INSTALL_ONLY, SBX_AGENT_EGRESS, SBX_AGENT_MAX_GUEST_MB) are not checked for it.
+#     Turning installs off, or tightening a bound, stops new installs and reinstalls only: a running
+#     agent-installed worker keeps its token renewed and keeps running. SBX_AGENT_RENEW=0 stops the
+#     renewals (#1212): each agent-installed worker's token then lapses at its expiry
+#     (SH_WORKER_TOKEN_TTL_SECONDS on the control plane), and the relay, which checks it at attach,
+#     refuses the worker's first attach after that.
 #
 # Egress credentials (#923): on a host where install-host.sh --egress turned them on (its drop-in
 # exists), a claimed spec with egress true is built with --egress-ca and the host's CA, so the
@@ -240,6 +247,12 @@
 #                            whose template record's guest_ram_mb is larger (or missing)
 #   Each of the three refuses an install before any token is asked for: reported `refused` with code
 #   not_agent_installable (the control plane reads it not_installed), the reason naming the setting.
+#   None of them, nor SBX_AGENT_INSTALL=0, stops the renewal of a token already issued (below).
+#   SBX_AGENT_RENEW          0 or 1, default 1 (as before; empty is the default too): 0 renews no worker
+#                            token (#1212), so a host can be drained of agent-installed workers: each
+#                            is refused at its first attach after its token's expiry. It never starts
+#                            an install; 1 renews them at half life, whatever SBX_AGENT_INSTALL and
+#                            the bounds say
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -407,6 +420,10 @@ check_settings() {
   : "${SBX_AGENT_PREEMPT:=1}"
   [[ "$SBX_AGENT_PREEMPT" == 0 || "$SBX_AGENT_PREEMPT" == 1 ]] ||
     refuse 'SBX_AGENT_PREEMPT must be 0 (opt this host out of preemption) or 1 (take part, the default)'
+  # Whether the agent renews the worker tokens it issued (#1212); empty is the default, as above.
+  : "${SBX_AGENT_RENEW:=1}"
+  [[ "$SBX_AGENT_RENEW" == 0 || "$SBX_AGENT_RENEW" == 1 ]] ||
+    refuse 'SBX_AGENT_RENEW must be 0 (renew no worker token: each agent-installed worker is refused at its first attach after its token expires) or 1 (renew them, the default)'
   [[ -z "${SBX_AGENT_MAX_GUEST_MB:-}" || ("$SBX_AGENT_MAX_GUEST_MB" =~ ^[1-9][0-9]{2,6}$ && "$SBX_AGENT_MAX_GUEST_MB" -ge 128) ]] ||
     refuse 'SBX_AGENT_MAX_GUEST_MB must be a whole number of MiB, at least 128, without a leading zero'
 }
@@ -1018,10 +1035,11 @@ held_worker() {
 # longer issues for, as a retired build still running) is said once per worker until the answer
 # changes: $SBX_SRV/renew-refused/<worker> holds the answer said (`<status> <code>`), removed by a
 # renewal or an answer that is not a 403 or 404 (no answer, a 5xx), which is said every run. An
-# operator's worker has no agent lines, so it is never renewed.
+# operator's worker has no agent lines, so it is never renewed. It runs whatever SBX_AGENT_INSTALL
+# and the install bounds say (they govern installs only, #1212); SBX_AGENT_RENEW=0 skips it.
 renew_tokens() {
   local now="$1" m="$SBX_ENV_DIR/manifest" w iss exp st code tf ans off due
-  [[ -f "$m" ]] || return 0
+  [[ "$SBX_AGENT_RENEW" == 1 && -f "$m" ]] || return 0
   rm -f -- "$WORK/held-workers"
   while read -r _ w _; do
     [[ "$w" =~ $WORKER_RE ]] && installed_worker "$w" || continue
@@ -1663,6 +1681,8 @@ check_host() {
   fi
   if [[ "$SBX_AGENT_PREEMPT" == 1 ]]; then check_ok 'preemption: on (limits.preempt true): the control plane may ask this host to stop idle personal workers for a system-wide build'
   else check_ok 'preemption: off (SBX_AGENT_PREEMPT=0, limits.preempt false): this host is never asked to stop a worker, and refuses an ask'; fi
+  if [[ "$SBX_AGENT_RENEW" == 1 ]]; then check_ok 'token renewal: on: agent-installed workers have their tokens renewed at half life, whatever SBX_AGENT_INSTALL says'
+  else check_ok 'token renewal: off (SBX_AGENT_RENEW=0): no worker token is renewed; each agent-installed worker is refused at its first attach after its token expires'; fi
   if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
     local wbin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" egress="${SBX_BIN_DIR:-/usr/local/bin}/moca-egress"
     if [[ -x "$SBX_INSTALL_HOST" ]]; then check_ok "auto-install: $SBX_INSTALL_HOST"; else check_fail "auto-install: no install-host.sh at $SBX_INSTALL_HOST"; fi
