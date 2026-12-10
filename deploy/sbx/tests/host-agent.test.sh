@@ -9,7 +9,8 @@
 # failure's reason and log redacted, a record naming SBX_REGISTRY not sent); the wanted state starts
 # installed workers and stops unwanted ones (systemctl mocked), each reported, under a lock that
 # --wanted-only runs share; the inventory reports the host's memory (/proc and the workers' slices'
-# memory.stat, under SBX_SYS_ROOT) and a memory file of the wrong size is reported and never started;
+# memory.stat, under SBX_SYS_ROOT), every active sbx-worker@ unit as running (a template record or
+# not), and a memory file of the wrong size is reported and never started;
 # at most SBX_START_CONCURRENCY workers start at once, never waited on, and the measured start time is
 # reported; a graced build is kept running, never started; the egress step (journalctl mocked) ships
 # only this host's sandboxes' proxy events, as written, never acting on moca-egress; a retired build
@@ -119,13 +120,21 @@ jq -n --arg n "$name" --arg id "$id" '{schema: "moca-sbx-template/1", id: $id, s
   >"$SBX_SRV/templates/$name.json"
 echo "==> built template $id"
 MOCK
-# systemctl: logs its argv; `is-active` answers from $MOCK_STATE/active-<unit>.
+# systemctl: logs its argv; `is-active` answers from $MOCK_STATE/active-<unit>; `list-units` prints
+# the active sbx-worker@ units as `--no-legend` does (the unit name first).
 cat >"$TMP/bin/systemctl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 case "$1" in
 is-active) [[ -f "$MOCK_STATE/active-${!#}" ]] ;;
 is-enabled) [[ -f "$MOCK_STATE/enabled-${!#}" ]] ;;
+list-units)
+  for f in "$MOCK_STATE"/active-sbx-worker@*.service; do
+    [[ -e "$f" ]] || continue
+    u="${f##*/}"; u="${u#active-}"
+    printf '%s loaded active running worker\n' "$u"
+  done
+  ;;
 start) [[ ! -f "$MOCK_STATE/fail-start-$2" ]] || exit 1; touch "$MOCK_STATE/active-$2" ;;
 stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
 esac
@@ -731,6 +740,22 @@ grep -q 'no MemTotal or MemAvailable in /proc/meminfo' "$TMP/out" || fail 'no me
 mv "$SYS/proc/meminfo.off" "$SYS/proc/meminfo"
 pass 'refuses a bad SBX_MEM_FLOOR_MIB or SBX_MEM_PRESSURE_LIMIT before calling anything; no /proc/meminfo is an error line, not a refusal'
 
+# 16b. A declared worker has no template record (the install.md flow writes none), so held_records()
+#      never names it; its active sbx-worker@ unit must still be in runningWorkers, or the control
+#      plane ships no egress records for its sandboxes (#1267). Its slice is counted like any other.
+for rec in "$TMP/srv/templates"/*.json; do
+  [[ "$(jq -r '.worker // ""' "$rec")" != sbx_default ]] || fail 'the test wrote a record for the declared worker'
+done
+touch "$TMP/state/active-sbx-worker@sbx_default.service"
+mkdir -p "$SYS/sys/fs/cgroup/sbx.slice/sbx-sbx_default.slice"
+printf 'anon %d\nshmem 0\nkernel %d\n' $((64 * MIB)) $((16 * MIB)) >"$SYS/sys/fs/cgroup/sbx.slice/sbx-sbx_default.slice/memory.stat"
+mem_run || fail 'the recordless-declared-worker run failed'
+jq -e '.memory.runningWorkers == ["sbx_m1", "sbx_default"] and .memory.vmCommittedMib.sbx_default == 80' "$INV" >/dev/null ||
+  fail "an active worker with no record is not reported running: $(jq -c .memory "$INV")"
+rm -f "$TMP/state/active-sbx-worker@sbx_default.service"
+rm -rf "$SYS/sys/fs/cgroup/sbx.slice/sbx-sbx_default.slice"
+pass 'an active sbx-worker@ unit with no template record is reported in runningWorkers, with its slice'"'"'s memory'
+
 # 17. The start limit: SBX_START_CONCURRENCY, default 4, 0 refused; at most that many
 #     workers starting at once, in the wanted order, the rest queued for a later run (startQueued);
 #     "starting" from the wanted answer's `starting`, or, from a control plane without it, the agent's
@@ -801,6 +826,13 @@ cat >"$TMP/bin/systemctl" <<'MOCK'
 printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 case "$1" in
 is-active) [[ -f "$MOCK_STATE/active-${!#}" ]] ;;
+list-units)
+  for f in "$MOCK_STATE"/active-sbx-worker@*.service; do
+    [[ -e "$f" ]] || continue
+    u="${f##*/}"; u="${u#active-}"
+    printf '%s loaded active running worker\n' "$u"
+  done
+  ;;
 start) [[ " $* " != *" --wait "* && " $* " != *" --block "* ]] || sleep 40; touch "$MOCK_STATE/active-${!#}" ;;
 stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
 esac
