@@ -470,8 +470,53 @@ func TestNewProxyEmptyAllowOnlyWithAllowAll(t *testing.T) {
 		DialTimeout: time.Hour, MaxConnsPerVM: 8, MaxRequestsPerSession: 100}); err != nil {
 		t.Fatalf("allow-all with no allowlist: %v", err)
 	}
+	if _, err := NewProxy(Config{AllowPublic: true, Resolver: res, Credentials: NoCredentials{}, Audit: &recSink{},
+		DialTimeout: time.Hour, MaxConnsPerVM: 8, MaxRequestsPerSession: 100}); err != nil {
+		t.Fatalf("allow-public with no allowlist: %v", err)
+	}
 	if _, err := NewProxy(base); err == nil || err.Error() != "egress: empty allowlist" {
 		t.Fatalf("empty allowlist without allow-all: %v", err)
+	}
+}
+
+// Allow-public mode (#1279): the hostname allowlist is off -- a host on no
+// list still tunnels -- but the address refusal stays on: loopback, private
+// space and the host's own addresses are refused exactly as with a list,
+// and MOCA_EGRESS_PERMIT_CIDRS remains the narrow escape hatch.
+func TestAllowPublicTunnelsOffAllowlist(t *testing.T) {
+	up := newTCPUpstream(t, echo)
+	// The harness's default permit (127.0.0.1/32) stands in for a permitted
+	// destination: off-list host, allowed by mode, reachable by permit.
+	h := newHarness(t, "up.test:443", func(c *Config) {
+		c.AllowPublic = true
+	})
+	h.res.set("off-list.test", "127.0.0.1")
+	c := dial(t, h.register("vm-1", "run-a"))
+	connect(t, c, fmt.Sprintf("off-list.test:%d", up.port))
+	c.Write([]byte("ping"))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("echo %q, %v", buf, err)
+	}
+	c.Close()
+	e := h.sink.waitEvent(t, DecisionTunnel)
+	if e.Host != "off-list.test" || e.Status != 200 {
+		t.Fatalf("event %+v", e)
+	}
+}
+
+func TestAllowPublicStillRefusesTheRig(t *testing.T) {
+	h := newHarness(t, "up.test:443", func(c *Config) {
+		c.AllowPublic = true
+		c.PermitCIDRs = nil // nothing permitted: the refusal must stand on its own
+		// The host's own address, as LocalAddrs reports it on a real rig.
+		c.LocalAddrs = func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil }
+	})
+	h.res.set("rig.test", "192.0.2.10", "10.0.0.5", "127.0.0.1")
+	path := h.register("vm-1", "run-a")
+	for _, name := range []string{"192.0.2.10", "10.0.0.5", "127.0.0.1", "169.254.169.254"} {
+		resp, body := roundTrip(t, dial(t, path), fmt.Sprintf("CONNECT %s:80 HTTP/1.1\r\n\r\n", name))
+		assertRefusal(t, resp, body, 403, DecisionDestinationPrivate, name)
 	}
 }
 

@@ -82,6 +82,9 @@ func main() {
 		// allowlist is off, and only the always-refused tier (cloud metadata, link-local)
 		// remains.
 		log.Printf("moca-egress: allow-all mode: every destination permitted (MOCA_EGRESS_ALLOW=*), control socket %s", cc.Socket)
+	} else if cfg.AllowPublic {
+		// As plainly: the allowlist is off, but the address refusal stays on (#1279).
+		log.Printf("moca-egress: allow-public mode: every public destination permitted, private, local and host addresses refused (MOCA_EGRESS_ALLOW=public), control socket %s", cc.Socket)
 	} else {
 		log.Printf("moca-egress: serving %d allowlist entries, control socket %s", len(cfg.Allow), cc.Socket)
 	}

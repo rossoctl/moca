@@ -1103,7 +1103,13 @@ agent's sandbox instructions carry the rule there. The allowlist below is where 
   `::1`) and interface addresses: a sandbox can reach every service listening on the KVM host.
   Don't use it on a host that runs anything else, or where loopback services trust the local
   network. For trusted research rigs only; the startup log
-  says `allow-all mode` plainly, so a journal reader cannot miss it.
+  says `allow-all mode` plainly, so a journal reader cannot miss it. A bare
+  `MOCA_EGRESS_ALLOW=public` (#1279) is the middle ground: the allowlist is off -- every public
+  destination is reachable -- but the private-address refusal stays on, so loopback, private,
+  CGNAT and reserved space, and the host's own interface addresses are refused exactly as with a
+  list, and `MOCA_EGRESS_PERMIT_CIDRS` still punches a chosen internal prefix through. Use it for
+  a research rig that wants unrestricted internet egress without exposing the rig (sshd, postfix,
+  any loopback service) to its sandboxes; the startup log says `allow-public mode`.
 - **Another install's `moca-egress.service`.** A host that also runs `deploy/microvm`'s P6 worker
   already has one. If `/etc/systemd/system/moca-egress.service` exists and `/etc/sbx/manifest` has no
   `egress unit` line for it, `install-host.sh` logs

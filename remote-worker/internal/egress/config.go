@@ -68,10 +68,16 @@ func ConfigFromEnv(get func(string) string) (Config, ControlConfig, error) {
 	// "*" alone is the allow-everything mode (Config.AllowAll): every
 	// destination restriction is off. It is recognised before ParseAllow,
 	// which keeps refusing "*" as an ordinary list entry -- "*,example.com"
-	// and a list that is only separators remain errors.
+	// and a list that is only separators remain errors. "public" alone is
+	// the allow-public mode (Config.AllowPublic): the hostname allowlist is
+	// off, the address refusal stays on -- everything but the rig (#1279).
+	// Unlike "*", "public" is a valid hostname, so only the bare, trimmed
+	// sentinel selects the mode; inside a list it is an ordinary entry.
 	var err error
 	if allowRaw == "*" {
 		cfg.AllowAll = true
+	} else if allowRaw == "public" {
+		cfg.AllowPublic = true
 	} else {
 		cfg.Allow, err = ParseAllow(allowRaw)
 		if err != nil {

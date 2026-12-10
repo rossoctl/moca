@@ -75,6 +75,32 @@ func TestConfigAllowAll(t *testing.T) {
 	}
 }
 
+func TestConfigAllowPublic(t *testing.T) {
+	cfg, _, err := ConfigFromEnv(envMap(map[string]string{"MOCA_EGRESS_ALLOW": "public"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AllowPublic || cfg.AllowAll || len(cfg.Allow) != 0 {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	// "public" is a valid hostname, so only the bare, trimmed sentinel
+	// selects the mode: inside a list it is an ordinary entry (#1279).
+	cfg, _, err = ConfigFromEnv(envMap(map[string]string{"MOCA_EGRESS_ALLOW": " public "}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AllowPublic || len(cfg.Allow) != 0 {
+		t.Fatalf("padded sentinel: cfg = %+v", cfg)
+	}
+	cfg, _, err = ConfigFromEnv(envMap(map[string]string{"MOCA_EGRESS_ALLOW": "public,a.example"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AllowPublic || len(cfg.Allow) != 2 {
+		t.Fatalf("in a list: cfg = %+v", cfg)
+	}
+}
+
 func TestConfigParsesOverrides(t *testing.T) {
 	cfg, cc, err := ConfigFromEnv(envMap(map[string]string{
 		"MOCA_EGRESS_ALLOW":                    "a.example:443",
