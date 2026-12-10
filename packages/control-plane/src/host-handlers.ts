@@ -114,15 +114,15 @@ export function buildJobSpec(
  * The workers a host serves: whose sandboxes it may report. Three sources.
  *
  * The workers its agent reports running (the inventory's `memory.runningWorkers`, kept in
- * `HostState.memory.running`): the source that names a declared worker — one imported from
- * `SH_SANDBOX_TEMPLATES`, which has no build a host could hold — on every deployment, credentials
- * or not. Without it, a declared worker's sandboxes' events were counted as another client's
- * (#1267).
+ * `HostState.memory.running`): every active `sbx-worker@` unit, which names a declared worker — one
+ * imported from `SH_SANDBOX_TEMPLATES`, which has no build a host could hold — on every deployment,
+ * credentials or not. Without it, a declared worker's sandboxes' events were counted as another
+ * client's (#1267). The inventory is the host's own claim, as for `holds`: hosts are trusted.
  *
  * The declared workers `SH_EGRESS_HOSTS` gives this host (`config.sandbox.egress`), when egress
  * credentials are on: it keeps a declared worker whose unit has stopped since, so the last events
- * of a just-ended sandbox are taken through the grace, as a held build's are. The operator's map
- * also says which host a declared worker belongs to, so it is no wider than the truth.
+ * of a just-ended sandbox are taken through the grace, as a held build's are. The operator's map is
+ * the per-host assignment used when credentials are on.
  *
  * The builds a host holds (its last inventory), for store-built workers. The inventory is the
  * host's own claim, not checked against placement or the attaching host: hosts are trusted, so a

@@ -91,9 +91,9 @@ nothing.
   it.
 
 - **See what the sandbox reached.** `mocactl sbx egress` lists the hosts it connected to and the
-  ones it was refused, from the host's egress records. Records exist for every sandbox on the
-  host's workers: on a template your operator declared, such as `default`, as well as one built
-  with `mocactl sbx templates create`.
+  ones it was refused, from the host's egress records. Records exist for every sandbox on a worker
+  the host runs: on a template your operator declared, such as `default`, as well as one built with
+  `mocactl sbx templates create`.
 - **Call a service with your credentials.** See [Use credentials](egress-credentials.md).
 
 ## Wait for a stopped worker

@@ -369,6 +369,7 @@ describe('POST /v1/hosts/{host}/egress', () => {
     ]);
     // Egress credentials off: config.sandbox.egress is undefined. The agent's inventory names the
     // declared worker its sbx-worker@ unit runs, even with no memory figures.
+    expect(d.config.sandbox?.egress).toBeUndefined();
     await inventory(d, 'host-1', { [hash('1')]: 't1' }, { runningWorkers: ['sbx_default'] });
     const a = await create(d, 'default');
     const sids = async (host: string) =>
