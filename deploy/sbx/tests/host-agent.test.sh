@@ -2137,6 +2137,11 @@ SBX_AGENT_WANTED_WAIT_S=5 bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail 'the 
 grep -q '"agent":"wanted-wait","why":"the control plane sends no wanted version: polling on the timer"' "$TMP/out" ||
   fail 'the long-poll run did not say why it ended'
 grep -q '"started":1,.*"errors":0' "$TMP/out" || fail 'the long-poll summary'
+grep -q '"agent":"wanted-loop","event":"start","wait":5,"for":210' "$TMP/out" || fail 'the loop did not log its start'
+END_LINE="$(grep '"agent":"wanted-loop","event":"end"' "$TMP/out")" || fail 'the loop did not log its end'
+[[ "$(jq -r '"\(.rounds) \(.why)"' <<<"$END_LINE")" == '2 no version' ]] || fail "the loop's end line: $END_LINE"
+# The floor: two rounds answered at once still take a second each.
+(($(jq -r .after <<<"$END_LINE") >= 2)) || fail "two rounds took under 2 s (no floor): $END_LINE"
 lp_reset
 SBX_AGENT_WANTED_WAIT_S=5 bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail 'the run against an older control plane failed'
 [[ "$(paste -sd' ' "$TMP/state/wanted-queries")" == "wait=0" ]] || fail 'held a read against a control plane that sends no version'
@@ -2146,6 +2151,7 @@ printf '{%s,"version":"%s"}' "$RUN_T2" "$V" >"$TMP/state/lp-answer-1"; touch "$T
 SBX_AGENT_WANTED_WAIT_S=5 bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail 'a failed held read failed the run'
 grep -q '"agent":"error","why":"held wanted read failed: polling on the timer"' "$TMP/out" || fail 'a failed held read is not an error line'
 [[ "$(grep -c 'hosts/host-1/inventory' "$MOCK_LOG")" == 1 ]] || fail 'applied again after a failed held read'
+grep -q '"agent":"wanted-loop","event":"end",.*"rounds":0,"why":"held read failed"' "$TMP/out" || fail 'the end line after a failed held read'
 lp_reset
 bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail 'the default run failed'
 grep -q 'wanted?' "$MOCK_LOG" && fail 'the default (SBX_AGENT_WANTED_WAIT_S unset) sent a long-poll query'
@@ -2162,6 +2168,6 @@ for bad in 29 241 x; do
   [[ "$rc" == 2 ]] && grep -q 'SBX_AGENT_WANTED_LOOP_S must be' "$TMP/out" || fail "accepted SBX_AGENT_WANTED_LOOP_S='$bad' (rc $rc)"
 done
 lp_reset; printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
-pass 'SBX_AGENT_WANTED_WAIT_S long-polls the wanted state (wait=0 for the version, a held read with since, then the inventory and the state again), falls back to the timer without a version or on a failed held read, changes nothing unset, and refuses bad values at start'
+pass 'SBX_AGENT_WANTED_WAIT_S long-polls the wanted state (wait=0 for the version, a held read with since, then the inventory and the state again, at most once a second), logs each loop start and end, falls back to the timer without a version or on a failed held read, changes nothing unset, and refuses bad values at start'
 
 echo 'all host-agent.sh tests passed'

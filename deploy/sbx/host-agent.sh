@@ -1758,23 +1758,32 @@ check_host() {
 # (the timer then runs the next pass as before) when the control plane sends no version or a held
 # read fails.
 wanted_loop() {
-  local end v
+  local end v t0 rounds=0 why='' start=$SECONDS
   end=$(($(date +%s) + SBX_AGENT_WANTED_LOOP_S))
+  # Each loop's start and end, so an activation that lands between two runs (the timer's gap) can
+  # be told from one the loop applied.
+  say "{\"agent\":\"wanted-loop\",\"event\":\"start\",\"wait\":$SBX_AGENT_WANTED_WAIT_S,\"for\":$SBX_AGENT_WANTED_LOOP_S}"
   while :; do
+    t0=$SECONDS
     v="$(jq -r '.version // empty' "$WORK/wanted.json" 2>/dev/null)" || v=''
     if [[ ! "$v" =~ ^w1:[0-9a-f]{32}$ ]]; then
       say '{"agent":"wanted-wait","why":"the control plane sends no wanted version: polling on the timer"}'
-      return 0
+      why='no version'; break
     fi
-    (($(date +%s) < end)) || return 0
+    (($(date +%s) < end)) || { why='loop time up'; break; }
     if ! api GET "/v1/hosts/$SBX_HOST_ID/wanted?wait=$SBX_AGENT_WANTED_WAIT_S&since=$v" >/dev/null; then
       error 'held wanted read failed: polling on the timer'
-      return 0
+      why='held read failed'; break
     fi
-    inventory || { say '{"agent":"skipped","why":"control plane unreachable or refused the inventory"}'; return 0; }
+    # At least a second between applies, whatever the answers: a state that keeps reading as
+    # changed costs one apply a second at most, not a tight loop.
+    ((SECONDS > t0)) || sleep 1
+    inventory || { say '{"agent":"skipped","why":"control plane unreachable or refused the inventory"}'; why='inventory failed'; break; }
     activation
     egress
+    rounds=$((rounds + 1))
   done
+  say "{\"agent\":\"wanted-loop\",\"event\":\"end\",\"after\":$((SECONDS - start)),\"rounds\":$rounds,\"why\":\"$why\"}"
 }
 
 main() {

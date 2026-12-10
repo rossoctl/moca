@@ -1888,8 +1888,10 @@ running out) or after N seconds, then reports its inventory and applies the stat
 the lock as before, so a build poll is never locked out by a held request. It does so for
 `SBX_AGENT_WANTED_LOOP_S` (30-240, default 210), then exits, and the timer starts the next run. A
 control plane that sends no `version` (before API 1.54.0), or a held read that fails, ends the loop:
-the timer takes over, as without the setting. The host still listens on nothing. `--check` says
-which mode the host runs.
+the timer takes over, as without the setting. It applies at most once a second, however the
+answers come, and logs each loop's start and end (`{"agent":"wanted-loop","event":"start"|"end",…}`),
+so an activation that lands between two runs, in the timer's gap, can be told from one the loop
+applied. The host still listens on nothing. `--check` says which mode the host runs.
 
 A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
