@@ -37,6 +37,11 @@ gitignored).
 | Export or verify provenance records          | [Provenance records](#provenance-records-export-verify-and-redact)                                                                           |
 | Uninstall                                    | [Uninstalling](#12-uninstalling)                                                                                                             |
 
+Checked on 2026-12-09 against a deployment at v0.12.0 with mocactl from main: §4's `admin subjects`
+commands, `status.sh` from both sides, the host agent's `--check`, the cluster and host queries of
+[Reproducing a member's issue](#reproducing-a-members-issue), and live smoke steps 8 and 9. Other
+sections were not re-run on that date.
+
 ## 1. Deploy from scratch
 
 Follow [Install the sandbox service](install.md): the env file, `setup.sh`, a snapshot and a worker

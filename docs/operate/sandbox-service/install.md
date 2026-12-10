@@ -255,6 +255,6 @@ remove one, change `SBX_ALLOWED_SUBJECTS` and re-run `setup.sh`, or, with a temp
 - [Sandbox service settings](settings.md): every input, and
   [one control plane for sessions and sandboxes](settings.md#one-control-plane-for-sessions-and-sandboxes).
 
-Checked on 2026-12-09 against a running deployment at v0.12.0: steps 7.2, 7.3 and 8
-(`admin subjects enroll` and `unenroll`), and `status.sh`'s `unavailable` lines without a
-`kubectl` login. Steps 1 to 6 were not run from scratch _(unverified)_.
+Checked on 2026-12-09 against a running deployment at v0.12.0: the pods in step 2, all of step 7
+(with live smoke steps 8 and 9) and step 8 (`admin subjects enroll` and `unenroll`). Steps 1 to 6
+were not run from scratch _(unverified)_.
