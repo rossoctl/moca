@@ -303,10 +303,11 @@ allowlisted host. Egress is still only the host's allowlist, never the open inte
 
 - **An image, pinned by digest** (`repository@sha256:<64 hex>`), from a registry the deployment's
   policy allows. Read it first: `GET /v1/policy` lists `allowedRegistries` and, per registry,
-  `allowedRepositories` (§3). On a deployment whose own registry is not Docker Hub, write a Docker
-  Hub image with its host, and an admin must list `docker.io`
-  (`docker.io/library/python@sha256:…`); on a Docker-Hub-backed deployment, write it host-less
-  (`library/python@sha256:…`).
+  `allowedRepositories` (§3). The default policy lists the common public registries, `docker.io`
+  among them; a deployment whose policy lists fewer refuses an image from an unlisted registry
+  (rule `registry`) until an admin adds it. On a deployment whose own registry is not Docker Hub,
+  write a Docker Hub image with its host (`docker.io/library/python@sha256:…`); on a
+  Docker-Hub-backed deployment, write it host-less (`library/python@sha256:…`).
 - **A Moca login** (`mocactl sbx login`) as an enrolled subject (in the deployment's
   `SBX_ALLOWED_SUBJECTS`, or enrolled by an admin with `mocactl sbx admin subjects enroll`), and
   room in your quota (`GET /v1/quota`).
