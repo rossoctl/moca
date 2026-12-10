@@ -479,7 +479,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
       '  M src/app.py                                            +2 -1';
     expect(await h.run(['status'])).toBe(0);
     // The rows alone on stdout; the heading and the hint on stderr.
-    expect(h.io.outs).toEqual([rows]);
+    expect(h.io.outs).toEqual([rows + '\n']);
     expect(h.io.errs).toEqual([
       'the sandbox has changed 5 files (+4 -3) since the last pull:',
       'mocactl sbx pull prints the patch; mocactl sbx pull --apply applies it here, unless it ' +
@@ -488,7 +488,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     // Nothing applied here, and the baseline stayed: asked again, the same answer.
     expect(readFileSync(join(h.r, 'src/app.py'), 'utf8')).toBe('print(1)\n');
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs).toEqual([rows]);
+    expect(h.io.outs).toEqual([rows + '\n']);
     expect(await h.run(['pull', '--apply'])).toBe(0);
     expect(h.err()).toBe(`applied the sandbox's changes to 5 files (+4 -3):\n${rows}`);
     expect(existsSync(join(h.r, 'dir with space/renamed.txt'))).toBe(true);
@@ -507,7 +507,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     writeFileSync(join(ws, 'zw​.txt'), 'x\n');
     expect(await h.run(['status'])).toBe(0);
     expect(h.io.outs).toEqual([
-      '  A evil M forged.txt  +1\n' + '  A src/?hs.txt        +1\n' + '  A zw?.txt            +1',
+      '  A evil M forged.txt  +1\n' + '  A src/?hs.txt        +1\n' + '  A zw?.txt            +1\n',
     ]);
   });
 
@@ -520,7 +520,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     writeFileSync(join(ws, '😀.txt'), 'x\n');
     expect(await h.run(['status'])).toBe(0);
     // 日本.txt takes 8 columns, though its UTF-16 length is 6; 😀.txt, a surrogate pair, takes 6.
-    expect(h.io.outs).toEqual(['  A ab.txt    +1\n' + '  A 日本.txt  +1\n' + '  A 😀.txt    +1']);
+    expect(h.io.outs).toEqual(['  A ab.txt    +1\n' + '  A 日本.txt  +1\n' + '  A 😀.txt    +1\n']);
   });
 
   it('status --sandbox works outside a repository; status takes no --json and no argument', async () => {
@@ -530,7 +530,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     const plain = realpathSync(mkdtempSync(join(tmpdir(), 'sbx-norepo-')));
     try {
       expect(await h.run(['status', '--sandbox', NEW], { cwd: plain })).toBe(0);
-      expect(h.io.outs).toEqual(['  M src/app.py  +1 -1']);
+      expect(h.io.outs).toEqual(['  M src/app.py  +1 -1\n']);
       expect(await h.run(['status'], { cwd: plain })).toBe(2);
       expect(h.err()).toContain('status needs --sandbox SANDBOX');
     } finally {
@@ -563,7 +563,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     for (let i = 0; i < n; i++)
       writeFileSync(join(ws, `many/f${String(i).padStart(2, '0')}`), 'x\n');
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs.join('\n').split('\n')).toHaveLength(n);
+    expect(h.io.outs.join('').trimEnd().split('\n')).toHaveLength(n);
     expect(await h.run(['pull', '--apply'])).toBe(0);
     const lines = h.err().split('\n');
     expect(lines[0]).toBe(`applied the sandbox's changes to ${n} files (+${n} -0):`);

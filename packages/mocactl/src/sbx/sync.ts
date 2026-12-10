@@ -272,7 +272,7 @@ export async function cmdStatus(c: SbxCtx, id: string, factory?: ExecFactory): P
     }
     const changes = await patchChanges(patch);
     c.io.err(`the sandbox has changed ${changesHead(changes)} since the last pull:`);
-    c.io.out(changesText(changes));
+    c.io.out(changesText(changes) + '\n');
     c.io.err(
       'mocactl sbx pull prints the patch; mocactl sbx pull --apply applies it here, unless it ' +
         'writes files a pull never changes',
