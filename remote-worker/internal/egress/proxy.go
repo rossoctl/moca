@@ -27,7 +27,15 @@ type Config struct {
 	// It is set only by MOCA_EGRESS_ALLOW=* in ConfigFromEnv -- an explicit
 	// operator opt-in for a rig whose sandboxes are trusted to reach anything.
 	// ParseAllow still refuses "*" as an ordinary list entry.
-	AllowAll    bool
+	AllowAll bool
+	// AllowPublic skips the hostname allowlist but keeps the full address
+	// refusal (CheckAddr with PermitCIDRs and the host's own addresses):
+	// every public destination is reachable, the rig and private space are
+	// not. It is set only by MOCA_EGRESS_ALLOW=public in ConfigFromEnv.
+	// Unlike "*", "public" is a valid hostname, so ParseAllow accepts it as
+	// an ordinary list entry; only the bare, trimmed sentinel selects the
+	// mode (#1279).
+	AllowPublic bool
 	PermitCIDRs []netip.Prefix
 
 	MaxConnsPerVM, MaxRequestsPerSession int
@@ -129,7 +137,7 @@ var _ control.Handler = (*Proxy)(nil)
 // NewProxy validates cfg and returns a Proxy with no VMs registered.
 func NewProxy(cfg Config) (*Proxy, error) {
 	switch {
-	case len(cfg.Allow) == 0 && !cfg.AllowAll:
+	case len(cfg.Allow) == 0 && !cfg.AllowAll && !cfg.AllowPublic:
 		return nil, errors.New("egress: empty allowlist")
 	case cfg.Resolver == nil:
 		return nil, errors.New("egress: nil Resolver")

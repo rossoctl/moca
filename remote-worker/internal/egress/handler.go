@@ -229,7 +229,7 @@ func (pc *proxyConn) handle(r *http.Request, br *bufio.Reader) bool {
 	if t.bad || !protoAccepted(r, t.connect) {
 		return refuse(http.StatusBadRequest, DecisionBadRequest)
 	}
-	if !pc.p.cfg.AllowAll && !Allowed(pc.p.cfg.Allow, t.host, t.port, t.connect) {
+	if !pc.p.cfg.AllowAll && !pc.p.cfg.AllowPublic && !Allowed(pc.p.cfg.Allow, t.host, t.port, t.connect) {
 		return refuse(http.StatusForbidden, DecisionDestinationDenied)
 	}
 	addrs, decision := pc.resolveAndCheck(t.host)
