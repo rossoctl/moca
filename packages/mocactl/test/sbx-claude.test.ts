@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CLAUDE_DENY } from '../src/sbx/agent-config.js';
+import { CLAUDE_DENY, SERVER } from '../src/sbx/agent-config.js';
 import { claudeArgs, serverConfig } from '../src/sbx/claude.js';
 import { sbxMain } from '../src/sbx/cli.js';
 import { cleanupTmp, fakeCp, repo, SBX, setup, tmp, TOKEN, URL_ } from './helpers/sbx.js';
@@ -10,6 +10,10 @@ afterEach(() => {
   cleanupTmp();
   vi.unstubAllEnvs();
 });
+
+/** The allow `sbx claude` passes: every tool of the one server the run loads (#1266). */
+const ALLOW_VALUE = `mcp__${SERVER}__*`;
+const ALLOW = ['--allowedTools', ALLOW_VALUE];
 
 /** The deny `sbx claude` passes: up's list, as one value of the variadic flag (#702). */
 const DENY = ['--disallowed-tools', CLAUDE_DENY.join(',')];
@@ -117,7 +121,13 @@ describe('mocactl sbx claude (#577)', () => {
     });
     expect(code).toBe(0);
     expect(c.calls).toHaveLength(1);
-    expect(c.calls[0]).toEqual(['--mcp-config', serverConfig(SBX), ...DENY, '--strict-mcp-config']);
+    expect(c.calls[0]).toEqual([
+      '--mcp-config',
+      serverConfig(SBX),
+      ...ALLOW,
+      ...DENY,
+      '--strict-mcp-config',
+    ]);
     // --sandbox is forwarded to the mcp server claude starts, not dropped.
     expect(c.calls[0]?.[1]).toContain(`"--sandbox","${SBX}"`);
   });
@@ -138,6 +148,7 @@ describe('mocactl sbx claude (#577)', () => {
     expect(c.calls[0]).toEqual([
       '--mcp-config',
       serverConfig(SBX),
+      ...ALLOW,
       ...DENY,
       '--strict-mcp-config',
       '--model',
@@ -174,6 +185,8 @@ describe('mocactl sbx claude (#577)', () => {
     // The escape hatch is the real command, so it can be copied: the deny included, or running it
     // by hand would hand the agent the laptop again (#702).
     expect(said).toContain(serverConfig(SBX));
+    // Quoted: a bare `*` would glob in the caller's shell before claude sees it.
+    expect(said).toContain(`--allowedTools '${ALLOW_VALUE}'`);
     expect(said).toContain(`--disallowed-tools ${CLAUDE_DENY.join(',')} --strict-mcp-config`);
     expect(said).toContain('run it yourself with: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude ');
   });
@@ -200,9 +213,31 @@ describe('mocactl sbx claude (#577)', () => {
     expect(claudeArgs([])).toEqual([
       '--mcp-config',
       serverConfig(),
+      ...ALLOW,
       ...DENY,
       '--strict-mcp-config',
     ]);
+  });
+});
+
+describe('mocactl sbx claude allows the sandbox tools (#1266)', () => {
+  it('allows every tool of the one server it loads, so a headless run works in an untrusted folder', () => {
+    // Claude Code ignores .claude/settings.json's allow entries until the folder is trusted, and a
+    // --print run cannot answer the trust question: without a flag-scoped allow it denies every
+    // sandbox tool. --strict-mcp-config leaves this server the only one the allow can reach.
+    const args = claudeArgs(['-p', 'fix the test']);
+    const at = args.indexOf('--allowedTools');
+    expect(at).toBeGreaterThan(0);
+    expect(args[at + 1]).toBe(ALLOW_VALUE);
+    // --allowedTools takes several values: the switch after its one value ends it, so the
+    // caller's prompt is a prompt, not one more tool to allow.
+    expect(args[at + 2]).toBe('--disallowed-tools');
+    expect(args.at(-1)).toBe('fix the test');
+  });
+
+  it('allows them in Cortex mode too, where the sandbox server is the only tool source', () => {
+    const args = claudeArgs(['fix the test'], undefined, undefined, true);
+    expect(args).toEqual(expect.arrayContaining(ALLOW));
   });
 });
 
@@ -258,7 +293,12 @@ describe("mocactl sbx claude denies Claude Code's local tools (#702)", () => {
       cwd: sub,
       claude: c.deps,
     });
-    expect(c.calls[0]).toEqual(['--mcp-config', serverConfig(SBX), '--strict-mcp-config']);
+    expect(c.calls[0]).toEqual([
+      '--mcp-config',
+      serverConfig(SBX),
+      ...ALLOW,
+      '--strict-mcp-config',
+    ]);
     expect(io.errs.join('\n')).toMatch(/Cortex blocks local tools/);
   });
 

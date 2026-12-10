@@ -25,6 +25,11 @@ import { CORTEX_NOTE } from './sync.js';
  * never trusted gets its trust dialog once, whatever is passed (the default exits; answering
  * yes records the trust for the folder, and subdirectories inherit it). Harmless, but not
  * nothing — the messages and docs say "asks nothing about the server", not "asks nothing".
+ * Until that folder is trusted, Claude Code also ignores the allow rules in its
+ * `.claude/settings.json` — and a `--print` run, which cannot answer the question, then denies
+ * every tool the agent calls (#1266). `--allowedTools` carries the one server's tools for the
+ * run instead, so a headless session keeps them wherever it starts; it widens nothing, since
+ * `--strict-mcp-config` leaves that server the only one loaded.
  *
  * `--strict-mcp-config` also means the session loads no MCP server but this one. Run `claude`
  * yourself when you want your other servers, and answer its questions.
@@ -57,11 +62,20 @@ export function serverConfig(id?: string, url?: string): string {
 }
 
 /**
- * What `claude` is run with: the server, the local tools denied (unless Cortex blocks them), then
- * `--strict-mcp-config`, then the caller's own arguments, so a user's `--mcp-config` (the flag
- * takes several) or model choice wins by coming later. `--mcp-config` and `--disallowed-tools`
- * both take several values; the switch after each one ends it, so a prompt in `rest` is never
- * read as a server or a tool. The deny list is one comma-separated value for the same reason.
+ * The tools `--allowedTools` allows: every tool of the one server this run loads. Claude Code
+ * ignores `.claude/settings.json` allow entries until the folder is trusted, and a headless
+ * `--print` run cannot answer the trust question, so without this flag it denies the sandbox
+ * tools (#1266). `--strict-mcp-config` keeps that server the only one the pattern can reach.
+ */
+export const CLAUDE_ALLOW = `mcp__${SERVER}__*`;
+
+/**
+ * What `claude` is run with: the server, its tools allowed, the local tools denied (unless
+ * Cortex blocks them), then `--strict-mcp-config`, then the caller's own arguments, so a user's
+ * `--mcp-config` (the flag takes several), `--allowedTools` or model choice wins by coming later.
+ * `--mcp-config`, `--allowedTools` and `--disallowed-tools` all take several values; the switch
+ * after each one ends it, so a prompt in `rest` is never read as a server or a tool. The allow
+ * and deny lists are one value each for the same reason.
  */
 export function claudeArgs(
   rest: readonly string[],
@@ -72,6 +86,8 @@ export function claudeArgs(
   return [
     '--mcp-config',
     serverConfig(id, url),
+    '--allowedTools',
+    CLAUDE_ALLOW,
     ...(cortex ? [] : ['--disallowed-tools', CLAUDE_DENY.join(',')]),
     '--strict-mcp-config',
     ...rest,
