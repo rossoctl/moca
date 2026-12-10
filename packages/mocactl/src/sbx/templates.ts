@@ -15,7 +15,7 @@ import type {
   SbxTemplateCreate,
   SbxTemplateFull,
 } from './api.js';
-import { columns, failed, refusalText, SBX_EXIT, type SbxCtx } from './commands.js';
+import { columns, failed, refusalText, SBX_EXIT, tooOldFor, type SbxCtx } from './commands.js';
 import { formatRelative } from '../views/format.js';
 import { dryRun } from './dry-run.js';
 import { mintWaitOf, openExec, type ExecFactory } from './exec.js';
@@ -653,7 +653,7 @@ export async function cmdSettings(c: SbxCtx): Promise<number> {
     );
     return SBX_EXIT.ok;
   } catch (err) {
-    return failed(c, err);
+    return failed(c, err, tooOldFor('sbx settings'));
   }
 }
 
