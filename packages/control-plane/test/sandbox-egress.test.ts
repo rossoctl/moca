@@ -94,11 +94,17 @@ async function registered(d: TestDeps, id: string, h: string, worker: string, ho
   expect(r.status).toBe('registered');
 }
 
-const inventory = (d: TestDeps, host: string, holds: Record<string, string>) =>
+const inventory = (
+  d: TestDeps,
+  host: string,
+  holds: Record<string, string>,
+  memory?: Record<string, unknown>,
+) =>
   HANDLERS.hostInventory!(
     asHost(host, {
       holds: Object.entries(holds).map(([manifestHash, template]) => ({ manifestHash, template })),
       limits: { activeLimit: 4, idleLimitSeconds: 3600 },
+      ...(memory ? { memory } : {}),
     }),
     d,
   );
@@ -357,11 +363,33 @@ describe('POST /v1/hosts/{host}/egress', () => {
     });
   });
 
-  it('accepts a declared worker its host serves in SH_EGRESS_HOSTS (#1267)', async () => {
+  it('accepts a declared worker the host reports running, with no SH_EGRESS_HOSTS (#1267)', async () => {
     const d = await setup({}, [
       { id: 'default', worker: 'sbx_default', description: 'bash, git, Python 3', tools: ['bash'] },
     ]);
-    // The operator's SBX_EGRESS_HOSTS: host-1's proxy serves the declared worker sbx_default.
+    // Egress credentials off: config.sandbox.egress is undefined. The agent's inventory names the
+    // declared worker its sbx-worker@ unit runs, even with no memory figures.
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, { runningWorkers: ['sbx_default'] });
+    const a = await create(d, 'default');
+    const sids = async (host: string) =>
+      ((await HANDLERS.hostWanted!(asHost(host), d)).body as Body).egressSids as string[];
+    expect(await sids('host-1')).toEqual([a.id]);
+    expect(await sids('host-2')).toEqual([]);
+    expect(await post(d, 'host-1', [ev(a.id)])).toMatchObject({ accepted: 1, refused: 0 });
+    expect(await post(d, 'host-2', [ev(a.id)])).toMatchObject({ accepted: 0, refused: 1 });
+    expect(((await read(d, a.id)).body as Body).summary).toMatchObject({
+      total: 1,
+      complete: true,
+    });
+  });
+
+  it('accepts a declared worker SH_EGRESS_HOSTS gives its host, not listed running (#1267)', async () => {
+    const d = await setup({}, [
+      { id: 'default', worker: 'sbx_default', description: 'bash, git, Python 3', tools: ['bash'] },
+    ]);
+    // The operator's SBX_EGRESS_HOSTS: host-1's proxy serves the declared worker sbx_default. Its
+    // unit is not in the inventory's running workers (stopped since the sandbox ended), so the
+    // operator's map is what keeps the host shipping its last events.
     d.config.sandbox!.egress = {
       hosts: [{ id: 'host-1', workers: ['sbx_default'], token: 'a'.repeat(64) }],
       ttlSeconds: 60,
@@ -369,8 +397,6 @@ describe('POST /v1/hosts/{host}/egress', () => {
     const a = await create(d, 'default');
     const sids = async (host: string) =>
       ((await HANDLERS.hostWanted!(asHost(host), d)).body as Body).egressSids as string[];
-    // A declared worker has no build the host could hold, so its inventory never names it: the
-    // operator's map is what says the worker is the host's.
     expect(await sids('host-1')).toEqual([a.id]);
     expect(await sids('host-2')).toEqual([]);
     expect(await post(d, 'host-1', [ev(a.id)])).toMatchObject({ accepted: 1, refused: 0 });

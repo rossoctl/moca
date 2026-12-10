@@ -59,7 +59,9 @@ Fix (egress records cover declared templates,
 - `GET /v1/hosts/{host}/wanted`'s `egressSids` and `POST /v1/hosts/{host}/egress` took only a host's
   store-built workers, so a sandbox on a declared template (`SH_SANDBOX_TEMPLATES`, such as
   `default`) got no egress log: its events were counted `refused`, and the agent shipped none
-  (`egressNotOurs`). A host now also reports the declared workers `SH_EGRESS_HOSTS` gives it.
+  (`egressNotOurs`). A host's workers now also include the ones its inventory reports running
+  (`memory.runningWorkers`), which names a declared worker on any deployment, credentials or not,
+  and the declared workers `SH_EGRESS_HOSTS` gives it.
 
 Change (the default policy admits the public registries): a deployment that has not stored a policy
 now admits `<default>` and `docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`,
