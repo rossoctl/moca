@@ -161,10 +161,13 @@ A JSON file, schema `moca-sbx-template-spec/1`. Every field is checked before an
 **Which images a self-serve create accepts** is the deployment's policy: `allowedRegistries` (by
 registry host; `<default>` is a reference with no host, which the host pulls from its configured
 registry), and, per registry, `allowedRepositories` naming the repositories it admits (exact path
-segments, or `prefix/*`). Docker Hub's key is `docker.io` (`index.docker.io` normalizes to it), so
-write a Docker Hub image with its host, `docker.io/library/python@sha256:…`. Don't work around a
-refusal by writing another host for the same registry (`registry-1.docker.io/…`): that host is its
-own key, refused unless an admin lists it, and listing it would bypass the repository allowlist.
+segments, or `prefix/*`). Docker Hub's key is `docker.io` (`index.docker.io` normalizes to it): on a
+deployment whose own registry is not Docker Hub, write a Docker Hub image with its host, and an
+admin must list `docker.io` (`docker.io/library/python@sha256:…`); on a Docker-Hub-backed
+deployment, `library/python@sha256:…` is the Docker Hub image and is admitted as `<default>`.
+Don't work around a refusal by writing another host for the same registry
+(`registry-1.docker.io/…`): that host is its own key, refused unless an admin lists it, and
+listing it would bypass the repository allowlist.
 
 **Which profile a create names** is its gate: the policy's profiles, listed by `GET /v1/policy`.
 `base` needs no gate record. `benchmark` needs a gate record that passed and that an admin trusts
@@ -286,13 +289,19 @@ result.
 The commands that go through the API are as recorded in validation runs (answers abridged; their
 ids replaced by placeholders). **Both paths below ran end to end on a KVM host from a user's own
 images**, from create to retire, and so did the failures shown with them. Those runs had egress
-off: a self-serve template with `egress: true` is _(unverified)_ on these paths.
+off. A self-serve template with `egress: true` has since run end to end on a v0.12.0 deployment
+with auto-install and egress credentials: the host built it with the host's CA (`--egress-ca`,
+added automatically when the credentials drop-in exists), and a sandbox from it reached an
+allowlisted host. Egress is still only the host's allowlist, never the open internet.
 
 ### 4b.1 What you need, and what you get
 
 - **An image, pinned by digest** (`repository@sha256:<64 hex>`), from a registry the deployment's
   policy allows. Read it first: `GET /v1/policy` lists `allowedRegistries` and, per registry,
-  `allowedRepositories` (§3). Docker Hub is written with its host: `docker.io/library/python@sha256:…`.
+  `allowedRepositories` (§3). On a deployment whose own registry is not Docker Hub, write a Docker
+  Hub image with its host, and an admin must list `docker.io`
+  (`docker.io/library/python@sha256:…`); on a Docker-Hub-backed deployment, write it host-less
+  (`library/python@sha256:…`).
 - **A Moca login** (`mocactl sbx login`) as an enrolled subject (in the deployment's
   `SBX_ALLOWED_SUBJECTS`, or enrolled by an admin with `mocactl sbx admin subjects enroll`), and
   room in your quota (`GET /v1/quota`).
@@ -326,9 +335,10 @@ A stranger's image usually fails as published, for reasons most images share:
 - **The guest agent's minimum is missing**, most often `file`, and any tool your spec's `tools` lists
   (`git`, `rg`, …).
 - **`ca-certificates`** is missing. A template with `egress: true` needs the system trust store for
-  HTTPS. On a host whose egress intercepts TLS (egress credentials), an operator's build with
-  `template-build.sh --egress-ca` bakes that host's CA into the store, and refuses a rootfs with no
-  `update-ca-certificates` or `update-ca-trust`; a self-serve build (the host agent's) bakes no CA.
+  HTTPS. On a host whose egress intercepts TLS (egress credentials), the build bakes that host's CA
+  into the store and refuses a rootfs with no `update-ca-certificates` or `update-ca-trust`: an
+  operator's build with `template-build.sh --egress-ca`, and a host agent's self-serve build, which
+  passes `--egress-ca` itself when the credentials drop-in exists (#923).
   Add it whenever you use egress: it costs little and keeps the template portable across hosts.
 
 The fix is a small layer on top of your image: a localhost `/etc/hosts`, the guest minimum, and
@@ -372,7 +382,7 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
      "spec": {
        "guest_ram_mb": 4096,
        "vcpus": 2,
-       "egress": false,
+       "egress": true,
        "seed": "",
        "skip_git_identity_check": true,
        "tools": ["bash", "python3"],
@@ -387,8 +397,8 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
    }
    ```
 
-   - **`egress: false`** is how it ran; `true` gives the sandbox the host's allowlisted egress
-     (§4b.3's `ca-certificates`, and §4b.6's egress records).
+   - **`egress: true`** gives the sandbox the host's allowlisted egress (§4b.3's `ca-certificates`,
+     and §4b.6's egress records); `false` gives it no network at all.
    - **`skip_git_identity_check: true`** is how it ran, because this image has no git and the build
      host's snapshot check then failed a git-less image. With the build tooling's check for git-less
      images (an image with no git has no commit to fail), it passes by itself: leave the field out.

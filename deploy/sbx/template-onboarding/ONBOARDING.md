@@ -114,8 +114,9 @@ builder's commit that holds it), for checking offline (gating rules X10 and X12,
 
 `--egress-ca` is for a template whose sandboxes use egress credentials (`egress: true` only): it bakes
 the host's interception CA, from `install-host.sh --egress-ca-out`, into the snapshot, and the record
-keeps its fingerprint ([the runbook, guest egress](../../../docs/operate/sandbox-service/runbook.md#guest-egress)). Only an operator's
-build bakes a CA: the host agent's self-serve builds pass no `--egress-ca`.
+keeps its fingerprint ([the runbook, guest egress](../../../docs/operate/sandbox-service/runbook.md#guest-egress)). An operator's
+build passes `--egress-ca` by hand; a host agent's self-serve build passes it itself when the host's
+egress-credentials drop-in exists (#923), so the snapshot trusts the host's interception CA.
 
 It needs root, podman logged in to the image's registry, the kernel the host's workers run, and
 `SBX_MIN_FREE_GB` (default 50) free under `$SBX_SRV` (default `/srv/sbx`). A 4 GiB guest's snapshot

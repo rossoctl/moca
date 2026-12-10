@@ -164,8 +164,12 @@ mocactl sbx templates deactivate my-node --all --stop-now   # and skip the host'
 ```
 
 A build stays charged while its worker runs, so after the release it frees its memory once its
-worker stops: with `--stop-now` at the host's next poll (once no live sandbox runs on it), else
-after the host's idle grace. Only the template's owner or an admin may use `--all` (`403 forbidden` otherwise).
+worker stops: with `--stop-now` at the host's next poll, else after the host's idle grace. **A live
+sandbox on the build keeps it charged**, whoever owns the sandbox: its owner (or an admin) must
+delete it first (`mocactl sbx rm <sandbox>`), then release the leases. A template can have more
+than one charged build, and `templates list` shows the readiness of the one `default` names, not
+the older build that holds memory: `mocactl sbx quota` names each charged build (template, build
+id, cost). Only the template's owner or an admin may use `--all` (`403 forbidden` otherwise).
 
 ## If your template was stopped to make room
 
