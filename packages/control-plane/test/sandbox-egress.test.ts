@@ -11,6 +11,7 @@ import { buildHandler } from '../src/server.js';
 import { CpError } from '../src/errors.js';
 import { canonicalJson, ProvenanceStore } from '../src/provenance.js';
 import { FileTemplateCatalog } from '../src/template-catalog.js';
+import type { SandboxTemplate } from '../src/sandbox-config.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY } from '../src/template-policy.js';
 import {
@@ -103,14 +104,17 @@ const inventory = (d: TestDeps, host: string, holds: Record<string, string>) =>
   );
 
 /** Two templates: t1 on host-1 (worker sbx_t1), t2 on host-2 (worker sbx_t2), both active. */
-async function setup(over: Partial<Parameters<typeof makeDeps>[0]> = {}): Promise<TestDeps> {
+async function setup(
+  over: Partial<Parameters<typeof makeDeps>[0]> = {},
+  declared: SandboxTemplate[] = [],
+): Promise<TestDeps> {
   now = NOW_MS;
   const dir = mkdtempSync(join(tmpdir(), 'cp-egress-'));
   const provenance = new ProvenanceStore({ dir, now: () => now });
   const d = makeDeps({
     newId: () => `${(++seq).toString(16).padStart(26, '0')}000000`,
     now: () => now,
-    templates: new FileTemplateCatalog({ dir, declared: [], provenance, now: () => now }),
+    templates: new FileTemplateCatalog({ dir, declared, provenance, now: () => now }),
     provenance,
     policy: new FilePolicyStore({ dir, provenance }),
     hosts: new HostRegistry(),
@@ -350,6 +354,30 @@ describe('POST /v1/hosts/{host}/egress', () => {
     expect(await post(d, 'host-1', [ev(b2.id), ev(a.id)])).toMatchObject({
       accepted: 1,
       refused: 1,
+    });
+  });
+
+  it('accepts a declared worker its host serves in SH_EGRESS_HOSTS (#1267)', async () => {
+    const d = await setup({}, [
+      { id: 'default', worker: 'sbx_default', description: 'bash, git, Python 3', tools: ['bash'] },
+    ]);
+    // The operator's SBX_EGRESS_HOSTS: host-1's proxy serves the declared worker sbx_default.
+    d.config.sandbox!.egress = {
+      hosts: [{ id: 'host-1', workers: ['sbx_default'], token: 'a'.repeat(64) }],
+      ttlSeconds: 60,
+    };
+    const a = await create(d, 'default');
+    const sids = async (host: string) =>
+      ((await HANDLERS.hostWanted!(asHost(host), d)).body as Body).egressSids as string[];
+    // A declared worker has no build the host could hold, so its inventory never names it: the
+    // operator's map is what says the worker is the host's.
+    expect(await sids('host-1')).toEqual([a.id]);
+    expect(await sids('host-2')).toEqual([]);
+    expect(await post(d, 'host-1', [ev(a.id)])).toMatchObject({ accepted: 1, refused: 0 });
+    expect(await post(d, 'host-2', [ev(a.id)])).toMatchObject({ accepted: 0, refused: 1 });
+    expect(((await read(d, a.id)).body as Body).summary).toMatchObject({
+      total: 1,
+      complete: true,
     });
   });
 

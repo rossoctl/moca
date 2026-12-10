@@ -111,14 +111,24 @@ export function buildJobSpec(
 }
 
 /**
- * The workers of the builds a host holds (its last inventory): whose sandboxes it may report. The
- * inventory is the host's own claim, not checked against placement or the attaching host: hosts
- * are trusted, so a host's events reach only its own sandboxes when its inventory is true, and a
- * host that claims a build it does not run can write into that build's sandboxes' egress logs.
+ * The workers a host serves: whose sandboxes it may report. Two sources.
+ *
+ * The builds a host holds (its last inventory), for store-built workers. The inventory is the
+ * host's own claim, not checked against placement or the attaching host: hosts are trusted, so a
+ * host's events reach only its own sandboxes when its inventory is true, and a host that claims a
+ * build it does not run can write into that build's sandboxes' egress logs.
+ *
+ * The declared workers `SH_EGRESS_HOSTS` gives this host (`config.sandbox.egress`), for workers
+ * imported from `SH_SANDBOX_TEMPLATES`. A declared worker has no build a host could hold, so its
+ * inventory never names it: without this, its sandboxes' events would be counted as another
+ * client's (#1267). The operator's map is the one place that says which host a declared worker
+ * belongs to, so a host still cannot claim another's.
  */
 async function hostWorkers(deps: CpDeps, host: string): Promise<Set<string>> {
-  const holds = deps.hosts?.get(host)?.holds ?? {};
   const out = new Set<string>();
+  for (const h of deps.config.sandbox?.egress?.hosts ?? [])
+    if (h.id === host) for (const w of h.workers) out.add(w);
+  const holds = deps.hosts?.get(host)?.holds ?? {};
   for (const d of (await deps.templates?.list()) ?? [])
     for (const b of d.builds) if (b.worker && holds[b.buildId] !== undefined) out.add(b.worker);
   return out;

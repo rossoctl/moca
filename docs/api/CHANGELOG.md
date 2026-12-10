@@ -53,6 +53,14 @@ profile's exact size within its maximums, [#1206](https://github.com/rossoctl/mo
   X15 stays refused (`422 policy_refused`, rule `X15` or `envelope`). Fix it with one
   `PUT /v1/policy` that lowers `exact` or raises the maximums.
 
+Fix (egress records cover declared templates,
+[#1267](https://github.com/rossoctl/moca/issues/1267)):
+
+- `GET /v1/hosts/{host}/wanted`'s `egressSids` and `POST /v1/hosts/{host}/egress` took only a host's
+  store-built workers, so a sandbox on a declared template (`SH_SANDBOX_TEMPLATES`, such as
+  `default`) got no egress log: its events were counted `refused`, and the agent shipped none
+  (`egressNotOurs`). A host now also reports the declared workers `SH_EGRESS_HOSTS` gives it.
+
 Change (the default policy admits the public registries): a deployment that has not stored a policy
 now admits `<default>` and `docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`,
 `registry.k8s.io`, `public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev`, so a
