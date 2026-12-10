@@ -33,7 +33,7 @@ through the store.
 ## Declared templates
 
 A declared template is an entry in `SBX_TEMPLATES_FILE`, served by one worker listed in
-`SBX_WORKERS`, both in the env file `setup.sh` reads ([the install reference](install.md)). It has
+`SBX_WORKERS`, both in the env file `setup.sh` reads ([the settings reference](settings.md)). It has
 no owner, it is visible to everyone, and it needs no activation: its worker is the deployment's to
 run, always on. The short version, from a container image:
 
@@ -63,7 +63,7 @@ any other, by you or by a user, and [the user page](../../sandbox/how-to/templat
 is the procedure. A host agent builds and probes it, and the control plane registers it by policy.
 
 **With template auto-install, the host installs each build's worker.** On a deployment with
-`SBX_TEMPLATE_AUTO_INSTALL=1` ([the install reference](install.md#self-serve-templates-the-template-store-and-auto-install)),
+`SBX_TEMPLATE_AUTO_INSTALL=1` ([the install reference](settings.md#self-serve-templates-the-template-store-and-auto-install)),
 the host agent that built a registered build installs its worker the first time a lease wants it,
 with a worker token from the control plane, and renews that token at half its life. There is no
 operator step per build: the activation reads `activating` while the host installs and starts the
@@ -233,3 +233,7 @@ error: <code>}`), and the others go on too.
   is `default`.
 - On a host-built template that is not active, the first create takes a lease and waits for the worker
   ([Templates, builds and activation](../../sandbox/concepts/templates.md)).
+
+Checked on 2026-12-09 against a deployment at v0.12.0 with mocactl from main: `templates promote`,
+its `(no change)` rerun, `promote --demote`, `templates owners`, and `templates quota … --clear`.
+The declared-template steps are _(unverified)_ on that date.
