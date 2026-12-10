@@ -6573,4 +6573,143 @@ describe('system-wide first (self-serve templates §7)', () => {
   });
 });
 
+describe('the long-poll wanted read (#1281)', () => {
+  /** host-1's wanted read with the long-poll parameters, and an abort signal when given. */
+  const wantedAt = (d: TestDeps, q: Record<string, string>, signal?: AbortSignal) =>
+    HANDLERS.hostWanted!(
+      {
+        ...asHost('host-1'),
+        query: new URLSearchParams(q),
+        ...(signal ? { signal } : {}),
+      } as Parameters<NonNullable<typeof HANDLERS.hostWanted>>[0],
+      d,
+    );
+  /** The held read's waits, stepped on the test clock: each one advances `now` by `stepMs`. */
+  const stepping = (d: TestDeps, stepMs: number, each?: (i: number) => Promise<void> | void) => {
+    let i = 0;
+    d.wantedSleep = async () => {
+      i += 1;
+      now += stepMs;
+      await each?.(i);
+    };
+    return () => i;
+  };
+  const one = async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    return d;
+  };
+
+  it('answers at once, with no version, without wait (an older agent sees no change)', async () => {
+    const d = await one();
+    const waits = stepping(d, 500);
+    const b = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect(b).not.toHaveProperty('version');
+    expect(waits()).toBe(0);
+  });
+
+  it('answers at once with a version for wait without since, and refuses since without wait', async () => {
+    const d = await one();
+    const waits = stepping(d, 500);
+    const b = (await wantedAt(d, { wait: '25' })).body as Body;
+    expect(b.version).toMatch(/^w1:[0-9a-f]{32}$/);
+    expect(waits()).toBe(0);
+    await expect(wantedAt(d, { since: b.version as string })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    await expect(wantedAt(d, { wait: '25', since: 'x' })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    await expect(wantedAt(d, { wait: '-1' })).rejects.toMatchObject({ code: 'invalid_request' });
+  });
+
+  it('holds a read whose since is current until an activate changes the state', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    const waits = stepping(d, 500, async (i) => {
+      if (i === 2) await activate(d, 't1');
+    });
+    const b = (await wantedAt(d, { wait: '25', since: v0 })).body as Body;
+    expect(waits()).toBe(2);
+    expect(b.version).not.toBe(v0);
+    expect(b.run).toEqual([{ template: 't1', buildId: hash('1'), worker: 'sbx_t1' }]);
+  });
+
+  it('answers a held read when a lease runs out, with no write behind the change', async () => {
+    const d = await one();
+    await activate(d, 't1', alice, { leaseSeconds: 60 });
+    // 50 s into the 60 s lease: still wanted, so the held read starts from `run` holding it.
+    now += 50_000;
+    const held = (await wantedAt(d, { wait: '25' })).body as Body;
+    expect(held.run).toHaveLength(1);
+    const v0 = held.version as string;
+    const waits = stepping(d, 5_000);
+    const b = (await wantedAt(d, { wait: '25', since: v0 })).body as Body;
+    expect(b.version).not.toBe(v0);
+    expect(b.run).toEqual([]);
+    expect(waits()).toBeGreaterThan(0);
+  });
+
+  it('answers unchanged, with the same version, when wait runs out', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    const waits = stepping(d, 4_000);
+    const b = (await wantedAt(d, { wait: '10', since: v0 })).body as Body;
+    expect(b.version).toBe(v0);
+    expect(waits()).toBe(3);
+  });
+
+  it('holds a wait above 25 s for 25 s at most', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    const waits = stepping(d, 5_000);
+    expect(((await wantedAt(d, { wait: '600', since: v0 })).body as Body).version).toBe(v0);
+    expect(waits()).toBe(5);
+  });
+
+  it('ends the hold when the client goes away', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    const gone = new AbortController();
+    const waits = stepping(d, 500, (i) => {
+      if (i === 1) gone.abort();
+    });
+    await wantedAt(d, { wait: '25', since: v0 }, gone.signal);
+    expect(waits()).toBe(1);
+  });
+
+  it("re-reading during a hold keeps a preempt ask's first time (asks are not re-applied)", async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1, [hash('1')]);
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't2' } }), d);
+    await activate(d, 't1');
+    attachedNow = ['sbx_t1'];
+    expect(
+      (await HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d))
+        .status,
+    ).toBe(201);
+    expect((await activate(d, 't2', bob)).body).toMatchObject({ queued: true });
+    const first = (await wantedAt(d, { wait: '25' })).body as Body;
+    expect(first.preempt).toHaveLength(1);
+    const asked = now;
+    // Twenty re-reads in a 10 s hold, each one the read a poll makes.
+    const waits = stepping(d, 500);
+    expect(
+      ((await wantedAt(d, { wait: '10', since: first.version as string })).body as Body).version,
+    ).toBe(first.version);
+    expect(waits()).toBe(20);
+    // The ask still counts from its first time: it expires PREEMPT_ASK_TTL_S after it, not after
+    // the last re-read.
+    now = asked + (PREEMPT_ASK_TTL_S - 1) * 1000;
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBe(hash('2'));
+    now = asked + (PREEMPT_ASK_TTL_S + 1) * 1000;
+    expect(d.hosts!.askedFor('sbx_t1', Math.floor(now / 1000))).toBeUndefined();
+  });
+});
+
 void sha256Hex;

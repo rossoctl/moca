@@ -2,7 +2,7 @@ import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
-import { buildRecordOf, recordDigest } from './provenance.js';
+import { buildRecordOf, recordDigest, sha256Hex } from './provenance.js';
 import {
   buildById,
   buildByRef,
@@ -887,13 +887,40 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    */
   hostWanted: async (ctx, deps) => {
     const host = hostOf(ctx);
-    const nowS = seconds(deps);
-    const grace = (deps.hosts?.get(host)?.idleGraceSeconds ?? 0) > 0;
-    const answer = await wantedAnswer(deps, host, nowS, hostViewsOf(deps), grace);
-    const egressSids = egressAccepts(await hostSandboxes(deps, host, nowS), nowS)
-      .map((r) => r.wsk)
-      .sort();
-    return { ...answer, body: { ...answer.body, egressSids } };
+    const { since, waitS } = wantedWaitOf(ctx);
+    const read = async () => {
+      const nowS = seconds(deps);
+      const grace = (deps.hosts?.get(host)?.idleGraceSeconds ?? 0) > 0;
+      const answer = await wantedAnswer(deps, host, nowS, hostViewsOf(deps), grace);
+      const egressSids = egressAccepts(await hostSandboxes(deps, host, nowS), nowS)
+        .map((r) => r.wsk)
+        .sort();
+      return { ...answer, body: { ...answer.body, egressSids } };
+    };
+    let answer = await read();
+    // Without `wait` the answer is today's, at once, and carries no `version`, so an older agent
+    // sees nothing new. With `wait` it carries the wanted state's version; with `since` equal to
+    // it, the request is held until the state changes or `wait` runs out (#1281).
+    if (waitS === undefined) return answer;
+    let version = wantedVersion(answer.body);
+    if (since === version && waitS > 0) {
+      // The wanted state is computed on every read, and part of it changes with time alone (a
+      // lease running out, an idle grace ending, a preempt ask's TTL, the egress grace), so the
+      // held read re-reads it rather than waiting on a write. Each re-read is the read an agent's
+      // poll makes: wantedAnswer's side effects on the host registry (the preempt asks, a stored
+      // refusal cleared) are idempotent across reads (an ask keeps its first time), so re-reading
+      // applies nothing a sequence of polls would not. One control-plane replica today: the
+      // activate and the held request meet in this process, so no change signal is shared.
+      const deadline = deps.now() + waitS * 1000;
+      const sleep = deps.wantedSleep ?? realSleep;
+      while (version === since && deps.now() < deadline && !ctx.signal?.aborted) {
+        await sleep(Math.min(WANTED_RECHECK_MS, Math.max(0, deadline - deps.now())), ctx.signal);
+        if (ctx.signal?.aborted) break;
+        answer = await read();
+        version = wantedVersion(answer.body);
+      }
+    }
+    return { ...answer, body: { ...answer.body, version } };
   },
 
   /**
@@ -1614,6 +1641,55 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     };
   },
 };
+
+/** The longest a held wanted read waits (#1281): under the routes' and proxies' idle timeouts. */
+export const WANTED_WAIT_MAX_S = 25;
+/** How often a held wanted read re-reads the wanted state (#1281). */
+export const WANTED_RECHECK_MS = 500;
+/** A version is the digest's prefix: `w1:` and 32 hex characters. */
+const WANTED_VERSION_RE = /^w1:[0-9a-f]{32}$/;
+
+/**
+ * The long-poll parameters of a wanted read (#1281): `wait` (whole seconds, 0 to 25; above 25 is
+ * held to 25) and `since` (a version an earlier answer carried). Absent `wait`: no version, no hold.
+ */
+function wantedWaitOf(ctx: RequestCtx): { since?: string; waitS?: number } {
+  const w = ctx.query.get('wait');
+  const s = ctx.query.get('since');
+  if (w === null) {
+    if (s !== null) throw new CpError('invalid_request', 'since needs wait');
+    return {};
+  }
+  if (!/^\d{1,6}$/.test(w)) throw new CpError('invalid_request', 'wait must be whole seconds');
+  if (s !== null && !WANTED_VERSION_RE.test(s))
+    throw new CpError('invalid_request', 'since must be a version a wanted answer carried');
+  return { waitS: Math.min(Number(w), WANTED_WAIT_MAX_S), ...(s !== null ? { since: s } : {}) };
+}
+
+/**
+ * The wanted state's version (#1281): a digest of what the agent acts on (`run`, `stop`, `remove`,
+ * `preempt`, `starting`, `graced`), not of `egressSids`, which changes with every sandbox and
+ * would wake the agent for nothing it starts or stops. None of these carries a per-read field.
+ */
+export function wantedVersion(body: Record<string, unknown>): string {
+  const { run, stop, remove, preempt, starting, graced } = body;
+  const key = JSON.stringify({ run, stop, remove, preempt, starting, graced });
+  return `w1:${sha256Hex(key).slice(0, 32)}`;
+}
+
+/** A real wait of `ms`, ended early by `signal`. */
+function realSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
 
 /**
  * The wanted answer (§6.3), for GET /v1/hosts/{host}/wanted: `run` in the wanted order (first

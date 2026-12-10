@@ -234,12 +234,18 @@ export function buildHandler(deps: CpDeps): (req: IncomingMessage, res: ServerRe
       const source = clientSource(req, deps.config.trustedProxyHops ?? 0);
       const rawIdem = req.headers['idempotency-key'];
       const idempotencyKey = Array.isArray(rawIdem) ? rawIdem[0] : rawIdem;
+      // A held request (the long-poll wanted read, #1281) ends its hold when the client goes away.
+      const gone = new AbortController();
+      res.once('close', () => {
+        if (!res.writableEnded) gone.abort();
+      });
       const ctx: RequestCtx = {
         params: matched.params,
         query: url.searchParams,
         body: undefined,
         ...(source !== undefined ? { source } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        signal: gone.signal,
       };
 
       // AUTHENTICATION FIRST, then the body. `authorize` reads only headers, so the order is free --
