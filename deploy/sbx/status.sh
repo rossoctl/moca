@@ -10,7 +10,9 @@
 # The cluster side reads setup.sh's own env file (SBX_NAMESPACE, SBX_WORKERS) and, optionally,
 # SBX_STATUS_HOSTS: ssh targets ([user@]host, whitespace-separated) on which it also runs the host
 # side, by piping this script to `ssh TARGET sudo -n bash -s -- --host ...` (no checkout needed on
-# the host; the ssh user needs passwordless sudo). It prints one `key: value` line each for:
+# the host; the ssh user needs passwordless sudo). It first prints `cluster: <context> (<server>)`,
+# the kubectl context and API server in use (so a run against the wrong cluster is obvious), then one
+# `key: value` line each for:
 #   - token lifetime: SH_SANDBOX_TOKEN_TTL_SECONDS from the sbx-settings ConfigMap;
 #   - workers attached / not attached: each SBX_WORKERS id with a presence record in Redis's
 #     sh:sandbox:records hash (the relay writes one per attached worker), and any record whose id is
@@ -52,13 +54,21 @@
 # SBX_ENV_DIR, SBX_SRV and SBX_LIBEXEC_DIR default to /etc/sbx, /srv/sbx and /usr/local/libexec,
 # as install-host.sh's do.
 #
-# Exit: 0 whenever it could report, even when something was unreachable (that is reported as
-# `unavailable` or `unreachable`); 2 for a usage or settings error.
+# Exit: 0 when every check could be read; 1 when at least one could not (a line reports it as
+# `unavailable`, `unreadable`, `unreachable`, `unknown` or `missing`); 2 for a usage or settings
+# error. A status view that could not read a check must not read as healthy from its exit code.
 set -euo pipefail
 
 USAGE='status.sh [--env-file FILE] | status.sh --host [--token-ttl-seconds N] [--max-lifetime-seconds N] [--idle-ceiling-seconds N]'
 die() { echo "deploy/sbx/status.sh: $*" >&2; exit 2; }
-say() { printf '%s: %s\n' "$1" "$2"; }
+status_incomplete=0
+say() {
+  # Any value the check could not produce makes the run exit 1, whichever side printed it.
+  case "$2" in
+  unavailable* | unreachable* | unreadable* | unknown* | 'failed ('* | 'missing ('*) status_incomplete=1 ;;
+  esac
+  printf '%s: %s\n' "$1" "$2"
+}
 
 # ---------------------------------------------------------------------------------------------
 # The host side. Self-contained (no lib.sh): it also runs as a script piped over ssh.
@@ -214,6 +224,19 @@ host_main() {
 
 redis() { kubectl exec -n "$NS" statefulset/redis -c redis -- redis-cli "$@" </dev/null 2>/dev/null; }
 
+# The kubectl context and API server this run talks to. `kubectl config` reads the local kubeconfig
+# and does not contact the server, so it also names a context whose login has expired: the line says
+# which cluster a failing check would have read.
+cluster_identity() {
+  local ctx server
+  if ! ctx="$(kubectl config current-context </dev/null 2>/dev/null)" || [[ -z "$ctx" ]]; then
+    say 'cluster' 'unavailable (kubectl config current-context failed)'
+    return 0
+  fi
+  server="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' </dev/null 2>/dev/null)" || server=''
+  say 'cluster' "$ctx${server:+ ($server)}"
+}
+
 cluster_settings() {
   local json
   TTL='' MAXLIFE='' CEIL=''
@@ -306,23 +329,29 @@ cluster_exec() {
 HOST_TARGET_RE='^([A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*$'
 
 cluster_hosts() {
-  local t rc remote err self="${BASH_SOURCE[0]:-}"
+  local t rc remote err out self="${BASH_SOURCE[0]:-}"
   [[ -n "${SBX_STATUS_HOSTS:-}" ]] || return 0
   remote='sudo -n bash -s -- --host'
   [[ -z "$TTL" ]] || remote+=" --token-ttl-seconds $TTL"
   [[ -z "$MAXLIFE" ]] || remote+=" --max-lifetime-seconds $MAXLIFE"
   [[ -z "$CEIL" ]] || remote+=" --idle-ceiling-seconds $CEIL"
   err="$(mktemp)"
+  out="$(mktemp)"
   for t in $SBX_STATUS_HOSTS; do
     rc=0
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$t" "$remote" <"$self" 2>"$err" | sed "s/^/host $t /" || rc=$?
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$t" "$remote" <"$self" >"$out" 2>"$err" || rc=$?
+    sed "s/^/host $t /" "$out"
     if ((rc == 255)); then
       say "host $t" 'unreachable (ssh exit 255)'
+    elif ((rc == 1)) && [[ -s "$out" ]]; then
+      # The host side exits 1 when one of its own checks was unavailable; its prefixed lines above
+      # say which, and the cluster-side run is incomplete too.
+      status_incomplete=1
     elif ((rc != 0)); then
       say "host $t" "failed (exit $rc): $(head -1 "$err" | tr -cd '[:print:]')"
     fi
   done
-  rm -f "$err"
+  rm -f "$err" "$out"
 }
 
 cluster_main() {
@@ -341,6 +370,7 @@ cluster_main() {
   done
   for w in kubectl jq; do command -v "$w" >/dev/null || die "needs $w on PATH"; done
   NS="$SBX_NAMESPACE"
+  cluster_identity
   cluster_settings
   cluster_workers
   cluster_sandboxes
@@ -354,3 +384,5 @@ if [[ "${1:-}" == --host ]]; then
 else
   cluster_main "$@"
 fi
+# 0 when every check was read, 1 when at least one was not; usage and settings errors exit 2 above.
+exit "$status_incomplete"

@@ -462,6 +462,9 @@ wants it: users go from an image to a running sandbox with nobody touching the d
 
 `deploy/sbx/status.sh --env-file <file>` reports, read-only, which workers are attached, the live
 and retained sandboxes, and the last hour's Exec latency and error rate from the relay's audit lines.
+Its first line names the `kubectl` context and API server in use; a check it cannot read says
+`unavailable` and makes the command exit 1, so a script does not read an unreadable check as
+healthy — it exits 0 only when every check was read.
 On a KVM host, `sudo deploy/sbx/status.sh --host` reports the units, the workspace disk, the
 janitor's last run and one host sample (see [the runbook](runbook.md#8-status-and-the-audit-lines)).
 

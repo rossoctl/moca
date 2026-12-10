@@ -772,13 +772,18 @@ Service and its two NetworkPolicies in place, inert: nothing listens on 9445.
 
 `deploy/sbx/status.sh` is read-only. It reads the audit lines of the relay's current pod only, so
 right after the relay rolls (any `setup.sh` change that alters its settings or keys) the "last
-hour" figures cover less than an hour. From a machine with `kubectl` access to the namespace:
+hour" figures cover less than an hour. Its first line names the `kubectl` context and API server it
+is talking to, so a run against the wrong cluster is obvious. It exits 0 only when every check was
+read: a check that could not be is printed as `unavailable`, `unreadable`, `unreachable`, `unknown`
+or `missing`, and makes the run exit 1. Usage and settings errors exit 2. From a machine with
+`kubectl` access to the namespace:
 
 ```bash
 deploy/sbx/status.sh --env-file <env file>
 ```
 
 ```
+cluster: sbx-cluster (https://api.example.com:6443)
 token lifetime: 900 s
 workers attached: sbx_default sbx_py312
 workers not attached: none
