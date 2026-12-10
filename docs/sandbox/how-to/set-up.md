@@ -29,7 +29,8 @@ mocactl sbx --help
 ```
 
 `mocactl sbx --help` starts with `An sbx sandbox is a workspace on the sandbox service`. If it
-prints `unknown command "sbx"` instead, your `mocactl` predates v0.7.0: run the installer again.
+prints mocactl's general `usage:` list instead (and a bare `mocactl sbx` says
+`unknown command "sbx"`), your `mocactl` predates v0.7.0: run the installer again.
 The installer's closing hint about `SH_CONTROL_PLANE_URL` is for the harness: skip it.
 
 ## Log in
@@ -58,14 +59,18 @@ and the deployment's maximum (30 days by default):
 mocactl sbx up --lifetime 36h
 ```
 
-`--template` and `--lifetime` apply only when `up` creates the sandbox. On an existing one, `up`
-reuses it as it is, and says so:
+Check what you got with `mocactl sbx get`, which shows the template and the lifetime.
 
-```text
-sbx up: sbx-bd91ae38eb94c6bb465ae9a593 keeps its 7 d lifetime; --lifetime applies only to a new sandbox
-```
+Both apply when `up` creates the sandbox. On a repository whose sandbox already exists:
 
-To start over with other settings, pull what you want, then `mocactl sbx rm` and `up` again.
+- `--lifetime` is ignored, with a warning:
+
+  ```text
+  sbx up: sbx-bd91ae38eb94c6bb465ae9a593 keeps its 7 d lifetime; --lifetime applies only to a new sandbox
+  ```
+
+- `--template` naming another template stops `up`: pull the sandbox's work, `mocactl sbx rm` it,
+  and run `up --template <id>` again.
 
 ## Work in several worktrees
 

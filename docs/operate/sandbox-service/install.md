@@ -39,17 +39,20 @@ Each **KVM host** needs what the [microVM tier](../harness/microvm-tier.md) list
 Firecracker, jailer), outbound TCP 443 to the attach host, a moca checkout of the same version, and
 Go to build two binaries:
 
-- the sandbox service's own worker, at `/usr/local/libexec/sbx/microvm-worker`:
+- the sandbox service's own worker, at `/usr/local/libexec/sbx/microvm-worker`, built from the
+  checkout's root:
 
   ```bash
-  sudo CGO_ENABLED=0 go build -o /usr/local/libexec/sbx/microvm-worker ./remote-worker/cmd/microvm-worker
+  CGO_ENABLED=0 go build -o microvm-worker ./remote-worker/cmd/microvm-worker
+  sudo install -D -m 0755 microvm-worker /usr/local/libexec/sbx/microvm-worker
   ```
 
 - the egress proxy, at `/usr/local/bin/moca-egress` (the install refuses without it, unless
   `--no-egress`):
 
   ```bash
-  sudo CGO_ENABLED=0 go build -o /usr/local/bin/moca-egress ./remote-worker/cmd/moca-egress
+  CGO_ENABLED=0 go build -o moca-egress ./remote-worker/cmd/moca-egress
+  sudo install -m 0755 moca-egress /usr/local/bin/moca-egress
   ```
 
 ## 1. Write the env file
@@ -74,7 +77,7 @@ A subject is `github:` plus the numeric GitHub user id, not the login. A user wh
 is told their own subject by `mocactl sbx login`, so they can send it to you.
 
 The templates file lists one template per worker in `SBX_WORKERS`. A template id is lower-case
-letters, digits and dashes; `tools` is what `mocactl sbx templates list` shows:
+letters, digits and dashes, and unique; `tools` is what `mocactl sbx templates list` shows:
 
 ```json
 [
@@ -103,7 +106,7 @@ deploy/sbx/setup.sh --env-file ~/sbx.env
 rule. It writes the control plane's settings to ConfigMaps, its generated keys and tokens to
 Secrets, and one bundle per worker and one for the janitor under `deploy/sbx/.generated/`. Keep
 that directory between runs: later runs read it
-([Checks setup.sh makes](settings.md#checks-setupsh-makes)).
+([Lifetimes, tokens and certificates](settings.md#lifetimes-tokens-and-certificates)).
 
 Check that the three pods run:
 
@@ -154,7 +157,7 @@ ssh <host> rm -r sbx-janitor
 
 It needs `jq` and `curl` on the host, and runs every 15 minutes. If the API Route's certificate
 is not publicly trusted, set `SBX_API_CA_FILE` before step 2, or every janitor run logs
-`skipped` ([The janitor](settings.md#the-janitor)).
+`skipped` ([the janitor's wait](settings.md#lifetimes-tokens-and-certificates)).
 
 ## 6. Optional: let users make their own templates
 
@@ -172,9 +175,13 @@ agent also installs the workers of the builds it made, so no operator step is le
 
    It writes one bundle per template host, `deploy/sbx/.generated/host-agent/<id>/`.
 
-2. On each template host, copy the bundle over. With egress credentials on, run
-   `sudo deploy/sbx/install-host.sh --egress .generated/egress/<host id>` first. Then install the
-   agent:
+2. On each template host, work from the moca checkout the agent builds from (`/srv/sbx/src` by
+   default). Copy the host's bundle there, for example to `~/host-agent-bundle`. With egress
+   credentials on (`SBX_EGRESS_CREDENTIALS=1`, which also needs `SBX_EGRESS_HOSTS`), copy
+   `deploy/sbx/.generated/egress/<host id>` over too and install it first, because the agent
+   starts claiming builds as soon as it is installed:
+   `sudo /srv/sbx/src/deploy/sbx/install-host.sh --egress <copied egress bundle>`. Then install
+   the agent:
 
    ```bash
    sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle --kernel /path/to/vmlinux
@@ -206,8 +213,8 @@ everyone, see [Offer templates to every user](offer-templates.md).
    ```
 
    It reports the attached workers, the live and retained sandboxes, and the last hour's `Exec`
-   latency and error rate. A line that says `unavailable` means `status.sh` could not reach the
-   cluster: check your `kubectl` login.
+   latency and error rate. A line that says `unavailable` names the `kubectl` call that failed:
+   most often the `kubectl` login has expired, or points at another cluster.
 
 2. On each KVM host:
 
@@ -226,8 +233,8 @@ everyone, see [Offer templates to every user](offer-templates.md).
    With a host agent, `sudo /usr/local/libexec/sbx-host-agent.sh --check` ends with
    `ready: this host can claim template builds`.
 
-3. As an enrolled user, run the [sandbox quickstart](../../sandbox/quickstart.md) up to
-   `mocactl sbx doctor`. Every check says `ok`.
+3. As an enrolled user, run steps 1 to 3 of the [sandbox quickstart](../../sandbox/quickstart.md),
+   then `mocactl sbx doctor` in that repository. Every check says `ok`.
 
 4. Optional: run the live smoke ([the runbook, §13](runbook.md#13-live-smoke)), which checks
    isolation between two users, deletion and the janitor.

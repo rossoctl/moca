@@ -2265,7 +2265,7 @@ first, and idle personal workers give way to them
 With `SBX_TEMPLATE_AUTO_INSTALL=1`, a registered store build's worker is installed by the host that
 built it, with nobody touching the deployment
 ([self-serve templates design](../../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
-§4, §8). A new deployment sets it from the start ([the install reference](settings.md#self-serve-templates-the-template-store-and-auto-install));
+§4, §8). A new deployment sets it from the start ([the settings reference](settings.md#self-serve-templates-the-template-store-and-auto-install));
 an existing one turns it on in the order of
 [the upgrade notes](../day-2/upgrades.md#upgrade-notes). It is opt-in: re-running `setup.sh` never
 turns it on, because it also turns template creation off for every user without a memory allowance

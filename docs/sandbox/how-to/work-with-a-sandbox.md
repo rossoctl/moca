@@ -20,7 +20,8 @@ bound to the current repository; `--sandbox <id or name>` names another one.
   [lease mode](lease-mode.md).
 - **One command at a time.** A sandbox runs one call at a time, so batch the work: read several
   files in one call, run the whole test suite in one call. The agent's tools refuse a call that
-  would wait more than 30 s behind another one (`sandbox busy: … retry later`).
+  would wait more than 30 s behind another one (`sandbox busy: … retry later`), and the service
+  refuses a third call in flight on one sandbox (from another terminal, say) the same way.
 
 ## Run a command
 
@@ -36,7 +37,8 @@ mocactl sbx run -- sh -c 'cd src && ls | wc -l'
 echo 'make test 2>&1 | tail -20' | mocactl sbx run
 ```
 
-`run` exits with the command's own exit code, or:
+Like `ssh`, `run` passes the remote side's terminal escape sequences through to your terminal.
+It exits with the command's own exit code, or:
 
 | Exit  | Means                                                                                  |
 | ----- | -------------------------------------------------------------------------------------- |
@@ -84,7 +86,9 @@ nothing.
   curl: (56) Received HTTP code 403 from proxy after CONNECT
   ```
 
-  Retrying does not help. Ask your operator to add the host, and name it.
+  A plain-HTTP request gets a body saying the host is not on the sandbox's egress allowlist
+  (`403 destination_denied`). Retrying does not help. Ask your operator to add the host, and name
+  it.
 
 - **See what the sandbox reached.** `mocactl sbx egress` lists the hosts it connected to and the
   ones it was refused, from the host's egress records. Records exist only for a sandbox on a
@@ -103,7 +107,8 @@ again, and says so on stderr:
 sbx: template 'my-python' is unavailable: retry after the wait; waiting 30 s for the template's worker
 ```
 
-Ctrl-C ends the wait. To avoid it for a template many people use, ask an admin to make it
+A worker is never stopped while it runs a command, and a command sent while it was stopping is
+sent once more after the wait, since it had not started. Ctrl-C ends the wait. To avoid it for a template many people use, ask an admin to make it
 system-wide ([Make your own templates](templates.md#if-your-template-was-stopped-to-make-room)).
 
 ## Run a long job
@@ -142,7 +147,8 @@ finish under the cap, and keep the progress in `/workspace`.
    ```
 
 Pick a `--timeout` each step fits in. A step that times out (124) or whose sandbox failed (125)
-leaves no `.done` marker, so the next loop repeats it: make each step safe to run again. A tool
+leaves no `.done` marker, and the loop stops; running the loop again repeats that step, so make
+each step safe to run again. A tool
 that already checkpoints (a test runner that skips what passed, a build that keeps its outputs in
 `/workspace`) needs no markers: run it again until it finishes.
 

@@ -109,10 +109,15 @@ so the agent has neither the sandbox's tools nor its own; delete .claude/setting
 
 Both answers are recorded against the directory you started `claude` **in**, while `.mcp.json` is
 found by searching upwards, so start Claude Code from the repository root
-([#577](https://github.com/rossoctl/moca/issues/577)). `mocactl sbx claude` passes the server
-with `--mcp-config` and `--strict-mcp-config` instead: it asks only the folder trust, from any
-directory, and loads no MCP server but the sandbox's
-([Start it through mocactl](connect-agents.md#start-it-through-mocactl)).
+([#577](https://github.com/rossoctl/moca/issues/577)). The folder trust is inherited by
+subdirectories.
+
+`mocactl sbx claude` passes the server with `--mcp-config` and `--strict-mcp-config` instead: it
+asks only the folder trust, from any directory, and loads no MCP server but the sandbox's
+([Start it through mocactl](connect-agents.md#start-it-through-mocactl)). It also gets past an
+earlier decline: the flag-scoped server is not the project-scoped one that
+`disabledMcpjsonServers` turns away, and Claude Code 2.1.246 or later asks nothing about the
+project's copy under `--strict-mcp-config`.
 
 ## Undo it
 

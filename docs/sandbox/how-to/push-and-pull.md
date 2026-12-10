@@ -66,13 +66,17 @@ mocactl sbx push
 ```
 
 `push` replaces the sandbox's tree with your whole working tree, whatever directory you run it
-from. It refuses while the sandbox holds changes you have not pulled:
+from (from a subdirectory it says so first): every file git would commit, plus untracked files
+that are not ignored. To check, `mocactl sbx status` then prints
+`no changes in the sandbox since the last pull`. It refuses while the sandbox holds changes you
+have not pulled:
 
 ```text
 sbx: the sandbox has changes not yet pulled: run mocactl sbx pull, or push --force to discard them
 ```
 
-Pull them first, or pass `--force` to discard them. Like `up`, `push` leaves out files that may
+Pull them first, or pass `--force` to discard them. `up` on such a sandbox leaves it unpushed,
+with a warning, and still succeeds. Like `up`, `push` leaves out files that may
 hold secrets (`.env*`, `*.pem`, `*.key`, `id_*`); `--include-secrets` sends them anyway.
 
 ## Files a pull never writes

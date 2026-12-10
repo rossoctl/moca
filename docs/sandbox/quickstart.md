@@ -26,8 +26,8 @@ the agent's work as a patch.
 - **A sandbox service deployment**: its API host, and a GitHub account that is enrolled in it.
   Moca is self-hosted, so ask whoever runs yours, or
   [deploy one](../operate/sandbox-service/install.md).
-- **Claude Code.** OpenCode and Pi work with the same steps. For Codex and IBM Bob, see
-  [Run your coding agent](how-to/connect-agents.md).
+- **Claude Code.** For OpenCode, Pi, Codex or IBM Bob, follow these steps but start your agent as
+  [Run your coding agent](how-to/connect-agents.md) shows in step 4.
 
 ## 1. Install mocactl
 

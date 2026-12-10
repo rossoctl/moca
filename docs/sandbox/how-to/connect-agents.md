@@ -57,7 +57,8 @@ mocactl sbx claude
   servers, run `claude` yourself.
 - It turns off Claude Code's local tools itself (`--disallowed-tools`) and its auto-memory
   (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), so it also works in a directory `up` did not configure:
-  `mocactl sbx claude --sandbox <id>`.
+  `mocactl sbx claude --sandbox <id>`. In a repository `up --cortex` set up, it leaves the local
+  tools to Cortex, as `up` does, and says so when it starts.
 
 ### In scripts
 
@@ -116,7 +117,8 @@ Codex reads no configuration from your repository, so `up` cannot configure it. 
    codex login --device-auth      # on a machine with no browser
    ```
 
-   Or set `OPENAI_API_KEY` in your environment. To check which one Codex found:
+   Or store an API key once (`printenv OPENAI_API_KEY | codex login --with-api-key`), or set
+   `OPENAI_API_KEY` (or `CODEX_API_KEY`) in your environment. To check which one Codex found:
 
    ```bash
    codex doctor | grep -A3 "auth "    # expect: ✓ auth
@@ -143,13 +145,16 @@ off. With the shell tool off, a session uses the sandbox's tools in practice, bu
 model's choice, not a guarantee. Add `-c sandbox_mode="read-only"` for Codex's own filesystem
 confinement as well.
 
-**To run Codex without the launcher**, pass the server yourself:
+**To run Codex without the launcher**, pass the server yourself, with the environment variables
+it needs to find your login:
 
 ```bash
-codex -c 'mcp_servers.sandbox={command="mocactl",args=["sbx","mcp"]}' --disable shell_tool
+codex -c 'mcp_servers.sandbox={command="mocactl",args=["sbx","mcp"],env_vars=["MOCACTL_SBX_URL","XDG_CONFIG_HOME","XDG_STATE_HOME"]}' \
+  --disable shell_tool
 ```
 
-The same flags with `mcp list` at the end check that your Codex takes them:
+`mocactl sbx codex` needs a Codex that takes `-c` and `--disable`. The same flags with `mcp list`
+at the end check yours; if it errors on the flags, upgrade Codex:
 
 ```text
 Name     Command  Args     Env  Cwd  Status   Auth
@@ -157,8 +162,9 @@ sandbox  mocactl  sbx mcp  -    -    enabled  Unsupported
 ```
 
 `Auth Unsupported` is expected: the sandbox server does not use MCP's own authentication. Codex
-passes a stdio server only an allowlist of environment variables, so `mocactl sbx codex` forwards
-`MOCACTL_SBX_URL`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, and the server finds your login.
+passes a stdio server only an allowlist of environment variables, which is why the line above
+names `MOCACTL_SBX_URL`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`. `mocactl sbx codex` names them
+for you, and forwards `--control-plane-url` when you pass one.
 
 ## IBM Bob
 
@@ -195,10 +201,12 @@ whose command line differs from earlier versions.
 sandbox; `Execute Command` ran on your laptop. "Do not use any local tool" in the prompt does not
 help: Bob ignores it.
 
-**Keep Bob's approval prompts on.** Bob has no deny list, so its confirmation is the only check
-on a local call. Prefer `bob chat`, which shows each call, over `bob run`, which does not; and do
+**Keep Bob's approval prompts on.** Bob has no deny list (its `--allowed-tools` only skips the
+confirmation; it takes no tool away), so its confirmation is the only check on a local call. Prefer `bob chat`, which shows each call, over `bob run`, which does not; and do
 not combine auto-approval (`--trust`, or "yolo") with a laptop or sandbox you care about. Bob takes
-a prompt only through a subcommand or flag: `bob chat`, `bob -p "…"` or `bob run "…"`.
+a prompt only through a subcommand or flag: `bob chat`, `bob -p "…"` or `bob run "…"`. `bob run`
+is headless: a task Bob wants to ask about ends with the question unanswered and nothing written,
+and `pull` then says `nothing to pull`, which is not a broken round trip.
 
 If `bob mcp list` shows no `sandbox` server, run `mocactl sbx up` again. To add it by hand:
 `bob mcp add sandbox -- mocactl sbx mcp`. If Bob cannot start it, `mocactl` is not on the `PATH`

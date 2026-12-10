@@ -105,6 +105,7 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   `disabledMcpjsonServers` to `.claude/settings.local.json`. `mocactl sbx doctor` reports it; delete
   that key (or the file, which `up` never writes) and select **Use this MCP server** the next time
   Claude Code asks ([details](agent-configuration.md#the-first-claude-asks-about-the-sandbox-server)).
+  Or start it with `mocactl sbx claude`, which a past decline does not affect.
 - **`claude -p` says the sandbox tools were denied**: Claude Code ignores the project's allow
   rule in a folder it has not trusted yet. Start `claude` there once and accept the trust, or pass
   `--allowedTools 'mcp__sandbox__*'` ([Claude Code in scripts](connect-agents.md#in-scripts)).
