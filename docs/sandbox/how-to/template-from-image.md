@@ -327,7 +327,7 @@ worker and its snapshot once 10 minutes have passed since the build's last sandb
 60 s (14 minutes by default, 59 minutes at most), and in the default `per-exec` mode only
 `/workspace` is kept from one command to the next: no process, nor any file elsewhere. Run a
 longer job as steps that save their progress under `/workspace`
-([Long jobs](work-with-a-sandbox.md#long-jobs)).
+([Run a long job](work-with-a-sandbox.md#run-a-long-job)).
 
 ## 7. Make it available to others
 
@@ -387,3 +387,8 @@ reused, so the same create queues a new one). Every rule id and error code is in
 - [Template API](../reference/templates-api.md): the routes, error codes, rule ids and quotas.
 - [The image gate and its rules](../reference/image-gate.md): the gate record the gated profiles
   need, and every rule it and the create check.
+
+Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09, with a moca-ready
+Python 3.12 image already pushed: steps 4 to 6 (dry run, create, `follow` registered in 84 s,
+`activate --wait`, a sandbox from it, `deactivate`, and `retire --wait`, 10 min). Building and
+pushing the image (step 3) is _(unverified)_ on that date.

@@ -134,3 +134,7 @@ and `LeaseControl` reads, resets or changes the lease. See
 All the flags: [`mocactl sbx` reference](../reference/cli-sbx.md).
 
 **See also.** [Lease mode explainer](../../project/explainers/index.md): a step-through diagram of what a lease keeps and what it costs.
+
+Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09: `create --mode lease`
+(from a terminal), `/tmp` kept between commands, `get`, `reset`, `mode per-exec`, and
+`proc start`, `list`, `logs` and `stop` at `lease+processes`.

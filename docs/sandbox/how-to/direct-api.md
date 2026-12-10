@@ -4,26 +4,32 @@ sidebar_position: 9
 
 # Call the sandbox API from your own code
 
-The sandbox is also reachable from your own code over gRPC (`sandbox/v1`):
+This page shows how to run commands in a sandbox from your own code (a script, an SDK, a local
+tool) by calling `SandboxExec` over gRPC (`sandbox/v1`). `mocactl sbx` is the supported command
+line; this guide is for everything else. For the control-plane calls behind each `mocactl sbx`
+command, and one table of errors and retry rules across REST, SSE and gRPC, see
+[Build a client](../../api/client-guide.md).
+
+**The fastest start** is the example client, which applies every rule on this page:
 
 ```bash
-eval "$(mocactl sbx env)"
+cd docs/api/examples        # in a checkout of the moca repository
+python3 -m venv .venv && .venv/bin/pip install grpcio grpcio-tools
+.venv/bin/python -m grpc_tools.protoc -I ../../../proto --python_out=. --grpc_python_out=. \
+    sandbox/v1/sandbox.proto
+eval "$(mocactl sbx env)"   # the bound sandbox; or: mocactl sbx env <sandbox id>
+.venv/bin/python sbx.py run 'uname -a; ls -la'
 ```
 
-prints, for the bound sandbox, `export` lines for a client: `SBX_ADDR`, `SBX_TLS`,
+`mocactl sbx env` prints, for the sandbox, `export` lines for a client: `SBX_ADDR`, `SBX_TLS`,
 `SBX_SANDBOX_ID`, `SBX_WORKSPACE_KEY`, `SBX_TOKEN_CMD` and, when the endpoint's certificate is
 self-issued, `SBX_CA_FILE`. `mocactl sbx token` prints a fresh token; `mocactl sbx token
 --renew-every 600` prints a new one every 600 seconds, one line each, until stopped, for a
 long-lived client that reads its next token from a pipe. With `--json`, each line is an object
 with the `token`, its `expiresAt` and the sandbox's `sandboxExpiresAt` (epoch seconds, as the
-control plane returns them; a control plane from before `sandboxExpiresAt` leaves it out). Each token printed counts as use of the
-sandbox, so a `--renew-every` pump keeps it alive whether or not its client runs commands. The rest of this page is what a client sends.
-
-How to run commands in a moca sandbox service sandbox from your own code (a script, an SDK, a local tool) by
-calling `SandboxExec` over gRPC. `mocactl sbx` is the supported command line; this guide is for
-everything else.
-For the control-plane calls behind each `mocactl sbx` command, and one table of errors and retry
-rules across REST, SSE and gRPC, see [Build a client](../../api/client-guide.md).
+control plane returns them; a control plane from before `sandboxExpiresAt` leaves it out). Each
+token printed counts as use of the sandbox, so a `--renew-every` pump keeps it alive whether or
+not its client runs commands. The rest of this page is what a client sends.
 
 ## What it is
 
@@ -494,3 +500,7 @@ back base64-encoded in grpcurl's JSON.
 
 **Other languages:** generate a client from the one proto file with `buf generate` or `protoc`.
 Moca's own TypeScript client is generated in `packages/k8s-sandbox/src/gen/`.
+
+Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09: the Python examples
+(`sandbox_v1_client.py`, `sbx.py run`, and the offline unit tests). The `grpcurl` call is
+_(unverified)_.

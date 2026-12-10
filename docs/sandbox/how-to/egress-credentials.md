@@ -19,31 +19,35 @@ example). It is not a secret and is useless anywhere else: sent straight to GitH
 
 ## GitHub
 
-Create a **fine-grained personal access token** limited to the repositories your sandboxes need,
-with only the permissions you want the agent to have. Moca does not narrow it further: the token's
-scope is your limit. Then store it, reading it from stdin so it stays out of your shell history:
+1. Create a **fine-grained personal access token** on GitHub, limited to the repositories your
+   sandboxes need and to the permissions you want the agent to have. Moca does not narrow it
+   further: the token's scope is your limit.
+2. Store it, reading it from a file or stdin so it stays out of your shell history:
 
-```bash
-mocactl sbx credentials presets          # the available presets
-mocactl sbx credentials add github --preset github < token.txt
-```
+   ```bash
+   mocactl sbx credentials add github --preset github < token.txt
+   ```
 
-The `github` preset covers `github.com` (git over HTTPS) and `api.github.com` (`gh`). In the
-sandbox, `git clone`, `git push` and `gh pr create` then work against those repositories. The
-`github-mcp` preset does the same for GitHub's remote MCP server (`api.githubcopilot.com`); the
-same PAT works, and `.mcp.json` needs no token. `api.githubcopilot.com` is not on the default
+   The `github` preset covers `github.com` (git over HTTPS) and `api.github.com` (`gh`).
+   `mocactl sbx credentials presets` lists the others.
+
+3. Wait a minute, then check from the sandbox:
+
+   ```bash
+   mocactl sbx run -- sh -c 'curl -s -o /dev/null -w "%{http_code}\n" \
+     -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user'
+   ```
+
+   `200` means the proxy injected your token: in the sandbox, `GH_TOKEN` is still
+   `moca-placeholder`. `401` means no credential was injected. The proxy caches a missing
+   credential for up to 60 s by default, so a check right after `credentials add` may still say
+   `401`; there is nothing to add again.
+
+In the sandbox, `git clone`, `git push` and `gh pr create` now work against those repositories.
+
+The `github-mcp` preset does the same for GitHub's remote MCP server (`api.githubcopilot.com`);
+the same token works, and `.mcp.json` needs no token. `api.githubcopilot.com` is not on the default
 egress allowlist: the operator must add it, or the preset gets `403 destination_denied`.
-
-To test if this works, run the following:
-
-```bash
-mocactl sbx run -- sh -c 'curl -s -o /dev/null -w "%{http_code}\n" \
-  -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user'
-```
-
-`401` before the credential is stored, `200` after. A request made before the store is answered
-from a cached _no-credential_ for up to 60 s by default, so the first retry right after
-`credentials add` may still say `401`. Wait out the minute; there is nothing to re-add.
 
 ## List and delete
 
@@ -70,7 +74,8 @@ mocactl sbx credentials add docs-mcp --host mcp.corp.example/docs --kind bearer 
 
 A destination is `host[:port][/prefix]`: the port defaults to 443, and a prefix limits the token
 to that path (several MCP servers behind one gateway each get their own). Wildcard hosts are not
-supported. Two of your credentials cannot hold the identical destination (`409 destination_conflict`); nested prefixes such as `mcp.corp.example` and `mcp.corp.example/jira` are fine, and the longest matching prefix wins.
+supported. Two of your credentials cannot hold the identical destination (`destination 'github.com' is
+already held by credential 'github'`, `409 destination_conflict`); nested prefixes such as `mcp.corp.example` and `mcp.corp.example/jira` are fine, and the longest matching prefix wins.
 
 ## Kubernetes and OpenShift clusters
 
@@ -124,3 +129,7 @@ For one-off commands the file can be skipped: `kubectl --server https://api.clus
 - An upstream can send back a cookie it minted from your token, or echo the request's headers in
   a response; either would reach the sandbox. Use narrowly scoped, short-lived tokens, and store
   only services your operator trusts.
+
+Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09: the `github` preset
+(`200` with the placeholder), and a bearer credential on a path prefix. The Kubernetes example is
+_(unverified)_.

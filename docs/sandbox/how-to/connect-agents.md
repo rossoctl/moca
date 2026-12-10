@@ -7,299 +7,208 @@ sidebar_position: 2
 > **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
 > limits may change.
 
-**Run your agent** in a repository you have brought up
-([Install, log in and bring a repository up](set-up.md)). The supported agents differ in how they are wired and in how
-much `up` can take away:
+This page shows how to run each supported coding agent against your sandbox, interactively and
+from scripts. It assumes you have run `mocactl sbx up` in the repository
+([Install, log in and bring a repository up](set-up.md)).
 
-| Agent                       | How it gets the server                                                              | Its local tools                                                      |
-| --------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| **Claude Code**             | `up` writes `.mcp.json` + `.claude/settings.json`; or `mocactl sbx claude`, per run | Denied (`permissions.deny`), or left to Cortex with `--cortex`       |
-| **OpenCode**                | `up` writes `opencode.json`                                                         | Denied (`tools.<name>: false`)                                       |
-| **[Codex CLI](#codex-cli)** | `mocactl sbx codex`, per run — it reads no project config                           | Shell tool off; `unified_exec` cannot be disabled                    |
-| **[IBM Bob](#ibm-bob)**     | `up` writes `.bob/mcp.json` + `.bob/settings.json`                                  | **Not denied, and preferred** — name the sandbox tools in the prompt |
-| **Pi**                      | `up` writes `.pi/mcp.json` + `.pi/settings.json`                                    | Denied (`defaultTools` selects none), once the project is trusted    |
+| Agent                           | How it reaches the sandbox                                                   | Its local tools                                                         |
+| ------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **[Claude Code](#claude-code)** | `up` writes `.mcp.json` and `.claude/settings.json`; or `mocactl sbx claude` | Turned off (`permissions.deny`), or left to Cortex with `--cortex`      |
+| **[OpenCode](#opencode)**       | `up` writes `opencode.json`                                                  | Turned off (`tools.<name>: false`)                                      |
+| **[Pi](#pi)**                   | `up` writes `.pi/mcp.json` and `.pi/settings.json`                           | Turned off (`defaultTools` selects none), once the project is trusted   |
+| **[Codex CLI](#codex-cli)**     | `mocactl sbx codex`, per run: Codex reads no project configuration           | Shell tool off; `unified_exec` cannot be turned off                     |
+| **[IBM Bob](#ibm-bob)**         | `up` writes `.bob/mcp.json` and `.bob/settings.json`                         | **Not turned off, and preferred**: name the sandbox tools in the prompt |
 
-Claude Code, OpenCode and Pi need nothing beyond `up`, so start them as you normally do:
+Every agent gets the same tools from the sandbox: `bash`, `read`, `write`, `edit`, `grep`, `find`,
+`ls` and `sandbox_info`. What `up` writes, file by file, is in
+[What `sbx up` changes in your repository](agent-configuration.md).
 
-```bash
-claude
-```
+## Claude Code
 
-or
+1. Start Claude Code in the repository root, not a subdirectory:
 
-```bash
-opencode
-```
+   ```bash
+   claude
+   ```
 
-or
+2. The first time, Claude Code asks whether you trust the folder. Select **Yes, I trust this
+   folder**: the highlighted default, **No, exit**, quits. An older Claude Code then asks about the
+   project's `sandbox` MCP server: select **Use this MCP server**, because the highlighted default
+   declines it and leaves the agent with no tools at all.
+3. Check the connection: type `/mcp`. It lists `sandbox` as connected.
+4. Ask for the work as usual.
 
-```bash
-pi
-```
+Claude Code also warns that it did not load `CLAUDE.md`, because the rule that turns off its
+local `Read` tool covers that file too. That is expected; to load your project's `CLAUDE.md`, see
+[`sbx up --cortex`](agent-configuration.md#loading-your-projects-claudemd-sbx-up---cortex).
 
-Start it in the repository root, not a subdirectory. Claude Code asks once to approve the
-project's `sandbox` MCP server: choose **"Use this MCP server"** — the highlighted default
-declines and leaves the agent with no tools at all
-([The first `claude` asks about the sandbox server](agent-configuration.md#the-first-claude-asks-about-the-sandbox-server)). If it asks whether you trust the
-folder, accept that too. Pi likewise asks whether to trust the project, and records the answer
-per folder (`~/.pi/agent/trust.json`), so a fresh clone or worktree — a new directory — asks its
-one question again. Then ask for work as usual ("the tests fail, fix them"). The agent's tools are now `sandbox`'s
-(`bash`, `read`, `write`, `edit`, `grep`, `find`, `ls` and `sandbox_info`); its local tools are
-denied.
+### Start it through mocactl
 
-Or start Claude Code through `mocactl` and skip the MCP server question:
+`mocactl sbx claude` starts Claude Code with the sandbox server for one run, and asks nothing
+about the server:
 
 ```bash
 mocactl sbx claude
 ```
 
-The launcher registers the sandbox's MCP server for that one run (`--mcp-config`, nothing
-written, no approval asked), and it works from any directory, not just the root. Claude Code
-still asks once whether you trust the folder, if it has not asked there yet — answer yes and
-that question never returns either. It is the smaller
-session: `--strict-mcp-config` means Claude Code loads no MCP server but the sandbox's, so run
-`claude` yourself when you want your own servers.
+- It works from any directory of the repository, and writes nothing.
+- Claude Code still asks once whether you trust the folder.
+- The session loads no MCP server but the sandbox's (`--strict-mcp-config`). To keep your own
+  servers, run `claude` yourself.
+- It turns off Claude Code's local tools itself (`--disallowed-tools`) and its auto-memory
+  (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), so it also works in a directory `up` did not configure:
+  `mocactl sbx claude --sandbox <id>`.
 
-The launcher denies Claude Code's local tools itself, with `--disallowed-tools` and the same
-list `up` writes. That covers directories with no `.claude/settings.json` from `up`, such as
-`mocactl sbx claude --sandbox SANDBOX` outside a repository. `--strict-mcp-config` alone limits only
-the MCP servers, not the built-in tools. In a repository `up --cortex` set up, the launcher
-leaves the local tools to Cortex, as `up` does, and says so when it starts.
+### In scripts
 
-It also sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` for the run, so your machine's auto-memory stays
-out of the session in every mode, with or without `up`'s settings.
-
-Headless use (scripts, CI) works the same way, without the prompts:
+Claude Code applies the project's allow rule for the sandbox tools only in a folder you have
+trusted. In a folder you have not, `claude -p` denies every sandbox call. So either start
+`claude` there once and accept the trust, or allow the tools on the command line:
 
 ```bash
-claude -p "Fix the failing test and run the suite" --mcp-config .mcp.json --strict-mcp-config
+claude -p "Fix the failing test and run the suite" \
+  --mcp-config .mcp.json --strict-mcp-config --allowedTools 'mcp__sandbox__*'
+```
+
+The same holds for `mocactl sbx claude -- -p "…"`.
+
+## OpenCode
+
+Start OpenCode in the repository root, then ask for the work as usual:
+
+```bash
+opencode
+```
+
+`opencode mcp list` shows `sandbox` as connected. From a script:
+
+```bash
 opencode run "Fix the failing test and run the suite"
 ```
 
+## Pi
+
+Start Pi in the repository root:
+
+```bash
+pi
+```
+
+Pi asks whether to trust the project, and reads `.pi/mcp.json` and `.pi/settings.json` only once
+you do. It records the answer per directory (`~/.pi/agent/trust.json`), so a fresh clone or
+worktree asks again. _(Unverified on 2026-12-09.)_
+
 ## Codex CLI
 
-Start to finish, in a repository you have already run `mocactl sbx up` in:
+Codex reads no configuration from your repository, so `up` cannot configure it. Start it through
+`mocactl` instead, which passes the sandbox server on the command line for that one run.
 
-```bash
-# 1. install Codex (Node.js 22 or later, the same floor as mocactl)
-npm install -g @openai/codex
+1. Install Codex (Node.js 22 or later):
 
-# 2. give it credentials — its own account, not your sandbox login
-codex login                      # a ChatGPT plan, in a browser
-# or: export OPENAI_API_KEY=...  and skip the login
+   ```bash
+   npm install -g @openai/codex
+   ```
 
-# 3. check it took
-codex doctor | grep -A3 "auth "  # expect: ✓ auth
+2. Give Codex its own credentials. This is your OpenAI or ChatGPT account, not your sandbox login:
 
-# 4. run it against the sandbox (mocactl passes the server; nothing is written)
-mocactl sbx codex -- "Run the test suite and fix what fails"
+   ```bash
+   codex login                    # a ChatGPT plan, in a browser
+   codex login --device-auth      # on a machine with no browser
+   ```
 
-# 5. bring the work back
-mocactl sbx pull --apply
-```
+   Or set `OPENAI_API_KEY` in your environment. To check which one Codex found:
 
-There is no step for configuring Codex, because there is nothing to configure: `mocactl sbx codex`
-passes the server on the command line for that one run.
+   ```bash
+   codex doctor | grep -A3 "auth "    # expect: ✓ auth
+   ```
 
-**In detail**, step by step — why each one is there, and what to check when it does not behave.
+3. Run it against the sandbox:
 
-**Install it** (Node.js 22 or later, the same floor as `mocactl`):
+   ```bash
+   mocactl sbx codex                                               # the TUI
+   mocactl sbx codex -- "Fix the failing test and run the suite"   # one task
+   ```
 
-```bash
-npm install -g @openai/codex
-codex --version
-```
+   Inside the TUI, `/mcp` lists the server's tools, each as `sandbox.<tool>`.
 
-`mocactl sbx codex` needs a Codex that takes `-c` and `--disable`, which 0.163.0 and 0.164.0 do
-(those are the versions it was tested against). To check your own, pass both and see the server
-listed:
+4. Take the work back with `mocactl sbx pull --apply`.
 
-```bash
-codex -c 'mcp_servers.sandbox={command="mocactl",args=["sbx","mcp"]}' --disable shell_tool mcp list
-```
+Anything after `--` goes to Codex, so its own flags work
+(`mocactl sbx codex -- -c sandbox_mode="read-only"`). `--sandbox <id>` before the `--` names a
+sandbox other than the bound one.
 
-```
-Name     Command  Args     Env  Cwd  Status   Auth
-sandbox  mocactl  sbx mcp  -    -    enabled  Unsupported
-```
+**Codex's local tools are restricted, not turned off.** `mocactl sbx codex` passes
+`--disable shell_tool`, but Codex's `unified_exec` also runs local commands and cannot be turned
+off. With the shell tool off, a session uses the sandbox's tools in practice, but that is the
+model's choice, not a guarantee. Add `-c sandbox_mode="read-only"` for Codex's own filesystem
+confinement as well.
 
-If it errors on the flags, upgrade. (`Auth Unsupported` is expected: the sandbox server does not
-use MCP's own authentication.)
-
-**Give it credentials.** This is Codex's own account, nothing to do with your sandbox-service
-login — `mocactl sbx login` does not authenticate Codex, and Codex never sees your sandbox token.
-Either:
-
-```bash
-codex login                                   # a ChatGPT plan, in a browser
-codex login --device-auth                     # ... on a machine with no browser
-printenv OPENAI_API_KEY | codex login --with-api-key   # an API key, stored once
-```
-
-or set `OPENAI_API_KEY` (or `CODEX_API_KEY`) in your environment and skip `login` altogether.
-Check which it found:
-
-```bash
-codex doctor | grep -A3 "auth "
-```
-
-```
-  ✓ auth         auth is provided by environment
-      auth storage mode        File
-      auth.json path (file backend/fallback) ~/.codex/auth.json
-      auth env vars present    OPENAI_API_KEY
-```
-
-`✗ auth no Codex credentials were found` means neither is in place. Credentials live in
-`~/.codex/auth.json` (or `$CODEX_HOME`), outside your repository, so they are never pushed to a
-sandbox — `up` skips `.env*`, `*.pem`, `*.key` and `id_*` as well.
-
-**Point it at the sandbox.** `up` cannot configure Codex as it does the other two: Codex reads no
-project-local configuration, so there is no file in your repository to put the server in. Start it
-through `mocactl` instead, which passes the server for that one run and writes nothing:
-
-```bash
-mocactl sbx codex                                               # the TUI
-mocactl sbx codex -- "Fix the failing test and run the suite"    # one-shot
-```
-
-Anything after `--` goes to Codex, so its own flags still work
-(`mocactl sbx codex -- -c sandbox_mode="read-only"`, or `--sandbox ID` before the `--` to name a
-sandbox other than the bound one). Inside the TUI, `/mcp` lists the server's tools: `bash`, `read`,
-`write`, `edit`, `grep`, `find`, `ls` and `sandbox_info`, each as `sandbox.<tool>`. To run it
-yourself, that is:
+**To run Codex without the launcher**, pass the server yourself:
 
 ```bash
 codex -c 'mcp_servers.sandbox={command="mocactl",args=["sbx","mcp"]}' --disable shell_tool
 ```
 
-Codex does not give a stdio MCP server its own environment — the server sees only Codex's
-allowlist (`HOME`, `PATH`, `SHELL`, `LANG`, `TMPDIR`, the `NODE_EXTRA_CA_CERTS` family, …) and
-whatever the server asks for. `mocactl sbx codex` therefore asks for `MOCACTL_SBX_URL`,
-`XDG_CONFIG_HOME` and `XDG_STATE_HOME`, so the server reads the same login and talks to the same
-control plane as you do, and forwards `--control-plane-url` when you pass one. Anything else you
-set in your shell does not reach it; Claude Code and OpenCode pass everything, so this is specific
-to Codex.
+The same flags with `mcp list` at the end check that your Codex takes them:
 
-A session looks like this — every call through the sandbox, your tree untouched until you pull:
-
-```
-• Called sandbox.bash   └ Ran 1 test in 0.000s / FAILED (failures=1)
-• Called sandbox.edit
-• Called sandbox.bash   └ OK
+```text
+Name     Command  Args     Env  Cwd  Status   Auth
+sandbox  mocactl  sbx mcp  -    -    enabled  Unsupported
 ```
 
-**Codex's local tools are restricted, not denied.** `--disable shell_tool` (which
-`mocactl sbx codex` passes) turns off its shell tool, but `unified_exec` also runs local commands
-and cannot be disabled: both `--disable unified_exec` and `-c features.unified_exec=false` are
-ignored. In practice a session with `shell_tool` off uses the sandbox's tools, but that is the
-model's choice rather than a guarantee, so unlike Claude Code and OpenCode there is no deny list
-behind it. Codex's own sandbox is the protection that remains: add `-c sandbox_mode="read-only"`
-if you want its filesystem confinement as well.
+`Auth Unsupported` is expected: the sandbox server does not use MCP's own authentication. Codex
+passes a stdio server only an allowlist of environment variables, so `mocactl sbx codex` forwards
+`MOCACTL_SBX_URL`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, and the server finds your login.
 
 ## IBM Bob
 
-Start to finish, in a repository you have already run `mocactl sbx up` in. The commands below are
-Bob 2.0.9's; it is the version this was tested against, and its CLI differs from earlier Bob's:
+`up` configures Bob, but it **cannot turn off Bob's own tools**, and Bob prefers them. Name the
+sandbox tools in every prompt, or Bob runs the work on your laptop. These steps are for Bob 2.0.9,
+whose command line differs from earlier versions.
 
-```bash
-# 1. install Bob-Shell: https://bob.ibm.com/docs/ide/getting-started/install
-bob --version
+1. Install Bob-Shell ([IBM's instructions](https://bob.ibm.com/docs/ide/getting-started/install)),
+   and give it its own credentials: `export BOB_API_KEY=…`, or log in when `bob chat` asks.
+2. Check that Bob loads the server:
 
-# 2. give it credentials — its own account, not your sandbox login
-export BOB_API_KEY=...           # or let `bob chat` log you in interactively
+   ```bash
+   bob mcp list
+   ```
 
-# 3. check up wired it, and that Bob loads the server
-bob mcp list                     # expect: sandbox: mocactl sbx mcp | enabled | stdio | workspace
+   ```text
+   sandbox: mocactl sbx mcp | enabled | stdio | workspace
+   ```
 
-# 4. run it, from the repository root, NAMING the sandbox tools (see below).
-#    Check `mocactl sbx templates list` carries your language before asking for a build or test run.
-bob chat
-#    then, in the session, something whose result you can check:
-#    "Using the sandbox bash and write tools, add a CHANGES.md at the top of /workspace
-#     listing the five files changed most recently, newest first."
+   That shows the configuration, not a live connection. Inside `bob chat`, `/mcp` shows the
+   server `● Connected`, with its tool count.
 
-# 5. bring the work back
-mocactl sbx pull --apply
-```
+3. Start `bob chat` in the repository root, and name the sandbox tools in the prompt, with a
+   result you can check:
 
-Prefer `bob chat` for the first run: `bob run` is headless, so a task Bob wants to ask about ends
-with the question unanswered and nothing written. Give it work whose output you can verify — a file
-that was not there before is the clearest signal the round trip worked. Asking it to "fix what
-fails" or to tidy something already tidy can legitimately produce no change, and `pull` then says
-`nothing to pull`, which looks like a broken round trip but is not one.
+   ```text
+   Using the sandbox bash and write tools, add a CHANGES.md at the top of /workspace
+   listing the five files changed most recently, newest first.
+   ```
 
-**Name the sandbox tools in the prompt.** This is the one thing to get right, and it is not
-optional politeness: with the server connected and working, Bob will still reach for its own local
-tools for an ordinary request, and run on your laptop instead of in the sandbox. Saying
-"using the sandbox bash tool", or naming another of them, routes it correctly. Saying "do not use
-any local tool" does **not**: that instruction is ignored. See the warning below for why `up` cannot
-enforce this.
+4. Take the work back with `mocactl sbx pull --apply`.
 
-The server's tools are `bash`, `read`, `write`, `edit`, `grep`, `find`, `ls` and `sandbox_info`.
-Name the one the job needs — `write` creates a file, `edit` only changes one that already exists.
+**Watch where each call runs.** `Bash (sandbox)` and `Edit (sandbox)` in a call block ran in the
+sandbox; `Execute Command` ran on your laptop. "Do not use any local tool" in the prompt does not
+help: Bob ignores it.
 
-If step 3 shows no `sandbox` server, run `mocactl sbx up` again — it merges the entry into Bob's
-config. If Bob cannot start the server, check that `mocactl` is on the `PATH` Bob inherits, since
-that is the command Bob runs: a GUI-launched Bob may not have your shell's `PATH`.
+**Keep Bob's approval prompts on.** Bob has no deny list, so its confirmation is the only check
+on a local call. Prefer `bob chat`, which shows each call, over `bob run`, which does not; and do
+not combine auto-approval (`--trust`, or "yolo") with a laptop or sandbox you care about. Bob takes
+a prompt only through a subcommand or flag: `bob chat`, `bob -p "…"` or `bob run "…"`.
 
-Unlike Codex there is no launcher, because `up` can configure Bob; and unlike Claude Code and
-OpenCode, **`up` cannot take Bob's own tools away** — see the warning below before using it
-unattended.
+If `bob mcp list` shows no `sandbox` server, run `mocactl sbx up` again. To add it by hand:
+`bob mcp add sandbox -- mocactl sbx mcp`. If Bob cannot start it, `mocactl` is not on the `PATH`
+that Bob inherits.
 
-**In detail.** Bob 2.0.9 takes a prompt by flag or subcommand, never as a bare argument
-(`bob "do the thing"` fails with `too many arguments`):
+## Next steps
 
-```bash
-bob chat                                          # interactive TUI
-bob -p "Using the sandbox bash tool, …"           # prompt flag
-bob run "Using the sandbox bash tool, …"          # headless, one task
-```
+- [Take the work back, and send more](push-and-pull.md).
+- [Troubleshoot](troubleshoot.md#the-agent) an agent that runs locally or has no tools.
 
-**`up` configures it for you**, unlike Codex. Which file Bob reads depends on its version, so `up`
-writes both `.bob/settings.json` and `.bob/mcp.json` with the same `sandbox` entry: Bob 2.0.9 reads
-`.bob/mcp.json` (what `bob mcp add` writes, at its default `workspace` scope) and ignores
-`.bob/settings.json`, which earlier Bob read. `bob mcp list` shows it:
-
-```
-sandbox: mocactl sbx mcp | enabled | stdio | workspace
-```
-
-Note that this reports what is **configured**, not a live connection: it does not prove the server
-starts. Inside `bob chat`, `/mcp` does — it shows the server, its tool count and `● Connected`.
-That is the check worth running when you are not sure.
-
-To add the entry by hand — if `up` could not, or you are on a Bob whose filename is neither of the
-two above — note that stdio arguments need a `--` separator:
-
-```bash
-bob mcp add sandbox -- mocactl sbx mcp
-```
-
-**Bob's local tools are not denied, and it prefers them.** It has no equivalent of Claude Code's
-`permissions.deny`: `--allowed-tools` only waives the confirmation prompt, it does not take a tool
-away, so Bob can read and write your laptop's files whenever the model asks. Nothing `up` writes can
-change that. Two things follow, and the second is the one that surprises people:
-
-- **It will use them by default.** A prompt that does not name the sandbox tools is likely to run
-  locally even with the sandbox connected and healthy. The tool name in each call block is the only
-  reliable sign of where a command ran: `Bash (sandbox)` and `Edit (sandbox)` are the sandbox's;
-  `Execute Command` is your laptop. Watch for the latter.
-- **Its own confirmation is the only control you have.** Leave the default approval mode on so each
-  call is shown before it runs, and prefer `bob chat` over `bob run` while you are learning what a
-  prompt does: the TUI shows each tool call, and `bob run` does not. Anything that auto-approves
-  tool calls — `--trust`, and whatever your Bob spells "yolo" — removes that last check: do not
-  combine it with a sandbox, or a laptop, you care about. If your Bob offers a sandbox of its own,
-  that is the better home for unattended work.
-
-`bob run` refuses an untrusted folder outright
-(`"<path>" is not a trusted folder. Pass --trust to run in this folder, or run Bob Shell
-interactively and choose a trust level.`). Prefer choosing the level in `bob chat` over passing
-`--trust` blind.
-
-**Toolchains.** The sandbox templates carry the Pi toolchain — `bash`, `git`, Python 3, `ripgrep`,
-`curl` — and the VM reaches only the hosts on the egress allowlist, and none on a template without
-egress, so a toolchain the template lacks can be fetched only from an allowlisted host. Reading,
-grepping and editing work; compiling does not, for a language the template does not carry. Check `mocactl sbx templates list` before asking Bob for a build or a test run, and expect it to report a
-missing compiler rather than produce one. (If it silently succeeds instead, check the tool names: it
-may have used your laptop's.)
+Tested on 2026-12-09, against a sandbox service at v0.12.0 with mocactl from main: Claude Code
+2.1.311, interactive and headless; OpenCode 1.19.6 and Codex 0.175.0, `mcp list`
+only (no OpenCode or Codex session was run). Pi and IBM Bob are _(unverified)_.

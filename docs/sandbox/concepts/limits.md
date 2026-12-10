@@ -26,7 +26,7 @@ sidebar_position: 2
   and is capped at, that: a larger `--timeout` is cut to it, with a note. A command still running
   30 s after its token expires is cancelled. Split longer work into steps that each finish under
   the cap and save their progress under `/workspace`
-  ([Long jobs](../how-to/work-with-a-sandbox.md#long-jobs)).
+  ([Run a long job](../how-to/work-with-a-sandbox.md#run-a-long-job)).
 - **Only `/workspace` persists between commands** in the default `per-exec` mode. Each command runs
   in a VM of its own, removed when the command returns: `/tmp`, the home directory, installs
   outside `/workspace`, and every process, including one started with `&`, `nohup` or `setsid`,
