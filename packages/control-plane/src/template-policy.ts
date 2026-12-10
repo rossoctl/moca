@@ -58,6 +58,11 @@ export interface Policy {
    * Registry hosts an image may come from (the first path component of `repository@sha256:...`).
    * A reference with no host (`images/moca-microvm@...`) is the build host's default
    * registry, allowed as `<default>`. Hosts compare case-insensitively.
+   *
+   * The default policy admits `<default>` and the popular public registries (Docker Hub, GHCR,
+   * Quay, Microsoft, Google, Kubernetes, AWS Public ECR, Red Hat, IBM and Chainguard), so a
+   * subject can build from them without an admin widening the policy first. Narrow one down with
+   * `allowedRepositories`, or take it out of `allowedRegistries`.
    */
   allowedRegistries: string[];
   /**
@@ -208,7 +213,22 @@ export const DEFAULT_POLICY: Policy = {
     },
   },
   defaultProfile: 'base',
-  allowedRegistries: ['<default>'],
+  // The build host's own registry (Moca's curated images), and the popular public registries, so
+  // self-serve creates need no policy change for them. Admins narrow any of these with
+  // allowedRepositories, or remove one here.
+  allowedRegistries: [
+    '<default>',
+    'docker.io',
+    'ghcr.io',
+    'quay.io',
+    'mcr.microsoft.com',
+    'gcr.io',
+    'registry.k8s.io',
+    'public.ecr.aws',
+    'registry.access.redhat.com',
+    'icr.io',
+    'cgr.dev',
+  ],
   trustedGateRecords: [],
   quota: { templates: 100, buildsQueued: 10, active: 8, owned: DEFAULT_OWNED },
 };

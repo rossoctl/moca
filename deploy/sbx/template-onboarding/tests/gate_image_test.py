@@ -334,6 +334,14 @@ class Record(unittest.TestCase):
         for ref, kept in [
             (f"docker.io/library/python@{DIGEST}", "docker.io/library/python"),   # the allowlist names the host
             (f"ghcr.io/org/app@{DIGEST}", "ghcr.io/org/app"),
+            (f"quay.io/org/app@{DIGEST}", "quay.io/org/app"),
+            (f"registry.k8s.io/sig-storage/csi@{DIGEST}", "registry.k8s.io/sig-storage/csi"),
+            (f"gcr.io/project/app@{DIGEST}", "gcr.io/project/app"),
+            (f"mcr.microsoft.com/dotnet/runtime@{DIGEST}", "mcr.microsoft.com/dotnet/runtime"),
+            (f"public.ecr.aws/docker/library/python@{DIGEST}", "public.ecr.aws/docker/library/python"),
+            (f"registry.access.redhat.com/ubi9/ubi@{DIGEST}", "registry.access.redhat.com/ubi9/ubi"),
+            (f"icr.io/ibm/app@{DIGEST}", "icr.io/ibm/app"),
+            (f"cgr.dev/chainguard/python@{DIGEST}", "cgr.dev/chainguard/python"),
             (f"localhost:5056/app@{DIGEST}", "app"),                               # a test registry: dropped
             (f"registry.internal.example/team/x@{DIGEST}", "team/x"),              # a private one: dropped
             (f"team/app@{DIGEST}", "team/app"),                                    # no host named

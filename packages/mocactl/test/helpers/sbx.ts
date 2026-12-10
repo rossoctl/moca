@@ -97,7 +97,7 @@ export function setup(opts: { loggedIn?: boolean; expired?: boolean } = { logged
   return { home, env, paths, io };
 }
 
-/** `GET /v1/policy`'s answer: the default policy (template-policy.ts DEFAULT_POLICY), its two profiles. */
+/** `GET /v1/policy`'s answer: a policy with two profiles, narrowed to the build host's registry. */
 export const policyView = (over: Record<string, unknown> = {}) => ({
   policy: {
     schema: 'moca-template-policy/1',

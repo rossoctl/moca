@@ -19,6 +19,19 @@ import {
 import { admin, ctx, makeDeps, NOW_MS } from './helpers/deps.js';
 
 const D = `sha256:${'a'.repeat(64)}`;
+/** The default policy's public hosts: `<default>` is the build host's own registry, not a host. */
+const PUBLIC_HOSTS = [
+  'docker.io',
+  'ghcr.io',
+  'quay.io',
+  'mcr.microsoft.com',
+  'gcr.io',
+  'registry.k8s.io',
+  'public.ecr.aws',
+  'registry.access.redhat.com',
+  'icr.io',
+  'cgr.dev',
+];
 // The repository's worked example spec, as a `base` create (no gate record, no benchmark fields).
 const EX = resolve(__dirname, '../../../deploy/sbx/template-onboarding/examples');
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -103,9 +116,38 @@ describe('the create rule', () => {
     // The build host's default registry (the curated images) has no list: every repository passes.
     expect(failed(create(`images/moca-microvm@${D}`, HUB))).toBeUndefined();
     expect(failed(create(`images/anything@${D}`, HUB))).toBeUndefined();
-    // And the default policy, with no allowedRepositories at all, behaves exactly as before.
+    // The default policy lists no repositories: the public registries it admits stay open.
     expect(failed(create(`images/moca-microvm@${D}`, DEFAULT_POLICY))).toBeUndefined();
-    expect(failed(create(`docker.io/library/python@${D}`, DEFAULT_POLICY))).toBe('registry');
+    expect(failed(create(`docker.io/library/python@${D}`, DEFAULT_POLICY))).toBeUndefined();
+    expect(failed(create(`ghcr.io/rossoctl/moca@${D}`, DEFAULT_POLICY))).toBeUndefined();
+  });
+
+  it('admits the popular public registries by default, and no others', () => {
+    for (const host of PUBLIC_HOSTS) {
+      expect(DEFAULT_POLICY.allowedRegistries, host).toContain(host);
+      // Not only the constant: an image from the host passes the registry rule.
+      expect(failed(create(`${host}/team/app@${D}`, DEFAULT_POLICY)), host).toBeUndefined();
+    }
+    // A host outside the defaults is still refused until an admin adds it.
+    expect(failed(create(`registry.example.com/x@${D}`, DEFAULT_POLICY))).toBe('registry');
+  });
+
+  it("keeps gate-image.py's public registries in sync with the default", () => {
+    // The gate tool keeps a host in a record and a spec only when it is public, and writes that
+    // repository as the spec's image. A host it drops makes the create's image host-less, which
+    // registryOf reads as <default>: the build pulls the wrong registry. One list, checked here.
+    const py = readFileSync(
+      resolve(__dirname, '../../../deploy/sbx/template-onboarding/gate-image.py'),
+      'utf8',
+    );
+    const tuple = py.match(/^PUBLIC_REGISTRIES = \(([\s\S]*?)\)$/m);
+    expect(tuple).not.toBeNull();
+    const gateHosts = [...tuple![1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect([...gateHosts].sort()).toEqual([...PUBLIC_HOSTS].sort());
+    // The policy's hosts are exactly these, plus the build host's own registry.
+    expect(DEFAULT_POLICY.allowedRegistries.filter((r) => r !== '<default>').sort()).toEqual(
+      [...PUBLIC_HOSTS].sort(),
+    );
   });
 
   it.each([
@@ -183,13 +225,13 @@ describe('PUT /v1/policy', () => {
     await d.policy!.set(before, admin.sub);
     const next = {
       ...before,
-      allowedRegistries: [...before.allowedRegistries, 'docker.io'],
-      allowedRepositories: { 'docker.io': ['library/python'] },
+      allowedRegistries: [...before.allowedRegistries, 'registry.example.com'],
+      allowedRepositories: { 'registry.example.com': ['library/python'] },
     };
     const r = await HANDLERS.putPolicy!(ctx({ principal: admin, body: next }), d);
     expect(r.status).toBe(200);
     const { policy } = await d.policy!.current();
-    expect(policy.allowedRepositories).toEqual({ 'docker.io': ['library/python'] });
+    expect(policy.allowedRepositories).toEqual({ 'registry.example.com': ['library/python'] });
     expect(policy.trustedGateRecords).toEqual(before.trustedGateRecords);
     expect(policy.quota).toEqual(before.quota);
     expect(policy.profiles).toEqual(before.profiles);
