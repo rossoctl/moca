@@ -84,8 +84,9 @@ Select **Yes, I trust this folder**: the highlighted default exits. The trust li
 `~/.claude.json`, outside your working tree, so only your answer puts it there. With it, Claude
 Code 2.1.311 loads the `sandbox` server without asking more, because `up` lists it in
 `enabledMcpjsonServers`. Until you give it, Claude Code also ignores the project's allow rule, so
-`claude -p` in an untrusted folder denies every sandbox call
-([Claude Code in scripts](connect-agents.md#in-scripts)).
+a bare `claude -p` in an untrusted folder denies every sandbox call
+([Claude Code in scripts](connect-agents.md#in-scripts)). `mocactl sbx claude` passes the allow
+with `--allowedTools`, so a headless run through the launcher works there.
 
 An older Claude Code asks about the server as well:
 

@@ -52,7 +52,9 @@ mocactl sbx claude
 ```
 
 - It works from any directory of the repository, and writes nothing.
-- Claude Code still asks once whether you trust the folder.
+- It allows the sandbox tools on the command line (`--allowedTools 'mcp__sandbox__*'`), so a
+  headless `mocactl sbx claude -- -p "…"` run works in a folder you never trusted. An interactive
+  session still asks the folder-trust question once.
 - The session loads no MCP server but the sandbox's (`--strict-mcp-config`). To keep your own
   servers, run `claude` yourself.
 - It turns off Claude Code's local tools itself (`--disallowed-tools`) and its auto-memory
@@ -63,7 +65,7 @@ mocactl sbx claude
 ### In scripts
 
 Claude Code applies the project's allow rule for the sandbox tools only in a folder you have
-trusted. In a folder you have not, `claude -p` denies every sandbox call. So either start
+trusted. In a folder you have not, a bare `claude -p` denies every sandbox call. So either start
 `claude` there once and accept the trust, or allow the tools on the command line:
 
 ```bash
@@ -71,7 +73,11 @@ claude -p "Fix the failing test and run the suite" \
   --mcp-config .mcp.json --strict-mcp-config --allowedTools 'mcp__sandbox__*'
 ```
 
-The same holds for `mocactl sbx claude -- -p "…"`.
+`mocactl sbx claude` passes that allow itself, so a headless run through it needs no workaround:
+
+```bash
+mocactl sbx claude -- -p "Fix the failing test and run the suite"
+```
 
 ## OpenCode
 
