@@ -4,7 +4,6 @@ import { ApiError, TOKEN_CODES } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
 import { sanitizeRemote } from '../core/sanitize.js';
 import {
-  CLAUDE_PROMPT_PICK,
   ConfigConflict,
   cortexMode,
   takeBackAgentConfig,
@@ -409,15 +408,17 @@ export async function cmdUp(
       if (cortex) c.io.err(CORTEX_NOTE);
       if (changed.length) {
         c.io.err(`configured Claude Code, OpenCode, IBM Bob and Pi: ${changed.join(', ')}`);
-        // enabledMcpjsonServers does not suppress the prompt on a first session (#577), and its
-        // highlighted default declines, which leaves the agent with no tools at all. Say so here:
-        // by the time it appears, this output is the only place the recovery was ever named.
+        // The server prompt this warning used to describe is gone (#1266): with the folder trusted
+        // and enabledMcpjsonServers set, Claude Code asks nothing about the server. The remaining
+        // first-run question is folder trust, and its highlighted default exits. Say so here: by
+        // the time it appears, this output is the only place the recovery was ever named.
         c.io.err(
-          `start claude in ${root} (not a subdirectory); the first session asks about the ` +
-            `sandbox MCP server, and the highlighted default declines — choose ` +
-            `"${CLAUDE_PROMPT_PICK}", or start it with mocactl sbx claude, which registers the ` +
-            `server for that run and asks nothing about it — Claude Code may still ask once ` +
-            `whether you trust the folder (mocactl sbx doctor tells you how to undo a decline)`,
+          `start claude in ${root} (not a subdirectory); the first session asks whether you ` +
+            `trust the folder, and the highlighted default exits — answer yes (mocactl sbx ` +
+            `doctor tells you how to undo a decline). The sandbox server itself needs no ` +
+            `approval: up lists it in the project's settings. For a one-off or headless run, ` +
+            `mocactl sbx claude loads the server for that run instead, so claude -p gets the ` +
+            `sandbox tools in any folder, trusted or not`,
         );
       }
     } catch (err) {

@@ -54,7 +54,9 @@ mocactl sbx claude
 ```
 
 The launcher registers the sandbox's MCP server for that one run (`--mcp-config`, nothing
-written, no approval asked), and it works from any directory, not just the root. Claude Code
+written, no approval asked), and it works from any directory, not just the root. It also allows
+the sandbox tools on the command line (`--allowedTools`), so a headless
+`mocactl sbx claude -- -p "…"` run works in a folder you never trusted. Claude Code
 still asks once whether you trust the folder, if it has not asked there yet — answer yes and
 that question never returns either. It is the smaller
 session: `--strict-mcp-config` means Claude Code loads no MCP server but the sandbox's, so run

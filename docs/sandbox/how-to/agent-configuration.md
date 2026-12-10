@@ -111,6 +111,8 @@ not even the `disabledMcpjsonServers` rejection a past decline left (the flag-sc
 not the project-scoped one that key turns away) — and `--strict-mcp-config` keeps the
 project-scoped copy in `.mcp.json` from asking as well (Claude Code 2.1.246 or later skips that
 question; verified against 2.1.308, at the root, from a subdirectory, and over a past decline).
+It also allows the sandbox tools on the command line (`--allowedTools`), so a headless
+`mocactl sbx claude -- -p "…"` run works in a folder Claude Code has not trusted.
 The one question the flags cannot take away is the folder trust: a folder Claude Code has never
 trusted gets "Is this a project you created or one you trust?" once, whatever is passed, and
 its highlighted default exits — answer yes, nothing was lost, and it never returns (trust is

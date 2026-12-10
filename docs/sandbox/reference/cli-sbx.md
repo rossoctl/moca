@@ -83,14 +83,17 @@ a repository's sandbox, in the order you use it:
                                                  one run (--mcp-config + --strict-mcp-config,
                                                  nothing written, no approval asked: the first
                                                  bare claude session's approval question is why
-                                                 this exists, #577; Claude Code still asks once
-                                                 whether you trust the folder. The session loads
-                                                 no MCP server but the sandbox's; run claude
-                                                 yourself for your own servers). Its local tools
-                                                 are denied (--disallowed-tools) from any
-                                                 directory, except in a repo up --cortex set up,
-                                                 where Cortex blocks them. Auto-memory is off
-                                                 in every mode (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)
+                                                 this exists, #577). Its tools are allowed
+                                                 (--allowedTools), so a headless claude -p run
+                                                 works in any folder, trusted or not; an
+                                                 interactive session still asks the folder-trust
+                                                 question once. The session loads no MCP server
+                                                 but the sandbox's; run claude yourself for your
+                                                 own servers. Its local tools are denied
+                                                 (--disallowed-tools) from any directory,
+                                                 except in a repo up --cortex set up, where
+                                                 Cortex blocks them. Auto-memory is off in every
+                                                 mode (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)
   mocactl sbx codex [-- CODEX_ARGS ...]          run Codex CLI on this sandbox's MCP tools, for one
                                                  run (-c, nothing written: Codex reads no
                                                  project-local config, so up cannot configure it).
