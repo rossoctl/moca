@@ -263,6 +263,20 @@ describe('mocactl sbx admin settings', () => {
     expect(io.outs.join('')).toBe('');
   });
 
+  it('says the control plane is too old, naming the release, when the route 404s', async () => {
+    const { home, env, io } = setup();
+    // An older control plane's bare 404 for the unmounted route: not "no sandbox routes".
+    const cp = fakeCp({
+      'GET /v1/admin/settings': () => ({ status: 404, body: { error: 'not_found' } }),
+    });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      1,
+    );
+    expect(io.errs.join('')).toContain('this control plane is too old for `sbx admin settings`');
+    expect(io.errs.join('')).toContain('v0.13.0');
+    expect(io.errs.join('')).not.toContain('no sandbox routes');
+  });
+
   it('takes no argument, and sends nothing for a usage error', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({});

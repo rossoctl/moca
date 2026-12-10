@@ -605,6 +605,10 @@ reject 'no SBX_API_URL' 'set SBX_API_URL' -u SBX_API_URL
 reject 'an http URL' 'SBX_API_URL must be https://<api host>' SBX_API_URL=http://api.sbx.example
 reject 'a URL with a path' 'SBX_API_URL must be https://<api host>' SBX_API_URL=https://api.sbx.example/x
 reject 'no home B' 'set SBX_SMOKE_HOME_B to a HOME already logged in' -u SBX_SMOKE_HOME_B
+# HOME_B is required by step 2 only: a selection without it is refused by a later setting's own
+# check, which proves the HOME_B check did not fire.
+reject 'steps without 2 need no home B' "MOCACTL='$TMP/nope' is not a file" -u SBX_SMOKE_HOME_B SBX_SMOKE_STEPS=1,3 MOCACTL="$TMP/nope"
+reject 'step 2 needs home B' 'set SBX_SMOKE_HOME_B to a HOME already logged in' -u SBX_SMOKE_HOME_B SBX_SMOKE_STEPS=2
 reject 'a home that is no directory' "SBX_SMOKE_HOME_A='$TMP/nope' is not a directory" SBX_SMOKE_HOME_A="$TMP/nope"
 reject 'one home for both users' 'are the same directory' SBX_SMOKE_HOME_B="$TMP/home-a/."
 reject 'a step out of range' "SBX_SMOKE_STEPS: '10' is not a step" SBX_SMOKE_STEPS=1,10
@@ -845,11 +849,11 @@ grep -q '^ok 7 - .* # SKIP SBX_SMOKE_GITHUB_TOKEN_FILE and SBX_SMOKE_GITHUB_REPO
 ! grep -q 'credentials' "$MOCK_LOG" || fail 'step 7 without inputs touched credentials'
 pass 'step 7 without its inputs is a SKIP that needs no second user'
 
-# The default run keeps requiring HOME_B (steps 1-6 need it).
-reject 'steps 1-6 without home B, with step 7 inputs' 'set SBX_SMOKE_HOME_B to a HOME already logged in' -u SBX_SMOKE_HOME_B SBX_SMOKE_GITHUB_TOKEN_FILE="$TMP/pat" SBX_SMOKE_GITHUB_REPO=octo/repo
+# The default run keeps requiring HOME_B (its steps include 2).
+reject 'the default steps without home B, with step 7 inputs' 'set SBX_SMOKE_HOME_B to a HOME already logged in' -u SBX_SMOKE_HOME_B SBX_SMOKE_GITHUB_TOKEN_FILE="$TMP/pat" SBX_SMOKE_GITHUB_REPO=octo/repo
 reject 'a bad repo' "SBX_SMOKE_GITHUB_REPO='octo' must be OWNER/REPO" SBX_SMOKE_STEPS=7 SBX_SMOKE_GITHUB_TOKEN_FILE="$TMP/pat" SBX_SMOKE_GITHUB_REPO=octo
 reject 'a missing token file' 'SBX_SMOKE_GITHUB_TOKEN_FILE is not a readable, non-empty file' SBX_SMOKE_STEPS=7 SBX_SMOKE_GITHUB_TOKEN_FILE="$TMP/none" SBX_SMOKE_GITHUB_REPO=octo/repo
-pass 'refuses a missing HOME_B for steps 1-6, a bad repository and a missing token file'
+pass 'refuses a missing HOME_B when step 2 runs, a bad repository and a missing token file'
 
 # A full single-user run.
 reset_state

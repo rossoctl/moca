@@ -8,8 +8,8 @@
 # Inputs, from the environment only (no arguments):
 #   SBX_API_URL             https://<api host>, the sandbox control plane
 #   SBX_SMOKE_HOME_A        a HOME in which user A ran `mocactl sbx login` (it may be your own HOME)
-#   SBX_SMOKE_HOME_B        a second HOME, logged in as ANOTHER enrolled user (step 2; required
-#                           unless only step 7 is selected, where it is optional, see below)
+#   SBX_SMOKE_HOME_B        a second HOME, logged in as ANOTHER enrolled user (required when step 2
+#                           runs; step 7 uses it only with SBX_SMOKE_CRED_TWO_USERS=1, see below)
 #                           Every mocactl here runs with HOME set to one of them and
 #                           XDG_CONFIG_HOME / XDG_STATE_HOME unset. The smoke never logs in.
 #   SBX_SMOKE_TEMPLATE      the template to create sandboxes from (default: default)
@@ -17,8 +17,8 @@
 #                           waits for a token's exp, one token lifetime: ~16 min by default; 7 is a
 #                           SKIP unless its inputs below are set; 8 takes ~1 min, and is a SKIP on a
 #                           deployment that allows no lease mode; 9 takes seconds, and is a SKIP on
-#                           one that does not allow lease+processes). `7`, `8` or `9` alone needs
-#                           only HOME_A.
+#                           one that does not allow lease+processes). Any selection without step 2
+#                           (e.g. `7`, `8` or `9` alone) needs only HOME_A.
 #   SBX_SMOKE_AGENTS        the agents step 5 runs, among claude,opencode (default both); one not on
 #                           PATH is a SKIP. Each needs its own login and model already configured.
 #   SBX_SMOKE_HOST          an ssh target ([user@]host) for step 6, the KVM host running the
@@ -152,12 +152,12 @@ for s in "${raw[@]}"; do
 done
 want() { [[ "$STEPS" == *" $1 "* ]]; }
 
-# Step 7's inputs. Both set: it runs; else it is a SKIP. User B is needed by steps 1-6 (as ever), never by
-# steps 8 and 9, and by step 7 only when it is asked for twice over (SBX_SMOKE_CRED_TWO_USERS=1 and a HOME_B).
+# Step 7's inputs. Both set: it runs; else it is a SKIP. User B is needed by step 2 only, and by
+# step 7 only when it is asked for twice over (SBX_SMOKE_CRED_TWO_USERS=1 and a HOME_B).
 CRED_FILE="${SBX_SMOKE_GITHUB_TOKEN_FILE:-}" CRED_REPO="${SBX_SMOKE_GITHUB_REPO:-}"
 CRED_TTL="${SBX_SMOKE_CRED_TTL:-60}"
 CRED_ON=0 CRED_B=0 NEED_B=0
-for s in 1 2 3 4 5 6; do ! want "$s" || NEED_B=1; done
+if want 2; then NEED_B=1; fi
 if want 7 && [[ -n "$CRED_FILE" && -n "$CRED_REPO" ]]; then
   CRED_ON=1
   [[ "$CRED_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "SBX_SMOKE_GITHUB_REPO='$CRED_REPO' must be OWNER/REPO"

@@ -123,16 +123,31 @@ export function failRefresh(io: Io, error: unknown, url?: string): number {
 /** The 404s the sandbox and template routes answer themselves: a real answer about the id. */
 const OWN_404 = new Set(['sandbox_not_found', 'template_not_found']);
 
+/** The release that added the settings reads, `GET /v1/me/settings` and `/v1/admin/settings`. */
+const SETTINGS_ROUTE_SINCE = 'v0.13.0';
+
+/**
+ * What an older control plane's 404 means for a command whose route it predates: it is too old,
+ * not that its URL is no sandbox service (the bare 404 for an unmounted route looks the same).
+ * Names the release that added the route.
+ */
+export const tooOldFor = (command: string): string =>
+  `sbx: this control plane is too old for \`${command}\`: the route was added in ` +
+  `${SETTINGS_ROUTE_SINCE}; upgrade the control plane`;
+
 /**
  * One line per failure. A refusal from the control plane is exit 1 with its message; a network
  * failure (status 0) is exit 4, naming the control plane tried (`url`) and `sbx doctor`; a token
  * the control plane will not take any more is exit 3 -- unless the refresh behind the client's
- * retry failed for another reason, which is then the cause reported (`refreshFailure`).
+ * retry failed for another reason, which is then the cause reported (`refreshFailure`). A
+ * command whose route a control plane may predate passes its own `tooOld` sentence, so its 404
+ * names the release that added the route (the settings reads) rather than the generic "no
+ * sandbox routes".
  */
 function fail(
   io: Io,
   err: unknown,
-  opts: { refreshFailure?: RefreshFailure; url?: string | undefined } = {},
+  opts: { refreshFailure?: RefreshFailure; url?: string | undefined; tooOld?: string } = {},
 ): number {
   const { refreshFailure, url } = opts;
   if (refreshFailure && err instanceof ApiError && TOKEN_CODES.has(err.code)) {
@@ -156,8 +171,11 @@ function fail(
     // A heuristic: every sandbox route's own 404 is `sandbox_not_found` (a template route's
     // `template_not_found`), so any other 404 (the server's bare `not_found` for an unmounted route,
     // or a proxy's page) means the URL is not a sandbox-profile control plane -- a MOCA (harness
-    // profile) one, or one from before SBX0.
-    io.err('sbx: that control plane has no sandbox routes: is it the sandbox service?');
+    // profile) one, or one from before SBX0. A command whose route an older control plane predates
+    // (`tooOld`) says that instead: the route is mounted there, the control plane is just older.
+    io.err(
+      opts.tooOld ?? 'sbx: that control plane has no sandbox routes: is it the sandbox service?',
+    );
   } else if (err instanceof ApiError && err.code === 'template_retired') {
     // 410 (template lifecycle spec §5.1): not a typo in the id, so say what retired means.
     io.err(
@@ -195,10 +213,11 @@ export function refusalText(err: ApiError): string {
 
 /**
  * `fail` with what this command's client saw of its refresh (`rt.lastRefreshFailure`): every sbx
- * command reports through this, so a 401 whose retry refresh failed names the real cause.
+ * command reports through this, so a 401 whose retry refresh failed names the real cause. `tooOld`
+ * is the sentence a command whose route an older control plane predates gives for its 404.
  */
-export const failed = (c: SbxCtx, err: unknown): number =>
-  fail(c.io, err, { refreshFailure: c.rt.lastRefreshFailure, url: c.url });
+export const failed = (c: SbxCtx, err: unknown, tooOld?: string): number =>
+  fail(c.io, err, { refreshFailure: c.rt.lastRefreshFailure, url: c.url, tooOld });
 
 /**
  * `sbx login --control-plane-url URL`'s URL, saved to config.json for the commands after it, and,
@@ -1721,6 +1740,6 @@ export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
     );
     return SBX_EXIT.ok;
   } catch (err) {
-    return failed(c, err);
+    return failed(c, err, tooOldFor('sbx admin settings'));
   }
 }

@@ -1703,6 +1703,17 @@ describe('sbx settings (§6.2.1)', () => {
     expect(w.out().split('\n').filter(Boolean)).toHaveLength(3);
   });
 
+  it('says the control plane is too old, naming the release, when the route 404s', async () => {
+    // An older control plane's bare 404 for the unmounted route: not "no sandbox routes".
+    const w = world({
+      'GET /v1/me/settings': () => ({ status: 404, body: { error: 'not_found' } }),
+    });
+    expect(await w.run(['settings'])).toBe(1);
+    expect(w.err()).toContain('this control plane is too old for `sbx settings`');
+    expect(w.err()).toContain('v0.13.0');
+    expect(w.err()).not.toContain('no sandbox routes');
+  });
+
   it('takes no argument, and reports a refusal as any read does', async () => {
     const w = world({
       'GET /v1/me/settings': () => ({
