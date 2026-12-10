@@ -210,7 +210,14 @@ async function writeStream(
   }
 }
 
-export function buildHandler(deps: CpDeps): (req: IncomingMessage, res: ServerResponse) => void {
+/**
+ * `drain`: aborted when the server starts draining (startControlPlane's SIGTERM): every held request
+ * (the long-poll wanted read, #1281) answers at once, so none holds the drain for its wait.
+ */
+export function buildHandler(
+  deps: CpDeps,
+  drain?: AbortSignal,
+): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
     const route = async () => {
       const matched = matchRoute(
@@ -245,7 +252,7 @@ export function buildHandler(deps: CpDeps): (req: IncomingMessage, res: ServerRe
         body: undefined,
         ...(source !== undefined ? { source } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-        signal: gone.signal,
+        signal: drain ? AbortSignal.any([gone.signal, drain]) : gone.signal,
       };
 
       // AUTHENTICATION FIRST, then the body. `authorize` reads only headers, so the order is free --
@@ -347,7 +354,8 @@ export function buildHandler(deps: CpDeps): (req: IncomingMessage, res: ServerRe
 }
 
 export function startControlPlane(deps: CpDeps, port = 8080, host?: string): Server {
-  const server = createServer(buildHandler(deps));
+  const draining$ = new AbortController();
+  const server = createServer(buildHandler(deps, draining$.signal));
   // Stop accepting and let in-flight requests finish, THEN release Redis (#434): closing it first
   // would fail those requests with redis_unavailable on the way out. A close() that throws must not
   // keep the process alive past the SIGTERM.
@@ -364,6 +372,8 @@ export function startControlPlane(deps: CpDeps, port = 8080, host?: string): Ser
   });
   const onSigterm = () => {
     draining = true;
+    // Held requests answer now, with the state as it is, so close() is not kept waiting.
+    draining$.abort();
     server.close(() => {
       void Promise.resolve()
         .then(() => deps.close?.())

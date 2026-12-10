@@ -2,7 +2,7 @@ import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
-import { buildRecordOf, recordDigest, sha256Hex } from './provenance.js';
+import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
 import {
   buildById,
   buildByRef,
@@ -912,7 +912,11 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // applies nothing a sequence of polls would not. One control-plane replica today: the
       // activate and the held request meet in this process, so no change signal is shared.
       const deadline = deps.now() + waitS * 1000;
-      const sleep = deps.wantedSleep ?? realSleep;
+      const wake = deps.wantedWake;
+      const sleep =
+        deps.wantedSleep ??
+        ((ms: number, signal?: AbortSignal) =>
+          wake ? wake.wait(ms, signal) : realSleep(ms, signal));
       while (version === since && deps.now() < deadline && !ctx.signal?.aborted) {
         await sleep(Math.min(WANTED_RECHECK_MS, Math.max(0, deadline - deps.now())), ctx.signal);
         if (ctx.signal?.aborted) break;
@@ -940,7 +944,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    * same). `active` still comes from the relay only; the host's last refusal, kept with its code
    * and time, can give an `unavailable` build its reason (activation.ts failureOfRefusal).
    */
-  hostWorkerReport: async (ctx, deps) => {
+  hostWorkerReport: withWake(async (ctx, deps) => {
     const host = hostOf(ctx);
     const { cat, prov } = catalogOf(deps);
     const b = asRecord(ctx.body);
@@ -1094,7 +1098,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       st.holds = holds;
     }
     return { status: 200, body: { recorded: event } };
-  },
+  }),
 
   /**
    * A worker token (self-serve templates §3.2) for the worker of a registered, host-managed build,
@@ -1162,7 +1166,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     return { status: 200, body: { token, expiresAt: exp } };
   },
 
-  hostInventory: async (ctx, deps) => {
+  hostInventory: withWake(async (ctx, deps) => {
     const host = hostOf(ctx);
     const b = asRecord(ctx.body);
     const holds: Record<string, string> = {};
@@ -1216,7 +1220,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       ...(reg ? { registrySha256: reg } : {}),
     });
     return { status: 200, body: { host, holds: Object.keys(holds).length } };
-  },
+  }),
 
   hostClaimBuilds: async (ctx, deps) => {
     const host = hostOf(ctx);
@@ -1644,8 +1648,13 @@ export const HOST_HANDLERS: Record<string, Handler> = {
 
 /** The longest a held wanted read waits (#1281): under the routes' and proxies' idle timeouts. */
 export const WANTED_WAIT_MAX_S = 25;
-/** How often a held wanted read re-reads the wanted state (#1281). */
-export const WANTED_RECHECK_MS = 500;
+/**
+ * How often a held wanted read re-reads the wanted state with nothing to wake it (#1281): the
+ * changes no write is behind (a lease, idle grace, preempt ask or egress grace running out, a
+ * worker attaching to the relay). A re-read lists the whole catalog, so not more often; a write
+ * or a host report wakes it at once (WantedWake).
+ */
+export const WANTED_RECHECK_MS = 3000;
 /** A version is the digest's prefix: `w1:` and 32 hex characters. */
 const WANTED_VERSION_RE = /^w1:[0-9a-f]{32}$/;
 
@@ -1672,9 +1681,31 @@ function wantedWaitOf(ctx: RequestCtx): { since?: string; waitS?: number } {
  * would wake the agent for nothing it starts or stops. None of these carries a per-read field.
  */
 export function wantedVersion(body: Record<string, unknown>): string {
+  // Each list sorted (by each entry's canonical JSON): the lists follow the catalog's order in
+  // places, which is not stable across reads, and a reordering is no change the agent acts on.
+  const sorted = (v: unknown) =>
+    Array.isArray(v) ? v.map((x) => canonicalJson(x)).sort() : (v ?? null);
   const { run, stop, remove, preempt, starting, graced } = body;
-  const key = JSON.stringify({ run, stop, remove, preempt, starting, graced });
+  const key = JSON.stringify({
+    run: sorted(run),
+    stop: sorted(stop),
+    remove: sorted(remove),
+    preempt: sorted(preempt),
+    starting: sorted(starting),
+    graced: sorted(graced),
+  });
   return `w1:${sha256Hex(key).slice(0, 32)}`;
+}
+
+/** Fires the held wanted reads' wake after a host report, whatever its answer (#1281). */
+function withWake(h: Handler): Handler {
+  return async (ctx, deps) => {
+    try {
+      return await h(ctx, deps);
+    } finally {
+      deps.wantedWake?.fire();
+    }
+  };
 }
 
 /** A real wait of `ms`, ended early by `signal`. */

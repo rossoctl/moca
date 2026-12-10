@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   costMib,
   defaultCostMib,
@@ -24,6 +24,7 @@ import {
   hostViewsOf,
   parseHostMemory,
   parseHostStart,
+  wantedVersion,
 } from '../src/host-handlers.js';
 import { PREEMPT_ASK_TTL_S, PREEMPT_BUSY_S } from '../src/preemption.js';
 import { ProvenanceStore, recordDigest as recordDigestOf, sha256Hex } from '../src/provenance.js';
@@ -43,6 +44,7 @@ import {
   type TestDeps,
 } from './helpers/deps.js';
 import { activationLock } from '../src/activation-lock.js';
+import { WantedWake } from '../src/wanted-wake.js';
 import { lockOn, queuedOn } from './helpers/locks.js';
 import { until } from '@moca/test-utils';
 
@@ -6678,6 +6680,69 @@ describe('the long-poll wanted read (#1281)', () => {
     });
     await wantedAt(d, { wait: '25', since: v0 }, gone.signal);
     expect(waits()).toBe(1);
+  });
+
+  it('gives the same version for an unchanged state, however the lists are ordered', async () => {
+    const d = await one();
+    await activate(d, 't1');
+    const a = ((await wantedAt(d, { wait: '25' })).body as Body).version;
+    const b = ((await wantedAt(d, { wait: '25' })).body as Body).version;
+    expect(b).toBe(a);
+    const e1 = { template: 'a', buildId: hash('1'), worker: 'w1' };
+    const e2 = { template: 'b', buildId: hash('2'), worker: 'w2' };
+    const v = (run: unknown[], stop: unknown[]) =>
+      wantedVersion({ run, stop, remove: [], preempt: [], starting: [hash('2'), hash('1')] });
+    expect(v([e1, e2], [e2])).toBe(
+      wantedVersion({
+        run: [e2, e1],
+        stop: [e2],
+        remove: [],
+        preempt: [],
+        starting: [hash('1'), hash('2')],
+      }),
+    );
+    expect(v([e1, e2], [e2])).not.toBe(v([e1], [e2]));
+    expect(wantedVersion({ run: [e1], stop: [], remove: [], preempt: [], egressSids: ['x'] })).toBe(
+      wantedVersion({ run: [e1], stop: [], remove: [], preempt: [], egressSids: ['y'] }),
+    );
+  });
+
+  it('answers a held read on a catalog write through the wake, not at the slow re-read', async () => {
+    const d = await one();
+    /** A wake that says when a held read starts waiting on it. */
+    class Probe extends WantedWake {
+      private onWait!: () => void;
+      readonly waiting$ = new Promise<void>((r) => (this.onWait = r));
+      override wait(ms: number, signal?: AbortSignal): Promise<void> {
+        this.onWait();
+        return super.wait(ms, signal);
+      }
+    }
+    const wake = new Probe();
+    d.wantedWake = wake;
+    // The same store, now telling the wake about each write, as main.ts builds it.
+    d.templates = new FileTemplateCatalog({
+      dir: (d.templates as unknown as { dir: string }).dir.replace(/\/catalog$/, ''),
+      declared: [],
+      provenance: d.provenance!,
+      now: () => now,
+      onWrite: () => wake.fire(),
+    });
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    // Real timers frozen: the hold's slow re-read can never fire, so only the wake can end it.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const held = wantedAt(d, { wait: '25', since: v0 });
+      await wake.waiting$;
+      // The slow re-read is WANTED_RECHECK_MS of real time away; the write wakes the hold now.
+      await activate(d, 't1');
+      const b = (await held).body as Body;
+      expect(b.version).not.toBe(v0);
+      expect(b.run).toEqual([{ template: 't1', buildId: hash('1'), worker: 'sbx_t1' }]);
+      expect(wake.waiting).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("re-reading during a hold keeps a preempt ask's first time (asks are not re-applied)", async () => {

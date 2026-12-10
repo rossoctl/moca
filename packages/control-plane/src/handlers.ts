@@ -104,6 +104,7 @@ import type { EgressStore } from './egress-log.js';
 import { formatDestination, parseDestination, type Destination } from './egress-destination.js';
 import { NOTIFY_HANDLERS } from './notify-handlers.js';
 import type { NotifyStore } from './notify-store.js';
+import type { WantedWake } from './wanted-wake.js';
 
 /** A stored destination in normalized form; a legacy or corrupt entry compares as written. */
 function normalizeStored(h: string): string {
@@ -329,6 +330,11 @@ export interface CpDeps {
    * absent: a real timer of WANTED_RECHECK_MS, cut short by the request's end.
    */
   wantedSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Wakes held wanted reads on a catalog write or a host report (#1281). Absent, a held read
+   * re-reads only on its slow timer (WANTED_RECHECK_MS).
+   */
+  wantedWake?: WantedWake;
   /** Per-sandbox egress logs, beside `sandboxes`; absent, the routes store nothing. */
   egress?: EgressStore;
   /**
