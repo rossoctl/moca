@@ -161,8 +161,10 @@ A JSON file, schema `moca-sbx-template-spec/1`. Every field is checked before an
 **Which images a self-serve create accepts** is the deployment's policy: `allowedRegistries` (by
 registry host; `<default>` is a reference with no host, which the host pulls from its configured
 registry), and, per registry, `allowedRepositories` naming the repositories it admits (exact path
-segments, or `prefix/*`). Docker Hub's key is `docker.io` (`index.docker.io` normalizes to it), so
-write a Docker Hub image with its host, `docker.io/library/python@sha256:…`. Don't work around a
+segments, or `prefix/*`). Docker Hub's key is `docker.io` (`index.docker.io` normalizes to it): on a
+deployment whose own registry is not Docker Hub, write a Docker Hub image with its host, and list
+`docker.io` (`docker.io/library/python@sha256:…`); on a Docker-Hub-backed deployment,
+`library/python@sha256:…` is the Docker Hub image and is admitted as `<default>`. Don't work around a
 refusal by writing another host for the same registry (`registry-1.docker.io/…`): that host is its
 own key, refused unless an admin lists it, and listing it would bypass the repository allowlist.
 
@@ -329,9 +331,10 @@ A stranger's image usually fails as published, for reasons most images share:
 - **The guest agent's minimum is missing**, most often `file`, and any tool your spec's `tools` lists
   (`git`, `rg`, …).
 - **`ca-certificates`** is missing. A template with `egress: true` needs the system trust store for
-  HTTPS. On a host whose egress intercepts TLS (egress credentials), an operator's build with
-  `template-build.sh --egress-ca` bakes that host's CA into the store, and refuses a rootfs with no
-  `update-ca-certificates` or `update-ca-trust`; a self-serve build (the host agent's) bakes no CA.
+  HTTPS. On a host whose egress intercepts TLS (egress credentials), the build bakes that host's CA
+  into the store and refuses a rootfs with no `update-ca-certificates` or `update-ca-trust`: an
+  operator's build with `template-build.sh --egress-ca`, and a host agent's self-serve build, which
+  passes `--egress-ca` itself when the credentials drop-in exists (#923).
   Add it whenever you use egress: it costs little and keeps the template portable across hosts.
 
 The fix is a small layer on top of your image: a localhost `/etc/hosts`, the guest minimum, and

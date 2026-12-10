@@ -75,13 +75,13 @@ Other messages:
 - **"your memory allowance (N MiB) is full: …"** (an activation, `429 quota_exceeded` with
   `quota: memory`): what the active builds of your templates hold, whoever uses them, leaves too
   little of it for this build's cost, and the parenthesis names them. A live sandbox on the build
-  keeps it charged even after its lease is released — `mocactl sbx rm` it first. Then release
-  everyone's leases on one you no longer need (`mocactl sbx templates deactivate ID --all`, with
-  `--stop-now` to skip the host's idle grace); its memory is freed once its worker stops. A
-  template's older build can be the one charged while `templates list` shows the `default` build
-  `inactive`; `mocactl sbx quota` names each charged build. Or ask an admin for a larger allowance.
-  **"the owner's memory allowance is full (…)"** is the same on another user's template: its owner
-  frees it.
+  keeps it charged even after its lease is released: its owner (or an admin) must remove it
+  (`mocactl sbx rm`) first. Then release everyone's leases on one you no longer need
+  (`mocactl sbx templates deactivate ID --all`, with `--stop-now` to skip the host's idle grace);
+  its memory is freed once its worker stops. A template's older build can be the one charged while
+  `templates list` shows the `default` build `inactive`; `mocactl sbx quota` names each charged
+  build. Or ask an admin for a larger allowance. **"the owner's memory allowance is full (…)"** is
+  the same on another user's template: its owner frees it.
 - **"… cannot become active: unavailable: its worker is not installed on its host (an operator
   installs it)"** (exit 1 from `templates activate --wait`), or **"template '…' build … cannot
   start: its worker is not installed on host …"** (a create, `run` or `exec`,
