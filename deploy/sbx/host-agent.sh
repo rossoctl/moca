@@ -253,6 +253,20 @@
 #                            is refused at its first attach after its token's expiry. It never starts
 #                            an install; 1 renews them at half life, whatever SBX_AGENT_INSTALL and
 #                            the bounds say
+#   SBX_AGENT_WANTED_WAIT_S  0 to 25, default 0 (as before; empty is the default too): above 0, a
+#                            --wanted-only run long-polls (#1281). After applying the wanted state it
+#                            sends a held read (GET …/wanted?wait=N&since=<the version it applied>),
+#                            which the control plane answers as soon as the wanted state changes or
+#                            after N seconds, then reports its inventory and applies the state again,
+#                            for SBX_AGENT_WANTED_LOOP_S; so an activation is applied within a second
+#                            or two, not at the next 15 s tick. The held read only wakes the run: the
+#                            state is read again under the activation lock, so a build poll is never
+#                            locked out by a held request. A control plane that does not long-poll
+#                            (no `version` in its answer) or a failed held read ends the loop: the
+#                            timer runs it again as before. The host stays outbound-only.
+#   SBX_AGENT_WANTED_LOOP_S  30 to 240, default 210: how long one --wanted-only run keeps long-polling
+#                            before it exits and the timer starts the next (under the unit's 5 min
+#                            TimeoutStartSec, with a held read's wait and an apply to spare)
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -427,6 +441,12 @@ check_settings() {
     refuse 'SBX_AGENT_RENEW must be 0 (renew no worker token: each agent-installed worker is refused at its first attach after its token expires) or 1 (renew them, the default)'
   [[ -z "${SBX_AGENT_MAX_GUEST_MB:-}" || ("$SBX_AGENT_MAX_GUEST_MB" =~ ^[1-9][0-9]{2,6}$ && "$SBX_AGENT_MAX_GUEST_MB" -ge 128) ]] ||
     refuse 'SBX_AGENT_MAX_GUEST_MB must be a whole number of MiB, at least 128, without a leading zero'
+  # The long-poll wanted read (#1281); empty is the default (off), as above.
+  : "${SBX_AGENT_WANTED_WAIT_S:=0}" "${SBX_AGENT_WANTED_LOOP_S:=210}"
+  [[ "$SBX_AGENT_WANTED_WAIT_S" =~ ^(0|[1-9]|1[0-9]|2[0-5])$ ]] ||
+    refuse 'SBX_AGENT_WANTED_WAIT_S must be a whole number of seconds from 0 (off, the default) to 25'
+  [[ "$SBX_AGENT_WANTED_LOOP_S" =~ ^[1-9][0-9]{1,2}$ ]] && ((SBX_AGENT_WANTED_LOOP_S >= 30 && SBX_AGENT_WANTED_LOOP_S <= 240)) ||
+    refuse 'SBX_AGENT_WANTED_LOOP_S must be a whole number of seconds from 30 to 240'
 }
 
 # agent_guard RECORD: why this host's bounds (SBX_AGENT_INSTALL_ONLY, SBX_AGENT_EGRESS,
@@ -1305,7 +1325,9 @@ activation() {
     exec 9>&-
     return 0
   fi
-  if ! wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted")"; then
+  # Long-polling (#1281), the read asks for the state's version (wait=0: answered at once), the
+  # `since` of the next held read; without it the read is as before.
+  if ! wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted$( ((SBX_AGENT_WANTED_WAIT_S > 0)) && printf '?wait=0')")"; then
     error 'wanted state unreadable'; exec 9>&-; return 0
   fi
   # Kept for egress(), which takes its egressSids from this read rather than asking again.
@@ -1706,6 +1728,8 @@ check_host() {
   else check_ok 'preemption: off (SBX_AGENT_PREEMPT=0, limits.preempt false): this host is never asked to stop a worker, and refuses an ask'; fi
   if [[ "$SBX_AGENT_RENEW" == 1 ]]; then check_ok 'token renewal: on: agent-installed workers have their tokens renewed at half life, whatever SBX_AGENT_INSTALL says'
   else check_ok 'token renewal: off (SBX_AGENT_RENEW=0): no worker token is renewed; each agent-installed worker is refused at its first attach after its token expires'; fi
+  if ((SBX_AGENT_WANTED_WAIT_S > 0)); then check_ok "wanted state: long-polled (SBX_AGENT_WANTED_WAIT_S=$SBX_AGENT_WANTED_WAIT_S, for ${SBX_AGENT_WANTED_LOOP_S}s per run): an activation is applied when the control plane answers, not at the next tick"
+  else check_ok 'wanted state: read on the timer (every 15 s; SBX_AGENT_WANTED_WAIT_S=0)'; fi
   if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
     local wbin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" egress="${SBX_BIN_DIR:-/usr/local/bin}/moca-egress"
     if [[ -x "$SBX_INSTALL_HOST" ]]; then check_ok "auto-install: $SBX_INSTALL_HOST"; else check_fail "auto-install: no install-host.sh at $SBX_INSTALL_HOST"; fi
@@ -1727,6 +1751,32 @@ check_host() {
   return 1
 }
 
+# wanted_loop: the long-poll wanted pass (#1281, SBX_AGENT_WANTED_WAIT_S > 0), after the run's first
+# activation and egress. A held read waits for the wanted state to leave the version just applied;
+# its answer only wakes the loop: the inventory is reported and activation reads the state again
+# under the lock and applies it, as a timer run does. Ends after SBX_AGENT_WANTED_LOOP_S, or at once
+# (the timer then runs the next pass as before) when the control plane sends no version or a held
+# read fails.
+wanted_loop() {
+  local end v
+  end=$(($(date +%s) + SBX_AGENT_WANTED_LOOP_S))
+  while :; do
+    v="$(jq -r '.version // empty' "$WORK/wanted.json" 2>/dev/null)" || v=''
+    if [[ ! "$v" =~ ^w1:[0-9a-f]{32}$ ]]; then
+      say '{"agent":"wanted-wait","why":"the control plane sends no wanted version: polling on the timer"}'
+      return 0
+    fi
+    (($(date +%s) < end)) || return 0
+    if ! api GET "/v1/hosts/$SBX_HOST_ID/wanted?wait=$SBX_AGENT_WANTED_WAIT_S&since=$v" >/dev/null; then
+      error 'held wanted read failed: polling on the timer'
+      return 0
+    fi
+    inventory || { say '{"agent":"skipped","why":"control plane unreachable or refused the inventory"}'; return 0; }
+    activation
+    egress
+  done
+}
+
 main() {
   [[ $# -eq 1 && ( "$1" == --once || "$1" == --wanted-only || "$1" == --check ) ]] ||
     { echo 'usage: host-agent.sh --once | --wanted-only | --check' >&2; exit 2; }
@@ -1746,6 +1796,7 @@ main() {
   if [[ "$mode" == --wanted-only ]]; then
     activation
     egress
+    ((SBX_AGENT_WANTED_WAIT_S == 0)) || wanted_loop
     summary ",\"egress\":\"$EGRESS\",\"egressRead\":$EG_READ,\"egressAccepted\":$EG_ACCEPTED,\"egressRefused\":$EG_REFUSED,\"egressSkipped\":$EG_SKIPPED,\"egressRejected\":$EG_REJECTED,\"egressNotOurs\":$EG_NOT_OURS"
     return 0
   fi
