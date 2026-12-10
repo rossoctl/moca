@@ -538,6 +538,9 @@ const untilAborted = (_op: LeaseOpName, _t?: string, o: { signal?: AbortSignal }
     o.signal?.addEventListener('abort', stop, { once: true });
   });
 
+/** leaseWorld's clock: two days after the record's createdAt (1_800_000_000), five before its expiresAt. */
+const GET_NOW_S = 1_800_172_800;
+
 /**
  * `sbx mode`, `reset` and `get`'s world: a control plane holding one sandbox record (GET, PUT
  * …/mode raising the epoch, mode-token, token carrying the record's mode claim, DELETE), and a
@@ -549,6 +552,8 @@ function leaseWorld(
     tty?: boolean;
     /** The working directory sbxMain sees (default: the test process's). */
     cwd?: string;
+    /** The clock sbxMain sees, epoch ms (default: GET_NOW_S, two days after the record's createdAt). */
+    now?: number;
     /**
      * The field of a PUT body the control plane refuses with 400 invalid_request, named in its
      * message as the control plane's is; undefined accepts the body.
@@ -639,6 +644,7 @@ function leaseWorld(
       execFactory: factory,
       stdinIsTTY: o.tty ?? true,
       signal: ac.signal,
+      now: () => o.now ?? GET_NOW_S * 1000,
       ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
     });
   };
@@ -1047,15 +1053,25 @@ describe('mocactl sbx reset (spec §8.3)', () => {
 });
 
 describe('mocactl sbx get (spec §5, §8.2)', () => {
+  /** The rows before the mode, for the fixture's live sandbox at GET_NOW_S. */
+  const HEAD_ROWS = [
+    `id            ${SBX}`,
+    'name          web',
+    'owner         github:1',
+    'template      node22',
+    'state         ready',
+    'created       2027-01-15T08:00:00Z (2 d ago)',
+    'expires       2027-01-22T08:00:00Z (in 5 d)',
+  ].join('\n');
+
   it('get shows mode and lease state', async () => {
     const w = leaseWorld({ record: { mode: 'lease', modeEpoch: 3, idleTimeoutS: 900 } });
     expect(await w.run(['get', SBX])).toBe(0);
     expect(w.out()).toBe(
       [
-        `id            ${SBX}`,
-        'template      node22',
-        'mode          lease',
-        'epoch         3',
+        HEAD_ROWS,
+        'mode          lease (one VM kept between commands until the idle timeout)',
+        'epoch         3 (raised by each accepted mode change)',
         'idle timeout  900 s',
         'cache drop    worker default',
         'lease         active (age 42 s)',
@@ -1077,9 +1093,131 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     // A per-exec sandbox: no lease call (P4-R9).
     const p = leaseWorld({ record: { mode: 'per-exec', modeEpoch: 0 } });
     expect(await p.run(['get', SBX])).toBe(0);
-    expect(p.out()).toContain('lease         none (per-exec)\n');
+    expect(p.out()).toContain('lease         none (per-exec sandboxes have no lease)\n');
     expect(p.calls).toEqual([]);
     expect(p.conns().opened).toBe(0);
+  });
+
+  it('get of a per-exec sandbox explains its mode and shows no lease settings (#1255)', async () => {
+    // Stored values too: a per-exec sandbox keeps them for a later upgrade, unused until then.
+    const p = leaseWorld({
+      record: { mode: 'per-exec', modeEpoch: 0, idleTimeoutS: 900, cacheDropS: 120 },
+    });
+    expect(await p.run(['get', SBX])).toBe(0);
+    expect(p.out()).toBe(
+      [
+        HEAD_ROWS,
+        'mode          per-exec (a fresh VM for every command; only /workspace is kept)',
+        'epoch         0 (raised by each accepted mode change)',
+        'idle timeout  900 s (used once in a lease mode)',
+        'cache drop    120 s (used once in a lease mode)',
+        'lease         none (per-exec sandboxes have no lease)',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('get prints (unknown) for a time the record leaves out or that is not a date (#1257)', async () => {
+    // An older control plane may leave createdAt out: get worked before it printed times. NaN goes
+    // over the wire as null, as JSON has no NaN.
+    for (const bad of [undefined, null, Number.NaN, 1e20]) {
+      const w = leaseWorld({ record: { mode: 'per-exec', createdAt: bad, expiresAt: bad } });
+      expect(await w.run(['get', SBX])).toBe(0);
+      expect(w.out()).toContain('created       (unknown)\nexpires       (unknown)\n');
+    }
+    // An older control plane that leaves out owner and state: (unknown), not a TypeError.
+    const o = leaseWorld({ record: { mode: 'per-exec', owner: undefined, state: undefined } });
+    expect(await o.run(['get', SBX])).toBe(0);
+    expect(o.out()).toContain('owner         (unknown)\n');
+    expect(o.out()).toContain('state         (unknown)\n');
+    // An end time that is not a date falls back to a deadline that has passed...
+    const t = leaseWorld({
+      record: {
+        mode: 'per-exec',
+        state: 'terminated',
+        reason: 'expired',
+        terminatedAt: 1e20,
+        expiresAt: GET_NOW_S - 3600,
+      },
+    });
+    expect(await t.run(['get', SBX])).toBe(0);
+    expect(t.out()).toContain('ended         2027-01-17T07:00:00Z (1 h ago)\n');
+    // ...and with neither a valid end time nor a deadline (null counts as 0 in `<=`), no ended row.
+    for (const terminatedAt of [null, 1e20]) {
+      const n = leaseWorld({
+        record: {
+          mode: 'per-exec',
+          state: 'terminated',
+          reason: 'deleted',
+          terminatedAt,
+          expiresAt: null,
+        },
+      });
+      expect(await n.run(['get', SBX])).toBe(0);
+      expect(n.out()).not.toMatch(/^(ended|expires) /m);
+    }
+  });
+
+  it('get keeps each server string on its own row, so a name cannot forge one (#1257)', async () => {
+    const w = leaseWorld({
+      record: {
+        mode: 'per-exec',
+        // A terminal escape too: sanitizeCell strips it (it is sanitizeRemote, then one line).
+        name: 'x\nlease         none\x1b]0;pwned\x07\x1b[2J',
+        owner: 'github:1\tx',
+        template: 'node22\nmode          lease',
+      },
+    });
+    expect(await w.run(['get', SBX])).toBe(0);
+    expect(w.out()).toContain('name          x lease         none\nowner         github:1 x\n');
+    expect(w.out()).toContain('template      node22 mode          lease\n');
+    expect(w.out().match(/^lease /gm)).toHaveLength(1);
+    expect(w.out().match(/^mode /gm)).toHaveLength(1);
+  });
+
+  it('get shows an unnamed sandbox, and an ended one by its end rather than its deadline (#1255)', async () => {
+    const n = leaseWorld({ record: { mode: 'per-exec', name: null } });
+    expect(await n.run(['get', SBX])).toBe(0);
+    expect(n.out()).toContain('name          (none)\n');
+    // Deleted a day ago: the end, never the deadline still ahead.
+    const d = leaseWorld({
+      record: {
+        mode: 'per-exec',
+        state: 'terminated',
+        reason: 'deleted',
+        terminatedAt: GET_NOW_S - 86_400,
+      },
+    });
+    expect(await d.run(['get', SBX])).toBe(0);
+    expect(d.out()).toContain(
+      'state         terminated (deleted)\n' +
+        'created       2027-01-15T08:00:00Z (2 d ago)\n' +
+        'ended         2027-01-16T08:00:00Z (1 d ago)\n' +
+        'mode ',
+    );
+    expect(d.out()).not.toContain('expires');
+    // Expired, with no terminatedAt: it ended at its deadline.
+    const e = leaseWorld({
+      record: {
+        mode: 'per-exec',
+        state: 'terminated',
+        reason: 'expired',
+        expiresAt: GET_NOW_S - 3600,
+      },
+      now: GET_NOW_S * 1000,
+    });
+    expect(await e.run(['get', SBX])).toBe(0);
+    expect(e.out()).toContain('state         terminated (expired)\n');
+    expect(e.out()).toContain('ended         2027-01-17T07:00:00Z (1 h ago)\n');
+    // Ended with no end time and a deadline still ahead: no time it cannot know.
+    const u = leaseWorld({ record: { mode: 'per-exec', state: 'terminated', reason: 'deleted' } });
+    expect(await u.run(['get', SBX])).toBe(0);
+    expect(u.out()).not.toMatch(/^(ended|expires) /m);
+    // A live record past its deadline is clock skew: still live, the relative text matching the time.
+    const k = leaseWorld({ record: { mode: 'per-exec', expiresAt: GET_NOW_S - 3600 } });
+    expect(await k.run(['get', SBX])).toBe(0);
+    expect(k.out()).toContain('state         ready\n');
+    expect(k.out()).toContain('expires       2027-01-17T07:00:00Z (1 h ago)\n');
   });
 
   it('get --json', async () => {
@@ -1109,10 +1247,9 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     expect(await w.run(['get', SBX])).toBe(0);
     expect(w.out()).toBe(
       [
-        `id            ${SBX}`,
-        'template      node22',
-        'mode          lease+processes',
-        'epoch         3',
+        HEAD_ROWS,
+        'mode          lease+processes (one VM kept between commands, background processes too)',
+        'epoch         3 (raised by each accepted mode change)',
         'idle timeout  worker default',
         'cache drop    worker default',
         'lease         active (age 42 s)',

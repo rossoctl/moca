@@ -60,3 +60,8 @@ function spanText(s: number): string {
 export function relativeText(epochS: number, nowS: number): string {
   return epochS >= nowS ? `in ${spanText(epochS - nowS)}` : `${spanText(nowS - epochS)} ago`;
 }
+
+/** `3 d ago` for a time that has passed; one ahead of `nowS` (clock skew) is `<1 min ago`. */
+export function agoText(epochS: number, nowS: number): string {
+  return `${spanText(Math.max(0, nowS - epochS))} ago`;
+}

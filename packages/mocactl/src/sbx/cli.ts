@@ -272,10 +272,13 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  14d, 90m or seconds; at least 1 h) without use
                                                  (default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default)
-  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch, idle timeout and cache
-                                                 drop, and its
-                                                 lease's state (a lease mode the worker has not
-                                                 taken yet is sent again)
+  mocactl sbx get [SANDBOX] [--json]             a sandbox's name, owner, state and times; its
+                                                 mode; its epoch (raised by each accepted mode
+                                                 change, so the worker can tell it has the latest);
+                                                 its idle timeout and cache drop (always shown,
+                                                 used only in a lease mode); and its lease's state
+                                                 (a lease mode the worker has not taken yet is
+                                                 sent again)
   mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S] [--cache-drop S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle
@@ -541,7 +544,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   rm: 'delete the sandbox and its agent config',
   logout: 'log out',
   create: 'create a sandbox from a template',
-  get: "a sandbox's mode, idle timeout, cache drop and lease",
+  get: "a sandbox's name, state, times, mode and lease",
   mode: "change a sandbox's mode",
   reset: "end a sandbox's lease",
   proc: 'start, list, read the logs of and stop tracked processes',

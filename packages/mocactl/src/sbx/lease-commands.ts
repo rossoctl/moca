@@ -6,11 +6,11 @@ import {
 } from '@moca/sandbox-client';
 import { ApiError } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import { rulesFor } from './agent-config.js';
 import type { SbxSandbox } from './api.js';
 import { failed, SBX_EXIT, type SbxCtx } from './commands.js';
-import { lifetimeText, validLifetime } from './lifetime.js';
+import { agoText, lifetimeText, relativeText, validLifetime } from './lifetime.js';
 import {
   jwtMode,
   mintWaitOf,
@@ -240,10 +240,12 @@ const errorCode = (err: unknown): string =>
   err instanceof LeaseControlError || err instanceof ApiError ? err.code : 'failed';
 
 /**
- * `mocactl sbx get [SANDBOX] [--json]`: the record's mode, epoch and idle timeout, and the lease as the
- * worker has it. A per-exec sandbox has no lease to ask about (P4-R9). A lease record whose epoch
- * the worker does not know (a set_mode that was pending) gets its set_mode again, with a mode
- * token minted now (spec §8.2). A failed status is shown, not a failed get.
+ * `mocactl sbx get [SANDBOX] [--json]`: the record's id, name, owner, template, state, created
+ * time, expires or ended time, idle lifetime, mode, epoch, idle timeout and cache drop, and the
+ * lease as the worker has it, with its tracked processes. A per-exec sandbox has no lease to ask
+ * about (P4-R9). A lease record whose epoch the worker does not know (a set_mode that was pending)
+ * gets its set_mode again, with a mode token minted now (spec §8.2). A failed status is shown, not
+ * a failed get.
  */
 export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Promise<number> {
   let s: SbxSandbox;
@@ -312,16 +314,39 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
     c.io.out(JSON.stringify({ sandbox: s, lease, ...(setMode ? { setMode } : {}) }) + '\n');
     return code;
   }
+  const nowS = Math.floor((c.now ?? c.rt.now)() / 1000);
+  const ended = s.state === 'terminated';
+  // The idle timeout and cache drop are a lease's: a per-exec sandbox keeps one it was given, unused
+  // until an upgrade (sbx mode keeps it), so it is shown with that said (#1255).
+  const leaseSetting = (v: number): string =>
+    modeRank(s.mode) === 0
+      ? v > 0
+        ? `${v} s (used once in a lease mode)`
+        : 'n/a (per-exec)'
+      : v > 0
+        ? `${v} s`
+        : 'worker default';
   const rows: Array<[string, string]> = [
-    ['id', sanitizeRemote(s.id)],
-    ['template', sanitizeRemote(s.template)],
-    ['mode', s.mode],
-    ['epoch', String(s.modeEpoch)],
-    ['idle timeout', s.idleTimeoutS > 0 ? `${s.idleTimeoutS} s` : 'worker default'],
-    ['cache drop', s.cacheDropS > 0 ? `${s.cacheDropS} s` : 'worker default'],
+    ['id', cellText(s.id)],
+    ['name', typeof s.name === 'string' && s.name !== '' ? sanitizeCell(s.name) : '(none)'],
+    ['owner', cellText(s.owner)],
+    ['template', cellText(s.template)],
+    [
+      'state',
+      cellText(ended && typeof s.reason === 'string' ? `terminated (${s.reason})` : s.state),
+    ],
+    ['created', timeText(s.createdAt, (t) => agoText(t, nowS))],
+    ...endRows(s, nowS),
     ...(validLifetime(s.idleLifetimeS)
       ? [['lifetime', `${lifetimeText(s.idleLifetimeS)} without use`] as [string, string]]
       : []),
+    [
+      'mode',
+      `${cellText(s.mode)} (${Object.hasOwn(MODE_TEXT, s.mode) ? MODE_TEXT[s.mode] : 'unknown mode'})`,
+    ],
+    ['epoch', `${s.modeEpoch} (raised by each accepted mode change)`],
+    ['idle timeout', leaseSetting(s.idleTimeoutS)],
+    ['cache drop', leaseSetting(s.cacheDropS)],
     ['lease', leaseText(lease)],
   ];
   // The tracked processes, exited ones included (P5-R16): at lease+processes, or whenever the
@@ -337,8 +362,57 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
   return code;
 }
 
+/** What each mode keeps between commands, for `sbx get`'s mode row (#1255). */
+const MODE_TEXT: Partial<Record<SandboxModeName, string>> = {
+  'per-exec': 'a fresh VM for every command; only /workspace is kept',
+  lease: 'one VM kept between commands until the idle timeout',
+  'lease+processes': 'one VM kept between commands, background processes too',
+};
+
+/**
+ * An epoch-seconds time in UTC with how long ago or ahead it is: `2027-01-15T08:00:00Z (2 d ago)`.
+ * One the record leaves out, or that is not a date (null, NaN, out of Date's range), is `(unknown)`,
+ * never a thrown RangeError: an older control plane may not send it. `relative` is asked only for a
+ * time that passed that check.
+ */
+function timeText(epochS: unknown, relative: (t: number) => string): string {
+  if (!isTime(epochS)) return '(unknown)';
+  return `${new Date(epochS * 1000).toISOString().replace('.000Z', 'Z')} (${relative(epochS)})`;
+}
+
+/** Whether a record's time is a date: a number (not null, which counts as 0), in Date's range. */
+const isTime = (v: unknown): v is number =>
+  typeof v === 'number' && !Number.isNaN(new Date(v * 1000).getTime());
+
+/**
+ * A server string as one table cell: one line (sanitizeCell, so a `\n` in it cannot forge a row
+ * below), or `(unknown)` for a field an older control plane leaves out.
+ */
+const cellText = (v: unknown): string => (typeof v === 'string' ? sanitizeCell(v) : '(unknown)');
+
+/**
+ * A live sandbox's deadline, or an ended one's end. The control plane's state says which, so a
+ * live record past its deadline (clock skew) keeps its expires row, the relative text matching the
+ * time printed beside it (sbx list, which prints no time, says `in <1 min` instead). An ended one
+ * ended at its end time, else at its deadline if that has passed; with neither (missing, null, not a
+ * date, or a deadline still ahead) it has no ended row rather than a time it cannot know.
+ */
+function endRows(s: SbxSandbox, nowS: number): Array<[string, string]> {
+  if (s.state !== 'terminated') {
+    return [['expires', timeText(s.expiresAt, (t) => relativeText(t, nowS))]];
+  }
+  // isTime, not `??`: a null deadline counts as 0 in `<=`, and a bad end time falls back to the
+  // deadline rather than printing (unknown).
+  const end = isTime(s.terminatedAt)
+    ? s.terminatedAt
+    : isTime(s.expiresAt) && s.expiresAt <= nowS
+      ? s.expiresAt
+      : undefined;
+  return end === undefined ? [] : [['ended', timeText(end, (t) => agoText(t, nowS))]];
+}
+
 function leaseText(lease: LeaseInfo): string {
-  if (lease === null) return 'none (per-exec)';
+  if (lease === null) return 'none (per-exec sandboxes have no lease)';
   if ('error' in lease) return `unknown (${sanitizeRemote(lease.error)})`;
   if (lease.state === 'none') return 'none';
   return `${lease.state} (age ${Math.floor(lease.ageMs / 1000)} s)`;
