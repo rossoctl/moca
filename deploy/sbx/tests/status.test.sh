@@ -4,7 +4,8 @@
 # retained-terminated sandbox counts, Exec p50/p95 and errors from the relay's audit lines, and on a
 # KVM host the units, the workspace disk, the janitor's last run and whether its installed wait still
 # outlasts the token lifetime. What it must not do: change anything (every mocked call is read-only),
-# read 1a's sbx:ended, or fail: it reports, and exits 0, whatever it could not reach.
+# or read 1a's sbx:ended. It reports whatever it could not read, and exits 0 only when it could read
+# every check: any reported as unavailable makes it exit 1 (#1268).
 # STATUS_SH overrides the script under test.
 set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -18,12 +19,18 @@ mkdir -p "$TMP/bin" "$MOCK_DIR"
 
 # kubectl: logs its argv; serves the sbx-settings ConfigMap and the relay's log from fixtures, and
 # runs `exec ... -- redis-cli ...` as the redis-cli mock below (as if inside the Redis pod).
-# MOCK_FAIL=<word> makes the call whose argv holds that word fail.
+# MOCK_FAIL=<word> makes the call whose argv holds that word fail. MOCK_API_FAIL fails every call
+# that contacts the server, as with an expired login, but not `kubectl config`. MOCK_KUBECTL_FAIL
+# makes every call fail, as when there is no kubeconfig at all.
 cat >"$TMP/bin/kubectl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "$*" >>"$MOCK_LOG"
+[[ -z "${MOCK_KUBECTL_FAIL:-}" ]] || { echo 'Error from server (Unauthorized)' >&2; exit 1; }
+[[ -z "${MOCK_API_FAIL:-}" || "$*" == config* ]] || { echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1; }
 [[ -z "${MOCK_FAIL:-}" || " $* " != *" $MOCK_FAIL "* ]] || { echo "Error from server: $MOCK_FAIL failed" >&2; exit 1; }
 case "$*" in
+'config current-context') echo 'sbx0-test' ;;
+'config view --minify -o jsonpath='*) echo 'https://api.sbx0.example.invalid:6443' ;;
 'get configmap sbx-settings -n sbx-test -o json') cat "$MOCK_DIR/settings.json" ;;
 'logs deployment/sandbox-relay -c sandbox-relay -n sbx-test --since=1h') cat "$MOCK_DIR/relay.log" ;;
 'exec -n sbx-test statefulset/redis -c redis -- redis-cli '*) shift 7; exec "$@" ;;
@@ -114,6 +121,7 @@ has() { grep -qxF -- "$1" "$TMP/out" || fail "no line '$1'"; }
 # 1. The cluster side.
 : >"$MOCK_LOG"
 bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
+has 'cluster: sbx0-test (https://api.sbx0.example.invalid:6443)'
 has 'workers attached: sbx_default'
 has 'workers not attached: sbx_py312'
 has 'workers attached, not in SBX_WORKERS: sbx_old'
@@ -131,7 +139,7 @@ pass 'cluster: workers, live and retained-terminated sandboxes, Exec p50/p95/err
 ! grep -q 'sbx:ended' "$MOCK_LOG" "$STATUS" || fail 'reads sbx:ended, which 1b removed'
 while read -r tool verb rest; do
   case "$tool $verb" in
-  'kubectl get' | 'kubectl logs' | 'redis-cli HKEYS' | 'redis-cli ZCOUNT' | 'redis-cli ZCARD') ;;
+  'kubectl get' | 'kubectl logs' | 'kubectl config' | 'redis-cli HKEYS' | 'redis-cli ZCOUNT' | 'redis-cli ZCARD') ;;
   'kubectl exec') [[ "$rest" == *' -- redis-cli '* ]] || fail "a kubectl exec that is not redis-cli: $rest" ;;
   *) fail "a call that is not a read: $tool $verb $rest" ;;
   esac
@@ -163,20 +171,36 @@ bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
 has 'exec last hour: 20 calls, p50 10 ms, p95 19 ms, errors 0%'
 pass 'cluster: p50 and p95 are nearest-rank'
 
-# 3. What it cannot reach is reported, and the run still exits 0.
+# 3. What it cannot reach is reported, and makes the run exit 1: an other-than-zero exit is what
+# tells an operator (or a script) the view is not healthy (#1268).
 for word in logs configmap; do
-  MOCK_FAIL=$word bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "MOCK_FAIL=$word: exited $?"
+  rc=0; MOCK_FAIL=$word bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 1 ]] || fail "MOCK_FAIL=$word: exited $rc, not 1"
   grep -q ': unavailable' "$TMP/out" || fail "MOCK_FAIL=$word: nothing reported as unavailable"
 done
-MOCK_FAIL="exec" bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "MOCK_FAIL=exec: exited $?"
+rc=0; MOCK_FAIL="exec" bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "MOCK_FAIL=exec: exited $rc, not 1"
 has 'workers attached: unavailable (kubectl exec redis-cli failed)'
 has 'sandboxes live: unavailable (kubectl exec redis-cli failed)'
 # redis-cli can print an error on stdout and still exit 0: it is not a worker list.
 printf '(error) NOAUTH Authentication required.\n' >"$MOCK_DIR/hkeys"
-bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
+rc=0; bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "a redis-cli error exited $rc, not 1"
 has 'workers attached: unavailable (kubectl exec redis-cli failed)'
 printf 'sbx_default\nsbx_py312\n' >"$MOCK_DIR/hkeys"
-pass 'cluster: an unreachable Redis, relay log or ConfigMap, or a redis-cli error, is reported, exit 0'
+# Not logged in (an expired login, or the wrong cluster): every server read is unavailable, but the
+# first line still names the context and server in use, and the exit code is not 0 (#1268).
+rc=0; MOCK_API_FAIL=1 bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "an expired login exited $rc, not 1"
+grep -qx 'cluster: sbx0-test (https://api.sbx0.example.invalid:6443)' "$TMP/out" || fail 'no cluster line when the login has expired'
+has 'token lifetime: unavailable (kubectl get configmap sbx-settings failed)'
+has 'workers attached: unavailable (kubectl exec redis-cli failed)'
+has 'exec last hour: unavailable (kubectl logs failed)'
+# No kubeconfig at all: the context itself cannot be read, said so, and the exit code is not 0.
+rc=0; MOCK_KUBECTL_FAIL=1 bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "no kubeconfig exited $rc, not 1"
+grep -qx 'cluster: unavailable (kubectl config current-context failed)' "$TMP/out" || fail 'no cluster line when kubectl cannot be read'
+pass 'cluster: an unreachable Redis, relay log or ConfigMap, a redis-cli error, an expired login or no kubeconfig, is reported and exits 1'
 
 # 4. Arguments: --env-file is setup.sh's own parse_args, from lib.sh (shared, not copied).
 ! bash "$STATUS" --bogus >"$TMP/out" 2>&1 || fail 'accepted an unknown argument'
@@ -248,7 +272,8 @@ grep -q '^host sample error: .*"kind":"psi"' "$TMP/out" || fail 'status.sh used 
 printf 'some avg10=1.00 avg60=0.50 avg300=0.00 total=1\n' >"$FAKE_PROC/pressure/io"
 # No sampler installed and none beside the script: said so.
 mkdir -p "$TMP/alone" && cp "$STATUS" "$TMP/alone/status.sh"
-bash "$TMP/alone/status.sh" --host >"$TMP/out" 2>&1 || fail "exited $?"
+rc=0; bash "$TMP/alone/status.sh" --host >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "a missing sampler exited $rc, not 1"
 grep -q "^host sample: unavailable (no $SBX_LIBEXEC_DIR/sbx-sampler.sh: " "$TMP/out" || fail 'a missing sampler is not reported'
 pass 'host: one host sample line (the sampler'"'"'s), an error line per failing kind, never the timer'"'"'s state; a missing sampler said so'
 
@@ -268,7 +293,8 @@ has 'janitor wait: 3600 s (outlasts the token lifetime 3569 s + 30 s)'
 bash "$STATUS" --host >"$TMP/out" 2>&1 || fail "exited $?"
 grep -q '^janitor wait: 3600 s (not checked: ' "$TMP/out" || fail 'no note when the lifetime is unknown'
 printf 'SBX_JANITOR_AGE=03600\n' >"$SBX_ENV_DIR/janitor.env"
-bash "$STATUS" --host --token-ttl-seconds 900 >"$TMP/out" 2>&1 || fail "exited $?"
+rc=0; bash "$STATUS" --host --token-ttl-seconds 900 >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "an unreadable wait exited $rc, not 1"
 grep -q '^janitor wait: unreadable' "$TMP/out" || fail 'read a leading-zero wait as a number'
 rm "$SBX_ENV_DIR/janitor.env"
 : >"$MOCK_DIR/journal"
@@ -307,14 +333,16 @@ printf 'SH_WORKSPACE_IDLE=720h\n' >"$SBX_ENV_DIR/workers/sbx_c.env"
 printf 'SH_WORKSPACE_IDLE=9d\n' >"$SBX_ENV_DIR/workers/sbx_d.env"
 printf 'SH_WORKSPACE_IDLE=0768h\n' >"$SBX_ENV_DIR/workers/sbx_e.env"
 printf 'X=1\n' >"$SBX_ENV_DIR/workers/sbx_f.env"
-bash "$STATUS" --host --token-ttl-seconds 900 --max-lifetime-seconds 2592000 >"$TMP/out" 2>&1 || fail "exited $?"
+rc=0; bash "$STATUS" --host --token-ttl-seconds 900 --max-lifetime-seconds 2592000 >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "unreadable or missing worker idles exited $rc, not 1"
 has 'worker idle sbx_a: 768h (outlasts the longest lifetime 2592000 s)'
 has "worker idle sbx_b: 216h; WARNING: not above the longest lifetime 2592000 s, so this worker can reclaim a live sandbox's workspace: re-run deploy/sbx/install-host.sh with the current bundle"
 grep -q '^worker idle sbx_c: 720h; WARNING: not above the longest lifetime 2592000 s' "$TMP/out" || fail 'no warning at idle == maximum'
 has 'worker idle sbx_d: unreadable (SH_WORKSPACE_IDLE in '"$SBX_ENV_DIR"'/workers/sbx_d.env is not whole hours)'
 grep -q '^worker idle sbx_e: unreadable' "$TMP/out" || fail 'read a leading-zero idle as a number'
 has 'worker idle sbx_f: missing (no SH_WORKSPACE_IDLE in '"$SBX_ENV_DIR"'/workers/sbx_f.env)'
-bash "$STATUS" --host >"$TMP/out" 2>&1 || fail "exited $?"
+rc=0; bash "$STATUS" --host >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "an unreadable idle with no maximum exited $rc, not 1"
 has 'worker idle sbx_a: 768h (not checked: the longest lifetime is unknown; pass --max-lifetime-seconds, or run status.sh from the cluster side)'
 ! bash "$STATUS" --host --max-lifetime-seconds 30d >"$TMP/out" 2>&1 || fail 'accepted a non-numeric maximum'
 rc=0; bash "$STATUS" --host --max-lifetime-seconds 30d >"$TMP/out" 2>&1 || rc=$?
@@ -323,15 +351,16 @@ rm -rf "$SBX_ENV_DIR/workers"
 pass 'host: a worker idle warns at <= the longest lifetime, notes an unknown maximum, reports an unreadable idle'
 
 # 6. The cluster side runs the host side on every SBX_STATUS_HOSTS target over ssh, with the
-#    cluster's token lifetime, and reports an unreachable host without failing. Piped, the host
-#    side has no script path: it runs the installed sampler.
+#    cluster's token lifetime, and reports an unreachable host (and exits 1). Piped, the host side
+#    has no script path: it runs the installed sampler.
 cp "$SRC/deploy/sbx/sampler.sh" "$SBX_LIBEXEC_DIR/sbx-sampler.sh"
 printf 'SBX_JANITOR_AGE=900\n' >"$SBX_ENV_DIR/janitor.env"
 cp "$MOCK_DIR/journal" "$MOCK_DIR/journal.bak"
 printf '%s\n' '{"janitor":"skipped","why":"control plane unreachable; nothing touched"}' >"$MOCK_DIR/journal"
 printf 'SBX_STATUS_HOSTS="kvm-a.example.invalid ops@kvm-b.example.invalid"\n' >>"$TMP/sbx.env"
 : >"$MOCK_LOG"
-MOCK_SSH_FAIL=ops@kvm-b.example.invalid bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
+rc=0; MOCK_SSH_FAIL=ops@kvm-b.example.invalid bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "an unreachable host exited $rc, not 1"
 has 'host kvm-a.example.invalid unit sbx-worker@sbx_default.service: active'
 has 'host kvm-a.example.invalid janitor last run: {"janitor":"skipped","why":"control plane unreachable; nothing touched"}'
 grep -q '^host kvm-a.example.invalid janitor wait: 900 s; WARNING: not above the token lifetime 900 s + 30 s' "$TMP/out" ||
@@ -340,6 +369,13 @@ has 'host ops@kvm-b.example.invalid: unreachable (ssh exit 255)'
 grep -q '^host kvm-a.example.invalid host sample: {"sampler":"sample",' "$TMP/out" || fail 'the piped host side did not run the installed sampler'
 grep -q '^ssh -o BatchMode=yes -o ConnectTimeout=10 kvm-a.example.invalid sudo -n bash -s -- --host --token-ttl-seconds 900$' "$MOCK_LOG" ||
   fail 'ssh did not run the host side with the cluster token lifetime'
+# A reachable host whose own side could not read a check makes the cluster run exit 1 too, its
+# prefixed line naming the check.
+printf 'SBX_JANITOR_AGE=03600\n' >"$SBX_ENV_DIR/janitor.env"
+rc=0; bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "a host-side unavailable check exited $rc, not 1"
+grep -q '^host kvm-a.example.invalid janitor wait: unreadable' "$TMP/out" || fail 'the host-side unreadable line did not reach the report'
+printf 'SBX_JANITOR_AGE=900\n' >"$SBX_ENV_DIR/janitor.env"
 printf 'SBX_STATUS_HOSTS="-oProxyCommand=evil"\n' >>"$TMP/sbx.env"
 ! bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail 'accepted an ssh option as a host'
 pass 'cluster: each SBX_STATUS_HOSTS host is reported over ssh with the cluster lifetime; unreachable reported; options refused'
@@ -357,10 +393,12 @@ printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_LIFETIME_SECON
 bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
 grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --token-ttl-seconds 900 --max-lifetime-seconds 604800$' "$MOCK_LOG" ||
   fail 'ssh did not fall back to the default lifetime'
-# The longest lifetime known, the token lifetime not: the host side still runs, with the maximum only.
+# The longest lifetime known, the token lifetime not: the host side still runs, with the maximum
+# only, and the run exits 1 because the token lifetime was unavailable.
 printf '{"data":{"SH_SANDBOX_MAX_LIFETIME_SECONDS":"2592000","SH_SANDBOX_MODES_ALLOWED":"per-exec"}}\n' >"$MOCK_DIR/settings.json"
 : >"$MOCK_LOG"
-bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"
+rc=0; bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "an unavailable token lifetime exited $rc, not 1"
 grep -q '^ssh .* kvm-a.example.invalid sudo -n bash -s -- --host --max-lifetime-seconds 2592000$' "$MOCK_LOG" ||
   fail 'ssh did not pass the maximum alone when the token lifetime is unknown'
 ! grep -q '^host kvm-a.example.invalid: unreachable' "$TMP/out" || fail 'the host side did not run with the maximum alone'

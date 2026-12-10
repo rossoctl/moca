@@ -213,8 +213,11 @@ everyone, see [Offer templates to every user](offer-templates.md).
    ```
 
    It reports the attached workers, the live and retained sandboxes, and the last hour's `Exec`
-   latency and error rate. A line that says `unavailable` names the `kubectl` call that failed:
-   most often the `kubectl` login has expired, or points at another cluster.
+   latency and error rate. Its first line names the `kubectl` context and API server in use. A line
+   that says `unavailable` names the `kubectl` call that failed: most often the `kubectl` login has
+   expired, or points at another cluster. Such a line makes the command exit 1, so a script or a
+   glance at the exit code does not read an unreadable check as healthy; it exits 0 only when every
+   check was read.
 
 2. On each KVM host:
 
