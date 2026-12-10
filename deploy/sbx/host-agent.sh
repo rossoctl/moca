@@ -222,8 +222,9 @@
 #   - memPressureFull10: /proc/pressure/memory's `full avg10`. With no /proc/pressure (an older kernel,
 #     or psi=0 at boot) it is left out, which is no brake, never "no starts"; the summary says
 #     "psi":"absent", once per run.
-#   - runningWorkers: the workers of the held builds whose sbx-worker@<id> unit is active (a worker
-#     pins its snapshot's memory file whole at start, attached to the relay or not).
+#   - runningWorkers: every active sbx-worker@<id> unit (a worker pins its snapshot's memory file
+#     whole at start, attached to the relay or not). It names a declared worker imported from
+#     SH_SANDBOX_TEMPLATES, which has no template record, as well as a held build's (#1267).
 #   - vmCommittedMib: per running worker, what its VMs hold that the kernel cannot reclaim, from its
 #     slice's memory.stat (cgroup v2, sbx.slice/sbx-<id>.slice): anon + shmem + kernel (kernel_stack +
 #     pagetables + slab on a kernel without the `kernel` line). Never memory.current: that counts the
@@ -403,6 +404,20 @@ held_records() {
   done
 }
 
+# Every active sbx-worker@<id> unit on this host, one worker id a line. A worker imported from
+# SH_SANDBOX_TEMPLATES has no template record, so held_records() never names it, but its active unit
+# is still this host's claim that it runs — as a held build's is — and its sandboxes' egress events
+# are this host's to ship (#1267).
+active_worker_units() {
+  local u
+  systemctl list-units --type=service --state=active --no-legend --plain --no-pager 'sbx-worker@*.service' 2>/dev/null |
+    while IFS=' ' read -r u _; do
+      u="${u#sbx-worker@}"
+      u="${u%.service}"
+      [[ "$u" =~ $WORKER_RE ]] && printf '%s\n' "$u"
+    done || true
+}
+
 # The inventory's memory object (see the header) into $WORK/memory.json, without the figures (and an
 # error line) when /proc/meminfo gives no MemTotal or MemAvailable. Notes for the summary go into
 # MEM_SUMMARY, and the builds whose memory file does not match into $WORK/memfile-mismatch (one
@@ -437,7 +452,15 @@ memory_report() {
     grep -qxF -- "$w" "$running" && continue
     systemctl is-active --quiet "sbx-worker@$w.service" || continue
     printf '%s\n' "$w" >>"$running"
-    # Its VMs' unreclaimable memory: anon + shmem + kernel, bytes to MiB; no anon line: unread.
+  done < <(held_records)
+  # A declared worker has no held record; every active unit is still a worker this host runs.
+  while IFS= read -r w; do
+    grep -qxF -- "$w" "$running" && continue
+    printf '%s\n' "$w" >>"$running"
+  done < <(active_worker_units)
+  # Each running worker's VMs' unreclaimable memory: anon + shmem + kernel, bytes to MiB; no anon
+  # line: unread.
+  while IFS= read -r w; do
     cur="$(awk '$2 ~ /^[0-9]+$/ { v[$1] = $2 }
       END { if (!("anon" in v)) exit
             k = ("kernel" in v) ? v["kernel"] : v["kernel_stack"] + v["pagetables"] + v["slab"]
@@ -449,7 +472,7 @@ memory_report() {
       printf '%s\n' "$w" >>"$unread"
       say "{\"agent\":\"note\",\"worker\":\"$w\",\"why\":\"its slice's memory.stat is unreadable: its VMs' memory is not reported\"}"
     fi
-  done < <(held_records)
+  done <"$running"
   [[ ! -s "$unread" ]] || MEM_SUMMARY+=",\"sliceUnread\":$(jq -Rsc 'split("\n") | map(select(length > 0))' "$unread")"
   ((mm == 0)) || MEM_SUMMARY+=",\"memfileMismatch\":$mm"
   # Without MemTotal and MemAvailable, the object carries no memory figures (the control plane then
