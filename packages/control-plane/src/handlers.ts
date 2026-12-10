@@ -511,7 +511,7 @@ function intQuery(query: URLSearchParams, name: string): number | undefined {
  */
 function loginBody(
   deps: CpDeps,
-  who: { subject: string; displayName: string; roles: string[] },
+  who: { subject: string; displayName: string; roles: string[]; idpEnrolled?: boolean },
   refresh: { refreshToken: string; absExpS: number },
 ) {
   const iat = seconds(deps);
@@ -521,6 +521,9 @@ function loginBody(
       tenant: who.subject, // one subject is one tenant in MU1 (spec §11.2)
       roles: who.roles,
       scope: ['api'],
+      // The login's IdP-group mark (#1282): a signed claim, so the routes and the
+      // refresh honor what the verified id_token said until the next login.
+      ...(who.idpEnrolled ? { idpEnrolled: true } : {}),
       ttlSeconds: deps.config.apiTokenTtlSeconds,
       iss: apiIssuer(deps.config),
       now: iat,
@@ -991,13 +994,27 @@ export const HANDLERS: Record<string, Handler> = {
     const principal = { ...fromIdp, roles: m.roles };
     // SBX0 §4.2: on the sandbox profile only enrolled subjects (and admins) get a login, and the
     // refusal comes BEFORE a refresh family is issued, so nothing is left behind for them.
-    if (!isEnrolled(principal.subject, principal.roles, deps.config, m.enrolled)) {
+    // idpEnrolled: the oidc provider's group claim marked this subject at login (#1282) —
+    // this gate serves the oidc device-style logins as well as GitHub's.
+    if (
+      !isEnrolled(
+        principal.subject,
+        principal.roles,
+        deps.config,
+        m.enrolled,
+        principal.idpEnrolled === true,
+      )
+    ) {
       throw notEnrolled(principal.subject);
     }
     const label = asRecord(ctx.body).label;
     const issued = await deps.refresh.issue({
       subject: principal.subject,
       displayName: principal.displayName,
+      // The refresh family keeps the mark (#1282): a refresh has no id_token, so the
+      // family carries the login's group decision to the next token. (The test-user
+      // login below takes the same spread harmlessly: a test principal has no mark.)
+      ...(principal.idpEnrolled ? { idpEnrolled: true } : {}),
       label: typeof label === 'string' ? label : '',
       nowMs: deps.now(),
     });
@@ -1055,6 +1072,10 @@ export const HANDLERS: Record<string, Handler> = {
     const issued = await deps.refresh.issue({
       subject: principal.subject,
       displayName: principal.displayName,
+      // The refresh family keeps the mark (#1282): a refresh has no id_token, so the
+      // family carries the login's group decision to the next token. (The test-user
+      // login below takes the same spread harmlessly: a test principal has no mark.)
+      ...(principal.idpEnrolled ? { idpEnrolled: true } : {}),
       label: typeof label === 'string' ? label : '',
       nowMs: deps.now(),
     });
@@ -1115,7 +1136,10 @@ export const HANDLERS: Record<string, Handler> = {
     // so that token is a plain `revoked` refusal instead.
     // The revoke is best effort: a store failure here must not turn the answer into a 503, which a
     // client reads as "unreachable" and so keeps the superseded token. The refusal is the 403.
-    if (!isEnrolled(r.subject, roles, deps.config, m.enrolled)) {
+    // The IdP-group mark (#1282) rides the FAMILY, not any token: a refresh has no id_token,
+    // so this is what keeps a group-enrolled session alive until its next login — which is the
+    // stated "leaving the group takes effect at the next login" semantics.
+    if (!isEnrolled(r.subject, roles, deps.config, m.enrolled, r.idpEnrolled === true)) {
       try {
         await deps.refresh.revoke(r.refreshToken, deps.now(), 'not_enrolled');
       } catch (err) {
@@ -1127,7 +1151,16 @@ export const HANDLERS: Record<string, Handler> = {
     }
     return {
       status: 200,
-      body: loginBody(deps, { subject: r.subject, displayName: r.displayName, roles }, r),
+      body: loginBody(
+        deps,
+        {
+          subject: r.subject,
+          displayName: r.displayName,
+          roles,
+          ...(r.idpEnrolled ? { idpEnrolled: true } : {}),
+        },
+        r,
+      ),
     };
   },
 
@@ -1287,8 +1320,14 @@ export const HANDLERS: Record<string, Handler> = {
         p,
         forUse,
         activateField !== false,
-        // The request's own enrollment (server.ts sets it per request, from the members store).
-        isEnrolledForSandbox(p.sub, p.roles ?? [], deps.config, p.enrolled === true),
+        // The request's own enrollment (server.ts sets it per request, from the members store),
+        // plus the login's signed IdP-group mark (#1282), as requireEnrolledPrincipal applies it.
+        isEnrolledForSandbox(
+          p.sub,
+          p.roles ?? [],
+          deps.config,
+          p.enrolled === true || p.idpEnrolled === true,
+        ),
       );
     }
 

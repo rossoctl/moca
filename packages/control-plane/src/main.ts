@@ -189,6 +189,10 @@ function identityProviderFromEnv(env: NodeJS.ProcessEnv): IdentityProvider {
     // misconfiguration every OIDC deployment hits first, so it is caught at boot, not mid-login.
     redirectUri,
     adminSubjects,
+    // Login-time enrollment from the id_token's group claim (#1282): w3id emits `groups2`.
+    // The enroll group needs the claim named; the provider refuses one without the other at boot.
+    ...(env.SH_OIDC_GROUP_CLAIM ? { groupClaim: env.SH_OIDC_GROUP_CLAIM } : {}),
+    ...(env.SH_OIDC_ENROLL_GROUP ? { enrollGroup: env.SH_OIDC_ENROLL_GROUP } : {}),
     ...(env.SH_OIDC_SCOPE ? { scope: env.SH_OIDC_SCOPE } : {}),
     // Live login starts one client address may hold (#716); 0 turns the bound off, for a
     // deployment whose clients all arrive from one address. A malformed value refuses to boot.
