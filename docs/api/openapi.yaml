@@ -1182,7 +1182,10 @@ components:
           items: { type: string }
           description: |
             registry hosts. `<default>` is a reference with no host, which the build host pulls from
-            its own configured registry; Docker Hub is `docker.io` (`index.docker.io` reads as it)
+            its own configured registry; Docker Hub is `docker.io` (`index.docker.io` reads as it).
+            The default policy admits `<default>` and the popular public registries: `docker.io`,
+            `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`,
+            `public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev`
         allowedRepositories:
           type: object
           additionalProperties:

@@ -53,6 +53,14 @@ profile's exact size within its maximums, [#1206](https://github.com/rossoctl/mo
   X15 stays refused (`422 policy_refused`, rule `X15` or `envelope`). Fix it with one
   `PUT /v1/policy` that lowers `exact` or raises the maximums.
 
+Change (the default policy admits the public registries): a deployment that has not stored a policy
+now admits `<default>` and `docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`,
+`registry.k8s.io`, `public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev`, so a
+self-serve create from one needs no `PUT /v1/policy` first. A stored policy does not change: an
+admin adds the registries with one `PUT /v1/policy`. On a rollback to an image older than the
+repository allowlist, take `docker.io` out of `allowedRegistries` first: a fresh deployment's
+default now admits it, and an older image ignores `allowedRepositories`.
+
 ## 1.53.0
 
 An admin reads the settings the control plane runs with. Additive:

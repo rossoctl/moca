@@ -125,7 +125,10 @@ describe('GET /v1/me/settings (§6.2.1)', () => {
       const v = await read(d, principal);
       const json = JSON.stringify(v);
       expect(json).not.toContain(OTHER);
-      for (const n of Object.values(OTHER_QUOTA)) expect(json).not.toContain(String(n));
+      // The values alone, not the whole answer: `policy.record` is a hex string, and this test
+      // policy's (`sha256:f7776bf7…`) contains a quota's digits by chance.
+      const settings = JSON.stringify(v.settings);
+      for (const n of Object.values(OTHER_QUOTA)) expect(settings).not.toContain(String(n));
       // No key of that name anywhere (a source string may say `policy:quotaBySubject`).
       expect(json).not.toContain('"quotaBySubject"');
       // Every subject named is the caller's own.

@@ -162,12 +162,17 @@ A JSON file, schema `moca-sbx-template-spec/1`. Every field is checked before an
 registry host; `<default>` is a reference with no host, which the host pulls from its configured
 registry), and, per registry, `allowedRepositories` naming the repositories it admits (exact path
 segments, or `prefix/*`). Docker Hub's key is `docker.io` (`index.docker.io` normalizes to it): on a
-deployment whose own registry is not Docker Hub, write a Docker Hub image with its host, and an
-admin must list `docker.io` (`docker.io/library/python@sha256:…`); on a Docker-Hub-backed
-deployment, `library/python@sha256:…` is the Docker Hub image and is admitted as `<default>`.
-Don't work around a refusal by writing another host for the same registry
-(`registry-1.docker.io/…`): that host is its own key, refused unless an admin lists it, and
-listing it would bypass the repository allowlist.
+deployment whose own registry is not Docker Hub, write a Docker Hub image with its host,
+`docker.io/library/python@sha256:…`; on a Docker-Hub-backed deployment, `library/python@sha256:…`
+is the Docker Hub image and is admitted as `<default>`. Don't work around a refusal by writing
+another host for the same registry (`registry-1.docker.io/…`): that host is its own key, refused
+unless an admin lists it, and listing it would bypass the repository allowlist.
+The default policy admits `<default>` and the popular public registries (`docker.io`, `ghcr.io`,
+`quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`, `public.ecr.aws`,
+`registry.access.redhat.com`, `icr.io` and `cgr.dev`), so a create from one needs no policy change.
+A deployment that stored a policy keeps it: one that omits `docker.io` or another of these hosts
+needs an admin to add it with one `PUT /v1/policy`; an admin narrows a host with
+`allowedRepositories`, or removes it from `allowedRegistries`.
 
 **Which profile a create names** is its gate: the policy's profiles, listed by `GET /v1/policy`.
 `base` needs no gate record. `benchmark` needs a gate record that passed and that an admin trusts

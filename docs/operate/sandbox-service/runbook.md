@@ -417,9 +417,11 @@ record). What an operator sets there:
   own templates only. A new image's default policy gains new profiles, but a stored policy does not:
   add them with one `PUT /v1/policy`, the whole policy as read plus the change (below).
 - **Images:** `allowedRegistries` (`<default>` is the KVM host's own `SBX_REGISTRY`) and, per
-  registry, `allowedRepositories`. Docker Hub is `docker.io`. **On a rollback to an image older than
-  the repository allowlist, take `docker.io` out of `allowedRegistries` first:** an older image
-  ignores `allowedRepositories`, so it would admit every Docker Hub repository.
+  registry, `allowedRepositories`. The default admits `<default>` and the popular public registries,
+  Docker Hub (`docker.io`) among them; a stored policy keeps what an admin wrote. **On a rollback to
+  an image older than the repository allowlist, take `docker.io` out of `allowedRegistries` first:**
+  an older image ignores `allowedRepositories`, so a fresh deployment — whose default now admits
+  `docker.io` — would admit every Docker Hub repository.
 - **Quotas:** `quota`, and `quotaBySubject` for an override.
 - **Maintenance:** `maintenance`, which refuses new sandboxes and activations
   ([§2](#2-upgrading)).

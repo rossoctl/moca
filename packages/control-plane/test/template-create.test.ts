@@ -263,12 +263,14 @@ describe('POST /v1/templates (§4, §8.1)', () => {
     expect(r.status).toBe(202);
   });
 
-  it("creates the default sandbox image's sample under base, once its registry is allowed", async () => {
+  it("creates the default sandbox image's sample under base, ghcr.io allowed by default", async () => {
     const { id, image, schema: _s, ...rest } = DEFAULT_SPEC;
     const b = { id, image, spec: rest };
-    // The base policy allows only the build host's default registry; the sample is on ghcr.io.
-    expect(await refusal(stored(), b)).toEqual({ code: 'policy_refused', rule: 'registry' });
-    const d = stored({ ...benchmarkPolicy, allowedRegistries: ['<default>', 'ghcr.io'] });
+    // A policy that lists only the build host's default registry refuses the sample, on ghcr.io.
+    const narrow = stored({ ...benchmarkPolicy, allowedRegistries: ['<default>'] });
+    expect(await refusal(narrow, b)).toEqual({ code: 'policy_refused', rule: 'registry' });
+    // The default policy admits ghcr.io, so this needs no policy change.
+    const d = stored();
     const r = await create(d, b);
     expect(r.status).toBe(202);
     expect(r.body).toMatchObject({ templateId: 'default', status: 'queued' });
@@ -1069,7 +1071,11 @@ describe("the deployment's own registry (#1141)", () => {
   });
 
   it('refuses it where no host reports that registry, with the hint that fixes it', async () => {
-    const d = withOwnRegistry(undefined);
+    // ghcr.io is in the default policy; a deployment that took it out needs the hint.
+    const d = withOwnRegistry(undefined, {
+      ...benchmarkPolicy,
+      allowedRegistries: ['<default>'],
+    });
     await expect(create(d, hostForm())).rejects.toMatchObject({
       code: 'policy_refused',
       // The whole point of the hint: the user is told what to write, not to go and ask an admin

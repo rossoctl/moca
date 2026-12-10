@@ -124,9 +124,11 @@ EMULATION_FLAGS = emulation_flags()
 
 # Public registries are KEPT in a record and a spec: the policy allows them per repository, and needs the
 # image written with its host (`docker.io/library/python@sha256:...`). Any other host (a private registry,
-# a localhost test registry) is dropped: never recorded.
+# a localhost test registry) is dropped: never recorded. Keep in sync with the default policy's public
+# hosts (DEFAULT_POLICY.allowedRegistries, packages/control-plane/src/template-policy.ts), which a
+# control-plane test checks against this tuple.
 PUBLIC_REGISTRIES = ("docker.io", "ghcr.io", "quay.io", "registry.k8s.io", "gcr.io", "mcr.microsoft.com",
-                     "public.ecr.aws")
+                     "public.ecr.aws", "registry.access.redhat.com", "icr.io", "cgr.dev")
 
 
 # --- the contract ---------------------------------------------------------------------------------

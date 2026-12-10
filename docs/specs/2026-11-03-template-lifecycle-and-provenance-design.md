@@ -1016,7 +1016,10 @@ shows it, its digest and its record.
 The profile exists; M7 (the id rule and every spec field, including a spec `id` or `image` that
 differs from the create's: `M7.spec_id`, `M7.spec_image`), M8, M9; the image pinned by digest (M1)
 **from an allowed registry** (`allowedRegistries`; a reference with no host is the build host's
-default registry, `<default>`) and, where the policy lists repositories for that registry
+default registry, `<default>`; the default policy admits `<default>` and the popular public
+registries — `docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`,
+`public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev` — so a create from one
+needs no policy change) and, where the policy lists repositories for that registry
 (`allowedRepositories`), from one of them (rule `registry.repository`; whole path segments,
 `prefix/*` for a prefix; the image's path held to the entries' grammar first, so no uppercase and no
 empty, `.` or `..` segment; a registry with no list allows every repository it serves); the profile's
