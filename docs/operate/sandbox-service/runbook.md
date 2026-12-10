@@ -8,94 +8,67 @@ sidebar_position: 2
 > declared Stable; interfaces and limits may change.
 
 For the operators of a sandbox-service deployment: the sandbox control plane, the relay and Redis in one
-namespace of a shared OpenShift cluster, and template workers plus the janitor on a KVM host. The
-install reference (every input and its rule) is [Install the sandbox service](install.md); users
-have [the user guide](../../sandbox/user-guide.md). The design is the sandbox service's design spec
+namespace of a shared OpenShift cluster, and template workers plus the janitor on a KVM host. To install
+one, see [Install the sandbox service](install.md); every input and its rule is in
+[Sandbox service settings](settings.md); users have [the user guide](../../sandbox/user-guide.md). The design is the sandbox service's design spec
 in the repository's `docs/specs/` (its §8 for operations).
 
-Throughout, `<env file>` is the operator's settings file outside the repository (README §1),
+Throughout, `<env file>` is the operator's settings file outside the repository
+([Install, step 1](install.md#1-write-the-env-file)),
 `<host>` a KVM host, `<checkout>` this repository on that host, and `<id>` a worker id. Keep
 `deploy/sbx/.generated/` between runs: `setup.sh` reads the bundles it last wrote there (it is
 gitignored).
 
+## Find your task
+
+| I want to…                                   | Section                                                                                                                                      |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Check that everything is healthy             | [Status and the audit lines](#8-status-and-the-audit-lines), [Live smoke](#13-live-smoke)                                                    |
+| Let a user in, or remove one                 | [Adding or removing a user](#4-adding-or-removing-a-user)                                                                                    |
+| Add, update or remove a template             | [Adding, updating and removing a template](#5-adding-updating-and-removing-a-template), [Checking the templates](#14-checking-the-templates) |
+| Run self-serve templates                     | [The template host agent](#the-template-host-agent), [Offer templates to every user](offer-templates.md)                                     |
+| Upgrade                                      | [Upgrading](#2-upgrading), [Upgrades](../day-2/upgrades.md)                                                                                  |
+| Change the sandbox lifetime                  | [Changing the sandbox lifetime](#3-changing-the-sandbox-lifetime)                                                                            |
+| Rotate keys                                  | [The signing key](#6-rotating-the-signing-key), [the credential KEK](#rotating-the-credential-kek)                                           |
+| Change what guests may reach, or credentials | [Guest egress](#guest-egress)                                                                                                                |
+| Look into a user's problem                   | [Reproducing a member's issue](#reproducing-a-members-issue)                                                                                 |
+| Handle a host outage or a full disk          | [A KVM-host outage](#10-a-kvm-host-outage), [The disk filling up](#11-the-disk-filling-up)                                                   |
+| Tune the host                                | [Snapshot read-ahead](#snapshot-read-ahead), [The host sampler](#the-host-sampler), [Limits](#9-limits-operators-must-know)                  |
+| Export or verify provenance records          | [Provenance records](#provenance-records-export-verify-and-redact)                                                                           |
+| Uninstall                                    | [Uninstalling](#12-uninstalling)                                                                                                             |
+
+Checked on 2026-12-09 against a deployment at v0.12.0 with mocactl from main: §4's `admin subjects`
+commands, `status.sh` from both sides, the host agent's `--check`, the cluster and host queries of
+[Reproducing a member's issue](#reproducing-a-members-issue), and live smoke steps 8 and 9. Other
+sections were not re-run on that date.
+
 ## 1. Deploy from scratch
 
-1. **The namespace.** An existing namespace, dedicated to the sandbox service, where you have edit rights.
-2. **A GitHub OAuth app** of this deployment's own, with device flow enabled: its client id is
-   `SBX_GITHUB_CLIENT_ID`.
-3. **The snapshots.** On the KVM host, one golden snapshot per template, built with
-   `deploy/microvm/build-snapshot.sh --out /srv/sbx/snapshots/<image>`
-   ([MicroVM tier (P4)](../harness/microvm-tier.md) has the full command). Every curated template carries `bash`,
-   `git`, `tar` and `ripgrep`.
-   Build them with a `build-snapshot.sh` from P4.1 or later: an older snapshot has no guest egress
-   listener (see [Guest egress](#guest-egress)). The host also needs `/usr/local/bin/moca-egress`
-   (`CGO_ENABLED=0 go build -o /usr/local/bin/moca-egress ./remote-worker/cmd/moca-egress`); the
-   worker install refuses without it, unless you pass `--no-egress`. And the sandbox service's own worker binary,
-   `CGO_ENABLED=0 go build -o /usr/local/libexec/sbx/microvm-worker ./remote-worker/cmd/microvm-worker`
-   (`SBX_WORKER_BIN`): the install refuses without it, and never runs
-   `/usr/local/bin/microvm-worker`, which a P4 worker on the same host may run.
-4. **The cluster side.** Write `<env file>` (README §1 lists every input; the required ones are
-   `SBX_NAMESPACE`, `SBX_API_HOST`, `SBX_ATTACH_HOST`, `SBX_EXEC_HOST`, `SBX_IMAGE`, `SBX_WORKERS`,
-   `SBX_TEMPLATES_FILE`, `SBX_GITHUB_CLIENT_ID`, `SBX_ALLOWED_SUBJECTS` and `SBX_WORKSPACE_FS_GIB`),
-   then:
+Follow [Install the sandbox service](install.md): the env file, `setup.sh`, a snapshot and a worker
+per template, the janitor, and the checks. What a worker install does beyond those steps:
 
-   ```bash
-   deploy/sbx/setup.sh --env-file <env file>
-   ```
+- **Snapshots** must come from a `build-snapshot.sh` from P4.1 or later: an older snapshot has no
+  guest egress listener ([Guest egress](#guest-egress)). Every curated template carries `bash`,
+  `git`, `tar` and `ripgrep`.
+- **The guest RAM** (`SH_GUEST_RAM_MB`) is taken from the snapshot's `manifest.json`
+  (`guest_ram_mb`), never set by hand: a snapshot without it is refused. Without `--budget-mb` the
+  budget is 8192 MiB, or the one-session minimum when it is larger, and the install says which; an
+  explicit smaller budget is refused, naming the minimum.
+- **A template record.** When `<image>` was built by
+  `deploy/sbx/template-onboarding/template-build.sh`, its record
+  (`/srv/sbx/templates/<image>.json`) is wired into the worker env (`SH_TEMPLATE_RECORD`,
+  `SANDBOX_TEMPLATE`), so the worker checks the record against its snapshot at every start; a
+  record for another worker is refused before anything is written.
+- **Under a host agent**, install with `sudo SBX_WORKER_AT_BOOT=0 <checkout>/deploy/sbx/install-host.sh ...`:
+  the worker is started once but not enabled for boot, so a reboot leaves starting workers to the
+  agent's wanted state. The agent starts and stops only the workers of host-built builds: a worker
+  that serves only templates in `SBX_TEMPLATES_FILE` takes no lease and is never stopped, so the
+  attach wait still applies to it. Install a registered build's worker with `--no-wait`
+  ([Who installs a registered build's worker](#the-template-host-agent)).
 
-   It generates every token, key and certificate once and keeps them, applies the overlay, waits for
-   the rollouts, and writes one worker bundle per `SBX_WORKERS` id plus the janitor bundle under
-   `deploy/sbx/.generated/`.
-
-5. **Each worker,** on its KVM host:
-
-   ```bash
-   scp -r deploy/sbx/.generated/workers/<id> <host>:sbx-<id>
-   ssh <host> sudo <checkout>/deploy/sbx/install-host.sh sbx-<id> --snapshot <image> [--budget-mb N]
-   ssh <host> rm -r sbx-<id>
-   ```
-
-   It waits up to 120 s for the worker's attach to hold (`SBX_ATTACH_TIMEOUT`). The worker's guest
-   RAM (`SH_GUEST_RAM_MB`) is taken from the snapshot's `manifest.json` (`guest_ram_mb`), never set
-   by hand: a snapshot without it is refused. `--budget-mb` must hold at least one session,
-   (guest RAM + 32) × 3 + 1024 MiB at the unit's standby depth of 2: 13408 MiB for a 4096 MiB
-   guest. Without `--budget-mb` the budget is 8192 MiB, or that minimum when it is larger, and the
-   install says which; an explicit smaller budget is refused, naming the minimum. The worker runs
-   `SBX_WORKER_BIN` (default `/usr/local/libexec/sbx/microvm-worker`, [README](install.md#2-kvm-host-side)).
-   When `<image>` was built by `deploy/sbx/template-onboarding/template-build.sh`, its template record
-   (`/srv/sbx/templates/<image>.json`) is wired into the worker env (`SH_TEMPLATE_RECORD`,
-   `SANDBOX_TEMPLATE`), so the worker checks the record against its snapshot at every start; a record
-   for another worker is refused before anything is written.
-   On a host run by a host agent, run it as `sudo SBX_WORKER_AT_BOOT=0 <checkout>/deploy/sbx/install-host.sh ...`:
-   the worker is started once but not enabled for boot, so a reboot leaves starting workers to the
-   agent's wanted state instead of starting all of them.
-   The agent starts and stops only the workers of host-built builds (one no lease wants is
-   stopped): a worker that serves only templates in `SBX_TEMPLATES_FILE` takes no lease and is never
-   stopped, so the attach wait still applies to it. Install a registered build's worker with
-   `--no-wait` ([Who installs a registered build's worker](#the-template-host-agent)).
-
-6. **The janitor,** once per KVM host:
-
-   ```bash
-   scp -r deploy/sbx/.generated/janitor <host>:sbx-janitor
-   ssh <host> sudo <checkout>/deploy/sbx/install-host.sh --janitor sbx-janitor
-   ssh <host> rm -r sbx-janitor
-   ```
-
-7. **Check it** with [status](#8-status-and-the-audit-lines): every worker attached, the janitor
-   timer active, then log in as a user and run `mocactl sbx doctor` in a repository.
-
-**Which `mocactl` users install.** Since v0.7.0 the default channel, the latest release, carries
-`mocactl sbx`, as [the user guide](../../sandbox/how-to/set-up.md) says:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/scripts/install-mocactl.sh | sh
-mocactl sbx --help    # what an sbx sandbox is, then: usage (the sandbox service):
-```
-
-A `mocactl` older than v0.7.0 has no `sbx`: its `mocactl sbx --help` prints the general
-`usage:` list, and a bare `mocactl sbx` says `unknown command "sbx"`. Such a user re-runs the
-install line above (or with `MOCACTL_VERSION=edge` for the newest build of `main`).
+**Which `mocactl` users install.** The default channel, the latest release, carries
+`mocactl sbx` ([Install, log in and bring a repository up](../../sandbox/how-to/set-up.md)). A
+`mocactl` older than v0.7.0 has no `sbx`: a bare `mocactl sbx` says `unknown command "sbx"`.
 
 The increments' inputs, for an older deployment: 1a had `SBX_CLIENTS` (static tokens; now refused)
 and no sandbox profile; 1b added the control-plane inputs (`SBX_API_HOST`, `SBX_GITHUB_CLIENT_ID`,
@@ -2297,7 +2270,7 @@ first, and idle personal workers give way to them
 With `SBX_TEMPLATE_AUTO_INSTALL=1`, a registered store build's worker is installed by the host that
 built it, with nobody touching the deployment
 ([self-serve templates design](../../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
-§4, §8). A new deployment sets it from the start ([the install reference](install.md#self-serve-templates-the-template-store-and-auto-install));
+§4, §8). A new deployment sets it from the start ([the settings reference](settings.md#self-serve-templates-the-template-store-and-auto-install));
 an existing one turns it on in the order of
 [the upgrade notes](../day-2/upgrades.md#upgrade-notes). It is opt-in: re-running `setup.sh` never
 turns it on, because it also turns template creation off for every user without a memory allowance

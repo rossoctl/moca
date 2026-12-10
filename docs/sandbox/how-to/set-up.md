@@ -7,81 +7,91 @@ sidebar_position: 1
 > **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
 > limits may change.
 
-## Install
+This page covers the setup tasks beyond the [quickstart](../quickstart.md): choosing a
+`mocactl` build, picking a template and a lifetime, working in several worktrees, and moving to
+another deployment.
 
-You need **Node.js 22 or later**, `git`, and a GitHub account that your operator has enrolled.
-Install `mocactl`, the client. Since v0.7.0 the default channel, the latest release, carries
-`mocactl sbx`:
+## Install or upgrade mocactl
+
+You need Node.js 22 or later and `git`. The installer writes `mocactl` to `~/.local/bin`, and
+running it again upgrades to the latest release:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/scripts/install-mocactl.sh | sh
 ```
 
-It installs `mocactl` into `~/.local/bin`, and prints a line to add to your shell's rc file if that
-directory is not on your `PATH`. Re-running it upgrades to the latest release. Its closing hint
-about `SH_CONTROL_PLANE_URL` is for moca's own server: ignore it here. Check that `sbx` is there:
+To install the newest build of `main` instead, set `MOCACTL_VERSION=edge`; a release tag such as
+`v0.12.0` pins one. To check the install:
 
 ```bash
-mocactl --version     # v0.7.0 or later
-mocactl sbx --help    # what an sbx sandbox is, then: usage (the sandbox service):
+mocactl --version
+mocactl sbx --help
 ```
 
-If `mocactl sbx --help` prints mocactl's general `usage:` list instead, with no `mocactl sbx`
-lines (and a bare `mocactl sbx` says `unknown command "sbx"`), your `mocactl` predates v0.7.0:
-re-run the install line above (or with `MOCACTL_VERSION=edge` for the newest build of `main`).
+`mocactl sbx --help` starts with `An sbx sandbox is a workspace on the sandbox service`. If it
+prints mocactl's general `usage:` list instead (and a bare `mocactl sbx` says
+`unknown command "sbx"`), your `mocactl` predates v0.7.0: run the installer again.
+The installer's closing hint about `SH_CONTROL_PLANE_URL` is for the harness: skip it.
 
-## Log in and bring a repository up
-
-You need the URL of your sandbox service deployment, `https://<api host>`: moca is self-hosted,
-so it is the deployment you or your team run ([install](../../operate/sandbox-service/install.md)).
-
-**Log in** with GitHub's device flow. The URL is remembered, so this is the only time you pass it:
+## Log in
 
 ```bash
 mocactl sbx login --control-plane-url https://<api host>
 ```
 
-```
-Open https://github.com/login/device and enter the code ABCD-1234 (valid for 15 minutes)
-logged in to the sandbox service as <your GitHub login>
-```
+Open the link it prints and enter the code. `mocactl` keeps the URL, so this is the only command
+that needs it. If it says the account `is not enrolled`, send the `github:<id>` it names to whoever
+runs the deployment. To end the login, run `mocactl sbx logout`.
 
-If it says `this account (github:<id>) is not enrolled in the sandbox service; ask an operator to
-add it`, send that `github:<id>` to your operator.
+## Bring a repository up with a template or a lifetime
 
-**Bring a repository up**: create its sandbox, push your working tree to it, and point your agents
-at it:
+`mocactl sbx up` uses the `default` template. To see the others, and pick one:
 
 ```bash
-cd <your repository>
+mocactl sbx templates list
+mocactl sbx up --template <id>
+```
+
+A sandbox ends after 7 days without use, by default. To choose another lifetime, between 1 hour
+and the deployment's maximum (30 days by default):
+
+```bash
+mocactl sbx up --lifetime 36h
+```
+
+Check what you got with `mocactl sbx get`, which shows the template and the lifetime.
+
+Both apply when `up` creates the sandbox. On a repository whose sandbox already exists:
+
+- `--lifetime` is ignored, with a warning:
+
+  ```text
+  sbx up: sbx-bd91ae38eb94c6bb465ae9a593 keeps its 7 d lifetime; --lifetime applies only to a new sandbox
+  ```
+
+- `--template` naming another template stops `up`: pull the sandbox's work, `mocactl sbx rm` it,
+  and run `up --template <id>` again.
+
+## Work in several worktrees
+
+A sandbox belongs to one working tree. Another clone, or another `git worktree` of the same
+repository, gets its own sandbox at its first `up`, so two agents in two worktrees never share
+one tree. Each counts toward your limit of live sandboxes (3 by default, [Limits](../concepts/limits.md)):
+`mocactl sbx list` shows yours, and `mocactl sbx rm <id>` deletes one you are done with.
+
+## Move to another deployment
+
+The other commands use the deployment the repository's sandbox was created on. After you log in
+to a new one, run `up` in each repository: `up` sees that the old deployment has no login on this
+machine, creates a sandbox on the new one, and rebinds. Work you did not pull from the old sandbox
+stays on the old deployment.
+
+```bash
+mocactl sbx login --control-plane-url https://<new api host>
 mocactl sbx up
 ```
 
-```
-sbx: not pushed, as they may hold secrets (--include-secrets pushes them): .env
-created sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a (default)
-pushed 214 files (3.2 MiB) to sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a
-configured Claude Code, OpenCode, IBM Bob and Pi: .mcp.json, .claude/settings.json, opencode.json, .bob/settings.json, .bob/mcp.json, .pi/mcp.json, .pi/settings.json, CLAUDE.md, AGENTS.md
-sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a
-sandbox sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a (default), expires 2026-10-26T09:00:00.000Z, after 7 d without use; bound in .sbx/sandbox.json
-```
+To use a deployment for one shell only, set `MOCACTL_SBX_URL=https://<api host>`.
 
-Without `--template`, `up` uses the `default` template; `mocactl sbx templates list` lists the others,
-and `mocactl sbx up --template <id>` picks one. Run `up` again at any time: it reuses this
-repository's sandbox while it is live.
-
-**Moving to another control plane.** The other commands use the bound sandbox's control plane. So
-after `mocactl sbx login --control-plane-url <new URL>`, a repository bound on the old one is
-refused until you run `up` in it. `up` sees the binding's control plane has no login on this
-machine, uses the new URL and rebinds. Work not pulled from the old sandbox stays on the old
-control plane. `MOCACTL_SBX_URL` sets the control plane for one shell.
-
-A new sandbox ends after 7 days without use by default; `--lifetime DURATION` (`36h`, `14d`,
-`90m`, or whole seconds) picks another: at least 1 h, at most the deployment's maximum (30 days
-by default). It applies only to a new sandbox: `up` on an existing one warns that the sandbox
-keeps its own lifetime, and goes on.
-
-**Each worktree gets its own sandbox.** A sandbox belongs to one working tree: another clone, or
-another `git worktree` of the same repository, gets a sandbox of its own at its first `up`, so
-two agents in two worktrees never share, or overwrite, one tree. Each counts toward your quota
-of sandboxes ([Limits](../concepts/limits.md)): `mocactl sbx rm` the ones you are done with.
+Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09: install, both
+`--lifetime` cases, `MOCACTL_SBX_URL`. Moving to another deployment is _(unverified)_.

@@ -7,38 +7,100 @@ sidebar_position: 3
 > **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
 > limits may change.
 
-**Take the work back** when the agent is done:
+This page shows how to bring the agent's changes from the sandbox into your working tree, and how
+to send later local edits to the sandbox. Nothing is copied either way until you run one of
+these commands.
+
+## Take the work back
+
+1. List the files the agent changed since your last pull:
+
+   ```bash
+   mocactl sbx status
+   ```
+
+   ```text
+   the sandbox has changed 1 file (+1 -1) since the last pull:
+     M src/app.py  +1 -1
+   ```
+
+   `A` is added, `M` modified, `D` deleted, `R` renamed (`old -> new`) and `C` copied, with the
+   lines added and deleted. It prints `no changes in the sandbox since the last pull` when there
+   is nothing new.
+
+2. Optional: read the whole patch.
+
+   ```bash
+   mocactl sbx pull
+   ```
+
+3. Apply it to your working tree:
+
+   ```bash
+   mocactl sbx pull --apply
+   ```
+
+   ```text
+   applied the sandbox's changes to 1 file (+1 -1):
+     M src/app.py  +1 -1
+   ```
+
+4. Review the changes with `git diff`, then commit as usual. `pull --apply` writes your working
+   tree, not your index.
+
+The sandbox records what you pulled, so the next `status` and `pull` show only newer changes.
+
+To keep the patch as a file instead, for review or to apply part of it:
 
 ```bash
-mocactl sbx status          # the files it changed, if you like
-mocactl sbx pull            # or the whole patch
-mocactl sbx pull --apply
+mocactl sbx pull -o changes.patch
+git apply --exclude=src/generated.py changes.patch
 ```
 
-```
-applied the sandbox's changes to 3 files (+24 -6):
-  M src/app.py        +18 -6
-  A src/test_app.py   +5
-  A requirements.txt  +1
+## Send local edits to the sandbox
+
+The sandbox does not follow your local edits. To send them:
+
+```bash
+mocactl sbx push
 ```
 
-`pull --apply` applies the patch to your working tree (not your index: review it with `git diff`,
-then commit as usual) and records in the sandbox that you have it, so the next pull shows only newer
-changes. When there is nothing new it says `nothing to pull`. It lists each file it changed: `A`
-added, `M` modified, `D` deleted, `R` renamed (`old -> new`) or `C` copied, with the lines added and
-deleted. `mocactl sbx status` prints the same list without applying anything, on stdout (empty when
-there is nothing to pull). It lists every file in the patch, including any that make `pull --apply`
-refuse it.
+`push` replaces the sandbox's tree with your whole working tree, whatever directory you run it
+from (from a subdirectory it says so first): every file git would commit, plus untracked files
+that are not ignored. To check, `mocactl sbx status` then prints
+`no changes in the sandbox since the last pull`. It refuses while the sandbox holds changes you
+have not pulled:
 
-`pull --apply` never writes your local agent configuration or hooks: a patch that touches
-`.mcp.json`, anything under `.claude/`, `opencode.json`, `opencode.jsonc`, `.opencode/`, anything
-under `.codex/`, `.agents/`, `.pi/` or `.bob/`, `.vscode/tasks.json`, `.vscode/settings.json`,
-`.husky/` or `.envrc` (at any depth, in any case), `.git` and `.sbx/`, the `core.hooksPath`
-directory, git directory or git config files when they are in the tree, or anything inside a
-submodule or nested repository, is refused whole, naming each file and why, and nothing is applied.
-These files can make your laptop run a command the next time an agent, an editor, git or direnv
-starts, and they are often uncommitted, so `git diff` would not show the change. To take such a
-change, save the patch with `mocactl sbx pull -o FILE`, read it, and apply what you want by hand
-(`git apply --exclude=.claude/settings.json FILE` leaves a file out). A change to an agent's
-steering file — `CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md` or Bob's `.bobrules` — outside the
-`sbx` block is applied, with a warning on stderr: review it before your next agent session.
+```text
+sbx: the sandbox has changes not yet pulled: run mocactl sbx pull, or push --force to discard them
+```
+
+Pull them first, or pass `--force` to discard them. `up` on such a sandbox leaves it unpushed,
+with a warning, and still succeeds. Like `up`, `push` leaves out files that may
+hold secrets (`.env*`, `*.pem`, `*.key`, `id_*`); `--include-secrets` sends them anyway.
+
+## Files a pull never writes
+
+`pull --apply` refuses a patch, whole, when it writes a file that can make your laptop run a
+command the next time an agent, an editor, git or direnv starts. It names each file, and applies
+nothing:
+
+```text
+sbx: the patch writes .claude/x.json (Claude Code settings, hooks and commands): local agent configuration, hooks, or what git reads to run them, which could run commands on this machine, outside the sandbox, so a pull never writes them; nothing was changed. Save the patch with mocactl sbx pull -o FILE, review it, and apply what you want by hand (git apply --exclude=PATH FILE leaves a file out)
+```
+
+| Kind                | Files, at any depth and in any case                                                                              |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Agent configuration | `.mcp.json`, `.claude/`, `opencode.json`, `opencode.jsonc`, `.opencode/`, `.codex/`, `.agents/`, `.pi/`, `.bob/` |
+| Editor and hooks    | `.vscode/tasks.json`, `.vscode/settings.json`, `.husky/`, `.envrc`                                               |
+| Git and the binding | `.git`, `.sbx/`, the `core.hooksPath` directory, and git directories or config files in the tree                 |
+| Nested repositories | anything inside a submodule or nested repository                                                                 |
+
+`mocactl sbx status` still lists such files. To take one of these changes, save the patch with
+`mocactl sbx pull -o FILE`, read it, and apply what you want by hand.
+
+A change to an agent's instruction file (`CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md` or Bob's
+`.bobrules`) outside the `sbx` block is applied, with a warning: review it before your next agent
+session.
+
+Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09.

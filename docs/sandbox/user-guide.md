@@ -8,47 +8,57 @@ sidebar_label: Overview
 > **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
 > limits may change. Known limits: [Limits](concepts/limits.md).
 
-This guide takes you from nothing installed to an agent's work applied in your own repository. You
-need no moca background. New here? The [quickstart](quickstart.md) is the five-step version.
-Operators should read [the runbook](../operate/sandbox-service/runbook.md) instead; to look into a member's
-problem, its [Reproducing a member's issue](../operate/sandbox-service/runbook.md#reproducing-a-members-issue).
+The moca sandbox service runs your coding agent's commands away from your laptop. The agent
+(Claude Code, OpenCode, Pi, Codex or IBM Bob) still runs on your laptop, but every command it runs
+goes to the service, which runs it in a fresh virtual machine (VM) over a copy of your repository.
+Your source files do not change until you apply the agent's work as a patch.
 
-## What you get
+**New here?** Start with the [quickstart](quickstart.md): about ten minutes from installing
+`mocactl` to an agent's fix applied in your repository. Operators: see
+[Install the sandbox service](../operate/sandbox-service/install.md) and
+[the runbook](../operate/sandbox-service/runbook.md).
 
-Your coding agent (Claude Code, OpenCode, Codex, IBM Bob or Pi) still runs on your laptop, but **every
-command it runs runs in the sandbox service**, each one in a fresh virtual machine (VM). It reads,
-edits and tests your code there, in a copy of your repository at `/workspace`. (IBM Bob has no
-deny list, so its local tools stay available: see [IBM Bob](how-to/connect-agents.md#ibm-bob).) **Your laptop's source
-files are untouched**, apart from the agent configuration `mocactl sbx up` adds, until you take the
-agent's work back as a patch and apply it (`mocactl sbx pull --apply`).
-The copy is not kept in sync: edits you make locally after `mocactl sbx up` reach the sandbox only
-when you send them with `mocactl sbx push`. `/workspace` is kept between commands, and the sandbox
-ends after a period without use (7 days by default).
+## How it works
 
-This sandbox is not the one a bare `mocactl` session (moca's own server, `SH_CONTROL_PLANE_URL`)
-runs its tools in: the `mocactl sbx` commands neither see nor manage that one.
+- `mocactl sbx up` copies your working tree into the sandbox's `/workspace`, and writes
+  configuration that points your agents at the sandbox's tools.
+- The agent reads, edits and tests the copy. Files under `/workspace` persist between commands;
+  nothing else does, and no process outlives its command.
+- The copy is not kept in sync. `mocactl sbx push` sends later local edits, and
+  `mocactl sbx pull --apply` brings the agent's changes back.
+- A sandbox ends after a period without use (7 days by default).
 
-Why this is safer than letting the agent run on your laptop: [Isolation and data
-handling](concepts/isolation.md).
+[Isolation and data handling](concepts/isolation.md) explains why this is safer than letting the
+agent run on your laptop. (This sandbox is not the one a harness session, `mocactl run`, uses:
+`mocactl sbx` neither sees nor manages that one.)
 
-## Tasks
+## Everyday tasks
 
-| Page                                                                      | What it covers                                                                |
-| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| [Install, log in and bring a repository up](how-to/set-up.md)             | `mocactl` and `sbx` versions, login, `sbx up`, templates, lifetime, worktrees |
-| [Run your coding agent](how-to/connect-agents.md)                         | Claude Code, OpenCode, Codex CLI, IBM Bob and Pi against the sandbox          |
-| [Take the work back, and send more](how-to/push-and-pull.md)              | `sbx pull`, `pull --apply`, and what a patch may not touch                    |
-| [What `sbx up` changes in your repository](how-to/agent-configuration.md) | the agent configuration it writes, `--cortex`, and undoing it with `sbx rm`   |
-| [Work with a sandbox](how-to/work-with-a-sandbox.md)                      | `push`, `run`, `put`, `list`, the shell, and what persists between calls      |
-| [Use credentials](how-to/egress-credentials.md)                           | egress credentials for GitHub and other allowlisted services                  |
-| [Make a template from a container image](how-to/template-from-image.md)   | a first template, step by step, from `python:3.12-slim`                       |
-| [Make your own templates](how-to/templates.md)                            | a template from an image pinned by digest                                     |
-| [Keep a guest between commands (lease mode)](how-to/lease-mode.md)        | `--mode lease` and `lease+processes`, `sbx reset`, tracked processes          |
-| [Call the sandbox API from your own code](how-to/direct-api.md)           | `sbx env`, `sbx token`, and the `sandbox/v1` gRPC API                         |
-| [Troubleshoot](how-to/troubleshoot.md)                                    | `sbx doctor` and the common errors                                            |
+- [Install, log in and bring a repository up](how-to/set-up.md): `mocactl` builds, templates,
+  lifetimes, worktrees and other deployments.
+- [Run your coding agent](how-to/connect-agents.md): Claude Code, OpenCode, Pi, Codex and IBM
+  Bob, interactively and in scripts.
+- [Take the work back, and send more](how-to/push-and-pull.md): `status`, `pull --apply`, `push`, and the
+  files a pull never writes.
+- [Work with a sandbox](how-to/work-with-a-sandbox.md): run commands yourself, copy files in,
+  reach the network, and run long jobs.
+- [Troubleshoot](how-to/troubleshoot.md): `mocactl sbx doctor` and every common error.
+
+## Going further
+
+- [Use credentials](how-to/egress-credentials.md): let the sandbox call GitHub or an internal
+  service with your token, without the token entering it.
+- [Make a template from a container image](how-to/template-from-image.md): sandboxes with your
+  own toolchain, step by step; then [Make your own templates](how-to/templates.md) for new
+  builds, tags, sharing and retiring.
+- [Keep a guest between commands (lease mode)](how-to/lease-mode.md): keep `/tmp` and installs
+  between commands, and run processes that outlive them.
+- [Call the sandbox API from your own code](how-to/direct-api.md): the `sandbox/v1` gRPC API.
 
 ## Concepts and reference
 
+- [What `sbx up` changes in your repository](how-to/agent-configuration.md): every file and key
+  it writes, `--cortex`, and how `rm` undoes it.
 - [Isolation and data handling](concepts/isolation.md) and [Limits](concepts/limits.md).
 - [Templates, builds and activation](concepts/templates.md): what a build, a tag and an activation
   lease are, and the states a build goes through.

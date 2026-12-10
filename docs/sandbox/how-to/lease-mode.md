@@ -23,7 +23,7 @@ over. A **lease mode** keeps the guest between commands instead, so the page cac
 
 **The deployment decides which modes you may pick.** `per-exec` is always allowed; a deployment
 allows `per-exec` and `lease` unless its operator lists otherwise (`SBX_MODES_ALLOWED`, in
-[the install reference](../../operate/sandbox-service/install.md)). Picking a mode it does not allow is refused (`mode_not_allowed`).
+[the settings reference](../../operate/sandbox-service/settings.md#lease-mode)). Picking a mode it does not allow is refused (`mode_not_allowed`).
 
 ## Create a sandbox in a lease mode
 
@@ -134,3 +134,7 @@ and `LeaseControl` reads, resets or changes the lease. See
 All the flags: [`mocactl sbx` reference](../reference/cli-sbx.md).
 
 **See also.** [Lease mode explainer](../../project/explainers/index.md): a step-through diagram of what a lease keeps and what it costs.
+
+Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09: `create --mode lease`
+(from a terminal), `/tmp` kept between commands, `get`, `reset`, `mode per-exec`, and
+`proc start`, `list`, `logs` and `stop` at `lease+processes`.

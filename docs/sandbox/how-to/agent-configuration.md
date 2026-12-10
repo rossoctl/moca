@@ -69,10 +69,27 @@ nothing blocks the local tools.
 ## The first `claude` asks about the sandbox server
 
 Start Claude Code from the repository root, where `up` wrote `.mcp.json` and
-`.claude/settings.json`. On a fresh clone the first session asks about the server `up` wired
-up, despite the `enabledMcpjsonServers` entry above:
+`.claude/settings.json`. The first session asks whether you trust the folder, and names the
+permission the project pre-approves (`mcp__sandbox__*`):
 
+```text
+Quick safety check: Is this a project you created or one you trust?
+…
+⚠ This folder pre-approves 1 tool permission in .claude/settings.json: mcp__sandbox__*
+❯ No, exit
+  Yes, I trust this folder
 ```
+
+Select **Yes, I trust this folder**: the highlighted default exits. The trust lives in
+`~/.claude.json`, outside your working tree, so only your answer puts it there. With it, Claude
+Code 2.1.311 loads the `sandbox` server without asking more, because `up` lists it in
+`enabledMcpjsonServers`. Until you give it, Claude Code also ignores the project's allow rule, so
+`claude -p` in an untrusted folder denies every sandbox call
+([Claude Code in scripts](connect-agents.md#in-scripts)).
+
+An older Claude Code asks about the server as well:
+
+```text
 New MCP server found in this project: sandbox
 
   Use this MCP server
@@ -80,48 +97,31 @@ New MCP server found in this project: sandbox
 ❯ Continue without using this MCP server
 ```
 
-Choose **"Use this MCP server"**. The highlighted default is the last line, so pressing Enter
-declines, and declining writes `disabledMcpjsonServers: ["sandbox"]` into
-`.claude/settings.local.json`. Together with the local tools denied in `.claude/settings.json`
-that leaves the agent with no tools at all — and the marker suppresses the question on the next
-run, so the state is easy to mistake for a broken sandbox. `mocactl sbx doctor` reports it, with
-the recovery:
+Select **Use this MCP server**. Declining writes `disabledMcpjsonServers: ["sandbox"]` into
+`.claude/settings.local.json`, which, with the local tools denied, leaves the agent with no tools
+at all, and suppresses the question next time. `mocactl sbx doctor` reports it, with the fix:
 
-```
+```text
 Claude Code: .claude/settings.local.json disabledMcpjsonServers rejects the sandbox MCP server,
 so the agent has neither the sandbox's tools nor its own; delete .claude/settings.local.json
 (mocactl sbx up never writes it) and answer "Use this MCP server" the next time Claude Code asks
 ```
 
-`enabledMcpjsonServers` is necessary but not sufficient: Claude Code also asks you to trust the
-folder, and it suppresses the MCP question only once **both** hold. That trust lives in
-`~/.claude.json`, outside your working tree, and only your answer to the prompt puts it there —
-so a first session asks, whatever `up` writes. Accept the folder trust and the server once, and
-neither returns.
-
 Both answers are recorded against the directory you started `claude` **in**, while `.mcp.json` is
-found by searching upwards. Start Claude Code from the repository root, where `up` wrote the two
-files: from a subdirectory the server is still found and still asks, every session, because the
-approval you gave at the root does not apply there. Tracked as
-[#577](https://github.com/rossoctl/moca/issues/577).
+found by searching upwards, so start Claude Code from the repository root
+([#577](https://github.com/rossoctl/moca/issues/577)). The folder trust is inherited by
+subdirectories.
 
-**`mocactl sbx claude` asks none of this but the folder trust.** It passes the server with
-`--mcp-config` — flag-scoped, so Claude Code asks no approval and nothing is written anywhere,
-not even the `disabledMcpjsonServers` rejection a past decline left (the flag-scoped server is
-not the project-scoped one that key turns away) — and `--strict-mcp-config` keeps the
-project-scoped copy in `.mcp.json` from asking as well (Claude Code 2.1.246 or later skips that
-question; verified against 2.1.308, at the root, from a subdirectory, and over a past decline).
-The one question the flags cannot take away is the folder trust: a folder Claude Code has never
-trusted gets "Is this a project you created or one you trust?" once, whatever is passed, and
-its highlighted default exits — answer yes, nothing was lost, and it never returns (trust is
-recorded for the folder, so subdirectories inherit it, which is also why the launcher works
-from any directory). The trade: the session loads no MCP
-server but the sandbox's. Run `claude` yourself, answer the two questions once, and every later
-session started in the root has your own servers too and asks nothing. Neither flag affects
-the local tools: the launcher denies those with `--disallowed-tools`
-([First run](set-up.md)), so they stay off wherever it is started.
+`mocactl sbx claude` passes the server with `--mcp-config` and `--strict-mcp-config` instead: it
+asks only the folder trust, from any directory, and loads no MCP server but the sandbox's
+([Start it through mocactl](connect-agents.md#start-it-through-mocactl)). It also gets past an
+earlier decline: the flag-scoped server is not the project-scoped one that
+`disabledMcpjsonServers` turns away, and Claude Code 2.1.246 or later asks nothing about the
+project's copy under `--strict-mcp-config`.
 
-**To undo it**, delete the sandbox:
+## Undo it
+
+Delete the sandbox:
 
 ```bash
 mocactl sbx rm
