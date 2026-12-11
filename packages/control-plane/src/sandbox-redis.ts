@@ -4,6 +4,7 @@ import {
   isSandboxModeName,
   type CreateOutcome,
   type DeleteOutcome,
+  type DismissResult,
   type IdempotencyClaimResult,
   type SandboxLimits,
   type SandboxModeName,
@@ -164,6 +165,19 @@ if redis.call('HEXISTS', KEYS[1], 'deletedAt') == 0 and
   tonumber(ARGV[1]) < tonumber(redis.call('HGET', KEYS[1], 'expiresAt')) then return 0 end
 redis.call('HSETNX', KEYS[1], 'releasedAt', ARGV[1])
 return 1
+`;
+
+// KEYS: rec. ARGV: now.
+// Answers [whether this call set it ('1' or '0'), ...HGETALL after it], or nil.
+// Only on an expired, never deleted record. HSETNX keeps the first time and the key's EXPIRE, so the
+// record's retention is unchanged, and a purged record is not recreated.
+const MARK_DISMISSED = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return false end
+if redis.call('HEXISTS', KEYS[1], 'deletedAt') == 1 then return false end
+if tonumber(ARGV[1]) < tonumber(redis.call('HGET', KEYS[1], 'expiresAt')) then return false end
+local out = { tostring(redis.call('HSETNX', KEYS[1], 'dismissedAt', ARGV[1])) }
+for _, v in ipairs(redis.call('HGETALL', KEYS[1])) do out[#out + 1] = v end
+return out
 `;
 
 // KEYS: rec, claim. ARGV: now, ttl.
@@ -447,6 +461,21 @@ export class RedisSandboxStore implements SandboxStore {
         ) === 1,
     );
   }
+
+  markDismissed(id: string, nowS: number): Promise<DismissResult | undefined> {
+    return this.guard(async () => {
+      const out = (await this.redis.eval(MARK_DISMISSED, {
+        keys: [this.recKey(id)],
+        arguments: [String(nowS)],
+      })) as string[] | null;
+      if (!out) return undefined;
+      const h: Record<string, string> = {};
+      for (let i = 1; i + 1 < out.length; i += 2) h[out[i]!] = out[i + 1]!;
+      const record = fromHash(h);
+      return record ? { record, set: out[0] === '1' } : undefined;
+    });
+  }
+
   claimIdempotency(
     owner: string,
     key: string,
@@ -553,6 +582,7 @@ function fromHash(h: Record<string, string>): SandboxRecord | null {
     expiresAt: Number(h.expiresAt),
     ...(h.deletedAt !== undefined ? { deletedAt: Number(h.deletedAt) } : {}),
     ...(h.releasedAt !== undefined ? { releasedAt: Number(h.releasedAt) } : {}),
+    ...(h.dismissedAt !== undefined ? { dismissedAt: Number(h.dismissedAt) } : {}),
     // Absent on a hash written before the mode fields: per-exec, the worker's default, never set.
     // An unknown mode reads as per-exec too, the least a record can grant.
     mode: isSandboxModeName(h.mode) ? h.mode : 'per-exec',

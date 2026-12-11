@@ -203,6 +203,7 @@ function sandboxBody(v: SandboxView, cfg: SandboxConfig) {
     createdAt: v.createdAt,
     expiresAt: v.expiresAt,
     terminatedAt: v.terminatedAt ?? null,
+    dismissedAt: v.dismissedAt ?? null,
     labels: v.labels,
     mode: v.mode,
     idleTimeoutS: v.idleTimeoutS,
@@ -4094,11 +4095,26 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       await deps.egress?.expireAt(rec.id, now + cfg.retentionS);
       await sandboxEnded(deps, rec, ctx.principal!.sub, 'deleted', now);
     }
+    // The owner's delete of an expired sandbox dismisses it from their list; `reason` stays
+    // `expired`. An admin's delete of someone else's leaves the owner's list as it is.
+    let dismissedAt = rec.dismissedAt;
+    if (outcome === 'already' && rec.owner === ctx.principal!.sub && rec.deletedAt === undefined) {
+      const dismissed = await store.markDismissed(rec.id, now);
+      // Expired, so only a purge since the read leaves nothing to dismiss: gone, as it would read now.
+      if (!dismissed) throw new CpError('sandbox_not_found', 'no such sandbox');
+      if (dismissed.set) await audit(deps, ctx.principal!.sub, rec.id, 'sandbox_dismissed');
+      dismissedAt = dismissed.record.dismissedAt;
+    }
     // Idempotent: a second delete, or a delete after expiry, reports how it actually ended.
     const ended = viewOf(outcome === 'deleted' ? { ...rec, deletedAt: now } : rec, now);
     return {
       status: 200,
-      body: { id: rec.id, state: 'terminated', reason: ended.reason ?? 'deleted' },
+      body: {
+        id: rec.id,
+        state: 'terminated',
+        reason: ended.reason ?? 'deleted',
+        dismissedAt: dismissedAt ?? null,
+      },
     };
   },
 

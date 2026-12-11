@@ -57,6 +57,11 @@ export interface SbxSandbox {
   createdAt: number;
   expiresAt: number;
   terminatedAt: number | null;
+  /**
+   * When its owner deleted it after it had expired (`reason` stays `expired`); null otherwise, and
+   * absent from an older control plane.
+   */
+  dismissedAt?: number | null;
   labels: Record<string, string>;
   /** The sandbox's mode (lease-mode spec §8.1). */
   mode: SandboxModeName;
@@ -669,7 +674,10 @@ export class SandboxApiClient extends ControlPlaneClient {
     );
   }
 
-  deleteSandbox(id: string): Promise<{ id: string; state: 'terminated'; reason: string }> {
+  /** `dismissedAt` is absent from a control plane before 1.55.0. */
+  deleteSandbox(
+    id: string,
+  ): Promise<{ id: string; state: 'terminated'; reason: string; dismissedAt?: number | null }> {
     return this.json('DELETE', `/v1/sandboxes/${encodeURIComponent(id)}`);
   }
 

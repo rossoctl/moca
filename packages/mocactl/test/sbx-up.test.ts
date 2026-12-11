@@ -974,6 +974,18 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
     expect(h.err()).toMatch(/no such sandbox/);
   });
 
+  it('rm NAME of a bound sandbox that expired dismisses it and takes the config back', async () => {
+    const h = harness();
+    expect(await h.run(['up', '--name', 'typo'])).toBe(0);
+    const box = h.cp.boxes.get(NEW)!;
+    h.cp.boxes.set(NEW, { ...box, state: 'terminated', reason: 'expired', dismissedAt: null });
+    expect(await h.run(['rm', 'typo'])).toBe(0);
+    expect(h.err()).toContain(`'typo' is ${NEW} (expired)`);
+    expect(h.err()).toContain(`${NEW} had already expired; removed it from mocactl sbx list`);
+    expect(h.cp.boxes.get(NEW)?.dismissedAt).toBe(1_800_000_500);
+    for (const f of [...CFG, '.claude', '.sbx']) expect(existsSync(join(h.r, f)), f).toBe(false);
+  });
+
   it("rm's already-gone applies only on the binding's own control plane (review round 2)", async () => {
     const h = harness();
     expect(await h.run(['up'])).toBe(0);

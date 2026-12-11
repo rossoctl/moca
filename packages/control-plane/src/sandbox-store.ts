@@ -43,6 +43,11 @@ export interface SandboxRecord {
   /** Set by delete; absent while live or after a plain expiry. */
   deletedAt?: number;
   /**
+   * Set when the owner deletes a sandbox that had already expired: it leaves the owner's list, and
+   * `reason` stays `expired`. Absent otherwise.
+   */
+  dismissedAt?: number;
+  /**
    * When the worker gave a terminal answer to the control plane's release of this ended sandbox's
    * workspace (#338: released, kept_busy, unknown_key or unsupported). Absent until then, so the
    * janitor's sweep sends the release again while the record is retained.
@@ -97,6 +102,11 @@ export interface SetModeResult {
   previousMode: SandboxModeName;
 }
 
+export interface DismissResult {
+  record: SandboxRecord;
+  set: boolean;
+}
+
 export type CreateOutcome = 'ok' | 'quota_subject' | 'quota_total' | 'name_conflict';
 export type DeleteOutcome = 'deleted' | 'already' | 'not_found';
 
@@ -114,6 +124,12 @@ export interface SandboxStore {
   /** Newest first, terminated (but retained) records included. */
   listAll(nowS: number): Promise<SandboxRecord[]>;
   markDeleted(id: string, nowS: number, retentionS: number): Promise<DeleteOutcome>;
+  /**
+   * Records `dismissedAt` on an EXPIRED, never deleted record, keeping its retention; a later call
+   * keeps the first time. Undefined for a missing, live or deleted one. Returns the record after it,
+   * and `set`: whether this call set the field, so two concurrent dismissals audit once.
+   */
+  markDismissed(id: string, nowS: number): Promise<DismissResult | undefined>;
   /**
    * Sets mode, idle timeout and cache drop and raises modeEpoch by 1, atomically, on EVERY call -- the same mode
    * again included. Stores what it is given: the policy bounds are the caller's. Undefined for a
@@ -256,6 +272,16 @@ export class MemorySandboxStore implements SandboxStore {
     r.deletedAt = nowS;
     r.retentionS = retentionS;
     return 'deleted';
+  }
+
+  // No await before the mutation, as setMode.
+  async markDismissed(id: string, nowS: number): Promise<DismissResult | undefined> {
+    this.purge(nowS);
+    const r = this.recs.get(id);
+    if (!r || r.deletedAt !== undefined || nowS < r.expiresAt) return undefined;
+    const set = r.dismissedAt === undefined;
+    r.dismissedAt ??= nowS;
+    return { record: strip(r), set };
   }
 
   // No await before the mutation, as in create. No purge needed: a record past its retention is
