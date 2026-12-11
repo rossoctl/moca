@@ -604,6 +604,19 @@ export class SandboxApiClient extends ControlPlaneClient {
   }
 
   /**
+   * Set the whole policy (§8; admins), always as a compare-and-set: `expect` is the digest the
+   * policy was read with (`?expect=`). If the policy changed since, the control plane writes
+   * nothing (`409 policy_changed`). The answer is the policy as set, and `narrowed`: the builds
+   * a trust removal made private.
+   */
+  putPolicy(
+    policy: SbxPolicyView['policy'],
+    expect: string,
+  ): Promise<SbxPolicyView & { narrowed?: { template: string; buildId: string }[] }> {
+    return this.json('PUT', '/v1/policy', { body: policy, query: { expect } });
+  }
+
+  /**
    * Set a subject's quota, or the default; null removes a subject's override (§5.2; admins).
    * `expect`, when given, is the value read before: the control plane writes only if the target's
    * quota is that now, else `409 quota_changed` with nothing written. It goes as `?expect=` its

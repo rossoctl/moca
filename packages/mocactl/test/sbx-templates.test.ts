@@ -1962,6 +1962,168 @@ describe('sbx quota, policy', () => {
   });
 });
 
+describe('sbx policy apply (#1206; admins)', () => {
+  const READ = policyView().digest;
+  const NEW = `sha256:${'f'.repeat(64)}`;
+  const GATE = `sha256:${'a'.repeat(64)}`;
+  /** The policy as read, edited: a trusted record, a narrower base, a new profile, maintenance. */
+  const edited = () => {
+    const v = policyView({ trustedGateRecords: [GATE], maintenance: true });
+    v.policy.profiles.base.envelope.maxGuestMb = 8192;
+    (v.policy.profiles as Record<string, unknown>)['team-small'] = {
+      requires: [],
+      envelope: { maxGuestMb: 2048, maxVcpus: 1, maxWorkspaceMb: 4096 },
+    };
+    return v;
+  };
+  const CHANGES = [
+    'maintenance: added true',
+    'profiles.base.envelope.maxGuestMb: 16384 -> 8192',
+    'profiles.team-small: added {"envelope":{"maxGuestMb":2048,"maxVcpus":1,"maxWorkspaceMb":4096},"requires":[]}',
+    `trustedGateRecords: + ${GATE}`,
+    '',
+  ].join('\n');
+  const file = (doc: unknown) => {
+    const f = join(mkdtempSync(join(tmpdir(), 'sbx-policy-')), 'policy.json');
+    writeFileSync(f, JSON.stringify(doc));
+    return f;
+  };
+  const puts = (w: ReturnType<typeof world>) => w.cp.calls.filter((r) => r.method === 'PUT');
+  const routes = (put?: Handler, digest = READ): Record<string, Handler> => ({
+    'GET /v1/policy': () => ({ status: 200, body: { ...policyView(), digest } }),
+    ...(put ? { 'PUT /v1/policy': put } : {}),
+  });
+
+  it('without --yes: prints what changes, field by field, and writes nothing', async () => {
+    const w = world(routes());
+    expect(await w.run(['policy', 'apply', '--file', file(edited())])).toBe(0);
+    expect(w.out()).toBe(CHANGES);
+    expect(w.err()).toContain('preview, nothing written: run again with --yes to write it');
+    expect(puts(w)).toEqual([]);
+  });
+
+  it('with --yes: writes the whole policy as a compare-and-set on the digest read', async () => {
+    const w = world(
+      routes((req) => ({
+        status: 200,
+        body: {
+          policy: req.body,
+          digest: NEW,
+          record: `sha256:${'9'.repeat(64)}`,
+          narrowed: [{ template: 'team-py', buildId: BUILD_ID }],
+        },
+      })),
+    );
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(0);
+    const [put] = puts(w);
+    expect(put!.path).toBe(`/v1/policy?expect=${encodeURIComponent(READ)}`);
+    expect(put!.body).toEqual(edited().policy);
+    expect(w.err()).toContain(`admin write to ${URL_}`);
+    expect(w.out()).toBe(
+      CHANGES +
+        `policy written: digest ${NEW}, record sha256:${'9'.repeat(64)}\n` +
+        `  now private: team-py build ${BUILD_ID}\n`,
+    );
+  });
+
+  it('--json: the changes, and whether it wrote', async () => {
+    const w = world(
+      routes((req) => ({ status: 200, body: { policy: req.body, digest: NEW, record: NEW } })),
+    );
+    const f = file(edited());
+    expect(await w.run(['policy', 'apply', '--file', f, '--json'])).toBe(0);
+    const preview = JSON.parse(w.out());
+    expect(preview).toEqual({
+      written: false,
+      digest: READ,
+      changes: CHANGES.trimEnd().split('\n'),
+    });
+    expect(await w.run(['policy', 'apply', '--file', f, '--yes', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toMatchObject({ written: true, digest: NEW, record: NEW });
+  });
+
+  it('a bare policy takes --expect; one without a digest is refused before any request', async () => {
+    const w = world(
+      routes((req) => ({ status: 200, body: { policy: req.body, digest: NEW, record: NEW } })),
+    );
+    const bare = file(edited().policy);
+    expect(await w.run(['policy', 'apply', '--file', bare, '--yes'])).toBe(2);
+    expect(w.err()).toContain('has no digest: give --expect DIGEST');
+    expect(w.cp.calls).toEqual([]);
+    expect(await w.run(['policy', 'apply', '--file', bare, '--expect', READ, '--yes'])).toBe(0);
+    expect(puts(w)[0]!.path).toBe(`/v1/policy?expect=${encodeURIComponent(READ)}`);
+  });
+
+  it('refuses a file that is not a policy, a malformed or contradicting --expect', async () => {
+    const w = world(routes());
+    expect(await w.run(['policy', 'apply', '--file', file({ templates: [] })])).toBe(2);
+    expect(w.err()).toContain('is not a policy');
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--expect', 'abc'])).toBe(2);
+    expect(w.err()).toContain('--expect must be a policy digest');
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--expect', NEW])).toBe(2);
+    expect(w.err()).toContain('is not the digest --file');
+    expect(await w.run(['policy', 'apply'])).toBe(2);
+    expect(w.err()).toContain('policy apply needs --file F');
+    expect(await w.run(['policy', '--yes'])).toBe(2);
+    expect(w.err()).toContain('--yes only applies to policy apply');
+    expect(await w.run(['policy', 'apply', 'extra', '--file', file(edited())])).toBe(2);
+    expect(w.cp.calls).toEqual([]);
+  });
+
+  it('a policy changed since the file was read is never replaced', async () => {
+    // Changed before this command: seen at the read, nothing sent.
+    const w = world(routes(() => ({ status: 200, body: {} }), NEW));
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(1);
+    expect(w.err()).toContain(
+      `nothing written: the policy changed since the file was read (read ${READ}, now ${NEW})`,
+    );
+    expect(puts(w)).toEqual([]);
+    // Changed between this command's read and its write: the control plane's 409.
+    let reads = 0;
+    const w2 = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: { ...policyView(), digest: reads++ === 0 ? READ : NEW },
+      }),
+      'PUT /v1/policy': () => ({
+        status: 409,
+        body: {
+          error: 'policy_changed',
+          message: 'the policy changed since it was read',
+          digest: NEW,
+        },
+      }),
+    });
+    expect(await w2.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(1);
+    expect(w2.err()).toContain(`(read ${READ}, now ${NEW})`);
+  });
+
+  it("prints the control plane's refusal as it gave it", async () => {
+    const w = world(
+      routes(() => ({
+        status: 403,
+        body: {
+          error: 'forbidden',
+          message:
+            'widening trustedGateRecords requires an admin named in the settings (SH_ADMIN_SUBJECTS)',
+        },
+      })),
+    );
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(1);
+    expect(w.err()).toContain(
+      'widening trustedGateRecords requires an admin named in the settings',
+    );
+  });
+
+  it('no change: nothing to write, and nothing sent', async () => {
+    const w = world(routes(() => ({ status: 200, body: {} })));
+    expect(await w.run(['policy', 'apply', '--file', file(policyView()), '--yes'])).toBe(0);
+    expect(w.err()).toContain("no change: the file's policy is the stored one");
+    expect(w.out()).toBe('');
+    expect(puts(w)).toEqual([]);
+  });
+});
+
 describe('templates create, build, follow, cancel', () => {
   it('posts the spec with its own id and image, and the gate record byte for byte', async () => {
     const gate = '{ "schema": "example-builder/moca-microvm/1",\n  "gate": {"passed": true} }\n';

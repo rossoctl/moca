@@ -91,7 +91,7 @@ between reading 0 live sandboxes and restarting, in which a create lands. While 
 create takes on first use) are refused `503 maintenance` with `Retry-After: 30`; Execs, deletes,
 lease releases and every read go on, so nothing already running is disturbed. It is a policy
 change like any other: admin-only, recorded, and set with the compare-and-set `PUT /v1/policy`
-of [§5](#5-adding-updating-and-removing-a-template):
+of [§5](#5-adding-updating-and-removing-a-template) (or `mocactl sbx policy apply`, there):
 
 ```bash
 # On: $CP and $HDR as in §5. Clearing it is the same with `maintenance: false`.
@@ -406,8 +406,11 @@ record). What an operator sets there:
 send it as a compare-and-set: `?expect=` the `digest` of the `GET /v1/policy` it was built from.
 If another admin changed anything since (a quota too), nothing is written and the answer is
 `409 policy_changed`: read the policy again, redo the change on it, and write with the new digest.
-A write without `expect` replaces whatever was set meanwhile. Quotas alone are simpler to set with
-`mocactl sbx templates quota`, which does the same. A profile whose `requires` lists X15 must set
+A write without `expect` replaces whatever was set meanwhile. `mocactl sbx policy apply` does the
+same from the CLI: save `mocactl sbx policy --json` to a file, edit its `policy`, and apply the
+file. It prints what changes, field by field, and writes only with `--yes`, always with `?expect=`
+the file's digest. Quotas alone are simpler to set with `mocactl sbx templates quota`, which does the
+same. A profile whose `requires` lists X15 must set
 `envelope.exact` (the size X15 checks), and a profile's `envelope.exact` must fit within its
 maximums (`exact.guestMb` at most `maxGuestMb`, `exact.vcpus` at most `maxVcpus`): a write that
 breaks either is refused `400 invalid_request`, naming the profile (and, for `exact`, the field). A
@@ -418,7 +421,14 @@ maximums). The next policy write must fix that profile in the same body (the `40
 `exact`, lower it or raise the maximums, or drop X15 from `requires`.
 
 ```bash
-# CP: the control plane's URL; HDR: a 0600 file with one line,
+# With mocactl (logged in as an admin, `mocactl sbx login`):
+mocactl sbx policy --json > policy.json   # then make the change in policy.json's "policy"
+mocactl sbx policy apply --file policy.json         # the changes; nothing written
+mocactl sbx policy apply --file policy.json --yes   # the write; exit 1, nothing written, if it changed
+```
+
+```bash
+# Or with curl. CP: the control plane's URL; HDR: a 0600 file with one line,
 # "Authorization: Bearer <an admin's session token>" (never the token in argv).
 curl -fsS -H @"$HDR" "$CP/v1/policy" > policy.json
 digest="$(jq -r .digest policy.json)"

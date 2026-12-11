@@ -1367,7 +1367,7 @@ function jwtIssuer(token: string): string | undefined {
  * is refused here, before the read and the write. A token whose `iss` cannot be read (not a JWT) is
  * left to the control plane to judge. Returns the refusal line.
  */
-async function loginMismatch(c: SbxCtx): Promise<string | undefined> {
+export async function loginMismatch(c: SbxCtx): Promise<string | undefined> {
   const auth = c.rt.auth;
   if (!auth) return undefined;
   if (!sameControlPlane(auth.controlPlaneUrl, c.url))
