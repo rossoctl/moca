@@ -1102,6 +1102,7 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
           state: 'active',
           ageMs: 1234,
           idleTimeoutS: 900,
+          effectiveCacheDropS: 30,
           pending: end,
         }),
       }),
@@ -1113,6 +1114,7 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
       state: 'active',
       ageMs: 1234,
       idleTimeoutS: 900,
+      effectiveCacheDropS: 30,
       pending: end,
     });
     expect(asks).toEqual([{ force: false, minValidS: 60, activity: false }]);
@@ -1133,6 +1135,7 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
       state: 'none',
       ageMs: 0,
       idleTimeoutS: 0,
+      effectiveCacheDropS: 0,
     };
     expect(await c.leaseControl('reset')).toEqual(bare);
     expect(await c.leaseControl('set_mode', 'mode.jwt')).toEqual(bare);

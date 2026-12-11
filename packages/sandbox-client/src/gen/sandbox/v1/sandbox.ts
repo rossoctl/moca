@@ -598,6 +598,13 @@ export interface LeaseStatus {
    * answer only: never stored, never acknowledged, empty on every other status.
    */
   stopped: TrackedProcess[];
+  /**
+   * The page-cache drop delay the worker will apply to a live lease, resolved from the owner's
+   * request and the worker's settings (the floor and ceiling included), in whole seconds; 0 when
+   * the worker's drop is off or there is no live lease. (idle_timeout_s above is already the
+   * resolved value for a live lease.) #1254.
+   */
+  effectiveCacheDropS: number;
 }
 
 /**
@@ -2875,6 +2882,7 @@ function createBaseLeaseStatus(): LeaseStatus {
     pending: undefined,
     processes: [],
     stopped: [],
+    effectiveCacheDropS: 0,
   };
 }
 
@@ -2903,6 +2911,9 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
     }
     for (const v of message.stopped) {
       TrackedProcess.encode(v!, writer.uint32(66).fork()).join();
+    }
+    if (message.effectiveCacheDropS !== 0) {
+      writer.uint32(72).uint32(message.effectiveCacheDropS);
     }
     return writer;
   },
@@ -2978,6 +2989,14 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
           message.stopped.push(TrackedProcess.decode(reader, reader.uint32()));
           continue;
         }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.effectiveCacheDropS = reader.uint32();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -3001,6 +3020,7 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
       stopped: globalThis.Array.isArray(object?.stopped)
         ? object.stopped.map((e: any) => TrackedProcess.fromJSON(e))
         : [],
+      effectiveCacheDropS: isSet(object.effectiveCacheDropS) ? globalThis.Number(object.effectiveCacheDropS) : 0,
     };
   },
 
@@ -3030,6 +3050,9 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
     if (message.stopped?.length) {
       obj.stopped = message.stopped.map((e) => TrackedProcess.toJSON(e));
     }
+    if (message.effectiveCacheDropS !== 0) {
+      obj.effectiveCacheDropS = Math.round(message.effectiveCacheDropS);
+    }
     return obj;
   },
 
@@ -3048,6 +3071,7 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
       : undefined;
     message.processes = object.processes?.map((e) => TrackedProcess.fromPartial(e)) || [];
     message.stopped = object.stopped?.map((e) => TrackedProcess.fromPartial(e)) || [];
+    message.effectiveCacheDropS = object.effectiveCacheDropS ?? 0;
     return message;
   },
 };
