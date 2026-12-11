@@ -73,7 +73,10 @@
 #   3. deploy/microvm/build-rootfs.sh (then, with etc_hosts_sha256, that check on the tree), then
 #      deploy/microvm/build-snapshot.sh with the spec's flags and
 #      --verify-command: the seed and the probe, run in the restored VM. A probe that fails publishes
-#      nothing;
+#      nothing. Its two VMs each run in their own memory-bounded cgroup under sbx.slice (#1124); the
+#      bounds come from the environment, passed through unchanged (BUILD_VM_MEMORY_BOUND,
+#      QUIESCE_VM_MEMORY_MAX_MB, VERIFY_VM_MEMORY_MAX_MB: see build-snapshot.sh --help), so the host
+#      agent's /etc/sbx/host-agent.env can set them;
 #   4. writes the template record, $SBX_SRV/templates/<snapshot>.json (schema moca-sbx-template/1): the
 #      spec plus the snapshot, its worker id and its manifest hash. deploy/sbx/template-onboarding/template-register.sh
 #      reads it on the operator's machine; a client may read the seed from it;
