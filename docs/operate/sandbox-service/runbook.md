@@ -78,12 +78,12 @@ and no sandbox profile; 1b added the control-plane inputs (`SBX_API_HOST`, `SBX_
 ## 2. Upgrading
 
 **An image upgrade** (a new `SBX_IMAGE`): set it in `<env file>` and re-run `setup.sh`. A changed
-image rolls the control plane and the relay, and so does a change to what the relay reads (the
-token issuer, `SBX_MAX_INFLIGHT`, the signing keyset, the attach or exec certificate). Workers keep
-running, and reattach when the relay comes back; Execs running through the old relay pod end with it
-(the worker kills a dropped stream's Execs), so apply those when nothing long is running. Any other
-setting (templates, subjects, quotas, lifetimes) rolls the control plane alone, and running Execs
-carry on.
+image rolls the control plane and the relay, and so does a change to what both read (the token
+issuer, the signing keyset, the attach or exec certificate); `SBX_MAX_INFLIGHT`, which only the relay
+reads, rolls the relay alone. Workers keep running, and reattach when the relay comes back; Execs
+running through the old relay pod end with it (the worker kills a dropped stream's Execs), so apply
+those when nothing long is running. Any other setting (templates, subjects, quotas, lifetimes) rolls
+the control plane alone, and running Execs carry on.
 
 **Maintenance: stopping new work before a restart.** The policy's `maintenance` closes the window
 between reading 0 live sandboxes and restarting, in which a create lands. While it is set, a
