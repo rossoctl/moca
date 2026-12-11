@@ -168,11 +168,11 @@ export async function cmdQuota(c: SbxCtx): Promise<number> {
  * plane's test/policy-rules.test.ts reads this table and fails if it says otherwise than the server.
  */
 const RULE_SUMMARIES: Record<string, string> = {
-  X1: 'the image passed its gate in full',
+  X1: "a gate record for this image, trusted under the profile's rule, whose gate passed in full",
   X10: "the spec names the image's gate record (source_record_digest)",
   X11: 'no network (egress false)',
-  X12: 'git commits stay refused in the guest',
-  X14: "the probe's expected output was measured on this image",
+  X12: 'the git identity check is skipped only where the gate record shows commits refused',
+  X14: "spec.probe_status says the probe's expectation was measured in a VM or under emulation",
   X15: "size exactly the profile's",
 };
 

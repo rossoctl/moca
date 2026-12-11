@@ -35,11 +35,19 @@ export interface RuleDescription {
  * GATING-RULES.md stays the normative text.
  */
 export const PROFILE_RULE_DESCRIPTIONS: Readonly<Record<ProfileRule, RuleDescription>> = {
-  X1: { summary: 'the image passed its gate in full' },
+  X1: {
+    summary:
+      "a gate record for this image, trusted under the profile's rule, whose gate passed in full",
+  },
   X10: { summary: "the spec names the image's gate record (source_record_digest)" },
   X11: { summary: 'no network (egress false)' },
-  X12: { summary: 'git commits stay refused in the guest' },
-  X14: { summary: "the probe's expected output was measured on this image" },
+  X12: {
+    summary: 'the git identity check is skipped only where the gate record shows commits refused',
+  },
+  X14: {
+    summary:
+      "spec.probe_status says the probe's expectation was measured in a VM or under emulation",
+  },
   X15: { summary: "size exactly the profile's" },
 };
 

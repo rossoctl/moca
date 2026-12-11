@@ -1864,11 +1864,11 @@ describe('sbx quota, policy', () => {
         'base (default)  <= 16384   <= 8   <= 16384       allowed  none           -',
         'benchmark       = 4096     = 2    <= 8192        no       admin-trusted  X1 X10 X11 X12 X14 X15',
         '',
-        'X1   the image passed its gate in full',
+        "X1   a gate record for this image, trusted under the profile's rule, whose gate passed in full",
         "X10  the spec names the image's gate record (source_record_digest)",
         'X11  no network (egress false)',
-        'X12  git commits stay refused in the guest',
-        "X14  the probe's expected output was measured on this image",
+        'X12  the git identity check is skipped only where the gate record shows commits refused',
+        "X14  spec.probe_status says the probe's expectation was measured in a VM or under emulation",
         "X15  size exactly the profile's",
         '',
         'Images',
@@ -2048,8 +2048,8 @@ describe('sbx quota, policy', () => {
     expect(w.out()).toContain(
       'X1   the server says: gated in full\n' +
         'X11  no network (egress false)\n' +
-        'X12  git commits stay refused in the guest\n' +
-        "X14  the probe's expected output was measured on this image\n" +
+        'X12  the git identity check is skipped only where the gate record shows commits refused\n' +
+        "X14  spec.probe_status says the probe's expectation was measured in a VM or under emulation\n" +
         'X77  a rule newer than this mocactl\n' +
         'X99  not described by this mocactl\n',
     );

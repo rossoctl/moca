@@ -145,9 +145,10 @@ describe('the descriptions match the enforcement (#1131)', () => {
     });
   }
 
-  it('X12 is checked whatever the profile; the others only where a profile requires them', () => {
-    // What the descriptions cover: X12 holds on every profile (GATING-RULES.md: at create under any
-    // profile), so naming it in requires declares it; each other rule is checked because it is named.
+  it('X12 is checked whatever the profile when the spec skips the git identity check; the others only where a profile requires them', () => {
+    // What the descriptions cover: X12 is checked on every profile when the spec skips the git
+    // identity check (GATING-RULES.md: at create under any profile); nothing reads req.has('X12'), so
+    // naming it in requires only declares it. Each other rule is checked because it is named.
     const none = ruleIdsUnder([]);
     expect(none).toContain('X12');
     for (const id of PROFILE_RULES.filter((x) => x !== 'X12'))
