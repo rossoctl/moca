@@ -27,7 +27,7 @@ import {
   sandboxRules,
 } from '../src/mcp-server.js';
 import { PI_SCHEMAS } from '../src/schemas.js';
-import { LEASE_PROCESSES_RULE, LEASE_RULE } from '../src/tools.js';
+import { LEASE_PROCESSES_RULE, LEASE_RULE, TOOL_NAMES } from '../src/tools.js';
 import { fakeExecRelay, type FakeExecAnswer } from './helpers/fake-relay.js';
 import { received } from './helpers/received.js';
 
@@ -199,6 +199,18 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
     expect(network).toBeDefined();
     expect(network).not.toContain('another way');
     expect(network).not.toContain('stays refused');
+  });
+
+  // #1244 triage item 2: the instructions are sent once, so they point to the tool that can be
+  // asked again; it is served in every mode.
+  it('points the agent to sandbox_info when unsure, in every mode (#1244)', () => {
+    for (const mode of ['per-exec', 'lease', 'lease+processes'] as const) {
+      const lines = sandboxRules('/workspace', mode).split('\n');
+      expect(lines, mode).toContain(
+        "- When unsure about the sandbox's network or tools, call `sandbox_info`: it costs no VM.",
+      );
+    }
+    expect(TOOL_NAMES).toContain('sandbox_info');
   });
 
   it('puts a non-default workspace in its instructions', async () => {

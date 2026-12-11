@@ -507,6 +507,7 @@ describe('agent configuration (SBX0 §6.3)', () => {
       'Use `https://` URLs',
       '`502 egress_unreachable`',
       '`403 destination_denied`',
+      'call `sandbox_info`',
       'one at a time',
       'batch',
     ]) {

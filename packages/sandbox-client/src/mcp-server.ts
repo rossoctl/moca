@@ -236,6 +236,14 @@ export const REFUSAL_RULE =
   'A host the proxy refuses answers `403 destination_denied`. That host stays refused: do not retry it or look for another way to reach it; name it to the user, who can ask the operator to allowlist it.';
 
 /**
+ * Where to look when unsure (#1244, triage item 2): the instructions are sent once, on connecting,
+ * and cannot change mid-session, while `sandbox_info` (served in every mode, no VM) can be asked
+ * again at any time.
+ */
+export const INFO_RULE =
+  "When unsure about the sandbox's network or tools, call `sandbox_info`: it costs no VM.";
+
+/**
  * The sandbox rules (spec §6.3), as Markdown: the server's instructions, and the body of the block
  * `sbx up` writes into CLAUDE.md / AGENTS.md. The instructions are what is sure to reach the agent:
  * every MCP client receives them on connecting, while Claude Code does not load a CLAUDE.md that
@@ -259,6 +267,7 @@ export const sandboxRules = (ws: string, mode: SandboxModeName = 'per-exec'): st
       : `- Files under \`${ws}\` persist between calls; nothing else does.`,
     `- ${NETWORK_RULE}`,
     `- ${REFUSAL_RULE} ${OFFLINE_RULE}`,
+    `- ${INFO_RULE}`,
     '- Calls run one at a time, so batch the work: read several files in one `bash` call, and run the tests in one call after editing.',
   ].join('\n');
 };
