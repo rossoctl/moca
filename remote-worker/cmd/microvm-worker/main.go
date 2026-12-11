@@ -659,6 +659,22 @@ func verifyInstanceType(get func(string) string, manifestType string, detect fun
 		manifestType, host, instanceTypeCheckOverrideEnv)
 }
 
+// checkWorkspaceImage refuses a Firecracker worker whose SH_WORKSPACE_IMAGE_MB is larger
+// than the snapshot's workspace drive, naming both sizes, before the attach stream opens
+// (#907). Without it a misconfigured worker fails its startup probe with only
+// `mount /workspace exited 32`, which does not say why. Cloud Hypervisor's /workspace is a
+// virtio-fs directory with no drive to size, so the check does not apply there.
+func checkWorkspaceImage(vmm vmpool.VMMKind, get func(string) string, man vmpool.Manifest) error {
+	if vmm != vmpool.Firecracker {
+		return nil
+	}
+	imageMB, err := envInt64(get, "SH_WORKSPACE_IMAGE_MB", vmpool.LegacyWorkspaceImageMB)
+	if err != nil {
+		return err
+	}
+	return vmpool.CheckWorkspaceImage(man, env(get, "SH_SNAPSHOT_IMAGE", "default"), imageMB)
+}
+
 // serveOnce is one pass of the reconnect loop: read the token, attach, then serve until the
 // session ends. It returns the token error and the stream error apart, and how long the session
 // lasted (zero when none started). A failed token read never reaches attach: no dial is made with
@@ -912,6 +928,11 @@ func main() {
 	// still verified below, before anything is served.
 	man, err := vmpool.LoadManifest(snapDir)
 	if err != nil {
+		log.Fatalf("microvm-worker: %v", err)
+	}
+	// Before New and the attach stream: a workspace image larger than the snapshot's drive
+	// would fail only at the startup probe, with `mount /workspace exited 32` (#907).
+	if err := checkWorkspaceImage(cfg.VMM, get, man); err != nil {
 		log.Fatalf("microvm-worker: %v", err)
 	}
 	cfg.ManifestFeatures = man.Features

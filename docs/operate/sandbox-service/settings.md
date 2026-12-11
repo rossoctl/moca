@@ -131,7 +131,9 @@ on bare metal (E17b), and none affects `per-exec` sandboxes:
   time: `build-snapshot.sh --workspace-mb N` (or `template-build.sh --workspace-mb N`), default 2048
   MiB, recorded in the manifest as `workspace_mb`. `install-host.sh` sets each worker's
   `SH_WORKSPACE_IMAGE_MB` from it (2048 for a snapshot built before the field) and logs, then
-  ignores, a bundle's differing value.
+  ignores, a bundle's differing value. A worker that is still given a larger value — a hand-edited
+  env file, or an install path that bypasses `install-host.sh` — refuses to start, naming both
+  sizes, instead of failing the startup probe with only `mount /workspace exited 32`.
 
 **Level 2 (`lease+processes`) is allowed by default from v0.13.0.** Its security review,
 §7 of the [security review](../../notes/sandbox-security-review.md), is signed off, and live smoke
