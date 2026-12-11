@@ -625,3 +625,121 @@ describe('promotion and removal of trust (self-attestation)', () => {
     expect(policy).toEqual({ ...changed, trustedGateRecords: [] });
   });
 });
+
+// #1206: POST /v1/policy/dry-run makes PUT /v1/policy's checks and answers its refusals, writing
+// nothing; a body it takes gets the digest the PUT then stores it under.
+describe('POST /v1/policy/dry-run (#1206)', () => {
+  const dry = (d: TestDeps, p: unknown, opts: { expect?: string; principal?: typeof admin } = {}) =>
+    HANDLERS.dryRunPolicy!(
+      ctx({
+        principal: opts.principal ?? admin,
+        body: p,
+        ...(opts.expect !== undefined
+          ? { query: new URLSearchParams({ expect: opts.expect }) }
+          : {}),
+      }),
+      d,
+    );
+  const put = (d: TestDeps, p: unknown, opts: { expect?: string; principal?: typeof admin } = {}) =>
+    HANDLERS.putPolicy!(
+      ctx({
+        principal: opts.principal ?? admin,
+        body: p,
+        ...(opts.expect !== undefined
+          ? { query: new URLSearchParams({ expect: opts.expect }) }
+          : {}),
+      }),
+      d,
+    );
+  /** A call's refusal as the client sees it: code, message and the extra fields. */
+  const refusalOf = async (f: () => Promise<unknown>) => {
+    try {
+      await f();
+    } catch (e) {
+      const x = e as { code: string; message: string; extra?: unknown };
+      return { code: x.code, message: x.message, extra: x.extra };
+    }
+    return 'none';
+  };
+  /** What a write leaves: the stored policy file, the policy chain, and the audit lines. */
+  const state = async (d: TestDeps) => ({
+    current: JSON.stringify(await d.policy!.current()),
+    records: (await d.provenance!.chain('policy')).length,
+    audits: d.logLines.filter((l) => l.decision === 'policy_set').length,
+  });
+
+  it('answers the digest PUT /v1/policy then stores, and writes, records and audits nothing', async () => {
+    const d = await setup();
+    const { digest } = (await HANDLERS.getPolicy!(ctx({ principal: admin }), d)).body as Body;
+    const next: Policy = {
+      ...DEFAULT_POLICY,
+      quota: { templates: 50, buildsQueued: 5, active: 4 },
+    };
+    const before = await state(d);
+    const r = await dry(d, next, { expect: digest });
+    expect(r.status).toBe(200);
+    const b = r.body as Body;
+    expect(b).toMatchObject({ dryRun: true, policy: next });
+    expect(b).not.toHaveProperty('record');
+    expect(b).not.toHaveProperty('narrowed');
+    expect(await state(d)).toEqual(before);
+    const w = (await put(d, next, { expect: digest })).body as Body;
+    expect(w.digest).toBe(b.digest);
+    expect((await d.policy!.current()).policy).toEqual(next);
+    // The checks above see a write: the PUT's record and audit line.
+    const after = await state(d);
+    expect([after.records, after.audits]).toEqual([before.records + 1, before.audits + 1]);
+  });
+
+  it('refuses an invalid body, a stale or malformed expect, and a non-admin as the PUT does', async () => {
+    const d = await setup();
+    const { digest } = (await HANDLERS.getPolicy!(ctx({ principal: admin }), d)).body as Body;
+    const stale = `sha256:${'0'.repeat(64)}`;
+    const cases: [string, unknown, { expect?: string; principal?: typeof admin }][] = [
+      ['an invalid body', { ...DEFAULT_POLICY, defaultProfile: 'none' }, { expect: digest }],
+      ['a stale expect', DEFAULT_POLICY, { expect: stale }],
+      ['a malformed expect', DEFAULT_POLICY, { expect: 'sha256:abc' }],
+      ['a non-admin', DEFAULT_POLICY, { expect: digest, principal: alice }],
+    ];
+    const before = await state(d);
+    for (const [name, p, opts] of cases) {
+      const dr = await refusalOf(() => dry(d, p, opts));
+      expect(dr, name).not.toBe('none');
+      expect(await state(d), name).toEqual(before);
+      // The PUT, given the same, refuses alike and writes nothing either.
+      expect(await refusalOf(() => put(d, p, opts)), name).toEqual(dr);
+      expect(await state(d), name).toEqual(before);
+    }
+    expect(await refusalOf(() => dry(d, DEFAULT_POLICY, { expect: stale }))).toMatchObject({
+      code: 'policy_changed',
+      extra: { digest },
+    });
+  });
+
+  it('names the builds a trust removal would narrow, and refuses one a system-wide template needs', async () => {
+    const d = await setup();
+    await create(d);
+    await register(d, 't-self', HASH);
+    const trusting = { ...(await d.policy!.current()).policy, trustedGateRecords: [SHA] };
+    await putPolicy(d, trusting);
+    await makeVisible(d);
+    const removal = { ...trusting, trustedGateRecords: [] };
+    // Promoted: the removal is refused, as the PUT refuses it, and the template stays visible.
+    await HANDLERS.promoteTemplate!(ctx({ principal: admin, params: { id: 't-self' } }), d);
+    const before = await state(d);
+    const dr = await refusalOf(() => dry(d, removal));
+    expect(dr).toMatchObject({ code: 'system_wide', extra: { templates: ['t-self'] } });
+    expect(await refusalOf(() => put(d, removal))).toEqual(dr);
+    expect(await state(d)).toEqual(before);
+    // Demoted: the dry run names the build the PUT then narrows, and narrows nothing itself.
+    await HANDLERS.demoteTemplate!(ctx({ principal: admin, params: { id: 't-self' } }), d);
+    const records = (await d.provenance!.chain('policy')).length;
+    const r = (await dry(d, removal)).body as Body;
+    expect(r.narrowed).toEqual([{ template: 't-self', buildId: HASH }]);
+    expect((await d.provenance!.chain('policy')).length).toBe(records);
+    expect((await view(d, 't-self', bob)).visibility).toBe('deployment');
+    const w = (await put(d, removal)).body as Body;
+    expect(w.narrowed).toEqual(r.narrowed);
+    expect(w.digest).toBe(r.digest);
+  });
+});

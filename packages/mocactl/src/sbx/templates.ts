@@ -424,19 +424,33 @@ export function policyChanges(before: unknown, after: unknown, path = ''): strin
 }
 
 /**
- * `sbx policy apply --file F [--expect DIGEST] [--yes]` (§8; admins). Reads the stored policy and
- * prints what the file changes in it, field by field. Without `--yes` that is all: nothing is
- * written. With it, the whole policy is written as a compare-and-set on the digest the file was
- * built from (`?expect=`), after the login check `templates quota` makes; then the new digest and
- * record, and the builds a trust removal made private. A policy that changed since the file was
- * read is never replaced: nothing is written, exit 1. Every other check (validation, a widening
- * by an admin not named in the settings, a trust a system-wide template needs) is the control
- * plane's, and its refusal is printed as it gave it.
+ * The control plane's dry run of a policy write (#1206): `apply` with the digest it would store,
+ * and the builds it would make private; `refused` with the write's refusal; `unavailable` on a
+ * control plane without the dry run (before API 1.54.0), where the preview is the client's own.
+ */
+type PolicyCheck =
+  | { verdict: 'apply'; digest: string; narrowed: { template: string; buildId: string }[] }
+  | { verdict: 'refused'; status: number; error: string; message: string }
+  | { verdict: 'unavailable' };
+
+/**
+ * `sbx policy apply --file F [--expect DIGEST] [--dry-run | --yes]` (§8; admins). Reads the stored
+ * policy and prints what the file changes in it, field by field. Then the control plane's dry run
+ * (`POST /v1/policy/dry-run`): the write's own checks (validation, a widening by an admin not named
+ * in the settings, a trust a system-wide template needs, the compare-and-set), with nothing
+ * written. Its verdict is printed: the write would be made, with the builds it would make private,
+ * or it would be refused, with the control plane's message (exit 1, nothing written, `--yes` or
+ * not). `--dry-run` stops there. Without `--yes` that is all: nothing is written. With it, the
+ * whole policy is written as a compare-and-set on the digest the file was built from (`?expect=`),
+ * after the login check `templates quota` makes; then the new digest and record, and the builds a
+ * trust removal made private. A policy that changed since the file was read is never replaced:
+ * nothing is written, exit 1. A control plane without the dry run (404) gets the client's preview
+ * alone, with a note; the write is still checked when it is made, and its refusal printed as given.
  */
 export async function cmdApplyPolicy(
   c: SbxCtx,
   input: { policy: SbxPolicy; expect: string },
-  opts: { yes?: boolean } = {},
+  opts: { yes?: boolean; dryRun?: boolean } = {},
 ): Promise<number> {
   const changed = (read: string, now: string) =>
     `sbx: nothing written: the policy changed since the file was read (read ${sanitizeRemote(read)}, ` +
@@ -461,12 +475,51 @@ export async function cmdApplyPolicy(
       return SBX_EXIT.ok;
     }
     if (!c.json) c.io.out(changes.map((l) => l + '\n').join(''));
-    if (!opts.yes) {
-      if (c.json) c.io.out(JSON.stringify({ written: false, digest: v.digest, changes }) + '\n');
+    // The control plane's verdict, before anything is written.
+    let check: PolicyCheck;
+    try {
+      const d = await c.api.dryRunPolicy(input.policy, input.expect);
+      check = { verdict: 'apply', digest: d.digest, narrowed: d.narrowed ?? [] };
+    } catch (err) {
+      // 404: no such route (a control plane before it); 400, 403 and 409: the write's refusal.
+      // Anything else (a login to renew, a network error) is reported as any request's.
+      if (!(err instanceof ApiError) || ![400, 403, 404, 409].includes(err.status)) throw err;
+      if (err.code === 'policy_changed') {
+        c.io.err(changed(input.expect, (await c.api.getPolicy()).digest));
+        return SBX_EXIT.failed;
+      }
+      check =
+        err.status === 404
+          ? { verdict: 'unavailable' }
+          : { verdict: 'refused', status: err.status, error: err.code, message: err.message };
+    }
+    const preview = { written: false, digest: v.digest, changes, check };
+    if (check.verdict === 'refused') {
+      if (c.json) c.io.out(JSON.stringify(preview) + '\n');
       c.io.err(
-        'sbx: preview, nothing written: run again with --yes to write it. The control plane ' +
-          'checks it then: a widening needs an admin named in the settings, and a trust removal ' +
-          'names the builds it makes private',
+        `sbx: nothing written: the control plane would refuse this write (${sanitizeRemote(check.error)}): ` +
+          sanitizeRemote(check.message),
+      );
+      return SBX_EXIT.failed;
+    }
+    if (check.verdict === 'apply' && !c.json) {
+      c.io.out(`control plane check: would apply, digest ${cell(check.digest)}\n`);
+      for (const n of check.narrowed)
+        c.io.out(`  would turn private: ${cell(n.template)} build ${cell(n.buildId)}\n`);
+    }
+    if (check.verdict === 'unavailable')
+      c.io.err(
+        'sbx: note: this control plane has no policy dry run (API before 1.54.0): the changes ' +
+          'above are the file against the stored policy, not checked; the control plane checks ' +
+          'the write when it is made (a widening needs an admin named in the settings, and a ' +
+          'trust removal names the builds it makes private)',
+      );
+    if (opts.dryRun || !opts.yes) {
+      if (c.json) c.io.out(JSON.stringify(preview) + '\n');
+      c.io.err(
+        opts.dryRun
+          ? 'sbx: dry run, nothing written'
+          : 'sbx: preview, nothing written: run again with --yes to write it',
       );
       return SBX_EXIT.ok;
     }
@@ -480,7 +533,7 @@ export async function cmdApplyPolicy(
       return SBX_EXIT.failed;
     }
     if (c.json) {
-      c.io.out(JSON.stringify({ written: true, changes, ...r }) + '\n');
+      c.io.out(JSON.stringify({ written: true, changes, check, ...r }) + '\n');
       return SBX_EXIT.ok;
     }
     c.io.out(`policy written: digest ${cell(r.digest)}, record ${cell(r.record)}\n`);

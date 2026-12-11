@@ -4365,6 +4365,89 @@ paths:
                     required: [digest]
                     properties:
                       digest: { type: string, description: the policy's digest now }
+  /v1/policy/dry-run:
+    post:
+      operationId: dryRunPolicy
+      summary: Check a template policy write without making it (an admin); nothing written (1.54.0)
+      description: |
+        PUT /v1/policy's dry run (#1206): the same body and `expect`, the same checks in the same
+        order (the admin role, validation, `expect`'s form, the compare-and-set, the widening check
+        and the system-wide trust check), and the same refusal, status, code and message, as that
+        PUT would answer now. Nothing is written: no policy stored, no `policy` record, no audit
+        entry. A deployment that has never stored a policy records the default on first use, as
+        GET /v1/policy does.
+        Its answer is what the PUT would produce: the policy, the `digest` it would store it
+        under, and `narrowed`, the builds a trust removal would make private. The PUT may still be
+        refused if the policy or a template changes in between; with `expect`, a policy change
+        is `409 policy_changed`, nothing written.
+        A control plane before 1.54.0 has no such route and answers `404 not_found`, before
+        authentication; a client falls back to its own preview there. The dry run is a route of
+        its own rather than a query on the PUT because a control plane ignores a query it does not
+        know: given one, an older control plane would write.
+      security: [{ sessionToken: [] }]
+      parameters:
+        - name: expect
+          in: query
+          required: false
+          description: >-
+            As PUT /v1/policy's: the policy digest the client read (`sha256:` and 64 lowercase hex
+            digits); another form is `400 invalid_request`. If the policy's digest is not that
+            value now, `409 policy_changed`.
+          schema: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Policy' }
+      responses:
+        '200':
+          description: >-
+            the write would be made: the policy as it would be set, its digest, and `narrowed`
+            when a trust removal would narrow templates. No `record`: none is made
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dryRun, policy, digest]
+                properties:
+                  dryRun: { type: boolean, enum: [true] }
+                  policy: { $ref: '#/components/schemas/Policy' }
+                  digest:
+                    type: string
+                    description: the digest PUT /v1/policy would answer for this policy
+                  narrowed:
+                    type: array
+                    items:
+                      type: object
+                      required: [template, buildId]
+                      properties:
+                        template: { type: string }
+                        buildId: { type: string }
+        '400':
+          description: '`invalid_request`: as PUT /v1/policy would refuse it (the policy or `expect` malformed), or this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`forbidden` (not an admin, or a widening by an admin not named in SH_ADMIN_SUBJECTS) or `not_enrolled`, as PUT /v1/policy would refuse it'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: >-
+            As PUT /v1/policy would refuse it: `policy_changed` (`expect` is not the policy's
+            digest now; the body's `digest` is the policy's now) or `system_wide` (the trust
+            removal would make a system-wide template self-attested; `templates` names them)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Error' }
+                  - type: object
+                    required: [digest]
+                    properties:
+                      digest: { type: string, description: the policy's digest now }
   /v1/quota:
     get:
       operationId: getQuota

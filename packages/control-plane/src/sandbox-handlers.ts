@@ -3511,6 +3511,127 @@ export async function quotaView(deps: CpDeps, sub: string, pol: Policy): Promise
   };
 }
 
+/**
+ * `PUT /v1/policy` (`dryRun` false) and `POST /v1/policy/dry-run` (`dryRun` true, #1206): one
+ * path, so a dry run makes every check the write makes, in its order (the admin role, validation,
+ * `expect`'s form, then under the policy lock the compare-and-set, the widening check and the
+ * system-wide trust check) and refuses exactly as the write would. Past the checks the write
+ * stores the policy, records it and audits it; the dry run does none of these, and answers the
+ * digest the write would produce and the builds it would narrow to private.
+ */
+async function writePolicy(ctx: RequestCtx, deps: CpDeps, dryRun: boolean) {
+  const p = requireEnrolled(ctx, deps);
+  if (!isAdmin(p)) throw new CpError('forbidden', 'setting the policy requires the admin role');
+  const store = policyStore(deps);
+  // policyWriteProblems: policyProblems, and the checks a new policy must pass that a stored one
+  // need not (a profile requiring X15 sets envelope.exact, #1081; envelope.exact within the
+  // profile's maximums, #1206).
+  const bad = policyWriteProblems(ctx.body);
+  if (bad.length) throw new CpError('invalid_request', bad.join('; '));
+  // A compare-and-set (`?expect=`, the `digest` GET /v1/policy answered): the policy is written
+  // only if it is still the one the client read, else 409 policy_changed with nothing written or
+  // recorded, so a quota or policy another admin wrote meanwhile is never replaced unseen.
+  // Without it, the policy is stored as sent.
+  const expectRaw = ctx.query.get('expect');
+  if (expectRaw !== null && !/^sha256:[0-9a-f]{64}$/.test(expectRaw))
+    throw new CpError('invalid_request', "expect must be a policy digest, 'sha256:<64 hex>'");
+  // The check and the write are one step (policyLock): a PUT built from an older policy can't
+  // pass the widening check against it and then land after a settings admin's narrowing,
+  // re-adding the trust that removed.
+  const { policy, record, narrowed } = await policyLock(store).run('policy', async () => {
+    const before = (await store.current()).policy;
+    const now = policyDigest(before);
+    if (expectRaw !== null && expectRaw !== now)
+      throw new CpError(
+        'policy_changed',
+        'the policy changed since it was read: nothing written; read it again, then write',
+        undefined,
+        { digest: now },
+      );
+    // Widening what the policy trusts is the same kind of act as widening access (enrollment and
+    // roles spec, decision 1): an admin by an API grant may narrow the policy and change its
+    // quotas, but adding a trusted gate record, a registry or a repository needs an admin named
+    // in the settings. Without a members store every admin is one.
+    const widened = policyWidens(before, ctx.body as Policy, ownRegistryHashes(deps));
+    if (widened.length && deps.members && !deps.members.bootstrap.admins.includes(p.sub))
+      throw new CpError(
+        'forbidden',
+        `widening ${widened.join(', ')} requires an admin named in the settings (SH_ADMIN_SUBJECTS)`,
+      );
+    // Self-attestation: a record whose trust this removes narrows its deployment-visible
+    // templates to private on read. Name each narrowed build in the policy record, so nothing is
+    // silent. The policy itself is what the admin sent, every field kept as sent.
+    const was = new Set(before.trustedGateRecords);
+    const after = new Set((ctx.body as Policy).trustedGateRecords);
+    // A system-wide template stays deployment-visible and deployment-attested, as its promotion
+    // required (#1168): a trust removal that would make one of its builds self-attested would
+    // leave it private in effect while charged to nobody. Refused, nothing written: demote it
+    // first.
+    if ([...was].some((g) => !after.has(g)) && deps.templates) {
+      const pinned = (await deps.templates.list())
+        .filter(
+          (d) =>
+            d.systemWide === true &&
+            d.builds.some(
+              (x) =>
+                REUSABLE.has(x.status) &&
+                attestationOf(x, was) !== 'self' &&
+                attestationOf(x, after) === 'self',
+            ),
+        )
+        .map((d) => d.id)
+        .sort();
+      if (pinned.length)
+        throw new CpError(
+          'system_wide',
+          `removing that trust would make system-wide template${pinned.length > 1 ? 's' : ''} ` +
+            `${pinned.join(', ')} self-attested: demote ${pinned.length > 1 ? 'them' : 'it'} first`,
+          undefined,
+          { templates: pinned },
+        );
+    }
+    const narrowed: { template: string; buildId: string }[] = [];
+    if ([...was].some((g) => !after.has(g)) && deps.templates)
+      for (const d of await deps.templates.list())
+        if (effectiveVisibility(d, was) === 'deployment')
+          for (const x of d.builds)
+            if (
+              x.status === 'registered' &&
+              attestationOf(x, was) === 'deployment' &&
+              attestationOf(x, after) === 'self'
+            )
+              narrowed.push({ template: d.id, buildId: x.buildId });
+    // A dry run stops here, every check made: nothing is stored, recorded or audited.
+    if (dryRun) return { policy: ctx.body as Policy, record: undefined, narrowed };
+    const set = await store.set(
+      ctx.body as Policy,
+      p.sub,
+      narrowed.length ? { narrowed } : undefined,
+    );
+    return { ...set, narrowed };
+  });
+  if (dryRun)
+    return {
+      status: 200,
+      body: {
+        dryRun: true,
+        policy,
+        digest: policyDigest(policy),
+        ...(narrowed.length ? { narrowed } : {}),
+      },
+    };
+  await auditBestEffort(deps, 'policy_set', 'policy', { subject: p.sub, decision: 'policy_set' });
+  return {
+    status: 200,
+    body: {
+      policy,
+      digest: policyDigest(policy),
+      record,
+      ...(narrowed.length ? { narrowed } : {}),
+    },
+  };
+}
+
 export const SANDBOX_HANDLERS: Record<string, Handler> = {
   // The template reads (template lifecycle spec §4), on every route profile (§4.1): on `harness`
   // and `combined` requireReader admits any logged-in subject. The worker id is deployment
@@ -3617,106 +3738,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     };
   },
 
-  putPolicy: async (ctx, deps) => {
-    const p = requireEnrolled(ctx, deps);
-    if (!isAdmin(p)) throw new CpError('forbidden', 'setting the policy requires the admin role');
-    const store = policyStore(deps);
-    // policyWriteProblems: policyProblems, and the checks a new policy must pass that a stored one
-    // need not (a profile requiring X15 sets envelope.exact, #1081; envelope.exact within the
-    // profile's maximums, #1206).
-    const bad = policyWriteProblems(ctx.body);
-    if (bad.length) throw new CpError('invalid_request', bad.join('; '));
-    // A compare-and-set (`?expect=`, the `digest` GET /v1/policy answered): the policy is written
-    // only if it is still the one the client read, else 409 policy_changed with nothing written or
-    // recorded, so a quota or policy another admin wrote meanwhile is never replaced unseen.
-    // Without it, the policy is stored as sent.
-    const expectRaw = ctx.query.get('expect');
-    if (expectRaw !== null && !/^sha256:[0-9a-f]{64}$/.test(expectRaw))
-      throw new CpError('invalid_request', "expect must be a policy digest, 'sha256:<64 hex>'");
-    // The check and the write are one step (policyLock): a PUT built from an older policy can't
-    // pass the widening check against it and then land after a settings admin's narrowing,
-    // re-adding the trust that removed.
-    const { policy, record, narrowed } = await policyLock(store).run('policy', async () => {
-      const before = (await store.current()).policy;
-      const now = policyDigest(before);
-      if (expectRaw !== null && expectRaw !== now)
-        throw new CpError(
-          'policy_changed',
-          'the policy changed since it was read: nothing written; read it again, then write',
-          undefined,
-          { digest: now },
-        );
-      // Widening what the policy trusts is the same kind of act as widening access (enrollment and
-      // roles spec, decision 1): an admin by an API grant may narrow the policy and change its
-      // quotas, but adding a trusted gate record, a registry or a repository needs an admin named
-      // in the settings. Without a members store every admin is one.
-      const widened = policyWidens(before, ctx.body as Policy, ownRegistryHashes(deps));
-      if (widened.length && deps.members && !deps.members.bootstrap.admins.includes(p.sub))
-        throw new CpError(
-          'forbidden',
-          `widening ${widened.join(', ')} requires an admin named in the settings (SH_ADMIN_SUBJECTS)`,
-        );
-      // Self-attestation: a record whose trust this removes narrows its deployment-visible
-      // templates to private on read. Name each narrowed build in the policy record, so nothing is
-      // silent. The policy itself is what the admin sent, every field kept as sent.
-      const was = new Set(before.trustedGateRecords);
-      const after = new Set((ctx.body as Policy).trustedGateRecords);
-      // A system-wide template stays deployment-visible and deployment-attested, as its promotion
-      // required (#1168): a trust removal that would make one of its builds self-attested would
-      // leave it private in effect while charged to nobody. Refused, nothing written: demote it
-      // first.
-      if ([...was].some((g) => !after.has(g)) && deps.templates) {
-        const pinned = (await deps.templates.list())
-          .filter(
-            (d) =>
-              d.systemWide === true &&
-              d.builds.some(
-                (x) =>
-                  REUSABLE.has(x.status) &&
-                  attestationOf(x, was) !== 'self' &&
-                  attestationOf(x, after) === 'self',
-              ),
-          )
-          .map((d) => d.id)
-          .sort();
-        if (pinned.length)
-          throw new CpError(
-            'system_wide',
-            `removing that trust would make system-wide template${pinned.length > 1 ? 's' : ''} ` +
-              `${pinned.join(', ')} self-attested: demote ${pinned.length > 1 ? 'them' : 'it'} first`,
-            undefined,
-            { templates: pinned },
-          );
-      }
-      const narrowed: { template: string; buildId: string }[] = [];
-      if ([...was].some((g) => !after.has(g)) && deps.templates)
-        for (const d of await deps.templates.list())
-          if (effectiveVisibility(d, was) === 'deployment')
-            for (const x of d.builds)
-              if (
-                x.status === 'registered' &&
-                attestationOf(x, was) === 'deployment' &&
-                attestationOf(x, after) === 'self'
-              )
-                narrowed.push({ template: d.id, buildId: x.buildId });
-      const set = await store.set(
-        ctx.body as Policy,
-        p.sub,
-        narrowed.length ? { narrowed } : undefined,
-      );
-      return { ...set, narrowed };
-    });
-    await auditBestEffort(deps, 'policy_set', 'policy', { subject: p.sub, decision: 'policy_set' });
-    return {
-      status: 200,
-      body: {
-        policy,
-        digest: policyDigest(policy),
-        record,
-        ...(narrowed.length ? { narrowed } : {}),
-      },
-    };
-  },
+  putPolicy: (ctx, deps) => writePolicy(ctx, deps, false),
+  dryRunPolicy: (ctx, deps) => writePolicy(ctx, deps, true),
 
   /**
    * Admin quotas (§5.2): `PUT /v1/quota/default` sets the deployment default, `PUT

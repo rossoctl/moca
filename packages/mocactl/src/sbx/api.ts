@@ -617,6 +617,25 @@ export class SandboxApiClient extends ControlPlaneClient {
   }
 
   /**
+   * PUT /v1/policy's dry run (#1206; admins): `POST /v1/policy/dry-run`, the same body and
+   * `?expect=`. The control plane makes the write's checks and writes nothing: the answer is the
+   * digest the write would store the policy under and the builds it would make private, or the
+   * refusal the write would give (an ApiError, as putPolicy's). A control plane without the route
+   * (before API 1.54.0) answers 404.
+   */
+  dryRunPolicy(
+    policy: SbxPolicyView['policy'],
+    expect: string,
+  ): Promise<{
+    dryRun: true;
+    policy: SbxPolicyView['policy'];
+    digest: string;
+    narrowed?: { template: string; buildId: string }[];
+  }> {
+    return this.json('POST', '/v1/policy/dry-run', { body: policy, query: { expect } });
+  }
+
+  /**
    * Set a subject's quota, or the default; null removes a subject's override (§5.2; admins).
    * `expect`, when given, is the value read before: the control plane writes only if the target's
    * quota is that now, else `409 quota_changed` with nothing written. It goes as `?expect=` its

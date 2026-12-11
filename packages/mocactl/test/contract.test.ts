@@ -274,6 +274,14 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
     reads: ['policy', 'digest', 'record', 'narrowed'],
     sends: ['schema', 'profiles', 'trustedGateRecords'],
   },
+  // `sbx policy apply`'s preview (#1206): the write's dry run, the same body and `?expect=`; the
+  // digest the write would store and the builds it would make private.
+  {
+    method: 'post',
+    path: '/v1/policy/dry-run',
+    reads: ['dryRun', 'digest', 'narrowed'],
+    sends: ['schema', 'profiles', 'trustedGateRecords'],
+  },
   // `sbx admin subjects`: the change routes answer a Subject plus its record (allOf).
   { method: 'get', path: '/v1/subjects', reads: ['subjects'] },
   { method: 'put', path: '/v1/subjects/{subject}', sends: ['enrolled'] },
@@ -524,7 +532,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 39 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 40 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -559,6 +567,17 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.getPolicy();
     await c.putQuota('SUBJ', null);
     await c.putPolicy(
+      {
+        schema: 'moca-template-policy/1',
+        profiles: {},
+        defaultProfile: 'base',
+        allowedRegistries: [],
+        trustedGateRecords: [],
+        quota: { templates: 1, buildsQueued: 1, active: 1 },
+      },
+      `sha256:${'d'.repeat(64)}`,
+    );
+    await c.dryRunPolicy(
       {
         schema: 'moca-template-policy/1',
         profiles: {},
@@ -622,6 +641,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'getMySettings',
         'getPolicy',
         'putPolicy',
+        'dryRunPolicy',
         'putQuota',
         'listSubjects',
         'enrollSubject',

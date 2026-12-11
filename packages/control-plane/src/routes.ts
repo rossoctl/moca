@@ -712,6 +712,17 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'putPolicy',
   },
+  // #1206: PUT /v1/policy's checks and refusals, nothing written. Its own path, not a query on the
+  // PUT: a control plane without it answers 404 here, where it would ignore an unknown query and
+  // write.
+  {
+    method: 'POST',
+    path: '/v1/policy/dry-run',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'dryRunPolicy',
+  },
   {
     method: 'GET',
     path: '/v1/quota',
