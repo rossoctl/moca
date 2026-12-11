@@ -233,6 +233,15 @@ rule 5).
   re-run it on every host before owners start using lease mode. The defaults need no raise.
   An explicit wait below that bound now stops the run; raise it, or keep the old policy. To keep lease
   mode off, set `SBX_MODES_ALLOWED=per-exec`.
+- **The sandbox service allows lease mode level 2 (`lease+processes`) by default
+  ([#844](https://github.com/rossoctl/moca/issues/844)).** `deploy/sbx/setup.sh` and the control plane
+  now default `SBX_MODES_ALLOWED` / `SH_SANDBOX_MODES_ALLOWED` to `per-exec,lease,lease+processes` (it
+  was `per-exec,lease`). A deployment that never set it allows owners to pick `lease+processes` after
+  its first `setup.sh` run of this release; that run moves the settings hash, so the control plane
+  rolls once. A create that names none is still `per-exec`. Level 2 needs template snapshots that
+  advertise `lease-processes-v1`, and worker hosts upgraded first: a worker that predates level 2
+  refuses a process kind with `lease_unsupported:` instead of running it as a command. To keep level 2
+  off, set `SBX_MODES_ALLOWED=per-exec,lease`.
 - **The sandbox service's release listener is on by default
   ([#879](https://github.com/rossoctl/moca/issues/879)).** `deploy/sbx/setup.sh` now treats an unset
   `SBX_RELEASE_CONTROL` as `1`. A deployment that never set it gets the relay's control listener at

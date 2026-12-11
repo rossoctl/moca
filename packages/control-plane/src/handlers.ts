@@ -104,6 +104,7 @@ import type { EgressStore } from './egress-log.js';
 import { formatDestination, parseDestination, type Destination } from './egress-destination.js';
 import { NOTIFY_HANDLERS } from './notify-handlers.js';
 import type { NotifyStore } from './notify-store.js';
+import type { WantedWake } from './wanted-wake.js';
 
 /** A stored destination in normalized form; a legacy or corrupt entry compares as written. */
 function normalizeStored(h: string): string {
@@ -323,6 +324,17 @@ export interface CpDeps {
   relayRelease?: RelayReleaser;
   /** How long a release may hold up a DELETE or the sweep; RELEASE_BOUND_MS. A test seam. */
   releaseBoundMs?: number;
+  /**
+   * How a held wanted read (`GET /v1/hosts/{host}/wanted?since=…&wait=…`, #1281) waits between
+   * its re-reads: a test seam, so a test steps the hold on its own clock. Production leaves it
+   * absent: a real timer of WANTED_RECHECK_MS, cut short by the request's end.
+   */
+  wantedSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Wakes held wanted reads on a catalog write or a host report (#1281). Absent, a held read
+   * re-reads only on its slow timer (WANTED_RECHECK_MS).
+   */
+  wantedWake?: WantedWake;
   /** Per-sandbox egress logs, beside `sandboxes`; absent, the routes store nothing. */
   egress?: EgressStore;
   /**
@@ -453,6 +465,11 @@ export interface RequestCtx {
   source?: string;
   /** Optional `Idempotency-Key` request header (#1094). */
   idempotencyKey?: string;
+  /**
+   * Aborted when the client goes away before the answer is written (server.ts). Only a handler
+   * that holds a request (the long-poll wanted read, #1281) reads it.
+   */
+  signal?: AbortSignal;
 }
 
 export type Handler = (

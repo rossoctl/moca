@@ -91,7 +91,7 @@ between reading 0 live sandboxes and restarting, in which a create lands. While 
 create takes on first use) are refused `503 maintenance` with `Retry-After: 30`; Execs, deletes,
 lease releases and every read go on, so nothing already running is disturbed. It is a policy
 change like any other: admin-only, recorded, and set with the compare-and-set `PUT /v1/policy`
-of [§5](#5-adding-updating-and-removing-a-template):
+of [§5](#5-adding-updating-and-removing-a-template) (or `mocactl sbx policy apply`, there):
 
 ```bash
 # On: $CP and $HDR as in §5. Clearing it is the same with `maintenance: false`.
@@ -406,8 +406,11 @@ record). What an operator sets there:
 send it as a compare-and-set: `?expect=` the `digest` of the `GET /v1/policy` it was built from.
 If another admin changed anything since (a quota too), nothing is written and the answer is
 `409 policy_changed`: read the policy again, redo the change on it, and write with the new digest.
-A write without `expect` replaces whatever was set meanwhile. Quotas alone are simpler to set with
-`mocactl sbx templates quota`, which does the same. A profile whose `requires` lists X15 must set
+A write without `expect` replaces whatever was set meanwhile. `mocactl sbx policy apply` does the
+same from the CLI: save `mocactl sbx policy --json` to a file, edit its `policy`, and apply the
+file. It prints what changes, field by field, and writes only with `--yes`, always with `?expect=`
+the file's digest. Quotas alone are simpler to set with `mocactl sbx templates quota`, which does the
+same. A profile whose `requires` lists X15 must set
 `envelope.exact` (the size X15 checks), and a profile's `envelope.exact` must fit within its
 maximums (`exact.guestMb` at most `maxGuestMb`, `exact.vcpus` at most `maxVcpus`): a write that
 breaks either is refused `400 invalid_request`, naming the profile (and, for `exact`, the field). A
@@ -418,7 +421,14 @@ maximums). The next policy write must fix that profile in the same body (the `40
 `exact`, lower it or raise the maximums, or drop X15 from `requires`.
 
 ```bash
-# CP: the control plane's URL; HDR: a 0600 file with one line,
+# With mocactl (logged in as an admin, `mocactl sbx login`):
+mocactl sbx policy --json > policy.json   # then make the change in policy.json's "policy"
+mocactl sbx policy apply --file policy.json         # the changes; nothing written
+mocactl sbx policy apply --file policy.json --yes   # the write; exit 1, nothing written, if it changed
+```
+
+```bash
+# Or with curl. CP: the control plane's URL; HDR: a 0600 file with one line,
 # "Authorization: Bearer <an admin's session token>" (never the token in argv).
 curl -fsS -H @"$HDR" "$CP/v1/policy" > policy.json
 digest="$(jq -r .digest policy.json)"
@@ -1803,7 +1813,8 @@ What the installer sets up, item by item, for reference or a manual install:
   below), `SBX_START_CONCURRENCY`, `SBX_START_WINDOW_S`, `SBX_IDLE_GRACE_S` (see "Cold-start
   pacing" below), `SBX_REGISTRY`, `SBX_AGENT_REPORT_REGISTRY` (see "The registry hash" below),
   `SBX_AGENT_PREEMPT` (see [Priority and preemption](#priority-and-preemption)),
-  `SBX_AGENT_RENEW` (see [Template auto-install](#template-auto-install-the-agent-installs-the-workers))), the token alone in `/etc/sbx/host-agent.token` (0600, root),
+  `SBX_AGENT_RENEW` (see [Template auto-install](#template-auto-install-the-agent-installs-the-workers)),
+  `SBX_AGENT_WANTED_WAIT_S` and `SBX_AGENT_WANTED_LOOP_S` (the long-poll wanted read, below)), the token alone in `/etc/sbx/host-agent.token` (0600, root),
   the script at `/usr/local/libexec/sbx-host-agent.sh`, and in `/etc/systemd/system`
   `sbx-host-agent.service` with its timer (every 2 minutes) and `sbx-host-agent-wanted.service`
   with its timer (every 15 s, the wanted state alone); then `systemctl daemon-reload` and
@@ -1876,7 +1887,23 @@ attached record, never these reports; a refusal's `code` can say why a build pla
 `unavailable` (below). A worker with a live sandbox is never in `stop`: it drains
 first. (Preemption may stop one, only while it runs no command and holds no lease-mode VM, and its
 sandboxes keep their workspaces: [Priority and preemption](#priority-and-preemption).) A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
-once; the one without it skips, saying so. A host whose last inventory is over 6 minutes old (three
+once; the one without it skips, saying so.
+
+**The long-poll wanted read (#1281).** On the 15 s timer an activation waits for the next run, up
+to a full interval. With `SBX_AGENT_WANTED_WAIT_S` (1-25; default 0, the timer only) in
+`/etc/sbx/host-agent.env`, a `--wanted-only` run keeps going after it applies the state: it sends a
+held read (`GET /v1/hosts/<id>/wanted?wait=<N>&since=<version>`) that the control plane answers as
+soon as the wanted state changes (an activate, a release, a retire, a preemption, a lease or grace
+running out) or after N seconds, then reports its inventory and applies the state again, read under
+the lock as before, so a build poll is never locked out by a held request. It does so for
+`SBX_AGENT_WANTED_LOOP_S` (30-240, default 210), then exits, and the timer starts the next run. A
+control plane that sends no `version` (before API 1.54.0), or a held read that fails, ends the loop:
+the timer takes over, as without the setting. It applies at most once a second, however the
+answers come, and logs each loop's start and end (`{"agent":"wanted-loop","event":"start"|"end",…}`),
+so an activation that lands between two runs, in the timer's gap, can be told from one the loop
+applied. The host still listens on nothing. `--check` says which mode the host runs.
+
+A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
 a stopped or removed agent takes no new placement and no slot. Size the limits:
 

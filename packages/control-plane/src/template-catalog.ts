@@ -257,6 +257,7 @@ export class FileTemplateCatalog implements TemplateCatalog {
   private readonly now: () => number;
   private readonly warn: (msg: string) => void;
   private ready: Promise<void> | undefined;
+  private readonly onWrite: (() => void) | undefined;
 
   /**
    * Creates <dir>/catalog (0700) and checks it is writable now. The import runs on first use, so a
@@ -268,7 +269,10 @@ export class FileTemplateCatalog implements TemplateCatalog {
     provenance: ProvenanceStore;
     now?: () => number;
     warn?: (msg: string) => void;
+    /** Called after each document write (update): the held wanted reads' wake (#1281). */
+    onWrite?: () => void;
   }) {
+    this.onWrite = opts.onWrite;
     this.dir = join(opts.dir, 'catalog');
     this.declared = opts.declared;
     this.provenance = opts.provenance;
@@ -428,6 +432,7 @@ export class FileTemplateCatalog implements TemplateCatalog {
       if (next.id !== id || next.schema !== TEMPLATE_DOC_SCHEMA)
         throw new Error('catalog update changed the id');
       await this.write(next);
+      this.onWrite?.();
       return next;
     });
   }

@@ -6,8 +6,9 @@ leases, #763), plan 3 (the wire: the control plane, the relay and the worker's f
 (the clients: `mocactl sbx`, the MCP server and the static `sbx` client, #808) and plan 5 (level 2,
 tracked processes). From v0.12.0 the policy allows level 1 by default
 (`SH_SANDBOX_MODES_ALLOWED=per-exec,lease`, §8.1), after live smoke step 8 and the security review's
-§6 sign-off (§11). A create that names no mode is still `per-exec`. Level 2 stays off until its
-section of the security review is signed off (§11; v0.13.0).
+§6 sign-off (§11). From v0.13.0 it allows level 2 too
+(`SH_SANDBOX_MODES_ALLOWED=per-exec,lease,lease+processes`), after live smoke step 9 and the §7
+sign-off. A create that names no mode is still `per-exec`.
 v0.2 folds in E17a's calibration (§1.1, §17): level 1 is re-scoped (§2), free-page reporting moves
 into v1 (§6, §14), lease VMs get page-cache headroom in their cgroup (§6), and the idle timeout and
 the memory model are set together (§4).
@@ -669,10 +670,10 @@ be running)`.
 - `POST /v1/sandboxes` accepts `mode` and `idleTimeoutS`. `PUT /v1/sandboxes/{id}/mode` changes
   them. Both need the owner's **user API token**. A sandbox token is never enough. Operator policy
   (`SH_SANDBOX_MODES_ALLOWED`) decides which modes a user may pick. Its default is
-  `per-exec,lease` from v0.12.0 (#844). Plan 4's live smoke test passed, and the security review's
-  lease section (`docs/notes/sandbox-security-review.md` §6, §11 here) was signed off. A create that
-  names no mode is still `per-exec`. Level 2 stays off until the security review's §7 covers it. The worker has no
-  opt-in of its own, so this list is the switch.
+  `per-exec,lease,lease+processes` from v0.13.0 (`per-exec,lease` from v0.12.0, #844). Plan 4's live
+  smoke test and live smoke step 9 passed, and the security review's lease sections
+  (`docs/notes/sandbox-security-review.md` §6 and §7, §11 here) were signed off. A create that
+  names no mode is still `per-exec`. The worker has no opt-in of its own, so this list is the switch.
 - Every change writes an audit record: who, old mode, new mode, epoch.
 
 The routes, as built (plan 3; `docs/api/openapi.yaml`):
@@ -817,7 +818,7 @@ done with an older `install-host.sh`, leaves the marker, and the next forward in
 (RUNBOOK §2).
 
 **As built (plan 4), the deploy inputs.** `deploy/sbx/setup.sh` takes `SBX_MODES_ALLOWED` (default
-`per-exec,lease` from v0.12.0, #844; `per-exec` before) and `SBX_IDLE_CEILING_S` (default 1800). They become the control
+`per-exec,lease,lease+processes` from v0.13.0, #844; `per-exec,lease` from v0.12.0; `per-exec` before) and `SBX_IDLE_CEILING_S` (default 1800). They become the control
 plane's `SH_SANDBOX_MODES_ALLOWED` and `SH_SANDBOX_IDLE_CEILING_S`, and the ceiling also goes into
 every worker bundle as `SH_LEASE_IDLE_CEILING_S`, so the control plane and the workers clamp alike.
 The ceiling's minimum there is 300 s, not the control plane's 30, because the worker refuses to boot

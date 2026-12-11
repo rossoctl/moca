@@ -842,11 +842,18 @@ export async function cmdCreate(
     let seeded: SeedResult | undefined;
     if (o.seed) {
       const r = await seedSandbox(c, s, o.factory).catch((err: unknown) =>
-        err instanceof ApiError ? Promise.reject(err) : sandboxFailureText(err),
+        err instanceof ApiError ? err : sandboxFailureText(err),
       );
-      if (typeof r === 'string') {
-        if (c.json) c.io.out(JSON.stringify({ ...s, ...withSetMode, seed: { error: r } }) + '\n');
+      if (typeof r === 'string' || r instanceof ApiError) {
+        // The sandbox exists either way: named, so a --json caller can look at it or delete it.
+        const seed =
+          r instanceof ApiError ? { error: describeError(r), code: r.code } : { error: r };
+        if (c.json) c.io.out(JSON.stringify({ ...s, ...withSetMode, seed }) + '\n');
         else c.io.out(`${id}\n`);
+        if (r instanceof ApiError) {
+          c.io.err(`sbx: ${id}: created, but its seed failed`);
+          return failed(c, r);
+        }
         c.io.err(`sbx: ${id}: ${r}`);
         return SBX_EXIT.failed;
       }
@@ -1367,7 +1374,7 @@ function jwtIssuer(token: string): string | undefined {
  * is refused here, before the read and the write. A token whose `iss` cannot be read (not a JWT) is
  * left to the control plane to judge. Returns the refusal line.
  */
-async function loginMismatch(c: SbxCtx): Promise<string | undefined> {
+export async function loginMismatch(c: SbxCtx): Promise<string | undefined> {
   const auth = c.rt.auth;
   if (!auth) return undefined;
   if (!sameControlPlane(auth.controlPlaneUrl, c.url))

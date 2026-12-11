@@ -4962,9 +4962,31 @@ paths:
         `preempt` (1.48.0, §7.2) lists the idle personal workers this host is asked to stop to make
         room for a system-wide build that fits none of its holders, for memory headroom or for the
         active limit. See the `preempt` property for who is picked and what follows.
+
+        A long-poll read (1.54.0, #1281): with `wait`, the answer carries `version`, a digest of the
+        wanted state the agent acts on; with `since` equal to the current version too, the request
+        is held until the wanted state changes (an activate, a release, a retire, a preemption, or
+        a lease, idle grace or egress grace running out) or `wait` seconds pass, and is then answered
+        with the state and its version (the same version if nothing changed). The host stays
+        outbound-only: it holds one request instead of polling. Without `wait` the answer is as
+        before, at once and with no `version`, so an older agent is unaffected.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
+        - name: wait
+          in: query
+          required: false
+          description: |
+            1.54.0 (#1281): whole seconds the request may be held (0-25; a larger value is held to
+            25). With it the answer carries `version`. 0 answers at once.
+          schema: { type: integer, minimum: 0 }
+        - name: since
+          in: query
+          required: false
+          description: |
+            1.54.0 (#1281): a `version` an earlier answer carried. With `wait`, an answer is held
+            while the wanted state's version equals it. Needs `wait` (400 invalid_request without).
+          schema: { type: string, pattern: '^w1:[0-9a-f]{32}$' }
       responses:
         '200':
           description: the wanted state
@@ -4996,6 +5018,14 @@ paths:
                       ids of `run` with no lease, kept running in the grace. The agent never starts
                       one (a grace keeps a running worker) and counts those it runs in its summary.
                       Absent from a control plane before 1.13.0, or for a host with no grace.
+                  version:
+                    type: string
+                    pattern: '^w1:[0-9a-f]{32}$'
+                    description: |
+                      1.54.0 (#1281), only when the request names `wait`: a digest of `run`, `stop`,
+                      `remove`, `preempt`, `starting` and `graced` (not `egressSids`), for the next
+                      read's `since`. Absent from a control plane before 1.54.0: the agent then
+                      polls on its timer.
                   egressSids:
                     type: array
                     items: { type: string }

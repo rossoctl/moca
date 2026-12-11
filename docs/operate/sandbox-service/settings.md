@@ -83,12 +83,12 @@ a change restarts. `mocactl sbx admin settings` shows what a running control pla
 them to `sbx-settings`, which the control plane reads, except `SBX_LEASE_CACHE_DROP_S`, which goes only
 to the worker bundles:
 
-| Variable                         | Default          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| -------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SBX_MODES_ALLOWED`              | `per-exec,lease` | the modes a user may pick (`SH_SANDBOX_MODES_ALLOWED`), a comma list of `per-exec`, `lease` and `lease+processes`, no spaces. `per-exec` is always allowed, listed or not. `lease` (level 1) is allowed by default from v0.12.0 (below); `per-exec` alone turns it off. Keep `lease+processes` off                                                                                                                                                    |
-| `SBX_IDLE_CEILING_S`             | 1800             | 300-86400: the longest lease idle timeout an owner may set, in seconds (`SH_SANDBOX_IDLE_CEILING_S`). An owner who sets none gets the worker's default, 300 s. It also goes into every worker bundle as `SH_LEASE_IDLE_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old ceiling)                                                                    |
-| `SBX_LEASE_CACHE_DROP_S`         | 30               | 0-86400: how long a lease stays idle, in seconds, before its guest drops its clean page cache, so the worker charges the lease its working set; 0 turns the drop off. Only the workers read it, from every bundle as `SH_LEASE_CACHE_DROP_S`: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old value). A lease's next command after a drop rereads its files, about 1.2-1.3× slower in E17c |
-| `SBX_LEASE_CACHE_DROP_CEILING_S` | 1800             | 30-86400: the longest page-cache drop delay an owner may set (`--cache-drop`, `cacheDropS`), in seconds (`SH_SANDBOX_CACHE_DROP_CEILING_S`). An owner who sets none gets `SBX_LEASE_CACHE_DROP_S`, and a worker with its drop off ignores an owner's. It also goes into every worker bundle as `SH_LEASE_CACHE_DROP_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host                |
+| Variable                         | Default                          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SBX_MODES_ALLOWED`              | `per-exec,lease,lease+processes` | the modes a user may pick (`SH_SANDBOX_MODES_ALLOWED`), a comma list of `per-exec`, `lease` and `lease+processes`, no spaces. `per-exec` is always allowed, listed or not. `lease` (level 1) is allowed by default from v0.12.0 and `lease+processes` (level 2) from v0.13.0 (below); `per-exec` alone turns lease mode off                                                                                                                           |
+| `SBX_IDLE_CEILING_S`             | 1800                             | 300-86400: the longest lease idle timeout an owner may set, in seconds (`SH_SANDBOX_IDLE_CEILING_S`). An owner who sets none gets the worker's default, 300 s. It also goes into every worker bundle as `SH_LEASE_IDLE_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old ceiling)                                                                    |
+| `SBX_LEASE_CACHE_DROP_S`         | 30                               | 0-86400: how long a lease stays idle, in seconds, before its guest drops its clean page cache, so the worker charges the lease its working set; 0 turns the drop off. Only the workers read it, from every bundle as `SH_LEASE_CACHE_DROP_S`: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old value). A lease's next command after a drop rereads its files, about 1.2-1.3× slower in E17c |
+| `SBX_LEASE_CACHE_DROP_CEILING_S` | 1800                             | 30-86400: the longest page-cache drop delay an owner may set (`--cache-drop`, `cacheDropS`), in seconds (`SH_SANDBOX_CACHE_DROP_CEILING_S`). An owner who sets none gets `SBX_LEASE_CACHE_DROP_S`, and a worker with its drop off ignores an owner's. It also goes into every worker bundle as `SH_LEASE_CACHE_DROP_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host                |
 
 **Lease mode level 1 is allowed by default from v0.12.0.** Its live smoke test
 ([the runbook](runbook.md) §13, step 8) passed, and §6 of the
@@ -133,15 +133,18 @@ on bare metal (E17b), and none affects `per-exec` sandboxes:
   `SH_WORKSPACE_IMAGE_MB` from it (2048 for a snapshot built before the field) and logs, then
   ignores, a bundle's differing value.
 
-**Keep `lease+processes` (level 2) off** until the security review's level-2 section,
-§7 of the [security review](../../notes/sandbox-security-review.md), is signed off (it is a
-draft, planned for v0.13.0) and live smoke step 9 has passed ([the runbook](runbook.md) §13). Level 2 also needs template snapshots that advertise
-`lease-processes-v1`. A worker says it serves the process kinds in its Hello
+**Level 2 (`lease+processes`) is allowed by default from v0.13.0.** Its security review,
+§7 of the [security review](../../notes/sandbox-security-review.md), is signed off, and live smoke
+step 9 passed ([the runbook](runbook.md) §13). Allowed does not mean default: a create that names no
+mode is still `per-exec`; an owner opts in with `mocactl sbx create --mode lease+processes`, or
+switches an existing sandbox with `mocactl sbx mode lease+processes`. Level 2 also needs template
+snapshots that advertise `lease-processes-v1`. A worker says it serves the process kinds in its Hello
 (`sbx:lease-processes-v1`), and the relay refuses a process kind with `lease_unsupported:` for any
 worker that does not, so a worker host not yet upgraded refuses level-2 calls instead of running
 them as commands. Upgrade the workers first anyway. The relay ships in `SBX_IMAGE` with the control
 plane and is updated by the same `setup.sh` run that enables the policy, so it is never older than
-the policy. Then add `lease+processes` to `SBX_MODES_ALLOWED` and re-run `setup.sh`.
+the policy. To turn level 2 off, remove `lease+processes` from `SBX_MODES_ALLOWED` and re-run
+`setup.sh`.
 
 Narrowing the policy downgrades existing sandboxes at their next token mint, so the list stays the
 switch for sandboxes created before the change. Remove `lease` from `SBX_MODES_ALLOWED` and

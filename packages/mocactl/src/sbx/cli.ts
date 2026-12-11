@@ -88,6 +88,7 @@ import { type AgentopExec } from './agentop.js';
 import { openCallRecord, type CallRecorder } from './call-record.js';
 import {
   cmdActivate,
+  cmdApplyPolicy,
   cmdCancelBuild,
   cmdCreateTemplates,
   cmdDeactivate,
@@ -101,6 +102,7 @@ import {
   cmdSettings,
   cmdShowTemplate,
   readCreateInputs,
+  readPolicyFile,
 } from './templates.js';
 import { cortexMode } from './agent-config.js';
 import { commandUsage, typedWords } from '../core/usage.js';
@@ -357,6 +359,18 @@ templates: what a sandbox is created from:
                                                  egress, gate record, rules), what each rule means,
                                                  image registries, quotas; --verbose adds its digest
                                                  and provenance record
+  mocactl sbx policy apply --file F [--expect DIGEST] [--yes] [--json]
+                                                 set the whole policy from --file F: the output of
+                                                 \`sbx policy --json\`, edited (its digest is the
+                                                 one read), or the bare policy with --expect
+                                                 DIGEST. Prints what changes, field by field;
+                                                 without --yes writes nothing. With --yes, writes
+                                                 only if the policy is still the one read (exit 1,
+                                                 nothing written, if it changed), then prints the
+                                                 new digest and record and the builds a removed
+                                                 trust made private. The control plane checks it:
+                                                 a widening needs an admin named in the settings
+                                                 (admins only)
   mocactl sbx hosts [--json]                     per KVM host: active slots, start line, memory
                                                  headroom and floor, idle grace, disk
   mocactl sbx templates create --spec F [--spec F ...] [--id ID] [--image REF] [--profile P]
@@ -558,7 +572,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   templates: 'list, create, build and manage templates',
   quota: 'your template quotas and live-sandbox cap',
   settings: 'the settings that apply to you, and who changes each',
-  policy: "the deployment's template policy",
+  policy: "the deployment's template policy, and an admin's write of it",
   hosts: 'per KVM host: slots, memory, disk',
   admin: 'read the settings, enroll subjects, and grant or revoke the admin role',
 };
@@ -1107,6 +1121,9 @@ const SBX_OPTIONS = {
   'gate-record': { type: 'string' },
   'dry-run': { type: 'boolean' },
   until: { type: 'string' },
+  file: { type: 'string' },
+  expect: { type: 'string' },
+  yes: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } satisfies ParseArgsConfig['options'];
 
@@ -1208,8 +1225,19 @@ async function sbxMainWith(
     io.err(`sbx: --sandbox does not apply to ${command}\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values.verbose && command !== 'policy') {
-    io.err(`sbx: --verbose only applies to policy\n${usage}`);
+  // `policy apply` (#1206): the policy from --file, --expect for a bare one, --yes to write.
+  const applying = command === 'policy' && arg === 'apply';
+  if (values.verbose && (command !== 'policy' || applying)) {
+    io.err(`sbx: --verbose only applies to policy (not policy apply)\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  const applyFlag = (['file', 'expect', 'yes'] as const).find((f) => values[f] !== undefined);
+  if (applyFlag && !applying) {
+    io.err(`sbx: --${applyFlag} only applies to policy apply\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (applying && values.file === undefined) {
+    io.err(`sbx: policy apply needs --file F\n${usage}`);
     return SBX_EXIT.usage;
   }
   if ((values.ndjson || values.verify) && command !== 'egress') {
@@ -1525,6 +1553,7 @@ async function sbxMainWith(
     (command === 'templates' && arg !== undefined) ||
     command === 'claude' ||
     command === 'codex' ||
+    (applying && extra.length === 0) ||
     (command === 'admin'
       ? (arg === 'settings' && extra.length === 0) ||
         (arg === 'subjects' &&
@@ -1700,6 +1729,16 @@ async function sbxMainWith(
       return SBX_EXIT.usage;
     }
     createInputs = read;
+  }
+  // `policy apply`'s file too: one that is not a policy, or has no digest to expect, is refused here.
+  let policyInput: Exclude<ReturnType<typeof readPolicyFile>, string> | undefined;
+  if (applying) {
+    const read = readPolicyFile(resolve(cwd, values.file!), values.expect);
+    if (typeof read === 'string') {
+      io.err(`sbx: ${read}\n${usage}`);
+      return SBX_EXIT.usage;
+    }
+    policyInput = read;
   }
   let script: string | undefined;
   if (command === 'run') {
@@ -1901,6 +1940,7 @@ async function sbxMainWith(
     case 'settings':
       return cmdSettings(ctx);
     case 'policy':
+      if (applying) return cmdApplyPolicy(ctx, policyInput!, { yes: values.yes === true });
       return cmdPolicy(ctx, { verbose: values.verbose === true });
     case 'templates':
       if (arg === 'create' || arg === 'build') {
