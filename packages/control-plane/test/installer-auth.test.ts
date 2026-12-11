@@ -7,12 +7,14 @@ import { makeDeps, type TestDeps } from './helpers/deps.js';
 
 /**
  * The installer bearer (SH_INSTALLER_TOKEN, server.ts authorize()): a static operator credential
- * for the members routes, and nowhere else. Every case is driven through the real HTTP server,
- * because authorize() is the piece under test -- a handler-level test would skip it.
+ * for the members routes and the operator routes (/v1/policy, /v1/quota — #1295), and nowhere
+ * else. Every case is driven through the real HTTP server, because authorize() is the piece under
+ * test -- a handler-level test would skip it.
  *
  * The members store is absent in these deps, so an AUTHORIZED caller of /v1/subjects gets the
  * handler's 400 "does not store members" and an unauthorized one authorize()'s 401: the status
- * code is the auth verdict, which is exactly what each case asserts.
+ * code is the auth verdict, which is exactly what each case asserts. The policy store is absent
+ * for the same purpose: /v1/policy answers the handler's 400 "does not store templates".
  */
 const TOKEN = 'installer-token-0123456789abcdef0123456789abcdef'; // notsecret
 
@@ -73,6 +75,28 @@ describe('the installer bearer (SH_INSTALLER_TOKEN)', () => {
 
   it('refuses a missing bearer on the members routes', async () => {
     const res = await request('GET', '/v1/subjects');
+    expect(res.status).toBe(401);
+  });
+
+  it('authorizes the operator routes (#1295): the handler answers, not authorize()', async () => {
+    // No policy store in these deps: an authorized caller gets the handler's 400, an
+    // unauthorized one authorize()'s 401 — the same verdict pattern as /v1/subjects above.
+    const res = await request('GET', '/v1/policy', { authorization: `Bearer ${TOKEN}` });
+    expect(res.status).not.toBe(401);
+    expect(res.status).toBe(400);
+    expect(res.body).toContain('does not store templates');
+
+    const quota = await request('PUT', '/v1/quota/test:1', {
+      authorization: `Bearer ${TOKEN}`,
+      'content-type': 'application/json',
+    });
+    expect(quota.status).not.toBe(401);
+  });
+
+  it('refuses a wrong bearer on the operator routes', async () => {
+    const res = await request('GET', '/v1/policy', {
+      authorization: 'Bearer installer-token-wrong-wrong-wrong-wrong',
+    });
     expect(res.status).toBe(401);
   });
 

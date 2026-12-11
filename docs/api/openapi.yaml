@@ -50,9 +50,9 @@ components:
       scheme: bearer
       description: |
         The operator's static `SH_INSTALLER_TOKEN` (sandbox members API): admits the /v1/subjects
-        routes only, acting as the synthetic `installer` subject with the admin role. With none
-        configured every call is refused. An admin's API token is accepted on the same routes
-        instead.
+        routes and the operator routes — /v1/policy and /v1/quota (#1295) — acting as the
+        synthetic `installer` subject with the admin role. With none configured every call is
+        refused. An admin's API token is accepted on the same routes instead.
     egress:
       type: http
       scheme: bearer
@@ -4260,7 +4260,7 @@ paths:
         provenance `policy` record every `check` cites; `digest` is the sha256 of the policy
         itself. Until an admin sets one, the default policy applies, recorded on first use. Needs
         SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: the policy
@@ -4306,7 +4306,7 @@ paths:
         and the answer is `409 policy_changed`, whose `digest` is the policy's now, so the client
         reads again. Without `expect`, the policy is stored as sent and replaces whatever was set
         meanwhile.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       parameters:
         - name: expect
           in: query
@@ -4380,7 +4380,7 @@ paths:
         §5.2) is the caller's memory allowance and the builds of its personal templates charged to
         it, whoever uses them; null when no allowance rule applies (worker tokens off and no
         `memoryMib` set). Needs SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: limits and use
@@ -4558,7 +4558,7 @@ paths:
         in it) naming the admin, whose digest is answered, so the chain shows who set which quota
         when. Enforced at once, on the next create, queued build and activation. Needs
         SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       parameters:
         - { name: subject, in: path, required: true, schema: { type: string } }
         - name: expect

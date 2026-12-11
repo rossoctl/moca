@@ -271,13 +271,14 @@ describe('§9.3 test 3 — contract drift', () => {
         r.operationId === 'refreshAuth' ||
         (r.profiles.includes('sandbox') && r.profiles.length === 1 && r.auth === 'api') ||
         // The template, policy, quota and my-settings routes are on both profiles; on the sandbox
-        // one they check enrollment.
-        ((r.path.startsWith('/v1/templates') ||
+        // one they check enrollment. The policy and quota routes check it whatever their auth
+        // flavor: the installer bearer (#1295) is never enrolled, but an API-token caller there
+        // still gets 403 not_enrolled.
+        (r.path.startsWith('/v1/templates') ||
           r.path === '/v1/template-owners' ||
           r.path === '/v1/policy' ||
           r.path.startsWith('/v1/quota') ||
-          r.path === '/v1/me/settings') &&
-          r.auth === 'api'),
+          r.path === '/v1/me/settings'),
     ).map((r) => `${r.method} ${r.path}`);
     expect(enrollable.length).toBe(35);
     const missing = operations()
