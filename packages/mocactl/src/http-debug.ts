@@ -19,11 +19,12 @@ import {
  * when its headers arrive, and one when its body ends (or fails, or the reader stops early), with
  * its bytes and the duration from the request to its last byte.
  *
- * A call made again in the same command ends in `[try N]`: the Nth attempt at that method and URL
+ * A call made again within one command ends in `[try N]`: the Nth attempt at that method and URL
  * (as printed). That marks a retry, the one after a token refresh too (GET, then POST
  * /v1/auth/token, then the same GET), and a poll. `--record`'s `try` counts only a run of the same
  * call in a row, so the refresh in between starts it again at 1; on a terminal the retry is what a
- * reader looks for, so this one counts across the command.
+ * reader looks for, so this one counts across the command. Only within it: a script that runs the
+ * same command twice sees each start again at 1.
  *
  * Why no header and no body: `--record` keeps bodies (redacted: a token as its sha256, a host as
  * its length) and so is refused on `token`, `login`, `logout` and `credentials`, whose bodies are
@@ -50,10 +51,10 @@ export function debugCategories(env: NodeJS.ProcessEnv): { on: Set<string>; unkn
 }
 
 /**
- * Query keys whose value is a secret, lowercased: OAuth's (a code, its state and PKCE verifier, a
- * token of any kind), an API or private key (`apikey`, `x-api-key`, `x-goog-api-key`,
- * `private_key`; not a bare `key` suffix, which `monkey` has too) and a presigned URL's signature
- * or credential. No request mocactl makes today puts one in its query (tokens travel in headers and
+ * Query keys whose value is a secret, lowercased: OAuth's (a code or any `*_code` such as
+ * `device_code`, its state and PKCE verifier, a token of any kind, a `client_assertion`), an
+ * `auth` or `authorization` value, any `*credential`, an API or private key (`apikey`, `x-api-key`, `x-goog-api-key`,
+ * `private_key`; not a bare `key` suffix, which `monkey` has too) and a presigned URL's signature. No request mocactl makes today puts one in its query (tokens travel in headers and
  * bodies); this keeps that true of the line if one ever does.
  */
 const SECRET_QUERY_KEY_RE = new RegExp(
@@ -64,7 +65,15 @@ const SECRET_QUERY_KEY_RE = new RegExp(
     'token$',
     'secret$',
     'signature$',
-    '^x-amz-(credential|security-token)$',
+    '^x-amz-security-token$',
+    // An OAuth device flow's device_code and the like (`^code$` above misses a prefixed one).
+    '_code$',
+    // A signed JWT sent as a client's proof (client_assertion).
+    'assertion$',
+    // A token passed as `?auth=` or `?authorization=`.
+    '^auth(orization)?$',
+    // Any credential (X-Amz-Credential, a client_credential).
+    'credential$',
   ].join('|'),
 );
 

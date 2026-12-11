@@ -232,7 +232,8 @@ flags for every command: --control-plane-url URL
 --profile NAME: a second login on this machine, with its own config, auth and transcripts
   (or MOCACTL_PROFILE=NAME; the default profile is where it has always been)
 MOCACTL_DEBUG=http: print each HTTP call's method, URL, status and time to stderr, with no header
-  or body (every command but \`harness\`, which draws its screen there)
+  or body (every command but \`harness\`, which draws its screen there); a call made again within
+  one command ends in [try N], so each run of a command starts again at 1
 --json: print the result as JSON on stdout, for a script`;
 
 const CREDENTIAL_FLAGS = ['kind', 'consumer', 'host', 'endpoint'] as const;

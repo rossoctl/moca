@@ -70,7 +70,9 @@ describe('wrapHttpDebug', () => {
     expect(lines).toEqual([
       `[http] GET ${URL_}/cb?code=REDACTED&state=REDACTED&after=k1&limit=20 → 204 (1 ms)`,
       `[http] GET ${URL_}/up?X-Amz-Credential=REDACTED&X-Amz-Signature=REDACTED&access_token=REDACTED&format=ndjson → 204 (1 ms)`,
-      `[http] GET ${URL_}/v1/models?credential=gh&q=REDACTED&r=REDACTED&flag → 204 (1 ms)`,
+      // `credential` is `GET /v1/models`'s credential NAME, no secret, but every *credential key
+      // is redacted: a name lost from the line costs less than a secret printed under one.
+      `[http] GET ${URL_}/v1/models?credential=REDACTED&q=REDACTED&r=REDACTED&flag → 204 (1 ms)`,
     ]);
   });
 
@@ -86,6 +88,31 @@ describe('wrapHttpDebug', () => {
       `[http] GET ${URL_}/a?x-api-key=REDACTED&api-key=REDACTED&x-goog-api-key=REDACTED&private_key=REDACTED&apikey=REDACTED → 204 (1 ms)`,
       `[http] GET ${URL_}/b?code_verifier=REDACTED&monkey=banana&keyboard=qwerty → 204 (1 ms)`,
       `[http] GET ${URL_}/c?REDACTED&flag → 204 (1 ms)`,
+    ]);
+  });
+
+  it.each([
+    ['device_code', 'GmRhmhcxhwAzkoEqiMEg'],
+    ['client_assertion', 'signed-assertion-1'], // not JWT-shaped: the key alone redacts it,
+    ['auth', 'abc123'],
+    ['authorization', 'Basic YW5hOnB3'],
+    ['client_credential', 'cc-1'],
+    ['X-Amz-Credential', 'AKIA1/20261211/us-east-1/s3/aws4_request'],
+  ])('redacts the value under %s', async (key, value) => {
+    const lines: string[] = [];
+    const fetchImpl = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1));
+    await f(`${URL_}/d?${key}=${encodeURIComponent(value)}&limit=20`);
+    expect(lines).toEqual([`[http] GET ${URL_}/d?${key}=REDACTED&limit=20 → 204 (1 ms)`]);
+  });
+
+  it('keeps keys that only look like the new ones: zipcode, author, credentials', async () => {
+    const lines: string[] = [];
+    const fetchImpl = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+    const f = wrapHttpDebug(fetchImpl, (l) => lines.push(l), ticking(1));
+    await f(`${URL_}/e?zipcode=10001&author=ana&credentials=list`);
+    expect(lines).toEqual([
+      `[http] GET ${URL_}/e?zipcode=10001&author=ana&credentials=list → 204 (1 ms)`,
     ]);
   });
 

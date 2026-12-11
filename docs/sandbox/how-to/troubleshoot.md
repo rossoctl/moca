@@ -56,8 +56,9 @@ MOCACTL_DEBUG=http mocactl sbx list
 
 Each line is the method, the full URL (so you can see which control plane was called), the status
 or the transport error's code (such as `UND_ERR_CONNECT_TIMEOUT`), and the time until the answer's
-headers arrived. `[try N]` marks the same call made again in this command: here a retry after the
-login's token refresh. A streamed answer gets a second line when it ends.
+headers arrived. `[try N]` marks the same call made again within one command: here a retry after
+the login's token refresh. The count is per run, so a script that runs the same command twice sees
+it start again at 1. A streamed answer gets a second line when it ends.
 
 No header and no body is printed, and a secret-looking value in a URL's query is printed as
 `REDACTED`, so the lines hold no token and the variable works on every command, `login` and

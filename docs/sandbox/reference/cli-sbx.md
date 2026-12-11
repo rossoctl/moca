@@ -424,7 +424,8 @@ admins only:
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
 MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
-no header or body; stdout (--json too) is unchanged.
+no header or body; stdout (--json too) is unchanged. A call made again within one command ends in
+[try N], counted per run: the same command run twice starts again at 1.
 Every command's sandbox commands are also recorded in the flight recorder,
 <state dir>/sbx/<id>.log (0600): one line per attempt (req_id, start, ms, exit, outcome, the
 output byte counts, a failure's gRPC status and wire code; never the command or its output), per
