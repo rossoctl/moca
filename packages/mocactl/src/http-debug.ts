@@ -18,6 +18,20 @@ import {
  * JSON answer's is read at once, after them). A streamed answer (SSE or NDJSON) gets two lines: one
  * when its headers arrive, and one when its body ends (or fails, or the reader stops early), with
  * its bytes and the duration from the request to its last byte.
+ *
+ * A call made again in the same command ends in `[try N]`: the Nth attempt at that method and URL
+ * (as printed). That marks a retry, the one after a token refresh too (GET, then POST
+ * /v1/auth/token, then the same GET), and a poll. `--record`'s `try` counts only a run of the same
+ * call in a row, so the refresh in between starts it again at 1; on a terminal the retry is what a
+ * reader looks for, so this one counts across the command.
+ *
+ * Why no header and no body: `--record` keeps bodies (redacted: a token as its sha256, a host as
+ * its length) and so is refused on `token`, `login`, `logout` and `credentials`, whose bodies are
+ * the secret. These lines carry only what --record keeps verbatim (method, path, status, error
+ * code) plus the URL's host: a record leaves the host out because it may be passed on, while these
+ * lines are for the person at the terminal, who needs it to tell which control plane was called.
+ * With nothing secret on a line there is nothing to refuse, so it is on for every command; the
+ * URL's own secrets (userinfo, a token-like query value) are dropped or redacted below.
  */
 
 /** The categories `MOCACTL_DEBUG` knows (a comma-separated list). */
@@ -127,17 +141,23 @@ function streamEnd(e: StreamEnd): string {
 
 /**
  * `fetch`, printing each attempt with `write` (one line, no newline). `now` is a monotonic clock in
- * ms (default `performance.now`).
+ * ms (default `performance.now`). Each wrapper keeps its own `[try N]` count; `main` makes one
+ * per command.
  */
 export function wrapHttpDebug(
   fetchImpl: typeof fetch,
   write: (line: string) => void,
   now: () => number = () => performance.now(),
 ): typeof fetch {
+  const tries = new Map<string, number>();
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const req = input instanceof Request ? input : undefined;
     const method = init?.method ?? req?.method ?? 'GET';
-    const head = `[http] ${method} ${debugUrl(req ? req.url : String(input))} →`;
+    const call = `${method} ${debugUrl(req ? req.url : String(input))}`;
+    const n = (tries.get(call) ?? 0) + 1;
+    tries.set(call, n);
+    const tag = n > 1 ? ` [try ${n}]` : '';
+    const head = `[http] ${call} →`;
     const start = now();
     let res: Response;
     try {
@@ -145,17 +165,17 @@ export function wrapHttpDebug(
     } catch (err) {
       const signal = init?.signal ?? req?.signal;
       write(
-        `${head} ${signal?.aborted ? abortName(signal) : errorName(err)} (${ms(start, now())})`,
+        `${head} ${signal?.aborted ? abortName(signal) : errorName(err)} (${ms(start, now())})${tag}`,
       );
       throw err;
     }
     if (res.body && STREAM_TYPE_RE.test(res.headers.get('content-type') ?? '')) {
-      write(`${head} ${res.status} streaming (${ms(start, now())})`);
+      write(`${head} ${res.status} streaming (${ms(start, now())})${tag}`);
       return tapStream(res, init?.signal ?? req?.signal ?? undefined, (e) =>
-        write(`${head} ${res.status} ${streamEnd(e)} (${ms(start, now())})`),
+        write(`${head} ${res.status} ${streamEnd(e)} (${ms(start, now())})${tag}`),
       );
     }
-    write(`${head} ${res.status} (${ms(start, now())})`);
+    write(`${head} ${res.status} (${ms(start, now())})${tag}`);
     return res;
   }) as typeof fetch;
 }

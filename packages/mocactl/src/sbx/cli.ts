@@ -527,6 +527,8 @@ admins only:
                                                  changed between its read and its write)
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
+MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
+no header or body; stdout (--json too) is unchanged.
 Every command's sandbox commands are also recorded in the flight recorder,
 <state dir>/sbx/<id>.log (0600): one line per attempt (req_id, start, ms, exit, outcome, the
 output byte counts, a failure's gRPC status and wire code; never the command or its output), per
@@ -612,7 +614,11 @@ function sbxOverview(): string {
       break;
     }
   }
-  out.push('', "Run `mocactl sbx COMMAND --help` for a command's flags and details.");
+  out.push(
+    '',
+    'MOCACTL_DEBUG=http prints each HTTP call a command makes to stderr (method, URL, status, time).',
+    "Run `mocactl sbx COMMAND --help` for a command's flags and details.",
+  );
   return out.join('\n');
 }
 
@@ -642,6 +648,9 @@ function sbxCommandUsage(words: string[], opts: { forError?: boolean } = {}): st
       ? '--record F: append one NDJSON line per HTTP attempt to F (0600), with no token, host or\n' +
         'free text in it.'
       : undefined,
+    opts.forError
+      ? undefined
+      : 'MOCACTL_DEBUG=http: print each HTTP call (method, URL, status, time) to stderr.',
     words[0] === 'login' || words[0] === 'logout' ? SBX_CONTROL_PLANE_NOTE : undefined,
     opts.forError
       ? undefined

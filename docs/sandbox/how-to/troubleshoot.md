@@ -40,6 +40,31 @@ It exits 0 when every check passes, else 1, and each failure prints its fix. Wha
 | `exec`         | The sandbox does not answer. Retry in a minute; if it persists, tell your operator (`mocactl sbx doctor --json` is what to send)                                                                                                                                                                                                                                                                                                    |
 | `changes`      | A warning, not a failure: the sandbox holds work you have not pulled (`mocactl sbx pull --apply`), or the last push did not finish (`mocactl sbx push`)                                                                                                                                                                                                                                                                             |
 
+## See the API calls a command makes
+
+Set `MOCACTL_DEBUG=http` to print one line per HTTP call to stderr while the command runs:
+
+```bash
+MOCACTL_DEBUG=http mocactl sbx list
+```
+
+```
+[http] GET https://<api host>/v1/sandboxes → 401 (40 ms)
+[http] POST https://<api host>/v1/auth/token → 200 (62 ms)
+[http] GET https://<api host>/v1/sandboxes → 200 (85 ms) [try 2]
+```
+
+Each line is the method, the full URL (so you can see which control plane was called), the status
+or the transport error's code (such as `UND_ERR_CONNECT_TIMEOUT`), and the time until the answer's
+headers arrived. `[try N]` marks the same call made again in this command: here a retry after the
+login's token refresh. A streamed answer gets a second line when it ends.
+
+No header and no body is printed, and a secret-looking value in a URL's query is printed as
+`REDACTED`, so the lines hold no token and the variable works on every command, `login` and
+`token` included (unlike `--record`, which keeps redacted bodies and is refused there). Output on
+stdout, `--json` included, is unchanged. Work inside the sandbox (`run`, `put`, and the copies
+`up`, `push` and `pull` make) travels over gRPC, not HTTP, and is not printed.
+
 ## Logging in
 
 - **"this account (github:&lt;id&gt;) is not enrolled"**: your GitHub account is not on the
