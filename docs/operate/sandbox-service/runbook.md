@@ -479,7 +479,9 @@ SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
   validated compare-and-set an admin's write takes, and prints the new digest
   (`template policy written: digest sha256:…`) and any builds a trust removal made private. A
   refusal (`400` with the problems named, `409 policy_changed` if something wrote in between)
-  writes nothing and fails the run; everything else in the run is already applied.
+  writes nothing and fails the run; everything else in the run is already applied. The diff can
+  include subject ids from `quotaBySubject`: don't paste the run's output into a public issue or
+  chat.
 - **The bearer.** The write authenticates with `SH_POLICY_TOKEN`, generated once into its own
   Secret `moca-policy-writer` the first time the file is set (the control plane rolls once to read
   it), and presented over `kubectl exec` to the control plane's own port, so no Route, CA or login
@@ -491,7 +493,7 @@ SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
   or from another pod. In short, loopback only: usable with pods/exec or pods/portforward on the control-plane pod, or through a same-host reverse proxy on a VM install: `kubectl port-forward` to the pod lands on its loopback
   too, so `pods/portforward` alone (some RBAC grants it without `pods/exec`) plus a leaked bearer
   is enough, and a reverse proxy on the same host that forwards to `127.0.0.1` makes every proxied
-  request arrive from loopback.
+  request arrive from loopback. An operator-injected in-pod proxy (a service-mesh sidecar such as Istio, or kube-rbac-proxy or oauth-proxy) can deliver network traffic from the pod's loopback, and the loopback rule then admits the network: don't run such a sidecar with `SH_POLICY_TOKEN` set, or check its inbound source address.
 - **An admin's change is never replaced unseen.** The digest `setup.sh` wrote is kept in the
   ConfigMap `sbx-policy-applied` (`SH_POLICY_DIGEST`), with who ran the run
   (`SH_POLICY_APPLIED_BY`, the kubeconfig's user from `kubectl auth whoami`, or `unknown`) and when

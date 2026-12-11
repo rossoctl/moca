@@ -88,7 +88,7 @@ profile's installer token (`SH_INSTALLER_TOKEN`), may change enrollment or roles
 role (`PUT /v1/subjects/{subject}/roles/admin`), so it reaches admin powers in one indirect step, through that subject's
 own login: treat it as admin-equivalent. The deploy-time policy token (`SH_POLICY_TOKEN`, set up by
 `deploy/sbx/setup.sh` for `SBX_TEMPLATE_POLICY_FILE`) reads and writes the template policy as a settings admin, on
-`GET` and `PUT /v1/policy` only. On the harness profile an admin can list another
+`GET` and `PUT /v1/policy` only, and only from the control-plane pod's loopback socket peer. An operator-injected in-pod proxy (a service-mesh sidecar such as Istio, or kube-rbac-proxy or oauth-proxy) can deliver network traffic from the pod's loopback, and the loopback rule then admits the network: don't run such a sidecar with `SH_POLICY_TOKEN` set, or check its inbound source address. On the harness profile an admin can list another
 user's sessions (`?owner=`) and delete any config bundle, and with a template store it also administers templates, the
 template policy and quotas. It does not bypass session ownership. See
 [Users, enrollment and roles](users-and-roles.md). Another user's session answers 404, never 403, so ids cannot be probed.

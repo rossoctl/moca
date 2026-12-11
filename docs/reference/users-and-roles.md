@@ -105,7 +105,7 @@ the members routes included (`server.ts`, `main.ts`, `identity.ts` `POLICY_WRITE
 admitted only from the control plane's own loopback (the socket peer `127.0.0.1`, `::1` or
 `::ffff:127.0.0.1`, never `X-Forwarded-For`); from any other peer it is not a token either. That
 is, loopback only: usable with pods/exec or pods/portforward on the control-plane pod, or through a same-host reverse proxy on a VM install: `kubectl port-forward` lands on the pod's loopback too, so `pods/portforward` alone plus a
-leaked bearer is enough. The
+leaked bearer is enough. An operator-injected in-pod proxy (a service-mesh sidecar such as Istio, or kube-rbac-proxy or oauth-proxy) can deliver network traffic from the pod's loopback, and the loopback rule then admits the network: don't run such a sidecar with `SH_POLICY_TOKEN` set, or check its inbound source address. The
 write is the same validated compare-and-set as an admin's. `deploy/sbx/setup.sh` generates it into
 the Secret `moca-policy-writer` only when `SBX_TEMPLATE_POLICY_FILE` is set, and presents it itself
 ([Writing the policy at deploy time](../operate/sandbox-service/runbook.md#writing-the-policy-at-deploy-time)).
