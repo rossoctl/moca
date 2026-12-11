@@ -1611,7 +1611,13 @@ export function writeAgentConfig(
   };
   mkdirSync(join(root, '.sbx'), { recursive: true });
   writeAtomic(join(root, MANIFEST), JSON.stringify(merged, null, 2) + '\n', 0o600);
-  for (const w of writes) writeAtomic(w.t.abs, w.body);
+  // A move writes settings.local.json before settings.json, so the rules are in one of the two
+  // settings files at every moment: a failure between the writes leaves them in both, never in
+  // neither, and rm takes back the copy in settings.local.json (#1231).
+  const first = localDoc ? writes.filter((w) => w.t.abs === localDoc.abs) : [];
+  for (const w of [...first, ...writes.filter((w) => !first.includes(w))]) {
+    writeAtomic(w.t.abs, w.body);
+  }
   return { changed, moved };
 }
 
