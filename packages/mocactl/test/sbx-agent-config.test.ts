@@ -823,7 +823,9 @@ describe('agent configuration (SBX0 §6.3)', () => {
       mkdirSync(join(d, file.slice(0, file.lastIndexOf('/'))), { recursive: true });
     writeFileSync(join(d, file), body);
     for (const dryRun of [true, false]) {
-      const err = conflictOf(() => writeAgentConfig(d, { dryRun }));
+      // --no-move-allow: an allow rule for a local tool stops up, as every other conflict does,
+      // instead of being moved to settings.local.json (#1231; sbx-allow-move.test.ts).
+      const err = conflictOf(() => writeAgentConfig(d, { dryRun, moveAllow: false }));
       expect(err.file).toBe(file);
       expect(err.message).toContain(file);
       expect(err.message).toContain(key);

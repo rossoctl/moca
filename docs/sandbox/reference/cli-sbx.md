@@ -45,7 +45,7 @@ a repository's sandbox, in the order you use it:
                                                  combined control plane's SH_TEST_USERS, and the
                                                  shared secret in MOCA_TEST_USER_SECRET)
   mocactl sbx up [--template T] [--name N] [--include-secrets] [--max-push MiB] [--max-file MiB]
-                 [--no-agent-config] [--cortex] [--lifetime DURATION]
+                 [--no-agent-config] [--no-move-allow] [--cortex] [--lifetime DURATION]
                                                  in a git repository: create or reuse its sandbox,
                                                  push the working tree, bind it in .sbx/sandbox.json,
                                                  and point Claude Code, OpenCode, IBM Bob and Pi at
@@ -55,7 +55,11 @@ a repository's sandbox, in the order you use it:
                                                  opencode.json, .bob/settings.json, .bob/mcp.json,
                                                  .pi/mcp.json, .pi/settings.json, CLAUDE.md,
                                                  AGENTS.md; a value there that conflicts
-                                                 stops up before anything is done)
+                                                 stops up before anything is done, except an
+                                                 allow rule for a local tool in
+                                                 .claude/settings.json, which up moves to
+                                                 .claude/settings.local.json, where its deny
+                                                 list outranks it, and rm moves back)
                                                  (a reused sandbox with changes not yet pulled is
                                                  left unpushed, with a warning, and up exits 0)
                                                  (--template: a new sandbox's template, default
@@ -70,7 +74,9 @@ a repository's sandbox, in the order you use it:
                                                  --max-push: refuse a tree over MiB, default 256;
                                                  --max-file: refuse a file over MiB, default 12;
                                                  --no-agent-config:
-                                                 write no agent configuration, only push and bind)
+                                                 write no agent configuration, only push and bind;
+                                                 --no-move-allow: stop on such an allow rule
+                                                 instead of moving it)
                                                  (--cortex: Cortex v0.9.3+ blocks the local tools
                                                  instead of a deny list, so Claude Code loads the
                                                  project's CLAUDE.md; kept by later runs)
