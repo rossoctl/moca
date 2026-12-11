@@ -103,7 +103,10 @@ A sandbox's VM boots your image's root filesystem, read-only, with no container 
 published images need a small layer on top first. Check:
 
 - [ ] **`/etc/hosts` maps `localhost`.** A container runtime writes this file when a container
-      starts, so an image often ships an empty one, and nothing in the guest writes it.
+      starts, so an image often ships an empty one, and nothing in the guest writes it. Every
+      build checks it, whatever the profile: a missing file, or no `127.0.0.1 localhost` or
+      `::1 localhost` line, warns in the build log; a symlinked `/etc/hosts` fails the build with
+      `image_refused`.
 - [ ] **The guest agent's tools are there:** `bash`, `ls`, `cat`, `base64` and `file`. Slim images
       often lack `file`.
 - [ ] **Every tool your spec's `tools` lists is there.** The build refuses an image missing one.
@@ -374,8 +377,11 @@ and so is what to do when the gate itself refuses your image.
 
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
 `409 template_exists` when the id is someone else's. A build that fails later, on the host, is
-`failed` with a reason: `probe_failed` when the probe printed something else (match its output
-exactly, and check the moca-ready list above). A build `rejected` at registration with rule `W.id`
+`failed` with a reason: `image_refused` (step `image`) when the build's light image check
+refused the image, naming why (today: an `/etc/hosts` that is a symlink or not a file, or an
+`/etc` outside the image; fix the image as the moca-ready list above says), and `probe_failed` when the probe printed something else (match
+its output exactly, and check the moca-ready list above). A build also warns in its log, without
+failing, when the spec has no `guest_home` or the image's `/etc/hosts` does not map `localhost`. A build `rejected` at registration with rule `W.id`
 was built by a host that isn't set up to install workers itself, on a deployment with
 auto-install: tell an admin, and once the host is fixed, create it again (a rejected build is never
 reused, so the same create queues a new one). Every rule id and error code is in the

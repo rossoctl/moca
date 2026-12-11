@@ -510,6 +510,21 @@ jq -e '.event == "failed" and .step == "probe" and (.message | startswith("probe
   fail 'a probe failure is not reported with step probe'
 pass 'reports a probe failure with step probe, beside its code'
 
+# 10b. The light image check's refusal (#1224) is image_refused at step image, even when its reason
+#      names words the pull and spec cases match.
+job ''
+cat >"$TMP/bin/template-build" <<'MOCK'
+#!/usr/bin/env bash
+printf 'build %s\n' "$*" >>"$MOCK_LOG"
+echo 'deploy/sbx/template-onboarding/template-build.sh: the image is refused: its /etc/hosts must map localhost (the pull was not denied; the spec is fine)'
+exit 1
+MOCK
+chmod +x "$TMP/bin/template-build"
+run || fail 'the image-refusal poll failed'
+jq -e '.event == "failed" and .step == "image" and (.message | startswith("image_refused: "))' "$R" >/dev/null ||
+  fail "an image refusal is not reported as image_refused at step image: $(cat "$R")"
+pass 'reports the light image check refusal as image_refused at step image, ahead of the pull and spec codes'
+
 # 11. A build that dies with no output (killed, out of memory) is still reported failed, and the
 #     poll goes on to its summary (an empty log once ended the whole run under errexit).
 job ''

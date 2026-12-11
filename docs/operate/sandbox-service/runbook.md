@@ -1846,8 +1846,9 @@ later run, and `"graced":<n>` when the idle grace keeps any.
 **Nothing that names where an image lives leaves the host.** A failed build's reason and its
 uploaded log are redacted (`SBX_REGISTRY` exactly, then URLs, registry hosts, IP addresses and
 12-digit account ids); the full log stays on the host in `/srv/sbx/agent-logs/` (0700). The reason
-leads with a code a client can branch on: `pull_failed`, `probe_failed`, `disk_floor`,
-`spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
+leads with a code a client can branch on: `image_refused` (step `image`: the light image check,
+run on every build, refused the image, e.g. its `/etc/hosts` is a symlink; a missing `localhost` line only warns),
+`pull_failed`, `probe_failed`, `disk_floor`, `spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
 which go byte for byte, names `SBX_REGISTRY`, so the build is reported failed and neither is sent.
 Name the image in the spec without its registry; `SBX_REGISTRY` supplies it at the pull. A build
 the agent claimed but cannot carry on with is reported failed `agent_error`, with the agent's own

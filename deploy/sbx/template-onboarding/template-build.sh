@@ -70,7 +70,10 @@
 #   1. checks the spec, and that $SBX_SRV has SBX_MIN_FREE_GB free (default 50: a snapshot holds the
 #      guest's whole RAM and its rootfs, and the rootfs tree and the image are on top while it builds);
 #   2. pulls the image by digest and checks the digest it got;
-#   3. deploy/microvm/build-rootfs.sh (then, with etc_hosts_sha256, that check on the tree), then
+#   3. deploy/microvm/build-rootfs.sh, then the light image check on the tree (#1224, every build:
+#      a WARNING unless /etc/hosts maps localhost; a broken or unsafe /etc refused with `the image is
+#      refused:`; see check_etc_hosts),
+#      then, with etc_hosts_sha256, that check on the tree, then
 #      deploy/microvm/build-snapshot.sh with the spec's flags and
 #      --verify-command: the seed and the probe, run in the restored VM. A probe that fails publishes
 #      nothing;
@@ -261,6 +264,50 @@ if [[ -n "$GATE_RECORD" ]]; then
     "$GATE_RECORD")"
 fi
 
+# The light image check (#1224): on every build, whatever the profile, with no gate record, no floor
+# and no trust decision. A refusal names its reason after one fixed phrase, `the image is refused:`,
+# which host-agent.sh maps to code image_refused (step image). A warning goes to the log and is
+# printed again at the end. Paths are relative to the tree; no file content is printed.
+WARNINGS=()
+warn() { WARNINGS+=("$1"); log "WARNING: $1"; }
+refuse_image() { die "the image is refused: $*"; }
+# check_etc_hosts TREE (L2): a microVM guest boots with no runtime-written /etc/hosts, so only the
+# image's own can map localhost. A functional check, not M10's exact sha256: extra lines pass.
+# A tree that is broken or unsafe to read is refused: no /etc, an /etc that resolves outside the
+# tree (an absolute /etc symlink resolves on the build host, so it is never read), an /etc/hosts
+# that is a symlink or not a regular file. A missing or empty /etc/hosts, or one with no IPv4 or no
+# ::1 localhost line, only warns in this first slice (#1224): a refusal follows once measured.
+check_etc_hosts() {
+  local tree real hosts v4='' v6='' addr names fix
+  tree="$(cd -P "$1" && pwd)"
+  if [[ -L "$1/etc" && "$(readlink "$1/etc")" == /* ]]; then
+    refuse_image "its /etc is an absolute /etc symlink (to $(readlink "$1/etc"); resolved on the build host, so not checked)"
+  fi
+  real="$(cd -P "$1/etc" 2>/dev/null && pwd)" || refuse_image 'it has no /etc directory'
+  case "$real/" in "$tree"/*) ;; *) refuse_image 'its /etc resolves outside the image tree' ;; esac
+  hosts="$real/hosts"
+  [[ ! -L "$hosts" ]] || refuse_image "its /etc/hosts is a symlink; a microVM guest boots with no runtime-written file, so ship a regular file that maps localhost (127.0.0.1 and ::1)"
+  fix="localhost may not resolve in a microVM guest (it boots with no runtime-written file): add an /etc/hosts with '127.0.0.1 localhost' and '::1 localhost'"
+  if [[ ! -e "$hosts" ]]; then
+    warn "the image has no /etc/hosts, so $fix"
+    return 0
+  fi
+  [[ -f "$hosts" ]] || refuse_image 'its /etc/hosts is not a regular file'
+  while read -r addr names; do
+    [[ " $names " == *" localhost "* ]] || continue
+    case "$addr" in 127.*) v4=1 ;; ::1) v6=1 ;; esac
+  done < <(head -c 1048576 "$hosts" | sed -e 's/#.*//' -e 's/[[:space:]]\{1,\}/ /g')
+  if [[ -z "$v4" ]]; then
+    warn "the image's /etc/hosts does not map localhost to 127.0.0.1, so $fix"
+    return 0
+  fi
+  [[ -n "$v6" ]] || warn "the image's /etc/hosts does not map localhost to ::1; a client that tries IPv6 first may not reach a local server"
+  log 'etc/hosts maps localhost'
+}
+# L5: with no guest_home, a per-exec command gets HOME=/ on the read-only root.
+[[ -n "$GUEST_HOME" ]] ||
+  warn 'the spec has no guest_home, so per-exec commands get HOME=/ on the read-only root: set guest_home (e.g. /tmp/home) if a tool writes ~/.cache, ~/.config or ~/.npm'
+
 TAG12="${DIGEST#sha256:}"; TAG12="${BUILD_TAG:-${TAG12:0:12}}"
 NAME="$ID-$TAG12"
 WORKER="sbx_${ID//-/_}_$TAG12"
@@ -422,6 +469,9 @@ log "building the rootfs of $NAME"
 # operations). Not Moca's whole sandbox toolchain, which benchmark images do not carry.
 required="$(jq -r '[.tools[]] + ["bash","ls","cat","base64","file"] | unique | join(" ")' "$SPEC")"
 "$SBX_BUILD_ROOTFS" --out "$BUILD/rootfs" --image "$PULL" --source-name "$IMAGE" --require "$required"
+# L2 (#1224), on every build: the image's /etc/hosts maps localhost (a symlink is refused first,
+# so M10's hash below never reads through one either).
+check_etc_hosts "$BUILD/rootfs"
 if [[ -n "$HOSTS_SHA" ]]; then
   got="$(sha256sum "$BUILD/rootfs/etc/hosts" 2>/dev/null || shasum -a 256 "$BUILD/rootfs/etc/hosts")" || die "the rootfs has no /etc/hosts"
   [[ "${got%% *}" == "$HOSTS_SHA" ]] || die "the rootfs's /etc/hosts has sha256 ${got%% *}, not the spec's $HOSTS_SHA"
@@ -451,3 +501,6 @@ log "built template $ID: snapshot $NAME, worker $WORKER"
 log "record: $RECORD (copy it to the operator's machine for deploy/sbx/template-onboarding/template-register.sh)"
 log "then, after setup.sh: sudo deploy/sbx/install-host.sh <bundle of $WORKER> --snapshot $NAME --budget-mb <at least $BUDGET_MIN>$egress_flag"
 log "install-host.sh wires $RECORD into the worker (SH_TEMPLATE_RECORD, SANDBOX_TEMPLATE=$ID), so the worker checks it at every start"
+# The light image check's warnings again, last: the control plane keeps only the log's last 200
+# lines (host-agent.sh's log_tail).
+for w in ${WARNINGS[@]+"${WARNINGS[@]}"}; do log "WARNING: $w"; done
