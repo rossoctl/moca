@@ -24,8 +24,10 @@ sidebar_position: 2
   minutes at most). Your operator sets the token lifetime, from 5 to 60 minutes (15 by default),
   so no deployment runs one command for longer than 59 minutes. `run`'s `--timeout` defaults to,
   and is capped at, that: a larger `--timeout` is cut to it, with a note. A command still running
-  30 s after its token expires is cancelled. Split longer work into steps that each finish under
-  the cap and save their progress under `/workspace`
+  30 s after its token expires is cancelled. This cap holds in every mode. For a longer job, start
+  it as a tracked process in `lease+processes` mode, which outlives its command for up to 4 hours
+  plus the grace (below), or split it into steps that each finish under the cap and save their
+  progress under `/workspace`
   ([Run a long job](../how-to/work-with-a-sandbox.md#run-a-long-job)).
 - **Only `/workspace` persists between commands** in the default `per-exec` mode. Each command runs
   in a VM of its own, removed when the command returns: `/tmp`, the home directory, installs
@@ -33,8 +35,10 @@ sidebar_position: 2
   are gone by the next command. A [lease mode](../how-to/lease-mode.md) keeps the guest between
   commands: `lease` keeps its files, but still ends every process when its command ends;
   `lease+processes` also keeps the processes you start with `mocactl sbx proc start`, for 4 hours
-  by default plus up to 30 minutes' grace, and stays off until its security review is signed off. Your deployment may
-  allow neither.
+  from the start of the lease by default plus up to 30 minutes' grace, as long as a command
+  reaches the sandbox within each idle timeout (at most 30 minutes by default). Deployments allow
+  both lease modes by default from v0.13.0, but a sandbox stays `per-exec` until you pick one
+  (`mocactl sbx mode lease+processes`, or `create --mode`); your operator may allow neither.
 - **Install packages into `/workspace`.** The guest's root filesystem is read-only, so system
   package managers (`microdnf`, `dnf`) can't install anything in a sandbox. Python packages go
   into `/workspace` with pip, which the default image carries:
