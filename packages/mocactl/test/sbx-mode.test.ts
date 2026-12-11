@@ -1098,6 +1098,25 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     expect(p.conns().opened).toBe(0);
   });
 
+  it('get shows the effective idle timeout and cache drop of a live lease (#1254)', async () => {
+    // The record stores 0 (worker default); the live lease carries the resolved values.
+    const w = leaseWorld({
+      record: { mode: 'lease', idleTimeoutS: 0, cacheDropS: 0 },
+      lease: () => ({ ...ACTIVE, idleTimeoutS: 300, effectiveCacheDropS: 30 }),
+    });
+    expect(await w.run(['get', SBX])).toBe(0);
+    expect(w.out()).toContain('idle timeout  300 s\n');
+    expect(w.out()).toContain('cache drop    30 s\n');
+    // The worker clamps an owner's stored value: the effective one wins.
+    const c = leaseWorld({
+      record: { mode: 'lease', idleTimeoutS: 900, cacheDropS: 1800 },
+      lease: () => ({ ...ACTIVE, idleTimeoutS: 600, effectiveCacheDropS: 30 }),
+    });
+    expect(await c.run(['get', SBX])).toBe(0);
+    expect(c.out()).toContain('idle timeout  600 s\n');
+    expect(c.out()).toContain('cache drop    30 s\n');
+  });
+
   it('get of a per-exec sandbox explains its mode and shows no lease settings (#1255)', async () => {
     // Stored values too: a per-exec sandbox keeps them for a later upgrade, unused until then.
     const p = leaseWorld({

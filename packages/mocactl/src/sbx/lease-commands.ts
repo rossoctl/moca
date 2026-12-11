@@ -317,15 +317,25 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
   const nowS = Math.floor((c.now ?? c.rt.now)() / 1000);
   const ended = s.state === 'terminated';
   // The idle timeout and cache drop are a lease's: a per-exec sandbox keeps one it was given, unused
-  // until an upgrade (sbx mode keeps it), so it is shown with that said (#1255).
-  const leaseSetting = (v: number): string =>
+  // until an upgrade (sbx mode keeps it), so it is shown with that said (#1255). A live lease's
+  // status carries the values the worker resolves and applies (#1254); prefer those over the stored
+  // request when the worker answered with one.
+  const liveStatus =
+    lease !== null &&
+    !('error' in lease) &&
+    (lease.state === 'active' || lease.state === 'expiring')
+      ? lease
+      : null;
+  const leaseSetting = (stored: number, effective: number | undefined): string =>
     modeRank(s.mode) === 0
-      ? v > 0
-        ? `${v} s (used once in a lease mode)`
+      ? stored > 0
+        ? `${stored} s (used once in a lease mode)`
         : 'n/a (per-exec)'
-      : v > 0
-        ? `${v} s`
-        : 'worker default';
+      : effective !== undefined && effective > 0
+        ? `${effective} s`
+        : stored > 0
+          ? `${stored} s`
+          : 'worker default';
   const rows: Array<[string, string]> = [
     ['id', cellText(s.id)],
     ['name', typeof s.name === 'string' && s.name !== '' ? sanitizeCell(s.name) : '(none)'],
@@ -345,8 +355,8 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
       `${cellText(s.mode)} (${Object.hasOwn(MODE_TEXT, s.mode) ? MODE_TEXT[s.mode] : 'unknown mode'})`,
     ],
     ['epoch', `${s.modeEpoch} (raised by each accepted mode change)`],
-    ['idle timeout', leaseSetting(s.idleTimeoutS)],
-    ['cache drop', leaseSetting(s.cacheDropS)],
+    ['idle timeout', leaseSetting(s.idleTimeoutS, liveStatus?.idleTimeoutS)],
+    ['cache drop', leaseSetting(s.cacheDropS, liveStatus?.effectiveCacheDropS)],
     ['lease', leaseText(lease)],
   ];
   // The tracked processes, exited ones included (P5-R16): at lease+processes, or whenever the

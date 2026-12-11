@@ -82,6 +82,7 @@ type vmLease struct {
 	started       time.Time     // the lease's first Exec, after Resume
 	lastEnd       time.Time     // the last Exec's end: idle is measured from here (spec §4)
 	idle          time.Duration // the resolved idle timeout (Config.leaseIdle), from the latest Exec
+	cacheDrop     time.Duration // the resolved page-cache drop delay (Config.leaseCacheDrop), from the latest Exec
 	keepalive     bool          // the keepalive-loss rule applies (spec §4); never turns off
 	lastKeepalive time.Time
 	expiring      bool  // past its maximum duration (sweepLeasesLocked)
@@ -425,9 +426,10 @@ func (p *pool) execLease(ctx, runCtx context.Context, key string, e Exec, mode M
 			// a fresh one.
 			v, l = p.endLeaseLocked(rp, LeaseEndGraceLimit), nil
 		} else {
-			// Each Exec carries the owner's current idle timeout, and a keepalive client's
-			// Exec turns the keepalive rule on, for good (spec §4).
+			// Each Exec carries the owner's current idle timeout and page-cache drop, and a
+			// keepalive client's Exec turns the keepalive rule on, for good (spec §4).
 			l.idle = p.cfg.leaseIdle(e)
+			l.cacheDrop = p.cfg.leaseCacheDrop(e)
 			if e.Keepalive {
 				l.keepalive, l.lastKeepalive = true, p.clk.Now()
 			}
@@ -578,6 +580,7 @@ func (p *pool) startLease(ctx, runCtx context.Context, key string, rp *runPool, 
 	l := rp.lease
 	l.mode, l.started, l.lastEnd = mode, now, now
 	l.idle = p.cfg.leaseIdle(e)
+	l.cacheDrop = p.cfg.leaseCacheDrop(e)
 	if e.Keepalive {
 		// Not l.keepalive = e.Keepalive: a Keepalive that reached the lease while it was
 		// being started has already turned the rule on.

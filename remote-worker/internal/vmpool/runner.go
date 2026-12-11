@@ -323,13 +323,17 @@ func leaseEventProto(ev *LeaseEvent) *pb.LeaseEvent {
 // exited entries included, aged at info.At. stopped stays empty here: LeaseControl fills
 // it for a set_mode whose downgrade stopped processes.
 func leaseStatusProto(info LeaseInfo) *pb.LeaseStatus {
+	// leaseCacheDropS rounds up and maps a negative (the worker's drop off) or zero
+	// (no live lease) to 0, matching what the guest is given.
+	cacheDropS := leaseCacheDropS(info.CacheDrop)
 	st := &pb.LeaseStatus{
-		Mode:         info.Mode.Proto(),
-		EpochKnown:   info.EpochKnown,
-		State:        info.State,
-		AgeMs:        uint64(max(info.Age.Milliseconds(), 0)),
-		IdleTimeoutS: uint32(info.IdleTimeout / time.Second),
-		Processes:    trackedProto(info.Tracked, info.At),
+		Mode:                info.Mode.Proto(),
+		EpochKnown:          info.EpochKnown,
+		State:               info.State,
+		AgeMs:               uint64(max(info.Age.Milliseconds(), 0)),
+		IdleTimeoutS:        uint32(info.IdleTimeout / time.Second),
+		Processes:           trackedProto(info.Tracked, info.At),
+		EffectiveCacheDropS: cacheDropS,
 	}
 	if info.Pending != nil {
 		st.Pending = leaseEventProto(info.Pending)
