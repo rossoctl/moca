@@ -649,13 +649,30 @@ describe('sandbox handlers (SBX0 §5)', () => {
     });
     // The owner's own, purged between the read and the dismissal: gone, as a read would say.
     const c = await create(d);
-    const sandboxes = Object.assign(Object.create(d.sandboxes!), {
-      markDismissed: async () => undefined,
+    const real = d.sandboxes!;
+    let purgedNow = false;
+    const sandboxes = Object.assign(Object.create(real), {
+      markDismissed: async () => {
+        purgedNow = true;
+        return undefined;
+      },
+      get: async (id: string, nowS: number) => (purgedNow ? null : real.get(id, nowS)),
     }) as NonNullable<TestDeps['sandboxes']>;
     const purged = { ...expired, sandboxes };
     expect(await codeOf(() => HANDLERS.deleteSandbox!(on(alice, c.id), purged))).toBe(
       'sandbox_not_found',
     );
+    // A live one a concurrent delete ends between the read and this delete: still 200, deleted.
+    const raced = await create(d);
+    const racing = Object.assign(Object.create(real), {
+      markDeleted: async (id: string, nowS: number, retentionS: number) => {
+        await real.markDeleted(id, nowS, retentionS);
+        return 'already' as const;
+      },
+    }) as NonNullable<TestDeps['sandboxes']>;
+    expect(
+      (await HANDLERS.deleteSandbox!(on(alice, raced.id), { ...d, sandboxes: racing })).body,
+    ).toEqual({ id: raced.id, state: 'terminated', reason: 'deleted', dismissedAt: null });
     // Deleted before it expired: a later delete reports the delete, and dismisses nothing.
     const b = await create(d);
     await HANDLERS.deleteSandbox!(on(alice, b.id), d);

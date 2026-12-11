@@ -4097,23 +4097,29 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     }
     // The owner's delete of an expired sandbox dismisses it from their list; `reason` stays
     // `expired`. An admin's delete of someone else's leaves the owner's list as it is.
-    let dismissedAt = rec.dismissedAt;
+    let last = outcome === 'deleted' ? { ...rec, deletedAt: now } : rec;
     if (outcome === 'already' && rec.owner === ctx.principal!.sub && rec.deletedAt === undefined) {
       const dismissed = await store.markDismissed(rec.id, now);
-      // Expired, so only a purge since the read leaves nothing to dismiss: gone, as it would read now.
-      if (!dismissed) throw new CpError('sandbox_not_found', 'no such sandbox');
-      if (dismissed.set) await audit(deps, ctx.principal!.sub, rec.id, 'sandbox_dismissed');
-      dismissedAt = dismissed.record.dismissedAt;
+      if (dismissed) {
+        if (dismissed.set) await audit(deps, ctx.principal!.sub, rec.id, 'sandbox_dismissed');
+        last = dismissed.record;
+      } else {
+        // A concurrent delete ended it after the read (not expired: nothing to dismiss), or
+        // retention purged it: answer as it reads now.
+        const fresh = await store.get(rec.id, now);
+        if (!fresh) throw new CpError('sandbox_not_found', 'no such sandbox');
+        last = fresh;
+      }
     }
     // Idempotent: a second delete, or a delete after expiry, reports how it actually ended.
-    const ended = viewOf(outcome === 'deleted' ? { ...rec, deletedAt: now } : rec, now);
+    const ended = viewOf(last, now);
     return {
       status: 200,
       body: {
         id: rec.id,
         state: 'terminated',
         reason: ended.reason ?? 'deleted',
-        dismissedAt: dismissedAt ?? null,
+        dismissedAt: last.dismissedAt ?? null,
       },
     };
   },
