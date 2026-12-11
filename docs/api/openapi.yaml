@@ -61,7 +61,9 @@ components:
         [#1133](https://github.com/rossoctl/moca/issues/1133)): admits GET and PUT /v1/policy only,
         acting as the synthetic `policy-writer` subject with the admin role, and counted as an
         admin named in the settings for a widening, so a deployment sets its policy with no login.
-        With none configured every call is refused. An API token is accepted on the same routes
+        Admitted only when the socket peer is loopback (127.0.0.1, ::1, ::ffff:127.0.0.1; never
+        X-Forwarded-For): setup.sh presents it from inside the pod. With none configured every call
+        is refused. An API token is accepted on the same routes
         instead.
     egress:
       type: http

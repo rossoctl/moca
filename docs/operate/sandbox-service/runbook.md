@@ -485,9 +485,16 @@ SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
   it), and presented over `kubectl exec` to the control plane's own port, so no Route, CA or login
   is involved. It is admitted on `GET` and `PUT /v1/policy` only, as the synthetic subject
   `policy-writer`, which counts as an admin named in the settings: it may widen. Its `policy`
-  records name it ([Users, enrollment and roles](../../reference/users-and-roles.md)).
+  records name it ([Users, enrollment and roles](../../reference/users-and-roles.md)). It is
+  admitted only when the request's socket peer is the control plane's own loopback (`127.0.0.1`,
+  `::1`, `::ffff:127.0.0.1`; never `X-Forwarded-For`), so a copy of it is no use through the Route
+  or from another pod. A deployment whose reverse proxy runs on the same host and forwards to
+  `127.0.0.1` (a VM install) loses that narrowing: every proxied request then arrives from
+  loopback.
 - **An admin's change is never replaced unseen.** The digest `setup.sh` wrote is kept in the
-  ConfigMap `sbx-policy-applied`. If the stored policy is not that one (an admin wrote the policy or
+  ConfigMap `sbx-policy-applied` (`SH_POLICY_DIGEST`), with who ran the run
+  (`SH_POLICY_APPLIED_BY`, the kubeconfig's user from `kubectl auth whoami`, or `unknown`) and when
+  (`SH_POLICY_APPLIED_AT`, UTC). If the stored policy is not that one (an admin wrote the policy or
   a quota through the API since), or `setup.sh` never wrote a policy to this store, the run prints
   the diff and refuses to write; per-subject quota overrides (`quotaBySubject`) live in the policy,
   so the diff shows any the file would drop. Fold the stored changes into the file and re-run, or
@@ -495,7 +502,9 @@ SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
   `moca-sbx-templates` claim before the run) holds the image's default, which the file replaces
   with no acknowledgement.
 - **Unset**, `setup.sh` makes no policy call and creates nothing for it. A `moca-policy-writer` from
-  an earlier run is kept; delete the Secret to remove the bearer (the control plane rolls).
+  an earlier run is kept, not deleted (that would roll the control plane unasked), and each such run
+  logs `the policy bearer is still configured; delete the Secret moca-policy-writer and re-run to
+remove it`. Delete the Secret and re-run to remove the bearer (the control plane rolls).
 
 **Trusting a gate record, and self-attested templates.** Trust comes from who submitted a gate
 record or from an admin's list, never from what the record says:

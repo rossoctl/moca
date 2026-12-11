@@ -205,7 +205,8 @@
 #                           the write (nothing is written if it refuses). The run prints what the file
 #                           changes (a diff of the stored policy and the file) and the new digest; a
 #                           file equal to the stored policy writes nothing. The digest it wrote is kept
-#                           in the ConfigMap sbx-policy-applied: a stored policy this script did not
+#                           in the ConfigMap sbx-policy-applied, with who ran the run (kubectl auth
+#                           whoami) and when (UTC): a stored policy this script did not
 #                           write last (an admin's policy or quota write through the API since, or a
 #                           store this script never wrote a policy to) is not replaced, the diff shown,
 #                           unless SBX_ACK_POLICY=1. A new template store (no moca-sbx-templates claim
@@ -277,8 +278,10 @@
 # else, acting as the synthetic subject `policy-writer`, which counts as an admin named in the
 # settings for a widening (the same deploy-time authority as SBX_ADMIN_SUBJECTS). This script
 # presents it over `kubectl exec` to the control plane's own port, so no Route or CA is involved.
-# Kept when the input is later unset; delete the Secret to remove it, or its key to rotate it (the
-# control plane rolls: the Secret is in its settings hash).
+# Admitted from the pod's loopback only (the socket peer, never X-Forwarded-For), so a copy is no
+# use through the Route or from another pod. Kept when the input is later unset, and each such run
+# says so; delete the Secret to remove it, or its key to rotate it (the control plane rolls: the
+# Secret is in its settings hash).
 # SBX_CLIENTS, increment 1a's static client tokens, is gone and refused.
 #
 # Re-runnable: every token, password, key and certificate is generated once and kept. A worker
@@ -1624,8 +1627,16 @@ ensure_test_users() {
 # that never set the input has none and renders as before. Not deleted when the input is unset
 # later: the next run with it then rolls nothing. It admits GET and PUT /v1/policy alone.
 ensure_policy_secret() {
-  [[ -n "$POLICY_ON" ]] || return 0
   local json tok
+  if [[ -z "$POLICY_ON" ]]; then
+    # Kept, not deleted: removing it would roll the control plane on a run that did not ask to.
+    # Said once per run, so a bearer left from an earlier run is never forgotten.
+    [[ -n "$STORE_ON" ]] || return 0
+    json="$(secret_json moca-policy-writer)"
+    [[ -z "$json" ]] ||
+      log 'the policy bearer is still configured; delete the Secret moca-policy-writer and re-run to remove it'
+    return 0
+  fi
   json="$(secret_json moca-policy-writer)"
   tok="$(json_value "$json" SH_POLICY_TOKEN)"
   if [[ -z "$tok" ]]; then
@@ -2186,6 +2197,16 @@ policy_call() {
 policy_refusal() {
   jq -r '"\(.status) " + ((.body | fromjson? // {}) | "\(.error // "no error code"): \(.message // "no message")")' <<<"$1"
 }
+# record_policy DIGEST: sbx-policy-applied, the digest this script wrote (or found equal to the
+# file), who ran the run (the kubeconfig's user, `kubectl auth whoami`; unknown when the cluster does
+# not answer it) and when, in UTC.
+record_policy() {
+  local who
+  who="$(kc auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null)" || who=''
+  [[ -n "$who" ]] || who=unknown
+  apply_configmap sbx-policy-applied "SH_POLICY_DIGEST=$1" "SH_POLICY_APPLIED_BY=$who" \
+    "SH_POLICY_APPLIED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
 apply_policy() {
   [[ -n "$POLICY_ON" ]] || return 0
   local pod
@@ -2217,7 +2238,7 @@ apply_policy() {
     last="$(kc get configmap sbx-policy-applied -n "$NS" --ignore-not-found -o json | jq -r '.data.SH_POLICY_DIGEST // empty')"
     if cmp -s "$dir/stored.json" "$dir/file.json"; then
       log "template policy: no change (SBX_TEMPLATE_POLICY_FILE is the stored policy, $digest)"
-      [[ "$last" == "$digest" ]] || apply_configmap sbx-policy-applied "SH_POLICY_DIGEST=$digest"
+      [[ "$last" == "$digest" ]] || record_policy "$digest"
       exit 0
     fi
     # What the file changes, by line of the key-sorted JSON (the stored policy first): diff's own
@@ -2246,7 +2267,7 @@ apply_policy() {
     new="$(jq -r '.body | fromjson | .digest // empty' <<<"$r")"
     record="$(jq -r '.body | fromjson | .record // empty' <<<"$r")"
     [[ "$new" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'PUT /v1/policy answered 200 with no digest: check the policy (mocactl sbx policy --verbose)'
-    apply_configmap sbx-policy-applied "SH_POLICY_DIGEST=$new"
+    record_policy "$new"
     log "template policy written: digest $new (record $record), was $digest"
     jq -r '.body | fromjson | .narrowed[]? | "  now private: \(.template) build \(.buildId)"' <<<"$r" >&2
   )

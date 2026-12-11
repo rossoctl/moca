@@ -3,7 +3,7 @@ import http from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startControlPlane } from '../src/server.js';
+import { buildHandler, isLoopbackPeer, startControlPlane } from '../src/server.js';
 import { templateCatalogFromEnv } from '../src/main.js';
 import { DEFAULT_POLICY, type Policy } from '../src/template-policy.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
@@ -19,7 +19,7 @@ const TOKEN = 'policy-token-0123456789abcdef0123456789abcdef'; // notsecret
 const INSTALLER = 'installer-token-0123456789abcdef0123456789abcdef'; // notsecret
 const ENV_ADMIN = 'github:1';
 
-let server: ReturnType<typeof startControlPlane> | undefined;
+let server: http.Server | undefined;
 let base: string;
 let policy: FilePolicyStore;
 let d: TestDeps;
@@ -29,9 +29,10 @@ function request(
   path: string,
   token?: string,
   body?: unknown,
+  extra: Record<string, string> = {},
 ): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...extra };
     if (token) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers['content-type'] = 'application/json';
     const req = http.request(new URL(path, base), { method, headers }, (res) => {
@@ -136,6 +137,36 @@ describe('the deploy-time policy bearer (SH_POLICY_TOKEN)', () => {
       (await request('GET', '/v1/policy', 'policy-token-wrong-wrong-wrong-wrong')).status,
     ).toBe(401);
     expect((await request('GET', '/v1/policy')).status).toBe(401);
+  });
+
+  it('is admitted from loopback only: a network peer is refused, whatever X-Forwarded-For says', async () => {
+    // The same handler behind a server whose every socket reports a network peer, as a request
+    // through the Route or from another pod would arrive. A client-written X-Forwarded-For naming
+    // loopback changes nothing: the socket decides.
+    server?.close();
+    server = http.createServer((req, res) => {
+      Object.defineProperty(req.socket, 'remoteAddress', {
+        value: '192.0.2.7',
+        configurable: true,
+      });
+      buildHandler(d)(req, res);
+    });
+    server.listen(0, '127.0.0.1');
+    await new Promise<void>((r) => server!.once('listening', () => r()));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const xff = { 'x-forwarded-for': '127.0.0.1' };
+    expect((await request('GET', '/v1/policy', TOKEN, undefined, xff)).status).toBe(401);
+    expect((await request('PUT', '/v1/policy', TOKEN, wider(DEFAULT_POLICY), xff)).status).toBe(
+      401,
+    );
+    expect((await policy.current()).policy).toEqual(DEFAULT_POLICY);
+  });
+
+  it('counts 127.0.0.1, ::1 and ::ffff:127.0.0.1 as loopback, and nothing else', () => {
+    for (const a of ['127.0.0.1', '::1', '::ffff:127.0.0.1', '0:0:0:0:0:0:0:1'])
+      expect(isLoopbackPeer(a), a).toBe(true);
+    for (const a of [undefined, '', '192.0.2.7', '10.0.0.1', '::ffff:10.0.0.1', '2001:db8::1'])
+      expect(isLoopbackPeer(a), String(a)).toBe(false);
   });
 
   it('matches nothing when no token is configured (fail-closed)', async () => {

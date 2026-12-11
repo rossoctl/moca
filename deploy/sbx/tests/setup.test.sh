@@ -174,6 +174,11 @@ case "$1 $2" in
   *) answer 404 '{"error":"not_found"}' ;;
   esac
   exit 0 ;;
+'auth whoami')
+  # The kubeconfig's user: MOCK_WHOAMI, or a cluster that does not answer (exit 1) when unset.
+  [[ -n "${MOCK_WHOAMI:-}" ]] || { echo 'error: the server could not find the requested resource' >&2; exit 1; }
+  printf '%s' "$MOCK_WHOAMI"
+  exit 0 ;;
 'rollout status')
   # MOCK_ROLLOUT_FAIL=KIND/NAME: that rollout times out.
   [[ "$3" != "${MOCK_ROLLOUT_FAIL:-}" ]] || { echo "error: timed out waiting for the condition on $3" >&2; exit 1; }
@@ -2436,7 +2441,7 @@ run_setup "${PS[@]}" || fail "store on without a policy file failed: $(tail -2 "
 [[ ! -e "$MOCK_STATE/secret-moca-policy-writer.json" && ! -e "$MOCK_STATE/configmap-sbx-policy-applied.json" ]] ||
   fail 'no SBX_TEMPLATE_POLICY_FILE, yet moca-policy-writer or sbx-policy-applied was applied'
 ! grep -q 'moca-policy-writer\|sbx-policy-applied' "$MOCK_STATE/applies.log" || fail 'the absent input applied a policy object'
-! grep -q 'template policy' "$TMP/out" || fail 'the absent input logged a policy step'
+! grep -q 'template policy\|policy bearer' "$TMP/out" || fail 'the absent input logged a policy step'
 render
 cp_hash0="$(pod_hash moca-control-plane)"
 pass 'SBX_TEMPLATE_POLICY_FILE unset: no policy call, no moca-policy-writer, no sbx-policy-applied'
@@ -2455,6 +2460,9 @@ grep -qF "was $d0" "$TMP/out" || fail 'the old digest is not printed'
 grep -qF '+    "registry.example.invalid"' "$TMP/out" && grep -qF -- '-        "maxGuestMb": 4096' "$TMP/out" &&
   grep -qF '+        "maxGuestMb": 8192' "$TMP/out" || fail "the run does not show what the file changes: $(cat "$TMP/out")"
 [[ "$(applied_digest)" == "$d1" ]] || fail "sbx-policy-applied does not hold the written digest: $(applied_digest)"
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_BY)" == unknown ]] || fail 'a cluster that does not answer whoami is not recorded as unknown'
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_AT)" =~ ^20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z$ ]] ||
+  fail "sbx-policy-applied has no UTC time: $(cm sbx-policy-applied SH_POLICY_APPLIED_AT)"
 ptok="$(secret_val moca-policy-writer SH_POLICY_TOKEN)"
 [[ "$ptok" =~ ^[0-9a-f]{64}$ ]] || fail 'no 64-hex SH_POLICY_TOKEN in moca-policy-writer'
 jq -e '.metadata.labels["sbx.moca.dev/setup"] == "true"' "$MOCK_STATE/secret-moca-policy-writer.json" >/dev/null || fail 'moca-policy-writer is not labelled'
@@ -2478,21 +2486,25 @@ render
 : >"$MOCK_STATE/policy-requests.log"
 run_setup "${PS[@]}" || fail 'a run without the file after one with it failed'
 [[ -z "$(reqs)" ]] || fail "the file unset, yet requests: $(reqs)"
+grep -qx '==> the policy bearer is still configured; delete the Secret moca-policy-writer and re-run to remove it' "$TMP/out" ||
+  fail 'the file unset with moca-policy-writer present does not say the bearer is still configured'
+[[ -f "$MOCK_STATE/secret-moca-policy-writer.json" ]] || fail 'the file unset deleted moca-policy-writer'
 render
 [[ "$(pod_hash moca-control-plane)" == "$cp_hash1" && "$(secret_val moca-policy-writer SH_POLICY_TOKEN)" == "$ptok" ]] ||
   fail 'unsetting the file removed or rotated the bearer, or rolled the control plane'
-pass 'the same file again writes nothing and rolls nothing; unset later, no call and the bearer kept'
+pass 'the same file again writes nothing and rolls nothing; unset later, no call, the bearer kept and said so'
 
 # A changed file over the policy this script wrote last: written with no acknowledgement. The file
 # may also be `mocactl sbx policy --json` output: its "policy" is what is written.
 jq -c '{policy: (.quota.templates = 5), digest: "sha256:'"$(printf '0%.0s' {1..64})"'", record: "x"}' "$TMP/pol-wide.json" >"$TMP/pol-view.json"
 : >"$MOCK_STATE/policy-requests.log"
-run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-view.json" || fail "a changed file over our own policy failed: $(tail -3 "$TMP/out")"
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-view.json" MOCK_WHOAMI=system:admin || fail "a changed file over our own policy failed: $(tail -3 "$TMP/out")"
 [[ "$(reqs)" == "moca-control-plane-1 GET /v1/policy"$'\n'"moca-control-plane-1 PUT /v1/policy?expect=$d1" ]] || fail "the changed file: $(reqs)"
 [[ "$(stored)" == "$(jq -cS .policy "$TMP/pol-view.json")" ]] || fail 'the view file did not write its policy'
 d2="$(applied_digest)"
 [[ "$d2" != "$d1" && "$d2" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'the changed file did not update sbx-policy-applied'
-pass 'a changed file over the policy this script wrote last is written as a compare-and-set, no acknowledgement; mocactl sbx policy --json output is taken'
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_BY)" == system:admin ]] || fail "sbx-policy-applied does not name who ran it: $(cm sbx-policy-applied SH_POLICY_APPLIED_BY)"
+pass 'a changed file over the policy this script wrote last is written as a compare-and-set, no acknowledgement, who ran it recorded; mocactl sbx policy --json output is taken'
 
 # Drift: an admin changed the stored policy through the API since (a quota override here). The
 # file does not silently replace it: refused, the diff shown, nothing written; SBX_ACK_POLICY=1

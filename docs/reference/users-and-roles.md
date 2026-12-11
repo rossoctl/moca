@@ -101,7 +101,10 @@ on the `sandbox` and `combined` profiles, must be at least 32 characters, and is
 constant time. A request bearing it on `GET` or `PUT /v1/policy` acts as the synthetic subject
 `policy-writer` with the admin role, counted among the settings admins (so a widening is
 admitted), and the `policy` record of its write names it; on every other route it is not a token,
-the members routes included (`server.ts`, `main.ts`, `identity.ts` `POLICY_WRITER_SUBJECT`). The
+the members routes included (`server.ts`, `main.ts`, `identity.ts` `POLICY_WRITER_SUBJECT`). It is
+admitted only from the control plane's own loopback (the socket peer `127.0.0.1`, `::1` or
+`::ffff:127.0.0.1`, never `X-Forwarded-For`); from any other peer it is not a token either. A
+same-host reverse proxy that forwards to `127.0.0.1`, as on a VM install, loses that narrowing. The
 write is the same validated compare-and-set as an admin's. `deploy/sbx/setup.sh` generates it into
 the Secret `moca-policy-writer` only when `SBX_TEMPLATE_POLICY_FILE` is set, and presents it itself
 ([Writing the policy at deploy time](../operate/sandbox-service/runbook.md#writing-the-policy-at-deploy-time)).
