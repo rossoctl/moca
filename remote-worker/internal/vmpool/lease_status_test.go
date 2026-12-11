@@ -26,6 +26,12 @@ func TestLeaseStatusProtoEffectiveLimits(t *testing.T) {
 		t.Fatalf("EffectiveCacheDropS (off) = %d, want 0", off.EffectiveCacheDropS)
 	}
 
+	// A sub-second delay rounds up, matching the whole seconds the guest is given.
+	sub := leaseStatusProto(LeaseInfo{State: LeaseActive, CacheDrop: 500 * time.Millisecond})
+	if sub.EffectiveCacheDropS != 1 {
+		t.Fatalf("EffectiveCacheDropS (sub-second) = %d, want 1", sub.EffectiveCacheDropS)
+	}
+
 	// No live lease: both are zero.
 	none := leaseStatusProto(LeaseInfo{State: LeaseNone})
 	if none.EffectiveCacheDropS != 0 || none.IdleTimeoutS != 0 {
