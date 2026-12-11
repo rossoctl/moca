@@ -503,8 +503,9 @@ describe('agent configuration (SBX0 §6.3)', () => {
       'fresh VM',
       'no process survives',
       'persist',
-      'egress proxy that is already configured',
+      'that egress proxy, already configured',
       'Use `https://` URLs',
+      '`502 egress_unreachable`',
       '`403 destination_denied`',
       'one at a time',
       'batch',
@@ -515,7 +516,7 @@ describe('agent configuration (SBX0 §6.3)', () => {
 
   it("writes the MCP server's own instructions, the GH_TOKEN line included, as the block (#568, #1244)", () => {
     expect(RULES).toBe(`## Working in the MOCA sandbox\n\n${MCP_INSTRUCTIONS}`);
-    expect(RULES).toContain('`GH_TOKEN` is a placeholder');
+    expect(RULES).toContain('`GH_TOKEN` there is a placeholder');
     expect(RULES.split('GH_TOKEN')).toHaveLength(2); // said once, not twice
   });
 

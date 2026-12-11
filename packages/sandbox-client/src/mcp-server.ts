@@ -216,13 +216,21 @@ export interface SandboxMcpOptions {
 export const DEFAULT_BUSY_WAIT_MS = 30_000;
 
 /**
- * The network as the guest has it (#1244): no network device, and the proxy settings and the
- * placeholder GH_TOKEN already in every command's environment. An SSH remote fails before any
- * proxy sees it, so it is no refusal: told only that refused hosts stay refused, Claude took an
- * SSH failure for one and would not try HTTPS.
+ * The network as a sandbox has it (#1244). A microVM guest has no network device: its init puts
+ * the proxy settings (`HTTPS_PROXY`, to the guest agent's relay) and a placeholder GH_TOKEN in every
+ * command's environment, and an SSH remote fails before any proxy sees it, so it is no refusal:
+ * told only that refused hosts stay refused, Claude took an SSH failure for one and would not try
+ * HTTPS. A container-tier sandbox has neither the proxy nor the placeholder, so the proxy facts
+ * are said for a sandbox with `HTTPS_PROXY` set, and `https://` holds on both.
  */
 export const NETWORK_RULE =
-  "The sandbox has no network device: HTTP and HTTPS go through an egress proxy that is already configured (`HTTPS_PROXY`), to the hosts the operator allows. Use `https://` URLs, for git remotes too: SSH (`git@host:repo`) is not proxied and has no route. `GH_TOKEN` is a placeholder: the proxy puts in the user's own credential for a host they stored one for; never set, print or ask for a token. A package installs only from a registry the proxy allows.";
+  "Use `https://` URLs, for git remotes too. In a sandbox with `HTTPS_PROXY` set, HTTP and HTTPS go through that egress proxy, already configured, to the hosts the operator allows, and SSH (`git@host:repo`) has no route; `GH_TOKEN` there is a placeholder the proxy replaces with the sandbox owner's stored credential for that host. Never set, print or ask for a token. A package installs only from a registry the sandbox reaches.";
+/**
+ * A microVM on a worker without egress still has the proxy settings, but nothing behind the relay:
+ * the guest agent answers `502 egress_unreachable` (remote-worker/internal/guestagent/egress.go).
+ */
+export const OFFLINE_RULE =
+  'If the proxy cannot be reached at all (`502 egress_unreachable`), this sandbox has no network: work offline, and do not look for another way out.';
 /** What a refusal of the proxy means, and only of the proxy (#779, #1244). */
 export const REFUSAL_RULE =
   'A host the proxy refuses answers `403 destination_denied`. That host stays refused: do not retry it or look for another way to reach it; name it to the user, who can ask the operator to allowlist it.';
@@ -250,7 +258,7 @@ export const sandboxRules = (ws: string, mode: SandboxModeName = 'per-exec'): st
       ? `- Files under \`${ws}\` persist between calls; anything else lasts at most until the guest restarts.`
       : `- Files under \`${ws}\` persist between calls; nothing else does.`,
     `- ${NETWORK_RULE}`,
-    `- ${REFUSAL_RULE}`,
+    `- ${REFUSAL_RULE} ${OFFLINE_RULE}`,
     '- Calls run one at a time, so batch the work: read several files in one `bash` call, and run the tests in one call after editing.',
   ].join('\n');
 };
