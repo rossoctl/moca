@@ -842,11 +842,18 @@ export async function cmdCreate(
     let seeded: SeedResult | undefined;
     if (o.seed) {
       const r = await seedSandbox(c, s, o.factory).catch((err: unknown) =>
-        err instanceof ApiError ? Promise.reject(err) : sandboxFailureText(err),
+        err instanceof ApiError ? err : sandboxFailureText(err),
       );
-      if (typeof r === 'string') {
-        if (c.json) c.io.out(JSON.stringify({ ...s, ...withSetMode, seed: { error: r } }) + '\n');
+      if (typeof r === 'string' || r instanceof ApiError) {
+        // The sandbox exists either way: named, so a --json caller can look at it or delete it.
+        const text = r instanceof ApiError ? describeError(r) : r;
+        if (c.json)
+          c.io.out(JSON.stringify({ ...s, ...withSetMode, seed: { error: text } }) + '\n');
         else c.io.out(`${id}\n`);
+        if (r instanceof ApiError) {
+          c.io.err(`sbx: ${id}: created, but its seed failed`);
+          return failed(c, r);
+        }
         c.io.err(`sbx: ${id}: ${r}`);
         return SBX_EXIT.failed;
       }

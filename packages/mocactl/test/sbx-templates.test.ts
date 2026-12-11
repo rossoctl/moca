@@ -629,6 +629,34 @@ describe('create --template id@build, --seed', () => {
     expect(s.w.err()).toContain('the template has no seed');
     expect(s.ws.get(SBX).sent).toEqual([]);
   });
+
+  it('--seed: a refusal from the API while seeding still names the sandbox, in --json too', async () => {
+    const busy = () => {
+      const ws = workspaces();
+      const w = world({
+        'POST /v1/sandboxes': () => ({
+          status: 201,
+          body: { ...sandbox({ template: 'my-python' }), buildId: BUILD_ID },
+        }),
+        'GET /v1/templates/my-python': () => ({
+          status: 409,
+          body: { error: 'template_busy', message: 'the template is busy' },
+        }),
+      });
+      return { w, run: (argv: string[]) => w.run(argv, { execFactory: ws.factory }) };
+    };
+    let s = busy();
+    expect(await s.run(['create', '--template', 'my-python', '--seed', '--json'])).toBe(1);
+    expect(JSON.parse(s.w.out())).toMatchObject({
+      id: SBX,
+      seed: { error: expect.stringContaining('the template is busy') },
+    });
+    expect(s.w.err()).toContain(`sbx: ${SBX}: created, but its seed failed`);
+    expect(s.w.err()).toContain('sbx: the template is busy');
+    s = busy();
+    expect(await s.run(['create', '--template', 'my-python', '--seed'])).toBe(1);
+    expect(s.w.out()).toBe(`${SBX}\n`);
+  });
 });
 
 describe('sbx templates activate and deactivate (§6.3)', () => {
