@@ -2061,7 +2061,9 @@ describe('sbx policy apply (#1206; admins)', () => {
     const w = world(routes());
     expect(await w.run(['policy', 'apply', '--file', file(edited())])).toBe(0);
     expect(w.out()).toBe(CHANGES);
-    expect(w.err()).toContain('preview, nothing written: run again with --yes to write it');
+    expect(w.err()).toContain(
+      'preview: no policy stored or changed, no audit entry: run again with --yes to write it',
+    );
     expect(puts(w)).toEqual([]);
   });
 
@@ -2206,7 +2208,9 @@ describe('sbx policy apply (#1206; admins)', () => {
         `control plane check: would apply, digest ${NEW}\n` +
         `  would turn private: team-py build ${BUILD_ID}\n`,
     );
-    expect(w.err()).toContain('preview, nothing written: run again with --yes to write it');
+    expect(w.err()).toContain(
+      'preview: no policy stored or changed, no audit entry: run again with --yes to write it',
+    );
     expect(w.err()).not.toContain('no policy dry run');
     expect(puts(w)).toEqual([]);
   });
@@ -2224,7 +2228,8 @@ describe('sbx policy apply (#1206; admins)', () => {
     for (const extra of [[], ['--yes'], ['--dry-run']]) {
       expect(await w.run(['policy', 'apply', '--file', file(edited()), ...extra])).toBe(1);
       expect(w.err()).toContain(
-        'nothing written: the control plane would refuse this write (forbidden): widening ' +
+        'no policy stored or changed, no audit entry: the control plane would refuse this write ' +
+          '(forbidden): widening ' +
           'trustedGateRecords requires an admin named in the settings',
       );
     }
@@ -2245,11 +2250,11 @@ describe('sbx policy apply (#1206; admins)', () => {
     );
   });
 
-  it('--dry-run stops after the check: nothing written, exit 0; not with --yes', async () => {
+  it('--dry-run stops after the check: no policy stored, exit 0; not with --yes', async () => {
     const w = withDryRun(WOULD, () => ({ status: 200, body: {} }));
     expect(await w.run(['policy', 'apply', '--file', file(edited()), '--dry-run'])).toBe(0);
     expect(w.out()).toContain(`control plane check: would apply, digest ${NEW}`);
-    expect(w.err()).toContain('dry run, nothing written');
+    expect(w.err()).toContain('dry run: no policy stored or changed, no audit entry');
     expect(dries(w)).toHaveLength(1);
     expect(puts(w)).toEqual([]);
     expect(await w.run(['policy', 'apply', '--file', file(edited()), '--dry-run', '--json'])).toBe(
@@ -2288,9 +2293,9 @@ describe('sbx policy apply (#1206; admins)', () => {
     expect(await w.run(['policy', 'apply', '--file', file(edited())])).toBe(0);
     expect(w.out()).toBe(CHANGES);
     expect(w.err()).toContain('this control plane has no policy dry run (API before 1.54.0)');
-    expect(w.err()).toContain('preview, nothing written');
+    expect(w.err()).toContain('preview: no policy stored or changed, no audit entry');
     expect(puts(w)).toEqual([]);
-    // --dry-run there: the same note, and still nothing written.
+    // --dry-run there: the same note, and still no policy stored.
     expect(await w.run(['policy', 'apply', '--file', file(edited()), '--dry-run'])).toBe(0);
     expect(w.err()).toContain('no policy dry run');
     expect(puts(w)).toEqual([]);

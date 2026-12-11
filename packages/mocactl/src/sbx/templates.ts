@@ -437,10 +437,12 @@ type PolicyCheck =
  * `sbx policy apply --file F [--expect DIGEST] [--dry-run | --yes]` (§8; admins). Reads the stored
  * policy and prints what the file changes in it, field by field. Then the control plane's dry run
  * (`POST /v1/policy/dry-run`): the write's own checks (validation, a widening by an admin not named
- * in the settings, a trust a system-wide template needs, the compare-and-set), with nothing
- * written. Its verdict is printed: the write would be made, with the builds it would make private,
- * or it would be refused, with the control plane's message (exit 1, nothing written, `--yes` or
- * not). `--dry-run` stops there. Without `--yes` that is all: nothing is written. With it, the
+ * in the settings, a trust a system-wide template needs, the compare-and-set): no policy stored or
+ * changed, no audit entry (on a deployment that has never stored a policy, the first read records
+ * the default policy, as GET /v1/policy does). Its verdict is printed: the write would be made,
+ * with the builds it would make private, or it would be refused, with the control plane's message
+ * (exit 1, no policy stored, `--yes` or not). `--dry-run` stops there. Without `--yes` that is
+ * all: no policy is stored. With it, the
  * whole policy is written as a compare-and-set on the digest the file was built from (`?expect=`),
  * after the login check `templates quota` makes; then the new digest and record, and the builds a
  * trust removal made private. A policy that changed since the file was read is never replaced:
@@ -497,7 +499,8 @@ export async function cmdApplyPolicy(
     if (check.verdict === 'refused') {
       if (c.json) c.io.out(JSON.stringify(preview) + '\n');
       c.io.err(
-        `sbx: nothing written: the control plane would refuse this write (${sanitizeRemote(check.error)}): ` +
+        'sbx: no policy stored or changed, no audit entry: the control plane would refuse this ' +
+          `write (${sanitizeRemote(check.error)}): ` +
           sanitizeRemote(check.message),
       );
       return SBX_EXIT.failed;
@@ -518,8 +521,9 @@ export async function cmdApplyPolicy(
       if (c.json) c.io.out(JSON.stringify(preview) + '\n');
       c.io.err(
         opts.dryRun
-          ? 'sbx: dry run, nothing written'
-          : 'sbx: preview, nothing written: run again with --yes to write it',
+          ? 'sbx: dry run: no policy stored or changed, no audit entry'
+          : 'sbx: preview: no policy stored or changed, no audit entry: run again with --yes to ' +
+              'write it',
       );
       return SBX_EXIT.ok;
     }

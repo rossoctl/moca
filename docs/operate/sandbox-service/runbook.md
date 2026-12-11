@@ -410,13 +410,15 @@ A write without `expect` replaces whatever was set meanwhile. `mocactl sbx polic
 same from the CLI: save `mocactl sbx policy --json` to a file, edit its `policy`, and apply the
 file. It prints what changes, field by field, then the control plane's verdict on the write from
 its dry run (`POST /v1/policy/dry-run`, the same body and `?expect=`): the write's own checks,
-with nothing written. Either it would apply, with the digest the policy would be stored under and
-the builds a trust removal would make private, or it would be refused, with the control plane's
-message, the same as the write's (exit 1, nothing written, even with `--yes`). `--dry-run` stops
-after the verdict. It writes only with `--yes`, always with `?expect=` the file's digest, and the
-write is checked again when it is made. A control plane without the dry run (API before 1.54.0)
-answers it `404`: mocactl then prints the field-by-field changes alone, with a note, and the write
-is checked only when it is made. Quotas alone are simpler to set with `mocactl sbx templates quota`, which does the
+with no policy stored or changed and no audit entry (on a deployment that has never stored a
+policy, the first read records the default policy, as `GET /v1/policy` does). Either it would
+apply, with the digest the policy would be stored under and the builds a trust removal would make
+private, or it would be refused, with the control plane's message, the same as the write's (exit
+1, no policy stored, even with `--yes`). `--dry-run` stops after the verdict. It writes only with
+`--yes`, always with `?expect=` the file's digest, and the write is checked again when it is made.
+A control plane without the dry run (API before 1.54.0) answers it `404`: mocactl then prints the
+field-by-field changes alone, with a note, and the write is checked only when it is made. Quotas
+alone are simpler to set with `mocactl sbx templates quota`, which does the
 same. A profile whose `requires` lists X15 must set
 `envelope.exact` (the size X15 checks), and a profile's `envelope.exact` must fit within its
 maximums (`exact.guestMb` at most `maxGuestMb`, `exact.vcpus` at most `maxVcpus`): a write that
@@ -430,7 +432,7 @@ maximums). The next policy write must fix that profile in the same body (the `40
 ```bash
 # With mocactl (logged in as an admin, `mocactl sbx login`):
 mocactl sbx policy --json > policy.json   # then make the change in policy.json's "policy"
-mocactl sbx policy apply --file policy.json --dry-run   # the changes and the control plane's verdict; nothing written
+mocactl sbx policy apply --file policy.json --dry-run   # the changes and the control plane's verdict; no policy stored
 mocactl sbx policy apply --file policy.json             # the same, then how to write it
 mocactl sbx policy apply --file policy.json --yes       # the write; exit 1, nothing written, if refused or changed
 ```
@@ -445,7 +447,7 @@ curl -sS -o put.json -w '%{http_code}\n' -X PUT -H @"$HDR" -H 'Content-Type: app
   --data @new-policy.json "$CP/v1/policy?expect=$digest"
 # 200: put.json is the policy as set (its new digest, its record, any `narrowed` builds).
 # 409 policy_changed: nothing written; put.json's `digest` is the policy's now. Read again, then write.
-# Its dry run, first if you like: the same body and expect, the same refusals, nothing written.
+# Its dry run, first if you like: the same body and expect, the same refusals, no policy stored.
 curl -sS -o dry.json -w '%{http_code}\n' -X POST -H @"$HDR" -H 'Content-Type: application/json' \
   --data @new-policy.json "$CP/v1/policy/dry-run?expect=$digest"
 # 200: dry.json has the digest the PUT would store and any `narrowed` builds. 404: no dry run here.

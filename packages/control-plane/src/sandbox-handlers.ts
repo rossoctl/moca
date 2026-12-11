@@ -3601,7 +3601,9 @@ async function writePolicy(ctx: RequestCtx, deps: CpDeps, dryRun: boolean) {
               attestationOf(x, after) === 'self'
             )
               narrowed.push({ template: d.id, buildId: x.buildId });
-    // A dry run stops here, every check made: nothing is stored, recorded or audited.
+    // A dry run stops here, every check made: the sent policy is not stored, recorded or audited.
+    // (On a deployment that has never stored one, store.current() above recorded the default, as
+    // GET's does.)
     if (dryRun) return { policy: ctx.body as Policy, record: undefined, narrowed };
     const set = await store.set(
       ctx.body as Policy,

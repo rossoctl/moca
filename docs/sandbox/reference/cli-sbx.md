@@ -262,9 +262,13 @@ templates: what a sandbox is created from:
                                                  DIGEST. Prints what changes, field by field, then
                                                  the control plane's dry run of the write: would
                                                  apply (with the builds it would make private) or
-                                                 refused, with its message (exit 1, nothing
-                                                 written). --dry-run stops there; without --yes
-                                                 writes nothing. With --yes, writes only if the
+                                                 refused, with its message (exit 1). Neither
+                                                 stores or changes the policy or adds an audit
+                                                 entry (a deployment that has never stored a
+                                                 policy records the default on its first read,
+                                                 as GET /v1/policy does). --dry-run stops there;
+                                                 without --yes no policy is stored. With --yes,
+                                                 writes only if the
                                                  policy is still the one read (exit 1, nothing
                                                  written, if it changed), then prints the new
                                                  digest and record and the builds a removed trust

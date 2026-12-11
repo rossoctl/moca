@@ -4368,13 +4368,13 @@ paths:
   /v1/policy/dry-run:
     post:
       operationId: dryRunPolicy
-      summary: Check a template policy write without making it (an admin); nothing written (1.54.0)
+      summary: Check a template policy write without making it (an admin); no policy stored (1.54.0)
       description: |
         PUT /v1/policy's dry run (#1206): the same body and `expect`, the same checks in the same
         order (the admin role, validation, `expect`'s form, the compare-and-set, the widening check
         and the system-wide trust check), and the same refusal, status, code and message, as that
-        PUT would answer now. Nothing is written: no policy stored, no `policy` record, no audit
-        entry. A deployment that has never stored a policy records the default on first use, as
+        PUT would answer now. No policy is stored or changed and no audit entry is added; on a
+        deployment that has never stored a policy, the first read records the default policy, as
         GET /v1/policy does.
         Its answer is what the PUT would produce: the policy, the `digest` it would store it
         under, and `narrowed`, the builds a trust removal would make private. The PUT may still be

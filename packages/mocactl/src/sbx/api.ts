@@ -618,10 +618,11 @@ export class SandboxApiClient extends ControlPlaneClient {
 
   /**
    * PUT /v1/policy's dry run (#1206; admins): `POST /v1/policy/dry-run`, the same body and
-   * `?expect=`. The control plane makes the write's checks and writes nothing: the answer is the
-   * digest the write would store the policy under and the builds it would make private, or the
-   * refusal the write would give (an ApiError, as putPolicy's). A control plane without the route
-   * (before API 1.54.0) answers 404.
+   * `?expect=`. The control plane makes the write's checks, stores or changes no policy and adds
+   * no audit entry (on a deployment that has never stored a policy, the first read records the
+   * default policy, as GET /v1/policy does): the answer is the digest the write would store the
+   * policy under and the builds it would make private, or the refusal the write would give (an
+   * ApiError, as putPolicy's). A control plane without the route (before API 1.54.0) answers 404.
    */
   dryRunPolicy(
     policy: SbxPolicyView['policy'],
