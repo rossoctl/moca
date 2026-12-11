@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -305,11 +306,55 @@ func TestSliceThrottleProbeReportsOnlyNewEvents(t *testing.T) {
 	}
 	t.Cleanup(func() { memoryThrottleEvents = restore })
 
-	probe := sliceThrottleProbe(t.TempDir())
+	probe := sliceThrottleProbe([]string{"/one"})
 	for _, want := range []bool{false, true, false} {
 		if got := probe(); got != want {
 			t.Fatalf("probe = %v, want %v (counts %v)", got, want, counts)
 		}
+	}
+}
+
+// The wiring the first cut got wrong (PR #1298 review): E17c lowers e15.slice, the PARENT
+// of the worker's e15.slice/e15-vms.slice, and memory.events aggregates downward only. The
+// chain must run leaf -> ancestors -> mount root, or the probe watches a file that cannot
+// ever see the documented squeeze.
+func TestSliceThrottleDirsWatchesTheAncestorChain(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cgroup")
+	leaf := filepath.Join(root, "microvm.slice", "microvm-vms.slice")
+	want := []string{leaf, filepath.Dir(leaf), root}
+	if got := sliceThrottleDirs(leaf, root); !slices.Equal(got, want) {
+		t.Fatalf("sliceThrottleDirs = %v, want %v (leaf first, then ancestors through root)", got, want)
+	}
+	// A dir that IS the root is its own chain, not an unbounded walk to "/".
+	if got := sliceThrottleDirs(root, root); !slices.Equal(got, []string{root}) {
+		t.Fatalf("sliceThrottleDirs(root, root) = %v, want [%s]", got, root)
+	}
+}
+
+// The E17c shape: only an ANCESTOR's counters move, the leaf's file stays quiet. A probe
+// over the chain must fire; the pre-review probe (leaf alone) stayed false here.
+func TestSliceThrottleProbeFiresOnAnAncestorBound(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "cgroup")
+	leaf := filepath.Join(root, "e15.slice", "e15-vms.slice")
+	parent := filepath.Join(root, "e15.slice")
+
+	counts := map[string]int64{leaf: 0, parent: 0, root: 0}
+	restore := memoryThrottleEvents
+	memoryThrottleEvents = func(dir string) (int64, error) { return counts[dir], nil }
+	t.Cleanup(func() { memoryThrottleEvents = restore })
+
+	probe := sliceThrottleProbe(sliceThrottleDirs(leaf, root))
+	if probe() {
+		t.Fatal("probe reported pressure before anything was throttled")
+	}
+	counts[parent] = 7
+	if !probe() {
+		t.Fatal("probe missed the parent slice's throttle events: it is watching only the leaf, " +
+			"whose memory.events cannot record an ancestor's bound")
+	}
+	if probe() {
+		t.Fatal("probe reported pressure again with no new events")
 	}
 }
 
@@ -320,7 +365,7 @@ func TestSliceThrottleProbeIsInertWithoutMemoryEvents(t *testing.T) {
 	memoryThrottleEvents = func(string) (int64, error) { return 0, errors.New("no cgroupfs") }
 	t.Cleanup(func() { memoryThrottleEvents = restore })
 
-	if sliceThrottleProbe(t.TempDir())() {
+	if sliceThrottleProbe([]string{"/one"})() {
 		t.Fatal("the probe reported pressure from an unreadable memory.events")
 	}
 }

@@ -438,10 +438,12 @@ func readLeaseFootprint(dir string) (int64, error) {
 // readMemoryThrottleEvents returns how many times the cgroup at dir has been throttled
 // by memory.high or memory.max: the sum of those two counters in its memory.events.
 //
-// memory.events is HIERARCHICAL (it includes every descendant's events), so reading the
-// VM slice's file covers the per-VM cgroups beneath it as well as the slice itself. That
-// is the file the Firecracker launcher watches to tell a restore that is merely SLOW
-// because the slice is throttled (#1006) from one whose VMM never came up.
+// memory.events is HIERARCHICAL DOWNWARD ONLY: it includes every descendant's events and
+// never an ancestor's. Reading the VM slice's own file therefore covers the per-VM
+// cgroups beneath it, but NOT a bound an operator set on a slice ABOVE it -- and that is
+// exactly the shape E17c measured (#1006 lowered e15.slice, the parent of the worker's
+// e15.slice/e15-vms.slice). That is why the Firecracker launcher watches the whole
+// ancestor chain (sliceThrottleDirs), not this file's cgroup alone.
 //
 // Only the DELTA between two reads is a signal, never the absolute count, which is why
 // nothing here interprets the number. A file with neither counter is an error: the

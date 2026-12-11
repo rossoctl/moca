@@ -606,10 +606,11 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	// #1006: on a bounded slice the wait extends while the slice reports new memory.high/
 	// memory.max throttle events, up to apiSocketWaitThrottled. The probe is built only when
 	// there is a parent cgroup to read -- no ParentCgroup means no cgroup of ours, and no
-	// memory.events to watch.
+	// memory.events to watch -- and it watches the whole ancestor chain because the bound
+	// that throttles us need not sit on the VM slice itself (sliceThrottleDirs).
 	var throttled func() bool
 	if l.cgroups != nil {
-		throttled = sliceThrottleProbe(l.cgroups.abs(l.opts.ParentCgroup))
+		throttled = sliceThrottleProbe(sliceThrottleDirs(l.cgroups.abs(l.opts.ParentCgroup), l.cgroups.fsRoot()))
 	}
 	if err := waitForUnixSocketPressured(ctx, apiSockHost, apiSocketWait, apiSocketWaitThrottled, throttled, observe); err != nil {
 		// cleanup's cmd.Wait drains the output pipes, so the tail is complete only after it.
@@ -961,28 +962,73 @@ const apiSocketWaitThrottled = 60 * time.Second
 // reason socketProbe is: a test can then report slice pressure without a real cgroupfs.
 var memoryThrottleEvents = readMemoryThrottleEvents
 
-// sliceThrottleProbe returns a function reporting whether the cgroup at dir has been
-// throttled anew since ITS previous call. The baseline is read here, at the start of the
-// restore, so the first call answers "did the slice throttle during this wait" rather than
-// "has it ever throttled".
+// sliceThrottleDirs is the set of cgroup directories sliceThrottleProbe watches: dir and
+// every ancestor from it up to and including root, leaf first.
+//
+// THE ANCESTORS ARE THE POINT (PR #1298 review). memory.events aggregates DOWNWARD only --
+// a cgroup's file includes its descendants' events, never an ancestor's -- and the bound
+// that throttles a restore need not sit on the VM slice itself. E17c's squeeze lowered
+// e15.slice, the PARENT of the worker's e15.slice/e15-vms.slice, whose own file therefore
+// never records those increments; production leaves microvm-vms.slice unbounded on purpose,
+// so an operator's MemoryMax/MemoryHigh lands on its parent there too. Watching the chain
+// covers both. Root is included because a worker confined by a container's memory.max sees
+// the namespace's root cgroup as /sys/fs/cgroup and its limit lives exactly there.
+//
+// A level whose memory.events cannot be read is dropped by the probe, not fatal: a partial
+// chain (say, a slice whose controller files are not delegated) still reports the levels
+// that do.
+func sliceThrottleDirs(dir, root string) []string {
+	dir, root = filepath.Clean(dir), filepath.Clean(root)
+	var dirs []string
+	for cur := dir; ; cur = filepath.Dir(cur) {
+		dirs = append(dirs, cur)
+		if cur == root || cur == filepath.Dir(cur) {
+			break
+		}
+	}
+	return dirs
+}
+
+// throttleLevel is one watched cgroup's last good counter. A level unreadable at
+// construction is never watched, and an unreadable read later keeps the previous baseline
+// rather than treating "cannot tell" as pressure.
+type throttleLevel struct {
+	dir  string
+	last int64
+}
+
+// sliceThrottleProbe returns a function reporting whether ANY watched cgroup has been
+// throttled anew since its previous call. The baselines are read here, at the start of
+// the restore, so the first call answers "did this slice throttle during this wait"
+// rather than "has it ever throttled".
 //
 // A DELTA, not an absolute count: a slice that throttled an hour ago and is quiet now must
-// not extend this wait. An unreadable memory.events (no cgroupfs, or a host without the
-// counters) makes the probe permanently inactive, which leaves the wait on its unchanged
-// fixed budget and is the pre-#1006 behaviour.
-func sliceThrottleProbe(dir string) func() bool {
-	last, err := memoryThrottleEvents(dir)
-	if err != nil {
+// not extend this wait. No readable level at all makes the probe permanently inactive,
+// which leaves the wait on its unchanged fixed budget and is the pre-#1006 behaviour.
+func sliceThrottleProbe(dirs []string) func() bool {
+	levels := make([]throttleLevel, 0, len(dirs))
+	for _, dir := range dirs {
+		n, err := memoryThrottleEvents(dir)
+		if err == nil {
+			levels = append(levels, throttleLevel{dir: dir, last: n})
+		}
+	}
+	if len(levels) == 0 {
 		return func() bool { return false }
 	}
 	return func() bool {
-		n, err := memoryThrottleEvents(dir)
-		if err != nil {
-			return false
+		throttled := false
+		for i := range levels {
+			n, err := memoryThrottleEvents(levels[i].dir)
+			if err != nil {
+				continue
+			}
+			if n > levels[i].last {
+				throttled = true
+			}
+			levels[i].last = n
 		}
-		advanced := n > last
-		last = n
-		return advanced
+		return throttled
 	}
 }
 
@@ -1058,10 +1104,13 @@ func waitForUnixSocketObserved(ctx context.Context, path string, timeout time.Du
 // the start. That is #1006: under memory.high the jailer and Firecracker are alive and
 // making progress, just slower, and a 5 s wall clock declared a live VMM dead.
 //
-// The pressure signal is REQUIRED for the extension, so a restore that is not moving for
-// any other reason -- the mis-recorded socket path this timeout exists to catch -- still
-// fails after one base timeout. maxWait is the other half: a slice that stays throttled
-// forever must fail, not hang a warm or a lease start.
+// The pressure signal is REQUIRED for the extension, so on a QUIET slice a restore that is
+// not moving for any other reason -- the mis-recorded socket path this timeout exists to
+// catch -- still fails after one base timeout. Under the persistent ambient throttling
+// #1006 is about (page cache outside live VMs is exactly that), such a restore is extended
+// to maxWait instead: the trade-off is deliberate, because the alternative is declaring
+// live VMMs dead, and maxWait bounds the cost. maxWait is the other half: a slice that
+// stays throttled forever must fail, not hang a warm or a lease start.
 //
 // throttled is consulted only when the deadline is reached, never per poll: an ordinary
 // restore pays one read at probe construction and nothing during the fast path, which is
