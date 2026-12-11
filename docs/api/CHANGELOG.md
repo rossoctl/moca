@@ -73,6 +73,14 @@ admin adds the registries with one `PUT /v1/policy`. On a rollback to an image o
 repository allowlist, take `docker.io` out of `allowedRegistries` first: a fresh deployment's
 default now admits it, and an older image ignores `allowedRepositories`.
 
+A long-poll wanted read for the host agent (#1281). Additive:
+
+- `GET /v1/hosts/{host}/wanted` takes `wait` (0-25 s) and `since`. With `wait` the answer carries
+  `version`, a digest of the wanted state (`run`, `stop`, `remove`, `preempt`, `starting`,
+  `graced`); with `since` equal to it the request is held until the state changes or `wait` runs
+  out. Without `wait` the answer is unchanged. A `since` without `wait`, or a malformed one, is
+  `400 invalid_request`.
+
 ## 1.53.0
 
 An admin reads the settings the control plane runs with. Additive:

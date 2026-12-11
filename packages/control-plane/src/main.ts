@@ -69,6 +69,7 @@ import type { ResultRedisLike } from './turn-result.js';
 import { parseDestination } from './egress-destination.js';
 import { NotifyStore } from './notify-store.js';
 import { startNotifySweep } from './notify-sweep.js';
+import { WantedWake } from './wanted-wake.js';
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
   const v = env[name];
@@ -884,16 +885,20 @@ export function templateCatalogFromEnv(
   policy?: PolicyStore;
   provenance?: ProvenanceStore;
   members?: MembersStore;
+  wantedWake?: WantedWake;
 } {
   const dir = env.SH_PROVENANCE_DIR;
   if (!dir) return {};
   if (!dir.startsWith('/')) throw new Error('SH_PROVENANCE_DIR must be an absolute path');
   const provenance = new ProvenanceStore({ dir });
+  const wantedWake = new WantedWake();
   return {
+    wantedWake,
     templates: new FileTemplateCatalog({
       dir,
       declared: config.sandbox?.templates ?? [],
       provenance,
+      onWrite: () => wantedWake.fire(),
     }),
     policy: new FilePolicyStore({ dir, provenance }),
     provenance,
