@@ -29,9 +29,10 @@ export interface RouteSpec {
   /**
    * `none`     -- unauthenticated (probes, device flow).
    * `api`      -- Ed25519 token with scope `api` (plan gap #7).
-   * `admin`    -- the members routes: an admin's `api` token, or the installer's static
-   *               SH_INSTALLER_TOKEN bearer acting as the synthetic `installer` subject
-   *               (server.ts); handlers still enforce the admin role on both paths.
+   * `admin`    -- the members and operator routes (#1295): an admin's `api` token, or the
+   *               installer's static SH_INSTALLER_TOKEN bearer acting as the synthetic
+   *               `installer` subject (server.ts); handlers still enforce the admin role on
+   *               both paths.
    * `exchange` -- the shared SH_EXCHANGE_TOKEN bearer (spec §5.3.1).
    * `janitor`  -- the sandbox host janitor's SH_JANITOR_TOKEN bearer (SBX0 §8.3).
    * `egress`   -- one configured KVM host's egress token (SBX0.2b §4.2); names the host.

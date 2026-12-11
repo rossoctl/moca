@@ -3,7 +3,8 @@ import http from 'node:http';
 import { generateKeyPairSync } from 'node:crypto';
 import { startControlPlane } from '../src/server.js';
 import { makeSigner } from '../src/token.js';
-import { makeDeps, type TestDeps } from './helpers/deps.js';
+import { HANDLERS } from '../src/handlers.js';
+import { alice, codeOf, ctx, makeDeps, type TestDeps } from './helpers/deps.js';
 
 /**
  * The installer bearer (SH_INSTALLER_TOKEN, server.ts authorize()): a static operator credential
@@ -98,6 +99,18 @@ describe('the installer bearer (SH_INSTALLER_TOKEN)', () => {
       authorization: 'Bearer installer-token-wrong-wrong-wrong-wrong',
     });
     expect(res.status).toBe(401);
+  });
+
+  it('still answers not_enrolled to an un-enrolled API token: the handler side, unchanged', async () => {
+    // The other side of the flavor change (#1295): authorize() admits any API token on the
+    // admin flavor (the installer check falls through to the shared verification), and the
+    // enrollment gate stays the handler's — an un-enrolled caller of GET /v1/policy on the
+    // sandbox profile gets 403 not_enrolled exactly as before.
+    const d2 = makeDeps({ config: { routeProfile: 'sandbox' } });
+    // alice and bob are on makeDeps' default allow list; this subject is not.
+    const outsider = { ...alice, sub: 'github:7777', tenant: 'github:7777' };
+    const code = await codeOf(() => HANDLERS.getPolicy!(ctx({ principal: outsider }), d2));
+    expect(code).toBe('not_enrolled');
   });
 
   it('is refused on every other api route: it is not an API token', async () => {
