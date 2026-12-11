@@ -257,6 +257,30 @@ describe('sbx rm moves them back (#1231)', () => {
     expect(t.warnings.join('\n')).toMatch(/malformed json entry/);
     expect(text(d, SETTINGS)).toBe(before);
   });
+
+  it.each([
+    ['to', '.mcp.json'],
+    ['to', 'opencode.json'],
+    ['to', SETTINGS],
+    ['file', LOCAL],
+    ['file', '.pi/settings.json'],
+  ])(
+    'refuses a record whose move names %s as %s, another file than its end, and edits nothing',
+    (key, name) => {
+      const d = dir();
+      put(d, SETTINGS, MINE);
+      writeAgentConfig(d);
+      const rec = json(d, '.sbx/agent-config.json');
+      const mv = rec.json.find((r: { op: string }) => r.op === 'moved');
+      mv[key] = name;
+      put(d, '.sbx/agent-config.json', JSON.stringify(rec));
+      const before = { settings: text(d, SETTINGS), local: text(d, LOCAL) };
+      const t = takeBackAgentConfig(d);
+      expect(t.recordKept).toBe(true);
+      expect(t.warnings.join('\n')).toMatch(/malformed json entry/);
+      expect({ settings: text(d, SETTINGS), local: text(d, LOCAL) }).toEqual(before);
+    },
+  );
 });
 
 describe('mocactl sbx up and rm with a local-tool allow rule (#1231)', () => {

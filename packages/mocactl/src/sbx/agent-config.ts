@@ -1150,6 +1150,13 @@ function loadManifest(root: string): { m?: Manifest; bad?: string } {
   return bad ? { bad } : { m: m as Manifest };
 }
 
+/**
+ * The names a record may give each file, as `recordable` lists them: its own, and where a link to
+ * it inside the repository leads (records name files after target()). `settings` and `local` are
+ * settings.json's and settings.local.json's alone, the two ends of a move (#1231).
+ */
+type Recordable = { json: string[]; md: string[]; settings: string[]; local: string[] };
+
 /** The JSON and Markdown files `sbx up` writes, and the directory it may create. */
 const JSON_FILES = [
   MCP_JSON,
@@ -1171,7 +1178,7 @@ const DIRS = [dirname(SETTINGS), dirname(BOB_SETTINGS), dirname(PI_MCP)];
  * is a link inside the repository (a record holds the path written, after links). A forged or
  * stale entry naming any other file (`package.json`) is a malformed record, never edited.
  */
-function recordable(root: string): { json: string[]; md: string[] } {
+function recordable(root: string): Recordable {
   const via = (names: string[]) =>
     uniq(
       names.flatMap((f) => {
@@ -1182,7 +1189,12 @@ function recordable(root: string): { json: string[]; md: string[] } {
         }
       }),
     );
-  return { json: via(JSON_FILES), md: via(MD_FILES) };
+  return {
+    json: via(JSON_FILES),
+    md: via(MD_FILES),
+    settings: via([SETTINGS]),
+    local: via([SETTINGS_LOCAL]),
+  };
 }
 
 /** A path inside the repository, as `sbx up` records one: relative, no `..`, no `.git`. */
@@ -1196,7 +1208,7 @@ const isStr = (v: unknown): v is string => typeof v === 'string';
 const isKeys = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
 
 /** What is wrong with a version-1 record's shape, or undefined when every entry is well-formed. */
-function manifestProblem(m: Json, ok: { json: string[]; md: string[] }): string | undefined {
+function manifestProblem(m: Json, ok: Recordable): string | undefined {
   for (const k of ['files', 'dirs', 'json', 'markdown'] as const) {
     if (!Array.isArray(m[k])) return `has no ${k} list`;
   }
@@ -1223,14 +1235,17 @@ function manifestProblem(m: Json, ok: { json: string[]; md: string[] }): string 
         // Only whitespace was ever inside an emptied container that up recorded (noteInner).
         return isStr(r.inner) && r.inner.trim() === '';
       // Only rules for local tools, only out of settings.json's allow list and into
-      // settings.local.json: a record naming anything else is not one sbx up writes.
+      // settings.local.json: a record naming anything else is not one sbx up writes. `to` is what
+      // rm's stranded warning and keepIn compare against, so it is settings.local.json's name, not
+      // any file up writes (review, #1307).
       case 'moved':
         return (
+          one(ok.settings)(r.file) &&
+          one(ok.local)(r.to) &&
           same(r.path, ['permissions', 'allow']) &&
           isKeys(r.value) &&
           r.value.length > 0 &&
           r.value.every((v) => CLAUDE_DENY.includes(ruleTool(v))) &&
-          one(ok.json)(r.to) &&
           isStr(r.before) &&
           isStr(r.after)
         );
