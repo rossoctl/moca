@@ -846,9 +846,9 @@ export async function cmdCreate(
       );
       if (typeof r === 'string' || r instanceof ApiError) {
         // The sandbox exists either way: named, so a --json caller can look at it or delete it.
-        const text = r instanceof ApiError ? describeError(r) : r;
-        if (c.json)
-          c.io.out(JSON.stringify({ ...s, ...withSetMode, seed: { error: text } }) + '\n');
+        const seed =
+          r instanceof ApiError ? { error: describeError(r), code: r.code } : { error: r };
+        if (c.json) c.io.out(JSON.stringify({ ...s, ...withSetMode, seed }) + '\n');
         else c.io.out(`${id}\n`);
         if (r instanceof ApiError) {
           c.io.err(`sbx: ${id}: created, but its seed failed`);

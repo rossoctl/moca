@@ -630,8 +630,8 @@ describe('create --template id@build, --seed', () => {
     expect(s.ws.get(SBX).sent).toEqual([]);
   });
 
-  it('--seed: a refusal from the API while seeding still names the sandbox, in --json too', async () => {
-    const busy = () => {
+  describe('--seed: a refusal from the API while seeding still names the sandbox', () => {
+    const refusedAt = (routes: Parameters<typeof world>[0]) => {
       const ws = workspaces();
       const w = world({
         'POST /v1/sandboxes': () => ({
@@ -639,23 +639,58 @@ describe('create --template id@build, --seed', () => {
           body: { ...sandbox({ template: 'my-python' }), buildId: BUILD_ID },
         }),
         'GET /v1/templates/my-python': () => ({
-          status: 409,
-          body: { error: 'template_busy', message: 'the template is busy' },
+          status: 200,
+          body: template({ builds: [build({ spec: { seed: 'true', tools: ['bash'] } })] }),
         }),
+        ...routes,
       });
       return { w, run: (argv: string[]) => w.run(argv, { execFactory: ws.factory }) };
     };
-    let s = busy();
-    expect(await s.run(['create', '--template', 'my-python', '--seed', '--json'])).toBe(1);
-    expect(JSON.parse(s.w.out())).toMatchObject({
-      id: SBX,
-      seed: { error: expect.stringContaining('the template is busy') },
+    const expectNamed = async (
+      routes: Parameters<typeof world>[0],
+      code: string,
+      message: string,
+    ) => {
+      let s = refusedAt(routes);
+      expect(await s.run(['create', '--template', 'my-python', '--seed', '--json'])).toBe(1);
+      expect(JSON.parse(s.w.out())).toMatchObject({
+        id: SBX,
+        seed: { error: expect.stringContaining(message), code },
+      });
+      expect(s.w.err()).toContain(`sbx: ${SBX}: created, but its seed failed`);
+      expect(s.w.err()).toContain(`sbx: ${message}`);
+      s = refusedAt(routes);
+      expect(await s.run(['create', '--template', 'my-python', '--seed'])).toBe(1);
+      expect(s.w.out()).toBe(`${SBX}\n`);
+    };
+
+    it('the template read (409 template_busy)', async () => {
+      await expectNamed(
+        {
+          'GET /v1/templates/my-python': () => ({
+            status: 409,
+            body: { error: 'template_busy', message: 'the template is busy' },
+          }),
+        },
+        'template_busy',
+        'the template is busy',
+      );
     });
-    expect(s.w.err()).toContain(`sbx: ${SBX}: created, but its seed failed`);
-    expect(s.w.err()).toContain('sbx: the template is busy');
-    s = busy();
-    expect(await s.run(['create', '--template', 'my-python', '--seed'])).toBe(1);
-    expect(s.w.out()).toBe(`${SBX}\n`);
+
+    it('the exec token mint (503 server_busy)', async () => {
+      await expectNamed(
+        {
+          [`POST /v1/sandboxes/${SBX}/token`]: () => ({
+            status: 503,
+            body: { error: 'server_busy', message: 'the server is busy' },
+            headers: { 'retry-after': '5' },
+          }),
+        },
+        'server_busy',
+        // A 503 is worded as the control plane's unavailability (describeError), as today.
+        'the control plane is unavailable — try again shortly',
+      );
+    });
   });
 });
 
