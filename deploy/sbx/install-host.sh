@@ -52,11 +52,12 @@
 #     so it never starts any moca-egress.service the host has; --egress warns only about egress workers.
 #
 # Touches ONLY its own files: the template unit, its ExecStopPost= helper
-# $SBX_LIBEXEC_DIR/sbx-reap-vms.sh, sbx.slice, sbx-<id>.slice, $SBX_ENV_DIR, and the
+# $SBX_LIBEXEC_DIR/sbx-reap-vms.sh, sbx.slice (and its drop-in sbx.slice.d/memory-accounting.conf),
+# sbx-<id>.slice, $SBX_ENV_DIR, and the
 # worker's directories under $SBX_SRV. Never another install on the same host. Every file it writes
 # is listed in $SBX_ENV_DIR/manifest, and --uninstall is the undo (spec §8.2): it removes the
 # worker's files and, once no worker is left in the manifest, the shared template unit, its helper,
-# sbx.slice and the moca-egress unit it installed (and its env file, unless the operator edited it). It leaves workspace data in place (the janitor, or the operator, removes that).
+# sbx.slice with its drop-in, and the moca-egress unit it installed (and its env file, unless the operator edited it). It leaves workspace data in place (the janitor, or the operator, removes that).
 # --keep-shared removes only the worker's own files, even for the last worker: the shared units,
 # moca-egress and its credential injection stay for the next worker (the host agent's removal of a
 # retired build runs it so, so a client's retire never takes a host's egress setup). A plain
@@ -673,10 +674,20 @@ uninstall_egress_credentials() {
 
 # The template unit, sbx.slice and the unit's ExecStopPost= helper ($SBX_LIBEXEC_DIR/sbx-reap-vms.sh,
 # #795: it ends the VMs a stopped worker left in its slice). All three are shared by every worker, so
-# all three are `unit` lines: remove_shared_units removes them with the last worker.
+# all three are `unit` lines: remove_shared_units removes them with the last worker. So is sbx.slice's
+# drop-in sbx.slice.d/memory-accounting.conf (#1124): MemoryAccounting=yes, so systemd itself, not a
+# build, keeps the memory controller on in sbx.slice, where a template build bounds its own two VMs
+# (deploy/microvm/build-snapshot.sh's build-<pid>-<role> cgroups). The slice is systemd's and not
+# delegated, so nothing else may write its cgroup.subtree_control: a later daemon-reload would undo it.
 install_units() {
-  install -d -m 0755 "$SBX_UNIT_DIR" "$SBX_LIBEXEC_DIR"
+  install -d -m 0755 "$SBX_UNIT_DIR" "$SBX_LIBEXEC_DIR" "$SBX_UNIT_DIR/sbx.slice.d"
   install -m 0644 "$SCRIPT_DIR/sbx.slice" "$SBX_UNIT_DIR/sbx.slice"
+  {
+    printf '# Installed by deploy/sbx/install-host.sh (#1124): memory accounting for sbx.slice, where a\n'
+    printf "# template build's two VMs each get a memory-bounded cgroup beside the workers' slices.\n"
+    printf '[Slice]\nMemoryAccounting=yes\n'
+  } >"$SBX_UNIT_DIR/sbx.slice.d/memory-accounting.conf"
+  chmod 0644 "$SBX_UNIT_DIR/sbx.slice.d/memory-accounting.conf"
   install -m 0755 "$SCRIPT_DIR/reap-vms.sh" "$SBX_LIBEXEC_DIR/sbx-reap-vms.sh"
   sed -e "s#^EnvironmentFile=/etc/sbx/#EnvironmentFile=$SBX_ENV_DIR/#" \
     -e "s#^ExecStopPost=-/usr/local/libexec/#ExecStopPost=-$SBX_LIBEXEC_DIR/#" \
@@ -684,6 +695,7 @@ install_units() {
     >"$SBX_UNIT_DIR/sbx-worker@.service"
   chmod 0644 "$SBX_UNIT_DIR/sbx-worker@.service"
   record "unit $SBX_UNIT_DIR/sbx.slice"
+  record "unit $SBX_UNIT_DIR/sbx.slice.d/memory-accounting.conf"
   record "unit $SBX_UNIT_DIR/sbx-worker@.service"
   record "unit $SBX_LIBEXEC_DIR/sbx-reap-vms.sh"
 }
@@ -1260,6 +1272,8 @@ remove_shared_units() {
     # first. Its worker slices were stopped by their own uninstalls, so nothing runs in it.
     [[ "$path" != *.slice ]] || systemctl stop "$(basename "$path")" || true
     rm -f "$path"
+    # A drop-in's directory goes with its last file.
+    [[ "$(dirname "$path")" != *.d ]] || rmdir "$(dirname "$path")" 2>/dev/null || true
     drop_manifest_lines -x -e "unit $path"
     log "removed $path (no SBX0 worker left on this host)"
   done < <(grep '^unit ' "$SBX_ENV_DIR/manifest" || true)

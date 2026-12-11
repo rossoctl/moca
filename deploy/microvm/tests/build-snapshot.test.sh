@@ -2750,7 +2750,7 @@ printf '%s\n' '#!/bin/sh' 'echo "systemctl $*" >>"$BVM_LOG"' \
 chmod 0755 "$bvm_root/bin/chroot" "$bvm_root/sysd/systemctl"
 # bvm_tree KIND: a fresh fake tree. full: cgroup v2, sbx.slice with the memory controller on for its
 # children and one worker slice holding a pool-0 (what must stay untouched); memoff: the controller
-# off, and turned on by a write as the kernel would; nomem: off, and cannot be turned on; noslice: no
+# off, in a writable file (which the build must leave alone); nomem: off, unreadable; noslice: no
 # sbx.slice; nov2: not a cgroup v2 mount at all.
 bvm_tree() {
   rm -rf "$bvm_root/cg"
@@ -2789,7 +2789,11 @@ bvm_run() {
     export BVM_LOG="$bvm_root/log" BVM_CG="$bvm_root/cg"
     PATH="$bvm_root/bin:${5:-}/usr/bin:/bin"
     log() { echo "build-snapshot.sh: $*" >&2; }
-    rmdir() { rm -f "$1"/memory.* "$1"/cgroup.* 2>/dev/null; command rmdir "$1"; }
+    rmdir() {
+      if [ -n "${BVM_KEEP_KILL:-}" ] && [ -f "$1/cgroup.kill" ]; then cat "$1/cgroup.kill" >>"$BVM_KEEP_KILL"; fi
+      rm -f "$1"/memory.* "$1"/cgroup.* 2>/dev/null
+      command rmdir "$1"
+    }
     jail_unmount_dev() { :; }
     rm_rf_jail() { rm -rf "$@"; }
     BUILD_VM_MEMORY_BOUND="$mode" BUILD_VM_PARENT_CGROUP=sbx.slice BUILD_VM_CGROUP_ROOT="$bvm_root/cg"
@@ -2904,12 +2908,19 @@ rc="$(bvm_run off verify ok 0)"
 check "off: no cgroup, the VMM runs as before, with a warning" \
   "$rc $(grep -c '^vmm cg=' "$bvm_root/log") $(grep -cF 'warning: the verify VM runs with NO memory bound (BUILD_VM_MEMORY_BOUND=off)' "$bvm_root/err")" "0 0 1"
 
-# The memory controller off for sbx.slice's children, as on a slice systemd has just started with
-# no children yet: turned on by one write (a slice holds no processes, so the kernel accepts it).
+# The memory controller off for sbx.slice's children, in a writable cgroup.subtree_control: it is
+# systemd's slice, not delegated, so the build never turns the controller on itself. auto runs
+# unbounded with a warning, and the file is left as it was.
 bvm_tree memoff
+before="$(bvm_others)"
 rc="$(bvm_run auto quiesce ok 0)"
-check "memory controller off but enabled by a write: bounded as normal" \
-  "$rc $(grep -cE "^vmm cg=build-[0-9]+-quiesce procs=[0-9]+ max=$q_bytes\$" "$bvm_root/log") $(grep -cw memory "$bvm_root/cg/sbx.slice/cgroup.subtree_control")" "0 1 1"
+check "memory controller off: auto warns and runs unbounded, writing nothing to sbx.slice's cgroup.subtree_control" \
+  "$rc $(grep -c '^vmm cg=' "$bvm_root/log") $(grep -cF 'the memory controller is not enabled' "$bvm_root/err") $(cat "$bvm_root/cg/sbx.slice/cgroup.subtree_control")" "0 0 1 pids"
+check "memory controller off: nothing in the tree changed" "$(bvm_others)" "$before"
+bvm_tree memoff
+rc="$(bvm_run required quiesce ok 0)"
+check "memory controller off: required fails the build before the VMM starts" \
+  "$rc $(grep -c '^vmm pid=' "$bvm_root/log")" "1 0"
 
 # A fresh host: sbx.slice is not started yet (no worker since boot). A single slice name is started
 # with systemctl, then used.
@@ -2940,6 +2951,29 @@ check "a live build's cgroup is left alone" \
   "$([ -d "$bvm_root/cg/sbx.slice/build-$live-quiesce" ] && cat "$bvm_root/cg/sbx.slice/build-$live-quiesce/memory.max")" "1"
 kill "$orphan" "$live" 2>/dev/null || true
 wait "$orphan" "$live" 2>/dev/null || true
+
+# With cgroup.kill (kernel 5.14 and later) the sweep kills through it, atomically, and does not kill
+# the listed pids one by one. The fake cgroup.kill is a plain file: the sweep's write is recorded in
+# it, while a pid listed in cgroup.procs stays alive, which only the procs fallback would kill.
+bvm_tree full
+sleep 0 &
+dead_pid=$!
+wait "$dead_pid"
+sleep 30 &
+bystander=$!
+d="$bvm_root/cg/sbx.slice/build-$dead_pid-quiesce"
+mkdir -p "$d"
+: >"$d/cgroup.kill"
+echo "$bystander" >"$d/cgroup.procs"
+# The shadowed rmdir would remove the record: keep a copy of what was written first.
+cp_rmdir_keep="$bvm_root/kill-written"
+: >"$cp_rmdir_keep"
+rc="$(BVM_KEEP_KILL="$cp_rmdir_keep" bvm_run auto verify ok 0)"
+check "a stale cgroup with cgroup.kill: 1 is written to it, the procs loop is not used, the cgroup removed" \
+  "$rc $(cat "$cp_rmdir_keep") $(ps -p "$bystander" >/dev/null 2>&1 && echo procs-untouched || echo procs-killed) $([ -d "$d" ] && echo kept || echo removed)" \
+  "0 1 procs-untouched removed"
+kill "$bystander" 2>/dev/null || true
+wait "$bystander" 2>/dev/null || true
 
 # The settings are checked before anything runs (exit 2, with the usage-style message).
 bvm_args=(--kernel /nonexistent --rootfs /nonexistent --agent /nonexistent --image test --guest-ram-mb 2048)

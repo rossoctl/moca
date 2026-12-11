@@ -1950,8 +1950,14 @@ build_vm_parent_ready() {
 # build_vm_sweep_stale DIR: remove the build cgroups a build that is gone left in DIR. Outside the
 # host agent's service cgroup, a build VM is no longer stopped with that service: a build killed
 # with no chance to run its EXIT trap (SIGKILL) leaves its VMM running in its build-<pid>-<role>.
-# Only a cgroup whose <pid> is not a live process is swept; one whose pid is alive (this build,
-# another build running beside it, or a reused pid) is left alone. Always returns 0.
+# Only a cgroup whose <pid> is not a live process is swept, through cgroup.kill (atomic: nothing in
+# the cgroup can fork past it), or by killing the pids in cgroup.procs on a kernel without it
+# (before 5.14). One whose pid is alive (this build, another build running beside it) is left alone.
+# Pid reuse fails safe: if an unrelated live process now holds a gone build's pid, the sweep takes
+# the build for alive and the cgroup leaks (named by the samplers); nothing is killed. This assumes
+# every build runs in the host's PID namespace, so `ps -p` sees the pid the name records:
+# template-build.sh runs this script directly (podman only pulls the image). A build run inside a
+# container would break that, and its cgroups must not be swept from the host. Always returns 0.
 build_vm_sweep_stale() {
   local d name pid p i
   for d in "$1"/build-*-quiesce "$1"/build-*-verify; do
@@ -1966,9 +1972,13 @@ build_vm_sweep_stale() {
     if [ "$pid" = "$$" ] || ps -p "$pid" >/dev/null 2>&1; then
       continue
     fi
-    while read -r p; do
-      [ -z "$p" ] || kill -KILL "$p" 2>/dev/null || true
-    done <"$d/cgroup.procs" 2>/dev/null || true
+    if [ -e "$d/cgroup.kill" ]; then
+      { printf '1\n' >"$d/cgroup.kill"; } 2>/dev/null || true
+    else
+      while read -r p; do
+        [ -z "$p" ] || kill -KILL "$p" 2>/dev/null || true
+      done <"$d/cgroup.procs" 2>/dev/null || true
+    fi
     i=0
     while [ -d "$d" ] && ! rmdir "$d" 2>/dev/null && [ "$i" -lt 50 ]; do
       i=$((i + 1))
@@ -1984,11 +1994,10 @@ build_vm_sweep_stale() {
 }
 
 # build_vm_memory_controller DIR: the memory controller is enabled for DIR's children, so a child
-# has a memory.max at all. Enabled once if it is not: a slice holds no processes of its own, so the
-# kernel accepts it.
+# has a memory.max at all. Read only, never turned on here: the parent is systemd's slice, not
+# delegated, and a later daemon-reload could take the controller away under a running build. On
+# SBX0 hosts install-host.sh's sbx.slice drop-in (MemoryAccounting=yes) is what keeps it on.
 build_vm_memory_controller() {
-  grep -qw memory "$1/cgroup.subtree_control" 2>/dev/null && return 0
-  { printf '+memory\n' >"$1/cgroup.subtree_control"; } 2>/dev/null || return 1
   grep -qw memory "$1/cgroup.subtree_control" 2>/dev/null
 }
 

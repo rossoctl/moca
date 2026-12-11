@@ -352,6 +352,13 @@ pass 'a re-install refuses an active worker with VMs (pool-N cgroups) or open le
 
 [[ -f "$SBX_UNIT_DIR/sbx-worker@.service" && -f "$SBX_UNIT_DIR/sbx.slice" ]] || fail 'template unit or parent slice missing'
 [[ -f "$SBX_UNIT_DIR/sbx-sbx_py312.slice" ]] || fail 'per-worker slice missing'
+# #1124: systemd, not a template build, keeps the memory controller on in sbx.slice, where a build
+# bounds its own two VMs; recorded as a shared unit.
+DROPIN="$SBX_UNIT_DIR/sbx.slice.d/memory-accounting.conf"
+[[ -f "$DROPIN" ]] || fail 'sbx.slice has no memory-accounting drop-in'
+[[ "$(grep -v '^#' "$DROPIN")" == "$(printf '[Slice]\nMemoryAccounting=yes')" ]] || fail "the drop-in is not [Slice] MemoryAccounting=yes: $(cat "$DROPIN")"
+grep -qx "unit $DROPIN" "$SBX_ENV_DIR/manifest" || fail 'the drop-in is not a shared unit line in the manifest'
+pass 'sbx.slice gets a drop-in with MemoryAccounting=yes, recorded as a shared unit (#1124)'
 grep -qx 'Slice=sbx-%i.slice' "$SBX_UNIT_DIR/sbx-worker@.service" || fail 'unit is not in its worker slice'
 grep -qx 'AssertPathExists=/dev/kvm' "$SBX_UNIT_DIR/sbx-worker@.service" || fail 'unit lacks AssertPathExists=/dev/kvm'
 grep -qx 'StartLimitIntervalSec=300' "$SBX_UNIT_DIR/sbx-worker@.service" || fail 'unit lacks StartLimitIntervalSec=300'
@@ -516,6 +523,7 @@ grep -qx "unit $SBX_UNIT_DIR/sbx.slice" "$M" || fail 'the manifest lost the shar
 bash "$INSTALL" --uninstall ba >"$TMP/out" 2>&1 || fail 'uninstall ba'
 bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default (no worker after it)'
 [[ ! -e "$SBX_UNIT_DIR/sbx-worker@.service" && ! -e "$SBX_UNIT_DIR/sbx.slice" ]] || fail 'shared units kept after the last worker'
+[[ ! -e "$SBX_UNIT_DIR/sbx.slice.d" ]] || fail 'the sbx.slice drop-in (or its directory) kept after the last worker'
 [[ ! -e "$REAP" ]] || fail "$REAP kept after the last worker"
 grep -q "removed $REAP" "$TMP/out" || fail "the last uninstall does not say it removed $REAP"
 grep -q "removed $SBX_UNIT_DIR/sbx-worker@.service" "$TMP/out" && grep -q "removed $SBX_UNIT_DIR/sbx.slice" "$TMP/out" ||
