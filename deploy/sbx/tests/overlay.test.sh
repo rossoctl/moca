@@ -153,7 +153,7 @@ for k in SH_WORKER_TOKENS SH_WORKER_TOKEN_TTL_SECONDS; do
   [[ "$(cp_env "$k" | jq -r '.valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == "sbx-settings/$k/true" ]] ||
     fail "$k must be read from sbx-settings, optional"
 done
-# The lease policy keys are optional: absent, the control plane's defaults apply (per-exec,lease, 1800 s).
+# The lease policy keys are optional: absent, the control plane's defaults apply (per-exec,lease,lease+processes, 1800 s).
 for k in SH_SANDBOX_MODES_ALLOWED SH_SANDBOX_IDLE_CEILING_S SH_SANDBOX_CACHE_DROP_CEILING_S; do
   [[ "$(cp_env "$k" | jq -r .valueFrom.configMapKeyRef.optional)" == true ]] ||
     fail "$k must be optional (the control plane defaults it)"

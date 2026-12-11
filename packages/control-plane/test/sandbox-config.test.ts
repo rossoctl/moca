@@ -169,9 +169,9 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
       execEndpoint: 'sbx-exec.apps.example.invalid:443',
     });
     expect(c.sandbox!.templates.map((t) => t.worker)).toEqual(['sbx_default', 'sbx_node22']);
-    // Lease-mode policy (lease-mode spec §8.1): level 1 is allowed by default since the security
-    // review's §6 sign-off (#844); level 2 stays off unless an operator lists it.
-    expect([...c.sandbox!.modesAllowed].sort()).toEqual(['lease', 'per-exec']);
+    // Lease-mode policy (lease-mode spec §8.1): levels 1 and 2 are allowed by default since the
+    // security review's §6 and §7 sign-offs (#844); a create still opts in to a lease mode.
+    expect([...c.sandbox!.modesAllowed].sort()).toEqual(['lease', 'lease+processes', 'per-exec']);
     expect(c.sandbox!.idleCeilingS).toBe(1800);
     expect(c.sandbox!.cacheDropCeilingS).toBe(1800);
   });
@@ -226,8 +226,8 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
     ]);
     expect(modes('per-exec')).toEqual(['per-exec']);
     expect(modes('lease,lease')).toEqual(['lease']);
-    expect(modes('')).toEqual(['lease', 'per-exec']);
-    expect(modes(undefined)).toEqual(['lease', 'per-exec']);
+    expect(modes('')).toEqual(['lease', 'lease+processes', 'per-exec']);
+    expect(modes(undefined)).toEqual(['lease', 'lease+processes', 'per-exec']);
   });
 
   it('refuses an unknown or empty mode list at boot, without echoing it', () => {
