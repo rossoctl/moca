@@ -581,8 +581,8 @@ grep -q 'sbx_default sbx_py312' "$TMP/out" || fail 'the lowering refusal does no
 grep -qx 'SH_WORKSPACE_IDLE=768h' "$GEN/workers/sbx_default/worker.env" || fail 'the refused lowering rewrote a bundle'
 pass 'SBX_LOWER_WORKSPACE_IDLE=1 is refused without SBX_ACK_HOSTS=1, with no advice to reinstall now'
 
-# Acknowledged: the lower idle is written. The in-flight cap is the relay's too, so it moves the hash
-# on both pods (the apply rolls them).
+# Acknowledged: the lower idle is written. The lowered maximum moves the control plane's hash and the
+# in-flight cap the relay's (the apply rolls both).
 run_setup export SBX_MAX_LIFETIME_DAYS=20 SBX_LOWER_WORKSPACE_IDLE=1 SBX_MAX_INFLIGHT=4 SBX_ACK_HOSTS=1 ||
   fail 'an acknowledged lowered idle failed'
 grep -q 'WARNING: SH_WORKSPACE_IDLE is lowered from 768h to 528h' "$TMP/out" || fail 'the acknowledged lowering does not warn'
@@ -594,7 +594,7 @@ grep -q 'WARNING: SH_WORKSPACE_IDLE changed, with a lower SH_WORKSPACE_IDLE: re-
 grep -qx 'SH_WORKSPACE_IDLE=528h' "$GEN/workers/sbx_default/worker.env" || fail 'the acknowledged lowering did not write 528h'
 render
 [[ "$(pod_hash moca-control-plane)" != "$cp_hash" && "$(pod_hash sandbox-relay)" != "$relay_hash" ]] ||
-  fail 'a change to the in-flight cap did not move the hash on both pods'
+  fail 'a change to the maximum lifetime and the in-flight cap did not move the hash on both pods'
 pass 'with SBX_LOWER_WORKSPACE_IDLE=1 and SBX_ACK_HOSTS=1 the lower idle (528h) is written, and the hash follows'
 
 # A raise alters the workers' SH_WORKSPACE_IDLE, which a running worker keeps until install-host.sh
@@ -1466,8 +1466,8 @@ pass 'SBX_STORAGE_CLASS against combined'"'"'s existing moca-credentials PVC: re
 
 # 14a. Off is byte-identical: the generated kustomization.yaml, both ConfigMaps, the applied object
 # set and both hashes are today's, written out here as the golden copy (each recomputed from today's
-# definition: the control plane's from every settings line, the relay's from its two, each with the
-# keyset and the two route certificates).
+# definition: the control plane's from every settings line it reads, the relay's from its two, each
+# with the keyset and the two route certificates; the in-flight cap is the relay's alone, #1214).
 reset_state
 run_setup true || fail 'first run (egress off) failed'
 HASH="$({
@@ -1475,7 +1475,7 @@ HASH="$({
   printf '%s\n' 'SH_ALLOWED_SUBJECTS=github:1,github:2' "SH_SANDBOX_TEMPLATES=$(jq -c . "$TMP/templates.json")" \
     'SH_SANDBOX_EXEC_ENDPOINT=sbx-exec.apps.example.invalid:443' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' \
     'SH_SANDBOX_LIFETIME_SECONDS=604800' 'SH_SANDBOX_MAX_LIFETIME_SECONDS=2592000' 'SH_SANDBOX_TOKEN_TTL_SECONDS=900' 'SH_SANDBOX_RETENTION_SECONDS=1209600' \
-    'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' 'SH_SANDBOX_MAX_INFLIGHT=2' \
+    'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' \
     'SH_SANDBOX_MODES_ALLOWED=per-exec,lease' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
@@ -2255,3 +2255,98 @@ reset_state
 run_setup export SBX_WORKSPACE_IMAGE_MB=4096 || fail "SBX_WORKSPACE_IMAGE_MB=4096 was refused: $(tail -2 "$TMP/out")"
 grep -qx 'SH_WORKSPACE_IMAGE_MB=4096' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle does not carry SBX_WORKSPACE_IMAGE_MB=4096'
 pass 'SBX_WORKSPACE_IMAGE_MB=4096 (above the old fixed 2048) is accepted when the disk check holds'
+
+# 21. Each pod's settings hash covers what that pod reads (#1214). A shim openssl keeps each `dgst`
+#     input, so what each hash covers is read back from the run, not recomputed here. The guard:
+#     every moca-settings or sbx-settings key the rendered control plane (and, on combined, the
+#     supervisor) maps, base and overlay alike, that the run writes is a line of SETTINGS_HASH's
+#     input, with its value, and likewise every key the relay maps in RELAY_HASH's; so an edit that
+#     drops a key the control plane reads from its hash fails here. SH_SANDBOX_MAX_INFLIGHT, which
+#     only the relay reads, is in the relay's input alone.
+mkdir -p "$TMP/dgstssl"
+printf '#!/usr/bin/env bash\nif [[ "$1" == dgst ]]; then f="$MOCK_DGST/$(ls "$MOCK_DGST" | wc -l | tr -d " ")"; cat >"$f"; exec %q "$@" <"$f"; fi\nexec %q "$@"\n' \
+  "$REAL_OPENSSL" "$REAL_OPENSSL" >"$TMP/dgstssl/openssl"
+chmod +x "$TMP/dgstssl/openssl"
+# dgst_run ARGS...: run_setup with the shim, the dgst inputs in $TMP/dgst; then CP_IN and RELAY_IN
+# name the control plane's and the relay's hash inputs.
+dgst_run() {
+  rm -rf "$TMP/dgst"; mkdir -p "$TMP/dgst"
+  run_setup eval "export PATH=\"$TMP/dgstssl:\$PATH\" MOCK_DGST=\"$TMP/dgst\"; $*" || fail "the run failed: $*"
+  CP_IN="$(grep -la '^SH_ALLOWED_SUBJECTS=' "$TMP"/dgst/* | head -1)"
+  RELAY_IN="$(for f in "$TMP"/dgst/*; do ! grep -aqxF 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' < <(head -n 1 "$f") || echo "$f"; done | head -1)"
+  [[ -n "$CP_IN" && -n "$RELAY_IN" && "$CP_IN" != "$RELAY_IN" ]] || fail 'the shim did not catch both hash inputs'
+}
+# mapped DEPLOYMENT CONTAINER: the moca-settings and sbx-settings keys that container maps, one
+# 'map key' per line; it must not read either map whole (envFrom), or every key would count.
+mapped() {
+  local c
+  c="$(robj Deployment "$1" | jq -c --arg c "$2" '.spec.template.spec.containers[] | select(.name == $c)')"
+  [[ -n "$c" ]] || fail "no container $2 in Deployment $1"
+  ! jq -e '[.envFrom[]?.configMapRef.name] | any(. == "moca-settings" or . == "sbx-settings")' <<<"$c" >/dev/null ||
+    fail "$1 reads a settings map whole (envFrom): hash every key, or map them one by one"
+  jq -r '.env[]?.valueFrom.configMapKeyRef | select(. != null) | select(.name == "moca-settings" or .name == "sbx-settings") | "\(.name) \(.key)"' <<<"$c"
+}
+# covered INPUT DEPLOYMENT CONTAINER: every key the container maps that the run wrote is a line of
+# INPUT (with its value when one line); prints how many were checked.
+covered() {
+  local input="$1" map key v n=0 refs
+  refs="$(mapped "$2" "$3")"
+  while read -r map key; do
+    [[ -n "$key" ]] || continue
+    jq -e --arg k "$key" '.data | has($k)' "$MOCK_STATE/configmap-$map.json" >/dev/null || continue
+    v="$(cm "$map" "$key")"
+    if [[ "$v" == *$'\n'* ]]; then grep -q "^$key=" "$input"; else grep -qxF -- "$key=$v" "$input"; fi ||
+      fail "$2 maps $map/$key, but its settings hash does not cover it"
+    n=$((n + 1))
+  done <<<"$refs"
+  [[ "$n" -gt 0 ]] || fail "no settings key checked for $2"
+  echo "$n"
+}
+reset_state
+dgst_run "export SBX_MAX_CONCURRENT_CREATES=8 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm-a SBX_TEMPLATE_AUTO_INSTALL=1 SBX_WORKER_TOKEN_TTL_S=86400 SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1"
+render; render_json
+# One assignment per line: in `a="$(x)" b="$(y)"` only y's status counts, so x's fail would be lost.
+n_cp="$(covered "$CP_IN" moca-control-plane control-plane)"
+n_relay="$(covered "$RELAY_IN" sandbox-relay sandbox-relay)"
+! grep -q '^SH_SANDBOX_MAX_INFLIGHT=' "$CP_IN" || fail 'the control plane'"'"'s settings hash covers the relay-only SH_SANDBOX_MAX_INFLIGHT'
+grep -qx 'SH_SANDBOX_MAX_INFLIGHT=2' "$RELAY_IN" || fail 'the relay'"'"'s settings hash does not cover SH_SANDBOX_MAX_INFLIGHT'
+m="$(mapped moca-control-plane control-plane)"
+! grep -q ' SH_SANDBOX_MAX_INFLIGHT$' <<<"$m" || fail 'the control plane maps SH_SANDBOX_MAX_INFLIGHT: it is no longer relay-only'
+pass "each pod's settings hash covers every settings key it maps ($n_cp for the control plane, $n_relay for the relay), and the in-flight cap is the relay's alone"
+
+# The same guard on combined, for the control plane and the supervisor (both on SETTINGS_HASH).
+rm -rf "$MOCK_STATE"; mkdir -p "$MOCK_STATE"; : >"$MOCK_LOG"
+GEN0="$GEN"; GEN="$REPO/deploy/sbx/.generated-moca-sbx-combined-test"; rm -rf "$GEN"
+RW="ghcr.io/example/moca-remote-worker@sha256:$(printf 'a%.0s' {1..64})"
+MI="ghcr.io/example/moca@sha256:$(printf 'b%.0s' {1..64})"
+dgst_run "export SBX_PROFILE=combined SBX_MOCA_HOST=moca.apps.example.invalid SBX_NAMESPACE=moca-sbx-combined-test SBX_SANDBOX_IMAGE=$RW SBX_IMAGE=$MI"
+render; render_json
+n_cp="$(covered "$CP_IN" moca-control-plane control-plane)"
+n_relay="$(covered "$RELAY_IN" sandbox-relay sandbox-relay)"
+n_sup=0
+[[ -n "$(robj Deployment moca-supervisor)" ]] || fail 'combined renders no moca-supervisor'
+for c in $(robj Deployment moca-supervisor | jq -r '.spec.template.spec.containers[].name'); do
+  m="$(mapped moca-supervisor "$c")"
+  [[ -n "$m" ]] || continue
+  n="$(covered "$CP_IN" moca-supervisor "$c")"
+  n_sup=$((n_sup + n))
+done
+! grep -q '^SH_SANDBOX_MAX_INFLIGHT=' "$CP_IN" || fail 'on combined, the control plane'"'"'s settings hash covers SH_SANDBOX_MAX_INFLIGHT'
+GEN="$GEN0"
+pass "on combined too: the control plane's ($n_cp keys), the supervisor's ($n_sup) and the relay's ($n_relay) settings hashes cover every key each maps"
+
+# A change to the in-flight cap alone rolls the relay and leaves the control plane be; a change to a
+# key the control plane reads (the idle ceiling) still rolls the control plane.
+reset_state
+run_setup true || fail 'the baseline run failed'
+render
+cp_hash="$(pod_hash moca-control-plane)" relay_hash="$(pod_hash sandbox-relay)"
+run_setup export SBX_MAX_INFLIGHT=3 || fail "SBX_MAX_INFLIGHT=3 failed: $(tail -2 "$TMP/out")"
+[[ "$(cm sbx-settings SH_SANDBOX_MAX_INFLIGHT)" == 3 ]] || fail 'the in-flight cap did not reach sbx-settings'
+render
+[[ "$(pod_hash sandbox-relay)" != "$relay_hash" ]] || fail 'a change to the in-flight cap did not roll the relay'
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'a change to the in-flight cap alone rolled the control plane (#1214)'
+run_setup export SBX_MAX_INFLIGHT=3 SBX_IDLE_CEILING_S=900 || fail "SBX_IDLE_CEILING_S=900 failed: $(tail -2 "$TMP/out")"
+render
+[[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'a change to the idle ceiling did not roll the control plane'
+pass 'SBX_MAX_INFLIGHT alone rolls the relay and leaves the control plane'"'"'s hash as it was; the idle ceiling still rolls the control plane'

@@ -254,8 +254,8 @@
 # dropped from SBX_WORKERS has its token revoked and its bundle deleted; the relay reads worker
 # tokens on each attach, so that acts at once. Both pods read everything else only at boot, so the
 # generated overlay stamps a hash on each pod template, over what that pod reads (the control
-# plane's over every setting and the public keyset; the relay's over its own settings and the
-# keyset), and a change rolls the pods that read it. Secret values never reach argv or the log: they travel through jq's
+# plane's over every setting it reads and the public keyset; the relay's over its own settings and
+# the keyset), and a change rolls the pods that read it. Secret values never reach argv or the log: they travel through jq's
 # environment or a builtin printf into a pipe, and messages name keys only.
 #
 # Writes deploy/sbx/.generated/: the applied overlay, workers/<id>/ (worker.env [+ relay-ca.crt],
@@ -1542,13 +1542,13 @@ ensure_test_users() {
 
 # moca-settings (the keys base/control-plane.yaml reads) and sbx-settings (the sandbox profile's and
 # the relay's), then two hashes of what each pod reads at boot (write_overlay stamps them, so a change
-# rolls the pod that reads it): SETTINGS_HASH, the control plane's, covers every setting, the public
-# keyset, the certificates and moca-mu1's keys; RELAY_HASH covers only the relay's
-# (ocp-sbx/patch-relay.yaml: the issuer and the in-flight cap) with the keyset and the certificates. So a template, subject or quota
-# change rolls the control plane alone and leaves running Execs be (docs/operate/sandbox-service/runbook.md §5). Runs after
-# route_cert: it reads exec-ca.crt.
+# rolls the pod that reads it): SETTINGS_HASH, the control plane's, covers every setting the control
+# plane reads, the public keyset, the certificates and moca-mu1's keys; RELAY_HASH covers only the
+# relay's (ocp-sbx/patch-relay.yaml: the issuer and the in-flight cap) with the keyset and the certificates. So a template, subject or quota
+# change rolls the control plane alone and leaves running Execs be (docs/operate/sandbox-service/runbook.md §5), and a
+# relay-only setting (the in-flight cap) rolls the relay alone (#1214). Runs after route_cert: it reads exec-ca.crt.
 ensure_settings() {
-  local ca='' moca sbx relay keys attach_crt exec_crt moca_crt mu1 egress hosts release
+  local ca='' moca sbx relay relay_only keys attach_crt exec_crt moca_crt mu1 egress hosts release
   [[ ! -f "$GEN/exec-ca.crt" ]] || ca="$(cat "$GEN/exec-ca.crt")"
   # The TTLs are '' (the control plane's defaults); the base reads both keys, so both must exist.
   # The identity block follows the provider: github writes only the client id (an empty
@@ -1600,7 +1600,7 @@ ensure_settings() {
   [[ -z "$MAX_LIFETIME_S" ]] || sbx+=("SH_SANDBOX_MAX_LIFETIME_SECONDS=$MAX_LIFETIME_S")
   sbx+=("SH_SANDBOX_TOKEN_TTL_SECONDS=$TOKEN_TTL_S"
     "SH_SANDBOX_RETENTION_SECONDS=$RETENTION_S" "SH_SANDBOX_MAX_PER_SUBJECT=$SBX_MAX_PER_SUBJECT"
-    "SH_SANDBOX_MAX_TOTAL=$SBX_MAX_TOTAL" "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT"
+    "SH_SANDBOX_MAX_TOTAL=$SBX_MAX_TOTAL"
     "SH_SANDBOX_MODES_ALLOWED=$SBX_MODES_ALLOWED" "SH_SANDBOX_IDLE_CEILING_S=$SBX_IDLE_CEILING_S"
     "SH_SANDBOX_CACHE_DROP_CEILING_S=$SBX_LEASE_CACHE_DROP_CEILING_S")
   [[ -z "$ca" ]] || sbx+=("SH_SANDBOX_EXEC_CA=$ca")
@@ -1627,8 +1627,13 @@ ensure_settings() {
       [[ -z "${SBX_VAULT_NAMESPACE:-}" ]] || sbx+=("VAULT_NAMESPACE=$SBX_VAULT_NAMESPACE")
     fi
   fi
+  # Keys only the relay reads (#1214): in sbx-settings, which both pods read key by key, but in
+  # RELAY_HASH alone, so changing one rolls the relay and leaves the control plane be. The control
+  # plane never maps them (ocp-sbx/patch-control-plane.yaml); setup.test.sh checks that every key
+  # it does map is in SETTINGS_HASH, so a control-plane key cannot move here unnoticed.
+  relay_only=("SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT")
   apply_configmap moca-settings "${moca[@]}"
-  apply_configmap sbx-settings "${sbx[@]}"
+  apply_configmap sbx-settings "${sbx[@]}" "${relay_only[@]}"
   # Captured first, so a failing `kubectl get` stops the run (errexit) rather than hashing without it.
   # The certificates are in the hash because ghostunnel reads its own only at start: a renewed one
   # must roll the relay, or it keeps serving the old one until that expires.
@@ -1671,7 +1676,7 @@ ensure_settings() {
   } | openssl dgst -sha256 -hex | awk '{print substr($NF, 1, 16)}')"
   [[ "$SETTINGS_HASH" =~ ^[0-9a-f]{16}$ ]] || die 'could not hash the settings (openssl dgst)'
   # The relay's env from sbx-settings, by key, as patch-relay.yaml names them.
-  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT")
+  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "${relay_only[@]}")
   [[ -z "$AUTO_INSTALL" ]] || relay+=('SH_WORKER_TOKENS=1')
   RELAY_HASH="$({
     printf '%s\n' "${relay[@]}"
