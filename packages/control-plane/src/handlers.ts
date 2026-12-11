@@ -92,6 +92,8 @@ import { MY_SETTINGS_HANDLERS } from './my-settings.js';
 import type { TemplateHost } from './host-config.js';
 import { HOST_HANDLERS, type HostRegistry } from './host-handlers.js';
 import { MEMBER_HANDLERS } from './member-handlers.js';
+import { HOST_LIMITS_HANDLERS } from './host-limits-handlers.js';
+import type { HostLimitsStore } from './host-limits.js';
 import type { MembersStore } from './members.js';
 import { EGRESS_HANDLERS } from './egress-handlers.js';
 import { TURN_HANDLERS } from './turn-handlers.js';
@@ -358,6 +360,11 @@ export interface CpDeps {
   policy?: PolicyStore;
   /** The template hosts' inventories and limits (§6.1), as their agents last reported them. */
   hosts?: HostRegistry;
+  /**
+   * The limits an admin narrowed per template host (#1210, host-limits.ts), opened with
+   * `provenance`: absent without SH_PROVENANCE_DIR, and then each host uses its own limits.
+   */
+  hostLimits?: HostLimitsStore;
   /**
    * Enrollment and roles through the API, opened with `provenance`: absent without
    * SH_PROVENANCE_DIR, when roles and enrollment come from the settings alone, as before.
@@ -1848,6 +1855,7 @@ export const HANDLERS: Record<string, Handler> = {
   ...MY_SETTINGS_HANDLERS,
   ...HOST_HANDLERS,
   ...MEMBER_HANDLERS,
+  ...HOST_LIMITS_HANDLERS,
   ...EGRESS_HANDLERS,
   ...TURN_HANDLERS,
   ...NOTIFY_HANDLERS,

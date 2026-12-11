@@ -873,6 +873,33 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'revokeAdmin',
   },
+  // Host limits the control plane may narrow (#1210, host-limits-handlers.ts): any admin lists the
+  // hosts and narrows; lifting a narrowing needs a settings admin. With no hosts store (no
+  // SH_PROVENANCE_DIR) the writes answer 400.
+  {
+    method: 'GET',
+    path: '/v1/hosts',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'listTemplateHosts',
+  },
+  {
+    method: 'PUT',
+    path: '/v1/hosts/{host}/limits',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'putHostLimits',
+  },
+  {
+    method: 'DELETE',
+    path: '/v1/hosts/{host}/limits',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'deleteHostLimits',
+  },
   // The egress proxy's audit events from the host's journal, into sandboxes' logs.
   {
     method: 'POST',
