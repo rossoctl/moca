@@ -369,7 +369,7 @@ admins only:
                                                  written only if still none: prints old -> new;
                                                  the others go on after a failed one; exit 1 if
                                                  one was not written (admins only)
-  mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
+  mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--sandboxes N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the
                                                  templates it owns with a build registered or on
@@ -383,10 +383,15 @@ admins only:
                                                  template ids it may own in any status.
                                                  --memory-mib: the memory its personal templates'
                                                  active builds may hold (0: it may not make
-                                                 templates). One flag is enough: a counter left
-                                                 out keeps the target's (a new override copies the
-                                                 default's templates, builds-queued and active; to
-                                                 return one subject's owned or memory-mib to the
+                                                 templates). --sandboxes: the live sandboxes it
+                                                 may hold at once, at most the deployment's
+                                                 per-user cap (sandbox.maxPerSubject); 0 allows no
+                                                 live sandbox, and unset falls to the default or
+                                                 the setting. One flag is
+                                                 enough: a counter left out keeps the target's (a
+                                                 new override copies the default's templates,
+                                                 builds-queued and active; to return one
+                                                 subject's owned, memory-mib or sandboxes to the
                                                  default, --clear, then set the quota again).
                                                  Reads, then writes only if unchanged since the
                                                  read: prints old -> new; exit 1, nothing written,

@@ -155,8 +155,10 @@ describe('GET /v1/me/settings (§6.2.1)', () => {
     for (const k of ['templates', 'buildsQueued', 'active', 'owned'])
       expect(entry(v, `quota.${k}`)?.value, k).toEqual(q[k]);
     expect(entry(v, 'quota.memoryMib')?.value).toEqual(q.memory);
-    expect(entry(v, 'sandbox.maxPerSubject')?.value).toEqual(q.sandboxes);
-    expect(q.sandboxes).toEqual({ limit: 3, used: 1 });
+    // The cap a create enforces, and the deployment's ceiling: the same with no quota `sandboxes`.
+    expect(q.sandboxes).toEqual({ limit: 3, used: 1, source: 'settings' });
+    expect(entry(v, 'quota.sandboxes')?.value).toEqual({ limit: 3, used: 1 });
+    expect(entry(v, 'sandbox.maxPerSubject')?.value).toEqual({ limit: 3, used: 1 });
   });
 
   it('answers the sandbox limits a create is checked against, as the create enforces them', async () => {

@@ -906,7 +906,8 @@ describe('policy and quota routes', () => {
     const qb = (await HANDLERS.getQuota!(ctx({ principal: bob }), d)).body as Body;
     expect(qb.templates.used).toBe(0);
     // The sandbox profile: its live-sandbox cap is shown, nothing used yet.
-    expect(q.sandboxes).toEqual({ limit: 3, used: 0 });
+    // With no quota `sandboxes`, the deployment's (#1208).
+    expect(q.sandboxes).toEqual({ limit: 3, used: 0, source: 'settings' });
   });
 
   it("shows the live-sandbox cap with the caller's live sandboxes, ended ones not counted", async () => {
@@ -931,7 +932,7 @@ describe('policy and quota routes', () => {
     await d.sandboxes!.create(rec('sbx-live', nowS + 60), limits, nowS - 120);
     await d.sandboxes!.create(rec('sbx-ended', nowS - 60), limits, nowS - 120);
     const q = (await HANDLERS.getQuota!(ctx({ principal: alice }), d)).body as Body;
-    expect(q.sandboxes).toEqual({ limit: 3, used: 1 });
+    expect(q.sandboxes).toEqual({ limit: 3, used: 1, source: 'settings' });
     expect(q.active).toEqual({ limit: benchmarkPolicy.quota.active, used: 0 });
     // The harness profile holds no sandboxes: no cap is shown there.
     const h = stored();

@@ -1389,6 +1389,7 @@ const quotaText = (q: SbxQuota | null | undefined) =>
         q.active !== undefined ? `active ${q.active}` : '',
         q.owned !== undefined ? `owned ${q.owned}` : '',
         q.memoryMib !== undefined ? `memoryMib ${q.memoryMib}` : '',
+        q.sandboxes !== undefined ? `sandboxes ${q.sandboxes}` : '',
       ]
         .filter((p) => p !== '')
         .join(', ')
@@ -1406,10 +1407,11 @@ const quotaCounters = (q: SbxQuota | null): SbxQuota | null =>
     active: q.active,
     ...(q.owned !== undefined ? { owned: q.owned } : {}),
     ...(q.memoryMib !== undefined ? { memoryMib: q.memoryMib } : {}),
+    ...(q.sandboxes !== undefined ? { sandboxes: q.sandboxes } : {}),
   };
 
 /**
- * `sbx templates quota TARGET ([--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] | --clear)` (template
+ * `sbx templates quota TARGET ([--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--sandboxes N] | --clear)` (template
  * lifecycle spec §5.2; admins). Names the control plane it writes to and refuses a login issued for
  * another deployment; reads the current value first (`GET /v1/policy`), then writes it as a
  * compare-and-set (`?expect=`, the counters read as percent-encoded JSON, `null` for no override):

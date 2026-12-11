@@ -142,6 +142,8 @@ export type SbxQuota = {
   owned?: number;
   /** The owner's memory allowance for personal templates' active builds (self-serve spec §5.1). */
   memoryMib?: number;
+  /** Live sandboxes the subject may hold at once, within the deployment's per-user cap (#1208). */
+  sandboxes?: number;
 };
 
 /** A subject as `GET /v1/subjects` lists it (enrollment and roles through the API). */
@@ -389,7 +391,11 @@ export interface SbxQuotaView {
     source: 'subject' | 'default' | 'unset';
     charged: { template: string; buildId: string; costMib: number }[];
   } | null;
-  sandboxes?: SbxLimitUse;
+  /**
+   * The live-sandbox cap and use; `source` (absent from an older control plane): the subject's
+   * quota, the default quota, or the deployment's setting (#1208).
+   */
+  sandboxes?: SbxLimitUse & { source?: 'subject' | 'default' | 'settings' };
 }
 
 /** One entry of `GET /v1/me/settings`: a value that applies to the caller, and who changes it. */

@@ -20,6 +20,27 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.55.0
+
+A per-user live-sandbox cap, within the deployment's
+([#1208](https://github.com/rossoctl/moca/issues/1208)). Additive:
+
+- A template quota (`Quota`, `QuotaWrite`) may hold `sandboxes`: the live sandboxes a subject may
+  hold at once, on the sandbox profile. Set it for everyone with `PUT /v1/quota/default` or for one
+  subject with `PUT /v1/quota/{subject}` (`mocactl sbx templates quota TARGET --sandboxes N`), as
+  the other counters; any admin may. 0 allows no live sandbox. It is optional, and unset is not 0:
+  an override without it has the default's, and with neither the deployment's
+  `SH_SANDBOX_MAX_PER_SUBJECT` applies, as before.
+- `SH_SANDBOX_MAX_PER_SUBJECT` stays the most any user may have: `PUT /v1/quota/{subject}` and
+  `PUT /v1/policy` refuse a `sandboxes` above it (`400 invalid_request`). A value stored before the
+  operator lowered the setting reads as the setting and does not block other writes.
+- `POST /v1/sandboxes` enforces the caller's cap, with the same refusal as before (`quota_exceeded`,
+  `at most N live sandboxes per user`, with the caller's N).
+- `GET /v1/quota`'s `sandboxes` adds `source`: `subject`, `default` or `settings`.
+- `GET /v1/me/settings` adds `quota.sandboxes` (`{limit, used}`, the cap a create enforces, with
+  its source). `sandbox.maxPerSubject` now answers the deployment's ceiling with the caller's use;
+  without an override or a default `sandboxes`, the two are the same number.
+
 ## 1.54.0
 
 "My settings": a user reads what applies to them, with who may change each. Additive:

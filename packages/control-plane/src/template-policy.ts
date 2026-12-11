@@ -104,14 +104,63 @@ export interface Policy {
  */
 export const quotaFor = (pol: Policy, subject: string): Quota & { owned: number } => {
   const over = pol.quotaBySubject?.[subject];
-  const { memoryMib: _m, ...counters } = over ?? pol.quota;
+  const { memoryMib: _m, sandboxes: _s, ...counters } = over ?? pol.quota;
   const memoryMib = over?.memoryMib ?? pol.quota.memoryMib;
+  const sandboxes = over?.sandboxes ?? pol.quota.sandboxes;
   return {
     ...counters,
     owned: over?.owned ?? ownedLimit(pol.quota),
     ...(memoryMib !== undefined ? { memoryMib } : {}),
+    ...(sandboxes !== undefined ? { sandboxes } : {}),
   };
 };
+
+/** A subject's live-sandbox cap in force (#1208), and where it comes from. */
+export interface SandboxCap {
+  limit: number;
+  /**
+   * 'subject': its override's `sandboxes`; 'default': the default quota's; 'settings': neither sets
+   * one, or the one set is above the deployment's cap, so `SH_SANDBOX_MAX_PER_SUBJECT` holds.
+   */
+  source: 'subject' | 'default' | 'settings';
+}
+
+/**
+ * The live-sandbox cap for `subject` (#1208): its override's `sandboxes`, else the default's, else
+ * `ceiling` (the deployment's `SH_SANDBOX_MAX_PER_SUBJECT`), and never above `ceiling`. A pure
+ * function of the policy and the ceiling, as quotaFor is of the policy.
+ */
+export function sandboxCapFor(pol: Policy, subject: string, ceiling: number): SandboxCap {
+  const own = pol.quotaBySubject?.[subject]?.sandboxes;
+  const [v, source] =
+    own !== undefined
+      ? [own, 'subject' as const]
+      : pol.quota.sandboxes !== undefined
+        ? [pol.quota.sandboxes, 'default' as const]
+        : [ceiling, 'settings' as const];
+  return v > ceiling ? { limit: ceiling, source: 'settings' } : { limit: v, source };
+}
+
+/**
+ * The `sandboxes` values of `next` above `ceiling` that `before` does not already hold (#1208): what
+ * a quota or policy write is refused for. One already stored (above a ceiling lowered since) is left
+ * alone, so a write that does not touch it is not refused for it; it reads as the ceiling.
+ */
+export function sandboxCapProblems(next: Policy, before: Policy, ceiling: number): string[] {
+  const out: string[] = [];
+  const over = (v: number | undefined, was: number | undefined) =>
+    v !== undefined && v > ceiling && v !== was;
+  if (over(next.quota.sandboxes, before.quota.sandboxes))
+    out.push(
+      `quota.sandboxes (${next.quota.sandboxes}) must not exceed the deployment's per-user cap (SH_SANDBOX_MAX_PER_SUBJECT, ${ceiling})`,
+    );
+  for (const [s, q] of Object.entries(next.quotaBySubject ?? {}))
+    if (over(q.sandboxes, before.quotaBySubject?.[s]?.sandboxes))
+      out.push(
+        `quotaBySubject.${s}.sandboxes (${q.sandboxes}) must not exceed the deployment's per-user cap (SH_SANDBOX_MAX_PER_SUBJECT, ${ceiling})`,
+      );
+  return out;
+}
 
 /** A subject's memory allowance in force (§5.1), and where it comes from. */
 export interface MemoryAllowance {
@@ -161,10 +210,25 @@ export interface Quota {
    * Optional: an override without it gets the default's; with neither, memoryFor says what holds.
    */
   memoryMib?: number;
+  /**
+   * Live sandboxes a subject may hold at once (#1208), on the sandbox profile: a per-user cap within
+   * the deployment's, `SH_SANDBOX_MAX_PER_SUBJECT`, which stays the most any user may have (a write
+   * above it is refused; a stored value above a ceiling lowered since is read as the ceiling).
+   * Optional: an override without it gets the default's; with neither, the deployment's cap holds.
+   * 0 allows no live sandbox (unset is not 0: it falls to the default, then the setting).
+   */
+  sandboxes?: number;
 }
 
-/** The counters a quota holds; `owned` and `memoryMib` are optional. */
-export const QUOTA_KEYS = ['templates', 'buildsQueued', 'active', 'owned', 'memoryMib'] as const;
+/** The counters a quota holds; `owned`, `memoryMib` and `sandboxes` are optional. */
+export const QUOTA_KEYS = [
+  'templates',
+  'buildsQueued',
+  'active',
+  'owned',
+  'memoryMib',
+  'sandboxes',
+] as const;
 
 /** The `owned` quota of a policy that does not set one. */
 export const DEFAULT_OWNED = 200;
@@ -947,6 +1011,8 @@ export function policyProblems(p: unknown): string[] {
     out.push('quota.owned, when set, must be a whole number');
   if (q && q.memoryMib !== undefined && !(int(q.memoryMib) && q.memoryMib >= 0))
     out.push('quota.memoryMib, when set, must be a whole number');
+  if (q && q.sandboxes !== undefined && !(int(q.sandboxes) && q.sandboxes >= 0))
+    out.push('quota.sandboxes, when set, must be a whole number');
   const by = (o as { quotaBySubject?: unknown }).quotaBySubject;
   if (by !== undefined) {
     if (typeof by !== 'object' || by === null || Array.isArray(by))
@@ -959,17 +1025,18 @@ export function policyProblems(p: unknown): string[] {
         // rather than a policy.json the control plane refuses to read.
         if (!MEMBER_SUBJECT_RE.test(s) && !/^test:[1-9][0-9]*$/.test(s))
           out.push(`quotaBySubject: ${s} is not a subject (${MEMBER_SUBJECT_FORMS}, or test:<n>)`);
-        // An override holds the counters alone (#748), owned and memoryMib optional: nothing else
-        // is kept in the policy.
+        // An override holds the counters alone (#748), owned, memoryMib and sandboxes optional:
+        // nothing else is kept in the policy.
         const ov = v as Partial<Quota> | undefined;
         if (
           !quotaOk(v) ||
           (ov?.owned !== undefined && !(int(ov.owned) && ov.owned >= 0)) ||
           (ov?.memoryMib !== undefined && !(int(ov.memoryMib) && ov.memoryMib >= 0)) ||
+          (ov?.sandboxes !== undefined && !(int(ov.sandboxes) && ov.sandboxes >= 0)) ||
           Object.keys(v as object).some((k) => !(QUOTA_KEYS as readonly string[]).includes(k))
         )
           out.push(
-            `quotaBySubject.${s} must hold whole numbers templates, buildsQueued, active, optionally owned, memoryMib, and nothing else`,
+            `quotaBySubject.${s} must hold whole numbers templates, buildsQueued, active, optionally owned, memoryMib, sandboxes, and nothing else`,
           );
       }
   }

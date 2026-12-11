@@ -1792,6 +1792,19 @@ describe('sbx quota, policy', () => {
     expect(w2.out()).toContain('active         0 of 8\nsandboxes      1 of 3\n');
   });
 
+  it('sbx quota names where the live-sandbox cap comes from, when the control plane says (#1208)', async () => {
+    const q = {
+      subject: 'github:1',
+      templates: { limit: 100, used: 3 },
+      buildsQueued: { limit: 10, used: 1 },
+      active: { limit: 8, used: 0 },
+      sandboxes: { limit: 1, used: 1, source: 'subject' },
+    };
+    const w = world({ 'GET /v1/quota': () => ({ status: 200, body: q }) });
+    expect(await w.run(['quota'])).toBe(0);
+    expect(w.out()).toContain('active         0 of 8\nsandboxes      1 of 1 (subject)\n');
+  });
+
   it('policy: the profiles as a table, the rules they require, the registries, the quota', async () => {
     const w = world({ 'GET /v1/policy': () => ({ status: 200, body: policyView() }) });
     expect(await w.run(['policy'])).toBe(0);

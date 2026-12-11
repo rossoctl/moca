@@ -131,6 +131,26 @@ owner the default already covers is left alone. Any admin may also promote a tem
 (`--demote`); neither is a policy widening
 ([System-wide templates](../operate/sandbox-service/offer-templates.md#system-wide-templates)).
 
+### A user's live-sandbox cap
+
+`SBX_MAX_PER_SUBJECT` (`SH_SANDBOX_MAX_PER_SUBJECT`) is the most live sandboxes any one user may
+hold. An admin, of either kind, may set a cap per user, or a default for everyone, at or below it,
+with the same quota write:
+
+```bash
+mocactl sbx templates quota test:2 --sandboxes 1        # a test account: one live sandbox
+mocactl sbx templates quota default --sandboxes 2       # everyone without their own
+mocactl sbx templates quota github:12345 --sandboxes 0  # 0 allows no live sandbox
+```
+
+0 allows no live sandbox; it is not "no limit". A user with no `sandboxes` of their own has the
+default's, and with no default the deployment's `SBX_MAX_PER_SUBJECT`.
+
+A write above the deployment's cap is refused, so raising it stays the operator's (`setup.sh`).
+`mocactl sbx quota` shows each user their cap and where it comes from (`subject`, `default`, or
+`settings` for the deployment's). To return one user's cap to the default, remove their override
+(`--clear`) and set the rest again.
+
 ### A damaged `members.json`
 
 If `members.json` can't be read (corrupt, the wrong shape, a bad restore), the control plane fails
