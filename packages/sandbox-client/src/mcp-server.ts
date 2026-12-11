@@ -216,6 +216,18 @@ export interface SandboxMcpOptions {
 export const DEFAULT_BUSY_WAIT_MS = 30_000;
 
 /**
+ * The network as the guest has it (#1244): no network device, and the proxy settings and the
+ * placeholder GH_TOKEN already in every command's environment. An SSH remote fails before any
+ * proxy sees it, so it is no refusal: told only that refused hosts stay refused, Claude took an
+ * SSH failure for one and would not try HTTPS.
+ */
+export const NETWORK_RULE =
+  "The sandbox has no network device: HTTP and HTTPS go through an egress proxy that is already configured (`HTTPS_PROXY`), to the hosts the operator allows. Use `https://` URLs, for git remotes too: SSH (`git@host:repo`) is not proxied and has no route. `GH_TOKEN` is a placeholder: the proxy puts in the user's own credential for a host they stored one for; never set, print or ask for a token. A package installs only from a registry the proxy allows.";
+/** What a refusal of the proxy means, and only of the proxy (#779, #1244). */
+export const REFUSAL_RULE =
+  'A host the proxy refuses answers `403 destination_denied`. That host stays refused: do not retry it or look for another way to reach it; name it to the user, who can ask the operator to allowlist it.';
+
+/**
  * The sandbox rules (spec §6.3), as Markdown: the server's instructions, and the body of the block
  * `sbx up` writes into CLAUDE.md / AGENTS.md. The instructions are what is sure to reach the agent:
  * every MCP client receives them on connecting, while Claude Code does not load a CLAUDE.md that
@@ -237,7 +249,8 @@ export const sandboxRules = (ws: string, mode: SandboxModeName = 'per-exec'): st
     leased
       ? `- Files under \`${ws}\` persist between calls; anything else lasts at most until the guest restarts.`
       : `- Files under \`${ws}\` persist between calls; nothing else does.`,
-    "- There is no network beyond the operator's egress allowlist (any other host answers `403 destination_denied`): a package installs only from a registry on that allowlist. A refused host stays refused: do not retry it or look for another way to reach it; name it to the user, who can ask the operator to allowlist it.",
+    `- ${NETWORK_RULE}`,
+    `- ${REFUSAL_RULE}`,
     '- Calls run one at a time, so batch the work: read several files in one `bash` call, and run the tests in one call after editing.',
   ].join('\n');
 };

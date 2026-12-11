@@ -159,7 +159,10 @@ export async function serveSbxMcp(
       text:
         `Sandbox ${now.id}${now.name ? ` (${now.name})` : ''}: template ${now.template}, ${now.state}, expires ` +
         `${new Date(now.expiresAt * 1000).toISOString()}${afterText(now)}. Files live under /workspace and persist; ${calls}; ` +
-        "there is no network beyond the operator's egress allowlist; calls run one at a time.",
+        'HTTP and HTTPS go through the egress proxy already configured, to the hosts the operator ' +
+        'allows: use https:// for git remotes, as SSH has no route; GH_TOKEN is a placeholder the ' +
+        "proxy replaces with the user's credential for a host they stored one for; a host the " +
+        'proxy refuses answers 403 destination_denied; calls run one at a time.',
       mode: current,
     };
   };
