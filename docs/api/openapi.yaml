@@ -62,7 +62,8 @@ components:
         acting as the synthetic `policy-writer` subject with the admin role, and counted as an
         admin named in the settings for a widening, so a deployment sets its policy with no login.
         Admitted only when the socket peer is loopback (127.0.0.1, ::1, ::ffff:127.0.0.1; never
-        X-Forwarded-For): setup.sh presents it from inside the pod. With none configured every call
+        X-Forwarded-For): setup.sh presents it from inside the pod. Loopback only: usable with pods/exec or pods/portforward on the control-plane pod, or through a same-host reverse proxy on a VM install.
+        With none configured every call
         is refused. An API token is accepted on the same routes
         instead.
     egress:

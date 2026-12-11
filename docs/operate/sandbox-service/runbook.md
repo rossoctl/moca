@@ -488,9 +488,10 @@ SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
   records name it ([Users, enrollment and roles](../../reference/users-and-roles.md)). It is
   admitted only when the request's socket peer is the control plane's own loopback (`127.0.0.1`,
   `::1`, `::ffff:127.0.0.1`; never `X-Forwarded-For`), so a copy of it is no use through the Route
-  or from another pod. A deployment whose reverse proxy runs on the same host and forwards to
-  `127.0.0.1` (a VM install) loses that narrowing: every proxied request then arrives from
-  loopback.
+  or from another pod. In short, loopback only: usable with pods/exec or pods/portforward on the control-plane pod, or through a same-host reverse proxy on a VM install: `kubectl port-forward` to the pod lands on its loopback
+  too, so `pods/portforward` alone (some RBAC grants it without `pods/exec`) plus a leaked bearer
+  is enough, and a reverse proxy on the same host that forwards to `127.0.0.1` makes every proxied
+  request arrive from loopback.
 - **An admin's change is never replaced unseen.** The digest `setup.sh` wrote is kept in the
   ConfigMap `sbx-policy-applied` (`SH_POLICY_DIGEST`), with who ran the run
   (`SH_POLICY_APPLIED_BY`, the kubeconfig's user from `kubectl auth whoami`, or `unknown`) and when

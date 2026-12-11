@@ -103,8 +103,9 @@ constant time. A request bearing it on `GET` or `PUT /v1/policy` acts as the syn
 admitted), and the `policy` record of its write names it; on every other route it is not a token,
 the members routes included (`server.ts`, `main.ts`, `identity.ts` `POLICY_WRITER_SUBJECT`). It is
 admitted only from the control plane's own loopback (the socket peer `127.0.0.1`, `::1` or
-`::ffff:127.0.0.1`, never `X-Forwarded-For`); from any other peer it is not a token either. A
-same-host reverse proxy that forwards to `127.0.0.1`, as on a VM install, loses that narrowing. The
+`::ffff:127.0.0.1`, never `X-Forwarded-For`); from any other peer it is not a token either. That
+is, loopback only: usable with pods/exec or pods/portforward on the control-plane pod, or through a same-host reverse proxy on a VM install: `kubectl port-forward` lands on the pod's loopback too, so `pods/portforward` alone plus a
+leaked bearer is enough. The
 write is the same validated compare-and-set as an admin's. `deploy/sbx/setup.sh` generates it into
 the Secret `moca-policy-writer` only when `SBX_TEMPLATE_POLICY_FILE` is set, and presents it itself
 ([Writing the policy at deploy time](../operate/sandbox-service/runbook.md#writing-the-policy-at-deploy-time)).
