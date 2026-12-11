@@ -258,7 +258,8 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   },
   // `sbx settings` (§6.2.1): the caller's own settings, each with its source and writer.
   { method: 'get', path: '/v1/me/settings', reads: ['subject', 'settings'] },
-  { method: 'get', path: '/v1/policy', reads: ['policy', 'digest', 'record'] },
+  // `sbx policy` prints each rule's line from `rules` (#1131), its own for an older control plane.
+  { method: 'get', path: '/v1/policy', reads: ['policy', 'digest', 'record', 'rules'] },
   // `sbx templates quota` (template lifecycle spec §5.2): read the policy (above), then write it as
   // a compare-and-set (`?expect=`), refused 409 quota_changed if it changed in between.
   {
@@ -520,6 +521,13 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     const env = profile.properties.envelope;
     for (const f of ['maxGuestMb', 'maxVcpus', 'maxWorkspaceMb', 'exact'])
       expect(Object.keys(env.properties)).toContain(f);
+  });
+
+  it("the policy read's rules hold the summary sbx policy prints (#1131)", () => {
+    const v = resolveSchema(openapi.components.schemas.PolicyView);
+    const rule = resolveSchema(v.properties.rules.additionalProperties);
+    expect(Object.keys(rule.properties)).toContain('summary');
+    expect(rule.required).toContain('summary');
   });
 
   it('covers every call SandboxApiClient adds', async () => {

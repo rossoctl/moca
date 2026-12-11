@@ -315,10 +315,12 @@ export {
   DEFAULT_POLICY,
   POLICY_SCHEMA,
   PROFILE_RULES,
+  PROFILE_RULE_DESCRIPTIONS,
   TEMPLATE_ID_RE,
   checkCreate,
   normalizeOwnRegistry,
   ownRegistryHostOf,
+  profileRuleDescriptions,
   policyDigest,
   policyProblems,
   policyWriteProblems,
@@ -332,7 +334,9 @@ export {
   type Policy,
   type PolicyStore,
   type Profile,
+  type ProfileRule,
   type Quota,
+  type RuleDescription,
   type RuleResult,
 } from './template-policy.js';
 export { FilePolicyStore } from './template-policy-store.js';

@@ -2023,6 +2023,39 @@ describe('sbx quota, policy', () => {
     expect(out).toContain('X1 forged-rule  not described by this mocactl\n');
     expect(out).toMatch(/^ {2}reg istry\.example\.com +only team\/a forged-repo$/m);
   });
+
+  it("policy: each rule's line is the server's (rules, #1131), else this mocactl's; --json as sent", async () => {
+    const envelope = { maxGuestMb: 1024, maxVcpus: 1, maxWorkspaceMb: 1024 };
+    const view = {
+      ...policyView({
+        profiles: {
+          base: { requires: [], envelope },
+          gated: { requires: ['X1', 'X11', 'X12', 'X14', 'X77', 'X99'], envelope },
+        },
+      }),
+      rules: {
+        X1: { summary: 'the server says: gated in full' },
+        // A rule this mocactl has never heard of, described by the server.
+        X77: { summary: 'a rule\nnewer than\tthis mocactl' },
+        // Not a usable line: this mocactl's own, else none.
+        X11: { summary: 42 },
+        X12: { summary: '  ' },
+        X14: 'not an object',
+      },
+    };
+    const w = world({ 'GET /v1/policy': () => ({ status: 200, body: view }) });
+    expect(await w.run(['policy'])).toBe(0);
+    expect(w.out()).toContain(
+      'X1   the server says: gated in full\n' +
+        'X11  no network (egress false)\n' +
+        'X12  git commits stay refused in the guest\n' +
+        "X14  the probe's expected output was measured on this image\n" +
+        'X77  a rule newer than this mocactl\n' +
+        'X99  not described by this mocactl\n',
+    );
+    expect(await w.run(['policy', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toEqual(view);
+  });
 });
 
 describe('sbx policy apply (#1206; admins)', () => {
