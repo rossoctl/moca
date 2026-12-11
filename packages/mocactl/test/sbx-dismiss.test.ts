@@ -154,6 +154,15 @@ describe('sbx rm on an expired sandbox dismisses it from sbx list', () => {
     expect(deletes(cp)).toEqual([]);
   });
 
+  it('a name only a deleted sandbox has points to list --include-deleted', async () => {
+    const { home, env, io } = setup();
+    const cp = world([expired({ reason: 'deleted' })]);
+    expect(await sbxMain(['token', 'typo'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(1);
+    expect(io.errs.join('\n')).toBe(
+      "sbx: you have no live sandbox named 'typo' (see mocactl sbx list --include-deleted)",
+    );
+  });
+
   it('another command on a name only an expired sandbox has points to rm', async () => {
     const { home, env, io } = setup();
     const cp = world([expired()]);

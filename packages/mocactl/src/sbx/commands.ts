@@ -963,7 +963,12 @@ export async function resolveSandboxName(
         'mocactl sbx rm ID removes one from mocactl sbx list',
     );
   } else {
-    const where = ended.length > 0 ? 'mocactl sbx list --include-deleted' : 'mocactl sbx list';
+    // A deleted or dismissed one of the name: plain `sbx list` hides it.
+    const hidden = ss.some(
+      (s) =>
+        s.name === name && s.state === 'terminated' && (s.reason === 'deleted' || isDismissed(s)),
+    );
+    const where = hidden ? 'mocactl sbx list --include-deleted' : 'mocactl sbx list';
     c.io.err(`sbx: you have no live sandbox named '${shown}' (see ${where})`);
   }
   return SBX_EXIT.failed;
