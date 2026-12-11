@@ -407,8 +407,8 @@ grep -q '^host kvm-a.example.invalid janitor wait: .*not checked: the token life
 pass 'cluster: the longest lifetime is passed to the host side, falling back to SH_SANDBOX_LIFETIME_SECONDS'
 
 # The idle ceiling goes to the host side only when a lease mode is allowed. An absent
-# SH_SANDBOX_MODES_ALLOWED is the control plane's default, per-exec,lease (#844), and an absent ceiling
-# its 1800 s.
+# SH_SANDBOX_MODES_ALLOWED is the control plane's default, per-exec,lease,lease+processes (#844),
+# and an absent ceiling falls back to its 1800 s.
 printf '{"data":{"SH_SANDBOX_TOKEN_TTL_SECONDS":"900","SH_SANDBOX_MODES_ALLOWED":"per-exec,lease","SH_SANDBOX_IDLE_CEILING_S":"3600"}}\n' >"$MOCK_DIR/settings.json"
 : >"$MOCK_LOG"
 bash "$STATUS" --env-file "$TMP/sbx.env" >"$TMP/out" 2>&1 || fail "exited $?"

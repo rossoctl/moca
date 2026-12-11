@@ -85,11 +85,11 @@
 #   SBX_MAX_CONCURRENT_CREATES  optional; a positive whole number: sandbox creates one control-plane
 #                           replica runs at once before answering 503 server_busy (#1094). Unset,
 #                           no key is written and the control plane's default (16) applies.
-#   SBX_MODES_ALLOWED       optional; default per-exec,lease: the sandbox modes a user may pick, a
-#                           comma list of per-exec, lease and lease+processes (lease-mode spec §8.1).
-#                           Level 1 is allowed since the security review's §6 sign-off (#844); a
-#                           sandbox is still per-exec unless its owner picks lease. per-exec alone
-#                           turns lease mode off; lease+processes stays off unless listed
+#   SBX_MODES_ALLOWED       optional; default per-exec,lease,lease+processes: the sandbox modes a
+#                           user may pick, a comma list of per-exec, lease and lease+processes
+#                           (lease-mode spec §8.1). Level 1 is allowed since the security review's
+#                           §6 sign-off, level 2 since §7 (#844); a sandbox is still per-exec unless
+#                           its owner picks a lease mode. per-exec alone turns lease mode off
 #   SBX_IDLE_CEILING_S      optional; 300-86400, default 1800: the longest lease idle timeout an owner
 #                           may set, in seconds. Also every worker bundle's SH_LEASE_IDLE_CEILING_S, so
 #                           the control plane and the workers clamp alike; at least 300, the worker's
@@ -447,7 +447,7 @@ validate() {
 
   : "${SBX_LIFETIME_DAYS:=7}" "${SBX_MAX_LIFETIME_DAYS:=30}" "${SBX_MAX_PER_SUBJECT:=3}" "${SBX_MAX_TOTAL:=40}" "${SBX_MAX_INFLIGHT:=2}"
   : "${SBX_WORKSPACE_IMAGE_MB:=2048}" "${SBX_TOKEN_TTL_MINUTES:=15}" "${SBX_RETENTION_DAYS:=14}"
-  : "${SBX_MODES_ALLOWED:=per-exec,lease}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
+  : "${SBX_MODES_ALLOWED:=per-exec,lease,lease+processes}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
   : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}"
   [[ "$SBX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30)$ ]] || die 'SBX_LIFETIME_DAYS must be a whole number of days, 1-30'
   [[ "$SBX_MAX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30|off)$ ]] ||
