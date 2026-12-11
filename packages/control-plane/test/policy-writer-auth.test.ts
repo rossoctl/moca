@@ -1,0 +1,147 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import http from 'node:http';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startControlPlane } from '../src/server.js';
+import { templateCatalogFromEnv } from '../src/main.js';
+import { DEFAULT_POLICY, type Policy } from '../src/template-policy.js';
+import { FilePolicyStore } from '../src/template-policy-store.js';
+import { makeDeps, type TestDeps } from './helpers/deps.js';
+
+/**
+ * The deploy-time policy bearer (SH_POLICY_TOKEN, server.ts authorize(); #1133): what
+ * deploy/sbx/setup.sh's SBX_TEMPLATE_POLICY_FILE writes the template policy with, so a deployment
+ * can set (and widen) its policy with no login while its identity provider is down. Driven through
+ * the real HTTP server, because authorize() is the piece under test.
+ */
+const TOKEN = 'policy-token-0123456789abcdef0123456789abcdef'; // notsecret
+const INSTALLER = 'installer-token-0123456789abcdef0123456789abcdef'; // notsecret
+const ENV_ADMIN = 'github:1';
+
+let server: ReturnType<typeof startControlPlane> | undefined;
+let base: string;
+let policy: FilePolicyStore;
+let d: TestDeps;
+
+function request(
+  method: string,
+  path: string,
+  token?: string,
+  body?: unknown,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = {};
+    if (token) headers.authorization = `Bearer ${token}`;
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    const req = http.request(new URL(path, base), { method, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () =>
+        resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }),
+      );
+    });
+    req.on('error', reject);
+    req.end(body === undefined ? undefined : JSON.stringify(body));
+  });
+}
+
+/**
+ * A sandbox-profile control plane with its stores opened as main.ts opens them
+ * (templateCatalogFromEnv): a members store whose settings admin is ENV_ADMIN alone, plus the
+ * synthetic subjects of the bearers configured.
+ */
+async function start(over: { policyToken?: string; installerToken?: string }): Promise<void> {
+  server?.close();
+  const dir = mkdtempSync(join(tmpdir(), 'cp-policy-writer-'));
+  const config = makeDeps({ config: { routeProfile: 'sandbox', ...over } }).config;
+  const stores = templateCatalogFromEnv(
+    { SH_PROVENANCE_DIR: dir, SH_ADMIN_SUBJECTS: ENV_ADMIN },
+    config,
+  );
+  policy = stores.policy as FilePolicyStore;
+  d = makeDeps({
+    provenance: stores.provenance,
+    policy: stores.policy,
+    members: stores.members,
+    config: { routeProfile: 'sandbox', ...over },
+  });
+  server = startControlPlane(d, 0, '127.0.0.1');
+  await new Promise<void>((r) => server!.once('listening', () => r()));
+  base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+}
+
+/** The default policy, widened: one more trusted gate record and one more registry. */
+const wider = (p: Policy): Policy => ({
+  ...p,
+  trustedGateRecords: [...p.trustedGateRecords, `sha256:${'c'.repeat(64)}`],
+  allowedRegistries: [...p.allowedRegistries, 'registry.example.invalid'],
+});
+
+beforeEach(() => start({ policyToken: TOKEN, installerToken: INSTALLER }));
+
+afterEach(() => {
+  server?.close();
+  server = undefined;
+});
+
+describe('the deploy-time policy bearer (SH_POLICY_TOKEN)', () => {
+  it('reads the policy and its digest', async () => {
+    const res = await request('GET', '/v1/policy', TOKEN);
+    expect(res.status).toBe(200);
+    const v = JSON.parse(res.body) as { policy: Policy; digest: string };
+    expect(v.policy).toEqual(DEFAULT_POLICY);
+    expect(v.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it('widens the policy as a settings admin would, as a compare-and-set', async () => {
+    const read = JSON.parse((await request('GET', '/v1/policy', TOKEN)).body) as {
+      policy: Policy;
+      digest: string;
+    };
+    const next = wider(read.policy);
+    const res = await request('PUT', `/v1/policy?expect=${read.digest}`, TOKEN, next);
+    expect(res.status).toBe(200);
+    const w = JSON.parse(res.body) as { policy: Policy; digest: string; record: string };
+    expect(w.policy).toEqual(next);
+    expect(w.digest).not.toBe(read.digest);
+    expect((await policy.current()).policy).toEqual(next);
+    // A stale expect is still refused, nothing written: the same validated path as an admin's.
+    const again = await request('PUT', `/v1/policy?expect=${read.digest}`, TOKEN, read.policy);
+    expect(again.status).toBe(409);
+    expect(again.body).toContain('policy_changed');
+    expect((await policy.current()).policy).toEqual(next);
+  });
+
+  it("refuses an invalid policy with the control plane's own validation, nothing written", async () => {
+    const res = await request('PUT', '/v1/policy', TOKEN, { schema: 'nope', profiles: {} });
+    expect(res.status).toBe(400);
+    expect(res.body).toContain('invalid_request');
+    expect((await policy.current()).policy).toEqual(DEFAULT_POLICY);
+  });
+
+  it('is refused on every other route, the members routes included', async () => {
+    expect((await request('GET', '/v1/subjects', TOKEN)).status).toBe(401);
+    expect((await request('PUT', '/v1/quota/default', TOKEN, { templates: 1 })).status).toBe(401);
+    expect((await request('GET', '/v1/admin/settings', TOKEN)).status).toBe(401);
+  });
+
+  it("is not the installer's bearer: that one stays on the members routes", async () => {
+    expect((await request('GET', '/v1/policy', INSTALLER)).status).toBe(401);
+    expect((await request('PUT', '/v1/policy', INSTALLER, wider(DEFAULT_POLICY))).status).toBe(401);
+  });
+
+  it('refuses a wrong or missing bearer', async () => {
+    expect(
+      (await request('GET', '/v1/policy', 'policy-token-wrong-wrong-wrong-wrong')).status,
+    ).toBe(401);
+    expect((await request('GET', '/v1/policy')).status).toBe(401);
+  });
+
+  it('matches nothing when no token is configured (fail-closed)', async () => {
+    await start({});
+    expect((await request('GET', '/v1/policy', TOKEN)).status).toBe(401);
+    expect((await request('PUT', '/v1/policy', TOKEN, wider(DEFAULT_POLICY))).status).toBe(401);
+    expect((await policy.current()).policy).toEqual(DEFAULT_POLICY);
+  });
+});

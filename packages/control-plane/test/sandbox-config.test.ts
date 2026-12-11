@@ -92,6 +92,16 @@ describe('the combined profile config (combined control plane spec §3.5)', () =
     );
   });
 
+  it('reads the deploy-time policy bearer, as the sandbox profile does (#1133)', () => {
+    expect(configFromEnv(cenv()).policyToken).toBeUndefined();
+    expect(configFromEnv(cenv({ SH_POLICY_TOKEN: 'y'.repeat(32) })).policyToken).toBe(
+      'y'.repeat(32),
+    ); // notsecret
+    expect(messageOf(() => configFromEnv(cenv({ SH_POLICY_TOKEN: 'short' })))).toContain(
+      'SH_POLICY_TOKEN must be at least 32 characters',
+    );
+  });
+
   it("refuses to boot without either profile's required settings, naming the missing one", () => {
     for (const name of [
       'SH_CREDENTIAL_KEK',

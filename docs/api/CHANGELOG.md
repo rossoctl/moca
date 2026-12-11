@@ -36,6 +36,16 @@ that shipped it ("The data plane's twin … goes to"):
   the policy read. Only the caller's values: no other subject's quota, and never `quotaBySubject`,
   is answered.
 
+A deploy-time policy bearer ([#1133](https://github.com/rossoctl/moca/issues/1133)). Additive:
+
+- `GET /v1/policy` and `PUT /v1/policy` also take the static `SH_POLICY_TOKEN` bearer (security
+  scheme `policyToken`), which deploy/sbx/setup.sh generates for `SBX_TEMPLATE_POLICY_FILE`. It acts
+  as the synthetic subject `policy-writer` with the admin role, on those two routes alone, and
+  counts as an admin named in `SH_ADMIN_SUBJECTS` for a widening, so a deployment can set and widen
+  its template policy with no login while its identity provider is down. The write is the same
+  validated compare-and-set (`?expect=`); its `policy` record names `policy-writer`. With no
+  `SH_POLICY_TOKEN` configured it matches nothing, and an API token is answered as before.
+
 Fix (the policy fails closed, [#1081](https://github.com/rossoctl/moca/issues/1081), and a
 profile's exact size within its maximums, [#1206](https://github.com/rossoctl/moca/issues/1206)):
 

@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 import { CpError, writeError } from './errors.js';
 import type { EgressHost } from './egress-config.js';
 import { checkExchangeAuth, checkStaticBearer } from './exchange.js';
-import { INSTALLER_SUBJECT } from './identity.js';
+import { INSTALLER_SUBJECT, POLICY_WRITER_SUBJECT } from './identity.js';
 import { HANDLERS, apiIssuer, type CpDeps, type RequestCtx } from './handlers.js';
 import { membershipNow } from './handler-util.js';
 import { matchRoute, type RouteSpec, bodyLimitFor } from './routes.js';
@@ -126,6 +126,24 @@ function authorize(route: RouteSpec, req: IncomingMessage, deps: CpDeps, ctx: Re
       )
     ) {
       ctx.principal = { sub: INSTALLER_SUBJECT, roles: ['admin'] } as TokenClaims;
+      return;
+    }
+  }
+  if (route.auth === 'policy') {
+    // The policy routes: an API token, or the deploy-time policy bearer (#1133), checked as the
+    // installer's is: timing-safe over digests, fail-closed (an unset SH_POLICY_TOKEN matches
+    // nothing). A match mints the synthetic POLICY_WRITER_SUBJECT with the admin role; putPolicy
+    // gives it a settings admin's say over a widening. Any other bearer falls through to the API
+    // token verification below.
+    if (
+      presented &&
+      deps.config.policyToken &&
+      timingSafeEqual(
+        createHash('sha256').update(presented).digest(),
+        createHash('sha256').update(deps.config.policyToken).digest(),
+      )
+    ) {
+      ctx.principal = { sub: POLICY_WRITER_SUBJECT, roles: ['admin'] } as TokenClaims;
       return;
     }
   }

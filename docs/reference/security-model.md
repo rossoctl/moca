@@ -86,7 +86,9 @@ with one, the router replaces them on every request with the subject's roles now
 the next request (`server.ts`, `members.ts`). Only an admin named in `SH_ADMIN_SUBJECTS`, or the sandbox or combined
 profile's installer token (`SH_INSTALLER_TOKEN`), may change enrollment or roles. The installer token can grant the admin
 role (`PUT /v1/subjects/{subject}/roles/admin`), so it reaches admin powers in one indirect step, through that subject's
-own login: treat it as admin-equivalent. On the harness profile an admin can list another
+own login: treat it as admin-equivalent. The deploy-time policy token (`SH_POLICY_TOKEN`, set up by
+`deploy/sbx/setup.sh` for `SBX_TEMPLATE_POLICY_FILE`) reads and writes the template policy as a settings admin, on
+`GET` and `PUT /v1/policy` only. On the harness profile an admin can list another
 user's sessions (`?owner=`) and delete any config bundle, and with a template store it also administers templates, the
 template policy and quotas. It does not bypass session ownership. See
 [Users, enrollment and roles](users-and-roles.md). Another user's session answers 404, never 403, so ids cannot be probed.

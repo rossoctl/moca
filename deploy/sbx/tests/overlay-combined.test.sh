@@ -52,6 +52,10 @@ done
 [[ " $items" == *" SH_INSTALLER_TOKEN "* ]] || fail 'the control plane does not mount SH_INSTALLER_TOKEN (the members API bearer setup.sh generates on both profiles)'
 oidc="$(obj Deployment moca-control-plane | jq -r '.spec.template.spec.volumes[] | select(.name == "credentials") | .projected.sources[] | select(.secret.name == "moca-oidc") | "\(.secret.optional)/\([(.secret.items // [])[] | .key] | join(","))"')"
 [[ "$oidc" == true/SH_OIDC_CLIENT_SECRET ]] || fail "the control plane has no optional moca-oidc source (SH_OIDC_CLIENT_SECRET), got '$oidc'"
+# The deploy-time policy bearer (#1133), optional like moca-oidc: only a stack that set
+# SBX_TEMPLATE_POLICY_FILE has the Secret, and combined always carries the template store it needs.
+policyw="$(obj Deployment moca-control-plane | jq -r '.spec.template.spec.volumes[] | select(.name == "credentials") | .projected.sources[] | select(.secret.name == "moca-policy-writer") | "\(.secret.optional)/\([(.secret.items // [])[] | .key] | join(","))"')"
+[[ "$policyw" == true/SH_POLICY_TOKEN ]] || fail "the control plane has no optional moca-policy-writer source (SH_POLICY_TOKEN), got '$policyw'"
 # The two profiles' control planes carry the same credential sources the sandbox side reads: the
 # combined list restates the template-store component's, so a source added to ocp-sbx must be
 # added here too (#938: the installer token and moca-oidc were missed).

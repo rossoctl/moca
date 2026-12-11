@@ -109,3 +109,11 @@ spec:
                   optional: true
                   items:
                     - { key: SH_TEST_USER_SECRET, path: SH_TEST_USER_SECRET }
+              # The deploy-time policy bearer (#1133), optional the same way: only a stack that set
+              # SBX_TEMPLATE_POLICY_FILE (deploy/sbx/setup.sh) has the Secret moca-policy-writer. The
+              # policy needs the template store, so only the re-listers that carry it name this.
+              - secret:
+                  name: moca-policy-writer
+                  optional: true
+                  items:
+                    - { key: SH_POLICY_TOKEN, path: SH_POLICY_TOKEN }

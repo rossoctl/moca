@@ -278,6 +278,14 @@ export const MEMBER_SUBJECT_FORMS = 'github:<numeric id> or oidc:<provider sub>'
  */
 export const INSTALLER_SUBJECT = 'installer';
 
+/**
+ * The subject the policy bearer acts as (SH_POLICY_TOKEN, server.ts; #1133): deploy/sbx/setup.sh's
+ * synthetic identity for GET and PUT /v1/policy alone, minted by no login (a bare word, as
+ * INSTALLER_SUBJECT). A policy record it writes names it, so a change made at deploy time is told
+ * apart from an admin's.
+ */
+export const POLICY_WRITER_SUBJECT = 'policy-writer';
+
 export function adminSubjectsFromEnv(raw: string | undefined): string[] {
   return (raw ?? '')
     .split(',')

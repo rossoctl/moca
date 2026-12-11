@@ -301,6 +301,11 @@ export const SETTINGS: readonly SettingRow[] = [
       ],
       ['auth.exchangeToken', 'SH_EXCHANGE_TOKEN', "the control plane's Secret (harness profile)"],
       ['auth.installerToken', 'SH_INSTALLER_TOKEN', `${SETUP} (generated once)`],
+      [
+        'auth.policyToken',
+        'SH_POLICY_TOKEN',
+        `${SETUP} (SBX_TEMPLATE_POLICY_FILE; generated once)`,
+      ],
       ['auth.testUserSecret', 'SH_TEST_USER_SECRET', `${SETUP} (SBX_TEST_USERS)`],
       [
         'auth.oidcClientSecret',

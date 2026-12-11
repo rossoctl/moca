@@ -455,6 +455,48 @@ from an API grant (`mocactl sbx admin subjects grant`); only an admin named in
 The check and the write are one locked step, so a write built from an older policy cannot restore
 trust a settings admin removed meanwhile.
 
+### Writing the policy at deploy time
+
+A settings admin logs in through the identity provider, so while GitHub or the OIDC provider is
+down nobody can widen the policy through the API. `setup.sh` is the deploy-time channel for it, as
+for every other setting: give it the policy as a file and re-run it with the cluster-admin
+kubeconfig, no login
+([#1133](https://github.com/rossoctl/moca/issues/1133)). It needs the template store
+(`SBX_TEMPLATE_STORE=1`, or `SBX_PROFILE=combined`).
+
+```bash
+mocactl sbx policy --json > policy.json   # or the policy you keep in your deployment repository
+# ... make the change in policy.json's "policy" (a bare policy is taken too) ...
+SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
+```
+
+- **Before anything is applied** the file is refused unless it is one JSON object with a `schema`
+  string and a `profiles` object (the bare policy, or `mocactl sbx policy --json` output). Every
+  other check is the control plane's, at the write.
+- **At the end of the run** `setup.sh` reads the stored policy and its digest and prints what the
+  file changes, as a diff of the two (key-sorted JSON). A file equal to the stored policy writes
+  nothing. Otherwise it writes the file with `PUT /v1/policy?expect=<the digest read>`, the
+  validated compare-and-set an admin's write takes, and prints the new digest
+  (`template policy written: digest sha256:…`) and any builds a trust removal made private. A
+  refusal (`400` with the problems named, `409 policy_changed` if something wrote in between)
+  writes nothing and fails the run; everything else in the run is already applied.
+- **The bearer.** The write authenticates with `SH_POLICY_TOKEN`, generated once into its own
+  Secret `moca-policy-writer` the first time the file is set (the control plane rolls once to read
+  it), and presented over `kubectl exec` to the control plane's own port, so no Route, CA or login
+  is involved. It is admitted on `GET` and `PUT /v1/policy` only, as the synthetic subject
+  `policy-writer`, which counts as an admin named in the settings: it may widen. Its `policy`
+  records name it ([Users, enrollment and roles](../../reference/users-and-roles.md)).
+- **An admin's change is never replaced unseen.** The digest `setup.sh` wrote is kept in the
+  ConfigMap `sbx-policy-applied`. If the stored policy is not that one (an admin wrote the policy or
+  a quota through the API since), or `setup.sh` never wrote a policy to this store, the run prints
+  the diff and refuses to write; per-subject quota overrides (`quotaBySubject`) live in the policy,
+  so the diff shows any the file would drop. Fold the stored changes into the file and re-run, or
+  re-run with `SBX_ACK_POLICY=1` on the command line to make the file win. A new store (no
+  `moca-sbx-templates` claim before the run) holds the image's default, which the file replaces
+  with no acknowledgement.
+- **Unset**, `setup.sh` makes no policy call and creates nothing for it. A `moca-policy-writer` from
+  an earlier run is kept; delete the Secret to remove the bearer (the control plane rolls).
+
 **Trusting a gate record, and self-attested templates.** Trust comes from who submitted a gate
 record or from an admin's list, never from what the record says:
 

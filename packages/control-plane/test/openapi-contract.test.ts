@@ -70,12 +70,15 @@ describe('§9.3 test 3 — contract drift', () => {
       if (auth === 'admin')
         // Either an admin's API token or the installer's static bearer (OR semantics).
         expect(schemes, `${method} ${path}`).toEqual(['sessionToken', 'installerToken']);
+      if (auth === 'policy')
+        // Either an API token or the deploy-time policy bearer (#1133).
+        expect(schemes, `${method} ${path}`).toEqual(['sessionToken', 'policyToken']);
       if (auth === 'exchange') expect(schemes, `${method} ${path}`).toEqual(['exchangeToken']);
       if (auth === 'janitor') expect(schemes, `${method} ${path}`).toEqual(['janitorToken']);
       if (auth === 'egress') expect(schemes, `${method} ${path}`).toEqual(['egress']);
       if (auth === 'host') expect(schemes, `${method} ${path}`).toEqual(['hostToken']);
     }
-    // Every auth kind the route table uses is one of the six handled above.
+    // Every auth kind the route table uses is one of the eight handled above.
     expect([...new Set(ROUTES.map((r) => r.auth))].sort()).toEqual([
       'admin',
       'api',
@@ -84,16 +87,18 @@ describe('§9.3 test 3 — contract drift', () => {
       'host',
       'janitor',
       'none',
+      'policy',
     ]);
   });
 
-  it('declares the five security schemes it references', () => {
+  it('declares the seven security schemes it references', () => {
     expect(Object.keys(doc().components?.securitySchemes ?? {}).sort()).toEqual([
       'egress',
       'exchangeToken',
       'hostToken',
       'installerToken',
       'janitorToken',
+      'policyToken',
       'sessionToken',
     ]);
   });
@@ -277,7 +282,7 @@ describe('§9.3 test 3 — contract drift', () => {
           r.path === '/v1/policy' ||
           r.path.startsWith('/v1/quota') ||
           r.path === '/v1/me/settings') &&
-          r.auth === 'api'),
+          (r.auth === 'api' || r.auth === 'policy')),
     ).map((r) => `${r.method} ${r.path}`);
     expect(enrollable.length).toBe(35);
     const missing = operations()

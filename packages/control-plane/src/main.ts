@@ -29,6 +29,7 @@ import { startInferenceProxy } from './inference-proxy.js';
 import {
   adminSubjectsFromEnv,
   INSTALLER_SUBJECT,
+  POLICY_WRITER_SUBJECT,
   GithubOAuthProvider,
   namesEnrolledTestUser,
   TestUserProvider,
@@ -354,7 +355,7 @@ export function checkGrantRedemption(
  * (`LoadCredential=`, MI1 §6.7) rather than an env line; everywhere else, as today, from the env.
  */
 // prettier-ignore
-export const CONTROL_PLANE_SECRETS = ['SH_SESSION_TOKEN_PRIVATE_KEY', 'SH_CREDENTIAL_KEK', 'SH_EXCHANGE_TOKEN', 'SH_OPERATOR_INFERENCE_TOKEN', 'SH_JANITOR_TOKEN', 'SH_INSTALLER_TOKEN', 'SH_TEST_USER_SECRET', 'SH_OIDC_CLIENT_SECRET', 'MOCA_GRANT_SIGNING_KEY', 'MOCA_RELAY_RELEASE_TOKEN'] as const;
+export const CONTROL_PLANE_SECRETS = ['SH_SESSION_TOKEN_PRIVATE_KEY', 'SH_CREDENTIAL_KEK', 'SH_EXCHANGE_TOKEN', 'SH_OPERATOR_INFERENCE_TOKEN', 'SH_JANITOR_TOKEN', 'SH_INSTALLER_TOKEN', 'SH_POLICY_TOKEN', 'SH_TEST_USER_SECRET', 'SH_OIDC_CLIENT_SECRET', 'MOCA_GRANT_SIGNING_KEY', 'MOCA_RELAY_RELEASE_TOKEN'] as const;
 
 /** The API, session and refresh token lifetimes, shared by both route profiles. */
 function tokenTtlsFromEnv(
@@ -499,17 +500,21 @@ function combinedProfileConfig(env: NodeJS.ProcessEnv, harness: CpConfig): CpCon
   // The members routes are served on this profile too, so the installer's bearer is read as on
   // the sandbox profile (#938).
   const installerToken = installerTokenFromEnv(env);
+  const policyToken = policyTokenFromEnv(env);
   return {
     ...harness,
     routeProfile: 'combined',
     sandbox,
     sessionTemplates: sandbox.templates,
     installerToken,
-    // Distinct from the exchange token, the janitor's, the installer's and every egress host's bearer.
+    policyToken,
+    // Distinct from the exchange token, the janitor's, the installer's, the policy bearer and every
+    // egress host's bearer.
     templateHosts: templateHostsFromEnv(env, [
       ...(harness.exchangeToken ? [harness.exchangeToken] : []),
       ...(sandbox.janitorToken ? [sandbox.janitorToken] : []),
       ...(installerToken ? [installerToken] : []),
+      ...(policyToken ? [policyToken] : []),
       ...(sandbox.egress?.hosts.map((h) => h.token) ?? []),
     ]),
     ...workerTokensFromEnv(env),
@@ -527,6 +532,19 @@ function installerTokenFromEnv(env: NodeJS.ProcessEnv): string | undefined {
     throw new Error('SH_INSTALLER_TOKEN must be at least 32 characters');
   }
   return installerToken;
+}
+
+/**
+ * The deploy-time policy bearer (SH_POLICY_TOKEN, #1133), read on the sandbox and combined
+ * profiles as the installer's is: optional, and a configured one under 32 characters refuses the
+ * boot.
+ */
+function policyTokenFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  const policyToken = env.SH_POLICY_TOKEN || undefined;
+  if (policyToken !== undefined && policyToken.length < 32) {
+    throw new Error('SH_POLICY_TOKEN must be at least 32 characters');
+  }
+  return policyToken;
 }
 
 /**
@@ -568,14 +586,17 @@ function sandboxProfileConfig(env: NodeJS.ProcessEnv): CpConfig {
   // SH_TEST_USER_SECRET a working account, which is why it stays opt-in and dev/test only.
   const sandbox = sandboxConfigFromEnv(env, { templateHosts: templateHostIdsFromEnv(env) });
   const installerToken = installerTokenFromEnv(env);
+  const policyToken = policyTokenFromEnv(env);
   const config: CpConfig = {
     routeProfile: 'sandbox',
     sandbox,
     installerToken,
-    // Distinct from the janitor's, the installer's and every egress host's bearer.
+    policyToken,
+    // Distinct from the janitor's, the installer's, the policy bearer and every egress host's bearer.
     templateHosts: templateHostsFromEnv(env, [
       ...(sandbox.janitorToken ? [sandbox.janitorToken] : []),
       ...(installerToken ? [installerToken] : []),
+      ...(policyToken ? [policyToken] : []),
       ...(sandbox.egress?.hosts.map((h) => h.token) ?? []),
     ]),
     ...workerTokensFromEnv(env),
@@ -912,9 +933,13 @@ export function templateCatalogFromEnv(
         // The installer acts as a settings-named admin: changing enrollment and roles is exactly
         // what its bearer is for, and settingsAdmin (member-handlers.ts) admits settings admins
         // alone so the API never widens access beyond them.
+        // The deploy-time policy bearer (SH_POLICY_TOKEN, #1133) likewise, so its PUT /v1/policy may
+        // widen the policy while the identity provider is down; its bearer is admitted on the two
+        // policy routes alone (server.ts), so it acts as a settings admin nowhere else.
         admins: [
           ...adminSubjectsFromEnv(env.SH_ADMIN_SUBJECTS),
           ...(config.installerToken ? [INSTALLER_SUBJECT] : []),
+          ...(config.policyToken ? [POLICY_WRITER_SUBJECT] : []),
         ],
       },
     }),

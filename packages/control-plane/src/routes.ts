@@ -32,12 +32,15 @@ export interface RouteSpec {
    * `admin`    -- the members routes: an admin's `api` token, or the installer's static
    *               SH_INSTALLER_TOKEN bearer acting as the synthetic `installer` subject
    *               (server.ts); handlers still enforce the admin role on both paths.
+   * `policy`   -- the template policy's read and write: an `api` token, or the static
+   *               SH_POLICY_TOKEN bearer setup.sh keeps, acting as the synthetic `policy-writer`
+   *               subject (server.ts; #1133), so a deployment can set its policy with no login.
    * `exchange` -- the shared SH_EXCHANGE_TOKEN bearer (spec §5.3.1).
    * `janitor`  -- the sandbox host janitor's SH_JANITOR_TOKEN bearer (SBX0 §8.3).
    * `egress`   -- one configured KVM host's egress token (SBX0.2b §4.2); names the host.
    * `host`     -- one template host agent's SH_HOST_TOKEN_<ID> (template lifecycle spec §6.1); names the host.
    */
-  auth: 'none' | 'api' | 'admin' | 'exchange' | 'janitor' | 'egress' | 'host';
+  auth: 'none' | 'api' | 'admin' | 'policy' | 'exchange' | 'janitor' | 'egress' | 'host';
   /** The profiles that mount this route (see RouteProfile). */
   profiles: readonly RouteProfile[];
   /**
@@ -686,10 +689,12 @@ export const ROUTES: readonly RouteSpec[] = [
     bodyRequired: false,
     operationId: 'deactivateTemplate',
   },
+  // The policy (template lifecycle spec §8): an admin's api token, or the deploy-time policy bearer
+  // (SH_POLICY_TOKEN, #1133), which reads it to take its digest for the write's compare-and-set.
   {
     method: 'GET',
     path: '/v1/policy',
-    auth: 'api',
+    auth: 'policy',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'getPolicy',
@@ -707,7 +712,7 @@ export const ROUTES: readonly RouteSpec[] = [
   {
     method: 'PUT',
     path: '/v1/policy',
-    auth: 'api',
+    auth: 'policy',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'putPolicy',
