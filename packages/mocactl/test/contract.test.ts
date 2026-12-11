@@ -266,6 +266,14 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
     path: '/v1/quota/{subject}',
     reads: ['target', 'quota', 'before', 'policy', 'record'],
   },
+  // `sbx policy apply` (#1206): the whole policy, always as a compare-and-set (`?expect=`); the
+  // answer's new digest and record, and the builds a trust removal made private.
+  {
+    method: 'put',
+    path: '/v1/policy',
+    reads: ['policy', 'digest', 'record', 'narrowed'],
+    sends: ['schema', 'profiles', 'trustedGateRecords'],
+  },
   // `sbx admin subjects`: the change routes answer a Subject plus its record (allOf).
   { method: 'get', path: '/v1/subjects', reads: ['subjects'] },
   { method: 'put', path: '/v1/subjects/{subject}', sends: ['enrolled'] },
@@ -516,7 +524,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 38 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 39 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -550,6 +558,17 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.getMySettings();
     await c.getPolicy();
     await c.putQuota('SUBJ', null);
+    await c.putPolicy(
+      {
+        schema: 'moca-template-policy/1',
+        profiles: {},
+        defaultProfile: 'base',
+        allowedRegistries: [],
+        trustedGateRecords: [],
+        quota: { templates: 1, buildsQueued: 1, active: 1 },
+      },
+      `sha256:${'d'.repeat(64)}`,
+    );
     await c.listSubjects();
     await c.enrollSubject('SUBJ');
     await c.unenrollSubject('SUBJ');
@@ -602,6 +621,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'getQuota',
         'getMySettings',
         'getPolicy',
+        'putPolicy',
         'putQuota',
         'listSubjects',
         'enrollSubject',
