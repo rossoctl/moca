@@ -98,6 +98,10 @@ describe('the route table', () => {
         'DELETE /v1/subjects/{subject}',
         'PUT /v1/subjects/{subject}/roles/admin',
         'DELETE /v1/subjects/{subject}/roles/admin',
+        // Host limits the control plane may narrow (#1210).
+        'GET /v1/hosts',
+        'PUT /v1/hosts/{host}/limits',
+        'DELETE /v1/hosts/{host}/limits',
         'POST /v1/hosts/{host}/egress',
         'POST /v1/sandboxes',
         'GET /v1/sandboxes',

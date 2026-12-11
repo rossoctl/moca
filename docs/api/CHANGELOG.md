@@ -20,6 +20,33 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.55.0
+
+Host limits the control plane may narrow, placement first
+([#1210](https://github.com/rossoctl/moca/issues/1210)). Additive:
+
+- `GET /v1/hosts` (any admin) lists the template hosts: every host in SH_TEMPLATE_HOSTS, every
+  host that reported, every host with a narrowing. Each is
+  `{id, configured, reportedAt, reported, limits, effective}`: the limits of its last inventory,
+  an admin's narrowing, and what placement uses. A configured host that never reported is listed
+  too, with `reportedAt`, `reported` and `effective` null.
+- `PUT /v1/hosts/{host}/limits` (any admin) sets a host's narrowing:
+  `{activeLimit?, idleLimitSeconds?, autoInstall?: false}`, the whole of it as sent. Placement and
+  preemption use min(reported `activeLimit`, `activeLimit`); a lease's default length on the host,
+  and the hold a pinned session's turn keeps, use at most `idleLimitSeconds` (a host reporting none
+  has 3600); `autoInstall: false` offers the host no auto-install. A narrowing never raises a
+  host's own limit and never turns anything on. Lifting one (a higher value, a key dropped,
+  `autoInstall` no longer false) needs an admin named in SH_ADMIN_SUBJECTS.
+- `DELETE /v1/hosts/{host}/limits` clears it (a lift: a settings admin).
+- Nothing is sent to the host agent, and running workers are not stopped. A narrowing takes
+  effect at once and is kept in the template store (`hosts.json` in SH_PROVENANCE_DIR); each change
+  is a `host` record on a new `hosts` provenance stream and an audit line (`host_limits_set`,
+  `host_limits_cleared`). Without a template store the writes answer `400 invalid_request`.
+- The `hosts` block of `GET /v1/templates` (`mocactl sbx hosts`) shows the narrowed values, with
+  `narrowed: true` on a narrowed host. `GET /v1/admin/settings` keeps `host.{id}.activeLimit` and
+  `host.{id}.agentInstall` as the host reported them, and adds `host.{id}.limits` (source
+  `store:hosts.json`) for each narrowed host.
+
 ## 1.54.0
 
 "My settings": a user reads what applies to them, with who may change each. Additive:

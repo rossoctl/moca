@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.54.0
+  version: 1.55.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1351,6 +1351,53 @@ components:
         writer:
           type: string
           description: how it is changed (a mocactl command, a route, or a deploy step)
+    HostLimitValues:
+      type: object
+      required: [activeLimit, idleLimitSeconds, agentInstall]
+      properties:
+        activeLimit: { type: integer }
+        idleLimitSeconds:
+          { type: integer, description: '0: the host sets none (a lease defaults to 3600 s)' }
+        agentInstall: { type: boolean }
+    TemplateHost:
+      type: object
+      description: 1.55.0, one template host as `GET /v1/hosts` lists it (#1210)
+      required: [id, configured, reportedAt, reported, limits, effective]
+      properties:
+        id: { type: string }
+        configured: { type: boolean, description: 'whether SH_TEMPLATE_HOSTS lists it' }
+        reportedAt:
+          {
+            type: [integer, 'null'],
+            description: 'epoch seconds of its last inventory to this replica',
+          }
+        reported:
+          description: the limits of its last inventory; null before it reported
+          oneOf: [{ $ref: '#/components/schemas/HostLimitValues' }, { type: 'null' }]
+        limits:
+          description: an admin's narrowing; null when none
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [by, since]
+              properties:
+                activeLimit: { type: integer }
+                idleLimitSeconds: { type: integer }
+                autoInstall: { type: boolean, enum: [false] }
+                by: { type: string, description: 'the admin who made the last change' }
+                since: { type: integer, description: 'epoch seconds of the last change' }
+        effective:
+          description: what placement uses, the reported limits lowered by the narrowing; null before it reported
+          oneOf: [{ $ref: '#/components/schemas/HostLimitValues' }, { type: 'null' }]
+    TemplateHostChange:
+      allOf:
+        - $ref: '#/components/schemas/TemplateHost'
+        - type: object
+          required: [record]
+          properties:
+            record:
+              type: [string, 'null']
+              description: "the `host` provenance record's digest; null when nothing changed"
     Subject:
       type: object
       required: [subject, enrolled, source, storeEnrolled, roles]
@@ -3017,6 +3064,14 @@ paths:
                         id: { type: string }
                         active: { $ref: '#/components/schemas/LimitUse' }
                         idleLimitSeconds: { type: integer }
+                        narrowed:
+                          type: boolean
+                          enum: [true]
+                          description: |
+                            1.55.0, present only when an admin narrowed this host's limits
+                            (`PUT /v1/hosts/{host}/limits`): `active.limit` and `idleLimitSeconds`
+                            are then the narrowed values placement uses; `GET /v1/hosts` shows what
+                            the host reported beside them
                         disk:
                           type: object
                           required: [freeGb, floorGb]
@@ -5280,6 +5335,123 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: '`unknown_build`: no registered, host-managed build has this worker'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts:
+    get:
+      operationId: listTemplateHosts
+      summary: The template hosts, what each reported, and an admin's narrowing of its limits (an admin)
+      description: |
+        1.55.0 ([#1210](https://github.com/rossoctl/moca/issues/1210)). Any admin may read it. One entry
+        per host this control plane accepts (SH_TEMPLATE_HOSTS), per host that reported, and per host
+        with a narrowing, by id. `reported` is the limits of the host's last inventory to this replica,
+        whatever its age (`reportedAt`), null until it reports after a restart. `limits` is the
+        narrowing, null when none. `effective` is what placement, preemption and a lease's default
+        length use: each reported value lowered by the narrowing, never raised. A configured host that
+        never reported has `reportedAt`, `reported` and `effective` null. `configured: false`: a
+        narrowing left from a host since removed from SH_TEMPLATE_HOSTS, which applies to nothing
+        until the host is configured again; clear it with `DELETE`.
+      security: [{ sessionToken: [] }]
+      responses:
+        '200':
+          description: the hosts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hosts]
+                properties:
+                  hosts: { type: array, items: { $ref: '#/components/schemas/TemplateHost' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/limits:
+    parameters:
+      - name: host
+        in: path
+        required: true
+        schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$' }
+    put:
+      operationId: putHostLimits
+      summary: Narrow a template host's limits (an admin)
+      description: |
+        1.55.0 ([#1210](https://github.com/rossoctl/moca/issues/1210)). Sets the host's narrowing to
+        exactly the body: a key left out is not narrowed. The control plane places by the smaller of
+        the host's reported `activeLimit` and `activeLimit` here, gives a lease on the host a default
+        length of at most `idleLimitSeconds` (a host reporting none has 3600), and with
+        `autoInstall: false` offers the host no auto-install whatever its agent reports. A value above
+        the host's own changes nothing: the control plane only narrows. Nothing is sent to the host,
+        and running workers are not stopped: a lowered `activeLimit` takes no new placement past it,
+        and an idle-grace worker past it gives way. Takes effect at once, with no restart, and is kept
+        in the template store (`hosts.json`) across restarts. Each change writes a `host` record on
+        the `hosts` provenance stream and an audit line (`host_limits_set`); an unchanged narrowing
+        writes nothing and answers `record: null`. Any admin may narrow. Lifting (raising a value,
+        dropping a key, `autoInstall` no longer false) needs an admin named in the settings
+        (SH_ADMIN_SUBJECTS).
+      security: [{ sessionToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                activeLimit: { type: integer, minimum: 0, maximum: 10000 }
+                idleLimitSeconds: { type: integer, minimum: 60, maximum: 86400 }
+                autoInstall: { type: boolean, enum: [false] }
+      responses:
+        '200':
+          description: the host, with its narrowing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemplateHostChange' }
+        '400':
+          description: |
+            `invalid_request`: a malformed host id or body (an unknown key, a value out of range,
+            `autoInstall` other than false, no key at all), or no template store (SH_PROVENANCE_DIR unset)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin, or a lift by an admin not named in the settings'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: the host is not in SH_TEMPLATE_HOSTS'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      operationId: deleteHostLimits
+      summary: Clear a template host's narrowing (a settings admin)
+      description: |
+        1.55.0. The host's own limits apply again, at once. A lift, so it needs an admin named in the
+        settings (SH_ADMIN_SUBJECTS). Writes a `host` record and an audit line
+        (`host_limits_cleared`); a host with no narrowing answers `record: null`. Also clears a
+        narrowing left from a host no longer configured.
+      security: [{ sessionToken: [] }]
+      responses:
+        '200':
+          description: the host, with no narrowing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemplateHostChange' }
+        '400':
+          description: '`invalid_request`: a malformed host id, or no template store (SH_PROVENANCE_DIR unset)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin, or not an admin named in the settings'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

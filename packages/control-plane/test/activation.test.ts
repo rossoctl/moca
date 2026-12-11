@@ -17,6 +17,7 @@ import { writeError } from '../src/errors.js';
 import { exchangeCredential } from '../src/exchange.js';
 import { HANDLERS } from '../src/handlers.js';
 import { MembersStore } from '../src/members.js';
+import { HostLimitsStore } from '../src/host-limits.js';
 import { buildSessionsKey, type CpRedisLike } from '../src/ownership.js';
 import {
   HOST_STALE_S,
@@ -331,6 +332,32 @@ describe('activation (§6.2-§6.3)', () => {
         code: 'invalid_request',
       });
     }
+  });
+
+  it('places by an admin-narrowed activeLimit and lease default, with no agent change (#1210)', async () => {
+    const d = await setup();
+    const dir = mkdtempSync(join(tmpdir(), 'cp-act-limits-'));
+    d.hostLimits = new HostLimitsStore({ dir, provenance: d.provenance! });
+    d.config = { ...d.config, templateHosts: [{ id: 'host-1', token: 'f'.repeat(64) }] };
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2', bob);
+    // The host says 2 slots and a one-hour idle limit; the admin narrows to 1 slot and 10 minutes.
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 2);
+    await HANDLERS.putHostLimits!(
+      ctx({
+        principal: admin,
+        params: { host: 'host-1' },
+        body: { activeLimit: 1, idleLimitSeconds: 600 },
+      }),
+      d,
+    );
+    const r = (await activate(d, 't1')).body as Body;
+    expect(r.leaseUntil).toBe(Math.floor(now / 1000) + 600);
+    expect((await activate(d, 't2', bob).catch((x) => x)).code).toBe('no_active_slot');
+    // Cleared: the host's own two slots apply again, at once.
+    await HANDLERS.deleteHostLimits!(ctx({ principal: admin, params: { host: 'host-1' } }), d);
+    expect(((await activate(d, 't2', bob)).body as Body).host).toBe('host-1');
   });
 
   it('never evicts a leased build: over the limit is 409 no_active_slot with Retry-After', async () => {

@@ -1823,6 +1823,9 @@ function hostsBlock(deps: CpDeps, f: ReadinessFacts) {
       id,
       active: { limit: h.limits.activeLimit, used: used.get(id) ?? 0 },
       idleLimitSeconds: h.limits.idleLimitSeconds,
+      // An admin narrowed this host's limits (#1210): the values above are the narrowed ones;
+      // GET /v1/hosts shows what the host reported beside them.
+      ...(deps.hosts?.narrowing(id) ? { narrowed: true } : {}),
       disk: { freeGb: h.limits.diskFreeGb, floorGb: h.limits.diskFloorGb },
       ...(memory ? { memory } : {}),
       ...(start ? { start } : {}),
@@ -3606,6 +3609,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       stored: deps.policy !== undefined && deps.provenance !== undefined,
       ...(cur ? { policy: cur.policy } : {}),
       hosts: deps.hosts?.all() ?? [],
+      ...(deps.hostLimits ? { hostLimits: deps.hostLimits.all() } : {}),
     });
     return {
       status: 200,

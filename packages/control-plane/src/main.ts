@@ -4,6 +4,7 @@ import { HostRegistry } from './host-handlers.js';
 import { templateHostsFromEnv, workerTokensFromEnv } from './host-config.js';
 import type { PolicyStore } from './template-policy.js';
 import { MembersStore } from './members.js';
+import { HostLimitsStore } from './host-limits.js';
 import {
   FileTemplateCatalog,
   redisPresenceReader,
@@ -885,6 +886,7 @@ export function templateCatalogFromEnv(
   policy?: PolicyStore;
   provenance?: ProvenanceStore;
   members?: MembersStore;
+  hostLimits?: HostLimitsStore;
   wantedWake?: WantedWake;
 } {
   const dir = env.SH_PROVENANCE_DIR;
@@ -901,6 +903,9 @@ export function templateCatalogFromEnv(
       onWrite: () => wantedWake.fire(),
     }),
     policy: new FilePolicyStore({ dir, provenance }),
+    // The limits an admin narrowed per template host (#1210): read here, at start, and kept in
+    // memory (this control plane is the file's only writer); a malformed hosts.json fails the start.
+    hostLimits: new HostLimitsStore({ dir, provenance }),
     provenance,
     // Enrollment and roles through the API, beside the catalog; the settings' lists are its
     // bootstrap, never edited by it.
@@ -959,6 +964,7 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
         (err as Error)?.message ?? String(err),
       ),
     );
+  const stores = templateCatalogFromEnv(env, config);
   return {
     redisReady: () => client.isReady,
     // destroy, not close: close() waits on queued commands, which never drain while disconnected.
@@ -1005,8 +1011,9 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
     // Readiness (template lifecycle spec §3.3) from the relay's presence records, which the relay
     // writes into this same Redis on either profile.
     presence: redisPresenceReader(client as unknown as PresenceRedisLike),
-    ...templateCatalogFromEnv(env, config),
-    hosts: new HostRegistry(),
+    ...stores,
+    // Each host's narrowing (#1210) applies from its first inventory after the start.
+    hosts: new HostRegistry(stores.hostLimits?.all()),
     // github or oidc, per SH_IDENTITY_PROVIDER (identityProviderFromEnv above); the oidc
     // provider additionally carries the browser-callback half the seam defines.
     identity: identityProviderFromEnv(env),
