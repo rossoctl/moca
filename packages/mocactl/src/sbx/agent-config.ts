@@ -169,18 +169,13 @@ export const MARK_END = '<!-- sbx:end -->';
 /**
  * The CLAUDE.md / AGENTS.md block body (spec §6.3): the MCP server's own instructions under a
  * heading. Claude Code does not load this CLAUDE.md (the `Read` deny covers it), so what steers it
- * is the server's instructions; the block is the same text, for people and for OpenCode (#568).
- */
-const GH_TOKEN_STEERING =
-  "GH_TOKEN in the sandbox is a placeholder that the host replaces with the user's token; never set, print or ask for a token.";
-/**
- * The block body for a sandbox in `mode` (ruling P4-R11): a lease sandbox's agent is told what a
- * lease keeps, not that every call is a fresh VM. `up` writes the one for the sandbox's mode.
+ * is the server's instructions; the block is the same text, for people and for OpenCode (#568),
+ * the GH_TOKEN line included (#1244). This is the body for a sandbox in `mode` (ruling P4-R11): a
+ * lease sandbox's agent is told what a lease keeps, not that every call is a fresh VM. `up` writes
+ * the one for the sandbox's mode.
  */
 export const rulesFor = (mode: SandboxModeName): string =>
-  ['## Working in the MOCA sandbox', '', sandboxRules(WORKSPACE, mode), '', GH_TOKEN_STEERING].join(
-    '\n',
-  );
+  ['## Working in the MOCA sandbox', '', sandboxRules(WORKSPACE, mode)].join('\n');
 /** The per-exec block body: the server's own instructions (MCP_INSTRUCTIONS) under a heading. */
 export const RULES = rulesFor('per-exec');
 const MODES = ['per-exec', 'lease', 'lease+processes'] as const;
