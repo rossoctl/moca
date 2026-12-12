@@ -197,6 +197,24 @@ describe('a per-user live-sandbox cap (#1208)', () => {
     expect((await d.provenance!.chain('policy')).length).toBe(before + 1);
   });
 
+  it('checks the cap against the policy the client read: a stale expect is policy_changed first', async () => {
+    const d = await setup();
+    const pol = await stored(d);
+    const stale = `sha256:${'0'.repeat(64)}`;
+    const over = { ...pol, quota: { ...pol.quota, sandboxes: 4 } };
+    const records = (await d.provenance!.chain('policy')).length;
+    for (const handler of [HANDLERS.putPolicy!, HANDLERS.dryRunPolicy!])
+      await expect(
+        handler(
+          ctx({ principal: admin, body: over, query: new URLSearchParams({ expect: stale }) }),
+          d,
+        ),
+      ).rejects.toMatchObject({ code: 'policy_changed' });
+    // Nothing written or recorded.
+    expect(await stored(d)).toEqual(pol);
+    expect((await d.provenance!.chain('policy')).length).toBe(records);
+  });
+
   it('quotaFor and sandboxCapFor fall back as memoryMib does, within the ceiling', () => {
     const pol: Policy = {
       ...DEFAULT_POLICY,

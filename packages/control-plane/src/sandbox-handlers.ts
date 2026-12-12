@@ -3527,8 +3527,8 @@ export async function quotaView(deps: CpDeps, sub: string, pol: Policy): Promise
 /**
  * `PUT /v1/policy` (`dryRun` false) and `POST /v1/policy/dry-run` (`dryRun` true, #1206): one
  * path, so a dry run makes every check the write makes, in its order (the admin role, validation,
- * `expect`'s form, then under the policy lock the live-sandbox caps within the deployment's
- * (#1208), the compare-and-set, the widening check and the system-wide trust check) and refuses
+ * `expect`'s form, then under the policy lock the compare-and-set, the live-sandbox caps within
+ * the deployment's (#1208), the widening check and the system-wide trust check) and refuses
  * exactly as the write would. Past the checks the write stores the policy, records it and audits
  * it; the dry run does none of these, and answers the digest the write would produce and the
  * builds it would narrow to private.
@@ -3554,15 +3554,6 @@ async function writePolicy(ctx: RequestCtx, deps: CpDeps, dryRun: boolean) {
   // re-adding the trust that removed.
   const { policy, record, narrowed } = await policyLock(store).run('policy', async () => {
     const before = (await store.current()).policy;
-    // The live-sandbox caps (#1208) within the deployment's, as PUT /v1/quota checks them.
-    if (deps.config.sandbox) {
-      const over = sandboxCapProblems(
-        ctx.body as Policy,
-        before,
-        deps.config.sandbox.maxPerSubject,
-      );
-      if (over.length) throw new CpError('invalid_request', over.join('; '));
-    }
     const now = policyDigest(before);
     if (expectRaw !== null && expectRaw !== now)
       throw new CpError(
@@ -3571,6 +3562,16 @@ async function writePolicy(ctx: RequestCtx, deps: CpDeps, dryRun: boolean) {
         undefined,
         { digest: now },
       );
+    // The live-sandbox caps (#1208) within the deployment's, as PUT /v1/quota checks them: after
+    // the compare-and-set, so they are checked against the policy the client read.
+    if (deps.config.sandbox) {
+      const over = sandboxCapProblems(
+        ctx.body as Policy,
+        before,
+        deps.config.sandbox.maxPerSubject,
+      );
+      if (over.length) throw new CpError('invalid_request', over.join('; '));
+    }
     // Widening what the policy trusts is the same kind of act as widening access (enrollment and
     // roles spec, decision 1): an admin by an API grant may narrow the policy and change its
     // quotas, but adding a trusted gate record, a registry or a repository needs an admin named

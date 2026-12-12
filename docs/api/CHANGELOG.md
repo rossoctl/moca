@@ -33,8 +33,9 @@ A per-user live-sandbox cap, within the deployment's
   `SH_SANDBOX_MAX_PER_SUBJECT` applies, as before.
 - `SH_SANDBOX_MAX_PER_SUBJECT` stays the most any user may have: `PUT /v1/quota/{subject}` and
   `PUT /v1/policy` refuse a `sandboxes` above it (`400 invalid_request`), and
-  `POST /v1/policy/dry-run` refuses it as the PUT would. A value stored before the operator lowered
-  the setting reads as the setting and does not block other writes.
+  `POST /v1/policy/dry-run` refuses it as the PUT would. The policy write checks it after the
+  compare-and-set, so a stale `expect` is still `409 policy_changed`. A value stored before the
+  operator lowered the setting reads as the setting and does not block other writes.
 - `POST /v1/sandboxes` enforces the caller's cap, with the same refusal as before (`quota_exceeded`,
   `at most N live sandboxes per user`, with the caller's N).
 - `GET /v1/quota`'s `sandboxes` adds `source`: `subject`, `default` or `settings`.

@@ -4410,8 +4410,8 @@ paths:
       summary: Check a template policy write without making it (an admin); no policy stored (1.55.0)
       description: |
         PUT /v1/policy's dry run (#1206): the same body and `expect`, the same checks in the same
-        order (the admin role, validation, `expect`'s form, the live-sandbox caps within the
-        deployment's (1.56.0), the compare-and-set, the widening check and the system-wide trust
+        order (the admin role, validation, `expect`'s form, the compare-and-set, the live-sandbox
+        caps within the deployment's (1.56.0), the widening check and the system-wide trust
         check), and the same refusal, status, code and message, as that PUT would answer now. No policy is stored or changed and no audit entry is added; on a
         deployment that has never stored a policy, the first read records the default policy, as
         GET /v1/policy does.
