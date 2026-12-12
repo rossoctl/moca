@@ -1470,6 +1470,9 @@ pub_snippet="$pub_tmproot/publish_snippet.sh"
 pub_log="$pub_tmproot/publish.log"
 {
   fn_body cleanup_on_exit
+  # cleanup_on_exit calls finish_build_vmm_cgroup (#1124); extract it so the snippet does not
+  # stop at a command not found when the EXIT trap runs.
+  fn_body finish_build_vmm_cgroup
   fn_body lock_down
   fn_body publish_snapshot
   fn_body seed_verify_cache
@@ -2695,6 +2698,119 @@ for vmm in firecracker cloud-hypervisor; do
   rm -rf "$t"
 done
 }
+
+echo "== #1124: a template build's own VMMs run in their own bounded cgroups"
+# The build VMs used to be plain children of the host agent's oneshot service, so their memory
+# was unbounded and unattributable (measured: memory.max=max, Private_Dirty peaks ~0.6 and ~1.0
+# GB). Each of the four launch sites now creates a cgroup with a memory.max and moves the VMM
+# into it. The static half pins the call sites; the behavioral half runs the helpers against a
+# fake cgroup root (a temp dir), as remote-worker/internal/vmpool/cgroup_pool_test.go does.
+check "the cgroup helpers exist" \
+  "$([ "$(grep -cE '^create_build_vmm_cgroup\(\) \{' "$SCRIPT")" -eq 1 ] && [ "$(grep -cE '^place_build_vmm\(\) \{' "$SCRIPT")" -eq 1 ] && [ "$(grep -cE '^finish_build_vmm_cgroup\(\) \{' "$SCRIPT")" -eq 1 ] && echo yes || echo no)" "yes"
+check "all four launch sites create a bounded cgroup" \
+  "$(grep -cE '^  create_build_vmm_cgroup ' "$SCRIPT")" "4"
+check "all four launch sites place the VMM in it" \
+  "$(grep -cE '^  place_build_vmm ' "$SCRIPT")" "4"
+check "the quiesce arms name the VM 'quiesce'" \
+  "$(grep -cE '^  create_build_vmm_cgroup quiesce ' "$SCRIPT")" "2"
+check "the verify arms name the VM 'verify'" \
+  "$(grep -cE '^  create_build_vmm_cgroup verify ' "$SCRIPT")" "2"
+for fn in boot_quiesce_snapshot_firecracker boot_quiesce_snapshot_cloud_hypervisor verify_restore_firecracker verify_restore_cloud_hypervisor; do
+  b="$(fn_body "$fn")"
+  create_ln="$(printf '%s\n' "$b" | grep -nE '^  create_build_vmm_cgroup ' | head -n1 | cut -d: -f1)"
+  launch_ln="$(printf '%s\n' "$b" | grep -nF 'CLEANUP_PID=$!' | head -n1 | cut -d: -f1)"
+  place_ln="$(printf '%s\n' "$b" | grep -nE '^  place_build_vmm ' | head -n1 | cut -d: -f1)"
+  ok=no
+  if [ -n "$create_ln" ] && [ -n "$launch_ln" ] && [ -n "$place_ln" ] \
+    && [ "$create_ln" -lt "$launch_ln" ] && [ "$launch_ln" -lt "$place_ln" ]; then ok=yes; fi
+  check "$fn: creates the cgroup, launches, then places the VMM" "$ok" "yes"
+done
+# The bounds. Quiesce is a fresh boot that also writes the snapshot memory file (anonymous RAM
+# plus the file's shmem/dirty pages), so about twice the guest; verify is a restored VM, the
+# worker's guest + 32 MiB (vmpool.PerVMBytes, whose overhead is vmpool.DefaultVMOverheadBytes).
+check "quiesce bound is about twice the guest plus overhead" \
+  "$(grep -cE '^BUILD_VMM_QUIESCE_MEM_MB=.*GUEST_RAM_MB.*\* *2' "$SCRIPT")" "1"
+check "verify bound is the guest plus 32 MiB" \
+  "$(grep -cE '^BUILD_VMM_VERIFY_MEM_MB=.*GUEST_RAM_MB.*\+ *32' "$SCRIPT")" "1"
+check "create_build_vmm_cgroup writes memory.max" \
+  "$([ "$(fn_body create_build_vmm_cgroup | grep -cF 'memory.max')" -ge 1 ] && echo yes || echo no)" "yes"
+check "a failed write to memory.max fails the build loudly" \
+  "$([ "$(fn_body create_build_vmm_cgroup | grep -cF 'could not write memory.max')" -ge 1 ] && echo yes || echo no)" "yes"
+check "the OOM check reads memory.events" \
+  "$([ "$(fn_body finish_build_vmm_cgroup | grep -cF 'memory.events')" -ge 1 ] && echo yes || echo no)" "yes"
+check "the OOM path names the VM and the bound" \
+  "$([ "$(fn_body finish_build_vmm_cgroup | grep -cF 'CLEANUP_BUILD_LABEL')" -ge 1 ] && [ "$(fn_body finish_build_vmm_cgroup | grep -cF 'CLEANUP_BUILD_MEM_MB')" -ge 1 ] && echo yes || echo no)" "yes"
+check "teardown_jail finishes the build cgroup" \
+  "$([ "$(fn_body teardown_jail | grep -cF 'finish_build_vmm_cgroup')" -ge 1 ] && echo yes || echo no)" "yes"
+check "cleanup_on_exit finishes the build cgroup" \
+  "$([ "$(fn_body cleanup_on_exit | grep -cF 'finish_build_vmm_cgroup')" -ge 1 ] && echo yes || echo no)" "yes"
+check "cleanup_on_exit fails the build after an in-cgroup OOM kill" \
+  "$([ "$(fn_body cleanup_on_exit | grep -cF 'BUILD_VMM_OOM_SEEN')" -ge 1 ] && echo yes || echo no)" "yes"
+
+# Behavioral: run the helpers against a fake cgroup root. Writing memory.max and cgroup.procs
+# there creates ordinary files, which is enough to prove the launch contract (the worker pool's
+# own test does the same for jailer's bound).
+cgt="$(mktemp -d "${TMPDIR:-/tmp}/bs-cgroup-test.XXXXXX")"
+mkdir -p "$cgt/root"
+{
+  echo 'set -euo pipefail'
+  echo 'log() { echo "log: $*" >&2; }'
+  fn_body enable_build_memory_controller
+  fn_body create_build_vmm_cgroup
+  fn_body place_build_vmm
+  fn_body finish_build_vmm_cgroup
+} >"$cgt/lib.sh"
+{
+  cat "$cgt/lib.sh"
+  echo "BUILD_CGROUP_ROOT='$cgt/root'"
+  echo "BUILD_CGROUP_SLICE='sbx.slice'"
+  echo "STAGE='$cgt/build-snapshot.AbC123'"
+  echo 'create_build_vmm_cgroup quiesce 4352'
+  echo 'place_build_vmm 4242'
+} >"$cgt/run.sh"
+bash "$cgt/run.sh" >"$cgt/run.out" 2>&1; rc=$?
+check "the bounded-launch helpers run" "$rc" "0"
+cgdir="$cgt/root/sbx.slice/build-quiesce-AbC123"
+check "the build VMM's cgroup exists" "$([ -d "$cgdir" ] && echo yes || echo no)" "yes"
+check "memory.max is the bound in bytes, not 'max'" "$(cat "$cgdir/memory.max" 2>/dev/null)" "$((4352 * 1024 * 1024))"
+check "the VMM pid is in the cgroup's cgroup.procs" "$(cat "$cgdir/cgroup.procs" 2>/dev/null)" "4242"
+
+# An OOM kill inside the cgroup: the build must be marked failed and the message must name the
+# bound and the VM, so the host agent's log tail carries it.
+mkdir -p "$cgt/oom"
+printf 'low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n' >"$cgt/oom/memory.events"
+{
+  cat "$cgt/lib.sh"
+  echo "CLEANUP_BUILD_CGROUP='$cgt/oom'"
+  echo "CLEANUP_BUILD_LABEL='verify'"
+  echo "CLEANUP_BUILD_MEM_MB='2080'"
+  echo 'finish_build_vmm_cgroup'
+  echo '[ -n "${BUILD_VMM_OOM_SEEN:-}" ] || exit 42'
+} >"$cgt/oom.sh"
+bash "$cgt/oom.sh" >"$cgt/oom.out" 2>&1; rc=$?
+check "an in-cgroup OOM kill fails the build" "$rc" "0"
+check "the OOM message names the VM (verify)" \
+  "$([ "$(grep -cF 'verify' "$cgt/oom.out")" -ge 1 ] && echo yes || echo no)" "yes"
+check "the OOM message names the bound (2080 MiB)" \
+  "$([ "$(grep -cF '2080' "$cgt/oom.out")" -ge 1 ] && echo yes || echo no)" "yes"
+check "the OOM message says the host OOM killer was not involved" \
+  "$([ "$(grep -cF 'host' "$cgt/oom.out")" -ge 1 ] && echo yes || echo no)" "yes"
+
+# A clean finish is not a failure and prints no OOM message.
+mkdir -p "$cgt/clean"
+printf 'oom 0\noom_kill 0\n' >"$cgt/clean/memory.events"
+{
+  cat "$cgt/lib.sh"
+  echo "CLEANUP_BUILD_CGROUP='$cgt/clean'"
+  echo "CLEANUP_BUILD_LABEL='verify'"
+  echo "CLEANUP_BUILD_MEM_MB='2080'"
+  echo 'finish_build_vmm_cgroup'
+  echo '[ -z "${BUILD_VMM_OOM_SEEN:-}" ] || exit 42'
+} >"$cgt/clean.sh"
+bash "$cgt/clean.sh" >"$cgt/clean.out" 2>&1; rc=$?
+check "a clean finish does not mark the build failed" "$rc" "0"
+check "a clean finish prints no OOM message" "$(grep -cF 'OOM-killed' "$cgt/clean.out")" "0"
+rm -rf "$cgt"
 
 if [ "$fails" -eq 0 ]; then echo "PASS"; else echo "FAIL ($fails)"; fi
 exit "$fails"

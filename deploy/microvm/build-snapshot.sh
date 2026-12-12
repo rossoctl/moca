@@ -125,6 +125,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
+# #1124: where each build VMM's own cgroup lives. The workers put theirs under the same slice
+# (SBX0: sbx.slice/sbx-<worker>.slice/pool-N), so a build's VMs are siblings of the worker
+# slices: sbx.slice's own memory.stat accounts for them and `systemctl stop sbx.slice` tears
+# them down with the workers. BUILD_CGROUP_ROOT mirrors SBX_SYS_ROOT in deploy/sbx (the tests'
+# seam); SBX_CGROUP_ROOT is what template-build.sh already uses, so honour it when set.
+BUILD_CGROUP_ROOT="${BUILD_CGROUP_ROOT:-${SBX_CGROUP_ROOT:-/sys/fs/cgroup}}"
+BUILD_CGROUP_SLICE="${BUILD_CGROUP_SLICE:-sbx.slice}"
+
 KERNEL=""
 ROOTFS=""
 AGENT_SRC=""
@@ -216,6 +224,12 @@ artifact works.
                            snapshot (`microvm-worker -verify-snapshot OUT`), so the first worker
                            start skips re-hashing it (default /usr/local/bin/microvm-worker;
                            SBX0 hosts: SBX_WORKER_BIN). Best-effort: never fails the build.
+
+Each VMM this build boots runs in its own bounded cgroup (#1124): a quiesce VM of about twice
+the guest (BUILD_VMM_QUIESCE_MEM_MB) and a verify VM of guest + 32 MiB (BUILD_VMM_VERIFY_MEM_MB),
+under BUILD_CGROUP_SLICE (default sbx.slice) in BUILD_CGROUP_ROOT (default /sys/fs/cgroup). An
+OOM kill at the bound is reported by name and fails the build. Raise either bound if a measured
+build at a larger profile is killed.
 USAGE
   exit 2
 }
@@ -381,6 +395,24 @@ if [ "$WORKSPACE_MB_SET" = 1 ] && [ "$VMM" = cloud-hypervisor ]; then
   exit 2
 fi
 
+# #1124: the bound for each build VMM's cgroup. The guest RAM size is what both are sized from,
+# so it must be a number before anything is derived from it.
+guest_ram_mb_re='^[1-9][0-9]{0,5}$'
+if ! [[ "$GUEST_RAM_MB" =~ $guest_ram_mb_re ]]; then
+  echo "build-snapshot.sh: --guest-ram-mb must be a whole number of MiB from 1 to 999999, got '$GUEST_RAM_MB'" >&2
+  exit 2
+fi
+# The quiesce VMM is a FRESH BOOT: its guest RAM is anonymous and fully charged (up to
+# GUEST_RAM_MB), and writing the snapshot's memory file through the page cache (or into the
+# tmpfs $STAGE sits on) charges up to that much again to the same cgroup. So about twice the
+# guest, plus the 32 MiB per-VM overhead vmpool.DefaultVMOverheadBytes uses; the 256 is headroom
+# for the VMM's own structures and kernel accounting at the peak. Env-overridable so a
+# measurement on a new profile can tune it without editing the script.
+BUILD_VMM_QUIESCE_MEM_MB="${BUILD_VMM_QUIESCE_MEM_MB:-$((GUEST_RAM_MB * 2 + 256))}"
+# The verify VMM is a RESTORED VM, exactly what a worker's per-VM cgroup is sized for:
+# guest + 32 MiB (vmpool.PerVMBytes).
+BUILD_VMM_VERIFY_MEM_MB="${BUILD_VMM_VERIFY_MEM_MB:-$((GUEST_RAM_MB + 32))}"
+
 OUT="${OUT:-$REPO_ROOT/.build/microvm-snapshots/$IMAGE}"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/build-snapshot.XXXXXX")"
 # PENDING is where lock_down seals the finished snapshot and where verify_restore
@@ -436,6 +468,18 @@ CLEANUP_PENDING_DIR=""
 # Set and cleared by publish_snapshot, so an exit in between (an interrupt, a failed mv or
 # chmod) leaves it sealed rather than writable.
 CLEANUP_UNSEALED_OUT=""
+# #1124: pid of the currently-running build VMM's cgroup, the VM it bounds ("quiesce" or
+# "verify") and the bound written to memory.max, if any. The build's own VMMs used to be plain
+# children of the host agent's oneshot service and so unbounded; create_build_vmm_cgroup gives
+# each its own cgroup and finish_build_vmm_cgroup reads it back for an in-cgroup OOM kill and
+# removes it. Kept script-scope for the same reason as the four globals above (the EXIT trap
+# must be able to clean a cgroup a mid-flight phase left behind).
+CLEANUP_BUILD_CGROUP=""
+CLEANUP_BUILD_LABEL=""
+CLEANUP_BUILD_MEM_MB=""
+# Set by finish_build_vmm_cgroup when memory.events shows a kill; cleanup_on_exit then forces a
+# nonzero exit even if the failure happened on a path that otherwise looked clean.
+BUILD_VMM_OOM_SEEN=""
 
 cleanup_on_exit() {
   # Runs once, however deep whatever phase was mid-flight when the script exited
@@ -448,6 +492,10 @@ cleanup_on_exit() {
   # the default does not quietly reintroduce this bug's class.
   kill "${CLEANUP_PID:-}" 2>/dev/null || true
   wait "${CLEANUP_PID:-}" 2>/dev/null || true
+  # #1124: the VMM is reaped above, so its cgroup holds nothing; report an in-cgroup OOM kill
+  # (if the build got this far) and remove it. A no-op when the phase's own teardown already
+  # finished and cleared it.
+  finish_build_vmm_cgroup
   # Fix-round-12: reap the build-time virtiofsd, if any, AFTER the VMM above --
   # same order teardown_virtiofsd documents and launcher_chv.go's Destroy already
   # uses ("VMM first, then virtiofsd"), kept here too since this trap can fire
@@ -475,6 +523,11 @@ cleanup_on_exit() {
     rm_targets+=("$CLEANUP_PENDING_DIR")
   fi
   rm_rf_jail "${rm_targets[@]}"
+  # #1124: an in-cgroup OOM kill is a failed build even if the phase that observed it was about
+  # to return success (e.g. the VMM died during teardown, after its last probe).
+  if [ -n "${BUILD_VMM_OOM_SEEN:-}" ]; then
+    exit 1
+  fi
 }
 trap cleanup_on_exit EXIT
 
@@ -1756,6 +1809,103 @@ prepare_jail() {
   jail_mount_dev "$jail"
 }
 
+# ---------------------------------------------------------------------------
+# #1124: the build's own VMMs run in bounded cgroups
+# ---------------------------------------------------------------------------
+# A template build boots two VMMs (quiesce, then verify) as plain children of whatever ran
+# build-snapshot.sh -- on SBX0 the host agent's oneshot service -- so nothing bounded them and
+# the host's samplers could not attribute them. On one KVM host, every worker VM read
+# guest + 32 MiB while the build's own VMMs read memory.max, at Private_Dirty peaks of about 0.6
+# and 1.0 GB. These helpers give each build VMM its own cgroup under the same slice as the
+# workers, with the memory bound its VM kind needs, and read it back afterwards for an in-cgroup
+# OOM kill. Written directly, as the workers' pool-N cgroups are, not through systemd-run: the
+# build VMM is a plain child here, and a direct write is testable without systemd or root.
+
+# enable_build_memory_controller DIR: put +memory in the subtree_control of every ancestor of
+# DIR, so the memory controller's files (memory.max, memory.events) exist in DIR. A systemd host
+# usually has already done this for sbx.slice (its worker slices carry memory.max), making this
+# a no-op; it matters on a fresh host that has no worker running yet, so sbx.slice does not
+# exist and this script is the one that creates it.
+enable_build_memory_controller() {
+  local dir="$1" acc="$BUILD_CGROUP_ROOT" rel rest part sc
+  rel="${dir#"$BUILD_CGROUP_ROOT"/}"
+  rest="$rel"
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    if [ "$part" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
+    sc="$acc/cgroup.subtree_control"
+    if [ -e "$sc" ] && ! grep -qw memory "$sc" 2>/dev/null; then
+      printf '+memory' >"$sc" 2>/dev/null || true
+    fi
+    acc="$acc/$part"
+  done
+}
+
+# create_build_vmm_cgroup LABEL MEM_MB: make (or create) the cgroup for one build VMM and write
+# its memory.max, then remember it for place_build_vmm and finish_build_vmm_cgroup. LABEL is
+# "quiesce" or "verify"; the tag from $STAGE keeps concurrent builds (and a reused pid) from
+# sharing a name. A failure here stops the build: an unbounded build VMM is exactly the gap this
+# closes, so it must not fall back to one silently.
+create_build_vmm_cgroup() {
+  local label="$1" mem_mb="$2" tag dir bytes
+  tag="${STAGE##*.}"
+  dir="$BUILD_CGROUP_ROOT/$BUILD_CGROUP_SLICE/build-$label-$tag"
+  bytes="$((mem_mb * 1024 * 1024))"
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    echo "build-snapshot.sh: could not create the $label build VM cgroup $dir" >&2
+    exit 1
+  fi
+  # Remember it before anything else can fail, so clean-up removes a half-made cgroup rather
+  # than leaking it.
+  CLEANUP_BUILD_CGROUP="$dir"
+  CLEANUP_BUILD_LABEL="$label"
+  CLEANUP_BUILD_MEM_MB="$mem_mb"
+  enable_build_memory_controller "$dir"
+  if ! printf '%s\n' "$bytes" >"$dir/memory.max" 2>/dev/null; then
+    echo "build-snapshot.sh: could not write memory.max in $dir: the memory controller is not enabled for $BUILD_CGROUP_ROOT/$BUILD_CGROUP_SLICE (cgroup v2 is required)" >&2
+    exit 1
+  fi
+}
+
+# place_build_vmm PID: move the just-backgrounded VMM into the cgroup create_build_vmm_cgroup
+# made. It is called right after the launch, before the first API call: the guest RAM is
+# allocated on /machine-config or /snapshot/load (well after this), and a migration charges the
+# VMM's existing pages to the destination anyway. A failure means the VMM was never contained,
+# so it fails the build rather than continuing unbounded.
+place_build_vmm() {
+  local pid="$1" dir="${CLEANUP_BUILD_CGROUP:-}"
+  [ -n "$dir" ] || return 0
+  if ! printf '%s\n' "$pid" >"$dir/cgroup.procs" 2>/dev/null; then
+    echo "build-snapshot.sh: could not place the ${CLEANUP_BUILD_LABEL:-build} VM (pid $pid) in $dir; it may have failed to start (see the console log)" >&2
+    exit 1
+  fi
+}
+
+# finish_build_vmm_cgroup: called after the VMM has been reaped. If the kernel OOM-killed it
+# inside its own cgroup (memory.events' oom_kill/oom_group_kill), say so, naming the VM and the
+# bound -- the host agent's log tail then carries that instead of a downstream API failure --
+# and mark the build failed. Remove the cgroup either way; idempotent.
+finish_build_vmm_cgroup() {
+  local dir="${CLEANUP_BUILD_CGROUP:-}" label="${CLEANUP_BUILD_LABEL:-build}"
+  local mem_mb="${CLEANUP_BUILD_MEM_MB:-?}" kills=0 hint
+  [ -n "$dir" ] || return 0
+  if [ -r "$dir/memory.events" ]; then
+    kills="$(awk '$1 == "oom_kill" || $1 == "oom_group_kill" { n += $2 } END { print n + 0 }' "$dir/memory.events" 2>/dev/null)" || kills=0
+  fi
+  if ! rmdir "$dir" 2>/dev/null; then
+    log "could not remove the build VM cgroup $dir; left it in place"
+  fi
+  if [ "${kills:-0}" -gt 0 ]; then
+    BUILD_VMM_OOM_SEEN=1
+    hint=BUILD_VMM_QUIESCE_MEM_MB
+    if [ "$label" = verify ]; then hint=BUILD_VMM_VERIFY_MEM_MB; fi
+    echo "build-snapshot.sh: the $label build VM was OOM-killed inside its cgroup $dir (memory.max=$mem_mb MiB); the host's OOM killer was not involved, and no other cgroup was touched. If this build is legitimate, raise $hint." >&2
+  fi
+  CLEANUP_BUILD_CGROUP=""
+  CLEANUP_BUILD_LABEL=""
+  CLEANUP_BUILD_MEM_MB=""
+}
+
 # Fix-round-9: teardown_jail is prepare_jail's inverse -- stop the backgrounded
 # VMM process (if one was started; CLEANUP_PID may be empty on an early-failure
 # path, so kill/wait are best-effort) and unmount the jail's device bind mounts.
@@ -1784,6 +1934,8 @@ teardown_jail() {
   kill "$CLEANUP_PID" 2>/dev/null || true
   wait "$CLEANUP_PID" 2>/dev/null || true
   CLEANUP_PID=""
+  # #1124: the VMM is reaped, so report an in-cgroup OOM kill (if any) and drop its cgroup.
+  finish_build_vmm_cgroup
   jail_unmount_dev "$jail"
   rm -f "$jail"/run/*.sock.lock
   CLEANUP_JAIL=""
@@ -1989,12 +2141,14 @@ boot_quiesce_snapshot_firecracker() {
   ensure_workspace_image "$jail/workspace.img"
 
   log "starting firecracker chrooted into $jail ($api_sock)"
+  create_build_vmm_cgroup quiesce "$BUILD_VMM_QUIESCE_MEM_MB"
   # Item 3: stdin redirected -- a backgrounded VMM that inherits this script's
   # controlling terminal can be sent SIGTTIN and hang forever the moment it
   # touches stdin, indistinguishable from a slow boot from the outside.
   chroot "$jail" /firecracker --api-sock /run/firecracker.socket \
     </dev/null >"$console_log" 2>&1 &
   CLEANUP_PID=$!
+  place_build_vmm "$CLEANUP_PID"
 
   # Fix-round-10: wait for the API socket to actually accept connections before
   # the very first api_put below -- see wait_for_socket's own comment for why
@@ -2206,6 +2360,7 @@ boot_quiesce_snapshot_cloud_hypervisor() {
   # mem_size_mib, a wholly different mechanism with no shared-memory concept
   # at all. Do not add shared=on (or anything like it) over there: it has
   # nothing to do with this defect and nothing needing it.
+  create_build_vmm_cgroup quiesce "$BUILD_VMM_QUIESCE_MEM_MB"
   chroot "$jail" /cloud-hypervisor \
     --api-socket /run/ch-api.sock \
     --kernel /kernel \
@@ -2219,6 +2374,7 @@ boot_quiesce_snapshot_cloud_hypervisor() {
     --serial off \
     </dev/null >/dev/null 2>&1 &
   CLEANUP_PID=$!
+  place_build_vmm "$CLEANUP_PID"
 
   # Fix-round-10: wait for the API socket before anything touches it. This
   # arm's first real API call (ch-remote pause, below) does not run until
@@ -2516,9 +2672,11 @@ verify_restore_firecracker() {
   link_snapshot_file "$PENDING/rootfs" "$jail/rootfs"
   ensure_workspace_image "$jail/workspace.img"
 
+  create_build_vmm_cgroup verify "$BUILD_VMM_VERIFY_MEM_MB"
   chroot "$jail" /firecracker --api-sock /run/verify-api.sock \
     </dev/null >"$console_log" 2>&1 &
   CLEANUP_PID=$!
+  place_build_vmm "$CLEANUP_PID"
 
   # Fix-round-10: wait for the API socket before the /snapshot/load call
   # below -- this is the arm the coordinator's own probe caught NOT racing
@@ -2646,9 +2804,11 @@ verify_restore_cloud_hypervisor() {
   # already carries the device, tag "workspace" included.
   start_workspace_virtiofsd "$jail" "$console_log"
 
+  create_build_vmm_cgroup verify "$BUILD_VMM_VERIFY_MEM_MB"
   chroot "$jail" /cloud-hypervisor --api-socket /run/verify-ch-api.sock \
     </dev/null >"$console_log" 2>&1 &
   CLEANUP_PID=$!
+  place_build_vmm "$CLEANUP_PID"
 
   # Fix-round-10: THE call site the rig's own failure came from -- all of this
   # function's link_snapshot_file staging happens BEFORE the chroot above, so
