@@ -424,6 +424,8 @@ fi
 #                             too (page cache, or shmem when $TMPDIR is a tmpfs), so it holds about the
 #                             guest twice over.
 #   VERIFY_VM_MEMORY_MAX_MB   default guest + 32: the VM restored from the snapshot, a worker's VM's bound.
+#   Test seams only, not settings: production leaves the next six unset, and their defaults are the real
+#   paths and tools.
 #   BUILD_VM_CGROUP_ROOT      default /sys/fs/cgroup (a test seam).
 #   BUILD_VM_SYSTEMD_DIR      default /run/systemd/system, present when systemd is PID 1 (a test seam).
 #   BUILD_VM_PROC_CGROUP      default /proc/self/cgroup (a test seam).
