@@ -115,8 +115,55 @@ system-wide ([Make your own templates](templates.md#if-your-template-was-stopped
 
 One command runs for at most the sandbox token's lifetime minus 60 s: 14 minutes by default, and
 59 minutes on any deployment ([Limits](../concepts/limits.md)). A job started in the background
-(`&`, `nohup`, `setsid`) does not outlive its command either. Run a longer job as steps that each
-finish under the cap, and keep the progress in `/workspace`.
+(`&`, `nohup`, `setsid`) does not outlive its command either. There are two ways past the cap:
+
+- **A tracked process, in `lease+processes` mode.** The job runs on in the sandbox's guest after
+  the command that started it returns, for up to 4 hours from the start of the lease, plus up to
+  30 minutes' grace (unless your operator changed them). Deployments allow this mode by default
+  from v0.13.0, but a sandbox uses it only once you pick it.
+- **Steps that each finish under the cap**, with the progress kept in `/workspace`. This works in
+  the default `per-exec` mode, on any deployment, for a job of any length that can stop and resume.
+
+### As a tracked process (`lease+processes`)
+
+Switch the sandbox to `lease+processes` (from a terminal: a mode upgrade is refused elsewhere),
+with the longest idle timeout your deployment allows (1800 s unless your operator changed
+`SBX_IDLE_CEILING_S`):
+
+```bash
+mocactl sbx mode lease+processes --idle-timeout 1800
+```
+
+Start the job as a tracked process, with its output in a file under `/workspace`, then check on it
+until it is no longer running:
+
+```bash
+mocactl sbx proc start --name tests -- sh -c 'make test > test.log 2>&1'
+while mocactl sbx proc list | grep -q ' tests (pid [0-9]*): running'; do sleep 600; done
+mocactl sbx proc list                   # tests (pid N): exited(0) when it passed
+mocactl sbx run -- tail -20 test.log
+```
+
+- **Keep checking more often than the idle timeout.** The lease, and the tracked process with it,
+  ends after the idle timeout without a command, even while the process runs. `proc list` is a
+  command, so a check every 10 minutes keeps a 1800 s lease alive; `mocactl sbx get` is not.
+- **The lease's maximum duration still applies.** After 4 hours (`SH_LEASE_MAX_DURATION_L2_S` on
+  the workers) the lease is _expiring_ and ends at its next idle moment, or after the grace
+  (`SH_LEASE_GRACE_S`, 30 minutes) at the latest, and its tracked processes end with it. A job
+  that needs longer still has to checkpoint, as below.
+- **A lease that ends for any reason** (idle, the host short of memory, a worker restart; see
+  [When a lease ends](lease-mode.md#when-a-lease-ends)) takes its tracked processes with it, and
+  only `/workspace` is kept: write the job's output and progress there.
+- **Your deployment may not allow it.** An operator can narrow the modes a sandbox may pick
+  (`SBX_MODES_ALLOWED`, [the settings reference](../../operate/sandbox-service/settings.md#lease-mode));
+  `mode` is then refused (`mode_not_allowed`), and only the steps below work.
+
+Back to `per-exec` when you are done: `mocactl sbx mode per-exec` ends the lease. The flags and
+the rest of lease mode: [Keep a guest between commands](lease-mode.md).
+
+### As steps (`per-exec`)
+
+Run the job as steps that each finish under the cap, and keep the progress in `/workspace`.
 
 1. Write a step script, in your tree (pushed with it) or with
    `mocactl sbx put step.sh < step.sh`. Each run does the next step not yet done, then exits 10
@@ -152,10 +199,6 @@ each step safe to run again. A tool
 that already checkpoints (a test runner that skips what passed, a build that keeps its outputs in
 `/workspace`) needs no markers: run it again until it finishes.
 
-For a process that outlives its command, use a tracked process at `lease+processes`
-([lease mode](lease-mode.md#run-a-process-that-outlives-the-command-leaseprocesses)), if your
-deployment allows it.
-
 Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09: `run` and its exit
 codes 7 and 124, `put` with stdin and `--fromfile`, `/workspace` persistence, an egress refusal,
-and the long-job loop. The worker wait is _(unverified)_.
+and the long-job loop. The worker wait and the tracked-process loop are _(unverified)_.
