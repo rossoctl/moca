@@ -792,7 +792,8 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
       const h = harness();
       mkdirSync(join(h.r, '.claude'), { recursive: true });
       writeFileSync(join(h.r, file), JSON.stringify(body));
-      expect(await h.run(['up'])).toBe(1);
+      // --no-move-allow keeps an allow rule for a local tool a conflict, as before #1231.
+      expect(await h.run(['up', '--no-move-allow'])).toBe(1);
       expect(h.err()).toContain(`sbx: ${named}`);
       expect(h.cp.calls).toEqual([]);
       expect(h.ws.counts().opened).toBe(0);

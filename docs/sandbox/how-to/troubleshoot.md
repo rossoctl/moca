@@ -102,17 +102,24 @@ the cause its message names, then run `up` again.
   file is pushed even when a rule ignores it, so first run `git rm --cached <file>`. To push it
   anyway, raise the cap with `--max-file`; a tree over 256 MiB needs `--max-push`.
 
-- **Your Claude Code settings allow a local tool**:
+- **Your Claude Code settings allow a local tool**, and you ran `up --no-move-allow` or are in
+  Cortex mode:
 
   ```text
-  sbx: .claude/settings.json: permissions.allow lists local built-in tools (Bash(git status:*)), which would act on this machine; move it to .claude/settings.local.json, which up leaves alone, or delete it
+  sbx: .claude/settings.json: permissions.allow lists local built-in tools (Bash(git status:*)), which would act on this machine; move it to .claude/settings.local.json or delete it (without --no-move-allow, up moves it itself)
   ```
 
   `up` turns Claude Code's local tools off with a deny list, and an allow rule for one of them
-  contradicts it. Move the rules it names to `.claude/settings.local.json` (add that file to
-  `.gitignore`), or delete them. Keep a rule that names a sandbox tool, such as
-  `mcp__sandbox__*`. Do not use `--no-agent-config` to get past this: it writes no agent
-  configuration at all, so the agent keeps its local tools and runs every command on your laptop.
+  contradicts it. Without `--no-move-allow`, `up` moves such rules to
+  `.claude/settings.local.json` itself and `rm` moves them back
+  ([When your repository allows local tools](sbx-up-flow.md#when-your-repository-allows-local-tools)).
+  To do it by hand, move the rules it names there, or delete them. Keep a rule that names a
+  sandbox tool, such as `mcp__sandbox__*`. In Cortex mode, which writes no deny list, delete
+  them. Do not use `--no-agent-config` to get past this: it writes no agent configuration at all,
+  so the agent keeps its local tools and runs every command on your laptop.
+
+- **`.claude/settings.local.json` is not valid JSON**: `up` was about to move allow rules into it
+  and stopped, with nothing written. Fix the file, or move the rules by hand.
 
 - **A value conflicts with one `up` writes** (a `sandbox` MCP server of your own, say): the
   message names the file and key. Rename or remove yours.
@@ -129,7 +136,7 @@ the cause its message names, then run `up` again.
 doctor` names what is wrong. Check your user-level settings too, which `doctor` does not read.
 - **The agent has no tools at all**: you declined the `sandbox` MCP server, which writes
   `disabledMcpjsonServers` to `.claude/settings.local.json`. `mocactl sbx doctor` reports it; delete
-  that key (or the file, which `up` never writes) and select **Use this MCP server** the next time
+  that key, which `up` never writes, and select **Use this MCP server** the next time
   Claude Code asks ([details](agent-configuration.md#the-first-claude-asks-about-the-sandbox-server)).
   Or start it with `mocactl sbx claude`, which a past decline does not affect.
 - **`claude -p` says the sandbox tools were denied**: Claude Code ignores the project's allow

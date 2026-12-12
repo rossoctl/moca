@@ -38,6 +38,8 @@ agent run on your laptop. (This sandbox is not the one a harness session, `mocac
   lifetimes, worktrees and other deployments.
 - [Run your coding agent](how-to/connect-agents.md): Claude Code, OpenCode, Pi, Codex and IBM
   Bob, interactively and in scripts.
+- [From `sbx up` to a pull request](how-to/sbx-up-flow.md): one piece of work end to end in a
+  repository you already work in, including committing only your change.
 - [Take the work back, and send more](how-to/push-and-pull.md): `status`, `pull --apply`, `push`, and the
   files a pull never writes.
 - [Work with a sandbox](how-to/work-with-a-sandbox.md): run commands yourself, copy files in,
