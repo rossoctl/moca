@@ -20,6 +20,21 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.56.0
+
+A deploy-time policy bearer ([#1133](https://github.com/rossoctl/moca/issues/1133)). Additive:
+
+- `GET /v1/policy` and `PUT /v1/policy` also take the static `SH_POLICY_TOKEN` bearer (security
+  scheme `policyToken`), which deploy/sbx/setup.sh generates for `SBX_TEMPLATE_POLICY_FILE`. It acts
+  as the synthetic subject `policy-writer` with the admin role, on those two routes alone (not
+  `/v1/quota` or the members routes, which the installer's bearer also takes since #1295), and
+  counts as an admin named in `SH_ADMIN_SUBJECTS` for a widening, only from a loopback socket peer
+  (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`; never `X-Forwarded-For`), so a deployment can set and widen
+  its template policy with no login while its identity provider is down. The write is the same
+  validated compare-and-set (`?expect=`); its `policy` record names `policy-writer`. With no
+  `SH_POLICY_TOKEN` configured it matches nothing, and an API token or the installer's bearer is
+  answered as before.
+
 ## 1.55.0
 
 Dismissing an expired sandbox ([#1222](https://github.com/rossoctl/moca/issues/1222)). Additive:
@@ -47,19 +62,6 @@ Dismissing an expired sandbox ([#1222](https://github.com/rossoctl/moca/issues/1
   `GET /v1/templates` lists, whether it runs an egress proxy). `policy` is the digest and record of
   the policy read. Only the caller's values: no other subject's quota, and never `quotaBySubject`,
   is answered.
-
-A deploy-time policy bearer ([#1133](https://github.com/rossoctl/moca/issues/1133)). Additive:
-
-- `GET /v1/policy` and `PUT /v1/policy` also take the static `SH_POLICY_TOKEN` bearer (security
-  scheme `policyToken`), which deploy/sbx/setup.sh generates for `SBX_TEMPLATE_POLICY_FILE`. It acts
-  as the synthetic subject `policy-writer` with the admin role, on those two routes alone (not
-  `/v1/quota` or the members routes, which the installer's bearer also takes since #1295), and
-  counts as an admin named in `SH_ADMIN_SUBJECTS` for a widening, only from a loopback socket peer
-  (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`; never `X-Forwarded-For`), so a deployment can set and widen
-  its template policy with no login while its identity provider is down. The write is the same
-  validated compare-and-set (`?expect=`); its `policy` record names `policy-writer`. With no
-  `SH_POLICY_TOKEN` configured it matches nothing, and an API token or the installer's bearer is
-  answered as before.
 
 Fix (the policy fails closed, [#1081](https://github.com/rossoctl/moca/issues/1081), and a
 profile's exact size within its maximums, [#1206](https://github.com/rossoctl/moca/issues/1206)):
