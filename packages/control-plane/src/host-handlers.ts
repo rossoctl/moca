@@ -3,6 +3,7 @@ import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
+import { limitsOf, narrowLimits, type HostLimits } from './host-limits.js';
 import {
   buildById,
   buildByRef,
@@ -222,19 +223,60 @@ export interface HostState {
    * host with no registry configured, and from an older agent.
    */
   registrySha256?: string;
+  /**
+   * The limits as the agent reported them, when an admin's narrowing (#1210, host-limits.ts) is
+   * set for the host: `limits` then holds the narrowed values every reader places by. Absent:
+   * `limits` is what the agent reported.
+   */
+  reported?: HostState['limits'];
 }
 
-/** In-memory host state; the inventory is re-sent on every poll, so a restart loses nothing durable. */
+/**
+ * In-memory host state; the inventory is re-sent on every poll, so a restart loses nothing durable.
+ * An admin's narrowing of a host's limits (#1210) is applied here, on every inventory and at once
+ * when it changes, so placement, preemption, a lease's default length and the hosts block all
+ * read the narrowed limits through `limits`, and none of them needs to know a narrowing exists.
+ */
 export class HostRegistry {
   private readonly hosts = new Map<string, HostState>();
+  /** host id -> the admin's narrowing (host-limits.ts), as the hosts store holds it. */
+  private readonly narrowed = new Map<string, HostLimits>();
+  constructor(narrowings: Iterable<[string, HostLimits]> = []) {
+    for (const [id, n] of narrowings) this.narrowed.set(id, limitsOf(n));
+  }
   /**
    * buildId -> its worker, and until when (epoch s) a turn of a session pinned to it keeps that
    * worker as a live sandbox does (busyWorkers): set by each turn's credential exchange
    * (holdPinnedWorker). In memory, as the host state: a restart forgets it until the next turn.
    */
   private readonly sessionUse = new Map<string, { worker: string; until: number }>();
+  /** Stores a host's state from its inventory: `st.limits` as reported, narrowed here. */
   set(id: string, st: HostState): void {
-    this.hosts.set(id, st);
+    const { reported: _old, ...rest } = st;
+    this.hosts.set(id, this.narrow(id, rest));
+  }
+  /** Sets (or clears, undefined) a host's narrowing, and applies it to its state at once. */
+  setNarrowing(id: string, n: HostLimits | undefined): void {
+    if (n && Object.keys(limitsOf(n)).length) this.narrowed.set(id, limitsOf(n));
+    else this.narrowed.delete(id);
+    const st = this.hosts.get(id);
+    if (!st) return;
+    const { reported, ...rest } = st;
+    this.hosts.set(id, this.narrow(id, { ...rest, limits: reported ?? st.limits }));
+  }
+  /** A host's narrowing, if one is set. */
+  narrowing(id: string): HostLimits | undefined {
+    return this.narrowed.get(id);
+  }
+  /** The limits as the host's agent last reported them, before any narrowing. */
+  reportedLimits(id: string): HostState['limits'] | undefined {
+    const st = this.hosts.get(id);
+    return st ? (st.reported ?? st.limits) : undefined;
+  }
+  private narrow(id: string, st: HostState): HostState {
+    const n = this.narrowed.get(id);
+    if (!n) return st;
+    return { ...st, limits: narrowLimits(st.limits, n), reported: st.limits };
   }
   get(id: string): HostState | undefined {
     return this.hosts.get(id);

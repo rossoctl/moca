@@ -1945,6 +1945,35 @@ a stopped or removed agent takes no new placement and no slot. Size the limits:
 - The policy's `quota.active` caps the builds one subject holds a lease on at once
   (`429 quota_exceeded`, `quota: active`); `GET /v1/quota` shows the use.
 
+**Narrowing a host's limits without a login on it**
+([#1210](https://github.com/rossoctl/moca/issues/1210)): an admin may lower a host's
+`SBX_ACTIVE_LIMIT` and `SBX_IDLE_LIMIT_S`, and turn its auto-install off, from the control plane,
+for example during an incident. The control plane places by the smaller of the host's value and
+the admin's, so this can only narrow: a value above the host's own changes nothing, and
+`autoInstall` takes `false` only. Nothing is sent to the host and nothing on it changes; running
+workers keep running (a lowered limit takes no new placement past it). It applies at once and is
+kept in the template store (`hosts.json` beside `policy.json`) across restarts, so it needs
+`SH_PROVENANCE_DIR`. Any admin may narrow; lifting a narrowing (raising it, or clearing it) needs an
+admin named in `SBX_ADMIN_SUBJECTS`.
+
+```bash
+# CP and HDR as in §5. What each host reported, its narrowing, and what placement uses:
+curl -sS -H @"$HDR" "$CP/v1/hosts"
+# At most one worker and 10-minute default leases on kvm-1; no auto-install there:
+curl -sS -H @"$HDR" -X PUT -H 'Content-Type: application/json' \
+  -d '{"activeLimit": 1, "idleLimitSeconds": 600, "autoInstall": false}' "$CP/v1/hosts/kvm-1/limits"
+# The host's own limits again (a settings admin):
+curl -sS -H @"$HDR" -X DELETE "$CP/v1/hosts/kvm-1/limits"
+```
+
+A `PUT` sets the whole narrowing as sent: a key left out is not narrowed. `mocactl sbx hosts`
+marks a narrowed host and shows the narrowed values; `mocactl sbx admin settings` keeps
+`host.<id>.activeLimit` as the host reported it and adds `host.<id>.limits`. Each change is a `host`
+record on the `hosts` provenance stream and an audit line (`host_limits_set`,
+`host_limits_cleared`). A control plane rolled back to a version before this one ignores
+`hosts.json`: placement then uses each host's own limits again, and the file stays for a later
+upgrade.
+
 A refused activation keeps no lease: `409 template_unavailable` (no registered build, no host
 that reports holds it, or `reason: memfile_mismatch`) or `409 no_active_slot` with `Retry-After`
 (every host holding it is at its limit with leased builds, or `reason: memory`; nothing leased is
@@ -2614,6 +2643,7 @@ whole seconds, and `subject` is who wrote it: a subject, `policy` (an automatic 
 | `sandbox`                    | a sandbox's create and end (deleted, or expired by the janitor); its egress events arriving after the end                                 |
 | `session`                    | a pinned Moca Pi session's create and delete                                                                                              |
 | `member`, `role`             | enrollment and admin-role changes, on the `members` stream                                                                                |
+| `host`                       | an admin's narrowing of a host's limits set, changed or cleared (`{host, limits, before}`), on the `hosts` stream                         |
 
 The kind `use` is defined, but nothing writes it yet.
 

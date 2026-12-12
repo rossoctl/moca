@@ -890,7 +890,8 @@ export async function cmdSettings(c: SbxCtx): Promise<number> {
 }
 
 /**
- * `sbx hosts` (§6.2, §6.5): per KVM host, its active slots, its start line (from an agent that
+ * `sbx hosts` (§6.2, §6.5): per KVM host, its active slots (marked when an admin narrowed the
+ * host's limits, #1210), its start line (from an agent that
  * reports its start limit), its memory (from an agent that reports it: headroom, the effective
  * floor, a brake), its idle grace (from an agent that sets one) and its disk.
  */
@@ -905,7 +906,8 @@ export async function cmdHosts(c: SbxCtx): Promise<number> {
     for (const h of hosts) {
       const m = h.memory;
       const parts = [
-        `active ${h.active.used} of ${h.active.limit}`,
+        // A narrowed host's limit is an admin's, not the host's own (GET /v1/hosts has both).
+        `active ${h.active.used} of ${h.active.limit}${h.narrowed === true ? ' (narrowed by an admin)' : ''}`,
         ...(h.start
           ? [
               `start ${h.start.starting ?? '?'} starting, ${h.start.queued ?? '?'} queued (at most ${h.start.concurrency} at once` +

@@ -47,8 +47,10 @@ import sys
 EXPORT_SCHEMA = "moca-provenance-export/1"
 RECORD_SCHEMA = "moca-provenance-record/1"
 KINDS = {"policy", "create", "gate", "build", "check", "activate", "deactivate", "tag", "visibility",
-         "promote", "owner", "retire", "reject", "use", "sandbox", "session", "member", "role"}
+         "promote", "owner", "retire", "reject", "use", "sandbox", "session", "member", "role",
+         "host"}
 MEMBER_KINDS = {"member", "role"}  # the members stream's kinds, and the only ones it holds
+HOSTS_KINDS = {"host"}  # the hosts stream's kinds (an admin's host-limit narrowing), and the only ones it holds
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 # A surrogate code point: in a Python str, only ever a lone one (canonical() refuses it).
 LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
@@ -127,6 +129,8 @@ def verify(doc, check_citations=True):
             if (kind == "policy") != (stream == "policy"):
                 errors.append(f"{where}: a {kind} record in stream {stream}")
             if (kind in MEMBER_KINDS) != (stream == "members"):
+                errors.append(f"{where}: a {kind} record in stream {stream}")
+            if (kind in HOSTS_KINDS) != (stream == "hosts"):
                 errors.append(f"{where}: a {kind} record in stream {stream}")
             body = r.get("body") or {}
             if kind == "check":

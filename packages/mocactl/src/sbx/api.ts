@@ -330,6 +330,11 @@ export interface SbxHost {
   id: string;
   active: { limit: number; used: number };
   idleLimitSeconds: number;
+  /**
+   * An admin narrowed this host's limits (#1210, API 1.56.0): `active.limit` and
+   * `idleLimitSeconds` are the narrowed values. Absent from an older control plane.
+   */
+  narrowed?: true;
   disk: { freeGb: number; floorGb: number };
   /** Only from a host agent that reports its memory: placement's figures, in MiB. */
   memory?: {

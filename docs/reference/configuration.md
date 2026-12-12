@@ -555,7 +555,10 @@ admin (an admin named in `SH_ADMIN_SUBJECTS`) needed to widen it. A host's `SBX_
 `SBX_ACTIVE_LIMIT` are the operator's too, through `setup.sh`'s `SBX_TEMPLATE_AUTO_INSTALL` and
 `SBX_HOST_ACTIVE_LIMIT` in each host-agent bundle, installed with `install-host.sh --host-agent`; a hand
 edit of the host's `host-agent.env` lasts until the next install, which keeps only the lines of other
-keys. Enrollment beside `SH_ALLOWED_SUBJECTS` is
+keys. An admin may narrow a host's active limit and idle limit, and turn its auto-install off, at
+runtime and never above the host's own (`PUT /v1/hosts/{host}/limits`, the entry
+`host.<id>.limits`; lifting one needs a settings admin;
+[the runbook](../operate/sandbox-service/runbook.md#the-template-host-agent)). Enrollment beside `SH_ALLOWED_SUBJECTS` is
 a settings admin's or the installer token's, through `mocactl sbx admin subjects enroll` or
 `/v1/subjects` ([Users, enrollment and roles](users-and-roles.md#who-can-change-what)).
 

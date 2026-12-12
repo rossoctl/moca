@@ -1385,6 +1385,26 @@ describe('sbx hosts (§6.2)', () => {
     );
   });
 
+  it('marks a host whose limits an admin narrowed (#1210)', async () => {
+    const w = world({
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: {
+          templates: [],
+          hosts: [
+            { ...HOST, active: { limit: 1, used: 1 }, narrowed: true },
+            { ...HOST, id: 'host-2' },
+          ],
+        },
+      }),
+    });
+    expect(await w.run(['hosts'])).toBe(0);
+    expect(w.out()).toBe(
+      'host-1           active 1 of 1 (narrowed by an admin); disk 400 GB free (floor 60)\n' +
+        'host-2           active 3 of 8; disk 400 GB free (floor 60)\n',
+    );
+  });
+
   it('says when no host has reported, and refuses an argument', async () => {
     const w = world({
       'GET /v1/templates': () => ({ status: 200, body: { templates: [], hosts: [] } }),

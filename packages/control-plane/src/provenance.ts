@@ -58,13 +58,22 @@ export const RECORD_KINDS = [
   // unenrolled (`member`), the admin role granted, revoked or lapsed (`role`).
   'member',
   'role',
+  // Host limits the control plane may narrow (#1210), on the `hosts` stream only: one host's
+  // narrowing set, changed or cleared ({host, limits, before}).
+  'host',
 ] as const;
 export type RecordKind = (typeof RECORD_KINDS)[number];
 
-/** `policy`, `members`, or `template/<id>` with a template id as sandbox-config.ts admits it. */
-const STREAM_RE = /^(policy|members|template\/[a-z0-9][a-z0-9-]{0,30})$/;
+/**
+ * `policy`, `members`, `hosts`, or `template/<id>` with a template id as sandbox-config.ts admits
+ * it. A control plane that predates a stream skips its records when it rolls heads forward at
+ * start, and never exports it.
+ */
+const STREAM_RE = /^(policy|members|hosts|template\/[a-z0-9][a-z0-9-]{0,30})$/;
 /** The kinds that belong to the `members` stream, and the only ones it holds. */
 const MEMBER_KINDS = new Set(['member', 'role']);
+/** The kinds that belong to the `hosts` stream, and the only ones it holds. */
+const HOST_KINDS = new Set(['host']);
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
 export interface ProvenanceRecord {
@@ -342,6 +351,9 @@ export class ProvenanceStore {
     if (MEMBER_KINDS.has(input.kind) !== (input.stream === 'members')) {
       throw new Error(`a ${input.kind} record does not belong to stream ${input.stream}`);
     }
+    if (HOST_KINDS.has(input.kind) !== (input.stream === 'hosts')) {
+      throw new Error(`a ${input.kind} record does not belong to stream ${input.stream}`);
+    }
     if (!input.subject) throw new Error('a provenance record names its subject');
     return this.queue.run(input.stream, async () => {
       const h = await this.head(input.stream);
@@ -480,7 +492,9 @@ function orphansOf(
 
 function checkStream(stream: string): void {
   if (!STREAM_RE.test(stream))
-    throw new Error(`provenance stream must be policy, members or template/<id>, got ${stream}`);
+    throw new Error(
+      `provenance stream must be policy, members, hosts or template/<id>, got ${stream}`,
+    );
 }
 
 /**
@@ -600,6 +614,8 @@ export function verifyExport(doc: ProvenanceExport): VerifyResult {
       if ((r.kind === 'policy') !== (h.stream === 'policy'))
         errors.push(`${where}: a ${r.kind} record in stream ${h.stream}`);
       if (MEMBER_KINDS.has(r.kind) !== (h.stream === 'members'))
+        errors.push(`${where}: a ${r.kind} record in stream ${h.stream}`);
+      if (HOST_KINDS.has(r.kind) !== (h.stream === 'hosts'))
         errors.push(`${where}: a ${r.kind} record in stream ${h.stream}`);
       if (r.kind === 'check') {
         const p = r.body?.policy;
