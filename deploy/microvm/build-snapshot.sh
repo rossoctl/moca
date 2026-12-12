@@ -2137,10 +2137,13 @@ build_vm_sweep_stale() {
 # build_vm_sweep_stale_scopes SLICE_DIR: the same sweep for the other builds' scopes in SLICE_DIR. A
 # scope lives while any process is in its subtree, so a build killed with SIGKILL leaves its scope
 # held by its VMMs: their build-<pid>-<role> cgroups are swept as above, and the build's empty leaf,
-# build-<pid>-main, removed, so the scope empties and systemd stops it. The scope's cgroup itself is
-# removed only where systemd left it behind, empty. A live build's scope is left alone. Returns 0.
+# build-<pid>-main, removed, so the scope empties. Only those cgroups are the build's: Delegate=yes
+# hands it the scope's subtree, not the scope, which stays systemd's unit. So the scope's own cgroup
+# is never removed here (an rmdir behind systemd's back leaves its unit state inconsistent); the
+# scope is stopped through systemd instead, best effort, and systemd also collects an empty scope
+# itself. A live build's scope is left alone. Returns 0.
 build_vm_sweep_stale_scopes() {
-  local s pid
+  local s pid unit
   for s in "$1"/sbx-build-*.scope; do
     [ -d "$s" ] || continue
     pid="${s##*/sbx-build-}"
@@ -2153,7 +2156,14 @@ build_vm_sweep_stale_scopes() {
     fi
     build_vm_sweep_stale "$s"
     [ ! -d "$s/build-$pid-main" ] || rmdir "$s/build-$pid-main" 2>/dev/null || true
-    [ ! -d "$s" ] || rmdir "$s" 2>/dev/null || true
+    unit="${s##*/}"
+    if ! command -v systemctl >/dev/null 2>&1; then
+      log "no systemctl to stop $unit, left by build $pid, which is gone; systemd collects it once empty"
+    elif systemctl stop "$unit" >/dev/null 2>&1; then
+      log "stopped $unit, left by build $pid, which is gone"
+    else
+      log "could not stop $unit, left by build $pid, which is gone; systemd collects it once empty"
+    fi
   done
   return 0
 }
