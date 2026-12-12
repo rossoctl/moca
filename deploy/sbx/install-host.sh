@@ -1267,7 +1267,8 @@ drop_manifest_lines() { # drop_manifest_lines -e FIXED... : remove every manifes
 # started is bound to the agent's service and stops with it, but one started by hand is bound to
 # nothing, and a build left running would hold sbx.slice. Through systemd, never an rmdir of the
 # scope's cgroup: the scope is systemd's unit (only its subtree is the build's), and stopping it ends
-# the build with SIGTERM, so its EXIT trap removes its VMs' cgroups. Best effort.
+# the build with SIGTERM, which its signal trap turns into its teardown (its VMM reaped, its jail
+# unmounted, its VMs' cgroups removed). Best effort.
 stop_build_scopes() {
   local unit
   while read -r unit _; do

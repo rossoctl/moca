@@ -430,7 +430,7 @@ fi
 #                             too (page cache, or shmem when $TMPDIR is a tmpfs), so it holds about the
 #                             guest twice over.
 #   VERIFY_VM_MEMORY_MAX_MB   default guest + 32: the VM restored from the snapshot, a worker's VM's bound.
-#   Test seams only, not settings: production leaves the next six unset, and their defaults are the real
+#   Test seams only, not settings: production leaves the next eight unset, and their defaults are the real
 #   paths and tools.
 #   BUILD_VM_CGROUP_ROOT      default /sys/fs/cgroup (a test seam).
 #   BUILD_VM_SYSTEMD_DIR      default /run/systemd/system, present when systemd is PID 1 (a test seam).
@@ -438,6 +438,8 @@ fi
 #   BUILD_VM_SYSTEMD_RUN      default systemd-run, looked up on PATH (a test seam).
 #   BUILD_VM_SYSTEMCTL        default systemctl, looked up on PATH (a test seam).
 #   BUILD_VM_EUID             default $(id -u), the uid the scope check takes as this run's (a test seam).
+#   BUILD_VM_MOUNTINFO        default /proc/self/mountinfo, read before a jail is removed (a test seam).
+#   BUILD_VM_UMOUNT           default umount, looked up on PATH, for the jail's mounts (a test seam).
 #   SBX_BUILD_IN_SCOPE        set to 1 by build_vm_scope_reexec for the run inside the scope; not a setting.
 # 32 MiB is the VMM's own overhead per VM, as the workers charge it (template-build.sh's VM_OVERHEAD_MB).
 BUILD_VM_OVERHEAD_MB=32
@@ -448,6 +450,8 @@ BUILD_VM_SYSTEMD_DIR="${BUILD_VM_SYSTEMD_DIR:-/run/systemd/system}"
 BUILD_VM_PROC_CGROUP="${BUILD_VM_PROC_CGROUP:-/proc/self/cgroup}"
 BUILD_VM_SYSTEMD_RUN="${BUILD_VM_SYSTEMD_RUN:-systemd-run}"
 BUILD_VM_SYSTEMCTL="${BUILD_VM_SYSTEMCTL:-systemctl}"
+BUILD_VM_MOUNTINFO="${BUILD_VM_MOUNTINFO:-/proc/self/mountinfo}"
+BUILD_VM_UMOUNT="${BUILD_VM_UMOUNT:-umount}"
 # The build's own scope cgroup, the VMs' parent, once build_vm_scope_enter has made it ready; empty on
 # the direct path, where the parent is $BUILD_VM_CGROUP_ROOT/$BUILD_VM_PARENT_CGROUP.
 BUILD_VM_SCOPE_DIR=""
@@ -498,8 +502,8 @@ done
 # scope, a build would run on after the agent is stopped, or fails, and could publish a snapshot with
 # no agent left to report it. So the scope is bound to the caller's service, -p BindsTo=<unit> on
 # both systemd-run calls (build_vm_scope_caller): systemd stops the scope, and with it the build
-# (SIGTERM, so its EXIT trap cleans up), when that unit stops, fails or goes inactive (a crash, a
-# TimeoutStartSec= kill). BindsTo=, not PartOf=, which follows only an explicit stop or restart. The
+# (SIGTERM, which on_signal turns into the EXIT path's teardown, see below), when that unit stops,
+# fails or goes inactive (a crash, a TimeoutStartSec= kill). BindsTo=, not PartOf=, which follows only an explicit stop or restart. The
 # agent's --once runs the build inside its ExecStart= (a Type=oneshot service), so the service is
 # never inactive during the build and a healthy build is never ended early. No After=<unit>: a
 # oneshot service stays "activating" with its start job running until ExecStart= exits, and a scope
@@ -510,6 +514,20 @@ done
 # has no system service to bind to, and runs to its end as before.
 # On a fresh host the trial scope can leave an empty transient sbx.slice active: harmless (no
 # processes, no limits); a later worker install writes its unit, and the last worker's uninstall stops it.
+#
+# A stop reaches the build as SIGTERM: systemd stops a scope by sending it to every process in the
+# scope, then SIGKILL once the scope's TimeoutStopSec= has run out. Measured on a KVM host: a build
+# stopped through its bound service left its jail's /dev/kvm and /dev/urandom bind mounts behind. An
+# untrapped SIGTERM leaves the teardown to bash's own fatal-signal path, where a second fatal signal
+# ends the shell at once, mid-teardown. So the script traps TERM, INT and HUP (on_signal, next to
+# cleanup_on_exit): a stop runs the same teardown as any exit, as an ordinary trap, once, with those
+# signals ignored until it is done. Both systemd-run calls pass -p TimeoutStopSec=60s, so the
+# SIGKILL comes only after that teardown has had its time (a kill and wait, two umounts, an rmdir,
+# the rm of $STAGE), whatever the host's DefaultTimeoutStopSec= is. KillMode is left at its default
+# (control-group): every process in the scope gets the SIGTERM, and the teardown ignores further
+# signals until it is done. A SIGKILL or a crash still skips the teardown; the next build's sweeps
+# take what it left: its cgroups (build_vm_sweep_stale) and its jail's mounts
+# (build_vm_sweep_stale_jails).
 
 # build_vm_scope_caller: the system service unit this script runs in, for the scope's BindsTo=: the
 # last component of /proc/self/cgroup's 0:: path, when it is a unit named *.service (nested slices
@@ -573,7 +591,7 @@ build_vm_scope_reexec() {
   if caller="$(build_vm_scope_caller)"; then
     bind=(-p "BindsTo=$caller")
   fi
-  if ! err="$("$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes ${bind[@]+"${bind[@]}"} --quiet -- true 2>&1)"; then
+  if ! err="$("$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes -p TimeoutStopSec=60s ${bind[@]+"${bind[@]}"} --quiet -- true 2>&1)"; then
     err="systemd-run cannot start a delegated scope in $slice: $(printf '%s' "${err:-no message}" | tr '\n' ' ')"
     if [ "$BUILD_VM_MEMORY_BOUND" = required ]; then
       echo "build-snapshot.sh: BUILD_VM_MEMORY_BOUND=required, but the build VMs cannot be bounded: $err" >&2
@@ -583,7 +601,7 @@ build_vm_scope_reexec() {
     return 0
   fi
   export SBX_BUILD_IN_SCOPE=1
-  exec "$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes \
+  exec "$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes -p TimeoutStopSec=60s \
     ${bind[@]+"${bind[@]}"} --unit="sbx-build-$$" --quiet -- "$BASH" "$0" "$@"
 }
 
@@ -638,7 +656,9 @@ build_vm_scope_reexec ${BUILD_SNAPSHOT_ARGV[@]+"${BUILD_SNAPSHOT_ARGV[@]}"}
 build_vm_scope_enter
 
 OUT="${OUT:-$REPO_ROOT/.build/microvm-snapshots/$IMAGE}"
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/build-snapshot.XXXXXX")"
+# Named for this build's pid, so a later build's build_vm_sweep_stale_jails can tell whether the build
+# that left it is gone.
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/build-snapshot.$$.XXXXXX")"
 # PENDING is where lock_down seals the finished snapshot and where verify_restore
 # restores it FROM. It is created by lock_down (as a sibling of $OUT, so that
 # publish_snapshot's mv is a same-device rename rather than a copy of the whole guest
@@ -697,11 +717,22 @@ CLEANUP_UNSEALED_OUT=""
 # once the VMM is reaped and the cgroup read and removed.
 CLEANUP_BUILD_VM_CG=""
 BUILD_VM_ROLE=""
+# #1124: set when cleanup_on_exit starts, so the teardown runs once, whichever of the EXIT trap and
+# on_signal gets there first, and a second signal during it does not start it again.
+CLEANUP_STARTED=""
 
+# cleanup_on_exit [STATUS]: the teardown, from the EXIT trap (no argument: the status the script
+# exits with) or from on_signal (the signal's 128+n).
 cleanup_on_exit() {
   # The exit status the trap fired with, kept so a build VM's OOM kill can still fail an exit
   # that would otherwise have been 0.
   local rc=$? oom=0
+  [ "$#" -eq 0 ] || rc="$1"
+  # Once only, and not interrupted: a TERM, INT or HUP from here on is ignored (not trapped, which
+  # would cut the wait for the VMM short), and processes started below inherit that.
+  [ -z "${CLEANUP_STARTED:-}" ] || return 0
+  CLEANUP_STARTED=1
+  trap '' TERM INT HUP
   # Runs once, however deep whatever phase was mid-flight when the script exited
   # happened to be. Every name referenced here is either this function's OWN
   # local (declared and consumed within this one invocation, so it can never be
@@ -712,9 +743,6 @@ cleanup_on_exit() {
   # the default does not quietly reintroduce this bug's class.
   kill "${CLEANUP_PID:-}" 2>/dev/null || true
   wait "${CLEANUP_PID:-}" 2>/dev/null || true
-  # #1124: the VMM is reaped, so its cgroup can be read (an OOM kill at its bound is named here,
-  # after whatever step failed because of it) and removed.
-  build_vm_cgroup_release || oom=1
   # Fix-round-12: reap the build-time virtiofsd, if any, AFTER the VMM above --
   # same order teardown_virtiofsd documents and launcher_chv.go's Destroy already
   # uses ("VMM first, then virtiofsd"), kept here too since this trap can fire
@@ -724,6 +752,10 @@ cleanup_on_exit() {
   if [ -n "${CLEANUP_JAIL:-}" ]; then
     jail_unmount_dev "$CLEANUP_JAIL"
   fi
+  # #1124: the VMM is reaped, so its cgroup can be read (an OOM kill at its bound is named here,
+  # after whatever step failed because of it) and removed. After the unmount, in teardown_jail's
+  # order: the jail's mounts are the part a stop must not leave behind.
+  build_vm_cgroup_release || oom=1
   # Nested, not one &&-chain split over lines: the suite counts lines ending in & as
   # backgrounded VMM launches.
   if [ -n "${CLEANUP_UNSEALED_OUT:-}" ] && [ -e "$CLEANUP_UNSEALED_OUT" ]; then
@@ -746,7 +778,23 @@ cleanup_on_exit() {
     exit 1
   fi
 }
+
+# on_signal STATUS: a TERM, INT or HUP (#1124), such as the SIGTERM a stop of the build's scope sends
+# (see build_vm_scope_reexec). Measured on a KVM host, a build stopped that way left its jail's /dev
+# bind mounts. Here the signals are ignored from the start, the EXIT trap is cleared, so the teardown
+# runs once, then cleanup_on_exit runs with the signal's status, and the script exits with it. A
+# signal that arrives once the teardown has started returns to it.
+on_signal() {
+  trap '' TERM INT HUP
+  [ -z "${CLEANUP_STARTED:-}" ] || return 0
+  trap - EXIT
+  cleanup_on_exit "$1" || true
+  exit "$1"
+}
 trap cleanup_on_exit EXIT
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
 
 log() { echo "build-snapshot.sh: $*" >&2; }
 
@@ -2005,8 +2053,8 @@ jail_mount_dev() {
 # the directory. Best-effort and safe to call even if nothing was mounted.
 jail_unmount_dev() {
   local jail="$1"
-  umount "$jail/dev/urandom" 2>/dev/null || true
-  umount "$jail/dev/kvm" 2>/dev/null || true
+  "$BUILD_VM_UMOUNT" "$jail/dev/urandom" 2>/dev/null || true
+  "$BUILD_VM_UMOUNT" "$jail/dev/kvm" 2>/dev/null || true
 }
 
 # Fix-round-9: prepare_jail is the one place that builds a jail skeleton --
@@ -2020,6 +2068,8 @@ jail_unmount_dev() {
 prepare_jail() {
   local bin="$1" jail="$2"
   shift 2
+  # #1124: first, a gone build's leftover jail mounts beside $STAGE and beside $OUT.
+  build_vm_sweep_stale_jails "${STAGE%/*}" "$(dirname "$OUT")"
   mkdir -p "$jail/run" "$@"
   hardlink_or_copy_bin "$bin" "$jail/$bin"
   CLEANUP_JAIL="$jail"
@@ -2376,11 +2426,12 @@ teardown_virtiofsd() {
   CLEANUP_FS_PID=""
 }
 
-# rm_rf_jail is a GUARDED rm -rf: before removing any of $@, it checks the host's
-# live mount table (/proc/mounts -- no `mountpoint`/`findmnt` binary required,
-# and this whole script is already Linux/KVM-only) and refuses, loudly, if
-# anything is still mounted at or under one of them, rather than silently
-# recursing rm -rf through a live mountpoint.
+# rm_rf_jail is a GUARDED rm -rf: before removing any of $@, it unmounts whatever
+# is still mounted at or under one of them (build_vm_unmount_under: the live
+# mount table, deepest first, umount then umount -l), reads the table again, and
+# refuses, loudly, if anything is still mounted there, rather than recursing
+# rm -rf through a live mountpoint. Nothing is removed unless every one of $@ is
+# clear.
 #
 # Fix-round-5 item 2: today the only bind mounts under a jail are the two device
 # nodes jail_mount_dev creates, so a leftover mount here means jail_unmount_dev
@@ -2393,17 +2444,164 @@ teardown_virtiofsd() {
 # is on the other side of it -- the operator's own files, not the jail's. This
 # check is written generically (against the live mount table, not against the
 # two device-node paths by name) precisely so it keeps covering that case too.
+#
+# #1124: it unmounts first, rather than only refusing, because a teardown cut
+# short (a SIGKILL after TimeoutStopSec=, or a failed jail_unmount_dev) is
+# exactly when a jail still holds its mounts; the refusal stays for a mount that
+# will not go.
 rm_rf_jail() {
-  local dir leftover
+  local dir rc=0
   for dir in "$@"; do
-    leftover="$(awk -v d="$dir" '$2 == d || index($2, d "/") == 1 {print $2}' /proc/mounts)"
-    if [ -n "$leftover" ]; then
-      echo "build-snapshot.sh: refusing to rm -rf $dir: still mounted under it:" >&2
-      echo "$leftover" >&2
-      return 1
+    build_vm_unmount_under "$dir" || rc=1
+  done
+  if [ "$rc" -ne 0 ]; then
+    return 1
+  fi
+  rm -rf "$@"
+}
+
+# build_vm_mount_decode PATH: a mount point as /proc/self/mountinfo writes it, decoded. The kernel
+# writes a space, a tab, a newline and a backslash in a mount point as \040, \011, \012 and \134;
+# every \ooo is decoded, and a backslash before anything else is kept as it is. Sets
+# BUILD_VM_DECODED (not echoed: a decoded newline would not survive a command substitution's
+# trailing-newline strip).
+build_vm_mount_decode() {
+  local s="$1" out="" c re='^([^\\]*)\\([0-7][0-7][0-7])(.*)$' re_bs='^([^\\]*)\\(.*)$'
+  while :; do
+    if [[ "$s" =~ $re ]]; then
+      # shellcheck disable=SC2059 # the format is \ooo itself: printf decodes it.
+      printf -v c "\\${BASH_REMATCH[2]}"
+      out="$out${BASH_REMATCH[1]}$c"
+      s="${BASH_REMATCH[3]}"
+    elif [[ "$s" =~ $re_bs ]]; then
+      out="$out${BASH_REMATCH[1]}\\"
+      s="${BASH_REMATCH[2]}"
+    else
+      break
     fi
   done
-  rm -rf "$@"
+  BUILD_VM_DECODED="$out$s"
+}
+
+# build_vm_mounts_under DIR: every mount point at or below DIR in $BUILD_VM_MOUNTINFO, decoded, into
+# the array BUILD_VM_MOUNTS, deepest first (ties: the later mount first, as the table lists them in
+# mount order). Below means by whole path components: /a/b holds /a/b and /a/b/c, never /a/bc. DIR
+# is taken as given and, when it exists, also by its physical path (a $TMPDIR behind a symlink),
+# since the table records the physical one. A table that cannot be read gives none, as the
+# /proc/mounts read before it did on a host without /proc, which this Linux/KVM-only script never
+# builds on. Returns 1 for an empty DIR, or /, which this script never removes.
+build_vm_mounts_under() {
+  local dir="$1" phys="" mp depth i j best
+  local -a found=() depths=()
+  BUILD_VM_MOUNTS=()
+  while [ "${#dir}" -gt 1 ] && [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    '' | /) return 1 ;;
+    /*) ;;
+    *) dir="$PWD/$dir" ;;
+  esac
+  if [ -d "$dir" ]; then
+    phys="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || phys=""
+  fi
+  [ -r "$BUILD_VM_MOUNTINFO" ] || return 0
+  # mountinfo: id parent major:minor root mount-point options... -- the fifth field.
+  while read -r _ _ _ _ mp _ || [ -n "${mp:-}" ]; do
+    [ -n "$mp" ] || continue
+    build_vm_mount_decode "$mp"
+    mp="$BUILD_VM_DECODED"
+    if [ "$mp" = "$dir" ] || [[ "$mp" == "$dir"/* ]] ||
+      { [ -n "$phys" ] && { [ "$mp" = "$phys" ] || [[ "$mp" == "$phys"/* ]]; }; }; then
+      depth="${mp//[!\/]/}"
+      found=("$mp" ${found[@]+"${found[@]}"})
+      depths=("${#depth}" ${depths[@]+"${depths[@]}"})
+    fi
+    mp=""
+  done <"$BUILD_VM_MOUNTINFO"
+  # A selection sort, deepest first: a jail has two or three mounts, and bash 3.2 has no sort -z.
+  while [ "${#found[@]}" -gt 0 ]; do
+    best=0
+    i=1
+    while [ "$i" -lt "${#found[@]}" ]; do
+      if [ "${depths[$i]}" -gt "${depths[$best]}" ]; then best="$i"; fi
+      i=$((i + 1))
+    done
+    BUILD_VM_MOUNTS=(${BUILD_VM_MOUNTS[@]+"${BUILD_VM_MOUNTS[@]}"} "${found[$best]}")
+    local -a nf=() nd=()
+    j=0
+    while [ "$j" -lt "${#found[@]}" ]; do
+      if [ "$j" -ne "$best" ]; then
+        nf=(${nf[@]+"${nf[@]}"} "${found[$j]}")
+        nd=(${nd[@]+"${nd[@]}"} "${depths[$j]}")
+      fi
+      j=$((j + 1))
+    done
+    found=(${nf[@]+"${nf[@]}"})
+    depths=(${nd[@]+"${nd[@]}"})
+  done
+  return 0
+}
+
+# build_vm_unmount_under DIR: unmount everything mounted at or below DIR, deepest first, with
+# $BUILD_VM_UMOUNT, then with $BUILD_VM_UMOUNT -l (a lazy detach, for a mount still busy, such as a
+# /dev/kvm a gone build's VMM still holds open). Reads the table again after each pass, up to three
+# passes. Returns 0 once nothing is mounted there, 1 (naming what is left) otherwise.
+build_vm_unmount_under() {
+  local dir="$1" pass=0 mp
+  build_vm_mounts_under "$dir" || {
+    echo "build-snapshot.sh: refusing to rm -rf '$dir': not a directory this script removes" >&2
+    return 1
+  }
+  while [ "${#BUILD_VM_MOUNTS[@]}" -gt 0 ] && [ "$pass" -lt 3 ]; do
+    for mp in "${BUILD_VM_MOUNTS[@]}"; do
+      "$BUILD_VM_UMOUNT" "$mp" 2>/dev/null || "$BUILD_VM_UMOUNT" -l "$mp" 2>/dev/null || true
+    done
+    pass=$((pass + 1))
+    build_vm_mounts_under "$dir" || return 1
+  done
+  if [ "${#BUILD_VM_MOUNTS[@]}" -gt 0 ]; then
+    echo "build-snapshot.sh: refusing to rm -rf $dir: still mounted under it:" >&2
+    printf '%s\n' "${BUILD_VM_MOUNTS[@]}" >&2
+    return 1
+  fi
+  return 0
+}
+
+# build_vm_sweep_stale_jails ROOT...: unmount the jail mounts a build that is gone left in a stage
+# ($STAGE, ROOT/build-snapshot.<pid>.*) or a verify root (ROOT/.build-snapshot-verify.<pid>.*). A
+# build killed with no chance to run its teardown (a SIGKILL once its scope's TimeoutStopSec= ran
+# out, a crash) leaves its jail's /dev/kvm and /dev/urandom bind mounts, and a later rm of the
+# scratch directory would meet them. The same rule as build_vm_sweep_stale: only a directory whose
+# <pid> is not a live process is touched, and one whose pid is alive (this build, another build
+# beside it) is left alone; pid reuse fails safe (the mounts stay, nothing is unmounted under a live
+# build). A directory named without a pid (a build from before this naming) is never touched. The
+# directory itself is left: only its mounts are what a later removal cannot get through. Returns 0.
+build_vm_sweep_stale_jails() {
+  local root d name rest pid
+  for root in "$@"; do
+    for d in "$root"/build-snapshot.*.* "$root"/.build-snapshot-verify.*.*; do
+      [ -d "$d" ] || continue
+      name="${d##*/}"
+      case "$name" in
+        build-snapshot.*) rest="${name#build-snapshot.}" ;;
+        *) rest="${name#.build-snapshot-verify.}" ;;
+      esac
+      pid="${rest%%.*}"
+      case "$pid" in
+        '' | *[!0-9]*) continue ;;
+      esac
+      if [ "$pid" = "$$" ] || ps -p "$pid" >/dev/null 2>&1; then
+        continue
+      fi
+      build_vm_mounts_under "$d" || continue
+      [ "${#BUILD_VM_MOUNTS[@]}" -gt 0 ] || continue
+      if build_vm_unmount_under "$d" 2>/dev/null; then
+        log "unmounted the jail mounts under $d, left by build $pid, which is gone"
+      else
+        log "warning: could not unmount everything under $d, left by build $pid, which is gone: ${BUILD_VM_MOUNTS[*]:-}"
+      fi
+    done
+  done
+  return 0
 }
 
 # new_verify_dir creates a fresh directory ON THE SAME DEVICE AS $OUT -- a
@@ -2427,7 +2625,7 @@ rm_rf_jail() {
 new_verify_dir() {
   local base
   base="$(dirname "$OUT")"
-  mktemp -d "$base/.build-snapshot-verify.XXXXXX"
+  mktemp -d "$base/.build-snapshot-verify.$$.XXXXXX"
 }
 
 # link_snapshot_file hard-links $1 (a file inside $PENDING, i.e. a component of
