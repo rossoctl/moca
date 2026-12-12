@@ -368,18 +368,26 @@ templates: what a sandbox is created from:
                                                  egress, gate record, rules), what each rule means,
                                                  image registries, quotas; --verbose adds its digest
                                                  and provenance record
-  mocactl sbx policy apply --file F [--expect DIGEST] [--yes] [--json]
+  mocactl sbx policy apply --file F [--expect DIGEST] [--dry-run | --yes] [--json]
                                                  set the whole policy from --file F: the output of
                                                  \`sbx policy --json\`, edited (its digest is the
                                                  one read), or the bare policy with --expect
-                                                 DIGEST. Prints what changes, field by field;
-                                                 without --yes writes nothing. With --yes, writes
-                                                 only if the policy is still the one read (exit 1,
-                                                 nothing written, if it changed), then prints the
-                                                 new digest and record and the builds a removed
-                                                 trust made private. The control plane checks it:
-                                                 a widening needs an admin named in the settings
-                                                 (admins only)
+                                                 DIGEST. Prints what changes, field by field, then
+                                                 the control plane's dry run of the write: would
+                                                 apply (with the builds it would make private) or
+                                                 refused, with its message (exit 1). Neither
+                                                 stores or changes the policy or adds an audit
+                                                 entry (a deployment that has never stored a
+                                                 policy records the default on its first read,
+                                                 as GET /v1/policy does). --dry-run stops there;
+                                                 without --yes no policy is stored. With --yes,
+                                                 writes only if the
+                                                 policy is still the one read (exit 1, nothing
+                                                 written, if it changed), then prints the new
+                                                 digest and record and the builds a removed trust
+                                                 made private. A control plane without the dry run
+                                                 gets the field-by-field preview alone, with a
+                                                 note (admins only)
   mocactl sbx hosts [--json]                     per KVM host: active slots, start line, memory
                                                  headroom and floor, idle grace, disk
   mocactl sbx templates create --spec F [--spec F ...] [--id ID] [--image REF] [--profile P]
@@ -1247,7 +1255,8 @@ async function sbxMainWith(
     io.err(`sbx: --sandbox does not apply to ${command}\n${usage}`);
     return SBX_EXIT.usage;
   }
-  // `policy apply` (#1206): the policy from --file, --expect for a bare one, --yes to write.
+  // `policy apply` (#1206): the policy from --file, --expect for a bare one, --yes to write,
+  // --dry-run to stop after the control plane's check.
   const applying = command === 'policy' && arg === 'apply';
   if (values.verbose && (command !== 'policy' || applying)) {
     io.err(`sbx: --verbose only applies to policy (not policy apply)\n${usage}`);
@@ -1260,6 +1269,10 @@ async function sbxMainWith(
   }
   if (applying && values.file === undefined) {
     io.err(`sbx: policy apply needs --file F\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (applying && values.yes && values['dry-run']) {
+    io.err(`sbx: policy apply takes --dry-run or --yes, not both\n${usage}`);
     return SBX_EXIT.usage;
   }
   if ((values.ndjson || values.verify) && command !== 'egress') {
@@ -1291,8 +1304,16 @@ async function sbxMainWith(
   const createFlag = (['spec', 'image', 'profile', 'gate-record', 'dry-run'] as const).find(
     (f) => values[f] !== undefined,
   );
-  if (createFlag && !(sub === 'create' || sub === 'build')) {
-    io.err(`sbx: --${createFlag} only applies to templates create and build\n${usage}`);
+  if (
+    createFlag &&
+    !(sub === 'create' || sub === 'build') &&
+    !(applying && createFlag === 'dry-run')
+  ) {
+    io.err(
+      `sbx: --${createFlag} only applies to templates create and build` +
+        (createFlag === 'dry-run' ? ', and policy apply' : '') +
+        `\n${usage}`,
+    );
     return SBX_EXIT.usage;
   }
   if (values.timeout !== undefined && (activating || retiring) && !values.wait) {
@@ -1968,7 +1989,11 @@ async function sbxMainWith(
     case 'settings':
       return cmdSettings(ctx);
     case 'policy':
-      if (applying) return cmdApplyPolicy(ctx, policyInput!, { yes: values.yes === true });
+      if (applying)
+        return cmdApplyPolicy(ctx, policyInput!, {
+          yes: values.yes === true,
+          dryRun: values['dry-run'] === true,
+        });
       return cmdPolicy(ctx, { verbose: values.verbose === true });
     case 'templates':
       if (arg === 'create' || arg === 'build') {

@@ -608,7 +608,9 @@ header is authoritative.
   `install-host.sh --agent`; `SBX_AGENT_INSTALL=1` without a readable `worker-defaults.env` there
   is refused), and `SBX_AGENT_WANTED_WAIT_S` (0-25, default 0: above 0, a `--wanted-only` run
   long-polls the wanted state, so an activation is applied when the control plane answers, not at the
-  next 15 s tick) with `SBX_AGENT_WANTED_LOOP_S` (30-240, default 210: how long one run long-polls)
+  next 15 s tick) with `SBX_AGENT_WANTED_LOOP_S` (30-240, default 210: how long one run long-polls),
+  and `SBX_AGENT_JOURNAL_TIMEOUT_S` (1-3600, default 60: the bound on one journal read of the egress
+  step; a read stopped at it is an error line and keeps the cursor)
   ([the runbook](../operate/sandbox-service/runbook.md#the-template-host-agent)).
   `deploy/sbx/setup.sh`'s `SBX_TEMPLATE_HOSTS` lists the hosts and writes each one's bundle.
 - **Sandbox service template auto-install (`deploy/sbx/setup.sh`):** `SBX_TEMPLATE_AUTO_INSTALL`

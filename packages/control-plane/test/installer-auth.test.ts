@@ -87,6 +87,13 @@ describe('the installer bearer (SH_INSTALLER_TOKEN)', () => {
     expect(res.status).toBe(400);
     expect(res.body).toContain('does not store templates');
 
+    // The policy write's dry run takes the write's flavor (#1206): the same bearer reaches it.
+    const dry = await request('POST', '/v1/policy/dry-run', {
+      authorization: `Bearer ${TOKEN}`,
+      'content-type': 'application/json',
+    });
+    expect(dry.status).not.toBe(401);
+
     const quota = await request('PUT', '/v1/quota/test:1', {
       authorization: `Bearer ${TOKEN}`,
       'content-type': 'application/json',
