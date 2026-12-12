@@ -69,15 +69,26 @@ case "$method $path" in
 "GET /v1/hosts/host-1/wanted?"*)
   # The long-poll form (#1281). Each query goes to wanted-queries. wait=0 (activation's read): the
   # n-th answer is lp-answer-<n> when present, else wanted-answer. A held read (wait=N&since=V)
-  # answers wanted-answer at once (the test's clock is the loop's own count), or fails with
-  # lp-held-fail.
+  # answers at once (the test's clock is the loop's own count): the n-th one lp-held-<n> when
+  # present, else wanted-answer; with the status lp-held-status-<n> (000: no answer), or 503 with
+  # lp-held-fail. As api() calls it (-fsS, the body on stdout) or as api_status does (-o, -w).
   q="${path#*\?}"; printf '%s\n' "$q" >>"$MOCK_STATE/wanted-queries"
   if [[ "$q" == wait=0 ]]; then
     n=$(($(cat "$MOCK_STATE/lp-reads" 2>/dev/null || echo 0) + 1)); echo "$n" >"$MOCK_STATE/lp-reads"
     if [[ -f "$MOCK_STATE/lp-answer-$n" ]]; then cat "$MOCK_STATE/lp-answer-$n"; else cat "$MOCK_STATE/wanted-answer"; fi
   else
-    [[ ! -f "$MOCK_STATE/lp-held-fail" ]] || { echo 'curl: (22) 503' >&2; exit 22; }
-    cat "$MOCK_STATE/wanted-answer"
+    n=$(($(cat "$MOCK_STATE/lp-held-reads" 2>/dev/null || echo 0) + 1)); echo "$n" >"$MOCK_STATE/lp-held-reads"
+    st=200; [[ ! -f "$MOCK_STATE/lp-held-fail" ]] || st=503
+    [[ ! -f "$MOCK_STATE/lp-held-status-$n" ]] || st="$(<"$MOCK_STATE/lp-held-status-$n")"
+    body="$MOCK_STATE/wanted-answer"; [[ ! -f "$MOCK_STATE/lp-held-$n" ]] || body="$MOCK_STATE/lp-held-$n"
+    [[ "$st" != 000 ]] || { echo 'curl: (28) Operation timed out' >&2; [[ -z "$wfmt" ]] || printf 000; exit 28; }
+    if [[ -n "$outf" ]]; then
+      if [[ "$st" == 200 ]]; then cat "$body" >"$outf"; else echo '<html>gateway</html>' >"$outf"; fi
+      [[ -z "$wfmt" ]] || printf '%s' "$st"
+    else
+      [[ "$st" == 200 ]] || { echo "curl: (22) The requested URL returned error: $st" >&2; exit 22; }
+      cat "$body"
+    fi
   fi ;;
 "POST /v1/hosts/host-1/workers/report") jq -c . "$data" >>"$MOCK_STATE/worker-reports"; echo '{"recorded":"x"}' ;;
 "POST /v1/hosts/host-1/workers/"*/token)
@@ -2149,7 +2160,8 @@ pass 'renewal runs with SBX_AGENT_INSTALL=0 and tightened bounds; SBX_AGENT_RENE
 #     values are refused at start, before any call.
 V="w1:$(printf 'a%.0s' {1..32})"
 lp_reset() { : >"$MOCK_LOG"; rm -f "$TMP/state/POST_"* "$TMP/state/wanted-queries" "$TMP/state/lp-reads" "$TMP/state/lp-answer-"* \
-  "$TMP/state/lp-held-fail" "$TMP/state/active-sbx-worker@sbx_t2.service"; }
+  "$TMP/state/lp-held-fail" "$TMP/state/lp-held-reads" "$TMP/state/lp-held-"[0-9]* "$TMP/state/lp-held-status-"* \
+  "$TMP/state/active-sbx-worker@sbx_t2.service"; }
 : >"$TMP/workers/sbx_t2.env"
 RUN_T2='"run":[{"worker":"sbx_t2","buildId":"sha256:2"}],"stop":[]'
 printf '{%s}' "$RUN_T2" >"$TMP/state/wanted-answer"
@@ -2196,6 +2208,49 @@ for bad in 29 241 x; do
 done
 lp_reset; printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 pass 'SBX_AGENT_WANTED_WAIT_S long-polls the wanted state (wait=0 for the version, a held read with since, then the inventory and the state again, at most once a second), logs each loop start and end, falls back to the timer without a version or on a failed held read, changes nothing unset, and refuses bad values at start'
+
+# 31b. Each held round is one log line (#1315): its start, its length and its outcome (answer, the
+#      hold's time up, or a failure with the HTTP status); a 504 is one error line naming the
+#      Route's (or a proxy's) timeout and SBX_AGENT_WANTED_WAIT_S, once per 504.
+V2="w1:$(printf 'b%.0s' {1..32})"
+rounds_of() { grep '"agent":"wanted-round"' "$TMP/out" || true; }
+round_ok() { # round_ok LINE OUTCOME STATUS: the line is a round's, with that outcome and status
+  jq -e --arg o "$2" --argjson s "$3" \
+    '.outcome == $o and .status == $s and .wait == 5 and (.after | type) == "number" and .after >= 0 and (.start | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' \
+    <<<"$1" >/dev/null || fail "the round line is not ($2, $3): $1"
+}
+lp_reset; printf '{%s}' "$RUN_T2" >"$TMP/state/wanted-answer"
+# Held read 1: the hold runs out (the same version); 2: the state changed; then no version (the end).
+printf '{%s,"version":"%s"}' "$RUN_T2" "$V" >"$TMP/state/lp-answer-1"
+printf '{%s,"version":"%s"}' "$RUN_T2" "$V" >"$TMP/state/lp-answer-2"
+printf '{%s,"version":"%s"}' "$RUN_T2" "$V" >"$TMP/state/lp-held-1"
+printf '{%s,"version":"%s"}' "$RUN_T2" "$V2" >"$TMP/state/lp-held-2"
+SBX_AGENT_WANTED_WAIT_S=5 bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail 'the round-line run failed'
+[[ "$(rounds_of | wc -l | tr -d ' ')" == 2 ]] || fail "not one round line per held read: $(rounds_of)"
+round_ok "$(rounds_of | sed -n 1p)" time-up 200
+round_ok "$(rounds_of | sed -n 2p)" answer 200
+grep -q "Route's" "$TMP/out" && fail 'a timeout hint without a 504'
+grep -q '"errors":0' "$TMP/out" || fail 'answered rounds counted as errors'
+# A 504: the round line says so, and one error line names the likely cause and the setting.
+lp_reset; printf '{%s,"version":"%s"}' "$RUN_T2" "$V" >"$TMP/state/lp-answer-1"; echo 504 >"$TMP/state/lp-held-status-1"
+SBX_AGENT_WANTED_WAIT_S=5 bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail 'a 504 failed the run'
+[[ "$(rounds_of | wc -l | tr -d ' ')" == 1 ]] || fail "the 504's round lines: $(rounds_of)"
+round_ok "$(rounds_of)" failed 504
+[[ "$(grep -c '"agent":"error"' "$TMP/out")" == 1 ]] || fail 'a 504 is not exactly one error line'
+grep '"agent":"error"' "$TMP/out" | grep "504" | grep "Route's (or a proxy's) timeout is likely below the hold" | grep -q 'SBX_AGENT_WANTED_WAIT_S=5' ||
+  fail "the 504's error line does not name the timeout and the setting"
+grep -q '"agent":"wanted-loop","event":"end",.*"rounds":0,"why":"held read failed"' "$TMP/out" || fail 'the end line after a 504'
+grep -q '"errors":1' "$TMP/out" || fail 'a 504 is not one error in the summary'
+# Another status (503) and no answer at all: a round line with the status, the plain error line.
+for st in 503 000; do
+  lp_reset; printf '{%s,"version":"%s"}' "$RUN_T2" "$V" >"$TMP/state/lp-answer-1"; echo "$st" >"$TMP/state/lp-held-status-1"
+  SBX_AGENT_WANTED_WAIT_S=5 bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail "a held $st failed the run"
+  round_ok "$(rounds_of)" failed "$((10#$st))"
+  grep -q '"agent":"error","why":"held wanted read failed: polling on the timer"' "$TMP/out" || fail "a held $st is not the plain error line"
+  grep -q "Route's" "$TMP/out" && fail "a timeout hint for a held $st"
+done
+lp_reset; printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+pass 'each held wanted read logs one round line (start, length, outcome answer, time-up or failed, the HTTP status); a 504 is one error line naming the Route'"'"'s timeout and SBX_AGENT_WANTED_WAIT_S'
 
 # 63. A journal read never stalls the run. systemd starts the units with SIGPIPE ignored unless they
 #     say IgnoreSIGPIPE=no, and bash cannot un-ignore a signal ignored at its start: journalctl piped
