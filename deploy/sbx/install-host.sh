@@ -675,10 +675,12 @@ uninstall_egress_credentials() {
 # The template unit, sbx.slice and the unit's ExecStopPost= helper ($SBX_LIBEXEC_DIR/sbx-reap-vms.sh,
 # #795: it ends the VMs a stopped worker left in its slice). All three are shared by every worker, so
 # all three are `unit` lines: remove_shared_units removes them with the last worker. So is sbx.slice's
-# drop-in sbx.slice.d/memory-accounting.conf (#1124): MemoryAccounting=yes, so systemd itself, not a
-# build, keeps the memory controller on in sbx.slice, where a template build bounds its own two VMs
-# (deploy/microvm/build-snapshot.sh's build-<pid>-<role> cgroups). The slice is systemd's and not
-# delegated, so nothing else may write its cgroup.subtree_control: a later daemon-reload would undo it.
+# drop-in sbx.slice.d/memory-accounting.conf (#1124): MemoryAccounting=yes for sbx.slice's own cgroup,
+# where a template build bounds its own two VMs (deploy/microvm/build-snapshot.sh's build-<pid>-<role>
+# cgroups). It does not by itself turn memory on for sbx.slice's children: systemd does that for a
+# child unit with memory accounting, a worker's slice or a build's own delegated scope. The slice is
+# systemd's and not delegated, so nothing else may write its cgroup.subtree_control: a later
+# daemon-reload would undo it.
 install_units() {
   install -d -m 0755 "$SBX_UNIT_DIR" "$SBX_LIBEXEC_DIR" "$SBX_UNIT_DIR/sbx.slice.d"
   install -m 0644 "$SCRIPT_DIR/sbx.slice" "$SBX_UNIT_DIR/sbx.slice"
