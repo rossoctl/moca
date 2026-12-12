@@ -73,6 +73,7 @@ import {
   policyDigest,
   policyProblems,
   policyWriteProblems,
+  profileRuleDescriptions,
   QUOTA_KEYS,
   quotaFor,
   registryHash,
@@ -3587,11 +3588,18 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     requireReader(ctx, deps.config);
     const { policy, record } = await policyStore(deps).current();
     // The general-gate schema rides along, so a client's dry run applies X1.offline as this
-    // deployment does.
+    // deployment does. So do the rules a profile can require, each with what it means (#1131):
+    // beside the policy, not in it, so its digest is unchanged.
     const gateRecordSchema = deps.config.sandbox?.gateRecordSchema ?? DEFAULT_GATE_RECORD_SCHEMA;
     return {
       status: 200,
-      body: { policy, digest: policyDigest(policy), record, gateRecordSchema },
+      body: {
+        policy,
+        digest: policyDigest(policy),
+        record,
+        gateRecordSchema,
+        rules: profileRuleDescriptions(),
+      },
     };
   },
 

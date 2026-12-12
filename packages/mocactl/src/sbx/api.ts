@@ -454,6 +454,12 @@ export interface SbxPolicyView {
   };
   digest: string;
   record: string;
+  /**
+   * What each rule a profile can require means (#1131), beside the policy: `sbx policy` prints the
+   * server's line for a rule over its own. Absent from an older control plane; read as untrusted
+   * text (a summary that is not a string is ignored).
+   */
+  rules?: Record<string, { summary?: unknown }>;
 }
 
 export class SandboxApiClient extends ControlPlaneClient {

@@ -93,6 +93,16 @@ A long-poll wanted read for the host agent (#1281). Additive:
   out. Without `wait` the answer is unchanged. A `since` without `wait`, or a malformed one, is
   `400 invalid_request`.
 
+The policy read says what each profile rule means
+([#1131](https://github.com/rossoctl/moca/issues/1131)). Additive:
+
+- `GET /v1/policy` answers `rules`: each rule a profile's `requires` may name (X1, X10, X11, X12,
+  X14, X15), keyed by its id, with a one-line `summary` of what a create on a profile requiring it
+  must show. It is served from the definitions the create's checks act on, beside `policy` rather
+  than in it, so the policy's `digest` is unchanged and an older client ignores it.
+  `mocactl sbx policy` prints the server's line for each rule a profile requires, and its own for
+  an older control plane; `--json` prints the answer as it came.
+
 ## 1.53.0
 
 An admin reads the settings the control plane runs with. Additive:

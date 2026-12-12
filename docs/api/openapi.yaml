@@ -1307,6 +1307,24 @@ components:
             `moca-gate-record/1`): a record of it needs `gate.floor_checked_offline: true` for
             X1.offline. On GET /v1/policy only; absent from an older control plane, read as the
             default
+        rules:
+          type: object
+          description: |
+            1.54.0 (#1131). What each rule a profile's `requires` may name means, keyed by rule id
+            (X1, X10, X11, X12, X14, X15), from the same definitions the create's checks act on.
+            Beside `policy`, not in it, so `digest` is unchanged, and a policy write never sends it.
+            On GET /v1/policy only; absent from an older control plane. A client that finds no
+            entry for a rule names the rule without a meaning.
+            The normative definitions are GATING-RULES.md's.
+          additionalProperties: { $ref: '#/components/schemas/RuleDescription' }
+    RuleDescription:
+      type: object
+      required: [summary]
+      description: 1.54.0, what a rule a profile can require means
+      properties:
+        summary:
+          type: string
+          description: one line, what a create on a profile requiring the rule must show
     EffectiveSettings:
       type: object
       required: [schema, policy, settings]
@@ -4265,7 +4283,7 @@ paths:
       description: |
         Template lifecycle spec §8. Both profiles; any enrolled client. Its `record` is the
         provenance `policy` record every `check` cites; `digest` is the sha256 of the policy
-        itself. Until an admin sets one, the default policy applies, recorded on first use. Needs
+        itself. `rules` (1.54.0) says what each rule a profile can require means. Until an admin sets one, the default policy applies, recorded on first use. Needs
         SH_PROVENANCE_DIR.
       security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
