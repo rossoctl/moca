@@ -52,6 +52,12 @@ export interface SbxSandbox {
   owner: string;
   name: string | null;
   template: string;
+  /**
+   * The build it was created from and keeps (template lifecycle spec §3.2): `sha256:<manifest
+   * hash>`, or `imported:<12 hex>`; null on a sandbox from before builds were recorded, absent from
+   * an older control plane.
+   */
+  buildId?: string | null;
   state: 'ready' | 'terminated';
   reason: 'deleted' | 'expired' | null;
   createdAt: number;
@@ -113,7 +119,6 @@ export interface SbxSandboxCreate {
 
 /** What a create answers: the sandbox, and the build it was served (template lifecycle spec §9). */
 export type SbxCreated = SbxSandbox & {
-  buildId?: string | null;
   templateManifestHash?: string | null;
 };
 
