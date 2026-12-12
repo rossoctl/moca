@@ -170,9 +170,9 @@ export interface CpConfig {
   installerToken?: string;
   /**
    * `SH_POLICY_TOKEN` (a credential, at least 32 characters; #1133): a static deploy-time bearer
-   * that acts as the synthetic `policy-writer` subject on GET and PUT /v1/policy and nowhere else,
-   * with a settings admin's say over a widening, so deploy/sbx/setup.sh can set the template policy
-   * with no identity provider. Absent refuses it everywhere.
+   * that acts as the synthetic `policy-writer` subject on GET and PUT /v1/policy and the dry run,
+   * nowhere else, with a settings admin's say over a widening, so deploy/sbx/setup.sh can set the
+   * template policy with no identity provider. Absent refuses it everywhere.
    */
   policyToken?: string;
   /** Deployment-level gateway origin, used when a credential carries no `endpoint` (spec §6.2). */

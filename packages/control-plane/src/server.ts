@@ -139,8 +139,8 @@ function authorize(route: RouteSpec, req: IncomingMessage, deps: CpDeps, ctx: Re
       ctx.principal = { sub: INSTALLER_SUBJECT, roles: ['admin'] } as TokenClaims;
       return;
     }
-    // The policy routes alone (route.policyBearer: GET and PUT /v1/policy; #1133) also admit the
-    // deploy-time policy bearer, checked as the installer's is: timing-safe over digests,
+    // The policy routes alone (route.policyBearer: GET and PUT /v1/policy, the dry run; #1133) also
+    // admit the deploy-time policy bearer, checked as the installer's is: timing-safe over digests,
     // fail-closed (an unset SH_POLICY_TOKEN matches nothing). A match mints the synthetic
     // POLICY_WRITER_SUBJECT with the admin role; putPolicy gives it a settings admin's say over a
     // widening. On any other 'admin' route (the quota and members routes) it is never compared.

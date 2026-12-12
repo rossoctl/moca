@@ -499,7 +499,7 @@ SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
 - **The bearer.** The write authenticates with `SH_POLICY_TOKEN`, generated once into its own
   Secret `moca-policy-writer` the first time the file is set (the control plane rolls once to read
   it), and presented over `kubectl exec` to the control plane's own port, so no Route, CA or login
-  is involved. It is admitted on `GET` and `PUT /v1/policy` only (not `/v1/quota` or the members
+  is involved. It is admitted on `GET` and `PUT /v1/policy` and `POST /v1/policy/dry-run` only (not `/v1/quota` or the members
   routes, which the installer token `SH_INSTALLER_TOKEN` also opens), as the synthetic subject
   `policy-writer`, which counts as an admin named in the settings: it may widen. Its `policy`
   records name it ([Users, enrollment and roles](../../reference/users-and-roles.md)). It is

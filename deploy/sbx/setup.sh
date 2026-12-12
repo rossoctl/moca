@@ -281,7 +281,7 @@
 # absent.
 # The policy bearer (SH_POLICY_TOKEN, in moca-policy-writer; SBX_TEMPLATE_POLICY_FILE only, #1133):
 # generated once and kept, like the installer's, in a Secret of its own that the control plane
-# mounts as an optional source. A static deploy-time bearer for GET and PUT /v1/policy and nothing
+# mounts as an optional source. A static deploy-time bearer for GET and PUT /v1/policy (and its dry run), nothing
 # else, acting as the synthetic subject `policy-writer`, which counts as an admin named in the
 # settings for a widening (the same deploy-time authority as SBX_ADMIN_SUBJECTS). This script
 # presents it over `kubectl exec` to the control plane's own port, so no Route or CA is involved.
@@ -1644,7 +1644,8 @@ ensure_test_users() {
 # SH_POLICY_TOKEN (rand_hex), generated once and kept. A Secret of its own, which the store's
 # credentials volume (template-store, ocp-combined) projects as an OPTIONAL source, so a deployment
 # that never set the input has none and renders as before. Not deleted when the input is unset
-# later: the next run with it then rolls nothing. It admits GET and PUT /v1/policy alone.
+# later: the next run with it then rolls nothing. It admits GET and PUT /v1/policy and the dry run
+# alone.
 ensure_policy_secret() {
   local json tok
   if [[ -z "$POLICY_ON" ]]; then

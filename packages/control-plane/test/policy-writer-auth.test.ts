@@ -115,6 +115,28 @@ describe('the deploy-time policy bearer (SH_POLICY_TOKEN)', () => {
     expect((await policy.current()).policy).toEqual(next);
   });
 
+  it("takes the write's dry run (#1206): the write's verdict, nothing stored", async () => {
+    const read = JSON.parse((await request('GET', '/v1/policy', TOKEN)).body) as {
+      policy: Policy;
+      digest: string;
+    };
+    const next = wider(read.policy);
+    const res = await request('POST', `/v1/policy/dry-run?expect=${read.digest}`, TOKEN, next);
+    expect(res.status).toBe(200);
+    const v = JSON.parse(res.body) as { dryRun: boolean; policy: Policy; digest: string };
+    expect(v.dryRun).toBe(true);
+    expect(v.policy).toEqual(next);
+    expect(v.digest).not.toBe(read.digest);
+    expect((await policy.current()).policy).toEqual(DEFAULT_POLICY);
+    // The write's own refusals, still nothing stored.
+    const bad = await request('POST', '/v1/policy/dry-run', TOKEN, {
+      schema: 'nope',
+      profiles: {},
+    });
+    expect(bad.status).toBe(400);
+    expect((await policy.current()).policy).toEqual(DEFAULT_POLICY);
+  });
+
   it("refuses an invalid policy with the control plane's own validation, nothing written", async () => {
     const res = await request('PUT', '/v1/policy', TOKEN, { schema: 'nope', profiles: {} });
     expect(res.status).toBe(400);
@@ -179,6 +201,9 @@ describe('the deploy-time policy bearer (SH_POLICY_TOKEN)', () => {
     expect((await request('PUT', '/v1/policy', TOKEN, wider(DEFAULT_POLICY), xff)).status).toBe(
       401,
     );
+    expect(
+      (await request('POST', '/v1/policy/dry-run', TOKEN, wider(DEFAULT_POLICY), xff)).status,
+    ).toBe(401);
     expect((await policy.current()).policy).toEqual(DEFAULT_POLICY);
     // The loopback rule is the policy bearer's alone: the installer's still reads from there.
     expect((await request('GET', '/v1/policy', INSTALLER)).status).toBe(200);
