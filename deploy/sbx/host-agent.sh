@@ -725,6 +725,9 @@ fail_claimed() {
   say "{\"agent\":\"failed\",\"build\":\"$1\",\"step\":\"$2\",\"code\":\"agent_error\",\"why\":$(jq -Rn --arg w "$3" '$w')}"
 }
 
+# build_one JOB_JSON: one claimed build, run in the foreground. Keep it so: build-snapshot.sh binds its
+# scope to this service (BindsTo), so a build left running in the background when the pass ends would be
+# stopped with it; a concurrent version must `wait` for its builds before the pass exits.
 build_one() { # build_one JOB_JSON
   local job="$1" handle tpl spec gate args=() rc=0 snap rec
   handle="$(jq -r .build <<<"$job")" tpl="$(jq -r .template <<<"$job")"
