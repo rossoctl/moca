@@ -52,11 +52,22 @@ export interface SbxSandbox {
   owner: string;
   name: string | null;
   template: string;
+  /**
+   * The build it was created from and keeps (template lifecycle spec §3.2): `sha256:<manifest
+   * hash>`, or `imported:<12 hex>`; null on a sandbox from before builds were recorded, absent from
+   * an older control plane.
+   */
+  buildId?: string | null;
   state: 'ready' | 'terminated';
   reason: 'deleted' | 'expired' | null;
   createdAt: number;
   expiresAt: number;
   terminatedAt: number | null;
+  /**
+   * When its owner deleted it after it had expired (`reason` stays `expired`); null otherwise, and
+   * absent from an older control plane.
+   */
+  dismissedAt?: number | null;
   labels: Record<string, string>;
   /** The sandbox's mode (lease-mode spec §8.1). */
   mode: SandboxModeName;
@@ -108,7 +119,6 @@ export interface SbxSandboxCreate {
 
 /** What a create answers: the sandbox, and the build it was served (template lifecycle spec §9). */
 export type SbxCreated = SbxSandbox & {
-  buildId?: string | null;
   templateManifestHash?: string | null;
 };
 
@@ -449,6 +459,12 @@ export interface SbxPolicyView {
   };
   digest: string;
   record: string;
+  /**
+   * What each rule a profile can require means (#1131), beside the policy: `sbx policy` prints the
+   * server's line for a rule over its own. Absent from an older control plane; read as untrusted
+   * text (a summary that is not a string is ignored).
+   */
+  rules?: Record<string, { summary?: unknown }>;
 }
 
 export class SandboxApiClient extends ControlPlaneClient {
@@ -689,7 +705,10 @@ export class SandboxApiClient extends ControlPlaneClient {
     );
   }
 
-  deleteSandbox(id: string): Promise<{ id: string; state: 'terminated'; reason: string }> {
+  /** `dismissedAt` is absent from a control plane before 1.55.0. */
+  deleteSandbox(
+    id: string,
+  ): Promise<{ id: string; state: 'terminated'; reason: string; dismissedAt?: number | null }> {
     return this.json('DELETE', `/v1/sandboxes/${encodeURIComponent(id)}`);
   }
 

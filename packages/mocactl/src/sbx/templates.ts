@@ -161,16 +161,18 @@ export async function cmdQuota(c: SbxCtx): Promise<number> {
 }
 
 /**
- * What each rule a profile can require means, in one line (the control plane's PROFILE_RULES;
- * deploy/sbx/template-onboarding/governance/GATING-RULES.md defines them in full). Kept here until
- * GET /v1/policy serves them (#1131); a rule this table does not have is listed without a meaning.
+ * What each rule a profile can require means, in one line (the control plane's
+ * PROFILE_RULE_DESCRIPTIONS; deploy/sbx/template-onboarding/governance/GATING-RULES.md defines them
+ * in full). GET /v1/policy serves them as `rules` (#1131), and its line wins; this table is for an
+ * older control plane that serves none. A rule neither has is listed without a meaning. The control
+ * plane's test/policy-rules.test.ts reads this table and fails if it says otherwise than the server.
  */
 const RULE_SUMMARIES: Record<string, string> = {
-  X1: 'the image passed its gate in full',
+  X1: "a gate record for this image, trusted under the profile's rule, whose gate passed in full",
   X10: "the spec names the image's gate record (source_record_digest)",
   X11: 'no network (egress false)',
-  X12: 'git commits stay refused in the guest',
-  X14: "the probe's expected output was measured on this image",
+  X12: 'the git identity check is skipped only where the gate record shows commits refused',
+  X14: "spec.probe_status says the probe's expectation was measured in a VM or under emulation",
   X15: "size exactly the profile's",
 };
 
@@ -229,20 +231,26 @@ function profileTable(p: SbxPolicy): string {
   );
 }
 
+/**
+ * What a rule means: the control plane's line (`rules`, #1131) when it serves a non-empty one, else
+ * this mocactl's (an older control plane), else none.
+ */
+function ruleSummary(v: SbxPolicyView, id: string): string {
+  const served =
+    isRecord(v.rules) && Object.hasOwn(v.rules, id) && isRecord(v.rules[id])
+      ? v.rules[id].summary
+      : undefined;
+  if (typeof served === 'string' && served.trim() !== '') return cell(served);
+  return Object.hasOwn(RULE_SUMMARIES, id) ? RULE_SUMMARIES[id] : 'not described by this mocactl';
+}
+
 /** One line per rule any profile requires, X1 before X10: its id and what it means. */
-function ruleLegend(p: SbxPolicy): string {
-  const ids = [...new Set(Object.values(p.profiles).flatMap((pr) => pr.requires))].sort((a, b) =>
-    a.localeCompare(b, 'en', { numeric: true }),
+function ruleLegend(v: SbxPolicyView): string {
+  const ids = [...new Set(Object.values(v.policy.profiles).flatMap((pr) => pr.requires))].sort(
+    (a, b) => a.localeCompare(b, 'en', { numeric: true }),
   );
   const width = Math.max(0, ...ids.map((id) => cell(id).length));
-  return ids
-    .map((id) => {
-      const what = Object.hasOwn(RULE_SUMMARIES, id)
-        ? RULE_SUMMARIES[id]
-        : 'not described by this mocactl';
-      return `${cell(id).padEnd(width)}  ${what}\n`;
-    })
-    .join('');
+  return ids.map((id) => `${cell(id).padEnd(width)}  ${ruleSummary(v, id)}\n`).join('');
 }
 
 /**
@@ -300,7 +308,7 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
         'maintenance ON: new sandboxes and activations are refused; live ones keep running\n\n',
       );
     c.io.out(profileTable(p));
-    const legend = ruleLegend(p);
+    const legend = ruleLegend(v);
     if (legend) c.io.out('\n' + legend);
     c.io.out('\n' + registryLines(p) + '\n');
     const q = p.quota;

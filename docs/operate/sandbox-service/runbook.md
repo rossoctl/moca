@@ -966,8 +966,9 @@ host janitor running (the host stopped), it stays open until one runs.
 **3. The control plane's, the relay's and the host's lines.** The control plane writes one
 `"event":"audit"` JSON line per decision to stdout (`packages/control-plane/src/handler-util.ts`,
 `auditBestEffort`), with `subject`, `decision` and, for a sandbox, `sandboxId` (`sandbox_created`,
-`sandbox_deleted`, `sandbox_mode_changed`, `sandbox_create_rolled_back`, among others). Those lines
-carry no time of their own, so read them with `--timestamps` (checked against the code):
+`sandbox_deleted`, `sandbox_dismissed`, `sandbox_mode_changed`, `sandbox_create_rolled_back`,
+among others). Those lines carry no time of their own, so read them with `--timestamps` (checked
+against the code):
 
 ```bash
 kubectl logs deployment/moca-control-plane -c control-plane -n "$NS" \

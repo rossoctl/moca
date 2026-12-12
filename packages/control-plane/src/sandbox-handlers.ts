@@ -73,6 +73,7 @@ import {
   policyDigest,
   policyProblems,
   policyWriteProblems,
+  profileRuleDescriptions,
   QUOTA_KEYS,
   quotaFor,
   registryHash,
@@ -203,6 +204,7 @@ function sandboxBody(v: SandboxView, cfg: SandboxConfig) {
     createdAt: v.createdAt,
     expiresAt: v.expiresAt,
     terminatedAt: v.terminatedAt ?? null,
+    dismissedAt: v.dismissedAt ?? null,
     labels: v.labels,
     mode: v.mode,
     idleTimeoutS: v.idleTimeoutS,
@@ -3709,11 +3711,18 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     requireReader(ctx, deps.config);
     const { policy, record } = await policyStore(deps).current();
     // The general-gate schema rides along, so a client's dry run applies X1.offline as this
-    // deployment does.
+    // deployment does. So do the rules a profile can require, each with what it means (#1131):
+    // beside the policy, not in it, so its digest is unchanged.
     const gateRecordSchema = deps.config.sandbox?.gateRecordSchema ?? DEFAULT_GATE_RECORD_SCHEMA;
     return {
       status: 200,
-      body: { policy, digest: policyDigest(policy), record, gateRecordSchema },
+      body: {
+        policy,
+        digest: policyDigest(policy),
+        record,
+        gateRecordSchema,
+        rules: profileRuleDescriptions(),
+      },
     };
   },
 
@@ -4119,11 +4128,32 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       await deps.egress?.expireAt(rec.id, now + cfg.retentionS);
       await sandboxEnded(deps, rec, ctx.principal!.sub, 'deleted', now);
     }
+    // The owner's delete of an expired sandbox dismisses it from their list; `reason` stays
+    // `expired`. An admin's delete of someone else's leaves the owner's list as it is.
+    let last = outcome === 'deleted' ? { ...rec, deletedAt: now } : rec;
+    if (outcome === 'already' && rec.owner === ctx.principal!.sub && rec.deletedAt === undefined) {
+      const dismissed = await store.markDismissed(rec.id, now);
+      if (dismissed) {
+        if (dismissed.set) await audit(deps, ctx.principal!.sub, rec.id, 'sandbox_dismissed');
+        last = dismissed.record;
+      } else {
+        // A concurrent delete ended it after the read (not expired: nothing to dismiss), or
+        // retention purged it: answer as it reads now.
+        const fresh = await store.get(rec.id, now);
+        if (!fresh) throw new CpError('sandbox_not_found', 'no such sandbox');
+        last = fresh;
+      }
+    }
     // Idempotent: a second delete, or a delete after expiry, reports how it actually ended.
-    const ended = viewOf(outcome === 'deleted' ? { ...rec, deletedAt: now } : rec, now);
+    const ended = viewOf(last, now);
     return {
       status: 200,
-      body: { id: rec.id, state: 'terminated', reason: ended.reason ?? 'deleted' },
+      body: {
+        id: rec.id,
+        state: 'terminated',
+        reason: ended.reason ?? 'deleted',
+        dismissedAt: last.dismissedAt ?? null,
+      },
     };
   },
 

@@ -153,6 +153,9 @@ flags for every command: --control-plane-url URL
   (the control plane says where the harness is; --harness-url URL overrides that)
 --profile NAME: a second login on this machine, with its own config, auth and transcripts
   (or MOCACTL_PROFILE=NAME; the default profile is where it has always been)
+MOCACTL_DEBUG=http: print each HTTP call's method, URL, status and time to stderr, with no header
+  or body (every command but `harness`, which draws its screen there); a call made again within
+  one command ends in [try N], so each run of a command starts again at 1
 --json: print the result as JSON on stdout, for a script
 ```
 
@@ -523,7 +526,12 @@ id, and deletes the session. `--json` is an array of `{id,name,status,fix?,detai
 headers arrive; a streamed answer gets a second line when it ends, timed to its last byte. A line
 shows the method, the URL and the status or error. The URL keeps its query, but a value that looks
 secret (under a key such as `code` or `token`, or shaped like a token) is printed as `REDACTED`,
-and no header or body is ever printed.
+and no header or body is ever printed. A call made again within one command (a retry, the one
+after a token refresh included, or a poll) ends in `[try N]`, its Nth attempt; the count is per
+run, so a script that runs the same command twice sees it start again at 1. With nothing secret
+on a line, it is on for every command, `login` and `auth token` too (unlike `run --record`, which
+keeps redacted bodies), except `mocactl harness`: the interactive UI draws on stderr, so it says
+the variable is off there and prints no line. stdout, `--json` included, is unchanged.
 
 ### Profiles
 

@@ -169,18 +169,13 @@ export const MARK_END = '<!-- sbx:end -->';
 /**
  * The CLAUDE.md / AGENTS.md block body (spec §6.3): the MCP server's own instructions under a
  * heading. Claude Code does not load this CLAUDE.md (the `Read` deny covers it), so what steers it
- * is the server's instructions; the block is the same text, for people and for OpenCode (#568).
- */
-const GH_TOKEN_STEERING =
-  "GH_TOKEN in the sandbox is a placeholder that the host replaces with the user's token; never set, print or ask for a token.";
-/**
- * The block body for a sandbox in `mode` (ruling P4-R11): a lease sandbox's agent is told what a
- * lease keeps, not that every call is a fresh VM. `up` writes the one for the sandbox's mode.
+ * is the server's instructions; the block is the same text, for people and for OpenCode (#568),
+ * the GH_TOKEN line included (#1244). This is the body for a sandbox in `mode` (ruling P4-R11): a
+ * lease sandbox's agent is told what a lease keeps, not that every call is a fresh VM. `up` writes
+ * the one for the sandbox's mode.
  */
 export const rulesFor = (mode: SandboxModeName): string =>
-  ['## Working in the MOCA sandbox', '', sandboxRules(WORKSPACE, mode), '', GH_TOKEN_STEERING].join(
-    '\n',
-  );
+  ['## Working in the MOCA sandbox', '', sandboxRules(WORKSPACE, mode)].join('\n');
 /** The per-exec block body: the server's own instructions (MCP_INSTRUCTIONS) under a heading. */
 export const RULES = rulesFor('per-exec');
 const MODES = ['per-exec', 'lease', 'lease+processes'] as const;
@@ -275,6 +270,11 @@ export class ConfigConflict extends Error {
 export interface AgentConfigResult {
   /** The files written (or, in a dry run, that would be), relative to the repository root. */
   changed: string[];
+  /**
+   * The `permissions.allow` rules for local tools moved from `.claude/settings.json` to
+   * `.claude/settings.local.json` (#1231): [] when none were.
+   */
+  moved: string[];
 }
 
 type Json = Record<string, unknown>;
@@ -286,7 +286,21 @@ type JsonRec =
   | { file: string; op: 'item'; path: JsonPath; value: unknown }
   | { file: string; op: 'container'; path: JsonPath }
   /** What was inside a container, empty, before the first append into it (restored on removal). */
-  | { file: string; op: 'inner'; path: JsonPath; inner: string };
+  | { file: string; op: 'inner'; path: JsonPath; inner: string }
+  /**
+   * Allow rules for local tools `up` moved out of `file` (`.claude/settings.json`) into `to`
+   * (`.claude/settings.local.json`), #1231: `before` and `after` are the file's text either side
+   * of the move, so removal puts the rules back byte for byte when nothing else changed there.
+   */
+  | {
+      file: string;
+      op: 'moved';
+      path: JsonPath;
+      value: string[];
+      to: string;
+      before: string;
+      after: string;
+    };
 type MdRec =
   | { file: string; mode: 'created' }
   | { file: string; mode: 'appended'; before: string; after: string }
@@ -1131,10 +1145,19 @@ function loadManifest(root: string): { m?: Manifest; bad?: string } {
   return bad ? { bad } : { m: m as Manifest };
 }
 
+/**
+ * The names a record may give each file, as `recordable` lists them: its own, and where a link to
+ * it inside the repository leads (records name files after target()). `settings` and `local` are
+ * settings.json's and settings.local.json's alone, the two ends of a move (#1231).
+ */
+type Recordable = { json: string[]; md: string[]; settings: string[]; local: string[] };
+
 /** The JSON and Markdown files `sbx up` writes, and the directory it may create. */
 const JSON_FILES = [
   MCP_JSON,
   SETTINGS,
+  // Written only to take the allow rules for local tools moved out of settings.json (#1231).
+  SETTINGS_LOCAL,
   'opencode.json',
   'opencode.jsonc',
   BOB_SETTINGS,
@@ -1150,7 +1173,7 @@ const DIRS = [dirname(SETTINGS), dirname(BOB_SETTINGS), dirname(PI_MCP)];
  * is a link inside the repository (a record holds the path written, after links). A forged or
  * stale entry naming any other file (`package.json`) is a malformed record, never edited.
  */
-function recordable(root: string): { json: string[]; md: string[] } {
+function recordable(root: string): Recordable {
   const via = (names: string[]) =>
     uniq(
       names.flatMap((f) => {
@@ -1161,7 +1184,12 @@ function recordable(root: string): { json: string[]; md: string[] } {
         }
       }),
     );
-  return { json: via(JSON_FILES), md: via(MD_FILES) };
+  return {
+    json: via(JSON_FILES),
+    md: via(MD_FILES),
+    settings: via([SETTINGS]),
+    local: via([SETTINGS_LOCAL]),
+  };
 }
 
 /** A path inside the repository, as `sbx up` records one: relative, no `..`, no `.git`. */
@@ -1175,7 +1203,7 @@ const isStr = (v: unknown): v is string => typeof v === 'string';
 const isKeys = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
 
 /** What is wrong with a version-1 record's shape, or undefined when every entry is well-formed. */
-function manifestProblem(m: Json, ok: { json: string[]; md: string[] }): string | undefined {
+function manifestProblem(m: Json, ok: Recordable): string | undefined {
   for (const k of ['files', 'dirs', 'json', 'markdown'] as const) {
     if (!Array.isArray(m[k])) return `has no ${k} list`;
   }
@@ -1201,6 +1229,21 @@ function manifestProblem(m: Json, ok: { json: string[]; md: string[] }): string 
       case 'inner':
         // Only whitespace was ever inside an emptied container that up recorded (noteInner).
         return isStr(r.inner) && r.inner.trim() === '';
+      // Only rules for local tools, only out of settings.json's allow list and into
+      // settings.local.json: a record naming anything else is not one sbx up writes. `to` is what
+      // rm's stranded warning and keepIn compare against, so it is settings.local.json's name, not
+      // any file up writes (review, #1307).
+      case 'moved':
+        return (
+          one(ok.settings)(r.file) &&
+          one(ok.local)(r.to) &&
+          same(r.path, ['permissions', 'allow']) &&
+          isKeys(r.value) &&
+          r.value.length > 0 &&
+          r.value.every((v) => CLAUDE_DENY.includes(ruleTool(v))) &&
+          isStr(r.before) &&
+          isStr(r.after)
+        );
       default:
         return false;
     }
@@ -1250,8 +1293,12 @@ const uniq = <T>(xs: T[]): T[] => {
  */
 export function writeAgentConfig(
   root: string,
-  /** `mode`: the sandbox's, for the CLAUDE.md / AGENTS.md rules (default per-exec). */
-  o: { dryRun?: boolean; cortex?: boolean; mode?: SandboxModeName } = {},
+  /**
+   * `mode`: the sandbox's, for the CLAUDE.md / AGENTS.md rules (default per-exec). `moveAllow:
+   * false` (`--no-move-allow`) stops on an allow rule for a local tool in settings.json, as before
+   * #1231, instead of moving it to settings.local.json.
+   */
+  o: { dryRun?: boolean; cortex?: boolean; mode?: SandboxModeName; moveAllow?: boolean } = {},
 ): AgentConfigResult {
   const sbxBad = sbxDirProblem(root);
   if (sbxBad) throw new ConfigConflict('.sbx', '.sbx', sbxBad, SBX_DIR_HINT);
@@ -1346,16 +1393,36 @@ export function writeAgentConfig(
   const allow = needArray(settings, ['permissions', 'allow']);
   const deny = needArray(settings, ['permissions', 'deny']);
   const enabled = needArray(settings, ['enabledMcpjsonServers']);
-  const reenabled = allow.filter((a) => CLAUDE_DENY.includes(ruleTool(a)));
-  if (reenabled.length) {
+  const reenabled = allow.filter((a): a is string => CLAUDE_DENY.includes(ruleTool(a)));
+  // An allow rule for a local tool in settings.json contradicts the deny list `up` writes there.
+  // In settings.local.json the deny list outranks it (a deny wins over an allow in any settings
+  // file), so `up` moves it there itself (#1231): a developer's `Bash(make test:*)` is kept for
+  // when the sandbox is gone, and `rm` moves it back. Not in Cortex mode, which writes no deny
+  // list to outrank it, and not with --no-move-allow: both stop as before.
+  const moveAllow = reenabled.length > 0 && !cortex && o.moveAllow !== false;
+  if (reenabled.length && !moveAllow) {
     throw new ConfigConflict(
       settings.rel,
       'permissions.allow',
       `lists local built-in tools (${reenabled.join(', ')}), which would act on this machine`,
       // Cortex mode writes no deny list to outrank the rule in settings.local.json.
-      cortex ? 'delete it' : `move it to ${SETTINGS_LOCAL}, which up leaves alone, or delete it`,
+      cortex
+        ? 'delete it'
+        : `move it to ${SETTINGS_LOCAL} or delete it (without --no-move-allow, up moves it itself)`,
     );
   }
+  // The file the rules move to is the developer's own, so it is read as strictly as the files
+  // `up` merges into: one that is not valid JSON, or not an object, stops `up` with nothing written.
+  const localDoc = moveAllow
+    ? loadDoc(
+        root,
+        SETTINGS_LOCAL,
+        false,
+        `nothing was changed; fix it, or move the rules by hand (mocactl sbx up --no-move-allow ` +
+          `stops instead of moving them)`,
+      )
+    : undefined;
+  if (localDoc) needArray(localDoc, ['permissions', 'allow']);
   for (const [file, data] of [
     [settings.rel, settings.data],
     [SETTINGS_LOCAL, local],
@@ -1415,7 +1482,32 @@ export function writeAgentConfig(
     md.push(planMarkdown(root, f, rulesFor(o.mode ?? 'per-exec')));
   }
 
-  // Then merge, in memory.
+  // Then merge, in memory. The move first, so its record's `after` is settings.json without the
+  // rules and before anything `up` adds: removal takes the additions back, then the move.
+  if (localDoc) {
+    const before = settings.text;
+    const list = at(settings.data, ['permissions', 'allow']) as unknown[];
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (CLAUDE_DENY.includes(ruleTool(list[i]))) dropAt(settings, ['permissions', 'allow', i]);
+    }
+    const there = at(localDoc.data, ['permissions', 'allow']);
+    const has = Array.isArray(there) ? there : [];
+    addItems(
+      localDoc,
+      ['permissions', 'allow'],
+      uniq(reenabled).filter((r) => !has.some((h) => same(h, r))),
+      recs,
+    );
+    recs.push({
+      file: settings.rel,
+      op: 'moved',
+      path: ['permissions', 'allow'],
+      value: [...reenabled],
+      to: localDoc.rel,
+      before,
+      after: settings.text,
+    });
+  }
   if (have === undefined) setKey(mcp, ['mcpServers', SERVER], { ...CLAUDE_SERVER }, recs);
   if (bobHave === undefined) setKey(bob, ['mcpServers', SERVER], { ...BOB_SERVER }, recs);
   if (bobMcpHave === undefined) setKey(bobMcp, ['mcpServers', SERVER], { ...BOB_SERVER }, recs);
@@ -1479,7 +1571,16 @@ export function writeAgentConfig(
   // it twice would name it twice in what `up` prints and write it a second time for nothing.
   // Seen, not "already in writes": the first of the pair may be skipped as unchanged below.
   const seenDocs = new Set<string>();
-  for (const d of [mcp, settings, oc, bob, bobMcp, piMcp, piSettings]) {
+  for (const d of [
+    mcp,
+    settings,
+    oc,
+    bob,
+    bobMcp,
+    piMcp,
+    piSettings,
+    ...(localDoc ? [localDoc] : []),
+  ]) {
     if (seenDocs.has(d.abs)) continue;
     seenDocs.add(d.abs);
     const body = finalText(d);
@@ -1500,8 +1601,9 @@ export function writeAgentConfig(
     if (!existsSync(join(root, dir))) dirs.push(dir);
   }
   const changed = writes.map((w) => w.t.rel);
+  const moved = localDoc ? reenabled : [];
   const enteringCortex = cortex && prev?.cortex !== true;
-  if (o.dryRun || (!writes.length && !enteringCortex)) return { changed };
+  if (o.dryRun || (!writes.length && !enteringCortex)) return { changed, moved };
 
   // The record first: if a write below fails, removal still knows what may have been added.
   const mdRecs = md.flatMap((p) => (p.rec ? [p.rec] : []));
@@ -1519,8 +1621,14 @@ export function writeAgentConfig(
   };
   mkdirSync(join(root, '.sbx'), { recursive: true });
   writeAtomic(join(root, MANIFEST), JSON.stringify(merged, null, 2) + '\n', 0o600);
-  for (const w of writes) writeAtomic(w.t.abs, w.body);
-  return { changed };
+  // A move writes settings.local.json before settings.json, so the rules are in one of the two
+  // settings files at every moment: a failure between the writes leaves them in both, never in
+  // neither, and rm takes back the copy in settings.local.json (#1231).
+  const first = localDoc ? writes.filter((w) => w.t.abs === localDoc.abs) : [];
+  for (const w of [...first, ...writes.filter((w) => !first.includes(w))]) {
+    writeAtomic(w.t.abs, w.body);
+  }
+  return { changed, moved };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1546,6 +1654,63 @@ function unblock(text: string, rec: MdRec): string | { skipped: string } {
   const start = lead && text.slice(b - lead.length, b) === lead ? b - lead.length : b;
   const end = text.slice(e, e + trail.length) === trail ? e + trail.length : e;
   return text.slice(0, start) + text.slice(end);
+}
+
+/**
+ * Puts the allow rules `up` moved out of `d` back (#1231). When the file is as the move left it
+ * (what `up` added since is already taken back), it gets its text from before the move, byte for
+ * byte. Otherwise the rules missing from its allow list are appended to it, with a warning.
+ */
+function moveBack(d: Doc, r: Extract<JsonRec, { op: 'moved' }>, warnings: string[]): void {
+  if (d.text === r.after) {
+    // Checked, not trusted: the old text must be the file with the rules added to its allow list
+    // and nothing else, so a record cannot put anything else back.
+    const was = parseDoc(r.before, false);
+    const now = parseDoc(r.after, false);
+    const allowOf = (v: unknown) => at(v, r.path);
+    if (isObj(was) && isObj(now)) {
+      const a = allowOf(was);
+      const b = allowOf(now);
+      const rest = Array.isArray(a) ? [...a] : undefined;
+      for (const v of r.value) {
+        const i = rest?.findIndex((x) => same(x, v)) ?? -1;
+        if (i >= 0) rest!.splice(i, 1);
+      }
+      if (
+        Array.isArray(b) &&
+        rest !== undefined &&
+        same(rest, b) &&
+        same(without(was, r.path), without(now, r.path))
+      ) {
+        d.text = r.before;
+        d.data = was;
+        return;
+      }
+    }
+  }
+  needObjects(d, r.path.slice(0, -1));
+  const list = at(d.data, r.path);
+  if (list !== undefined && !Array.isArray(list)) {
+    throw new ConfigConflict(
+      d.rel,
+      r.path.join('.'),
+      `is there but not a list, so the allow rules sbx up moved to ${r.to} cannot go back`,
+      RM_HINT,
+    );
+  }
+  const missing = uniq(r.value).filter((v) => !(list ?? []).some((x) => same(x, v)));
+  if (!missing.length) return;
+  if (list === undefined) addKey(d, r.path, missing, []);
+  else {
+    for (const v of missing) {
+      edit(d, (t) => append(t, r.path, undefined, v, d.style));
+      holds(d, r.path, v, true);
+    }
+  }
+  warnings.push(
+    `${d.rel}: put the allow rules sbx up moved to ${r.to} back at the end of ` +
+      `${r.path.join('.')} (the file changed since, so not where they were): ${missing.join(', ')}`,
+  );
 }
 
 export interface TakeBack {
@@ -1580,7 +1745,15 @@ export function takeBackAgentConfig(root: string): TakeBack {
   // A record names a file after following links (target()), so a linked opencode.json is recorded
   // as its target's path. Only OpenCode's is JSONC; the rest are strict JSON: decide by resolving.
   const strict = new Set<string>();
-  for (const f of [MCP_JSON, SETTINGS, BOB_SETTINGS, BOB_MCP, PI_MCP, PI_SETTINGS]) {
+  for (const f of [
+    MCP_JSON,
+    SETTINGS,
+    SETTINGS_LOCAL,
+    BOB_SETTINGS,
+    BOB_MCP,
+    PI_MCP,
+    PI_SETTINGS,
+  ]) {
     try {
       strict.add(target(root, f, RM_HINT).rel);
     } catch {
@@ -1591,12 +1764,24 @@ export function takeBackAgentConfig(root: string): TakeBack {
     if (!existsSync(join(root, f))) continue;
     docs.push(loadDoc(root, f, !strict.has(f), RM_HINT));
   }
+  // Rules moved out of a file that is gone since stay where they were moved to: taking them out
+  // there too would lose them.
+  const movedOut = m.json.filter((r) => r.op === 'moved');
+  const stranded = movedOut.filter((r) => !docs.some((d) => d.rel === r.file));
+  for (const r of stranded) {
+    warnings.push(
+      `${r.to}: kept the allow rules sbx up moved there from ${r.file}, which is gone: ` +
+        r.value.join(', '),
+    );
+  }
+  const keepIn = (file: string, v: unknown) =>
+    stranded.some((r) => r.to === file && r.value.some((x) => same(x, v)));
   const touched: string[] = [];
   const writes: { abs: string; body?: string }[] = [];
   for (const d of docs) {
     const mine = m.json.filter((r) => r.file === d.rel);
     for (const r of mine) {
-      if (r.op !== 'item') continue;
+      if (r.op !== 'item' || keepIn(d.rel, r.value)) continue;
       const arr = at(d.data, r.path);
       if (!Array.isArray(arr)) continue;
       let i = arr.length - 1;
@@ -1613,6 +1798,10 @@ export function takeBackAgentConfig(root: string): TakeBack {
       const v = at(d.data, r.path);
       const empty = Array.isArray(v) ? v.length === 0 : isObj(v) && Object.keys(v).length === 0;
       if (empty) dropAt(d, r.path, mine);
+    }
+    // Then the moves, newest first: the rules go back where they were.
+    for (const r of [...mine].reverse()) {
+      if (r.op === 'moved') moveBack(d, r, warnings);
     }
     // A file sbx up created goes only when nothing but `{}` is left: a comment or anything else
     // the developer wrote there since is theirs, so the rest is written back, and that is said.
@@ -1740,7 +1929,8 @@ export function checkAgentConfig(root: string, mode?: SandboxModeName): string[]
   );
   if (allowed.length) {
     problems.push(
-      `Claude Code: ${SETTINGS} permissions.allow lists local built-in tools: ${allowed.join(', ')}`,
+      `Claude Code: ${SETTINGS} permissions.allow lists local built-in tools: ${allowed.join(', ')}` +
+        (cortex ? '' : ` (mocactl sbx up moves them to ${SETTINGS_LOCAL})`),
     );
   }
   const enabled = at(settings, ['enabledMcpjsonServers']);
@@ -1757,13 +1947,14 @@ export function checkAgentConfig(root: string, mode?: SandboxModeName): string[]
     [SETTINGS_LOCAL, local],
   ] as const) {
     if (rejectsServer(data)) {
-      // Name the fix: `up` cannot make it, because it never writes settings.local.json and
+      // Name the fix: `up` cannot make it, because it never writes disabledMcpjsonServers and
       // refuses to merge over either rejection (writeAgentConfig's ConfigConflict).
       problems.push(
         `Claude Code: ${file} disabledMcpjsonServers rejects the ${SERVER} MCP server, so the ` +
           `agent has neither the sandbox's tools nor its own; ${
             file === SETTINGS_LOCAL
-              ? `delete ${SETTINGS_LOCAL} (mocactl sbx up never writes it) and answer ` +
+              ? `delete ${SETTINGS_LOCAL} (or only its disabledMcpjsonServers key, which ` +
+                `mocactl sbx up never writes) and answer ` +
                 `"${CLAUDE_PROMPT_PICK}" the next time Claude Code asks, or start it with ` +
                 `mocactl sbx claude, which loads the server without asking`
               : `remove ${SERVER} from disabledMcpjsonServers in ${SETTINGS}`

@@ -60,6 +60,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
       createdAt: NOW,
       expiresAt: NOW + 7 * 86_400,
       terminatedAt: null,
+      dismissedAt: null,
       labels: { project: 'p1' },
       mode: 'per-exec',
       idleTimeoutS: 0,
@@ -234,7 +235,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
     const { id } = await create(d);
     expect((await HANDLERS.getSandbox!(on(admin, id), d)).status).toBe(200);
     const del = await HANDLERS.deleteSandbox!(on(admin, id), d);
-    expect(del.body).toEqual({ id, state: 'terminated', reason: 'deleted' });
+    expect(del.body).toEqual({ id, state: 'terminated', reason: 'deleted', dismissedAt: null });
   });
 
   it("never mints for an admin on another user's sandbox: 404 sandbox_not_found (spec §4.2)", async () => {
@@ -589,8 +590,8 @@ describe('sandbox handlers (SBX0 §5)', () => {
     const { id } = await create(d);
     const first = await HANDLERS.deleteSandbox!(on(alice, id), d);
     const again = await HANDLERS.deleteSandbox!(on(alice, id), d);
-    expect(first.body).toEqual({ id, state: 'terminated', reason: 'deleted' });
-    expect(again.body).toEqual({ id, state: 'terminated', reason: 'deleted' });
+    expect(first.body).toEqual({ id, state: 'terminated', reason: 'deleted', dismissedAt: null });
+    expect(again.body).toEqual({ id, state: 'terminated', reason: 'deleted', dismissedAt: null });
 
     const e = await create(d);
     const expired = { ...d, now: () => NOW_MS + 7 * DAY_MS };
@@ -598,6 +599,88 @@ describe('sandbox handlers (SBX0 §5)', () => {
       id: e.id,
       state: 'terminated',
       reason: 'expired',
+      dismissedAt: NOW + 7 * 86_400,
+    });
+  });
+
+  it("the owner's delete of an expired sandbox dismisses it once, keeping reason expired", async () => {
+    const d = sbxDeps();
+    const { id } = await create(d);
+    const expiry = NOW + 7 * 86_400;
+    const at = (s: number) => ({ ...d, now: () => s * 1000 });
+    expect((await HANDLERS.deleteSandbox!(on(alice, id), at(expiry + 5))).body).toEqual({
+      id,
+      state: 'terminated',
+      reason: 'expired',
+      dismissedAt: expiry + 5,
+    });
+    // A second delete keeps the first time, and is not audited again.
+    expect((await HANDLERS.deleteSandbox!(on(alice, id), at(expiry + 9))).body).toMatchObject({
+      reason: 'expired',
+      dismissedAt: expiry + 5,
+    });
+    const view = (await HANDLERS.getSandbox!(on(alice, id), at(expiry + 9))).body;
+    expect(view).toMatchObject({
+      state: 'terminated',
+      reason: 'expired',
+      terminatedAt: expiry,
+      dismissedAt: expiry + 5,
+    });
+    const listed = (await HANDLERS.listSandboxes!(ctx({ principal: alice }), at(expiry + 9)))
+      .body as { sandboxes: { id: string; dismissedAt: number | null }[] };
+    expect(listed.sandboxes).toEqual([expect.objectContaining({ id, dismissedAt: expiry + 5 })]);
+    const rows = [...d.streams.values()].flat();
+    expect(rows.map((r) => [r.decision, r.sandboxId, r.subject])).toEqual([
+      ['sandbox_created', id, 'github:1234'],
+      ['sandbox_dismissed', id, 'github:1234'],
+    ]);
+  });
+
+  it("does not dismiss on an admin's delete of another user's expired sandbox, nor a deleted one", async () => {
+    const d = sbxDeps();
+    const expired = { ...d, now: () => NOW_MS + 7 * DAY_MS };
+    const a = await create(d);
+    expect((await HANDLERS.deleteSandbox!(on(admin, a.id), expired)).body).toMatchObject({
+      reason: 'expired',
+      dismissedAt: null,
+    });
+    expect((await HANDLERS.getSandbox!(on(alice, a.id), expired)).body).toMatchObject({
+      dismissedAt: null,
+    });
+    // The owner's own, purged between the read and the dismissal: gone, as a read would say.
+    const c = await create(d);
+    const real = d.sandboxes!;
+    let purgedNow = false;
+    const sandboxes = Object.assign(Object.create(real), {
+      markDismissed: async () => {
+        purgedNow = true;
+        return undefined;
+      },
+      get: async (id: string, nowS: number) => (purgedNow ? null : real.get(id, nowS)),
+    }) as NonNullable<TestDeps['sandboxes']>;
+    const purged = { ...expired, sandboxes };
+    expect(await codeOf(() => HANDLERS.deleteSandbox!(on(alice, c.id), purged))).toBe(
+      'sandbox_not_found',
+    );
+    // A live one a concurrent delete ends between the read and this delete: still 200, deleted.
+    const raced = await create(d);
+    const racing = Object.assign(Object.create(real), {
+      markDeleted: async (id: string, nowS: number, retentionS: number) => {
+        await real.markDeleted(id, nowS, retentionS);
+        return 'already' as const;
+      },
+    }) as NonNullable<TestDeps['sandboxes']>;
+    expect(
+      (await HANDLERS.deleteSandbox!(on(alice, raced.id), { ...d, sandboxes: racing })).body,
+    ).toEqual({ id: raced.id, state: 'terminated', reason: 'deleted', dismissedAt: null });
+    // Deleted before it expired: a later delete reports the delete, and dismisses nothing.
+    const b = await create(d);
+    await HANDLERS.deleteSandbox!(on(alice, b.id), d);
+    expect((await HANDLERS.deleteSandbox!(on(alice, b.id), expired)).body).toEqual({
+      id: b.id,
+      state: 'terminated',
+      reason: 'deleted',
+      dismissedAt: null,
     });
   });
 

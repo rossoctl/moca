@@ -20,6 +20,18 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.55.0
+
+Dismissing an expired sandbox ([#1222](https://github.com/rossoctl/moca/issues/1222)). Additive:
+
+- `Sandbox.dismissedAt` (epoch seconds or null): set when the owner `DELETE`s a sandbox that had
+  already expired. `reason` stays `expired`. `mocactl sbx list` hides a dismissed sandbox as it
+  hides a deleted one.
+- `DELETE /v1/sandboxes/{id}` answers `dismissedAt` too, and audits `sandbox_dismissed` once. An
+  admin's delete of another user's expired sandbox does not dismiss it.
+- Clients: `sbx list --all` hides dismissed sandboxes too. A mocactl before this release still lists
+  them, as it does not read the field.
+
 ## 1.54.0
 
 "My settings": a user reads what applies to them, with who may change each. Additive:
@@ -97,6 +109,16 @@ A long-poll wanted read for the host agent (#1281). Additive:
   `graced`); with `since` equal to it the request is held until the state changes or `wait` runs
   out. Without `wait` the answer is unchanged. A `since` without `wait`, or a malformed one, is
   `400 invalid_request`.
+
+The policy read says what each profile rule means
+([#1131](https://github.com/rossoctl/moca/issues/1131)). Additive:
+
+- `GET /v1/policy` answers `rules`: each rule a profile's `requires` may name (X1, X10, X11, X12,
+  X14, X15), keyed by its id, with a one-line `summary` of what a create on a profile requiring it
+  must show. It is served from the definitions the create's checks act on, beside `policy` rather
+  than in it, so the policy's `digest` is unchanged and an older client ignores it.
+  `mocactl sbx policy` prints the server's line for each rule a profile requires, and its own for
+  an older control plane; `--json` prints the answer as it came.
 
 ## 1.53.0
 
