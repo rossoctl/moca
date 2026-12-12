@@ -82,6 +82,7 @@ describe('the route table', () => {
         'GET /v1/policy',
         'GET /v1/admin/settings',
         'PUT /v1/policy',
+        'POST /v1/policy/dry-run',
         'GET /v1/quota',
         'GET /v1/me/settings',
         'PUT /v1/quota/{subject}',
@@ -180,6 +181,7 @@ describe('the route table', () => {
       ['DELETE /v1/subjects/{subject}/roles/admin', 'admin'],
       ['GET /v1/policy', 'admin'],
       ['PUT /v1/policy', 'admin'],
+      ['POST /v1/policy/dry-run', 'admin'],
       ['GET /v1/quota', 'admin'],
       ['PUT /v1/quota/{subject}', 'admin'],
     ]);
@@ -192,6 +194,16 @@ describe('the route table', () => {
         r.auth !== (EXEMPT.get(`${r.method} ${r.path}`) ?? 'api'),
     );
     expect(wrong.map((r) => r.path)).toEqual([]);
+  });
+
+  it("gives the policy write's dry run the write's own auth flavor and profiles (#1206, #1295)", () => {
+    // The dry run makes PUT /v1/policy's checks for whoever may make the PUT, so the two must not
+    // drift: a flavor change on one is a change on both.
+    const put = ROUTES.find((r) => r.method === 'PUT' && r.path === '/v1/policy')!;
+    const dry = ROUTES.find((r) => r.method === 'POST' && r.path === '/v1/policy/dry-run')!;
+    expect(dry.auth).toBe(put.auth);
+    expect(dry.profiles).toEqual(put.profiles);
+    expect(dry.sessionScoped).toBe(put.sessionScoped);
   });
 
   it('gates ?owner= and ?all= on an admin role, on the two list routes only', () => {

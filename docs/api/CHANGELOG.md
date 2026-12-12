@@ -32,6 +32,24 @@ Dismissing an expired sandbox ([#1222](https://github.com/rossoctl/moca/issues/1
 - Clients: `sbx list --all` hides dismissed sandboxes too. A mocactl before this release still lists
   them, as it does not read the field.
 
+A dry run of the policy write ([#1206](https://github.com/rossoctl/moca/issues/1206)). Additive:
+
+- `POST /v1/policy/dry-run` takes `PUT /v1/policy`'s body and `?expect=` and makes its checks, in
+  its order: the admin role, validation, `expect`'s form, the compare-and-set, the widening check
+  and the system-wide trust check. It admits the callers the PUT admits, an admin's API token or the
+  installer bearer (#1295's operator flavor). It refuses as the PUT would, with the same status,
+  code and message (`400 invalid_request`, `403 forbidden`, `409 policy_changed` with the `digest`
+  now, `409 system_wide` with `templates`). It stores or changes no policy and adds no audit entry;
+  on a deployment that has never stored a policy, its first read records the default policy, as
+  `GET /v1/policy` does. Its `200` answers `{dryRun: true, policy, digest, narrowed?}`: the digest
+  the PUT would store the policy under, and the builds a trust removal would make private. A route
+  of its own, not a query on the PUT: a control plane ignores a query it does not know, so an older
+  one would have written. An older control plane answers it `404 not_found`.
+- `mocactl sbx policy apply` shows the dry run's verdict after the field-by-field changes (would
+  apply, with the builds it would make private, or refused, with the control plane's message, exit
+  1, no policy stored), and `--dry-run` stops there. Against a control plane without the route it
+  prints the changes alone, with a note.
+
 ## 1.54.0
 
 "My settings": a user reads what applies to them, with who may change each. Additive:
