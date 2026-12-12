@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.54.0
+  version: 1.55.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -50,9 +50,9 @@ components:
       scheme: bearer
       description: |
         The operator's static `SH_INSTALLER_TOKEN` (sandbox members API): admits the /v1/subjects
-        routes only, acting as the synthetic `installer` subject with the admin role. With none
-        configured every call is refused. An admin's API token is accepted on the same routes
-        instead.
+        routes and the operator routes — /v1/policy and its dry run, and /v1/quota (#1295) —
+        acting as the synthetic `installer` subject with the admin role. With none configured every
+        call is refused. An admin's API token is accepted on the same routes instead.
     egress:
       type: http
       scheme: bearer
@@ -647,6 +647,7 @@ components:
           createdAt,
           expiresAt,
           terminatedAt,
+          dismissedAt,
           labels,
           mode,
           idleTimeoutS,
@@ -699,6 +700,12 @@ components:
         terminatedAt:
           type: [integer, 'null']
           description: epoch seconds; the delete time or expiresAt; null while ready
+        dismissedAt:
+          type: [integer, 'null']
+          description: |
+            epoch seconds: when the owner deleted the sandbox after it had expired; `reason` stays
+            `expired`. Clients hide a dismissed sandbox from the owner's list as they hide a deleted
+            one. Null otherwise
         labels:
           type: object
           maxProperties: 16
@@ -1300,6 +1307,24 @@ components:
             `moca-gate-record/1`): a record of it needs `gate.floor_checked_offline: true` for
             X1.offline. On GET /v1/policy only; absent from an older control plane, read as the
             default
+        rules:
+          type: object
+          description: |
+            1.54.0 (#1131). What each rule a profile's `requires` may name means, keyed by rule id
+            (X1, X10, X11, X12, X14, X15), from the same definitions the create's checks act on.
+            Beside `policy`, not in it, so `digest` is unchanged, and a policy write never sends it.
+            On GET /v1/policy only; absent from an older control plane. A client that finds no
+            entry for a rule names the rule without a meaning.
+            The normative definitions are GATING-RULES.md's.
+          additionalProperties: { $ref: '#/components/schemas/RuleDescription' }
+    RuleDescription:
+      type: object
+      required: [summary]
+      description: 1.54.0, what a rule a profile can require means
+      properties:
+        summary:
+          type: string
+          description: one line, what a create on a profile requiring the rule must show
     EffectiveSettings:
       type: object
       required: [schema, policy, settings]
@@ -4258,9 +4283,9 @@ paths:
       description: |
         Template lifecycle spec §8. Both profiles; any enrolled client. Its `record` is the
         provenance `policy` record every `check` cites; `digest` is the sha256 of the policy
-        itself. Until an admin sets one, the default policy applies, recorded on first use. Needs
+        itself. `rules` (1.54.0) says what each rule a profile can require means. Until an admin sets one, the default policy applies, recorded on first use. Needs
         SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: the policy
@@ -4306,7 +4331,7 @@ paths:
         and the answer is `409 policy_changed`, whose `digest` is the policy's now, so the client
         reads again. Without `expect`, the policy is stored as sent and replaces whatever was set
         meanwhile.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       parameters:
         - name: expect
           in: query
@@ -4365,6 +4390,89 @@ paths:
                     required: [digest]
                     properties:
                       digest: { type: string, description: the policy's digest now }
+  /v1/policy/dry-run:
+    post:
+      operationId: dryRunPolicy
+      summary: Check a template policy write without making it (an admin); no policy stored (1.55.0)
+      description: |
+        PUT /v1/policy's dry run (#1206): the same body and `expect`, the same checks in the same
+        order (the admin role, validation, `expect`'s form, the compare-and-set, the widening check
+        and the system-wide trust check), and the same refusal, status, code and message, as that
+        PUT would answer now. No policy is stored or changed and no audit entry is added; on a
+        deployment that has never stored a policy, the first read records the default policy, as
+        GET /v1/policy does.
+        Its answer is what the PUT would produce: the policy, the `digest` it would store it
+        under, and `narrowed`, the builds a trust removal would make private. The PUT may still be
+        refused if the policy or a template changes in between; with `expect`, a policy change
+        is `409 policy_changed`, nothing written.
+        A control plane before 1.55.0 has no such route and answers `404 not_found`, before
+        authentication; a client falls back to its own preview there. The dry run is a route of
+        its own rather than a query on the PUT because a control plane ignores a query it does not
+        know: given one, an older control plane would write.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      parameters:
+        - name: expect
+          in: query
+          required: false
+          description: >-
+            As PUT /v1/policy's: the policy digest the client read (`sha256:` and 64 lowercase hex
+            digits); another form is `400 invalid_request`. If the policy's digest is not that
+            value now, `409 policy_changed`.
+          schema: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Policy' }
+      responses:
+        '200':
+          description: >-
+            the write would be made: the policy as it would be set, its digest, and `narrowed`
+            when a trust removal would narrow templates. No `record`: none is made
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dryRun, policy, digest]
+                properties:
+                  dryRun: { type: boolean, enum: [true] }
+                  policy: { $ref: '#/components/schemas/Policy' }
+                  digest:
+                    type: string
+                    description: the digest PUT /v1/policy would answer for this policy
+                  narrowed:
+                    type: array
+                    items:
+                      type: object
+                      required: [template, buildId]
+                      properties:
+                        template: { type: string }
+                        buildId: { type: string }
+        '400':
+          description: '`invalid_request`: as PUT /v1/policy would refuse it (the policy or `expect` malformed), or this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`forbidden` (not an admin, or a widening by an admin not named in SH_ADMIN_SUBJECTS) or `not_enrolled`, as PUT /v1/policy would refuse it'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: >-
+            As PUT /v1/policy would refuse it: `policy_changed` (`expect` is not the policy's
+            digest now; the body's `digest` is the policy's now) or `system_wide` (the trust
+            removal would make a system-wide template self-attested; `templates` names them)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Error' }
+                  - type: object
+                    required: [digest]
+                    properties:
+                      digest: { type: string, description: the policy's digest now }
   /v1/quota:
     get:
       operationId: getQuota
@@ -4380,7 +4488,7 @@ paths:
         §5.2) is the caller's memory allowance and the builds of its personal templates charged to
         it, whoever uses them; null when no allowance rule applies (worker tokens off and no
         `memoryMib` set). Needs SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: limits and use
@@ -4558,7 +4666,7 @@ paths:
         in it) naming the admin, whose digest is answered, so the chain shows who set which quota
         when. Enforced at once, on the next create, queued build and activation. Needs
         SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       parameters:
         - { name: subject, in: path, required: true, schema: { type: string } }
         - name: expect
@@ -5825,6 +5933,8 @@ paths:
       description: |
         Idempotent: deleting a terminated sandbox answers 200 with how it ended. The caller's own;
         admins may delete any. The host janitor frees the workspace later (sandbox-service spec §8.3).
+        The owner's delete of an expired sandbox dismisses it: `reason` stays `expired` and
+        `dismissedAt` is set, once. An admin's delete of another user's expired sandbox does not.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       responses:
@@ -5834,11 +5944,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [id, state, reason]
+                required: [id, state, reason, dismissedAt]
                 properties:
                   id: { type: string }
                   state: { type: string, enum: [terminated] }
                   reason: { type: string, enum: [deleted, expired] }
+                  dismissedAt:
+                    type: [integer, 'null']
+                    description: epoch seconds; as on `Sandbox`
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/NotEnrolled' }
         '404': { $ref: '#/components/responses/NotFound' }

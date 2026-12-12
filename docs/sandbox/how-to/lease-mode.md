@@ -22,7 +22,7 @@ over. A **lease mode** keeps the guest between commands instead, so the page cac
 | `lease+processes` | as `lease`, plus **tracked processes** you start with `mocactl sbx proc start`, which outlive the command that started them                        |
 
 **The deployment decides which modes you may pick.** `per-exec` is always allowed; a deployment
-allows `per-exec` and `lease` unless its operator lists otherwise (`SBX_MODES_ALLOWED`, in
+allows all three modes unless its operator lists otherwise (`SBX_MODES_ALLOWED`, in
 [the settings reference](../../operate/sandbox-service/settings.md#lease-mode)). Picking a mode it does not allow is refused (`mode_not_allowed`).
 
 ## Create a sandbox in a lease mode
@@ -106,7 +106,10 @@ mocactl sbx proc stop web                                          # TERM, then 
   until the lease ends.
 - On a terminal, `proc logs` removes control sequences; `--raw` keeps them, and piped output is
   always as written.
-- When the lease ends, its tracked processes end with it.
+- When the lease ends, its tracked processes end with it. A running process does not keep the
+  lease alive: a command must reach the sandbox within each idle timeout (`proc list` counts,
+  `mocactl sbx get` does not). For a job longer than one command allows, see
+  [Run a long job](work-with-a-sandbox.md#run-a-long-job).
 
 ## Known limits
 

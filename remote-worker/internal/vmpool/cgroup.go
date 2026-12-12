@@ -435,6 +435,46 @@ func readLeaseFootprint(dir string) (int64, error) {
 	return max(cur-reclaimable, 0), nil
 }
 
+// readMemoryThrottleEvents returns how many times the cgroup at dir has been throttled
+// by memory.high or memory.max: the sum of those two counters in its memory.events.
+//
+// memory.events is HIERARCHICAL DOWNWARD ONLY: it includes every descendant's events and
+// never an ancestor's. Reading the VM slice's own file therefore covers the per-VM
+// cgroups beneath it, but NOT a bound an operator set on a slice ABOVE it -- and that is
+// exactly the shape E17c measured (#1006 lowered e15.slice, the parent of the worker's
+// e15.slice/e15-vms.slice). That is why the Firecracker launcher watches the whole
+// ancestor chain (sliceThrottleDirs), not this file's cgroup alone.
+//
+// Only the DELTA between two reads is a signal, never the absolute count, which is why
+// nothing here interprets the number. A file with neither counter is an error: the
+// caller must treat "cannot tell" as "no pressure" rather than extend every wait on a
+// host whose cgroupfs does not report them.
+func readMemoryThrottleEvents(dir string) (int64, error) {
+	path := filepath.Join(dir, "memory.events")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("vmpool: reading %s: %w", path, err)
+	}
+	var total int64
+	seen := false
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok || (k != "high" && k != "max") {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("vmpool: parsing %s %s %q: %w", path, k, v, err)
+		}
+		total += n
+		seen = true
+	}
+	if !seen {
+		return 0, fmt.Errorf("vmpool: %s has neither a high nor a max counter", path)
+	}
+	return total, nil
+}
+
 // SweepResult reports what one sweep did AND what it deliberately refused to touch.
 //
 // Skipped is not decoration. A fail-closed filter and a broken filter look identical

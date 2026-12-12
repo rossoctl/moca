@@ -329,10 +329,12 @@ Its host stops the worker at its next poll, which frees your memory allowance, a
 worker and its snapshot once 10 minutes have passed since the build's last sandbox ended;
 `--wait` returns then (it waits up to 900 s by default).
 
-**A long job runs in steps.** Each command runs for at most the sandbox token's lifetime minus
-60 s (14 minutes by default, 59 minutes at most), and in the default `per-exec` mode only
-`/workspace` is kept from one command to the next: no process, nor any file elsewhere. Run a
-longer job as steps that save their progress under `/workspace`
+**A long job runs as a tracked process, or in steps.** Each command runs for at most the sandbox
+token's lifetime minus 60 s (14 minutes by default, 59 minutes at most), and in the default
+`per-exec` mode only `/workspace` is kept from one command to the next: no process, nor any file
+elsewhere. A sandbox switched to `lease+processes` runs a job started with `mocactl sbx proc start`
+past its command, for up to 4 hours plus the grace by default; in `per-exec`, run it as steps that
+save their progress under `/workspace`
 ([Run a long job](work-with-a-sandbox.md#run-a-long-job)).
 
 ## 7. Make it available to others

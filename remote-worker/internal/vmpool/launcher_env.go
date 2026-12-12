@@ -167,7 +167,7 @@ func chvDefaultRunDir(snapshotDir, name string) (dir string, createdHere bool, e
 func LauncherFromEnv(kind VMMKind, get func(string) string, snapshotDir string, perVMBytes int64, chvRunDirName string) (Launcher, error) {
 	switch kind {
 	case Firecracker:
-		wsImageMB, err := envInt64(get, "SH_WORKSPACE_IMAGE_MB", 2048)
+		wsImageMB, err := envInt64(get, "SH_WORKSPACE_IMAGE_MB", LegacyWorkspaceImageMB)
 		if err != nil {
 			return nil, err
 		}

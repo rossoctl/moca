@@ -232,6 +232,9 @@ describe('mocactl sbx run (SBX0 §6.1, §6.5)', () => {
     expect(x.sent[0]!.timeoutS).toBe(CAP);
     expect(io.errs.join('\n')).toMatch(/--timeout 1800s is over .*840s/);
     expect(io.errs.join('\n')).toMatch(/in steps that save their progress under \/workspace/);
+    expect(io.errs.join('\n')).toMatch(
+      /as a tracked process \(mocactl sbx proc start, at lease\+processes\)/,
+    );
     // At the cap exactly: no note.
     const y = fakeExec();
     const quiet = setup();
@@ -1252,6 +1255,16 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
       content: { text: string }[];
     };
     expect(info.content[0]!.text).toMatch(/template node22.*expires/s);
+    // #1244: the same network facts as the server's instructions.
+    for (const fact of [
+      'use https:// URLs, for git remotes too',
+      'with HTTPS_PROXY set, HTTP and HTTPS go through that egress proxy',
+      "GH_TOKEN is a placeholder the proxy replaces with the sandbox owner's stored credential",
+      '403 destination_denied',
+      '502 egress_unreachable means no network at all',
+    ]) {
+      expect(info.content[0]!.text).toContain(fact);
+    }
     // A per-exec record: no lease call (P4-R9), so the fake's missing lease calls never show.
     expect(info.content[0]!.text).toContain('\nmode: per-exec\nlease: none (per-exec)\n');
     await client.close();

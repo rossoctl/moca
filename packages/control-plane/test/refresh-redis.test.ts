@@ -282,6 +282,25 @@ describe('RedisRefreshStore audit-log mirror', () => {
     ]);
   });
 
+  // #1282: the family's IdP-group mark must survive the Redis rotation — an HMGET index
+  // off by one reads nil here, drops the mark, and the next refresh refuses a group-only
+  // enrolled subject. The memory store cannot catch this; only the Lua path can.
+  it('rotate keeps the idpEnrolled mark of the family (Redis path)', async () => {
+    const i = await h.store.issue({ ...ISSUE, idpEnrolled: true });
+    const r = await h.store.rotate(i.refreshToken, T0 + 1000);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.idpEnrolled).toBe(true);
+    const r2 = await h.store.rotate(r.refreshToken, T0 + 2000);
+    expect(r2.ok).toBe(true);
+    if (r2.ok) expect(r2.idpEnrolled).toBe(true);
+    // And a family issued without the mark never grows one.
+    const plain = await h.store.issue(ISSUE);
+    const r3 = await h.store.rotate(plain.refreshToken, T0 + 1000);
+    expect(r3.ok).toBe(true);
+    if (r3.ok) expect(r3.idpEnrolled).toBeUndefined();
+  });
+
   it('rotate past the grace window on a prevHash emits refresh_reuse_detected (step 5)', async () => {
     const i = await h.store.issue(ISSUE);
     await h.store.rotate(i.refreshToken, T0 + 1000);

@@ -206,7 +206,9 @@ Opt-in flags, all off by default (a default build is unchanged):
   guest keeps the drive size its snapshot was built with and cannot mount a larger image
   ([#907](https://github.com/rossoctl/moca/issues/907)), so the size is a build-time choice, per
   snapshot; a worker's per-run `workspace.img` (`SH_WORKSPACE_IMAGE_MB`) must be this size, which
-  the sandbox service's `install-host.sh` sets from the manifest. Not for `cloud-hypervisor`, whose
+  the sandbox service's `install-host.sh` sets from the manifest. A worker whose configured image is
+  larger than the recorded drive refuses to start, naming both sizes, rather than failing the
+  startup probe with only `mount /workspace exited 32`. Not for `cloud-hypervisor`, whose
   `/workspace` is a virtio-fs directory.
 - `--skip-git-identity-check`: build an image with no git identity, one that refuses agent commits on
   purpose (a benchmark testbed whose patch must stay a diff against a fixed baseline). The skip is

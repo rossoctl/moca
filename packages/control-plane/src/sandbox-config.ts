@@ -325,9 +325,11 @@ export function isEnrolled(
   roles: string[],
   config: CpConfig,
   storeEnrolled = false,
+  /** The IdP's group marked this subject at login (#1282); login-time only, not at refresh. */
+  idpEnrolled = false,
 ): boolean {
   if (config.routeProfile !== 'sandbox') return true;
-  return onAllowList(subject, roles, config, storeEnrolled);
+  return onAllowList(subject, roles, config, storeEnrolled, idpEnrolled);
 }
 
 /**
@@ -363,10 +365,12 @@ function onAllowList(
   roles: string[],
   config: CpConfig,
   storeEnrolled: boolean,
+  idpEnrolled = false,
 ): boolean {
   return (
     roles.includes('admin') ||
     storeEnrolled ||
+    idpEnrolled ||
     (config.sandbox?.allowedSubjects ?? []).includes(subject) ||
     enrolledTestUser(subject, config)
   );

@@ -81,7 +81,20 @@ type Manifest struct {
 	// It is outside Hash in both versions (version 2's line set does not name it), so a
 	// snapshot built before the field existed still verifies; it simply advertises nothing.
 	Features []string `json:"features,omitempty"`
+
+	// WorkspaceMB is the size, in MiB, of the Firecracker workspace drive the restored
+	// guest sees (build-snapshot.sh --workspace-mb, the spec's workspace_mb). It is
+	// outside Hash in both versions, like Features: the vmstate the hash already covers
+	// records the drive, so a worker built before the field existed still verifies a
+	// snapshot that has it. Zero means a snapshot built before build-snapshot.sh recorded
+	// the size, whose drive is LegacyWorkspaceImageMB. Cloud Hypervisor has no drive, so
+	// the field is absent.
+	WorkspaceMB int64 `json:"workspace_mb,omitempty"`
 }
+
+// LegacyWorkspaceImageMB is the workspace drive size, in MiB, of a Firecracker snapshot
+// built before build-snapshot.sh recorded workspace_mb (2 GiB, DefaultWorkspaceImageBytes).
+const LegacyWorkspaceImageMB int64 = 2048
 
 // FeatureLeaseV1 marks an image built for lease mode: cgroup2 mounted, user
 // namespaces disabled, the sbx exec identity present and no setuid binaries
@@ -222,6 +235,37 @@ func LoadManifest(dir string) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("snapshot %s: manifest: %w", dir, err)
 	}
 	return m, nil
+}
+
+// CheckWorkspaceImage refuses a Firecracker worker whose configured workspace image is
+// larger than the drive the snapshot's restored guest sees (#907).
+//
+// Firecracker's LoadSnapshot has no restore-time override for a drive, so a restored guest
+// keeps the virtio-blk capacity recorded in the snapshot's vmstate. The worker builds each
+// run's workspace.img at SH_WORKSPACE_IMAGE_MB (imageMB), so a larger ext4's superblock does
+// not fit the device the guest sees and `mount /workspace` exits 32; the worker then never
+// attaches. A smaller image is fine — its filesystem fits inside the drive.
+//
+// The caller applies this to Firecracker only: Cloud Hypervisor's /workspace is a virtio-fs
+// directory with no drive to size. A snapshot built before build-snapshot.sh recorded
+// workspace_mb has the fixed LegacyWorkspaceImageMB drive.
+func CheckWorkspaceImage(man Manifest, image string, imageMB int64) error {
+	if imageMB <= 0 {
+		return nil
+	}
+	drive, src := man.WorkspaceMB, "workspace_mb in its manifest (build-snapshot.sh --workspace-mb)"
+	if drive <= 0 {
+		drive, src = LegacyWorkspaceImageMB,
+			"the fixed 2 GiB drive of a snapshot built before build-snapshot.sh recorded workspace_mb"
+	}
+	if imageMB <= drive {
+		return nil
+	}
+	return fmt.Errorf("SH_WORKSPACE_IMAGE_MB is %d MiB, larger than snapshot %q's %d MiB workspace drive (%s): "+
+		"a restored guest keeps the drive size its vmstate records and cannot mount a larger image, so the worker "+
+		"would never attach (mount /workspace exited 32, #907); rebuild the snapshot with "+
+		"deploy/microvm/build-snapshot.sh --workspace-mb %d, or set SH_WORKSPACE_IMAGE_MB to at most %d",
+		imageMB, image, drive, src, imageMB, drive)
 }
 
 // Verify re-hashes the components on disk and compares against the manifest, with the

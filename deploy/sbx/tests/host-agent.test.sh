@@ -211,7 +211,16 @@ MOCK
 # each with __CURSOR), from --cursor or after --after-cursor when given. As journalctl (257) does: a
 # cursor it cannot parse (here: one with no digit) is "Failed to seek to cursor" and exit 1; a
 # well-formed one no entry has (vacuumed, or another machine's) falls back and prints every entry,
-# exit 0. Without --all, a MESSAGE over 4096 bytes is printed null. Exits 1 if anything else is asked.
+# exit 0. Without --all, a MESSAGE over 4096 bytes is printed null. With $MOCK_STATE/journal-forever,
+# the next read that is not a --cursor check (the file is removed) never ends, as journalctl scanning
+# a long journal does: `default` writes one entry over and over, SIGPIPE as inherited (ignored when
+# the agent's parent ignores it, as systemd's IgnoreSIGPIPE=yes does: then a write to a closed pipe
+# only fails, and it writes on); `ignore` the same, ignoring SIGPIPE itself (only the agent's time
+# bound ends it); `silent` prints nothing. With $MOCK_STATE/journal-forever-check, a --cursor read
+# (the cursor check) ignores SIGPIPE and never ends: `entry` prints the cursor's entry over and
+# over, `silent` nothing; `killed` is killed (SIGTERM) before it prints anything. A read that never
+# ends stops by itself after 45 s, so a test that fails leaves no endless process behind. Exits 1 if
+# anything else is asked.
 cat >"$TMP/bin/journalctl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'journalctl %s\n' "$*" >>"$MOCK_LOG"
@@ -226,6 +235,24 @@ full() { if [[ " $* " == *" --all "* ]]; then cat; else
   jq -c 'if (.MESSAGE | type) == "string" and (.MESSAGE | utf8bytelength) > 4096 then .MESSAGE = null else . end'; fi; }
 c="${at:-$after}"
 [[ -z "$c" || "$c" == *[0-9]* ]] || { echo 'Failed to seek to cursor: Invalid argument' >&2; exit 1; }
+if [[ -f "$MOCK_STATE/journal-forever" && -z "$at" ]]; then
+  mode="$(<"$MOCK_STATE/journal-forever")"; rm -f "$MOCK_STATE/journal-forever"
+  [[ "$mode" != ignore ]] || trap '' PIPE
+  [[ "$mode" != silent ]] || while ((SECONDS < 45)); do sleep 1; done
+  l='{"__CURSOR":"cf1","__MONOTONIC_TIMESTAMP":"1","_BOOT_ID":"b1","MESSAGE":"moca-egress: serving 3 allowlist entries","_SYSTEMD_UNIT":"moca-egress.service"}'
+  while ((SECONDS < 45)); do printf '%s\n' "$l" 2>/dev/null || true; done
+  exit 0
+fi
+if [[ -f "$MOCK_STATE/journal-forever-check" && -n "$at" ]]; then
+  [[ "$(<"$MOCK_STATE/journal-forever-check")" != killed ]] || kill -TERM $$
+  trap '' PIPE
+  if [[ "$(<"$MOCK_STATE/journal-forever-check")" == entry ]]; then
+    l="$(grep -F "\"__CURSOR\":\"$at\"" "$MOCK_STATE/journal" | head -n 1)"
+    while ((SECONDS < 45)); do printf '%s\n' "$l" 2>/dev/null || true; done
+  fi
+  while ((SECONDS < 45)); do sleep 1; done
+  exit 0
+fi
 [[ -f "$MOCK_STATE/journal" ]] || exit 0
 if [[ -z "$c" ]] || ! grep -qF "\"__CURSOR\":\"$c\"" "$MOCK_STATE/journal"; then cat "$MOCK_STATE/journal" | full "$@"
 elif [[ -n "$at" ]]; then awk -v c="$c" 'index($0, "\"__CURSOR\":\"" c "\"") { seen = 1 } seen { print }' "$MOCK_STATE/journal" | full "$@"
@@ -2184,5 +2211,100 @@ for bad in 29 241 x; do
 done
 lp_reset; printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 pass 'SBX_AGENT_WANTED_WAIT_S long-polls the wanted state (wait=0 for the version, a held read with since, then the inventory and the state again, at most once a second), logs each loop start and end, falls back to the timer without a version or on a failed held read, changes nothing unset, and refuses bad values at start'
+
+# 63. A journal read never stalls the run. systemd starts the units with SIGPIPE ignored unless they
+#     say IgnoreSIGPIPE=no, and bash cannot un-ignore a signal ignored at its start: journalctl piped
+#     to head then never gets SIGPIPE when head has its batch, and reads on to the journal's end
+#     while the run waits. The units say no; every read gets SIGPIPE back (env --default-signal=PIPE,
+#     where env has it) and is bounded by SBX_AGENT_JOURNAL_TIMEOUT_S. A read stopped at the bound
+#     is an error line, never the run's end, and never makes the cursor stale: a full batch is used,
+#     a short one is not (the next run reads it again); a cursor check stopped before it named the
+#     entry keeps the cursor and skips the step this run.
+for u in sbx-host-agent.service sbx-host-agent-wanted.service; do
+  grep -qx 'IgnoreSIGPIPE=no' "$SRC/deploy/sbx/$u" || fail "$u leaves SIGPIPE ignored (no IgnoreSIGPIPE=no)"
+done
+printf '{"run":[],"stop":[],"egressSids":["%s"]}' "$SID" >"$TMP/state/wanted-answer"
+touch "$TMP/state/active-moca-egress.service"
+rm -f "$TMP/state/journal"; rm -rf "$TMP/srv/egress."*
+# jr: one --wanted-only run with the journal bound at 2 s, under an outer bound of 30 s (a run that
+# waits on journalctl fails here, not by hanging the suite); JR_RC its status, JR_S its seconds.
+jr() {
+  : >"$MOCK_LOG"; rm -f "$TMP/state/wanted-read" "$TMP/state/egress-posts"
+  local t0=$SECONDS
+  JR_RC=0; SBX_AGENT_JOURNAL_TIMEOUT_S=2 timeout -k 5 30 bash "$A" --wanted-only >"$TMP/out" 2>&1 || JR_RC=$?
+  JR_S=$((SECONDS - t0))
+}
+# A batch read whose journalctl ignores SIGPIPE and writes on: stopped at the bound, its full batch used.
+echo ignore >"$TMP/state/journal-forever"
+jr
+[[ "$JR_RC" == 0 && "$JR_S" -lt 25 ]] || fail "the run with a journalctl that never ends did not finish (rc $JR_RC after $JR_S s)"
+grep -q 'egress: the journal read went on past its batch and was stopped (exit 124; the bound is 2 s); the batch is used' "$TMP/out" ||
+  fail 'a read stopped at the bound is not an error line'
+grep -q '"agent":"summary"' "$TMP/out" || fail 'the run did not reach its summary'
+[[ "$(<"$TMP/srv/egress.cursor")" == cf1 && ! -e "$TMP/srv/egress.cursor.stale" ]] || fail 'the full batch of a stopped read was not used'
+# Stopped before a whole batch (nothing yet): nothing taken, the cursor kept, not called stale. (The
+# journal has cf1, so the cursor check names it; the read after it never ends.)
+entry cf1 'moca-egress: serving 3 allowlist entries' 1 >"$TMP/state/journal"
+echo silent >"$TMP/state/journal-forever"
+jr
+[[ "$JR_RC" == 0 && "$JR_S" -lt 25 ]] || fail "the run with a silent journalctl did not finish (rc $JR_RC after $JR_S s)"
+grep -q 'egress: the journal read was stopped before its batch (exit 124; the bound is 2 s); nothing taken from it, the cursor kept' "$TMP/out" ||
+  fail 'a short stopped read is not an error line'
+[[ "$(<"$TMP/srv/egress.cursor")" == cf1 && ! -e "$TMP/srv/egress.cursor.stale" ]] || fail 'a short stopped read moved the cursor or made it stale'
+grep -q 'no longer valid' "$TMP/out" && fail 'a short stopped read was said stale'
+# With SIGPIPE ignored by the agent's parent (as systemd's default does) and a journalctl that does
+# not ignore it itself, journalctl gets it back: the read ends when head has its batch, not at the bound.
+if env --default-signal=PIPE true >/dev/null 2>&1; then
+  rm -rf "$TMP/srv/egress."*; echo default >"$TMP/state/journal-forever"
+  : >"$MOCK_LOG"; rm -f "$TMP/state/wanted-read"
+  t0=$SECONDS rc=0
+  (trap '' PIPE; SBX_AGENT_JOURNAL_TIMEOUT_S=20 exec timeout -k 5 30 bash "$A" --wanted-only) >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 0 ]] || fail "the run with SIGPIPE ignored did not finish (rc $rc after $((SECONDS - t0)) s)"
+  ((SECONDS - t0 < 15)) || fail "the run with SIGPIPE ignored waited $((SECONDS - t0)) s for journalctl"
+  grep -q 'went on past its batch' "$TMP/out" && fail 'journalctl did not get SIGPIPE back (stopped by the time bound)'
+  [[ "$(<"$TMP/srv/egress.cursor")" == cf1 ]] || fail 'the batch of a read ended by SIGPIPE was not used'
+  pass "with SIGPIPE ignored by the agent's parent, journalctl gets it back and the read ends with head"
+else
+  echo "skip - this env has no --default-signal (not GNU coreutils 8.31+): the SIGPIPE-ignored-parent case runs on Linux"
+fi
+rm -f "$TMP/state/journal-forever"
+# The cursor check (--cursor, piped to head -n 1), never ending and ignoring SIGPIPE: having printed
+# the cursor's entry, the cursor is good and the read goes on after it; stopped with nothing printed,
+# or killed by a signal, the cursor is kept, never called stale: no read from this boot, the step
+# skipped, checked again next run.
+{ entry c1 "$EV"; entry c2 'moca-egress: serving 3 allowlist entries'; } >"$TMP/state/journal"
+rm -rf "$TMP/srv/egress."*; printf 'c1' >"$TMP/srv/egress.cursor"
+echo entry >"$TMP/state/journal-forever-check"
+jr
+[[ "$JR_RC" == 0 && "$JR_S" -lt 25 ]] || fail "the run with a cursor check that never ends did not finish (rc $JR_RC after $JR_S s)"
+grep -q 'egress: the journal cursor check went on past its entry and was stopped (exit 124; the bound is 2 s); the cursor is good' "$TMP/out" ||
+  fail 'the stopped cursor check is not an error line'
+grep -q -- '--after-cursor c1' "$MOCK_LOG" || fail 'a good cursor whose check was stopped was not read after'
+[[ "$(<"$TMP/srv/egress.cursor")" == c2 && ! -e "$TMP/srv/egress.cursor.stale" ]] || fail 'a good cursor whose check was stopped was called stale'
+echo silent >"$TMP/state/journal-forever-check"
+jr
+[[ "$JR_RC" == 0 && "$JR_S" -lt 25 ]] || fail "the run with a silent cursor check did not finish (rc $JR_RC after $JR_S s)"
+grep -q 'egress: the journal cursor check was stopped before it named the entry (exit 124; the bound is 2 s); the cursor kept' "$TMP/out" ||
+  fail 'the silent stopped check is not an error line'
+[[ "$(<"$TMP/srv/egress.cursor")" == c2 && ! -e "$TMP/srv/egress.cursor.stale" ]] || fail 'a cursor check stopped at the bound made the cursor stale'
+grep -q 'no longer valid' "$TMP/out" && fail 'a cursor check stopped at the bound was said stale'
+grep -Eq 'journalctl -u moca-egress.service .*(-b|--after-cursor)' "$MOCK_LOG" && fail 'read the journal after a stopped cursor check'
+echo killed >"$TMP/state/journal-forever-check"
+jr
+[[ "$JR_RC" == 0 ]] || fail "the run with a killed cursor check failed (rc $JR_RC)"
+grep -q 'egress: the journal cursor check was stopped before it named the entry (exit 143;' "$TMP/out" || fail 'the killed check is not an error line'
+[[ "$(<"$TMP/srv/egress.cursor")" == c2 && ! -e "$TMP/srv/egress.cursor.stale" ]] || fail 'a killed cursor check made the cursor stale'
+rm -f "$TMP/state/journal-forever-check"
+# Bad values are refused before anything is asked of the control plane; empty is the default (60).
+for bad in 0 3601 x 01 ' 5'; do
+  : >"$MOCK_LOG"
+  rc=0; SBX_AGENT_JOURNAL_TIMEOUT_S="$bad" bash "$A" --wanted-only >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] && grep -q 'SBX_AGENT_JOURNAL_TIMEOUT_S must be' "$TMP/out" || fail "accepted SBX_AGENT_JOURNAL_TIMEOUT_S='$bad' (rc $rc)"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing SBX_AGENT_JOURNAL_TIMEOUT_S='$bad'"
+done
+SBX_AGENT_JOURNAL_TIMEOUT_S='' bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail 'an empty SBX_AGENT_JOURNAL_TIMEOUT_S (the default) was refused'
+rm -f "$TMP/state/journal" "$TMP/state/active-moca-egress.service"; rm -rf "$TMP/srv/egress."*
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+pass 'a journal read or cursor check that never ends is stopped at SBX_AGENT_JOURNAL_TIMEOUT_S (an error line, the run goes on, a full batch used, a short one not, a cursor never called stale for it), the units set IgnoreSIGPIPE=no, bad values refused'
 
 echo 'all host-agent.sh tests passed'
