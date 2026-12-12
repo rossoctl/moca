@@ -36,7 +36,8 @@
 #                      time, never from a file baked into the image (spec §5.2).
 #   4. boot_quiesce_snapshot -- boot cold, wait for the agent to park in accept(),
 #                      quiesce the guest, then ask the VMM to serialize memory and
-#                      device state to vmstate/memfile.
+#                      device state to vmstate/memfile. This VM and step 7's each run in
+#                      their own memory-bounded cgroup (#1124, build_vm_cgroup_create).
 #   5. write_manifest -- record image, vmm, instance type, the GUEST's kernel release
 #                      (uname -r inside the booted VM, not the build host's), guest RAM,
 #                      vcpus, the capabilities probed INSIDE the guest before
@@ -124,6 +125,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# The arguments as given, before the parse below shifts them away: build_vm_scope_reexec runs the
+# script again with them, inside the build's own systemd scope (#1124).
+BUILD_SNAPSHOT_ARGV=("$@")
 
 KERNEL=""
 ROOTFS=""
@@ -216,6 +220,20 @@ artifact works.
                            snapshot (`microvm-worker -verify-snapshot OUT`), so the first worker
                            start skips re-hashing it (default /usr/local/bin/microvm-worker;
                            SBX0 hosts: SBX_WORKER_BIN). Best-effort: never fails the build.
+
+Environment: the two VMs a build boots (the quiesce VM, booted and snapshotted, and the verify VM,
+restored from the snapshot) each run in their own cgroup, <parent>/build-<pid>-<quiesce|verify>,
+bounded by memory.max (#1124). An OOM kill at a bound fails the build, naming the VM and the bound.
+Under systemd (systemd-run on PATH, systemd as PID 1, run as root) the build first runs itself again
+in a delegated scope, <parent>/sbx-build-<pid>.scope, and the two cgroups are made in that scope.
+BUILD_VM_MEMORY_BOUND      auto (default): where this host cannot set the bound (no cgroup v2 mount,
+                           no parent cgroup, no memory controller), warn and run the VM unbounded, as
+                           before; required: fail the build there instead; off: never bound (warns).
+BUILD_VM_PARENT_CGROUP     the parent, slice-relative (default sbx.slice). The scope is used where it
+                           names a slice at systemd's own path (sbx.slice, sbx.slice/sbx-x.slice);
+                           any other parent gets the two cgroups directly, with no scope.
+QUIESCE_VM_MEMORY_MAX_MB   the quiesce VM's bound (default 2 x (guest RAM + 32)).
+VERIFY_VM_MEMORY_MAX_MB    the verify VM's bound (default guest RAM + 32, a worker VM's bound).
 USAGE
   exit 2
 }
@@ -381,6 +399,193 @@ if [ "$WORKSPACE_MB_SET" = 1 ] && [ "$VMM" = cloud-hypervisor ]; then
   exit 2
 fi
 
+guest_ram_re='^[1-9][0-9]{0,6}$'
+if ! [[ "$GUEST_RAM_MB" =~ $guest_ram_re ]]; then
+  echo "build-snapshot.sh: --guest-ram-mb must be a whole number of MiB, got '$GUEST_RAM_MB'" >&2
+  exit 2
+fi
+
+# The build VMs' memory bounds (#1124), from the environment, so template-build.sh and the sandbox
+# service's host agent pass them through unchanged. See build_vm_cgroup_create for the mechanism.
+#   BUILD_VM_MEMORY_BOUND     auto (default): bound each build VM; where this host cannot (no cgroup v2
+#                             mount, no parent cgroup, no memory controller), warn and run it unbounded,
+#                             as every build did before. required: fail the build instead. off: no bound,
+#                             with a warning.
+#   BUILD_VM_PARENT_CGROUP    default sbx.slice: slice-relative, like a worker's SH_PARENT_CGROUP. Where it
+#                             names a slice at systemd's own path for it (sbx.slice, sbx.slice/sbx-x.slice)
+#                             and systemd runs the host, the build runs in its own delegated scope in that
+#                             slice, <parent>/sbx-build-<pid>.scope, and each VM gets build-<pid>-quiesce or
+#                             build-<pid>-verify inside the scope (build_vm_scope_reexec). Otherwise each
+#                             VM's cgroup is made directly in the parent (the direct path). Either way it is
+#                             beside the workers' sbx-<worker>.slice, never inside one: a worker sweeps its
+#                             own slice at start.
+#   QUIESCE_VM_MEMORY_MAX_MB  default 2 x (guest + 32): the VM booted and snapshotted. Its guest RAM is
+#                             anonymous and fully charged, and the memory file it writes is charged to it
+#                             too (page cache, or shmem when $TMPDIR is a tmpfs), so it holds about the
+#                             guest twice over.
+#   VERIFY_VM_MEMORY_MAX_MB   default guest + 32: the VM restored from the snapshot, a worker's VM's bound.
+#   Test seams only, not settings: production leaves the next six unset, and their defaults are the real
+#   paths and tools.
+#   BUILD_VM_CGROUP_ROOT      default /sys/fs/cgroup (a test seam).
+#   BUILD_VM_SYSTEMD_DIR      default /run/systemd/system, present when systemd is PID 1 (a test seam).
+#   BUILD_VM_PROC_CGROUP      default /proc/self/cgroup (a test seam).
+#   BUILD_VM_SYSTEMD_RUN      default systemd-run, looked up on PATH (a test seam).
+#   BUILD_VM_SYSTEMCTL        default systemctl, looked up on PATH (a test seam).
+#   BUILD_VM_EUID             default $(id -u), the uid the scope check takes as this run's (a test seam).
+#   SBX_BUILD_IN_SCOPE        set to 1 by build_vm_scope_reexec for the run inside the scope; not a setting.
+# 32 MiB is the VMM's own overhead per VM, as the workers charge it (template-build.sh's VM_OVERHEAD_MB).
+BUILD_VM_OVERHEAD_MB=32
+BUILD_VM_MEMORY_BOUND="${BUILD_VM_MEMORY_BOUND:-auto}"
+BUILD_VM_PARENT_CGROUP="${BUILD_VM_PARENT_CGROUP:-sbx.slice}"
+BUILD_VM_CGROUP_ROOT="${BUILD_VM_CGROUP_ROOT:-/sys/fs/cgroup}"
+BUILD_VM_SYSTEMD_DIR="${BUILD_VM_SYSTEMD_DIR:-/run/systemd/system}"
+BUILD_VM_PROC_CGROUP="${BUILD_VM_PROC_CGROUP:-/proc/self/cgroup}"
+BUILD_VM_SYSTEMD_RUN="${BUILD_VM_SYSTEMD_RUN:-systemd-run}"
+BUILD_VM_SYSTEMCTL="${BUILD_VM_SYSTEMCTL:-systemctl}"
+# The build's own scope cgroup, the VMs' parent, once build_vm_scope_enter has made it ready; empty on
+# the direct path, where the parent is $BUILD_VM_CGROUP_ROOT/$BUILD_VM_PARENT_CGROUP.
+BUILD_VM_SCOPE_DIR=""
+QUIESCE_VM_MEMORY_MAX_MB="${QUIESCE_VM_MEMORY_MAX_MB:-$((2 * (GUEST_RAM_MB + BUILD_VM_OVERHEAD_MB)))}"
+VERIFY_VM_MEMORY_MAX_MB="${VERIFY_VM_MEMORY_MAX_MB:-$((GUEST_RAM_MB + BUILD_VM_OVERHEAD_MB))}"
+case "$BUILD_VM_MEMORY_BOUND" in
+  auto | required | off) ;;
+  *)
+    echo "build-snapshot.sh: BUILD_VM_MEMORY_BOUND must be auto, required or off, got '$BUILD_VM_MEMORY_BOUND'" >&2
+    exit 2
+    ;;
+esac
+# jailer's rule for SH_PARENT_CGROUP, kept here: relative, and no "." or ".." component.
+build_vm_parent_re='^[A-Za-z0-9_@:-][A-Za-z0-9_@:.-]*(/[A-Za-z0-9_@:-][A-Za-z0-9_@:.-]*)*$'
+if ! [[ "$BUILD_VM_PARENT_CGROUP" =~ $build_vm_parent_re ]]; then
+  echo "build-snapshot.sh: BUILD_VM_PARENT_CGROUP must be a slice-relative cgroup path such as sbx.slice (not absolute, no . or .. component), got '$BUILD_VM_PARENT_CGROUP'" >&2
+  exit 2
+fi
+for build_vm_var in QUIESCE_VM_MEMORY_MAX_MB VERIFY_VM_MEMORY_MAX_MB; do
+  build_vm_mb="${!build_vm_var}"
+  # A bound at or below the guest's own RAM fails the build by construction.
+  if ! [[ "$build_vm_mb" =~ $guest_ram_re ]] || [ "$build_vm_mb" -le "$GUEST_RAM_MB" ]; then
+    echo "build-snapshot.sh: $build_vm_var must be a whole number of MiB above --guest-ram-mb ($GUEST_RAM_MB), got '$build_vm_mb'" >&2
+    exit 2
+  fi
+done
+
+# #1124: under systemd the build runs in its own delegated scope, and its two VMs' cgroups are made
+# inside that scope. Measured on a KVM host with no worker installed (fresh, or after the last
+# worker's uninstall): sbx.slice has no unit file and no drop-in, the build's `systemctl start` gets
+# a bare transient slice, and its cgroup.subtree_control is empty, so a cgroup made directly in it
+# has no memory.max. A slice's MemoryAccounting= turns memory on for the slice's own cgroup; memory
+# in its cgroup.subtree_control comes only from a child UNIT that asks for it, and a hand-made
+# cgroup is not a unit. A scope with MemoryAccounting=yes is such a unit, so systemd enables memory
+# for it in the slice, and Delegate=yes hands the scope's own subtree to this script, which then
+# enables memory for its children itself. The scope lives as long as the script, so each VM's
+# memory.events stays readable after its VMM is reaped (a scope per VMM would be gone by then).
+#
+# The re-exec lives here, in build-snapshot.sh, not in template-build.sh's call: every caller (the
+# host agent through template-build.sh, an operator by hand) gets the same scope, and the auto,
+# required and off rules stay in one script. It runs once the arguments and settings are checked
+# (a usage error never touches systemd) and before $STAGE and the EXIT trap exist (exec would skip
+# the trap, leaking $STAGE). On the direct path (no systemd-run, systemd not PID 1, not root, a
+# parent that is not a slice, or BUILD_VM_MEMORY_BOUND=off) nothing changes from before.
+
+# build_vm_scope_slice PARENT: the slice unit PARENT names, when PARENT is systemd's own path for it
+# (a-b.slice lives at a.slice/a-b.slice), so the scope systemd puts in that slice is in PARENT.
+build_vm_scope_slice() {
+  local last="${1##*/}" rest part acc="" want=""
+  case "$last" in
+    *.slice) ;;
+    *) return 1 ;;
+  esac
+  rest="${last%.slice}"
+  while :; do
+    part="${rest%%-*}"
+    acc="${acc:+$acc-}$part"
+    want="${want:+$want/}$acc.slice"
+    [ "$part" != "$rest" ] || break
+    rest="${rest#*-}"
+  done
+  [ "$want" = "$1" ] || return 1
+  printf '%s\n' "$last"
+}
+
+# build_vm_scope_reexec ARGS...: under systemd, run this script again inside a delegated scope,
+# sbx-build-<pid>.scope in the parent slice, and never return. systemd-run --scope execs the
+# command itself, so the pid, and with it every build-<pid>-* name, stays the same. Once only:
+# SBX_BUILD_IN_SCOPE=1 marks the run inside. A trial scope (`true`) is started first, so a host
+# where systemd-run cannot start one is found before the exec: required refuses there, naming the
+# reason, before any VMM starts; auto warns and takes the direct path.
+build_vm_scope_reexec() {
+  local slice err
+  [ "$BUILD_VM_MEMORY_BOUND" != off ] || return 0
+  [ -z "${SBX_BUILD_IN_SCOPE:-}" ] || return 0
+  command -v "$BUILD_VM_SYSTEMD_RUN" >/dev/null 2>&1 || return 0
+  [ -d "$BUILD_VM_SYSTEMD_DIR" ] || return 0
+  # Not root: require_root refuses the build anyway, with its own message.
+  [ "${BUILD_VM_EUID:-$(id -u)}" = 0 ] || return 0
+  slice="$(build_vm_scope_slice "$BUILD_VM_PARENT_CGROUP")" || return 0
+  if ! err="$("$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes --quiet -- true 2>&1)"; then
+    err="systemd-run cannot start a delegated scope in $slice: $(printf '%s' "${err:-no message}" | tr '\n' ' ')"
+    if [ "$BUILD_VM_MEMORY_BOUND" = required ]; then
+      echo "build-snapshot.sh: BUILD_VM_MEMORY_BOUND=required, but the build VMs cannot be bounded: $err" >&2
+      exit 1
+    fi
+    echo "build-snapshot.sh: warning: $err; the build VMs' cgroups are made directly in $BUILD_VM_CGROUP_ROOT/$BUILD_VM_PARENT_CGROUP instead" >&2
+    return 0
+  fi
+  export SBX_BUILD_IN_SCOPE=1
+  exec "$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes \
+    --unit="sbx-build-$$" --quiet -- "$BASH" "$0" "$@"
+}
+
+# build_vm_scope_enter: inside the scope, make it the VMs' parent. cgroup v2's no-internal-processes
+# rule: a cgroup with processes of its own cannot enable a controller for its children, and this
+# script is the scope's process. So the script first moves itself (only itself: nothing else runs
+# yet) into a leaf, build-<pid>-main, then writes +memory to the scope's own cgroup.subtree_control.
+# Every later process of the build (go build, virtiofsd, curl) starts in that leaf; build_vm_exec
+# moves each VMM on into its own bounded cgroup beside it. Sets BUILD_VM_SCOPE_DIR. Where a step
+# fails, required refuses before any VMM starts, naming the reason; auto warns and takes the direct
+# path. Never writes outside the scope.
+build_vm_scope_enter() {
+  local line rel="" dir leaf reason=""
+  [ "${SBX_BUILD_IN_SCOPE:-}" = 1 ] || return 0
+  # Not inherited by anything the build runs.
+  unset SBX_BUILD_IN_SCOPE
+  if [ -r "$BUILD_VM_PROC_CGROUP" ]; then
+    while IFS= read -r line; do
+      case "$line" in
+        0::*) rel="${line#0::}" ;;
+      esac
+    done <"$BUILD_VM_PROC_CGROUP"
+  fi
+  dir="$BUILD_VM_CGROUP_ROOT$rel"
+  leaf="$dir/build-$$-main"
+  case "$rel" in
+    /*/sbx-build-$$.scope) ;;
+    *) reason="the build is not in its scope sbx-build-$$.scope ($BUILD_VM_PROC_CGROUP reads '${rel:-no cgroup v2 line}')" ;;
+  esac
+  if [ -n "$reason" ]; then
+    :
+  elif ! { mkdir -p "$leaf" && printf '%s\n' "$$" >"$leaf/cgroup.procs"; } 2>/dev/null; then
+    reason="cannot move the build into $leaf (cgroup.procs)"
+  elif ! { printf '+memory\n' >"$dir/cgroup.subtree_control"; } 2>/dev/null; then
+    reason="cannot enable the memory controller for $dir's children (its cgroup.subtree_control)"
+  elif ! grep -qw memory "$dir/cgroup.subtree_control" 2>/dev/null; then
+    reason="the memory controller is not enabled for $dir's children after +memory (its cgroup.subtree_control)"
+  fi
+  if [ -n "$reason" ]; then
+    if [ "$BUILD_VM_MEMORY_BOUND" = required ]; then
+      echo "build-snapshot.sh: BUILD_VM_MEMORY_BOUND=required, but the build VMs cannot be bounded in the build's scope: $reason" >&2
+      exit 1
+    fi
+    echo "build-snapshot.sh: warning: $reason; the build VMs' cgroups are made directly in $BUILD_VM_CGROUP_ROOT/$BUILD_VM_PARENT_CGROUP instead" >&2
+    return 0
+  fi
+  BUILD_VM_SCOPE_DIR="$dir"
+  echo "build-snapshot.sh: the build runs in its delegated scope $dir (in $leaf); its VMs' cgroups are made there" >&2
+}
+
+build_vm_scope_reexec ${BUILD_SNAPSHOT_ARGV[@]+"${BUILD_SNAPSHOT_ARGV[@]}"}
+build_vm_scope_enter
+
 OUT="${OUT:-$REPO_ROOT/.build/microvm-snapshots/$IMAGE}"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/build-snapshot.XXXXXX")"
 # PENDING is where lock_down seals the finished snapshot and where verify_restore
@@ -436,8 +641,16 @@ CLEANUP_PENDING_DIR=""
 # Set and cleared by publish_snapshot, so an exit in between (an interrupt, a failed mv or
 # chmod) leaves it sealed rather than writable.
 CLEANUP_UNSEALED_OUT=""
+# #1124: the running build VM's own memory-bounded cgroup directory, if it has one, and which VM
+# it bounds (quiesce or verify). Set by build_vm_cgroup_create, cleared by build_vm_cgroup_release
+# once the VMM is reaped and the cgroup read and removed.
+CLEANUP_BUILD_VM_CG=""
+BUILD_VM_ROLE=""
 
 cleanup_on_exit() {
+  # The exit status the trap fired with, kept so a build VM's OOM kill can still fail an exit
+  # that would otherwise have been 0.
+  local rc=$? oom=0
   # Runs once, however deep whatever phase was mid-flight when the script exited
   # happened to be. Every name referenced here is either this function's OWN
   # local (declared and consumed within this one invocation, so it can never be
@@ -448,6 +661,9 @@ cleanup_on_exit() {
   # the default does not quietly reintroduce this bug's class.
   kill "${CLEANUP_PID:-}" 2>/dev/null || true
   wait "${CLEANUP_PID:-}" 2>/dev/null || true
+  # #1124: the VMM is reaped, so its cgroup can be read (an OOM kill at its bound is named here,
+  # after whatever step failed because of it) and removed.
+  build_vm_cgroup_release || oom=1
   # Fix-round-12: reap the build-time virtiofsd, if any, AFTER the VMM above --
   # same order teardown_virtiofsd documents and launcher_chv.go's Destroy already
   # uses ("VMM first, then virtiofsd"), kept here too since this trap can fire
@@ -475,6 +691,9 @@ cleanup_on_exit() {
     rm_targets+=("$CLEANUP_PENDING_DIR")
   fi
   rm_rf_jail "${rm_targets[@]}"
+  if [ "$oom" = 1 ] && [ "$rc" -eq 0 ]; then
+    exit 1
+  fi
 }
 trap cleanup_on_exit EXIT
 
@@ -1787,6 +2006,248 @@ teardown_jail() {
   jail_unmount_dev "$jail"
   rm -f "$jail"/run/*.sock.lock
   CLEANUP_JAIL=""
+  # #1124: last, with the VMM reaped and the jail unmounted, so an OOM kill at the VM's bound
+  # fails the build here, by name, and leaves the EXIT trap only $STAGE and the verify root.
+  build_vm_cgroup_release || exit 1
+}
+
+# #1124: each build VM runs in its own memory-bounded cgroup, as every worker VM does since #1054,
+# so a runaway build is stopped inside its own cgroup, not by the host's OOM killer, and the host's
+# samplers can attribute it. This is containment and attribution, not sizing: the bounds have room
+# above what a normal build needs (see QUIESCE_VM_MEMORY_MAX_MB and VERIFY_VM_MEMORY_MAX_MB, above).
+#
+# The cgroup is written directly, as the workers' cgroupPool writes its pool-N
+# (remote-worker/internal/vmpool/cgroup_pool.go): mkdir under the parent, the bound in memory.max,
+# the VMM moved in through cgroup.procs. Under systemd the parent is the build's own delegated scope
+# (build_vm_scope_reexec, build_vm_scope_enter), sbx.slice/sbx-build-<pid>.scope, whose subtree is
+# the script's to write; elsewhere it is the parent slice itself (the direct path). Both work in
+# this script's tests (a fake cgroupfs tree). Its name, build-<pid>-<role>, is beside the workers'
+# sbx-<worker>.slice in sbx.slice, or in a scope there: never inside a worker's slice, which that
+# worker sweeps for orphans at start.
+#
+# build_vm_cgroup_create ROLE (quiesce|verify): run just before the VMM starts, with build_vm_exec.
+# Sets CLEANUP_BUILD_VM_CG to the bounded cgroup, or leaves it empty for an unbounded VMM: with
+# BUILD_VM_MEMORY_BOUND=off, or (auto) on a host where the bound cannot be set, both with a
+# warning; BUILD_VM_MEMORY_BOUND=required fails the build there instead.
+build_vm_cgroup_create() {
+  local role="$1" mb bytes setting parent dir got="" reason=""
+  case "$role" in
+    quiesce) setting=QUIESCE_VM_MEMORY_MAX_MB ;;
+    *) setting=VERIFY_VM_MEMORY_MAX_MB ;;
+  esac
+  mb="${!setting}"
+  bytes=$((mb * 1048576))
+  BUILD_VM_ROLE="$role"
+  CLEANUP_BUILD_VM_CG=""
+  if [ "$BUILD_VM_MEMORY_BOUND" = off ]; then
+    log "warning: the $role VM runs with NO memory bound (BUILD_VM_MEMORY_BOUND=off)"
+    return 0
+  fi
+  # In the build's own scope (build_vm_scope_enter), or directly in the parent slice.
+  parent="${BUILD_VM_SCOPE_DIR:-$BUILD_VM_CGROUP_ROOT/$BUILD_VM_PARENT_CGROUP}"
+  dir="$parent/build-$$-$role"
+  [ -z "$BUILD_VM_SCOPE_DIR" ] || build_vm_sweep_stale_scopes "${BUILD_VM_SCOPE_DIR%/*}"
+  if [ ! -f "$BUILD_VM_CGROUP_ROOT/cgroup.controllers" ]; then
+    reason="$BUILD_VM_CGROUP_ROOT is not a cgroup v2 mount (no cgroup.controllers)"
+  elif ! build_vm_parent_ready "$parent"; then
+    reason="its parent cgroup $parent does not exist (BUILD_VM_PARENT_CGROUP=$BUILD_VM_PARENT_CGROUP)"
+  elif ! build_vm_memory_controller "$parent"; then
+    reason="the memory controller is not enabled for $parent's children (its cgroup.subtree_control)"
+  elif ! build_vm_sweep_stale "$parent" || ! mkdir "$dir" 2>/dev/null; then
+    reason="cannot create $dir"
+  else
+    { printf '%s\n' "$bytes" >"$dir/memory.max"; } 2>/dev/null || true
+    got="$(cat "$dir/memory.max" 2>/dev/null || true)"
+    if [ "$got" != "$bytes" ]; then
+      reason="cannot set $dir/memory.max to $bytes (it reads '$got')"
+    elif ! build_vm_join_probe "$dir"; then
+      reason="cannot move a process into $dir (cgroup.procs)"
+    fi
+    if [ -n "$reason" ]; then
+      rmdir "$dir" 2>/dev/null || log "warning: could not remove $dir; remove it with rmdir once empty"
+    fi
+  fi
+  if [ -n "$reason" ]; then
+    if [ "$BUILD_VM_MEMORY_BOUND" = required ]; then
+      echo "build-snapshot.sh: BUILD_VM_MEMORY_BOUND=required, but the $role VM cannot be bounded: $reason" >&2
+      exit 1
+    fi
+    log "warning: the $role VM runs with NO memory bound: $reason (BUILD_VM_MEMORY_BOUND=required fails the build instead)"
+    return 0
+  fi
+  CLEANUP_BUILD_VM_CG="$dir"
+  log "the $role VM runs in $dir, memory.max $bytes ($setting=$mb)"
+}
+
+# build_vm_parent_ready DIR: DIR exists. A fresh host may not have started sbx.slice yet (it starts
+# with the first worker), so a single slice name is started first: systemd starts a slice without a
+# unit file. Best-effort: build_vm_cgroup_create falls back when DIR is still missing.
+build_vm_parent_ready() {
+  [ ! -d "$1" ] || return 0
+  case "$BUILD_VM_PARENT_CGROUP" in
+    */*) ;;
+    *.slice)
+      if command -v "$BUILD_VM_SYSTEMCTL" >/dev/null 2>&1; then
+        "$BUILD_VM_SYSTEMCTL" start "$BUILD_VM_PARENT_CGROUP" >/dev/null 2>&1 || true
+      fi
+      ;;
+  esac
+  [ -d "$1" ]
+}
+
+# build_vm_sweep_stale DIR: remove the build cgroups a build that is gone left in DIR. Outside the
+# host agent's service cgroup, a build VM is no longer stopped with that service: a build killed
+# with no chance to run its EXIT trap (SIGKILL) leaves its VMM running in its build-<pid>-<role>.
+# Only a cgroup whose <pid> is not a live process is swept, through cgroup.kill (atomic: nothing in
+# the cgroup can fork past it), or by killing the pids in cgroup.procs on a kernel without it
+# (before 5.14). One whose pid is alive (this build, another build running beside it) is left alone.
+# Pid reuse fails safe: if an unrelated live process now holds a gone build's pid, the sweep takes
+# the build for alive and the cgroup leaks (named by the samplers); nothing is killed. This assumes
+# every build runs in the host's PID namespace, so `ps -p` sees the pid the name records:
+# template-build.sh runs this script directly (podman only pulls the image). A build run inside a
+# container would break that, and its cgroups must not be swept from the host. Always returns 0.
+build_vm_sweep_stale() {
+  local d name pid p i
+  for d in "$1"/build-*-quiesce "$1"/build-*-verify; do
+    [ -d "$d" ] || continue
+    name="${d##*/}"
+    pid="${name#build-}"
+    pid="${pid%-*}"
+    case "$pid" in
+      '' | *[!0-9]*) continue ;;
+    esac
+    # ps, not kill -0: a live process kill -0 may not signal (EPERM) still counts as alive.
+    if [ "$pid" = "$$" ] || ps -p "$pid" >/dev/null 2>&1; then
+      continue
+    fi
+    if [ -e "$d/cgroup.kill" ]; then
+      { printf '1\n' >"$d/cgroup.kill"; } 2>/dev/null || true
+    else
+      while read -r p; do
+        [ -z "$p" ] || kill -KILL "$p" 2>/dev/null || true
+      done <"$d/cgroup.procs" 2>/dev/null || true
+    fi
+    i=0
+    while [ -d "$d" ] && ! rmdir "$d" 2>/dev/null && [ "$i" -lt 50 ]; do
+      i=$((i + 1))
+      sleep 0.1
+    done
+    if [ -d "$d" ]; then
+      log "warning: could not remove $d, left by build $pid, which is gone"
+    else
+      log "removed $d, left by build $pid, which is gone"
+    fi
+  done
+  return 0
+}
+
+# build_vm_sweep_stale_scopes SLICE_DIR: the same sweep for the other builds' scopes in SLICE_DIR. A
+# scope lives while any process is in its subtree, so a build killed with SIGKILL leaves its scope
+# held by its VMMs: their build-<pid>-<role> cgroups are swept as above, and the build's empty leaf,
+# build-<pid>-main, removed, so the scope empties. Only those cgroups are the build's: Delegate=yes
+# hands it the scope's subtree, not the scope, which stays systemd's unit. So the scope's own cgroup
+# is never removed here (an rmdir behind systemd's back leaves its unit state inconsistent); the
+# scope is stopped through systemd instead, best effort, and systemd also collects an empty scope
+# itself. A live build's scope is left alone. Returns 0.
+build_vm_sweep_stale_scopes() {
+  local s pid unit
+  for s in "$1"/sbx-build-*.scope; do
+    [ -d "$s" ] || continue
+    pid="${s##*/sbx-build-}"
+    pid="${pid%.scope}"
+    case "$pid" in
+      '' | *[!0-9]*) continue ;;
+    esac
+    if [ "$pid" = "$$" ] || ps -p "$pid" >/dev/null 2>&1; then
+      continue
+    fi
+    build_vm_sweep_stale "$s"
+    [ ! -d "$s/build-$pid-main" ] || rmdir "$s/build-$pid-main" 2>/dev/null || true
+    unit="${s##*/}"
+    if ! command -v "$BUILD_VM_SYSTEMCTL" >/dev/null 2>&1; then
+      log "no systemctl to stop $unit, left by build $pid, which is gone; systemd collects it once empty"
+    elif "$BUILD_VM_SYSTEMCTL" stop "$unit" >/dev/null 2>&1; then
+      log "stopped $unit, left by build $pid, which is gone"
+    else
+      log "could not stop $unit, left by build $pid, which is gone; systemd collects it once empty"
+    fi
+  done
+  return 0
+}
+
+# build_vm_memory_controller DIR: the memory controller is enabled for DIR's children, so a child
+# has a memory.max at all. Read only, never turned on here: on the direct path the parent is
+# systemd's slice, not delegated, and a later daemon-reload could take the controller away under a
+# running build. systemd turns it on there for a child unit that asks for memory accounting, such as
+# an installed worker's slice; with no worker installed it is off (build_vm_scope_reexec). The
+# build's own scope is delegated, and build_vm_scope_enter turns it on there.
+build_vm_memory_controller() {
+  grep -qw memory "$1/cgroup.subtree_control" 2>/dev/null
+}
+
+# build_vm_join_probe DIR: a process moved into DIR and straight out again (it exits), as
+# build_vm_exec moves the VMM, proven before the VMM depends on it.
+build_vm_join_probe() {
+  # shellcheck disable=SC2016
+  sh -c 'printf "%s\n" "$$" >"$1/cgroup.procs"' build-vm-probe "$1" 2>/dev/null
+}
+
+# build_vm_exec CMD...: the launch of a build VMM, backgrounded by its caller. With a bounded cgroup
+# the process moves itself into it and only then execs the VMM, so nothing it allocates is ever
+# charged outside the bound; the pid is the caller's $! throughout, VMM included.
+build_vm_exec() {
+  if [ -n "$CLEANUP_BUILD_VM_CG" ]; then
+    # shellcheck disable=SC2016
+    exec sh -c 'printf "%s\n" "$$" >"$1/cgroup.procs" || exit 125; shift; exec "$@"' build-vm "$CLEANUP_BUILD_VM_CG" "$@"
+  fi
+  exec "$@"
+}
+
+# build_vm_cgroup_release: with the VMM reaped, read its cgroup's memory.events and remove the
+# cgroup. Returns 1, after a message naming the VM and its bound, when the VMM was OOM-killed;
+# the caller fails the build. Clears CLEANUP_BUILD_VM_CG first, so it runs once per cgroup.
+build_vm_cgroup_release() {
+  local dir="${CLEANUP_BUILD_VM_CG:-}" role="${BUILD_VM_ROLE:-build}" setting k v oom=0 oom_kill=0 max peak="" i=0 rc=0
+  [ -n "$dir" ] || return 0
+  CLEANUP_BUILD_VM_CG=""
+  case "$role" in
+    quiesce) setting=QUIESCE_VM_MEMORY_MAX_MB ;;
+    *) setting=VERIFY_VM_MEMORY_MAX_MB ;;
+  esac
+  if [ -r "$dir/memory.events" ]; then
+    while read -r k v; do
+      case "$k" in
+        oom) oom="$v" ;;
+        oom_kill) oom_kill="$v" ;;
+      esac
+    done <"$dir/memory.events"
+  fi
+  max="$(cat "$dir/memory.max" 2>/dev/null || echo unknown)"
+  if [ -r "$dir/memory.peak" ]; then
+    peak="$(cat "$dir/memory.peak" 2>/dev/null || true)"
+  fi
+  if [ "${oom_kill:-0}" -gt 0 ] 2>/dev/null; then
+    rc=1
+    # memory.events' oom counts this cgroup reaching its own memory.max; an OOM kill without one
+    # was the host's OOM killer, which a bound cannot cause.
+    if [ "${oom:-0}" -gt 0 ] 2>/dev/null; then
+      echo "build-snapshot.sh: the $role VM was OOM-killed at its memory bound, memory.max $max bytes ($setting=${!setting}), inside its own cgroup $dir, not by the host's OOM killer. Raise $setting to build this image" >&2
+    else
+      echo "build-snapshot.sh: the $role VM was OOM-killed by the host's OOM killer, below its memory bound (memory.max $max bytes, $setting=${!setting}): the host is out of memory" >&2
+    fi
+  else
+    log "the $role VM's cgroup: memory.peak ${peak:-unread} of memory.max $max bytes, no OOM kill"
+  fi
+  # Empty once the VMM is reaped; the kernel can take a moment to agree.
+  while [ -d "$dir" ] && ! rmdir "$dir" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -ge 50 ]; then
+      log "warning: could not remove $dir; remove it with rmdir once empty"
+      break
+    fi
+    sleep 0.1
+  done
+  return "$rc"
 }
 
 # Fix-round-12: shared by boot_quiesce_snapshot_cloud_hypervisor and
@@ -1992,7 +2453,8 @@ boot_quiesce_snapshot_firecracker() {
   # Item 3: stdin redirected -- a backgrounded VMM that inherits this script's
   # controlling terminal can be sent SIGTTIN and hang forever the moment it
   # touches stdin, indistinguishable from a slow boot from the outside.
-  chroot "$jail" /firecracker --api-sock /run/firecracker.socket \
+  build_vm_cgroup_create quiesce
+  build_vm_exec chroot "$jail" /firecracker --api-sock /run/firecracker.socket \
     </dev/null >"$console_log" 2>&1 &
   CLEANUP_PID=$!
 
@@ -2206,7 +2668,8 @@ boot_quiesce_snapshot_cloud_hypervisor() {
   # mem_size_mib, a wholly different mechanism with no shared-memory concept
   # at all. Do not add shared=on (or anything like it) over there: it has
   # nothing to do with this defect and nothing needing it.
-  chroot "$jail" /cloud-hypervisor \
+  build_vm_cgroup_create quiesce
+  build_vm_exec chroot "$jail" /cloud-hypervisor \
     --api-socket /run/ch-api.sock \
     --kernel /kernel \
     --cmdline "console=ttyS0 root=/dev/vda rw reboot=k panic=1" \
@@ -2516,7 +2979,8 @@ verify_restore_firecracker() {
   link_snapshot_file "$PENDING/rootfs" "$jail/rootfs"
   ensure_workspace_image "$jail/workspace.img"
 
-  chroot "$jail" /firecracker --api-sock /run/verify-api.sock \
+  build_vm_cgroup_create verify
+  build_vm_exec chroot "$jail" /firecracker --api-sock /run/verify-api.sock \
     </dev/null >"$console_log" 2>&1 &
   CLEANUP_PID=$!
 
@@ -2646,7 +3110,8 @@ verify_restore_cloud_hypervisor() {
   # already carries the device, tag "workspace" included.
   start_workspace_virtiofsd "$jail" "$console_log"
 
-  chroot "$jail" /cloud-hypervisor --api-socket /run/verify-ch-api.sock \
+  build_vm_cgroup_create verify
+  build_vm_exec chroot "$jail" /cloud-hypervisor --api-socket /run/verify-ch-api.sock \
     </dev/null >"$console_log" 2>&1 &
   CLEANUP_PID=$!
 
