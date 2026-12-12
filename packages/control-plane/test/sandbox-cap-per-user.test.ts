@@ -59,6 +59,8 @@ const putQuota = (d: TestDeps, subject: string, body: unknown, expect?: unknown)
   );
 const putPolicy = (d: TestDeps, body: Policy) =>
   HANDLERS.putPolicy!(ctx({ principal: admin, body }), d);
+const dryRunPolicy = (d: TestDeps, body: Policy) =>
+  HANDLERS.dryRunPolicy!(ctx({ principal: admin, body }), d);
 const create = (d: TestDeps, principal = alice) =>
   HANDLERS.createSandbox!(ctx({ principal, body: { template: 'default' } }), d);
 const quota = async (d: TestDeps, principal = alice) =>
@@ -140,6 +142,13 @@ describe('a per-user live-sandbox cap (#1208)', () => {
     await expect(
       putPolicy(d, { ...pol, quota: { ...pol.quota, sandboxes: 4 } }),
     ).rejects.toMatchObject({ code: 'invalid_request' });
+    // The policy write's dry run (#1206) refuses it as the write does.
+    await expect(
+      dryRunPolicy(d, { ...pol, quota: { ...pol.quota, sandboxes: 4 } }),
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      message: expect.stringContaining('SH_SANDBOX_MAX_PER_SUBJECT, 3'),
+    });
     // At the cap is allowed.
     expect((await putQuota(d, alice.sub, { sandboxes: 3 })).status).toBe(200);
     expect(
