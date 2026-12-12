@@ -254,6 +254,11 @@ if (CONFIRM_ALPHABET.length !== 32) {
   throw new Error(`CONFIRM_ALPHABET must hold exactly 32 entries (has ${CONFIRM_ALPHABET.length})`);
 }
 
+/** The group claim's value as strings: an array of strings, or nothing (#1282). */
+function claimStrings(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((g): g is string => typeof g === 'string') : [];
+}
+
 function mintConfirmCode(): string {
   const bytes = randomBytes(8);
   let code = '';
@@ -270,6 +275,8 @@ export class OidcProvider implements IdentityProvider {
   private readonly clientSecret: string;
   private readonly redirectUri: string;
   private readonly adminSubjects: string[];
+  private readonly groupClaim?: string;
+  private readonly enrollGroup?: string;
   private readonly scope: string;
   private readonly fetchImpl: FetchLike;
   private readonly now: () => number;
@@ -295,9 +302,24 @@ export class OidcProvider implements IdentityProvider {
     maxPendingPerSource?: number;
     stateTtlS?: number;
     clockSkewS?: number;
+    /**
+     * Login-time enrollment from the id_token's group claim (#1282): the claim that carries
+     * the user's groups (w3id emits `groups2`), and the group whose membership means "may
+     * enroll". A claim that is not an array of strings reads as no groups: a provider that
+     * renames or drops it leaves logins to the other enrollment sources, never fails them.
+     * (An admin group is a separate follow-up: membershipNow replaces roles wherever a
+     * members store exists, so it needs its own signed claim, not this one.)
+     */
+    groupClaim?: string;
+    enrollGroup?: string;
   }) {
     for (const k of ['issuer', 'clientId', 'clientSecret', 'redirectUri'] as const) {
       if (!opts[k]) throw new Error(`the oidc identity provider requires ${k}`);
+    }
+    if (opts.enrollGroup && !opts.groupClaim) {
+      throw new Error(
+        'the oidc identity provider needs SH_OIDC_GROUP_CLAIM with SH_OIDC_ENROLL_GROUP',
+      );
     }
     // VERBATIM, not slash-trimmed: OIDC Discovery §4.3 and Core §3.1.3.7 compare the issuer by
     // exact match, and providers whose issuer legitimately ends in '/' (Auth0, for one) would
@@ -308,6 +330,8 @@ export class OidcProvider implements IdentityProvider {
     this.clientSecret = opts.clientSecret;
     this.redirectUri = opts.redirectUri;
     this.adminSubjects = opts.adminSubjects ?? [];
+    this.groupClaim = opts.groupClaim;
+    this.enrollGroup = opts.enrollGroup;
     this.scope = opts.scope ?? 'openid email profile';
     this.fetchImpl = opts.fetch ?? (globalThis.fetch as unknown as FetchLike);
     this.now = opts.now ?? (() => Date.now());
@@ -644,7 +668,20 @@ export class OidcProvider implements IdentityProvider {
       (typeof claims.preferred_username === 'string' && claims.preferred_username) ||
       (typeof claims.email === 'string' && claims.email) ||
       subject;
-    return { subject, displayName, roles: rolesFor(subject, this.adminSubjects) };
+    // Login-time enrollment from the group claim (#1282): the claim is inside this VERIFIED
+    // token, so the decision needs no other fetch and no store write. A claim that is absent,
+    // or not an array of strings, reads as no groups — a provider that renames or drops it
+    // leaves the login to the other enrollment sources (the allow list, admins, the store),
+    // never fails it. The mark rides the principal to the login gate, and from there the
+    // signed API token and the refresh family.
+    const groups = this.groupClaim ? claimStrings(claims[this.groupClaim]) : [];
+    const idpEnrolled = this.enrollGroup !== undefined && groups.includes(this.enrollGroup);
+    return {
+      subject,
+      displayName,
+      roles: rolesFor(subject, this.adminSubjects),
+      ...(idpEnrolled ? { idpEnrolled } : {}),
+    };
   }
 
   /**
