@@ -167,7 +167,8 @@ describe('the route table', () => {
     // The named exceptions: discovery (public config, read before login, GET-only), and the host
     // janitor's read, which takes the janitor's bearer instead (SBX0 §8.3), and moca-egress's lookup,
     // which takes its host's egress token (SBX0.2b §4.2), and the members routes, which take an
-    // admin's api token or the installer's static bearer (SH_INSTALLER_TOKEN).
+    // admin's api token or the installer's static bearer (SH_INSTALLER_TOKEN), and the operator
+    // routes, which take the same two (#1295).
     const EXEMPT = new Map([
       ['GET /v1/discovery', 'none'],
       ['GET /v1/janitor/sandboxes', 'janitor'],
@@ -177,6 +178,10 @@ describe('the route table', () => {
       ['DELETE /v1/subjects/{subject}', 'admin'],
       ['PUT /v1/subjects/{subject}/roles/admin', 'admin'],
       ['DELETE /v1/subjects/{subject}/roles/admin', 'admin'],
+      ['GET /v1/policy', 'admin'],
+      ['PUT /v1/policy', 'admin'],
+      ['GET /v1/quota', 'admin'],
+      ['PUT /v1/quota/{subject}', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>

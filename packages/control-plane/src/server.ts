@@ -111,7 +111,8 @@ function authorize(route: RouteSpec, req: IncomingMessage, deps: CpDeps, ctx: Re
     return;
   }
   if (route.auth === 'admin') {
-    // The members routes: an admin's API token, or the installer's static bearer. The bearer is
+    // The members and operator routes (#1295): an admin's API token, or the installer's static
+    // bearer. The bearer is
     // checked first, timing-safe over fixed-length digests and fail-closed (an unset
     // SH_INSTALLER_TOKEN matches nothing); a match mints the synthetic INSTALLER_SUBJECT principal
     // with the admin role -- a subject form SUBJECT_RE refuses, so no login can ever mint it, and

@@ -29,9 +29,10 @@ export interface RouteSpec {
   /**
    * `none`     -- unauthenticated (probes, device flow).
    * `api`      -- Ed25519 token with scope `api` (plan gap #7).
-   * `admin`    -- the members routes: an admin's `api` token, or the installer's static
-   *               SH_INSTALLER_TOKEN bearer acting as the synthetic `installer` subject
-   *               (server.ts); handlers still enforce the admin role on both paths.
+   * `admin`    -- the members and operator routes (#1295): an admin's `api` token, or the
+   *               installer's static SH_INSTALLER_TOKEN bearer acting as the synthetic
+   *               `installer` subject (server.ts); handlers still enforce the admin role on
+   *               both paths.
    * `exchange` -- the shared SH_EXCHANGE_TOKEN bearer (spec §5.3.1).
    * `janitor`  -- the sandbox host janitor's SH_JANITOR_TOKEN bearer (SBX0 §8.3).
    * `egress`   -- one configured KVM host's egress token (SBX0.2b §4.2); names the host.
@@ -687,9 +688,12 @@ export const ROUTES: readonly RouteSpec[] = [
     operationId: 'deactivateTemplate',
   },
   {
+    // 'admin', not 'api': the operator routes (issue #1295) — the installer's static bearer is
+    // admitted beside an API token, as on the members routes (#888). The handler's own checks
+    // (who may read, who may widen) are unchanged; the flavor only adds the operator door.
     method: 'GET',
     path: '/v1/policy',
-    auth: 'api',
+    auth: 'admin',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'getPolicy',
@@ -705,17 +709,20 @@ export const ROUTES: readonly RouteSpec[] = [
     operationId: 'getAdminSettings',
   },
   {
+    // 'admin' as GET /v1/policy above: an operator act (#1295); the widen and demote-first
+    // checks inside the handler still bound what any caller may write.
     method: 'PUT',
     path: '/v1/policy',
-    auth: 'api',
+    auth: 'admin',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'putPolicy',
   },
   {
+    // 'admin' as /v1/policy above (#1295): the operator's quota view.
     method: 'GET',
     path: '/v1/quota',
-    auth: 'api',
+    auth: 'admin',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'getQuota',
@@ -732,9 +739,11 @@ export const ROUTES: readonly RouteSpec[] = [
   },
   // Template lifecycle spec §5.2: an admin sets the default quota, or one subject's override.
   {
+    // 'admin' as /v1/policy above (#1295): an admin's quota act is an operator act, and the
+    // handler still requires the admin role on both paths.
     method: 'PUT',
     path: '/v1/quota/{subject}',
-    auth: 'api',
+    auth: 'admin',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'putQuota',
