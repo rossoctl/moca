@@ -2749,6 +2749,7 @@ printf '%s\n' '#!/bin/sh' \
 # A systemctl that starts sbx.slice the way systemd does: by creating its cgroup. On PATH only when asked.
 # shellcheck disable=SC2016
 printf '%s\n' '#!/bin/sh' 'echo "systemctl $*" >>"$BVM_LOG"' \
+  'if [ -n "${BVM_SYSTEMCTL_FAIL:-}" ]; then exit 1; fi' \
   'if [ "$1 $2" = "start sbx.slice" ]; then mkdir -p "$BVM_CG/sbx.slice"; echo "memory pids" >"$BVM_CG/sbx.slice/cgroup.subtree_control"; fi' \
   >"$bvm_root/sysd/systemctl"
 chmod 0755 "$bvm_root/bin/chroot" "$bvm_root/sysd/systemctl"
@@ -2794,6 +2795,7 @@ bvm_run() {
     PATH="$bvm_root/bin:${5:-}/usr/bin:/bin"
     log() { echo "build-snapshot.sh: $*" >&2; }
     rmdir() {
+      if [ -n "${BVM_RMDIR_LOG:-}" ]; then printf '%s\n' "$1" >>"$BVM_RMDIR_LOG"; fi
       if [ -n "${BVM_KEEP_KILL:-}" ] && [ -f "$1/cgroup.kill" ]; then cat "$1/cgroup.kill" >>"$BVM_KEEP_KILL"; fi
       rm -f "$1"/memory.* "$1"/cgroup.* 2>/dev/null
       command rmdir "$1"
@@ -3120,27 +3122,48 @@ for kind_why in "nomem:cannot enable the memory controller for $scope_dir's chil
 done
 
 # A SIGKILLed build's scope is held by its VMMs: the next build sweeps their cgroups and the gone
-# build's leaf, so the scope empties; a live build's scope is left alone.
-scope_tree fresh
-sleep 0 &
-dead_pid=$!
-wait "$dead_pid"
-sleep 30 &
-orphan=$!
-sleep 30 &
-live=$!
-stale="$bvm_root/cg/sbx.slice/sbx-build-$dead_pid.scope"
-mkdir -p "$stale/build-$dead_pid-verify" "$stale/build-$dead_pid-main" "$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce"
-echo "$orphan" >"$stale/build-$dead_pid-verify/cgroup.procs"
-echo 1 >"$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce/memory.max"
-rc="$(BVM_SCOPE=1 bvm_run auto quiesce ok 0)"
-sleep 0.2
-check "a stale scope (its build gone): its VMM is killed, its cgroups and the scope removed" \
-  "$rc $(ps -p "$orphan" >/dev/null 2>&1 && echo alive || echo killed) $([ -d "$stale" ] && echo kept || echo removed)" "0 killed removed"
-check "a live build's scope is left alone" \
-  "$(cat "$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce/memory.max" 2>/dev/null)" "1"
-kill "$orphan" "$live" 2>/dev/null || true
-wait "$orphan" "$live" 2>/dev/null || true
+# build's leaf, so the scope empties, and stops the scope through systemd; the scope's own cgroup is
+# systemd's (Delegate=yes hands over its subtree only), so the script never removes it. The fake
+# systemctl records its argv and, unlike systemd, leaves the scope's directory in place, so a script
+# rmdir of it shows as the directory gone, and in the rmdir shadow's record. A live build's scope is
+# left alone.
+for sysctl_mode in ok fail; do
+  scope_tree fresh
+  sleep 0 &
+  dead_pid=$!
+  wait "$dead_pid"
+  sleep 30 &
+  orphan=$!
+  sleep 30 &
+  live=$!
+  stale="$bvm_root/cg/sbx.slice/sbx-build-$dead_pid.scope"
+  mkdir -p "$stale/build-$dead_pid-verify" "$stale/build-$dead_pid-main" "$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce"
+  echo "$orphan" >"$stale/build-$dead_pid-verify/cgroup.procs"
+  echo 1 >"$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce/memory.max"
+  : >"$bvm_root/rmdirs"
+  if [ "$sysctl_mode" = fail ]; then
+    rc="$(BVM_SYSTEMCTL_FAIL=1 BVM_RMDIR_LOG="$bvm_root/rmdirs" BVM_SCOPE=1 bvm_run auto quiesce ok 0 "$bvm_root/sysd:")"
+  else
+    rc="$(BVM_RMDIR_LOG="$bvm_root/rmdirs" BVM_SCOPE=1 bvm_run auto quiesce ok 0 "$bvm_root/sysd:")"
+  fi
+  sleep 0.2
+  check "a stale scope, systemctl $sysctl_mode: its VMM is killed, its VM cgroup and its leaf removed" \
+    "$rc $(ps -p "$orphan" >/dev/null 2>&1 && echo alive || echo killed) $(find "$stale" -mindepth 1 -maxdepth 1 -name 'build-*' 2>/dev/null | wc -l | tr -d ' ')" "0 killed 0"
+  check "a stale scope, systemctl $sysctl_mode: the script never rmdirs the scope's own cgroup" \
+    "$([ -d "$stale" ] && echo kept || echo removed) $(grep -cxF "$stale" "$bvm_root/rmdirs")" "kept 0"
+  check "a stale scope, systemctl $sysctl_mode: systemctl stop sbx-build-<pid>.scope is called, once, for it alone" \
+    "$(grep -c '^systemctl stop ' "$bvm_root/log") $(grep -cxF "systemctl stop sbx-build-$dead_pid.scope" "$bvm_root/log")" "1 1"
+  case "$sysctl_mode" in
+    ok) want_msg="stopped sbx-build-$dead_pid.scope, left by build $dead_pid, which is gone" ;;
+    fail) want_msg="could not stop sbx-build-$dead_pid.scope, left by build $dead_pid, which is gone; systemd collects it once empty" ;;
+  esac
+  check "a stale scope, systemctl $sysctl_mode: the stop is logged, the build not failed" \
+    "$rc $(grep -cF "$want_msg" "$bvm_root/err")" "0 1"
+  check "a stale scope, systemctl $sysctl_mode: a live build's scope is left alone" \
+    "$(cat "$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce/memory.max" 2>/dev/null)" "1"
+  kill "$orphan" "$live" 2>/dev/null || true
+  wait "$orphan" "$live" 2>/dev/null || true
+done
 
 # The re-exec, run for real: the whole script, with a fake systemd-run that records its argv, starts
 # the scope the way systemd does (its cgroup, and /proc/self/cgroup naming it) and execs the command,
