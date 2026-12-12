@@ -427,6 +427,9 @@ fi
 #   BUILD_VM_CGROUP_ROOT      default /sys/fs/cgroup (a test seam).
 #   BUILD_VM_SYSTEMD_DIR      default /run/systemd/system, present when systemd is PID 1 (a test seam).
 #   BUILD_VM_PROC_CGROUP      default /proc/self/cgroup (a test seam).
+#   BUILD_VM_SYSTEMD_RUN      default systemd-run, looked up on PATH (a test seam).
+#   BUILD_VM_SYSTEMCTL        default systemctl, looked up on PATH (a test seam).
+#   BUILD_VM_EUID             default $(id -u), the uid the scope check takes as this run's (a test seam).
 #   SBX_BUILD_IN_SCOPE        set to 1 by build_vm_scope_reexec for the run inside the scope; not a setting.
 # 32 MiB is the VMM's own overhead per VM, as the workers charge it (template-build.sh's VM_OVERHEAD_MB).
 BUILD_VM_OVERHEAD_MB=32
@@ -435,6 +438,8 @@ BUILD_VM_PARENT_CGROUP="${BUILD_VM_PARENT_CGROUP:-sbx.slice}"
 BUILD_VM_CGROUP_ROOT="${BUILD_VM_CGROUP_ROOT:-/sys/fs/cgroup}"
 BUILD_VM_SYSTEMD_DIR="${BUILD_VM_SYSTEMD_DIR:-/run/systemd/system}"
 BUILD_VM_PROC_CGROUP="${BUILD_VM_PROC_CGROUP:-/proc/self/cgroup}"
+BUILD_VM_SYSTEMD_RUN="${BUILD_VM_SYSTEMD_RUN:-systemd-run}"
+BUILD_VM_SYSTEMCTL="${BUILD_VM_SYSTEMCTL:-systemctl}"
 # The build's own scope cgroup, the VMs' parent, once build_vm_scope_enter has made it ready; empty on
 # the direct path, where the parent is $BUILD_VM_CGROUP_ROOT/$BUILD_VM_PARENT_CGROUP.
 BUILD_VM_SCOPE_DIR=""
@@ -510,12 +515,12 @@ build_vm_scope_reexec() {
   local slice err
   [ "$BUILD_VM_MEMORY_BOUND" != off ] || return 0
   [ -z "${SBX_BUILD_IN_SCOPE:-}" ] || return 0
-  command -v systemd-run >/dev/null 2>&1 || return 0
+  command -v "$BUILD_VM_SYSTEMD_RUN" >/dev/null 2>&1 || return 0
   [ -d "$BUILD_VM_SYSTEMD_DIR" ] || return 0
   # Not root: require_root refuses the build anyway, with its own message.
-  [ "$(id -u)" = 0 ] || return 0
+  [ "${BUILD_VM_EUID:-$(id -u)}" = 0 ] || return 0
   slice="$(build_vm_scope_slice "$BUILD_VM_PARENT_CGROUP")" || return 0
-  if ! err="$(systemd-run --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes --quiet -- true 2>&1)"; then
+  if ! err="$("$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes --quiet -- true 2>&1)"; then
     err="systemd-run cannot start a delegated scope in $slice: $(printf '%s' "${err:-no message}" | tr '\n' ' ')"
     if [ "$BUILD_VM_MEMORY_BOUND" = required ]; then
       echo "build-snapshot.sh: BUILD_VM_MEMORY_BOUND=required, but the build VMs cannot be bounded: $err" >&2
@@ -525,7 +530,7 @@ build_vm_scope_reexec() {
     return 0
   fi
   export SBX_BUILD_IN_SCOPE=1
-  exec systemd-run --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes \
+  exec "$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes \
     --unit="sbx-build-$$" --quiet -- "$BASH" "$0" "$@"
 }
 
@@ -2080,8 +2085,8 @@ build_vm_parent_ready() {
   case "$BUILD_VM_PARENT_CGROUP" in
     */*) ;;
     *.slice)
-      if command -v systemctl >/dev/null 2>&1; then
-        systemctl start "$BUILD_VM_PARENT_CGROUP" >/dev/null 2>&1 || true
+      if command -v "$BUILD_VM_SYSTEMCTL" >/dev/null 2>&1; then
+        "$BUILD_VM_SYSTEMCTL" start "$BUILD_VM_PARENT_CGROUP" >/dev/null 2>&1 || true
       fi
       ;;
   esac
@@ -2157,9 +2162,9 @@ build_vm_sweep_stale_scopes() {
     build_vm_sweep_stale "$s"
     [ ! -d "$s/build-$pid-main" ] || rmdir "$s/build-$pid-main" 2>/dev/null || true
     unit="${s##*/}"
-    if ! command -v systemctl >/dev/null 2>&1; then
+    if ! command -v "$BUILD_VM_SYSTEMCTL" >/dev/null 2>&1; then
       log "no systemctl to stop $unit, left by build $pid, which is gone; systemd collects it once empty"
-    elif systemctl stop "$unit" >/dev/null 2>&1; then
+    elif "$BUILD_VM_SYSTEMCTL" stop "$unit" >/dev/null 2>&1; then
       log "stopped $unit, left by build $pid, which is gone"
     else
       log "could not stop $unit, left by build $pid, which is gone; systemd collects it once empty"

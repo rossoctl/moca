@@ -20,6 +20,12 @@ set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$DIR/build-snapshot.sh"
+# Every run of the script here is kept off the host's systemd (#1124): a Linux test host has a real
+# systemd-run and systemctl, systemd as PID 1, and may run as root, so the build's scope re-exec
+# would reach them. The tests that exercise the scope name their own fakes.
+export BUILD_VM_SYSTEMD_RUN="$DIR/tests/.no-such-systemd-run" BUILD_VM_SYSTEMCTL="$DIR/tests/.no-such-systemctl"
+export BUILD_VM_SYSTEMD_DIR="$DIR/tests/.no-such-systemd-dir"
+unset SBX_BUILD_IN_SCOPE
 fails=0
 check() { if [ "$2" = "$3" ]; then echo "  ok: $1"; else
   echo "  FAIL: $1 (want '$3', got '$2')"
@@ -2746,7 +2752,8 @@ printf '%s\n' '#!/bin/sh' \
   '  printf "vmm cg=%s procs=%s max=%s\n" "${d##*/}" "$(cat "$d/cgroup.procs" 2>/dev/null)" "$(cat "$d/memory.max")" >>"$BVM_LOG"' \
   '  printf "vmm path=%s\n" "${d#"$BVM_CG"/}" >>"$BVM_LOG"; done' \
   'exit 0' >"$bvm_root/bin/chroot"
-# A systemctl that starts sbx.slice the way systemd does: by creating its cgroup. On PATH only when asked.
+# A systemctl that starts sbx.slice the way systemd does: by creating its cgroup. Used only when asked
+# (bvm_run's SYSTEMCTL), through BUILD_VM_SYSTEMCTL, never PATH: a Linux test host has a real one.
 # shellcheck disable=SC2016
 printf '%s\n' '#!/bin/sh' 'echo "systemctl $*" >>"$BVM_LOG"' \
   'if [ -n "${BVM_SYSTEMCTL_FAIL:-}" ]; then exit 1; fi' \
@@ -2781,18 +2788,21 @@ bvm_others() {
     while read -r f; do printf '%s=%s\n' "$f" "$(cat "$f")"; done)
 }
 bvm_left() { find "$bvm_root/cg" -name 'build-*' | wc -l | tr -d ' '; }
-# bvm_run MODE ROLE EVENTS FAIL [PATH_EXTRA]: one build VM's life, in a subshell under set -e as the
+# bvm_run MODE ROLE EVENTS FAIL [SYSTEMCTL]: one build VM's life, in a subshell under set -e as the
 # script runs. ROLE quiesce|verify. EVENTS: what memory.events reads once the VMM has exited (ok, oom:
 # killed at its bound, hostoom: killed by the host's OOM killer). FAIL 1: a step fails after the VMM
 # exits, so the EXIT trap releases the cgroup, not teardown_jail. Echoes the exit code; the run's log
-# is $bvm_root/log and its stderr $bvm_root/err.
+# is $bvm_root/log and its stderr $bvm_root/err. SYSTEMCTL: the systemctl the script runs (default: one
+# that does not exist, so no run reaches a real systemd on a Linux test host).
 bvm_run() {
   local mode="$1" role="$2" events="$3" fail="$4" rc
   : >"$bvm_root/log"
   (
     set -euo pipefail
     export BVM_LOG="$bvm_root/log" BVM_CG="$bvm_root/cg"
-    PATH="$bvm_root/bin:${5:-}/usr/bin:/bin"
+    PATH="$bvm_root/bin:/usr/bin:/bin"
+    BUILD_VM_SYSTEMCTL="${5:-$bvm_root/no-such-systemctl}" BUILD_VM_SYSTEMD_RUN="$bvm_root/no-such-systemd-run"
+    BUILD_VM_SYSTEMD_DIR="$bvm_root/no-such-systemd"
     log() { echo "build-snapshot.sh: $*" >&2; }
     rmdir() {
       if [ -n "${BVM_RMDIR_LOG:-}" ]; then printf '%s\n' "$1" >>"$BVM_RMDIR_LOG"; fi
@@ -2809,7 +2819,8 @@ bvm_run() {
     BUILD_VM_SCOPE_DIR="" BUILD_VM_PROC_CGROUP="$bvm_root/proc-cgroup"
     mkdir -p "$STAGE/run"
     : "$BUILD_VM_MEMORY_BOUND" "$BUILD_VM_PARENT_CGROUP" "$BUILD_VM_CGROUP_ROOT" "$QUIESCE_VM_MEMORY_MAX_MB" \
-      "$VERIFY_VM_MEMORY_MAX_MB" "$BUILD_VM_ROLE" "$BUILD_VM_PROC_CGROUP" "$BUILD_VM_SCOPE_DIR"
+      "$VERIFY_VM_MEMORY_MAX_MB" "$BUILD_VM_ROLE" "$BUILD_VM_PROC_CGROUP" "$BUILD_VM_SCOPE_DIR" \
+      "$BUILD_VM_SYSTEMCTL" "$BUILD_VM_SYSTEMD_RUN" "$BUILD_VM_SYSTEMD_DIR"
     # shellcheck disable=SC1090
     . "$bvm_snippet"
     # BVM_SCOPE=1: the run inside the build's own scope, as build_vm_scope_reexec leaves it (#1124).
@@ -2937,7 +2948,7 @@ check "memory controller off: required fails the build before the VMM starts" \
 # A fresh host: sbx.slice is not started yet (no worker since boot). A single slice name is started
 # with systemctl, then used.
 bvm_tree noslice
-rc="$(bvm_run auto quiesce ok 0 "$bvm_root/sysd:")"
+rc="$(bvm_run auto quiesce ok 0 "$bvm_root/sysd/systemctl")"
 check "no sbx.slice yet, systemctl present: it is started, then the VMM is bounded in it" \
   "$rc $(grep -c '^systemctl start sbx.slice$' "$bvm_root/log") $(grep -cE "^vmm cg=build-[0-9]+-quiesce procs=[0-9]+ max=$q_bytes\$" "$bvm_root/log")" "0 1 1"
 
@@ -3142,9 +3153,9 @@ for sysctl_mode in ok fail; do
   echo 1 >"$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce/memory.max"
   : >"$bvm_root/rmdirs"
   if [ "$sysctl_mode" = fail ]; then
-    rc="$(BVM_SYSTEMCTL_FAIL=1 BVM_RMDIR_LOG="$bvm_root/rmdirs" BVM_SCOPE=1 bvm_run auto quiesce ok 0 "$bvm_root/sysd:")"
+    rc="$(BVM_SYSTEMCTL_FAIL=1 BVM_RMDIR_LOG="$bvm_root/rmdirs" BVM_SCOPE=1 bvm_run auto quiesce ok 0 "$bvm_root/sysd/systemctl")"
   else
-    rc="$(BVM_RMDIR_LOG="$bvm_root/rmdirs" BVM_SCOPE=1 bvm_run auto quiesce ok 0 "$bvm_root/sysd:")"
+    rc="$(BVM_RMDIR_LOG="$bvm_root/rmdirs" BVM_SCOPE=1 bvm_run auto quiesce ok 0 "$bvm_root/sysd/systemctl")"
   fi
   sleep 0.2
   check "a stale scope, systemctl $sysctl_mode: its VMM is killed, its VM cgroup and its leaf removed" \
@@ -3167,7 +3178,7 @@ done
 
 # The re-exec, run for real: the whole script, with a fake systemd-run that records its argv, starts
 # the scope the way systemd does (its cgroup, and /proc/self/cgroup naming it) and execs the command,
-# as systemd-run --scope does, so the pid stays the same. A fake id says root. TMPDIR names a
+# as systemd-run --scope does, so the pid stays the same. BUILD_VM_EUID says root. TMPDIR names a
 # directory that does not exist, so the run stops at $STAGE's mktemp, after the scope's set-up and
 # before anything is built.
 mkdir -p "$bvm_root/sdrun" "$bvm_root/nosdrun" "$bvm_root/run-systemd"
@@ -3182,12 +3193,12 @@ printf '%s\n' '#!/bin/sh' \
   'if [ "$*" = true ]; then rm -rf "$d"; exit 0; fi' \
   'printf "0::/%s/%s.scope\n" "$slice" "$unit" >"$BVM_PROC"' \
   'exec "$@"' >"$bvm_root/sdrun/systemd-run"
-# shellcheck disable=SC2016
-printf '%s\n' '#!/bin/sh' 'if [ "$1" = -u ]; then echo "${BVM_UID:-0}"; else exec /usr/bin/id "$@"; fi' >"$bvm_root/sdrun/id"
-cp "$bvm_root/sdrun/id" "$bvm_root/nosdrun/id"
-chmod 0755 "$bvm_root/sdrun/systemd-run" "$bvm_root/sdrun/id" "$bvm_root/nosdrun/id"
+chmod 0755 "$bvm_root/sdrun/systemd-run"
 bvx_args=(--kernel /nonexistent --rootfs /nonexistent --agent /nonexistent --image test --instance-type test)
 # bvx_run BINDIR [VAR=VALUE...]: the whole script; echoes its exit code; log in $bvm_root/log, stderr in $bvm_root/err.
+# The systemd tools are named explicitly, never found on PATH, since a Linux test host has real ones:
+# systemd-run is BINDIR's (none in nosdrun), systemctl one that does not exist; the run's uid is
+# pinned too (root unless a case says otherwise), so a test host's own uid never decides.
 bvx_run() {
   local bindir="$1" rc=0
   shift
@@ -3199,7 +3210,8 @@ bvx_run() {
   env -u SBX_BUILD_IN_SCOPE PATH="$bindir:/usr/bin:/bin" TMPDIR="$bvm_root/no-such-tmp" \
     BVM_LOG="$bvm_root/log" BVM_CG="$bvm_root/cg" BVM_PROC="$bvm_root/proc-cgroup" \
     BUILD_VM_CGROUP_ROOT="$bvm_root/cg" BUILD_VM_PROC_CGROUP="$bvm_root/proc-cgroup" \
-    BUILD_VM_SYSTEMD_DIR="$bvm_root/run-systemd" "$@" \
+    BUILD_VM_SYSTEMD_DIR="$bvm_root/run-systemd" BUILD_VM_SYSTEMD_RUN="$bindir/systemd-run" \
+    BUILD_VM_SYSTEMCTL="$bvm_root/no-such-systemctl" BUILD_VM_EUID=0 "$@" \
     "$BASH" "$SCRIPT" "${bvx_args[@]}" >/dev/null 2>"$bvm_root/err" || rc=$?
   echo "$rc"
 }
@@ -3221,8 +3233,8 @@ check "a parent at a slice's systemd path: the scope goes in that slice" \
 
 # No scope, and the direct path unchanged, where it does not apply: no systemd-run, systemd not PID 1,
 # not root, BUILD_VM_MEMORY_BOUND=off, a parent that is not a slice.
-for case_args in "no systemd-run on PATH:nosdrun:" "systemd not PID 1:sdrun:BUILD_VM_SYSTEMD_DIR=$bvm_root/no-such-systemd" \
-  "not root:sdrun:BVM_UID=1000" "BUILD_VM_MEMORY_BOUND=off:sdrun:BUILD_VM_MEMORY_BOUND=off" \
+for case_args in "no systemd-run:nosdrun:" "systemd not PID 1:sdrun:BUILD_VM_SYSTEMD_DIR=$bvm_root/no-such-systemd" \
+  "not root:sdrun:BUILD_VM_EUID=1000" "BUILD_VM_MEMORY_BOUND=off:sdrun:BUILD_VM_MEMORY_BOUND=off" \
   "a parent that is not a slice:sdrun:BUILD_VM_PARENT_CGROUP=sbx.slice/builds"; do
   what="${case_args%%:*}" rest="${case_args#*:}"
   bindir="$bvm_root/${rest%%:*}" extra="${rest#*:}"
