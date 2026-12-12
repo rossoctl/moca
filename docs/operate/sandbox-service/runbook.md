@@ -1192,6 +1192,14 @@ Paths are logged without query, fragment or userinfo, and an injected credential
   Without a mark, the restart re-sends this boot's entries, which the control plane stores twice; the
   agent says so in an error line (`no position mark`). Entries of an earlier boot that the old cursor
   had not reached are not read.
+- **A journal read never stalls the run.** Each read (the cursor check and the batches) runs with
+  SIGPIPE at its default (the units set `IgnoreSIGPIPE=no`, and the agent resets it for journalctl
+  with `env --default-signal=PIPE`, GNU coreutils 8.31+, where `env` has it), so journalctl ends when
+  the agent has its batch, and is bounded by `SBX_AGENT_JOURNAL_TIMEOUT_S` (1-3600 s, default 60). A
+  read stopped at the bound is an error line (`the journal read was stopped …`), never the run's end,
+  and never makes the cursor stale: a full batch is used, a short one is read again next run; a
+  cursor check stopped before it named the entry keeps the cursor and skips the step this run.
+  `--check` says which of the two safeguards this host has.
 - **What is kept:** each event with its fields and values as the proxy wrote them (the agent decodes and
   re-encodes each one, so the bytes may differ, and the control plane stores its own canonical line), for as long as the sandbox record
   (`SBX_RETENTION_DAYS`). A log holds at most 10,000 events (`EGRESS_LOG_CAP`) and 4 MiB of stored lines
