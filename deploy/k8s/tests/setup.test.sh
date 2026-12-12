@@ -1862,6 +1862,22 @@ release_render ocp
 [[ -n "$(rr_obj Deployment sandbox-relay | jq -r '.spec.template.metadata.annotations["moca.dev/release-token-hash"] // empty')" ]] || fail 'ocp: the relay has no release digest'
 pass 'on ocp the listener renders too, with its digest on the relay'
 
+echo "== the control-plane Route's router timeout (#1315)"
+# Above the host agent's held wanted read (up to 25 s plus the control plane's reads) and below its
+# curl --max-time 60, on both targets that render the Route: ocp, and ocp-single with Routes on.
+rr_timeout() { rr_obj Route moca-control-plane | jq -r '.metadata.annotations["haproxy.router.openshift.io/timeout"] // "none"'; }
+reset_state
+(export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target ocp)
+release_render ocp
+[[ "$(rr_timeout)" == 45s ]] || fail "ocp: Route/moca-control-plane's router timeout is $(rr_timeout), want 45s"
+reset_state
+jq -nc '{apiVersion: "v1", kind: "Secret", metadata: {name: "op-cert", namespace: "moca-single"},
+  type: "kubernetes.io/tls", data: {"tls.crt": "Y3J0", "tls.key": "a2V5"}}' >"$MOCK_STATE/moca-single__Secret__op-cert.json"
+(export SH_GITHUB_CLIENT_ID=Iv1.a SH_ROUTE_DOMAIN=example.test; expect_ok --target ocp-single --tls-secret op-cert)
+release_render ocp-single
+[[ "$(rr_timeout)" == 45s ]] || fail "ocp-single: Route/moca-control-plane's router timeout is $(rr_timeout), want 45s"
+pass "the control-plane Route's router timeout is 45s on ocp and on ocp-single with Routes"
+
 echo "== workload sandboxes (SH_WORKLOAD_SANDBOXES, workload sandboxes spec §4)"
 reset_state
 (export SH_GITHUB_CLIENT_ID=Iv1.a; expect_ok --target kind --skip-build)
