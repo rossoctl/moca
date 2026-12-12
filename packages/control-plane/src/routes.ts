@@ -720,11 +720,12 @@ export const ROUTES: readonly RouteSpec[] = [
   },
   // #1206: PUT /v1/policy's checks and refusals, no policy stored. Its own path, not a query on the
   // PUT: a control plane without it answers 404 here, where it would ignore an unknown query and
-  // write.
+  // write. 'admin' as PUT /v1/policy (#1295): the dry run admits whoever the write admits, the
+  // installer bearer included (routes.test.ts pins the two flavors equal).
   {
     method: 'POST',
     path: '/v1/policy/dry-run',
-    auth: 'api',
+    auth: 'admin',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'dryRunPolicy',

@@ -416,7 +416,7 @@ apply, with the digest the policy would be stored under and the builds a trust r
 private, or it would be refused, with the control plane's message, the same as the write's (exit
 1, no policy stored, even with `--yes`). `--dry-run` stops after the verdict. It writes only with
 `--yes`, always with `?expect=` the file's digest, and the write is checked again when it is made.
-A control plane without the dry run (API before 1.54.0) answers it `404`: mocactl then prints the
+A control plane without the dry run (API before 1.55.0) answers it `404`: mocactl then prints the
 field-by-field changes alone, with a note, and the write is checked only when it is made. Quotas
 alone are simpler to set with `mocactl sbx templates quota`, which does the
 same. A profile whose `requires` lists X15 must set

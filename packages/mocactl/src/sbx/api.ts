@@ -638,7 +638,7 @@ export class SandboxApiClient extends ControlPlaneClient {
    * no audit entry (on a deployment that has never stored a policy, the first read records the
    * default policy, as GET /v1/policy does): the answer is the digest the write would store the
    * policy under and the builds it would make private, or the refusal the write would give (an
-   * ApiError, as putPolicy's). A control plane without the route (before API 1.54.0) answers 404.
+   * ApiError, as putPolicy's). A control plane without the route (before API 1.55.0) answers 404.
    */
   dryRunPolicy(
     policy: SbxPolicyView['policy'],

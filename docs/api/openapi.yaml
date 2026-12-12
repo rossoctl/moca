@@ -50,9 +50,9 @@ components:
       scheme: bearer
       description: |
         The operator's static `SH_INSTALLER_TOKEN` (sandbox members API): admits the /v1/subjects
-        routes and the operator routes — /v1/policy and /v1/quota (#1295) — acting as the
-        synthetic `installer` subject with the admin role. With none configured every call is
-        refused. An admin's API token is accepted on the same routes instead.
+        routes and the operator routes — /v1/policy and its dry run, and /v1/quota (#1295) —
+        acting as the synthetic `installer` subject with the admin role. With none configured every
+        call is refused. An admin's API token is accepted on the same routes instead.
     egress:
       type: http
       scheme: bearer
@@ -4393,7 +4393,7 @@ paths:
   /v1/policy/dry-run:
     post:
       operationId: dryRunPolicy
-      summary: Check a template policy write without making it (an admin); no policy stored (1.54.0)
+      summary: Check a template policy write without making it (an admin); no policy stored (1.55.0)
       description: |
         PUT /v1/policy's dry run (#1206): the same body and `expect`, the same checks in the same
         order (the admin role, validation, `expect`'s form, the compare-and-set, the widening check
@@ -4405,11 +4405,11 @@ paths:
         under, and `narrowed`, the builds a trust removal would make private. The PUT may still be
         refused if the policy or a template changes in between; with `expect`, a policy change
         is `409 policy_changed`, nothing written.
-        A control plane before 1.54.0 has no such route and answers `404 not_found`, before
+        A control plane before 1.55.0 has no such route and answers `404 not_found`, before
         authentication; a client falls back to its own preview there. The dry run is a route of
         its own rather than a query on the PUT because a control plane ignores a query it does not
         know: given one, an older control plane would write.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       parameters:
         - name: expect
           in: query

@@ -276,11 +276,10 @@ describe('§9.3 test 3 — contract drift', () => {
         // their auth flavor (#1295: the installer bearer is never enrolled, but an API-token
         // caller there still gets 403 not_enrolled); the rest keep the flavor condition, so a
         // future change on them is still caught here.
-        r.path === '/v1/policy' ||
+        r.path.startsWith('/v1/policy') ||
         r.path.startsWith('/v1/quota') ||
         ((r.path.startsWith('/v1/templates') ||
           r.path === '/v1/template-owners' ||
-          r.path === '/v1/policy/dry-run' ||
           r.path === '/v1/me/settings') &&
           r.auth === 'api'),
     ).map((r) => `${r.method} ${r.path}`);

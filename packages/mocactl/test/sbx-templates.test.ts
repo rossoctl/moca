@@ -2325,7 +2325,7 @@ describe('sbx policy apply (#1206; admins)', () => {
     );
     expect(await w.run(['policy', 'apply', '--file', file(edited())])).toBe(0);
     expect(w.out()).toBe(CHANGES);
-    expect(w.err()).toContain('this control plane has no policy dry run (API before 1.54.0)');
+    expect(w.err()).toContain('this control plane has no policy dry run (API before 1.55.0)');
     expect(w.err()).toContain('preview: no policy stored or changed, no audit entry');
     expect(puts(w)).toEqual([]);
     // --dry-run there: the same note, and still no policy stored.

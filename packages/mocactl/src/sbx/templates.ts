@@ -434,7 +434,7 @@ export function policyChanges(before: unknown, after: unknown, path = ''): strin
 /**
  * The control plane's dry run of a policy write (#1206): `apply` with the digest it would store,
  * and the builds it would make private; `refused` with the write's refusal; `unavailable` on a
- * control plane without the dry run (before API 1.54.0), where the preview is the client's own.
+ * control plane without the dry run (before API 1.55.0), where the preview is the client's own.
  */
 type PolicyCheck =
   | { verdict: 'apply'; digest: string; narrowed: { template: string; buildId: string }[] }
@@ -520,7 +520,7 @@ export async function cmdApplyPolicy(
     }
     if (check.verdict === 'unavailable')
       c.io.err(
-        'sbx: note: this control plane has no policy dry run (API before 1.54.0): the changes ' +
+        'sbx: note: this control plane has no policy dry run (API before 1.55.0): the changes ' +
           'above are the file against the stored policy, not checked; the control plane checks ' +
           'the write when it is made (a widening needs an admin named in the settings, and a ' +
           'trust removal names the builds it makes private)',
