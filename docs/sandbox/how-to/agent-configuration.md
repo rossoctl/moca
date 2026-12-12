@@ -9,8 +9,15 @@ sidebar_position: 4
 
 `up` **merges** into these files and never overwrites what you have. If a value already there
 conflicts (say, a `sandbox` MCP server of your own), it stops before doing anything and names the
-file and key. An allow rule for a local tool in `.claude/settings.json` (`Bash(ls:*)`, say) is one:
-move it to `.claude/settings.local.json`, which `up` leaves alone, or delete it.
+file and key.
+
+An allow rule for a local tool in `.claude/settings.json` (`Bash(ls:*)`, say) contradicts the deny
+list `up` writes there, so `up` moves it to `.claude/settings.local.json`, where the deny list
+outranks it, and names each rule it moved. `mocactl sbx rm` moves the rules back, so the file is
+as it was. `.claude/settings.local.json` is merged into as the other files are: its other keys
+stay, a rule already there is not added twice, and a file that is not valid JSON stops `up` with
+nothing written. `mocactl sbx up --no-move-allow` stops on such a rule instead, as a conflict; so
+does Cortex mode, which writes no deny list (below).
 
 | File                                  | What `up` adds                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -21,6 +28,7 @@ move it to `.claude/settings.local.json`, which `up` leaves alone, or delete it.
 | `.pi/mcp.json`                        | `mcpServers.sandbox`: `mocactl sbx mcp` with `exposure: direct`, so Pi declares the sandbox's tools like its own. Pi reads the file only in a project it has been trusted for                                                                                                                                                                                                                                   |
 | `.pi/settings.json`                   | `defaultTools`: a `-name` modifier for each of Pi's local tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `powershell`), so none of them starts. Modifiers, not an empty list, because Pi merges an all-modifier `defaultTools` into the selection of `~/.pi/agent/settings.json`: a global list would survive `[]`, not `-name`                                                                  |
 | `CLAUDE.md`, `AGENTS.md`              | A block between `<!-- sbx:begin -->` and `<!-- sbx:end -->` telling the agent how the sandbox works (below)                                                                                                                                                                                                                                                                                                     |
+| `.claude/settings.local.json`         | Only the allow rules for local tools moved out of `.claude/settings.json` (above), appended to `permissions.allow`; nothing else, and nothing when there are none                                                                                                                                                                                                                                               |
 | `.sbx/`                               | `sandbox.json`, the binding (your sandbox's id and the service URL), and `agent-config.json`, the record of what `up` added. `.sbx/` is listed in `.git/info/exclude`, never in your `.gitignore`                                                                                                                                                                                                               |
 
 An older mocactl also denied `MultiEdit`, `LS` and `NotebookRead`, which current Claude Code does
@@ -105,7 +113,8 @@ at all, and suppresses the question next time. `mocactl sbx doctor` reports it, 
 ```text
 Claude Code: .claude/settings.local.json disabledMcpjsonServers rejects the sandbox MCP server,
 so the agent has neither the sandbox's tools nor its own; delete .claude/settings.local.json
-(mocactl sbx up never writes it) and answer "Use this MCP server" the next time Claude Code asks
+(or only its disabledMcpjsonServers key, which mocactl sbx up never writes) and answer "Use this
+MCP server" the next time Claude Code asks
 ```
 
 Both answers are recorded against the directory you started `claude` **in**, while `.mcp.json` is
@@ -134,7 +143,8 @@ removed the agent configuration sbx up added: .mcp.json, .claude/settings.json, 
 removed .sbx/ (the binding)
 ```
 
-`rm` takes back exactly what `up` added (a value you had before stays), then removes `.sbx/`.
+`rm` takes back exactly what `up` added (a value you had before stays), puts any allow rules it
+moved back in `.claude/settings.json`, then removes `.sbx/`.
 `mocactl sbx rm --keep-config` deletes the sandbox and leaves the configuration. **Pull first:**
 the sandbox's files go with it. `rm` checks, and refuses to delete a sandbox that holds work you
 have not pulled:

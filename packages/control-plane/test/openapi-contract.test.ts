@@ -117,6 +117,7 @@ describe('§9.3 test 3 — contract drift', () => {
       'createdAt',
       'expiresAt',
       'terminatedAt',
+      'dismissedAt',
       'labels',
       'mode',
       'idleTimeoutS',
@@ -270,16 +271,19 @@ describe('§9.3 test 3 — contract drift', () => {
         r.operationId === 'completeDeviceAuth' ||
         r.operationId === 'refreshAuth' ||
         (r.profiles.includes('sandbox') && r.profiles.length === 1 && r.auth === 'api') ||
-        // The template, policy, quota and my-settings routes are on both profiles; on the sandbox
-        // one they check enrollment.
+        // The template, policy, quota and my-settings routes are on both profiles; on the
+        // sandbox one they check enrollment. The policy and quota routes check it whatever
+        // their auth flavor (#1295: the installer bearer is never enrolled, but an API-token
+        // caller there still gets 403 not_enrolled); the rest keep the flavor condition, so a
+        // future change on them is still caught here.
+        r.path.startsWith('/v1/policy') ||
+        r.path.startsWith('/v1/quota') ||
         ((r.path.startsWith('/v1/templates') ||
           r.path === '/v1/template-owners' ||
-          r.path === '/v1/policy' ||
-          r.path.startsWith('/v1/quota') ||
           r.path === '/v1/me/settings') &&
           r.auth === 'api'),
     ).map((r) => `${r.method} ${r.path}`);
-    expect(enrollable.length).toBe(35);
+    expect(enrollable.length).toBe(36);
     const missing = operations()
       .filter(({ path, method }) => enrollable.includes(`${method} ${path}`))
       .filter(({ op }) => !(op as { responses?: Record<string, unknown> }).responses?.['403'])

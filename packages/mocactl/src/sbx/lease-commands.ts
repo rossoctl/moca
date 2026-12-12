@@ -8,7 +8,7 @@ import { ApiError } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
 import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import { rulesFor } from './agent-config.js';
-import type { SbxSandbox } from './api.js';
+import type { SbxBuild, SbxSandbox } from './api.js';
 import { failed, SBX_EXIT, type SbxCtx } from './commands.js';
 import { agoText, lifetimeText, relativeText, validLifetime } from './lifetime.js';
 import {
@@ -240,12 +240,13 @@ const errorCode = (err: unknown): string =>
   err instanceof LeaseControlError || err instanceof ApiError ? err.code : 'failed';
 
 /**
- * `mocactl sbx get [SANDBOX] [--json]`: the record's id, name, owner, template, state, created
- * time, expires or ended time, idle lifetime, mode, epoch, idle timeout and cache drop, and the
- * lease as the worker has it, with its tracked processes. A per-exec sandbox has no lease to ask
- * about (P4-R9). A lease record whose epoch the worker does not know (a set_mode that was pending)
- * gets its set_mode again, with a mode token minted now (spec §8.2). A failed status is shown, not
- * a failed get.
+ * `mocactl sbx get [SANDBOX] [--json]`: the record's id, name, owner, template, build (with the
+ * build's memory and vCPUs, #1260), state, created time, expires or ended time, idle lifetime,
+ * mode, epoch, idle timeout and cache drop, and the lease as the worker has it, with its tracked
+ * processes. A per-exec sandbox has no lease to ask about (P4-R9). A lease record whose epoch the
+ * worker does not know (a set_mode that was pending) gets its set_mode again, with a mode token
+ * minted now (spec §8.2). A failed status is shown, not a failed get, and so is a failed build
+ * lookup. `--json` is the record as the API answers it, its buildId included, with no build lookup.
  */
 export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Promise<number> {
   let s: SbxSandbox;
@@ -314,26 +315,52 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
     c.io.out(JSON.stringify({ sandbox: s, lease, ...(setMode ? { setMode } : {}) }) + '\n');
     return code;
   }
+  // The build the sandbox keeps, not the template's default (#1260): its size is the build's spec.
+  let build: SbxBuild | undefined;
+  if (typeof s.buildId === 'string' && typeof s.template === 'string') {
+    try {
+      build = await c.api.getTemplateBuild(s.template, s.buildId);
+    } catch {
+      if (c.signal?.aborted) return SBX_EXIT.interrupted;
+    }
+  }
   const nowS = Math.floor((c.now ?? c.rt.now)() / 1000);
   const ended = s.state === 'terminated';
   // The idle timeout and cache drop are a lease's: a per-exec sandbox keeps one it was given, unused
-  // until an upgrade (sbx mode keeps it), so it is shown with that said (#1255).
-  const leaseSetting = (v: number): string =>
+  // until an upgrade (sbx mode keeps it), so it is shown with that said (#1255). A live lease's
+  // status carries the values the worker resolves and applies (#1254); prefer those over the stored
+  // request when the worker answered with one.
+  const liveStatus =
+    lease !== null &&
+    !('error' in lease) &&
+    (lease.state === 'active' || lease.state === 'expiring')
+      ? lease
+      : null;
+  const leaseSetting = (stored: number, effective: number | undefined): string =>
     modeRank(s.mode) === 0
-      ? v > 0
-        ? `${v} s (used once in a lease mode)`
+      ? stored > 0
+        ? `${stored} s (used once in a lease mode)`
         : 'n/a (per-exec)'
-      : v > 0
-        ? `${v} s`
-        : 'worker default';
+      : effective !== undefined && effective > 0
+        ? `${effective} s`
+        : stored > 0
+          ? `${stored} s`
+          : 'worker default';
   const rows: Array<[string, string]> = [
     ['id', cellText(s.id)],
     ['name', typeof s.name === 'string' && s.name !== '' ? sanitizeCell(s.name) : '(none)'],
     ['owner', cellText(s.owner)],
     ['template', cellText(s.template)],
+    ['build', buildText(s, build)],
+    ['memory', sizeText(build?.spec?.guest_mb, (n) => `${n} MiB`)],
+    ['vcpus', sizeText(build?.spec?.vcpus, String)],
     [
       'state',
-      cellText(ended && typeof s.reason === 'string' ? `terminated (${s.reason})` : s.state),
+      cellText(
+        ended && typeof s.reason === 'string'
+          ? `terminated (${s.reason}${typeof s.dismissedAt === 'number' ? ', dismissed' : ''})`
+          : s.state,
+      ),
     ],
     ['created', timeText(s.createdAt, (t) => agoText(t, nowS))],
     ...endRows(s, nowS),
@@ -345,8 +372,8 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
       `${cellText(s.mode)} (${Object.hasOwn(MODE_TEXT, s.mode) ? MODE_TEXT[s.mode] : 'unknown mode'})`,
     ],
     ['epoch', `${s.modeEpoch} (raised by each accepted mode change)`],
-    ['idle timeout', leaseSetting(s.idleTimeoutS)],
-    ['cache drop', leaseSetting(s.cacheDropS)],
+    ['idle timeout', leaseSetting(s.idleTimeoutS, liveStatus?.idleTimeoutS)],
+    ['cache drop', leaseSetting(s.cacheDropS, liveStatus?.effectiveCacheDropS)],
     ['lease', leaseText(lease)],
   ];
   // The tracked processes, exited ones included (P5-R16): at lease+processes, or whenever the
@@ -410,6 +437,24 @@ function endRows(s: SbxSandbox, nowS: number): Array<[string, string]> {
       : undefined;
   return end === undefined ? [] : [['ended', timeText(end, (t) => agoText(t, nowS))]];
 }
+
+/**
+ * The sandbox's build id, with the lookup's handle (when it is not the id, as an imported build's
+ * is) and tags: `sha256:… (b-…, default)`. `(not recorded)` for a sandbox from before builds were
+ * recorded (null) or from an older control plane (absent); the id alone when the lookup failed.
+ */
+function buildText(s: SbxSandbox, b: SbxBuild | undefined): string {
+  if (typeof s.buildId !== 'string') return '(not recorded)';
+  const extra = [
+    ...(typeof b?.handle === 'string' && b.handle !== s.buildId ? [b.handle] : []),
+    ...(Array.isArray(b?.tags) ? b.tags.filter((t) => typeof t === 'string') : []),
+  ];
+  return sanitizeCell(extra.length ? `${s.buildId} (${extra.join(', ')})` : s.buildId);
+}
+
+/** A build spec's size, or `(unknown)` when the lookup failed or its spec leaves it out. */
+const sizeText = (v: unknown, text: (n: number) => string): string =>
+  typeof v === 'number' && Number.isFinite(v) ? text(v) : '(unknown)';
 
 function leaseText(lease: LeaseInfo): string {
   if (lease === null) return 'none (per-exec sandboxes have no lease)';

@@ -40,6 +40,32 @@ It exits 0 when every check passes, else 1, and each failure prints its fix. Wha
 | `exec`         | The sandbox does not answer. Retry in a minute; if it persists, tell your operator (`mocactl sbx doctor --json` is what to send)                                                                                                                                                                                                                                                                                                    |
 | `changes`      | A warning, not a failure: the sandbox holds work you have not pulled (`mocactl sbx pull --apply`), or the last push did not finish (`mocactl sbx push`)                                                                                                                                                                                                                                                                             |
 
+## See the API calls a command makes
+
+Set `MOCACTL_DEBUG=http` to print one line per HTTP call to stderr while the command runs:
+
+```bash
+MOCACTL_DEBUG=http mocactl sbx list
+```
+
+```
+[http] GET https://<api host>/v1/sandboxes → 401 (40 ms)
+[http] POST https://<api host>/v1/auth/token → 200 (62 ms)
+[http] GET https://<api host>/v1/sandboxes → 200 (85 ms) [try 2]
+```
+
+Each line is the method, the full URL (so you can see which control plane was called), the status
+or the transport error's code (such as `UND_ERR_CONNECT_TIMEOUT`), and the time until the answer's
+headers arrived. `[try N]` marks the same call made again within one command: here a retry after
+the login's token refresh. The count is per run, so a script that runs the same command twice sees
+it start again at 1. A streamed answer gets a second line when it ends.
+
+No header and no body is printed, and a secret-looking value in a URL's query is printed as
+`REDACTED`, so the lines hold no token and the variable works on every command, `login` and
+`token` included (unlike `--record`, which keeps redacted bodies and is refused there). Output on
+stdout, `--json` included, is unchanged. Work inside the sandbox (`run`, `put`, and the copies
+`up`, `push` and `pull` make) travels over gRPC, not HTTP, and is not printed.
+
 ## Logging in
 
 - **"this account (github:&lt;id&gt;) is not enrolled"**: your GitHub account is not on the
@@ -76,17 +102,24 @@ the cause its message names, then run `up` again.
   file is pushed even when a rule ignores it, so first run `git rm --cached <file>`. To push it
   anyway, raise the cap with `--max-file`; a tree over 256 MiB needs `--max-push`.
 
-- **Your Claude Code settings allow a local tool**:
+- **Your Claude Code settings allow a local tool**, and you ran `up --no-move-allow` or are in
+  Cortex mode:
 
   ```text
-  sbx: .claude/settings.json: permissions.allow lists local built-in tools (Bash(git status:*)), which would act on this machine; move it to .claude/settings.local.json, which up leaves alone, or delete it
+  sbx: .claude/settings.json: permissions.allow lists local built-in tools (Bash(git status:*)), which would act on this machine; move it to .claude/settings.local.json or delete it (without --no-move-allow, up moves it itself)
   ```
 
   `up` turns Claude Code's local tools off with a deny list, and an allow rule for one of them
-  contradicts it. Move the rules it names to `.claude/settings.local.json` (add that file to
-  `.gitignore`), or delete them. Keep a rule that names a sandbox tool, such as
-  `mcp__sandbox__*`. Do not use `--no-agent-config` to get past this: it writes no agent
-  configuration at all, so the agent keeps its local tools and runs every command on your laptop.
+  contradicts it. Without `--no-move-allow`, `up` moves such rules to
+  `.claude/settings.local.json` itself and `rm` moves them back
+  ([When your repository allows local tools](sbx-up-flow.md#when-your-repository-allows-local-tools)).
+  To do it by hand, move the rules it names there, or delete them. Keep a rule that names a
+  sandbox tool, such as `mcp__sandbox__*`. In Cortex mode, which writes no deny list, delete
+  them. Do not use `--no-agent-config` to get past this: it writes no agent configuration at all,
+  so the agent keeps its local tools and runs every command on your laptop.
+
+- **`.claude/settings.local.json` is not valid JSON**: `up` was about to move allow rules into it
+  and stopped, with nothing written. Fix the file, or move the rules by hand.
 
 - **A value conflicts with one `up` writes** (a `sandbox` MCP server of your own, say): the
   message names the file and key. Rename or remove yours.
@@ -103,7 +136,7 @@ the cause its message names, then run `up` again.
 doctor` names what is wrong. Check your user-level settings too, which `doctor` does not read.
 - **The agent has no tools at all**: you declined the `sandbox` MCP server, which writes
   `disabledMcpjsonServers` to `.claude/settings.local.json`. `mocactl sbx doctor` reports it; delete
-  that key (or the file, which `up` never writes) and select **Use this MCP server** the next time
+  that key, which `up` never writes, and select **Use this MCP server** the next time
   Claude Code asks ([details](agent-configuration.md#the-first-claude-asks-about-the-sandbox-server)).
   Or start it with `mocactl sbx claude`, which a past decline does not affect.
 - **`claude -p` says the sandbox tools were denied**: Claude Code ignores the project's allow

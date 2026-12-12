@@ -18,6 +18,21 @@ import {
  * JSON answer's is read at once, after them). A streamed answer (SSE or NDJSON) gets two lines: one
  * when its headers arrive, and one when its body ends (or fails, or the reader stops early), with
  * its bytes and the duration from the request to its last byte.
+ *
+ * A call made again within one command ends in `[try N]`: the Nth attempt at that method and URL
+ * (as printed). That marks a retry, the one after a token refresh too (GET, then POST
+ * /v1/auth/token, then the same GET), and a poll. `--record`'s `try` counts only a run of the same
+ * call in a row, so the refresh in between starts it again at 1; on a terminal the retry is what a
+ * reader looks for, so this one counts across the command. Only within it: a script that runs the
+ * same command twice sees each start again at 1.
+ *
+ * Why no header and no body: `--record` keeps bodies (redacted: a token as its sha256, a host as
+ * its length) and so is refused on `token`, `login`, `logout` and `credentials`, whose bodies are
+ * the secret. These lines carry only what --record keeps verbatim (method, path, status, error
+ * code) plus the URL's host: a record leaves the host out because it may be passed on, while these
+ * lines are for the person at the terminal, who needs it to tell which control plane was called.
+ * With nothing secret on a line there is nothing to refuse, so it is on for every command; the
+ * URL's own secrets (userinfo, a token-like query value) are dropped or redacted below.
  */
 
 /** The categories `MOCACTL_DEBUG` knows (a comma-separated list). */
@@ -36,10 +51,10 @@ export function debugCategories(env: NodeJS.ProcessEnv): { on: Set<string>; unkn
 }
 
 /**
- * Query keys whose value is a secret, lowercased: OAuth's (a code, its state and PKCE verifier, a
- * token of any kind), an API or private key (`apikey`, `x-api-key`, `x-goog-api-key`,
- * `private_key`; not a bare `key` suffix, which `monkey` has too) and a presigned URL's signature
- * or credential. No request mocactl makes today puts one in its query (tokens travel in headers and
+ * Query keys whose value is a secret, lowercased: OAuth's (a code or any `*_code` such as
+ * `device_code`, its state and PKCE verifier, a token of any kind, a `client_assertion`), an
+ * `auth` or `authorization` value, any `*credential`, an API or private key (`apikey`, `x-api-key`, `x-goog-api-key`,
+ * `private_key`; not a bare `key` suffix, which `monkey` has too) and a presigned URL's signature. No request mocactl makes today puts one in its query (tokens travel in headers and
  * bodies); this keeps that true of the line if one ever does.
  */
 const SECRET_QUERY_KEY_RE = new RegExp(
@@ -50,7 +65,15 @@ const SECRET_QUERY_KEY_RE = new RegExp(
     'token$',
     'secret$',
     'signature$',
-    '^x-amz-(credential|security-token)$',
+    '^x-amz-security-token$',
+    // An OAuth device flow's device_code and the like (`^code$` above misses a prefixed one).
+    '_code$',
+    // A signed JWT sent as a client's proof (client_assertion).
+    'assertion$',
+    // A token passed as `?auth=` or `?authorization=`.
+    '^auth(orization)?$',
+    // Any credential (X-Amz-Credential, a client_credential).
+    'credential$',
   ].join('|'),
 );
 
@@ -127,17 +150,23 @@ function streamEnd(e: StreamEnd): string {
 
 /**
  * `fetch`, printing each attempt with `write` (one line, no newline). `now` is a monotonic clock in
- * ms (default `performance.now`).
+ * ms (default `performance.now`). Each wrapper keeps its own `[try N]` count; `main` makes one
+ * per command.
  */
 export function wrapHttpDebug(
   fetchImpl: typeof fetch,
   write: (line: string) => void,
   now: () => number = () => performance.now(),
 ): typeof fetch {
+  const tries = new Map<string, number>();
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const req = input instanceof Request ? input : undefined;
     const method = init?.method ?? req?.method ?? 'GET';
-    const head = `[http] ${method} ${debugUrl(req ? req.url : String(input))} →`;
+    const call = `${method} ${debugUrl(req ? req.url : String(input))}`;
+    const n = (tries.get(call) ?? 0) + 1;
+    tries.set(call, n);
+    const tag = n > 1 ? ` [try ${n}]` : '';
+    const head = `[http] ${call} →`;
     const start = now();
     let res: Response;
     try {
@@ -145,17 +174,17 @@ export function wrapHttpDebug(
     } catch (err) {
       const signal = init?.signal ?? req?.signal;
       write(
-        `${head} ${signal?.aborted ? abortName(signal) : errorName(err)} (${ms(start, now())})`,
+        `${head} ${signal?.aborted ? abortName(signal) : errorName(err)} (${ms(start, now())})${tag}`,
       );
       throw err;
     }
     if (res.body && STREAM_TYPE_RE.test(res.headers.get('content-type') ?? '')) {
-      write(`${head} ${res.status} streaming (${ms(start, now())})`);
+      write(`${head} ${res.status} streaming (${ms(start, now())})${tag}`);
       return tapStream(res, init?.signal ?? req?.signal ?? undefined, (e) =>
-        write(`${head} ${res.status} ${streamEnd(e)} (${ms(start, now())})`),
+        write(`${head} ${res.status} ${streamEnd(e)} (${ms(start, now())})${tag}`),
       );
     }
-    write(`${head} ${res.status} (${ms(start, now())})`);
+    write(`${head} ${res.status} (${ms(start, now())})${tag}`);
     return res;
   }) as typeof fetch;
 }

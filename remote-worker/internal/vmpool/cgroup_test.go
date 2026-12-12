@@ -802,3 +802,43 @@ func TestLeaseFootprintRefusesAnIncompleteStat(t *testing.T) {
 		})
 	}
 }
+
+// #1006: memory.events is hierarchical, so the VM slice's file already counts the
+// per-VM cgroups beneath it. high and max are the two throttle counters the launcher
+// watches; every other counter in the file must not move the answer.
+func TestReadMemoryThrottleEventsSumsHighAndMax(t *testing.T) {
+	dir := t.TempDir()
+	const events = "low 7\nhigh 11\nmax 5\noom 2\noom_kill 1\noom_group_kill 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "memory.events"), []byte(events), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readMemoryThrottleEvents(dir)
+	if err != nil {
+		t.Fatalf("readMemoryThrottleEvents: %v", err)
+	}
+	if got != 16 {
+		t.Fatalf("readMemoryThrottleEvents = %d, want high+max = 16", got)
+	}
+}
+
+// "Cannot tell" is an error, not a zero: the caller turns an error into "no pressure",
+// and a silent zero would be indistinguishable from a real baseline of no events.
+func TestReadMemoryThrottleEventsRefusesUnreadableOrCounterlessFiles(t *testing.T) {
+	for name, events := range map[string]string{
+		"missing":     "",
+		"counterless": "low 3\noom 0\noom_kill 0\n",
+		"garbled":     "high eleven\nmax 0\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if events != "" {
+				if err := os.WriteFile(filepath.Join(dir, "memory.events"), []byte(events), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := readMemoryThrottleEvents(dir); err == nil {
+				t.Fatalf("readMemoryThrottleEvents = %d, nil; want an error", got)
+			}
+		})
+	}
+}

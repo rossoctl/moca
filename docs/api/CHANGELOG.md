@@ -20,7 +20,7 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
-## 1.55.0
+## 1.56.0
 
 Host limits the control plane may narrow, placement first
 ([#1210](https://github.com/rossoctl/moca/issues/1210)). Additive:
@@ -46,6 +46,36 @@ Host limits the control plane may narrow, placement first
   `narrowed: true` on a narrowed host. `GET /v1/admin/settings` keeps `host.{id}.activeLimit` and
   `host.{id}.agentInstall` as the host reported them, and adds `host.{id}.limits` (source
   `store:hosts.json`) for each narrowed host.
+
+## 1.55.0
+
+Dismissing an expired sandbox ([#1222](https://github.com/rossoctl/moca/issues/1222)). Additive:
+
+- `Sandbox.dismissedAt` (epoch seconds or null): set when the owner `DELETE`s a sandbox that had
+  already expired. `reason` stays `expired`. `mocactl sbx list` hides a dismissed sandbox as it
+  hides a deleted one.
+- `DELETE /v1/sandboxes/{id}` answers `dismissedAt` too, and audits `sandbox_dismissed` once. An
+  admin's delete of another user's expired sandbox does not dismiss it.
+- Clients: `sbx list --all` hides dismissed sandboxes too. A mocactl before this release still lists
+  them, as it does not read the field.
+
+A dry run of the policy write ([#1206](https://github.com/rossoctl/moca/issues/1206)). Additive:
+
+- `POST /v1/policy/dry-run` takes `PUT /v1/policy`'s body and `?expect=` and makes its checks, in
+  its order: the admin role, validation, `expect`'s form, the compare-and-set, the widening check
+  and the system-wide trust check. It admits the callers the PUT admits, an admin's API token or the
+  installer bearer (#1295's operator flavor). It refuses as the PUT would, with the same status,
+  code and message (`400 invalid_request`, `403 forbidden`, `409 policy_changed` with the `digest`
+  now, `409 system_wide` with `templates`). It stores or changes no policy and adds no audit entry;
+  on a deployment that has never stored a policy, its first read records the default policy, as
+  `GET /v1/policy` does. Its `200` answers `{dryRun: true, policy, digest, narrowed?}`: the digest
+  the PUT would store the policy under, and the builds a trust removal would make private. A route
+  of its own, not a query on the PUT: a control plane ignores a query it does not know, so an older
+  one would have written. An older control plane answers it `404 not_found`.
+- `mocactl sbx policy apply` shows the dry run's verdict after the field-by-field changes (would
+  apply, with the builds it would make private, or refused, with the control plane's message, exit
+  1, no policy stored), and `--dry-run` stops there. Against a control plane without the route it
+  prints the changes alone, with a note.
 
 ## 1.54.0
 
@@ -107,6 +137,16 @@ A long-poll wanted read for the host agent (#1281). Additive:
   `graced`); with `since` equal to it the request is held until the state changes or `wait` runs
   out. Without `wait` the answer is unchanged. A `since` without `wait`, or a malformed one, is
   `400 invalid_request`.
+
+The policy read says what each profile rule means
+([#1131](https://github.com/rossoctl/moca/issues/1131)). Additive:
+
+- `GET /v1/policy` answers `rules`: each rule a profile's `requires` may name (X1, X10, X11, X12,
+  X14, X15), keyed by its id, with a one-line `summary` of what a create on a profile requiring it
+  must show. It is served from the definitions the create's checks act on, beside `policy` rather
+  than in it, so the policy's `digest` is unchanged and an older client ignores it.
+  `mocactl sbx policy` prints the server's line for each rule a profile requires, and its own for
+  an older control plane; `--json` prints the answer as it came.
 
 ## 1.53.0
 

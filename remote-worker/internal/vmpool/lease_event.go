@@ -25,6 +25,7 @@ type LeaseInfo struct {
 	State       string // LeaseNone, LeaseActive or LeaseExpiring
 	Age         time.Duration
 	IdleTimeout time.Duration
+	CacheDrop   time.Duration // the resolved page-cache drop delay; zero without a live lease
 	Pending     *LeaseEvent
 	Expiry      *LeaseExpiry // set only when State is LeaseExpiring
 	// Tracked is the live lease's full tracked table from its mirror, exited entries with
@@ -63,8 +64,8 @@ const (
 )
 
 // LeaseStatus reports key's lease. A key the pool has never seen reads its state file,
-// if there is one; an invalid key reports no lease, per-exec, epoch unknown. Age and
-// IdleTimeout are zero without a live lease.
+// if there is one; an invalid key reports no lease, per-exec, epoch unknown. Age,
+// IdleTimeout and CacheDrop are zero without a live lease.
 func (p *pool) LeaseStatus(key string) LeaseInfo {
 	info := LeaseInfo{Mode: ModePerExec, State: LeaseNone}
 	if checkKey(key) != nil {
@@ -87,7 +88,7 @@ func (p *pool) LeaseStatus(key string) LeaseInfo {
 	info.State = LeaseActive
 	if l := rp.lease; !l.started.IsZero() { // zero while startLease installs it
 		now := p.clk.Now()
-		info.Age, info.IdleTimeout = now.Sub(l.started), l.idle
+		info.Age, info.IdleTimeout, info.CacheDrop = now.Sub(l.started), l.idle, l.cacheDrop
 		info.Tracked, info.At = slices.Clone(l.tracked), now
 		// Computed as well as read: the sweep sets expiring only on its next tick. l.expiring
 		// implies the maximum duration has passed (the sweep and setLeaseLevelLocked set it

@@ -39,6 +39,8 @@ export interface LeaseStatusView {
   ageMs: number;
   /** 0 = the worker's default. */
   idleTimeoutS: number;
+  /** The page-cache drop delay the worker applies to a live lease, resolved (floor/ceiling); 0 = off or no live lease (#1254). */
+  effectiveCacheDropS?: number;
   /** The last undelivered lease event (a start or an end), kept until acknowledged. */
   pending?: LeaseEvent;
   /** The full tracked-process table, exited entries included (plan 5); absent when empty. */
@@ -125,6 +127,7 @@ export function leaseStatusView(s: LeaseStatus | undefined): LeaseStatusView {
     state,
     ageMs: s?.ageMs ?? 0,
     idleTimeoutS: s?.idleTimeoutS ?? 0,
+    effectiveCacheDropS: s?.effectiveCacheDropS ?? 0,
     ...(s?.pending ? { pending: s.pending } : {}),
     ...(s?.processes.length ? { processes: s.processes.map(trackedProcessView) } : {}),
     ...(s?.stopped.length ? { stopped: s.stopped.map(trackedProcessView) } : {}),

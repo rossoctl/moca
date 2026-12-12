@@ -161,16 +161,18 @@ export async function cmdQuota(c: SbxCtx): Promise<number> {
 }
 
 /**
- * What each rule a profile can require means, in one line (the control plane's PROFILE_RULES;
- * deploy/sbx/template-onboarding/governance/GATING-RULES.md defines them in full). Kept here until
- * GET /v1/policy serves them (#1131); a rule this table does not have is listed without a meaning.
+ * What each rule a profile can require means, in one line (the control plane's
+ * PROFILE_RULE_DESCRIPTIONS; deploy/sbx/template-onboarding/governance/GATING-RULES.md defines them
+ * in full). GET /v1/policy serves them as `rules` (#1131), and its line wins; this table is for an
+ * older control plane that serves none. A rule neither has is listed without a meaning. The control
+ * plane's test/policy-rules.test.ts reads this table and fails if it says otherwise than the server.
  */
 const RULE_SUMMARIES: Record<string, string> = {
-  X1: 'the image passed its gate in full',
+  X1: "a gate record for this image, trusted under the profile's rule, whose gate passed in full",
   X10: "the spec names the image's gate record (source_record_digest)",
   X11: 'no network (egress false)',
-  X12: 'git commits stay refused in the guest',
-  X14: "the probe's expected output was measured on this image",
+  X12: 'the git identity check is skipped only where the gate record shows commits refused',
+  X14: "spec.probe_status says the probe's expectation was measured in a VM or under emulation",
   X15: "size exactly the profile's",
 };
 
@@ -229,20 +231,26 @@ function profileTable(p: SbxPolicy): string {
   );
 }
 
+/**
+ * What a rule means: the control plane's line (`rules`, #1131) when it serves a non-empty one, else
+ * this mocactl's (an older control plane), else none.
+ */
+function ruleSummary(v: SbxPolicyView, id: string): string {
+  const served =
+    isRecord(v.rules) && Object.hasOwn(v.rules, id) && isRecord(v.rules[id])
+      ? v.rules[id].summary
+      : undefined;
+  if (typeof served === 'string' && served.trim() !== '') return cell(served);
+  return Object.hasOwn(RULE_SUMMARIES, id) ? RULE_SUMMARIES[id] : 'not described by this mocactl';
+}
+
 /** One line per rule any profile requires, X1 before X10: its id and what it means. */
-function ruleLegend(p: SbxPolicy): string {
-  const ids = [...new Set(Object.values(p.profiles).flatMap((pr) => pr.requires))].sort((a, b) =>
-    a.localeCompare(b, 'en', { numeric: true }),
+function ruleLegend(v: SbxPolicyView): string {
+  const ids = [...new Set(Object.values(v.policy.profiles).flatMap((pr) => pr.requires))].sort(
+    (a, b) => a.localeCompare(b, 'en', { numeric: true }),
   );
   const width = Math.max(0, ...ids.map((id) => cell(id).length));
-  return ids
-    .map((id) => {
-      const what = Object.hasOwn(RULE_SUMMARIES, id)
-        ? RULE_SUMMARIES[id]
-        : 'not described by this mocactl';
-      return `${cell(id).padEnd(width)}  ${what}\n`;
-    })
-    .join('');
+  return ids.map((id) => `${cell(id).padEnd(width)}  ${ruleSummary(v, id)}\n`).join('');
 }
 
 /**
@@ -300,7 +308,7 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
         'maintenance ON: new sandboxes and activations are refused; live ones keep running\n\n',
       );
     c.io.out(profileTable(p));
-    const legend = ruleLegend(p);
+    const legend = ruleLegend(v);
     if (legend) c.io.out('\n' + legend);
     c.io.out('\n' + registryLines(p) + '\n');
     const q = p.quota;
@@ -424,19 +432,35 @@ export function policyChanges(before: unknown, after: unknown, path = ''): strin
 }
 
 /**
- * `sbx policy apply --file F [--expect DIGEST] [--yes]` (§8; admins). Reads the stored policy and
- * prints what the file changes in it, field by field. Without `--yes` that is all: nothing is
- * written. With it, the whole policy is written as a compare-and-set on the digest the file was
- * built from (`?expect=`), after the login check `templates quota` makes; then the new digest and
- * record, and the builds a trust removal made private. A policy that changed since the file was
- * read is never replaced: nothing is written, exit 1. Every other check (validation, a widening
- * by an admin not named in the settings, a trust a system-wide template needs) is the control
- * plane's, and its refusal is printed as it gave it.
+ * The control plane's dry run of a policy write (#1206): `apply` with the digest it would store,
+ * and the builds it would make private; `refused` with the write's refusal; `unavailable` on a
+ * control plane without the dry run (before API 1.55.0), where the preview is the client's own.
+ */
+type PolicyCheck =
+  | { verdict: 'apply'; digest: string; narrowed: { template: string; buildId: string }[] }
+  | { verdict: 'refused'; status: number; error: string; message: string }
+  | { verdict: 'unavailable' };
+
+/**
+ * `sbx policy apply --file F [--expect DIGEST] [--dry-run | --yes]` (§8; admins). Reads the stored
+ * policy and prints what the file changes in it, field by field. Then the control plane's dry run
+ * (`POST /v1/policy/dry-run`): the write's own checks (validation, a widening by an admin not named
+ * in the settings, a trust a system-wide template needs, the compare-and-set): no policy stored or
+ * changed, no audit entry (on a deployment that has never stored a policy, the first read records
+ * the default policy, as GET /v1/policy does). Its verdict is printed: the write would be made,
+ * with the builds it would make private, or it would be refused, with the control plane's message
+ * (exit 1, no policy stored, `--yes` or not). `--dry-run` stops there. Without `--yes` that is
+ * all: no policy is stored. With it, the
+ * whole policy is written as a compare-and-set on the digest the file was built from (`?expect=`),
+ * after the login check `templates quota` makes; then the new digest and record, and the builds a
+ * trust removal made private. A policy that changed since the file was read is never replaced:
+ * nothing is written, exit 1. A control plane without the dry run (404) gets the client's preview
+ * alone, with a note; the write is still checked when it is made, and its refusal printed as given.
  */
 export async function cmdApplyPolicy(
   c: SbxCtx,
   input: { policy: SbxPolicy; expect: string },
-  opts: { yes?: boolean } = {},
+  opts: { yes?: boolean; dryRun?: boolean } = {},
 ): Promise<number> {
   const changed = (read: string, now: string) =>
     `sbx: nothing written: the policy changed since the file was read (read ${sanitizeRemote(read)}, ` +
@@ -461,12 +485,53 @@ export async function cmdApplyPolicy(
       return SBX_EXIT.ok;
     }
     if (!c.json) c.io.out(changes.map((l) => l + '\n').join(''));
-    if (!opts.yes) {
-      if (c.json) c.io.out(JSON.stringify({ written: false, digest: v.digest, changes }) + '\n');
+    // The control plane's verdict, before anything is written.
+    let check: PolicyCheck;
+    try {
+      const d = await c.api.dryRunPolicy(input.policy, input.expect);
+      check = { verdict: 'apply', digest: d.digest, narrowed: d.narrowed ?? [] };
+    } catch (err) {
+      // 404: no such route (a control plane before it); 400, 403 and 409: the write's refusal.
+      // Anything else (a login to renew, a network error) is reported as any request's.
+      if (!(err instanceof ApiError) || ![400, 403, 404, 409].includes(err.status)) throw err;
+      if (err.code === 'policy_changed') {
+        c.io.err(changed(input.expect, (await c.api.getPolicy()).digest));
+        return SBX_EXIT.failed;
+      }
+      check =
+        err.status === 404
+          ? { verdict: 'unavailable' }
+          : { verdict: 'refused', status: err.status, error: err.code, message: err.message };
+    }
+    const preview = { written: false, digest: v.digest, changes, check };
+    if (check.verdict === 'refused') {
+      if (c.json) c.io.out(JSON.stringify(preview) + '\n');
       c.io.err(
-        'sbx: preview, nothing written: run again with --yes to write it. The control plane ' +
-          'checks it then: a widening needs an admin named in the settings, and a trust removal ' +
-          'names the builds it makes private',
+        'sbx: no policy stored or changed, no audit entry: the control plane would refuse this ' +
+          `write (${sanitizeRemote(check.error)}): ` +
+          sanitizeRemote(check.message),
+      );
+      return SBX_EXIT.failed;
+    }
+    if (check.verdict === 'apply' && !c.json) {
+      c.io.out(`control plane check: would apply, digest ${cell(check.digest)}\n`);
+      for (const n of check.narrowed)
+        c.io.out(`  would turn private: ${cell(n.template)} build ${cell(n.buildId)}\n`);
+    }
+    if (check.verdict === 'unavailable')
+      c.io.err(
+        'sbx: note: this control plane has no policy dry run (API before 1.55.0): the changes ' +
+          'above are the file against the stored policy, not checked; the control plane checks ' +
+          'the write when it is made (a widening needs an admin named in the settings, and a ' +
+          'trust removal names the builds it makes private)',
+      );
+    if (opts.dryRun || !opts.yes) {
+      if (c.json) c.io.out(JSON.stringify(preview) + '\n');
+      c.io.err(
+        opts.dryRun
+          ? 'sbx: dry run: no policy stored or changed, no audit entry'
+          : 'sbx: preview: no policy stored or changed, no audit entry: run again with --yes to ' +
+              'write it',
       );
       return SBX_EXIT.ok;
     }
@@ -480,7 +545,7 @@ export async function cmdApplyPolicy(
       return SBX_EXIT.failed;
     }
     if (c.json) {
-      c.io.out(JSON.stringify({ written: true, changes, ...r }) + '\n');
+      c.io.out(JSON.stringify({ written: true, changes, check, ...r }) + '\n');
       return SBX_EXIT.ok;
     }
     c.io.out(`policy written: digest ${cell(r.digest)}, record ${cell(r.record)}\n`);

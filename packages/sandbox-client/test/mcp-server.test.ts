@@ -27,7 +27,7 @@ import {
   sandboxRules,
 } from '../src/mcp-server.js';
 import { PI_SCHEMAS } from '../src/schemas.js';
-import { LEASE_PROCESSES_RULE, LEASE_RULE } from '../src/tools.js';
+import { LEASE_PROCESSES_RULE, LEASE_RULE, TOOL_NAMES } from '../src/tools.js';
 import { fakeExecRelay, type FakeExecAnswer } from './helpers/fake-relay.js';
 import { received } from './helpers/received.js';
 
@@ -152,9 +152,65 @@ describe('the sandbox MCP server (SBX0 §6.4)', () => {
   it("tells the agent that a refused host is the operator's to allowlist, in every mode (#779)", () => {
     for (const mode of ['per-exec', 'lease', 'lease+processes'] as const) {
       const rules = sandboxRules('/workspace', mode);
-      expect(rules, mode).toContain('A refused host stays refused');
+      expect(rules, mode).toContain('That host stays refused');
       expect(rules, mode).toContain('ask the operator to allowlist it');
     }
+  });
+
+  // #1244: told only "no network beyond the allowlist" and that a refused host stays refused, Claude
+  // took an SSH clone's failed name lookup for a refusal and would not try HTTPS.
+  it('tells the agent to use https:// through the configured egress proxy, in every mode (#1244)', () => {
+    for (const mode of ['per-exec', 'lease', 'lease+processes'] as const) {
+      const rules = sandboxRules('/workspace', mode);
+      expect(rules, mode).toContain('Use `https://` URLs, for git remotes too.');
+      expect(rules, mode).toContain(
+        'In a sandbox with `HTTPS_PROXY` set, HTTP and HTTPS go through that egress proxy, already configured',
+      );
+      expect(rules, mode).toContain('SSH (`git@host:repo`) has no route');
+      expect(rules, mode).toContain(
+        "`GH_TOKEN` there is a placeholder the proxy replaces with the sandbox owner's stored credential",
+      );
+      expect(rules, mode).toContain('Never set, print or ask for a token.');
+      expect(rules, mode).not.toContain('There is no network');
+    }
+  });
+
+  // A container-tier sandbox has no proxy and does have a network device: the proxy facts are said
+  // only for a sandbox with HTTPS_PROXY set, and nothing claims every sandbox lacks a NIC.
+  it('says nothing about the proxy that a container-tier sandbox would contradict (#1244)', () => {
+    const rules = sandboxRules('/workspace');
+    expect(rules).not.toMatch(/no network device/);
+    const network = rules.split('\n').find((l) => l.includes('https://'))!;
+    expect(network.indexOf('with `HTTPS_PROXY` set')).toBeLessThan(network.indexOf('egress proxy'));
+    expect(network.indexOf('with `HTTPS_PROXY` set')).toBeLessThan(network.indexOf('GH_TOKEN'));
+  });
+
+  it('keeps "do not look for another way" to a 403 destination_denied, or no proxy at all (#1244)', () => {
+    const rules = sandboxRules('/workspace');
+    const refusal = rules.split('\n').find((l) => l.includes('another way'));
+    expect(refusal).toBe(
+      '- A host the proxy refuses answers `403 destination_denied`. That host stays refused: do not ' +
+        'retry it or look for another way to reach it; name it to the user, who can ask the operator ' +
+        'to allowlist it. If the proxy cannot be reached at all (`502 egress_unreachable`), this ' +
+        'sandbox has no network: work offline, and do not look for another way out.',
+    );
+    // The network line, where https:// is said, carries no "do not look for another way".
+    const network = rules.split('\n').find((l) => l.includes('https://'));
+    expect(network).toBeDefined();
+    expect(network).not.toContain('another way');
+    expect(network).not.toContain('stays refused');
+  });
+
+  // #1244 triage item 2: the instructions are sent once, so they point to the tool that can be
+  // asked again; it is served in every mode.
+  it('points the agent to sandbox_info when unsure, in every mode (#1244)', () => {
+    for (const mode of ['per-exec', 'lease', 'lease+processes'] as const) {
+      const lines = sandboxRules('/workspace', mode).split('\n');
+      expect(lines, mode).toContain(
+        "- When unsure about the sandbox's network or tools, call `sandbox_info`: it costs no VM.",
+      );
+    }
+    expect(TOOL_NAMES).toContain('sandbox_info');
   });
 
   it('puts a non-default workspace in its instructions', async () => {

@@ -48,6 +48,13 @@ export interface TokenClaims {
    * control plane sets it per request, after verification, discarding any value a token carries.
    */
   enrolled?: boolean;
+  /**
+   * The IdP's group enrolled this subject at LOGIN (#1282): minted only by the login from a
+   * verified id_token's group claim, honored until the token (and its refresh family) end —
+   * unlike `enrolled`, this one IS read from the token, because only the signer ever sets it.
+   * Leaving the group takes effect at the next login.
+   */
+  idpEnrolled?: boolean;
 }
 
 export interface MintInput {
@@ -60,6 +67,8 @@ export interface MintInput {
   iss?: string;
   /** Epoch SECONDS; injectable so expiry tests are not clock-dependent. */
   now?: number;
+  /** The login's IdP-group mark (#1282); see TokenClaims.idpEnrolled. */
+  idpEnrolled?: boolean;
 }
 
 const b64u = (b: Buffer): string => b.toString('base64url');
@@ -233,6 +242,7 @@ export function makeSigner(
         exp: iat + input.ttlSeconds,
         jti: randomUUID(),
         ...(input.sid ? { sid: input.sid } : {}),
+        ...(input.idpEnrolled ? { idpEnrolled: true } : {}),
       };
       return signJws('JWT', claims);
     },

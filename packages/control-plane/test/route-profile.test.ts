@@ -56,6 +56,8 @@ const SHARED = [
   // Effective settings spec: an admin's read of the settings.
   'GET /v1/admin/settings',
   'PUT /v1/policy',
+  // #1206: the policy write's dry run.
+  'POST /v1/policy/dry-run',
   'GET /v1/quota',
   // Template lifecycle spec §6.2.1: the caller's own settings.
   'GET /v1/me/settings',

@@ -140,7 +140,7 @@ describe('GET /v1/admin/settings (effective settings spec)', () => {
       scope: 'policy',
       value: 'base',
       source: 'policy:defaultProfile',
-      writer: 'PUT /v1/policy (no mocactl command yet)',
+      writer: 'PUT /v1/policy (mocactl sbx policy apply)',
     });
     expect(entry(b, 'policy.maintenance')?.value).toBe(false);
     expect(entry(b, 'policy.quota')?.value).toMatchObject({ templates: 100 });

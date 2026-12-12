@@ -93,6 +93,8 @@ login and setup (the harness service; \`mocactl sbx login\` is the sandbox servi
   --version      print this build's version (CLI version: ...), and the control planes' versions
                  and URLs
 
+MOCACTL_DEBUG=http prints each HTTP call a command makes to stderr (method, URL, status, time).
+
 Run \`mocactl COMMAND --help\` for a command's details (\`mocactl sbx --help\` for the sandbox
 service's commands).`;
 
@@ -229,6 +231,9 @@ flags for every command: --control-plane-url URL
   (the control plane says where the harness is; --harness-url URL overrides that)
 --profile NAME: a second login on this machine, with its own config, auth and transcripts
   (or MOCACTL_PROFILE=NAME; the default profile is where it has always been)
+MOCACTL_DEBUG=http: print each HTTP call's method, URL, status and time to stderr, with no header
+  or body (every command but \`harness\`, which draws its screen there); a call made again within
+  one command ends in [try N], so each run of a command starts again at 1
 --json: print the result as JSON on stdout, for a script`;
 
 const CREDENTIAL_FLAGS = ['kind', 'consumer', 'host', 'endpoint'] as const;
@@ -309,7 +314,7 @@ export async function main(
   io: Io,
   deps: MainDeps = {},
 ): Promise<number> {
-  const opened: { recorder?: CallRecorder } = {};
+  const opened: Opened = {};
   // MOCACTL_DEBUG=http: every HTTP attempt on stderr. Every client, `mocactl sbx`'s too, takes
   // its fetch from deps.fetchImpl, so wrapping it here covers every command.
   const debug = debugCategories(env);
@@ -317,13 +322,27 @@ export async function main(
     io.err(`MOCACTL_DEBUG: unknown category "${c}" (known: ${DEBUG_CATEGORIES.join(', ')})`);
   }
   if (debug.on.has('http')) {
-    deps = { ...deps, fetchImpl: wrapHttpDebug(deps.fetchImpl ?? fetch, (l) => io.err(l)) };
+    let muted = false;
+    opened.muteHttpDebug = () => (muted = true);
+    deps = {
+      ...deps,
+      fetchImpl: wrapHttpDebug(deps.fetchImpl ?? fetch, (l) => {
+        if (!muted) io.err(l);
+      }),
+    };
   }
   try {
     return await mainWith(argv, env, io, deps, opened);
   } finally {
     opened.recorder?.close();
   }
+}
+
+/** What `main` opened for the command, and closes or turns off around it. */
+interface Opened {
+  recorder?: CallRecorder;
+  /** Stops MOCACTL_DEBUG=http's lines (set only when it is on): `harness` draws on stderr. */
+  muteHttpDebug?: () => void;
 }
 
 /** mocactl's flags (all but `mocactl sbx`'s): one table, for the parse and for typedWords. */
@@ -380,7 +399,7 @@ async function mainWith(
   env: NodeJS.ProcessEnv,
   io: Io,
   deps: MainDeps,
-  opened: { recorder?: CallRecorder },
+  opened: Opened,
 ): Promise<number> {
   // Every command reaches `resolvePaths`, which throws on an unusable profile name, so the check
   // runs before the `sbx` dispatch too -- MOCACTL_PROFILE is how `mocactl sbx` picks a profile
@@ -968,6 +987,15 @@ async function mainWith(
       if (deps.stdinIsTTY === false) {
         io.err('the interactive UI needs a terminal; for scripts use `mocactl run "prompt"`');
         return 2;
+      }
+      // The interactive UI draws on the terminal, stderr included (#873): a line written under
+      // it would scramble the screen, so MOCACTL_DEBUG=http says it is off here and stops.
+      if (opened.muteHttpDebug) {
+        io.err(
+          'MOCACTL_DEBUG=http is off in the interactive UI (it draws on stderr); ' +
+            'use `mocactl run "prompt"` to see the calls a turn makes',
+        );
+        opened.muteHttpDebug();
       }
       return deps.startInteractive(rt, {
         setup: values.setup === true,
