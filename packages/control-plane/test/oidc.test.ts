@@ -61,6 +61,11 @@ function rig(
   over: {
     /** Overrides for queued replies (discovery, jwks, or a scripted token-endpoint refusal). */
     script?: Record<string, { status: number; body: unknown }[]>;
+    /** Extra OidcProvider options, for the group-claim tests (#1282). */
+    provider?: {
+      groupClaim?: string;
+      enrollGroup?: string;
+    };
   } = {},
 ): Rig {
   const keys = rsa();
@@ -94,6 +99,7 @@ function rig(
     fetch,
     now: () => now.ms,
     store: new MemoryPendingAuthStore(() => now.ms),
+    ...(over.provider ?? {}),
   });
   return { provider, seen, keys, now, idToken };
 }
@@ -357,6 +363,64 @@ describe('id_token verification', () => {
     await signIn(r, start);
     const p = await r.provider.completeDeviceAuth(start.deviceCode);
     expect(p.subject).toBe('oidc:alex@us.ibm.com');
+  });
+});
+
+describe('login-time enrollment from the group claim (#1282)', () => {
+  it('marks a subject whose group is the enroll group, and not one whose is not', async () => {
+    const r = rig({ provider: { groupClaim: 'groups2', enrollGroup: 'rossoctl' } });
+    mint(r, { sub: 'alex@us.ibm.com', groups2: ['other-group', 'rossoctl'] });
+    let start = await r.provider.startDeviceAuth();
+    await signIn(r, start);
+    const inGroup = await r.provider.completeDeviceAuth(start.deviceCode);
+    expect(inGroup.idpEnrolled).toBe(true);
+
+    mint(r, { sub: 'blake@us.ibm.com', groups2: ['other-group'] });
+    start = await r.provider.startDeviceAuth();
+    await signIn(r, start);
+    const outGroup = await r.provider.completeDeviceAuth(start.deviceCode);
+    expect(outGroup.idpEnrolled).toBeUndefined();
+  });
+
+  it('leaves roles to the settings admins: the group confers enrollment, never a role', async () => {
+    const r = rig({ provider: { groupClaim: 'groups2', enrollGroup: 'rossoctl' } });
+    mint(r, { sub: 'alex@us.ibm.com', groups2: ['rossoctl'] });
+    let start = await r.provider.startDeviceAuth();
+    await signIn(r, start);
+    const enrolled = await r.provider.completeDeviceAuth(start.deviceCode);
+    expect(enrolled.idpEnrolled).toBe(true);
+    expect(enrolled.roles).toEqual([]);
+
+    // A settings admin stays an admin with no groups at all.
+    mint(r, { sub: 'admin-sub' });
+    start = await r.provider.startDeviceAuth();
+    await signIn(r, start);
+    const settings = await r.provider.completeDeviceAuth(start.deviceCode);
+    expect(settings.roles).toContain('admin');
+  });
+
+  it('reads an absent or non-string claim as no groups, never a login failure', async () => {
+    const r = rig({ provider: { groupClaim: 'groups2', enrollGroup: 'rossoctl' } });
+    // The claim the provider no longer sends, a claim of the wrong shape, and one whose
+    // only strings name other groups: none of it is the user's fault, so none of it fails
+    // the login — the other enrollment sources decide.
+    const cases: Record<string, unknown>[] = [
+      { sub: 'alex@us.ibm.com' },
+      { sub: 'alex@us.ibm.com', groups2: 'rossoctl' },
+      { sub: 'alex@us.ibm.com', groups2: [17, null, 'other-group', { not: 'a string' }] },
+    ];
+    for (const claims of cases) {
+      mint(r, claims);
+      const start = await r.provider.startDeviceAuth();
+      await signIn(r, start);
+      const p = await r.provider.completeDeviceAuth(start.deviceCode);
+      expect(p.subject).toBe('oidc:alex@us.ibm.com');
+      expect(p.idpEnrolled).toBeUndefined();
+    }
+  });
+
+  it('refuses a group with no claim named, at construction', () => {
+    expect(() => rig({ provider: { enrollGroup: 'rossoctl' } })).toThrow(/SH_OIDC_GROUP_CLAIM/);
   });
 });
 

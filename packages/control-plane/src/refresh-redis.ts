@@ -53,6 +53,7 @@ export const DEFAULT_REFRESH_PREFIX = 'sh:cp:';
 const ISSUE = `
 redis.call('HSET', KEYS[1], 'subject', ARGV[2], 'displayName', ARGV[3], 'label', ARGV[4],
   'createdAt', ARGV[5], 'absExp', ARGV[6], 'idleExp', ARGV[7], 'currentHash', ARGV[8], 'prevHash', '')
+if ARGV[11] == '1' then redis.call('HSET', KEYS[1], 'idpEnrolled', '1') end
 redis.call('PEXPIRE', KEYS[1], ARGV[9])
 redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[9])
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', ARGV[5])
@@ -69,7 +70,7 @@ return 1
 // The step numbers are B14 spec §4.3's.
 const ROTATE = `
 local f = redis.call('HMGET', KEYS[1], 'subject', 'displayName', 'absExp', 'idleExp',
-  'currentHash', 'prevHash', 'revokedAt')
+  'currentHash', 'prevHash', 'revokedAt', 'idpEnrolled')
 local now = tonumber(ARGV[4])
 local subject = f[1]
 local function audit(decision, reason)
@@ -97,7 +98,7 @@ if ARGV[1] == f[6] then                                                         
     local sep = string.find(g, '|', 1, true)
     if now < tonumber(string.sub(g, 1, sep - 1)) then
       audit('refresh_rotated', 'grace_replay')
-      return {'ok', string.sub(g, sep + 1), f[3], subject, f[2], '1'}
+      return {'ok', string.sub(g, sep + 1), f[3], subject, f[2], '1', f[8] or ''}
     end
   end
 end
@@ -114,11 +115,11 @@ redis.call('PEXPIRE', KEYS[1], ttl)
 redis.call('SET', KEYS[2], ARGV[7], 'PX', ttl)
 redis.call('SET', KEYS[3], tostring(now + tonumber(ARGV[6])) .. '|' .. ARGV[3], 'PX', ARGV[6])
 audit('refresh_rotated')
-return {'ok', ARGV[3], f[3], subject, f[2], '0'}
+return {'ok', ARGV[3], f[3], subject, f[2], '0', f[8] or ''}
 `;
 
 /** ROTATE's reply: ok + successor, absExp, subject, displayName, grace flag; or a refusal. */
-type RotateReply = ['ok', string, string, string, string, '0' | '1'] | [RefusalReason];
+type RotateReply = ['ok', string, string, string, string, '0' | '1', string] | [RefusalReason];
 
 // KEYS: family, grace, audit. ARGV: now, fid, reason, auditMaxlen. 1 revoked now, 0 already revoked, -1 gone.
 const REVOKE = `
@@ -187,6 +188,7 @@ export class RedisRefreshStore implements RefreshStore {
           hashRefreshToken(refreshToken),
           String(idleExp - input.nowMs),
           String(AUDIT_MAXLEN),
+          input.idpEnrolled ? '1' : '',
         ],
       });
       this.log({ event: 'audit', decision: 'refresh_issued', subject: input.subject, family });
@@ -243,7 +245,7 @@ export class RedisRefreshStore implements RefreshStore {
         this.log({ event: 'audit', decision, family: fid, reason: reply[0] });
         return { ok: false, reason: reply[0] };
       }
-      const [, refreshToken, absExp, subject, displayName, grace] = reply;
+      const [, refreshToken, absExp, subject, displayName, grace, idp] = reply;
       this.log({
         event: 'audit',
         decision: 'refresh_rotated',
@@ -259,6 +261,7 @@ export class RedisRefreshStore implements RefreshStore {
         subject,
         displayName,
         graceReplay: grace === '1',
+        ...(idp === '1' ? { idpEnrolled: true } : {}),
       };
     });
   }

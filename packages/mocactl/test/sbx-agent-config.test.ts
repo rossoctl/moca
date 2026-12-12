@@ -503,7 +503,11 @@ describe('agent configuration (SBX0 §6.3)', () => {
       'fresh VM',
       'no process survives',
       'persist',
-      "no network beyond the operator's egress allowlist",
+      'that egress proxy, already configured',
+      'Use `https://` URLs',
+      '`502 egress_unreachable`',
+      '`403 destination_denied`',
+      'call `sandbox_info`',
       'one at a time',
       'batch',
     ]) {
@@ -511,11 +515,10 @@ describe('agent configuration (SBX0 §6.3)', () => {
     }
   });
 
-  it("writes the MCP server's own instructions, then the GH_TOKEN steering line, as the block (#568)", () => {
-    expect(RULES).toBe(
-      `## Working in the MOCA sandbox\n\n${MCP_INSTRUCTIONS}\n\n` +
-        "GH_TOKEN in the sandbox is a placeholder that the host replaces with the user's token; never set, print or ask for a token.",
-    );
+  it("writes the MCP server's own instructions, the GH_TOKEN line included, as the block (#568, #1244)", () => {
+    expect(RULES).toBe(`## Working in the MOCA sandbox\n\n${MCP_INSTRUCTIONS}`);
+    expect(RULES).toContain('`GH_TOKEN` there is a placeholder');
+    expect(RULES.split('GH_TOKEN')).toHaveLength(2); // said once, not twice
   });
 
   it('names only tools current Claude Code knows: an unknown deny name warns at every start (#568)', () => {
@@ -823,7 +826,9 @@ describe('agent configuration (SBX0 §6.3)', () => {
       mkdirSync(join(d, file.slice(0, file.lastIndexOf('/'))), { recursive: true });
     writeFileSync(join(d, file), body);
     for (const dryRun of [true, false]) {
-      const err = conflictOf(() => writeAgentConfig(d, { dryRun }));
+      // --no-move-allow: an allow rule for a local tool stops up, as every other conflict does,
+      // instead of being moved to settings.local.json (#1231; sbx-allow-move.test.ts).
+      const err = conflictOf(() => writeAgentConfig(d, { dryRun, moveAllow: false }));
       expect(err.file).toBe(file);
       expect(err.message).toContain(file);
       expect(err.message).toContain(key);

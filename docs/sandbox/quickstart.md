@@ -170,6 +170,8 @@ after 7 days without use, by default.
 
 ## Next steps
 
+- [From `sbx up` to a pull request](how-to/sbx-up-flow.md): the same flow in a repository that
+  commits its own Claude Code settings, through commit, pull request and review.
 - [Run your coding agent](how-to/connect-agents.md): OpenCode, Pi, Codex, IBM Bob, and Claude
   Code in scripts.
 - [Work with a sandbox](how-to/work-with-a-sandbox.md): send later edits, run commands yourself,
