@@ -117,6 +117,7 @@ describe('§9.3 test 3 — contract drift', () => {
       'createdAt',
       'expiresAt',
       'terminatedAt',
+      'dismissedAt',
       'labels',
       'mode',
       'idleTimeoutS',

@@ -236,15 +236,17 @@ a repository's sandbox, in the order you use it:
                                                  --max-file: refuse a file over MiB, default 12)
   mocactl sbx list [--all] [--include-deleted] [--json]
                                                  your sandboxes (--all: everyone's; admins only;
-                                                 --include-deleted: also those ended by sbx rm)
+                                                 --include-deleted: also those sbx rm ended or
+                                                 dismissed)
   mocactl sbx doctor [--sandbox SANDBOX] [--json]
                                                  check login, sandbox, agent config, exec and recent
                                                  calls (exit 0 when every check passes, else 1;
                                                  --sandbox: the sandbox to check)
   mocactl sbx rm [SANDBOX] [--keep-config] [--force] [--json]
-                                                 delete a sandbox (its lease ended first); for the
-                                                 bound one, also take back the agent configuration
-                                                 sbx up added, and .sbx/ (unless --keep-config)
+                                                 delete a sandbox (its lease ended first), or take
+                                                 an expired one off sbx list; for the bound one,
+                                                 also take back the agent configuration sbx up
+                                                 added, and .sbx/ (unless --keep-config)
                                                  (refused while the sandbox has changes not yet
                                                  pulled, unless --force, or when that cannot be
                                                  checked)
@@ -1904,7 +1906,7 @@ async function sbxMainWith(
     ...(deps.random ? { random: deps.random } : {}),
   };
   if (byName !== undefined) {
-    const found = await resolveSandboxName(ctx, byName);
+    const found = await resolveSandboxName(ctx, byName, { expired: command === 'rm' });
     if (typeof found === 'number') return found;
     id = found;
   }

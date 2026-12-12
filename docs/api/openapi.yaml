@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.54.0
+  version: 1.55.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -647,6 +647,7 @@ components:
           createdAt,
           expiresAt,
           terminatedAt,
+          dismissedAt,
           labels,
           mode,
           idleTimeoutS,
@@ -699,6 +700,12 @@ components:
         terminatedAt:
           type: [integer, 'null']
           description: epoch seconds; the delete time or expiresAt; null while ready
+        dismissedAt:
+          type: [integer, 'null']
+          description: |
+            epoch seconds: when the owner deleted the sandbox after it had expired; `reason` stays
+            `expired`. Clients hide a dismissed sandbox from the owner's list as they hide a deleted
+            one. Null otherwise
         labels:
           type: object
           maxProperties: 16
@@ -5825,6 +5832,8 @@ paths:
       description: |
         Idempotent: deleting a terminated sandbox answers 200 with how it ended. The caller's own;
         admins may delete any. The host janitor frees the workspace later (sandbox-service spec §8.3).
+        The owner's delete of an expired sandbox dismisses it: `reason` stays `expired` and
+        `dismissedAt` is set, once. An admin's delete of another user's expired sandbox does not.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       responses:
@@ -5834,11 +5843,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [id, state, reason]
+                required: [id, state, reason, dismissedAt]
                 properties:
                   id: { type: string }
                   state: { type: string, enum: [terminated] }
                   reason: { type: string, enum: [deleted, expired] }
+                  dismissedAt:
+                    type: [integer, 'null']
+                    description: epoch seconds; as on `Sandbox`
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/NotEnrolled' }
         '404': { $ref: '#/components/responses/NotFound' }

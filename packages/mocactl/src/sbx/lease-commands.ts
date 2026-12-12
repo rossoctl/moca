@@ -343,7 +343,11 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
     ['template', cellText(s.template)],
     [
       'state',
-      cellText(ended && typeof s.reason === 'string' ? `terminated (${s.reason})` : s.state),
+      cellText(
+        ended && typeof s.reason === 'string'
+          ? `terminated (${s.reason}${typeof s.dismissedAt === 'number' ? ', dismissed' : ''})`
+          : s.state,
+      ),
     ],
     ['created', timeText(s.createdAt, (t) => agoText(t, nowS))],
     ...endRows(s, nowS),

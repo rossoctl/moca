@@ -20,6 +20,18 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.55.0
+
+Dismissing an expired sandbox ([#1222](https://github.com/rossoctl/moca/issues/1222)). Additive:
+
+- `Sandbox.dismissedAt` (epoch seconds or null): set when the owner `DELETE`s a sandbox that had
+  already expired. `reason` stays `expired`. `mocactl sbx list` hides a dismissed sandbox as it
+  hides a deleted one.
+- `DELETE /v1/sandboxes/{id}` answers `dismissedAt` too, and audits `sandbox_dismissed` once. An
+  admin's delete of another user's expired sandbox does not dismiss it.
+- Clients: `sbx list --all` hides dismissed sandboxes too. A mocactl before this release still lists
+  them, as it does not read the field.
+
 ## 1.54.0
 
 "My settings": a user reads what applies to them, with who may change each. Additive:
