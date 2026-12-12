@@ -13,8 +13,16 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 CHECK="$SRC/deploy/sbx/templates-check.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-fail() { echo "FAIL: $*" >&2; [[ -f "$TMP/out" ]] && sed 's/^/  | /' "$TMP/out" >&2; exit 1; }
-pass() { echo "ok - $*"; }
+# fail also records the failure in $TMP/failed: checks inside a `( ... )` subshell would otherwise
+# be lost on GNU bash 3.2 (the deploy-scripts-bash32 job), where a failed subshell does not stop the
+# suite under set -e. pass and the last line check the record.
+fail() { echo "FAIL: $*" >&2; [[ -f "$TMP/out" ]] && sed 's/^/  | /' "$TMP/out" >&2; echo "$*" >>"$TMP/failed"; exit 1; }
+no_failures() {
+  [[ ! -s "$TMP/failed" ]] && return 0
+  echo "templates-check.test.sh: $(wc -l <"$TMP/failed" | tr -d ' ') check(s) failed in a subshell" >&2
+  exit 1
+}
+pass() { no_failures; echo "ok - $*"; }
 command -v node >/dev/null && command -v jq >/dev/null || { echo 'SKIP: templates-check.test.sh needs node and jq'; exit 0; }
 # The check keeps a failed run's logs under $TMPDIR: this test's own, removed with it.
 export TMPDIR="$TMP/tmp"
@@ -147,3 +155,4 @@ for c in 'MOCK_ONE_WORKER=1:routing: every template has its own worker' \
   [[ "$(live_left)" == 0 ]] || fail "${c%%:*}: $(live_left) sandboxes left live"
 done
 pass 'fails the matching check for one worker, an accepted unknown template, a leaking probe, a lax relay, B reaching A; cleans up each time'
+no_failures

@@ -21,9 +21,14 @@ set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$DIR/build-snapshot.sh"
 fails=0
+# check also records a failure in $FAILED_LOG: a check run inside a `( ... )` or `$( ... )` subshell
+# increments only the subshell's copy of fails, so the counter alone would lose it (on every bash).
+# The verdict at the end takes the record when it holds more failures than the counter.
+FAILED_LOG="$(mktemp)"
 check() { if [ "$2" = "$3" ]; then echo "  ok: $1"; else
   echo "  FAIL: $1 (want '$3', got '$2')"
   fails=$((fails + 1))
+  echo "$1" >>"$FAILED_LOG"
 fi; }
 
 echo "== the script exists and is shellcheck-clean"
@@ -2696,5 +2701,8 @@ for vmm in firecracker cloud-hypervisor; do
 done
 }
 
+recorded="$(wc -l <"$FAILED_LOG" | tr -d ' ')"
+rm -f "$FAILED_LOG"
+[ "$recorded" -le "$fails" ] || fails="$recorded"
 if [ "$fails" -eq 0 ]; then echo "PASS"; else echo "FAIL ($fails)"; fi
 exit "$fails"

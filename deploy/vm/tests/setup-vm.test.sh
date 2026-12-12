@@ -156,8 +156,16 @@ MOCK
 chmod +x "$TMP/bin/id"
 export PATH="$TMP/bin:$PATH"
 
-fail() { echo "FAIL: $*" >&2; exit 1; }
-pass() { echo "ok - $*"; }
+# fail also records the failure in $TMP/failed: checks inside a `( ... )` subshell would otherwise
+# be lost on GNU bash 3.2 (the deploy-scripts-bash32 job), where a failed subshell does not stop the
+# suite under set -e. pass and the last line check the record.
+fail() { echo "FAIL: $*" >&2; echo "$*" >>"$TMP/failed"; exit 1; }
+no_failures() {
+  [[ ! -s "$TMP/failed" ]] && return 0
+  echo "setup-vm.test.sh: $(wc -l <"$TMP/failed" | tr -d ' ') check(s) failed in a subshell" >&2
+  exit 1
+}
+pass() { no_failures; echo "ok - $*"; }
 
 export SH_SOURCE_ONLY=1
 export SH_UNIT_DIR="$TMP/units" SH_ENV_DIR="$TMP/etc" SH_SANDBOX_COUNT=3
@@ -2073,4 +2081,5 @@ grep -qE 'set SH_TURNS_PER_WORKER.*systemctl start sh-supervisor\.service' <<<"$
   fail "a stopped supervisor must still be told to set SH_TURNS_PER_WORKER and start it: $stopped_out"
 pass "closing message follows whether the supervisor is actually running"
 
+no_failures
 echo "all setup-vm.sh tests passed"
