@@ -1920,9 +1920,12 @@ soon as the wanted state changes (an activate, a release, a retire, a preemption
 running out) or after N seconds, then reports its inventory and applies the state again, read under
 the lock as before, so a build poll is never locked out by a held request. The N seconds count from
 the request's arrival, the control plane's reads included: it starts no re-read the time left cannot
-cover, so the answer comes within N seconds however long a read takes under load (#1315). The run
-does so for `SBX_AGENT_WANTED_LOOP_S` (30-240, default 210), then exits, and the timer starts the
-next run. A
+cover, so the answer comes within N seconds however long a read takes under load (#1315). Each held
+read logs one line with its start, length and outcome
+(`{"agent":"wanted-round","start":…,"after":…,"outcome":"answer"|"time-up"|"failed","status":…}`),
+and a `504` one error line naming the Route's (or a proxy's) timeout, likely below the hold, and
+`SBX_AGENT_WANTED_WAIT_S`. The run does so for `SBX_AGENT_WANTED_LOOP_S` (30-240, default 210),
+then exits, and the timer starts the next run. A
 control plane that sends no `version` (before API 1.54.0), or a held read that fails, ends the loop:
 the timer takes over, as without the setting. It applies at most once a second, however the
 answers come, and logs each loop's start and end (`{"agent":"wanted-loop","event":"start"|"end",…}`),

@@ -1816,9 +1816,11 @@ check_host() {
 # its answer only wakes the loop: the inventory is reported and activation reads the state again
 # under the lock and applies it, as a timer run does. Ends after SBX_AGENT_WANTED_LOOP_S, or at once
 # (the timer then runs the next pass as before) when the control plane sends no version or a held
-# read fails.
+# read fails. Each held read logs one round line (#1315): its start (UTC), its length in seconds and
+# its outcome, `answer` (the state changed), `time-up` (the hold ran out, the same version) or
+# `failed`, with the HTTP status (000: no answer); a 504's error line names the likely cause.
 wanted_loop() {
-  local end v t0 rounds=0 why='' start=$SECONDS
+  local end v t0 rounds=0 why='' start=$SECONDS r0 rat code outcome got
   end=$(($(date +%s) + SBX_AGENT_WANTED_LOOP_S))
   # Each loop's start and end, so an activation that lands between two runs (the timer's gap) can
   # be told from one the loop applied.
@@ -1831,8 +1833,21 @@ wanted_loop() {
       why='no version'; break
     fi
     (($(date +%s) < end)) || { why='loop time up'; break; }
-    if ! api GET "/v1/hosts/$SBX_HOST_ID/wanted?wait=$SBX_AGENT_WANTED_WAIT_S&since=$v" >/dev/null; then
-      error 'held wanted read failed: polling on the timer'
+    rat="$(date -u +%Y-%m-%dT%H:%M:%SZ)" r0=$SECONDS
+    code="$(api_status GET "/v1/hosts/$SBX_HOST_ID/wanted?wait=$SBX_AGENT_WANTED_WAIT_S&since=$v" '' "$WORK/held.json")"
+    if [[ "$code" == 2[0-9][0-9] ]]; then
+      got="$(jq -r '.version // empty' "$WORK/held.json" 2>/dev/null)" || got=''
+      if [[ "$got" == "$v" ]]; then outcome=time-up; else outcome=answer; fi
+    else outcome=failed; fi
+    say "{\"agent\":\"wanted-round\",\"start\":\"$rat\",\"after\":$((SECONDS - r0)),\"outcome\":\"$outcome\",\"status\":$((10#$code)),\"wait\":$SBX_AGENT_WANTED_WAIT_S}"
+    if [[ "$outcome" == failed ]]; then
+      # A 504 is a gateway's: the Route's (or a proxy's) timeout ran out before the control plane
+      # answered, which it does within SBX_AGENT_WANTED_WAIT_S (#1315).
+      if [[ "$code" == 504 ]]; then
+        error "held wanted read failed with 504: the Route's (or a proxy's) timeout is likely below the hold (SBX_AGENT_WANTED_WAIT_S=$SBX_AGENT_WANTED_WAIT_S); raise that timeout above it or lower SBX_AGENT_WANTED_WAIT_S: polling on the timer"
+      else
+        error 'held wanted read failed: polling on the timer'
+      fi
       why='held read failed'; break
     fi
     # At least a second between applies, whatever the answers: a state that keeps reading as
