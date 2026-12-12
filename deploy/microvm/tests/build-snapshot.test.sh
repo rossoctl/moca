@@ -2729,6 +2729,8 @@ bvm_snippet="$bvm_root/snippet.sh"
   fn_body build_vm_parent_ready
   fn_body build_vm_memory_controller
   fn_body build_vm_sweep_stale
+  fn_body build_vm_sweep_stale_scopes
+  fn_body build_vm_scope_enter
   fn_body build_vm_join_probe
   fn_body build_vm_exec
   fn_body build_vm_cgroup_release
@@ -2739,8 +2741,10 @@ mkdir -p "$bvm_root/bin" "$bvm_root/sysd"
 # shellcheck disable=SC2016
 printf '%s\n' '#!/bin/sh' \
   'printf "vmm pid=%s argv=%s\n" "$$" "$*" >>"$BVM_LOG"' \
-  'for d in "$BVM_CG"/sbx.slice/build-*; do [ -d "$d" ] || continue' \
-  '  printf "vmm cg=%s procs=%s max=%s\n" "${d##*/}" "$(cat "$d/cgroup.procs" 2>/dev/null)" "$(cat "$d/memory.max")" >>"$BVM_LOG"; done' \
+  'for d in "$BVM_CG"/sbx.slice/build-* "$BVM_CG"/sbx.slice/*.scope/build-*-quiesce "$BVM_CG"/sbx.slice/*.scope/build-*-verify; do' \
+  '  [ -d "$d" ] || continue' \
+  '  printf "vmm cg=%s procs=%s max=%s\n" "${d##*/}" "$(cat "$d/cgroup.procs" 2>/dev/null)" "$(cat "$d/memory.max")" >>"$BVM_LOG"' \
+  '  printf "vmm path=%s\n" "${d#"$BVM_CG"/}" >>"$BVM_LOG"; done' \
   'exit 0' >"$bvm_root/bin/chroot"
 # A systemctl that starts sbx.slice the way systemd does: by creating its cgroup. On PATH only when asked.
 # shellcheck disable=SC2016
@@ -2800,11 +2804,17 @@ bvm_run() {
     QUIESCE_VM_MEMORY_MAX_MB=4160 VERIFY_VM_MEMORY_MAX_MB=2080
     STAGE="$bvm_root/stage" CLEANUP_PID="" CLEANUP_JAIL="" CLEANUP_EXTRA_DIR="" CLEANUP_FS_PID=""
     CLEANUP_PENDING_DIR="" CLEANUP_UNSEALED_OUT="" CLEANUP_BUILD_VM_CG="" BUILD_VM_ROLE=""
+    BUILD_VM_SCOPE_DIR="" BUILD_VM_PROC_CGROUP="$bvm_root/proc-cgroup"
     mkdir -p "$STAGE/run"
     : "$BUILD_VM_MEMORY_BOUND" "$BUILD_VM_PARENT_CGROUP" "$BUILD_VM_CGROUP_ROOT" "$QUIESCE_VM_MEMORY_MAX_MB" \
-      "$VERIFY_VM_MEMORY_MAX_MB" "$BUILD_VM_ROLE"
+      "$VERIFY_VM_MEMORY_MAX_MB" "$BUILD_VM_ROLE" "$BUILD_VM_PROC_CGROUP" "$BUILD_VM_SCOPE_DIR"
     # shellcheck disable=SC1090
     . "$bvm_snippet"
+    # BVM_SCOPE=1: the run inside the build's own scope, as build_vm_scope_reexec leaves it (#1124).
+    if [ -n "${BVM_SCOPE:-}" ]; then
+      export SBX_BUILD_IN_SCOPE=1
+      build_vm_scope_enter
+    fi
     trap cleanup_on_exit EXIT
     jail="$STAGE"
     build_vm_cgroup_create "$role"
@@ -2995,6 +3005,217 @@ check "the usage documents the four settings" \
   "$(bash "$SCRIPT" --help 2>&1 | grep -cE '^(BUILD_VM_MEMORY_BOUND|BUILD_VM_PARENT_CGROUP|QUIESCE_VM_MEMORY_MAX_MB|VERIFY_VM_MEMORY_MAX_MB) ')" "4"
 check "the defaults: 2 x (guest + 32) for the quiesce VM, guest + 32 for the verify VM" \
   "$(grep -cF 'QUIESCE_VM_MEMORY_MAX_MB="${QUIESCE_VM_MEMORY_MAX_MB:-$((2 * (GUEST_RAM_MB + BUILD_VM_OVERHEAD_MB)))}"' "$SCRIPT") $(grep -cF 'VERIFY_VM_MEMORY_MAX_MB="${VERIFY_VM_MEMORY_MAX_MB:-$((GUEST_RAM_MB + BUILD_VM_OVERHEAD_MB))}"' "$SCRIPT")" "1 1"
+
+echo "== #1124: under systemd the build runs in its own delegated scope, and its VMs' cgroups in that scope"
+# Measured on a KVM host with no worker installed (fresh, or after the last worker's uninstall):
+# sbx.slice has no unit file, the build gets a bare transient slice, and its cgroup.subtree_control
+# is empty, so a cgroup made directly in it has no memory.max. A scope with MemoryAccounting=yes is
+# a unit systemd enables memory for, and Delegate=yes lets the script enable it for its own children.
+#
+# Static: the script moves itself into its leaf before it enables memory for the scope's children
+# (cgroup v2's no-internal-processes rule), and the re-exec comes before $STAGE and the EXIT trap.
+enter_body="$(fn_body build_vm_scope_enter)"
+procs_line="$(printf '%s\n' "$enter_body" | grep -nF '"$leaf/cgroup.procs"' | head -n1 | cut -d: -f1)"
+memory_line="$(printf '%s\n' "$enter_body" | grep -nF "'+memory\n' >\"\$dir/cgroup.subtree_control\"" | head -n1 | cut -d: -f1)"
+check "build_vm_scope_enter moves the script into its leaf before it writes +memory" \
+  "$([ -n "$procs_line" ] && [ -n "$memory_line" ] && [ "$procs_line" -lt "$memory_line" ] && echo yes || echo no)" "yes"
+reexec_line="$(grep -n '^build_vm_scope_reexec ' "$SCRIPT" | head -n1 | cut -d: -f1)"
+stage_line="$(grep -n '^STAGE=' "$SCRIPT" | head -n1 | cut -d: -f1)"
+trap_line="$(grep -n '^trap cleanup_on_exit EXIT' "$SCRIPT" | head -n1 | cut -d: -f1)"
+check "the re-exec and the scope's set-up run before \$STAGE and the EXIT trap exist" \
+  "$([ -n "$reexec_line" ] && [ -n "$stage_line" ] && [ "$reexec_line" -lt "$stage_line" ] && [ "$stage_line" -lt "$trap_line" ] && sed -n "$((reexec_line + 1))p" "$SCRIPT")" "build_vm_scope_enter"
+
+# build_vm_scope_slice: the scope is used only for a parent at systemd's own path for its slice.
+slice_snippet="$(fn_body build_vm_scope_slice)"
+for case_want in "sbx.slice:sbx.slice" "sbx.slice/sbx-x.slice:sbx-x.slice" "a.slice/a-b.slice/a-b-c.slice:a-b-c.slice" \
+  "a.slice/b.slice:NONE" "sbx-x.slice:NONE" "sbx.slice/pool:NONE" "machine:NONE"; do
+  p="${case_want%%:*}" want="${case_want#*:}"
+  got="$(eval "$slice_snippet"; build_vm_scope_slice "$p" || echo NONE)"
+  check "build_vm_scope_slice $p -> $want" "$got" "$want"
+done
+
+# Behavioral, in the harness above: the run inside the scope (BVM_SCOPE=1). scope_tree KIND: the tree
+# as systemd leaves it once the scope is started. fresh: a host with no worker installed, sbx.slice a
+# bare transient slice with an empty cgroup.subtree_control; uninstalled: after the last worker's
+# uninstall, no worker slice and memory dropped from sbx.slice's cgroup.subtree_control by a reload;
+# nomem: the scope's own cgroup.subtree_control cannot be written; elsewhere: the build is not in its
+# scope at all.
+scope_rel="sbx.slice/sbx-build-$$.scope"
+scope_dir="$bvm_root/cg/$scope_rel"
+scope_tree() {
+  rm -rf "$bvm_root/cg"
+  mkdir -p "$scope_dir"
+  echo "cpu io memory pids" >"$bvm_root/cg/cgroup.controllers"
+  echo "memory pids" >"$bvm_root/cg/sbx.slice/cgroup.controllers"
+  case "$1" in
+    uninstalled) echo "pids" >"$bvm_root/cg/sbx.slice/cgroup.subtree_control" ;;
+    *) : >"$bvm_root/cg/sbx.slice/cgroup.subtree_control" ;;
+  esac
+  echo "memory pids" >"$scope_dir/cgroup.controllers"
+  echo "$$" >"$scope_dir/cgroup.procs"
+  case "$1" in
+    nomem) mkdir -p "$scope_dir/cgroup.subtree_control" ;; # a directory: neither read nor written
+    *) : >"$scope_dir/cgroup.subtree_control" ;;
+  esac
+  case "$1" in
+    elsewhere) echo "0::/user.slice/session-1.scope" ;;
+    *) echo "0::/$scope_rel" ;;
+  esac >"$bvm_root/proc-cgroup"
+}
+bvm_vms_left() { find "$bvm_root/cg" \( -name 'build-*-quiesce' -o -name 'build-*-verify' \) | wc -l | tr -d ' '; }
+
+for kind in fresh uninstalled; do
+  for role in quiesce verify; do
+    case "$role" in
+      quiesce) want_max="$q_bytes" ;;
+      verify) want_max="$v_bytes" ;;
+    esac
+    for mode in auto required; do
+      scope_tree "$kind"
+      slice_sc="$(cat "$bvm_root/cg/sbx.slice/cgroup.subtree_control")"
+      rc="$(BVM_SCOPE=1 bvm_run "$mode" "$role" ok 0)"
+      vmm_pid="$(sed -n 's/^vmm pid=\([0-9]*\) .*/\1/p' "$bvm_root/log")"
+      check "scope, $kind host, $mode, $role: exit 0, the VMM bounded in the scope's build-<pid>-$role at its setting" \
+        "$rc $(grep -cx "vmm path=$scope_rel/build-$$-$role" "$bvm_root/log") $(grep -cE "^vmm cg=build-$$-$role procs=$vmm_pid max=$want_max\$" "$bvm_root/log")" "0 1 1"
+      check "scope, $kind host, $mode, $role: no build cgroup made directly in sbx.slice" \
+        "$(find "$bvm_root/cg/sbx.slice" -maxdepth 1 -name 'build-*' | wc -l | tr -d ' ')" "0"
+      check "scope, $kind host, $mode, $role: the script moved into its leaf, +memory written to the scope's own cgroup.subtree_control" \
+        "$(cat "$scope_dir/build-$$-main/cgroup.procs") $(cat "$scope_dir/cgroup.subtree_control")" "$$ +memory"
+      check "scope, $kind host, $mode, $role: sbx.slice's cgroup.subtree_control untouched, the VM's cgroup removed, no warning" \
+        "$(cat "$bvm_root/cg/sbx.slice/cgroup.subtree_control")|$(bvm_vms_left)|$(grep -c 'warning' "$bvm_root/err")" "$slice_sc|0|0"
+    done
+  done
+done
+scope_tree fresh
+rc="$(BVM_SCOPE=1 bvm_run auto quiesce ok 0)"
+check "scope: the log names the scope and the leaf" \
+  "$(grep -cF "the build runs in its delegated scope $scope_dir (in $scope_dir/build-$$-main)" "$bvm_root/err")" "1"
+scope_tree fresh
+rc="$(BVM_SCOPE=1 bvm_run auto quiesce oom 0)"
+check "scope: an OOM kill at the bound fails the build, naming the VM's cgroup in the scope" \
+  "$rc $(grep -cF "the quiesce VM was OOM-killed at its memory bound, memory.max $q_bytes bytes (QUIESCE_VM_MEMORY_MAX_MB=4160), inside its own cgroup $scope_dir/build-$$-quiesce" "$bvm_root/err") $(bvm_vms_left)" "1 1 0"
+# The same fresh host on the direct path (no scope), the measured gap: auto runs unbounded, required refuses.
+scope_tree fresh
+rc="$(bvm_run auto quiesce ok 0)"
+check "the direct path on a fresh host (sbx.slice's subtree_control empty): auto warns and runs unbounded" \
+  "$rc $(grep -c '^vmm cg=' "$bvm_root/log") $(grep -cF "the memory controller is not enabled for $bvm_root/cg/sbx.slice's children" "$bvm_root/err")" "0 0 1"
+scope_tree fresh
+rc="$(bvm_run required quiesce ok 0)"
+check "the direct path on a fresh host: required refuses before the VMM starts" \
+  "$rc $(grep -c '^vmm pid=' "$bvm_root/log") $(grep -cF "BUILD_VM_MEMORY_BOUND=required, but the quiesce VM cannot be bounded: the memory controller is not enabled for $bvm_root/cg/sbx.slice's children (its cgroup.subtree_control)" "$bvm_root/err")" "1 0 1"
+
+# Where the scope cannot be made ready: auto warns and takes the direct path (here, on a fresh host,
+# unbounded with its own warning); required refuses before the VMM starts, naming the reason.
+for kind_why in "nomem:cannot enable the memory controller for $scope_dir's children" \
+  "elsewhere:the build is not in its scope sbx-build-$$.scope"; do
+  kind="${kind_why%%:*}" why="${kind_why#*:}"
+  scope_tree "$kind"
+  rc="$(BVM_SCOPE=1 bvm_run auto quiesce ok 0)"
+  check "scope, $kind: auto warns, naming why, and takes the direct path" \
+    "$rc $(grep -cF "warning: $why" "$bvm_root/err") $(grep -cF "the build VMs' cgroups are made directly in $bvm_root/cg/sbx.slice instead" "$bvm_root/err") $(grep -c '^vmm path=' "$bvm_root/log")" "0 1 1 0"
+  scope_tree "$kind"
+  rc="$(BVM_SCOPE=1 bvm_run required quiesce ok 0)"
+  check "scope, $kind: required refuses before the VMM starts, naming why" \
+    "$rc $(grep -c '^vmm pid=' "$bvm_root/log") $(grep -cF "BUILD_VM_MEMORY_BOUND=required, but the build VMs cannot be bounded in the build's scope: $why" "$bvm_root/err")" "1 0 1"
+done
+
+# A SIGKILLed build's scope is held by its VMMs: the next build sweeps their cgroups and the gone
+# build's leaf, so the scope empties; a live build's scope is left alone.
+scope_tree fresh
+sleep 0 &
+dead_pid=$!
+wait "$dead_pid"
+sleep 30 &
+orphan=$!
+sleep 30 &
+live=$!
+stale="$bvm_root/cg/sbx.slice/sbx-build-$dead_pid.scope"
+mkdir -p "$stale/build-$dead_pid-verify" "$stale/build-$dead_pid-main" "$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce"
+echo "$orphan" >"$stale/build-$dead_pid-verify/cgroup.procs"
+echo 1 >"$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce/memory.max"
+rc="$(BVM_SCOPE=1 bvm_run auto quiesce ok 0)"
+sleep 0.2
+check "a stale scope (its build gone): its VMM is killed, its cgroups and the scope removed" \
+  "$rc $(ps -p "$orphan" >/dev/null 2>&1 && echo alive || echo killed) $([ -d "$stale" ] && echo kept || echo removed)" "0 killed removed"
+check "a live build's scope is left alone" \
+  "$(cat "$bvm_root/cg/sbx.slice/sbx-build-$live.scope/build-$live-quiesce/memory.max" 2>/dev/null)" "1"
+kill "$orphan" "$live" 2>/dev/null || true
+wait "$orphan" "$live" 2>/dev/null || true
+
+# The re-exec, run for real: the whole script, with a fake systemd-run that records its argv, starts
+# the scope the way systemd does (its cgroup, and /proc/self/cgroup naming it) and execs the command,
+# as systemd-run --scope does, so the pid stays the same. A fake id says root. TMPDIR names a
+# directory that does not exist, so the run stops at $STAGE's mktemp, after the scope's set-up and
+# before anything is built.
+mkdir -p "$bvm_root/sdrun" "$bvm_root/nosdrun" "$bvm_root/run-systemd"
+# shellcheck disable=SC2016
+printf '%s\n' '#!/bin/sh' \
+  'echo "systemd-run $* SBX_BUILD_IN_SCOPE=${SBX_BUILD_IN_SCOPE:-unset}" >>"$BVM_LOG"' \
+  'if [ -n "${BVM_SDRUN_FAIL:-}" ]; then echo "Failed to start transient scope unit: Access denied" >&2; exit 1; fi' \
+  'unit=run-u1 slice=' \
+  'while [ $# -gt 0 ]; do case "$1" in --unit=*) unit="${1#--unit=}" ;; --slice=*) slice="${1#--slice=}" ;; --) shift; break ;; esac; shift; done' \
+  'd="$BVM_CG/$slice/$unit.scope"' \
+  'mkdir -p "$d"; echo "memory pids" >"$d/cgroup.controllers"; : >"$d/cgroup.subtree_control"; echo "$$" >"$d/cgroup.procs"' \
+  'if [ "$*" = true ]; then rm -rf "$d"; exit 0; fi' \
+  'printf "0::/%s/%s.scope\n" "$slice" "$unit" >"$BVM_PROC"' \
+  'exec "$@"' >"$bvm_root/sdrun/systemd-run"
+# shellcheck disable=SC2016
+printf '%s\n' '#!/bin/sh' 'if [ "$1" = -u ]; then echo "${BVM_UID:-0}"; else exec /usr/bin/id "$@"; fi' >"$bvm_root/sdrun/id"
+cp "$bvm_root/sdrun/id" "$bvm_root/nosdrun/id"
+chmod 0755 "$bvm_root/sdrun/systemd-run" "$bvm_root/sdrun/id" "$bvm_root/nosdrun/id"
+bvx_args=(--kernel /nonexistent --rootfs /nonexistent --agent /nonexistent --image test --instance-type test)
+# bvx_run BINDIR [VAR=VALUE...]: the whole script; echoes its exit code; log in $bvm_root/log, stderr in $bvm_root/err.
+bvx_run() {
+  local bindir="$1" rc=0
+  shift
+  : >"$bvm_root/log"
+  rm -rf "$bvm_root/cg"
+  mkdir -p "$bvm_root/cg"
+  echo "cpu io memory pids" >"$bvm_root/cg/cgroup.controllers"
+  : >"$bvm_root/proc-cgroup"
+  env -u SBX_BUILD_IN_SCOPE PATH="$bindir:/usr/bin:/bin" TMPDIR="$bvm_root/no-such-tmp" \
+    BVM_LOG="$bvm_root/log" BVM_CG="$bvm_root/cg" BVM_PROC="$bvm_root/proc-cgroup" \
+    BUILD_VM_CGROUP_ROOT="$bvm_root/cg" BUILD_VM_PROC_CGROUP="$bvm_root/proc-cgroup" \
+    BUILD_VM_SYSTEMD_DIR="$bvm_root/run-systemd" "$@" \
+    "$BASH" "$SCRIPT" "${bvx_args[@]}" >/dev/null 2>"$bvm_root/err" || rc=$?
+  echo "$rc"
+}
+rc="$(bvx_run "$bvm_root/sdrun")"
+unit_line="$(grep -- '--unit=' "$bvm_root/log")"
+outer_pid="$(printf '%s\n' "$unit_line" | sed -n 's/.*--unit=sbx-build-\([0-9]*\) .*/\1/p')"
+check "systemd present: one trial scope, then one re-exec, and none from inside the scope" \
+  "$(grep -c '^systemd-run ' "$bvm_root/log") $(grep -c '^systemd-run .* -- true SBX_BUILD_IN_SCOPE=unset$' "$bvm_root/log") $(printf '%s\n' "$unit_line" | grep -c .)" "2 1 1"
+check "the re-exec's argv: a delegated scope with memory accounting in sbx.slice, named for the pid, the script and its arguments" \
+  "$(printf '%s\n' "$unit_line" | grep -cxF "systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccounting=yes --unit=sbx-build-$outer_pid --quiet -- $BASH $SCRIPT ${bvx_args[*]} SBX_BUILD_IN_SCOPE=1")" "1"
+check "inside the scope: the same pid, moved into its leaf, +memory in the scope's cgroup.subtree_control, logged once" \
+  "$(cat "$bvm_root/cg/sbx.slice/sbx-build-$outer_pid.scope/build-$outer_pid-main/cgroup.procs" 2>/dev/null) $(cat "$bvm_root/cg/sbx.slice/sbx-build-$outer_pid.scope/cgroup.subtree_control" 2>/dev/null) $(grep -c 'the build runs in its delegated scope' "$bvm_root/err")" "$outer_pid +memory 1"
+check "the run inside went on to \$STAGE (stopped there by the test's TMPDIR), with no warning" \
+  "$rc $(grep -c 'mktemp' "$bvm_root/err") $(grep -c 'warning' "$bvm_root/err")" "1 1 0"
+
+rc="$(bvx_run "$bvm_root/sdrun" BUILD_VM_PARENT_CGROUP=sbx.slice/sbx-x.slice)"
+check "a parent at a slice's systemd path: the scope goes in that slice" \
+  "$(grep -c -- '--slice=sbx-x.slice -p Delegate=yes -p MemoryAccounting=yes --unit=sbx-build-' "$bvm_root/log")" "1"
+
+# No scope, and the direct path unchanged, where it does not apply: no systemd-run, systemd not PID 1,
+# not root, BUILD_VM_MEMORY_BOUND=off, a parent that is not a slice.
+for case_args in "no systemd-run on PATH:nosdrun:" "systemd not PID 1:sdrun:BUILD_VM_SYSTEMD_DIR=$bvm_root/no-such-systemd" \
+  "not root:sdrun:BVM_UID=1000" "BUILD_VM_MEMORY_BOUND=off:sdrun:BUILD_VM_MEMORY_BOUND=off" \
+  "a parent that is not a slice:sdrun:BUILD_VM_PARENT_CGROUP=sbx.slice/builds"; do
+  what="${case_args%%:*}" rest="${case_args#*:}"
+  bindir="$bvm_root/${rest%%:*}" extra="${rest#*:}"
+  if [ -n "$extra" ]; then rc="$(bvx_run "$bindir" "$extra")"; else rc="$(bvx_run "$bindir")"; fi
+  check "no scope ($what): systemd-run never runs, the direct path follows, silently" \
+    "$rc $(grep -c '^systemd-run ' "$bvm_root/log") $(grep -c 'scope' "$bvm_root/err") $(grep -c 'mktemp' "$bvm_root/err")" "1 0 0 1"
+done
+
+# A systemd-run that cannot start a scope: required refuses before anything else runs, naming why;
+# auto warns and takes the direct path.
+rc="$(bvx_run "$bvm_root/sdrun" BUILD_VM_MEMORY_BOUND=required BVM_SDRUN_FAIL=1)"
+check "systemd-run fails, required: exit 1, before \$STAGE (so before any VMM), naming systemd-run's reason" \
+  "$rc $(grep -c 'mktemp' "$bvm_root/err") $(grep -cF 'BUILD_VM_MEMORY_BOUND=required, but the build VMs cannot be bounded: systemd-run cannot start a delegated scope in sbx.slice: Failed to start transient scope unit: Access denied' "$bvm_root/err") $(grep -c -- '--unit=' "$bvm_root/log")" "1 0 1 0"
+rc="$(bvx_run "$bvm_root/sdrun" BVM_SDRUN_FAIL=1)"
+check "systemd-run fails, auto: a warning naming why, then the direct path" \
+  "$rc $(grep -c 'mktemp' "$bvm_root/err") $(grep -cF "warning: systemd-run cannot start a delegated scope in sbx.slice: Failed to start transient scope unit: Access denied; the build VMs' cgroups are made directly in $bvm_root/cg/sbx.slice instead" "$bvm_root/err") $(grep -c -- '--unit=' "$bvm_root/log")" "1 1 1 0"
 
 if [ "$fails" -eq 0 ]; then echo "PASS"; else echo "FAIL ($fails)"; fi
 exit "$fails"
