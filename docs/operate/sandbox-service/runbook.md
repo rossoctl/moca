@@ -1509,7 +1509,7 @@ sudo <checkout>/deploy/sbx/install-host.sh --uninstall-janitor
 They remove exactly what the installs recorded in `/etc/sbx/manifest`; the last worker's uninstall
 also removes the shared `sbx-worker@.service`, `sbx-reap-vms.sh` and `sbx.slice`, the host sampler
 ([The host sampler](#the-host-sampler)), and the `moca-egress.service` it
-installed ([Guest egress](#guest-egress)). Workspace data under `/srv/sbx/workspaces/<id>` and its jail `/srv/sbx/jail/j<12 hex of the id>` (the uninstall names it) is left; remove it by hand.
+installed ([Guest egress](#guest-egress)). Before removing them it stops any template build still running on the host (an active `sbx-build-<pid>.scope`), so an in-flight build ends there. Workspace data under `/srv/sbx/workspaces/<id>` and its jail `/srv/sbx/jail/j<12 hex of the id>` (the uninstall names it) is left; remove it by hand.
 
 In the cluster, delete what `setup.sh` applied, then its Secrets and ConfigMaps:
 
