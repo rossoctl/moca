@@ -20,12 +20,21 @@ export REAL_PATH
 REAL_BASH="${BASH:-$(command -v bash)}"
 mkdir -p "$TMP/bin" "$MOCK_STATE"
 
+# fail also records the failure in $TMP/failed: most checks run in a `( export ...; expect_... )`
+# subshell, and on GNU bash 3.2 (the deploy-scripts-bash32 job) a failed subshell does not stop the
+# suite under set -e, so its exit 1 alone would be lost. pass and the last line check the record.
 fail() {
   echo "FAIL: $*" >&2
   [[ -f "$TMP/out" ]] && sed 's/^/  | /' "$TMP/out" >&2
+  echo "$*" >>"$TMP/failed"
   exit 1
 }
-pass() { echo "ok - $*"; }
+no_failures() {
+  [[ ! -s "$TMP/failed" ]] && return 0
+  echo "setup.test.sh: $(wc -l <"$TMP/failed" | tr -d ' ') check(s) failed in a subshell" >&2
+  exit 1
+}
+pass() { no_failures; echo "ok - $*"; }
 
 # A throwaway copy of the repo layout setup.sh expects, so .generated/ lands in $TMP, not the checkout.
 REPO="$TMP/repo"
@@ -2533,4 +2542,5 @@ else
   echo "skip - not run from a repository checkout, so the CI wiring cannot be checked"
 fi
 
+no_failures
 echo "setup.test.sh: all passed"
