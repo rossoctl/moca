@@ -3,16 +3,19 @@ import http from 'node:http';
 import { generateKeyPairSync } from 'node:crypto';
 import { startControlPlane } from '../src/server.js';
 import { makeSigner } from '../src/token.js';
-import { makeDeps, type TestDeps } from './helpers/deps.js';
+import { HANDLERS } from '../src/handlers.js';
+import { alice, codeOf, ctx, makeDeps, type TestDeps } from './helpers/deps.js';
 
 /**
  * The installer bearer (SH_INSTALLER_TOKEN, server.ts authorize()): a static operator credential
- * for the members routes, and nowhere else. Every case is driven through the real HTTP server,
- * because authorize() is the piece under test -- a handler-level test would skip it.
+ * for the members routes and the operator routes (/v1/policy, /v1/quota — #1295), and nowhere
+ * else. Every case is driven through the real HTTP server, because authorize() is the piece under
+ * test -- a handler-level test would skip it.
  *
  * The members store is absent in these deps, so an AUTHORIZED caller of /v1/subjects gets the
  * handler's 400 "does not store members" and an unauthorized one authorize()'s 401: the status
- * code is the auth verdict, which is exactly what each case asserts.
+ * code is the auth verdict, which is exactly what each case asserts. The policy store is absent
+ * for the same purpose: /v1/policy answers the handler's 400 "does not store templates".
  */
 const TOKEN = 'installer-token-0123456789abcdef0123456789abcdef'; // notsecret
 
@@ -74,6 +77,47 @@ describe('the installer bearer (SH_INSTALLER_TOKEN)', () => {
   it('refuses a missing bearer on the members routes', async () => {
     const res = await request('GET', '/v1/subjects');
     expect(res.status).toBe(401);
+  });
+
+  it('authorizes the operator routes (#1295): the handler answers, not authorize()', async () => {
+    // No policy store in these deps: an authorized caller gets the handler's 400, an
+    // unauthorized one authorize()'s 401 — the same verdict pattern as /v1/subjects above.
+    const res = await request('GET', '/v1/policy', { authorization: `Bearer ${TOKEN}` });
+    expect(res.status).not.toBe(401);
+    expect(res.status).toBe(400);
+    expect(res.body).toContain('does not store templates');
+
+    // The policy write's dry run takes the write's flavor (#1206): the same bearer reaches it.
+    const dry = await request('POST', '/v1/policy/dry-run', {
+      authorization: `Bearer ${TOKEN}`,
+      'content-type': 'application/json',
+    });
+    expect(dry.status).not.toBe(401);
+
+    const quota = await request('PUT', '/v1/quota/test:1', {
+      authorization: `Bearer ${TOKEN}`,
+      'content-type': 'application/json',
+    });
+    expect(quota.status).not.toBe(401);
+  });
+
+  it('refuses a wrong bearer on the operator routes', async () => {
+    const res = await request('GET', '/v1/policy', {
+      authorization: 'Bearer installer-token-wrong-wrong-wrong-wrong',
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('still answers not_enrolled to an un-enrolled API token: the handler side, unchanged', async () => {
+    // The other side of the flavor change (#1295): authorize() admits any API token on the
+    // admin flavor (the installer check falls through to the shared verification), and the
+    // enrollment gate stays the handler's — an un-enrolled caller of GET /v1/policy on the
+    // sandbox profile gets 403 not_enrolled exactly as before.
+    const d2 = makeDeps({ config: { routeProfile: 'sandbox' } });
+    // alice and bob are on makeDeps' default allow list; this subject is not.
+    const outsider = { ...alice, sub: 'github:7777', tenant: 'github:7777' };
+    const code = await codeOf(() => HANDLERS.getPolicy!(ctx({ principal: outsider }), d2));
+    expect(code).toBe('not_enrolled');
   });
 
   it('is refused on every other api route: it is not an API token', async () => {

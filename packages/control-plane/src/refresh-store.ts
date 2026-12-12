@@ -39,6 +39,8 @@ export interface IssueInput {
   /** A client hint (mocactl sends the hostname). Shown back, never trusted. */
   label: string;
   nowMs: number;
+  /** The login's IdP-group mark (#1282): carried to every token the family mints. */
+  idpEnrolled?: boolean;
 }
 
 export interface Issued {
@@ -67,6 +69,8 @@ export type RotateResult =
       absExpS: number;
       /** True when this answered a retried predecessor inside the grace window (spec §4.3 step 4). */
       graceReplay: boolean;
+      /** The family's IdP-group mark (#1282), from the login that minted it. */
+      idpEnrolled?: boolean;
     }
   | { ok: false; reason: RefusalReason };
 
@@ -95,6 +99,7 @@ interface Family {
   subject: string;
   displayName: string;
   label: string;
+  idpEnrolled?: boolean;
   createdAt: number;
   absExp: number;
   idleExp: number;
@@ -144,6 +149,7 @@ export class MemoryRefreshStore implements RefreshStore {
       subject: input.subject,
       displayName: input.displayName,
       label: input.label.slice(0, MAX_LABEL_CHARS),
+      ...(input.idpEnrolled ? { idpEnrolled: true } : {}),
       createdAt: input.nowMs,
       absExp,
       idleExp: Math.min(input.nowMs + this.policy.idleTtlS * 1000, absExp),
@@ -188,6 +194,7 @@ export class MemoryRefreshStore implements RefreshStore {
         refreshToken: g.token,
         absExpS,
         graceReplay: true,
+        ...(f.idpEnrolled ? { idpEnrolled: true } : {}),
       };
     }
     if (hash !== f.currentHash) {
@@ -212,6 +219,7 @@ export class MemoryRefreshStore implements RefreshStore {
       refreshToken: next,
       absExpS,
       graceReplay: false,
+      ...(f.idpEnrolled ? { idpEnrolled: true } : {}),
     };
   }
 

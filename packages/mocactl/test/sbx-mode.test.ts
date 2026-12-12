@@ -538,6 +538,23 @@ const untilAborted = (_op: LeaseOpName, _t?: string, o: { signal?: AbortSignal }
     o.signal?.addEventListener('abort', stop, { once: true });
   });
 
+/** The build leaseWorld's record was created from, and what its lookup answers (#1260). */
+const BUILD = `sha256:${'ab'.repeat(32)}`;
+const BUILD_HANDLE = `b-${'fd'.repeat(13)}`;
+const BUILD_BODY = {
+  buildId: BUILD,
+  handle: BUILD_HANDLE,
+  status: 'registered',
+  profile: 'sandbox',
+  readiness: 'active',
+  capacity: null,
+  lastUsedAt: null,
+  tags: ['default'],
+  createdAt: 1_799_900_000,
+  provenance: null,
+  spec: { guest_mb: 2048, vcpus: 2, workspace_mb: 4096 },
+};
+
 /** leaseWorld's clock: two days after the record's createdAt (1_800_000_000), five before its expiresAt. */
 const GET_NOW_S = 1_800_172_800;
 
@@ -568,10 +585,12 @@ function leaseWorld(
       token?: string,
       opts?: { signal?: AbortSignal; activity?: boolean },
     ) => LeaseStatusView | Error | Promise<LeaseStatusView>;
+    /** What `GET /v1/templates/node22/builds/{BUILD}` answers (default: BUILD_BODY). */
+    build?: () => { status: number; body?: unknown } | Error;
   } = {},
 ) {
   const s = setup();
-  let rec = sandbox({ mode: 'lease', modeEpoch: 1, ...o.record });
+  let rec = sandbox({ mode: 'lease', modeEpoch: 1, buildId: BUILD, ...o.record });
   let modeMints = 0;
   const ac = new AbortController();
   const cp = fakeCp({
@@ -606,6 +625,8 @@ function leaseWorld(
       status: 200,
       body: { id: SBX, state: 'terminated', reason: 'deleted' },
     }),
+    [`GET /v1/templates/node22/builds/${encodeURIComponent(BUILD)}`]:
+      o.build ?? (() => ({ status: 200, body: BUILD_BODY })),
   });
   const calls: { op: LeaseOpName; token?: string; signal: boolean }[] = [];
   const seen = conditions();
@@ -1059,6 +1080,9 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     'name          web',
     'owner         github:1',
     'template      node22',
+    `build         ${BUILD} (${BUILD_HANDLE}, default)`,
+    'memory        2048 MiB',
+    'vcpus         2',
     'state         ready',
     'created       2027-01-15T08:00:00Z (2 d ago)',
     'expires       2027-01-22T08:00:00Z (in 5 d)',
@@ -1096,6 +1120,25 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     expect(p.out()).toContain('lease         none (per-exec sandboxes have no lease)\n');
     expect(p.calls).toEqual([]);
     expect(p.conns().opened).toBe(0);
+  });
+
+  it('get shows the effective idle timeout and cache drop of a live lease (#1254)', async () => {
+    // The record stores 0 (worker default); the live lease carries the resolved values.
+    const w = leaseWorld({
+      record: { mode: 'lease', idleTimeoutS: 0, cacheDropS: 0 },
+      lease: () => ({ ...ACTIVE, idleTimeoutS: 300, effectiveCacheDropS: 30 }),
+    });
+    expect(await w.run(['get', SBX])).toBe(0);
+    expect(w.out()).toContain('idle timeout  300 s\n');
+    expect(w.out()).toContain('cache drop    30 s\n');
+    // The worker clamps an owner's stored value: the effective one wins.
+    const c = leaseWorld({
+      record: { mode: 'lease', idleTimeoutS: 900, cacheDropS: 1800 },
+      lease: () => ({ ...ACTIVE, idleTimeoutS: 600, effectiveCacheDropS: 30 }),
+    });
+    expect(await c.run(['get', SBX])).toBe(0);
+    expect(c.out()).toContain('idle timeout  600 s\n');
+    expect(c.out()).toContain('cache drop    30 s\n');
   });
 
   it('get of a per-exec sandbox explains its mode and shows no lease settings (#1255)', async () => {
@@ -1220,6 +1263,72 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     expect(k.out()).toContain('expires       2027-01-17T07:00:00Z (1 h ago)\n');
   });
 
+  it("get shows the sandbox's build, and its memory and vCPUs from the build (#1260)", async () => {
+    const w = leaseWorld({ record: { mode: 'per-exec', modeEpoch: 0 } });
+    expect(await w.run(['get', SBX])).toBe(0);
+    expect(w.out()).toContain(
+      `template      node22\nbuild         ${BUILD} (${BUILD_HANDLE}, default)\n` +
+        'memory        2048 MiB\nvcpus         2\nstate ',
+    );
+    // One lookup, of the sandbox's own build (not the template's default).
+    expect(
+      w.cp.calls.filter((c) => c.path.startsWith('/v1/templates/')).map((c) => c.path),
+    ).toEqual([`/v1/templates/node22/builds/${encodeURIComponent(BUILD)}`]);
+    // A build no tag names, and an imported one (its handle is its build id): the id alone.
+    const u = leaseWorld({
+      record: { mode: 'per-exec', modeEpoch: 0 },
+      build: () => ({
+        status: 200,
+        body: { ...BUILD_BODY, tags: [], spec: { guest_mb: 4096, vcpus: 4 } },
+      }),
+    });
+    expect(await u.run(['get', SBX])).toBe(0);
+    expect(u.out()).toContain(
+      `build         ${BUILD} (${BUILD_HANDLE})\nmemory        4096 MiB\nvcpus         4\n`,
+    );
+    const i = leaseWorld({
+      record: { mode: 'per-exec', modeEpoch: 0 },
+      build: () => ({ status: 200, body: { ...BUILD_BODY, handle: BUILD, tags: [] } }),
+    });
+    expect(await i.run(['get', SBX])).toBe(0);
+    expect(i.out()).toContain(`build         ${BUILD}\nmemory        2048 MiB\n`);
+    // A build string from the server is one cell: it cannot forge a row.
+    const f = leaseWorld({
+      record: { mode: 'per-exec', modeEpoch: 0 },
+      build: () => ({ status: 200, body: { ...BUILD_BODY, tags: ['x\nmode          lease'] } }),
+    });
+    expect(await f.run(['get', SBX])).toBe(0);
+    expect(f.out().match(/^mode /gm)).toHaveLength(1);
+  });
+
+  it('get prints (unknown) for the size when the build lookup fails, and still exits 0 (#1260)', async () => {
+    for (const build of [
+      () => ({ status: 404, body: { error: 'not_found', message: 'no such build' } }),
+      () => ({ status: 500, body: { error: 'internal' } }),
+      () => new TypeError('fetch failed'),
+      // A build without a spec (an older control plane): its size is not known.
+      () => ({ status: 200, body: { ...BUILD_BODY, spec: undefined } }),
+    ]) {
+      const w = leaseWorld({ record: { mode: 'per-exec', modeEpoch: 0 }, build });
+      expect(await w.run(['get', SBX])).toBe(0);
+      expect(w.out()).toMatch(
+        new RegExp(`^build         ${BUILD}(?: \\(${BUILD_HANDLE}, default\\))?\n`, 'm'),
+      );
+      expect(w.out()).toContain('memory        (unknown)\nvcpus         (unknown)\n');
+      expect(w.out()).toContain('lease         none (per-exec sandboxes have no lease)\n');
+    }
+    // A sandbox from before builds were recorded (null), or an older control plane (absent): no
+    // lookup.
+    for (const buildId of [null, undefined]) {
+      const n = leaseWorld({ record: { mode: 'per-exec', modeEpoch: 0, buildId } });
+      expect(await n.run(['get', SBX])).toBe(0);
+      expect(n.out()).toContain(
+        'build         (not recorded)\nmemory        (unknown)\nvcpus         (unknown)\n',
+      );
+      expect(n.cp.calls.some((c) => c.path.startsWith('/v1/templates/'))).toBe(false);
+    }
+  });
+
   it('get --json', async () => {
     const w = leaseWorld({ record: { mode: 'lease', modeEpoch: 3 } });
     expect(await w.run(['get', SBX, '--json'])).toBe(0);
@@ -1233,6 +1342,11 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     const u = leaseWorld({ lease: () => new LeaseControlError('timeout', 'slow') });
     expect(await u.run(['get', SBX, '--json'])).toBe(0);
     expect(JSON.parse(u.out()).lease).toEqual({ error: 'timeout' });
+    // --json is the record as the API answers it, buildId included: no build lookup (#1260).
+    expect(JSON.parse(w.out()).sandbox.buildId).toBe(BUILD);
+    for (const x of [w, p, u]) {
+      expect(x.cp.calls.some((c) => c.path.startsWith('/v1/templates/'))).toBe(false);
+    }
   });
 
   it('get lists the tracked processes of a lease+processes sandbox (plan 5)', async () => {

@@ -842,11 +842,18 @@ export async function cmdCreate(
     let seeded: SeedResult | undefined;
     if (o.seed) {
       const r = await seedSandbox(c, s, o.factory).catch((err: unknown) =>
-        err instanceof ApiError ? Promise.reject(err) : sandboxFailureText(err),
+        err instanceof ApiError ? err : sandboxFailureText(err),
       );
-      if (typeof r === 'string') {
-        if (c.json) c.io.out(JSON.stringify({ ...s, ...withSetMode, seed: { error: r } }) + '\n');
+      if (typeof r === 'string' || r instanceof ApiError) {
+        // The sandbox exists either way: named, so a --json caller can look at it or delete it.
+        const seed =
+          r instanceof ApiError ? { error: describeError(r), code: r.code } : { error: r };
+        if (c.json) c.io.out(JSON.stringify({ ...s, ...withSetMode, seed }) + '\n');
         else c.io.out(`${id}\n`);
+        if (r instanceof ApiError) {
+          c.io.err(`sbx: ${id}: created, but its seed failed`);
+          return failed(c, r);
+        }
         c.io.err(`sbx: ${id}: ${r}`);
         return SBX_EXIT.failed;
       }
@@ -883,9 +890,13 @@ async function sendCreatedMode(
   }
 }
 
+/** Dismissed: its owner deleted it after it expired (`sbx rm`), so `list` hides it. */
+const isDismissed = (s: SbxSandbox): boolean => typeof s.dismissedAt === 'number';
+
 function stateText(s: SbxSandbox): string {
   if (s.state !== 'terminated') return s.state;
-  return s.reason ? `terminated (${s.reason})` : 'terminated';
+  if (!s.reason) return 'terminated';
+  return `terminated (${s.reason}${isDismissed(s) ? ', dismissed' : ''})`;
 }
 
 /**
@@ -899,34 +910,66 @@ export const SANDBOX_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
  * The id of the caller's live sandbox named `name` (`create --name`/`up --name`), or the exit
  * code after saying why there is none. The control plane keeps names unique among one owner's
  * live sandboxes, so one match is the answer; a terminated one of the name is not (it takes no
- * more commands, and a new one may reuse its name). The match's id is checked as an id typed
- * would be: it goes into URLs, the flight recorder's file name and Codex's TOML override.
+ * more commands, and a new one may reuse its name). With `expired` (`sbx rm`), a name no live
+ * sandbox has is the one expired, not yet dismissed sandbox of that name, so `rm` can dismiss it.
+ * Without, a name only expired sandboxes have says so and points to `rm`. The match's id is checked
+ * as an id typed would be: it goes into URLs, the flight recorder's file name and Codex's TOML
+ * override.
  */
-export async function resolveSandboxName(c: SbxCtx, name: string): Promise<string | number> {
+export async function resolveSandboxName(
+  c: SbxCtx,
+  name: string,
+  o: { expired?: boolean } = {},
+): Promise<string | number> {
   let ss: SbxSandbox[];
   try {
     ss = await c.api.listSandboxes();
   } catch (err) {
     return failed(c, err);
   }
+  const shown = sanitizeRemote(name);
   const live = ss.filter((s) => s.name === name && s.state === 'ready');
-  if (live.length === 1) {
-    const found = live[0]!.id;
-    if (SANDBOX_ID_RE.test(found)) return found;
+  // A control plane before 1.55.0 answers no `dismissedAt` and cannot dismiss: no expired match.
+  const canDismiss = ss.some((s) => 'dismissedAt' in s);
+  const ended = ss.filter(
+    (s) => canDismiss && s.name === name && s.state === 'terminated' && s.reason === 'expired',
+  );
+  const expired = ended.filter((s) => !isDismissed(s));
+  const matches = live.length > 0 || !o.expired ? live : expired;
+  if (matches.length === 1) {
+    const found = matches[0]!.id;
+    if (SANDBOX_ID_RE.test(found)) {
+      if (matches === expired) c.io.err(`'${shown}' is ${sanitizeRemote(found)} (expired)`);
+      return found;
+    }
     c.io.err(
-      `sbx: the control plane answered '${sanitizeRemote(name)}' with '${sanitizeRemote(found)}', which is not a sandbox id (sbx-…)`,
+      `sbx: the control plane answered '${shown}' with '${sanitizeRemote(found)}', which is not a sandbox id (sbx-…)`,
     );
     return SBX_EXIT.failed;
   }
-  if (live.length === 0) {
+  const ids = (xs: SbxSandbox[]) => xs.map((s) => sanitizeRemote(s.id)).join(', ');
+  if (matches.length > 1) {
     c.io.err(
-      `sbx: you have no live sandbox named '${sanitizeRemote(name)}' (see mocactl sbx list)`,
+      `sbx: more than one ${matches === live ? 'live' : 'expired'} sandbox is named '${shown}': ${ids(matches)}; use its id`,
+    );
+  } else if (expired.length === 1) {
+    c.io.err(
+      `sbx: you have no live sandbox named '${shown}'; ${ids(expired)} of that name expired: ` +
+        `mocactl sbx rm ${shown} removes it from mocactl sbx list`,
+    );
+  } else if (expired.length > 1) {
+    c.io.err(
+      `sbx: you have no live sandbox named '${shown}'; ${ids(expired)} of that name expired: ` +
+        'mocactl sbx rm ID removes one from mocactl sbx list',
     );
   } else {
-    const ids = live.map((s) => sanitizeRemote(s.id)).join(', ');
-    c.io.err(
-      `sbx: more than one live sandbox is named '${sanitizeRemote(name)}': ${ids}; use its id`,
+    // A deleted or dismissed one of the name: plain `sbx list` hides it.
+    const hidden = ss.some(
+      (s) =>
+        s.name === name && s.state === 'terminated' && (s.reason === 'deleted' || isDismissed(s)),
     );
+    const where = hidden ? 'mocactl sbx list --include-deleted' : 'mocactl sbx list';
+    c.io.err(`sbx: you have no live sandbox named '${shown}' (see ${where})`);
   }
   return SBX_EXIT.failed;
 }
@@ -948,7 +991,8 @@ function expiryText(s: SbxSandbox, nowS: number): string {
 /**
  * `sbx list`. A deleted sandbox is left out, in the table and in --json alike, unless
  * `includeDeleted`: it was ended on purpose, so it is noise in a list of what one has. An expired
- * one stays, since nobody chose to end it. EXPIRES is relative: a live sandbox's deadline, an
+ * one stays, since nobody chose to end it, until its owner dismisses it with `sbx rm`; a dismissed
+ * one is left out as a deleted one is. EXPIRES is relative: a live sandbox's deadline, an
  * ended one's end. The idle lifetime is `sbx get`'s.
  */
 export async function cmdLs(
@@ -958,7 +1002,9 @@ export async function cmdLs(
 ): Promise<number> {
   try {
     const ss = (await c.api.listSandboxes({ all })).filter(
-      (s) => o.includeDeleted || !(s.state === 'terminated' && s.reason === 'deleted'),
+      (s) =>
+        o.includeDeleted ||
+        !(s.state === 'terminated' && (s.reason === 'deleted' || isDismissed(s))),
     );
     if (c.json) {
       c.io.out(JSON.stringify(ss) + '\n');
@@ -1022,10 +1068,16 @@ export async function cmdRm(
     // Delete is not immediate (SBX0 §5.4): a token already minted works until it expires, plus the
     // relay's 30 s leeway. The client does not know the deployment's token lifetime, so the default.
     c.io.err(
-      r.reason === 'expired'
-        ? `${id} had already expired`
-        : `deleted ${id}; tokens already issued stop working within one token lifetime plus 30 s ` +
-            '(15.5 minutes by default)',
+      r.reason !== 'expired'
+        ? `deleted ${id}; tokens already issued stop working within one token lifetime plus 30 s ` +
+            '(15.5 minutes by default)'
+        : typeof r.dismissedAt === 'number'
+          ? `${id} had already expired; removed it from mocactl sbx list ` +
+            '(mocactl sbx list --include-deleted still shows it)'
+          : r.dismissedAt === undefined
+            ? `${id} had already expired; this control plane cannot remove it from ` +
+              'mocactl sbx list, which shows it until its retention ends'
+            : `${id} had already expired; it stays in its owner's mocactl sbx list`,
     );
     return SBX_EXIT.ok;
   } catch (err) {
@@ -1367,7 +1419,7 @@ function jwtIssuer(token: string): string | undefined {
  * is refused here, before the read and the write. A token whose `iss` cannot be read (not a JWT) is
  * left to the control plane to judge. Returns the refusal line.
  */
-async function loginMismatch(c: SbxCtx): Promise<string | undefined> {
+export async function loginMismatch(c: SbxCtx): Promise<string | undefined> {
   const auth = c.rt.auth;
   if (!auth) return undefined;
   if (!sameControlPlane(auth.controlPlaneUrl, c.url))

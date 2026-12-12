@@ -107,7 +107,9 @@ off); see [the runbook's idle grace](runbook.md#the-template-host-agent).
 
 The stored policy (`GET /v1/policy`, `mocactl sbx policy`) gates every create. An admin changes it
 with `PUT /v1/policy`, the whole policy as read plus the change, sent with `?expect=` the digest it
-was read with ([Writing the policy](runbook.md#5-adding-updating-and-removing-a-template)). A write
+was read with, or with `mocactl sbx policy apply`, which does the same from a file and first
+shows the control plane's verdict from its dry run (`POST /v1/policy/dry-run`, no policy stored)
+([Writing the policy](runbook.md#5-adding-updating-and-removing-a-template)). A write
 that **widens** the policy is refused `403 forbidden` unless the admin is named in
 `SBX_ADMIN_SUBJECTS`.
 

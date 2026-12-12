@@ -351,16 +351,15 @@ running throughout. A tag at a later commit with no change under either path kee
 | Findings | No open confidentiality finding. The §6.1 bounds are tested. Their KVM gates passed at SBX0's deployed commit `a9a11a22` (§6.2), and live smoke step 8 passed on SBX0 (§6.4). Accepted residuals: the terminal rule and the delete (§6.3). E17c's 3′ refusals and its 5a′ miss are accepted as explained: they are availability limits, and #1005 tracks the refusals (§6.4)                                                                              |
 | Decision | Level 1 (`lease`) is approved to be allowed in v0.12.0, with owners opting in. It is not the default mode: a create that names no mode gets `per-exec`. Per-`Exec` stays root in v1. Condition, as amended 2026-12-03 (#1113): the lease gates re-run at the release commit, or at a commit after which neither `remote-worker/` nor `deploy/microvm/` changes before the tag, after #1048, before the policy allows `lease`. Level 2 is not covered (§7) |
 
-## 7. Lease mode, level 2 (SBX0.3): DRAFT
+## 7. Lease mode, level 2 (SBX0.3): SIGNED OFF
 
-> **Draft: needs the security owner's sign-off.** Nothing in this section is signed off, and §7.6 is
-> empty. Level 2 stays off by default: `SBX_MODES_ALLOWED` (the control plane's
-> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec,lease` from v0.12.0, which names level 1 only.
-> Listing `lease+processes` needs this section signed off. The [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11
-> allow `lease+processes` only after this section is signed off. This section builds on §6: every
+> **Signed off by the security owner on 2026-12-11 (§7.6), accepting the three residuals in §7.5.**
+> Level 2 is allowed by default from v0.13.0: `SBX_MODES_ALLOWED` (the control plane's
+> `SH_SANDBOX_MODES_ALLOWED`) defaults to `per-exec,lease,lease+processes`; `per-exec,lease` (v0.12.0)
+> named level 1 only. Listing `lease+processes` needed this section signed off (the [lease-mode spec](../specs/2026-11-08-sbx-lease-mode-design.md) §8.1 and §11); it now is. This section builds on §6: every
 > level-1 row there holds at level 2 unless §7.1 says otherwise. Level 1 was signed off on
-> 2026-12-01 (§6.5). This sign-off moved to v0.13.0 (decided 2026-12-01), along with the level-2
-> policy change. It waits for live smoke step 9 and E17's level-2 extension (E17d).
+> 2026-12-01 (§6.5). The evidence is in §7.2: live smoke step 9 and the KVM gates at the deployed
+> commit. Allowed does not mean default — a create that names no mode is still `per-exec`.
 
 **What level 2 is.** A sandbox in mode `lease+processes` is a level-1 lease in which an Exec of a
 process kind (`process_start`) starts a **tracked process**, which outlives the Exec. Every other
@@ -409,8 +408,15 @@ plan-5 branch that advertises `lease-v1` and `lease-processes-v1`. The guest roo
 (81 of 81), and the whole `-run TestGate` suite passed at the branch's commit `7bcd2e97`: 76
 passed, none failed, none skipped, and no Firecracker process was left. One later commit,
 `41a62a3a`, makes an `agent_dead` lease end sync the guest too; it is covered by a unit test, not by
-a gate re-run. The reviewer should ask for a re-run at the commit to be deployed, and record its
-date and snapshot here.
+a gate re-run.
+
+**Re-run at the deployed commit (2026-12-11).** At v0.12.1 (`afc7b7ff`), on the SBX0 KVM host,
+against snapshot `default-70f59799004e` (advertises `lease-v1` and `lease-processes-v1`) and a
+`remote-worker` rebuilt from a clean `git archive v0.12.1`: the level-2 guest root tests passed
+(45 of 45, root and cgroup v2), and the whole `-run TestGateLease` suite passed — 16 gates, none
+failed, none skipped, no Firecracker process left (`ok ... 521.9s`). The SBX0 live smoke step 9
+passed live against the same deployment (`1 ok, 0 not ok`). If the v0.13.0 release candidate changes
+`remote-worker`, re-run at that commit before the tag, as v0.12.0 did.
 
 ### 7.3 Robustness findings the gates caught, fixed before the passing run
 
@@ -463,30 +469,30 @@ on the branch before the second run:
 
 ### 7.5 Open items for the security owner
 
-- **Smoke step 9 has not run live.** It is tested offline only. It needs a deployment that allows
-  `lease+processes` and a template whose snapshot advertises `lease-v1` and `lease-processes-v1`.
-  Because the policy is deployment-wide, run it on a test deployment, or list `lease+processes` for
-  the run only (`deploy/sbx/RUNBOOK.md` §13).
-- **The KVM gates and guest root tests at the deployed commit** (§7.2).
-- **The relay residual** (§7.4): accept that the relay is bounded by shipping with the control
-  plane, not by a check of its own. Upgrading the workers before allowing `lease+processes` stays
-  the advice, as defence in depth: a worker that is not upgraded refuses the calls rather than
-  serving them.
-- **The downgrade-report residual** (§7.4): accept it, or ask for the stopped list to be kept.
-- **Egress between Execs** (§7.1): accept that a tracked process can make credentialed requests
-  through moca-egress with no Exec in flight, bounded by the allowlist, moca-egress's per-request
-  audit and the lease's lifetime, or ask for level 2 to run with egress off. A rig check confirmed
-  a tracked process reaches the in-guest forwarder on `127.0.0.1:3128` between Execs; no test
-  drives one through a live moca-egress yet.
+- **Smoke step 9 (live).** Done: passed live on SBX0 on 2026-12-10 (v0.12.1, snapshot
+  `default-70f59799004e`), `1 ok, 0 not ok` (§7.2).
+- **The KVM gates and guest root tests at the deployed commit.** Done: passed at `afc7b7ff` on
+  2026-12-11 — guest root 45/45, `TestGateLease` 16/16, none skipped (§7.2).
+- **The relay residual** (§7.4). **Accepted** (security owner, 2026-12-11): the relay is bounded by
+  shipping with the control plane, not by a check of its own. Upgrading the workers before allowing
+  `lease+processes` stays the advice, as defence in depth: a worker that is not upgraded refuses the
+  calls rather than serving them.
+- **The downgrade-report residual** (§7.4). **Accepted** (2026-12-11): a racing Exec carries the
+  stopped list and the audit records the stop lines either way; the `mocactl sbx mode` list is a
+  convenience, not the record.
+- **Egress between Execs** (§7.1). **Accepted** (2026-12-11): a tracked process may make credentialed
+  requests through moca-egress with no Exec in flight, bounded by the allowlist, moca-egress's
+  per-request audit and the lease's `max_duration` (4 h). A live moca-egress end-to-end test of a
+  tracked process's traffic is a follow-up; it does not change the bound.
 - **Level 1 first.** Done: §6 was signed off on 2026-12-01.
-- **Turning level 2 on is a separate change** after sign-off: `lease+processes` added to
-  `SBX_MODES_ALLOWED` and a re-run of `setup.sh` (`deploy/sbx/README.md`).
+- **Turning level 2 on.** Done in v0.13.0: `lease+processes` is in the default `SBX_MODES_ALLOWED`
+  (`per-exec,lease,lease+processes`), written by `setup.sh` and read by the control plane.
 
 ### 7.6 Security owner sign-off (level 2)
 
-| Field    | Entry |
-| -------- | ----- |
-| Reviewer |       |
-| Date     |       |
-| Findings |       |
-| Decision |       |
+| Field    | Entry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reviewer | Paolo Dettori (security owner)                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Date     | 2026-12-11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Findings | Accepted, as recorded in §7.5: (1) a relay older than level 2 is bounded by shipping in the same `SBX_IMAGE` as the control plane; (2) a downgrade's stopped list can be missed by a racing Exec, with the audit recording the stop lines; (3) a tracked process can make credentialed egress through moca-egress between Execs, bounded by the allowlist, moca-egress's per-request audit and the 4 h `max_duration`. Smoke step 9 and the KVM gates passed at the deployed commit (§7.2). |
+| Decision | Sign off. Allow `lease+processes` by default from v0.13.0.                                                                                                                                                                                                                                                                                                                                                                                                                                  |

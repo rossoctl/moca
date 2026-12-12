@@ -111,7 +111,8 @@ function authorize(route: RouteSpec, req: IncomingMessage, deps: CpDeps, ctx: Re
     return;
   }
   if (route.auth === 'admin') {
-    // The members routes: an admin's API token, or the installer's static bearer. The bearer is
+    // The members and operator routes (#1295): an admin's API token, or the installer's static
+    // bearer. The bearer is
     // checked first, timing-safe over fixed-length digests and fail-closed (an unset
     // SH_INSTALLER_TOKEN matches nothing); a match mints the synthetic INSTALLER_SUBJECT principal
     // with the admin role -- a subject form SUBJECT_RE refuses, so no login can ever mint it, and
@@ -210,7 +211,14 @@ async function writeStream(
   }
 }
 
-export function buildHandler(deps: CpDeps): (req: IncomingMessage, res: ServerResponse) => void {
+/**
+ * `drain`: aborted when the server starts draining (startControlPlane's SIGTERM): every held request
+ * (the long-poll wanted read, #1281) answers at once, so none holds the drain for its wait.
+ */
+export function buildHandler(
+  deps: CpDeps,
+  drain?: AbortSignal,
+): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
     const route = async () => {
       const matched = matchRoute(
@@ -234,12 +242,18 @@ export function buildHandler(deps: CpDeps): (req: IncomingMessage, res: ServerRe
       const source = clientSource(req, deps.config.trustedProxyHops ?? 0);
       const rawIdem = req.headers['idempotency-key'];
       const idempotencyKey = Array.isArray(rawIdem) ? rawIdem[0] : rawIdem;
+      // A held request (the long-poll wanted read, #1281) ends its hold when the client goes away.
+      const gone = new AbortController();
+      res.once('close', () => {
+        if (!res.writableEnded) gone.abort();
+      });
       const ctx: RequestCtx = {
         params: matched.params,
         query: url.searchParams,
         body: undefined,
         ...(source !== undefined ? { source } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        signal: drain ? AbortSignal.any([gone.signal, drain]) : gone.signal,
       };
 
       // AUTHENTICATION FIRST, then the body. `authorize` reads only headers, so the order is free --
@@ -341,7 +355,8 @@ export function buildHandler(deps: CpDeps): (req: IncomingMessage, res: ServerRe
 }
 
 export function startControlPlane(deps: CpDeps, port = 8080, host?: string): Server {
-  const server = createServer(buildHandler(deps));
+  const draining$ = new AbortController();
+  const server = createServer(buildHandler(deps, draining$.signal));
   // Stop accepting and let in-flight requests finish, THEN release Redis (#434): closing it first
   // would fail those requests with redis_unavailable on the way out. A close() that throws must not
   // keep the process alive past the SIGTERM.
@@ -358,6 +373,8 @@ export function startControlPlane(deps: CpDeps, port = 8080, host?: string): Ser
   });
   const onSigterm = () => {
     draining = true;
+    // Held requests answer now, with the state as it is, so close() is not kept waiting.
+    draining$.abort();
     server.close(() => {
       void Promise.resolve()
         .then(() => deps.close?.())

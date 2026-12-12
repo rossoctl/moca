@@ -242,9 +242,9 @@ cluster_settings() {
   TTL='' MAXLIFE='' CEIL=''
   if json="$(kubectl get configmap sbx-settings -n "$NS" -o json </dev/null 2>/dev/null)"; then
     # The lease bound applies when the policy allows a lease mode. Absent, both keys take the control
-    # plane's defaults: per-exec,lease (#844) and 1800 s.
+    # plane's defaults: per-exec,lease,lease+processes (#844) and 1800 s.
     local modes
-    modes="$(printf '%s' "$json" | jq -r '.data.SH_SANDBOX_MODES_ALLOWED // "per-exec,lease"' 2>/dev/null)" || modes=''
+    modes="$(printf '%s' "$json" | jq -r '.data.SH_SANDBOX_MODES_ALLOWED // "per-exec,lease,lease+processes"' 2>/dev/null)" || modes=''
     if [[ ",$modes," == *,lease,* || ",$modes," == *,lease+processes,* ]]; then
       CEIL="$(printf '%s' "$json" | jq -r '.data.SH_SANDBOX_IDLE_CEILING_S // "1800"' 2>/dev/null)" || CEIL=''
       [[ "$CEIL" =~ ^[1-9][0-9]{0,4}$ ]] && ((CEIL <= 86400)) || CEIL=''

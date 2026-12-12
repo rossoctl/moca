@@ -258,13 +258,30 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   },
   // `sbx settings` (§6.2.1): the caller's own settings, each with its source and writer.
   { method: 'get', path: '/v1/me/settings', reads: ['subject', 'settings'] },
-  { method: 'get', path: '/v1/policy', reads: ['policy', 'digest', 'record'] },
+  // `sbx policy` prints each rule's line from `rules` (#1131), its own for an older control plane.
+  { method: 'get', path: '/v1/policy', reads: ['policy', 'digest', 'record', 'rules'] },
   // `sbx templates quota` (template lifecycle spec §5.2): read the policy (above), then write it as
   // a compare-and-set (`?expect=`), refused 409 quota_changed if it changed in between.
   {
     method: 'put',
     path: '/v1/quota/{subject}',
     reads: ['target', 'quota', 'before', 'policy', 'record'],
+  },
+  // `sbx policy apply` (#1206): the whole policy, always as a compare-and-set (`?expect=`); the
+  // answer's new digest and record, and the builds a trust removal made private.
+  {
+    method: 'put',
+    path: '/v1/policy',
+    reads: ['policy', 'digest', 'record', 'narrowed'],
+    sends: ['schema', 'profiles', 'trustedGateRecords'],
+  },
+  // `sbx policy apply`'s preview (#1206): the write's dry run, the same body and `?expect=`; the
+  // digest the write would store and the builds it would make private.
+  {
+    method: 'post',
+    path: '/v1/policy/dry-run',
+    reads: ['dryRun', 'digest', 'narrowed'],
+    sends: ['schema', 'profiles', 'trustedGateRecords'],
   },
   // `sbx admin subjects`: the change routes answer a Subject plus its record (allOf).
   { method: 'get', path: '/v1/subjects', reads: ['subjects'] },
@@ -514,9 +531,16 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
       expect(Object.keys(env.properties)).toContain(f);
   });
 
+  it("the policy read's rules hold the summary sbx policy prints (#1131)", () => {
+    const v = resolveSchema(openapi.components.schemas.PolicyView);
+    const rule = resolveSchema(v.properties.rules.additionalProperties);
+    expect(Object.keys(rule.properties)).toContain('summary');
+    expect(rule.required).toContain('summary');
+  });
+
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 38 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 40 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -550,6 +574,28 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.getMySettings();
     await c.getPolicy();
     await c.putQuota('SUBJ', null);
+    await c.putPolicy(
+      {
+        schema: 'moca-template-policy/1',
+        profiles: {},
+        defaultProfile: 'base',
+        allowedRegistries: [],
+        trustedGateRecords: [],
+        quota: { templates: 1, buildsQueued: 1, active: 1 },
+      },
+      `sha256:${'d'.repeat(64)}`,
+    );
+    await c.dryRunPolicy(
+      {
+        schema: 'moca-template-policy/1',
+        profiles: {},
+        defaultProfile: 'base',
+        allowedRegistries: [],
+        trustedGateRecords: [],
+        quota: { templates: 1, buildsQueued: 1, active: 1 },
+      },
+      `sha256:${'d'.repeat(64)}`,
+    );
     await c.listSubjects();
     await c.enrollSubject('SUBJ');
     await c.unenrollSubject('SUBJ');
@@ -602,6 +648,8 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'getQuota',
         'getMySettings',
         'getPolicy',
+        'putPolicy',
+        'dryRunPolicy',
         'putQuota',
         'listSubjects',
         'enrollSubject',

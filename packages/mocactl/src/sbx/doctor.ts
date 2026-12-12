@@ -314,7 +314,7 @@ function configCheck(root: string, mode: SandboxModeName | undefined): DoctorChe
         ok: false,
         detail: problems.join('; '),
         // A problem that states its own remedy is one `up` cannot make (a conflict it refuses to
-        // merge over, or settings.local.json, which it never writes): do that by hand instead.
+        // merge over, or a settings.local.json key it never writes): do that by hand instead.
         fix: `${UP} merges it again; where a problem above names its own fix, make that one by hand`,
       }
     : {

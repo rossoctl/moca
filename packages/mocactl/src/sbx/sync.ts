@@ -331,6 +331,11 @@ export interface UpFlags extends PushFlags {
   /** `--lifetime`, in seconds: sent when `up` creates; a reused sandbox keeps its own. */
   idleLifetimeS?: number;
   noAgentConfig: boolean;
+  /**
+   * `--no-move-allow`: stop on an allow rule for a local tool in `.claude/settings.json` instead
+   * of moving it to `.claude/settings.local.json` (#1231).
+   */
+  noMoveAllow?: boolean;
   /** `--cortex`: Cortex's moca-sandbox script blocks local tools, so none are denied. */
   cortex?: boolean;
   /** The id in `.sbx/sandbox.json`, if valid. */
@@ -438,7 +443,7 @@ export async function cmdUp(
   // bound or pushed; it is written after the push, so the push carries the developer's tree.
   if (!f.noAgentConfig) {
     try {
-      writeAgentConfig(root, { dryRun: true, cortex });
+      writeAgentConfig(root, { dryRun: true, cortex, moveAllow: f.noMoveAllow !== true });
     } catch (err) {
       if (!(err instanceof ConfigConflict)) throw err;
       say(c, err.message);
@@ -489,8 +494,20 @@ export async function cmdUp(
   if (code !== SBX_EXIT.ok) return code;
   if (!f.noAgentConfig) {
     try {
-      const { changed } = writeAgentConfig(root, { cortex, mode: s.mode });
+      const { changed, moved } = writeAgentConfig(root, {
+        cortex,
+        mode: s.mode,
+        moveAllow: f.noMoveAllow !== true,
+      });
       if (cortex) c.io.err(CORTEX_NOTE);
+      if (moved.length) {
+        c.io.err(
+          `moved ${moved.length} allow ${moved.length === 1 ? 'rule' : 'rules'} for local tools ` +
+            `from .claude/settings.json to .claude/settings.local.json, where the deny list up ` +
+            `writes outranks them (mocactl sbx rm moves them back; --no-move-allow stops up ` +
+            `instead): ${moved.join(', ')}`,
+        );
+      }
       if (changed.length) {
         c.io.err(`configured Claude Code, OpenCode, IBM Bob and Pi: ${changed.join(', ')}`);
         // The server prompt this warning used to describe is gone (#1266): with the folder trusted

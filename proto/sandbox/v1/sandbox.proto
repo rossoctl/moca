@@ -263,6 +263,11 @@ message LeaseStatus {
   // The processes this set_mode call's downgrade stopped (plan 5), carried in that call's
   // answer only: never stored, never acknowledged, empty on every other status.
   repeated TrackedProcess stopped   = 8;
+  // The page-cache drop delay the worker will apply to a live lease, resolved from the owner's
+  // request and the worker's settings (the floor and ceiling included), in whole seconds; 0 when
+  // the worker's drop is off or there is no live lease. (idle_timeout_s above is already the
+  // resolved value for a live lease.) #1254.
+  uint32 effective_cache_drop_s = 9;
 }
 
 // worker → relay: the answer to a LeaseControlFrame. An empty error means OK; otherwise

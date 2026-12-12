@@ -249,6 +249,70 @@ func TestStableHostIdentityNeverReturnsEmpty(t *testing.T) {
 	}
 }
 
+func TestCheckWorkspaceImageRefusesALargerImageNamingBothSizes(t *testing.T) {
+	man := vmpool.Manifest{Image: "py312", WorkspaceMB: 4096}
+	err := checkWorkspaceImage(vmpool.Firecracker, envFrom(map[string]string{
+		"SH_WORKSPACE_IMAGE_MB": "8192",
+		"SH_SNAPSHOT_IMAGE":     "py312",
+	}), man)
+	if err == nil {
+		t.Fatal("a workspace image twice the snapshot's drive must be refused")
+	}
+	for _, want := range []string{"8192", "4096", "py312", "#907"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal does not name %q: %v", want, err)
+		}
+	}
+}
+
+func TestCheckWorkspaceImageAcceptsAnImageThatFits(t *testing.T) {
+	man := vmpool.Manifest{Image: "py312", WorkspaceMB: 4096}
+	for _, mb := range []string{"4096", "2048", ""} {
+		env := map[string]string{"SH_SNAPSHOT_IMAGE": "py312"}
+		if mb != "" {
+			env["SH_WORKSPACE_IMAGE_MB"] = mb
+		}
+		if err := checkWorkspaceImage(vmpool.Firecracker, envFrom(env), man); err != nil {
+			t.Errorf("SH_WORKSPACE_IMAGE_MB=%q must be accepted on a 4096 MiB drive: %v", mb, err)
+		}
+	}
+}
+
+func TestCheckWorkspaceImageRefusesALargerImageOnALegacySnapshot(t *testing.T) {
+	// A snapshot built before build-snapshot.sh recorded workspace_mb has the fixed
+	// 2 GiB drive, so 4096 is still too large (#907).
+	err := checkWorkspaceImage(vmpool.Firecracker, envFrom(map[string]string{
+		"SH_WORKSPACE_IMAGE_MB": "4096",
+	}), vmpool.Manifest{Image: "legacy"})
+	if err == nil {
+		t.Fatal("4096 MiB on a legacy 2048 MiB drive must be refused")
+	}
+	for _, want := range []string{"4096", "2048", "2 GiB", "#907"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal does not name %q: %v", want, err)
+		}
+	}
+}
+
+func TestCheckWorkspaceImageSkipsCloudHypervisor(t *testing.T) {
+	// Cloud Hypervisor's /workspace is a virtio-fs directory with no drive: the value is
+	// irrelevant, so even a large one must not refuse an otherwise good worker.
+	if err := checkWorkspaceImage(vmpool.CloudHypervisor, envFrom(map[string]string{
+		"SH_WORKSPACE_IMAGE_MB": "8192",
+	}), vmpool.Manifest{Image: "ch"}); err != nil {
+		t.Fatalf("Cloud Hypervisor must not be checked for a drive size: %v", err)
+	}
+}
+
+func TestCheckWorkspaceImageRefusesAMalformedSize(t *testing.T) {
+	err := checkWorkspaceImage(vmpool.Firecracker, envFrom(map[string]string{
+		"SH_WORKSPACE_IMAGE_MB": "4g",
+	}), vmpool.Manifest{Image: "py312", WorkspaceMB: 4096})
+	if err == nil || !strings.Contains(err.Error(), "SH_WORKSPACE_IMAGE_MB") {
+		t.Fatalf("a malformed SH_WORKSPACE_IMAGE_MB must be refused naming the setting: %v", err)
+	}
+}
+
 // #306. e11-density.sh's coldAcquireRate is a LATENCY-CLASSIFICATION PROXY: it counts
 // Execs whose end-to-end latency exceeded SH_E11_COLD_LATENCY_MS. Measured against
 // vmpool.Phases.Cold on the same runs it was wrong by 13x at c=8 (0.76 reported vs 0.056

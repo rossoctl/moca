@@ -31,6 +31,13 @@
 #   SBX_OIDC_MAX_PENDING_PER_SOURCE
 #                           optional, with oidc only; live OIDC login starts one client address may
 #                           hold; empty (the default) is the control plane's 20, 0 turns it off
+#   SBX_OIDC_GROUP_CLAIM    optional, with oidc only (#1282); the id_token claim carrying the
+#                           user's groups (w3id emits `groups2`), for login-time enrollment:
+#                           membership in SBX_OIDC_ENROLL_GROUP enrolls, decided from the
+#                           verified token at login — stateless, no store writes, leaving the
+#                           group takes effect at the next login
+#   SBX_OIDC_ENROLL_GROUP   optional, with oidc only; the group whose membership means "may
+#                           enroll"; needs SBX_OIDC_GROUP_CLAIM
 #   SBX_ALLOWED_SUBJECTS    required; comma-separated github:<numeric id> or oidc:<provider sub>,
 #                           who may log in; also test:<n> with SBX_TEST_USERS (each n the count
 #                           mints)
@@ -85,11 +92,11 @@
 #   SBX_MAX_CONCURRENT_CREATES  optional; a positive whole number: sandbox creates one control-plane
 #                           replica runs at once before answering 503 server_busy (#1094). Unset,
 #                           no key is written and the control plane's default (16) applies.
-#   SBX_MODES_ALLOWED       optional; default per-exec,lease: the sandbox modes a user may pick, a
-#                           comma list of per-exec, lease and lease+processes (lease-mode spec §8.1).
-#                           Level 1 is allowed since the security review's §6 sign-off (#844); a
-#                           sandbox is still per-exec unless its owner picks lease. per-exec alone
-#                           turns lease mode off; lease+processes stays off unless listed
+#   SBX_MODES_ALLOWED       optional; default per-exec,lease,lease+processes: the sandbox modes a
+#                           user may pick, a comma list of per-exec, lease and lease+processes
+#                           (lease-mode spec §8.1). Level 1 is allowed since the security review's
+#                           §6 sign-off, level 2 since §7 (#844); a sandbox is still per-exec unless
+#                           its owner picks a lease mode. per-exec alone turns lease mode off
 #   SBX_IDLE_CEILING_S      optional; 300-86400, default 1800: the longest lease idle timeout an owner
 #                           may set, in seconds. Also every worker bundle's SH_LEASE_IDLE_CEILING_S, so
 #                           the control plane and the workers clamp alike; at least 300, the worker's
@@ -254,8 +261,8 @@
 # dropped from SBX_WORKERS has its token revoked and its bundle deleted; the relay reads worker
 # tokens on each attach, so that acts at once. Both pods read everything else only at boot, so the
 # generated overlay stamps a hash on each pod template, over what that pod reads (the control
-# plane's over every setting and the public keyset; the relay's over its own settings and the
-# keyset), and a change rolls the pods that read it. Secret values never reach argv or the log: they travel through jq's
+# plane's over every setting it reads and the public keyset; the relay's over its own settings and
+# the keyset), and a change rolls the pods that read it. Secret values never reach argv or the log: they travel through jq's
 # environment or a builtin printf into a pipe, and messages name keys only.
 #
 # Writes deploy/sbx/.generated/: the applied overlay, workers/<id>/ (worker.env [+ relay-ca.crt],
@@ -383,6 +390,17 @@ validate() {
       [[ -z "${!ov:-}" || "${!ov}" =~ ^(0|[1-9][0-9]{0,5})$ ]] ||
         die "$ov must be a whole number, 0 to 6 digits (empty: the default), got '${!ov}'"
     done
+    # A group without its claim would be refused by the control plane at boot; refuse it here,
+    # before anything applies (and name the claim's shape while at it: a printable token, no
+    # spaces — a group or claim name with a space is a typo).
+    if [[ -n "${SBX_OIDC_ENROLL_GROUP:-}" ]]; then
+      [[ -n "${SBX_OIDC_GROUP_CLAIM:-}" ]] ||
+        die 'SBX_OIDC_ENROLL_GROUP needs SBX_OIDC_GROUP_CLAIM (the id_token claim carrying the groups; w3id emits groups2)'
+      for gv in SBX_OIDC_GROUP_CLAIM SBX_OIDC_ENROLL_GROUP; do
+        [[ -z "${!gv:-}" || "${!gv}" =~ ^[[:graph:]]+$ ]] ||
+          die "$gv must be a single printable token, no spaces (got '${!gv}')"
+      done
+    fi
   fi
   [[ "${SBX_ALLOWED_SUBJECTS:-}" =~ $SUBJECTS_RE ]] ||
     die 'SBX_ALLOWED_SUBJECTS is required: comma-separated github:<numeric id>, oidc:<provider sub> or test:<n> (with SBX_TEST_USERS), no spaces'
@@ -447,7 +465,7 @@ validate() {
 
   : "${SBX_LIFETIME_DAYS:=7}" "${SBX_MAX_LIFETIME_DAYS:=30}" "${SBX_MAX_PER_SUBJECT:=3}" "${SBX_MAX_TOTAL:=40}" "${SBX_MAX_INFLIGHT:=2}"
   : "${SBX_WORKSPACE_IMAGE_MB:=2048}" "${SBX_TOKEN_TTL_MINUTES:=15}" "${SBX_RETENTION_DAYS:=14}"
-  : "${SBX_MODES_ALLOWED:=per-exec,lease}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
+  : "${SBX_MODES_ALLOWED:=per-exec,lease,lease+processes}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
   : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}"
   [[ "$SBX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30)$ ]] || die 'SBX_LIFETIME_DAYS must be a whole number of days, 1-30'
   [[ "$SBX_MAX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30|off)$ ]] ||
@@ -1542,13 +1560,13 @@ ensure_test_users() {
 
 # moca-settings (the keys base/control-plane.yaml reads) and sbx-settings (the sandbox profile's and
 # the relay's), then two hashes of what each pod reads at boot (write_overlay stamps them, so a change
-# rolls the pod that reads it): SETTINGS_HASH, the control plane's, covers every setting, the public
-# keyset, the certificates and moca-mu1's keys; RELAY_HASH covers only the relay's
-# (ocp-sbx/patch-relay.yaml: the issuer and the in-flight cap) with the keyset and the certificates. So a template, subject or quota
-# change rolls the control plane alone and leaves running Execs be (docs/operate/sandbox-service/runbook.md §5). Runs after
-# route_cert: it reads exec-ca.crt.
+# rolls the pod that reads it): SETTINGS_HASH, the control plane's, covers every setting the control
+# plane reads, the public keyset, the certificates and moca-mu1's keys; RELAY_HASH covers only the
+# relay's (ocp-sbx/patch-relay.yaml: the issuer and the in-flight cap) with the keyset and the certificates. So a template, subject or quota
+# change rolls the control plane alone and leaves running Execs be (docs/operate/sandbox-service/runbook.md §5), and a
+# relay-only setting (the in-flight cap) rolls the relay alone (#1214). Runs after route_cert: it reads exec-ca.crt.
 ensure_settings() {
-  local ca='' moca sbx relay keys attach_crt exec_crt moca_crt mu1 egress hosts release
+  local ca='' moca sbx relay relay_only keys attach_crt exec_crt moca_crt mu1 egress hosts release
   [[ ! -f "$GEN/exec-ca.crt" ]] || ca="$(cat "$GEN/exec-ca.crt")"
   # The TTLs are '' (the control plane's defaults); the base reads both keys, so both must exist.
   # The identity block follows the provider: github writes only the client id (an empty
@@ -1568,6 +1586,13 @@ ensure_settings() {
       'SH_SESSION_TOKEN_TTL_SECONDS=' "SH_IDENTITY_PROVIDER=oidc" "SH_OIDC_ISSUER=$SBX_OIDC_ISSUER"
       "SH_OIDC_CLIENT_ID=$SBX_OIDC_CLIENT_ID" "SH_OIDC_REDIRECT_URI=$SBX_OIDC_REDIRECT_URI")
     [[ -z "${SBX_OIDC_SCOPE:-}" ]] || moca+=("SH_OIDC_SCOPE=$SBX_OIDC_SCOPE")
+    # Login-time enrollment from the id_token's group claim (#1282): the claim that carries
+    # the user's groups (w3id emits `groups2`), the group whose membership means "may enroll",
+    # and optionally the group whose membership means "admin". Written only when set, so an
+    # off run's apply prunes the keys again; the control plane reads the claim at login and
+    # never writes the store.
+    [[ -z "${SBX_OIDC_GROUP_CLAIM:-}" ]] || moca+=("SH_OIDC_GROUP_CLAIM=$SBX_OIDC_GROUP_CLAIM")
+    [[ -z "${SBX_OIDC_ENROLL_GROUP:-}" ]] || moca+=("SH_OIDC_ENROLL_GROUP=$SBX_OIDC_ENROLL_GROUP")
     # The client address behind the Route (#716, #937): the per-source login bound keys on the
     # X-Forwarded-For entry the sbx-api Route appends, so the hop count is 1 unless the operator
     # sets another (the control plane's own default, 0, would key every login by the router's
@@ -1600,7 +1625,7 @@ ensure_settings() {
   [[ -z "$MAX_LIFETIME_S" ]] || sbx+=("SH_SANDBOX_MAX_LIFETIME_SECONDS=$MAX_LIFETIME_S")
   sbx+=("SH_SANDBOX_TOKEN_TTL_SECONDS=$TOKEN_TTL_S"
     "SH_SANDBOX_RETENTION_SECONDS=$RETENTION_S" "SH_SANDBOX_MAX_PER_SUBJECT=$SBX_MAX_PER_SUBJECT"
-    "SH_SANDBOX_MAX_TOTAL=$SBX_MAX_TOTAL" "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT"
+    "SH_SANDBOX_MAX_TOTAL=$SBX_MAX_TOTAL"
     "SH_SANDBOX_MODES_ALLOWED=$SBX_MODES_ALLOWED" "SH_SANDBOX_IDLE_CEILING_S=$SBX_IDLE_CEILING_S"
     "SH_SANDBOX_CACHE_DROP_CEILING_S=$SBX_LEASE_CACHE_DROP_CEILING_S")
   [[ -z "$ca" ]] || sbx+=("SH_SANDBOX_EXEC_CA=$ca")
@@ -1627,8 +1652,13 @@ ensure_settings() {
       [[ -z "${SBX_VAULT_NAMESPACE:-}" ]] || sbx+=("VAULT_NAMESPACE=$SBX_VAULT_NAMESPACE")
     fi
   fi
+  # Keys only the relay reads (#1214): in sbx-settings, which both pods read key by key, but in
+  # RELAY_HASH alone, so changing one rolls the relay and leaves the control plane be. The control
+  # plane never maps them (ocp-sbx/patch-control-plane.yaml); setup.test.sh checks that every key
+  # it does map is in SETTINGS_HASH, so a control-plane key cannot move here unnoticed.
+  relay_only=("SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT")
   apply_configmap moca-settings "${moca[@]}"
-  apply_configmap sbx-settings "${sbx[@]}"
+  apply_configmap sbx-settings "${sbx[@]}" "${relay_only[@]}"
   # Captured first, so a failing `kubectl get` stops the run (errexit) rather than hashing without it.
   # The certificates are in the hash because ghostunnel reads its own only at start: a renewed one
   # must roll the relay, or it keeps serving the old one until that expires.
@@ -1671,7 +1701,7 @@ ensure_settings() {
   } | openssl dgst -sha256 -hex | awk '{print substr($NF, 1, 16)}')"
   [[ "$SETTINGS_HASH" =~ ^[0-9a-f]{16}$ ]] || die 'could not hash the settings (openssl dgst)'
   # The relay's env from sbx-settings, by key, as patch-relay.yaml names them.
-  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT")
+  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "${relay_only[@]}")
   [[ -z "$AUTO_INSTALL" ]] || relay+=('SH_WORKER_TOKENS=1')
   RELAY_HASH="$({
     printf '%s\n' "${relay[@]}"

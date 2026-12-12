@@ -262,6 +262,18 @@ describe('tracked processes as a client shows them (plan 5, spec §7)', () => {
     );
   });
 
+  it('maps the effective cache drop and idle timeout on a live lease status (#1254)', () => {
+    const s = LeaseStatus.fromPartial({
+      state: 'active',
+      idleTimeoutS: 300,
+      effectiveCacheDropS: 30,
+    });
+    const v = leaseStatusView(s);
+    expect(v.idleTimeoutS).toBe(300);
+    expect(v.effectiveCacheDropS).toBe(30);
+    expect(leaseStatusView(LeaseStatus.fromPartial({ state: 'none' })).effectiveCacheDropS).toBe(0);
+  });
+
   it("carries a set_mode downgrade's stopped processes, and none when it is empty (plan 5 Task 10)", () => {
     const s = LeaseStatus.fromPartial({
       mode: SandboxMode.SANDBOX_MODE_LEASE,

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { buildHandler, clientSource, startControlPlane } from '../src/server.js';
+import { HANDLERS } from '../src/handlers.js';
 import { GRANT_TYP } from '../src/grant.js';
 import { makeSigner, publicKeyFromBase64 } from '../src/token.js';
 import { TestUserProvider } from '../src/identity.js';
@@ -139,6 +140,57 @@ describe('SIGTERM', () => {
     } finally {
       exit.mockRestore();
       agent.destroy();
+    }
+  });
+});
+
+describe('held requests (#1281)', () => {
+  /** Holds /healthz until its request's signal aborts, and says when it started and what it saw. */
+  function holdHealthz() {
+    let entered!: () => void;
+    const started = new Promise<void>((r) => (entered = r));
+    let sawAbort = false;
+    const spy = vi.spyOn(HANDLERS, 'healthz').mockImplementation(async (ctx) => {
+      entered();
+      await new Promise<void>((r) => {
+        if (ctx.signal?.aborted) return r();
+        ctx.signal?.addEventListener('abort', () => r(), { once: true });
+      });
+      sawAbort = ctx.signal?.aborted === true;
+      return { status: 200, body: { held: 'ended' } };
+    });
+    return { started, saw: () => sawAbort, spy };
+  }
+
+  it('aborts a held request when its client goes away', async () => {
+    const h = holdHealthz();
+    try {
+      const req = http.request(new URL('/healthz', base));
+      req.on('error', () => undefined);
+      req.end();
+      await h.started;
+      req.destroy();
+      await until(() => expect(h.saw()).toBe(true));
+    } finally {
+      h.spy.mockRestore();
+    }
+  });
+
+  it('answers a held request at once when the server starts draining', async () => {
+    const h = holdHealthz();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => {}) as never);
+    try {
+      const res = request('GET', '/healthz');
+      await h.started;
+      process.emit('SIGTERM');
+      const r = await res;
+      expect(r.status).toBe(200);
+      expect(r.json()).toEqual({ held: 'ended' });
+      expect(h.saw()).toBe(true);
+      await until(() => expect(exit).toHaveBeenCalledWith(0));
+    } finally {
+      exit.mockRestore();
+      h.spy.mockRestore();
     }
   });
 });

@@ -136,14 +136,14 @@ function positive(env: NodeJS.ProcessEnv, name: string, def: number): number {
 }
 
 /**
- * `SH_SANDBOX_MODES_ALLOWED`: a comma list of mode names; absent or empty means `per-exec,lease`.
- * Level 1 is allowed by default since live smoke step 8 and the security review's §6 sign-off
- * (lease-mode spec §8.1, #844). Owners still opt in: a create that names no mode gets `per-exec`.
- * `lease+processes` stays off until an operator lists it (§7, v0.13.0); `per-exec` alone turns
- * lease mode off. An unknown name, or a list of none, refuses boot.
+ * `SH_SANDBOX_MODES_ALLOWED`: a comma list of mode names; absent or empty means
+ * `per-exec,lease,lease+processes`. Level 1 is allowed since live smoke step 8 and the security
+ * review's §6 sign-off; level 2 since §7 (lease-mode spec §8.1, #844). Owners still opt in: a
+ * create that names no mode gets `per-exec`; `per-exec` alone turns lease mode off. An unknown
+ * name, or a list of none, refuses boot.
  */
 function modesAllowedFromEnv(env: NodeJS.ProcessEnv): ReadonlySet<SandboxModeName> {
-  const names = (env.SH_SANDBOX_MODES_ALLOWED || 'per-exec,lease')
+  const names = (env.SH_SANDBOX_MODES_ALLOWED || 'per-exec,lease,lease+processes')
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
@@ -325,9 +325,11 @@ export function isEnrolled(
   roles: string[],
   config: CpConfig,
   storeEnrolled = false,
+  /** The IdP's group marked this subject at login (#1282); login-time only, not at refresh. */
+  idpEnrolled = false,
 ): boolean {
   if (config.routeProfile !== 'sandbox') return true;
-  return onAllowList(subject, roles, config, storeEnrolled);
+  return onAllowList(subject, roles, config, storeEnrolled, idpEnrolled);
 }
 
 /**
@@ -363,10 +365,12 @@ function onAllowList(
   roles: string[],
   config: CpConfig,
   storeEnrolled: boolean,
+  idpEnrolled = false,
 ): boolean {
   return (
     roles.includes('admin') ||
     storeEnrolled ||
+    idpEnrolled ||
     (config.sandbox?.allowedSubjects ?? []).includes(subject) ||
     enrolledTestUser(subject, config)
   );

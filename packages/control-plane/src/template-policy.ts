@@ -17,6 +17,45 @@ export const POLICY_SCHEMA = 'moca-template-policy/1';
 /** The rule ids a profile's `requires` may name: the ones checkCreate acts on. */
 export const PROFILE_RULES = ['X1', 'X10', 'X11', 'X12', 'X14', 'X15'] as const;
 
+/** A rule id a profile's `requires` may name. */
+export type ProfileRule = (typeof PROFILE_RULES)[number];
+
+/** What a rule a profile can require means, as GET /v1/policy serves it (`rules`, #1131). */
+export interface RuleDescription {
+  /** One line: what a create on a profile requiring the rule must show. */
+  summary: string;
+}
+
+/**
+ * What each rule in PROFILE_RULES means, in one line (#1131), so a client without the repository
+ * can say what a profile's `requires` asks: GET /v1/policy serves it as `rules`, beside the policy
+ * (not in it, so the policy's digest is unchanged). The keys are exactly PROFILE_RULES: a rule id
+ * added there without a line here fails the typecheck, and test/policy-rules.test.ts fails when a
+ * rule checkCreate acts on is missing here, or a rule listed here is one checkCreate never checks.
+ * GATING-RULES.md stays the normative text.
+ */
+export const PROFILE_RULE_DESCRIPTIONS: Readonly<Record<ProfileRule, RuleDescription>> = {
+  X1: {
+    summary:
+      "a gate record for this image, trusted under the profile's rule, whose gate passed in full",
+  },
+  X10: { summary: "the spec names the image's gate record (source_record_digest)" },
+  X11: { summary: 'no network (egress false)' },
+  X12: {
+    summary: 'the git identity check is skipped only where the gate record shows commits refused',
+  },
+  X14: {
+    summary:
+      "spec.probe_status says the probe's expectation was measured in a VM or under emulation",
+  },
+  X15: { summary: "size exactly the profile's" },
+};
+
+/** GET /v1/policy's `rules`: each PROFILE_RULES id, in order, with its description (a copy). */
+export function profileRuleDescriptions(): Record<string, RuleDescription> {
+  return Object.fromEntries(PROFILE_RULES.map((id) => [id, { ...PROFILE_RULE_DESCRIPTIONS[id] }]));
+}
+
 export interface Profile {
   /** Rule ids beyond the base rules (from PROFILE_RULES); the benchmark profile's are the X rules. */
   requires: string[];

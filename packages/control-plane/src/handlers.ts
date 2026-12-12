@@ -104,6 +104,7 @@ import type { EgressStore } from './egress-log.js';
 import { formatDestination, parseDestination, type Destination } from './egress-destination.js';
 import { NOTIFY_HANDLERS } from './notify-handlers.js';
 import type { NotifyStore } from './notify-store.js';
+import type { WantedWake } from './wanted-wake.js';
 
 /** A stored destination in normalized form; a legacy or corrupt entry compares as written. */
 function normalizeStored(h: string): string {
@@ -323,6 +324,17 @@ export interface CpDeps {
   relayRelease?: RelayReleaser;
   /** How long a release may hold up a DELETE or the sweep; RELEASE_BOUND_MS. A test seam. */
   releaseBoundMs?: number;
+  /**
+   * How a held wanted read (`GET /v1/hosts/{host}/wanted?since=…&wait=…`, #1281) waits between
+   * its re-reads: a test seam, so a test steps the hold on its own clock. Production leaves it
+   * absent: a real timer of WANTED_RECHECK_MS, cut short by the request's end.
+   */
+  wantedSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Wakes held wanted reads on a catalog write or a host report (#1281). Absent, a held read
+   * re-reads only on its slow timer (WANTED_RECHECK_MS).
+   */
+  wantedWake?: WantedWake;
   /** Per-sandbox egress logs, beside `sandboxes`; absent, the routes store nothing. */
   egress?: EgressStore;
   /**
@@ -453,6 +465,11 @@ export interface RequestCtx {
   source?: string;
   /** Optional `Idempotency-Key` request header (#1094). */
   idempotencyKey?: string;
+  /**
+   * Aborted when the client goes away before the answer is written (server.ts). Only a handler
+   * that holds a request (the long-poll wanted read, #1281) reads it.
+   */
+  signal?: AbortSignal;
 }
 
 export type Handler = (
@@ -511,7 +528,7 @@ function intQuery(query: URLSearchParams, name: string): number | undefined {
  */
 function loginBody(
   deps: CpDeps,
-  who: { subject: string; displayName: string; roles: string[] },
+  who: { subject: string; displayName: string; roles: string[]; idpEnrolled?: boolean },
   refresh: { refreshToken: string; absExpS: number },
 ) {
   const iat = seconds(deps);
@@ -521,6 +538,9 @@ function loginBody(
       tenant: who.subject, // one subject is one tenant in MU1 (spec §11.2)
       roles: who.roles,
       scope: ['api'],
+      // The login's IdP-group mark (#1282): a signed claim, so the routes and the
+      // refresh honor what the verified id_token said until the next login.
+      ...(who.idpEnrolled ? { idpEnrolled: true } : {}),
       ttlSeconds: deps.config.apiTokenTtlSeconds,
       iss: apiIssuer(deps.config),
       now: iat,
@@ -991,13 +1011,27 @@ export const HANDLERS: Record<string, Handler> = {
     const principal = { ...fromIdp, roles: m.roles };
     // SBX0 §4.2: on the sandbox profile only enrolled subjects (and admins) get a login, and the
     // refusal comes BEFORE a refresh family is issued, so nothing is left behind for them.
-    if (!isEnrolled(principal.subject, principal.roles, deps.config, m.enrolled)) {
+    // idpEnrolled: the oidc provider's group claim marked this subject at login (#1282) —
+    // this gate serves the oidc device-style logins as well as GitHub's.
+    if (
+      !isEnrolled(
+        principal.subject,
+        principal.roles,
+        deps.config,
+        m.enrolled,
+        principal.idpEnrolled === true,
+      )
+    ) {
       throw notEnrolled(principal.subject);
     }
     const label = asRecord(ctx.body).label;
     const issued = await deps.refresh.issue({
       subject: principal.subject,
       displayName: principal.displayName,
+      // The refresh family keeps the mark (#1282): a refresh has no id_token, so the
+      // family carries the login's group decision to the next token. (The test-user
+      // login below takes the same spread harmlessly: a test principal has no mark.)
+      ...(principal.idpEnrolled ? { idpEnrolled: true } : {}),
       label: typeof label === 'string' ? label : '',
       nowMs: deps.now(),
     });
@@ -1055,6 +1089,10 @@ export const HANDLERS: Record<string, Handler> = {
     const issued = await deps.refresh.issue({
       subject: principal.subject,
       displayName: principal.displayName,
+      // The refresh family keeps the mark (#1282): a refresh has no id_token, so the
+      // family carries the login's group decision to the next token. (The test-user
+      // login below takes the same spread harmlessly: a test principal has no mark.)
+      ...(principal.idpEnrolled ? { idpEnrolled: true } : {}),
       label: typeof label === 'string' ? label : '',
       nowMs: deps.now(),
     });
@@ -1115,7 +1153,10 @@ export const HANDLERS: Record<string, Handler> = {
     // so that token is a plain `revoked` refusal instead.
     // The revoke is best effort: a store failure here must not turn the answer into a 503, which a
     // client reads as "unreachable" and so keeps the superseded token. The refusal is the 403.
-    if (!isEnrolled(r.subject, roles, deps.config, m.enrolled)) {
+    // The IdP-group mark (#1282) rides the FAMILY, not any token: a refresh has no id_token,
+    // so this is what keeps a group-enrolled session alive until its next login — which is the
+    // stated "leaving the group takes effect at the next login" semantics.
+    if (!isEnrolled(r.subject, roles, deps.config, m.enrolled, r.idpEnrolled === true)) {
       try {
         await deps.refresh.revoke(r.refreshToken, deps.now(), 'not_enrolled');
       } catch (err) {
@@ -1127,7 +1168,16 @@ export const HANDLERS: Record<string, Handler> = {
     }
     return {
       status: 200,
-      body: loginBody(deps, { subject: r.subject, displayName: r.displayName, roles }, r),
+      body: loginBody(
+        deps,
+        {
+          subject: r.subject,
+          displayName: r.displayName,
+          roles,
+          ...(r.idpEnrolled ? { idpEnrolled: true } : {}),
+        },
+        r,
+      ),
     };
   },
 
@@ -1287,8 +1337,14 @@ export const HANDLERS: Record<string, Handler> = {
         p,
         forUse,
         activateField !== false,
-        // The request's own enrollment (server.ts sets it per request, from the members store).
-        isEnrolledForSandbox(p.sub, p.roles ?? [], deps.config, p.enrolled === true),
+        // The request's own enrollment (server.ts sets it per request, from the members store),
+        // plus the login's signed IdP-group mark (#1282), as requireEnrolledPrincipal applies it.
+        isEnrolledForSandbox(
+          p.sub,
+          p.roles ?? [],
+          deps.config,
+          p.enrolled === true || p.idpEnrolled === true,
+        ),
       );
     }
 

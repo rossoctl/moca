@@ -320,6 +320,16 @@ describe('the admin role (spec §3, §6)', () => {
     ]) {
       expect(await codeOf(() => put(who(CAROL), wider))).toBe('forbidden');
       expect((await policy.current()).policy).toEqual(base);
+      // Its dry run (#1206) refuses it alike, with the same message, and records nothing.
+      const records = (await d.provenance.chain('policy')).length;
+      const msg = async (op: string) =>
+        call(d, op, who(CAROL), {}, wider).then(
+          () => 'none',
+          (e: Error) => e.message,
+        );
+      expect(await msg('dryRunPolicy')).toBe(await msg('putPolicy'));
+      expect(await codeOf(() => call(d, 'dryRunPolicy', who(CAROL), {}, wider))).toBe('forbidden');
+      expect((await d.provenance.chain('policy')).length).toBe(records);
     }
     // A registry no host owns, dropped with its list: a pure narrowing -- its images are refused
     // outright once the registry is gone -- so it is CAROL's to make.

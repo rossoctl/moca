@@ -15,7 +15,15 @@ import type {
   SbxTemplateCreate,
   SbxTemplateFull,
 } from './api.js';
-import { columns, failed, refusalText, SBX_EXIT, tooOldFor, type SbxCtx } from './commands.js';
+import {
+  columns,
+  failed,
+  loginMismatch,
+  refusalText,
+  SBX_EXIT,
+  tooOldFor,
+  type SbxCtx,
+} from './commands.js';
 import { formatRelative } from '../views/format.js';
 import { dryRun } from './dry-run.js';
 import { mintWaitOf, openExec, type ExecFactory } from './exec.js';
@@ -164,16 +172,18 @@ export async function cmdQuota(c: SbxCtx): Promise<number> {
 }
 
 /**
- * What each rule a profile can require means, in one line (the control plane's PROFILE_RULES;
- * deploy/sbx/template-onboarding/governance/GATING-RULES.md defines them in full). Kept here until
- * GET /v1/policy serves them (#1131); a rule this table does not have is listed without a meaning.
+ * What each rule a profile can require means, in one line (the control plane's
+ * PROFILE_RULE_DESCRIPTIONS; deploy/sbx/template-onboarding/governance/GATING-RULES.md defines them
+ * in full). GET /v1/policy serves them as `rules` (#1131), and its line wins; this table is for an
+ * older control plane that serves none. A rule neither has is listed without a meaning. The control
+ * plane's test/policy-rules.test.ts reads this table and fails if it says otherwise than the server.
  */
 const RULE_SUMMARIES: Record<string, string> = {
-  X1: 'the image passed its gate in full',
+  X1: "a gate record for this image, trusted under the profile's rule, whose gate passed in full",
   X10: "the spec names the image's gate record (source_record_digest)",
   X11: 'no network (egress false)',
-  X12: 'git commits stay refused in the guest',
-  X14: "the probe's expected output was measured on this image",
+  X12: 'the git identity check is skipped only where the gate record shows commits refused',
+  X14: "spec.probe_status says the probe's expectation was measured in a VM or under emulation",
   X15: "size exactly the profile's",
 };
 
@@ -232,20 +242,26 @@ function profileTable(p: SbxPolicy): string {
   );
 }
 
+/**
+ * What a rule means: the control plane's line (`rules`, #1131) when it serves a non-empty one, else
+ * this mocactl's (an older control plane), else none.
+ */
+function ruleSummary(v: SbxPolicyView, id: string): string {
+  const served =
+    isRecord(v.rules) && Object.hasOwn(v.rules, id) && isRecord(v.rules[id])
+      ? v.rules[id].summary
+      : undefined;
+  if (typeof served === 'string' && served.trim() !== '') return cell(served);
+  return Object.hasOwn(RULE_SUMMARIES, id) ? RULE_SUMMARIES[id] : 'not described by this mocactl';
+}
+
 /** One line per rule any profile requires, X1 before X10: its id and what it means. */
-function ruleLegend(p: SbxPolicy): string {
-  const ids = [...new Set(Object.values(p.profiles).flatMap((pr) => pr.requires))].sort((a, b) =>
-    a.localeCompare(b, 'en', { numeric: true }),
+function ruleLegend(v: SbxPolicyView): string {
+  const ids = [...new Set(Object.values(v.policy.profiles).flatMap((pr) => pr.requires))].sort(
+    (a, b) => a.localeCompare(b, 'en', { numeric: true }),
   );
   const width = Math.max(0, ...ids.map((id) => cell(id).length));
-  return ids
-    .map((id) => {
-      const what = Object.hasOwn(RULE_SUMMARIES, id)
-        ? RULE_SUMMARIES[id]
-        : 'not described by this mocactl';
-      return `${cell(id).padEnd(width)}  ${what}\n`;
-    })
-    .join('');
+  return ids.map((id) => `${cell(id).padEnd(width)}  ${ruleSummary(v, id)}\n`).join('');
 }
 
 /**
@@ -303,7 +319,7 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
         'maintenance ON: new sandboxes and activations are refused; live ones keep running\n\n',
       );
     c.io.out(profileTable(p));
-    const legend = ruleLegend(p);
+    const legend = ruleLegend(v);
     if (legend) c.io.out('\n' + legend);
     c.io.out('\n' + registryLines(p) + '\n');
     const q = p.quota;
@@ -332,6 +348,222 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
     ];
     const width = Math.max(...facts.map(([k]) => k.length));
     c.io.out(facts.map(([k, val]) => `${k.padEnd(width)}  ${val}\n`).join(''));
+    return SBX_EXIT.ok;
+  } catch (err) {
+    return failed(c, err);
+  }
+}
+
+const POLICY_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * `sbx policy apply --file F [--expect DIGEST]`'s file: either `sbx policy --json` output (the
+ * policy, its digest and record), whose digest is the one the write expects, or the bare policy,
+ * which needs `--expect`. Only the shape is checked here (JSON, with `schema` and `profiles`), so
+ * a file in another format is refused before any request; the policy itself is the control
+ * plane's to check. Returns the refusal line.
+ */
+export function readPolicyFile(
+  file: string,
+  expectFlag: string | undefined,
+): { policy: SbxPolicy; expect: string } | string {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (err) {
+    return `cannot read --file ${file}: ${(err as Error).message}`;
+  }
+  const view = isRecord(doc) && isRecord(doc.policy) ? doc : undefined;
+  const policy = view ? view.policy : doc;
+  if (!isRecord(policy) || typeof policy.schema !== 'string' || !isRecord(policy.profiles))
+    return `--file ${file} is not a policy: give the policy as \`mocactl sbx policy --json\` prints it, or its "policy" alone`;
+  const fileDigest = typeof view?.digest === 'string' ? view.digest : undefined;
+  if (expectFlag !== undefined && !POLICY_DIGEST_RE.test(expectFlag))
+    return "--expect must be a policy digest, 'sha256:<64 hex>' (mocactl sbx policy --verbose)";
+  if (fileDigest !== undefined && expectFlag !== undefined && fileDigest !== expectFlag)
+    return `--expect ${expectFlag} is not the digest --file ${file} was read with (${sanitizeRemote(fileDigest)})`;
+  const expect = expectFlag ?? fileDigest;
+  if (expect === undefined)
+    return (
+      `--file ${file} has no digest: give --expect DIGEST, the digest of the policy it was ` +
+      'built from (mocactl sbx policy --verbose), or apply `mocactl sbx policy --json` output'
+    );
+  if (!POLICY_DIGEST_RE.test(expect))
+    return `the digest in --file ${file} is not a policy digest, 'sha256:<64 hex>'`;
+  return { policy: policy as unknown as SbxPolicy, expect };
+}
+
+/** A value as JSON with its keys sorted, so two policies compare by content. */
+const canonical = (v: unknown): string =>
+  JSON.stringify(v, (_k, x: unknown) =>
+    isRecord(x)
+      ? Object.fromEntries(
+          Object.keys(x)
+            .sort()
+            .map((k) => [k, x[k]]),
+        )
+      : (x as unknown),
+  );
+
+/** A changed value in a change line: its JSON, `(unset)` when absent. */
+const shown = (v: unknown) => (v === undefined ? '(unset)' : cell(canonical(v)));
+
+/**
+ * What a write of `after` changes in `before`, one line per change, by path: a key added or
+ * removed (`profiles.team-small: added {...}`), a list's entries added or removed
+ * (`trustedGateRecords: + sha256:...`), or a value replaced (`defaultProfile: "base" -> "x"`).
+ * The text only: what follows from it (the builds a trust removal makes private, whether the
+ * write widens the policy) is the control plane's to say, when it writes.
+ */
+export function policyChanges(before: unknown, after: unknown, path = ''): string[] {
+  if (canonical(before) === canonical(after)) return [];
+  const at = path || '(policy)';
+  const strings = (v: unknown): v is string[] =>
+    Array.isArray(v) && v.every((x) => typeof x === 'string');
+  if (strings(before) && strings(after)) {
+    const added = after.filter((x) => !before.includes(x));
+    const removed = before.filter((x) => !after.includes(x));
+    if (added.length + removed.length === 0) return [`${cell(at)}: reordered`];
+    return [
+      ...added.map((x) => `${cell(at)}: + ${cell(x)}`),
+      ...removed.map((x) => `${cell(at)}: - ${cell(x)}`),
+    ];
+  }
+  if (isRecord(before) && isRecord(after)) {
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+    return keys.flatMap((k) => {
+      const sub = path ? `${path}.${k}` : k;
+      if (!Object.hasOwn(before, k)) return [`${cell(sub)}: added ${shown(after[k])}`];
+      if (!Object.hasOwn(after, k)) return [`${cell(sub)}: removed`];
+      return policyChanges(before[k], after[k], sub);
+    });
+  }
+  return [`${cell(at)}: ${shown(before)} -> ${shown(after)}`];
+}
+
+/**
+ * The control plane's dry run of a policy write (#1206): `apply` with the digest it would store,
+ * and the builds it would make private; `refused` with the write's refusal; `unavailable` on a
+ * control plane without the dry run (before API 1.55.0), where the preview is the client's own.
+ */
+type PolicyCheck =
+  | { verdict: 'apply'; digest: string; narrowed: { template: string; buildId: string }[] }
+  | { verdict: 'refused'; status: number; error: string; message: string }
+  | { verdict: 'unavailable' };
+
+/**
+ * `sbx policy apply --file F [--expect DIGEST] [--dry-run | --yes]` (§8; admins). Reads the stored
+ * policy and prints what the file changes in it, field by field. Then the control plane's dry run
+ * (`POST /v1/policy/dry-run`): the write's own checks (validation, a widening by an admin not named
+ * in the settings, a trust a system-wide template needs, the compare-and-set): no policy stored or
+ * changed, no audit entry (on a deployment that has never stored a policy, the first read records
+ * the default policy, as GET /v1/policy does). Its verdict is printed: the write would be made,
+ * with the builds it would make private, or it would be refused, with the control plane's message
+ * (exit 1, no policy stored, `--yes` or not). `--dry-run` stops there. Without `--yes` that is
+ * all: no policy is stored. With it, the
+ * whole policy is written as a compare-and-set on the digest the file was built from (`?expect=`),
+ * after the login check `templates quota` makes; then the new digest and record, and the builds a
+ * trust removal made private. A policy that changed since the file was read is never replaced:
+ * nothing is written, exit 1. A control plane without the dry run (404) gets the client's preview
+ * alone, with a note; the write is still checked when it is made, and its refusal printed as given.
+ */
+export async function cmdApplyPolicy(
+  c: SbxCtx,
+  input: { policy: SbxPolicy; expect: string },
+  opts: { yes?: boolean; dryRun?: boolean } = {},
+): Promise<number> {
+  const changed = (read: string, now: string) =>
+    `sbx: nothing written: the policy changed since the file was read (read ${sanitizeRemote(read)}, ` +
+    `now ${sanitizeRemote(now)}): read it again (mocactl sbx policy --json), redo the change, then apply`;
+  try {
+    if (opts.yes) {
+      const mismatch = await loginMismatch(c);
+      if (mismatch) {
+        c.io.err(`sbx: refused: ${mismatch}`);
+        return SBX_EXIT.failed;
+      }
+    }
+    const v = await c.api.getPolicy();
+    if (v.digest !== input.expect) {
+      c.io.err(changed(input.expect, v.digest));
+      return SBX_EXIT.failed;
+    }
+    const changes = policyChanges(v.policy, input.policy);
+    if (changes.length === 0) {
+      if (c.json) c.io.out(JSON.stringify({ written: false, digest: v.digest, changes }) + '\n');
+      c.io.err("sbx: no change: the file's policy is the stored one; nothing to write");
+      return SBX_EXIT.ok;
+    }
+    if (!c.json) c.io.out(changes.map((l) => l + '\n').join(''));
+    // The control plane's verdict, before anything is written.
+    let check: PolicyCheck;
+    try {
+      const d = await c.api.dryRunPolicy(input.policy, input.expect);
+      check = { verdict: 'apply', digest: d.digest, narrowed: d.narrowed ?? [] };
+    } catch (err) {
+      // 404: no such route (a control plane before it); 400, 403 and 409: the write's refusal.
+      // Anything else (a login to renew, a network error) is reported as any request's.
+      if (!(err instanceof ApiError) || ![400, 403, 404, 409].includes(err.status)) throw err;
+      if (err.code === 'policy_changed') {
+        c.io.err(changed(input.expect, (await c.api.getPolicy()).digest));
+        return SBX_EXIT.failed;
+      }
+      check =
+        err.status === 404
+          ? { verdict: 'unavailable' }
+          : { verdict: 'refused', status: err.status, error: err.code, message: err.message };
+    }
+    const preview = { written: false, digest: v.digest, changes, check };
+    if (check.verdict === 'refused') {
+      if (c.json) c.io.out(JSON.stringify(preview) + '\n');
+      c.io.err(
+        'sbx: no policy stored or changed, no audit entry: the control plane would refuse this ' +
+          `write (${sanitizeRemote(check.error)}): ` +
+          sanitizeRemote(check.message),
+      );
+      return SBX_EXIT.failed;
+    }
+    if (check.verdict === 'apply' && !c.json) {
+      c.io.out(`control plane check: would apply, digest ${cell(check.digest)}\n`);
+      for (const n of check.narrowed)
+        c.io.out(`  would turn private: ${cell(n.template)} build ${cell(n.buildId)}\n`);
+    }
+    if (check.verdict === 'unavailable')
+      c.io.err(
+        'sbx: note: this control plane has no policy dry run (API before 1.55.0): the changes ' +
+          'above are the file against the stored policy, not checked; the control plane checks ' +
+          'the write when it is made (a widening needs an admin named in the settings, and a ' +
+          'trust removal names the builds it makes private)',
+      );
+    if (opts.dryRun || !opts.yes) {
+      if (c.json) c.io.out(JSON.stringify(preview) + '\n');
+      c.io.err(
+        opts.dryRun
+          ? 'sbx: dry run: no policy stored or changed, no audit entry'
+          : 'sbx: preview: no policy stored or changed, no audit entry: run again with --yes to ' +
+              'write it',
+      );
+      return SBX_EXIT.ok;
+    }
+    c.io.err(`sbx: admin write to ${sanitizeRemote(c.url)}`);
+    let r: Awaited<ReturnType<typeof c.api.putPolicy>>;
+    try {
+      r = await c.api.putPolicy(input.policy, input.expect);
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.code !== 'policy_changed') throw err;
+      c.io.err(changed(input.expect, (await c.api.getPolicy()).digest));
+      return SBX_EXIT.failed;
+    }
+    if (c.json) {
+      c.io.out(JSON.stringify({ written: true, changes, check, ...r }) + '\n');
+      return SBX_EXIT.ok;
+    }
+    c.io.out(`policy written: digest ${cell(r.digest)}, record ${cell(r.record)}\n`);
+    for (const n of r.narrowed ?? [])
+      c.io.out(`  now private: ${cell(n.template)} build ${cell(n.buildId)}\n`);
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);

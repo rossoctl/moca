@@ -118,6 +118,19 @@ spec:
             - name: SH_OIDC_SCOPE
               valueFrom:
                 { configMapKeyRef: { name: moca-settings, key: SH_OIDC_SCOPE, optional: true } }
+            # Login-time enrollment from the id_token's group claim (#1282).
+            - name: SH_OIDC_GROUP_CLAIM
+              valueFrom:
+                {
+                  configMapKeyRef:
+                    { name: moca-settings, key: SH_OIDC_GROUP_CLAIM, optional: true },
+                }
+            - name: SH_OIDC_ENROLL_GROUP
+              valueFrom:
+                {
+                  configMapKeyRef:
+                    { name: moca-settings, key: SH_OIDC_ENROLL_GROUP, optional: true },
+                }
             - name: SH_OIDC_MAX_PENDING_PER_SOURCE
               valueFrom:
                 {

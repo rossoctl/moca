@@ -78,12 +78,12 @@ and no sandbox profile; 1b added the control-plane inputs (`SBX_API_HOST`, `SBX_
 ## 2. Upgrading
 
 **An image upgrade** (a new `SBX_IMAGE`): set it in `<env file>` and re-run `setup.sh`. A changed
-image rolls the control plane and the relay, and so does a change to what the relay reads (the
-token issuer, `SBX_MAX_INFLIGHT`, the signing keyset, the attach or exec certificate). Workers keep
-running, and reattach when the relay comes back; Execs running through the old relay pod end with it
-(the worker kills a dropped stream's Execs), so apply those when nothing long is running. Any other
-setting (templates, subjects, quotas, lifetimes) rolls the control plane alone, and running Execs
-carry on.
+image rolls the control plane and the relay, and so does a change to what both read (the token
+issuer, the signing keyset, the attach or exec certificate); `SBX_MAX_INFLIGHT`, which only the relay
+reads, rolls the relay alone. Workers keep running, and reattach when the relay comes back; Execs
+running through the old relay pod end with it (the worker kills a dropped stream's Execs), so apply
+those when nothing long is running. Any other setting (templates, subjects, quotas, lifetimes) rolls
+the control plane alone, and running Execs carry on.
 
 **Maintenance: stopping new work before a restart.** The policy's `maintenance` closes the window
 between reading 0 live sandboxes and restarting, in which a create lands. While it is set, a
@@ -91,7 +91,7 @@ between reading 0 live sandboxes and restarting, in which a create lands. While 
 create takes on first use) are refused `503 maintenance` with `Retry-After: 30`; Execs, deletes,
 lease releases and every read go on, so nothing already running is disturbed. It is a policy
 change like any other: admin-only, recorded, and set with the compare-and-set `PUT /v1/policy`
-of [§5](#5-adding-updating-and-removing-a-template):
+of [§5](#5-adding-updating-and-removing-a-template) (or `mocactl sbx policy apply`, there):
 
 ```bash
 # On: $CP and $HDR as in §5. Clearing it is the same with `maintenance: false`.
@@ -406,8 +406,20 @@ record). What an operator sets there:
 send it as a compare-and-set: `?expect=` the `digest` of the `GET /v1/policy` it was built from.
 If another admin changed anything since (a quota too), nothing is written and the answer is
 `409 policy_changed`: read the policy again, redo the change on it, and write with the new digest.
-A write without `expect` replaces whatever was set meanwhile. Quotas alone are simpler to set with
-`mocactl sbx templates quota`, which does the same. A profile whose `requires` lists X15 must set
+A write without `expect` replaces whatever was set meanwhile. `mocactl sbx policy apply` does the
+same from the CLI: save `mocactl sbx policy --json` to a file, edit its `policy`, and apply the
+file. It prints what changes, field by field, then the control plane's verdict on the write from
+its dry run (`POST /v1/policy/dry-run`, the same body and `?expect=`): the write's own checks,
+with no policy stored or changed and no audit entry (on a deployment that has never stored a
+policy, the first read records the default policy, as `GET /v1/policy` does). Either it would
+apply, with the digest the policy would be stored under and the builds a trust removal would make
+private, or it would be refused, with the control plane's message, the same as the write's (exit
+1, no policy stored, even with `--yes`). `--dry-run` stops after the verdict. It writes only with
+`--yes`, always with `?expect=` the file's digest, and the write is checked again when it is made.
+A control plane without the dry run (API before 1.55.0) answers it `404`: mocactl then prints the
+field-by-field changes alone, with a note, and the write is checked only when it is made. Quotas
+alone are simpler to set with `mocactl sbx templates quota`, which does the
+same. A profile whose `requires` lists X15 must set
 `envelope.exact` (the size X15 checks), and a profile's `envelope.exact` must fit within its
 maximums (`exact.guestMb` at most `maxGuestMb`, `exact.vcpus` at most `maxVcpus`): a write that
 breaks either is refused `400 invalid_request`, naming the profile (and, for `exact`, the field). A
@@ -418,7 +430,15 @@ maximums). The next policy write must fix that profile in the same body (the `40
 `exact`, lower it or raise the maximums, or drop X15 from `requires`.
 
 ```bash
-# CP: the control plane's URL; HDR: a 0600 file with one line,
+# With mocactl (logged in as an admin, `mocactl sbx login`):
+mocactl sbx policy --json > policy.json   # then make the change in policy.json's "policy"
+mocactl sbx policy apply --file policy.json --dry-run   # the changes and the control plane's verdict; no policy stored
+mocactl sbx policy apply --file policy.json             # the same, then how to write it
+mocactl sbx policy apply --file policy.json --yes       # the write; exit 1, nothing written, if refused or changed
+```
+
+```bash
+# Or with curl. CP: the control plane's URL; HDR: a 0600 file with one line,
 # "Authorization: Bearer <an admin's session token>" (never the token in argv).
 curl -fsS -H @"$HDR" "$CP/v1/policy" > policy.json
 digest="$(jq -r .digest policy.json)"
@@ -427,6 +447,10 @@ curl -sS -o put.json -w '%{http_code}\n' -X PUT -H @"$HDR" -H 'Content-Type: app
   --data @new-policy.json "$CP/v1/policy?expect=$digest"
 # 200: put.json is the policy as set (its new digest, its record, any `narrowed` builds).
 # 409 policy_changed: nothing written; put.json's `digest` is the policy's now. Read again, then write.
+# Its dry run, first if you like: the same body and expect, the same refusals, no policy stored.
+curl -sS -o dry.json -w '%{http_code}\n' -X POST -H @"$HDR" -H 'Content-Type: application/json' \
+  --data @new-policy.json "$CP/v1/policy/dry-run?expect=$digest"
+# 200: dry.json has the digest the PUT would store and any `narrowed` builds. 404: no dry run here.
 ```
 
 **Which policy writes need an admin named in the settings.** Any admin may narrow the policy and
@@ -942,8 +966,9 @@ host janitor running (the host stopped), it stays open until one runs.
 **3. The control plane's, the relay's and the host's lines.** The control plane writes one
 `"event":"audit"` JSON line per decision to stdout (`packages/control-plane/src/handler-util.ts`,
 `auditBestEffort`), with `subject`, `decision` and, for a sandbox, `sandboxId` (`sandbox_created`,
-`sandbox_deleted`, `sandbox_mode_changed`, `sandbox_create_rolled_back`, among others). Those lines
-carry no time of their own, so read them with `--timestamps` (checked against the code):
+`sandbox_deleted`, `sandbox_dismissed`, `sandbox_mode_changed`, `sandbox_create_rolled_back`,
+among others). Those lines carry no time of their own, so read them with `--timestamps` (checked
+against the code):
 
 ```bash
 kubectl logs deployment/moca-control-plane -c control-plane -n "$NS" \
@@ -1182,6 +1207,14 @@ Paths are logged without query, fragment or userinfo, and an injected credential
   Without a mark, the restart re-sends this boot's entries, which the control plane stores twice; the
   agent says so in an error line (`no position mark`). Entries of an earlier boot that the old cursor
   had not reached are not read.
+- **A journal read never stalls the run.** Each read (the cursor check and the batches) runs with
+  SIGPIPE at its default (the units set `IgnoreSIGPIPE=no`, and the agent resets it for journalctl
+  with `env --default-signal=PIPE`, GNU coreutils 8.31+, where `env` has it), so journalctl ends when
+  the agent has its batch, and is bounded by `SBX_AGENT_JOURNAL_TIMEOUT_S` (1-3600 s, default 60). A
+  read stopped at the bound is an error line (`the journal read was stopped …`), never the run's end,
+  and never makes the cursor stale: a full batch is used, a short one is read again next run; a
+  cursor check stopped before it named the entry keeps the cursor and skips the step this run.
+  `--check` says which of the two safeguards this host has.
 - **What is kept:** each event with its fields and values as the proxy wrote them (the agent decodes and
   re-encodes each one, so the bytes may differ, and the control plane stores its own canonical line), for as long as the sandbox record
   (`SBX_RETENTION_DAYS`). A log holds at most 10,000 events (`EGRESS_LOG_CAP`) and 4 MiB of stored lines
@@ -1803,7 +1836,8 @@ What the installer sets up, item by item, for reference or a manual install:
   below), `SBX_START_CONCURRENCY`, `SBX_START_WINDOW_S`, `SBX_IDLE_GRACE_S` (see "Cold-start
   pacing" below), `SBX_REGISTRY`, `SBX_AGENT_REPORT_REGISTRY` (see "The registry hash" below),
   `SBX_AGENT_PREEMPT` (see [Priority and preemption](#priority-and-preemption)),
-  `SBX_AGENT_RENEW` (see [Template auto-install](#template-auto-install-the-agent-installs-the-workers))), the token alone in `/etc/sbx/host-agent.token` (0600, root),
+  `SBX_AGENT_RENEW` (see [Template auto-install](#template-auto-install-the-agent-installs-the-workers)),
+  `SBX_AGENT_WANTED_WAIT_S` and `SBX_AGENT_WANTED_LOOP_S` (the long-poll wanted read, below)), the token alone in `/etc/sbx/host-agent.token` (0600, root),
   the script at `/usr/local/libexec/sbx-host-agent.sh`, and in `/etc/systemd/system`
   `sbx-host-agent.service` with its timer (every 2 minutes) and `sbx-host-agent-wanted.service`
   with its timer (every 15 s, the wanted state alone); then `systemctl daemon-reload` and
@@ -1876,7 +1910,23 @@ attached record, never these reports; a refusal's `code` can say why a build pla
 `unavailable` (below). A worker with a live sandbox is never in `stop`: it drains
 first. (Preemption may stop one, only while it runs no command and holds no lease-mode VM, and its
 sandboxes keep their workspaces: [Priority and preemption](#priority-and-preemption).) A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
-once; the one without it skips, saying so. A host whose last inventory is over 6 minutes old (three
+once; the one without it skips, saying so.
+
+**The long-poll wanted read (#1281).** On the 15 s timer an activation waits for the next run, up
+to a full interval. With `SBX_AGENT_WANTED_WAIT_S` (1-25; default 0, the timer only) in
+`/etc/sbx/host-agent.env`, a `--wanted-only` run keeps going after it applies the state: it sends a
+held read (`GET /v1/hosts/<id>/wanted?wait=<N>&since=<version>`) that the control plane answers as
+soon as the wanted state changes (an activate, a release, a retire, a preemption, a lease or grace
+running out) or after N seconds, then reports its inventory and applies the state again, read under
+the lock as before, so a build poll is never locked out by a held request. It does so for
+`SBX_AGENT_WANTED_LOOP_S` (30-240, default 210), then exits, and the timer starts the next run. A
+control plane that sends no `version` (before API 1.54.0), or a held read that fails, ends the loop:
+the timer takes over, as without the setting. It applies at most once a second, however the
+answers come, and logs each loop's start and end (`{"agent":"wanted-loop","event":"start"|"end",…}`),
+so an activation that lands between two runs, in the timer's gap, can be told from one the loop
+applied. The host still listens on nothing. `--check` says which mode the host runs.
+
+A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
 a stopped or removed agent takes no new placement and no slot. Size the limits:
 

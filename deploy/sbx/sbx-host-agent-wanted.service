@@ -3,6 +3,9 @@
 # stops installed workers and removes retired builds (§6.1 step 7), and claims and builds nothing,
 # so an activation waits for this timer (15 s), not for a build poll that may take minutes. Same settings as sbx-host-agent.service; the
 # two never apply the wanted state at once (a lock in host-agent.sh).
+# With SBX_AGENT_WANTED_WAIT_S set (host-agent.env, #1281), one run long-polls the wanted state for
+# SBX_AGENT_WANTED_LOOP_S (at most 240 s, under TimeoutStartSec), so an activation is applied when
+# the control plane answers, not at the next tick.
 [Unit]
 Description=SBX0 template host agent: start and stop workers as the control plane wants
 After=network-online.target
@@ -24,6 +27,9 @@ Environment=SBX_INSTALL_HOST=/srv/sbx/src/deploy/sbx/install-host.sh
 Environment=SBX_AGENT_BUNDLE=/etc/sbx/host-agent
 ExecStart=/usr/local/libexec/sbx-host-agent.sh --wanted-only
 TimeoutStartSec=5min
+# The agent pipes journalctl to head: with SIGPIPE ignored (systemd's default), journalctl would
+# read on to the journal's end after head stopped reading, and the run would wait for it.
+IgnoreSIGPIPE=no
 NoNewPrivileges=no
 PrivateTmp=yes
 ProtectHome=yes

@@ -4,9 +4,11 @@ package vmpool
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -226,5 +228,144 @@ func TestWaitForUnixSocketBackoffGrowsAndIsCapped(t *testing.T) {
 	if !capped {
 		t.Fatalf("the schedule never reached socketPollMax = %v; requests were %v",
 			socketPollMax, asked)
+	}
+}
+
+// #1006. A restore whose jailer is throttled by the slice's memory.high binds its API
+// socket later than the fixed budget -- E17c saw the 5 s wait miss while the slice sat
+// at memory.high with PSI up to 69%. The wait must extend while the slice reports NEW
+// throttle events, and notice the socket when it finally binds. Without the extension
+// this fails at the base budget, as the pre-fix repro did.
+func TestWaitForUnixSocketExtendsWhileTheSliceIsThrottled(t *testing.T) {
+	path := filepath.Join(sockBase(t), "late.sock")
+	clk := fakeSocketClock(t)
+	start := clk.Now()
+	// The socket binds at 300 ms; throttling is reported for as long as the socket is
+	// missing, which is the state the squeeze point was in.
+	const bindAt = 300 * time.Millisecond
+	restoreProbe := socketProbe
+	socketProbe = func(string) bool { return clk.Now().Sub(start) >= bindAt }
+	t.Cleanup(func() { socketProbe = restoreProbe })
+
+	budget := 80 * time.Millisecond
+	throttled := func() bool { return clk.Now().Sub(start) < bindAt }
+	if err := waitForUnixSocketPressured(context.Background(), path, budget, time.Second, throttled, nil); err != nil {
+		t.Fatalf("restore failed on a socket that bound at %v under slice throttling: %v", bindAt, err)
+	}
+	if elapsed := clk.Now().Sub(start); elapsed < bindAt {
+		t.Fatalf("wait returned after %v, before the fixture bound the socket at %v", elapsed, bindAt)
+	}
+}
+
+// The extension is BOUNDED. A slice that stays throttled forever must produce a failure
+// at the ceiling, not a wait that never ends -- that would turn a failed restore into a
+// hung warm or lease start.
+func TestWaitForUnixSocketPressureExtensionStopsAtTheCeiling(t *testing.T) {
+	path := filepath.Join(sockBase(t), "never.sock")
+	clk := fakeSocketClock(t)
+	start := clk.Now()
+	restoreProbe := socketProbe
+	socketProbe = func(string) bool { return false }
+	t.Cleanup(func() { socketProbe = restoreProbe })
+
+	budget := 80 * time.Millisecond
+	ceiling := 400 * time.Millisecond
+	err := waitForUnixSocketPressured(context.Background(), path, budget, ceiling, func() bool { return true }, nil)
+	if err == nil {
+		t.Fatal("the wait succeeded against a socket that never appeared")
+	}
+	elapsed := clk.Now().Sub(start)
+	// The deadline is only noticed once it is PASSED, so the failure lands within one poll
+	// of the ceiling; it must not land earlier, which would mean an extension was skipped.
+	if elapsed < ceiling || elapsed > ceiling+socketPollMax {
+		t.Fatalf("gave up after %v against a %v ceiling, want [%v, %v]", elapsed, ceiling, ceiling, ceiling+socketPollMax)
+	}
+	// The error has to say the extension happened, or an operator reads a 5 s timeout on a
+	// host that actually waited a minute.
+	for _, want := range []string{"memory.high/max", "timed out after 80ms", path} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("timeout error omits %q: %v", want, err)
+		}
+	}
+}
+
+// The pressure signal is a DELTA: an old, quiet throttle count must not extend a wait,
+// and a counter that is rising must. This is the half that keeps the extension from
+// firing on every restore after one bad minute on the host.
+func TestSliceThrottleProbeReportsOnlyNewEvents(t *testing.T) {
+	counts := []int64{10, 10, 14, 14}
+	i := 0
+	restore := memoryThrottleEvents
+	memoryThrottleEvents = func(string) (int64, error) {
+		n := counts[len(counts)-1]
+		if i < len(counts) {
+			n = counts[i]
+			i++
+		}
+		return n, nil
+	}
+	t.Cleanup(func() { memoryThrottleEvents = restore })
+
+	probe := sliceThrottleProbe([]string{"/one"})
+	for _, want := range []bool{false, true, false} {
+		if got := probe(); got != want {
+			t.Fatalf("probe = %v, want %v (counts %v)", got, want, counts)
+		}
+	}
+}
+
+// The wiring the first cut got wrong (PR #1298 review): E17c lowers e15.slice, the PARENT
+// of the worker's e15.slice/e15-vms.slice, and memory.events aggregates downward only. The
+// chain must run leaf -> ancestors -> mount root, or the probe watches a file that cannot
+// ever see the documented squeeze.
+func TestSliceThrottleDirsWatchesTheAncestorChain(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cgroup")
+	leaf := filepath.Join(root, "microvm.slice", "microvm-vms.slice")
+	want := []string{leaf, filepath.Dir(leaf), root}
+	if got := sliceThrottleDirs(leaf, root); !slices.Equal(got, want) {
+		t.Fatalf("sliceThrottleDirs = %v, want %v (leaf first, then ancestors through root)", got, want)
+	}
+	// A dir that IS the root is its own chain, not an unbounded walk to "/".
+	if got := sliceThrottleDirs(root, root); !slices.Equal(got, []string{root}) {
+		t.Fatalf("sliceThrottleDirs(root, root) = %v, want [%s]", got, root)
+	}
+}
+
+// The E17c shape: only an ANCESTOR's counters move, the leaf's file stays quiet. A probe
+// over the chain must fire; the pre-review probe (leaf alone) stayed false here.
+func TestSliceThrottleProbeFiresOnAnAncestorBound(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "cgroup")
+	leaf := filepath.Join(root, "e15.slice", "e15-vms.slice")
+	parent := filepath.Join(root, "e15.slice")
+
+	counts := map[string]int64{leaf: 0, parent: 0, root: 0}
+	restore := memoryThrottleEvents
+	memoryThrottleEvents = func(dir string) (int64, error) { return counts[dir], nil }
+	t.Cleanup(func() { memoryThrottleEvents = restore })
+
+	probe := sliceThrottleProbe(sliceThrottleDirs(leaf, root))
+	if probe() {
+		t.Fatal("probe reported pressure before anything was throttled")
+	}
+	counts[parent] = 7
+	if !probe() {
+		t.Fatal("probe missed the parent slice's throttle events: it is watching only the leaf, " +
+			"whose memory.events cannot record an ancestor's bound")
+	}
+	if probe() {
+		t.Fatal("probe reported pressure again with no new events")
+	}
+}
+
+// An unreadable memory.events makes the probe inert, which is the pre-#1006 behaviour: a
+// host with no cgroupfs, or one without the counters, keeps the fixed budget.
+func TestSliceThrottleProbeIsInertWithoutMemoryEvents(t *testing.T) {
+	restore := memoryThrottleEvents
+	memoryThrottleEvents = func(string) (int64, error) { return 0, errors.New("no cgroupfs") }
+	t.Cleanup(func() { memoryThrottleEvents = restore })
+
+	if sliceThrottleProbe([]string{"/one"})() {
+		t.Fatal("the probe reported pressure from an unreadable memory.events")
 	}
 }

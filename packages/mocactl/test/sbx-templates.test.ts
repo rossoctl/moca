@@ -629,6 +629,69 @@ describe('create --template id@build, --seed', () => {
     expect(s.w.err()).toContain('the template has no seed');
     expect(s.ws.get(SBX).sent).toEqual([]);
   });
+
+  describe('--seed: a refusal from the API while seeding still names the sandbox', () => {
+    const refusedAt = (routes: Parameters<typeof world>[0]) => {
+      const ws = workspaces();
+      const w = world({
+        'POST /v1/sandboxes': () => ({
+          status: 201,
+          body: { ...sandbox({ template: 'my-python' }), buildId: BUILD_ID },
+        }),
+        'GET /v1/templates/my-python': () => ({
+          status: 200,
+          body: template({ builds: [build({ spec: { seed: 'true', tools: ['bash'] } })] }),
+        }),
+        ...routes,
+      });
+      return { w, run: (argv: string[]) => w.run(argv, { execFactory: ws.factory }) };
+    };
+    const expectNamed = async (
+      routes: Parameters<typeof world>[0],
+      code: string,
+      message: string,
+    ) => {
+      let s = refusedAt(routes);
+      expect(await s.run(['create', '--template', 'my-python', '--seed', '--json'])).toBe(1);
+      expect(JSON.parse(s.w.out())).toMatchObject({
+        id: SBX,
+        seed: { error: expect.stringContaining(message), code },
+      });
+      expect(s.w.err()).toContain(`sbx: ${SBX}: created, but its seed failed`);
+      expect(s.w.err()).toContain(`sbx: ${message}`);
+      s = refusedAt(routes);
+      expect(await s.run(['create', '--template', 'my-python', '--seed'])).toBe(1);
+      expect(s.w.out()).toBe(`${SBX}\n`);
+    };
+
+    it('the template read (409 template_busy)', async () => {
+      await expectNamed(
+        {
+          'GET /v1/templates/my-python': () => ({
+            status: 409,
+            body: { error: 'template_busy', message: 'the template is busy' },
+          }),
+        },
+        'template_busy',
+        'the template is busy',
+      );
+    });
+
+    it('the exec token mint (503 server_busy)', async () => {
+      await expectNamed(
+        {
+          [`POST /v1/sandboxes/${SBX}/token`]: () => ({
+            status: 503,
+            body: { error: 'server_busy', message: 'the server is busy' },
+            headers: { 'retry-after': '5' },
+          }),
+        },
+        'server_busy',
+        // A 503 is worded as the control plane's unavailability (describeError), as today.
+        'the control plane is unavailable — try again shortly',
+      );
+    });
+  });
 });
 
 describe('sbx templates activate and deactivate (§6.3)', () => {
@@ -1814,11 +1877,11 @@ describe('sbx quota, policy', () => {
         'base (default)  <= 16384   <= 8   <= 16384       allowed  none           -',
         'benchmark       = 4096     = 2    <= 8192        no       admin-trusted  X1 X10 X11 X12 X14 X15',
         '',
-        'X1   the image passed its gate in full',
+        "X1   a gate record for this image, trusted under the profile's rule, whose gate passed in full",
         "X10  the spec names the image's gate record (source_record_digest)",
         'X11  no network (egress false)',
-        'X12  git commits stay refused in the guest',
-        "X14  the probe's expected output was measured on this image",
+        'X12  the git identity check is skipped only where the gate record shows commits refused',
+        "X14  spec.probe_status says the probe's expectation was measured in a VM or under emulation",
         "X15  size exactly the profile's",
         '',
         'Images',
@@ -1972,6 +2035,327 @@ describe('sbx quota, policy', () => {
     expect(out).toMatch(/^evil forged-profile \(default\) +<= 1024 .* X1 forged-rule$/m);
     expect(out).toContain('X1 forged-rule  not described by this mocactl\n');
     expect(out).toMatch(/^ {2}reg istry\.example\.com +only team\/a forged-repo$/m);
+  });
+
+  it("policy: each rule's line is the server's (rules, #1131), else this mocactl's; --json as sent", async () => {
+    const envelope = { maxGuestMb: 1024, maxVcpus: 1, maxWorkspaceMb: 1024 };
+    const view = {
+      ...policyView({
+        profiles: {
+          base: { requires: [], envelope },
+          gated: { requires: ['X1', 'X11', 'X12', 'X14', 'X77', 'X99'], envelope },
+        },
+      }),
+      rules: {
+        X1: { summary: 'the server says: gated in full' },
+        // A rule this mocactl has never heard of, described by the server.
+        X77: { summary: 'a rule\nnewer than\tthis mocactl' },
+        // Not a usable line: this mocactl's own, else none.
+        X11: { summary: 42 },
+        X12: { summary: '  ' },
+        X14: 'not an object',
+      },
+    };
+    const w = world({ 'GET /v1/policy': () => ({ status: 200, body: view }) });
+    expect(await w.run(['policy'])).toBe(0);
+    expect(w.out()).toContain(
+      'X1   the server says: gated in full\n' +
+        'X11  no network (egress false)\n' +
+        'X12  the git identity check is skipped only where the gate record shows commits refused\n' +
+        "X14  spec.probe_status says the probe's expectation was measured in a VM or under emulation\n" +
+        'X77  a rule newer than this mocactl\n' +
+        'X99  not described by this mocactl\n',
+    );
+    expect(await w.run(['policy', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toEqual(view);
+  });
+});
+
+describe('sbx policy apply (#1206; admins)', () => {
+  const READ = policyView().digest;
+  const NEW = `sha256:${'f'.repeat(64)}`;
+  const GATE = `sha256:${'a'.repeat(64)}`;
+  /** The policy as read, edited: a trusted record, a narrower base, a new profile, maintenance. */
+  const edited = () => {
+    const v = policyView({ trustedGateRecords: [GATE], maintenance: true });
+    v.policy.profiles.base.envelope.maxGuestMb = 8192;
+    (v.policy.profiles as Record<string, unknown>)['team-small'] = {
+      requires: [],
+      envelope: { maxGuestMb: 2048, maxVcpus: 1, maxWorkspaceMb: 4096 },
+    };
+    return v;
+  };
+  const CHANGES = [
+    'maintenance: added true',
+    'profiles.base.envelope.maxGuestMb: 16384 -> 8192',
+    'profiles.team-small: added {"envelope":{"maxGuestMb":2048,"maxVcpus":1,"maxWorkspaceMb":4096},"requires":[]}',
+    `trustedGateRecords: + ${GATE}`,
+    '',
+  ].join('\n');
+  const file = (doc: unknown) => {
+    const f = join(mkdtempSync(join(tmpdir(), 'sbx-policy-')), 'policy.json');
+    writeFileSync(f, JSON.stringify(doc));
+    return f;
+  };
+  const puts = (w: ReturnType<typeof world>) => w.cp.calls.filter((r) => r.method === 'PUT');
+  const routes = (put?: Handler, digest = READ): Record<string, Handler> => ({
+    'GET /v1/policy': () => ({ status: 200, body: { ...policyView(), digest } }),
+    ...(put ? { 'PUT /v1/policy': put } : {}),
+  });
+
+  it('without --yes: prints what changes, field by field, and writes nothing', async () => {
+    const w = world(routes());
+    expect(await w.run(['policy', 'apply', '--file', file(edited())])).toBe(0);
+    expect(w.out()).toBe(CHANGES);
+    expect(w.err()).toContain(
+      'preview: no policy stored or changed, no audit entry: run again with --yes to write it',
+    );
+    expect(puts(w)).toEqual([]);
+  });
+
+  it('with --yes: writes the whole policy as a compare-and-set on the digest read', async () => {
+    const w = world(
+      routes((req) => ({
+        status: 200,
+        body: {
+          policy: req.body,
+          digest: NEW,
+          record: `sha256:${'9'.repeat(64)}`,
+          narrowed: [{ template: 'team-py', buildId: BUILD_ID }],
+        },
+      })),
+    );
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(0);
+    const [put] = puts(w);
+    expect(put!.path).toBe(`/v1/policy?expect=${encodeURIComponent(READ)}`);
+    expect(put!.body).toEqual(edited().policy);
+    expect(w.err()).toContain(`admin write to ${URL_}`);
+    expect(w.out()).toBe(
+      CHANGES +
+        `policy written: digest ${NEW}, record sha256:${'9'.repeat(64)}\n` +
+        `  now private: team-py build ${BUILD_ID}\n`,
+    );
+  });
+
+  it('--json: the changes, and whether it wrote', async () => {
+    const w = world(
+      routes((req) => ({ status: 200, body: { policy: req.body, digest: NEW, record: NEW } })),
+    );
+    const f = file(edited());
+    expect(await w.run(['policy', 'apply', '--file', f, '--json'])).toBe(0);
+    const preview = JSON.parse(w.out());
+    expect(preview).toEqual({
+      written: false,
+      digest: READ,
+      changes: CHANGES.trimEnd().split('\n'),
+      // This fake control plane has no dry run.
+      check: { verdict: 'unavailable' },
+    });
+    expect(await w.run(['policy', 'apply', '--file', f, '--yes', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toMatchObject({ written: true, digest: NEW, record: NEW });
+  });
+
+  it('a bare policy takes --expect; one without a digest is refused before any request', async () => {
+    const w = world(
+      routes((req) => ({ status: 200, body: { policy: req.body, digest: NEW, record: NEW } })),
+    );
+    const bare = file(edited().policy);
+    expect(await w.run(['policy', 'apply', '--file', bare, '--yes'])).toBe(2);
+    expect(w.err()).toContain('has no digest: give --expect DIGEST');
+    expect(w.cp.calls).toEqual([]);
+    expect(await w.run(['policy', 'apply', '--file', bare, '--expect', READ, '--yes'])).toBe(0);
+    expect(puts(w)[0]!.path).toBe(`/v1/policy?expect=${encodeURIComponent(READ)}`);
+  });
+
+  it('refuses a file that is not a policy, a malformed or contradicting --expect', async () => {
+    const w = world(routes());
+    expect(await w.run(['policy', 'apply', '--file', file({ templates: [] })])).toBe(2);
+    expect(w.err()).toContain('is not a policy');
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--expect', 'abc'])).toBe(2);
+    expect(w.err()).toContain('--expect must be a policy digest');
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--expect', NEW])).toBe(2);
+    expect(w.err()).toContain('is not the digest --file');
+    expect(await w.run(['policy', 'apply'])).toBe(2);
+    expect(w.err()).toContain('policy apply needs --file F');
+    expect(await w.run(['policy', '--yes'])).toBe(2);
+    expect(w.err()).toContain('--yes only applies to policy apply');
+    expect(await w.run(['policy', 'apply', 'extra', '--file', file(edited())])).toBe(2);
+    expect(w.cp.calls).toEqual([]);
+  });
+
+  it('a policy changed since the file was read is never replaced', async () => {
+    // Changed before this command: seen at the read, nothing sent.
+    const w = world(routes(() => ({ status: 200, body: {} }), NEW));
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(1);
+    expect(w.err()).toContain(
+      `nothing written: the policy changed since the file was read (read ${READ}, now ${NEW})`,
+    );
+    expect(puts(w)).toEqual([]);
+    // Changed between this command's read and its write: the control plane's 409.
+    let reads = 0;
+    const w2 = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: { ...policyView(), digest: reads++ === 0 ? READ : NEW },
+      }),
+      'PUT /v1/policy': () => ({
+        status: 409,
+        body: {
+          error: 'policy_changed',
+          message: 'the policy changed since it was read',
+          digest: NEW,
+        },
+      }),
+    });
+    expect(await w2.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(1);
+    expect(w2.err()).toContain(`(read ${READ}, now ${NEW})`);
+  });
+
+  it("prints the control plane's refusal as it gave it", async () => {
+    const w = world(
+      routes(() => ({
+        status: 403,
+        body: {
+          error: 'forbidden',
+          message:
+            'widening trustedGateRecords requires an admin named in the settings (SH_ADMIN_SUBJECTS)',
+        },
+      })),
+    );
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(1);
+    expect(w.err()).toContain(
+      'widening trustedGateRecords requires an admin named in the settings',
+    );
+  });
+
+  /** A control plane with the dry run: it answers `dry` and records each request. */
+  const withDryRun = (dry: Handler, put?: Handler) =>
+    world({ ...routes(put), 'POST /v1/policy/dry-run': dry });
+  const dries = (w: ReturnType<typeof world>) =>
+    w.cp.calls.filter((r) => r.method === 'POST' && r.path.startsWith('/v1/policy/dry-run'));
+  const WOULD = (req: { body?: unknown }) => ({
+    status: 200,
+    body: {
+      dryRun: true,
+      policy: req.body,
+      digest: NEW,
+      narrowed: [{ template: 'team-py', buildId: BUILD_ID }],
+    },
+  });
+
+  it("the preview shows the control plane's dry run: would apply, and the builds it would make private", async () => {
+    const w = withDryRun(WOULD);
+    expect(await w.run(['policy', 'apply', '--file', file(edited())])).toBe(0);
+    const [dry] = dries(w);
+    expect(dry!.path).toBe(`/v1/policy/dry-run?expect=${encodeURIComponent(READ)}`);
+    expect(dry!.body).toEqual(edited().policy);
+    expect(w.out()).toBe(
+      CHANGES +
+        `control plane check: would apply, digest ${NEW}\n` +
+        `  would turn private: team-py build ${BUILD_ID}\n`,
+    );
+    expect(w.err()).toContain(
+      'preview: no policy stored or changed, no audit entry: run again with --yes to write it',
+    );
+    expect(w.err()).not.toContain('no policy dry run');
+    expect(puts(w)).toEqual([]);
+  });
+
+  it('a refusal in the dry run is printed as the control plane gave it, and nothing is written, --yes or not', async () => {
+    const refuse: Handler = () => ({
+      status: 403,
+      body: {
+        error: 'forbidden',
+        message:
+          'widening trustedGateRecords requires an admin named in the settings (SH_ADMIN_SUBJECTS)',
+      },
+    });
+    const w = withDryRun(refuse, () => ({ status: 200, body: {} }));
+    for (const extra of [[], ['--yes'], ['--dry-run']]) {
+      expect(await w.run(['policy', 'apply', '--file', file(edited()), ...extra])).toBe(1);
+      expect(w.err()).toContain(
+        'no policy stored or changed, no audit entry: the control plane would refuse this write ' +
+          '(forbidden): widening ' +
+          'trustedGateRecords requires an admin named in the settings',
+      );
+    }
+    expect(puts(w)).toEqual([]);
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--json'])).toBe(1);
+    expect(JSON.parse(w.out())).toMatchObject({
+      written: false,
+      check: { verdict: 'refused', status: 403, error: 'forbidden' },
+    });
+    // A policy changed since the read: the compare-and-set's message, as for the write.
+    const w2 = withDryRun(() => ({
+      status: 409,
+      body: { error: 'policy_changed', message: 'the policy changed', digest: NEW },
+    }));
+    expect(await w2.run(['policy', 'apply', '--file', file(edited())])).toBe(1);
+    expect(w2.err()).toContain(
+      `nothing written: the policy changed since the file was read (read ${READ}`,
+    );
+  });
+
+  it('--dry-run stops after the check: no policy stored, exit 0; not with --yes', async () => {
+    const w = withDryRun(WOULD, () => ({ status: 200, body: {} }));
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--dry-run'])).toBe(0);
+    expect(w.out()).toContain(`control plane check: would apply, digest ${NEW}`);
+    expect(w.err()).toContain('dry run: no policy stored or changed, no audit entry');
+    expect(dries(w)).toHaveLength(1);
+    expect(puts(w)).toEqual([]);
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--dry-run', '--json'])).toBe(
+      0,
+    );
+    expect(JSON.parse(w.out())).toMatchObject({
+      written: false,
+      check: { verdict: 'apply', digest: NEW, narrowed: [{ template: 'team-py' }] },
+    });
+    const calls = w.cp.calls.length;
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--dry-run', '--yes'])).toBe(
+      2,
+    );
+    expect(w.err()).toContain('takes --dry-run or --yes, not both');
+    expect(w.cp.calls.length).toBe(calls);
+  });
+
+  it('with --yes: the dry run first, then the write', async () => {
+    const w = withDryRun(WOULD, (req) => ({
+      status: 200,
+      body: { policy: req.body, digest: NEW, record: NEW },
+    }));
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(0);
+    expect(w.cp.calls.map((r) => `${r.method} ${r.path.split('?')[0]}`)).toEqual(
+      expect.arrayContaining(['POST /v1/policy/dry-run', 'PUT /v1/policy']),
+    );
+    const order = w.cp.calls.map((r) => r.method);
+    expect(order.indexOf('POST')).toBeLessThan(order.indexOf('PUT'));
+    expect(w.out()).toContain(`policy written: digest ${NEW}, record ${NEW}`);
+  });
+
+  it('an older control plane without the dry run (404): the preview alone, with a note', async () => {
+    const w = world(
+      routes((req) => ({ status: 200, body: { policy: req.body, digest: NEW, record: NEW } })),
+    );
+    expect(await w.run(['policy', 'apply', '--file', file(edited())])).toBe(0);
+    expect(w.out()).toBe(CHANGES);
+    expect(w.err()).toContain('this control plane has no policy dry run (API before 1.55.0)');
+    expect(w.err()).toContain('preview: no policy stored or changed, no audit entry');
+    expect(puts(w)).toEqual([]);
+    // --dry-run there: the same note, and still no policy stored.
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--dry-run'])).toBe(0);
+    expect(w.err()).toContain('no policy dry run');
+    expect(puts(w)).toEqual([]);
+    // --yes there writes, as before the dry run.
+    expect(await w.run(['policy', 'apply', '--file', file(edited()), '--yes'])).toBe(0);
+    expect(puts(w)).toHaveLength(1);
+  });
+
+  it('no change: nothing to write, and nothing sent', async () => {
+    const w = world(routes(() => ({ status: 200, body: {} })));
+    expect(await w.run(['policy', 'apply', '--file', file(policyView()), '--yes'])).toBe(0);
+    expect(w.err()).toContain("no change: the file's policy is the stored one");
+    expect(w.out()).toBe('');
+    expect(puts(w)).toEqual([]);
   });
 });
 

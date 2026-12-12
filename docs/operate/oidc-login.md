@@ -58,6 +58,7 @@ Register an OIDC client with the provider with:
   this must be the URL the browser actually lands on.
 - **Grant type:** authorization code (confidential client — the control plane holds the secret).
 - **Scopes:** `openid email profile` (the default; override with `SH_OIDC_SCOPE`).
+- **Group enrollment (#1282):** `SH_OIDC_GROUP_CLAIM` names the id_token claim carrying the user's groups (w3id: `groups2`), `SH_OIDC_ENROLL_GROUP` the group whose membership enrolls. Decided from the verified id_token at login; the mark rides the signed API token and the refresh family, so leaving the group takes effect at the next login.
 
 The issuer is the provider's base URL, `https://<issuer>` here. The provider must serve standard discovery (`/.well-known/openid-configuration`) and sign `id_token`s
 with RS256.

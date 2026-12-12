@@ -164,6 +164,11 @@
 #     (its replay check is by cursor, and re-read entries come with new batch cursors): that is an
 #     error line of its own, never silent. Entries of an earlier boot after the stale cursor that are
 #     still in the journal are not read (-b is this boot only).
+#   - A journal read never stalls the run: each one (the cursor check and the batch reads) runs with
+#     SIGPIPE back at its default and is bounded by SBX_AGENT_JOURNAL_TIMEOUT_S (see jctl). A read
+#     stopped at the bound (or by a signal) is an error line, never the run's end, and never makes the
+#     cursor stale: a full batch is used, a short one is read again next run; a cursor check stopped
+#     before it named the entry keeps the cursor and skips the step this run.
 #
 # Run it through the unit (systemctl start sbx-host-agent.service): the unit loads host-agent.env; a
 # bare run sees none of it and refuses (SBX_API_URL). Installed outside the tree, it needs
@@ -253,6 +258,23 @@
 #                            is refused at its first attach after its token's expiry. It never starts
 #                            an install; 1 renews them at half life, whatever SBX_AGENT_INSTALL and
 #                            the bounds say
+#   SBX_AGENT_WANTED_WAIT_S  0 to 25, default 0 (as before; empty is the default too): above 0, a
+#                            --wanted-only run long-polls (#1281). After applying the wanted state it
+#                            sends a held read (GET …/wanted?wait=N&since=<the version it applied>),
+#                            which the control plane answers as soon as the wanted state changes or
+#                            after N seconds, then reports its inventory and applies the state again,
+#                            for SBX_AGENT_WANTED_LOOP_S; so an activation is applied within a second
+#                            or two, not at the next 15 s tick. The held read only wakes the run: the
+#                            state is read again under the activation lock, so a build poll is never
+#                            locked out by a held request. A control plane that does not long-poll
+#                            (no `version` in its answer) or a failed held read ends the loop: the
+#                            timer runs it again as before. The host stays outbound-only.
+#   SBX_AGENT_WANTED_LOOP_S  30 to 240, default 210: how long one --wanted-only run keeps long-polling
+#                            before it exits and the timer starts the next (under the unit's 5 min
+#                            TimeoutStartSec, with a held read's wait and an apply to spare)
+#   SBX_AGENT_JOURNAL_TIMEOUT_S  1 to 3600, default 60 (empty is the default too): the bound on one
+#                            journal read of the egress step (its cursor check too); see the egress
+#                            step above
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -350,6 +372,26 @@ EGRESS=off EG_READ=0 EG_ACCEPTED=0 EG_REFUSED=0 EG_SKIPPED=0 EG_REJECTED=0 EG_NO
 EGRESS_BATCH=1000 EGRESS_BATCHES=10 EGRESS_BUDGET_S=120
 error() { ERRORS=$((ERRORS + 1)); say "{\"agent\":\"error\",\"why\":$(jq -Rn --arg w "$1" '$w')}"; }
 
+# jctl ARGS...: journalctl ARGS, for a read piped to head. systemd starts a unit with SIGPIPE ignored
+# unless it says IgnoreSIGPIPE=no (the agent's units do; a run outside them may still inherit it), and
+# bash cannot un-ignore a signal ignored at its start: journalctl would then read on to the journal's
+# end after head stopped reading, and the run would wait for it. So SIGPIPE is set back to its
+# default for journalctl (env --default-signal=PIPE, GNU coreutils 8.31+, when this env has it;
+# without it, only the bound below), and the read is bounded by SBX_AGENT_JOURNAL_TIMEOUT_S (timeout:
+# exit 124, or 137 if TERM did not end it within 5 s; with no timeout on PATH, unbounded as before).
+JCTL_PRE=() JCTL_PRE_SET=''
+jctl() {
+  if [[ -z "$JCTL_PRE_SET" ]]; then
+    JCTL_PRE_SET=1
+    ! command -v timeout >/dev/null || JCTL_PRE=(timeout -k 5 "${SBX_AGENT_JOURNAL_TIMEOUT_S:-60}")
+    ! env --default-signal=PIPE true >/dev/null 2>&1 || JCTL_PRE+=(env --default-signal=PIPE)
+  fi
+  ${JCTL_PRE[@]+"${JCTL_PRE[@]}"} journalctl "$@"
+}
+# True for a journal read's exit status that says it was stopped: jctl's bound (124) or a signal
+# other than SIGPIPE (141 is head having its batch).
+jctl_stopped() { [[ "$1" =~ ^[0-9]+$ ]] && { [[ "$1" == 124 ]] || (($1 > 128 && $1 != 141)); }; }
+
 check_settings() {
   local t
   for t in jq curl df mktemp base64 sha256sum systemctl flock; do command -v "$t" >/dev/null || refuse "needs $t on PATH"; done
@@ -427,6 +469,16 @@ check_settings() {
     refuse 'SBX_AGENT_RENEW must be 0 (renew no worker token: each agent-installed worker is refused at its first attach after its token expires) or 1 (renew them, the default)'
   [[ -z "${SBX_AGENT_MAX_GUEST_MB:-}" || ("$SBX_AGENT_MAX_GUEST_MB" =~ ^[1-9][0-9]{2,6}$ && "$SBX_AGENT_MAX_GUEST_MB" -ge 128) ]] ||
     refuse 'SBX_AGENT_MAX_GUEST_MB must be a whole number of MiB, at least 128, without a leading zero'
+  # The long-poll wanted read (#1281); empty is the default (off), as above.
+  : "${SBX_AGENT_WANTED_WAIT_S:=0}" "${SBX_AGENT_WANTED_LOOP_S:=210}"
+  [[ "$SBX_AGENT_WANTED_WAIT_S" =~ ^(0|[1-9]|1[0-9]|2[0-5])$ ]] ||
+    refuse 'SBX_AGENT_WANTED_WAIT_S must be a whole number of seconds from 0 (off, the default) to 25'
+  [[ "$SBX_AGENT_WANTED_LOOP_S" =~ ^[1-9][0-9]{1,2}$ ]] && ((SBX_AGENT_WANTED_LOOP_S >= 30 && SBX_AGENT_WANTED_LOOP_S <= 240)) ||
+    refuse 'SBX_AGENT_WANTED_LOOP_S must be a whole number of seconds from 30 to 240'
+  # The bound on one journal read (jctl); empty is the default, as above.
+  : "${SBX_AGENT_JOURNAL_TIMEOUT_S:=60}"
+  [[ "$SBX_AGENT_JOURNAL_TIMEOUT_S" =~ ^[1-9][0-9]{0,3}$ ]] && ((SBX_AGENT_JOURNAL_TIMEOUT_S <= 3600)) ||
+    refuse 'SBX_AGENT_JOURNAL_TIMEOUT_S must be a whole number of seconds from 1 to 3600'
 }
 
 # agent_guard RECORD: why this host's bounds (SBX_AGENT_INSTALL_ONLY, SBX_AGENT_EGRESS,
@@ -1305,7 +1357,9 @@ activation() {
     exec 9>&-
     return 0
   fi
-  if ! wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted")"; then
+  # Long-polling (#1281), the read asks for the state's version (wait=0: answered at once), the
+  # `since` of the next held read; without it the read is as before.
+  if ! wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted$( ((SBX_AGENT_WANTED_WAIT_S > 0)) && printf '?wait=0')")"; then
     error 'wanted state unreadable'; exec 9>&-; return 0
   fi
   # Kept for egress(), which takes its egressSids from this read rather than asking again.
@@ -1514,11 +1568,21 @@ egress_sids_refresh() {
 # True when egress.cursor names an entry of moca-egress's journal: journalctl --cursor starts AT it,
 # so the first entry it prints carries that very cursor. A cursor it cannot parse fails; one whose
 # entry is gone (vacuumed, or another machine's) starts elsewhere, at the nearest entry or by time.
+# Fails 2, not 1, when the check was stopped (jctl's bound, or a signal) before it named the entry:
+# that says nothing of the cursor, which is kept (never called stale) and checked again next run.
 egress_cursor_ok() {
-  local c first
+  local c first rc
   c="$(<"$SBX_SRV/egress.cursor")"
-  first="$({ journalctl -u moca-egress.service -o json --all --no-pager --cursor "$c" 2>/dev/null || true; } |
-    head -n 1 | jq -r '.__CURSOR // empty' 2>/dev/null)" || first=''
+  first="$({ jctl -u moca-egress.service -o json --all --no-pager --cursor "$c" 2>/dev/null && echo 0 >"$WORK/egress.crc" ||
+    echo "$?" >"$WORK/egress.crc"; } | head -n 1 | jq -r '.__CURSOR // empty' 2>/dev/null)" || first=''
+  rc="$(<"$WORK/egress.crc")"
+  if jctl_stopped "$rc"; then
+    if [[ "$first" != "$c" ]]; then
+      error "egress: the journal cursor check was stopped before it named the entry (exit $rc; the bound is ${SBX_AGENT_JOURNAL_TIMEOUT_S:-60} s); the cursor kept, checked again next run"
+      return 2
+    fi
+    error "egress: the journal cursor check went on past its entry and was stopped (exit $rc; the bound is ${SBX_AGENT_JOURNAL_TIMEOUT_S:-60} s); the cursor is good"
+  fi
   [[ "$first" == "$c" ]]
 }
 
@@ -1558,7 +1622,11 @@ egress() {
   fi
   local rc mb mm skipped n_bad
   # A cursor whose entry is gone is not an error to journalctl (see the header): checked here first.
-  [[ ! -s "$SBX_SRV/egress.cursor" ]] || egress_cursor_ok || egress_stale
+  if [[ -s "$SBX_SRV/egress.cursor" ]]; then
+    rc=0; egress_cursor_ok || rc=$?
+    if ((rc == 2)); then exec 8>&-; return; fi
+    ((rc == 0)) || egress_stale
+  fi
   for ((i = 0; i < EGRESS_BATCHES; i++)); do
     if ((SECONDS - started >= EGRESS_BUDGET_S)); then
       say "{\"agent\":\"skipped\",\"why\":\"egress: the ${EGRESS_BUDGET_S} s budget is spent; the next run goes on\"}"
@@ -1571,10 +1639,20 @@ egress() {
     # SIGPIPE (141) for a full batch, not a failure. (A && B || C keeps set -e out of the subshell.)
     # --all: without it, journalctl prints a field over 4096 bytes as null, so an event of 4-8 KiB
     # would be passed over unsent and uncounted.
-    { journalctl -u moca-egress.service -o json --all --no-pager "${pos[@]}" 2>"$WORK/egress.jerr" && echo 0 >"$WORK/egress.jrc" ||
+    { jctl -u moca-egress.service -o json --all --no-pager "${pos[@]}" 2>"$WORK/egress.jerr" && echo 0 >"$WORK/egress.jrc" ||
       echo "$?" >"$WORK/egress.jrc"; } | head -n "$EGRESS_BATCH" >"$entries" || true
     rc="$(<"$WORK/egress.jrc")"
     n="$(wc -l <"$entries" | tr -d ' ')"
+    # Stopped (jctl's bound, or a signal): a full batch is whole (head took it all; only the read past
+    # it was cut); a short one may end in a cut entry, so it is not used, and the next run reads it again.
+    if jctl_stopped "$rc"; then
+      if ((n < EGRESS_BATCH)); then
+        error "egress: the journal read was stopped before its batch (exit $rc; the bound is ${SBX_AGENT_JOURNAL_TIMEOUT_S:-60} s); nothing taken from it, the cursor kept"
+        break
+      fi
+      error "egress: the journal read went on past its batch and was stopped (exit $rc; the bound is ${SBX_AGENT_JOURNAL_TIMEOUT_S:-60} s); the batch is used"
+      rc=0
+    fi
     if ((n == 0)) && [[ "$rc" != 0 && "$rc" != 141 ]]; then
       if [[ "${pos[0]}" == --after-cursor ]]; then
         egress_stale
@@ -1706,6 +1784,12 @@ check_host() {
   else check_ok 'preemption: off (SBX_AGENT_PREEMPT=0, limits.preempt false): this host is never asked to stop a worker, and refuses an ask'; fi
   if [[ "$SBX_AGENT_RENEW" == 1 ]]; then check_ok 'token renewal: on: agent-installed workers have their tokens renewed at half life, whatever SBX_AGENT_INSTALL says'
   else check_ok 'token renewal: off (SBX_AGENT_RENEW=0): no worker token is renewed; each agent-installed worker is refused at its first attach after its token expires'; fi
+  if ((SBX_AGENT_WANTED_WAIT_S > 0)); then check_ok "wanted state: long-polled (SBX_AGENT_WANTED_WAIT_S=$SBX_AGENT_WANTED_WAIT_S, for ${SBX_AGENT_WANTED_LOOP_S}s per run): an activation is applied when the control plane answers, not at the next tick"
+  else check_ok 'wanted state: read on the timer (every 15 s; SBX_AGENT_WANTED_WAIT_S=0)'; fi
+  # The journal reads' two safeguards (jctl): either missing leaves the other.
+  if ! command -v timeout >/dev/null; then check_warn 'journal reads: no timeout on PATH: a journal read is not bounded (SBX_AGENT_JOURNAL_TIMEOUT_S has no effect)'
+  elif ! env --default-signal=PIPE true >/dev/null 2>&1; then check_warn "journal reads: this env has no --default-signal (GNU coreutils 8.31+): with SIGPIPE ignored, a read ends only at its bound (${SBX_AGENT_JOURNAL_TIMEOUT_S} s)"
+  else check_ok "journal reads: SIGPIPE at its default for journalctl, each read bounded at ${SBX_AGENT_JOURNAL_TIMEOUT_S} s"; fi
   if [[ "$SBX_AGENT_INSTALL" == 1 ]]; then
     local wbin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" egress="${SBX_BIN_DIR:-/usr/local/bin}/moca-egress"
     if [[ -x "$SBX_INSTALL_HOST" ]]; then check_ok "auto-install: $SBX_INSTALL_HOST"; else check_fail "auto-install: no install-host.sh at $SBX_INSTALL_HOST"; fi
@@ -1727,6 +1811,41 @@ check_host() {
   return 1
 }
 
+# wanted_loop: the long-poll wanted pass (#1281, SBX_AGENT_WANTED_WAIT_S > 0), after the run's first
+# activation and egress. A held read waits for the wanted state to leave the version just applied;
+# its answer only wakes the loop: the inventory is reported and activation reads the state again
+# under the lock and applies it, as a timer run does. Ends after SBX_AGENT_WANTED_LOOP_S, or at once
+# (the timer then runs the next pass as before) when the control plane sends no version or a held
+# read fails.
+wanted_loop() {
+  local end v t0 rounds=0 why='' start=$SECONDS
+  end=$(($(date +%s) + SBX_AGENT_WANTED_LOOP_S))
+  # Each loop's start and end, so an activation that lands between two runs (the timer's gap) can
+  # be told from one the loop applied.
+  say "{\"agent\":\"wanted-loop\",\"event\":\"start\",\"wait\":$SBX_AGENT_WANTED_WAIT_S,\"for\":$SBX_AGENT_WANTED_LOOP_S}"
+  while :; do
+    t0=$SECONDS
+    v="$(jq -r '.version // empty' "$WORK/wanted.json" 2>/dev/null)" || v=''
+    if [[ ! "$v" =~ ^w1:[0-9a-f]{32}$ ]]; then
+      say '{"agent":"wanted-wait","why":"the control plane sends no wanted version: polling on the timer"}'
+      why='no version'; break
+    fi
+    (($(date +%s) < end)) || { why='loop time up'; break; }
+    if ! api GET "/v1/hosts/$SBX_HOST_ID/wanted?wait=$SBX_AGENT_WANTED_WAIT_S&since=$v" >/dev/null; then
+      error 'held wanted read failed: polling on the timer'
+      why='held read failed'; break
+    fi
+    # At least a second between applies, whatever the answers: a state that keeps reading as
+    # changed costs one apply a second at most, not a tight loop.
+    ((SECONDS > t0)) || sleep 1
+    inventory || { say '{"agent":"skipped","why":"control plane unreachable or refused the inventory"}'; why='inventory failed'; break; }
+    activation
+    egress
+    rounds=$((rounds + 1))
+  done
+  say "{\"agent\":\"wanted-loop\",\"event\":\"end\",\"after\":$((SECONDS - start)),\"rounds\":$rounds,\"why\":\"$why\"}"
+}
+
 main() {
   [[ $# -eq 1 && ( "$1" == --once || "$1" == --wanted-only || "$1" == --check ) ]] ||
     { echo 'usage: host-agent.sh --once | --wanted-only | --check' >&2; exit 2; }
@@ -1746,6 +1865,7 @@ main() {
   if [[ "$mode" == --wanted-only ]]; then
     activation
     egress
+    ((SBX_AGENT_WANTED_WAIT_S == 0)) || wanted_loop
     summary ",\"egress\":\"$EGRESS\",\"egressRead\":$EG_READ,\"egressAccepted\":$EG_ACCEPTED,\"egressRefused\":$EG_REFUSED,\"egressSkipped\":$EG_SKIPPED,\"egressRejected\":$EG_REJECTED,\"egressNotOurs\":$EG_NOT_OURS"
     return 0
   fi
