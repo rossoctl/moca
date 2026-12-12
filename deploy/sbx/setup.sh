@@ -31,6 +31,13 @@
 #   SBX_OIDC_MAX_PENDING_PER_SOURCE
 #                           optional, with oidc only; live OIDC login starts one client address may
 #                           hold; empty (the default) is the control plane's 20, 0 turns it off
+#   SBX_OIDC_GROUP_CLAIM    optional, with oidc only (#1282); the id_token claim carrying the
+#                           user's groups (w3id emits `groups2`), for login-time enrollment:
+#                           membership in SBX_OIDC_ENROLL_GROUP enrolls, decided from the
+#                           verified token at login — stateless, no store writes, leaving the
+#                           group takes effect at the next login
+#   SBX_OIDC_ENROLL_GROUP   optional, with oidc only; the group whose membership means "may
+#                           enroll"; needs SBX_OIDC_GROUP_CLAIM
 #   SBX_ALLOWED_SUBJECTS    required; comma-separated github:<numeric id> or oidc:<provider sub>,
 #                           who may log in; also test:<n> with SBX_TEST_USERS (each n the count
 #                           mints)
@@ -417,6 +424,17 @@ validate() {
       [[ -z "${!ov:-}" || "${!ov}" =~ ^(0|[1-9][0-9]{0,5})$ ]] ||
         die "$ov must be a whole number, 0 to 6 digits (empty: the default), got '${!ov}'"
     done
+    # A group without its claim would be refused by the control plane at boot; refuse it here,
+    # before anything applies (and name the claim's shape while at it: a printable token, no
+    # spaces — a group or claim name with a space is a typo).
+    if [[ -n "${SBX_OIDC_ENROLL_GROUP:-}" ]]; then
+      [[ -n "${SBX_OIDC_GROUP_CLAIM:-}" ]] ||
+        die 'SBX_OIDC_ENROLL_GROUP needs SBX_OIDC_GROUP_CLAIM (the id_token claim carrying the groups; w3id emits groups2)'
+      for gv in SBX_OIDC_GROUP_CLAIM SBX_OIDC_ENROLL_GROUP; do
+        [[ -z "${!gv:-}" || "${!gv}" =~ ^[[:graph:]]+$ ]] ||
+          die "$gv must be a single printable token, no spaces (got '${!gv}')"
+      done
+    fi
   fi
   [[ "${SBX_ALLOWED_SUBJECTS:-}" =~ $SUBJECTS_RE ]] ||
     die 'SBX_ALLOWED_SUBJECTS is required: comma-separated github:<numeric id>, oidc:<provider sub> or test:<n> (with SBX_TEST_USERS), no spaces'
@@ -1680,6 +1698,13 @@ ensure_settings() {
       'SH_SESSION_TOKEN_TTL_SECONDS=' "SH_IDENTITY_PROVIDER=oidc" "SH_OIDC_ISSUER=$SBX_OIDC_ISSUER"
       "SH_OIDC_CLIENT_ID=$SBX_OIDC_CLIENT_ID" "SH_OIDC_REDIRECT_URI=$SBX_OIDC_REDIRECT_URI")
     [[ -z "${SBX_OIDC_SCOPE:-}" ]] || moca+=("SH_OIDC_SCOPE=$SBX_OIDC_SCOPE")
+    # Login-time enrollment from the id_token's group claim (#1282): the claim that carries
+    # the user's groups (w3id emits `groups2`), the group whose membership means "may enroll",
+    # and optionally the group whose membership means "admin". Written only when set, so an
+    # off run's apply prunes the keys again; the control plane reads the claim at login and
+    # never writes the store.
+    [[ -z "${SBX_OIDC_GROUP_CLAIM:-}" ]] || moca+=("SH_OIDC_GROUP_CLAIM=$SBX_OIDC_GROUP_CLAIM")
+    [[ -z "${SBX_OIDC_ENROLL_GROUP:-}" ]] || moca+=("SH_OIDC_ENROLL_GROUP=$SBX_OIDC_ENROLL_GROUP")
     # The client address behind the Route (#716, #937): the per-source login bound keys on the
     # X-Forwarded-For entry the sbx-api Route appends, so the hop count is 1 unless the operator
     # sets another (the control plane's own default, 0, would key every login by the router's

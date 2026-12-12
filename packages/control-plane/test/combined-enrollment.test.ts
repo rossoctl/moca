@@ -84,7 +84,7 @@ describe('who may call what on the combined profile', () => {
 
   // SH_SANDBOX_TEST_USERS_ENROLLED: the same intent as the case above for a dev stack running N
   // test users, where naming each of 1000 on the allow list would undo ADR-0045's range check.
-  it('enrols test:1..N when SH_SANDBOX_TEST_USERS_ENROLLED is on, and nothing outside the range', () => {
+  it('enrols test:1..N when SH_SANDBOX_TEST_USERS_ENROLLED is on, and nothing outside the range', async () => {
     const base = makeDeps().config.sandbox!;
     const d = makeDeps({
       config: {
@@ -142,6 +142,21 @@ describe('who may call what on the combined profile', () => {
       },
     });
     expect(isEnrolled(tester.sub, [], closed.config)).toBe(false);
+    // The IdP's group mark (#1282) admits the LOGIN, and — unlike a store enrollment, which is
+    // re-read per request — it then rides the SIGNED API TOKEN: the routes honor the
+    // principal's idpEnrolled claim through requireEnrolledPrincipal.
+    expect(isEnrolled(outsider.sub, [], closed.config)).toBe(false);
+    expect(isEnrolled(outsider.sub, [], closed.config, false, true)).toBe(true);
+    // The route gate, as the handler applies it (combined is where the routes gate): a
+    // principal carrying the claim is served even though the store and the allow list
+    // know nothing of the subject.
+    const comb = combined();
+    const marked = { ...outsider, idpEnrolled: true } as typeof outsider;
+    const served = await HANDLERS.listSandboxes!(ctx({ principal: marked }), comb);
+    expect(served.status).toBe(200);
+    expect(await codeOf(() => HANDLERS.listSandboxes!(ctx({ principal: outsider }), comb))).toBe(
+      'not_enrolled',
+    );
   });
 
   it('serves a sandbox route to an enrolled test user, not just the gate function', async () => {

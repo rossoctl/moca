@@ -134,6 +134,7 @@ export type FakeSandbox = {
   createdAt: number;
   expiresAt: number;
   terminatedAt: number | null;
+  dismissedAt?: number | null;
   labels: Record<string, string>;
   mode: string;
   idleTimeoutS: number;
@@ -366,8 +367,13 @@ export function controlPlane(
     if (method === 'DELETE' && !m[2]) {
       return () => {
         const reason: string = s.state === 'terminated' ? (s.reason ?? 'deleted') : 'deleted';
-        boxes.set(s.id, { ...s, state: 'terminated', reason });
-        return { status: 200, body: { id: s.id, state: 'terminated', reason } };
+        // As 1.55.0 does, for a box that carries the field: an expired one is dismissed, once.
+        const dismissed =
+          'dismissedAt' in s
+            ? { dismissedAt: reason === 'expired' ? (s.dismissedAt ?? 1_800_000_500) : null }
+            : {};
+        boxes.set(s.id, { ...s, state: 'terminated', reason, ...dismissed });
+        return { status: 200, body: { id: s.id, state: 'terminated', reason, ...dismissed } };
       };
     }
     if (method === 'POST' && m[2]) {

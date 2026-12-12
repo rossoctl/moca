@@ -57,6 +57,10 @@ export async function membershipNow(
   fallbackRoles: string[],
 ): Promise<{ roles: string[]; enrolled: boolean }> {
   if (!deps.members) return { roles: fallbackRoles, enrolled: false };
+  // NOTE (#1283 review): the store REPLACES the token's roles — a revoked settings admin
+  // loses access at the next request, which members.test.ts enforces. The IdP ADMIN group
+  // therefore cannot ride `roles` through a store; it needs its own signed claim, the way
+  // idpEnrolled does for enrollment (follow-up on the branch).
   return deps.members.membershipNow(subject, seconds(deps));
 }
 
@@ -109,7 +113,16 @@ export function requireEnrolledPrincipal(
 ): TokenClaims {
   const p = ctx.principal;
   if (!p) throw new CpError('token_required', 'this route requires a token');
-  if (!isEnrolledForSandbox(p.sub, p.roles ?? [], config, p.enrolled === true))
+  // p.idpEnrolled is the SIGNED login claim (#1282): unlike `enrolled` (set per request from
+  // the store), this one is read from the token because only the signer ever sets it.
+  if (
+    !isEnrolledForSandbox(
+      p.sub,
+      p.roles ?? [],
+      config,
+      p.enrolled === true || p.idpEnrolled === true,
+    )
+  )
     throw notEnrolled(p.sub);
   return p;
 }

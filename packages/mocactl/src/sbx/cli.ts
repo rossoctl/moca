@@ -149,7 +149,7 @@ a repository's sandbox, in the order you use it:
                                                  combined control plane's SH_TEST_USERS, and the
                                                  shared secret in MOCA_TEST_USER_SECRET)
   mocactl sbx up [--template T] [--name N] [--include-secrets] [--max-push MiB] [--max-file MiB]
-                 [--no-agent-config] [--cortex] [--lifetime DURATION]
+                 [--no-agent-config] [--no-move-allow] [--cortex] [--lifetime DURATION]
                                                  in a git repository: create or reuse its sandbox,
                                                  push the working tree, bind it in .sbx/sandbox.json,
                                                  and point Claude Code, OpenCode, IBM Bob and Pi at
@@ -159,7 +159,11 @@ a repository's sandbox, in the order you use it:
                                                  opencode.json, .bob/settings.json, .bob/mcp.json,
                                                  .pi/mcp.json, .pi/settings.json, CLAUDE.md,
                                                  AGENTS.md; a value there that conflicts
-                                                 stops up before anything is done)
+                                                 stops up before anything is done, except an
+                                                 allow rule for a local tool in
+                                                 .claude/settings.json, which up moves to
+                                                 .claude/settings.local.json, where its deny
+                                                 list outranks it, and rm moves back)
                                                  (a reused sandbox with changes not yet pulled is
                                                  left unpushed, with a warning, and up exits 0)
                                                  (--template: a new sandbox's template, default
@@ -174,7 +178,9 @@ a repository's sandbox, in the order you use it:
                                                  --max-push: refuse a tree over MiB, default 256;
                                                  --max-file: refuse a file over MiB, default 12;
                                                  --no-agent-config:
-                                                 write no agent configuration, only push and bind)
+                                                 write no agent configuration, only push and bind;
+                                                 --no-move-allow: stop on such an allow rule
+                                                 instead of moving it)
                                                  (--cortex: Cortex v0.9.3+ blocks the local tools
                                                  instead of a deny list, so Claude Code loads the
                                                  project's CLAUDE.md; kept by later runs)
@@ -236,15 +242,17 @@ a repository's sandbox, in the order you use it:
                                                  --max-file: refuse a file over MiB, default 12)
   mocactl sbx list [--all] [--include-deleted] [--json]
                                                  your sandboxes (--all: everyone's; admins only;
-                                                 --include-deleted: also those ended by sbx rm)
+                                                 --include-deleted: also those sbx rm ended or
+                                                 dismissed)
   mocactl sbx doctor [--sandbox SANDBOX] [--json]
                                                  check login, sandbox, agent config, exec and recent
                                                  calls (exit 0 when every check passes, else 1;
                                                  --sandbox: the sandbox to check)
   mocactl sbx rm [SANDBOX] [--keep-config] [--force] [--json]
-                                                 delete a sandbox (its lease ended first); for the
-                                                 bound one, also take back the agent configuration
-                                                 sbx up added, and .sbx/ (unless --keep-config)
+                                                 delete a sandbox (its lease ended first), or take
+                                                 an expired one off sbx list; for the bound one,
+                                                 also take back the agent configuration sbx up
+                                                 added, and .sbx/ (unless --keep-config)
                                                  (refused while the sandbox has changes not yet
                                                  pulled, unless --force, or when that cannot be
                                                  checked)
@@ -277,13 +285,14 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  14d, 90m or seconds; at least 1 h) without use
                                                  (default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default)
-  mocactl sbx get [SANDBOX] [--json]             a sandbox's name, owner, state and times; its
-                                                 mode; its epoch (raised by each accepted mode
-                                                 change, so the worker can tell it has the latest);
-                                                 its idle timeout and cache drop (always shown,
-                                                 used only in a lease mode); and its lease's state
-                                                 (a lease mode the worker has not taken yet is
-                                                 sent again)
+  mocactl sbx get [SANDBOX] [--json]             a sandbox's name, owner, template, build (the
+                                                 one it was created from, with that build's memory
+                                                 and vCPUs), state and times; its mode; its epoch
+                                                 (raised by each accepted mode change, so the
+                                                 worker can tell it has the latest); its idle
+                                                 timeout and cache drop (always shown, used only
+                                                 in a lease mode); and its lease's state (a lease
+                                                 mode the worker has not taken yet is sent again)
   mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S] [--cache-drop S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle
@@ -527,6 +536,9 @@ admins only:
                                                  changed between its read and its write)
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
+MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
+no header or body; stdout (--json too) is unchanged. A call made again within one command ends in
+[try N], counted per run: the same command run twice starts again at 1.
 Every command's sandbox commands are also recorded in the flight recorder,
 <state dir>/sbx/<id>.log (0600): one line per attempt (req_id, start, ms, exit, outcome, the
 output byte counts, a failure's gRPC status and wire code; never the command or its output), per
@@ -612,7 +624,11 @@ function sbxOverview(): string {
       break;
     }
   }
-  out.push('', "Run `mocactl sbx COMMAND --help` for a command's flags and details.");
+  out.push(
+    '',
+    'MOCACTL_DEBUG=http prints each HTTP call a command makes to stderr (method, URL, status, time).',
+    "Run `mocactl sbx COMMAND --help` for a command's flags and details.",
+  );
   return out.join('\n');
 }
 
@@ -642,6 +658,9 @@ function sbxCommandUsage(words: string[], opts: { forError?: boolean } = {}): st
       ? '--record F: append one NDJSON line per HTTP attempt to F (0600), with no token, host or\n' +
         'free text in it.'
       : undefined,
+    opts.forError
+      ? undefined
+      : 'MOCACTL_DEBUG=http: print each HTTP call (method, URL, status, time) to stderr.',
     words[0] === 'login' || words[0] === 'logout' ? SBX_CONTROL_PLANE_NOTE : undefined,
     opts.forError
       ? undefined
@@ -949,6 +968,7 @@ const SYNC_FLAGS: [
     | 'apply'
     | 'out'
     | 'no-agent-config'
+    | 'no-move-allow'
     | 'cortex'
     | 'keep-config'
     | 'no-browser'
@@ -975,6 +995,7 @@ const SYNC_FLAGS: [
   ['apply', ['pull']],
   ['out', ['pull']],
   ['no-agent-config', ['up']],
+  ['no-move-allow', ['up']],
   ['cortex', ['up']],
   ['keep-config', ['rm']],
   ['no-browser', ['login']],
@@ -1105,6 +1126,7 @@ const SBX_OPTIONS = {
   apply: { type: 'boolean' },
   out: { type: 'string', short: 'o' },
   'no-agent-config': { type: 'boolean' },
+  'no-move-allow': { type: 'boolean' },
   cortex: { type: 'boolean' },
   'keep-config': { type: 'boolean' },
   'no-browser': { type: 'boolean' },
@@ -1409,6 +1431,12 @@ async function sbxMainWith(
   const credFlag = (['host', 'kind', 'preset'] as const).find((f) => values[f] !== undefined);
   if (credFlag && !(command === 'credentials' && arg === 'add')) {
     io.err(`sbx: --${credFlag} only applies to credentials add\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values['no-move-allow'] && values['no-agent-config']) {
+    io.err(
+      `sbx: --no-move-allow is a choice about the agent configuration, which --no-agent-config does not write\n${usage}`,
+    );
     return SBX_EXIT.usage;
   }
   if (values.cortex && values['no-agent-config']) {
@@ -1904,7 +1932,7 @@ async function sbxMainWith(
     ...(deps.random ? { random: deps.random } : {}),
   };
   if (byName !== undefined) {
-    const found = await resolveSandboxName(ctx, byName);
+    const found = await resolveSandboxName(ctx, byName, { expired: command === 'rm' });
     if (typeof found === 'number') return found;
     id = found;
   }
@@ -2120,6 +2148,7 @@ async function sbxMainWith(
           ...(values.name ? { name: values.name } : {}),
           ...(upLifetime !== undefined ? { idleLifetimeS: upLifetime } : {}),
           noAgentConfig: values['no-agent-config'] === true,
+          ...(values['no-move-allow'] === true ? { noMoveAllow: true } : {}),
           cortex: values.cortex === true,
           ...(upBound ? { boundId: upBound } : {}),
           cwd,

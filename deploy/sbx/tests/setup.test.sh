@@ -1230,6 +1230,28 @@ for ref in $(jq -r '.[] | select(.kind == "Deployment" and .metadata.name == "mo
 done
 pass 'an oidc deployment writes the identity settings, oidc: subjects and no GitHub client id'
 
+# The group-claim keys (#1282): written when set, pruned when not (the run above set none).
+for k in SH_OIDC_GROUP_CLAIM SH_OIDC_ENROLL_GROUP; do
+  jq -e --arg k "$k" '.data | has($k) | not' "$MOCK_STATE/configmap-moca-settings.json" >/dev/null ||
+    fail "an oidc run with no group settings must not write $k"
+done
+reset_state
+( base_env; unset SBX_GITHUB_CLIENT_ID
+  export SBX_IDENTITY_PROVIDER=oidc SBX_OIDC_ISSUER=https://idp.example.invalid/oidc/endpoint/default \
+    SBX_OIDC_CLIENT_ID=0123456789abcdef SBX_OIDC_REDIRECT_URI=https://sbx-api.apps.example.invalid/v1/auth/oidc/callback \
+    SBX_ALLOWED_SUBJECTS='oidc:ghe@us.ibm.com' \
+    SBX_OIDC_GROUP_CLAIM=groups2 SBX_OIDC_ENROLL_GROUP=rossoctl
+  bash "$SETUP" ) >"$TMP/out" 2>&1 || { cat "$TMP/out" >&2; fail 'the oidc group-claim run failed'; }
+[[ "$(cm moca-settings SH_OIDC_GROUP_CLAIM)" == groups2 ]] || fail 'oidc group claim not written'
+[[ "$(cm moca-settings SH_OIDC_ENROLL_GROUP)" == rossoctl ]] || fail 'oidc enroll group not written'
+pass 'oidc group-claim settings: written when set, absent when not'
+# A group without its claim, or a name with a space, is refused before anything applies.
+reset_state
+refuse_each reset_state "export SBX_IDENTITY_PROVIDER=oidc SBX_OIDC_ISSUER=https://idp.example.invalid SBX_OIDC_CLIENT_ID=c SBX_OIDC_REDIRECT_URI=https://sbx-api.apps.example.invalid/cb " \
+  'SBX_OIDC_ENROLL_GROUP=rossoctl => needs SBX_OIDC_GROUP_CLAIM' \
+  "export SBX_OIDC_GROUP_CLAIM=groups2 SBX_OIDC_ENROLL_GROUP='rosso ctl' => must be a single printable token"
+pass 'the oidc group-claim knobs are refused before anything applies: a group without its claim, a name with a space'
+
 # 13b'. The two #937 knobs set: written as given; and both reach the control plane's env (the base
 # reads them as optional keys of moca-settings).
 reset_state

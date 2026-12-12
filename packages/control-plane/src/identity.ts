@@ -18,6 +18,14 @@ export interface Principal {
   subject: string;
   displayName: string;
   roles: string[];
+  /**
+   * The IdP's group says this subject may enroll (#1282): set by the oidc provider at login,
+   * from a claim of the verified id_token (SH_OIDC_GROUP_CLAIM + SH_OIDC_ENROLL_GROUP), and
+   * admitted by the login gate exactly like a store enrollment. Login-time only: a refresh
+   * has no id_token, so leaving the group takes effect at the next login, not the next
+   * refresh.
+   */
+  idpEnrolled?: boolean;
 }
 
 export interface DeviceStart {

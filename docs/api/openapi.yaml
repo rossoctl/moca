@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.54.0
+  version: 1.55.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -50,9 +50,9 @@ components:
       scheme: bearer
       description: |
         The operator's static `SH_INSTALLER_TOKEN` (sandbox members API): admits the /v1/subjects
-        routes only, acting as the synthetic `installer` subject with the admin role. With none
-        configured every call is refused. An admin's API token is accepted on the same routes
-        instead.
+        routes and the operator routes — /v1/policy and /v1/quota (#1295) — acting as the
+        synthetic `installer` subject with the admin role. With none configured every call is
+        refused. An admin's API token is accepted on the same routes instead.
     policyToken:
       type: http
       scheme: bearer
@@ -660,6 +660,7 @@ components:
           createdAt,
           expiresAt,
           terminatedAt,
+          dismissedAt,
           labels,
           mode,
           idleTimeoutS,
@@ -712,6 +713,12 @@ components:
         terminatedAt:
           type: [integer, 'null']
           description: epoch seconds; the delete time or expiresAt; null while ready
+        dismissedAt:
+          type: [integer, 'null']
+          description: |
+            epoch seconds: when the owner deleted the sandbox after it had expired; `reason` stays
+            `expired`. Clients hide a dismissed sandbox from the owner's list as they hide a deleted
+            one. Null otherwise
         labels:
           type: object
           maxProperties: 16
@@ -1313,6 +1320,24 @@ components:
             `moca-gate-record/1`): a record of it needs `gate.floor_checked_offline: true` for
             X1.offline. On GET /v1/policy only; absent from an older control plane, read as the
             default
+        rules:
+          type: object
+          description: |
+            1.54.0 (#1131). What each rule a profile's `requires` may name means, keyed by rule id
+            (X1, X10, X11, X12, X14, X15), from the same definitions the create's checks act on.
+            Beside `policy`, not in it, so `digest` is unchanged, and a policy write never sends it.
+            On GET /v1/policy only; absent from an older control plane. A client that finds no
+            entry for a rule names the rule without a meaning.
+            The normative definitions are GATING-RULES.md's.
+          additionalProperties: { $ref: '#/components/schemas/RuleDescription' }
+    RuleDescription:
+      type: object
+      required: [summary]
+      description: 1.54.0, what a rule a profile can require means
+      properties:
+        summary:
+          type: string
+          description: one line, what a create on a profile requiring the rule must show
     EffectiveSettings:
       type: object
       required: [schema, policy, settings]
@@ -4271,9 +4296,9 @@ paths:
       description: |
         Template lifecycle spec §8. Both profiles; any enrolled client. Its `record` is the
         provenance `policy` record every `check` cites; `digest` is the sha256 of the policy
-        itself. Until an admin sets one, the default policy applies, recorded on first use. Needs
+        itself. `rules` (1.54.0) says what each rule a profile can require means. Until an admin sets one, the default policy applies, recorded on first use. Needs
         SH_PROVENANCE_DIR. The deploy-time policy bearer (`policyToken`) reads it too.
-      security: [{ sessionToken: [] }, { policyToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }, { policyToken: [] }]
       responses:
         '200':
           description: the policy
@@ -4323,7 +4348,7 @@ paths:
         synthetic `policy-writer` subject the record names, and counts as an admin named in
         SH_ADMIN_SUBJECTS for a widening: deploy/sbx/setup.sh's SBX_TEMPLATE_POLICY_FILE, so a
         deployment can widen its policy while its identity provider is down.
-      security: [{ sessionToken: [] }, { policyToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }, { policyToken: [] }]
       parameters:
         - name: expect
           in: query
@@ -4397,7 +4422,7 @@ paths:
         §5.2) is the caller's memory allowance and the builds of its personal templates charged to
         it, whoever uses them; null when no allowance rule applies (worker tokens off and no
         `memoryMib` set). Needs SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: limits and use
@@ -4575,7 +4600,7 @@ paths:
         in it) naming the admin, whose digest is answered, so the chain shows who set which quota
         when. Enforced at once, on the next create, queued build and activation. Needs
         SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       parameters:
         - { name: subject, in: path, required: true, schema: { type: string } }
         - name: expect
@@ -5842,6 +5867,8 @@ paths:
       description: |
         Idempotent: deleting a terminated sandbox answers 200 with how it ended. The caller's own;
         admins may delete any. The host janitor frees the workspace later (sandbox-service spec §8.3).
+        The owner's delete of an expired sandbox dismisses it: `reason` stays `expired` and
+        `dismissedAt` is set, once. An admin's delete of another user's expired sandbox does not.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       responses:
@@ -5851,11 +5878,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [id, state, reason]
+                required: [id, state, reason, dismissedAt]
                 properties:
                   id: { type: string }
                   state: { type: string, enum: [terminated] }
                   reason: { type: string, enum: [deleted, expired] }
+                  dismissedAt:
+                    type: [integer, 'null']
+                    description: epoch seconds; as on `Sandbox`
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/NotEnrolled' }
         '404': { $ref: '#/components/responses/NotFound' }

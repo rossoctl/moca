@@ -392,6 +392,54 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       await done();
     });
 
+    it('markDismissed records dismissedAt on an expired, never deleted record only, once', async () => {
+      const { store, done } = await make();
+      const live = rec();
+      const gone = rec();
+      const aged = rec({ owner: 'github:2', expiresAt: T0 + 10 });
+      for (const r of [live, gone, aged]) expect(await store.create(r, LIMITS, T0)).toBe('ok');
+      // Live, deleted or missing: nothing is dismissed, and a missing one is not created.
+      expect(await store.markDismissed(live.id, T0)).toBeUndefined();
+      expect(await store.markDismissed('sbx-missing', T0)).toBeUndefined();
+      expect(await store.get('sbx-missing', T0)).toBeNull();
+      await store.markDeleted(gone.id, T0 + 1, LIMITS.retentionS);
+      expect(await store.markDismissed(gone.id, T0 + 700)).toBeUndefined();
+      expect(await store.get(gone.id, T0 + 700)).not.toHaveProperty('dismissedAt');
+      // Expired by the clock alone, the boundary included; the first time stays.
+      expect(await store.markDismissed(aged.id, T0 + 9)).toBeUndefined();
+      expect(await store.markDismissed(aged.id, T0 + 10)).toEqual({
+        record: { ...aged, dismissedAt: T0 + 10 },
+        set: true,
+      });
+      expect(await store.markDismissed(aged.id, T0 + 12)).toEqual({
+        record: { ...aged, dismissedAt: T0 + 10 },
+        set: false,
+      });
+      expect(await store.get(aged.id, T0 + 12)).toEqual({ ...aged, dismissedAt: T0 + 10 });
+      expect(viewOf((await store.get(aged.id, T0 + 12))!, T0 + 12)).toMatchObject({
+        state: 'terminated',
+        reason: 'expired',
+        terminatedAt: T0 + 10,
+      });
+      // Still listed, as retention keeps it: the mark does not move the purge.
+      expect((await store.listByOwner('github:2', T0 + 12)).map((r) => r.id)).toEqual([aged.id]);
+      await done();
+    });
+
+    it('markDismissed: of two concurrent calls, exactly one sets the field', async () => {
+      const { store, done } = await make();
+      const aged = rec({ expiresAt: T0 + 10 });
+      expect(await store.create(aged, LIMITS, T0)).toBe('ok');
+      const both = await Promise.all([
+        store.markDismissed(aged.id, T0 + 11),
+        store.markDismissed(aged.id, T0 + 12),
+      ]);
+      expect(both.map((r) => r?.set).sort()).toEqual([false, true]);
+      const first = both.find((r) => r?.set)!.record.dismissedAt;
+      expect(both.map((r) => r?.record.dismissedAt)).toEqual([first, first]);
+      await done();
+    });
+
     it('claimRelease lets one caller send a release, until it is answered, dropped or lapses', async () => {
       const { store, done, pass } = await make();
       const live = rec();
