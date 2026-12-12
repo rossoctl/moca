@@ -1924,7 +1924,10 @@ control plane that sends no `version` (before API 1.54.0), or a held read that f
 the timer takes over, as without the setting. It applies at most once a second, however the
 answers come, and logs each loop's start and end (`{"agent":"wanted-loop","event":"start"|"end",…}`),
 so an activation that lands between two runs, in the timer's gap, can be told from one the loop
-applied. The host still listens on nothing. `--check` says which mode the host runs.
+applied. The host still listens on nothing. `--check` says which mode the host runs. The
+control-plane Route's timeout (45s, `haproxy.router.openshift.io/timeout`), like any proxy's on the
+way, must exceed the hold plus the reads, and stay below the agent's curl `--max-time 60` (#1315):
+a held read the router cuts first is a `504`, and the loop falls back to the timer.
 
 A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
