@@ -92,6 +92,35 @@ describe('the combined profile config (combined control plane spec §3.5)', () =
     );
   });
 
+  it('reads the deploy-time policy bearer, as the sandbox profile does (#1133)', () => {
+    expect(configFromEnv(cenv()).policyToken).toBeUndefined();
+    expect(configFromEnv(cenv({ SH_POLICY_TOKEN: 'y'.repeat(32) })).policyToken).toBe(
+      'y'.repeat(32),
+    ); // notsecret
+    expect(messageOf(() => configFromEnv(cenv({ SH_POLICY_TOKEN: 'short' })))).toContain(
+      'SH_POLICY_TOKEN must be at least 32 characters',
+    );
+  });
+
+  it('refuses a policy bearer equal to another static bearer, naming the variables only', () => {
+    const same = 'z'.repeat(32); // notsecret
+    for (const name of ['SH_INSTALLER_TOKEN', 'SH_EXCHANGE_TOKEN', 'SH_JANITOR_TOKEN']) {
+      const msg = messageOf(() => configFromEnv(cenv({ [name]: same, SH_POLICY_TOKEN: same })));
+      expect(msg).toBe(`SH_POLICY_TOKEN must differ from ${name}`);
+      expect(msg).not.toContain(same);
+    }
+    // The sandbox profile has no exchange token; the other two are refused there too.
+    for (const name of ['SH_INSTALLER_TOKEN', 'SH_JANITOR_TOKEN']) {
+      expect(messageOf(() => configFromEnv(env({ [name]: same, SH_POLICY_TOKEN: same })))).toBe(
+        `SH_POLICY_TOKEN must differ from ${name}`,
+      );
+    }
+    expect(
+      configFromEnv(cenv({ SH_INSTALLER_TOKEN: 'i'.repeat(32), SH_POLICY_TOKEN: same }))
+        .policyToken,
+    ).toBe(same);
+  });
+
   it("refuses to boot without either profile's required settings, naming the missing one", () => {
     for (const name of [
       'SH_CREDENTIAL_KEK',

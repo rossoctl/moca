@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.55.0
+  version: 1.56.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -53,6 +53,19 @@ components:
         routes and the operator routes — /v1/policy and its dry run, and /v1/quota (#1295) —
         acting as the synthetic `installer` subject with the admin role. With none configured every
         call is refused. An admin's API token is accepted on the same routes instead.
+    policyToken:
+      type: http
+      scheme: bearer
+      description: |
+        The deploy-time static `SH_POLICY_TOKEN` (deploy/sbx/setup.sh's `SBX_TEMPLATE_POLICY_FILE`,
+        [#1133](https://github.com/rossoctl/moca/issues/1133)): admits GET and PUT /v1/policy and its dry run only
+        (not /v1/quota or the members routes, which `installerToken` also admits),
+        acting as the synthetic `policy-writer` subject with the admin role, and counted as an
+        admin named in the settings for a widening, so a deployment sets its policy with no login.
+        Admitted only when the socket peer is loopback (127.0.0.1, ::1, ::ffff:127.0.0.1; never
+        X-Forwarded-For): setup.sh presents it from inside the pod. Loopback only: usable with pods/exec or pods/portforward on the control-plane pod, or through a same-host reverse proxy on a VM install.
+        With none configured every call is refused. An admin's API token or the installer's
+        bearer is accepted on the same routes instead.
     egress:
       type: http
       scheme: bearer
@@ -4285,7 +4298,7 @@ paths:
         provenance `policy` record every `check` cites; `digest` is the sha256 of the policy
         itself. `rules` (1.54.0) says what each rule a profile can require means. Until an admin sets one, the default policy applies, recorded on first use. Needs
         SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }, { installerToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }, { policyToken: [] }]
       responses:
         '200':
           description: the policy
@@ -4331,7 +4344,11 @@ paths:
         and the answer is `409 policy_changed`, whose `digest` is the policy's now, so the client
         reads again. Without `expect`, the policy is stored as sent and replaces whatever was set
         meanwhile.
-      security: [{ sessionToken: [] }, { installerToken: [] }]
+        The deploy-time policy bearer (`policyToken`, SH_POLICY_TOKEN) may write it too, as the
+        synthetic `policy-writer` subject the record names, and counts as an admin named in
+        SH_ADMIN_SUBJECTS for a widening: deploy/sbx/setup.sh's SBX_TEMPLATE_POLICY_FILE, so a
+        deployment can widen its policy while its identity provider is down.
+      security: [{ sessionToken: [] }, { installerToken: [] }, { policyToken: [] }]
       parameters:
         - name: expect
           in: query
@@ -4409,7 +4426,7 @@ paths:
         authentication; a client falls back to its own preview there. The dry run is a route of
         its own rather than a query on the PUT because a control plane ignores a query it does not
         know: given one, an older control plane would write.
-      security: [{ sessionToken: [] }, { installerToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }, { policyToken: [] }]
       parameters:
         - name: expect
           in: query

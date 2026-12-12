@@ -74,6 +74,7 @@ From most to least trusted:
 | Operator          | Access to the deployment's settings             | Edit the settings and re-deploy (`setup.sh`, a restart): the bootstrap lists, every setting below                                                                                                                                                                                                                             |
 | Settings admin    | `SH_ADMIN_SUBJECTS`                             | Everything an admin may, plus enroll, unenroll, grant and revoke through `/v1/subjects`, and widen the template policy                                                                                                                                                                                                        |
 | Installer token   | `SH_INSTALLER_TOKEN` (sandbox, combined)        | The `/v1/subjects*` routes and the operator routes (`/v1/policy`, `/v1/quota`), as a settings admin: list, enroll, unenroll, grant, revoke; read and write the template policy and quotas. Nothing else                                                                                                                       |
+| Policy token      | `SH_POLICY_TOKEN` (sandbox, combined)           | `GET` and `PUT /v1/policy` and the dry run only, from loopback only, as a settings admin: read, check and write the policy. Nothing else                                                                                                                                                                                      |
 | API-granted admin | A grant on `/v1/subjects/{subject}/roles/admin` | Every admin route except changing enrollment or roles (`403 forbidden`) and widening the template policy (`403`): read the subject list, templates, quotas, owner transfers, promoting templates to system-wide, the template owners list, narrowing the policy, another user's sessions (`?owner=`) and sandboxes (`?all=1`) |
 | Enrolled subject  | Any of the `enrolled(s)` terms                  | On `sandbox` and `combined`: sandboxes and template writes                                                                                                                                                                                                                                                                    |
 | Logged-in subject | A login                                         | On `harness` and `combined`: sessions, credentials, bundles, and reads of templates, policy and quota                                                                                                                                                                                                                         |
@@ -94,6 +95,26 @@ the settings (`server.ts`, `main.ts`, `identity.ts` `INSTALLER_SUBJECT`). On eve
 is not a token. On the sandbox service, `deploy/sbx/setup.sh` generates it once into the
 `moca-mu1` Secret; rotate it by deleting the key and re-running `setup.sh`, which rolls the control
 plane so the old token stops working. Treat it as you treat a settings admin's login.
+
+**The policy token.** `SH_POLICY_TOKEN` is the deploy-time bearer for the template policy
+([#1133](https://github.com/rossoctl/moca/issues/1133)): it lets a deployment set, and widen, its
+policy with no login, so the policy does not depend on the identity provider being up. It is read
+on the `sandbox` and `combined` profiles, must be at least 32 characters, and is compared in
+constant time. A request bearing it on `GET` or `PUT /v1/policy` acts as the synthetic subject
+`policy-writer` with the admin role, counted among the settings admins (so a widening is
+admitted), and the `policy` record of its write names it; on every other route it is not a token,
+the quota and members routes included (`routes.ts` `policyBearer`, `server.ts`, `main.ts`,
+`identity.ts` `POLICY_WRITER_SUBJECT`). The installer token opens the policy routes too
+(#1295), from any peer, along with the quota and members routes; the policy token is the narrower
+of the two: the policy routes alone, from loopback alone. It is
+admitted only from the control plane's own loopback (the socket peer `127.0.0.1`, `::1` or
+`::ffff:127.0.0.1`, never `X-Forwarded-For`); from any other peer it is not a token either. That
+is, loopback only: usable with pods/exec or pods/portforward on the control-plane pod, or through a same-host reverse proxy on a VM install: `kubectl port-forward` lands on the pod's loopback too, so `pods/portforward` alone plus a
+leaked bearer is enough. An operator-injected in-pod proxy (a service-mesh sidecar such as Istio, or kube-rbac-proxy or oauth-proxy) can deliver network traffic from the pod's loopback, and the loopback rule then admits the network: don't run such a sidecar with `SH_POLICY_TOKEN` set, or check its inbound source address. The
+write is the same validated compare-and-set as an admin's. `deploy/sbx/setup.sh` generates it into
+the Secret `moca-policy-writer` only when `SBX_TEMPLATE_POLICY_FILE` is set, and presents it itself
+([Writing the policy at deploy time](../operate/sandbox-service/runbook.md#writing-the-policy-at-deploy-time)).
+Delete the Secret's key and re-run to rotate it. Treat it as you treat a settings admin's login.
 
 ### Enabling a user to make templates
 
@@ -223,6 +244,7 @@ The API, session and refresh tokens are described in the
 | Set-mode token                      | 300 s                                                                                                | Minted by `PUT /v1/sandboxes/{id}/mode` and `POST /v1/sandboxes/{id}/mode-token`                          | At expiry; owner-only, sent once right after it is minted                                                          |
 | Turn grants                         | `MOCA_GRANT_TTL_S` (300 s), never past the turn's cap (`MOCA_TURN_MAX_S`, 1800 s)                    | The worker refreshes them during the turn                                                                 | At expiry only: no revocation list                                                                                 |
 | Installer token                     | None: static                                                                                         | Not renewed                                                                                               | When the operator removes or rotates `SH_INSTALLER_TOKEN`                                                          |
+| Policy token                        | None: static                                                                                         | Not renewed                                                                                               | When the operator removes or rotates `SH_POLICY_TOKEN`                                                             |
 
 For scripts, `mocactl auth token` prints a valid API token (exit 0; 3 when a login is needed; 4
 when the control plane is unreachable).

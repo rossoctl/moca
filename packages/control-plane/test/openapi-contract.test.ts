@@ -61,15 +61,21 @@ describe('§9.3 test 3 — contract drift', () => {
   });
 
   it('marks the auth requirement of every route consistently with the route table', () => {
-    const byKey = new Map(ROUTES.map((r) => [`${r.method} ${r.path}`, r.auth]));
+    const byKey = new Map(ROUTES.map((r) => [`${r.method} ${r.path}`, r]));
     for (const { path, method, op } of operations()) {
-      const auth = byKey.get(`${method} ${path}`);
+      const route = byKey.get(`${method} ${path}`);
+      const auth = route?.auth;
       const schemes = (op.security ?? []).flatMap((s) => Object.keys(s));
       if (auth === 'none') expect(schemes, `${method} ${path}`).toEqual([]);
       if (auth === 'api') expect(schemes, `${method} ${path}`).toEqual(['sessionToken']);
       if (auth === 'admin')
-        // Either an admin's API token or the installer's static bearer (OR semantics).
-        expect(schemes, `${method} ${path}`).toEqual(['sessionToken', 'installerToken']);
+        // Either an admin's API token or the installer's static bearer (OR semantics), and on the
+        // policy routes the deploy-time policy bearer too (route.policyBearer, #1133).
+        expect(schemes, `${method} ${path}`).toEqual(
+          route?.policyBearer
+            ? ['sessionToken', 'installerToken', 'policyToken']
+            : ['sessionToken', 'installerToken'],
+        );
       if (auth === 'exchange') expect(schemes, `${method} ${path}`).toEqual(['exchangeToken']);
       if (auth === 'janitor') expect(schemes, `${method} ${path}`).toEqual(['janitorToken']);
       if (auth === 'egress') expect(schemes, `${method} ${path}`).toEqual(['egress']);
@@ -87,13 +93,14 @@ describe('§9.3 test 3 — contract drift', () => {
     ]);
   });
 
-  it('declares the five security schemes it references', () => {
+  it('declares the seven security schemes it references', () => {
     expect(Object.keys(doc().components?.securitySchemes ?? {}).sort()).toEqual([
       'egress',
       'exchangeToken',
       'hostToken',
       'installerToken',
       'janitorToken',
+      'policyToken',
       'sessionToken',
     ]);
   });

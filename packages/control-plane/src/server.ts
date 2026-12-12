@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 import { CpError, writeError } from './errors.js';
 import type { EgressHost } from './egress-config.js';
 import { checkExchangeAuth, checkStaticBearer } from './exchange.js';
-import { INSTALLER_SUBJECT } from './identity.js';
+import { INSTALLER_SUBJECT, POLICY_WRITER_SUBJECT } from './identity.js';
 import { HANDLERS, apiIssuer, type CpDeps, type RequestCtx } from './handlers.js';
 import { membershipNow } from './handler-util.js';
 import { matchRoute, type RouteSpec, bodyLimitFor } from './routes.js';
@@ -69,6 +69,16 @@ function canonicalAddress(addr: string): string {
 }
 
 /**
+ * Whether a socket peer is this host's loopback: 127.0.0.1, ::1 or the IPv4-mapped ::ffff:127.0.0.1,
+ * in any spelling (canonicalAddress). The deploy-time policy bearer is admitted only from there.
+ */
+export function isLoopbackPeer(addr: string | undefined): boolean {
+  if (addr === undefined) return false;
+  const a = canonicalAddress(addr);
+  return a === '127.0.0.1' || a === '::1';
+}
+
+/**
  * The client's address, for bounds on unauthenticated work (RequestCtx.source). With no trusted
  * proxy it is the socket peer. Behind `hops` reverse proxies that each APPEND the address they saw
  * to X-Forwarded-For (an OpenShift Route's default), the last `hops` entries were written by those
@@ -127,6 +137,28 @@ function authorize(route: RouteSpec, req: IncomingMessage, deps: CpDeps, ctx: Re
       )
     ) {
       ctx.principal = { sub: INSTALLER_SUBJECT, roles: ['admin'] } as TokenClaims;
+      return;
+    }
+    // The policy routes alone (route.policyBearer: GET and PUT /v1/policy, the dry run; #1133) also
+    // admit the deploy-time policy bearer, checked as the installer's is: timing-safe over digests,
+    // fail-closed (an unset SH_POLICY_TOKEN matches nothing). A match mints the synthetic
+    // POLICY_WRITER_SUBJECT with the admin role; putPolicy gives it a settings admin's say over a
+    // widening. On any other 'admin' route (the quota and members routes) it is never compared.
+    // Loopback only: setup.sh presents it from inside the pod (kubectl exec to 127.0.0.1), so a
+    // copy of the bearer is no use from the network, through the Route or another pod. The socket
+    // peer decides, never clientSource or X-Forwarded-For, which a client can write. A peer that
+    // is not loopback falls through to the API-token verification, where the bearer fails.
+    if (
+      route.policyBearer === true &&
+      presented &&
+      deps.config.policyToken &&
+      isLoopbackPeer(req.socket.remoteAddress) &&
+      timingSafeEqual(
+        createHash('sha256').update(presented).digest(),
+        createHash('sha256').update(deps.config.policyToken).digest(),
+      )
+    ) {
+      ctx.principal = { sub: POLICY_WRITER_SUBJECT, roles: ['admin'] } as TokenClaims;
       return;
     }
   }

@@ -196,6 +196,19 @@ describe('the route table', () => {
     expect(wrong.map((r) => r.path)).toEqual([]);
   });
 
+  it('admits the deploy-time policy bearer on the policy routes alone (#1133)', () => {
+    // route.policyBearer is what lets SH_POLICY_TOKEN through the 'admin' flavor (server.ts): on
+    // GET and PUT /v1/policy and the write's dry run only, never on the quota or members routes
+    // beside them.
+    const marked = ROUTES.filter((r) => r.policyBearer === true);
+    expect(marked.map((r) => `${r.method} ${r.path}`).sort()).toEqual([
+      'GET /v1/policy',
+      'POST /v1/policy/dry-run',
+      'PUT /v1/policy',
+    ]);
+    for (const r of marked) expect(r.auth, `${r.method} ${r.path}`).toBe('admin');
+  });
+
   it("gives the policy write's dry run the write's own auth flavor and profiles (#1206, #1295)", () => {
     // The dry run makes PUT /v1/policy's checks for whoever may make the PUT, so the two must not
     // drift: a flavor change on one is a change on both.
@@ -204,6 +217,7 @@ describe('the route table', () => {
     expect(dry.auth).toBe(put.auth);
     expect(dry.profiles).toEqual(put.profiles);
     expect(dry.sessionScoped).toBe(put.sessionScoped);
+    expect(dry.policyBearer).toBe(put.policyBearer);
   });
 
   it('gates ?owner= and ?all= on an admin role, on the two list routes only', () => {

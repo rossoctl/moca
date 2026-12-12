@@ -689,6 +689,8 @@ describe('the control plane`s secrets as systemd credentials (deploy/vm)', () =>
       'SH_JANITOR_TOKEN',
       'SH_OIDC_CLIENT_SECRET',
       'SH_OPERATOR_INFERENCE_TOKEN',
+      // The deploy-time policy bearer (#1133), a file like the installer's.
+      'SH_POLICY_TOKEN',
       'SH_SESSION_TOKEN_PRIVATE_KEY',
       // ADR-0045: a password on a login path, so it travels as a credential FILE like the rest --
       // never an env line a kubectl child could inherit.

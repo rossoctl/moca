@@ -32,7 +32,8 @@ export interface RouteSpec {
    * `admin`    -- the members and operator routes (#1295): an admin's `api` token, or the
    *               installer's static SH_INSTALLER_TOKEN bearer acting as the synthetic
    *               `installer` subject (server.ts); handlers still enforce the admin role on
-   *               both paths.
+   *               both paths. A route that also sets `policyBearer` admits a third: the
+   *               deploy-time SH_POLICY_TOKEN, from a loopback peer only.
    * `exchange` -- the shared SH_EXCHANGE_TOKEN bearer (spec §5.3.1).
    * `janitor`  -- the sandbox host janitor's SH_JANITOR_TOKEN bearer (SBX0 §8.3).
    * `egress`   -- one configured KVM host's egress token (SBX0.2b §4.2); names the host.
@@ -41,6 +42,14 @@ export interface RouteSpec {
   auth: 'none' | 'api' | 'admin' | 'exchange' | 'janitor' | 'egress' | 'host';
   /** The profiles that mount this route (see RouteProfile). */
   profiles: readonly RouteProfile[];
+  /**
+   * The template policy's routes (#1133), on `auth: 'admin'` only: besides an admin's `api` token
+   * and the installer's bearer, the deploy-time SH_POLICY_TOKEN bearer that deploy/sbx/setup.sh
+   * keeps is admitted, acting as the synthetic `policy-writer` subject, and only when the socket
+   * peer is loopback (server.ts). Absent everywhere else, so that bearer opens no other route:
+   * not the quota routes, not the members routes.
+   */
+  policyBearer?: true;
   /**
    * On the `sandbox` profile the route is mounted only when egress is configured
    * (`config.sandbox.egress` defined); otherwise it is unmounted like any unlisted route. Ignored on
@@ -691,9 +700,11 @@ export const ROUTES: readonly RouteSpec[] = [
     // 'admin', not 'api': the operator routes (issue #1295) — the installer's static bearer is
     // admitted beside an API token, as on the members routes (#888). The handler's own checks
     // (who may read, who may widen) are unchanged; the flavor only adds the operator door.
+    // policyBearer: the deploy-time policy bearer too (SH_POLICY_TOKEN, #1133), loopback only.
     method: 'GET',
     path: '/v1/policy',
     auth: 'admin',
+    policyBearer: true,
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'getPolicy',
@@ -711,9 +722,11 @@ export const ROUTES: readonly RouteSpec[] = [
   {
     // 'admin' as GET /v1/policy above: an operator act (#1295); the widen and demote-first
     // checks inside the handler still bound what any caller may write.
+    // policyBearer as GET /v1/policy above (#1133).
     method: 'PUT',
     path: '/v1/policy',
     auth: 'admin',
+    policyBearer: true,
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'putPolicy',
@@ -721,11 +734,13 @@ export const ROUTES: readonly RouteSpec[] = [
   // #1206: PUT /v1/policy's checks and refusals, no policy stored. Its own path, not a query on the
   // PUT: a control plane without it answers 404 here, where it would ignore an unknown query and
   // write. 'admin' as PUT /v1/policy (#1295): the dry run admits whoever the write admits, the
-  // installer bearer included (routes.test.ts pins the two flavors equal).
+  // installer bearer included (routes.test.ts pins the two flavors equal). policyBearer as the PUT
+  // (#1133): the deploy-time bearer may ask for the write's verdict without writing.
   {
     method: 'POST',
     path: '/v1/policy/dry-run',
     auth: 'admin',
+    policyBearer: true,
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'dryRunPolicy',

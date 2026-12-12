@@ -273,6 +273,7 @@ describe('the secrets outside the config (effective settings spec §3)', () => {
     MOCA_GRANT_SIGNING_KEY: 'planted-grant-'.padEnd(40, 'g'), // notsecret
     SH_EXCHANGE_TOKEN: 'planted-exchange-'.padEnd(40, 'x'), // notsecret
     SH_INSTALLER_TOKEN: 'planted-installer-'.padEnd(40, 'i'), // notsecret
+    SH_POLICY_TOKEN: 'planted-policy-'.padEnd(40, 'y'), // notsecret
     SH_TEST_USER_SECRET: 'planted-testuser-'.padEnd(40, 't'), // notsecret
     SH_OIDC_CLIENT_SECRET: 'planted-oidc-'.padEnd(40, 'o'), // notsecret
     SH_CREDENTIAL_KEK: 'planted-kek-'.padEnd(40, 'k'), // notsecret
@@ -285,6 +286,7 @@ describe('the secrets outside the config (effective settings spec §3)', () => {
     MOCA_GRANT_SIGNING_KEY: 'auth.grantSigningKey',
     SH_EXCHANGE_TOKEN: 'auth.exchangeToken',
     SH_INSTALLER_TOKEN: 'auth.installerToken',
+    SH_POLICY_TOKEN: 'auth.policyToken',
     SH_TEST_USER_SECRET: 'auth.testUserSecret',
     SH_OIDC_CLIENT_SECRET: 'auth.oidcClientSecret',
     SH_CREDENTIAL_KEK: 'credentials.kek',
@@ -369,6 +371,7 @@ describe('the secret rule is structural', () => {
       'auth.grantSigningKey',
       'auth.exchangeToken',
       'auth.installerToken',
+      'auth.policyToken',
       'auth.testUserSecret',
       'auth.oidcClientSecret',
       'credentials.kek',
