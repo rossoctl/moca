@@ -1918,8 +1918,11 @@ to a full interval. With `SBX_AGENT_WANTED_WAIT_S` (1-25; default 0, the timer o
 held read (`GET /v1/hosts/<id>/wanted?wait=<N>&since=<version>`) that the control plane answers as
 soon as the wanted state changes (an activate, a release, a retire, a preemption, a lease or grace
 running out) or after N seconds, then reports its inventory and applies the state again, read under
-the lock as before, so a build poll is never locked out by a held request. It does so for
-`SBX_AGENT_WANTED_LOOP_S` (30-240, default 210), then exits, and the timer starts the next run. A
+the lock as before, so a build poll is never locked out by a held request. The N seconds count from
+the request's arrival, the control plane's reads included: it starts no re-read the time left cannot
+cover, so the answer comes within N seconds however long a read takes under load (#1315). The run
+does so for `SBX_AGENT_WANTED_LOOP_S` (30-240, default 210), then exits, and the timer starts the
+next run. A
 control plane that sends no `version` (before API 1.54.0), or a held read that fails, ends the loop:
 the timer takes over, as without the setting. It applies at most once a second, however the
 answers come, and logs each loop's start and end (`{"agent":"wanted-loop","event":"start"|"end",…}`),
