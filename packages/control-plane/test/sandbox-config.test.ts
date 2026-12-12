@@ -102,6 +102,25 @@ describe('the combined profile config (combined control plane spec §3.5)', () =
     );
   });
 
+  it('refuses a policy bearer equal to another static bearer, naming the variables only', () => {
+    const same = 'z'.repeat(32); // notsecret
+    for (const name of ['SH_INSTALLER_TOKEN', 'SH_EXCHANGE_TOKEN', 'SH_JANITOR_TOKEN']) {
+      const msg = messageOf(() => configFromEnv(cenv({ [name]: same, SH_POLICY_TOKEN: same })));
+      expect(msg).toBe(`SH_POLICY_TOKEN must differ from ${name}`);
+      expect(msg).not.toContain(same);
+    }
+    // The sandbox profile has no exchange token; the other two are refused there too.
+    for (const name of ['SH_INSTALLER_TOKEN', 'SH_JANITOR_TOKEN']) {
+      expect(messageOf(() => configFromEnv(env({ [name]: same, SH_POLICY_TOKEN: same })))).toBe(
+        `SH_POLICY_TOKEN must differ from ${name}`,
+      );
+    }
+    expect(
+      configFromEnv(cenv({ SH_INSTALLER_TOKEN: 'i'.repeat(32), SH_POLICY_TOKEN: same }))
+        .policyToken,
+    ).toBe(same);
+  });
+
   it("refuses to boot without either profile's required settings, naming the missing one", () => {
     for (const name of [
       'SH_CREDENTIAL_KEK',

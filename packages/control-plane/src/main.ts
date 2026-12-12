@@ -505,6 +505,11 @@ function combinedProfileConfig(env: NodeJS.ProcessEnv, harness: CpConfig): CpCon
   // the sandbox profile (#938).
   const installerToken = installerTokenFromEnv(env);
   const policyToken = policyTokenFromEnv(env);
+  refuseSharedPolicyToken(policyToken, {
+    SH_INSTALLER_TOKEN: installerToken,
+    SH_EXCHANGE_TOKEN: harness.exchangeToken,
+    SH_JANITOR_TOKEN: sandbox.janitorToken,
+  });
   return {
     ...harness,
     routeProfile: 'combined',
@@ -552,6 +557,24 @@ function policyTokenFromEnv(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 /**
+ * The policy bearer must differ from every other static bearer (#1133): the installer's is
+ * checked first and from any peer, so a policy token equal to it would be admitted network-wide
+ * with the installer's wider scope, and its loopback rule would be gone without a sign. Names the
+ * variables, never a value.
+ */
+function refuseSharedPolicyToken(
+  policyToken: string | undefined,
+  others: Record<string, string | undefined>,
+): void {
+  if (policyToken === undefined) return;
+  for (const [name, value] of Object.entries(others)) {
+    if (value !== undefined && value === policyToken) {
+      throw new Error(`SH_POLICY_TOKEN must differ from ${name}`);
+    }
+  }
+}
+
+/**
  * ADR-0045: the test-user provider, as a spreadable fragment so `testUsers` is ABSENT (not
  * undefined) on a deployment that did not ask for it. Logs one line when enabled: an operator must
  * never have to wonder whether a cluster has password-gated test logins on.
@@ -591,6 +614,10 @@ function sandboxProfileConfig(env: NodeJS.ProcessEnv): CpConfig {
   const sandbox = sandboxConfigFromEnv(env, { templateHosts: templateHostIdsFromEnv(env) });
   const installerToken = installerTokenFromEnv(env);
   const policyToken = policyTokenFromEnv(env);
+  refuseSharedPolicyToken(policyToken, {
+    SH_INSTALLER_TOKEN: installerToken,
+    SH_JANITOR_TOKEN: sandbox.janitorToken,
+  });
   const config: CpConfig = {
     routeProfile: 'sandbox',
     sandbox,
