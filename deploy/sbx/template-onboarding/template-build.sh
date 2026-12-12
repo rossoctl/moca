@@ -77,7 +77,8 @@
 #      deploy/microvm/build-snapshot.sh with the spec's flags and
 #      --verify-command: the seed and the probe, run in the restored VM. A probe that fails publishes
 #      nothing. Its two VMs each run in their own memory-bounded cgroup under sbx.slice (#1124), in
-#      the build's own delegated scope there under systemd (build-snapshot.sh runs itself in it); the
+#      the build's own delegated scope there under systemd (build-snapshot.sh runs itself in it,
+#      bound to the host agent's service when the agent runs it, so the build stops with the agent); the
 #      bounds come from the environment, passed through unchanged (BUILD_VM_MEMORY_BOUND,
 #      QUIESCE_VM_MEMORY_MAX_MB, VERIFY_VM_MEMORY_MAX_MB: see build-snapshot.sh --help), so the host
 #      agent's /etc/sbx/host-agent.env can set them;

@@ -226,6 +226,8 @@ restored from the snapshot) each run in their own cgroup, <parent>/build-<pid>-<
 bounded by memory.max (#1124). An OOM kill at a bound fails the build, naming the VM and the bound.
 Under systemd (systemd-run on PATH, systemd as PID 1, run as root) the build first runs itself again
 in a delegated scope, <parent>/sbx-build-<pid>.scope, and the two cgroups are made in that scope.
+A build started by a systemd service (the host agent's sbx-host-agent.service) has its scope bound
+to that service (BindsTo=), so it stops when the service stops or fails; one started by hand is not.
 BUILD_VM_MEMORY_BOUND      auto (default): where this host cannot set the bound (no cgroup v2 mount,
                            no parent cgroup, no memory controller), warn and run the VM unbounded, as
                            before; required: fail the build there instead; off: never bound (warns).
@@ -418,7 +420,11 @@ fi
 #                             build-<pid>-verify inside the scope (build_vm_scope_reexec). Otherwise each
 #                             VM's cgroup is made directly in the parent (the direct path). Either way it is
 #                             beside the workers' sbx-<worker>.slice, never inside one: a worker sweeps its
-#                             own slice at start.
+#                             own slice at start. A build a systemd service starts (the host agent's
+#                             sbx-host-agent.service, through template-build.sh) has its scope bound to
+#                             that service (BindsTo=), so the build stops with the service, as it
+#                             did when it ran in the service's own cgroup; a build started by hand (no
+#                             .service in its cgroup) is not bound (build_vm_scope_caller).
 #   QUIESCE_VM_MEMORY_MAX_MB  default 2 x (guest + 32): the VM booted and snapshotted. Its guest RAM is
 #                             anonymous and fully charged, and the memory file it writes is charged to it
 #                             too (page cache, or shmem when $TMPDIR is a tmpfs), so it holds about the
@@ -486,6 +492,46 @@ done
 # (a usage error never touches systemd) and before $STAGE and the EXIT trap exist (exec would skip
 # the trap, leaking $STAGE). On the direct path (no systemd-run, systemd not PID 1, not root, a
 # parent that is not a slice, or BUILD_VM_MEMORY_BOUND=off) nothing changes from before.
+#
+# The scope is outside the caller's cgroup, so it would outlive the caller: before the scope, a build
+# the host agent started ran in sbx-host-agent.service's cgroup and was stopped with it; in its own
+# scope, a build would run on after the agent is stopped, or fails, and could publish a snapshot with
+# no agent left to report it. So the scope is bound to the caller's service, -p BindsTo=<unit> on
+# both systemd-run calls (build_vm_scope_caller): systemd stops the scope, and with it the build
+# (SIGTERM, so its EXIT trap cleans up), when that unit stops, fails or goes inactive (a crash, a
+# TimeoutStartSec= kill). BindsTo=, not PartOf=, which follows only an explicit stop or restart. The
+# agent's --once runs the build inside its ExecStart= (a Type=oneshot service), so the service is
+# never inactive during the build and a healthy build is never ended early. No After=<unit>: a
+# oneshot service stays "activating" with its start job running until ExecStart= exits, and a scope
+# ordered after it would have its own start job wait for that one, while systemd-run --scope waits
+# for the scope's job before it execs the build: the build would hang until TimeoutStartSec= killed
+# the agent. BindsTo='s stop on the bound unit's stop or failure needs no ordering. A build
+# started by hand, from a login session (session-N.scope) or under a user manager (user@<uid>.service),
+# has no system service to bind to, and runs to its end as before.
+# On a fresh host the trial scope can leave an empty transient sbx.slice active: harmless (no
+# processes, no limits); a later worker install writes its unit, and the last worker's uninstall stops it.
+
+# build_vm_scope_caller: the system service unit this script runs in, for the scope's BindsTo=: the
+# last component of /proc/self/cgroup's 0:: path, when it is a unit named *.service (nested slices
+# above it are fine). Nothing (returns 1) for any other path: a login session's or init's scope, the
+# root, a cgroup under a user manager (user@<uid>.service, whose units the system manager does not
+# know), a service's own sub-cgroup, or a name outside the strict pattern below.
+build_vm_scope_caller() {
+  local line rel="" unit
+  local unit_re='^[A-Za-z0-9_][A-Za-z0-9_:.-]{0,200}(@[A-Za-z0-9_:.-]{0,40})?\.service$'
+  [ -r "$BUILD_VM_PROC_CGROUP" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      0::*) rel="${line#0::}" ;;
+    esac
+  done <"$BUILD_VM_PROC_CGROUP"
+  case "/$rel/" in
+    */user@*.service/*) return 1 ;;
+  esac
+  unit="${rel##*/}"
+  [[ "$unit" =~ $unit_re ]] || return 1
+  printf '%s\n' "$unit"
+}
 
 # build_vm_scope_slice PARENT: the slice unit PARENT names, when PARENT is systemd's own path for it
 # (a-b.slice lives at a.slice/a-b.slice), so the scope systemd puts in that slice is in PARENT.
@@ -514,7 +560,8 @@ build_vm_scope_slice() {
 # where systemd-run cannot start one is found before the exec: required refuses there, naming the
 # reason, before any VMM starts; auto warns and takes the direct path.
 build_vm_scope_reexec() {
-  local slice err
+  local slice err caller
+  local -a bind=()
   [ "$BUILD_VM_MEMORY_BOUND" != off ] || return 0
   [ -z "${SBX_BUILD_IN_SCOPE:-}" ] || return 0
   command -v "$BUILD_VM_SYSTEMD_RUN" >/dev/null 2>&1 || return 0
@@ -522,7 +569,11 @@ build_vm_scope_reexec() {
   # Not root: require_root refuses the build anyway, with its own message.
   [ "${BUILD_VM_EUID:-$(id -u)}" = 0 ] || return 0
   slice="$(build_vm_scope_slice "$BUILD_VM_PARENT_CGROUP")" || return 0
-  if ! err="$("$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes --quiet -- true 2>&1)"; then
+  # Bound to the caller's service, so the build stops with it (see above); none for a build by hand.
+  if caller="$(build_vm_scope_caller)"; then
+    bind=(-p "BindsTo=$caller")
+  fi
+  if ! err="$("$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes ${bind[@]+"${bind[@]}"} --quiet -- true 2>&1)"; then
     err="systemd-run cannot start a delegated scope in $slice: $(printf '%s' "${err:-no message}" | tr '\n' ' ')"
     if [ "$BUILD_VM_MEMORY_BOUND" = required ]; then
       echo "build-snapshot.sh: BUILD_VM_MEMORY_BOUND=required, but the build VMs cannot be bounded: $err" >&2
@@ -533,7 +584,7 @@ build_vm_scope_reexec() {
   fi
   export SBX_BUILD_IN_SCOPE=1
   exec "$BUILD_VM_SYSTEMD_RUN" --scope --slice="$slice" -p Delegate=yes -p MemoryAccounting=yes \
-    --unit="sbx-build-$$" --quiet -- "$BASH" "$0" "$@"
+    ${bind[@]+"${bind[@]}"} --unit="sbx-build-$$" --quiet -- "$BASH" "$0" "$@"
 }
 
 # build_vm_scope_enter: inside the scope, make it the VMs' parent. cgroup v2's no-internal-processes

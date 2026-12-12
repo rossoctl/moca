@@ -56,7 +56,8 @@
 # sbx-<id>.slice, $SBX_ENV_DIR, and the
 # worker's directories under $SBX_SRV. Never another install on the same host. Every file it writes
 # is listed in $SBX_ENV_DIR/manifest, and --uninstall is the undo (spec §8.2): it removes the
-# worker's files and, once no worker is left in the manifest, the shared template unit, its helper,
+# worker's files and, once no worker is left in the manifest, stops any template build still running
+# in sbx.slice (its sbx-build-<pid>.scope) and removes the shared template unit, its helper,
 # sbx.slice with its drop-in, and the moca-egress unit it installed (and its env file, unless the operator edited it). It leaves workspace data in place (the janitor, or the operator, removes that).
 # --keep-shared removes only the worker's own files, even for the last worker: the shared units,
 # moca-egress and its credential injection stay for the next worker (the host agent's removal of a
@@ -1261,13 +1262,33 @@ drop_manifest_lines() { # drop_manifest_lines -e FIXED... : remove every manifes
   mv "$SBX_ENV_DIR/manifest.new" "$SBX_ENV_DIR/manifest"
 }
 
+# stop_build_scopes: stop every active template build scope, sbx-build-<pid>.scope in sbx.slice
+# (deploy/microvm/build-snapshot.sh, #1124), before the shared units go. A build the host agent
+# started is bound to the agent's service and stops with it, but one started by hand is bound to
+# nothing, and a build left running would hold sbx.slice. Through systemd, never an rmdir of the
+# scope's cgroup: the scope is systemd's unit (only its subtree is the build's), and stopping it ends
+# the build with SIGTERM, so its EXIT trap removes its VMs' cgroups. Best effort.
+stop_build_scopes() {
+  local unit
+  while read -r unit _; do
+    [[ "$unit" =~ ^sbx-build-[0-9]+\.scope$ ]] || continue
+    if systemctl stop "$unit"; then
+      log "stopped $unit, a template build still running (no SBX0 worker left on this host)"
+    else
+      echo "WARNING: could not stop $unit, a template build still running; stop it with: systemctl stop $unit" >&2
+    fi
+  done < <(systemctl list-units --type=scope --state=active --plain --no-legend 'sbx-build-*.scope' 2>/dev/null || true)
+}
+
 # Once the manifest names no worker, the units it lists as shared (`unit <path>`: the template unit
-# and sbx.slice) have nothing left to serve: remove them and their lines. Only what the manifest
-# lists, so a host whose manifest is gone keeps whatever is there.
+# and sbx.slice) have nothing left to serve: remove them and their lines, after stopping any template
+# build still running in sbx.slice (stop_build_scopes). Only what the manifest lists, so a host whose
+# manifest is gone keeps whatever is there.
 remove_shared_units() {
   local kind path
   [[ -f "$SBX_ENV_DIR/manifest" ]] || return 0
   ! grep -q '^worker ' "$SBX_ENV_DIR/manifest" || return 0
+  stop_build_scopes
   while read -r kind path; do
     [[ "$kind" == unit && -n "$path" ]] || continue
     # Removing a slice's file leaves the slice loaded in systemd (empty) until a reboot: stop it

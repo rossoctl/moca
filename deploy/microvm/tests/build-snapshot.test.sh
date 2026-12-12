@@ -3211,7 +3211,8 @@ bvx_run() {
   rm -rf "$bvm_root/cg"
   mkdir -p "$bvm_root/cg"
   echo "cpu io memory pids" >"$bvm_root/cg/cgroup.controllers"
-  : >"$bvm_root/proc-cgroup"
+  # bvx_cgroup: the caller's /proc/self/cgroup before the re-exec (default: none, as before).
+  printf '%s' "${bvx_cgroup:-}" >"$bvm_root/proc-cgroup"
   env -u SBX_BUILD_IN_SCOPE PATH="$bindir:/usr/bin:/bin" TMPDIR="$bvm_root/no-such-tmp" \
     BVM_LOG="$bvm_root/log" BVM_CG="$bvm_root/cg" BVM_PROC="$bvm_root/proc-cgroup" \
     BUILD_VM_CGROUP_ROOT="$bvm_root/cg" BUILD_VM_PROC_CGROUP="$bvm_root/proc-cgroup" \
@@ -3235,6 +3236,41 @@ check "the run inside went on to \$STAGE (stopped there by the test's TMPDIR), w
 rc="$(bvx_run "$bvm_root/sdrun" BUILD_VM_PARENT_CGROUP=sbx.slice/sbx-x.slice)"
 check "a parent at a slice's systemd path: the scope goes in that slice" \
   "$(grep -c -- '--slice=sbx-x.slice -p Delegate=yes -p MemoryAccounting=yes --unit=sbx-build-' "$bvm_root/log")" "1"
+
+# The scope is bound to the caller's service (BindsTo=), so the build stops with the host agent; a
+# build started by hand is bound to nothing. Both systemd-run calls, the trial and the re-exec, carry
+# the same binding, and never After=: a oneshot agent's start job runs until its build ends, and a
+# scope ordered after it would wait for that job (see build_vm_scope_reexec).
+bind_agent="-p BindsTo=sbx-host-agent.service"
+# Each case: what|the caller's /proc/self/cgroup|bound or none.
+for case_cg in "agent service|0::/system.slice/sbx-host-agent.service|bound" \
+  "agent service in a nested slice|0::/system.slice/sbx.slice/sbx-host-agent.service|bound" \
+  "a v1 line before the v2 one|1:name=systemd:/x"$'\n'"0::/system.slice/sbx-host-agent.service|bound" \
+  "login session|0::/user.slice/user-0.slice/session-1.scope|none" \
+  "a service under a user manager|0::/user.slice/user-0.slice/user@0.service/app.slice/sbx-host-agent.service|none" \
+  "the user manager itself|0::/user.slice/user-0.slice/user@0.service|none" \
+  "init.scope|0::/init.scope|none" "the root|0::/|none" "no cgroup v2 line||none" \
+  "a service's sub-cgroup|0::/system.slice/sbx-host-agent.service/payload|none" \
+  "a malformed unit name (space)|0::/system.slice/sbx host-agent.service|none" \
+  "a malformed unit name (option-like)|0::/system.slice/-p.service|none" \
+  "a malformed unit name (backslash escape)|0::/system.slice/sbx\\x2dagent.service|none" \
+  "a malformed unit name (no name)|0::/system.slice/.service|none"; do
+  what="${case_cg%%|*}" rest="${case_cg#*|}"
+  want="${rest##*|}" bvx_cgroup="${rest%|*}"
+  rc="$(bvx_run "$bvm_root/sdrun")"
+  bvx_cgroup=""
+  trial_line="$(grep -- ' -- true SBX_BUILD_IN_SCOPE=unset$' "$bvm_root/log")"
+  unit_line="$(grep -- '--unit=' "$bvm_root/log")"
+  if [ "$want" = bound ]; then
+    check "bound ($what): the trial and the re-exec both carry $bind_agent, once each" \
+      "$(printf '%s\n' "$trial_line" | grep -cxF "systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccounting=yes $bind_agent --quiet -- true SBX_BUILD_IN_SCOPE=unset") $(printf '%s\n' "$unit_line" | grep -cF -- "-p MemoryAccounting=yes $bind_agent --unit=sbx-build-") $(grep -o 'BindsTo=' "$bvm_root/log" | wc -l | tr -d ' ')" "1 1 2"
+  else
+    check "not bound ($what): neither systemd-run call carries a binding" \
+      "$(printf '%s\n' "$trial_line" | grep -c .) $(printf '%s\n' "$unit_line" | grep -c .) $(grep -c 'BindsTo=' "$bvm_root/log")" "1 1 0"
+  fi
+  check "$what: no After= on either call, and the build goes on to \$STAGE with no warning" \
+    "$(grep -c 'After=' "$bvm_root/log") $rc $(grep -c 'mktemp' "$bvm_root/err") $(grep -c 'warning' "$bvm_root/err")" "0 1 1 0"
+done
 
 # No scope, and the direct path unchanged, where it does not apply: no systemd-run, systemd not PID 1,
 # not root, BUILD_VM_MEMORY_BOUND=off, a parent that is not a slice.
