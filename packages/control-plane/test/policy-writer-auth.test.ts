@@ -10,7 +10,8 @@ import { FilePolicyStore } from '../src/template-policy-store.js';
 import { makeDeps, type TestDeps } from './helpers/deps.js';
 
 /**
- * The deploy-time policy bearer (SH_POLICY_TOKEN, server.ts authorize(); #1133): what
+ * The deploy-time policy bearer (SH_POLICY_TOKEN, server.ts authorize()'s 'admin' branch on a
+ * route with policyBearer; #1133): what
  * deploy/sbx/setup.sh's SBX_TEMPLATE_POLICY_FILE writes the template policy with, so a deployment
  * can set (and widen) its policy with no login while its identity provider is down. Driven through
  * the real HTTP server, because authorize() is the piece under test.
@@ -121,15 +122,34 @@ describe('the deploy-time policy bearer (SH_POLICY_TOKEN)', () => {
     expect((await policy.current()).policy).toEqual(DEFAULT_POLICY);
   });
 
-  it('is refused on every other route, the members routes included', async () => {
-    expect((await request('GET', '/v1/subjects', TOKEN)).status).toBe(401);
+  it("is refused on every other 'admin' route, the quota routes included, and on the rest", async () => {
+    // The quota and members routes share the policy routes' 'admin' flavor; the policy bearer is
+    // compared only where route.policyBearer is set, so here it is just an invalid API token.
+    expect((await request('GET', '/v1/quota', TOKEN)).status).toBe(401);
     expect((await request('PUT', '/v1/quota/default', TOKEN, { templates: 1 })).status).toBe(401);
+    expect((await request('GET', '/v1/subjects', TOKEN)).status).toBe(401);
+    expect((await request('PUT', `/v1/subjects/${ENV_ADMIN}`, TOKEN, {})).status).toBe(401);
+    expect((await request('PUT', `/v1/subjects/${ENV_ADMIN}/roles/admin`, TOKEN, {})).status).toBe(
+      401,
+    );
     expect((await request('GET', '/v1/admin/settings', TOKEN)).status).toBe(401);
+    expect((await request('GET', '/v1/templates', TOKEN)).status).toBe(401);
+    // The same quota routes admit the installer's bearer (#1295): the handler answers it, not
+    // authorize(), so the 401s above are the policy bearer's refusal, not an unmounted route.
+    expect((await request('GET', '/v1/quota', INSTALLER)).status).not.toBe(401);
+    expect(
+      (await request('PUT', '/v1/quota/default', INSTALLER, { templates: 1 })).status,
+    ).not.toBe(401);
   });
 
-  it("is not the installer's bearer: that one stays on the members routes", async () => {
-    expect((await request('GET', '/v1/policy', INSTALLER)).status).toBe(401);
-    expect((await request('PUT', '/v1/policy', INSTALLER, wider(DEFAULT_POLICY))).status).toBe(401);
+  it("leaves the installer's bearer on the policy routes as main has it (#1295)", async () => {
+    const read = await request('GET', '/v1/policy', INSTALLER);
+    expect(read.status).toBe(200);
+    const { policy: p, digest } = JSON.parse(read.body) as { policy: Policy; digest: string };
+    const next = wider(p);
+    const res = await request('PUT', `/v1/policy?expect=${digest}`, INSTALLER, next);
+    expect(res.status).toBe(200);
+    expect((await policy.current()).policy).toEqual(next);
   });
 
   it('refuses a wrong or missing bearer', async () => {
@@ -160,6 +180,8 @@ describe('the deploy-time policy bearer (SH_POLICY_TOKEN)', () => {
       401,
     );
     expect((await policy.current()).policy).toEqual(DEFAULT_POLICY);
+    // The loopback rule is the policy bearer's alone: the installer's still reads from there.
+    expect((await request('GET', '/v1/policy', INSTALLER)).status).toBe(200);
   });
 
   it('counts 127.0.0.1, ::1 and ::ffff:127.0.0.1 as loopback, and nothing else', () => {

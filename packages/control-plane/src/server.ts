@@ -139,18 +139,17 @@ function authorize(route: RouteSpec, req: IncomingMessage, deps: CpDeps, ctx: Re
       ctx.principal = { sub: INSTALLER_SUBJECT, roles: ['admin'] } as TokenClaims;
       return;
     }
-  }
-  if (route.auth === 'policy') {
-    // The policy routes: an API token, or the deploy-time policy bearer (#1133), checked as the
-    // installer's is: timing-safe over digests, fail-closed (an unset SH_POLICY_TOKEN matches
-    // nothing). A match mints the synthetic POLICY_WRITER_SUBJECT with the admin role; putPolicy
-    // gives it a settings admin's say over a widening. Any other bearer falls through to the API
-    // token verification below.
+    // The policy routes alone (route.policyBearer: GET and PUT /v1/policy; #1133) also admit the
+    // deploy-time policy bearer, checked as the installer's is: timing-safe over digests,
+    // fail-closed (an unset SH_POLICY_TOKEN matches nothing). A match mints the synthetic
+    // POLICY_WRITER_SUBJECT with the admin role; putPolicy gives it a settings admin's say over a
+    // widening. On any other 'admin' route (the quota and members routes) it is never compared.
     // Loopback only: setup.sh presents it from inside the pod (kubectl exec to 127.0.0.1), so a
     // copy of the bearer is no use from the network, through the Route or another pod. The socket
     // peer decides, never clientSource or X-Forwarded-For, which a client can write. A peer that
     // is not loopback falls through to the API-token verification, where the bearer fails.
     if (
+      route.policyBearer === true &&
       presented &&
       deps.config.policyToken &&
       isLoopbackPeer(req.socket.remoteAddress) &&

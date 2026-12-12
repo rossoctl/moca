@@ -286,9 +286,10 @@
 # settings for a widening (the same deploy-time authority as SBX_ADMIN_SUBJECTS). This script
 # presents it over `kubectl exec` to the control plane's own port, so no Route or CA is involved.
 # Admitted from the pod's loopback only (the socket peer, never X-Forwarded-For), so a copy is no
-# use through the Route or from another pod. Kept when the input is later unset, and each such run
-# says so; delete the Secret to remove it, or its key to rotate it (the control plane rolls: the
-# Secret is in its settings hash).
+# use through the Route or from another pod. Narrower than the installer's bearer (moca-mu1), which
+# the policy routes also admit (#1295): not /v1/quota or the members routes, and loopback only.
+# Kept when the input is later unset, and each such run says so; delete the Secret to remove it,
+# or its key to rotate it (the control plane rolls: the Secret is in its settings hash).
 # SBX_CLIENTS, increment 1a's static client tokens, is gone and refused.
 #
 # Re-runnable: every token, password, key and certificate is generated once and kept. A worker

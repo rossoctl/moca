@@ -194,6 +194,17 @@ describe('the route table', () => {
     expect(wrong.map((r) => r.path)).toEqual([]);
   });
 
+  it('admits the deploy-time policy bearer on the policy routes alone (#1133)', () => {
+    // route.policyBearer is what lets SH_POLICY_TOKEN through the 'admin' flavor (server.ts): on
+    // GET and PUT /v1/policy only, never on the quota or members routes beside them.
+    const marked = ROUTES.filter((r) => r.policyBearer === true);
+    expect(marked.map((r) => `${r.method} ${r.path}`).sort()).toEqual([
+      'GET /v1/policy',
+      'PUT /v1/policy',
+    ]);
+    for (const r of marked) expect(r.auth, `${r.method} ${r.path}`).toBe('admin');
+  });
+
   it('gates ?owner= and ?all= on an admin role, on the two list routes only', () => {
     const list = ROUTES.find((r) => r.method === 'GET' && r.path === '/v1/sessions')!;
     expect(list.adminOnlyQuery).toBe('owner');

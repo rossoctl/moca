@@ -61,24 +61,27 @@ describe('§9.3 test 3 — contract drift', () => {
   });
 
   it('marks the auth requirement of every route consistently with the route table', () => {
-    const byKey = new Map(ROUTES.map((r) => [`${r.method} ${r.path}`, r.auth]));
+    const byKey = new Map(ROUTES.map((r) => [`${r.method} ${r.path}`, r]));
     for (const { path, method, op } of operations()) {
-      const auth = byKey.get(`${method} ${path}`);
+      const route = byKey.get(`${method} ${path}`);
+      const auth = route?.auth;
       const schemes = (op.security ?? []).flatMap((s) => Object.keys(s));
       if (auth === 'none') expect(schemes, `${method} ${path}`).toEqual([]);
       if (auth === 'api') expect(schemes, `${method} ${path}`).toEqual(['sessionToken']);
       if (auth === 'admin')
-        // Either an admin's API token or the installer's static bearer (OR semantics).
-        expect(schemes, `${method} ${path}`).toEqual(['sessionToken', 'installerToken']);
-      if (auth === 'policy')
-        // Either an API token or the deploy-time policy bearer (#1133).
-        expect(schemes, `${method} ${path}`).toEqual(['sessionToken', 'policyToken']);
+        // Either an admin's API token or the installer's static bearer (OR semantics), and on the
+        // policy routes the deploy-time policy bearer too (route.policyBearer, #1133).
+        expect(schemes, `${method} ${path}`).toEqual(
+          route?.policyBearer
+            ? ['sessionToken', 'installerToken', 'policyToken']
+            : ['sessionToken', 'installerToken'],
+        );
       if (auth === 'exchange') expect(schemes, `${method} ${path}`).toEqual(['exchangeToken']);
       if (auth === 'janitor') expect(schemes, `${method} ${path}`).toEqual(['janitorToken']);
       if (auth === 'egress') expect(schemes, `${method} ${path}`).toEqual(['egress']);
       if (auth === 'host') expect(schemes, `${method} ${path}`).toEqual(['hostToken']);
     }
-    // Every auth kind the route table uses is one of the eight handled above.
+    // Every auth kind the route table uses is one of the six handled above.
     expect([...new Set(ROUTES.map((r) => r.auth))].sort()).toEqual([
       'admin',
       'api',
@@ -87,7 +90,6 @@ describe('§9.3 test 3 — contract drift', () => {
       'host',
       'janitor',
       'none',
-      'policy',
     ]);
   });
 
@@ -286,7 +288,7 @@ describe('§9.3 test 3 — contract drift', () => {
         ((r.path.startsWith('/v1/templates') ||
           r.path === '/v1/template-owners' ||
           r.path === '/v1/me/settings') &&
-          (r.auth === 'api' || r.auth === 'policy')),
+          r.auth === 'api'),
     ).map((r) => `${r.method} ${r.path}`);
     expect(enrollable.length).toBe(35);
     const missing = operations()
