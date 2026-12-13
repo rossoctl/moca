@@ -50,7 +50,8 @@ components:
       scheme: bearer
       description: |
         The operator's static `SH_INSTALLER_TOKEN` (sandbox members API): admits the /v1/subjects
-        routes and the operator routes — /v1/policy and its dry run, and /v1/quota (#1295) —
+        routes and the operator routes — /v1/policy and its dry run, /v1/quota (#1295), and /v1/hosts
+        and its limits (#1210) —
         acting as the synthetic `installer` subject with the admin role. With none configured every
         call is refused. An admin's API token is accepted on the same routes instead.
     egress:
@@ -65,8 +66,8 @@ components:
       scheme: bearer
       description: |
         One template host agent's token (`SH_HOST_TOKEN_<ID>`, `SH_TEMPLATE_HOSTS`; template
-        lifecycle spec §6.1); admits the /v1/hosts/{host}/ routes for that host only. Distinct
-        from every egress and janitor token; no user or admin token is accepted there.
+        lifecycle spec §6.1); admits the host agent's /v1/hosts/{host}/ routes for that host only
+        (not /v1/hosts/{host}/limits, an admin's). Distinct from every egress and janitor token; no user or admin token is accepted there.
   parameters:
     sessionId:
       name: id
@@ -5485,7 +5486,8 @@ paths:
       operationId: listTemplateHosts
       summary: The template hosts, what each reported, and an admin's narrowing of its limits (an admin)
       description: |
-        1.57.0 ([#1210](https://github.com/rossoctl/moca/issues/1210)). Any admin may read it. One entry
+        1.57.0 ([#1210](https://github.com/rossoctl/moca/issues/1210)). Any admin may read it: an admin's
+        API token or the installer bearer (the operator flavor, #1295). One entry
         per host this control plane accepts (SH_TEMPLATE_HOSTS), per host that reported, and per host
         with a narrowing, by id. `reported` is the limits of the host's last inventory to this replica,
         whatever its age (`reportedAt`), null until it reports after a restart. `limits` is the
@@ -5494,7 +5496,7 @@ paths:
         never reported has `reportedAt`, `reported` and `effective` null. `configured: false`: a
         narrowing left from a host since removed from SH_TEMPLATE_HOSTS, which applies to nothing
         until the host is configured again; clear it with `DELETE`.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: the hosts
@@ -5533,8 +5535,9 @@ paths:
         the `hosts` provenance stream and an audit line (`host_limits_set`); an unchanged narrowing
         writes nothing and answers `record: null`. Any admin may narrow. Lifting (raising a value,
         dropping a key, `autoInstall` no longer false) needs an admin named in the settings
-        (SH_ADMIN_SUBJECTS).
-      security: [{ sessionToken: [] }]
+        (SH_ADMIN_SUBJECTS) or the installer bearer, which counts as one: an operator can lift a
+        narrowing with the identity provider down. An admin by an API grant can only narrow.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       requestBody:
         required: true
         content:
@@ -5576,10 +5579,10 @@ paths:
       summary: Clear a template host's narrowing (a settings admin)
       description: |
         1.57.0. The host's own limits apply again, at once. A lift, so it needs an admin named in the
-        settings (SH_ADMIN_SUBJECTS). Writes a `host` record and an audit line
+        settings (SH_ADMIN_SUBJECTS) or the installer bearer. Writes a `host` record and an audit line
         (`host_limits_cleared`); a host with no narrowing answers `record: null`. Also clears a
         narrowing left from a host no longer configured.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: the host, with no narrowing

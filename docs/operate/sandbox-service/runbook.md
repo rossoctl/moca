@@ -1964,7 +1964,9 @@ the admin's, so this can only narrow: a value above the host's own changes nothi
 workers keep running (a lowered limit takes no new placement past it). It applies at once and is
 kept in the template store (`hosts.json` beside `policy.json`) across restarts, so it needs
 `SH_PROVENANCE_DIR`. Any admin may narrow; lifting a narrowing (raising it, or clearing it) needs an
-admin named in `SBX_ADMIN_SUBJECTS`.
+admin named in `SBX_ADMIN_SUBJECTS` or the installer token, which the routes accept as they do on
+`/v1/policy` and `/v1/quota`: a narrowing set during an incident can be lifted with the identity
+provider down.
 
 ```bash
 # CP and HDR as in §5. What each host reported, its narrowing, and what placement uses:

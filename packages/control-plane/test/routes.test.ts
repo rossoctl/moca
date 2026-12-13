@@ -188,6 +188,10 @@ describe('the route table', () => {
       ['POST /v1/policy/dry-run', 'admin'],
       ['GET /v1/quota', 'admin'],
       ['PUT /v1/quota/{subject}', 'admin'],
+      // Host limits (#1210): operator-owned site state, under the policy's widen/narrow rule.
+      ['GET /v1/hosts', 'admin'],
+      ['PUT /v1/hosts/{host}/limits', 'admin'],
+      ['DELETE /v1/hosts/{host}/limits', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>

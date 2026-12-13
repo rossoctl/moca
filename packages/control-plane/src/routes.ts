@@ -875,11 +875,13 @@ export const ROUTES: readonly RouteSpec[] = [
   },
   // Host limits the control plane may narrow (#1210, host-limits-handlers.ts): any admin lists the
   // hosts and narrows; lifting a narrowing needs a settings admin. With no hosts store (no
-  // SH_PROVENANCE_DIR) the writes answer 400.
+  // SH_PROVENANCE_DIR) the writes answer 400. 'admin', as the policy (#1295): operator-owned site
+  // state, so the installer bearer (a settings admin) can lift a narrowing while the identity
+  // provider is down.
   {
     method: 'GET',
     path: '/v1/hosts',
-    auth: 'api',
+    auth: 'admin',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'listTemplateHosts',
@@ -887,7 +889,7 @@ export const ROUTES: readonly RouteSpec[] = [
   {
     method: 'PUT',
     path: '/v1/hosts/{host}/limits',
-    auth: 'api',
+    auth: 'admin',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'putHostLimits',
@@ -895,7 +897,7 @@ export const ROUTES: readonly RouteSpec[] = [
   {
     method: 'DELETE',
     path: '/v1/hosts/{host}/limits',
-    auth: 'api',
+    auth: 'admin',
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'deleteHostLimits',

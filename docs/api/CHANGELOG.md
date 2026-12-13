@@ -38,6 +38,10 @@ Host limits the control plane may narrow, placement first
   host's own limit and never turns anything on. Lifting one (a higher value, a key dropped,
   `autoInstall` no longer false) needs an admin named in SH_ADMIN_SUBJECTS.
 - `DELETE /v1/hosts/{host}/limits` clears it (a lift: a settings admin).
+- The three routes take #1295's operator flavor, as `/v1/policy` and `/v1/quota` do: an admin's
+  API token or the installer bearer (`installerToken`). The installer counts as a settings admin,
+  so it can lift a narrowing while the identity provider is down; an admin by an API grant can
+  only narrow.
 - Nothing is sent to the host agent, and running workers are not stopped. A narrowing takes
   effect at once and is kept in the template store (`hosts.json` in SH_PROVENANCE_DIR); each change
   is a `host` record on a new `hosts` provenance stream and an audit line (`host_limits_set`,

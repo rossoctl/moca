@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import http from 'node:http';
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
 import { HostRegistry, hostViewsOf } from '../src/host-handlers.js';
+import { INSTALLER_SUBJECT } from '../src/identity.js';
 import {
   HostLimitsStore,
   limitsLifted,
@@ -13,6 +15,7 @@ import {
 } from '../src/host-limits.js';
 import { MembersStore } from '../src/members.js';
 import { ProvenanceStore, verifyExport } from '../src/provenance.js';
+import { startControlPlane } from '../src/server.js';
 import { effectiveSettings } from '../src/settings.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import type { TokenClaims } from '../src/token.js';
@@ -41,20 +44,31 @@ const granted = {
 } as unknown as TokenClaims;
 type Body = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-function setup(opts: { dir?: string; workerTokens?: boolean } = {}): TestDeps & { dir: string } {
+function setup(
+  opts: { dir?: string; workerTokens?: boolean; installerToken?: string } = {},
+): TestDeps & { dir: string } {
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'cp-host-limits-'));
   const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
   const hostLimits = new HostLimitsStore({ dir, provenance });
   const d = makeDeps({
     provenance,
     policy: new FilePolicyStore({ dir, provenance }),
-    members: new MembersStore({ dir, provenance, bootstrap: { allowed: [], admins: [admin.sub] } }),
+    // With an installer token the installer is a settings admin, as main.ts makes it.
+    members: new MembersStore({
+      dir,
+      provenance,
+      bootstrap: {
+        allowed: [],
+        admins: [admin.sub, ...(opts.installerToken ? [INSTALLER_SUBJECT] : [])],
+      },
+    }),
     hostLimits,
     hosts: new HostRegistry(hostLimits.all()),
     config: {
       routeProfile: 'sandbox',
       templateHosts: HOSTS,
       ...(opts.workerTokens ? { workerTokens: true } : {}),
+      ...(opts.installerToken ? { installerToken: opts.installerToken } : {}),
     },
   });
   return Object.assign(d, { dir });
@@ -202,6 +216,68 @@ describe('PUT/DELETE /v1/hosts/{host}/limits and GET /v1/hosts (#1210)', () => {
     await put(d, { activeLimit: 3 }, admin);
     await del(d, admin);
     expect(d.hostLimits!.get(HOST)).toBeUndefined();
+  });
+
+  it('takes the operator flavor: the installer bearer lifts, an API-granted admin still cannot', async () => {
+    // Driven through the real HTTP server: authorize() is what admits the installer bearer, on the
+    // routes' 'admin' flavor (#1295). The installer is a settings admin, so a narrowing set during
+    // an incident can be lifted with the identity provider down.
+    const TOKEN = 'installer-token-0123456789abcdef0123456789abcdef'; // notsecret
+    const d = setup({ installerToken: TOKEN });
+    const server = startControlPlane(d, 0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = (method: string, path: string, body?: unknown) =>
+      new Promise<{ status: number; body: Body }>((resolve, reject) => {
+        const data = body === undefined ? undefined : JSON.stringify(body);
+        const req = http.request(
+          new URL(path, base),
+          {
+            method,
+            headers: {
+              authorization: `Bearer ${TOKEN}`,
+              ...(data ? { 'content-type': 'application/json' } : {}),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              const text = Buffer.concat(chunks).toString();
+              resolve({ status: res.statusCode ?? 0, body: text ? JSON.parse(text) : {} });
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end(data);
+      });
+    try {
+      await inventory(d, { activeLimit: 8 });
+      await put(d, { activeLimit: 1 }, granted);
+      // An API-granted admin narrowed; it cannot lift its own narrowing, or clear it.
+      expect(await codeOf(() => put(d, { activeLimit: 4 }, granted))).toBe('forbidden');
+      expect(await codeOf(() => del(d, granted))).toBe('forbidden');
+      // The installer bearer reads the hosts, and lifts.
+      const listed = await call('GET', '/v1/hosts');
+      expect(listed.status).toBe(200);
+      expect((listed.body.hosts as Body[])[0]).toMatchObject({
+        id: HOST,
+        limits: { activeLimit: 1 },
+      });
+      const raised = await call('PUT', `/v1/hosts/${HOST}/limits`, { activeLimit: 4 });
+      expect(raised.status).toBe(200);
+      expect(raised.body).toMatchObject({ limits: { activeLimit: 4, by: INSTALLER_SUBJECT } });
+      expect(view(d).activeLimit).toBe(4);
+      // The API-granted admin still cannot lift the installer's narrowing.
+      expect(await codeOf(() => put(d, { activeLimit: 6 }, granted))).toBe('forbidden');
+      const cleared = await call('DELETE', `/v1/hosts/${HOST}/limits`);
+      expect(cleared.status).toBe(200);
+      expect(cleared.body.limits).toBeNull();
+      expect(d.hostLimits!.get(HOST)).toBeUndefined();
+      expect(view(d).activeLimit).toBe(8);
+    } finally {
+      server.close();
+    }
   });
 
   it('refuses a non-admin, a host not configured, a bad id and a deployment with no store', async () => {
