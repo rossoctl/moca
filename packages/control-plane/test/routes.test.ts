@@ -99,6 +99,10 @@ describe('the route table', () => {
         'DELETE /v1/subjects/{subject}',
         'PUT /v1/subjects/{subject}/roles/admin',
         'DELETE /v1/subjects/{subject}/roles/admin',
+        // Host limits the control plane may narrow (#1210).
+        'GET /v1/hosts',
+        'PUT /v1/hosts/{host}/limits',
+        'DELETE /v1/hosts/{host}/limits',
         'POST /v1/hosts/{host}/egress',
         'POST /v1/sandboxes',
         'GET /v1/sandboxes',
@@ -184,6 +188,10 @@ describe('the route table', () => {
       ['POST /v1/policy/dry-run', 'admin'],
       ['GET /v1/quota', 'admin'],
       ['PUT /v1/quota/{subject}', 'admin'],
+      // Host limits (#1210): operator-owned site state, under the policy's widen/narrow rule.
+      ['GET /v1/hosts', 'admin'],
+      ['PUT /v1/hosts/{host}/limits', 'admin'],
+      ['DELETE /v1/hosts/{host}/limits', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>
