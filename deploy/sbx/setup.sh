@@ -193,6 +193,11 @@
 #                           SBX_ACTIVE_LIMIT, the most template workers one host runs at once, 1-9999;
 #                           default 8. An upper bound: placement also keeps starts within a host's
 #                           memory. A host-agent.env with none runs no template worker at all
+#   SBX_BUILD_VM_MEMORY_BOUND optional, with SBX_TEMPLATE_STORE=1: each host-agent bundle's
+#                           BUILD_VM_MEMORY_BOUND (build-snapshot.sh's), required, auto or off;
+#                           default required: a build whose VMs cannot be memory-bounded fails before
+#                           any VM starts, rather than running unbounded with a warning (#1320). auto
+#                           or off is the recorded way out, for example on a host being diagnosed
 #   SBX_WORKER_TOKEN_TTL_S  optional, with SBX_TEMPLATE_AUTO_INSTALL=1: a worker token's lifetime in
 #                           seconds, 3600-2592000 (SH_WORKER_TOKEN_TTL_SECONDS). Unset: the control
 #                           plane's default, 604800 (7 days)
@@ -669,10 +674,15 @@ validate_store() {
     [[ "$SBX_HOST_ACTIVE_LIMIT" =~ ^[1-9][0-9]{0,3}$ ]] ||
       die 'SBX_HOST_ACTIVE_LIMIT must be a whole number of workers, 1-9999, without a leading zero'
   fi
+  case "${SBX_BUILD_VM_MEMORY_BOUND:-}" in
+    '' | required | auto | off) ;;
+    *) die 'SBX_BUILD_VM_MEMORY_BOUND must be unset, required, auto or off' ;;
+  esac
   case "${SBX_TEMPLATE_STORE:-}" in
     '' | 0)
       [[ -z "$AUTO_INSTALL" ]] || die 'SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS'
       [[ -z "${SBX_HOST_ACTIVE_LIMIT:-}" ]] || die 'SBX_HOST_ACTIVE_LIMIT needs SBX_TEMPLATE_STORE=1'
+      [[ -z "${SBX_BUILD_VM_MEMORY_BOUND:-}" ]] || die 'SBX_BUILD_VM_MEMORY_BOUND needs SBX_TEMPLATE_STORE=1'
       [[ -z "${SBX_TEMPLATE_HOSTS:-}" ]] || die 'SBX_TEMPLATE_HOSTS needs SBX_TEMPLATE_STORE=1'
       [[ -z "${SBX_TEMPLATE_STORAGE_CLASS:-}" ]] || die 'SBX_TEMPLATE_STORAGE_CLASS needs SBX_TEMPLATE_STORE=1'
       return 0
@@ -2108,8 +2118,10 @@ write_store_bundles() {
       mkdir -p "$d"
       chmod 700 "$GEN/host-agent" "$d"
       # SBX_ACTIVE_LIMIT: 0 (unset) would run no template worker on the host (runbook).
-      printf 'SBX_API_URL=https://%s\nSBX_HOST_ID=%s\nSBX_ACTIVE_LIMIT=%s\nSBX_AGENT_INSTALL=%s\n' \
-        "$SBX_API_HOST" "$id" "${SBX_HOST_ACTIVE_LIMIT:-8}" "${AUTO_INSTALL:-0}" >"$d/host-agent.env"
+      # BUILD_VM_MEMORY_BOUND: required on a build host, so a build its VMs' bound cannot reach fails
+      # rather than running unbounded (#1320).
+      printf 'SBX_API_URL=https://%s\nSBX_HOST_ID=%s\nSBX_ACTIVE_LIMIT=%s\nSBX_AGENT_INSTALL=%s\nBUILD_VM_MEMORY_BOUND=%s\n' \
+        "$SBX_API_HOST" "$id" "${SBX_HOST_ACTIVE_LIMIT:-8}" "${AUTO_INSTALL:-0}" "${SBX_BUILD_VM_MEMORY_BOUND:-required}" >"$d/host-agent.env"
       printf '%s' "$tok" >"$d/host-agent.token"
       chmod 600 "$d/host-agent.env" "$d/host-agent.token"
       if [[ -n "$AUTO_INSTALL" ]]; then
