@@ -63,9 +63,9 @@
 #                                                 no build (sbx-host-agent-wanted's timer, every 15 s,
 #                                                 so an activation waits seconds, not behind a build);
 #                                                 then the egress step below
-#   sudo deploy/sbx/host-agent.sh --check         is this host ready to build templates? (#1143) Read
-#                                                 only: one line per item, ok, warn or FAIL, and exit 1
-#                                                 on any FAIL. Run outside the unit (install-host.sh
+#   sudo deploy/sbx/host-agent.sh --check         is this host ready to build templates? (#1143) One
+#                                                 line per item, ok, warn or FAIL, and exit 1 on any
+#                                                 FAIL. Run outside the unit (install-host.sh
 #                                                 --host-agent runs it last), it reads
 #                                                 $SBX_ENV_DIR/host-agent.env itself, as systemd's
 #                                                 EnvironmentFile would (KEY=VALUE lines, never
@@ -84,9 +84,18 @@
 #                                                 claims nothing, and says so), with SBX_AGENT_INSTALL=1
 #                                                 install-host.sh, SBX_WORKER_BIN and moca-egress (with
 #                                                 0 and an auto-install bundle's worker-defaults.env,
-#                                                 a warning: this host installs no worker), and
-#                                                 whether the two timers run (a warning). The token is
-#                                                 never printed.
+#                                                 a warning: this host installs no worker),
+#                                                 BUILD_VM_MEMORY_BOUND (ok at required, a warning
+#                                                 otherwise) and whether this host can bound its build
+#                                                 VMs (cgroup v2 with the memory controller, and a
+#                                                 trial delegated scope in sbx.slice: a FAIL at
+#                                                 required, a warning otherwise), and whether the two
+#                                                 timers run (a warning). The token is never printed.
+#                                                 It writes nothing, but for the trial scope: that
+#                                                 probe needs root (not root, it is skipped with a
+#                                                 warning), is bounded at 10 s, and on a host with no
+#                                                 worker yet leaves an empty transient sbx.slice, which
+#                                                 the first worker install takes over (#1320).
 #
 # The wanted state (GET /v1/hosts/<id>/wanted): `run` lists the leased builds placed on this host,
 # `stop` the ones it holds with no lease and no live sandbox (or that another host is placed on). The
@@ -214,6 +223,11 @@
 #   SBX_TEMPLATE_BUILD       default <repo>/deploy/sbx/template-onboarding/template-build.sh (a test seam)
 #   SBX_INSTALL_HOST         default <repo>/deploy/sbx/install-host.sh: the retired builds' removal runs
 #                            its --uninstall (the units set it to /srv/sbx/src/..., as SBX_TEMPLATE_BUILD)
+#   BUILD_VM_MEMORY_BOUND    empty, auto, required or off: build-snapshot.sh's, passed through
+#                            template-build.sh unchanged (empty is its default, auto). setup.sh's
+#                            bundle sets required (#1320): a build whose VMs cannot be memory-bounded
+#                            fails before any VM starts (bound_refused) rather than running them
+#                            unbounded with a warning. Another value is refused at the start
 #   SBX_REGISTRY             optional; template-build.sh --registry. With it set, no build is claimed
 #                            until REGISTRY_AUTH_FILE (default /run/containers/0/auth.json) holds a
 #                            login for it. Its sha256 (lower-cased) goes in the inventory as
@@ -235,6 +249,8 @@
 #                            trade-off: a system-wide build that only this host could make room for
 #                            is not placed here, and waits for room elsewhere
 #   SBX_SYS_ROOT             default /: where /proc and /sys/fs/cgroup are read from (a test seam)
+#   SBX_CHECK_EUID           default `id -u`: the user --check takes itself to run as, root (0) or
+#                            not, for its trial scope (a test seam)
 #   SBX_AGENT_INSTALL        0 or 1, default 0: 1 installs the `run` workers this host lacks (see
 #                            Workers above), builds with --build-tag, and reports agentInstall true in
 #                            the inventory's limits; 0 installs none, as an older agent
@@ -303,11 +319,11 @@
 # Nothing that names where an image lives leaves the host: a failed build's reason and its log are
 # redacted (see redact()), the full log stays in $SBX_SRV/agent-logs (0700), and a template record or
 # manifest that names SBX_REGISTRY is not sent (the build fails `leak_refused`). A failure's reason
-# leads with a code a client can branch on: image_refused (#1224), pull_failed, probe_failed, disk_floor, spec_refused,
-# build_failed or leak_refused; or agent_error, when the agent cannot carry on with a build it
-# claimed (a gate record fetch that failed or does not match its digest, a report not accepted, no
-# template record or manifest after the build). Every claimed build is reported failed, best
-# effort, on any way out short of `built`.
+# leads with a code a client can branch on: image_refused (#1224), bound_refused (#1320), pull_failed,
+# probe_failed, disk_floor, spec_refused, build_failed or leak_refused; or agent_error, when the agent
+# cannot carry on with a build it claimed (a gate record fetch that failed or does not match its
+# digest, a report not accepted, no template record or manifest after the build). Every claimed
+# build is reported failed, best effort, on any way out short of `built`.
 #
 # The start limit (§6.5), in activation(): a cold worker reads and pins its whole memory file before
 # it attaches, and starts at once share the disk, so the agent starts at most SBX_START_CONCURRENCY
@@ -431,6 +447,11 @@ check_settings() {
     refuse 'SBX_MEM_PRESSURE_LIMIT must be a number more than 0 and at most 100 (PSI full avg10, a percentage)'
   fi
   [[ "$SBX_SYS_ROOT" == /* ]] || refuse 'SBX_SYS_ROOT must be an absolute path'
+  # build-snapshot.sh's values (#1320): a typo fails here, at the start, rather than each build (exit 2).
+  case "${BUILD_VM_MEMORY_BOUND:-}" in
+  '' | auto | required | off) ;;
+  *) refuse 'BUILD_VM_MEMORY_BOUND must be empty, auto, required or off (build-snapshot.sh'"'"'s bound on the build VMs'"'"' memory)' ;;
+  esac
   # Template auto-install (self-serve templates §8.1): on, the agent installs workers itself from the
   # host bundle setup.sh writes. A host given the new host-agent.env without the bundle refuses here,
   # before any call, rather than half-installing.
@@ -778,6 +799,9 @@ build_one() { # build_one JOB_JSON
     case "$last" in
     # First: the light image check's refusal (#1224) may name words the later cases match.
     *"the image is refused:"*) code=image_refused ;;
+    # Next: build-snapshot.sh's BUILD_VM_MEMORY_BOUND=required refusal (#1320), whose reason may
+    # quote systemd-run's own words.
+    *"BUILD_VM_MEMORY_BOUND=required, but"*) code=bound_refused ;;
     *"could not pull"* | *"pull"*"denied"* | *"unauthorized"*) code=pull_failed ;;
     *"probe exited"* | *"no match for"* | *"verify command exited"* | *"verify-command exited"*) code=probe_failed ;;
     *"GiB free"* | *"free disk"*) code=disk_floor ;;
@@ -785,7 +809,7 @@ build_one() { # build_one JOB_JSON
     esac
     # The step a client reads without the code: where the build failed.
     local step=build
-    case "$code" in image_refused) step=image ;; pull_failed) step=pull ;; probe_failed) step=probe ;; disk_floor) step=disk ;; spec_refused) step=spec ;; esac
+    case "$code" in image_refused) step=image ;; bound_refused) step=bound ;; pull_failed) step=pull ;; probe_failed) step=probe ;; disk_floor) step=disk ;; spec_refused) step=spec ;; esac
     report "$handle" "$(jq -cn --arg m "$code: template-build.sh exit $rc: $last" --arg s "$step" '{event: "failed", step: $s, message: $m}')" >/dev/null ||
       error "report failed for $handle failed"
     say "{\"agent\":\"failed\",\"build\":\"$handle\",\"rc\":$rc,\"step\":\"$step\",\"code\":\"$code\"}"
@@ -1805,6 +1829,47 @@ check_host() {
     # install-host.sh --host-agent removes it with a bundle that has none: here with
     # SBX_AGENT_INSTALL=0, the bundle was copied without its env line. A warning, not a failure.
     check_warn "auto-install: the bundle is for auto-install on ($SBX_AGENT_BUNDLE/worker-defaults.env), but SBX_AGENT_INSTALL=0: this host installs no worker and its new builds are rejected (W.id)"
+  fi
+  # The build VMs' memory bound (#1320): the setting, then whether this host can set the bound at
+  # all, so an operator can run --check before an upgrade to the bundle's required. What a build
+  # needs: cgroup v2 with the memory controller, and a delegated scope in sbx.slice, the path
+  # build-snapshot.sh takes under systemd (its default BUILD_VM_PARENT_CGROUP). The probe is NOT read
+  # only and needs root: it starts and ends a trial scope (`true`), as each build does first, and on
+  # a host with no worker yet it leaves an empty transient sbx.slice, which the first worker install
+  # takes over. Not root, the probe is skipped (a warning, never a failure: a user's systemd-run would
+  # test the wrong manager, or ask for a password). The probe is bounded at 10 s, as jctl's reads are
+  # (timeout: exit 124, or 137 if TERM did not end it within 5 s; with no timeout on PATH, unbounded).
+  local bound="${BUILD_VM_MEMORY_BOUND:-}" cg="${SBX_SYS_ROOT%/}/sys/fs/cgroup/cgroup.controllers" why='' err rc
+  local -a pre=()
+  ! command -v timeout >/dev/null || pre=(timeout -k 5 10)
+  if [[ "$bound" == required ]]; then
+    check_ok "build memory bound: BUILD_VM_MEMORY_BOUND=required ($env): a build whose VMs cannot be bounded fails (bound_refused)"
+  else
+    check_warn "build memory bound: BUILD_VM_MEMORY_BOUND=${bound:-unset (auto)} ($env): a build whose VMs cannot be bounded runs them unbounded; setup.sh's bundle sets required"
+  fi
+  if ! grep -qw memory "$cg" 2>/dev/null; then
+    why="no cgroup v2 with the memory controller ($cg)"
+  elif ! command -v systemd-run >/dev/null; then
+    why='no systemd-run on PATH'
+  elif [[ "${SBX_CHECK_EUID:-$(id -u)}" != 0 ]]; then
+    why=skip
+  else
+    rc=0
+    err="$(${pre[@]+"${pre[@]}"} systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccounting=yes --quiet -- true 2>&1)" || rc=$?
+    if ((rc == 124 || rc == 137)) && ((${#pre[@]} > 0)); then
+      why='the trial scope did not start within 10 s (systemd-run --scope in sbx.slice)'
+    elif ((rc != 0)); then
+      why="systemd-run cannot start a delegated scope in sbx.slice: $(printf '%s' "${err:-no message}" | tr '\n' ' ')"
+    fi
+  fi
+  if [[ "$why" == skip ]]; then
+    check_warn 'build memory bound: run --check as root to test the delegated scope (the trial scope in sbx.slice was skipped)'
+  elif [[ -z "$why" ]]; then
+    check_ok 'build memory bound: this host can bound its builds (cgroup v2 with the memory controller, a delegated scope in sbx.slice)'
+  elif [[ "$bound" == required ]]; then
+    check_fail "build memory bound: this host cannot bound its builds: $why; at BUILD_VM_MEMORY_BOUND=required every build fails (bound_refused)"
+  else
+    check_warn "build memory bound: this host cannot bound its builds: $why; its build VMs run unbounded, and at BUILD_VM_MEMORY_BOUND=required every build would fail"
   fi
   if systemctl is-active --quiet sbx-host-agent.timer && systemctl is-active --quiet sbx-host-agent-wanted.timer; then
     check_ok 'timers: sbx-host-agent.timer and sbx-host-agent-wanted.timer run'

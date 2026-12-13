@@ -419,6 +419,16 @@ chmod 0600 "$TMP/token"
 rc=0; bash "$A" >"$TMP/out" 2>&1 || rc=$?
 [[ "$rc" == 2 ]] || fail 'ran without --once'
 pass 'refuses a bad host id, a non-https URL, a bad concurrency or floor, a unit dir that is not a plain absolute path, a shared token file, and no --once, before calling anything'
+# BUILD_VM_MEMORY_BOUND (#1320): build-snapshot.sh's values only, refused at the start rather than by
+# each build.
+for bad in 'BUILD_VM_MEMORY_BOUND=yes' 'BUILD_VM_MEMORY_BOUND=Required' 'BUILD_VM_MEMORY_BOUND=required '; do
+  : >"$MOCK_LOG"
+  rc=0; env "$bad" bash "$A" --once >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted $bad (rc $rc)"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing $bad"
+  grep -q 'BUILD_VM_MEMORY_BOUND must be empty, auto, required or off' "$TMP/out" || fail "the refusal of $bad does not say why: $(cat "$TMP/out")"
+done
+pass 'refuses a BUILD_VM_MEMORY_BOUND other than empty, auto, required or off, before calling anything'
 
 # 7. Nothing that names where an image lives leaves the host (a private registry's host carries its
 #    account). A failure whose last line names one is reported redacted, the log upload too; the
@@ -562,6 +572,26 @@ run || fail 'the image-refusal poll failed'
 jq -e '.event == "failed" and .step == "image" and (.message | startswith("image_refused: "))' "$R" >/dev/null ||
   fail "an image refusal is not reported as image_refused at step image: $(cat "$R")"
 pass 'reports the light image check refusal as image_refused at step image, ahead of the pull and spec codes'
+
+# 10c. build-snapshot.sh's BUILD_VM_MEMORY_BOUND=required refusal (#1320) is bound_refused at step
+#      bound, even when its reason names words the generic cases match; the setting reaches the build
+#      as the agent has it.
+job ''
+cat >"$TMP/bin/template-build" <<'MOCK'
+#!/usr/bin/env bash
+printf 'build %s\n' "$*" >>"$MOCK_LOG"
+printf 'build-env BUILD_VM_MEMORY_BOUND=%s\n' "${BUILD_VM_MEMORY_BOUND-unset}" >>"$MOCK_LOG"
+echo 'build-snapshot.sh: BUILD_VM_MEMORY_BOUND=required, but the build VMs cannot be bounded: systemd-run cannot start a delegated scope in sbx.slice: the spec must not be pulled; probe exited'
+exit 1
+MOCK
+chmod +x "$TMP/bin/template-build"
+: >"$MOCK_LOG"; rm -f "$TMP/state/POST_"*
+BUILD_VM_MEMORY_BOUND=required bash "$A" --once >"$TMP/out" 2>&1 || fail 'the bound-refusal poll failed'
+jq -e '.event == "failed" and .step == "bound" and (.message | startswith("bound_refused: template-build.sh exit 1: build-snapshot.sh: BUILD_VM_MEMORY_BOUND=required, but"))' "$R" >/dev/null ||
+  fail "a bound refusal is not reported as bound_refused at step bound: $(cat "$R")"
+grep -q '"agent":"failed".*"step":"bound","code":"bound_refused"' "$TMP/out" || fail "the failed line does not carry the bound code: $(cat "$TMP/out")"
+grep -qxF 'build-env BUILD_VM_MEMORY_BOUND=required' "$MOCK_LOG" || fail "BUILD_VM_MEMORY_BOUND did not reach the build: $(grep build-env "$MOCK_LOG")"
+pass 'reports build-snapshot.sh'"'"'s BUILD_VM_MEMORY_BOUND=required refusal as bound_refused at step bound, ahead of the generic codes; the setting reaches the build'
 
 # 11. A build that dies with no output (killed, out of memory) is still reported failed, and the
 #     poll goes on to its summary (an empty log once ended the whole run under errexit).

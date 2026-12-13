@@ -624,7 +624,11 @@ header is authoritative.
   `SH_WORKER_TOKEN_TTL_SECONDS` for the control plane only; unset, its default of 604800; refused
   with auto-install off) ([the runbook](../operate/sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
   With the store, `SBX_HOST_ACTIVE_LIMIT` (1-9999, default 8) is each host bundle's
-  `SBX_ACTIVE_LIMIT`, the most template workers one host runs at once.
+  `SBX_ACTIVE_LIMIT`, the most template workers one host runs at once, and
+  `SBX_BUILD_VM_MEMORY_BOUND` (`required`, `auto` or `off`, default `required`) its
+  `BUILD_VM_MEMORY_BOUND`: at `required` a build whose VMs can't be memory-bounded fails
+  `bound_refused` ([#1320](https://github.com/rossoctl/moca/issues/1320);
+  [the runbook](../operate/sandbox-service/runbook.md#the-template-host-agent)).
 
 ## Known inconsistencies
 

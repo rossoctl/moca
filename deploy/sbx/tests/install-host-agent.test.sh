@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Tests for the template build host's installer, `install-host.sh --host-agent` and
-# `--uninstall-host-agent`, and the agent's read-only readiness check, `host-agent.sh --check`
+# `--uninstall-host-agent`, and the agent's readiness check, `host-agent.sh --check`
 # (#1143), with systemctl and curl mocked. What must hold: every prerequisite is checked before
 # anything is written, and all the missing ones are named at once; the bundle setup.sh wrote is
 # installed with its modes, merged into host-agent.env so an operator's own lines survive a re-run;
 # the agent's script and four units are installed and its two timers enabled; every file is in the
 # manifest, and the uninstall removes exactly those; and the check reports each item, exits 1 on any
-# failure, never prints the token, and calls only the read-only blob route.
+# failure, never prints the token, and calls only the read-only blob route. BUILD_VM_MEMORY_BOUND
+# (#1320) is a bundle key: installed, and replaced by a re-install's; the check reports it, and
+# whether the host can bound its builds (systemd-run and the cgroup v2 root mocked: SBX_SYS_ROOT).
 set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 TMP="$(mktemp -d /tmp/iha.XXXX)"
@@ -44,6 +46,13 @@ if [[ -n "$hdr" && "$(cat "$hdr")" == "Authorization: Bearer $MOCK_TOKEN" ]]; th
 [[ -z "$outf" ]] || echo '{"error":"x"}' >"$outf"
 printf '%s' "$code"
 MOCK
+# systemd-run: the check's trial scope (#1320). Logs its argv; MOCK_SCOPE_REFUSED: refuses it.
+cat >"$TMP/bin/systemd-run" <<'MOCK'
+#!/usr/bin/env bash
+printf 'systemd-run %s\n' "$*" >>"$MOCK_LOG"
+[[ -z "${MOCK_SCOPE_REFUSED:-}" ]] || { echo 'Failed to start transient scope unit: Unit sbx.slice not found.' >&2; exit 1; }
+exit 0
+MOCK
 # The build's tools, on the unit's PATH (SBX_UNIT_PATH below): fakes, so a test can remove one.
 for t in podman go firecracker jailer curl flock; do
   [[ -f "$TMP/bin/$t" ]] || { printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/$t"; }
@@ -62,6 +71,11 @@ export PATH="$TMP/bin:$PATH" SBX_UNIT_DIR="$TMP/units" SBX_ENV_DIR="$TMP/etc" SB
 export SBX_LIBEXEC_DIR="$TMP/libexec" SBX_SKIP_ROOT_CHECK=1 SBX_BIN_DIR="$TMP/usrbin"
 export SBX_UNIT_PATH="$TMP/bin:/usr/bin:/bin" SBX_KVM_DEV="$TMP/dev-kvm"
 export SBX_WORKER_BIN="$TMP/usrbin/microvm-worker"
+# The cgroup v2 root the check reads (a test seam): with the memory controller. The check runs as
+# root (SBX_CHECK_EUID, a test seam) unless a test says otherwise.
+export SBX_SYS_ROOT="$TMP/sys-root" SBX_CHECK_EUID=0
+mkdir -p "$SBX_SYS_ROOT/sys/fs/cgroup"
+echo 'cpuset cpu io memory pids' >"$SBX_SYS_ROOT/sys/fs/cgroup/cgroup.controllers"
 mkdir -p "$SBX_BIN_DIR" "$SBX_SRV"
 : >"$SBX_KVM_DEV"
 : >"$SBX_WORKER_BIN"; : >"$SBX_BIN_DIR/moca-egress"; chmod +x "$SBX_WORKER_BIN" "$SBX_BIN_DIR/moca-egress"
@@ -69,10 +83,10 @@ KERNEL="$TMP/vmlinux"; : >"$KERNEL"
 # The checkout the agent runs template-build.sh and install-host.sh from: this repository.
 CHECKOUT="$SRC"
 
-bundle() { # bundle [AGENT_INSTALL] [EXTRA_ENV_LINE]: a host-agent bundle as setup.sh writes it
+bundle() { # bundle [AGENT_INSTALL] [EXTRA_ENV_LINE] [BOUND]: a host-agent bundle as setup.sh writes it
   local d="$TMP/bundle" ai="${1:-1}"
   rm -rf "$d"; mkdir -p "$d"
-  printf 'SBX_API_URL=https://cp.example.invalid\nSBX_HOST_ID=host-1\nSBX_ACTIVE_LIMIT=8\nSBX_AGENT_INSTALL=%s\n%s' "$ai" "${2:-}" >"$d/host-agent.env"
+  printf 'SBX_API_URL=https://cp.example.invalid\nSBX_HOST_ID=host-1\nSBX_ACTIVE_LIMIT=8\nSBX_AGENT_INSTALL=%s\nBUILD_VM_MEMORY_BOUND=%s\n%s' "$ai" "${3:-required}" "${2:-}" >"$d/host-agent.env"
   printf '%s' "$TOKEN" >"$d/host-agent.token"
   if [[ "$ai" == 1 ]]; then
     printf 'RELAY_ADDR=sbx-attach.example.invalid:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=216h\nSH_WORKSPACE_IMAGE_MB=2048\nSH_LEASE_IDLE_CEILING_S=1800\nSH_LEASE_CACHE_DROP_S=30\nSH_LEASE_CACHE_DROP_CEILING_S=1800\n' >"$d/worker-defaults.env"
@@ -132,7 +146,7 @@ install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail "the install fai
 E="$SBX_ENV_DIR/host-agent.env"
 [[ "$(mode "$E")" == 600 && "$(mode "$SBX_ENV_DIR/host-agent.token")" == 600 ]] || fail 'env or token not 0600'
 [[ "$(<"$SBX_ENV_DIR/host-agent.token")" == "$TOKEN" ]] || fail 'the token was not copied byte for byte'
-for line in SBX_API_URL=https://cp.example.invalid SBX_HOST_ID=host-1 SBX_ACTIVE_LIMIT=8 SBX_AGENT_INSTALL=1 \
+for line in SBX_API_URL=https://cp.example.invalid SBX_HOST_ID=host-1 SBX_ACTIVE_LIMIT=8 SBX_AGENT_INSTALL=1 BUILD_VM_MEMORY_BOUND=required \
   "SBX_KERNEL=$KERNEL" "SBX_API_CA_FILE=$SBX_ENV_DIR/host-agent-api-ca.crt" \
   "SBX_TEMPLATE_BUILD=$CHECKOUT/deploy/sbx/template-onboarding/template-build.sh" \
   "SBX_INSTALL_HOST=$CHECKOUT/deploy/sbx/install-host.sh"; do
@@ -164,6 +178,10 @@ for f in "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_ENV_DIR/host-agent-api-ca.cr
 done
 # The install ends with the check, which calls only the read-only blob route.
 grep -q '^ok .*control plane' "$TMP/out" || fail "the install did not end with a passing check: $(cat "$TMP/out")"
+grep -q '^ok .*build memory bound: BUILD_VM_MEMORY_BOUND=required' "$TMP/out" && grep -q '^ok .*build memory bound: this host can bound its builds' "$TMP/out" ||
+  fail "the install's check does not report the build memory bound: $(cat "$TMP/out")"
+grep -qxF 'systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccounting=yes --quiet -- true' "$MOCK_LOG" ||
+  fail "the check's trial scope is not a delegated scope in sbx.slice: $(grep systemd-run "$MOCK_LOG")"
 ! grep -q '^warn .*auto-install:.*SBX_AGENT_INSTALL=0' "$TMP/out" || fail "an auto-install-on host was warned that it is at SBX_AGENT_INSTALL=0: $(cat "$TMP/out")"
 [[ "$(sort -u "$MOCK_STATE/calls")" == "GET /v1/hosts/host-1/blobs/sha256:$(printf '0%.0s' {1..64})" ]] ||
   fail "the check called more than the blob route: $(cat "$MOCK_STATE/calls")"
@@ -172,13 +190,15 @@ pass 'the install writes the bundle with its modes, the script, four units and t
 
 # --- a re-run --------------------------------------------------------------------------------------
 printf 'SBX_DISK_FLOOR_GB=100\nGOFLAGS=-buildvcs=false\nSBX_AGENT_REPORT_REGISTRY=0\n' >>"$E"
-b="$(bundle 0)"
+b="$(bundle 0 '' auto)"
 install_agent "$b" --src "$CHECKOUT" || fail "a re-run without --kernel failed: $(cat "$TMP/out")"
 grep -qxF SBX_DISK_FLOOR_GB=100 "$E" && grep -qxF GOFLAGS=-buildvcs=false "$E" || fail "a re-run dropped the operator's lines"
 # SBX_AGENT_REPORT_REGISTRY is host-local, not a bundle key: the re-run keeps it.
 grep -qxF SBX_AGENT_REPORT_REGISTRY=0 "$E" || fail 'a re-run dropped SBX_AGENT_REPORT_REGISTRY'
 grep -qxF "SBX_KERNEL=$KERNEL" "$E" || fail 'a re-run without --kernel dropped SBX_KERNEL'
 grep -qxF SBX_AGENT_INSTALL=0 "$E" && [[ "$(grep -c '^SBX_AGENT_INSTALL=' "$E")" == 1 ]] || fail "the bundle's value did not replace the old one, once"
+grep -qxF BUILD_VM_MEMORY_BOUND=auto "$E" && [[ "$(grep -c '^BUILD_VM_MEMORY_BOUND=' "$E")" == 1 ]] ||
+  fail "the bundle's BUILD_VM_MEMORY_BOUND did not replace the old one, once: $(grep BUILD_VM "$E")"
 ! grep -q '^SBX_API_CA_FILE=' "$E" && [[ ! -e "$SBX_ENV_DIR/host-agent-api-ca.crt" ]] || fail 'a bundle without api-ca.crt kept the old CA'
 [[ ! -e "$SBX_ENV_DIR/host-agent/worker-defaults.env" ]] || fail 'a bundle without worker-defaults.env kept the old copy'
 ! grep -q "host-agent $SBX_ENV_DIR/host-agent/worker-defaults.env" "$SBX_ENV_DIR/manifest" || fail 'the manifest still lists a removed file'
@@ -260,6 +280,74 @@ rc=0; check || rc=$?
 grep -q '^FAIL  settings: SBX_AGENT_RENEW must be 0' "$TMP/out" || fail "the refusal does not name SBX_AGENT_RENEW: $(cat "$TMP/out")"
 mv "$TMP/env.saved" "$E"
 pass 'the check reports the token renewal state (on, or off at SBX_AGENT_RENEW=0) and refuses another value'
+# The build VMs' memory bound (#1320): ok at required, a warning at auto (this host's, from the re-run
+# above), unset or off; whether the host can bound its builds: a FAIL at required where the trial
+# scope or the cgroup v2 memory controller is missing, a warning otherwise; another value is a FAIL
+# settings line.
+cp "$E" "$TMP/env.saved"
+check || fail "BUILD_VM_MEMORY_BOUND=auto failed the check: $(cat "$TMP/out")"
+grep -q "^warn  build memory bound: BUILD_VM_MEMORY_BOUND=auto ($E)" "$TMP/out" || fail "BUILD_VM_MEMORY_BOUND=auto is not a warning naming the bundle setting: $(cat "$TMP/out")"
+MOCK_SCOPE_REFUSED=1 check || fail "a refused trial scope failed the check at auto (it is a warning there): $(cat "$TMP/out")"
+grep -q '^warn  build memory bound: this host cannot bound its builds: systemd-run cannot start a delegated scope in sbx.slice: Failed to start transient scope' "$TMP/out" ||
+  fail "a refused trial scope at auto is not a warning: $(cat "$TMP/out")"
+for v in '' off; do
+  grep -v '^BUILD_VM_MEMORY_BOUND=' "$TMP/env.saved" >"$E"; [[ -z "$v" ]] || printf 'BUILD_VM_MEMORY_BOUND=%s\n' "$v" >>"$E"
+  check || fail "BUILD_VM_MEMORY_BOUND='$v' failed the check: $(cat "$TMP/out")"
+  grep -q "^warn  build memory bound: BUILD_VM_MEMORY_BOUND=${v:-unset (auto)} " "$TMP/out" || fail "BUILD_VM_MEMORY_BOUND='$v' is not a warning: $(cat "$TMP/out")"
+done
+grep -v '^BUILD_VM_MEMORY_BOUND=' "$TMP/env.saved" >"$E"; printf 'BUILD_VM_MEMORY_BOUND=required\n' >>"$E"
+check || fail "BUILD_VM_MEMORY_BOUND=required on a host that can bound its builds failed the check: $(cat "$TMP/out")"
+grep -q '^ok    build memory bound: BUILD_VM_MEMORY_BOUND=required' "$TMP/out" && grep -q '^ok    build memory bound: this host can bound its builds' "$TMP/out" ||
+  fail "BUILD_VM_MEMORY_BOUND=required is not ok: $(cat "$TMP/out")"
+rc=0; MOCK_SCOPE_REFUSED=1 check || rc=$?
+[[ "$rc" == 1 ]] || fail "a refused trial scope at required passed the check (rc $rc): $(cat "$TMP/out")"
+grep -q '^FAIL  build memory bound: this host cannot bound its builds: systemd-run cannot start a delegated scope in sbx.slice: .*every build fails (bound_refused)' "$TMP/out" ||
+  fail "a refused trial scope at required is not a FAIL: $(cat "$TMP/out")"
+echo 'cpuset cpu io pids' >"$SBX_SYS_ROOT/sys/fs/cgroup/cgroup.controllers"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q "^FAIL  build memory bound: this host cannot bound its builds: no cgroup v2 with the memory controller ($SBX_SYS_ROOT/sys/fs/cgroup/cgroup.controllers)" "$TMP/out" ||
+  fail "no memory controller at required is not a FAIL (rc $rc): $(cat "$TMP/out")"
+rm -f "$SBX_SYS_ROOT/sys/fs/cgroup/cgroup.controllers"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  build memory bound: this host cannot bound its builds: no cgroup v2' "$TMP/out" ||
+  fail "no cgroup v2 mount at required is not a FAIL (rc $rc): $(cat "$TMP/out")"
+echo 'cpuset cpu io memory pids' >"$SBX_SYS_ROOT/sys/fs/cgroup/cgroup.controllers"
+# Not root: the probe is skipped with a warning, never a FAIL, even at required; the setting line stays.
+: >"$MOCK_LOG"
+SBX_CHECK_EUID=1000 check || fail "a check not run as root failed at required (the skipped probe is a warning): $(cat "$TMP/out")"
+grep -q '^ok    build memory bound: BUILD_VM_MEMORY_BOUND=required' "$TMP/out" &&
+  grep -q '^warn  build memory bound: run --check as root to test the delegated scope' "$TMP/out" ||
+  fail "a check not run as root does not warn that it skipped the probe: $(cat "$TMP/out")"
+! grep -q '^systemd-run' "$MOCK_LOG" || fail 'a check not run as root started the trial scope'
+# A probe that does not end within its bound (timeout, faked: exit 124 with no wait): a FAIL at
+# required, a warning at auto.
+cat >"$TMP/bin/timeout" <<'MOCK'
+#!/usr/bin/env bash
+printf 'timeout %s\n' "$*" >>"$MOCK_LOG"
+[[ -z "${MOCK_TIMEOUT_EXPIRES:-}" ]] || exit 124
+while [[ "$1" == -* ]]; do [[ "$1" == -k ]] && shift; shift; done
+shift
+exec "$@"
+MOCK
+chmod +x "$TMP/bin/timeout"
+: >"$MOCK_LOG"
+check || fail "a probe within its bound failed the check: $(cat "$TMP/out")"
+grep -qxF 'timeout -k 5 10 systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccounting=yes --quiet -- true' "$MOCK_LOG" ||
+  fail "the trial scope is not bounded at 10 s: $(grep -E '^(timeout|systemd-run)' "$MOCK_LOG")"
+rc=0; MOCK_TIMEOUT_EXPIRES=1 check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  build memory bound: this host cannot bound its builds: the trial scope did not start within 10 s' "$TMP/out" ||
+  fail "a probe past its bound at required is not a FAIL (rc $rc): $(cat "$TMP/out")"
+grep -v '^BUILD_VM_MEMORY_BOUND=' "$TMP/env.saved" >"$E"; printf 'BUILD_VM_MEMORY_BOUND=auto\n' >>"$E"
+MOCK_TIMEOUT_EXPIRES=1 check || fail "a probe past its bound failed the check at auto (it is a warning there): $(cat "$TMP/out")"
+grep -q '^warn  build memory bound: this host cannot bound its builds: the trial scope did not start within 10 s' "$TMP/out" ||
+  fail "a probe past its bound at auto is not a warning: $(cat "$TMP/out")"
+rm -f "$TMP/bin/timeout"
+grep -v '^BUILD_VM_MEMORY_BOUND=' "$TMP/env.saved" >"$E"; printf 'BUILD_VM_MEMORY_BOUND=yes\n' >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] || fail "the check accepted BUILD_VM_MEMORY_BOUND=yes (rc $rc): $(cat "$TMP/out")"
+grep -q '^FAIL  settings: BUILD_VM_MEMORY_BOUND must be empty, auto, required or off' "$TMP/out" || fail "the refusal does not name BUILD_VM_MEMORY_BOUND: $(cat "$TMP/out")"
+mv "$TMP/env.saved" "$E"
+pass 'the check reports BUILD_VM_MEMORY_BOUND (ok at required, a warning otherwise) and whether the host can bound its builds (a FAIL at required without the trial scope, within its 10 s bound, or the memory controller; not root, a warning), and refuses another value'
 pass 'the check reports each item, fails on a refused token, an unreachable control plane or a missing tool, warns on stopped timers and on an auto-install bundle at SBX_AGENT_INSTALL=0'
 
 # --- the uninstall --------------------------------------------------------------------------------

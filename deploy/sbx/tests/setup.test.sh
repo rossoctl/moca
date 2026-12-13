@@ -1850,7 +1850,7 @@ ta="$(secret_val sbx-template-hosts SH_HOST_TOKEN_KVM_A)" tb="$(secret_val sbx-t
 [[ "$ta" =~ ^[0-9a-f]{64}$ && "$tb" =~ ^[0-9a-f]{64}$ && "$ta" != "$tb" ]] || fail 'host tokens are not distinct 64-hex values'
 jq -e '.metadata.labels["sbx.moca.dev/setup"] == "true"' "$MOCK_STATE/secret-sbx-template-hosts.json" >/dev/null || fail 'sbx-template-hosts is not labelled'
 HB="$GEN/host-agent/kvm-a"
-[[ "$(cat "$HB/host-agent.env")" == $'SBX_API_URL=https://sbx-api.apps.example.invalid\nSBX_HOST_ID=kvm-a\nSBX_ACTIVE_LIMIT=8\nSBX_AGENT_INSTALL=0' ]] || fail "host-agent.env: $(cat "$HB/host-agent.env")"
+[[ "$(cat "$HB/host-agent.env")" == $'SBX_API_URL=https://sbx-api.apps.example.invalid\nSBX_HOST_ID=kvm-a\nSBX_ACTIVE_LIMIT=8\nSBX_AGENT_INSTALL=0\nBUILD_VM_MEMORY_BOUND=required' ]] || fail "host-agent.env: $(cat "$HB/host-agent.env")"
 [[ ! -e "$HB/worker-defaults.env" && ! -e "$HB/relay-ca.crt" ]] || fail 'auto-install off wrote the worker defaults into the host bundle'
 [[ "$(cat "$HB/host-agent.token")" == "$ta" && "$(mode "$HB")" == 700 && "$(mode "$HB/host-agent.token")" == 600 ]] || fail 'the host-agent bundle'
 for v in "$ta" "$tb"; do ! grep -qF "$v" "$MOCK_LOG" "$TMP/out" "$HB/host-agent.env" || fail 'a host token reached argv, the log or the env file'; done
@@ -1871,6 +1871,22 @@ done
 ! run_setup export SBX_HOST_ACTIVE_LIMIT=4 || fail 'SBX_HOST_ACTIVE_LIMIT without the store was accepted'
 grep -q 'SBX_HOST_ACTIVE_LIMIT needs SBX_TEMPLATE_STORE=1' "$TMP/out" || fail "SBX_HOST_ACTIVE_LIMIT without the store: $(cat "$TMP/out")"
 pass 'SBX_HOST_ACTIVE_LIMIT is each host bundle'"'"'s SBX_ACTIVE_LIMIT (default 8), 1-9999, only with the store'
+# SBX_BUILD_VM_MEMORY_BOUND (#1320) sets each bundle's BUILD_VM_MEMORY_BOUND (default required, above),
+# and any other value is refused before anything is applied or written.
+run_setup "${ST[@]}" SBX_BUILD_VM_MEMORY_BOUND=auto || fail "SBX_BUILD_VM_MEMORY_BOUND=auto failed: $(cat "$TMP/out")"
+for id in kvm-a host-1; do
+  [[ "$(tail -1 "$GEN/host-agent/$id/host-agent.env")" == BUILD_VM_MEMORY_BOUND=auto && "$(grep -c '^BUILD_VM_MEMORY_BOUND=' "$GEN/host-agent/$id/host-agent.env")" == 1 ]] ||
+    fail "SBX_BUILD_VM_MEMORY_BOUND=auto is not the bundle's BUILD_VM_MEMORY_BOUND of $id: $(cat "$GEN/host-agent/$id/host-agent.env")"
+done
+[[ "$(pod_hash moca-control-plane)" == "$h1" ]] || fail 'SBX_BUILD_VM_MEMORY_BOUND rolled the control plane (it is a host setting alone)'
+cp "$GEN/host-agent/kvm-a/host-agent.env" "$TMP/bound-auto.env"
+refuse_each ': >"$MOCK_LOG"' "export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' " \
+  'SBX_BUILD_VM_MEMORY_BOUND=yes => SBX_BUILD_VM_MEMORY_BOUND must be unset, required, auto or off' \
+  'SBX_BUILD_VM_MEMORY_BOUND=Required => SBX_BUILD_VM_MEMORY_BOUND must be unset, required, auto or off'
+cmp -s "$TMP/bound-auto.env" "$GEN/host-agent/kvm-a/host-agent.env" || fail "a refused SBX_BUILD_VM_MEMORY_BOUND rewrote the bundle: $(cat "$GEN/host-agent/kvm-a/host-agent.env")"
+! run_setup export SBX_BUILD_VM_MEMORY_BOUND=off || fail 'SBX_BUILD_VM_MEMORY_BOUND without the store was accepted'
+grep -q 'SBX_BUILD_VM_MEMORY_BOUND needs SBX_TEMPLATE_STORE=1' "$TMP/out" || fail "SBX_BUILD_VM_MEMORY_BOUND without the store: $(cat "$TMP/out")"
+pass 'SBX_BUILD_VM_MEMORY_BOUND is each host bundle'"'"'s BUILD_VM_MEMORY_BOUND (default required); another value is refused before anything is written, and it needs the store'
 run_setup "${ST[@]}" || fail 'store re-run'
 [[ "$(secret_val sbx-template-hosts SH_HOST_TOKEN_KVM_A)" == "$ta" ]] || fail 'a re-run rotated a host token'
 render
@@ -1942,7 +1958,7 @@ render
 ai_cp1="$(pod_hash moca-control-plane)" ai_relay1="$(pod_hash sandbox-relay)"
 for id in kvm-a host-1; do
   HB="$GEN/host-agent/$id" WD="$GEN/host-agent/$id/worker-defaults.env"
-  [[ "$(cat "$HB/host-agent.env")" == "SBX_API_URL=https://sbx-api.apps.example.invalid"$'\n'"SBX_HOST_ID=$id"$'\n'"SBX_ACTIVE_LIMIT=8"$'\n'"SBX_AGENT_INSTALL=1" ]] ||
+  [[ "$(cat "$HB/host-agent.env")" == "SBX_API_URL=https://sbx-api.apps.example.invalid"$'\n'"SBX_HOST_ID=$id"$'\n'"SBX_ACTIVE_LIMIT=8"$'\n'"SBX_AGENT_INSTALL=1"$'\n'"BUILD_VM_MEMORY_BOUND=required" ]] ||
     fail "auto-install on, host-agent.env of $id: $(cat "$HB/host-agent.env")"
   [[ -f "$WD" && "$(mode "$WD")" == 600 ]] || fail "no 0600 worker-defaults.env in the bundle of host $id"
   [[ "$(cut -d= -f1 "$WD" | tr '\n' ' ')" == 'RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S ' ]] ||
@@ -1967,7 +1983,7 @@ run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' || fail 
 ! jq -e '.data | has("SH_WORKER_TOKEN_TTL_SECONDS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'turning auto-install off kept SH_WORKER_TOKEN_TTL_SECONDS'
 for id in kvm-a host-1; do
   HB="$GEN/host-agent/$id"
-  [[ "$(tail -1 "$HB/host-agent.env")" == SBX_AGENT_INSTALL=0 ]] || fail "auto-install back off, host-agent.env of $id: $(cat "$HB/host-agent.env")"
+  grep -qx SBX_AGENT_INSTALL=0 "$HB/host-agent.env" && ! grep -q '^SBX_AGENT_INSTALL=1' "$HB/host-agent.env" || fail "auto-install back off, host-agent.env of $id: $(cat "$HB/host-agent.env")"
   [[ ! -e "$HB/worker-defaults.env" && ! -e "$HB/relay-ca.crt" ]] || fail "turning auto-install off left the worker defaults in the bundle of host $id"
 done
 render

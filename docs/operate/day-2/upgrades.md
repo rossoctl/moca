@@ -126,6 +126,24 @@ that use a promoted bundle.
 Changes that alter a default or what a re-run of `setup.sh` writes ([change policy](../../reference/change-policy.md),
 rule 5).
 
+- **Template build hosts bound their build VMs' memory, or fail the build
+  ([#1320](https://github.com/rossoctl/moca/issues/1320)).** Each host bundle `deploy/sbx/setup.sh`
+  writes now carries `BUILD_VM_MEMORY_BOUND=required` in `host-agent.env` (`SBX_BUILD_VM_MEMORY_BOUND`,
+  `required`, `auto` or `off`, default `required`). A build whose VMs can't be memory-bounded then
+  fails before any VM starts, reported `bound_refused` (step `bound`); before, it ran them unbounded
+  with a warning in its log.
+  - **A host that can't make the build's scope fails every build after the upgrade:** cgroup v1, a
+    systemd too old for a transient scope with `Delegate=`, a container host. **Run
+    `sudo /usr/local/libexec/sbx-host-agent.sh --check` on each template host first**, with the new
+    checkout: a `FAIL  build memory bound: this host cannot bound its builds` line names what is
+    missing. The check starts and ends a trial scope, so it needs root (not root, it skips the probe
+    with a warning), and on a host with no worker yet it leaves an empty `sbx.slice`.
+  - **A new bundle needs the new `install-host.sh`:** an older one refuses its new line. Re-install
+    each host's bundle with `install-host.sh --host-agent`, as after any `setup.sh` run that changes
+    it ([the runbook](../sandbox-service/runbook.md#the-template-host-agent)).
+  - **To keep the old behavior** on a host you can't fix yet, re-run `setup.sh` with
+    `SBX_BUILD_VM_MEMORY_BOUND=auto` and re-install that host's bundle.
+
 - **The default egress allowlist includes the UBI 9 package repositories
   ([#1145](https://github.com/rossoctl/moca/issues/1145)).** `deploy/sbx/egress-allow.env` gains
   `cdn-ubi.redhat.com`, so a sandbox can fetch UBI packages and their metadata. It doesn't make

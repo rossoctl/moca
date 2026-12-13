@@ -1843,7 +1843,8 @@ rm -rf ~/host-agent-bundle
   Then it enables both timers.
 
 - **It ends by running the agent's check** and exits 1 if the host isn't ready yet. Run the check
-  again at any time, read-only:
+  again at any time, as root (it writes nothing but a trial scope; see the build VMs' memory bound
+  below):
 
   ```bash
   sudo /usr/local/libexec/sbx-host-agent.sh --check
@@ -1852,15 +1853,17 @@ rm -rf ~/host-agent-bundle
   It prints one `ok`, `warn` or `FAIL` line per item, never the token. A host whose
   `/etc/sbx/host-agent/worker-defaults.env` (written only for auto-install on) sits beside
   `SBX_AGENT_INSTALL=0` gets a warning, never a failure: it installs no worker, and its new builds
-  are rejected (`W.id`).
+  are rejected (`W.id`). It also reports `BUILD_VM_MEMORY_BOUND` and whether this host can bound
+  its build VMs (below).
 
 - **A re-run** (a new bundle, a moved checkout) keeps your own lines in `host-agent.env`, such as
   `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY` or `GOFLAGS`, and the kernel when you don't give `--kernel`.
-  It rewrites eight keys: the bundle's `SBX_API_URL`, `SBX_HOST_ID`, `SBX_ACTIVE_LIMIT` and
-  `SBX_AGENT_INSTALL`, and `SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_TEMPLATE_BUILD` and
+  It rewrites nine keys: the bundle's `SBX_API_URL`, `SBX_HOST_ID`, `SBX_ACTIVE_LIMIT`,
+  `SBX_AGENT_INSTALL` and `BUILD_VM_MEMORY_BOUND`, and `SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_TEMPLATE_BUILD` and
   `SBX_INSTALL_HOST`, which it manages itself
   ([Template auto-install](#template-auto-install-the-agent-installs-the-workers) has the details).
-  So set a host's active limit through `setup.sh`'s `SBX_HOST_ACTIVE_LIMIT`, not by hand.
+  So set a host's active limit through `setup.sh`'s `SBX_HOST_ACTIVE_LIMIT`, not by hand, and its
+  build memory bound through `SBX_BUILD_VM_MEMORY_BOUND`.
 - **`--uninstall-host-agent`** removes exactly what the installer wrote. The agent's state under
   `/srv/sbx` and the workers it installed stay.
 - **A checkout another user owns,** for example a non-root clone, needs `GOFLAGS=-buildvcs=false` in
@@ -1881,7 +1884,8 @@ What the installer sets up, item by item, for reference or a manual install:
   [Template auto-install](#template-auto-install-the-agent-installs-the-workers)), add
   `SBX_KERNEL` (and `SBX_API_CA_FILE`, if the bundle has a CA) to the env file, and delete the copy;
 - on the host, `/etc/sbx/host-agent.env` (`SBX_API_URL`, `SBX_HOST_ID`, `SBX_AGENT_INSTALL`
-  (`0` or `1`, as `setup.sh` wrote it), `SBX_KERNEL`, optionally `SBX_AGENT_BUNDLE` (default
+  (`0` or `1`, as `setup.sh` wrote it), `BUILD_VM_MEMORY_BOUND` (`required` unless `setup.sh` was
+  given another value; see below), `SBX_KERNEL`, optionally `SBX_AGENT_BUNDLE` (default
   `/etc/sbx/host-agent`, which the units set),
   `SBX_API_CA_FILE`, `SBX_DISK_FLOOR_GB`, `SBX_BUILD_CONCURRENCY`, `SBX_ACTIVE_LIMIT`,
   `SBX_IDLE_LIMIT_S`, `SBX_MEM_FLOOR_MIB`, `SBX_MEM_PRESSURE_LIMIT` (see "Memory-aware placement"
@@ -1923,7 +1927,8 @@ uploaded log are redacted (`SBX_REGISTRY` exactly, then URLs, registry hosts, IP
 12-digit account ids); the full log stays on the host in `/srv/sbx/agent-logs/` (0700). The reason
 leads with a code a client can branch on: `image_refused` (step `image`: the light image check,
 run on every build, refused the image, e.g. its `/etc/hosts` is a symlink; a missing `localhost` line only warns),
-`pull_failed`, `probe_failed`, `disk_floor`, `spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
+`bound_refused` (step `bound`: the build VMs' memory bound could not be set at
+`BUILD_VM_MEMORY_BOUND=required`; below), `pull_failed`, `probe_failed`, `disk_floor`, `spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
 which go byte for byte, names `SBX_REGISTRY`, so the build is reported failed and neither is sent.
 Name the image in the spec without its registry; `SBX_REGISTRY` supplies it at the pull. A build
 the agent claimed but cannot carry on with is reported failed `agent_error`, with the agent's own
@@ -1932,6 +1937,36 @@ fixed wording and its step (`gate`: a gate record it could not fetch, or whose b
 build), so it does not stay `building`. Text that
 reached the store before a redaction rule existed is removed offline with
 `template-onboarding/redact-provenance.py` (its `--catalog-only` mode for a build's stored log).
+
+**The build VMs' memory bound
+([#1320](https://github.com/rossoctl/moca/issues/1320)).** `build-snapshot.sh` runs each build in
+its own delegated scope (`sbx-build-<pid>.scope` in `sbx.slice`) and each build VM in its own cgroup
+there with `memory.max`, so a build's VMs can't take memory from the host's running workers.
+`BUILD_VM_MEMORY_BOUND` in `host-agent.env` says what happens where that bound can't be set, and
+`setup.sh` writes `required` into each host bundle (`SBX_BUILD_VM_MEMORY_BOUND`, default
+`required`). With `required` the build fails before any VM starts, reported `bound_refused` (step
+`bound`), with `build-snapshot.sh`'s reason (`BUILD_VM_MEMORY_BOUND=required, but ...`). With `auto`
+(also what an empty or missing value means) such a VM runs unbounded, and the only sign is a
+`warning:` line in the build's log in `/srv/sbx/agent-logs/`; `off` sets no bound. Any other value
+is refused at start (exit 2).
+
+- **The upgrade risk:** a build host that can't make the scope (cgroup v1, a systemd too old for a
+  transient scope with `Delegate=`, a container host) fails every build once it has the new bundle,
+  where before it built unbounded with a warning. Run the check first:
+  `sudo /usr/local/libexec/sbx-host-agent.sh --check`. Its `build memory bound` lines say how the
+  host is set (`ok` at `required`, `warn` otherwise) and whether it can bound its builds: cgroup v2
+  with the memory controller, and a trial scope
+  `systemd-run --scope --slice=sbx.slice -p Delegate=yes ... true`, the path a build takes; `FAIL`
+  at `required` when either is missing, or when the trial scope doesn't start within 10 s (the
+  probe's bound, with `timeout` on the PATH).
+- **The check is not read-only for this line:** the trial scope needs root, and on a host with no
+  worker yet it leaves an empty transient `sbx.slice`, which the first worker install takes over.
+  Not run as root, the check skips the probe with a warning, never a `FAIL`, whatever the setting:
+  `run --check as root to test the delegated scope`.
+- **The check probes `sbx.slice`,** the default parent. A host that sets its own
+  `BUILD_VM_PARENT_CGROUP` in `host-agent.env` (a host-local line) is checked for the default only.
+- **A way out, recorded:** fix the host, or re-run `setup.sh` with
+  `SBX_BUILD_VM_MEMORY_BOUND=auto` and re-install the host's bundle.
 
 **The registry hash.** With `SBX_REGISTRY` set, the inventory carries `registrySha256`, the SHA-256
 of the lower-cased registry host, never the host itself. The control plane uses it to recognize an

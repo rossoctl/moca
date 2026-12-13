@@ -141,15 +141,17 @@
 # builds from (--src, default $SBX_SRV/src: its template-build.sh, install-host.sh and
 # remote-worker/cmd/guest-agent); and with SBX_AGENT_INSTALL=1, SBX_WORKER_BIN and
 # $SBX_BIN_DIR/moca-egress, which the workers it installs run. Then it writes $SBX_ENV_DIR/host-agent.env
-# (0600): the bundle's four lines, SBX_KERNEL, SBX_API_CA_FILE (with api-ca.crt, installed as
+# (0600): the bundle's five lines (BUILD_VM_MEMORY_BOUND among them, #1320), SBX_KERNEL,
+# SBX_API_CA_FILE (with api-ca.crt, installed as
 # host-agent-api-ca.crt), SBX_TEMPLATE_BUILD and SBX_INSTALL_HOST (from --src), followed by the lines of
 # an existing file with any other key, so an operator's own settings (SBX_DISK_FLOOR_GB, SBX_REGISTRY,
 # GOFLAGS, ...) survive a re-run; host-agent.token (0600); worker-defaults.env and relay-ca.crt into
 # $SBX_ENV_DIR/host-agent (0700; each removed when the bundle has none); host-agent.sh as
 # $SBX_LIBEXEC_DIR/sbx-host-agent.sh; the four units (sbx-host-agent.service and .timer,
 # sbx-host-agent-wanted.service and .timer) with this host's paths; and $SBX_SRV/go and $SBX_SRV/home
-# (0700) for the unit's Go caches. It enables both timers, then runs the agent's read-only check
-# (host-agent.sh --check) and exits 1 when that finds the host not ready yet (the install itself is done;
+# (0700) for the unit's Go caches. It enables both timers, then runs the agent's check
+# (host-agent.sh --check: it writes nothing but a trial scope) and exits 1 when that finds the
+# host not ready yet (the install itself is done;
 # fix what the check names and run it again). Its files are the manifest kind `host-agent <path>`;
 # --uninstall-host-agent disables the timers and removes exactly them. The agent's state under $SBX_SRV
 # (snapshots, records, logs, the Go caches) and any worker it installed are left in place.
@@ -1442,7 +1444,7 @@ uninstall_janitor() {
 # The keys of the host bundle's host-agent.env, exactly what setup.sh's write_store_bundles writes, and
 # the ones --host-agent manages besides: an existing host-agent.env line with any other key is the
 # operator's, and is kept.
-HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL'
+HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL BUILD_VM_MEMORY_BOUND'
 HOST_AGENT_MANAGED_KEYS="$HOST_AGENT_BUNDLE_KEYS SBX_KERNEL SBX_API_CA_FILE SBX_TEMPLATE_BUILD SBX_INSTALL_HOST"
 HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer'
 

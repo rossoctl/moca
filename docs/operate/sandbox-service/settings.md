@@ -341,6 +341,7 @@ SBX_TEMPLATE_HOSTS="kvm-a"            # the hosts whose agents build and install
 SBX_TEMPLATE_AUTO_INSTALL=1
 SBX_WORKER_TOKEN_TTL_S=604800         # optional: a worker token's lifetime, 3600-2592000 s
 SBX_HOST_ACTIVE_LIMIT=8               # optional: the most template workers one host runs, 1-9999
+SBX_BUILD_VM_MEMORY_BOUND=required    # optional: required (default), auto or off; see below
 SBX_EGRESS_HOSTS="kvm-a=;kvm=sbx_default,sbx_py312"   # with SBX_EGRESS_CREDENTIALS=1: a template host may list no worker
 ```
 
@@ -353,7 +354,7 @@ itself, because it also turns template creation off for every user without a mem
 [the upgrade notes](../day-2/upgrades.md#upgrade-notes).
 
 The run writes one bundle per template host, `deploy/sbx/.generated/host-agent/<id>/`:
-`host-agent.env` (the API URL, the host id and `SBX_AGENT_INSTALL=1`), `host-agent.token` (the
+`host-agent.env` (the API URL, the host id, `SBX_AGENT_INSTALL=1` and `BUILD_VM_MEMORY_BOUND`), `host-agent.token` (the
 host's bearer), `worker-defaults.env` (the settings every worker the agent installs gets),
 `relay-ca.crt` when the attach Route's certificate is self-signed, and `api-ca.crt` with
 `SBX_API_CA_FILE`. On each template host, once, from the moca checkout the agent builds from
@@ -381,7 +382,7 @@ host's bearer), `worker-defaults.env` (the settings every worker the agent insta
      and `moca-egress`.
    - **It installs** the bundle into `/etc/sbx/` with its modes, the agent and its four units, then
      enables both timers.
-   - **It ends with the agent's read-only check,** and exits 1 if the host isn't ready yet. Run the
+   - **It ends with the agent's check,** and exits 1 if the host isn't ready yet. Run the
      check again any time with `sudo /usr/local/libexec/sbx-host-agent.sh --check`.
 
    Delete the bundle copy afterwards. The details are in
@@ -390,6 +391,29 @@ host's bearer), `worker-defaults.env` (the settings every worker the agent insta
 After a later `setup.sh` run that changes a host bundle, copy the new bundle and run the same
 command again. It takes the bundle's values, keeps the lines you added to `/etc/sbx/host-agent.env`,
 and keeps the installed kernel when you leave out `--kernel`.
+
+**The build VMs' memory bound
+([#1320](https://github.com/rossoctl/moca/issues/1320)).** Each host bundle's `host-agent.env` sets
+`BUILD_VM_MEMORY_BOUND=required`, which `build-snapshot.sh` reads on every build the agent runs:
+each build VM runs in its own cgroup with `memory.max`, inside the build's delegated scope in
+`sbx.slice`, and a build where that bound can't be set fails before any VM starts. The agent
+reports it failed with the code `bound_refused` (step `bound`), and the reason names what was
+missing. `SBX_BUILD_VM_MEMORY_BOUND=auto` (or `off`) in `setup.sh`'s inputs writes that value
+instead, for example for a host being diagnosed: `auto` runs a VM the bound can't reach unbounded,
+with a warning in the build's log under `/srv/sbx/agent-logs`, as every build did before; `off`
+sets no bound. Any other value is refused before anything is written.
+
+- **A host must be able to make the scope:** cgroup v2 with the memory controller, and a systemd
+  that starts a transient scope with `Delegate=yes`. On a host that can't (cgroup v1, an old
+  systemd, a container host), every build fails `bound_refused` once the new bundle is installed.
+- **Run `sudo /usr/local/libexec/sbx-host-agent.sh --check` before the upgrade.** It reports the
+  setting (`ok` at `required`, a warning otherwise) and whether this host can bound its builds
+  (`FAIL` at `required` when it can't). The check starts and ends a trial scope, bounded at 10 s,
+  so it needs root: not run as root, it skips the probe with a warning. On a host with no worker yet
+  it leaves an empty `sbx.slice`, which the first worker install takes over.
+- **A new bundle needs the new `install-host.sh`:** an older one refuses the bundle's new line
+  (`has a line setup.sh does not write`). As a bundle key, a re-install replaces the value in
+  `/etc/sbx/host-agent.env`, so change it through `setup.sh`, not by hand.
 
 ## One control plane for sessions and sandboxes
 
