@@ -1957,9 +1957,12 @@ is refused at start (exit 2).
   host is set (`ok` at `required`, `warn` otherwise) and whether it can bound its builds: cgroup v2
   with the memory controller, and a trial scope
   `systemd-run --scope --slice=sbx.slice -p Delegate=yes ... true`, the path a build takes; `FAIL`
-  at `required` when either is missing.
+  at `required` when either is missing, or when the trial scope doesn't start within 10 s (the
+  probe's bound, with `timeout` on the PATH).
 - **The check is not read-only for this line:** the trial scope needs root, and on a host with no
   worker yet it leaves an empty transient `sbx.slice`, which the first worker install takes over.
+  Not run as root, the check skips the probe with a warning, never a `FAIL`, whatever the setting:
+  `run --check as root to test the delegated scope`.
 - **The check probes `sbx.slice`,** the default parent. A host that sets its own
   `BUILD_VM_PARENT_CGROUP` in `host-agent.env` (a host-local line) is checked for the default only.
 - **A way out, recorded:** fix the host, or re-run `setup.sh` with

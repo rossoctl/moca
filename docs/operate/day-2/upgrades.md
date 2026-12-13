@@ -136,8 +136,8 @@ rule 5).
     systemd too old for a transient scope with `Delegate=`, a container host. **Run
     `sudo /usr/local/libexec/sbx-host-agent.sh --check` on each template host first**, with the new
     checkout: a `FAIL  build memory bound: this host cannot bound its builds` line names what is
-    missing. The check starts and ends a trial scope, so it needs root, and on a host with no worker
-    yet it leaves an empty `sbx.slice`.
+    missing. The check starts and ends a trial scope, so it needs root (not root, it skips the probe
+    with a warning), and on a host with no worker yet it leaves an empty `sbx.slice`.
   - **A new bundle needs the new `install-host.sh`:** an older one refuses its new line. Re-install
     each host's bundle with `install-host.sh --host-agent`, as after any `setup.sh` run that changes
     it ([the runbook](../sandbox-service/runbook.md#the-template-host-agent)).

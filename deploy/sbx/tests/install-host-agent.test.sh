@@ -71,8 +71,9 @@ export PATH="$TMP/bin:$PATH" SBX_UNIT_DIR="$TMP/units" SBX_ENV_DIR="$TMP/etc" SB
 export SBX_LIBEXEC_DIR="$TMP/libexec" SBX_SKIP_ROOT_CHECK=1 SBX_BIN_DIR="$TMP/usrbin"
 export SBX_UNIT_PATH="$TMP/bin:/usr/bin:/bin" SBX_KVM_DEV="$TMP/dev-kvm"
 export SBX_WORKER_BIN="$TMP/usrbin/microvm-worker"
-# The cgroup v2 root the check reads (a test seam): with the memory controller.
-export SBX_SYS_ROOT="$TMP/sys-root"
+# The cgroup v2 root the check reads (a test seam): with the memory controller. The check runs as
+# root (SBX_CHECK_EUID, a test seam) unless a test says otherwise.
+export SBX_SYS_ROOT="$TMP/sys-root" SBX_CHECK_EUID=0
 mkdir -p "$SBX_SYS_ROOT/sys/fs/cgroup"
 echo 'cpuset cpu io memory pids' >"$SBX_SYS_ROOT/sys/fs/cgroup/cgroup.controllers"
 mkdir -p "$SBX_BIN_DIR" "$SBX_SRV"
@@ -311,12 +312,42 @@ rc=0; check || rc=$?
 [[ "$rc" == 1 ]] && grep -q '^FAIL  build memory bound: this host cannot bound its builds: no cgroup v2' "$TMP/out" ||
   fail "no cgroup v2 mount at required is not a FAIL (rc $rc): $(cat "$TMP/out")"
 echo 'cpuset cpu io memory pids' >"$SBX_SYS_ROOT/sys/fs/cgroup/cgroup.controllers"
+# Not root: the probe is skipped with a warning, never a FAIL, even at required; the setting line stays.
+: >"$MOCK_LOG"
+SBX_CHECK_EUID=1000 check || fail "a check not run as root failed at required (the skipped probe is a warning): $(cat "$TMP/out")"
+grep -q '^ok    build memory bound: BUILD_VM_MEMORY_BOUND=required' "$TMP/out" &&
+  grep -q '^warn  build memory bound: run --check as root to test the delegated scope' "$TMP/out" ||
+  fail "a check not run as root does not warn that it skipped the probe: $(cat "$TMP/out")"
+! grep -q '^systemd-run' "$MOCK_LOG" || fail 'a check not run as root started the trial scope'
+# A probe that does not end within its bound (timeout, faked: exit 124 with no wait): a FAIL at
+# required, a warning at auto.
+cat >"$TMP/bin/timeout" <<'MOCK'
+#!/usr/bin/env bash
+printf 'timeout %s\n' "$*" >>"$MOCK_LOG"
+[[ -z "${MOCK_TIMEOUT_EXPIRES:-}" ]] || exit 124
+while [[ "$1" == -* ]]; do [[ "$1" == -k ]] && shift; shift; done
+shift
+exec "$@"
+MOCK
+chmod +x "$TMP/bin/timeout"
+: >"$MOCK_LOG"
+check || fail "a probe within its bound failed the check: $(cat "$TMP/out")"
+grep -qxF 'timeout -k 5 10 systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccounting=yes --quiet -- true' "$MOCK_LOG" ||
+  fail "the trial scope is not bounded at 10 s: $(grep -E '^(timeout|systemd-run)' "$MOCK_LOG")"
+rc=0; MOCK_TIMEOUT_EXPIRES=1 check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  build memory bound: this host cannot bound its builds: the trial scope did not start within 10 s' "$TMP/out" ||
+  fail "a probe past its bound at required is not a FAIL (rc $rc): $(cat "$TMP/out")"
+grep -v '^BUILD_VM_MEMORY_BOUND=' "$TMP/env.saved" >"$E"; printf 'BUILD_VM_MEMORY_BOUND=auto\n' >>"$E"
+MOCK_TIMEOUT_EXPIRES=1 check || fail "a probe past its bound failed the check at auto (it is a warning there): $(cat "$TMP/out")"
+grep -q '^warn  build memory bound: this host cannot bound its builds: the trial scope did not start within 10 s' "$TMP/out" ||
+  fail "a probe past its bound at auto is not a warning: $(cat "$TMP/out")"
+rm -f "$TMP/bin/timeout"
 grep -v '^BUILD_VM_MEMORY_BOUND=' "$TMP/env.saved" >"$E"; printf 'BUILD_VM_MEMORY_BOUND=yes\n' >>"$E"
 rc=0; check || rc=$?
 [[ "$rc" == 1 ]] || fail "the check accepted BUILD_VM_MEMORY_BOUND=yes (rc $rc): $(cat "$TMP/out")"
 grep -q '^FAIL  settings: BUILD_VM_MEMORY_BOUND must be empty, auto, required or off' "$TMP/out" || fail "the refusal does not name BUILD_VM_MEMORY_BOUND: $(cat "$TMP/out")"
 mv "$TMP/env.saved" "$E"
-pass 'the check reports BUILD_VM_MEMORY_BOUND (ok at required, a warning otherwise) and whether the host can bound its builds (a FAIL at required without the trial scope or the memory controller), and refuses another value'
+pass 'the check reports BUILD_VM_MEMORY_BOUND (ok at required, a warning otherwise) and whether the host can bound its builds (a FAIL at required without the trial scope, within its 10 s bound, or the memory controller; not root, a warning), and refuses another value'
 pass 'the check reports each item, fails on a refused token, an unreachable control plane or a missing tool, warns on stopped timers and on an auto-install bundle at SBX_AGENT_INSTALL=0'
 
 # --- the uninstall --------------------------------------------------------------------------------

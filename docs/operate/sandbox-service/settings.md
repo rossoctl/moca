@@ -408,9 +408,9 @@ sets no bound. Any other value is refused before anything is written.
   systemd, a container host), every build fails `bound_refused` once the new bundle is installed.
 - **Run `sudo /usr/local/libexec/sbx-host-agent.sh --check` before the upgrade.** It reports the
   setting (`ok` at `required`, a warning otherwise) and whether this host can bound its builds
-  (`FAIL` at `required` when it can't). The check starts and ends a trial scope, so it needs root;
-  on a host with no worker yet it leaves an empty `sbx.slice`, which the first worker install takes
-  over.
+  (`FAIL` at `required` when it can't). The check starts and ends a trial scope, bounded at 10 s,
+  so it needs root: not run as root, it skips the probe with a warning. On a host with no worker yet
+  it leaves an empty `sbx.slice`, which the first worker install takes over.
 - **A new bundle needs the new `install-host.sh`:** an older one refuses the bundle's new line
   (`has a line setup.sh does not write`). As a bundle key, a re-install replaces the value in
   `/etc/sbx/host-agent.env`, so change it through `setup.sh`, not by hand.

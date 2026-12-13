@@ -92,9 +92,10 @@
 #                                                 required, a warning otherwise), and whether the two
 #                                                 timers run (a warning). The token is never printed.
 #                                                 It writes nothing, but for the trial scope: that
-#                                                 probe needs root, and on a host with no worker yet it
-#                                                 leaves an empty transient sbx.slice, which the first
-#                                                 worker install takes over (#1320).
+#                                                 probe needs root (not root, it is skipped with a
+#                                                 warning), is bounded at 10 s, and on a host with no
+#                                                 worker yet leaves an empty transient sbx.slice, which
+#                                                 the first worker install takes over (#1320).
 #
 # The wanted state (GET /v1/hosts/<id>/wanted): `run` lists the leased builds placed on this host,
 # `stop` the ones it holds with no lease and no live sandbox (or that another host is placed on). The
@@ -248,6 +249,8 @@
 #                            trade-off: a system-wide build that only this host could make room for
 #                            is not placed here, and waits for room elsewhere
 #   SBX_SYS_ROOT             default /: where /proc and /sys/fs/cgroup are read from (a test seam)
+#   SBX_CHECK_EUID           default `id -u`: the user --check takes itself to run as, root (0) or
+#                            not, for its trial scope (a test seam)
 #   SBX_AGENT_INSTALL        0 or 1, default 0: 1 installs the `run` workers this host lacks (see
 #                            Workers above), builds with --build-tag, and reports agentInstall true in
 #                            the inventory's limits; 0 installs none, as an older agent
@@ -1833,8 +1836,12 @@ check_host() {
   # build-snapshot.sh takes under systemd (its default BUILD_VM_PARENT_CGROUP). The probe is NOT read
   # only and needs root: it starts and ends a trial scope (`true`), as each build does first, and on
   # a host with no worker yet it leaves an empty transient sbx.slice, which the first worker install
-  # takes over.
-  local bound="${BUILD_VM_MEMORY_BOUND:-}" cg="${SBX_SYS_ROOT%/}/sys/fs/cgroup/cgroup.controllers" why='' err
+  # takes over. Not root, the probe is skipped (a warning, never a failure: a user's systemd-run would
+  # test the wrong manager, or ask for a password). The probe is bounded at 10 s, as jctl's reads are
+  # (timeout: exit 124, or 137 if TERM did not end it within 5 s; with no timeout on PATH, unbounded).
+  local bound="${BUILD_VM_MEMORY_BOUND:-}" cg="${SBX_SYS_ROOT%/}/sys/fs/cgroup/cgroup.controllers" why='' err rc
+  local -a pre=()
+  ! command -v timeout >/dev/null || pre=(timeout -k 5 10)
   if [[ "$bound" == required ]]; then
     check_ok "build memory bound: BUILD_VM_MEMORY_BOUND=required ($env): a build whose VMs cannot be bounded fails (bound_refused)"
   else
@@ -1844,10 +1851,20 @@ check_host() {
     why="no cgroup v2 with the memory controller ($cg)"
   elif ! command -v systemd-run >/dev/null; then
     why='no systemd-run on PATH'
-  elif ! err="$(systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccounting=yes --quiet -- true 2>&1)"; then
-    why="systemd-run cannot start a delegated scope in sbx.slice: $(printf '%s' "${err:-no message}" | tr '\n' ' ')"
+  elif [[ "${SBX_CHECK_EUID:-$(id -u)}" != 0 ]]; then
+    why=skip
+  else
+    rc=0
+    err="$(${pre[@]+"${pre[@]}"} systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccounting=yes --quiet -- true 2>&1)" || rc=$?
+    if ((rc == 124 || rc == 137)) && ((${#pre[@]} > 0)); then
+      why='the trial scope did not start within 10 s (systemd-run --scope in sbx.slice)'
+    elif ((rc != 0)); then
+      why="systemd-run cannot start a delegated scope in sbx.slice: $(printf '%s' "${err:-no message}" | tr '\n' ' ')"
+    fi
   fi
-  if [[ -z "$why" ]]; then
+  if [[ "$why" == skip ]]; then
+    check_warn 'build memory bound: run --check as root to test the delegated scope (the trial scope in sbx.slice was skipped)'
+  elif [[ -z "$why" ]]; then
     check_ok 'build memory bound: this host can bound its builds (cgroup v2 with the memory controller, a delegated scope in sbx.slice)'
   elif [[ "$bound" == required ]]; then
     check_fail "build memory bound: this host cannot bound its builds: $why; at BUILD_VM_MEMORY_BOUND=required every build fails (bound_refused)"
