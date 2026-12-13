@@ -13,6 +13,9 @@ metadata:
     # #716: the control plane trusts the LAST X-Forwarded-For entry (SH_TRUSTED_PROXY_HOPS=1), so
     # the router must append, whatever the IngressController's forwardedHeaderPolicy says.
     haproxy.router.openshift.io/set-forwarded-headers: append
+    # #1315: above the host agent's held wanted read (SBX_AGENT_WANTED_WAIT_S up to 25 s plus the
+    # control plane's reads) and below its curl --max-time 60, so the agent's own timeout fires last.
+    haproxy.router.openshift.io/timeout: 45s
 spec:
   host: sbx-api.apps.example.invalid
   to: { kind: Service, name: moca-control-plane }

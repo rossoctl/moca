@@ -34,6 +34,10 @@ for o in Deployment/moca-control-plane Deployment/moca-supervisor Deployment/san
 done
 [[ -z "$(obj Route moca-control-plane)" ]] || fail 'a second API Route (moca-control-plane) is rendered'
 pass 'renders the supervisor and its Route beside the relay Routes, one API Route, the template store '
+# The API Route outlasts the host agent's held wanted read and stays below its curl --max-time 60 (#1315).
+api_to="$(obj Route moca-api | jq -r '.metadata.annotations["haproxy.router.openshift.io/timeout"] // "none"')"
+[[ "$api_to" == 45s ]] || fail "Route/moca-api's router timeout is $api_to, want 45s (above the held wanted read, below the agent's 60 s)"
+pass "the API Route's router timeout is 45s"
 
 # Namespaced only: the scope a namespace grant covers.
 n="$(q '[.[] | select(.kind | test("^(Namespace|ClusterRole|ClusterRoleBinding|SecurityContextConstraints|PersistentVolume|StorageClass|CustomResourceDefinition)$"))] | length')"
