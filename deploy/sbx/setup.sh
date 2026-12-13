@@ -200,6 +200,32 @@
 #                           (^[a-z0-9][a-z0-9-]{0,30}$) whose sbx-host-agent may build templates
 #                           (template lifecycle spec §6.1); one bearer each in the Secret
 #                           sbx-template-hosts, and a host-agent bundle each
+#   SBX_TEMPLATE_POLICY_FILE optional, with SBX_TEMPLATE_STORE=1 (or SBX_PROFILE=combined; #1133): the
+#                           template policy (GET/PUT /v1/policy: profiles, envelopes, registries,
+#                           trusted gate records, quotas) as JSON, the bare policy or `mocactl sbx
+#                           policy --json` output. Written at the end of the run through the control
+#                           plane's own PUT /v1/policy, as a compare-and-set on the digest just read
+#                           (?expect=), with the installer bearer SH_INSTALLER_TOKEN (below) instead
+#                           of a login: so a widening needs no identity provider. The control plane's
+#                           dry run (POST /v1/policy/dry-run) is asked first and its verdict printed
+#                           with the diff; a write it refuses is not attempted. A file that is not
+#                           one JSON object with a schema string and a profiles object is refused
+#                           before anything is applied; the rest is the control plane's to check, at
+#                           the write (nothing is written if it refuses). The run prints what the file
+#                           changes (a diff of the stored policy and the file) and the new digest; a
+#                           file equal to the stored policy writes nothing. The digest it wrote is kept
+#                           in the ConfigMap sbx-policy-applied, with who ran the run (kubectl auth
+#                           whoami) and when (UTC): a stored policy this script did not
+#                           write last (an admin's policy or quota write through the API since, or a
+#                           store this script never wrote a policy to) is not replaced, the diff shown,
+#                           unless SBX_ACK_POLICY=1. A new template store (no moca-sbx-templates claim
+#                           before the run) holds the image's default, which the file replaces as is.
+#                           Unset: no policy call, and nothing else changes
+#   SBX_ACK_POLICY          optional, with SBX_TEMPLATE_POLICY_FILE; unset or 1: let the file replace a
+#                           stored policy this script did not write last, per-subject quota overrides
+#                           (quotaBySubject) included. Pass it on the command line for that one run,
+#                           after reading the diff; kept in the env file, the next run would replace any
+#                           admin change made through the API since (with a warning, not a refusal)
 #   SBX_WORKSPACE_IMAGE_MB  optional; default 2048, at most 65536. NOT a worker's workspace size: that
 #                           is each snapshot's own drive (build-snapshot.sh --workspace-mb, default
 #                           2048, recorded as workspace_mb), which install-host.sh sets as the
@@ -255,6 +281,11 @@
 # jsonpath='{.data.SH_INSTALLER_TOKEN}' | base64 -d); rotate it by deleting the key and re-running
 # (the control plane rolls: moca-mu1 is in its settings hash). Refused everywhere when the key is
 # absent.
+# SBX_TEMPLATE_POLICY_FILE (#1133) writes the policy with the installer token, which the policy
+# routes take as a settings admin: this script reads it from moca-mu1 and presents it over `kubectl
+# exec` to the control plane's own port, on stdin, so no Route, CA or login is involved. The policy
+# records of those writes name the subject `installer`, as enrollment automation's do;
+# sbx-policy-applied (who ran the run, and when) tells them apart.
 # SBX_CLIENTS, increment 1a's static client tokens, is gone and refused.
 #
 # Re-runnable: every token, password, key and certificate is generated once and kept. A worker
@@ -561,6 +592,8 @@ validate() {
   # After the store: a template host may list no worker in SBX_EGRESS_HOSTS.
   validate_egress
   validate_release
+  # After the profile and the store: the policy lives in the template store.
+  validate_policy
 
   local pair
   for pair in ATTACH EXEC API MOCA; do
@@ -658,6 +691,38 @@ validate_store() {
   [[ -z "$AUTO_INSTALL" || -n "$STORE_HOSTS" ]] || die 'SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS'
   # shellcheck disable=SC2086 # one argument per host; ids hold no whitespace
   STORE_HOSTS_JSON="$(jq -nc '[$ARGS.positional[] | {id: .}]' --args $STORE_HOSTS)"
+}
+
+# SBX_TEMPLATE_POLICY_FILE and SBX_ACK_POLICY (#1133). Sets POLICY_ON and POLICY_BODY (the policy as
+# compact JSON, its keys in the file's order: the control plane stores it as sent). The file is
+# either the bare policy or `mocactl sbx policy --json` output, whose "policy" is taken, as
+# `mocactl sbx policy apply --file` takes it. Only the shape is checked here, before anything is
+# applied: one JSON object with a schema string and a profiles object. The policy itself (every
+# profile, bound and registry) is the control plane's to check, at the write.
+POLICY_ON=''
+POLICY_BODY=''
+validate_policy() {
+  case "${SBX_ACK_POLICY:-}" in
+    '' | 1) ;;
+    *) die 'SBX_ACK_POLICY must be unset or 1' ;;
+  esac
+  if [[ -z "${SBX_TEMPLATE_POLICY_FILE:-}" ]]; then
+    [[ -z "${SBX_ACK_POLICY:-}" ]] || die 'SBX_ACK_POLICY needs SBX_TEMPLATE_POLICY_FILE'
+    return 0
+  fi
+  [[ -n "$STORE_ON" ]] ||
+    die 'SBX_TEMPLATE_POLICY_FILE needs the template store, where the policy lives: SBX_TEMPLATE_STORE=1 (or SBX_PROFILE=combined)'
+  [[ -f "$SBX_TEMPLATE_POLICY_FILE" && -r "$SBX_TEMPLATE_POLICY_FILE" ]] ||
+    die "SBX_TEMPLATE_POLICY_FILE must name a readable file, got '$SBX_TEMPLATE_POLICY_FILE'"
+  # -s: exactly one JSON value, so a file holding two (or none) is refused rather than half-read.
+  POLICY_BODY="$(jq -cs 'if length == 1 then .[0] else error("not one JSON value") end |
+      if type == "object" and has("policy") and (.policy | type) == "object" then .policy else . end' \
+    "$SBX_TEMPLATE_POLICY_FILE" 2>/dev/null)" ||
+    die "SBX_TEMPLATE_POLICY_FILE ($SBX_TEMPLATE_POLICY_FILE) is not one JSON value"
+  jq -e 'type == "object" and (.schema | type) == "string" and (.profiles | type) == "object"' \
+    <<<"$POLICY_BODY" >/dev/null ||
+    die "SBX_TEMPLATE_POLICY_FILE ($SBX_TEMPLATE_POLICY_FILE) is not a policy: give it as \`mocactl sbx policy --json\` prints it, or its \"policy\" alone"
+  POLICY_ON=1
 }
 
 # SBX_RELEASE_CONTROL (#338): on unless 0 (#879). Sets RELEASE_ON.
@@ -934,6 +999,19 @@ preflight() {
   check_host_value SH_LEASE_CACHE_DROP_S "$SBX_LEASE_CACHE_DROP_S" 30
   check_host_value SH_LEASE_CACHE_DROP_CEILING_S "$SBX_LEASE_CACHE_DROP_CEILING_S" 1800
   check_unknown_bundles
+  check_policy_store
+}
+
+# With SBX_TEMPLATE_POLICY_FILE: whether the template store is new this run (no moca-sbx-templates
+# claim yet). A new store holds the image's default policy, adopted at its first boot, so the file
+# replaces it with no SBX_ACK_POLICY (apply_policy). Captured first (errexit): a failing get must
+# not read as "new". Sets POLICY_FRESH_STORE.
+POLICY_FRESH_STORE=''
+check_policy_store() {
+  [[ -n "$POLICY_ON" ]] || return 0
+  local claim
+  claim="$(kc get pvc moca-sbx-templates -n "$NS" --ignore-not-found -o name)"
+  [[ -n "$claim" ]] || POLICY_FRESH_STORE=1
 }
 
 # The maximum the control plane runs with now (sbx-settings), before this run writes its own: live
@@ -2064,6 +2142,123 @@ write_store_bundles() {
   done
 }
 
+# SBX_TEMPLATE_POLICY_FILE (#1133), the run's last step: the policy written through the control
+# plane's own validated path, PUT /v1/policy as a compare-and-set (?expect=, the digest just read),
+# as `mocactl sbx policy apply` writes it, with the installer bearer (SH_INSTALLER_TOKEN, from
+# moca-mu1) instead of a login: the policy routes take it as a settings admin. The requests
+# go over `kubectl exec` into a ready control-plane pod, to its own port (node's fetch, the image's
+# runtime), so only this run's kubeconfig is needed: no Route, CA or identity provider. The bearer
+# and the body travel on stdin (jq reads the bearer from its environment), never in argv or the log.
+# POLICY_REQUEST reads one {token, method, path[, body]} and prints one {status, body}.
+POLICY_REQUEST='let s = "";
+process.stdin.on("data", (c) => (s += c));
+process.stdin.on("end", async () => {
+  const r = JSON.parse(s);
+  const o = { method: r.method, headers: { authorization: "Bearer " + r.token } };
+  if ("body" in r) {
+    o.headers["content-type"] = "application/json";
+    o.body = JSON.stringify(r.body);
+  }
+  let out;
+  try {
+    const port = process.env.SH_CONTROL_PLANE_PORT || "8080";
+    const res = await fetch("http://127.0.0.1:" + port + r.path, o);
+    out = { status: res.status, body: await res.text() };
+  } catch (e) {
+    out = { status: 0, body: JSON.stringify({ error: "unreachable", message: String(e && e.message) }) };
+  }
+  process.stdout.write(JSON.stringify(out) + "\n");
+});'
+# policy_call POD METHOD PATH [BODY_FILE]: one request; prints {status, body}. The bearer is $S_0.
+policy_call() {
+  {
+    if [[ -n "${4:-}" ]]; then
+      jq -nc --arg m "$2" --arg p "$3" --slurpfile b "$4" '{token: env.S_0, method: $m, path: $p, body: $b[0]}'
+    else
+      jq -nc --arg m "$2" --arg p "$3" '{token: env.S_0, method: $m, path: $p}'
+    fi
+  } | kc exec -i -n "$NS" "$1" -c control-plane -- node -e "$POLICY_REQUEST"
+}
+# policy_refusal RESPONSE: "<status> <code>: <message>" from a control-plane answer, for a message.
+policy_refusal() {
+  jq -r '"\(.status) " + ((.body | fromjson? // {}) | "\(.error // "no error code"): \(.message // "no message")")' <<<"$1"
+}
+# record_policy DIGEST: sbx-policy-applied, the digest this script wrote (or found equal to the
+# file), who ran the run (the kubeconfig's user, `kubectl auth whoami`; unknown when the cluster does
+# not answer it) and when, in UTC.
+record_policy() {
+  local who
+  who="$(kc auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null)" || who=''
+  [[ -n "$who" ]] || who=unknown
+  apply_configmap sbx-policy-applied "SH_POLICY_DIGEST=$1" "SH_POLICY_APPLIED_BY=$who" \
+    "SH_POLICY_APPLIED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+apply_policy() {
+  [[ -n "$POLICY_ON" ]] || return 0
+  local pod
+  # A Ready pod that is not terminating: after the rollout, the one running this run's settings.
+  pod="$(kc get pods -n "$NS" -l app=moca-control-plane -o json | jq -r '[.items[] |
+      select(.metadata.deletionTimestamp == null and .status.phase == "Running" and
+        any(.status.conditions[]?; .type == "Ready" and .status == "True"))][0].metadata.name // empty')"
+  [[ -n "$pod" ]] ||
+    die 'no ready moca-control-plane pod to write SBX_TEMPLATE_POLICY_FILE through: the policy is unchanged (everything else is applied); re-run once the control plane is ready'
+  local dir
+  dir="$(mktemp -d)"
+  (
+    trap 'rm -rf "$dir"' EXIT
+    chmod 700 "$dir"
+    S_0="$(json_value "$(secret_json moca-mu1)" SH_INSTALLER_TOKEN)"
+    [[ -n "$S_0" ]] || die 'moca-mu1 holds no SH_INSTALLER_TOKEN: the policy is unchanged; re-run'
+    export S_0
+    local r st digest last why new record
+    r="$(policy_call "$pod" GET /v1/policy)"
+    st="$(jq -r .status <<<"$r")"
+    [[ "$st" == 200 ]] ||
+      die "GET /v1/policy answered $(policy_refusal "$r"): the policy is unchanged (everything else is applied). A 401 means the control plane does not take SH_INSTALLER_TOKEN on the policy routes: its image predates #1296"
+    jq -e '.body | fromjson | (.digest | test("^sha256:[0-9a-f]{64}$")) and (.policy | type) == "object"' <<<"$r" >/dev/null ||
+      die 'GET /v1/policy answered no policy and digest: the policy is unchanged'
+    digest="$(jq -r '.body | fromjson | .digest' <<<"$r")"
+    jq -S '.body | fromjson | .policy' <<<"$r" >"$dir/stored.json"
+    printf '%s\n' "$POLICY_BODY" >"$dir/body.json"
+    jq -S . "$dir/body.json" >"$dir/file.json"
+    last="$(kc get configmap sbx-policy-applied -n "$NS" --ignore-not-found -o json | jq -r '.data.SH_POLICY_DIGEST // empty')"
+    if cmp -s "$dir/stored.json" "$dir/file.json"; then
+      log "template policy: no change (SBX_TEMPLATE_POLICY_FILE is the stored policy, $digest)"
+      [[ "$last" == "$digest" ]] || record_policy "$digest"
+      exit 0
+    fi
+    # What the file changes, by line of the key-sorted JSON (the stored policy first): diff's own
+    # two header lines name temporary files, so they are dropped.
+    log "template policy: SBX_TEMPLATE_POLICY_FILE changes the stored policy ($digest):"
+    { diff -u "$dir/stored.json" "$dir/file.json" || true; } | tail -n +3 >&2
+    # Never silently revert a recorded change: replace only the policy this script wrote last, or a
+    # new store's default, unless the operator acknowledges it.
+    if [[ "$last" != "$digest" && -z "$POLICY_FRESH_STORE" ]]; then
+      if [[ -z "$last" ]]; then
+        why='this script has not written a policy to this template store before, so the stored one may hold an admin'"'"'s changes'
+      else
+        why="the stored policy is not the one this script wrote last ($last): an admin changed it through the API since (a policy or quota write)"
+      fi
+      [[ "${SBX_ACK_POLICY:-}" == 1 ]] ||
+        die "template policy not written: $why. The diff above is what the file would replace, per-subject quota overrides (quotaBySubject) included. Fold the stored changes into the file (mocactl sbx policy --json) and re-run, or re-run with SBX_ACK_POLICY=1 to make the file win (everything else is applied)"
+      log "WARNING: SBX_ACK_POLICY=1: the file replaces a stored policy this script did not write last ($digest)"
+    fi
+    r="$(policy_call "$pod" PUT "/v1/policy?expect=$digest" "$dir/body.json")"
+    st="$(jq -r .status <<<"$r")"
+    case "$st" in
+      200) ;;
+      409) die "template policy not written: it changed between this run's read and its write ($(policy_refusal "$r")); re-run" ;;
+      *) die "template policy not written: PUT /v1/policy answered $(policy_refusal "$r"). Fix SBX_TEMPLATE_POLICY_FILE and re-run (everything else is applied)" ;;
+    esac
+    new="$(jq -r '.body | fromjson | .digest // empty' <<<"$r")"
+    record="$(jq -r '.body | fromjson | .record // empty' <<<"$r")"
+    [[ "$new" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'PUT /v1/policy answered 200 with no digest: check the policy (mocactl sbx policy --verbose)'
+    record_policy "$new"
+    log "template policy written: digest $new (record $record), was $digest"
+    jq -r '.body | fromjson | .narrowed[]? | "  now private: \(.template) build \(.buildId)"' <<<"$r" >&2
+  )
+}
+
 main() {
   parse_args "$@"
   validate
@@ -2086,6 +2281,7 @@ main() {
   write_overlay
   apply_stack
   write_bundles
+  apply_policy
   if [[ -n "$COMBINED" ]]; then
     log "combined control plane ready: api https://$SBX_API_HOST  moca https://$SBX_MOCA_HOST  attach https://$SBX_ATTACH_HOST:443  exec https://$SBX_EXEC_HOST:443"
   else
