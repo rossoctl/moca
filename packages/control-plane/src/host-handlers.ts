@@ -888,13 +888,20 @@ export const HOST_HANDLERS: Record<string, Handler> = {
   hostWanted: async (ctx, deps) => {
     const host = hostOf(ctx);
     const { since, waitS } = wantedWaitOf(ctx);
+    // The hold's budget counts from the request's arrival, reads included (#1315): each read
+    // lists the catalog and the sandboxes, which can take seconds under load.
+    const arrived = deps.now();
+    /** The longest read of this request so far, in ms: what one more read is expected to take. */
+    let readMs = 0;
     const read = async () => {
+      const t0 = deps.now();
       const nowS = seconds(deps);
       const grace = (deps.hosts?.get(host)?.idleGraceSeconds ?? 0) > 0;
       const answer = await wantedAnswer(deps, host, nowS, hostViewsOf(deps), grace);
       const egressSids = egressAccepts(await hostSandboxes(deps, host, nowS), nowS)
         .map((r) => r.wsk)
         .sort();
+      readMs = Math.max(readMs, deps.now() - t0);
       return { ...answer, body: { ...answer.body, egressSids } };
     };
     let answer = await read();
@@ -911,15 +918,19 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // refusal cleared) are idempotent across reads (an ask keeps its first time), so re-reading
       // applies nothing a sequence of polls would not. One control-plane replica today: the
       // activate and the held request meet in this process, so no change signal is shared.
-      const deadline = deps.now() + waitS * 1000;
+      // The answer ends within `wait` of the request's arrival, whatever the read time (#1315):
+      // a re-read is started only while the time left covers the longest read so far, so it
+      // finishes by the deadline; past that point the last answer is the one given.
+      const deadline = arrived + waitS * 1000;
+      const left = () => deadline - deps.now() - readMs;
       const wake = deps.wantedWake;
       const sleep =
         deps.wantedSleep ??
         ((ms: number, signal?: AbortSignal) =>
           wake ? wake.wait(ms, signal) : realSleep(ms, signal));
-      while (version === since && deps.now() < deadline && !ctx.signal?.aborted) {
-        await sleep(Math.min(WANTED_RECHECK_MS, Math.max(0, deadline - deps.now())), ctx.signal);
-        if (ctx.signal?.aborted) break;
+      while (version === since && left() > 0 && !ctx.signal?.aborted) {
+        await sleep(Math.min(WANTED_RECHECK_MS, left()), ctx.signal);
+        if (ctx.signal?.aborted || left() < 0) break;
         answer = await read();
         version = wantedVersion(answer.body);
       }
@@ -1646,7 +1657,10 @@ export const HOST_HANDLERS: Record<string, Handler> = {
   },
 };
 
-/** The longest a held wanted read waits (#1281): under the routes' and proxies' idle timeouts. */
+/**
+ * The longest a held wanted read takes (#1281), from the request's arrival to its answer, the
+ * reads included (#1315): under the routes' and proxies' idle timeouts.
+ */
 export const WANTED_WAIT_MAX_S = 25;
 /**
  * How often a held wanted read re-reads the wanted state with nothing to wake it (#1281): the

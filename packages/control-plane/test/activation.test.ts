@@ -24,6 +24,7 @@ import {
   hostViewsOf,
   parseHostMemory,
   parseHostStart,
+  WANTED_RECHECK_MS,
   wantedVersion,
 } from '../src/host-handlers.js';
 import { PREEMPT_ASK_TTL_S, PREEMPT_BUSY_S } from '../src/preemption.js';
@@ -6743,6 +6744,105 @@ describe('the long-poll wanted read (#1281)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  /**
+   * Reads that take time (#1315): each catalog list advances the test clock by `listMs` (a read
+   * lists the catalog a few times, so a read takes a few of them; a function is asked with the
+   * waits made so far), and each wait by what it asks for, as a real timer would, plus `lateMs`
+   * (a busy event loop). Returns the waits made.
+   */
+  const slow = (
+    d: TestDeps,
+    listMs: number | ((waits: number) => number),
+    each?: (i: number) => Promise<void> | void,
+    lateMs = 0,
+  ) => {
+    const cat = d.templates!;
+    const list = cat.list.bind(cat);
+    let i = 0;
+    cat.list = async () => {
+      now += typeof listMs === 'number' ? listMs : listMs(i);
+      return list();
+    };
+    d.wantedSleep = async (ms) => {
+      i += 1;
+      now += ms + lateMs;
+      await each?.(i);
+    };
+    return () => i;
+  };
+
+  it('answers within wait of the arrival, reads included, when each read takes seconds', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    // About 3 s a read: three catalog lists of 1 s each.
+    const waits = slow(d, 1_000);
+    const arrived = now;
+    const b = (await wantedAt(d, { wait: '25', since: v0 })).body as Body;
+    expect(b.version).toBe(v0);
+    expect(waits()).toBeGreaterThan(0);
+    expect(now - arrived).toBeLessThanOrEqual(25_000);
+    // And still held for most of it: the budget is spent, not cut short.
+    expect(now - arrived).toBeGreaterThan(25_000 - 2 * WANTED_RECHECK_MS);
+  });
+
+  it('starts no read past the budget when a wait returns late', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    // About 3 s a read, and every wait 2 s later than asked.
+    slow(d, 1_000, undefined, 2_000);
+    const arrived = now;
+    const b = (await wantedAt(d, { wait: '25', since: v0 })).body as Body;
+    expect(b.version).toBe(v0);
+    expect(now - arrived).toBeLessThanOrEqual(25_000);
+  });
+
+  it('budgets for the longest read so far when the read time varies', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    // Reads of about 3 s and of no time, in turn: a fast read is no promise the next is fast.
+    slow(d, (waits) => (waits % 2 === 0 ? 1_000 : 0));
+    const arrived = now;
+    const b = (await wantedAt(d, { wait: '25', since: v0 })).body as Body;
+    expect(b.version).toBe(v0);
+    expect(now - arrived).toBeLessThanOrEqual(25_000);
+  });
+
+  it('answers after the first read when that read alone takes longer than wait', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    const waits = slow(d, 1_000);
+    const arrived = now;
+    const b = (await wantedAt(d, { wait: '2', since: v0 })).body as Body;
+    expect(b.version).toBe(v0);
+    expect(waits()).toBe(0);
+    expect(now - arrived).toBe(3_000);
+  });
+
+  it('still ends a hold early on a change when each read takes seconds', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    const waits = slow(d, 1_000, async (i) => {
+      if (i === 2) await activate(d, 't1');
+    });
+    const arrived = now;
+    const b = (await wantedAt(d, { wait: '25', since: v0 })).body as Body;
+    expect(waits()).toBe(2);
+    expect(b.version).not.toBe(v0);
+    expect(b.run).toEqual([{ template: 't1', buildId: hash('1'), worker: 'sbx_t1' }]);
+    expect(now - arrived).toBeLessThan(25_000);
+  });
+
+  it('answers wait=0 at once with its version, whatever the read time', async () => {
+    const d = await one();
+    const v0 = ((await wantedAt(d, { wait: '25' })).body as Body).version as string;
+    const waits = slow(d, 1_000);
+    const arrived = now;
+    const b = (await wantedAt(d, { wait: '0', since: v0 })).body as Body;
+    expect(b.version).toBe(v0);
+    expect(waits()).toBe(0);
+    expect(now - arrived).toBe(3_000);
   });
 
   it("re-reading during a hold keeps a preempt ask's first time (asks are not re-applied)", async () => {
