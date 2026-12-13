@@ -134,6 +134,68 @@ case "$1 $2" in
 'apply -k')
   cp "$3/kustomization.yaml" "$MOCK_STATE/applied-kustomization.yaml"
   exit 0 ;;
+'get pods')
+  # The control plane's pods: one Ready one, unless MOCK_NO_CP_POD (none ready: a rollout that never
+  # came up). Only what apply_policy selects on.
+  if [[ -n "${MOCK_NO_CP_POD:-}" ]]; then echo '{"items":[]}'; else
+    echo '{"items":[{"metadata":{"name":"moca-control-plane-old","deletionTimestamp":"2026-12-11T00:00:00Z"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},{"metadata":{"name":"moca-control-plane-1"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}]}'
+  fi
+  exit 0 ;;
+'exec -i')
+  # A fake control plane behind `kubectl exec -i POD -c control-plane -- node -e SCRIPT`: one
+  # {token, method, path[, body]} on stdin, one {status, body} out, as POLICY_REQUEST prints it. The
+  # policy is MOCK_STATE/cp-policy.json (MOCK_STATE/cp-default.json until a write); the bearer must
+  # be moca-mu1's SH_INSTALLER_TOKEN. Each request is logged as "POD METHOD PATH" (no token).
+  # MOCK_PUT_STATUS=400: the control plane refuses the PUT's body (its own validation).
+  # POST /v1/policy/dry-run answers what the PUT would, storing nothing; MOCK_DRY_STATUS=403 refuses
+  # it (a widening, say), MOCK_NO_DRY_RUN=1 is a control plane before 1.55.0 (404), and
+  # MOCK_NARROWED (a JSON array of {template, buildId}) is what a trust removal would make private.
+  req="$(cat)"
+  pod="$5"
+  method="$(jq -r .method <<<"$req")" path="$(jq -r .path <<<"$req")"
+  printf '%s %s %s\n' "$pod" "$method" "$path" >>"$MOCK_STATE/policy-requests.log"
+  want="$(jq -r '.data.SH_INSTALLER_TOKEN // empty' "$MOCK_STATE/secret-moca-mu1.json" 2>/dev/null | base64 --decode)"
+  answer() { jq -nc --argjson s "$1" --arg b "$2" '{status: $s, body: $b}'; }
+  [[ -n "$want" && "$(jq -r .token <<<"$req")" == "$want" ]] || { answer 401 '{"error":"unauthorized"}'; exit 0; }
+  cur="$MOCK_STATE/cp-policy.json"
+  [[ -f "$cur" ]] || cur="$MOCK_STATE/cp-default.json"
+  dig() { printf 'sha256:%s' "$(jq -cS . "$1" | tr -d '\n' | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)"; }
+  view() { jq -c --arg d "$(dig "$1")" '{policy: ., digest: $d, record: ("sha256:" + ("e" * 64))}' "$1"; }
+  case "$method" in
+  GET) answer 200 "$(view "$cur")" ;;
+  PUT)
+    expect="${path#*expect=}"
+    [[ "$path" == *expect=* ]] || expect=''
+    if [[ -n "${MOCK_PUT_STATUS:-}" ]]; then
+      answer "$MOCK_PUT_STATUS" '{"error":"invalid_request","message":"profiles.base.envelope.maxGuestMb must be a positive integer"}'
+    elif [[ -n "$expect" && "$expect" != "$(dig "$cur")" ]]; then
+      answer 409 "$(jq -nc --arg d "$(dig "$cur")" '{error: "policy_changed", message: "the policy changed since it was read: nothing written; read it again, then write", digest: $d}')"
+    else
+      jq -c .body <<<"$req" >"$MOCK_STATE/cp-policy.json"
+      answer 200 "$(view "$MOCK_STATE/cp-policy.json")"
+    fi ;;
+  POST)
+    expect="${path#*expect=}"
+    [[ "$path" == *expect=* ]] || expect=''
+    if [[ "${path%%\?*}" != /v1/policy/dry-run || -n "${MOCK_NO_DRY_RUN:-}" ]]; then
+      answer 404 '{"error":"not_found","message":"no such route"}'
+    elif [[ -n "${MOCK_DRY_STATUS:-}" ]]; then
+      answer "$MOCK_DRY_STATUS" '{"error":"forbidden","message":"widening the template policy needs an admin named in the settings"}'
+    elif [[ -n "$expect" && "$expect" != "$(dig "$cur")" ]]; then
+      answer 409 '{"error":"policy_changed","message":"the policy changed since it was read"}'
+    else
+      jq -c .body <<<"$req" >"$MOCK_STATE/dry-body.json"
+      answer 200 "$(jq -c --arg d "$(dig "$MOCK_STATE/dry-body.json")" --argjson n "${MOCK_NARROWED:-[]}" \
+        '{dryRun: true, policy: ., digest: $d} + (if ($n | length) > 0 then {narrowed: $n} else {} end)' "$MOCK_STATE/dry-body.json")"
+    fi ;;
+  *) answer 404 '{"error":"not_found"}' ;;
+  esac
+  exit 0 ;;
+'auth whoami')
+  # The kubeconfig's user: MOCK_WHOAMI, or a cluster that does not answer (exit 1) when unset.
+  [[ -n "${MOCK_WHOAMI:-}" ]] || { echo 'error: the server could not find the requested resource' >&2; exit 1; }
+  printf '%s' "$MOCK_WHOAMI"
+  exit 0 ;;
 'rollout status')
   # MOCK_ROLLOUT_FAIL=KIND/NAME: that rollout times out.
   [[ "$3" != "${MOCK_ROLLOUT_FAIL:-}" ]] || { echo "error: timed out waiting for the condition on $3" >&2; exit 1; }
@@ -2372,3 +2434,170 @@ run_setup export SBX_MAX_INFLIGHT=3 SBX_IDLE_CEILING_S=900 || fail "SBX_IDLE_CEI
 render
 [[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'a change to the idle ceiling did not roll the control plane'
 pass 'SBX_MAX_INFLIGHT alone rolls the relay and leaves the control plane'"'"'s hash as it was; the idle ceiling still rolls the control plane'
+
+# 22. SBX_TEMPLATE_POLICY_FILE (#1133): the template policy written at install or upgrade through the
+#     control plane's own PUT /v1/policy, a compare-and-set with ?expect=, with the installer
+#     bearer SH_INSTALLER_TOKEN over `kubectl exec` (the mock's fake control plane) -- no login.
+cat >"$TMP/pol-default.json" <<'JSON'
+{"schema":"moca.policy/v1","profiles":{"base":{"requires":["X1"],"envelope":{"maxGuestMb":4096}}},"defaultProfile":"base","allowedRegistries":["<default>"],"trustedGateRecords":[],"quota":{"templates":3,"buildsQueued":2,"active":2}}
+JSON
+# Widened: a registry and a larger envelope (a settings admin's change, made with no login).
+jq -c '.allowedRegistries += ["registry.example.invalid"] | .profiles.base.envelope.maxGuestMb = 8192' \
+  "$TMP/pol-default.json" >"$TMP/pol-wide.json"
+pol_reset() { reset_state; cp "$TMP/pol-default.json" "$MOCK_STATE/cp-default.json"; }
+reqs() { cat "$MOCK_STATE/policy-requests.log" 2>/dev/null || true; }
+applied_digest() { cm sbx-policy-applied SH_POLICY_DIGEST 2>/dev/null || true; }
+stored() { jq -cS . "$MOCK_STATE/cp-policy.json"; }
+PS=(export SBX_TEMPLATE_STORE=1)
+
+# Refused before anything is applied: a file that is not one policy object, a missing file, no
+# store, and the acknowledgement's own value or use without a file.
+printf '{"schema": "moca.policy/v1", "profiles": {' >"$TMP/pol-trunc.json"
+printf '{"schema":"moca.policy/v1","profiles":{}}\n{"schema":"x","profiles":{}}\n' >"$TMP/pol-two.json"
+printf '[{"schema":"moca.policy/v1","profiles":{}}]\n' >"$TMP/pol-array.json"
+printf '{"schema":"moca.policy/v1","defaultProfile":"base"}\n' >"$TMP/pol-noprof.json"
+printf '{"policy":{"schema":1,"profiles":{}},"digest":"sha256:x"}\n' >"$TMP/pol-badview.json"
+: >"$TMP/pol-empty.json"
+refuse_each 'pol_reset' 'export SBX_TEMPLATE_STORE=1; ' \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-trunc.json => is not one JSON value" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-two.json => is not one JSON value" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-empty.json => is not one JSON value" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-array.json => is not a policy" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-noprof.json => is not a policy" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-badview.json => is not a policy" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/nope.json => must name a readable file" \
+  "export SBX_TEMPLATE_STORE=0 SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json => needs the template store" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json SBX_ACK_POLICY=yes => SBX_ACK_POLICY must be unset or 1" \
+  "export SBX_ACK_POLICY=1 => SBX_ACK_POLICY needs SBX_TEMPLATE_POLICY_FILE"
+[[ -z "$(reqs)" && ! -e "$MOCK_STATE/cp-policy.json" ]] || fail 'a refused policy file reached the control plane'
+pass 'a policy file that is not one JSON object with a schema and profiles, a missing file, no store, and a bad SBX_ACK_POLICY are refused before anything is applied'
+
+# Absent: no policy call, nothing new applied or rendered.
+pol_reset
+run_setup "${PS[@]}" || fail "store on without a policy file failed: $(tail -2 "$TMP/out")"
+! grep -qE '^kubectl (exec|get pods)' "$MOCK_LOG" || fail 'no SBX_TEMPLATE_POLICY_FILE, yet the run called the control plane'
+[[ -z "$(reqs)" ]] || fail "no SBX_TEMPLATE_POLICY_FILE, yet requests: $(reqs)"
+[[ ! -e "$MOCK_STATE/configmap-sbx-policy-applied.json" ]] ||
+  fail 'no SBX_TEMPLATE_POLICY_FILE, yet sbx-policy-applied was applied'
+! grep -q 'sbx-policy-applied' "$MOCK_STATE/applies.log" || fail 'the absent input applied a policy object'
+! grep -q 'template policy' "$TMP/out" || fail 'the absent input logged a policy step'
+render
+cp_hash0="$(pod_hash moca-control-plane)"
+pass 'SBX_TEMPLATE_POLICY_FILE unset: no policy call, no sbx-policy-applied'
+
+# A new store and a valid file: one read, one write with ?expect= the read digest, the diff shown,
+# the new digest printed and kept. The installer bearer never reaches argv or the log. Over the
+# state of the run above: the input adds no credential, so the control plane does not roll.
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" || fail "a valid policy file failed: $(tail -5 "$TMP/out")"
+d0="sha256:$(jq -cS . "$TMP/pol-default.json" | tr -d '\n' | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)"
+d1="sha256:$(jq -cS . "$TMP/pol-wide.json" | tr -d '\n' | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)"
+[[ "$(reqs)" == "moca-control-plane-1 GET /v1/policy"$'\n'"moca-control-plane-1 POST /v1/policy/dry-run?expect=$d0"$'\n'"moca-control-plane-1 PUT /v1/policy?expect=$d0" ]] ||
+  fail "a valid file did not make exactly one read, one dry run and one compare-and-set write on the ready pod: $(reqs)"
+[[ "$(stored)" == "$(jq -cS . "$TMP/pol-wide.json")" ]] || fail "the control plane did not get the file's policy: $(stored)"
+grep -qF "template policy written: digest $d1" "$TMP/out" || fail "the new digest is not printed: $(grep 'template policy' "$TMP/out")"
+grep -qF "was $d0" "$TMP/out" || fail 'the old digest is not printed'
+grep -qF "template policy: the control plane's dry run admits the write (digest $d1)" "$TMP/out" ||
+  fail "the control plane's verdict is not printed: $(grep 'template policy' "$TMP/out")"
+grep -qF '+    "registry.example.invalid"' "$TMP/out" && grep -qF -- '-        "maxGuestMb": 4096' "$TMP/out" &&
+  grep -qF '+        "maxGuestMb": 8192' "$TMP/out" || fail "the run does not show what the file changes: $(cat "$TMP/out")"
+[[ "$(applied_digest)" == "$d1" ]] || fail "sbx-policy-applied does not hold the written digest: $(applied_digest)"
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_BY)" == unknown ]] || fail 'a cluster that does not answer whoami is not recorded as unknown'
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_AT)" =~ ^20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z$ ]] ||
+  fail "sbx-policy-applied has no UTC time: $(cm sbx-policy-applied SH_POLICY_APPLIED_AT)"
+ptok="$(secret_val moca-mu1 SH_INSTALLER_TOKEN)"
+[[ "$ptok" =~ ^[0-9a-f]{64}$ ]] || fail 'no 64-hex SH_INSTALLER_TOKEN in moca-mu1'
+! grep -qF "$ptok" "$MOCK_LOG" "$TMP/out" || fail 'the installer bearer reached argv or the log'
+! grep -rqF "$ptok" "$GEN" || fail 'the installer bearer reached the generated overlay or a bundle'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash0" ]] || fail 'the policy input rolled the control plane'
+cp_hash1="$cp_hash0"
+pass 'a valid file on a new store: one GET, one dry run and one PUT ?expect=<read digest> on the ready pod with the installer bearer, the verdict, the diff and the new digest printed and kept, the bearer never in argv, nothing rolled'
+
+# Re-run with the same file: a read and nothing written; the hash is kept.
+pvc_class moca-sbx-templates ''
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" || fail "the re-run failed: $(tail -3 "$TMP/out")"
+[[ "$(reqs | grep -c PUT)" == 1 && "$(reqs | grep -c POST)" == 1 && "$(reqs | grep -c GET)" == 2 ]] || fail "the re-run wrote or checked again: $(reqs)"
+grep -qF "template policy: no change" "$TMP/out" || fail 'the re-run does not say no change'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash1" ]] || fail 'the re-run rolled the control plane'
+# Unset later: nothing is called, and the hash (and the pod) stay.
+: >"$MOCK_STATE/policy-requests.log"
+run_setup "${PS[@]}" || fail 'a run without the file after one with it failed'
+[[ -z "$(reqs)" ]] || fail "the file unset, yet requests: $(reqs)"
+! grep -q 'template policy' "$TMP/out" || fail 'the file unset, yet a policy step was logged'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash1" && "$(secret_val moca-mu1 SH_INSTALLER_TOKEN)" == "$ptok" ]] ||
+  fail 'unsetting the file rotated the installer bearer or rolled the control plane'
+pass 'the same file again writes nothing and rolls nothing; unset later, no call and nothing rolled'
+
+# A changed file over the policy this script wrote last: written with no acknowledgement. The file
+# may also be `mocactl sbx policy --json` output: its "policy" is what is written.
+jq -c '{policy: (.quota.templates = 5), digest: "sha256:'"$(printf '0%.0s' {1..64})"'", record: "x"}' "$TMP/pol-wide.json" >"$TMP/pol-view.json"
+: >"$MOCK_STATE/policy-requests.log"
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-view.json" MOCK_WHOAMI=system:admin || fail "a changed file over our own policy failed: $(tail -3 "$TMP/out")"
+[[ "$(reqs)" == "moca-control-plane-1 GET /v1/policy"$'\n'"moca-control-plane-1 POST /v1/policy/dry-run?expect=$d1"$'\n'"moca-control-plane-1 PUT /v1/policy?expect=$d1" ]] || fail "the changed file: $(reqs)"
+[[ "$(stored)" == "$(jq -cS .policy "$TMP/pol-view.json")" ]] || fail 'the view file did not write its policy'
+d2="$(applied_digest)"
+[[ "$d2" != "$d1" && "$d2" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'the changed file did not update sbx-policy-applied'
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_BY)" == system:admin ]] || fail "sbx-policy-applied does not name who ran it: $(cm sbx-policy-applied SH_POLICY_APPLIED_BY)"
+pass 'a changed file over the policy this script wrote last is written as a compare-and-set, no acknowledgement, who ran it recorded; mocactl sbx policy --json output is taken'
+
+# Drift: an admin changed the stored policy through the API since (a quota override here). The
+# file does not silently replace it: refused, the diff shown, nothing written; SBX_ACK_POLICY=1
+# makes the file win, with a warning.
+jq -c '.quotaBySubject = {"github:7": {"templates": 9, "buildsQueued": 1, "active": 1}}' "$MOCK_STATE/cp-policy.json" >"$TMP/drift.json"
+cp "$TMP/drift.json" "$MOCK_STATE/cp-policy.json"
+: >"$MOCK_STATE/policy-requests.log"
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" || fail 'a drifted policy was replaced without SBX_ACK_POLICY'
+grep -q 'template policy not written: the stored policy is not the one this script wrote last' "$TMP/out" &&
+  grep -q 'SBX_ACK_POLICY=1' "$TMP/out" && grep -q 'quotaBySubject' "$TMP/out" || fail "the drift refusal does not say why: $(tail -3 "$TMP/out")"
+grep -qF -- '-  "quotaBySubject": {' "$TMP/out" || fail 'the drift refusal does not show the override the file would drop'
+! reqs | grep -q PUT || fail 'the drift refusal wrote'
+[[ "$(jq -cS . "$MOCK_STATE/cp-policy.json")" == "$(jq -cS . "$TMP/drift.json")" && "$(applied_digest)" == "$d2" ]] ||
+  fail 'the drift refusal changed the policy or sbx-policy-applied'
+grep -q 'sbx-template-hosts' "$MOCK_STATE/applies.log" || fail 'the drift refusal came before the rest of the run was applied'
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" SBX_ACK_POLICY=1 || fail "SBX_ACK_POLICY=1 failed: $(tail -3 "$TMP/out")"
+grep -q 'WARNING: SBX_ACK_POLICY=1' "$TMP/out" || fail 'the acknowledged replacement is not warned'
+[[ "$(stored)" == "$(jq -cS . "$TMP/pol-wide.json")" && "$(applied_digest)" == "$d1" ]] || fail 'SBX_ACK_POLICY=1 did not write the file'
+pass 'a policy an admin changed since is refused with the diff (quota overrides named), nothing written; SBX_ACK_POLICY=1 writes the file, warned'
+
+# An existing store this script never wrote a policy to: the stored policy may be an admin's, so
+# the same acknowledgement is asked.
+pol_reset
+pvc_class moca-sbx-templates ''
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" || fail 'an existing store was written without SBX_ACK_POLICY'
+grep -q 'has not written a policy to this template store before' "$TMP/out" || fail "the existing-store refusal does not say why: $(tail -2 "$TMP/out")"
+[[ ! -e "$MOCK_STATE/cp-policy.json" ]] || fail 'the existing-store refusal wrote'
+pass 'an existing store with no policy written by this script asks for SBX_ACK_POLICY, nothing written'
+
+# The control plane's dry run refuses the write: its verdict printed, no PUT tried, nothing written.
+pol_reset
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_DRY_STATUS=403 || fail 'a write the dry run refuses passed'
+grep -q "the control plane's dry run refuses it: 403 forbidden: widening the template policy needs an admin" "$TMP/out" ||
+  fail "the dry run's refusal is not printed: $(tail -2 "$TMP/out")"
+grep -qF '+    "registry.example.invalid"' "$TMP/out" || fail 'the dry run refusal came without the diff'
+[[ "$(reqs | grep -c POST)" == 1 ]] && ! reqs | grep -q PUT || fail "a write the dry run refused was tried: $(reqs)"
+[[ ! -e "$MOCK_STATE/cp-policy.json" && -z "$(applied_digest)" ]] || fail 'a dry run refusal changed the policy or sbx-policy-applied'
+# A control plane with no dry run (before 1.55.0): said, and the diff is the preview; the write goes on.
+pol_reset
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NO_DRY_RUN=1 || fail "no dry run route failed the run: $(tail -2 "$TMP/out")"
+grep -q 'this control plane has no dry run (before API 1.55.0)' "$TMP/out" || fail 'a missing dry run is not said'
+[[ "$(stored)" == "$(jq -cS . "$TMP/pol-wide.json")" ]] || fail 'with no dry run route, the file was not written'
+# What a trust removal would make private is printed from the dry run, before the write.
+pol_reset
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NARROWED='[{"template":"tpl-a","buildId":"b-1"}]' ||
+  fail "a narrowing dry run failed: $(tail -2 "$TMP/out")"
+grep -qx '  would be private: tpl-a build b-1' "$TMP/out" || fail "the dry run's narrowed builds are not printed: $(cat "$TMP/out")"
+pass "the control plane's dry run: a refusal stops the run before any PUT, with the diff and its reason; no dry run route (404) falls back to the diff; narrowed builds are printed"
+
+# The control plane refuses the PUT after an admitting dry run (it changed in between): nothing
+# written, its reason printed.
+pol_reset
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_PUT_STATUS=400 || fail 'a refused PUT passed'
+grep -q 'PUT /v1/policy answered 400 invalid_request: profiles.base.envelope.maxGuestMb' "$TMP/out" || fail "the refusal is not printed: $(tail -2 "$TMP/out")"
+[[ ! -e "$MOCK_STATE/cp-policy.json" && -z "$(applied_digest)" ]] || fail 'a refused PUT changed the policy or sbx-policy-applied'
+# No ready control-plane pod: refused, nothing called.
+pol_reset
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NO_CP_POD=1 || fail 'no ready pod, yet the run passed'
+grep -q 'no ready moca-control-plane pod' "$TMP/out" && [[ -z "$(reqs)" ]] || fail "no ready pod: $(tail -2 "$TMP/out")"
+pass 'a PUT the control plane refuses, and no ready pod, fail the run with the reason, nothing written'
