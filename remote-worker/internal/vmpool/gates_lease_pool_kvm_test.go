@@ -1911,3 +1911,30 @@ func leaseWaitPoolLogs(t *testing.T, g *leaseGate, key string, args ProcessArgs,
 	})
 	return logs
 }
+
+// TestGateLeaseFPROrder (#1314): once a lease's first request has run, its guest reads back
+// the configured free-page reporting order, 0 here so it cannot be the kernel's own; a
+// per-Exec VM from the same snapshot, before and after, keeps the kernel's. A snapshot whose
+// agent predates #1314 ignores the order and fails the lease check: rebuild it.
+func TestGateLeaseFPROrder(t *testing.T) {
+	requireKVM(t)
+	snapshotDir, man := requireLeaseSnapshot(t)
+	if !man.HasFeature(FeatureBalloonFPRV1) {
+		t.Skipf("NOT RUN (no signal, not a pass): snapshot %s does not advertise %q (features %v)",
+			snapshotDir, FeatureBalloonFPRV1, man.Features)
+	}
+	const read = "cat /sys/module/page_reporting/parameters/page_reporting_order"
+	perExec := Exec{Command: read, TimeoutS: 60}
+	g := newLeaseGate(t, func(c *Config) { c.LeaseFPROrder = new(0) })
+	kernel := strings.TrimSpace(g.run(t, "fpr-per-exec", perExec))
+	if kernel == "" || kernel == "0" {
+		t.Fatalf("a per-Exec guest's page_reporting_order is %q, want the kernel's, above 0", kernel)
+	}
+	mustSetMode(t, g.p, "fpr-lease", ModeLease, 1)
+	if got := strings.TrimSpace(g.run(t, "fpr-lease", gateLease(read, 1))); got != "0" {
+		t.Fatalf("a lease guest's page_reporting_order is %q after its first request, want the configured 0", got)
+	}
+	if got := strings.TrimSpace(g.run(t, "fpr-per-exec", perExec)); got != kernel {
+		t.Errorf("a per-Exec guest's page_reporting_order is %q after a lease ran, want the kernel's %s", got, kernel)
+	}
+}

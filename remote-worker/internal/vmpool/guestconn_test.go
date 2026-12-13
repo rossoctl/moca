@@ -602,3 +602,18 @@ func TestGuestRequestCarriesTheCacheDrop(t *testing.T) {
 		t.Fatalf("a request without a delay carries the key: %s", enc)
 	}
 }
+
+// #1314: the free-page reporting order reaches the guest's request, 0 included, and a
+// Command without one sends no key, so a request to an older agent is byte-identical.
+func TestGuestRequestCarriesTheFPROrder(t *testing.T) {
+	if got := guestRequest(Command{Command: "true", Lease: true, FPROrder: new(uint32(0))}, OutputCapBytes, time.Now()); got.FPROrder == nil || *got.FPROrder != 0 {
+		t.Fatalf("FPROrder = %v, want 0", got.FPROrder)
+	}
+	enc, err := json.Marshal(guestRequest(Command{Command: "true", Lease: true}, OutputCapBytes, time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(enc, []byte("fpr_order")) {
+		t.Fatalf("a request without an order carries the key: %s", enc)
+	}
+}

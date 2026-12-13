@@ -201,6 +201,7 @@ func guestRequest(c Command, capBytes int64, now time.Time) ga.Request {
 		Lease:              c.Lease,
 		NormaliseWorkspace: c.NormaliseWorkspace,
 		CacheDropAfterS:    c.CacheDropAfterS,
+		FPROrder:           c.FPROrder,
 		// Always: an agent that knows it answers an error with an End carrying the Exec's
 		// figures (#1117); an older one ignores the key and sends KindError, read above.
 		ErrorEnd: true,
