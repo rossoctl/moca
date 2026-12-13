@@ -22,10 +22,15 @@ REAL_BASH="${BASH:-$(command -v bash)}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 fails=0
+# check also records a failure in $TMP/failed: a check run inside a `( ... )` or `$( ... )` subshell
+# increments only the subshell's copy of fails, so the counter alone would lose it (on every bash).
+# The verdict at the end takes the record when it holds more failures than the counter.
 check() { if [ "$2" = "$3" ]; then echo "  ok: $1"; else
   echo "  FAIL: $1 (want '$3', got '$2')"
   fails=$((fails + 1))
+  echo "$1" >>"$TMP/failed"
 fi; }
+: >"$TMP/failed"
 
 export MOCK_LOG="$TMP/mock.log"
 mkdir -p "$TMP/bin"
@@ -829,5 +834,7 @@ check "the other's env stays" "$([ -f "$TE" ] && echo yes)" "yes"
 reset_host
 rm -rf "$TPLROOT"
 
+recorded="$(wc -l <"$TMP/failed" | tr -d ' ')"
+[ "$recorded" -le "$fails" ] || fails="$recorded"
 if [ "$fails" -eq 0 ]; then echo "PASS"; else echo "FAIL ($fails)"; fi
 exit "$fails"

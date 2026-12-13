@@ -20,12 +20,21 @@ export REAL_PATH
 REAL_BASH="${BASH:-$(command -v bash)}"
 mkdir -p "$TMP/bin" "$MOCK_STATE"
 
+# fail also records the failure in $TMP/failed: most checks run in a `( export ...; expect_... )`
+# subshell, and on GNU bash 3.2 (the deploy-scripts-bash32 job) a failed subshell does not stop the
+# suite under set -e, so its exit 1 alone would be lost. pass and the last line check the record.
 fail() {
   echo "FAIL: $*" >&2
   [[ -f "$TMP/out" ]] && sed 's/^/  | /' "$TMP/out" >&2
+  echo "$*" >>"$TMP/failed"
   exit 1
 }
-pass() { echo "ok - $*"; }
+no_failures() {
+  [[ ! -s "$TMP/failed" ]] && return 0
+  echo "setup.test.sh: $(wc -l <"$TMP/failed" | tr -d ' ') check(s) failed in a subshell" >&2
+  exit 1
+}
+pass() { no_failures; echo "ok - $*"; }
 
 # A throwaway copy of the repo layout setup.sh expects, so .generated/ lands in $TMP, not the checkout.
 REPO="$TMP/repo"
@@ -2514,6 +2523,24 @@ stage_redis "$REDIS7"
 expect_out "SH_REDIS_IMAGE=$REDIS7"
 pass 'Valkey is matched by repository, not substring; a digest-pinned running image is offered as SH_REDIS_IMAGE'
 
+echo "== GNU bash 3.2: every multi-line subshell in setup.sh is followed by subshell_ok"
+# GNU bash 3.2 does not exit under set -e when a ( ... ) subshell fails, so setup.sh follows each one
+# with subshell_ok. Static, so it holds on every bash: a closing line is one that is only `)`, or `)`
+# plus a redirect, and the next line must be subshell_ok. The count is pinned too: a new subshell
+# must come with its check, and then this number goes up by one.
+subshell_want=12
+subshell_scan="$(awk '
+  after_close { if ($0 !~ /^[[:space:]]*subshell_ok[[:space:]]*$/) print "unchecked " (NR - 1); after_close = 0 }
+  /^[[:space:]]*\)[[:space:]]*([0-9]*[<>&].*)?$/ { n++; after_close = 1 }
+  END { if (after_close) print "unchecked " NR; print "closers " n + 0 }
+' "$SRC_K8S/setup.sh")"
+unchecked="$(printf '%s\n' "$subshell_scan" | awk '$1 == "unchecked" { printf "%s ", $2 }')"
+[[ -z "$unchecked" ]] || fail "setup.sh: the subshell closed at line(s) ${unchecked% } is not followed by subshell_ok"
+subshell_got="$(printf '%s\n' "$subshell_scan" | awk '$1 == "closers" { print $2 }')"
+[[ "$subshell_got" == "$subshell_want" ]] ||
+  fail "setup.sh has $subshell_got multi-line subshells, not $subshell_want: give a new one its subshell_ok and update subshell_want"
+pass "setup.sh: all $subshell_want multi-line subshells are followed by subshell_ok"
+
 echo "== #440: the bash 3.2 wiring that runs this suite on macOS still exists"
 # Without this, the arrangement is a claim with nothing behind it: a workflow or Makefile edit
 # could remove the macOS job and the only symptom would be that 3.2 regressions stop being caught
@@ -2549,4 +2576,5 @@ else
   echo "skip - not run from a repository checkout, so the CI wiring cannot be checked"
 fi
 
+no_failures
 echo "setup.test.sh: all passed"

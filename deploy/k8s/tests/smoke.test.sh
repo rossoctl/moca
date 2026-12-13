@@ -23,12 +23,21 @@ trap cleanup EXIT
 mkdir -p "$TMP/bin"
 export MOCK_STATE="$TMP/state"
 
+# fail also records the failure in $TMP/failed: checks inside a `( ... )` subshell would otherwise
+# be lost on GNU bash 3.2 (the deploy-scripts-bash32 job), where a failed subshell does not stop the
+# suite under set -e. pass and the last line check the record.
 fail() {
   echo "FAIL: $*" >&2
   [[ -f "$TMP/out" ]] && sed 's/^/  | /' "$TMP/out" >&2
+  echo "$*" >>"$TMP/failed"
   exit 1
 }
-pass() { echo "ok - $*"; }
+no_failures() {
+  [[ ! -s "$TMP/failed" ]] && return 0
+  echo "smoke.test.sh: $(wc -l <"$TMP/failed" | tr -d ' ') check(s) failed in a subshell" >&2
+  exit 1
+}
+pass() { no_failures; echo "ok - $*"; }
 
 cat >"$TMP/bin/sleep" <<'MOCK'
 #!/bin/sh
@@ -573,4 +582,5 @@ pass 'P7: the add and the restore leave SH_SANDBOX_COUNT unset (sticky), so a mi
     fail "an exported SH_SANDBOX_COUNT / SH_SANDBOX_DEFAULT_TIER reached P7's setup.sh: $(cat "$MOCK_STATE/setup.log")")
 pass "P7: an operator's exported SH_SANDBOX_COUNT and SH_SANDBOX_DEFAULT_TIER do not reach its setup.sh runs"
 
+no_failures
 echo "smoke.test.sh: all passed"

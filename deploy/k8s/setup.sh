@@ -235,6 +235,14 @@ die() {
   printf 'setup.sh: %s\n' "$*" >&2
   exit 1
 }
+# subshell_ok, on the line after a ( ... ) whose failure must abort the run: GNU bash 3.2 does not
+# exit under set -e when a subshell fails (bash 4+ and macOS's /bin/bash 3.2 do), so without this a
+# failed apply inside one is ignored and the run goes on to report success. Not `( ... ) || exit`:
+# a subshell on the left of || runs with set -e off, so it would no longer stop at its first failure.
+subshell_ok() {
+  local status=$?
+  [[ "$status" -eq 0 ]] || exit "$status"
+}
 usage() { awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # need_value FLAG ARGC [VALUE]: die unless FLAG was given a non-empty value. `shift 2` with one
@@ -966,11 +974,13 @@ ensure_relay_secrets() {
     export S_0="$relay" S_1="$exec_token"
     apply_secret moca-relay "$NS" SH_RELAY_TOKEN MOCA_RELAY_EXEC_TOKEN
   )
+  subshell_ok
   # The only Secret any MOCA object references in the sandbox namespace: the attach token, nothing else.
   (
     export S_0="$relay"
     apply_secret moca-relay-attach "$SBX_NS" SH_RELAY_TOKEN
   )
+  subshell_ok
 }
 
 # P4 hosts' attach tokens (spec §4.3): one key per P4 ID in moca-relay-sandbox-tokens, which the relay
@@ -1004,6 +1014,7 @@ ensure_p4_tokens() {
       # shellcheck disable=SC2086 # one argument per ID; IDs are validated identifiers
       apply_secret "$P4_TOKENS_SECRET" "$NS" $P4_IDS
     )
+    subshell_ok
   fi
   [[ -n "$json" ]] || return 0
   stale="$(printf '%s' "$json" | jq -r --arg keep "$P4_IDS" \
@@ -1035,6 +1046,7 @@ ensure_redis_secret() {
       export S_0="$ppw" S_1="redis://moca-provisioner:$ppw@redis.$NS.svc:6379"
       apply_secret moca-redis-provisioner "$NS" REDIS_PASSWORD REDIS_URL
     )
+    subshell_ok
   fi
   # URLs and config are re-derived from the passwords on every run, so they can never disagree.
   (
@@ -1044,6 +1056,7 @@ ensure_redis_secret() {
     export S_2
     apply_secret moca-redis "$NS" REDIS_PASSWORD REDIS_URL redis.conf
   )
+  subshell_ok
 }
 
 # The control plane's key generator, run once in the harness image as a pod (no local Docker or
@@ -1109,6 +1122,7 @@ ensure_mu1_secret() {
     export S_0="$priv" S_1="$pub" S_2="$kek" S_3="$xchg"
     apply_secret moca-mu1 "$NS" SH_SESSION_TOKEN_PRIVATE_KEY SH_SESSION_TOKEN_PUBLIC_KEYS SH_CREDENTIAL_KEK SH_EXCHANGE_TOKEN
   )
+  subshell_ok
 }
 
 # ADR-0045: the test-user secret, in a Secret OF ITS OWN so control-plane.yaml can mark that source
@@ -1146,6 +1160,7 @@ ensure_test_user_secret() {
     export S_0="$tsecret"
     apply_secret moca-test-users "$NS" SH_TEST_USER_SECRET
   )
+  subshell_ok
 }
 
 # moca-provisioner's Secret (spec §3.1, §4.1), only with SH_WORKLOAD_SANDBOXES=1: its Ed25519 attach
@@ -1176,6 +1191,7 @@ ensure_provisioner_secret() {
     export S_0="$priv" S_1="$pub" S_2="$svc"
     apply_secret moca-provisioner "$NS" MOCA_ATTACH_PRIVATE_KEY MOCA_ATTACH_PUBLIC_KEYS MOCA_PROVISIONER_TOKEN
   )
+  subshell_ok
 }
 
 # Turning SH_WORKLOAD_SANDBOXES off (load_setup_inputs, only when it was on). A workload's
@@ -1342,6 +1358,7 @@ ensure_release_secret() {
     export S_0="$tok"
     apply_secret moca-relay-release "$NS" MOCA_RELAY_RELEASE_TOKEN
   )
+  subshell_ok
   RELEASE_TOKEN_HASH="$(printf '%s' "$tok" | sha256 | cut -c1-16)"
 }
 
@@ -1370,6 +1387,7 @@ ensure_sandbox_token_keys() {
     export S_0="$pub"
     apply_secret sbx-token-keys "$NS" PUBLIC_KEYS
   )
+  subshell_ok
 }
 
 # --- Settings, TLS, SCC, the generated overlay, apply, wait (spec §4.1 steps 5-7) -----------------
@@ -1761,6 +1779,7 @@ route_cert() {
     kc create secret tls "$secret" -n "$NS" --cert="$ca" --key="$dir/tls.key" --dry-run=client -o json |
       kc apply --server-side --force-conflicts --field-manager=moca-setup -f - >/dev/null
   )
+  subshell_ok
   ROUTE_CERT_MADE=self-signed
 }
 
@@ -1984,6 +2003,7 @@ write_p4_bundles() {
         rm -f "$dir/relay-ca.crt"
       fi
     )
+    subshell_ok
   done
 }
 
