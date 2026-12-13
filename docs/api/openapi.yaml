@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.55.0
+  version: 1.56.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1269,6 +1269,16 @@ components:
             without it has the default's. With neither set it reads as 0 when worker tokens are on
             (`SH_WORKER_TOKENS=1`), and when they are off no allowance applies and `active` counts
             as before
+        sandboxes:
+          type: integer
+          minimum: 0
+          description: >-
+            1.56.0, the live sandboxes a subject may hold at once, on the sandbox profile: a
+            per-user cap within the deployment's (`SH_SANDBOX_MAX_PER_SUBJECT`, the most any user
+            may have). A write above the deployment's cap is refused (`400 invalid_request`); one
+            stored above a cap the operator lowered since reads as that cap. 0 allows no live
+            sandbox. Optional, and unset is not 0: an override without it has the default's; with
+            neither set the deployment's cap applies
     QuotaWrite:
       type: object
       description: |
@@ -1282,6 +1292,7 @@ components:
         active: { type: integer, minimum: 0 }
         owned: { type: integer, minimum: 0 }
         memoryMib: { type: integer, minimum: 0 }
+        sandboxes: { type: integer, minimum: 0 }
     MemoryCharge:
       type: object
       description: 1.45.0, one build charged to its owner's memory allowance
@@ -4310,7 +4321,10 @@ paths:
         (`exact.guestMb <= maxGuestMb`, `exact.vcpus <= maxVcpus`); one above is refused `400
         invalid_request` here, naming the profile and the field. A policy stored before these checks
         that has such a profile is still read and its quotas still written; a create on that profile
-        fails X15 (or, for an `exact` above a maximum, X15 or `envelope`).
+        fails X15 (or, for an `exact` above a maximum, X15 or `envelope`). Since 1.56.0 a quota's
+        `sandboxes` (the default's or an override's) above the deployment's
+        `SH_SANDBOX_MAX_PER_SUBJECT` is refused `400 invalid_request`, unless the stored policy
+        already holds that same value there (it reads as the cap).
         When it removes a gate record's sha256 from trustedGateRecords, the builds that become
         self-attested on a deployment-visible template make that template private on read; they
         are named as `narrowed` in the answer and in the `policy` record, so the narrowing is never
@@ -4366,7 +4380,7 @@ paths:
                             template: { type: string }
                             buildId: { type: string }
         '400':
-          description: '`invalid_request`: the policy or `expect` is malformed (a profile requiring X15 without `envelope.exact`, or with an `envelope.exact` above its maximums, included), or this deployment stores no templates'
+          description: "`invalid_request`: the policy or `expect` is malformed (a profile requiring X15 without `envelope.exact`, or with an `envelope.exact` above its maximums, or a quota `sandboxes` above the deployment's per-user cap, included), or this deployment stores no templates"
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4396,9 +4410,9 @@ paths:
       summary: Check a template policy write without making it (an admin); no policy stored (1.55.0)
       description: |
         PUT /v1/policy's dry run (#1206): the same body and `expect`, the same checks in the same
-        order (the admin role, validation, `expect`'s form, the compare-and-set, the widening check
-        and the system-wide trust check), and the same refusal, status, code and message, as that
-        PUT would answer now. No policy is stored or changed and no audit entry is added; on a
+        order (the admin role, validation, `expect`'s form, the compare-and-set, the live-sandbox
+        caps within the deployment's (1.56.0), the widening check and the system-wide trust
+        check), and the same refusal, status, code and message, as that PUT would answer now. No policy is stored or changed and no audit entry is added; on a
         deployment that has never stored a policy, the first read records the default policy, as
         GET /v1/policy does.
         Its answer is what the PUT would produce: the policy, the `digest` it would store it
@@ -4483,8 +4497,10 @@ paths:
         default) and its use: templates owned (with a build registered or on its
         way there), builds queued, building or probing, builds the caller holds a live activation
         lease on (§6.3), and template ids owned in any status (`owned`). On the sandbox profile,
-        `sandboxes` is the sandbox service's per-subject cap on live sandboxes (`SH_SANDBOX_MAX_PER_SUBJECT`) and
-        the caller's live ones; absent elsewhere. `memory` (1.45.0, self-serve templates design
+        `sandboxes` is the caller's cap on live sandboxes and its live ones; absent elsewhere. Since
+        1.56.0 the cap is the caller's quota `sandboxes`, else the default quota's, else the
+        deployment's `SH_SANDBOX_MAX_PER_SUBJECT`, and never above that setting; `source` says
+        which. `memory` (1.45.0, self-serve templates design
         §5.2) is the caller's memory allowance and the builds of its personal templates charged to
         it, whoever uses them; null when no allowance rule applies (worker tokens off and no
         `memoryMib` set). Needs SH_PROVENANCE_DIR.
@@ -4513,7 +4529,18 @@ paths:
                   buildsQueued: { $ref: '#/components/schemas/LimitUse' }
                   active: { $ref: '#/components/schemas/LimitUse' }
                   owned: { $ref: '#/components/schemas/LimitUse' }
-                  sandboxes: { $ref: '#/components/schemas/LimitUse' }
+                  sandboxes:
+                    allOf:
+                      - $ref: '#/components/schemas/LimitUse'
+                      - type: object
+                        properties:
+                          source:
+                            type: string
+                            enum: [subject, default, settings]
+                            description: |
+                              1.56.0: the subject's override sets the cap (`sandboxes`), or the
+                              default quota does; `settings`: neither does, or the one set is above
+                              `SH_SANDBOX_MAX_PER_SUBJECT`, so that setting applies
                   memory:
                     description: |
                       1.45.0: the caller's memory allowance (`memoryMib`) and its use; null when no
@@ -4570,7 +4597,11 @@ paths:
         "set by your operator"):
         - With a template store (SH_PROVENANCE_DIR): `quota.templates`, `quota.buildsQueued`,
           `quota.active`, `quota.owned` (each `{limit, used}`, as `GET /v1/quota` computes them) and
-          `quota.memoryMib` (`GET /v1/quota`'s `memory`, null when no allowance rule applies); then,
+          `quota.memoryMib` (`GET /v1/quota`'s `memory`, null when no allowance rule applies), and
+          on the sandbox profile (1.56.0) `quota.sandboxes` (`{limit, used}`: the live-sandbox cap
+          a create enforces, as `GET /v1/quota`'s `sandboxes`; `source` `policy:quotaBySubject`,
+          `policy:quota`, or the deployment setting, `env:SH_SANDBOX_MAX_PER_SUBJECT` or
+          `default`); then,
           from the policy as stored, `policy.maintenance`, `policy.defaultProfile` (the profile a
           create without one is checked under), `policy.allowedRegistries`,
           `policy.allowedRepositories`, and one `policy.profiles.<name>` per profile a create may
@@ -4581,8 +4612,8 @@ paths:
         - On the sandbox profile: the limits a `POST /v1/sandboxes` is checked against,
           `sandbox.modesAllowed` (`per-exec` always), `sandbox.idleCeilingS`,
           `sandbox.cacheDropCeilingS`, `sandbox.lifetimeS` (the default idle lifetime),
-          `sandbox.maxLifetimeS`, `sandbox.maxPerSubject` (`{limit, used}`: the caller's live
-          sandboxes), `sandbox.maxConcurrentCreates` (per replica), `egress.credentials`
+          `sandbox.maxLifetimeS`, `sandbox.maxPerSubject` (`{limit, used}`: the deployment's per-user
+          cap, the most `quota.sandboxes` may be, and the caller's live sandboxes), `sandbox.maxConcurrentCreates` (per replica), `egress.credentials`
           (whether user-scoped egress credentials are on) and `egress.byHost` (per template host
           reporting now, the hosts `GET /v1/templates`' `hosts` block lists, whether it runs an
           egress proxy; never another host id, nor an allowlist, workers or a bearer).
@@ -4654,14 +4685,17 @@ paths:
         (`github:<numeric id>` or `oidc:<provider sub>`, an override; since 1.49.0 also a test user,
         `test:1` to `test:<SH_TEST_USERS>`, on a deployment with test users); a body of `null` removes a
         subject's override, returning it to the default (the default itself is never removed). A
-        quota holds `templates`, `buildsQueued` and `active`, and optionally `owned` and
-        `memoryMib` (1.45.0): another key is refused, so nothing else is kept in the policy. Since
-        1.45.0 a body names any non-empty subset of the five (an empty object is
+        quota holds `templates`, `buildsQueued` and `active`, and optionally `owned`,
+        `memoryMib` (1.45.0) and `sandboxes` (1.56.0): another key is refused, so nothing else is
+        kept in the policy. Since 1.45.0 a body names any non-empty subset of them (an empty object is
         `400 invalid_request`): `templates`, `buildsQueued` or `active` left out keeps the target
-        override's value, or, for a subject with no override yet, the default's; `owned` or
-        `memoryMib` left out keeps the target's own, so a new override does not copy the
+        override's value, or, for a subject with no override yet, the default's; `owned`,
+        `memoryMib` or `sandboxes` left out keeps the target's own, so a new override does not copy the
         default's and goes on falling back to it. An override without one has the default's.
-        There is no way to remove only `owned` or `memoryMib` from an override: remove the
+        `sandboxes` above the deployment's `SH_SANDBOX_MAX_PER_SUBJECT` is refused
+        (`400 invalid_request`), here and in `PUT /v1/policy`; a value already stored above a
+        cap lowered since is kept as stored, reads as the cap, and does not block other writes.
+        There is no way to remove only `owned`, `memoryMib` or `sandboxes` from an override: remove the
         override (`null`) and set it again. Each change is a policy change: a new `policy` record (the whole policy, `quotaBySubject`
         in it) naming the admin, whose digest is answered, so the chain shows who set which quota
         when. Enforced at once, on the next create, queued build and activation. Needs
@@ -4677,9 +4711,9 @@ paths:
             a subject with no override), percent-encoded as a query value, e.g.
             `?expect=%7B%22templates%22%3A3%2C%22buildsQueued%22%3A1%2C%22active%22%3A1%7D` or
             `?expect=null`. Key order and spacing do not matter; it is still the whole quota as
-            read (`templates`, `buildsQueued` and `active`, and `owned` and `memoryMib` when set),
-            not the body's subset; the counters are compared (an unset `owned` or `memoryMib`
-            matches only an unset one), and another key is refused (`400
+            read (`templates`, `buildsQueued` and `active`, and `owned`, `memoryMib` and
+            `sandboxes` when set), not the body's subset; the counters are compared (an unset
+            `owned`, `memoryMib` or `sandboxes` matches only an unset one), and another key is refused (`400
             invalid_request`), so a client sends the counters alone. The write is made only if the quota is that value now; else `409 quota_changed`, with
             nothing written.
           schema: { type: string }
@@ -4708,7 +4742,7 @@ paths:
                   policy: { type: string, description: the new policy's digest }
                   record: { type: string, description: the policy record written }
         '400':
-          description: '`invalid_request`: a bad target or quota (also one with a key beyond the five, or none of them), or this deployment stores no templates'
+          description: "`invalid_request`: a bad target or quota (also one with a key beyond the six, or none of them, or `sandboxes` above the deployment's per-user cap), or this deployment stores no templates"
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

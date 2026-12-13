@@ -145,7 +145,8 @@ export const SETTINGS: readonly SettingRow[] = [
     scope: 'deployment',
     env: 'SH_SANDBOX_MAX_PER_SUBJECT',
     writeRole: OPERATOR,
-    writer: `${SETUP} (SBX_MAX_PER_SUBJECT)`,
+    // The ceiling (#1208): a quota's `sandboxes` may lower one user's cap, never raise it above this.
+    writer: `${SETUP} (SBX_MAX_PER_SUBJECT; the most any user may have, whatever quota.sandboxes says)`,
     applies: sandbox,
     read: (i) => i.config.sandbox!.maxPerSubject,
   },
@@ -419,7 +420,7 @@ export const SETTINGS: readonly SettingRow[] = [
     policyField: 'quota',
     writeRole: ADMIN,
     writer:
-      'mocactl sbx templates quota default --templates N --builds-queued N --active N --owned N --memory-mib N',
+      'mocactl sbx templates quota default --templates N --builds-queued N --active N --owned N --memory-mib N --sandboxes N',
     applies: hasPolicy,
     read: (i) => i.policy!.quota,
   },

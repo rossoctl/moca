@@ -77,8 +77,11 @@ import {
   QUOTA_KEYS,
   quotaFor,
   registryHash,
+  sandboxCapFor,
+  sandboxCapProblems,
   TEMPLATE_ID_RE,
   type MemoryAllowance,
+  type SandboxCap,
   type Policy,
   type PolicyStore,
   type Profile,
@@ -2539,7 +2542,8 @@ const sameQuota = (a: Policy['quota'] | null, b: Policy['quota'] | null): boolea
       a.buildsQueued === b.buildsQueued &&
       a.active === b.active &&
       a.owned === b.owned &&
-      a.memoryMib === b.memoryMib;
+      a.memoryMib === b.memoryMib &&
+      a.sandboxes === b.sandboxes;
 
 /** POST /v1/templates/{id}/retire (§5.1): every build of the template not yet retired. */
 async function retireTemplate(ctx: RequestCtx, deps: CpDeps) {
@@ -3454,21 +3458,28 @@ export interface QuotaView {
     source: MemoryAllowance['source'];
     charged: Charge[];
   } | null;
-  sandboxes?: { limit: number; used: number };
+  sandboxes?: { limit: number; used: number; source: SandboxCap['source'] };
 }
 
 /**
- * SBX0's live-sandbox cap and `sub`'s live sandboxes: shown where it applies (the sandbox
- * profile), so a client sees it before a create is refused by it; undefined elsewhere.
+ * SBX0's live-sandbox cap for `sub` and its live sandboxes: shown where it applies (the sandbox
+ * profile), so a client sees it before a create is refused by it; undefined elsewhere. The cap is
+ * the one a create enforces (#1208): `sub`'s quota `sandboxes` under `pol`, else the default's,
+ * within the deployment's SH_SANDBOX_MAX_PER_SUBJECT; without a policy, that setting alone.
  */
 export async function liveSandboxCap(
   deps: CpDeps,
   sub: string,
-): Promise<{ limit: number; used: number } | undefined> {
+  pol?: Policy,
+): Promise<QuotaView['sandboxes']> {
   if (!deps.config.sandbox || !deps.sandboxes) return undefined;
   const nowS = seconds(deps);
   const live = (await deps.sandboxes.listByOwner(sub, nowS)).filter((r) => isLive(r, nowS));
-  return { limit: deps.config.sandbox.maxPerSubject, used: live.length };
+  const ceiling = deps.config.sandbox.maxPerSubject;
+  const cap: SandboxCap = pol
+    ? sandboxCapFor(pol, sub, ceiling)
+    : { limit: ceiling, source: 'settings' };
+  return { limit: cap.limit, used: live.length, source: cap.source };
 }
 
 /**
@@ -3497,7 +3508,7 @@ export async function quotaView(deps: CpDeps, sub: string, pol: Policy): Promise
       charged,
     };
   }
-  const sandboxes = await liveSandboxCap(deps, sub);
+  const sandboxes = await liveSandboxCap(deps, sub, pol);
   return {
     subject: sub,
     templates: { limit: quota.templates, used: u.templates },
@@ -3516,10 +3527,11 @@ export async function quotaView(deps: CpDeps, sub: string, pol: Policy): Promise
 /**
  * `PUT /v1/policy` (`dryRun` false) and `POST /v1/policy/dry-run` (`dryRun` true, #1206): one
  * path, so a dry run makes every check the write makes, in its order (the admin role, validation,
- * `expect`'s form, then under the policy lock the compare-and-set, the widening check and the
- * system-wide trust check) and refuses exactly as the write would. Past the checks the write
- * stores the policy, records it and audits it; the dry run does none of these, and answers the
- * digest the write would produce and the builds it would narrow to private.
+ * `expect`'s form, then under the policy lock the compare-and-set, the live-sandbox caps within
+ * the deployment's (#1208), the widening check and the system-wide trust check) and refuses
+ * exactly as the write would. Past the checks the write stores the policy, records it and audits
+ * it; the dry run does none of these, and answers the digest the write would produce and the
+ * builds it would narrow to private.
  */
 async function writePolicy(ctx: RequestCtx, deps: CpDeps, dryRun: boolean) {
   const p = requireEnrolled(ctx, deps);
@@ -3550,6 +3562,16 @@ async function writePolicy(ctx: RequestCtx, deps: CpDeps, dryRun: boolean) {
         undefined,
         { digest: now },
       );
+    // The live-sandbox caps (#1208) within the deployment's, as PUT /v1/quota checks them: after
+    // the compare-and-set, so they are checked against the policy the client read.
+    if (deps.config.sandbox) {
+      const over = sandboxCapProblems(
+        ctx.body as Policy,
+        before,
+        deps.config.sandbox.maxPerSubject,
+      );
+      if (over.length) throw new CpError('invalid_request', over.join('; '));
+    }
     // Widening what the policy trusts is the same kind of act as widening access (enrollment and
     // roles spec, decision 1): an admin by an API grant may narrow the policy and change its
     // quotas, but adding a trusted gate record, a registry or a repository needs an admin named
@@ -3812,9 +3834,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const change = (cur: Policy): Policy => {
       next = { ...cur, quotaBySubject: { ...(cur.quotaBySubject ?? {}) } };
       // A counter the body leaves out (§5.1): templates, buildsQueued and active keep the target's
-      // override's, else, for a subject with no override yet, the default's. owned and memoryMib
-      // keep the target's own only, so a new override never copies the default's: they go on
-      // falling back to it.
+      // override's, else, for a subject with no override yet, the default's. owned, memoryMib and
+      // sandboxes keep the target's own only, so a new override never copies the default's: they
+      // go on falling back to it.
       const target = isDefault ? cur.quota : cur.quotaBySubject?.[subject];
       const fill = (b: Partial<Policy['quota']>): Policy['quota'] => {
         const base = target ?? cur.quota;
@@ -3823,12 +3845,14 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
           k in b ? b[k] : from[k];
         const owned = or('owned', target);
         const memoryMib = or('memoryMib', target);
+        const sandboxes = or('sandboxes', target);
         return {
           templates: or('templates', base) as number,
           buildsQueued: or('buildsQueued', base) as number,
           active: or('active', base) as number,
           ...(owned !== undefined ? { owned } : {}),
           ...(memoryMib !== undefined ? { memoryMib } : {}),
+          ...(sandboxes !== undefined ? { sandboxes } : {}),
         };
       };
       if (isDefault) {
@@ -3846,6 +3870,10 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         );
       if (Object.keys(next.quotaBySubject!).length === 0) delete next.quotaBySubject;
       const bad = policyProblems(next);
+      // A live-sandbox cap (#1208) stays within the deployment's: SH_SANDBOX_MAX_PER_SUBJECT is the
+      // most any user may have, and only the operator raises it.
+      if (!bad.length && deps.config.sandbox)
+        bad.push(...sandboxCapProblems(next, cur, deps.config.sandbox.maxPerSubject));
       if (bad.length) throw new CpError('invalid_request', bad.join('; '));
       return next;
     };
@@ -4015,18 +4043,16 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
           // the workspace's epoch known (spec §8.2), which the client sends right after create.
           modeEpoch: mode === 'per-exec' ? 0 : 1,
         };
+        // The caller's live-sandbox cap (#1208): its quota's `sandboxes`, else the default's,
+        // within the deployment's SH_SANDBOX_MAX_PER_SUBJECT; that setting alone without a policy.
+        const perSubject = deps.policy
+          ? sandboxCapFor((await deps.policy.current()).policy, p.sub, cfg.maxPerSubject).limit
+          : cfg.maxPerSubject;
         const outcome = await createUnlessEnded(deps, template, () =>
-          store.create(
-            rec,
-            { perSubject: cfg.maxPerSubject, total: cfg.maxTotal, retentionS: cfg.retentionS },
-            now,
-          ),
+          store.create(rec, { perSubject, total: cfg.maxTotal, retentionS: cfg.retentionS }, now),
         );
         if (outcome === 'quota_subject') {
-          throw new CpError(
-            'quota_exceeded',
-            `at most ${cfg.maxPerSubject} live sandboxes per user`,
-          );
+          throw new CpError('quota_exceeded', `at most ${perSubject} live sandboxes per user`);
         }
         if (outcome === 'quota_total') {
           throw new CpError('quota_exceeded', 'the sandbox service is at capacity');

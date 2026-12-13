@@ -2942,6 +2942,33 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
     expect(cp.calls.at(-1)!.body).toEqual({ active: 2 });
   });
 
+  it('templates quota: --sandboxes sends only sandboxes, and reads it back in the expect (#1208)', async () => {
+    const { home, env, io } = setup();
+    const OLD6 = { ...OLD, sandboxes: 1 };
+    const cp = fakeCp({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({ quotaBySubject: { 'github:9': OLD6 } }),
+      }),
+      'PUT /v1/quota/github%3A9': (req) =>
+        answer('github:9', { ...OLD, ...(req.body as object) }, OLD6),
+    });
+    const opts = { home, fetchImpl: cp.fetchImpl };
+    expect(
+      await sbxMain(['templates', 'quota', 'github:9', '--sandboxes', '2'], env, io, opts),
+    ).toBe(0);
+    // The expect carries sandboxes as read, or the control plane would answer quota_changed.
+    expect(cp.calls.at(-1)!.path).toBe(`/v1/quota/github%3A9${ifRead(OLD6)}`);
+    expect(cp.calls.at(-1)!.body).toEqual({ sandboxes: 2 });
+    expect(io.outs.join('')).toContain(
+      'github:9: templates 3, builds queued 1, active 1, sandboxes 1 -> templates 3, builds queued 1, active 1, sandboxes 2 ',
+    );
+    expect(
+      await sbxMain(['templates', 'quota', 'github:9', '--sandboxes', '1.5'], env, io, opts),
+    ).toBe(2);
+    expect(io.errs.join('\n')).toMatch(/--sandboxes must be a whole number/);
+  });
+
   it('refuses a quota write with no flag', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({});
@@ -2949,7 +2976,7 @@ describe('mocactl sbx templates quota (template lifecycle §5.2; admins)', () =>
       await sbxMain(['templates', 'quota', 'github:9'], env, io, { home, fetchImpl: cp.fetchImpl }),
     ).toBe(2);
     expect(io.errs.join('\n')).toContain(
-      'templates quota needs at least one of --templates, --builds-queued, --active, --owned, --memory-mib, or --clear',
+      'templates quota needs at least one of --templates, --builds-queued, --active, --owned, --memory-mib, --sandboxes, or --clear',
     );
     expect(cp.calls).toEqual([]);
   });

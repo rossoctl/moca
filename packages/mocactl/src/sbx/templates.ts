@@ -121,6 +121,17 @@ const transient = (err: unknown) =>
 const limitLine = (name: string, v: { limit: number; used: number } | undefined) =>
   v ? `${name.padEnd(14)} ${v.used} of ${v.limit}\n` : '';
 
+/**
+ * `GET /v1/quota`'s live-sandbox cap: `sandboxes      1 of 3 (subject)`, its source when the
+ * control plane names one (#1208: the subject's quota, the default quota, or the deployment's).
+ */
+const sandboxesLine = (v: SbxQuotaView['sandboxes']) =>
+  v
+    ? `${'sandboxes'.padEnd(14)} ${v.used} of ${v.limit}` +
+      (v.source !== undefined ? ` (${sanitizeRemote(v.source)})` : '') +
+      '\n'
+    : '';
+
 /** A build id for a person: the first 12 hex of its digest. */
 const shortBuild = (id: string) => id.replace(/^sha256:/, '').slice(0, 12);
 
@@ -152,7 +163,7 @@ export async function cmdQuota(c: SbxCtx): Promise<number> {
           limitLine('active', q.active) +
           limitLine('owned', q.owned) +
           memoryLines(q.memory) +
-          limitLine('sandboxes', q.sandboxes),
+          sandboxesLine(q.sandboxes),
       );
     return SBX_EXIT.ok;
   } catch (err) {
@@ -323,6 +334,8 @@ export async function cmdPolicy(c: SbxCtx, opts: { verbose?: boolean } = {}): Pr
           (q.owned !== undefined ? `owned ${cell(q.owned)}` : 'owned not set') +
           // The memory allowance only when the default sets one (an older control plane has none).
           (q.memoryMib !== undefined ? `, memory ${cell(q.memoryMib)} MiB` : '') +
+          // The live-sandbox cap only when the default sets one (#1208): else the deployment's.
+          (q.sandboxes !== undefined ? `, sandboxes ${cell(q.sandboxes)}` : '') +
           '; sbx quota shows yours',
       ],
       ['Trusted gate records', cell(p.trustedGateRecords.length)],

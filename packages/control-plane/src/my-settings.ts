@@ -58,7 +58,7 @@ const byOperator = (input: string) => `set by your operator (deploy/sbx/setup.sh
 const BY_ADMIN_POLICY = 'set by your admin (PUT /v1/policy)';
 
 /** The quota entries: the caller's resolved counters and use, never the override map. */
-function quotaEntries(q: QuotaView): MySetting[] {
+function quotaEntries(q: QuotaView, settingsEnv: readonly string[] | undefined): MySetting[] {
   const quotaSource = q.quotaSource === 'subject' ? 'policy:quotaBySubject' : 'policy:quota';
   const ownedSource = q.ownedSource === 'subject' ? 'policy:quotaBySubject' : 'policy:quota';
   const admin = (flag: string) => `mocactl sbx templates quota ${q.subject} --${flag} N (an admin)`;
@@ -112,6 +112,24 @@ function quotaEntries(q: QuotaView): MySetting[] {
     writeRole: 'admin',
     writer: admin('memory-mib'),
   });
+  // The live-sandbox cap a create enforces (#1208), on the sandbox profile only: the caller's own
+  // `sandboxes`, else the default's, else the deployment's SH_SANDBOX_MAX_PER_SUBJECT, which
+  // `sandbox.maxPerSubject` answers as the ceiling.
+  const s = q.sandboxes;
+  if (s)
+    out.push({
+      key: 'quota.sandboxes',
+      scope: 'user',
+      value: { limit: s.limit, used: s.used },
+      source:
+        s.source === 'subject'
+          ? 'policy:quotaBySubject'
+          : s.source === 'default'
+            ? 'policy:quota'
+            : envSource(DEPLOYMENT_ENV['sandbox.maxPerSubject'][0], settingsEnv),
+      writeRole: 'admin',
+      writer: `${admin('sandboxes')}, up to sandbox.maxPerSubject`,
+    });
   return out;
 }
 
@@ -186,7 +204,8 @@ function sandboxEntries(
     op('sandbox.cacheDropCeilingS', cfg.cacheDropCeilingS),
     op('sandbox.lifetimeS', cfg.lifetimeS),
     op('sandbox.maxLifetimeS', cfg.maxLifetimeS),
-    op('sandbox.maxPerSubject', live ?? { limit: cfg.maxPerSubject, used: 0 }),
+    // The deployment's ceiling (#1208): the most any user may have; quota.sandboxes is the caller's.
+    op('sandbox.maxPerSubject', { limit: cfg.maxPerSubject, used: live?.used ?? 0 }),
     op('sandbox.maxConcurrentCreates', cfg.maxConcurrentCreates),
     op('egress.credentials', cfg.egress !== undefined),
     // Per host, only whether it runs an egress proxy: never its allowlist, workers or bearer. Only
@@ -280,19 +299,22 @@ export const MY_SETTINGS_HANDLERS: Record<string, Handler> = {
     const settings: MySetting[] = [];
     let policy: MySettingsView['policy'] = null;
     let live: QuotaView['sandboxes'];
+    let pol: Policy | undefined;
     if (deps.policy) {
-      const { policy: pol, record } = await deps.policy.current();
+      const cur = await deps.policy.current();
+      pol = cur.policy;
+      const record = cur.record;
       policy = { digest: policyDigest(pol), record };
       // The quota needs the template store too, as GET /v1/quota does.
       if (deps.templates?.update && deps.provenance) {
         const q = await quotaView(deps, p.sub, pol);
         live = q.sandboxes;
-        settings.push(...quotaEntries(q));
+        settings.push(...quotaEntries(q, deps.config.settingsEnv));
       }
       settings.push(...policyEntries(pol));
     }
     if (deps.config.sandbox) {
-      live ??= await liveSandboxCap(deps, p.sub);
+      live ??= await liveSandboxCap(deps, p.sub, pol);
       settings.push(
         ...sandboxEntries(
           deps.config.sandbox,
