@@ -206,19 +206,18 @@
 #                           policy --json` output. Written at the end of the run through the control
 #                           plane's own PUT /v1/policy, as a compare-and-set on the digest just read
 #                           (?expect=), with the installer bearer SH_INSTALLER_TOKEN (below) instead
-#                           of a login: so a widening needs no identity provider. The control plane's
-#                           dry run (POST /v1/policy/dry-run) is asked first and its verdict printed
-#                           with the diff; a write it refuses is not attempted. A file that is not
+#                           of a login: so a widening needs no identity provider. A file that is not
 #                           one JSON object with a schema string and a profiles object is refused
 #                           before anything is applied; the rest is the control plane's to check, at
 #                           the write (nothing is written if it refuses). The run prints what the file
-#                           changes (a diff of the stored policy and the file) and the new digest; a
-#                           file equal to the stored policy writes nothing. The digest it wrote is kept
-#                           in the ConfigMap sbx-policy-applied, with who ran the run (kubectl auth
-#                           whoami) and when (UTC): a stored policy this script did not
-#                           write last (an admin's policy or quota write through the API since, or a
-#                           store this script never wrote a policy to) is not replaced, the diff shown,
-#                           unless SBX_ACK_POLICY=1. A new template store (no moca-sbx-templates claim
+#                           changes (a diff of the stored policy and the file), the control plane's
+#                           verdict on the write (POST /v1/policy/dry-run: a write it refuses is not
+#                           tried) and the new digest; a file equal to the stored policy writes
+#                           nothing. The digest it wrote is kept in the ConfigMap sbx-policy-applied,
+#                           with who ran the run (kubectl auth whoami) and when (UTC): a stored
+#                           policy this script did not write last (an admin's policy or quota write
+#                           through the API since, or a store this script never wrote a policy to) is
+#                           not replaced, the diff shown, unless SBX_ACK_POLICY=1. A new template store (no moca-sbx-templates claim
 #                           before the run) holds the image's default, which the file replaces as is.
 #                           Unset: no policy call, and nothing else changes
 #   SBX_ACK_POLICY          optional, with SBX_TEMPLATE_POLICY_FILE; unset or 1: let the file replace a
@@ -2231,6 +2230,20 @@ apply_policy() {
     # two header lines name temporary files, so they are dropped.
     log "template policy: SBX_TEMPLATE_POLICY_FILE changes the stored policy ($digest):"
     { diff -u "$dir/stored.json" "$dir/file.json" || true; } | tail -n +3 >&2
+    # The control plane's own verdict on that write (POST /v1/policy/dry-run, #1206): the PUT's
+    # checks in the PUT's order, the same refusal, nothing stored. A write it refuses is not tried.
+    # A control plane before API 1.55.0 has no such route and answers 404: the diff is the preview.
+    r="$(policy_call "$pod" POST "/v1/policy/dry-run?expect=$digest" "$dir/body.json")"
+    st="$(jq -r .status <<<"$r")"
+    case "$st" in
+      200)
+        log "template policy: the control plane's dry run admits the write (digest $(jq -r '.body | fromjson | .digest // "none"' <<<"$r"))"
+        jq -r '.body | fromjson | .narrowed[]? | "  would be private: \(.template) build \(.buildId)"' <<<"$r" >&2
+        ;;
+      404) log 'template policy: this control plane has no dry run (before API 1.55.0); the diff above is the preview' ;;
+      409) die "template policy not written: it changed between this run's read and its dry run ($(policy_refusal "$r")); re-run" ;;
+      *) die "template policy not written: the control plane's dry run refuses it: $(policy_refusal "$r"). Fix SBX_TEMPLATE_POLICY_FILE and re-run (everything else is applied)" ;;
+    esac
     # Never silently revert a recorded change: replace only the policy this script wrote last, or a
     # new store's default, unless the operator acknowledges it.
     if [[ "$last" != "$digest" && -z "$POLICY_FRESH_STORE" ]]; then

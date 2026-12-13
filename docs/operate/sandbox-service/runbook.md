@@ -489,7 +489,11 @@ SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
   other check is the control plane's, at the write.
 - **At the end of the run** `setup.sh` reads the stored policy and its digest and prints what the
   file changes, as a diff of the two (key-sorted JSON). A file equal to the stored policy writes
-  nothing. Otherwise it writes the file with `PUT /v1/policy?expect=<the digest read>`, the
+  nothing. Otherwise it asks the control plane's dry run (`POST /v1/policy/dry-run`, the PUT's
+  checks with nothing stored) and prints its verdict with the diff: whether it admits the write,
+  and any builds a trust removal would make private. A write the dry run refuses is not tried, and
+  the run fails with its reason. A control plane before API 1.55.0 has no dry run: the run says so,
+  and the diff is the preview. Then it writes the file with `PUT /v1/policy?expect=<the digest read>`, the
   validated compare-and-set an admin's write takes, and prints the new digest
   (`template policy written: digest sha256:…`) and any builds a trust removal made private. A
   refusal (`400` with the problems named, `409 policy_changed` if something wrote in between)
