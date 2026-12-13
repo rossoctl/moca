@@ -27,6 +27,9 @@ case "$1" in
 enable) touch "$MOCK_ENABLED_DIR/${!#}" ;;
 disable) rm -f "$MOCK_ENABLED_DIR/${!#}" ;;
 esac
+# MOCK_BUILD_SCOPES: the active units `list-units` answers, one per word, as systemd's --plain
+# --no-legend lines (unit, load, active, sub, description); unset, none.
+[[ "$1" == list-units ]] && { for u in ${MOCK_BUILD_SCOPES:-}; do printf '%s loaded active running [systemd-run] build\n' "$u"; done; exit 0; }
 # MOCK_ACTIVE_RC is every unit's is-active answer; MOCK_EGRESS_ACTIVE_RC overrides moca-egress's.
 [[ "$1" == is-active ]] && { [[ "$3" == moca-egress.service ]] && exit "${MOCK_EGRESS_ACTIVE_RC:-${MOCK_ACTIVE_RC:-0}}"; exit "${MOCK_ACTIVE_RC:-0}"; }
 exit 0
@@ -352,6 +355,13 @@ pass 'a re-install refuses an active worker with VMs (pool-N cgroups) or open le
 
 [[ -f "$SBX_UNIT_DIR/sbx-worker@.service" && -f "$SBX_UNIT_DIR/sbx.slice" ]] || fail 'template unit or parent slice missing'
 [[ -f "$SBX_UNIT_DIR/sbx-sbx_py312.slice" ]] || fail 'per-worker slice missing'
+# #1124: systemd, not a template build, keeps the memory controller on in sbx.slice, where a build
+# bounds its own two VMs; recorded as a shared unit.
+DROPIN="$SBX_UNIT_DIR/sbx.slice.d/memory-accounting.conf"
+[[ -f "$DROPIN" ]] || fail 'sbx.slice has no memory-accounting drop-in'
+[[ "$(grep -v '^#' "$DROPIN")" == "$(printf '[Slice]\nMemoryAccounting=yes')" ]] || fail "the drop-in is not [Slice] MemoryAccounting=yes: $(cat "$DROPIN")"
+grep -qx "unit $DROPIN" "$SBX_ENV_DIR/manifest" || fail 'the drop-in is not a shared unit line in the manifest'
+pass 'sbx.slice gets a drop-in with MemoryAccounting=yes, recorded as a shared unit (#1124)'
 grep -qx 'Slice=sbx-%i.slice' "$SBX_UNIT_DIR/sbx-worker@.service" || fail 'unit is not in its worker slice'
 grep -qx 'AssertPathExists=/dev/kvm' "$SBX_UNIT_DIR/sbx-worker@.service" || fail 'unit lacks AssertPathExists=/dev/kvm'
 grep -qx 'StartLimitIntervalSec=300' "$SBX_UNIT_DIR/sbx-worker@.service" || fail 'unit lacks StartLimitIntervalSec=300'
@@ -516,6 +526,7 @@ grep -qx "unit $SBX_UNIT_DIR/sbx.slice" "$M" || fail 'the manifest lost the shar
 bash "$INSTALL" --uninstall ba >"$TMP/out" 2>&1 || fail 'uninstall ba'
 bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default (no worker after it)'
 [[ ! -e "$SBX_UNIT_DIR/sbx-worker@.service" && ! -e "$SBX_UNIT_DIR/sbx.slice" ]] || fail 'shared units kept after the last worker'
+[[ ! -e "$SBX_UNIT_DIR/sbx.slice.d" ]] || fail 'the sbx.slice drop-in (or its directory) kept after the last worker'
 [[ ! -e "$REAP" ]] || fail "$REAP kept after the last worker"
 grep -q "removed $REAP" "$TMP/out" || fail "the last uninstall does not say it removed $REAP"
 grep -q "removed $SBX_UNIT_DIR/sbx-worker@.service" "$TMP/out" && grep -q "removed $SBX_UNIT_DIR/sbx.slice" "$TMP/out" ||
@@ -534,6 +545,30 @@ grep -qx 'systemctl stop sbx.slice' "$MOCK_LOG" || fail 'the last uninstall does
 ! grep -q 'systemctl stop sbx-worker@.service' "$MOCK_LOG" || fail 'tried to stop the template unit file itself'
 [[ ! -e "$SBX_UNIT_DIR/sbx-worker@.service" ]] || fail 'reinstall + uninstall left the template unit'
 pass '--uninstall of the last worker stops sbx.slice, removes it, the shared unit and its VM reaper, then daemon-reloads; workspace data stays'
+
+# #1124: a template build runs in its own scope, sbx.slice/sbx-build-<pid>.scope, outside every
+# worker's unit; one started by hand is bound to no service. The last worker's uninstall stops any
+# that is still active, through systemd (never an rmdir of its cgroup), before the shared units go;
+# with none active it stops nothing. A name that is not a build scope's is never stopped.
+bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'reinstall sbx_default (build scopes)'
+: >"$MOCK_LOG"
+MOCK_BUILD_SCOPES='sbx-build-123.scope sbx-build-x.scope' bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default with a build scope active'
+grep -qx "systemctl list-units --type=scope --state=active --plain --no-legend sbx-build-\*.scope" "$MOCK_LOG" || fail "the last uninstall does not list the active build scopes: $(cat "$MOCK_LOG")"
+{ [[ "$(grep -c '^systemctl stop sbx-build-' "$MOCK_LOG")" == 1 ]] && grep -qx 'systemctl stop sbx-build-123.scope' "$MOCK_LOG"; } || fail "the last uninstall does not stop sbx-build-123.scope alone, once: $(grep '^systemctl stop' "$MOCK_LOG")"
+[[ "$(grep -n 'systemctl stop sbx-build-123.scope' "$MOCK_LOG" | cut -d: -f1)" -lt "$(grep -n 'systemctl stop sbx.slice' "$MOCK_LOG" | cut -d: -f1)" ]] || fail 'the build scope is stopped after sbx.slice'
+grep -q 'stopped sbx-build-123.scope' "$TMP/out" || fail 'the last uninstall does not say it stopped the build scope'
+[[ ! -e "$SBX_UNIT_DIR/sbx.slice" ]] || fail 'sbx.slice kept after stopping a build scope'
+bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'reinstall sbx_default (no build scope)'
+: >"$MOCK_LOG"
+bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default with no build scope'
+! grep -q '^systemctl stop sbx-build-' "$MOCK_LOG" || fail "stopped a build scope where none is active: $(grep '^systemctl stop' "$MOCK_LOG")"
+# --keep-shared (the host agent's retire of one build) never stops a build, the agent's own included.
+bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'reinstall sbx_default (keep-shared)'
+: >"$MOCK_LOG"
+MOCK_BUILD_SCOPES='sbx-build-123.scope' bash "$INSTALL" --uninstall sbx_default --keep-shared >"$TMP/out" 2>&1 || fail 'uninstall sbx_default --keep-shared'
+! grep -q 'sbx-build-' "$MOCK_LOG" || fail "--keep-shared touched a build scope: $(grep 'sbx-build-' "$MOCK_LOG")"
+bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default after --keep-shared'
+pass 'the last worker'"'"'s --uninstall stops an active sbx-build-<pid>.scope through systemctl before the shared units go; none active, none stopped; --keep-shared never (#1124)'
 
 # The reaper itself (deploy/sbx/reap-vms.sh), on a fake cgroup v2 tree under SBX_CGROUP_ROOT. Each
 # fake cgroup holds one real, detached `sleep` (not this shell's child, so a killed one is reaped

@@ -1635,6 +1635,12 @@ for u in sbx-host-agent.service sbx-host-agent-wanted.service; do
 done
 pass 'the host agent units name the host bundle directory and install-host.sh'
 
+# 42b. The template host agent's unit is not delegated: build-snapshot.sh binds a build's scope to the
+#      caller only when the leaf of its cgroup is a .service (BindsTo), so builds run in a delegated
+#      sub-cgroup would silently lose the binding and outlive the agent.
+! grep -q '^Delegate=' "$SRC/deploy/sbx/sbx-host-agent.service" || fail 'sbx-host-agent.service sets Delegate=, so a build would not be bound to it'
+pass 'the template host agent unit is not delegated, so its builds stay bound to it'
+
 # 43. Hardening. install-host.sh gets no stdin: one that reads it cannot eat activation's run list, so
 #     a second run worker after an install is still processed.
 ai_setup false
