@@ -236,6 +236,13 @@ export class HostLimitsStore {
       .sort(([a], [b]) => (a < b ? -1 : 1));
   }
 
+  /**
+   * Single writer: one control-plane replica per template store, as for the policy and members
+   * stores. The lock (serial) and the in-memory copy are this process's own, and the rename is
+   * last-writer-wins, so a second replica writing the same hosts.json would silently drop the
+   * other's change and keep placing by its own stale copy. Whoever adds a second replica must move
+   * this store, with the policy and members stores, to one all replicas share.
+   */
   private async write(doc: HostsDoc): Promise<void> {
     const tmp = `${this.path}.${randomUUID()}.tmp`;
     try {
