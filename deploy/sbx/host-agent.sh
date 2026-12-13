@@ -303,7 +303,7 @@
 # Nothing that names where an image lives leaves the host: a failed build's reason and its log are
 # redacted (see redact()), the full log stays in $SBX_SRV/agent-logs (0700), and a template record or
 # manifest that names SBX_REGISTRY is not sent (the build fails `leak_refused`). A failure's reason
-# leads with a code a client can branch on: pull_failed, probe_failed, disk_floor, spec_refused,
+# leads with a code a client can branch on: image_refused (#1224), pull_failed, probe_failed, disk_floor, spec_refused,
 # build_failed or leak_refused; or agent_error, when the agent cannot carry on with a build it
 # claimed (a gate record fetch that failed or does not match its digest, a report not accepted, no
 # template record or manifest after the build). Every claimed build is reported failed, best
@@ -773,6 +773,8 @@ build_one() { # build_one JOB_JSON
     # A fixed code a client can branch on, from template-build.sh's own wording; then the redacted line.
     local code=build_failed
     case "$last" in
+    # First: the light image check's refusal (#1224) may name words the later cases match.
+    *"the image is refused:"*) code=image_refused ;;
     *"could not pull"* | *"pull"*"denied"* | *"unauthorized"*) code=pull_failed ;;
     *"probe exited"* | *"no match for"* | *"verify command exited"* | *"verify-command exited"*) code=probe_failed ;;
     *"GiB free"* | *"free disk"*) code=disk_floor ;;
@@ -780,7 +782,7 @@ build_one() { # build_one JOB_JSON
     esac
     # The step a client reads without the code: where the build failed.
     local step=build
-    case "$code" in pull_failed) step=pull ;; probe_failed) step=probe ;; disk_floor) step=disk ;; spec_refused) step=spec ;; esac
+    case "$code" in image_refused) step=image ;; pull_failed) step=pull ;; probe_failed) step=probe ;; disk_floor) step=disk ;; spec_refused) step=spec ;; esac
     report "$handle" "$(jq -cn --arg m "$code: template-build.sh exit $rc: $last" --arg s "$step" '{event: "failed", step: $s, message: $m}')" >/dev/null ||
       error "report failed for $handle failed"
     say "{\"agent\":\"failed\",\"build\":\"$handle\",\"rc\":$rc,\"step\":\"$step\",\"code\":\"$code\"}"

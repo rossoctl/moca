@@ -35,7 +35,18 @@ MOCK
 cat >"$TMP/bin/build-rootfs" <<'MOCK'
 #!/usr/bin/env bash
 printf 'build-rootfs %s\n' "$*" >>"$MOCK_LOG"
-mkdir -p "$2/etc"; printf '127.0.0.1 localhost\n' >"$2/etc/hosts"
+# MOCK_HOSTS: the image's /etc/hosts (default one IPv4 localhost line); `absent` for none, `symlink`
+# for a link to the build host's own file, `dir` for a directory, `etc-abs` for an /etc that is an
+# absolute symlink (to the build host's /usr/etc).
+if [[ "${MOCK_HOSTS-}" == etc-abs ]]; then mkdir -p "$2"; ln -s /usr/etc "$2/etc"; exit 0; fi
+mkdir -p "$2/etc"
+case "${MOCK_HOSTS-}" in
+dir) mkdir "$2/etc/hosts" ;;
+'') printf '127.0.0.1 localhost\n' >"$2/etc/hosts" ;;
+absent) ;;
+symlink) ln -s /etc/hosts "$2/etc/hosts" ;;
+*) printf '%b' "$MOCK_HOSTS" >"$2/etc/hosts" ;;
+esac
 MOCK
 cat >"$TMP/bin/build-snapshot" <<'MOCK'
 #!/usr/bin/env bash
@@ -537,3 +548,50 @@ rc=0; MOCK_ACTIVE='sbx-worker@sbx_acme_widget_1234_0123456789ab.service' run --b
 MOCK_ACTIVE="sbx-worker@$WORKER.service" run --build-tag 0123456789ab --force || fail "the digest's worker in use refused a tagged build: $(cat "$TMP/out")"
 grep -q build-snapshot "$MOCK_LOG" || fail 'the tagged build did not build beside the digest worker in use'
 pass '--build-tag: the in-use check tests the tagged worker'
+
+# 10. The light image check (#1224), on every build, gate record or none.
+# L2: a broken or unsafe /etc is refused on the tree, before the snapshot and before M10.
+spec
+refused_hosts() { # refused_hosts MOCK_HOSTS WANT
+  rc=0; MOCK_HOSTS="$1" run --force || rc=$?
+  [[ "$rc" == 1 ]] || fail "/etc/hosts '$1' exited $rc, want 1"
+  tail -n 1 "$TMP/out" | grep -qF "the image is refused: $2" || fail "/etc/hosts '$1' does not end with the refusal '$2': $(tail -n 1 "$TMP/out")"
+  ! grep -q build-snapshot "$MOCK_LOG" || fail "/etc/hosts '$1' still built the snapshot"
+}
+refused_hosts symlink 'its /etc/hosts is a symlink'
+refused_hosts dir 'its /etc/hosts is not a regular file'
+refused_hosts etc-abs 'its /etc is an absolute /etc symlink (to /usr/etc; resolved on the build host, so not checked)'
+# M10's hash is never taken through the symlink either: the refusal comes first.
+spec ".etc_hosts_sha256 = \"$(printf 'f%.0s' {1..64})\""
+refused_hosts symlink 'its /etc/hosts is a symlink'
+! grep -q 'has sha256' "$TMP/out" || fail "M10 hashed a symlinked /etc/hosts"
+spec
+pass 'L2: refuses a symlinked or non-regular /etc/hosts and an absolute /etc symlink, before the snapshot and before M10'
+# A missing localhost only warns in this slice: no file, an empty one, or no IPv4 localhost line.
+warned_hosts() { # warned_hosts MOCK_HOSTS WANT
+  MOCK_HOSTS="$1" run --force || fail "/etc/hosts '$1' was refused: $(tail -n 1 "$TMP/out")"
+  grep -q build-snapshot "$MOCK_LOG" || fail "/etc/hosts '$1' did not build the snapshot"
+  tail -n 1 "$TMP/out" | grep -qF "WARNING: $2" || fail "/etc/hosts '$1' does not end with the warning '$2': $(tail -n 1 "$TMP/out")"
+  [[ "$(grep -cF "WARNING: $2" "$TMP/out")" == 2 ]] || fail "/etc/hosts '$1': the warning is not logged early and again at the end"
+}
+warned_hosts absent "the image has no /etc/hosts, so localhost may not resolve"
+warned_hosts '\n' "the image's /etc/hosts does not map localhost to 127.0.0.1, so localhost may not resolve"
+warned_hosts '# 127.0.0.1 localhost\n10.0.0.1 localhost\n127.0.0.1 localhost.localdomain\n' "the image's /etc/hosts does not map localhost to 127.0.0.1"
+pass 'L2: a missing, empty or IPv4-less /etc/hosts builds with a warning, logged early and again at the end'
+# Extra lines, comments and tabs pass (a functional check, not M10's sha256); ::1 missing only warns.
+MOCK_HOSTS='# the image\n127.0.0.1\tlocalhost ip6-localhost # loopback\n::1\tlocalhost ip6-loopback\n10.1.2.3 build-box\n' run --force ||
+  fail "a full /etc/hosts was refused: $(cat "$TMP/out")"
+grep -q 'etc/hosts maps localhost' "$TMP/out" && ! grep -q 'WARNING' "$TMP/out" || fail 'a full /etc/hosts did not pass cleanly'
+MOCK_HOSTS='127.0.0.1 localhost\n' run --force || fail "an IPv4-only /etc/hosts was refused: $(cat "$TMP/out")"
+grep -q 'WARNING: .*does not map localhost to ::1' "$TMP/out" || fail 'an IPv4-only /etc/hosts did not warn'
+pass 'L2: a functional check: extra lines, comments and tabs pass; a missing ::1 mapping only warns'
+# L5: a spec without guest_home warns, and the warnings are printed again as the log's last lines.
+spec 'del(.guest_home)'
+MOCK_HOSTS='127.0.0.1 localhost\n::1 localhost\n' run --force || fail "a spec without guest_home did not build: $(cat "$TMP/out")"
+tail -n 1 "$TMP/out" | grep -q 'WARNING: the spec has no guest_home, so per-exec commands get HOME=/' ||
+  fail "the guest_home warning is not the log's last line: $(tail -n 3 "$TMP/out")"
+[[ "$(grep -c 'WARNING: the spec has no guest_home' "$TMP/out")" == 2 ]] || fail 'the guest_home warning is not logged early and again at the end'
+spec
+MOCK_HOSTS='127.0.0.1 localhost\n::1 localhost\n' run --force || fail 'a spec with guest_home did not build'
+! grep -q WARNING "$TMP/out" || fail "a spec with guest_home warned: $(grep WARNING "$TMP/out")"
+pass 'L5: a spec without guest_home warns, early and again at the end of the log; with guest_home it does not'
