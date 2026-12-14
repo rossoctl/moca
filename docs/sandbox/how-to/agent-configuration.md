@@ -53,8 +53,8 @@ the first push never carries them. From then on, `up` and `push` treat them like
 one that is tracked, or untracked and not ignored, is pushed; an untracked one your ignore rules
 match is left out. `.sbx/` is never pushed. The sandbox needs none of them, since the agent there
 gets its instructions from the MCP server, so ignoring them (as the Moca repository's own
-`.gitignore` does for `.mcp.json`, `opencode.json`, `.bob/` and `AGENTS.md`) only keeps them on
-your machine. The decision is recorded in
+`.gitignore` does for `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.bob/`, `.pi/` and
+`AGENTS.md`) only keeps them on your machine. The decision is recorded in
 [ADR-0049](../../adrs/0049-sbx-push-agent-config-follows-gitignore.md).
 
 ## Loading your project's `CLAUDE.md`: `sbx up --cortex`
@@ -114,7 +114,8 @@ at all, and suppresses the question next time. `mocactl sbx doctor` reports it, 
 Claude Code: .claude/settings.local.json disabledMcpjsonServers rejects the sandbox MCP server,
 so the agent has neither the sandbox's tools nor its own; delete .claude/settings.local.json
 (or only its disabledMcpjsonServers key, which mocactl sbx up never writes) and answer "Use this
-MCP server" the next time Claude Code asks
+MCP server" the next time Claude Code asks, or start it with mocactl sbx claude, which loads the
+server without asking
 ```
 
 Both answers are recorded against the directory you started `claude` **in**, while `.mcp.json` is
@@ -139,7 +140,7 @@ mocactl sbx rm
 
 ```
 deleted sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a; tokens already issued stop working within one token lifetime plus 30 s (15.5 minutes by default)
-removed the agent configuration sbx up added: .mcp.json, .claude/settings.json, opencode.json, CLAUDE.md, AGENTS.md
+removed the agent configuration sbx up added: .claude/settings.json, .mcp.json, .bob/settings.json, .bob/mcp.json, .pi/mcp.json, .pi/settings.json, opencode.json, CLAUDE.md, AGENTS.md
 removed .sbx/ (the binding)
 ```
 
@@ -153,17 +154,20 @@ have not pulled:
 sbx: the sandbox has changes not yet pulled, so sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a was not deleted: run mocactl sbx pull --apply to keep them, or mocactl sbx rm --force to delete it with them
 ```
 
-An expired sandbox is deleted without the check: no command can reach its files any more, so
-there is nothing left to pull. When the check cannot run for another reason (its template's
-worker is down), `rm` says so, deletes nothing, and needs `--force`:
+An expired sandbox is not checked: no command can reach its files any more, so there is nothing
+left to pull. On a current control plane, `rm` takes it off `mocactl sbx list` (`--include-deleted`
+still shows it) and, for the sandbox bound here, takes back the agent configuration and `.sbx/` as
+usual. When the check cannot run for another reason (its template's worker is down), `rm` says
+so, deletes nothing, and needs `--force`:
 
 ```
 sbx: cannot check sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a for changes not yet pulled: sandbox failure: UNKNOWN: no live worker for sandbox 'sbx_default'; nothing was deleted. Pull them first if you can, or delete it anyway with mocactl sbx rm --force
 ```
 
 When the template's worker was stopped to make room for another template, or after its leases
-ended, the check waits for it first, as any command does (up to 10 minutes, saying why), and so
-starts it again.
+ended, the check waits up to a minute for it (saying why), which also asks for it to start again.
+If the worker is not back by then, `rm` deletes nothing, as above: run `rm` again once the worker
+is up, or use `--force`.
 
 `mocactl sbx rm --force` deletes without checking, and so without that wait. The same check
 applies to `rm ID` for a sandbox that is not bound here.

@@ -183,8 +183,9 @@ it runs no command and holds no lease-mode VM, and your sandboxes on it keep the
   `unavailable: stopped to make room for a system-wide template; it starts again when there is room`
   while it waits (`readinessReason: preempted` in the API). Your leases stay. The worker starts again, on any
   host that holds the build, as soon as there is room.
-- **Your next command waits.** `mocactl sbx run`, `exec` and `up` wait for the worker to start
-  again, for up to 10 minutes, and say why on stderr:
+- **Your next command waits.** Commands such as `mocactl sbx run`, `put`, `push`, `pull`,
+  `status`, `proc`, `mode` and `up` wait for the worker to start again, for up to 10 minutes, and
+  say why on stderr (an agent's tool call waits at most a minute):
 
   ```text
   sbx: template 'my-python' is unavailable: retry after the wait; waiting 30 s for the template's worker

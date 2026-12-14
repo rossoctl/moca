@@ -247,19 +247,19 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   the same on another user's template: its owner frees it.
 - **"… cannot become active: unavailable: its worker is not installed on its host (an operator
   installs it)"** (exit 1 from `templates activate --wait`), or **"template '…' build … cannot
-  start: its worker is not installed on host …"** (a create, `run` or `exec`,
-  `409 template_unavailable`): the host won't start the worker until someone acts, so nothing
-  waits. On a deployment without template auto-install, an operator installs each build's worker:
-  tell one. For a build registered before auto-install was turned on, retire it and create it
-  again
+  start: its worker is not installed on host …"** (a sandbox create, or a command such as `run`
+  or `put`, `409 template_unavailable`): the host won't start the worker until someone acts, so
+  nothing waits. On a deployment without template auto-install, an operator installs each build's
+  worker: tell one. For a build registered before auto-install was turned on, retire it and create
+  it again
   ([step 6 of Make a template from a container image](template-from-image.md#6-activate-it-and-try-it)).
   The same with _its worker failed to start_ instead: an operator must look at the host.
 - **"waiting: unavailable: installing its worker failed; the host tries again every 5 minutes"**
   (`templates activate --wait`, which goes on waiting), or **"template '…' build … cannot start
-  yet: installing its worker on host … failed (…); the host tries again in N s"** (a create, `run`
-  or `exec`, `409 template_unavailable`; retry it after that time): the host retries the install
-  on its own. If it still fails after a few retries, tell an admin: something on the host needs
-  fixing.
+  yet: installing its worker on host … failed (…); the host tries again in N s"** (a sandbox
+  create, or a command such as `run` or `put`, `409 template_unavailable`; retry it after that
+  time): the host retries the install on its own. If it still fails after a few retries, tell an
+  admin: something on the host needs fixing.
 - **Exit 5**: a `templates follow`, `templates activate --wait` or `templates retire --wait`, or a
   create waiting for a queue slot, ran out of time, with what it was waiting for; nothing was
   undone. Run it again, or with a longer `--timeout`. A `retire --wait` waits until each host has

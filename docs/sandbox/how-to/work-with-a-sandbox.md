@@ -76,9 +76,9 @@ deployment allowlists, through a proxy on the KVM host; a template without egres
 nothing.
 
 - **See what you may reach.** `mocactl sbx policy` lists each profile's egress, and
-  `mocactl sbx templates list` lists the templates with their tools. The default allowlist
-  carries the common package registries (PyPI, npm, crates.io, the Go module proxy), but your
-  operator may have changed it.
+  `mocactl sbx templates list` lists the templates, with a description of each. The default
+  allowlist carries the common package registries (PyPI, npm, crates.io, the Go module proxy), but
+  your operator may have changed it.
 - **Recognize a refusal.** A host not on the allowlist is refused at the proxy. Most clients show
   only `403` or `CONNECT tunnel failed`:
 
@@ -100,12 +100,15 @@ nothing.
 
 On a host short of memory, the idle worker of a personal template can be stopped to make room for
 a system-wide one ([When memory is short](../concepts/templates.md#when-memory-is-short)). Your
-workspace is kept. The next `run`, `exec` or `up` waits up to 10 minutes for the worker to start
-again, and says so on stderr:
+workspace is kept. The next command such as `run`, `put`, `push`, `pull`, `status`, `proc`, `mode`
+or `up` waits up to 10 minutes for the worker to start again, and says so on stderr:
 
 ```text
 sbx: template 'my-python' is unavailable: retry after the wait; waiting 30 s for the template's worker
 ```
+
+An agent's tool call and `rm`'s check wait at most a minute, then fail with the reason; call again
+later.
 
 A worker is never stopped while it runs a command, and a command sent while it was stopping is
 sent once more after the wait, since it had not started. Ctrl-C ends the wait. To avoid it for a template many people use, ask an admin to make it
