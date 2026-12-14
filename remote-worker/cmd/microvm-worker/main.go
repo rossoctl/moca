@@ -342,6 +342,20 @@ func leaseConfig(get func(string) string, cfg *vmpool.Config) error {
 			cfg.LeaseCacheDropAfter = time.Duration(n) * time.Second
 		}
 	}
+	if v := get("SH_LEASE_FPR_ORDER"); v != "" {
+		// A page order (#1314), 0 included, or "kernel" to leave the guest kernel's.
+		n, e := strconv.ParseUint(v, 10, 32)
+		switch {
+		case v == "kernel":
+			cfg.LeaseFPROrder = new(vmpool.LeaseFPROrderKernel)
+		case e != nil || n > vmpool.MaxLeaseFPROrder:
+			if err == nil {
+				err = fmt.Errorf("SH_LEASE_FPR_ORDER=%q must be a page order from 0 to %d, or kernel", v, vmpool.MaxLeaseFPROrder)
+			}
+		default:
+			cfg.LeaseFPROrder = new(int(n))
+		}
+	}
 	if get("SH_LEASE_MAX_PROCESSES") != "" {
 		// Level 2's cap on running tracked processes (spec §7), at most the tracked uids
 		// a level-2 image has.
@@ -378,11 +392,15 @@ func leaseBanner(cfg vmpool.Config) string {
 	if c.LeaseCacheDropAfter > 0 {
 		drop = c.LeaseCacheDropAfter.String()
 	}
+	fpr := "kernel"
+	if *c.LeaseFPROrder != vmpool.LeaseFPROrderKernel {
+		fpr = strconv.Itoa(*c.LeaseFPROrder)
+	}
 	return fmt.Sprintf("lease=on lease_idle=%s/%s lease_max=%s/%s lease_grace=%s lease_start=%dMiB "+
-		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s/%s",
+		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s/%s lease_fpr_order=%s",
 		c.LeaseIdleDefault, c.LeaseIdleCeiling, c.LeaseMaxDuration, c.LeaseMaxDurationProcesses,
 		c.LeaseGraceLimit, c.LeaseStartBytes>>20, strconv.FormatFloat(c.LeaseHeadroom, 'g', -1, 64),
-		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop, c.LeaseCacheDropCeiling)
+		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop, c.LeaseCacheDropCeiling, fpr)
 }
 
 // balloonWarning is the start-up warning for a lease-v1 snapshot built without the

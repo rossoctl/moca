@@ -1,5 +1,7 @@
 ---
 sidebar_position: 3
+title: Offer templates to every user
+description: The two ways to give every Moca Sandbox user a template - declared in the deployment's settings, or a deployment-visible template in the template store - and which to choose.
 ---
 
 # Offer templates to every user
@@ -8,12 +10,12 @@ sidebar_position: 3
 > declared Stable; interfaces and limits may change. Known limits:
 > [Limits operators must know](runbook.md#9-limits-operators-must-know).
 
-A template every user of the sandbox service can create sandboxes from comes one of two ways: the
+A template every user of Moca Sandbox can create sandboxes from comes one of two ways: the
 deployment declares it in its own settings, or it is a template in the **template store** with
 `deployment` visibility. This page says which to choose, and the short version of each.
-[The runbook's §5](runbook.md#5-adding-updating-and-removing-a-template) and
-[The template host agent](runbook.md#the-template-host-agent) are the full procedures; what users do
-is [Make a template from a container image](../../sandbox/how-to/template-from-image.md).
+[Adding a template](runbook.md#5-adding-updating-and-removing-a-template) and
+[Template hosts and auto-install](template-hosts.md) are the full procedures; what users do is
+[Make a template from a container image](../../sandbox/how-to/template-from-image.md).
 
 ## Which way
 
@@ -47,7 +49,7 @@ run, always on. The short version, from a container image:
    attaches to the relay (`--budget-mb N` to size it for concurrent use, one session's worth at
    least without it; `--no-egress` for a template with no network).
 5. Check it with `deploy/sbx/templates-check.sh`
-   ([the runbook's §14](runbook.md#14-checking-the-templates)).
+   ([Checking the templates](live-checks.md#checking-the-templates)).
 
 An update is a new worker for the new snapshot; the old one stays until its sandboxes end. Steps,
 updates and removal: [the runbook's §5](runbook.md#5-adding-updating-and-removing-a-template), and
@@ -68,29 +70,20 @@ the host agent that built a registered build installs its worker the first time 
 with a worker token from the control plane, and renews that token at half its life. There is no
 operator step per build: the activation reads `activating` while the host installs and starts the
 worker, then `active` once it attaches. A failed install reads `unavailable` with
-`readinessReason: install_failed`, and the host tries again after 5 minutes. A host whose bundle
-still says `SBX_AGENT_INSTALL=0` installs nothing: the builds it holds read `not_installed`, and a
-new build it claims is `rejected` at registration under rule `W.id`, its worker named from the image
-digest; re-install the host with the new bundle (`install-host.sh --host-agent`), and the build's
-owner creates it again
-([Template auto-install](runbook.md#template-auto-install-the-agent-installs-the-workers) has the
-files, the back-off and how to clear each reason).
+`readinessReason: install_failed`, and the host tries again after 5 minutes. A host not yet
+reinstalled with its new bundle installs nothing: its builds read `not_installed`, and its new
+builds are rejected until you reinstall it (`install-host.sh --host-agent`) and their owners create
+them again. [Template auto-install](template-hosts.md#template-auto-install-the-agent-installs-the-workers)
+has the files, the back-off and how to clear each reason.
 
 **With auto-install off, you install each build's worker once.** The host agent builds templates,
-and starts and stops installed workers, but installs none: until a worker is installed, an activation on that host
-is reported `refused` (`worker not installed`), and the build reads `unavailable` with
-`readinessReason: not_installed`; a worker whose start fails reads `start_failed`. A sandbox create
-or token mint on such a build is refused at once (`409 template_unavailable`), and
-`mocactl sbx templates activate --wait` stops. For a
-registered build: add its worker id (`sbx_<id with - as _>_<first 12 hex of the image digest>`) to
+and starts and stops installed workers, but installs none. Until you install a build's worker, the
+build reads `unavailable` with `readinessReason: not_installed`, and a sandbox create on it is
+refused at once (`409 template_unavailable`). For a registered build, add its worker id to
 `SBX_WORKERS`, re-run `setup.sh` for its relay token, and run `install-host.sh` with that bundle,
-`--snapshot <snapshot>` and `--no-wait` on the host that built it
-([The template host agent](runbook.md#the-template-host-agent)). `install-host.sh` starts the
-worker it installs, but the host agent stops a worker no lease wants within about 15 s, so
-without `--no-wait` its attach wait can fail though the install is complete; leave it out only
-while a lease wants the worker. Check the worker with `mocactl sbx templates activate ID --wait`
-instead: once it attaches, the build reads `active`, and the host's next inventory, listing it
-running, clears the refusal.
+`--snapshot <snapshot>` and `--no-wait` on the host that built it. Then check it with
+`mocactl sbx templates activate ID --wait`
+([the steps](template-hosts.md#installing-a-registered-builds-worker-by-hand)).
 
 **A host-built template's worker runs only under an activation lease.** Anyone who can see the template
 takes or renews one with `mocactl sbx templates activate ID`, or by creating a sandbox on it, which
@@ -101,7 +94,7 @@ owner's memory allowance, whoever takes it; where no allowance applies (auto-ins
 `active` quota instead. A lease on a system-wide template checks neither. There is no setting that
 keeps a host-built template always running. To keep a released worker
 warm for a while, set the host's idle grace, `SBX_IDLE_GRACE_S` in `host-agent.env` (default 0,
-off); see [the runbook's idle grace](runbook.md#the-template-host-agent).
+off); see [The idle grace](template-hosts.md#the-idle-grace).
 
 ### What an admin controls
 
@@ -109,7 +102,7 @@ The stored policy (`GET /v1/policy`, `mocactl sbx policy`) gates every create. A
 with `PUT /v1/policy`, the whole policy as read plus the change, sent with `?expect=` the digest it
 was read with, or with `mocactl sbx policy apply`, which does the same from a file and first
 shows the control plane's verdict from its dry run (`POST /v1/policy/dry-run`, no policy stored)
-([Writing the policy](runbook.md#5-adding-updating-and-removing-a-template)). A write
+([Writing the policy](template-policy.md#writing-the-policy)). A write
 that **widens** the policy is refused `403 forbidden` unless the admin is named in
 `SBX_ADMIN_SUBJECTS`.
 
@@ -128,7 +121,7 @@ that **widens** the policy is refused `403 forbidden` unless the admin is named 
   host is the same create as one without it, admitted when either spelling is allowed and held to
   the repository lists of both. A build host with `SBX_AGENT_REPORT_REGISTRY=0` doesn't report its
   registry's hash, so an image written with that host is refused (write it without the host;
-  [the registry hash](runbook.md#the-template-host-agent)).
+  [the registry hash](template-hosts.md#the-registry-hash)).
 - **Quotas.** The default is 100 `templates`, 10 `buildsQueued`, 8 `active` and 200 `owned` per
   user. Set one user's with `mocactl sbx templates quota TARGET …`
   ([the Template API's quotas](../../sandbox/reference/templates-api.md#quotas)).
@@ -154,8 +147,9 @@ that **widens** the policy is refused `403 forbidden` unless the admin is named 
   cannot be undone. A retire or reject is refused `409 build_in_use` while a sandbox runs on the
   build or a session is pinned to it.
 
-The trust rules in full (one subject per self-attested record, `X12.self`, `X1.self.egress`) are in
-[Trusting a gate record](runbook.md#5-adding-updating-and-removing-a-template).
+The trust rules in full (one subject per self-attested record, what a self-attested record must
+show) are in
+[Trusting a gate record](template-policy.md#trusting-a-gate-record-and-self-attested-templates).
 
 ### System-wide templates
 
@@ -186,7 +180,7 @@ mocactl sbx templates promote ID --demote   # ID: personal
 - **Demote before you untrust.** Removing a gate record's sha256 from `trustedGateRecords` makes the
   templates it attested private at the next read. A promoted one would stay system-wide while no
   one else could see it, so the policy write is refused `409 system_wide`, naming the templates,
-  with nothing written (since 1.50.0). To withdraw a promoted template's trust, demote it first,
+  with nothing written. To withdraw a promoted template's trust, demote it first,
   then change the policy.
 
 `mocactl sbx templates list` shows each template's kind: `built-in` (no owner), `system` or
@@ -201,28 +195,12 @@ github:9  needs 4224 MiB  allowance 0 (unset)  t1:personal:4224 t2:system:2176
 oidc:abc  needs 2176 MiB  allowance none  o1:personal:2176
 ```
 
-The allowance needed counts each personal template's default build, and also every build of their
-personal templates charged now (leased, running or busy, a superseded one included), each worker
-once: an allowance written at it never starts out exceeded. `allowance none` means no allowance rule
-applies to them now; `(unset)` that none is set, which reads as 0 once auto-install is on. Declared
-templates are not listed. This is the review to run before turning auto-install on: promote what
-everyone uses, then enable the rest. `--enable` writes, for each listed owner who needs memory, has
-no override, and whose allowance now does not cover what they need, an override at the allowance
-needed, with the default's other counters, and prints `old -> new` for each:
-
-```text
-github:9: the default -> templates 100, builds queued 10, active 8, memoryMib 4224 (policy sha256:…, record sha256:…)
-```
-
-It skips an owner who needs nothing (`nothing to enable`) and one with an override already (`has an
-override; not changed`), even one whose override sets no `memoryMib`. It compares with the allowance
-they have now: an owner whose allowance (the default's, say) is already at or above what they need
-is skipped (`allowance 8192 MiB (default) covers it; not changed`), so a larger default is never
-lowered to an override. Each write is a compare-and-set on "no override": an override another admin
-wrote meanwhile is left as they wrote it, reported (`changed by someone else since the read; not
-written`), and the others go on; the command then exits 1. Any other failed write is reported the
-same way (`github:9: not written (forbidden: admins only)`; in `--json`, `{owner, result: "failed",
-error: <code>}`), and the others go on too.
+`allowance none` means no allowance rule applies to them now; `(unset)` that none is set, which
+reads as 0 once auto-install is on. Run this review before you turn auto-install on: promote what
+everyone uses, then run `mocactl sbx templates owners --enable`, which gives each owner whose
+allowance falls short an override at what they need. What it counts, what it skips and how it
+reports each owner are in
+[System-wide templates and owner review](template-policy.md#system-wide-templates-and-owner-review).
 
 ## How users see and use it
 
@@ -236,6 +214,5 @@ error: <code>}`), and the others go on too.
 - On a host-built template that is not active, the first create takes a lease and waits for the worker
   ([Templates, builds and activation](../../sandbox/concepts/templates.md)).
 
-Checked on 2026-12-09 against a deployment at v0.12.0 with mocactl from main: `templates promote`,
-its `(no change)` rerun, `promote --demote`, `templates owners`, and `templates quota … --clear`.
-The declared-template steps are _(unverified)_ on that date.
+Tested on a running deployment at v0.12.0, 2026-12-09: `templates promote`, its `(no change)`
+rerun, `promote --demote`, `templates owners`, and `templates quota … --clear`.

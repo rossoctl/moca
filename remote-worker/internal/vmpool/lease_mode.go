@@ -221,6 +221,15 @@ func (c Config) leaseCacheDrop(e Exec) time.Duration {
 	return min(max(e.CacheDropAfter, MinLeaseCacheDrop), c.LeaseCacheDropCeiling)
 }
 
+// leaseFPROrder is the order a lease's requests carry: nil, none, for LeaseFPROrderKernel.
+// Called on a normalized Config.
+func (c Config) leaseFPROrder() *uint32 {
+	if *c.LeaseFPROrder == LeaseFPROrderKernel {
+		return nil
+	}
+	return new(uint32(*c.LeaseFPROrder))
+}
+
 // effectiveModeLocked decides the mode an Exec runs in from its relay-set mode and
 // epoch and the key's stored state (spec §8.2). Caller holds p.mu.
 //

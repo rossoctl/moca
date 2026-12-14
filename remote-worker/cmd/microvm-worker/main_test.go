@@ -716,6 +716,27 @@ func TestPoolConfigLeaseCacheDrop(t *testing.T) {
 	}
 }
 
+// #1314: SH_LEASE_FPR_ORDER is a page order from 0 to vmpool.MaxLeaseFPROrder, or "kernel"
+// to leave the guest kernel's (vmpool.LeaseFPROrderKernel); unset leaves the default to
+// Normalize, and anything else refuses to start, naming the variable.
+func TestPoolConfigLeaseFPROrder(t *testing.T) {
+	for v, want := range map[string]int{"0": 0, "4": 4, "10": 10, "kernel": vmpool.LeaseFPROrderKernel} {
+		cfg, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_FPR_ORDER": v}))
+		if err != nil || cfg.LeaseFPROrder == nil || *cfg.LeaseFPROrder != want {
+			t.Errorf("SH_LEASE_FPR_ORDER=%s: LeaseFPROrder %v, err %v; want %d", v, cfg.LeaseFPROrder, err, want)
+		}
+	}
+	if cfg, err := poolConfig(baseEnv(nil)); err != nil || cfg.LeaseFPROrder != nil {
+		t.Errorf("unset: LeaseFPROrder %v, err %v; want nil for Normalize", cfg.LeaseFPROrder, err)
+	}
+	for _, bad := range []string{"-1", "11", "abc", "4.0", "default", " "} {
+		if _, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_FPR_ORDER": bad})); err == nil ||
+			!strings.Contains(err.Error(), "SH_LEASE_FPR_ORDER") {
+			t.Errorf("SH_LEASE_FPR_ORDER=%q: err = %v, want a refusal naming the variable", bad, err)
+		}
+	}
+}
+
 // SH_LEASE_CACHE_DROP_CEILING_S, the most an owner's delay may be, is whole seconds like the
 // other _S knobs: unset leaves the default to Normalize, and 0 or anything unparsable refuses.
 func TestPoolConfigLeaseCacheDropCeiling(t *testing.T) {
@@ -813,7 +834,7 @@ func TestLeaseBannerReportsResolvedValues(t *testing.T) {
 	}
 	cfg.ManifestFeatures = []string{vmpool.FeatureLeaseV1}
 	on := leaseBanner(cfg)
-	for _, want := range []string{"lease=on", "lease_idle=5m0s/30m0s", "lease_max=8h0m0s/4h0m0s", "lease_start=192MiB", "lease_reclaim_free=2624MiB", "lease_cache_drop=30s/30m0s"} {
+	for _, want := range []string{"lease=on", "lease_idle=5m0s/30m0s", "lease_max=8h0m0s/4h0m0s", "lease_start=192MiB", "lease_reclaim_free=2624MiB", "lease_cache_drop=30s/30m0s", "lease_fpr_order=4"} {
 		if !strings.Contains(on, want) {
 			t.Errorf("banner %q lacks %q", on, want)
 		}
@@ -821,6 +842,10 @@ func TestLeaseBannerReportsResolvedValues(t *testing.T) {
 	cfg.LeaseCacheDropAfter = -1 // SH_LEASE_CACHE_DROP_S=0: the drop off, the owners' ceiling still shown
 	if b := leaseBanner(cfg); !strings.Contains(b, "lease_cache_drop=off/30m0s") {
 		t.Errorf("banner with the drop off = %q, want lease_cache_drop=off/30m0s", b)
+	}
+	cfg.LeaseFPROrder = new(vmpool.LeaseFPROrderKernel)
+	if b := leaseBanner(cfg); !strings.Contains(b, "lease_fpr_order=kernel") {
+		t.Errorf("banner with the kernel's order = %q, want lease_fpr_order=kernel", b)
 	}
 }
 

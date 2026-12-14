@@ -1,5 +1,5 @@
 ---
-sidebar_position: 5
+sidebar_position: 3
 ---
 
 # Delegate from a coding agent
@@ -8,27 +8,26 @@ sidebar_position: 5
 > interfaces and limits may change.
 
 The [`moca-delegate-task`](../../../skills/moca-delegate-task/README.md) skill teaches a local agent
-harness, such as Claude Code or Codex, to hand bounded tasks to moca. The agent packs a local
-directory with `contextctl`, uploads it once as a moca workload, runs one task or many on it with
-`mocactl spawn`, and brings the answers back with `mocactl get`. Each task runs in its own moca
+harness, such as Claude Code or Codex, to hand bounded tasks to Moca Harness. The agent packs a local
+directory with `contextctl`, uploads it once as a workload, runs one task or many on it with
+`mocactl spawn`, and brings the answers back with `mocactl get`. Each task runs in its own Moca
 session on a shared sandbox, with the context read-only or as a writable copy for that task.
 
 Use it for a bounded task with a deliverable you can check (a review, an analysis, a fix with its
-diff), for fan-out (many independent tasks on the same context), or for work that needs moca's
+diff), for fan-out (many independent tasks on the same context), or for work that needs Moca's
 sandboxes rather than your machine. Keep the work local when it needs interactive local state,
 secrets, or durable writes to your working tree.
 
 ## Before you start
 
-- `mocactl`, logged in to a moca deployment that has workloads turned on
+- `mocactl`, logged in to a Moca Harness deployment that has workloads turned on
   ([Context Service and workloads](workloads.md)): see [Use mocactl](use-mocactl.md).
-- [`contextctl`](https://github.com/rossoctl/context-service#install) with `ctx pack`
-  ([rossoctl/context-service#56](https://github.com/rossoctl/context-service/pull/56), workspace
-  bundles).
+- [`contextctl`](https://github.com/rossoctl/context-service#install) with `ctx pack` (a Context
+  Service with workspace bundles).
 
 ## Install the skill
 
-From a moca checkout, link the skill into your harness's skills directory.
+From a Moca checkout, link the skill into your harness's skills directory.
 
 Claude Code, for every project (or use the project's `.claude/skills/` instead):
 
@@ -76,4 +75,5 @@ The skill above still uses the CLI; both reach the same deployment and can be mi
 ## More
 
 - [`SKILL.md`](../../../skills/moca-delegate-task/SKILL.md): the instructions the agent follows.
-- [Context workflows](../concepts/context-workflows.md): this skill covers workflows 1 and 2.
+- [Context workflows](../concepts/context-workflows.md): what else you can do with context, and
+  what is not available yet.
