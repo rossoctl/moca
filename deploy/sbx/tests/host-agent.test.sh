@@ -320,6 +320,14 @@ grep -q -- "$TOKEN" "$MOCK_LOG" "$TMP/out" && fail 'the token reached argv or ou
 jq -e '.limits.diskFloorGb == 0 and .limits.agentInstall == false and (.holds | length) == 0 and (has("registrySha256") | not)' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'inventory'
 pass 'a claimed build is built and reported built with its template record and manifest; the token stays in a 0600 header file'
 
+# The inventory's version field: the moca commit the agent IS. The test runs the agent
+# from this repository (a git checkout), so the field is a sha; on a deployed host the
+# checkout is /srv/sbx/src, and a tree that is not a git checkout simply omits the field
+# (the control plane treats a non-sha value as absent, host-handlers.ts).
+jq -e '.version | test("^[0-9a-f]{7,40}$")' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null ||
+  fail 'the inventory carries no version sha for a git checkout'
+pass 'the inventory reports the agent checkout as its version'
+
 # 2. The next poll's inventory names the snapshot it now holds.
 job ''
 printf '{"builds":[]}' >"$TMP/state/claim-answer"

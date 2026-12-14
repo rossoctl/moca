@@ -919,6 +919,9 @@ export async function cmdHosts(c: SbxCtx): Promise<number> {
     for (const h of hosts) {
       const m = h.memory;
       const parts = [
+        // The moca commit this host's agent IS (absent from an older agent): beside the
+        // control plane's own version (/v1/discovery), a version skew is a query.
+        ...(h.version ? [`moca ${h.version}`] : []),
         // A narrowed host's limit is an admin's, not the host's own (GET /v1/hosts has both).
         `active ${h.active.used} of ${h.active.limit}${h.narrowed === true ? ' (narrowed by an admin)' : ''}`,
         ...(h.start

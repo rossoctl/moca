@@ -224,6 +224,12 @@ export interface HostState {
    */
   registrySha256?: string;
   /**
+   * The moca commit the host's agent IS (the checkout its units hard-wire, /srv/sbx/src):
+   * for `mocactl sbx hosts` to show a backend's version beside the control plane's, so a
+   * version skew is a query. Absent from an older agent.
+   */
+  version?: string;
+  /**
    * The limits as the agent reported them, when an admin's narrowing (#1210, host-limits.ts) is
    * set for the host: `limits` then holds the narrowed values every reader places by. Absent:
    * `limits` is what the agent reported.
@@ -443,6 +449,7 @@ export const HOST_STALE_S = 360;
 export function hostViewsOf(deps: CpDeps): HostView[] {
   return freshHosts(deps).map(([id, h]) => ({
     id,
+    ...(h.version ? { version: h.version } : {}),
     holds: h.holds,
     activeLimit: h.limits.activeLimit,
     at: h.at,
@@ -1256,6 +1263,9 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       typeof b.registrySha256 === 'string' && /^[0-9a-f]{64}$/.test(b.registrySha256)
         ? b.registrySha256
         : undefined;
+    // The agent's own version: a git sha (short or full), or nothing from an older agent.
+    const ver =
+      typeof b.version === 'string' && /^[0-9a-f]{7,40}$/.test(b.version) ? b.version : undefined;
     // A host's unrepeated refusals outlive its inventories (each poll replaces the rest), except
     // for a build the inventory lists running: its unit is installed and started, whatever the
     // refusal said (install-host.sh starts it itself, so the agent never reports it attached).
@@ -1271,6 +1281,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       ...(start ? { start } : {}),
       ...(grace !== undefined ? { idleGraceSeconds: grace } : {}),
       ...(reg ? { registrySha256: reg } : {}),
+      ...(ver ? { version: ver } : {}),
     });
     return { status: 200, body: { host, holds: Object.keys(holds).length } };
   }),

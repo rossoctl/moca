@@ -682,6 +682,15 @@ inventory() {
   # test a guessed name against it. SBX_AGENT_REPORT_REGISTRY=0 leaves it out (#1215).
   [[ -z "${SBX_REGISTRY:-}" || "$SBX_AGENT_REPORT_REGISTRY" == 0 ]] ||
     reg="$(printf '%s' "$SBX_REGISTRY" | tr '[:upper:]' '[:lower:]' | sha256sum | cut -d' ' -f1)"
+  # The moca checkout this agent IS (its units hard-wire /srv/sbx/src): the version
+  # the control plane can then show beside the host in `mocactl sbx hosts`, so a
+  # control plane / backend version skew is a query, not host archaeology.
+  local ver=''
+  # /srv/sbx/src is the checkout the units hard-wire (the installed script is a copy,
+  # so its own directory is not the checkout); the REPO_ROOT fallback covers a dev run
+  # straight from a checkout.
+  ver="$(git -C /srv/sbx/src rev-parse --short HEAD 2>/dev/null ||
+         git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null)" || ver=''
   {
     printf '{"holds":['
     local sep=''
@@ -691,11 +700,11 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s}%s}' \
+    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s}%s%s}' \
       "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
       "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
-      "${reg:+,\"registrySha256\":\"$reg\"}"
+      "${reg:+,\"registrySha256\":\"$reg\"}" "${ver:+,\"version\":\"$ver\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null
 }
