@@ -20,7 +20,7 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
-## 1.58.0
+## 1.59.0
 
 The control plane's version in the admin settings read
 ([#1345](https://github.com/rossoctl/moca/issues/1345)). Additive:

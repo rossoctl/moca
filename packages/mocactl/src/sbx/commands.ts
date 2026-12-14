@@ -1766,7 +1766,7 @@ function settingCell(st: SbxSetting): string {
 }
 
 /**
- * The first line of `sbx admin settings` (API 1.58.0, #1345): the version of the control plane that
+ * The first line of `sbx admin settings` (API 1.59.0, #1345): the version of the control plane that
  * answered, cleaned to one line, so a version cannot forge a row, and cut at 64 code points;
  * `version unknown` for null, as `mocactl --version` says it. `dev` gets a short note.
  * Empty for an older control plane's answer, which has no `version`.
@@ -1781,7 +1781,7 @@ function versionLine(v: unknown): string {
 }
 
 /**
- * `sbx admin settings` (effective settings spec): the control plane's version, from API 1.58.0;
+ * `sbx admin settings` (effective settings spec): the control plane's version, from API 1.59.0;
  * then the settings it runs with, one line each: its value (a token, key or CA only as set or
  * unset), where the value came from, who may change it and how. `--json` prints the answer as
  * sent.

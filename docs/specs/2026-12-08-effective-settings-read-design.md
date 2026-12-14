@@ -51,7 +51,7 @@ may change it, or how.
   - `writeRole` and `writer` name who may change it (operator, host operator, admin, settings
     admin) and how (a mocactl command, a route, or the deploy step: `deploy/sbx/setup.sh` re-run,
     `host-agent.env`).
-- **The version** (`version`, API 1.58.0,
+- **The version** (`version`, API 1.59.0,
   [#1345](https://github.com/rossoctl/moca/issues/1345)). Beside `schema` and `policy`, the
   version of the control plane that answered: the value `GET /v1/discovery` advertises
   (`MOCA_VERSION`, baked in at image build), null where discovery answers null. `dev` means a
