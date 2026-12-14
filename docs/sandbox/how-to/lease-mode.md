@@ -1,19 +1,16 @@
 ---
-sidebar_position: 8
+sidebar_position: 7
 ---
 
 # Keep a guest between commands (lease mode)
 
-> **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
-> limits may change.
-
-> **Both lease levels are allowed by default** (`lease` from v0.12.0, `lease+processes` from
-> v0.13.0). A deployment allows them unless its operator turns them off; a sandbox still runs
-> `per-exec` until you pick a lease mode. See [Known limits](#known-limits).
+> **Preview.** Moca Sandbox is implemented but not yet declared Stable; interfaces and
+> limits may change. Known limits: [Limits](../concepts/limits.md).
 
 By default a sandbox runs **per-exec**: every command gets a fresh VM, and only `/workspace` carries
-over. A **lease mode** keeps the guest between commands instead, so the page cache stays warm, and
-`/tmp`, `/var` and installs outside `/workspace` survive until the lease ends.
+over. A **lease mode** keeps the guest between commands instead. The page cache stays warm, and
+`/tmp`, `/var` and installs outside `/workspace` survive until the lease ends. This page shows how
+to pick a mode, what ends a lease, and how to run a process that outlives its command.
 
 | Mode              | What survives between commands                                                                                                                     |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -21,9 +18,10 @@ over. A **lease mode** keeps the guest between commands instead, so the page cac
 | `lease`           | the guest: `/tmp`, `/var`, installs outside `/workspace`. Every process still dies at the end of each command, and each command gets a fresh shell |
 | `lease+processes` | as `lease`, plus **tracked processes** you start with `mocactl sbx proc start`, which outlive the command that started them                        |
 
-**The deployment decides which modes you may pick.** `per-exec` is always allowed; a deployment
-allows all three modes unless its operator lists otherwise (`SBX_MODES_ALLOWED`, in
-[the settings reference](../../operate/sandbox-service/settings.md#lease-mode)). Picking a mode it does not allow is refused (`mode_not_allowed`).
+**Your deployment decides which modes you may pick.** `per-exec` is always allowed, and `lease`
+and `lease+processes` are allowed too unless your operator turns them off. A new sandbox still
+runs `per-exec` until you pick a lease mode. Picking a mode your deployment does not allow is
+refused (`mode_not_allowed`); `mocactl sbx settings` lists the modes you may pick.
 
 ## Create a sandbox in a lease mode
 
@@ -32,21 +30,21 @@ mocactl sbx create --mode lease
 mocactl sbx create --mode lease+processes --idle-timeout 900
 ```
 
-`create` prints the new sandbox's id; pass it as the `ID` of the commands below. Without an `ID`, they
-use the sandbox in the nearest `.sbx/sandbox.json`, the one `sbx up` bound. Moving to a lease mode is an upgrade, so it is
-accepted only from a terminal.
+`create` prints the new sandbox's id; pass it as the `ID` of the commands below. Without an `ID`,
+they use the sandbox `sbx up` bound (the nearest `.sbx/sandbox.json`). Moving to a lease mode is
+an upgrade, so it is accepted only from a terminal.
 
 **The lease ends after `--idle-timeout` seconds without a command.** Without the flag, the worker's
-default applies (300 s); a deployment caps what you may set (1800 s unless its operator changed
-`SBX_IDLE_CEILING_S`). When the lease ends, the next command starts a new guest: `/workspace` is
-kept, everything else in the guest is gone.
+default applies (300 s). Your deployment caps what you may set (1800 s by default). When the
+lease ends, the next command starts a new guest: `/workspace` is kept, and everything else in the
+guest is gone.
 
 **`--cache-drop` sets how long the lease waits before its guest drops its page cache.** After that
 many seconds without a command, the guest lets go of the files it has read, and the next command
 reads them again from the host's cache. A longer delay suits a workload that pauses often and
 rereads large files; a shorter one frees memory sooner. Without the flag, the worker's applies (30 s
-unless its operator changed it). You may set 30 s up to the deployment's cap (1800 s unless its
-operator changed `SBX_LEASE_CACHE_DROP_CEILING_S`); a worker with the drop turned off ignores it.
+unless its operator changed it). You may set 30 s up to the deployment's cap (1800 s by default);
+a worker with the drop turned off ignores it.
 `sbx mode` keeps the current value unless you give `--cache-drop`.
 
 ## Check and change the mode
@@ -76,7 +74,8 @@ A lease ends in one of these ways, and `mocactl sbx` and its MCP server print a 
   to sleep, the network dropped), the lease ends without waiting for the idle timeout. A lease with
   no client keepalive (from `mocactl sbx run`, `put`, `pull` or `push`, or a `sandbox/v1` client
   that leaves `Exec.keepalive` false) ends by the idle timeout only. A client that sets it, and calls
-  `LeaseKeepalive` every 30 s, gets the 2-minute rule too ([Lease mode](direct-api.md#lease-mode)).
+  `LeaseKeepalive` every 30 s, gets the 2-minute rule too
+  ([Lease mode](../reference/direct-api.md#lease-mode)).
 - **It ran too long.** After 8 hours (4 hours at `lease+processes`, unless your operator changed
   it) the lease is _expiring_: commands still run, each with a warning, and the lease ends at the
   next idle moment, or 30 minutes later at the latest.
@@ -106,38 +105,36 @@ mocactl sbx proc stop web                                          # TERM, then 
   until the lease ends.
 - On a terminal, `proc logs` removes control sequences; `--raw` keeps them, and piped output is
   always as written.
-- When the lease ends, its tracked processes end with it. A running process does not keep the
-  lease alive: a command must reach the sandbox within each idle timeout (`proc list` counts,
-  `mocactl sbx get` does not). For a job longer than one command allows, see
-  [Run a long job](work-with-a-sandbox.md#run-a-long-job).
+- When the lease ends, its tracked processes end with it.
+- A running process does not keep the lease alive. A command must reach the sandbox within each
+  idle timeout: `proc list` counts, `mocactl sbx get` does not. For a job longer than one command
+  allows, see [Run a long job](work-with-a-sandbox.md#run-a-long-job).
 
 ## Known limits
 
-What lease mode does not do yet:
-
-- **Cancelling a running command ends the lease on an older snapshot.** If your operator's golden
-  snapshot was built before v0.12.0 and you or your agent abort a command (Ctrl-C), the lease ends
-  with it and the next command starts a new guest. `/workspace` is kept. On a snapshot built from
-  v0.12.0 on, the guest stops the aborted command and the lease is kept. Aborting a process command
-  (`lease+processes`) still ends the lease.
-- **A lease holds its guest's memory while it lives**, including files it has read, on a snapshot
-  built before v0.12.0. From v0.12.0 the guest lets go of cached files after the lease has been idle
-  for a while (30 s by default, or `--cache-drop`), and the next command reads them again from the
-  host's cache. Your
-  operator may keep the idle timeout short, or the mode off, on a busy host.
+- **Cancelling a command can end the lease on an older snapshot.** If your operator's snapshot was
+  built before v0.12.0 and you or your agent abort a command (Ctrl-C), the lease ends with it and
+  the next command starts a new guest. `/workspace` is kept. On a newer snapshot, the guest stops
+  the aborted command and the lease is kept. Aborting a process command (`lease+processes`) still
+  ends the lease.
+- **A lease holds its guest's memory while it lives.** On a snapshot built from v0.12.0, the guest
+  lets go of cached files after the lease has been idle for a while (30 s by default, or
+  `--cache-drop`); on an older one it keeps them. Your operator may keep the idle timeout short, or
+  the lease modes off, on a busy host.
 - **At most 4 tracked processes** run at once at `lease+processes`, unless your operator changed it.
 
 ## From your own code
 
 A direct `sandbox/v1` client sees the same modes: the mode reaches the worker in the sandbox token,
 and `LeaseControl` reads, resets or changes the lease. See
-[Lease mode](direct-api.md#lease-mode) and
-[Tracked processes](direct-api.md#tracked-processes-leaseprocesses) in the API guide.
+[Lease mode](../reference/direct-api.md#lease-mode) and
+[Tracked processes](../reference/direct-api.md#tracked-processes-leaseprocesses) in the API
+reference.
 
 All the flags: [`mocactl sbx` reference](../reference/cli-sbx.md).
 
-**See also.** [Lease mode explainer](../../project/explainers/index.md): a step-through diagram of what a lease keeps and what it costs.
+**See also.** [Lease mode explainer](pathname://../../explainers/lease-mode.html): a step-through diagram of what a lease keeps and what it costs.
 
-Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09: `create --mode lease`
+Tested on a Moca Sandbox deployment at v0.12.0 with mocactl from main, 2026-12-09: `create --mode lease`
 (from a terminal), `/tmp` kept between commands, `get`, `reset`, `mode per-exec`, and
 `proc start`, `list`, `logs` and `stop` at `lease+processes`.

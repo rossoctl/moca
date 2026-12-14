@@ -1,10 +1,16 @@
+---
+sidebar_position: 1
+---
+
 # Sessions and turns
 
-> **Preview.** Describes the P6 runtime on `main` as of 2026-10-12.
+> **Preview.** Moca Harness sessions are implemented but not yet declared Stable; interfaces and
+> limits may change. Known limits: [What survives what](#what-survives-what).
 
 A **session** is the durable, owned, resumable unit of work; a **turn** is one exchange within it
-([glossary](../../glossary.md)). The point of the design is that the agent process holds nothing a
-restart can lose: the conversation lives in Redis, and any worker can pick a session up.
+([glossary](../../glossary.md)). This page explains where a session lives and what survives a
+failure. The point of the design is that the agent process holds nothing a restart can lose: the
+conversation lives in Redis, and any worker can pick a session up.
 
 ## Where a session lives
 
@@ -38,33 +44,31 @@ Pi kept, so a resume reads the tail of the log instead of replaying all of it. A
 **token budget** (`SH_BUDGET_TOKENS`) blocks tool calls in a turn once its assistant token usage passes
 the cap; it is a per-turn spend limit, not a speed-up.
 
-Measured in an early experiment (E2, in-process, with a counting backend; see
-[`docs/archive/experiment-results.md`](../../archive/experiment-results.md)): resuming read a constant 6 entries and about
-900 bytes whatever the session length (50 to 5,000 entries), against 53 to 5,003 entries for a full
-replay. Two caveats: it was not an LLM-latency result, and in the production Redis backend finding the
+In an early in-process measurement with a counting backend, resuming read a constant 6 entries and
+about 900 bytes whatever the session length (50 to 5,000 entries), against 53 to 5,003 entries for a
+full replay. Two caveats: it did not measure model latency, and in the Redis backend finding the
 checkpoint marker still scans the whole stream, so total Redis work is not constant.
 
 ## What survives what
 
-| Event                    | Result                                                                                                                                                                                                |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A worker dies mid-turn   | The in-flight turn is lost; the committed session survives in Redis and the next request resumes it                                                                                                   |
-| The supervisor restarts  | Workers exit and are restarted; in-flight turns end, sessions survive. Turns do not survive a restart                                                                                                 |
-| A sandbox goes away      | The session survives; if it is moved the workspace is reset and the turn reports `workspace_reset`                                                                                                    |
-| A workspace is reclaimed | The session survives on its sandbox with a fresh workspace; the next turn reports `workspace_reset` with reason `reclaimed`, from a marker file ([Brain and hands](brain-and-hands.md#the-workspace)) |
-| **Redis is lost**        | All sessions, ownership records and leases are lost                                                                                                                                                   |
+| Event                    | Result                                                                                                                                                                            |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A worker dies mid-turn   | The in-flight turn is lost; the committed session survives in Redis and the next request resumes it                                                                               |
+| The supervisor restarts  | Workers exit and are restarted; in-flight turns end, sessions survive. Turns do not survive a restart                                                                             |
+| A sandbox goes away      | The session survives; if it is moved the workspace is reset and the turn reports `workspace_reset`                                                                                |
+| A workspace is reclaimed | The session survives on its sandbox with a fresh workspace; the next turn reports `workspace_reset` with reason `reclaimed` ([Brain and hands](brain-and-hands.md#the-workspace)) |
+| **Redis is lost**        | All sessions, ownership records and leases are lost                                                                                                                               |
 
-Redis durability depends on the deployment. In the single-VM and Compose deployments Redis has no named
-volume (it keeps only the image's default snapshots in an anonymous volume), so a reboot may lose
-sessions. Whether the anonymous volume survives removing or replacing the container (re-running
-`setup-vm.sh` does the latter) is not established, so assume it does not. The `setup-vm.sh` comments say a reboot loses them, so assume it does. The Kubernetes deployment uses a StatefulSet with a persistent volume
-and append-only persistence. Plan backups accordingly; there is no operations guide for this yet.
+Every deployment keeps Redis on persistent storage with append-only persistence (AOF): a named
+volume (`moca-redis`) on the single-VM and Compose deployments, and a persistent volume on
+Kubernetes. Sessions survive restarts and re-running the installer. Removing the volume deletes
+them. To back them up, see [Redis backup and recovery](../../operate/day-2/redis-backup-recovery.md).
 
 ## Lifetime
 
 There is no session TTL in the code: a session lives until it is deleted (`DELETE /v1/sessions/{id}`,
 which also removes the log and the stored leaf result). Other things expire: stored leaf results (default
-24 hours), detachable-turn logs (default 24 hours), sandbox affinity (default 24 hours) and config
+7 days), detachable-turn logs (default 24 hours), sandbox affinity (default 24 hours) and config
 bundles (30 days, refreshed on use).
 
 ## Repeating a request

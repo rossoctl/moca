@@ -1,5 +1,5 @@
 ---
-sidebar_position: 3
+sidebar_position: 4
 ---
 
 # The image gate and its rules
@@ -12,11 +12,6 @@ record**: a file that says its image's environment works, sent with the create. 
 you need one, who makes it, what the gate checks, and what to change when a gate or a create refuses
 your image. The step-by-step path for a `base` template, which needs no record, is
 [Make a template from a container image](../how-to/template-from-image.md).
-
-The normative rule text, with each rule's evidence and the tool that enforces it, is
-[the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md). The full input
-contract and a worked sample are in
-[the template onboarding guide, §4b.5](../../../deploy/sbx/template-onboarding/GUIDE.md#4b5-path-b-your-own-gate-record-general-self-benchmark-self).
 
 ## When you need a gate record
 
@@ -61,10 +56,14 @@ python3 deploy/sbx/template-onboarding/gate-image.py contract.json --out gate.js
 ```
 
 `workdir` is your work tree in the image, `test_cmd` your own test command, and `floor` what its run
-must meet (`{"rc": N}`, `{"passed_at_least": N}`, or both). The optional fields are `absent_sha256`,
-`probe`, `tools`, `network_needed` and `workspace_mb`; the guide's
-[§4b.5.2](../../../deploy/sbx/template-onboarding/GUIDE.md#2-the-input-contract-moca-gate-input1)
-describes each.
+must meet (`{"rc": N}`, `{"passed_at_least": N}`, or both). The optional fields:
+
+- `absent_sha256`: the sha256 of each file that must not be in the image (a task's tests or
+  solution);
+- `probe`: a check the template runs on a fresh seed, `{"cmd": …, "public": true}`;
+- `tools`: the tools the guest must carry (default `bash git python3 rg`);
+- `network_needed`: `true` when the test command can't pass offline;
+- `workspace_mb`: the `/workspace` size to gate at, 256 to 65536.
 
 The gate pulls the image by digest (`linux/amd64`) and runs it in an emulation of Moca's microVM
 guest: a read-only root, no network, root, 2 CPUs and 4096 MiB, a `/workspace` of the template's
@@ -167,10 +166,8 @@ not a JSON object.
 
 ## For operators
 
-The input contract in full, the record's fields and its exact bytes, a worked sample and the trust
-step are in
-[the template onboarding guide, §4b.5](../../../deploy/sbx/template-onboarding/GUIDE.md#4b5-path-b-your-own-gate-record-general-self-benchmark-self).
-Each rule's normative text, evidence and enforcing tool are in
-[the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md); trusting a
-record and the profiles are in
-[Offer templates to every user](../../operate/sandbox-service/offer-templates.md).
+Trusting a record, and setting up the profiles, are in
+[Offer templates to every user](../../operate/sandbox-service/offer-templates.md). Each rule's
+normative text, evidence and enforcing tool are in
+[the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md) in the
+Moca repository.
