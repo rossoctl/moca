@@ -132,7 +132,9 @@ async function cgroupMemory(dir: string, proc: string): Promise<RuntimeRead['cgr
     const j = l.indexOf(':', i + 1);
     return { controllers: l.slice(i + 1, j).split(','), path: j < 0 ? undefined : l.slice(j + 1) };
   });
-  const all = mounts(info);
+  // Last first: with mounts stacked on one mount point, the visible one is mountinfo's last line
+  // for it, so a lookup takes the last match.
+  const all = mounts(info).reverse();
 
   // cgroup v2: the `0::<path>` line, under the cgroup2 mount at `dir`. At the true root there is no
   // memory.max, so the read goes on to v1 and, on a v2-only node, answers null.

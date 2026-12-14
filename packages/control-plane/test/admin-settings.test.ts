@@ -516,6 +516,24 @@ describe("the runtime block: this replica's heap and cgroup memory (#1332)", () 
       });
     });
 
+    it('takes the last of mounts stacked on one mount point, the visible one', async () => {
+      // An earlier v2 mount of the whole hierarchy, covered by the container's own (its root).
+      const stacked = cgroup(
+        {
+          'memory.max': '536870912\n',
+          'memory.current': '146800640\n',
+          'kubepods/pod1/c1/memory.max': '1\n',
+          'kubepods/pod1/c1/memory.current': '1\n',
+        },
+        '0::/kubepods/pod1/c1',
+        [V2_MOUNT('/'), V2_MOUNT('/kubepods/pod1/c1')],
+      );
+      expect((await read(withCgroup(stacked))).runtime!.cgroup).toEqual({
+        memoryMax: 536870912,
+        memoryCurrent: 146800640,
+      });
+    });
+
     it('the true v2 root (0::/ with no memory.max) answers null', async () => {
       const root = cgroup({ 'memory.stat': 'anon 1\n', 'cgroup.procs': '1\n' });
       expect((await read(withCgroup(root))).runtime!.cgroup).toEqual({
