@@ -430,6 +430,10 @@ func newLeaseAgentWith(t *testing.T, opt func(*LeaseOptions)) (*Agent, string) {
 	agentOomScoreAdjPath = oomAdj
 	t.Cleanup(func() { agentOomScoreAdjPath = origOomAdj })
 
+	// The first lease request may set the guest's free-page reporting order (#1314); here
+	// that is the test host's, which must keep its own.
+	scratchPageReportingOrder(t, "9\n")
+
 	work := t.TempDir()
 	homeParent := t.TempDir()
 	if err := unix.Mount("tmpfs", work, "tmpfs", 0, "size=4m,mode=0755"); err != nil {
@@ -1708,5 +1712,107 @@ func TestLeaseRequestBeforeTheDelayDisarmsTheDrop(t *testing.T) {
 	first.fire()
 	if got := written(); got != "" {
 		t.Fatalf("drop_caches written %q by a drop a later request disarmed, want nothing", got)
+	}
+}
+
+// scratchPageReportingOrder points pageReportingOrderPath at a scratch file holding initial
+// for the test (none, for an empty initial: a guest kernel without the parameter), and
+// returns a reader of its content.
+func scratchPageReportingOrder(t *testing.T, initial string) func() string {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "page_reporting_order")
+	if initial != "" {
+		if err := os.WriteFile(f, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := pageReportingOrderPath
+	pageReportingOrderPath = f
+	t.Cleanup(func() { pageReportingOrderPath = orig })
+	return func() string {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+}
+
+func fprOrder(n uint32) *uint32 { return &n }
+
+// #1314 (E21): the first lease request sets the guest's free-page reporting order to the
+// host's fpr_order. A per-Exec request does not, and a later lease request does not change
+// it: the order is set once, with the lease's other one-time steps.
+func TestLeaseFirstRequestSetsThePageReportingOrder(t *testing.T) {
+	a, _ := newLeaseAgent(t)
+	order := scratchPageReportingOrder(t, "9\n")
+	if _, _, end, errMsg := drive(t, a, Request{Command: "true", CapBytes: 1 << 20, FPROrder: fprOrder(0)}, nil); errMsg != "" || end.ExitCode != 0 {
+		t.Fatalf("per-Exec request: end %+v, err %q", end, errMsg)
+	}
+	if got := order(); got != "9\n" {
+		t.Fatalf("page_reporting_order %q after a per-Exec request, want it left at 9", got)
+	}
+	req := leaseReq(`true`)
+	req.FPROrder = fprOrder(4)
+	if _, _, end, errMsg := drive(t, a, req, nil); errMsg != "" || end.ExitCode != 0 {
+		t.Fatalf("lease request: end %+v, err %q", end, errMsg)
+	}
+	if got := order(); got != "4" {
+		t.Fatalf("page_reporting_order %q after the first lease request, want 4", got)
+	}
+	req.FPROrder = fprOrder(0)
+	if _, _, end, errMsg := drive(t, a, req, nil); errMsg != "" || end.ExitCode != 0 {
+		t.Fatalf("second lease request: end %+v, err %q", end, errMsg)
+	}
+	if got := order(); got != "4" {
+		t.Errorf("page_reporting_order %q after a second lease request, want the first's 4", got)
+	}
+}
+
+// A host that sends no fpr_order (SH_LEASE_FPR_ORDER=kernel, or a host from before #1314)
+// leaves the kernel's order.
+func TestLeaseWithoutAnOrderKeepsTheKernelsPageReportingOrder(t *testing.T) {
+	a, _ := newLeaseAgent(t)
+	order := scratchPageReportingOrder(t, "9\n")
+	if _, _, end, errMsg := drive(t, a, leaseReq(`true`), nil); errMsg != "" || end.ExitCode != 0 {
+		t.Fatalf("lease request: end %+v, err %q", end, errMsg)
+	}
+	if got := order(); got != "9\n" {
+		t.Errorf("page_reporting_order %q, want the kernel's 9 left alone", got)
+	}
+}
+
+// A guest kernel without the parameter does not fail the lease.
+func TestLeaseWithoutThePageReportingParameterStillServes(t *testing.T) {
+	a, _ := newLeaseAgent(t)
+	pageReportingOrderPath = filepath.Join(t.TempDir(), "missing", "page_reporting_order")
+	req := leaseReq(`echo ok`)
+	req.FPROrder = fprOrder(4)
+	if out, _, end, errMsg := drive(t, a, req, nil); errMsg != "" || end.ExitCode != 0 || out != "ok\n" {
+		t.Fatalf("lease request: out %q, end %+v, err %q", out, end, errMsg)
+	}
+}
+
+// Not root-only. setPageReportingOrder writes the order; a failure, as on a guest kernel
+// without the parameter, is logged, never fatal.
+func TestSetPageReportingOrder(t *testing.T) {
+	var logs strings.Builder
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	order := scratchPageReportingOrder(t, "9\n")
+	setPageReportingOrder(0)
+	if got := order(); got != "0" {
+		t.Errorf("page_reporting_order %q, want 0", got)
+	}
+	if want := "guest-agent: lease: page_reporting_order 0\n"; !strings.HasSuffix(logs.String(), want) {
+		t.Errorf("a successful write logged %q, want it to end %q", logs.String(), want)
+	}
+
+	logs.Reset()
+	pageReportingOrderPath = filepath.Join(t.TempDir(), "missing", "page_reporting_order")
+	setPageReportingOrder(4)
+	if want := "guest-agent: lease: page_reporting_order 4 not set: "; !strings.Contains(logs.String(), want) {
+		t.Errorf("a failed write logged %q, want it to contain %q", logs.String(), want)
 	}
 }

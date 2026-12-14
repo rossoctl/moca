@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>The moca sandbox service · moca</title>
-<meta name="description" content="Interactive walkthrough of the moca sandbox service: the agent stays on your laptop, and every command runs in a fresh, isolated microVM on a shared service.">
+<title>Moca Sandbox · moca</title>
+<meta name="description" content="Interactive walkthrough of Moca Sandbox: the agent stays on your laptop, and every command runs in a fresh, isolated microVM on a shared service.">
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
 <style>
@@ -72,14 +72,14 @@
 <div class="max-w-5xl mx-auto px-0 pb-16">
 
   <header class="pt-10 pb-6">
-    <p class="eyebrow">moca · sandbox service · v0.11.0</p>
-    <h1 class="text-3xl sm:text-4xl font-bold mt-2 tracking-tight">The moca sandbox service</h1>
+    <p class="eyebrow">Moca Sandbox · v0.11.0</p>
+    <h1 class="text-3xl sm:text-4xl font-bold mt-2 tracking-tight">Moca Sandbox</h1>
     <p class="muted mt-3 max-w-2xl leading-relaxed">Your coding agent stays on your laptop. Every command it runs
       goes to a fresh, isolated microVM on a shared service. The agent keeps your files, your credentials and your
       editor. The service keeps the command away from all three. Step through one command, from the tool call to
       the patch you apply. Press Next for one step. Press Prev to go back one step. The wire box below the stage
       shows the messages of the current step. The messages stay until you move on.</p>
-    <p class="muted" style="margin-top:10px;font-size:13px"><a href="https://www.rossoctl.dev/moca/" target="_blank" rel="noopener">&lsaquo; moca docs</a> · written pages: <a href="https://www.rossoctl.dev/moca/sandbox/concepts/isolation" target="_blank" rel="noopener">Isolation and data handling</a>, <a href="https://www.rossoctl.dev/moca/sandbox/how-to/direct-api" target="_blank" rel="noopener">Call the sandbox API</a></p>
+    <p class="muted" style="margin-top:10px;font-size:13px"><a href="https://www.rossoctl.dev/moca/" target="_blank" rel="noopener">&lsaquo; moca docs</a> · written pages: <a href="https://www.rossoctl.dev/moca/sandbox/concepts/isolation" target="_blank" rel="noopener">Isolation and data handling</a>, <a href="https://www.rossoctl.dev/moca/sandbox/reference/direct-api" target="_blank" rel="noopener">Call the sandbox API</a></p>
   </header>
 
   <section class="card overflow-hidden">
@@ -90,7 +90,7 @@
       <span class="text-xs mono muted"><span class="legend-sw" style="background:var(--c-danger)"></span>VM end</span>
       <span class="text-xs mono muted"><span class="legend-sw" style="background:var(--c-ok)"></span>result / workspace</span>
     </div>
-    <div class="px-2 pt-2"><canvas id="stage" aria-label="Step-through diagram of the moca sandbox service: the coding agent on a laptop, the MCP server, the control plane, Redis, the relay, a sandbox worker and a microVM on a KVM host."></canvas></div>
+    <div class="px-2 pt-2"><canvas id="stage" aria-label="Step-through diagram of Moca Sandbox: the coding agent on a laptop, the MCP server, the control plane, Redis, the relay, a sandbox worker and a microVM on a KVM host."></canvas></div>
     <div class="px-5 pb-5">
       <div class="flex flex-wrap items-center gap-3 pt-2">
         <button id="prev" class="btn" aria-label="Previous step">&#8249; Prev</button>
@@ -117,7 +117,7 @@
     </blockquote>
     <p class="muted mt-3 max-w-3xl text-[15px] leading-relaxed">This is the positioning on the
       <a href="https://www.rossoctl.dev/moca/" target="_blank" rel="noopener">moca overview</a>: one of two
-      capabilities, usable alone or beside the harness. The harness runs the agent itself. The sandbox service
+      capabilities, usable alone or beside the harness. The harness runs the agent itself. Moca Sandbox
       runs the agent's commands. This page follows the second one.</p>
   </section>
 
@@ -168,7 +168,7 @@
 
   <footer class="mt-10 text-[11.5px] leading-relaxed muted">
     Sources: <a href="https://github.com/rossoctl/moca/blob/main/docs/sandbox/concepts/isolation.md" target="_blank" rel="noopener">Isolation and data handling</a>,
-    <a href="https://github.com/rossoctl/moca/blob/main/docs/sandbox/how-to/direct-api.md" target="_blank" rel="noopener">Call the sandbox API</a>,
+    <a href="https://github.com/rossoctl/moca/blob/main/docs/sandbox/reference/direct-api.md" target="_blank" rel="noopener">Call the sandbox API</a>,
     <a href="https://github.com/rossoctl/moca/blob/main/docs/api/client-guide.md" target="_blank" rel="noopener">Build a client</a>,
     <a href="https://github.com/rossoctl/moca/blob/main/docs/adrs/0024-sandbox-transport-remote-exec.md" target="_blank" rel="noopener">ADR-0024</a>,
     <a href="https://github.com/rossoctl/moca/blob/main/docs/adrs/0035-per-exec-microvm-warm-standby.md" target="_blank" rel="noopener">ADR-0035</a>.

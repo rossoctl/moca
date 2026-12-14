@@ -659,6 +659,7 @@ func (p *pool) normaliseLease(ctx context.Context, rp *runPool, vm VM, ph *Phase
 		CapBytes:           OutputCapBytes,
 		Lease:              true,
 		NormaliseWorkspace: true,
+		FPROrder:           p.cfg.leaseFPROrder(),
 	}, discardingSink{})
 	if ph != nil {
 		ph.Normalise = p.clk.Now().Sub(t0)
@@ -807,6 +808,7 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 		Abort:     abort, // nil for a process kind
 		// Every lease request restarts the guest's idle page-cache drop (F1).
 		CacheDropAfterS: leaseCacheDropS(p.cfg.leaseCacheDrop(e)),
+		FPROrder:        p.cfg.leaseFPROrder(),
 	}
 	if e.Kind == ExecKindProcessStart {
 		c.MaxProcesses = p.cfg.LeaseMaxProcesses

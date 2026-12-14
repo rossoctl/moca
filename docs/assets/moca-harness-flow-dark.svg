@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 392" width="780" height="392" role="img" aria-label="Your client or orchestrator sends work over HTTP, or with mocactl, to Moca Harness. The supervisor hands each connection to a warm worker, which runs the agent loop, keeps the session in Redis so it can resume by id, calls the models, and sends every command through the relay to a sandbox: a container, or a microVM per command.">
+<title>Your client or orchestrator sends work over HTTP, or with mocactl, to Moca Harness. The supervisor hands each connection to a warm worker, which runs the agent loop, keeps the session in Redis so it can resume by id, calls the models, and sends every command through the relay to a sandbox: a container, or a microVM per command.</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#8d8d8d"/></marker></defs>
+<rect x="186" y="28" width="580" height="272" rx="10" fill="#221416" stroke="#ff4d4d" stroke-width="1"/>
+<text x="202.0" y="50.0" font-family="'IBM Plex Mono', 'SFMono-Regular', Menlo, monospace" font-size="11" font-weight="500" fill="#ff4d4d" text-anchor="start" letter-spacing="1.2">MOCA HARNESS</text>
+<polyline points="158.0,140.0 204.0,140.0" fill="none" stroke="#8d8d8d" stroke-width="1.4" marker-end="url(#a)"/>
+<polyline points="356.0,140.0 384.0,140.0" fill="none" stroke="#8d8d8d" stroke-width="1.4" marker-end="url(#a)"/>
+<polyline points="546.0,140.0 598.0,140.0" fill="none" stroke="#8d8d8d" stroke-width="1.4" marker-end="url(#a)"/>
+<text x="572.0" y="130.0" font-family="'IBM Plex Mono', 'SFMono-Regular', Menlo, monospace" font-size="11" font-weight="400" fill="#a8a8a8" text-anchor="middle">relay</text>
+<polyline points="466.0,182.0 466.0,210.0" fill="none" stroke="#8d8d8d" stroke-width="1.4" marker-start="url(#a)" marker-end="url(#a)"/>
+<polyline points="546.0,168.0 572.0,168.0 572.0,250.0 675.0,250.0 675.0,334.0" fill="none" stroke="#8d8d8d" stroke-width="1.4" marker-end="url(#a)"/>
+<rect x="8" y="98" width="150" height="84" rx="6" fill="none" stroke="#6f6f6f" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="83.0" y="128.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#f4f4f4" text-anchor="middle">Your client</text>
+<text x="83.0" y="146.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a8a8" text-anchor="middle">HTTP /turn, /v1/runs,</text>
+<text x="83.0" y="162.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a8a8" text-anchor="middle">or mocactl</text>
+<rect x="206" y="98" width="150" height="84" rx="6" fill="#1c1c1c" stroke="#525252" stroke-width="1"/>
+<text x="281.0" y="128.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#f4f4f4" text-anchor="middle">Supervisor</text>
+<text x="281.0" y="146.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a8a8" text-anchor="middle">hands each connection</text>
+<text x="281.0" y="162.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a8a8" text-anchor="middle">to a warm worker</text>
+<rect x="386" y="98" width="160" height="84" rx="6" fill="#1c1c1c" stroke="#ff4d4d" stroke-width="1.5"/>
+<text x="466.0" y="136.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#f4f4f4" text-anchor="middle">Warm workers</text>
+<text x="466.0" y="154.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a8a8" text-anchor="middle">run the agent loop</text>
+<rect x="600" y="98" width="150" height="84" rx="6" fill="#1c1c1c" stroke="#525252" stroke-width="1"/>
+<text x="675.0" y="128.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#f4f4f4" text-anchor="middle">Sandbox</text>
+<text x="675.0" y="146.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a8a8" text-anchor="middle">a container, or a</text>
+<text x="675.0" y="162.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a8a8" text-anchor="middle">microVM per command</text>
+<path d="M386,219 a80.0,7 0 0 1 160,0 v56 a80.0,7 0 0 1 -160,0 z" fill="#1c1c1c" stroke="#525252" stroke-width="1"/>
+<path d="M386,219 a80.0,7 0 0 0 160,0" fill="none" stroke="#525252" stroke-width="1"/>
+<text x="466.0" y="247.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#f4f4f4" text-anchor="middle">Session state</text>
+<text x="466.0" y="265.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a8a8" text-anchor="middle">Redis; resume by id</text>
+<rect x="600" y="336" width="150" height="46" rx="6" fill="none" stroke="#6f6f6f" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="675.0" y="363.0" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#f4f4f4" text-anchor="middle">Models</text>
+</svg>

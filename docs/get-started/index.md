@@ -1,61 +1,27 @@
 ---
 title: Get started
-sidebar_label: Get started
-sidebar_position: 1
-description: Pick the right first page for what you want to do with moca, and see what each path needs.
+sidebar_label: Choose a path
+sidebar_position: 0
+description: Pick the Moca product to try first, Moca Harness on your laptop or Moca Sandbox with your coding agent, and follow its quickstart.
 doc_type: navigation
-audience: [evaluator, sandbox-user, harness-user, operator]
+audience: [evaluator, sandbox-user, harness-user]
 capability: both
 ---
 
 # Get started
 
-Pick the row that matches what you want to do.
+Pick one quickstart. Each one is complete on its own.
 
-| I want to…                                       | Capability                        | First page                                      | You need                                                                                       |
-| ------------------------------------------------ | --------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Point my coding agent at the sandbox service     | Sandbox service                   | [Sandbox quickstart](../sandbox/quickstart.md)  | Node.js 22+, `git`, a sandbox service deployment, its URL, and a GitHub account enrolled in it |
-| Try moca on my laptop in about five minutes      | Harness                           | [Harness quickstart](../harness/quickstart.md)  | Docker (or podman's `docker` CLI) with Compose, `curl`, and a model credential                 |
-| Use `mocactl` against a moca server someone runs | Harness                           | [Use mocactl](../harness/how-to/use-mocactl.md) | Node.js 22+ and the server's control-plane URL                                                 |
-| Deploy moca for a team                           | Harness, sandbox service, or both | [Deploy and operate](../operate/index.md)       | Depends on the path. The chooser lists each one                                                |
+|                  | [**Moca Sandbox quickstart**](sandbox-quickstart.md)                                                              | [**Moca Harness quickstart**](harness-quickstart.md)                               |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| **You will**     | Let your coding agent fix a failing test, with every command it runs in a fresh VM, and apply its work as a patch | Run Moca Harness under Docker Compose, send the agent work, and resume the session |
+| **Choose it if** | You use Claude Code, OpenCode, Codex, IBM Bob or Pi, and your team runs a Moca Sandbox deployment                 | You want to try Moca on your own machine, with nothing else to set up              |
+| **Time**         | About ten minutes                                                                                                 | About five minutes                                                                 |
+| **You need**     | A Moca Sandbox deployment and a GitHub account enrolled in it                                                     | Docker with Compose, and a model API key                                           |
 
-## Install the client
+**Not sure?** Start with the [Moca Harness quickstart](harness-quickstart.md). It is the only one you
+can run without a deployment. To see how a request flows before you start, step through the
+[interactive explainers](../explainers/index.md).
 
-The sandbox service and the harness share one client, `mocactl`:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/scripts/install-mocactl.sh | sh
-```
-
-What the installer does:
-
-- It needs Node.js 22 or later and `curl`.
-- It installs into `~/.local/bin`, never edits your shell's rc files, and checks the download's
-  SHA-256.
-- To choose a build, set `MOCACTL_VERSION`: `latest` (the default), `edge` (the newest build of
-  `main`) or a release tag such as `v0.10.0`.
-- To install somewhere else, set `MOCACTL_INSTALL_DIR`.
-
-```bash
-mocactl --version     # a release tag, edge-<sha>, or dev-<sha> from a checkout
-```
-
-Commands:
-
-- `mocactl sbx …` drives the **sandbox service**. It has its own login (`mocactl sbx login`).
-- The rest of `mocactl` (`login`, `run`, `sessions`, …) drives the **harness**.
-- `mocactl COMMAND --help` prints the syntax of one command.
-
-## What you cannot do locally (yet)
-
-There is no local way to run the **sandbox service**. It deploys to an OpenShift cluster plus
-one or more KVM hosts ([install](../operate/sandbox-service/install.md)). To try it, deploy
-it, or use your team's deployment: you need its URL and a GitHub account enrolled in it. The **harness** runs locally under
-Docker Compose, as a trial.
-
-## Next
-
-- New to the ideas? Read [Brain and hands](../harness/concepts/brain-and-hands.md) and
-  [How the sandbox service works](../sandbox/user-guide.md#how-it-works).
-- Checking maturity before you commit? Read
-  [Maturity and lifecycle](../reference/maturity-and-lifecycle.md).
+The full list of what each path needs is in [Prerequisites](../prerequisites.md). To run Moca for a
+team, see [Deploy and operate](../operate/index.md).

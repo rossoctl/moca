@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Moca: the harness and the sandbox · moca</title>
-<meta name="description" content="Interactive walkthrough of moca: the harness runs the agent, the sandbox service runs its commands, and both share one relay, one kind of sandbox worker and one control plane.">
+<meta name="description" content="Interactive walkthrough of moca: the harness runs the agent, Moca Sandbox runs its commands, and both share one relay, one kind of sandbox worker and one control plane.">
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
 <style>
@@ -96,7 +96,7 @@
       <div class="flex flex-wrap items-center gap-3 pt-2">
         <div class="flex rounded-lg overflow-hidden border" style="border-color:var(--line)">
           <button id="tabHarness" class="tabbtn on">A harness turn</button>
-          <button id="tabSandbox" class="tabbtn">The sandbox service</button>
+          <button id="tabSandbox" class="tabbtn">Moca Sandbox</button>
           <button id="tabShared" class="tabbtn">One control plane</button>
         </div>
         <button id="prev" class="btn" aria-label="Previous step">&#8249; Prev</button>
@@ -118,7 +118,7 @@
     <p class="eyebrow">The decision</p>
     <blockquote class="mt-3 text-xl sm:text-2xl font-medium leading-snug max-w-3xl border-l-4 pl-5" style="border-color:var(--accent)">
       Keep the agent's commands away from the agent's process. The two capabilities differ only in where the agent
-      runs. The harness keeps the agent in a warm worker. The sandbox service keeps it on your laptop.
+      runs. The harness keeps the agent in a warm worker. Moca Sandbox keeps it on your laptop.
     </blockquote>
     <p class="muted mt-3 max-w-3xl text-[15px] leading-relaxed">This is the positioning on the
       <a href="https://www.rossoctl.dev/moca/" target="_blank" rel="noopener">moca overview</a>. Use one capability
@@ -129,7 +129,7 @@
     <div class="card p-5">
       <h3>Which one do I want?</h3>
       <ul class="mt-3 space-y-2 text-[14px] leading-relaxed">
-        <li><strong>Sandbox service:</strong> a coding agent on your laptop edits and tests code without running anything on the laptop; get a reviewable patch back.</li>
+        <li><strong>Moca Sandbox:</strong> a coding agent on your laptop edits and tests code without running anything on the laptop; get a reviewable patch back.</li>
         <li><strong>Harness:</strong> run many agent sessions on a few warm processes, resumable after a restart; dispatch units of work over HTTP.</li>
         <li><strong>Both:</strong> with <span class="mono text-[12.5px]">SH_ROUTE_PROFILE=combined</span>, one deployment serves sessions and sandboxes from one template store.</li>
       </ul>
@@ -157,7 +157,7 @@
       <p class="mt-3 text-[14px] leading-relaxed">A harness session runs its tools in the harness's own sandbox.
         A sandbox-service workspace is a separate thing. <span class="mono text-[12.5px]">mocactl sbx</span> commands
         neither see nor manage a harness session's sandbox.</p>
-      <p class="muted mt-3 text-[12.5px] leading-relaxed">Not a fit today: a sandbox service on your laptop (it needs
+      <p class="muted mt-3 text-[12.5px] leading-relaxed">Not a fit today: a Moca Sandbox deployment on your laptop (it needs
         OpenShift and a KVM host), scheduled dispatch (no P6 design yet, #536), and a hosted service (moca is
         self-hosted only).</p>
     </div>
@@ -647,7 +647,7 @@ var H_STEPS = [
 ];
 
 /* =====================================================================
-   TAB 2 — the sandbox service
+   TAB 2 — Moca Sandbox
    ===================================================================== */
 var S_STEPS = [
 {
@@ -731,10 +731,10 @@ var S_STEPS = [
 var C_STEPS = [
 {
   title: 'Two capabilities, one runtime',
-  body: 'Both capabilities run agent work in a sandbox. They differ in where the agent runs. The harness runs the agent in a warm worker. The sandbox service runs the agent on your laptop. The relay, the sandbox workers and the tiers are the same.',
+  body: 'Both capabilities run agent work in a sandbox. They differ in where the agent runs. The harness runs the agent in a warm worker. Moca Sandbox runs the agent on your laptop. The relay, the sandbox workers and the tiers are the same.',
   wire: ['harness: warm worker runs the agent · sandbox runs its tools',
-         'sandbox service: the laptop runs the agent · the service runs its commands'],
-  chips: ['harness = moca runs the agent', 'sandbox service = your laptop runs the agent'],
+         'Moca Sandbox: the laptop runs the agent · the service runs its commands'],
+  chips: ['harness = moca runs the agent', 'Moca Sandbox = your laptop runs the agent'],
   dur: 4000,
   commit: function(){},
   overlay: function(t){
@@ -794,7 +794,7 @@ var TABS = {
     steps: H_STEPS
   },
   sandbox: {
-    label: 'The sandbox service', btn: 'tabSandbox', profile: 'sandbox',
+    label: 'Moca Sandbox', btn: 'tabSandbox', profile: 'sandbox',
     dim: ['client','sup','pool','redis'],
     edges: ['agent-mcp','mcp-cp','mcp-relay','relay-sbx','sbx-vm','vm-ws'],
     steps: S_STEPS

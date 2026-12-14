@@ -84,7 +84,7 @@ func TestRequestWithoutLeaseFieldsIsByteIdenticalToToday(t *testing.T) {
 	}
 	// omitempty keeps a non-lease request on the wire exactly as it was before the
 	// lease fields existed, so an old guest and a new host stay compatible.
-	for _, key := range []string{`"lease"`, `"normalise_workspace"`} {
+	for _, key := range []string{`"lease"`, `"normalise_workspace"`, `"fpr_order"`} {
 		if strings.Contains(string(p), key) {
 			t.Fatalf("request JSON %s carries %s", p, key)
 		}
@@ -106,6 +106,31 @@ func TestRequestLeaseFieldsRoundTrip(t *testing.T) {
 	}
 	if !req.Lease || !req.NormaliseWorkspace {
 		t.Fatalf("req = %+v, want both lease flags set", req)
+	}
+}
+
+// #1314: fpr_order 0 is an order (4 KiB pages), not "unset", so it is sent, and a request
+// without the field decodes to nil, the kernel's order.
+func TestRequestFPROrderRoundTrip(t *testing.T) {
+	for _, want := range []*uint32{nil, new(uint32(0)), new(uint32(4))} {
+		var buf bytes.Buffer
+		if err := WriteJSON(&buf, KindRequest, Request{Command: "true", Lease: true, FPROrder: want}); err != nil {
+			t.Fatalf("WriteJSON: %v", err)
+		}
+		_, p, err := ReadFrame(&buf)
+		if err != nil {
+			t.Fatalf("ReadFrame: %v", err)
+		}
+		var req Request
+		if err := DecodeJSON(p, &req); err != nil {
+			t.Fatalf("DecodeJSON: %v", err)
+		}
+		switch {
+		case want == nil && req.FPROrder != nil:
+			t.Errorf("%s: fpr_order %d, want none", p, *req.FPROrder)
+		case want != nil && (req.FPROrder == nil || *req.FPROrder != *want):
+			t.Errorf("%s: fpr_order %v, want %d", p, req.FPROrder, *want)
+		}
 	}
 }
 

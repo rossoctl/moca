@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lease mode · moca</title>
-<meta name="description" content="Interactive walkthrough of the sandbox service's lease mode: what a lease keeps between commands, and what it costs.">
+<meta name="description" content="Interactive walkthrough of Moca Sandbox's lease mode: what a lease keeps between commands, and what it costs.">
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
 <style>
@@ -71,7 +71,7 @@
 <div class="max-w-5xl mx-auto px-0 pb-16">
 
   <header class="pt-10 pb-6">
-    <p class="eyebrow">moca · sandbox service · ADR-0048</p>
+    <p class="eyebrow">Moca Sandbox · ADR-0048</p>
     <h1 class="text-3xl sm:text-4xl font-bold mt-2 tracking-tight">Lease mode</h1>
     <p class="muted mt-3 max-w-2xl leading-relaxed">Per-<span class="mono text-sm">Exec</span> mode gives each Exec a fresh microVM.
       Files persist. Nothing else persists. Repeated CPU-heavy work pays a cold start every time.
@@ -179,7 +179,7 @@
         <h3 class="font-semibold mt-1">Self-operated service</h3>
         <p class="muted text-sm mt-2 leading-relaxed">A build-vs-adopt assessment (2026-11-05) required
         self-operation, your own identity provider, and no vendor control plane. A hosted
-        resident provider does not meet that bound. So the warm guest comes to the sandbox service,
+        resident provider does not meet that bound. So the warm guest comes to Moca Sandbox,
         as an opt-in mode.</p></div>
     </div>
   </section>
