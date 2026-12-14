@@ -29,6 +29,7 @@ import {
 import { PI_SCHEMAS } from '../src/schemas.js';
 import { LEASE_PROCESSES_RULE, LEASE_RULE, TOOL_NAMES } from '../src/tools.js';
 import { fakeExecRelay, type FakeExecAnswer } from './helpers/fake-relay.js';
+import { png } from './helpers/images.js';
 import { received } from './helpers/received.js';
 
 const res = (over: Partial<ExecResult> = {}): ExecResult => ({
@@ -695,6 +696,18 @@ describe('lease mode (plan 4, spec §5)', () => {
       '[sandbox] guest restarted (grace_limit, 14:03): /tmp, installs outside /workspace and background processes are gone\n' +
         "sandbox failure, not your command's output: lease_ended(grace_limit); the command may have partly run",
     );
+  });
+
+  it("read's image goes over MCP as an image block; a notice joins its text line (#1355)", async () => {
+    const file = png(4, 3);
+    const end = ev({ state: 'end', reason: 'idle' });
+    const { client } = await connect({ exec: async () => res({ stdout: file, lease: [end] }) });
+    const r = await client.callTool({ name: 'read', arguments: { path: 'p.png' } });
+    expect(r.isError).toBeFalsy();
+    expect(r.content).toEqual([
+      { type: 'text', text: `${END_IDLE}\nRead image file [image/png] (4x3, ${file.length}B)` },
+      { type: 'image', data: file.toString('base64'), mimeType: 'image/png' },
+    ]);
   });
 
   it("collects edit's two Execs into one result; a start shows only without an end", async () => {

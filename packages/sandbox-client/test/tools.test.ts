@@ -30,6 +30,7 @@ import { execFailureText } from '../src/mcp-server.js';
 import {
   FILE_TOOL_TIMEOUT_S,
   MAX_BYTES,
+  MAX_IMAGE_BYTES,
   MAX_STDIN_BYTES,
   MAX_LINES,
   PROCESS_TOOL_NAMES,
@@ -38,7 +39,9 @@ import {
   ToolInputError,
   writeFileCommand,
   type SandboxTool,
+  type ToolContent,
 } from '../src/tools.js';
+import { chunk, gif, jpeg, png, webp } from './helpers/images.js';
 
 const res = (over: Partial<ExecResult> = {}): ExecResult => ({
   stdout: Buffer.alloc(0),
@@ -116,7 +119,9 @@ function local() {
 
 const remote = () => new Map(sandboxTools({ info: async () => '' }).map((x) => [x.name, x]));
 const t = (tools: Map<string, SandboxTool>, n: string) => tools.get(n)!;
-const txt = (r: { content: { text: string }[] }) => r.content.map((c) => c.text).join('');
+/** The result's text. An image shows as `<image/png>`, so one never passes for text. */
+const txt = (r: { content: ToolContent[] }) =>
+  r.content.map((c) => (c.type === 'text' ? c.text : `<${c.mimeType}>`)).join('');
 // The real-rg tests skip only off CI: CI installs ripgrep, so a missing rg there fails loudly.
 const skipRg = !process.env.CI && Boolean(spawnSync('rg', ['--version']).error);
 
@@ -490,6 +495,140 @@ describe('sandbox tools (SBX0 §6.4)', () => {
     const big = await t(remote(), 'read').run({ path: 'big' }, s.exec);
     expect(big.isError).toBe(true);
     expect(txt(big)).toMatch(/larger than 8 MiB/);
+  });
+
+  describe('read: images (#1355)', () => {
+    /** `read` of /workspace/pic, whose `cat` answers `stdout`. */
+    const readOf = async (stdout: Buffer, over: Partial<ExecResult> = {}) =>
+      t(remote(), 'read').run({ path: 'pic' }, scripted(res({ stdout, ...over })).exec);
+    const SHRINK =
+      "make a smaller copy with bash (ImageMagick's `magick '/workspace/pic' -resize 2000x2000 " +
+      "/tmp/small.png`, or Python's Pillow, if the sandbox has them) and read that";
+    const unreadable = (bytes: number, mimeType: string) =>
+      `/workspace/pic is a binary file (${bytes} bytes) that starts like an ${mimeType} image, ` +
+      'but its header could not be read; not shown';
+
+    it("a PNG comes back as the image after Pi's text line, from one cat through a real shell", async () => {
+      const l = local();
+      const file = png(3, 2);
+      writeFileSync(join(l.dir, 'p.png'), file);
+      const r = await t(l.tools, 'read').run({ path: 'p.png' }, l.exec);
+      expect(r).toEqual({
+        content: [
+          { type: 'text', text: `Read image file [image/png] (3x2, ${file.length}B)` },
+          { type: 'image', data: file.toString('base64'), mimeType: 'image/png' },
+        ],
+      });
+      expect(l.count()).toBe(1);
+    });
+
+    it.each([
+      [
+        'a PNG with a chunk before its IDAT',
+        png(5, 4, [chunk('tEXt', Buffer.from('k\0v'))]),
+        'image/png',
+        '5x4',
+      ],
+      [
+        'a JPEG: its frame header after an APP0, a DHT and a fill byte',
+        jpeg(640, 480),
+        'image/jpeg',
+        '640x480',
+      ],
+      ['a progressive JPEG (SOF2)', jpeg(800, 600, 0xc2), 'image/jpeg', '800x600'],
+      ['a GIF', gif(300, 200), 'image/gif', '300x200'],
+      [
+        'a lossy WebP, its scale bits masked off',
+        webp('VP8 ', 640 | 0x8000, 480 | 0x4000),
+        'image/webp',
+        '640x480',
+      ],
+      ['a lossless WebP', webp('VP8L', 500, 400), 'image/webp', '500x400'],
+      ['an extended WebP', webp('VP8X', 1024, 768), 'image/webp', '1024x768'],
+    ])('%s is sent with its type and size', async (_, file, mimeType, dims) => {
+      const r = await readOf(file);
+      expect(r.isError).toBeFalsy();
+      expect(r.content).toEqual([
+        { type: 'text', text: `Read image file [${mimeType}] (${dims}, ${file.length}B)` },
+        { type: 'image', data: file.toString('base64'), mimeType },
+      ]);
+    });
+
+    it('an animated PNG and a JPEG-LS file are binary files, as Pi has them', async () => {
+      const apng = png(2, 2, [chunk('acTL', Buffer.alloc(8))]);
+      expect(txt(await readOf(apng))).toBe(
+        `/workspace/pic is a binary file (${apng.length} bytes); not shown`,
+      );
+      const jls = Buffer.from([0xff, 0xd8, 0xff, 0xf7, 0, 11, 8, 0, 2, 0, 2]);
+      expect(txt(await readOf(jls))).toBe('/workspace/pic is a binary file (11 bytes); not shown');
+    });
+
+    it('a text file that starts with "GIF" is text: a GIF needs its whole signature', async () => {
+      expect(txt(await readOf(Buffer.from('GIFs are short animations\n')))).toBe(
+        'GIFs are short animations\n',
+      );
+    });
+
+    it('a file that starts like an image but whose header cannot be read is not sent', async () => {
+      const cut = png(2, 2).subarray(0, 18); // IHDR cut off before the height
+      const noScan = Buffer.from([0xff, 0xd8, 0xff, 0xda, 0, 2, 0]); // a scan before any frame header
+      for (const [file, mimeType] of [
+        [cut, 'image/png'],
+        [png(0, 2), 'image/png'], // width 0
+        [noScan, 'image/jpeg'],
+        [jpeg(640, 480).subarray(0, 32), 'image/jpeg'], // cut inside the frame header
+      ] as const) {
+        const r = await readOf(file);
+        expect(r.isError).toBeFalsy();
+        expect(txt(r)).toBe(unreadable(file.length, mimeType));
+      }
+    });
+
+    it('8000 pixels a side is sent, 8001 is refused with how to shrink it', async () => {
+      for (const file of [png(8000, 1), png(1, 8000)]) {
+        expect((await readOf(file)).content[1]).toMatchObject({ type: 'image' });
+      }
+      for (const [w, h] of [
+        [8001, 1],
+        [1, 8001],
+      ]) {
+        const r = await readOf(png(w!, h!));
+        expect(r.isError).toBe(true);
+        expect(txt(r)).toBe(
+          `/workspace/pic is a ${w}x${h} image/png image, over the 8000 pixels a side an image ` +
+            `can be sent at; ${SHRINK}`,
+        );
+      }
+    });
+
+    it('3.4 MB, 4.5 MB as base64, is sent; a byte more is refused with how to shrink it', async () => {
+      const head = png(1, 1);
+      const sized = (n: number) => Buffer.concat([head, Buffer.alloc(n - head.length)]);
+      const at = await readOf(sized(MAX_IMAGE_BYTES));
+      expect(at.isError).toBeFalsy();
+      const image = at.content[1]!;
+      expect(image.type === 'image' && image.data.length).toBe(4.5 * 1024 * 1024);
+      const over = await readOf(sized(MAX_IMAGE_BYTES + 1));
+      expect(over.isError).toBe(true);
+      expect(txt(over)).toBe(
+        `/workspace/pic is an image/png image of 3.4MB, over the 3.4MB an image can be sent at; ${SHRINK}`,
+      );
+    });
+
+    it('an image cut at the 8 MiB cap is refused as an image, not sent to sed', async () => {
+      const r = await readOf(png(1, 1), { truncated: true });
+      expect(r.isError).toBe(true);
+      expect(txt(r)).toBe(
+        `/workspace/pic is an image/png image larger than 8 MiB, the sandbox's output cap; ${SHRINK}`,
+      );
+    });
+
+    it('the description says which images it sends, and their limits', () => {
+      expect(t(remote(), 'read').description).toContain(
+        'Supports text files and images (jpg, png, gif, webp); an image is sent as an attachment, ' +
+          'not resized, up to 3.4MB and 8000 pixels a side.',
+      );
+    });
   });
 
   it('a file tool that ran out of its timeout says so', async () => {

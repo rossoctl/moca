@@ -47,6 +47,14 @@ export const FILE_TOOL_TIMEOUT_S = 60;
  * stdin needs some of it. `write`, `edit` and `mocactl sbx push`/`put` refuse more.
  */
 export const MAX_STDIN_BYTES = 14 * 1024 * 1024;
+/**
+ * The largest image `read` returns (#1355): Pi's limit, 4.5 MB of base64, which leaves headroom
+ * below the Claude API's 5 MB per image. Pi resizes a larger image; this package has no image
+ * library (ADR-0042), so `read` refuses it and says how to make a smaller copy.
+ */
+export const MAX_IMAGE_BYTES = Math.floor((4.5 * 1024 * 1024) / 4) * 3;
+/** The Claude API refuses an image longer than this on either side; `read` refuses it first. */
+export const MAX_IMAGE_SIDE = 8000;
 export const TOOL_NAMES = [
   'bash',
   'read',
@@ -96,8 +104,12 @@ export const PROCESS_RULE =
 export const RESET_ENDED_TEXT = 'lease ended (reset): the next command starts a new guest';
 export const RESET_NONE_TEXT = 'no lease to reset';
 
+/** A tool result's content: text, or an image `read` returned, in MCP's ImageContent shape. */
+export type ToolContent =
+  { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+
 export interface ToolResult {
-  content: { type: 'text'; text: string }[];
+  content: ToolContent[];
   isError?: boolean;
 }
 
@@ -252,6 +264,143 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+const ascii = (b: Buffer, at: number, s: string): boolean =>
+  b.length >= at + s.length && b.toString('latin1', at, at + s.length) === s;
+
+/**
+ * The image types `read` returns as images (Pi's: jpg, png, gif, webp), told by their first bytes
+ * as Pi's `detectSupportedImageMimeType` tells them, so no image library is needed. Pi leaves out
+ * an animated PNG and a JPEG-LS file, so this does too: both are then binary files. One change: a
+ * GIF needs its whole signature, not just `GIF`. Pi decodes every image and drops one that fails,
+ * but nothing decodes here, so a text file starting "GIFs are…" would go to the API as an image.
+ */
+export function imageMimeType(b: Buffer): string | undefined {
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+    return b[3] === 0xf7 ? undefined : 'image/jpeg';
+  }
+  if (
+    b.length >= 16 &&
+    b.subarray(0, 8).equals(PNG_SIGNATURE) &&
+    b.readUInt32BE(8) === 13 &&
+    ascii(b, 12, 'IHDR')
+  ) {
+    return animatedPng(b) ? undefined : 'image/png';
+  }
+  if (ascii(b, 0, 'GIF87a') || ascii(b, 0, 'GIF89a')) return 'image/gif';
+  if (ascii(b, 0, 'RIFF') && ascii(b, 8, 'WEBP')) return 'image/webp';
+  return undefined;
+}
+
+/** A PNG with an `acTL` chunk before its first `IDAT` is animated (APNG). */
+function animatedPng(b: Buffer): boolean {
+  for (let at = 8; at + 8 <= b.length;) {
+    if (ascii(b, at + 4, 'acTL')) return true;
+    if (ascii(b, at + 4, 'IDAT')) return false;
+    at += 12 + b.readUInt32BE(at);
+  }
+  return false;
+}
+
+/**
+ * An image's width and height from its header, or undefined when the header is cut short or makes
+ * no sense: a file that only looks like an image is not sent, since the API refuses it.
+ */
+export function imageSize(
+  b: Buffer,
+  mimeType: string,
+): { width: number; height: number } | undefined {
+  let size: { width: number; height: number } | undefined;
+  try {
+    if (mimeType === 'image/png') size = { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+    else if (mimeType === 'image/gif')
+      size = { width: b.readUInt16LE(6), height: b.readUInt16LE(8) };
+    else if (mimeType === 'image/jpeg') size = jpegSize(b);
+    else if (ascii(b, 12, 'VP8X')) {
+      size = { width: 1 + b.readUIntLE(24, 3), height: 1 + b.readUIntLE(27, 3) };
+    } else if (ascii(b, 12, 'VP8L')) {
+      const v = b.readUInt32LE(21);
+      size = { width: 1 + (v & 0x3fff), height: 1 + ((v >>> 14) & 0x3fff) };
+    } else if (ascii(b, 12, 'VP8 ')) {
+      size = { width: b.readUInt16LE(26) & 0x3fff, height: b.readUInt16LE(28) & 0x3fff };
+    }
+  } catch {
+    // A read past the end (RangeError): the header is cut short.
+    return undefined;
+  }
+  return size && size.width > 0 && size.height > 0 ? size : undefined;
+}
+
+/** A JPEG's size, from its first frame header (SOFn), walking the segments before it. */
+function jpegSize(b: Buffer): { width: number; height: number } | undefined {
+  let at = 2;
+  while (at + 4 <= b.length) {
+    if (b[at] !== 0xff) return undefined;
+    const marker = b[at + 1]!;
+    if (marker === 0xff) {
+      at++; // a fill byte
+      continue;
+    }
+    // TEM, RSTn and SOI have no length; EOI or the scan before any frame header means none.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      at += 2;
+      continue;
+    }
+    if (marker === 0xd9 || marker === 0xda) return undefined;
+    // SOF0-SOF15 less DHT (C4), JPG (C8) and DAC (CC): length, precision, height, width.
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { height: b.readUInt16BE(at + 5), width: b.readUInt16BE(at + 7) };
+    }
+    at += 2 + b.readUInt16BE(at + 2);
+  }
+  return undefined;
+}
+
+/**
+ * `read`'s answer for an image (#1355): the image itself, after a text line as Pi's has it, or a
+ * refusal that says how to make a copy the model can take. Never resized (see MAX_IMAGE_BYTES).
+ */
+function imageResult(path: string, mimeType: string, r: ExecResult): ToolResult {
+  const shrink =
+    `make a smaller copy with bash (ImageMagick's \`magick ${q(path)} -resize 2000x2000 ` +
+    `/tmp/small.png\`, or Python's Pillow, if the sandbox has them) and read that`;
+  if (r.truncated) {
+    return err(
+      `${path} is an ${mimeType} image larger than 8 MiB, the sandbox's output cap; ${shrink}`,
+    );
+  }
+  if (r.stdout.length > MAX_IMAGE_BYTES) {
+    return err(
+      `${path} is an ${mimeType} image of ${formatSize(r.stdout.length)}, over the ` +
+        `${formatSize(MAX_IMAGE_BYTES)} an image can be sent at; ${shrink}`,
+    );
+  }
+  const size = imageSize(r.stdout, mimeType);
+  if (!size) {
+    return ok(
+      `${path} is a binary file (${r.stdout.length} bytes) that starts like an ${mimeType} ` +
+        'image, but its header could not be read; not shown',
+    );
+  }
+  const dims = `${size.width}x${size.height}`;
+  if (size.width > MAX_IMAGE_SIDE || size.height > MAX_IMAGE_SIDE) {
+    return err(
+      `${path} is a ${dims} ${mimeType} image, over the ${MAX_IMAGE_SIDE} pixels a side an ` +
+        `image can be sent at; ${shrink}`,
+    );
+  }
+  return {
+    content: [
+      {
+        type: 'text',
+        text: `Read image file [${mimeType}] (${dims}, ${formatSize(r.stdout.length)})`,
+      },
+      { type: 'image', data: r.stdout.toString('base64'), mimeType },
+    ],
+  };
+}
+
 /** The last `max` bytes of `s`, starting on a character boundary. */
 function lastBytes(s: string, max: number): string {
   const b = Buffer.from(s);
@@ -373,9 +522,11 @@ export function sandboxTools(o: {
   const read: SandboxTool = {
     name: 'read',
     description:
-      `Read the contents of a file in the sandbox. Output is truncated to ${size} (whichever is hit ` +
-      'first); use offset/limit for large files, and continue with offset until complete. ' +
-      rules,
+      'Read the contents of a file in the sandbox. Supports text files and images (jpg, png, gif, ' +
+      `webp); an image is sent as an attachment, not resized, up to ${formatSize(MAX_IMAGE_BYTES)} ` +
+      `and ${MAX_IMAGE_SIDE} pixels a side. For a text file, output is truncated to ${size} ` +
+      '(whichever is hit first); use offset/limit for large files, and continue with offset until ' +
+      `complete. ${rules}`,
     inputSchema: PI_SCHEMAS.read as unknown as Record<string, unknown>,
     async run(a, exec, signal) {
       const path = at(str(a, 'path'));
@@ -384,6 +535,10 @@ export function sandboxTools(o: {
       const limit = optInt(a, 'limit', 1);
       const r = await exec(`cat -- ${q(path)}`, fileOpts(signal));
       if (r.exitCode !== 0) return err(`Could not read ${path}: ${why(r)}`);
+      // Before the 8 MiB check: a cut-off image still starts with its signature, and reading it
+      // in parts with sed is no use.
+      const mimeType = imageMimeType(r.stdout);
+      if (mimeType) return imageResult(path, mimeType, r);
       if (r.truncated) {
         return err(
           `${path} is larger than 8 MiB, the sandbox's output cap; read it in parts with bash ` +
