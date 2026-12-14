@@ -20,6 +20,18 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.58.0
+
+The host agent reports its moca version; `sbx hosts` shows it
+([#1344](https://github.com/rossoctl/moca/pull/1344)). Additive:
+
+- `POST /v1/hosts/{host}/inventory` takes an optional `version`: the moca commit the reporting
+  agent is (the checkout its units hard-wire, `/srv/sbx/src`). Absent from an older agent; a
+  non-sha value is dropped, so an odd agent changes nothing.
+- `GET /v1/templates`' `hosts` entries carry it back as `version` (present only from an agent that
+  reports it), so a control plane / backend version skew is a query (`mocactl sbx hosts` prints it
+  beside each host), not host archaeology.
+
 ## 1.57.0
 
 Host limits the control plane may narrow, placement first
