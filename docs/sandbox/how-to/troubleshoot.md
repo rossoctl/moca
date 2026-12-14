@@ -193,6 +193,11 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   ordinary JPEG copy.
 - **`read` says an image is "not shown, since images are turned off for this server"**: the
   agent was started with `MOCACTL_SBX_READ_IMAGES=0`. Unset it and restart the agent.
+- **The model's API refuses a request as too large (`request_too_large`), or as holding too many
+  images, after the agent has read many images**: every request carries every image read so far
+  in the conversation
+  ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). Start a
+  new conversation.
 - **The agent's model rejects a request because it holds an image**: the model takes no images.
   Start the agent with `MOCACTL_SBX_READ_IMAGES=0`, so that `read` describes images instead of
   sending them

@@ -92,9 +92,20 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
 - **`read` refuses a file over 8 MiB**, the most output one command can return. The agent reads
   such a file in parts with `bash`.
 - **`read` sends a JPEG, PNG, GIF or WebP file as an image**, of up to about 3.4 MiB and
-  3000 pixels on each side. An animated PNG is not sent as an image. The side limit keeps a long
-  session working: once a conversation holds more than 20 images, the model's API applies a
-  stricter limit to every image in it.
+  3000 pixels on each side. An animated PNG is not sent as an image. Once a request holds more
+  than 20 images, the model's API applies a stricter limit to each one, counting every image from
+  earlier in the conversation. The API's docs give 3000 pixels as within that limit on every
+  platform.
+- **Nothing limits the images in a conversation as a whole.** The agent resends the whole
+  conversation with every request, images included, and the model's API limits each request:
+  - by size: 128 MB on the Claude API; 32 MB on Microsoft Foundry, Claude Platform on AWS and
+    Anthropic-managed Google Cloud; 30 MB on Google-managed Google Cloud; 20 MB on Amazon
+    Bedrock. An image at `read`'s limit takes about 4.7 MB of a request, so five of them pass
+    Bedrock's limit and seven pass 32 MB. Most screenshots are much smaller;
+  - by count: 100 images for a model with a 200,000-token context window, 600 for other models.
+
+  When a long session reaches one of these limits, start a new conversation.
+
 - **`read` does not resize images.** It refuses a larger one, and gives the agent an ImageMagick
   command that makes a smaller JPEG copy in `/workspace/.sbx`, for the agent to read instead. The
   copy outlasts the command, and a pull never brings it back. ImageMagick or Python's Pillow
