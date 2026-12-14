@@ -50,14 +50,14 @@ Every route takes the user's control-plane API token (`Authorization: Bearer`, s
 when `SH_REQUIRE_AUTH` is off. A missing token is `401 token_required`; a session token or a bad
 token is `401 token_invalid`.
 
-| Route                                            | Success                                                                                                            | Errors                                                                                                                     |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| `POST /workloads`                                | `201` workload plus `upload` grant                                                                                 | `400`, `409 workload_name_taken`, `429 workload_quota_exceeded`                                                            |
-| `POST /workloads/{name}/uploads`                 | `201` a fresh grant                                                                                                | `404`, `409 workload_not_awaiting_upload`                                                                                  |
-| `POST /workloads/{name}/activate` `{"revision"}` | `200` workload, status `ready`; for a workload with sandboxes, `202` status `provisioning` until all have attached | `400 revision_invalid`, `404`, `409 workload_already_active`, `409 workload_not_activatable`, and Context Service's `409`s |
-| `GET /workloads`                                 | `200` the caller's own workloads                                                                                   | —                                                                                                                          |
-| `GET /workloads/{name}`                          | `200` workload                                                                                                     | `404`                                                                                                                      |
-| `DELETE /workloads/{name}`                       | `204` (`202`, status `deleting`, while a workload's own sandboxes are still terminating: repeat the `DELETE`)      | `404 workload_already_deleted`, `404`, `409`                                                                               |
+| Route                                            | Success                                                                                                            | Errors                                                                                                                                                                                   |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /workloads`                                | `201` workload plus `upload` grant                                                                                 | `400`, `409 workload_name_taken`, `429 workload_quota_exceeded`                                                                                                                          |
+| `POST /workloads/{name}/uploads`                 | `201` a fresh grant                                                                                                | `404`, `409 workload_not_awaiting_upload`                                                                                                                                                |
+| `POST /workloads/{name}/activate` `{"revision"}` | `200` workload, status `ready`; for a workload with sandboxes, `202` status `provisioning` until all have attached | `400 revision_invalid`, `404`, `409 workload_already_active`, `409 workload_not_activatable`, `409 workload_state_changed`, `409 workload_object_conflict`, and Context Service's `409`s |
+| `GET /workloads`                                 | `200` the caller's own workloads                                                                                   | —                                                                                                                                                                                        |
+| `GET /workloads/{name}`                          | `200` workload                                                                                                     | `404`                                                                                                                                                                                    |
+| `DELETE /workloads/{name}`                       | `204` (`202`, status `deleting`, while a workload's own sandboxes are still terminating: repeat the `DELETE`)      | `404 workload_already_deleted`, `404`, `409`                                                                                                                                             |
 
 `POST /workloads` takes `name` (a lowercase Kubernetes name of at most 50 characters; generated if
 omitted), `contextType` (`workspace`, the default, `state`, `memory`, `knowledge` or `artifacts`)
@@ -117,8 +117,8 @@ Context, so a request from before the delete cannot act on the workload that now
 `provisioning` record: to move it to `ready` once all its sandboxes have attached, or, for a
 mounted workload whose sandboxes have not all attached, to record `error: seed_bundle_missing`
 when the provisioner no longer holds the bundle ([below](#a-mounted-context-workspacemount)), by
-the same compare-and-set, so a read can neither resurrect a deleted workload nor overwrite a concurrent
-lifecycle change.
+the same compare-and-set, so a read can neither resurrect a deleted workload nor overwrite a
+concurrent lifecycle change.
 
 A request that loses a race with another lifecycle request, such as an activation racing a delete,
 answers `409 workload_state_changed` and changes nothing. Context Service failures answer
@@ -133,10 +133,10 @@ workload, like a missing one, is `404 workload_not_found`. A workload that is no
 run with no token is `401 token_required`. Every workload run while the routes are off answers
 `501 workload_runs_unavailable`. An async turn (`POST /v1/sessions/{id}/turns`) naming a
 `workloadId` is refused `501 workload_runs_unavailable` too, at submission; `/runs` with
-`"async": true` is refused `400 async_removed`, whatever it names. Authentication still comes first: on a
-deployment with `SH_REQUIRE_AUTH=true` (as `deploy/k8s` sets), a request with no token is
-`401 token_required` before either check. The
-sandbox tier is the session's, chosen as for any other run.
+`"async": true` is refused `400 async_removed`, whatever it names. Authentication still comes
+first: on a deployment with `SH_REQUIRE_AUTH=true` (as `deploy/k8s` sets), a request with no token
+is `401 token_required` before either check. The sandbox tier is the session's, chosen as for any
+other run.
 
 Delivery is lazy. Moca downloads the frozen bundle from Context Service's trusted export
 (`GET /internal/v1/namespaces/{ns}/contexts/{name}/revisions/{sha256}/bundle`) only when the
