@@ -42,8 +42,12 @@ service SandboxExec {
   rpc Abort(AbortRequest) returns (AbortResponse);    // cancel a running command
   rpc LeaseControl(LeaseControlRequest) returns (LeaseControlResponse);       // lease mode only
   rpc LeaseKeepalive(LeaseKeepaliveRequest) returns (LeaseKeepaliveResponse); // lease mode only
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);   // the sandbox has ended: free its workspace
 }
 ```
+
+`Release` is sent once, at delete: see
+[Releasing the workspace when you delete](#releasing-the-workspace-when-you-delete).
 
 The two lease calls matter only for a sandbox in a lease mode: see [Lease mode](#lease-mode). At
 `lease+processes`, an `Exec` can also start and manage a tracked process instead of running a
@@ -132,6 +136,13 @@ A sandbox token is an Ed25519-signed JWT (`typ: moca-sandbox+jwt`) bound to one 
 - **It lives 15 minutes by default** (the deployment sets it), and never past the sandbox's own
   expiry.
 - **Get one by running `SBX_TOKEN_CMD`.** Keep it in memory; never write it to disk or a log.
+- **If the token command fails**, nothing ran. `template_not_active`: the sandbox's worker is not
+  attached (its start has begun, or its host has not listed the build yet). `no_active_slot`: every
+  host holding the build is full, and no start began. For these two, run the command again after
+  its `Retry-After` ([Build a client](../../api/client-guide.md)). `quota_exceeded`: the template
+  owner's memory allowance is full; its owner frees it. `template_retired` means the worker won't
+  come back: create a new sandbox. `template_unavailable` means it won't start until someone acts
+  (see [Troubleshoot](troubleshoot.md)).
 - **Run the command again:**
   - when the token is within 60 s of its `exp`;
   - once, on `UNAUTHENTICATED`, if no event of that call had arrived yet; then retry the call with
@@ -156,15 +167,15 @@ that names a timeout the held token cannot cover still gets a fresh token.
 
 The longest single command is therefore one token lifetime. Split longer work into several calls.
 
-A mint also moves the sandbox's deadline: to at least now plus the sandbox's idle lifetime
-(`idleLifetimeS`), never backwards. Send `{"activity": false}` as the body for a mint that runs no
-command, such as a keepalive, so that it does not count. A client that mints without running
-commands should always send it. Each `mocactl sbx token` and each `--renew-every` mint counts as
-use: a token pump keeps the sandbox alive whether or not its client runs commands, and at a
-30-day lifetime the margin before the host reclaims an unreachable workspace is 2 days (spec §7).
-The token response's `sandboxExpiresAt` is
-the deadline after the mint; track it, since it moves. `mocactl sbx token --json` prints it beside
-the token and its `expiresAt`.
+On a deployment with a maximum lifetime (`deploy/sbx` sets one by default), a mint also moves the
+sandbox's deadline: to at least now plus the sandbox's idle lifetime (`idleLifetimeS`), never
+backwards. Send `{"activity": false}` as the body for a mint that runs no command, such as a
+keepalive, so that it does not count. A client that mints without running commands should always
+send it. Each `mocactl sbx token` and each `--renew-every` mint counts as use: a token pump keeps
+the sandbox alive whether or not its client runs commands, and at a 30-day lifetime the margin
+before the host reclaims an unreachable workspace is 2 days (spec §7). The token response's
+`sandboxExpiresAt` is the deadline after the mint; track it, since it moves.
+`mocactl sbx token --json` prints it beside the token and its `expiresAt`.
 
 **Delete and de-enrollment are not immediate.** A token already issued keeps working until its
 `exp`, plus the relay's 30 s leeway: up to one token lifetime plus 30 s (15.5 minutes by default)
@@ -197,7 +208,8 @@ a non-OK status. There is no exit status to report. Four have a sandbox-service 
 - **`FAILED_PRECONDITION`, "processes_not_enabled: ...":** a process Exec (not a plain command) on
   a sandbox whose token's mode is not `lease+processes`. Nothing ran. If the sandbox's mode was
   changed to `lease+processes`, mint a fresh token and retry once; otherwise the sandbox isn't in
-  that mode (`lease+processes` is off unless the deployment allows it)
+  that mode: its owner picks it (`mocactl sbx mode lease+processes`), which a deployment allows by
+  default from v0.13.0 unless its operator removed it from `SBX_MODES_ALLOWED`
   ([Tracked processes](#tracked-processes-leaseprocesses)).
 - **`UNAVAILABLE` after an `error` event whose message starts `worker_stopping:`:** the worker is
   draining before it stops, and refused the new Exec. The refusal arrives as the call's first
@@ -206,19 +218,19 @@ a non-OK status. There is no exit status to report. Four have a sandbox-service 
 
 **gRPC status codes:**
 
-| Code                                                    | Cause                                                                                                                                                                                                                     |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `UNAUTHENTICATED`                                       | Missing, expired or invalid token. Refresh once, as above                                                                                                                                                                 |
-| `PERMISSION_DENIED`                                     | `sandbox_id` is not the token's worker; `workspace_key` is not its workspace; or `Abort` of an Exec that is not yours, or has finished                                                                                    |
-| `ALREADY_EXISTS`                                        | The `req_id` is already in flight in this sandbox                                                                                                                                                                         |
-| `RESOURCE_EXHAUSTED`                                    | The sandbox is busy                                                                                                                                                                                                       |
-| `DEADLINE_EXCEEDED`                                     | The token expired during the Exec                                                                                                                                                                                         |
-| `INVALID_ARGUMENT`                                      | No `exec` in the request, or `req_id` out of range                                                                                                                                                                        |
-| `FAILED_PRECONDITION` with `processes_not_enabled:`     | A process Exec on a sandbox whose token's mode is not `lease+processes`. If the mode was changed to it, mint a fresh token and retry once; otherwise the sandbox isn't in that mode (off unless the deployment allows it) |
-| `UNKNOWN` with `no live worker for...`                  | The template's worker is not attached: the template is unavailable (`Exec`; `LeaseControl` answers `UNAVAILABLE`)                                                                                                         |
-| `UNAVAILABLE` after an `error` event `worker_stopping:` | The worker is draining and refused the new Exec; nothing ran, as above                                                                                                                                                    |
-| `UNAVAILABLE` with `sandbox-relay is draining`          | The relay is shutting down and refused the new Exec; nothing ran. Send it again                                                                                                                                           |
-| `INTERNAL`                                              | An `error` event, as above, including a timeout                                                                                                                                                                           |
+| Code                                                    | Cause                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `UNAUTHENTICATED`                                       | Missing, expired or invalid token. Refresh once, as above                                                                                                                                                                                                                                              |
+| `PERMISSION_DENIED`                                     | `sandbox_id` is not the token's worker; `workspace_key` is not its workspace; or `Abort` of an Exec that is not yours, or has finished                                                                                                                                                                 |
+| `ALREADY_EXISTS`                                        | The `req_id` is already in flight in this sandbox                                                                                                                                                                                                                                                      |
+| `RESOURCE_EXHAUSTED`                                    | The sandbox is busy                                                                                                                                                                                                                                                                                    |
+| `DEADLINE_EXCEEDED`                                     | The token expired during the Exec                                                                                                                                                                                                                                                                      |
+| `INVALID_ARGUMENT`                                      | No `exec` in the request, or `req_id` out of range                                                                                                                                                                                                                                                     |
+| `FAILED_PRECONDITION` with `processes_not_enabled:`     | A process Exec on a sandbox whose token's mode is not `lease+processes`. If the mode was changed to it, mint a fresh token and retry once; otherwise the sandbox isn't in that mode (its owner picks it with `mocactl sbx mode lease+processes`; allowed by default unless the operator turned it off) |
+| `UNKNOWN` with `no live worker for...`                  | The template's worker is not attached: the template is unavailable (`Exec`; `LeaseControl` answers `UNAVAILABLE`)                                                                                                                                                                                      |
+| `UNAVAILABLE` after an `error` event `worker_stopping:` | The worker is draining and refused the new Exec; nothing ran, as above                                                                                                                                                                                                                                 |
+| `UNAVAILABLE` with `sandbox-relay is draining`          | The relay is shutting down and refused the new Exec; nothing ran. Send it again                                                                                                                                                                                                                        |
+| `INTERNAL`                                              | An `error` event, as above, including a timeout                                                                                                                                                                                                                                                        |
 
 ## Lease mode
 
@@ -283,11 +295,13 @@ the mode and run it per-`Exec`, without lease events. On `LeaseControl`, the con
 (`LEASE_OP_RESET`), applies a mode change (`LEASE_OP_SET_MODE`), or ends it because you are about to
 delete the sandbox (`LEASE_OP_SANDBOX_DELETED`, the end reason `sandbox_deleted`; send it before
 `DELETE /v1/sandboxes/{id}`, as `mocactl sbx rm` does, so the guest does not idle on after the
-record is gone). It carries your sandbox token, and
-`set_mode` also a set-mode token (`typ: moca-sandbox-mode+jwt`, valid 300 s) from
-`PUT .../mode` or `POST .../mode-token`. The answer is a `LeaseStatus {mode, epoch_known, state,
-age_ms, idle_timeout_s, pending}`, read after the op. `reset`, `sandbox_deleted` and a downgrade wait
-for the lease to end, which can take as long as an Exec in flight needs (up to 30 minutes).
+record is gone). It carries your sandbox token, and `set_mode` also a set-mode token
+(`typ: moca-sandbox-mode+jwt`, valid 300 s) from `PUT .../mode` or `POST .../mode-token`. The
+answer is a
+`LeaseStatus {mode, epoch_known, state, age_ms, idle_timeout_s, pending, processes, stopped, effective_cache_drop_s}`,
+read after the op. For a live lease, `idle_timeout_s` and `effective_cache_drop_s` are the values
+the worker applies. `reset`, `sandbox_deleted` and a downgrade wait for the lease to end, which can
+take as long as an Exec in flight needs (up to 30 minutes).
 
 | Code                  | Cause                                                                                                                                                                                       |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -381,8 +395,9 @@ that advertises it, and refuses it otherwise with `FAILED_PRECONDITION`
 `lease_unsupported: this sandbox's worker does not support tracked processes`, before anything
 reaches the worker. That covers a worker from before level 2, which does not know `Exec.kind` and
 would run a `process_start`'s command as a plain command. Nothing ran; retrying does not help until
-the operator upgrades the worker. Level 2 is off by default: only a deployment that allows
-`lease+processes` issues a token whose mode claim is `lease+processes`.
+the operator upgrades the worker. Level 2 is allowed by default from v0.13.0 (an operator can remove
+it from `SBX_MODES_ALLOWED`). A token's mode claim is `lease+processes` only for a sandbox whose
+owner picked that mode.
 
 ## Releasing the workspace when you delete
 

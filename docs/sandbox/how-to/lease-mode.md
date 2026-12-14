@@ -7,9 +7,9 @@ sidebar_position: 8
 > **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
 > limits may change.
 
-> **Levels 1 and 2 allowed by default from v0.13.0.** A deployment allows `lease` and
-> `lease+processes` unless its operator turns them off; a sandbox still runs `per-exec` until you
-> pick a lease mode. See [Known limits](#known-limits).
+> **Both lease levels are allowed by default** (`lease` from v0.12.0, `lease+processes` from
+> v0.13.0). A deployment allows them unless its operator turns them off; a sandbox still runs
+> `per-exec` until you pick a lease mode. See [Known limits](#known-limits).
 
 By default a sandbox runs **per-exec**: every command gets a fresh VM, and only `/workspace` carries
 over. A **lease mode** keeps the guest between commands instead, so the page cache stays warm, and
@@ -52,7 +52,7 @@ operator changed `SBX_LEASE_CACHE_DROP_CEILING_S`); a worker with the drop turne
 ## Check and change the mode
 
 ```bash
-mocactl sbx get [SANDBOX]               # the mode, epoch and idle timeout, and the lease's state
+mocactl sbx get [SANDBOX]               # the build (memory, vCPUs), mode, epoch, idle timeout and cache drop (for a live lease, the values the worker applies), and the lease's state
 mocactl sbx mode lease [SANDBOX]        # change the mode (keeps the idle timeout unless given)
 mocactl sbx mode per-exec [SANDBOX]     # a downgrade to per-exec ends the lease
 mocactl sbx reset [SANDBOX]             # end the lease now: the next command starts a new guest
