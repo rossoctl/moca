@@ -22,7 +22,7 @@
 # egress rule is added for that address and port. That rule is deliberately left out: it names a host
 # this repo does not know, and widening the policy to "any private address on any port" to make a demo
 # work would quietly undo the containment the policy exists for. Add a narrow rule in the deployment's
-# own overlay, and see docs/operate/sandbox-service/runbook.md ("Vault instead of the PVC"). A private
+# own overlay, and see docs/operate/sandbox-service/guest-egress.md ("Vault instead of the PVC"). A private
 # CA on that Vault needs NODE_EXTRA_CA_CERTS
 # as well.
 apiVersion: kustomize.config.k8s.io/v1alpha1

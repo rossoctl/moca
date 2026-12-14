@@ -52,7 +52,7 @@
 #                          and leaves them behind (not deleted, but unreachable). With neither, the
 #                          run STOPS and changes nothing -- the choice is offered only once, since
 #                          after either run Redis is on the named volume and there is nothing left to
-#                          adopt. See docs/operate/harness/single-vm.md, "Redis persistence".
+#                          adopt. See docs/operate/harness/single-vm-operations.md, "Redis persistence".
 #
 # Control-plane settings (optional; written into control-plane.env only where it has none yet --
 # an existing value is kept, with a warning if these disagree). sudo drops the environment, so pass
@@ -319,7 +319,7 @@ adopt_redis_volume() {
       "sessions on the running container's ANONYMOUS volume become unreachable -- they are NOT" \
       "deleted, and podman keeps that volume until you remove it, but THIS IS THE LAST RUN THAT" \
       "CAN ADOPT THEM automatically: from here on sh-redis matches what this script starts, so a" \
-      "later SH_REDIS_ADOPT_VOLUME=1 has nothing to migrate. See docs/operate/harness/single-vm.md," \
+      "later SH_REDIS_ADOPT_VOLUME=1 has nothing to migrate. See docs/operate/harness/single-vm-operations.md," \
       "'Redis persistence', for the by-hand recipe." >&2
     return 0
     ;;
@@ -345,7 +345,7 @@ adopt_redis_volume() {
       "copying the anonymous volume's sessions over it would destroy whatever is there now" \
       "(most likely the sessions created since this host first ran the post-#410 installer)." \
       "Neither volume has been touched. If the older sessions really are the ones you want," \
-      "remove '$MOCA_REDIS_VOLUME' first, or follow the by-hand recipe in docs/operate/harness/single-vm.md," \
+      "remove '$MOCA_REDIS_VOLUME' first, or follow the by-hand recipe in docs/operate/harness/single-vm-operations.md," \
       "'Redis persistence'." >&2
     return 1
   fi
@@ -365,7 +365,7 @@ adopt_redis_volume() {
     "before this run. The half-written '$MOCA_REDIS_VOLUME' was removed, because a partial AOF in" \
     "it is exactly what Redis would then load INSTEAD of the sessions. Check 'podman logs" \
     "sh-redis-adopt' if it is still listed, then either re-run with SH_REDIS_ADOPT_VOLUME=1 or" \
-    "follow the by-hand recipe in docs/operate/harness/single-vm.md, 'Redis persistence'." >&2
+    "follow the by-hand recipe in docs/operate/harness/single-vm-operations.md, 'Redis persistence'." >&2
   return 1
 }
 

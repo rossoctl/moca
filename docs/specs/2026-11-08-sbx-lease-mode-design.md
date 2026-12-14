@@ -486,6 +486,19 @@ port in the static client (`remote-worker/cmd/sbx/notice.go`):
   every lease request (`cache_drop_after_s`); each request restarts it, so commands within a turn
   keep the warm cache, and the next command after a drop re-reads from the host page cache. An
   agent built before v0.12.0 ignores the field.
+- **Free-page reporting order (#1314, E21).** The guest reports only free blocks of at least
+  `page_reporting_order` pages, which on x86 defaults to `pageblock_order`, 9 (2 MiB). The dropped
+  cache and a command's freed heap leave 4 KiB fragments among live pages, so in E21 an idle lease VM
+  held 343 MiB of host memory 45 s after its last command, the drop done. The host now sends
+  `SH_LEASE_FPR_ORDER` (default 4, 64 KiB; 0 to 10, or `kernel` to send none) on the lease requests
+  that can be a lease's first (`fpr_order`), and the guest agent writes it to
+  `/sys/module/page_reporting/parameters/page_reporting_order` with the first request's other
+  one-time steps. The reporting loop reads it on every pass, so it applies to a restored VM. E21
+  measured 141 MiB per idle lease VM at order 4 and 98 MiB at 0, with VMM CPU, restore time and THP
+  splits unchanged. The cost is a refault: a small command that follows a large free ran 3 ms
+  (order 4) or 4 ms (order 0) slower at the median. Per-`Exec` VMs keep the kernel's order. A guest
+  kernel without the parameter is logged and the lease goes on, and an agent built before #1314
+  ignores the field.
 - **Page-cache headroom in the lease cgroup (v0.2).** Each VM's cgroup has `memory.max` =
   `PerVMBytes` (guest RAM + VMM overhead, `remote-worker/internal/vmpool/cgroup.go` `writeMemoryMax`).
   Host page cache for a VM's own disk reads is charged to that cgroup. A lease VM whose guest is full

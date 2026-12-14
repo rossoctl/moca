@@ -1,21 +1,17 @@
+---
+sidebar_position: 3
+---
+
 # Leaf envelope and result
 
-> **Preview.** Describes `POST /v1/runs` on `main` as of 2026-11-12 (`harness/src/run-leaf.ts`). A
-> **leaf** is one unit of agent work an orchestrator dispatches ([glossary](../../glossary.md#leaf)). This
-> page replaces the file-based "volume envelope" of the early specs, which no longer exists in the code.
+> **Preview.** `POST /v1/runs` is implemented but not yet declared Stable; interfaces and limits may
+> change. Known limits: [Session ids of prompt leaves](#session-ids-of-prompt-leaves).
 
-## What changed from the volume envelope
-
-The first leaf contract passed inputs and results as files on a shared volume (`inputsRef`,
-`resultRef`, `doneMarkerRef`, `gateRef`, `decisionRef`, a `/work` PVC). The FS-free redesign
-([P1 spec](../../specs/2026-07-02-p1-fs-free-harness-design.md), ADR-0020) replaced it: inputs and the
-gate decision are **inline** in the request, the result is the **response body**, and a copy is stored
-in Redis for polling. The harness does no filesystem I/O of its own.
-
-Nothing checks for the old fields by name. An envelope without the inline fields (the old file-ref shape
-has no `item`, `problemStatement` or `prompt`) is rejected with 400 `envelope_invalid`; an envelope that has
-the old fields **plus** a valid inline shape is accepted and the old fields are ignored. A leaf's tools
-still run in a sandbox with its own filesystem, and `workspaceRef` is a path inside that sandbox.
+A **leaf** is one unit of agent work an orchestrator dispatches ([glossary](../../glossary.md#leaf)).
+This page specifies what you send to `POST /v1/runs` (the envelope) and what comes back (the
+result). Inputs and the gate decision are **inline** in the request, the result is the **response
+body**, and a copy is stored in Redis for polling. A leaf's tools still run in a sandbox with its own
+filesystem.
 
 ## Request
 
@@ -37,8 +33,8 @@ for its gate with `item.require_approval`), `tenant`, `configRef`, `problemState
 **`configRef`** names a [config bundle](../how-to/promote-claude-workflow.md) (`sha256:` plus 64 lowercase hex
 characters). It applies to **prompt and solve leaves only**; a verdict leaf never reads it and runs without the
 bundle's skills, with no warning. An **authenticated** `/runs` takes it from the credential exchange like
-`/turn` does, and refuses an envelope value that disagrees with 400 `configRef_conflict` (#459): a leaf and
-a turn of one session share one config-overlay link, so a session may only ever name one bundle. It must be
+`/turn` does, and refuses an envelope value that disagrees with 400 `configRef_conflict`: a leaf and
+a turn of one session share one bundle, so a session only ever names one. It must be
 in the envelope only for an unauthenticated `/runs`, which has no exchange to ask.
 At request time only a non-blank string is required (`null` counts as absent; a
 blank or non-string value is 400 `configRef_invalid`); the digest format is checked when the bundle is
@@ -58,18 +54,31 @@ own writable copy of the context, discarded when the run ends. It must be a bool
 `sessionId` is mapped to a safe internal id: a `tenant/` prefix if any, every character outside
 `[A-Za-z0-9._-]` becomes `-`, and leading and trailing non-alphanumerics are trimmed.
 
+An envelope without the inline fields (no `item`, `problemStatement` or `prompt`) is rejected with
+400 `envelope_invalid`. The fields of the earlier file-based envelope (`inputsRef`, `resultRef`,
+`doneMarkerRef`, `gateRef`, `decisionRef`) are ignored beside a valid inline shape. `workspaceRef` is
+a path inside the leaf's sandbox.
+
+### Session ids of prompt leaves
+
+A prompt leaf's turn is opened under the **raw** `sessionId` (no tenant prefix, no sanitizing), while
+its sandbox lease, promoted config and result record use the sanitized id. Verdict and solve leaves
+use the sanitized id throughout. For a prompt leaf, use a `sessionId` that sanitizing does not
+change (only `[A-Za-z0-9._-]`, starting and ending with a letter or digit), or treat the two as
+different keys.
+
 ## Result
 
 The 200 body is a `LeafResult`:
 
-| `status`    | Other fields                                                                                                                          |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `done`      | `verdict: {item_id, verdict: "FLAGGED" or "CLEAR", reason}`                                                                           |
-| `paused`    | `gateId` (number), `gate: {summary, proposed_action}`                                                                                 |
-| `aborted`   |                                                                                                                                       |
-| `solved`    | `patch`, `usage?`                                                                                                                     |
-| `responded` | `text`, `usage?`                                                                                                                      |
-| `failed`    | `reason`: `no_verdict`, `invalid_verdict`, `bad_inputs`, `error`, `saturated` or `owner_lost` (reaper-written only, #558); `message?` |
+| `status`    | Other fields                                                                                                                           |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `done`      | `verdict: {item_id, verdict: "FLAGGED" or "CLEAR", reason}`                                                                            |
+| `paused`    | `gateId` (number), `gate: {summary, proposed_action}`                                                                                  |
+| `aborted`   |                                                                                                                                        |
+| `solved`    | `patch`, `usage?`                                                                                                                      |
+| `responded` | `text`, `usage?`                                                                                                                       |
+| `failed`    | `reason`: `no_verdict`, `invalid_verdict`, `bad_inputs`, `error`, `saturated` or `owner_lost` (written only by the reaper); `message?` |
 
 A `failed` result is returned as HTTP 200 on the sync path, not as a 4xx or 5xx, except `saturated`,
 which becomes 503 with `Retry-After`. Every non-saturated outcome is stored at `leaf:result:<id>` with
@@ -91,7 +100,7 @@ and the lookup takes `tenant` as a query parameter (unauthenticated callers only
 
 ## The human gate
 
-Any leaf kind can be gated (#393). A verdict leaf asks with `item.require_approval`; a prompt or
+Any leaf kind can be gated. A verdict leaf asks with `item.require_approval`; a prompt or
 solve leaf asks with `requireApproval: true` on its own envelope. The leaf is told to call
 `request_approval` once and stop; on a verdict leaf `submit_verdict` is withheld until a decision
 exists (the other two have nothing to withhold). The run then returns
@@ -126,7 +135,7 @@ To resolve it, re-POST the **same envelope** to `/v1/runs` with an inline decisi
   either way, so a rejected leaf can do what its continuation invites and gate again.
 - An ASYNC turn is not resolved by re-POSTing an envelope: the client holds no envelope. Answer it
   with `POST /v1/sessions/{id}/decision` ({`gateId`, `action`, `feedback`}), which copies the paused
-  turn's envelope, appends the decision and 202s with a new turn id (`docs/api/openapi.yaml`).
+  turn's envelope, appends the decision and 202s with a new turn id ([`openapi.yaml`](../../api/openapi.yaml)).
 - An async turn may also carry a **deadline**. `gateDeadlineS` on the submission bounds how long its
   gate may stay unanswered, and `MOCA_GATE_DEADLINE_S` bounds it for the whole deployment (default
   `0`, never); both are ceilings, and the tightest in force wins — including the turn record's own
@@ -156,30 +165,17 @@ lands. What that costs, and what it does not:
   leaf worktree, not in Redis. A resume that lands on a different sandbox re-creates that worktree at
   the pinned commit, so those edits are gone and the model continues from the transcript alone.
 
-Closing the last two means holding the lease across the pause, which is
-[#338](https://github.com/rossoctl/moca/issues/338)'s explicit-release work, not the gate's.
-
 ## Async and scheduled dispatch
 
-`async: true` on this route and the cron on-ramp were both removed with the Knative/KEDA path
-(ADR-0041): a `/runs` request with `async: true` returns 400 `async_removed`, and the field is gone
-from the envelope type. Async dispatch has a replacement on the **control plane**, not here:
-`POST /v1/sessions/{id}/turns` with `async: true` (ADR-0047), authenticated and owner-scoped, which
-records a turn and queues its id. The queue carries a turn id and nothing else — no envelope, no
-credential, no bearer token — and the worker rebuilds the envelope from the record at dequeue. The
-drain loop that does so **runs on P6 today**, opt-in behind `SH_ASYNC_DRAIN` and
-`MOCA_TENANCY=single`; see [dispatch archetypes](../concepts/dispatch-archetypes.md). Its result is
-written per turn and read back with `GET /v1/sessions/{id}/turns/{turnId}`, so `/v1/runs/status` — this
-route's own status endpoint — never reports an async turn: it answers `queued` forever, or returns
-the session's last synchronous result as if it were the answer. Cron still has no P6 equivalent
-([#536](https://github.com/rossoctl/moca/issues/536)).
+This route is synchronous. A `/runs` request with `async: true` returns 400 `async_removed`, and the
+field is not part of the envelope. Async dispatch goes through the **control plane** instead:
+`POST /v1/sessions/{id}/turns` with `async: true`, authenticated and owner-scoped, which records a
+turn and queues its id. The queue carries a turn id and nothing else (no envelope, no credential, no
+bearer token), and the worker rebuilds the envelope from the record at dequeue. It needs
+`SH_ASYNC_DRAIN` on the workers; see [Dispatch work from an orchestrator](../concepts/dispatch-archetypes.md#async-fan-out).
 
-## Spec drift
+An async turn's result is written per turn and read back with `GET /v1/sessions/{id}/turns/{turnId}`.
+`/v1/runs/status` never reports an async turn: it answers `queued` forever, or returns the session's
+last synchronous result as if it were the answer.
 
-- The [human-gate design](../../specs/2026-06-28-human-gate-design.md) still describes the file-based
-  design (`decisionRef`, `gateRef`, an `awaiting_approval` marker). This page follows the code.
-- The P1 spec lists failure reasons without `saturated`, and statuses without `solved` and `responded`.
-- **Prompt-leaf session ids are inconsistent.** The turn is opened under the **raw** `sessionId` (no tenant
-  prefix, no sanitising), while the sandbox lease, the promoted config and the result record use the
-  sanitized id (`harness/src/run-leaf.ts`, `server.ts`). Verdict and solve leaves use the sanitized id
-  throughout. Treat the two as different keys for a prompt leaf until the code is aligned.
+Scheduled dispatch is not available. Known issue: [#536](https://github.com/rossoctl/moca/issues/536).

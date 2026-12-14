@@ -57,6 +57,10 @@ type Command struct {
 	// CacheDropAfterS is forwarded to the guest's Request (Config.leaseCacheDrop in whole
 	// seconds; 0 = never), on every lease Run.
 	CacheDropAfterS uint32
+	// FPROrder is forwarded to the guest's Request (Config.leaseFPROrder; nil = the guest
+	// kernel's), on the lease requests that can be a lease's first: the start's normalise
+	// step and every lease Exec's Run. The agent applies the first it gets.
+	FPROrder *uint32
 
 	// ctxDone is TEST-ONLY plumbing: the fake launcher fills it so a run hook can
 	// block until the run context ends, which is how the timeout and abort tests
