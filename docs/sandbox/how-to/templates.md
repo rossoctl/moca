@@ -57,9 +57,10 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
   changed spec, image or profile queues a new build. An id another user owns is refused with
   its owner's name (`409 template_exists`), or as not found (`404 template_not_found`) when that
   template is private.
-- `follow` polls until the build is `registered` (exit 0), `failed` or `rejected` (exit 1, with
-  its reason). `templates show ID` prints it once; `templates cancel ID --build B` withdraws one not
-  yet built. `templates build ID --spec F` is a new build of your template.
+- `follow` polls until the build is `registered` (exit 0), or `failed`, cancelled, `rejected` or
+  `retired` (exit 1, with its reason). `templates show ID` prints it once;
+  `templates cancel ID --build B` withdraws one not yet built. `templates build ID --spec F` is a
+  new build of your template.
 - Each build keeps its own spec, so builds of one template can differ in size.
   `mocactl sbx create --template ID` starts the **default build**, the one the template's `default`
   tag names, while it is registered (retiring a template's last registered build leaves the tag on
@@ -92,7 +93,8 @@ installed on its host: on a deployment without auto-install, where an operator i
 worker, or for a build registered before the deployment turned auto-install on, whose worker its
 host never installs. For that one, retire the old build (`templates retire ID --build B`), then
 create it again with the same spec, or change the spec or image; or an operator installs its worker.
-`mocactl sbx templates show` says which, in a sentence (`why`).
+For the worker that failed to start or is not installed, `mocactl sbx templates show` says which, in
+a sentence (`why`); for the memory file, its build row reads `unavailable (memfile_mismatch)`.
 `create --template ID@BUILD` pins one build. `create --seed` runs the build's seed as the sandbox's
 first command, then checks that `/workspace` is a clean git tree; a failure keeps the sandbox, for
 you to look at. The seeded tree becomes the sandbox's baseline, so `sbx pull` returns only what

@@ -55,9 +55,9 @@ What a template, a build and a tag are is in
   ```
 
   A new template needs a free `templates` slot, a free `buildsQueued` slot and, for a new id, a
-  free `owned` slot (the ids you own in any status, failed and cancelled ones included). Activating
-  it later is charged to your memory allowance (next), or, on a deployment where none applies, takes
-  an `active` slot. The defaults are in the
+  free `owned` slot (the ids you own in any status, failed, cancelled and retired ones included).
+  Activating it later is charged to your memory allowance (next), or, on a deployment where none
+  applies, takes an `active` slot. The defaults are in the
   [Template API's quota table](../reference/templates-api.md#quotas).
 
 - **A memory allowance**, which an admin gives you. `mocactl sbx quota` shows it as
@@ -379,13 +379,14 @@ rest): each, with what to change, is in
 and so is what to do when the gate itself refuses your image.
 
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
-`409 template_exists` when the id is someone else's. A build that fails later, on the host, is
-`failed` with a reason: `image_refused` (step `image`) when the build's light image check
-refused the image, naming why (today: no `/etc`, an `/etc` that is an absolute symlink or resolves
-outside the image, or an `/etc/hosts` that is a symlink or not a regular file; fix the image as the
-moca-ready list above says), and `probe_failed` when the probe printed something else (match its
-output exactly, and check the moca-ready list above); `pull_failed` (step `pull`) when the host
-could not pull the image (check that it is public, or that the deployment may pull it);
+`409 template_exists` when the id is someone else's (`404 template_not_found` when that template is
+private). A build that fails later, on the host, is `failed` with a reason: `image_refused` (step
+`image`) when the build's light image check refused the image, naming why (today: no `/etc`, an
+`/etc` that is an absolute symlink or resolves outside the image, or an `/etc/hosts` that is a
+symlink or not a regular file; fix the image as the moca-ready list above says), and `probe_failed`
+when the probe printed something else (match its output exactly, and check the moca-ready list
+above); `pull_failed` (step `pull`) when the host could not pull the image (check that it is
+public, or that the deployment may pull it);
 `leak_refused` when the template record or manifest names the deployment's own registry (name the
 image without its registry); `spec_refused` (step `spec`) when the host refused the spec (fix the
 spec, as the spec rules above say); and `disk_floor`, `bound_refused` (step `bound`: the build host
