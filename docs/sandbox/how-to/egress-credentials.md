@@ -4,8 +4,8 @@ sidebar_position: 6
 
 # Use credentials
 
-> **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
-> limits may change.
+> **Preview.** Moca Sandbox is implemented but not yet declared Stable; interfaces and
+> limits may change. Known limits: [Limits](../concepts/limits.md).
 
 The sandbox has no network of its own, but your operator may allow it to reach a few services
 (GitHub, say) through a proxy on the host. **Credential injection** lets those calls carry _your_
@@ -86,7 +86,7 @@ _before_ credentials are considered. And `kubectl`/`oc` refuse to run without cr
 their own, so the sandbox needs a kubeconfig holding a placeholder: the proxy replaces it in
 flight, and the placeholder authenticates nothing by itself.
 
-`deploy/sbx/examples/ocp-cred-prepare.sh` in the moca repository does the whole sequence: a
+`deploy/sbx/examples/ocp-cred-prepare.sh` in the Moca repository does the whole sequence: a
 read-only service account and a 7-day token on the cluster (both overridable), the token stored
 as the egress credential, a placeholder kubeconfig in the sandbox, and an in-situ test. The
 kubeconfig it writes is the part worth understanding:
@@ -130,6 +130,6 @@ For one-off commands the file can be skipped: `kubectl --server https://api.clus
   a response; either would reach the sandbox. Use narrowly scoped, short-lived tokens, and store
   only services your operator trusts.
 
-Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09: the `github` preset
+Tested on a Moca Sandbox deployment at v0.12.0 with mocactl from main, 2026-12-09: the `github` preset
 (`200` with the placeholder), and a bearer credential on a path prefix. The Kubernetes example is
 _(unverified)_.

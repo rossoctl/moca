@@ -1,36 +1,22 @@
 ---
-sidebar_position: 1
+sidebar_position: 2
 ---
 
 # Set up mocactl against the Compose trial
 
-From nothing to a streamed reply in `mocactl`, on the Docker Compose trial of the P6 runtime.
-Most of the time goes into the first image pull. `mocactl` itself needs one URL; the compose
-trial's control plane serves it.
+This guide takes you from nothing to a streamed reply in `mocactl`, on the Docker Compose trial of
+Moca Harness. Most of the time goes into the first image pull. `mocactl` needs one URL, which the
+trial's control plane serves.
 
 ## What you need
 
-- Docker (or podman's `docker` CLI) with Compose (`docker compose` or `docker-compose`), and
-  `curl`.
+- What [Prerequisites](../../prerequisites.md#try-moca-harness-on-your-laptop) lists for the
+  trial, and Node.js 22 or later for `mocactl`.
 - A GitHub account, and a model you can reach: an API key plus the base URL of an
-  Anthropic-compatible gateway (e.g. LiteLLM). A gateway on a private network needs your VPN up.
+  Anthropic-compatible gateway (for example LiteLLM). A gateway on a private network needs your
+  VPN up.
 
-## 1. Bring up the compose trial with the control plane
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/deploy/compose/install.sh \
-  | ANTHROPIC_API_KEY=sk-ant-... SH_GITHUB_CLIENT_ID=Ov23li... sh
-```
-
-The client ID is the one from step 2; passing it adds the MU1 control plane
-(`COMPOSE_PROFILES=control-plane`) and generates its secrets. Everything else — the supervisor
-with its worker pool, the sandbox relay, Redis, one remote-worker sandbox — comes up as part of
-the trial. The control plane is published on `http://localhost:8090` (`SH_CP_PORT`).
-
-Details, configuration and the trial's limits:
-[Docker Compose (trial)](../../operate/harness/compose.md).
-
-## 2. Register a GitHub OAuth app (once)
+## 1. Register a GitHub OAuth app (once)
 
 `mocactl` logs you in with GitHub's device flow. No client secret is involved.
 
@@ -45,6 +31,21 @@ Details, configuration and the trial's limits:
 The control plane asks GitHub for no scopes: logging in shares your numeric user ID and display
 name, and grants no access to your repositories.
 
+## 2. Bring up the trial with the control plane
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/deploy/compose/install.sh \
+  | ANTHROPIC_API_KEY=sk-ant-... SH_GITHUB_CLIENT_ID=Ov23li... sh
+```
+
+`SH_GITHUB_CLIENT_ID` is the client ID from step 1. Passing it adds the control plane
+(`COMPOSE_PROFILES=control-plane`) and generates its secrets. Everything else (the supervisor and
+its workers, the sandbox relay, Redis and one sandbox) comes up as part of the trial. The control
+plane is published on `http://localhost:8090` (`SH_CP_PORT`).
+
+Details, configuration and the trial's limits:
+[Docker Compose (trial)](../../operate/harness/compose.md).
+
 ## 3. Run mocactl
 
 ```bash
@@ -52,17 +53,16 @@ curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/scripts/install-
 export SH_CONTROL_PLANE_URL=http://localhost:8090   # the only URL mocactl needs
 
 mocactl login     # open the printed URL, enter the code
-mocactl           # first run: onboarding
+mocactl harness   # the terminal UI; the first run walks you through setup
 ```
 
 `MOCACTL_VERSION=edge` matches images pulled from `main`, as these are. Against a released
-server, drop it. Working on `mocactl` itself? Run `node packages/mocactl/bin/mocactl.mjs` from a
-checkout instead.
+server, drop it. Other install options are in [Install and run it](use-mocactl.md#install-and-run-it).
 
 You stay logged in for 30 days after you last used `mocactl`, and 90 days at most. `mocactl logout`
 ends the login.
 
-Onboarding asks for the server URL (already filled in; press Enter). It skips login if you're
+The first run asks for the server URL (already filled in; press Enter). It skips login if you're
 already logged in, and then asks for an **inference credential**: the key and gateway your
 sessions use. For a LiteLLM-style gateway at `https://litellm.example.com`:
 
@@ -78,15 +78,8 @@ sessions use. For a LiteLLM-style gateway at `https://litellm.example.com`:
 The key is stored encrypted and is never shown again, not even in the credential list. Then type
 a message. The first one creates a session and streams the reply.
 
-| To…                                 | Press                 |
-| ----------------------------------- | --------------------- |
-| open the command palette            | `ctrl+p`              |
-| start a new session                 | `ctrl+x n`            |
-| resume a session (history included) | `ctrl+x l`            |
-| stop a turn                         | `esc`                 |
-| manage credentials                  | `ctrl+x k`            |
-| see every key                       | `?` on an empty input |
-| quit                                | `ctrl+c`              |
+`ctrl+p` opens the command palette, `ctrl+x n` starts a new session, `ctrl+x l` resumes one,
+`esc` stops a turn, and `?` on an empty input lists every key ([Keys](use-mocactl.md#keys)).
 
 Headless, for scripts: `mocactl run "hello" --json`. More in [Use mocactl](use-mocactl.md).
 
@@ -109,7 +102,7 @@ And outside doctor:
 
 | Symptom                                        | Cause and fix                                                                   |
 | ---------------------------------------------- | ------------------------------------------------------------------------------- |
-| login fails with `device_flow_disabled`        | tick **Enable Device Flow** on the OAuth app (step 2)                           |
+| login fails with `device_flow_disabled`        | tick **Enable Device Flow** on the OAuth app (step 1)                           |
 | login fails with `GitHub knows no OAuth app …` | `SH_GITHUB_CLIENT_ID` is mistyped (GitHub answered `Not Found`)                 |
 | a turn fails with `endpoint_unresolved`        | the credential has no **Gateway endpoint**: edit it with `ctrl+x k`             |
 | a turn fails on the model call                 | check the credential's key, host and endpoint; a private gateway needs your VPN |

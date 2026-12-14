@@ -1204,7 +1204,7 @@ expect_out 'kubectl -n moca-single port-forward svc/moca-supervisor'
 ! grep -q 'https://' "$TMP/out" || fail 'ocp-single printed an https URL; it has no Routes'
 pass 'ocp-single: access is printed as port-forward commands, never a Route URL'
 
-echo "== ocp-single: optional Routes (SH_ROUTE_DOMAIN, docs/operate/harness/kubernetes.md §12.5)"
+echo "== ocp-single: optional Routes (SH_ROUTE_DOMAIN, docs/operate/harness/kubernetes-openshift.md#routes-sh_route_domain)"
 reset_state
 # A preinstalled kubernetes.io/tls Secret, as an operator's wildcard certificate would be.
 jq -nc '{apiVersion: "v1", kind: "Secret", metadata: {name: "op-cert", namespace: "moca-single"},
@@ -2067,7 +2067,7 @@ reset_state
 ! grep -q 'overlays/ocp/workload-sandboxes' "$MOCK_STATE/applied-kustomization.yaml" || fail 'kind got the ocp DNS rule'
 pass 'SH_WORKLOAD_SANDBOXES: a bad value and ocp-single are refused before any apply; ocp grants the provisioner and workload sandboxes their SCC and adds their openshift-dns rule'
 
-echo "== --profile combined: the sbx-serving profile (docs/operate/harness/kubernetes.md §12.6)"
+echo "== --profile combined: the sbx-serving profile (docs/operate/harness/kubernetes-options.md#moca-sandbox-in-the-same-namespace---profile)"
 
 # Every refusal lands BEFORE anything touches a cluster, so a mistyped profile is never recorded in
 # moca-setup and a re-run cannot inherit it.
