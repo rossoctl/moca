@@ -492,6 +492,16 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
       expect(Object.keys(s.properties)).toContain(f);
   });
 
+  it('the runtime block holds the fields sbx admin settings prints (#1332)', () => {
+    const settings = resolveSchema(openapi.components.schemas.EffectiveSettings);
+    const r = resolveSchema(settings.properties.runtime);
+    expect(Object.keys(r.properties)).toContain('readAt');
+    for (const f of ['heapSizeLimit', 'usedHeapSize', 'totalHeapSize'])
+      expect(Object.keys(r.properties.heap.properties)).toContain(f);
+    for (const f of ['memoryMax', 'memoryCurrent'])
+      expect(Object.keys(r.properties.cgroup.properties)).toContain(f);
+  });
+
   it('the Sandbox items and templates hold the fields ls and templates print', () => {
     const sandbox = resolveSchema(openapi.components.schemas.Sandbox);
     for (const f of SBX_SANDBOX_READS) expect(Object.keys(sandbox.properties)).toContain(f);

@@ -327,6 +327,11 @@ export interface CpDeps {
   /** How long a release may hold up a DELETE or the sweep; RELEASE_BOUND_MS. A test seam. */
   releaseBoundMs?: number;
   /**
+   * Where the admin settings read's `runtime` block reads the container's cgroup memory files
+   * (runtime-read.ts, #1332); `/sys/fs/cgroup` when absent. A test seam, not a setting.
+   */
+  cgroupDir?: string;
+  /**
    * How a held wanted read (`GET /v1/hosts/{host}/wanted?since=…&wait=…`, #1281) waits between
    * its re-reads: a test seam, so a test steps the hold on its own clock. Production leaves it
    * absent: a real timer of WANTED_RECHECK_MS, cut short by the request's end.

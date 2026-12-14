@@ -20,6 +20,23 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.58.0
+
+The control plane's heap and container memory in the admin settings read
+([#1332](https://github.com/rossoctl/moca/issues/1332)). Additive:
+
+- `GET /v1/admin/settings` (`EffectiveSettings`) may hold `runtime` (`RuntimeRead`), beside
+  `settings`: for the replica that answered, `heap.heapSizeLimit`, `heap.usedHeapSize` and
+  `heap.totalHeapSize` (bytes, from `v8.getHeapStatistics()`), `cgroup.memoryMax` and
+  `cgroup.memoryCurrent` (bytes, from the container's cgroup v2 `memory.max` and `memory.current`,
+  or cgroup v1's `memory.limit_in_bytes` and `memory.usage_in_bytes`; `memoryMax` is the string
+  `max` for no limit, and either is null when it cannot be read), and `readAt` (epoch seconds).
+- These are measurements, not settings: no `settings` entry, no settings hash, no policy digest,
+  and nothing secret. They show the ceiling whatever set it (the image's entrypoint, an operator's
+  `NODE_OPTIONS`, the pod's limit). Another replica may answer other values.
+- `mocactl sbx admin settings` prints them after the settings; `--json` passes the block as
+  answered. An older control plane's answer has no `runtime`, and prints as before.
+
 ## 1.57.0
 
 Host limits the control plane may narrow, placement first

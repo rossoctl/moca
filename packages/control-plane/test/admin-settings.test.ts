@@ -1,10 +1,11 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
 import { HostRegistry, type HostState } from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
+import type { RuntimeRead } from '../src/runtime-read.js';
 import {
   PUBLIC_SETTINGS,
   SETTINGS,
@@ -32,6 +33,7 @@ type Body = {
   schema: string;
   policy: { digest: string; record: string } | null;
   settings: SettingEntry[];
+  runtime?: RuntimeRead;
 };
 
 function setup(opts: { store?: boolean; secrets?: boolean } = {}): TestDeps {
@@ -392,5 +394,96 @@ describe('the secret rule is structural', () => {
     expect(set.sort()).toEqual(['SH_JANITOR_TOKEN', 'SH_SANDBOX_IDLE_CEILING_S']);
     expect(SETTINGS_ENV_NAMES).not.toContain('SH_HOST_TOKEN_{ID}');
     expect(JSON.stringify(set)).not.toContain(JANITOR);
+  });
+});
+
+describe("the runtime block: this replica's heap and container memory (#1332)", () => {
+  /** A cgroup directory holding `files` (a path relative to it, then its content). */
+  const cgroup = (files: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-cgroup-'));
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(join(dir, rel, '..'), { recursive: true });
+      writeFileSync(join(dir, rel), text);
+    }
+    return dir;
+  };
+  const withCgroup = (dir: string) => {
+    const d = setup();
+    d.cgroupDir = dir;
+    return d;
+  };
+
+  it("answers V8's heap figures, in bytes, and when they were taken", async () => {
+    const b = await read(withCgroup(cgroup({})));
+    const heap = b.runtime!.heap;
+    for (const v of Object.values(heap)) expect(Number.isSafeInteger(v) && v > 0).toBe(true);
+    expect(heap.heapSizeLimit).toBeGreaterThan(heap.usedHeapSize);
+    expect(heap.totalHeapSize).toBeGreaterThanOrEqual(heap.usedHeapSize);
+    expect(b.runtime!.readAt).toBe(Math.floor(NOW_MS / 1000));
+  });
+
+  it("answers cgroup v2's memory.max and memory.current, and keeps max as the string", async () => {
+    const limited = cgroup({ 'memory.max': '536870912\n', 'memory.current': '201326592\n' });
+    expect((await read(withCgroup(limited))).runtime!.cgroup).toEqual({
+      memoryMax: 536870912,
+      memoryCurrent: 201326592,
+    });
+    const unlimited = cgroup({ 'memory.max': 'max\n', 'memory.current': '4096\n' });
+    expect((await read(withCgroup(unlimited))).runtime!.cgroup).toEqual({
+      memoryMax: 'max',
+      memoryCurrent: 4096,
+    });
+  });
+
+  it("falls back to cgroup v1's files, reading its page-counter maximum as no limit", async () => {
+    const v1 = cgroup({
+      'memory/memory.limit_in_bytes': '268435456\n',
+      'memory/memory.usage_in_bytes': '1048576\n',
+    });
+    expect((await read(withCgroup(v1))).runtime!.cgroup).toEqual({
+      memoryMax: 268435456,
+      memoryCurrent: 1048576,
+    });
+    const v1NoLimit = cgroup({ 'memory/memory.limit_in_bytes': '9223372036854771712\n' });
+    expect((await read(withCgroup(v1NoLimit))).runtime!.cgroup).toEqual({
+      memoryMax: 'max',
+      memoryCurrent: null,
+    });
+  });
+
+  it('answers null for a cgroup file that is absent or unreadable, and still answers 200', async () => {
+    const d = withCgroup(join(cgroup({}), 'absent'));
+    const r = await HANDLERS.getAdminSettings!(ctx({ principal: admin }), d);
+    expect(r.status).toBe(200);
+    expect((r.body as Body).runtime!.cgroup).toEqual({ memoryMax: null, memoryCurrent: null });
+    const garbled = cgroup({ 'memory.max': 'lots\n', 'memory.current': '-1\n' });
+    expect((await read(withCgroup(garbled))).runtime!.cgroup).toEqual({
+      memoryMax: null,
+      memoryCurrent: null,
+    });
+  });
+
+  it('changes nothing in the settings or the policy, and is not a setting', async () => {
+    const d = withCgroup(cgroup({ 'memory.max': '536870912\n', 'memory.current': '1\n' }));
+    const before = (await HANDLERS.getPolicy!(ctx({ principal: admin }), d)).body as {
+      digest: string;
+      record: string;
+    };
+    const b = await read(d);
+    const { runtime: _r, ...rest } = b;
+    const { runtime: _w, ...restWithout } = await read(withCgroup(join(cgroup({}), 'absent')));
+    expect(rest.settings).toEqual(restWithout.settings);
+    expect(b.policy).toEqual({ digest: before.digest, record: before.record });
+    const after = (await HANDLERS.getPolicy!(ctx({ principal: admin }), d)).body as {
+      digest: string;
+      record: string;
+    };
+    expect(after).toMatchObject(before);
+    expect(b.settings.some((s) => /heap|cgroup|runtime/i.test(s.key))).toBe(false);
+  });
+
+  it('is refused to a non-admin with the rest of the read', async () => {
+    const d = withCgroup(cgroup({ 'memory.max': 'max\n' }));
+    expect(await codeOf(() => read(d, alice))).toBe('forbidden');
   });
 });
