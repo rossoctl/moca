@@ -16,8 +16,9 @@ sidebar_position: 2
   last 24 hours. For a fresh sandbox, pull, `mocactl sbx rm`, then `mocactl sbx up`. An expired one
   stays in `mocactl sbx list` for the deployment's retention (14 days by default) until
   `mocactl sbx rm` takes it off; `--include-deleted` still shows it.
-- **3 sandboxes per person** by default, and a total for the whole service. Each worktree or clone
-  you run `up` in uses one.
+- **3 live sandboxes per person** by default (an admin may set a lower cap, for one person or for
+  everyone, 0 included; `mocactl sbx quota` shows yours), and a total for the whole service. Each
+  worktree or clone you run `up` in uses one.
 - **Delete and de-enrollment take effect within one token lifetime plus 30 s** (15 minutes by
   default, so 15.5 minutes). A sandbox token already issued keeps working until it expires. A
   command still running at that point is cancelled.

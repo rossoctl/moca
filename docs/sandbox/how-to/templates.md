@@ -129,8 +129,10 @@ besides it).
 **For admins.** `mocactl sbx admin subjects enroll|unenroll|grant|revoke` reads the current value
 first and prints `old -> new` and the record written; if the value changed between that read and
 the write (another admin at the same time), it says so and exits 1: check it and write again.
-`mocactl sbx templates quota TARGET …` sets a subject's template quotas (one flag is enough, e.g.
-`--memory-mib 8192`), and `templates transfer ID SUBJECT` hands a template to another owner.
+`mocactl sbx templates quota TARGET …` sets a subject's template quotas and live-sandbox cap (one
+flag is enough, e.g. `--memory-mib 8192` or `--sandboxes 2`; `--sandboxes` is at most the
+deployment's per-user cap, and 0 allows none), and `templates transfer ID SUBJECT` hands a
+template to another owner.
 `templates promote ID [--demote]` makes a template system-wide or personal again
 ([below](#ask-an-admin-to-make-your-template-system-wide)), and `templates owners [--enable]` lists
 who owns templates and the allowance each needs
