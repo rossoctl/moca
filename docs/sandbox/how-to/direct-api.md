@@ -136,15 +136,17 @@ A sandbox token is an Ed25519-signed JWT (`typ: moca-sandbox+jwt`) bound to one 
 - **It lives 15 minutes by default** (the deployment sets it), and never past the sandbox's own
   expiry.
 - **Get one by running `SBX_TOKEN_CMD`.** Keep it in memory; never write it to disk or a log.
-- **If the token command fails**, nothing ran. `template_not_active`: the sandbox's worker is not
-  attached (its start has begun, or its host has not listed the build yet). `no_active_slot`: every
-  host holding the build is full, and no start began. For these two, run the command again after
-  its `Retry-After` ([Build a client](../../api/client-guide.md)). `quota_exceeded`: the template
-  owner's memory allowance is full, and its owner frees it (`quota: memory`); or, on a personal
-  template whose owner has no memory allowance, you hold your limit of active templates ("at most
-  N active templates per subject", `quota: active`). `template_retired` means the worker won't
-  come back: create a new sandbox. `template_unavailable` means it won't start until someone acts
-  (see [Troubleshoot](troubleshoot.md)).
+- **If the token command fails**, nothing ran: it exits 1 with nothing on stdout, and its stderr
+  is `sbx: ` and the control plane's message, with no error code and no wait in seconds. A
+  message that ends `retry after the wait` means the sandbox's worker is starting, as in
+  `template 'ID' is activating; its activation has started: retry after the wait`: wait, then
+  run the command again. A quota message won't clear by waiting: stop and show it. That is
+  `over your active quota: at most N active templates per subject`, or a full memory allowance,
+  `your memory allowance (N MiB) is full: …` or `the owner's memory allowance is full (…)`,
+  then the templates that hold it. The codes (`template_not_active`, `no_active_slot`,
+  `quota_exceeded`, `template_retired`, `template_unavailable`) and `Retry-After` are on the
+  HTTP mint, `POST /v1/sandboxes/{id}/token`
+  ([When to retry](../../api/client-guide.md#when-to-retry)), not in the command's output.
 - **Run the command again:**
   - when the token is within 60 s of its `exp`;
   - once, on `UNAUTHENTICATED`, if no event of that call had arrived yet; then retry the call with
