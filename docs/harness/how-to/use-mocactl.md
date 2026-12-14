@@ -92,8 +92,8 @@ mocactl credentials delete NAME [--json]    # exit 1 if you own no credential of
 ```
 
 > **Preview.** `mocactl spawn`, `mocactl subagents`, `mocactl watch`, `mocactl get`,
-> `mocactl approve`, `mocactl reject`, `mocactl follow-up` and `mocactl cancel` are implemented
-> but not yet declared Stable; flags, ledger format, and output shapes may change.
+> `mocactl approve`, `mocactl reject`, `mocactl follow-up`, `mocactl cancel` and `mocactl mcp` are
+> implemented but not yet declared Stable; flags, ledger format, and output shapes may change.
 
 ```bash
 mocactl spawn "prompt" [--config sha256:…] --kind prompt|solve \
@@ -427,14 +427,18 @@ Falls back to `~/.config/mocactl/` and `~/.local/state/mocactl/` when the `XDG_*
 
 ## Troubleshooting
 
-Run `mocactl doctor`. Its "harness located" line says where the harness was found and how. If the
-control plane advertises none, its operator sets `SH_PUBLIC_HARNESS_URL` to the harness as clients
-reach it (not the in-cluster address; behind a port-forward, the local one). On a Kubernetes stack
-reached by port-forward (kind, or ocp-single without Routes), re-run `deploy/k8s/setup.sh` with
-`SH_PUBLIC_HARNESS_URL=http://localhost:18081`, which writes it to the `moca-settings` ConfigMap
-that `deploy/moca-control-plane` reads. With Routes on, the Route host is the harness URL and
-setup.sh sets it. A control plane older than `/v1/discovery` needs upgrading, or `--harness-url`
-in the meantime.
+Run `mocactl doctor`. Its "harness located" line says where the harness was found and how. The
+control plane advertises `SH_PUBLIC_HARNESS_URL`, the harness as clients reach it (not the
+in-cluster address). On Kubernetes, `deploy/k8s/setup.sh` writes it on every stack, to the
+`moca-settings` ConfigMap that `deploy/moca-control-plane` reads. On a stack reached by
+port-forward (kind, kind-ci, or ocp-single without Routes) that is the `SH_PUBLIC_HARNESS_URL` you
+give it, else the one a previous run stored, else the supervisor port-forward's local URL,
+`http://127.0.0.1:8080`; with Routes, the Route host. If your port-forward listens on another
+local port, re-run setup.sh with `SH_PUBLIC_HARNESS_URL=http://127.0.0.1:PORT`
+([Kubernetes, §2](../../operate/harness/kubernetes.md#2-try-it-on-kind)). On a single VM, the
+operator sets it in `/etc/serverless-harness/control-plane.env`, which `sh-control-plane.service`
+reads, and re-runs `setup-vm.sh`. A control plane older than `/v1/discovery` needs upgrading, or
+`--harness-url` in the meantime.
 
 If it reports that the harness does not trust this control plane, the harness is missing the
 control plane's public keyset, the exchange token, or `SH_CONTROL_PLANE_URL`/`SH_REQUIRE_AUTH`. On

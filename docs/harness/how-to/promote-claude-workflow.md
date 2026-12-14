@@ -48,9 +48,9 @@ Exit codes for `promote`:
 ## In the TUI
 
 Inside `mocactl harness`, `/promote DIR` builds and uploads the bundle and **attaches it to the
-next session you create**; a toast counts skills, commands and warnings. With exactly one inference credential
-and no presets, the new-session overlay creates the session as soon as it opens, so `/promote DIR`
-starts the session right away.
+next session you create**; a toast counts skills, commands and warnings. With exactly one inference
+credential and no presets, the new-session overlay creates the session as soon as it opens, so
+`/promote DIR` starts the session right away.
 
 ## What to know
 
