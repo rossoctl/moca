@@ -140,7 +140,9 @@ A sandbox token is an Ed25519-signed JWT (`typ: moca-sandbox+jwt`) bound to one 
   attached (its start has begun, or its host has not listed the build yet). `no_active_slot`: every
   host holding the build is full, and no start began. For these two, run the command again after
   its `Retry-After` ([Build a client](../../api/client-guide.md)). `quota_exceeded`: the template
-  owner's memory allowance is full; its owner frees it. `template_retired` means the worker won't
+  owner's memory allowance is full, and its owner frees it (`quota: memory`); or, on a personal
+  template whose owner has no memory allowance, you hold your limit of active templates ("at most
+  N active templates per subject", `quota: active`). `template_retired` means the worker won't
   come back: create a new sandbox. `template_unavailable` means it won't start until someone acts
   (see [Troubleshoot](troubleshoot.md)).
 - **Run the command again:**
