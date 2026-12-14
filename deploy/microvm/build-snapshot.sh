@@ -935,12 +935,43 @@ preflight() {
     exit 1
   fi
 
-  local release
-  release="$(uname -r)"
-  if ! kernel_at_least "$release" "5.18"; then
-    echo "build-snapshot.sh: kernel $release is older than the minimum 5.18" >&2
+  # The 5.18 floor is the GUEST kernel's (spec §2.4: the VMGenId PRNG reseed
+  # needs a 5.18+ guest kernel; the number comes from the spec's snapshot-layer
+  # table, whose "Kernel" row is the kernel the microVM boots). It was checked
+  # against the BUILD HOST's uname -r, which no spec requirement constrains
+  # (Firecracker's own host floor is 4.14) -- and which no RHCOS release can
+  # ever satisfy, the RHCOS kernel lineage being 4.18 -> 5.14 -> 6.x with no
+  # 5.18 in between, so a stock CoreOS host was refused builds of snapshots it
+  # demonstrably restores. Read the version from the --kernel we were handed
+  # instead: the banner string is compiled into every vmlinux. A --kernel with
+  # no banner is not a vmlinux (usually a compressed bzImage, e.g. a distro
+  # /boot/vmlinuz -- the wrong kind of kernel for Firecracker anyway, which
+  # boots without an initrd); refuse it here rather than as a vsock timeout
+  # two minutes into the build.
+  if [ ! -r "$KERNEL" ]; then
+    echo "build-snapshot.sh: --kernel $KERNEL is missing or unreadable" >&2
     exit 1
   fi
+  if ! command -v strings >/dev/null 2>&1; then
+    echo "build-snapshot.sh: 'strings' is required to read --kernel's version" >&2
+    echo "  (binutils; the same tool the virtio-fs preflight below uses)" >&2
+    exit 1
+  fi
+  local guest_release
+  guest_release="$(strings "$KERNEL" 2>/dev/null | awk '/^Linux version /{print $3; exit}')"
+  if [ -z "$guest_release" ]; then
+    echo "build-snapshot.sh: --kernel $KERNEL carries no version banner" >&2
+    echo "  (not a vmlinux? a compressed bzImage, e.g. a distro /boot/vmlinuz," >&2
+    echo "  has none -- and Firecracker needs an uncompressed vmlinux anyway)" >&2
+    exit 1
+  fi
+  if ! kernel_at_least "$guest_release" "5.18"; then
+    echo "build-snapshot.sh: --kernel $KERNEL is $guest_release, older than the" >&2
+    echo "  minimum 5.18 (the VMGenId PRNG reseed needs a 5.18+ GUEST kernel;" >&2
+    echo "  the build host's kernel is not involved)" >&2
+    exit 1
+  fi
+  log "preflight: --kernel $KERNEL is $guest_release (guest kernel >= 5.18)"
 
   # Fix-round-12: cloud-hypervisor only, no inverse check on the firecracker arm.
   # Firecracker has no virtio-fs support at all, so absence of CONFIG_VIRTIO_FS
