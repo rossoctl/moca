@@ -2644,6 +2644,21 @@ render; render_json
 run_setup export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=700 || fail "an explicit heap failed: $(tail -2 "$TMP/out")"
 render; render_json
 [[ "$(cp_mem)" == '512Mi 1024Mi --max-old-space-size=700' ]] || fail "1024/700: '$(cp_mem)'"
+# The heap may reach three quarters of the limit, the entrypoint's own rule, and no further.
+run_setup export SBX_CP_MEMORY_MI=2048 SBX_CP_HEAP_MI=1536 || fail "2048/1536 (exactly 3/4) failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '1024Mi 2048Mi --max-old-space-size=1536' ]] || fail "2048/1536: '$(cp_mem)'"
+# A heap 1 MiB under the limit is refused, and the generated bundle and the cluster stay byte for byte.
+rm -rf "$TMP/gen-before"; cp -Rp "$GEN" "$TMP/gen-before"
+state_before="$(state_hash)" cms_before="$(cat "$MOCK_STATE"/configmap-*.json | { sha256sum 2>/dev/null || shasum -a 256; })"
+: >"$MOCK_LOG"
+! run_setup export SBX_CP_MEMORY_MI=512 SBX_CP_HEAP_MI=511 || fail '512/511 was accepted: the pod would be OOM-killed'
+grep -Eq "SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \\(512\\), 384 MiB \\(heap <= limit \\* 3 / 4.*got '511'" "$TMP/out" ||
+  fail "512/511 refused, but not with the three-quarters rule: $(tail -2 "$TMP/out")"
+! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail '512/511 changed something before refusing'
+diff -r "$TMP/gen-before" "$GEN" >/dev/null || fail 'the refused 512/511 run changed the generated bundle'
+[[ "$(state_hash)" == "$state_before" && "$(cat "$MOCK_STATE"/configmap-*.json | { sha256sum 2>/dev/null || shasum -a 256; })" == "$cms_before" ]] ||
+  fail 'the refused 512/511 run changed the Secrets or ConfigMaps'
 reset_state
 refuse_each reset_state '' \
   'export SBX_CP_MEMORY_MI=256 => SBX_CP_MEMORY_MI must be the control plane.s memory limit in MiB, 512-16384' \
@@ -2651,6 +2666,7 @@ refuse_each reset_state '' \
   'export SBX_CP_MEMORY_MI=20000 => SBX_CP_MEMORY_MI must be' \
   'export SBX_CP_MEMORY_MI=01024 => SBX_CP_MEMORY_MI must be' \
   'export SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI' \
-  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI must be at least 256 and under SBX_CP_MEMORY_MI \(1024\)' \
-  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=128 => SBX_CP_HEAP_MI must be at least 256'
-pass 'SBX_CP_MEMORY_MI renders the limit, half as the request and NODE_OPTIONS (3/4 by default), moves no settings hash, keeps the CPU values and the env; unset renders the base; bad values are refused before anything is applied'
+  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \(1024\), 768 MiB' \
+  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=128 => SBX_CP_HEAP_MI must be at least 256' \
+  'export SBX_CP_MEMORY_MI=2048 SBX_CP_HEAP_MI=1537 => SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \(2048\), 1536 MiB.*got .1537.'
+pass 'SBX_CP_MEMORY_MI renders the limit, half as the request and NODE_OPTIONS (3/4 by default), moves no settings hash, keeps the CPU values and the env; unset renders the base; a heap up to 3/4 of the limit is kept, above it (512/511, 2048/1537) refused with the bundle left byte for byte; bad values are refused before anything is applied'

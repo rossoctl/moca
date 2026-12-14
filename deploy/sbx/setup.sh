@@ -284,7 +284,8 @@
 #                           template changes, so the apply rolls the control plane (one replica: a quiet
 #                           window)
 #   SBX_CP_HEAP_MI          optional, with SBX_CP_MEMORY_MI only; default three quarters of it, at least 256
-#                           and under the limit (the rest is Node's own memory outside the heap)
+#                           and at most three quarters of the limit (heap <= limit * 3 / 4, whole MiB: the
+#                           entrypoint's rule; the quarter left is Node's own memory outside the heap)
 #
 # The installer token (SH_INSTALLER_TOKEN, in moca-mu1): generated once and kept, like the janitor's.
 # A static operator bearer for the members API -- GET/PUT/DELETE /v1/subjects and its roles routes,
@@ -397,8 +398,11 @@ validate() {
     [[ "$SBX_CP_MEMORY_MI" =~ ^[1-9][0-9]{2,4}$ ]] && ((SBX_CP_MEMORY_MI >= 512 && SBX_CP_MEMORY_MI <= 16384)) ||
       die "SBX_CP_MEMORY_MI must be the control plane's memory limit in MiB, 512-16384, got '$SBX_CP_MEMORY_MI'"
     : "${SBX_CP_HEAP_MI:=$((SBX_CP_MEMORY_MI * 3 / 4))}"
-    [[ "$SBX_CP_HEAP_MI" =~ ^[1-9][0-9]{2,4}$ ]] && ((SBX_CP_HEAP_MI >= 256 && SBX_CP_HEAP_MI < SBX_CP_MEMORY_MI)) ||
-      die "SBX_CP_HEAP_MI must be at least 256 and under SBX_CP_MEMORY_MI ($SBX_CP_MEMORY_MI), got '$SBX_CP_HEAP_MI'"
+    # At most three quarters of the limit, inclusive, the entrypoint's own rule
+    # (scripts/node-heap-entrypoint.sh): a quarter stays outside the heap for V8's off-heap memory,
+    # native buffers and spawned helpers. The default sits exactly on it; 256 is the floor.
+    [[ "$SBX_CP_HEAP_MI" =~ ^[1-9][0-9]{2,4}$ ]] && ((SBX_CP_HEAP_MI >= 256 && SBX_CP_HEAP_MI <= SBX_CP_MEMORY_MI * 3 / 4)) ||
+      die "SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI ($SBX_CP_MEMORY_MI), $((SBX_CP_MEMORY_MI * 3 / 4)) MiB (heap <= limit * 3 / 4, the entrypoint's rule: a quarter stays outside the heap), got '$SBX_CP_HEAP_MI'"
   else
     [[ -z "${SBX_CP_HEAP_MI:-}" ]] || die 'SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI (the limit it must stay under)'
   fi
