@@ -92,7 +92,9 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
 - **`read` refuses a file over 8 MiB**, the most output one command can return. The agent reads
   such a file in parts with `bash`.
 - **`read` sends a JPEG, PNG, GIF or WebP file as an image**, of up to about 3.4 MiB and
-  8000 pixels on each side. An animated PNG is not sent as an image.
+  3000 pixels on each side. An animated PNG is not sent as an image. The side limit keeps a long
+  session working: once a conversation holds more than 20 images, the model's API applies a
+  stricter limit to every image in it.
 - **`read` does not resize images.** It refuses a larger one, and tells the agent to make a
   smaller copy in the sandbox and read that. That needs ImageMagick or Python's Pillow, which a
   template may not carry; Pillow installs into `/workspace` with pip, as

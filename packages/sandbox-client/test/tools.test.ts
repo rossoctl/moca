@@ -584,18 +584,18 @@ describe('sandbox tools (SBX0 §6.4)', () => {
       }
     });
 
-    it('8000 pixels a side is sent, 8001 is refused with how to shrink it', async () => {
-      for (const file of [png(8000, 1), png(1, 8000)]) {
+    it('3000 pixels a side is sent, 3001 is refused with how to shrink it', async () => {
+      for (const file of [png(3000, 1), png(1, 3000)]) {
         expect((await readOf(file)).content[1]).toMatchObject({ type: 'image' });
       }
       for (const [w, h] of [
-        [8001, 1],
-        [1, 8001],
+        [3001, 1],
+        [1, 3001],
       ]) {
         const r = await readOf(png(w!, h!));
         expect(r.isError).toBe(true);
         expect(txt(r)).toBe(
-          `/workspace/pic is a ${w}x${h} image/png image, over the 8000 pixels a side an image ` +
+          `/workspace/pic is a ${w}x${h} image/png image, over the 3000 pixels a side an image ` +
             `can be sent at; ${SHRINK}`,
         );
       }
@@ -626,7 +626,7 @@ describe('sandbox tools (SBX0 §6.4)', () => {
     it('the description says which images it sends, and their limits', () => {
       expect(t(remote(), 'read').description).toContain(
         'Supports text files and images (jpg, png, gif, webp); an image is sent as an attachment, ' +
-          'not resized, up to 3.4MB and 8000 pixels a side.',
+          'not resized, up to 3.4MB and 3000 pixels a side.',
       );
     });
   });

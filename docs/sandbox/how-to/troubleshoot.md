@@ -179,7 +179,7 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   PNG in the sandbox. If the file is one of those, your `mocactl` is older than image support in
   `read`: [upgrade it](set-up.md#install-or-upgrade-mocactl), then restart the agent so that it
   starts the new `mocactl sbx mcp`.
-- **`read` refuses an image as "over the 3.4MB" or "over the 8000 pixels a side"** that it can
+- **`read` refuses an image as "over the 3.4MB" or "over the 3000 pixels a side"** that it can
   send: `read` does not resize images
   ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). The
   refusal tells the agent to make a smaller copy with ImageMagick or Python's Pillow. If the

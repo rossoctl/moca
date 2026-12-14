@@ -48,13 +48,19 @@ export const FILE_TOOL_TIMEOUT_S = 60;
  */
 export const MAX_STDIN_BYTES = 14 * 1024 * 1024;
 /**
- * The largest image `read` returns (#1355): Pi's limit, 4.5 MB of base64, which leaves headroom
- * below the Claude API's 5 MB per image. Pi resizes a larger image; this package has no image
- * library (ADR-0042), so `read` refuses it and says how to make a smaller copy.
+ * The largest image `read` returns (#1355): Pi's limit, 4.5 MB of base64, under Amazon Bedrock's
+ * 5 MB per image (the Claude API takes 10 MB). Pi resizes a larger image; this package has no
+ * image library (ADR-0042), so `read` refuses it and says how to make a smaller copy.
  */
 export const MAX_IMAGE_BYTES = Math.floor((4.5 * 1024 * 1024) / 4) * 3;
-/** The Claude API refuses an image longer than this on either side; `read` refuses it first. */
-export const MAX_IMAGE_SIDE = 8000;
+/**
+ * The longest side `read` sends. The API takes 8000 px, but once a request holds more than 20
+ * images it applies a stricter limit to each one, counting the images of earlier turns and tool
+ * results. A client resends the whole conversation, so a long session passes 20. The API docs give
+ * 3000 px as safe on every platform. Claude 4.7 and later scale a long edge over 2576 px down
+ * anyway, so the model loses no detail it would have seen.
+ */
+export const MAX_IMAGE_SIDE = 3000;
 export const TOOL_NAMES = [
   'bash',
   'read',
