@@ -5,6 +5,12 @@
 - **Tree:** `main` at `60acd81e`, the upstream `main` this branch is based on
 - **Reviewers wanted:** the security owner, plus one reader for each of the control plane, the
   egress proxy and the documentation.
+- **Companion note:** [`2026-12-14-security-gaps-triage.md`](2026-12-14-security-gaps-triage.md),
+  a prioritized triage of the same tree at `7d7d941f`, a descendant of this note's tree. It owns
+  four findings this review leaves out: a Redis writer can forge a login, the
+  `/internal/turn-credentials` exchange, trust between multiple KVM hosts, and sandbox-delete
+  semantics. Where the two notes describe the same risk, this document's wording is the fuller
+  record.
 
 ## How to read this document
 
@@ -714,6 +720,9 @@ correct it.
 
 - The harness path got less attention than the sandbox path. The identity work since October has
   been on the sandbox path, and this review followed it.
+- The relay-to-worker hop carries no credential of its own, so a compromised relay can run
+  anything in any workspace and the workers do not check who asked. The companion triage covers
+  it, with the per-execution authorization designs that would close it.
 - No live deployment was tested. Every statement comes from the tree.
 - The lease modes were not re-reviewed. `sandbox-security-review.md` §6 and §7 own them.
 - Container-tier isolation was not examined. `security-model.md` "Isolation by tier" owns it.
