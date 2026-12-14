@@ -8,7 +8,7 @@ A read-only review of the moca code and docs at commit
 of the identity layer, written against `60acd81e`, an ancestor of this note's commit. Where a
 section below overlaps it, the section says so and keeps only what it adds; where the two describe
 the same risk, that document's wording is the record. The findings it does not cover at all — the
-Redis login forgery, the turn-credentials exchange, multiple KVM hosts, delete semantics — are
+turn-credentials exchange, the Redis login forgery, multiple KVM hosts, delete semantics — are
 this note's to own.
 
 The review judges each gap on its merits. It ignores the fact that several are already
@@ -45,35 +45,7 @@ Underneath them is one open design question:
 
 ## Two problems not on the original list (these rank highest)
 
-### 1. Redis can be used to forge logins _(inferred, untested)_
-
-**What happens.**
-
-- Redis is the shared database, and it stores login state: refresh-token records.
-- The control plane, the supervisor and the workers all use **the same Redis password**,
-  even though workers are meant to be only semi-trusted.
-- So anything that can write to Redis could plant a fake login record for any user, admins
-  included. The control plane would then issue it real, validly signed tokens.
-
-**Why it matters.**
-
-- It defeats the "workers can verify tokens but never mint them" property in ADR-0033.
-- ADR-0010 required a store "the harness cannot write". That requirement isn't met.
-
-**Where.**
-
-- Refresh records stored in plain Redis: [`packages/control-plane/src/refresh-redis.ts` L54, L144](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/control-plane/src/refresh-redis.ts#L54)
-- Shared Redis URL in the supervisor and the control plane: [`deploy/k8s/base/supervisor.yaml`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/k8s/base/supervisor.yaml) and [`deploy/k8s/base/control-plane.yaml`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/k8s/base/control-plane.yaml)
-- Related ADRs: [ADR-0010 identity spine](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0010-identity-spine.md), [ADR-0033 multi-user control plane](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0033-multi-user-control-plane.md), [ADR-0039 rotating refresh tokens](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0039-rotating-refresh-tokens.md)
-
-**Fix.**
-
-- Full fix (architectural): move identity data (refresh records, the ownership index, turn
-  records) to a store only the control plane can write. The alternative is to have the
-  control plane sign those records so they can't be forged.
-- Quick partial fix: a separate Redis user per component. The provisioner already has one.
-
-### 2. A shared password plus a turn ID returns a user's real API key
+### 1. A shared password plus a turn ID returns a user's real API key
 
 **What happens.**
 
@@ -96,6 +68,37 @@ Underneath them is one open design question:
 - The turn-ID exchange: [`packages/control-plane/src/turn-exchange.ts` L69-112](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/control-plane/src/turn-exchange.ts#L69-L112)
 - The OpenShift route that exposes every path: [`deploy/k8s/overlays/ocp/routes.yaml`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/k8s/overlays/ocp/routes.yaml)
 
+### 2. Redis can be used to forge logins _(inferred, untested)_
+
+**What happens.**
+
+- Redis is the shared database, and it stores login state: refresh-token records.
+- The control plane, the relay, the supervisor and the harness all use **the same Redis
+  password**. The workers have no Redis client at all.
+- The harness is the party that matters here: ADR-0010 requires a binding store "the
+  harness cannot write", and this is that store.
+- So anything that can write to Redis could plant a fake login record for any user, admins
+  included. The control plane would then issue it real, validly signed tokens.
+
+**Why it matters.**
+
+- ADR-0033 bounds the internal exchange to "the subject named in a **signed** token the
+  harness cannot mint". A Redis writer can assert a subject the harness itself may not
+  mint.
+
+**Where.**
+
+- Refresh records stored in plain Redis: [`packages/control-plane/src/refresh-redis.ts` L54, L144](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/control-plane/src/refresh-redis.ts#L54)
+- Shared Redis URL in the control plane, the relay, the supervisor and the harness: [`deploy/k8s/base/control-plane.yaml`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/k8s/base/control-plane.yaml), [`deploy/k8s/base/relay.yaml`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/k8s/base/relay.yaml), [`deploy/k8s/base/supervisor.yaml`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/k8s/base/supervisor.yaml), and the harness's own stores ([`harness/src/sandbox-lease.ts`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/harness/src/sandbox-lease.ts), [`harness/src/pool-records.ts`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/harness/src/pool-records.ts), [`harness/src/leaf-result-store.ts`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/harness/src/leaf-result-store.ts))
+- Related ADRs: [ADR-0010 identity spine](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0010-identity-spine.md), [ADR-0033 multi-user control plane](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0033-multi-user-control-plane.md), [ADR-0039 rotating refresh tokens](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0039-rotating-refresh-tokens.md)
+
+**Fix.**
+
+- Full fix (architectural): move identity data (refresh records, the ownership index, turn
+  records) to a store only the control plane can write. The alternative is to have the
+  control plane sign those records so they can't be forged.
+- Quick partial fix: a separate Redis user per component. The provisioner already has one.
+
 ---
 
 ## The original bullets, in plain terms
@@ -111,7 +114,9 @@ for them. The worker sees "run `X` in workspace `Y`" and does it.
   user's GitHub credentials, because the egress proxy picks whose credentials to inject from
   the workspace name, and the relay chooses that name.
 - **One shared password on the harness side reaches every sandbox and workspace**
-  (`MOCA_RELAY_EXEC_TOKEN`). The default setup ships a public test value for it.
+  (`MOCA_RELAY_EXEC_TOKEN`). The setup scripts generate it, but the relay's single-listener
+  shape makes it the only control: a deployment that copies a dev value has no isolation
+  between sandboxes at all.
 - **The SBX path is better, but only partly.** The relay checks a signed token on every
   call. That token is tied to one sandbox, not one command, and can be reused for up to an
   hour. The worker never sees it.
@@ -122,8 +127,8 @@ for them. The worker sees "run `X` in workspace `Y`" and does it.
 - The worker runs whatever arrives: [`remote-worker/internal/session/loop.go` L662-700](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/remote-worker/internal/session/loop.go#L662-L700)
 - The microVM worker checks only the workspace name's format: [`remote-worker/internal/vmpool/workspace.go` L17-30](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/remote-worker/internal/vmpool/workspace.go#L17-L30)
 - The relay checks the sandbox token, and the worker doesn't: [`packages/sandbox-relay/src/sandbox-caller.ts` L579-590](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/sandbox-relay/src/sandbox-caller.ts#L579-L590)
-- The shared harness password is unrestricted ("with the base manifest's public dev token
-  there is no isolation between sandboxes at all"): [`packages/sandbox-relay/src/main.ts` L134-162, L571-573](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/sandbox-relay/src/main.ts#L571-L573)
+- The shared harness password is the only control on the relay's single listener ("every
+  sandbox can reach SandboxExec, and only a secret exec token keeps it out"): [`packages/sandbox-relay/src/main.ts` L134-162, L571-573](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/sandbox-relay/src/main.ts#L571-L573)
 - Planned fix: [MI1 spec §8.2](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/specs/2026-09-28-moca-multi-user-isolation-design.md#L554-L565), [ADR-0050](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0050-multi-tenant-egress-in-moca-egress-first.md), [egress credentials spec, Phase 2](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/specs/2026-10-26-sbx-egress-credentials-design.md#L543-L569), [ADR-0042](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0042-sbx0-sandbox-service-on-sandbox-v1.md)
 
 **Why this gets harder every release.**
@@ -191,8 +196,11 @@ But the system **assumes every host is honest**:
   sandbox on every host. The spec says the janitor uses one password per host, which doesn't
   match the code.
   [`deploy/sbx/setup.sh` L1812-1816](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/sbx/setup.sh#L1812-L1816), [`sandbox-handlers.ts` L4214-4232](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/control-plane/src/sandbox-handlers.ts#L4214-L4232), [template lifecycle spec L506](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/specs/2026-11-03-template-lifecycle-and-provenance-design.md#L506)
-- **Workers can label themselves `tier=microvm` and nothing checks the label.** That label
-  marks the stronger isolation tier, so weaker workers can draw in sessions that need it.
+- **A sandbox with no attach binding keeps the `tier` label it sent.** `trustedLabels`
+  strips the owner and workload labels unconditionally and sets `tier` from the signed
+  binding when there is one, so the gap is limited to shared-pool sandboxes on a relay with
+  attach keys. On that path a weaker worker can still advertise the stronger isolation tier
+  and draw in sessions that need it.
   [`relay.ts` L222-243](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/sandbox-relay/src/relay.ts#L222-L243)
 - Background reading on single-host scope:
   - [ADR-0034](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/adrs/0034-vm-process-manager-socket-handoff.md) ("round one is single-host")
@@ -212,7 +220,7 @@ Deleting a sandbox doesn't take effect right away.
   [`remote-worker/internal/vmpool/release.go`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/remote-worker/internal/vmpool/release.go)
 - **A long-running sandbox VM can keep running for up to about 90 minutes after a delete
   done through the API.** Only `mocactl sbx rm` on the user's machine tells the VM to stop.
-- **Cached GitHub credentials stay usable for 60-300 seconds.**
+- **Cached GitHub credentials stay usable for up to 300 seconds (60 by default).**
   [`remote-worker/internal/egress/cpcreds.go` L20-22](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/remote-worker/internal/egress/cpcreds.go#L20-L22)
 - **Disk files are deleted but not wiped.** No path was found that lets the next user see
   the old data, because sandbox IDs are random and every disk starts fresh. So this mainly
@@ -267,7 +275,8 @@ Turning Vault on later is a configuration task, not a redesign.
 - **Give each host its own janitor password**, and limit what it returns to that host's
   workers.
 - **Check build claims and placement against the control plane's own records** instead of
-  each host's report, and have the relay set the tier labels instead of the workers.
+  each host's report, and extend the relay's tier labels to shared-pool sandboxes with no
+  attach binding (bound sandboxes already get theirs from the signed binding).
 - **Make deletes stick:**
   - end the VM on a server-side delete;
   - make workers remember deletes across restarts;
