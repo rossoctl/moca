@@ -85,6 +85,21 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
   see [Templates, builds and activation](templates.md) and the
   [Template API's quotas](../reference/templates-api.md#quotas).
 
+## What the agent's tools return
+
+- **`read` shows a text file 2,000 lines or 50 KB at a time**, whichever comes first, and tells
+  the agent the offset to continue from.
+- **`read` refuses a file over 8 MiB**, the most output one command can return. The agent reads
+  such a file in parts with `bash`.
+- **`read` sends a JPEG, PNG, GIF or WebP file as an image**, of up to about 3.4 MiB and
+  8000 pixels on each side. An animated PNG is not sent as an image.
+- **`read` does not resize images.** It refuses a larger one, and tells the agent to make a
+  smaller copy in the sandbox and read that. That needs ImageMagick or Python's Pillow, which a
+  template may not carry; Pillow installs into `/workspace` with pip, as
+  [above](#what-a-sandbox-keeps).
+- **Other binary files are not shown.** `read` gives only their size; the agent inspects them
+  with `bash`.
+
 ## Push and pull
 
 - **Files over 12 MiB are not pushed.** `push` refuses and names them; `--max-file` sets another

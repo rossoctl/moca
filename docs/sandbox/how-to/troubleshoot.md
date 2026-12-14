@@ -174,6 +174,16 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   does not carry that toolchain. `mocactl sbx templates list` shows what each one carries; pick
   another with `mocactl sbx up --template <id>`, or
   [make your own](template-from-image.md).
+- **`read` says an image "is a binary file (… bytes); not shown"**: `read` sends only JPEG, PNG,
+  GIF and WebP files as images, and not an animated PNG. Have the agent convert another format to
+  PNG in the sandbox. If the file is one of those, your `mocactl` is older than image support in
+  `read`: [upgrade it](set-up.md#install-or-upgrade-mocactl), then restart the agent so that it
+  starts the new `mocactl sbx mcp`.
+- **`read` refuses an image as "over the 3.4MB" or "over the 8000 pixels a side"** that it can
+  send: `read` does not resize images
+  ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). The
+  refusal tells the agent to make a smaller copy with ImageMagick or Python's Pillow. If the
+  template carries neither, the agent can install Pillow into `/workspace` with pip.
 
 ## Commands and pulls
 
