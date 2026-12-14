@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1257,6 +1258,37 @@ func TestLeaseRunsCarryTheCacheDrop(t *testing.T) {
 			for _, c := range cmds {
 				if c.CacheDropAfterS != tc.want {
 					t.Errorf("%q: CacheDropAfterS = %d, want %d", c.Command, c.CacheDropAfterS, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// #1314: the lease start's normalise step and every lease Run carry the configured free-page
+// reporting order, whichever is the lease's first request; the default is
+// DefaultLeaseFPROrder, 0 is sent as an order, and LeaseFPROrderKernel sends none.
+func TestLeaseRunsCarryTheFPROrder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  *int
+		want *uint32
+	}{
+		{"default", nil, new(uint32(DefaultLeaseFPROrder))},
+		{"zero", new(0), new(uint32(0))},
+		{"kernel", new(LeaseFPROrderKernel), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, lc, _ := leasePool(t, func(c *Config) { c.LeaseFPROrder = tc.set })
+			mustSetMode(t, p, "k", ModeLease, 1) // a key with no state: its lease normalises
+			mustExec(t, p, "k", leaseExec("one", 1))
+			mustExec(t, p, "k", leaseExec("two", 1))
+			cmds := append(lc.normaliseCommands(), lc.commands()...)
+			if len(cmds) != 3 {
+				t.Fatalf("Commands = %+v, want the normalise step and two Runs", cmds)
+			}
+			for _, c := range cmds {
+				if !reflect.DeepEqual(c.FPROrder, tc.want) {
+					t.Errorf("%q: FPROrder = %v, want %v", c.Command, c.FPROrder, tc.want)
 				}
 			}
 		})

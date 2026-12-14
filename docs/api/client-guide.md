@@ -5,9 +5,9 @@ sidebar_position: 1
 # Build a client: interfaces, calls, errors and retries
 
 > **Preview.** The control-plane, sandbox and harness APIs are implemented but not yet declared
-> Stable; interfaces and limits may change. Known limits: [Known gaps](../harness/reference/http-api.md#known-gaps).
+> Stable; interfaces and limits may change. Known limits: [Not in the OpenAPI files](../harness/reference/http-api.md#not-in-the-openapi-files).
 
-This page is for a developer who writes their own client for moca: an SDK, a tool, a script or an
+This page is for a developer who writes their own client for Moca: an SDK, a tool, a script or an
 agent's MCP server. It covers the interfaces a client talks to, which API calls each `mocactl sbx`
 command makes (so you can copy what it does), the error codes across REST, SSE and gRPC with what
 a client should do about each, the CLI's exit codes, and when to retry.
@@ -44,7 +44,7 @@ The contracts are the source of truth: [`openapi.yaml`](openapi.yaml) (control p
 - **Sandbox execution is gRPC**, service `SandboxExec` of `sandbox.v1`. The client dials the
   relay, which checks the sandbox token and routes the call to the worker serving the sandbox's
   template. Each call stands alone; there is no session. See
-  [Call the sandbox API from your own code](../sandbox/how-to/direct-api.md).
+  [Call the sandbox API from your own code](../sandbox/reference/direct-api.md).
 - **The harness runs turns** of a session: `POST /v1/turn` with a session token, answered as one
   JSON result or, with `Accept: text/event-stream`, as SSE frames. See the
   [HTTP API guide](../harness/reference/http-api.md).
@@ -52,7 +52,7 @@ The contracts are the source of truth: [`openapi.yaml`](openapi.yaml) (control p
 ### Which credential each takes
 
 Lifetimes and rotation are in the [security model](../reference/security-model.md#tokens) and, for
-the sandbox token, in [Tokens](../sandbox/how-to/direct-api.md#tokens).
+the sandbox token, in [Tokens](../sandbox/reference/direct-api.md#tokens).
 
 | Credential     | Sent to                                                                       | How a client gets a new one                                                                                             |
 | -------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
@@ -73,8 +73,7 @@ commands (`login`, `run`, `sessions`, `promote`, `doctor` and the rest), see the
 [`mocactl` command reference](../harness/reference/cli-mocactl.md#commands). The template routes
 are in [`openapi.yaml`](openapi.yaml) under `/v1/templates`, `/v1/quota` and `/v1/policy`.
 
-This table is derived from `packages/mocactl/src/sbx/*.ts` and may lag the code. Admin-only
-commands (`subjects`, `enroll`, `templates quota`, and the like) are left out.
+Admin-only commands (`subjects`, `enroll`, `templates quota`, and the like) are left out.
 
 Every control-plane call below is retried once, after a token refresh, when it answers `401` with
 `token_required`, `token_invalid` or `token_expired`. Every `Exec` and `LeaseControl` call is
@@ -82,7 +81,7 @@ preceded by `POST /v1/sandboxes/{id}/token` when no fresh sandbox token is held.
 
 | Command                                     | API calls                                                                                                                                                                                                                                                                                                                         |
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sbx login`                                 | `GET /v1/discovery` (to refuse a control plane without the sandbox service), then `POST /v1/auth/device` and `POST /v1/auth/device/token` every `interval` s; a new code when one expires                                                                                                                                         |
+| `sbx login`                                 | `GET /v1/discovery` (to refuse a control plane without Moca Sandbox), then `POST /v1/auth/device` and `POST /v1/auth/device/token` every `interval` s; a new code when one expires                                                                                                                                                |
 | `sbx logout`                                | `POST /v1/auth/revoke` with the refresh token                                                                                                                                                                                                                                                                                     |
 | `sbx templates list` / `templates show`     | `GET /v1/templates`; `GET /v1/templates/{id}`, or `GET /v1/templates/{id}/builds/{build}` with `--build`                                                                                                                                                                                                                          |
 | `sbx hosts`                                 | `GET /v1/templates`, its `hosts` block                                                                                                                                                                                                                                                                                            |
@@ -99,7 +98,7 @@ preceded by `POST /v1/sandboxes/{id}/token` when no fresh sandbox token is held.
 | `sbx create --mode M`                       | as `create`, then `POST …/mode-token` and `LeaseControl set_mode` with that set-mode token (re-minted once on `PERMISSION_DENIED`)                                                                                                                                                                                                |
 | `sbx create --seed`                         | as `create`, then `GET /v1/templates/{id}` for the served build's seed, an `Exec` of the seed, and an `Exec` that checks the workspace for a clean git tree                                                                                                                                                                       |
 | `sbx list [--all]`                          | `GET /v1/sandboxes` (`?all=1`)                                                                                                                                                                                                                                                                                                    |
-| `sbx get`                                   | `GET /v1/sandboxes/{id}`; for a lease mode, a token minted with `{activity: false}` and `LeaseControl status`, and, when the worker does not know the epoch, `POST …/mode-token` with `{activity: false}` and `LeaseControl set_mode`; text: `GET …/builds/{buildId}`                                                             |
+| `sbx get`                                   | `GET /v1/sandboxes/{id}`; for a lease mode, a token minted with `{activity: false}` and `LeaseControl status`, and, when the worker does not know the epoch, `POST …/mode-token` with `{activity: false}` and `LeaseControl set_mode`; without `--json`, also `GET /v1/templates/{template}/builds/{buildId}`                     |
 | `sbx mode M`                                | `GET /v1/sandboxes/{id}` (to refuse an upgrade without a terminal and carry the idle timeout and cache drop over), `PUT /v1/sandboxes/{id}/mode`, sent again without the carried `idleTimeoutS` and `cacheDropS` on `400 invalid_request`, then `LeaseControl set_mode`                                                           |
 | `sbx reset`                                 | `LeaseControl status`, then `LeaseControl reset`                                                                                                                                                                                                                                                                                  |
 | `sbx proc start` / `list` / `logs` / `stop` | `Exec`s with a process kind (`lease+processes` only; refused locally below that mode)                                                                                                                                                                                                                                             |
@@ -199,7 +198,7 @@ the deployment's own components: the harness, the template host agents and the e
 code is in the `Error` schema of [`openapi.yaml`](openapi.yaml).
 
 **gRPC (`SandboxExec`).** The status codes and their causes are in
-[Outcomes versus failures](../sandbox/how-to/direct-api.md#outcomes-versus-failures). What a client
+[Outcomes versus failures](../sandbox/reference/direct-api.md#outcomes-versus-failures). What a client
 does about them:
 
 | Status                                                      | What a client should do                                                                                                                                                                                                                   |
@@ -217,7 +216,7 @@ does about them:
 Per-command detail is in the generated references:
 [`mocactl sbx`](../sandbox/reference/cli-sbx.md) and
 [`mocactl`](../harness/reference/cli-mocactl.md#exit-codes). The exits of `sbx.py` are in
-[The examples](../sandbox/how-to/direct-api.md#the-examples).
+[The examples](../sandbox/reference/direct-api.md#the-examples).
 
 | Code              | `mocactl sbx`                                                                                                                    | `mocactl`                                                                      |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
@@ -239,7 +238,7 @@ The defaults a client runs into are documented with what they bound:
 
 - **Per sandbox:** two Execs in flight (one running, one waiting; a third is refused as busy),
   16 MiB per gRPC message, 8 MiB of stdout per call, and a longest command of one token lifetime
-  minus 60 s (14 minutes by default) — [Calling the sandbox API, Limits](../sandbox/how-to/direct-api.md#limits).
+  minus 60 s (14 minutes by default) — [Calling the sandbox API, Limits](../sandbox/reference/direct-api.md#limits).
 - **Per user:** 3 live sandboxes by default, a 7-day idle lifetime, and how delete and removal take
   effect — [Limits](../sandbox/concepts/limits.md).
 - **Templates:** your template quotas (`templates`, `buildsQueued`, `active`, `owned`), your

@@ -2,7 +2,7 @@
 title: Moca
 sidebar_label: Overview
 sidebar_position: 0
-description: Moca runs AI coding agents' work away from where they run — as a sandbox service for the agent on your laptop, and as a harness that runs the agent sessions themselves.
+description: Moca runs AI agents safely and at scale, by splitting an agent into separate services. Moca Sandbox runs every command an agent issues in a fresh microVM. Moca Harness runs the agent sessions themselves.
 doc_type: navigation
 audience: [evaluator, sandbox-user, harness-user, operator]
 capability: both
@@ -10,93 +10,62 @@ capability: both
 
 # Moca
 
-Moca is the rossoctl project for running AI coding agents safely and at scale. It has **two
-capabilities**. You can use either one on its own, or both together.
+**Run AI agents safely, at scale.**
 
-|                       | **Moca sandbox service**                                                                                            | **Moca harness**                                                                                                          |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| **In one line**       | Your coding agent stays on your laptop, and every command it runs goes to a fresh, isolated VM on a shared service. | Moca runs the agent itself: long-lived sessions on a warm worker pool, with state in Redis and tools in a remote sandbox. |
-| **Who uses it**       | Developers using Claude Code, OpenCode, Codex, IBM Bob or Pi                                                        | Teams and orchestrators that send agent work over HTTP, or users of `mocactl`                                             |
-| **You drive it with** | `mocactl sbx`                                                                                                       | The HTTP API (`/turn`, `/v1/runs`) or `mocactl`                                                                           |
-| **What you get back** | The agent's edits, as a patch you apply (`mocactl sbx pull --apply`)                                                | Replies, streamed or not, from sessions that resume by `sessionId`                                                        |
-| **Where it runs**     | You host it: an OpenShift cluster plus KVM hosts                                                                    | A laptop (Docker Compose), a single VM, or Kubernetes / OpenShift                                                         |
-| **Start here**        | [Sandbox quickstart](sandbox/quickstart.md)                                                                         | [Harness quickstart](harness/quickstart.md)                                                                               |
+Today, an AI coding agent such as Claude Code runs as one program, on one machine, usually
+yours. The same program decides what to do next, keeps the conversation, and runs commands on
+that machine. That works for one developer at a desk. It does not work for a team or a company
+that wants to run many agents, unattended, without each one having full access to the machine
+it runs on.
 
-**See it step by step.** Two interactive diagrams walk through these capabilities:
-[the harness and the sandbox together](pathname://./project/explainers/harness-and-sandbox.html) and
-[the sandbox service alone](pathname://./project/explainers/sandbox-service.html). Press Next to advance
-one step at a time.
+Moca splits an agent into three parts, and runs each part as its own service:
 
-## How the two fit together
+- **The harness** is the agent loop. It talks to the model and decides what to do next.
+- **The sandbox** is where the agent's commands run: builds, tests, edits.
+- **The session state** is the conversation, so that a session can stop and resume anywhere.
 
-Both capabilities keep an agent's **commands away from the agent's own process**. They differ in
-_where the agent runs_.
+![Moca splits an agent into three services: Moca Harness, the agent loop on warm workers, keeps the conversation in durable session state and sends every command to Moca Sandbox, which runs it in a fresh microVM.](assets/moca-architecture-light.svg#gh-light-mode-only)
+![Moca splits an agent into three services: Moca Harness, the agent loop on warm workers, keeps the conversation in durable session state and sends every command to Moca Sandbox, which runs it in a fresh microVM.](assets/moca-architecture-dark.svg#gh-dark-mode-only)
 
-```mermaid
-flowchart LR
-  subgraph S["Sandbox service: the agent runs on your laptop"]
-    A1["Claude Code / OpenCode /<br/>Codex / IBM Bob / Pi"] -->|"MCP tools"| M["mocactl sbx mcp"]
-    M -->|"Exec"| CP1["sandbox service<br/>(control plane + relay)"]
-    CP1 --> V1["KVM host:<br/>a fresh microVM per command"]
-  end
-  subgraph H["Harness: moca runs the agent"]
-    C["your client or<br/>orchestrator"] -->|"HTTP /turn"| SUP["supervisor"]
-    SUP -->|"hands off the socket"| W["warm workers<br/>(Pi agent loop)"]
-    W --- R[("Redis<br/>sessions")]
-    W -->|"gRPC relay"| SB["sandbox:<br/>container or microVM"]
-  end
-```
+## Two products, use one or both
 
-- **Shared parts.** Both use moca's sandbox relay and its sandbox workers, which dial _out_ to the
-  relay, so a sandbox needs no inbound route. Both can run each command in its own Firecracker
-  microVM.
-  ([Sandboxes and tiers](harness/concepts/sandboxes-and-tiers.md),
-  [Install the sandbox service](operate/sandbox-service/install.md))
-- **One control plane, three profiles.** The same control-plane component serves the harness, the
-  sandbox service, or both (`SH_ROUTE_PROFILE` = `harness`, `sandbox` or `combined`). With
-  `combined`, one deployment serves sessions and sandboxes from a single template store.
-  ([One control plane for both](operate/sandbox-service/settings.md#one-control-plane-for-sessions-and-sandboxes))
-- **Two different "sandboxes".** A harness session runs its tools in the harness's own sandbox. A
-  sandbox-service workspace is a separate thing: `mocactl sbx` commands neither see nor manage a
-  harness session's sandbox. The [glossary](glossary.md) defines both.
+|                  | **Moca Sandbox**                                                                                                   | **Moca Harness**                                                                                 |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| **What it does** | Your agent stays on your laptop. Every command it runs goes to a fresh, isolated VM, on a service your team hosts. | Moca runs the agent itself: many long-lived sessions on a small pool of warm workers.            |
+| **For**          | Developers who use Claude Code, OpenCode, Codex, IBM Bob or Pi                                                     | Teams and programs that send work to agents over HTTP, and people who use the `mocactl` client   |
+| **What you get** | The agent's changes as a patch, which you review and apply                                                         | Replies, streamed or not, from sessions that resume by id                                        |
+| **Try it**       | [Moca Sandbox quickstart](get-started/sandbox-quickstart.md), about ten minutes, with a deployment                 | [Moca Harness quickstart](get-started/harness-quickstart.md), about five minutes, on your laptop |
 
-## Which one do I want?
+## Why it matters
 
-| If you want to…                                                                              | Use                                   |
-| -------------------------------------------------------------------------------------------- | ------------------------------------- |
-| Let a coding agent on your laptop edit and test code without running anything on your laptop | **Sandbox service**                   |
-| Hand an agent a repository and get a reviewable patch back                                   | **Sandbox service**                   |
-| Run many agent sessions on a few warm processes, resumable after a restart                   | **Harness**                           |
-| Dispatch units of agent work ("leaves") from your own orchestrator over HTTP                 | **Harness**                           |
-| Run harness sessions and sandboxes on one control plane                                      | **Both**, with the `combined` profile |
+- **Safer.** The agent's commands run in a VM that holds none of your secrets and reaches only
+  the network hosts you allow. A wrong command, or a malicious instruction hidden in a file, can't
+  reach your laptop or the agent itself.
+- **Efficient at scale.** An agent spends most of a session waiting for the model or for a person.
+  A sandbox held for the whole session sits idle most of the time. Moca Sandbox gives each command
+  its own microVM, which starts in a fraction of a second and is gone when the command ends. The
+  agent's files persist between commands.
+- **Durable.** Sessions are stored outside the process that runs them. After a restart, or on
+  another machine, a session resumes where it left off.
+- **Dense.** Moca Harness runs many sessions on a few warm workers, so a new turn starts without
+  waiting for a cold start.
+- **Reviewable.** Moca Sandbox doesn't change your files. You get the agent's work back as a
+  patch, and you decide what to apply.
 
-Not a fit today:
-
-- **A sandbox service on your laptop.** The sandbox service deploys only to OpenShift plus a KVM
-  host, so you, or your team, deploy it before anyone can use it. The harness has a five-minute
-  local trial.
-- **Scheduled dispatch.** The harness runs synchronous turns, streaming and detachable turns,
-  human-gated runs and opt-in async fan-out. Scheduled dispatch has no design on the current
-  runtime yet ([#536](https://github.com/rossoctl/moca/issues/536)).
-- **A hosted service.** Moca is open source for you to self-host: there is no moca-run endpoint.
-  Every deployment path is **Preview**, so interfaces and limits may still change ([Maturity and lifecycle](reference/maturity-and-lifecycle.md)).
-
-## Find your path
-
-- **Evaluating moca?** Read the table above, then [Get started](get-started/index.md), which
-  says what each path needs. The [harness quickstart](harness/quickstart.md) runs on a laptop
-  in about five minutes.
-- **Using the sandbox service?** You need the URL of your sandbox service deployment. Start with the
-  [sandbox quickstart](sandbox/quickstart.md).
-- **Building on the harness?** Start with the [harness quickstart](harness/quickstart.md), then
-  [Use mocactl](harness/how-to/use-mocactl.md).
-- **Deploying or operating moca?** Start with [Deploy and operate](operate/index.md). It says
-  which deployment delivers which capability.
+**See it step by step.** Two interactive diagrams show how a request flows:
+[the harness and the sandbox together](pathname://./explainers/harness-and-sandbox.html), and
+[Moca Sandbox on its own](pathname://./explainers/sandbox-service.html). Press Next to
+advance one step at a time.
 
 ## Status
 
-Moca is open source (Apache-2.0), for self-hosting, and in **Preview**. Where it is going, and the
-evidence behind its design: [Project](project/index.md). The latest release is
-[v0.10.0](https://github.com/rossoctl/moca/releases/tag/v0.10.0). Container images are
-`ghcr.io/rossoctl/moca` and `ghcr.io/rossoctl/moca-remote-worker`. These pages track moca's `main`
-branch.
+Moca is open source under Apache-2.0, for you to host yourself. There is no hosted service. Every
+deployment path is in **Preview**, so interfaces and limits may still change
+([Maturity and lifecycle](reference/maturity-and-lifecycle.md)). These pages track Moca's `main`
+branch. Releases are on [GitHub](https://github.com/rossoctl/moca/releases).
+
+## Next
+
+- [Prerequisites](prerequisites.md): what each path needs.
+- [Get started](get-started/index.md): install the `mocactl` client and run your first session.
+- [Deploy and operate](operate/index.md): run Moca for a team.
