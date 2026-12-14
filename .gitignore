@@ -48,7 +48,7 @@ deploy/k8s/.generated/
 deploy/sbx/.generated/
 deploy/sbx/.generated-*/
 
-# Generated Python stubs for the sandbox/v1 examples (docs/sandbox/how-to/direct-api.md)
+# Generated Python stubs for the sandbox/v1 examples (docs/sandbox/reference/direct-api.md)
 docs/api/examples/sandbox/
 
 # Per-developer agent wiring written by `mocactl sbx up`: it points at one developer's

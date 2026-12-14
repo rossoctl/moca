@@ -893,6 +893,10 @@ async function sendCreatedMode(
 /** Dismissed: its owner deleted it after it expired (`sbx rm`), so `list` hides it. */
 const isDismissed = (s: SbxSandbox): boolean => typeof s.dismissedAt === 'number';
 
+/** Left out of `sbx list` unless `--include-deleted`: deleted, or dismissed after it expired. */
+const hiddenFromList = (s: SbxSandbox): boolean =>
+  s.state === 'terminated' && (s.reason === 'deleted' || isDismissed(s));
+
 function stateText(s: SbxSandbox): string {
   if (s.state !== 'terminated') return s.state;
   if (!s.reason) return 'terminated';
@@ -963,11 +967,7 @@ export async function resolveSandboxName(
         'mocactl sbx rm ID removes one from mocactl sbx list',
     );
   } else {
-    // A deleted or dismissed one of the name: plain `sbx list` hides it.
-    const hidden = ss.some(
-      (s) =>
-        s.name === name && s.state === 'terminated' && (s.reason === 'deleted' || isDismissed(s)),
-    );
+    const hidden = ss.some((s) => s.name === name && hiddenFromList(s));
     const where = hidden ? 'mocactl sbx list --include-deleted' : 'mocactl sbx list';
     c.io.err(`sbx: you have no live sandbox named '${shown}' (see ${where})`);
   }
@@ -1002,9 +1002,7 @@ export async function cmdLs(
 ): Promise<number> {
   try {
     const ss = (await c.api.listSandboxes({ all })).filter(
-      (s) =>
-        o.includeDeleted ||
-        !(s.state === 'terminated' && (s.reason === 'deleted' || isDismissed(s))),
+      (s) => o.includeDeleted || !hiddenFromList(s),
     );
     if (c.json) {
       c.io.out(JSON.stringify(ss) + '\n');

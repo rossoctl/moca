@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Admission and the microVM pool · moca</title>
-<meta name="description" content="Interactive walkthrough of the sandbox service's four admission gates, its microVM pool and the memory budget, step by step.">
+<meta name="description" content="Interactive walkthrough of Moca Sandbox's four admission gates, its microVM pool and the memory budget, step by step.">
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -96,7 +96,7 @@
 <div class="mx-auto" style="max-width: 1120px; padding: 28px max(16px, env(safe-area-inset-left, 0px)) 56px max(16px, env(safe-area-inset-right, 0px));">
 
   <header class="mb-6">
-    <div class="mono muted" style="font-size: 11.5px; letter-spacing: 0.14em; text-transform: uppercase;">moca · sandbox service</div>
+    <div class="mono muted" style="font-size: 11.5px; letter-spacing: 0.14em; text-transform: uppercase;">Moca Sandbox</div>
     <h1 class="mt-1 font-bold" style="font-size: clamp(24px, 4vw, 34px); text-wrap: balance;">Admission and the microVM pool</h1>
     <p class="muted mt-2" style="max-width: 68ch; line-height: 1.55;">A request for a sandbox passes through four admission gates. This page shows each gate, each computation, and the pool that serves the Execs. Step through the sequence with the controls.</p>
   <p class="muted" style="margin-top:10px;font-size:13px"><a href="https://www.rossoctl.dev/moca/" target="_blank" rel="noopener">&lsaquo; moca docs</a> · written page: <a href="https://www.rossoctl.dev/moca/sandbox/concepts/limits" target="_blank" rel="noopener">Limits</a></p>
@@ -218,7 +218,7 @@
           <tr><td>SH_GUEST_RAM_MB</td><td>256</td><td>guest RAM per VM; the dominant cost term</td></tr>
           <tr><td>VMOverheadBytes</td><td>32 MiB</td><td>per-VM cost outside guest RAM</td></tr>
           <tr><td>StandbyIdle</td><td>90 s</td><td>idle time that parks a run (worker flag, not env)</td></tr>
-          <tr><td>SH_WORKSPACE_IDLE</td><td>30 min (sandbox service: set longer than the sandbox lifetime)</td><td>idle time that deletes a workspace</td></tr>
+          <tr><td>SH_WORKSPACE_IDLE</td><td>30 min (Moca Sandbox: set longer than the sandbox lifetime)</td><td>idle time that deletes a workspace</td></tr>
           <tr><td>ReplenishDelay</td><td>200 ms</td><td>grace before a popped slot is refilled</td></tr>
           <tr><td>replenish backoff</td><td>250 ms → 30 s</td><td>retry curve for a failed refill</td></tr>
           <tr><td>MaxReclaimsPerScan</td><td>8</td><td>VMs destroyed per sweep; reclaim rate limit</td></tr>

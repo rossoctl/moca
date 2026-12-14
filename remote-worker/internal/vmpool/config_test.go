@@ -128,6 +128,9 @@ func TestLeaseDefaults(t *testing.T) {
 	if c.LeaseMaxProcesses != 4 {
 		t.Errorf("LeaseMaxProcesses = %d, want 4", c.LeaseMaxProcesses)
 	}
+	if c.LeaseFPROrder == nil || *c.LeaseFPROrder != 4 {
+		t.Errorf("LeaseFPROrder = %v, want 4", c.LeaseFPROrder)
+	}
 	if c.LeaseEnabled {
 		t.Error("Normalize set LeaseEnabled: only New may, from VMM and the manifest")
 	}
@@ -165,6 +168,8 @@ func TestLeaseConfigRefusesWhatItCannotHonour(t *testing.T) {
 		"cache drop above 24 h":              func(c *Config) { c.LeaseCacheDropAfter = MaxLeaseCacheDrop + time.Second },
 		"cache drop ceiling below the floor": func(c *Config) { c.LeaseCacheDropCeiling = MinLeaseCacheDrop - time.Second },
 		"cache drop ceiling above 24 h":      func(c *Config) { c.LeaseCacheDropCeiling = MaxLeaseCacheDrop + time.Second },
+		"fpr order above the kernel's":       func(c *Config) { c.LeaseFPROrder = new(MaxLeaseFPROrder + 1) },
+		"fpr order below kernel":             func(c *Config) { c.LeaseFPROrder = new(LeaseFPROrderKernel - 1) },
 	} {
 		c := good()
 		mut(&c)
