@@ -1,22 +1,30 @@
 ---
-sidebar_position: 6
+sidebar_position: 14
 ---
 
 # Attach a remote sandbox
 
-> **Preview.** A sandbox is a `remote-worker` that **dials out** to the relay, so it can live on another host with no
-> inbound route ([Brain and hands](../../harness/concepts/brain-and-hands.md)). Only two remote arrangements are documented for
-> P6: extra container sandboxes on the same host or cluster, and a microVM host attached to an OpenShift relay. Running
-> a container sandbox on an unrelated host against a P6 relay is not documented anywhere; the recipe in step 2 is
-> assembled from the pieces and **has not been run**. Read [Sandboxes and tiers](../../harness/concepts/sandboxes-and-tiers.md) and
-> the [security model](../../reference/security-model.md#isolation-by-tier) and the
-> [multi-user isolation notes](../../harness/concepts/multi-user.md#isolation-between-users-today) first: a sandbox you attach joins the
-> shared pool and is not bound to any user.
+> **Preview.** Remote sandboxes are implemented but not yet declared Stable; interfaces and limits
+> may change. Known limits: [Not supported](#not-supported).
+
+Use this page to add a sandbox that runs on another host. A sandbox is a `remote-worker` that
+**dials out** to the relay, so it needs no inbound route
+([Brain and hands](../../harness/concepts/brain-and-hands.md)). Two arrangements are supported:
+extra container sandboxes, on the same host or another one, and a microVM host attached to an
+OpenShift relay.
+
+A sandbox you attach joins the shared pool and is not bound to any user. Read
+[Sandboxes and tiers](../../harness/concepts/sandboxes-and-tiers.md), the
+[security model](../../reference/security-model.md#isolation-by-tier) and the
+[multi-user isolation notes](../../harness/concepts/multi-user.md#isolation-between-users-today)
+first.
 
 ## What the worker needs
 
-The image is `ghcr.io/rossoctl/moca-remote-worker:latest`. Its settings, with the full list in the
-[configuration reference](../../reference/configuration.md#sandbox-workers-go):
+The image is `ghcr.io/rossoctl/moca-remote-worker:latest`. Its settings are below; the full list
+is in the [configuration reference](../../reference/configuration.md#sandbox-workers-go). (Moca was
+first called serverless-harness, so many variables and paths keep an `SH_` or `serverless-harness`
+name.)
 
 | Variable                     | Notes                                                                                            |
 | ---------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -24,7 +32,7 @@ The image is `ghcr.io/rossoctl/moca-remote-worker:latest`. Its settings, with th
 | `SANDBOX_ID`                 | Unique per sandbox: one live attach per id. Two sandboxes with one id collide on one pool record |
 | `SANDBOX_TOKEN`              | Must match the relay's token for this id (below). Pass it by name so it stays out of `ps`        |
 | `SANDBOX_TIER`               | Advertised as the `moca.dev/tier` label; defaults to `container`                                 |
-| `SH_WORKSPACE_ROOT`          | Must equal the harness's `KAGENTI_SANDBOX_CWD` (default `/workspace`)                            |
+| `SH_WORKSPACE_ROOT`          | Must equal the harness's `KAGENTI_SANDBOX_CWD` (default `/workspace`; the name is a legacy one)  |
 | `RELAY_TLS`, `RELAY_CA_FILE` | TLS to the relay; see step 4                                                                     |
 
 The only network requirement is **outbound TCP to the relay attach port**.
@@ -47,8 +55,9 @@ On the VM, put the token in `/etc/serverless-harness/relay.env` and restart the 
 
 ## 2. Start the worker
 
-This pattern is the VM installer's own (`deploy/vm/setup-vm.sh`) adapted to a separate host; it has not been run against
-a remote P6 relay. The token goes by name so it stays out of the command line:
+This is the same container the VM installer (`deploy/vm/setup-vm.sh`) starts, run on a separate
+host. No automated test covers a sandbox on a separate host. The token goes by name, so it stays
+off the command line:
 
 ```bash
 SANDBOX_TOKEN='<token>' docker run -d --name my-sandbox --restart=always \
@@ -91,7 +100,7 @@ Relay-side, the relay logs presence-write retries and token problems (`relay tok
 
 ## 5. Prove a command ran in that sandbox
 
-Do not trust that a command ran where you meant: a pool can contain several sandboxes. The demo technique, adapted:
+Do not assume a command ran where you meant: a pool can contain several sandboxes. To prove it:
 
 1. **Plant a marker that exists only in that sandbox,** then ask the agent to read it back:
 
@@ -104,16 +113,15 @@ Do not trust that a command ran where you meant: a pool can contain several sand
    The reply must contain `$MARK`. A file that exists nowhere else cannot have come from another sandbox.
 
 2. **Make the answer unambiguous.** With several sandboxes in the tier, either use a tier only that sandbox advertises, or
-   attach it alone while testing, so `HKEYS sh:sandbox:records` shows one entry. The original demo used a pool selector
-   that matched no other pod; that mechanism went with the removed Knative path.
+   attach it alone while testing, so `HKEYS sh:sandbox:records` shows one entry.
 3. **On the microVM tier,** the host journal records each execution:
    `journalctl -u microvm-worker | grep 'vmpool: exec' | grep 'workspace_key="<session id>"'`. The container worker logs no
    individual executions.
 
 ## Attaching a microVM host (OpenShift only)
 
-The documented remote arrangement is a KVM host attached to an OpenShift relay. `setup.sh` generates a bundle, you
-copy it to the host and install with:
+A KVM host can attach to the relay of a Moca Harness deployment on OpenShift. `deploy/k8s/setup.sh`
+generates a bundle for each host. Copy it to the host and install with:
 
 ```bash
 sudo deploy/microvm/setup-microvm.sh --remote ~/moca-p4-<id>
@@ -121,7 +129,7 @@ sudo deploy/microvm/setup-microvm.sh --remote ~/moca-p4-<id>
 
 The host needs outbound TCP 443 to the relay Route. `setup.sh` refuses this on Kind and on the single-namespace OpenShift
 target. To revoke a host, remove its id from `SH_P4_SANDBOX_IDS`; restarting the relay drops attached hosts. See
-[`deploy/k8s/README.md`](kubernetes.md) and [P4 on P6](microvm-tier.md).
+[MicroVM hosts on Kubernetes](kubernetes-microvm-hosts.md) and the [microVM tier](microvm-tier.md).
 
 ## Not supported
 
@@ -130,5 +138,5 @@ target. To revoke a host, remove its id from `SH_P4_SANDBOX_IDS`; restarting the
   targets other than OpenShift.
 - A **per-user** sandbox: an attached sandbox joins the shared pool.
 - The `SANDBOX_TRUST` label has no effect on placement; it is informational.
-- Workspace durability: a container sandbox's workspace is lost on restart, and an idle workspace is reclaimed silently
-  (#338).
+- Workspace durability: a container sandbox's workspace is lost on restart. An idle workspace is
+  deleted after `SH_WORKSPACE_IDLE`; the session's next turn reports that its workspace was reset.

@@ -1,5 +1,5 @@
 ---
-sidebar_position: 2
+sidebar_position: 3
 ---
 
 # Template API
@@ -7,11 +7,11 @@ sidebar_position: 2
 > **Preview.** The template routes of the control plane are implemented but not yet declared
 > Stable; interfaces and limits may change. Known limits: [Limits](../concepts/limits.md).
 
-The REST routes a client calls to create, follow, activate, change and retire templates, with
-their error codes, policy rule ids and quotas. The full contract, every field and every status, is
-[`openapi.yaml`](../../api/openapi.yaml); this page is the map. What the states mean is in
-[Templates, builds and activation](../concepts/templates.md), and the terminal path is
-[Make your own templates](../how-to/templates.md).
+This page lists the REST routes a client calls to create, follow, activate, change and retire
+templates, with their error codes, policy rule ids and quotas. Other pages link here for these.
+The full contract is [`openapi.yaml`](../../api/openapi.yaml). What the states mean is in
+[Templates, builds and activation](../concepts/templates.md), and the `mocactl` commands are in
+[Manage your templates](../how-to/templates.md).
 
 ## Conventions
 
@@ -172,10 +172,10 @@ template's registered default build and every build of the owner's personal temp
 
 ## Use: sandboxes and sessions
 
-| Method | Path            | Who                                | Template fields                                                     |
-| ------ | --------------- | ---------------------------------- | ------------------------------------------------------------------- |
-| POST   | `/v1/sandboxes` | enrolled subject (sandbox service) | `{template, activate?}`; `template` is `ID`, `ID:TAG` or `ID@BUILD` |
-| POST   | `/v1/sessions`  | logged-in subject                  | `{sandbox: {template, activate?}}`, with the same reference forms   |
+| Method | Path            | Who                             | Template fields                                                     |
+| ------ | --------------- | ------------------------------- | ------------------------------------------------------------------- |
+| POST   | `/v1/sandboxes` | enrolled subject (Moca Sandbox) | `{template, activate?}`; `template` is `ID`, `ID:TAG` or `ID@BUILD` |
+| POST   | `/v1/sessions`  | logged-in subject               | `{sandbox: {template, activate?}}`, with the same reference forms   |
 
 - On a build that is not active, the create takes your lease and answers
   `409 template_not_active` with `readiness` and `Retry-After`: retry the same create after the
@@ -189,7 +189,7 @@ template's registered default build and every build of the owner's personal temp
   attempt.
 - **The token mint** (`POST /v1/sandboxes/{id}/token`, which every Exec needs) refuses an existing
   sandbox on such a build the same way, when the relay does not list its worker. A mint whose
-  worker presence cannot be read answers as before.
+  worker presence cannot be read is not refused.
 - **A worker expected back** (stopped to make room, `readinessReason: preempted`; or after a host
   restart, or after its leases ended) makes the mint a wait, not a token: it takes your lease as a
   first use would (unless you hold one) and answers `409 template_not_active` with `readiness`,
@@ -199,14 +199,14 @@ template's registered default build and every build of the owner's personal temp
   host's inventory lists it, the mint waits too. Retry after the wait: the workspace is kept.
   `mocactl` waits up to 10 minutes (a minute for an MCP tool call). A mint with
   `{"activity": false}` (one that runs no command: `sbx get`, `sbx env`, `sbx rm`'s last step)
-  never waits and takes no lease: it mints as before.
+  never waits and takes no lease.
 - The rest of a sandbox create is unrelated to templates: its `name`, `labels`, lease `mode`,
   `idleTimeoutS` and `cacheDropS`, and its idle lifetime `idleLifetimeS` (at least 3600 s, at most the
   deployment's maximum; `mocactl sbx create --lifetime`). See
-  [Call the sandbox API from your own code](../how-to/direct-api.md).
+  [Call the sandbox API from your own code](direct-api.md).
 
 The host agents' routes (`/v1/hosts/{host}/…`) take each host's own bearer, never a user token;
-operators find them in [the runbook](../../operate/sandbox-service/runbook.md#the-template-host-agent).
+operators find them in [the runbook](../../operate/sandbox-service/runbook.md).
 
 ## Error codes
 
@@ -244,8 +244,7 @@ A `422 policy_refused` names the first rule the create failed in `rule`. `mocact
 create --dry-run` runs the checks that need only the inputs; whether a gate record is trusted, the
 registry is allowed and the quotas, only the server decides. The `X` rules a gated profile adds,
 what the image gate checks, and what to change for each are in
-[The image gate and its rules](image-gate.md); the normative text of the `M` and `X` rules is in
-[the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md).
+[The image gate and its rules](image-gate.md).
 
 | Rule                                                                        | Checks                                                                                                                                                                                                       |
 | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -286,8 +285,8 @@ that snapshot). On a deployment with worker tokens on (`SH_WORKER_TOKENS=1`), tw
 the template record's worker: `W.id`, it is named from the build's handle
 (`sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">`, what
 `template-build.sh --build-tag` names it), and `W.declared`, it is not a declared template's
-worker. With worker tokens off, neither runs. A failed build's reason leads with a code
-([the runbook](../../operate/sandbox-service/runbook.md#the-template-host-agent) lists them).
+worker. With worker tokens off, neither runs. A failed build's reason leads with a code, which
+[the runbook](../../operate/sandbox-service/runbook.md) lists.
 
 ## Quotas
 
@@ -311,16 +310,15 @@ worker. With worker tokens off, neither runs. A failed build's reason leads with
   to nobody, and its activation checks no quota: neither `memoryMib` nor `active`. An override without `memoryMib` has the default's. With neither set it reads as 0
   (`source: unset`) once auto-install is on, and with it off no allowance applies at all.
 - **One rule per lease.** While a template's owner has an allowance, it bounds the leases on that
-  template's builds and `active` does not count them; otherwise your `active` applies as before.
+  template's builds and `active` does not count them; otherwise your `active` quota applies.
 - `GET /v1/quota` shows the allowance as `memory`: `{limitMib, usedMib, source, charged}`, where
   `source` is `subject`, `default` or `unset` and `charged` lists `{template, buildId, costMib}`;
   it is `null` when no allowance rule applies.
 - `owned` is a lifetime cap: a template whose builds all failed or were retired stops counting
   against `templates`, but still counts against `owned`.
 - The live-sandbox cap (3 per subject by default, and a total for the service) is not a template
-  quota, but `GET /v1/quota` shows it as `sandboxes` on the sandbox service
+  quota, but `GET /v1/quota` shows it as `sandboxes` on Moca Sandbox
   ([Limits](../concepts/limits.md)).
 
 Setting quotas and the policy is an admin's job:
-[Self-serve templates and the policy](../../operate/sandbox-service/runbook.md#5-adding-updating-and-removing-a-template)
-in the runbook.
+[Offer templates to every user](../../operate/sandbox-service/offer-templates.md).

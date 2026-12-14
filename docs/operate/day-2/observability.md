@@ -1,6 +1,15 @@
+---
+sidebar_position: 4
+---
+
 # Observability
 
-> **Preview.** For P6 on Kubernetes. Metrics are JSON, not Prometheus format; there is no exporter in the repository.
+> **Preview.** Observability for Moca Harness on Kubernetes is implemented but not yet declared
+> Stable; interfaces and limits may change. Known limits: metrics are JSON, not Prometheus format,
+> and Moca ships no exporter ([Supervisor admin port](#supervisor-admin-port)).
+
+Use this page to watch a running Moca Harness on Kubernetes: the health and metrics endpoints, the
+probes, the log lines worth alerting on, and the audit stream.
 
 ## Supervisor admin port
 
@@ -48,14 +57,13 @@ The control plane's `/healthz` does not depend on Redis, so an outage does not r
   `worker_channel_error`, `handoff_retry`, `handoff_failed`, `head_truncated`, `over_admission`.
 - **Control plane:** plain prefixed lines, for example `[control-plane] redis client error: ...`,
   `[control-plane] audit write failed for <route> <target>: ... -- the write itself SUCCEEDED`.
-- **Audit log mirror** (control plane and the data plane, [ADR-0044](../../adrs/0044-audit-log-mirror-stdout.md)):
-  one JSON object per audit decision on stdout, shape `{"event":"audit","decision":"...","subject":"...","sessionId":"...",...}`.
-  Field whitelist: `event, decision, subject, sessionId, workloadId?, configRef?, sandboxId?, credential?,
-model?, fromModel?, kind?, status?, reason?, bytes?, writable?, family?, graceReplay?`. Never carries
-  token / credential / prompt / response / filename / display-name values —
-  [the spec](../../specs/2026-10-20-audit-log-mirror-design.md) names the data-handling rules; three
-  tests in `packages/control-plane/test/audit-log.test.ts` enforce them. `run_started` and
-  `run_finalized` emit from the P6 run path (`handleRunLeafParsed`).
+- **Audit log mirror** (control plane and data plane): one JSON object per audit decision on
+  stdout, shaped `{"event":"audit","decision":"...","subject":"...","sessionId":"...",...}`. Only
+  these fields appear: `event, decision, subject, sessionId, workloadId?, configRef?, sandboxId?,
+credential?, model?, fromModel?, kind?, status?, reason?, bytes?, writable?, family?, graceReplay?`.
+  It never carries a token, credential, prompt, response, file name or display name; tests in
+  `packages/control-plane/test/audit-log.test.ts` enforce that. `run_started` and `run_finalized`
+  come from the Moca Harness run path.
 - **Data plane and workers:** `[redis] <label>: <message> (node-redis will reconnect)`, and
   `[deprecation] ... is deprecated` for the old route aliases.
 - **Relay:** plain text, for example `presence put failed for <id> (attempt N, retrying in X ms): ...`,
@@ -79,13 +87,13 @@ The control plane appends to the Redis stream `sh:cp:audit` (trimmed to about 1,
 `logout`, `logout_all`, or `not_enrolled`: a sandbox-profile refresh by a subject no longer in `SH_ALLOWED_SUBJECTS`,
 whose family the control plane revokes so the client's last token is later refused as `revoked`, not as reuse). Anonymous
 refusals go to `sh:cp:audit:anon` (about 100,000). Read them with `redis-cli XREVRANGE sh:cp:audit + - COUNT 50`
-through `kubectl exec`; no HTTP endpoint for the audit stream is documented.
+through `kubectl exec`. There is no HTTP endpoint for the audit stream.
 
 ## Per-session placement
 
 Workers report, best effort, where each session ran. `GET /v1/sessions/{id}/resources` returns the session, harness,
 sandbox, lease and placement (sandbox id, tier, and `workspaceReset`, either `{at, from}` or null; the stream event
-is called `workspace_reset`). A top-level `queue` is always null. The data is self-reported by the harness
-and display-only. `mode` reports `worker` when the data plane self-reported a pod, and the sandbox
-`phase` probably reads `unknown` on this deployment because the control plane has no pod permissions (inferred from
-the manifests, not run).
+is called `workspace_reset`). A top-level `queue` is always null. The harness reports this data
+itself, and it is for display only. `mode` reports `worker` when the data plane reported a pod. The
+sandbox `phase` reads `unknown` on this deployment, because the control plane may read only Secrets
+in `moca-credentials`, not pods.

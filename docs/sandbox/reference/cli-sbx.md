@@ -4,19 +4,17 @@ sidebar_position: 1
 
 # `mocactl sbx` reference
 
-Every `mocactl sbx` command, flag, environment variable and exit code. `mocactl sbx --help` lists
-the commands one line each, with no flags; `mocactl sbx COMMAND --help` prints that command's
-entries below in full.
+This page lists every `mocactl sbx` command, flag, environment variable and exit code, generated
+from the CLI's own help. `mocactl sbx --help` lists the commands one line each, with no flags;
+`mocactl sbx COMMAND --help` prints that command's entry below in full. For the commands in
+context, start at the [Moca Sandbox overview](../user-guide.md).
 
-The block below is generated from the CLI's source (`SBX_ABOUT` and `SBX_USAGE` in
-`packages/mocactl/src/sbx/cli.ts`), and a test fails when the two disagree. To update it after
-changing the help text:
-
-```bash
+<!--
+For contributors: the block below is generated from SBX_ABOUT and SBX_USAGE in
+packages/mocactl/src/sbx/cli.ts, and a test fails when the two disagree. To update it after
+changing the help text, run:
 UPDATE_SBX_REFERENCE=1 pnpm -C packages/mocactl exec vitest run test/sbx-reference.test.ts
-```
-
-For the commands in context, start at the [user guide](../user-guide.md).
+-->
 
 <!-- BEGIN GENERATED: mocactl sbx --help -->
 

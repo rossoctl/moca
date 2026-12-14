@@ -1,23 +1,32 @@
+---
+sidebar_position: 2
+---
+
 # Security model
 
-> **Preview.** Describes P6 on `main` as of 2026-10-13: what each component holds, who can reach it, and what is and
-> is not enforced. Every claim comes from code or a manifest unless marked _(documented only)_ (a README, ADR or spec
-> says so; I did not find it in code), _(designed, not built)_, or _(inferred)_. To report a vulnerability see
-> [`SECURITY.md`](../../SECURITY.md); for a checklist see [Hardening](../operate/day-2/hardening.md).
+> **Preview.** The security model is implemented but not yet declared Stable; interfaces and limits
+> may change. Known limits: [Not enforced on any tier](#not-enforced-on-any-tier).
+
+This page says what each Moca component holds, who can reach it, and what is and is not enforced,
+for both Moca Harness and Moca Sandbox. To report a vulnerability, see
+[`SECURITY.md`](../../SECURITY.md); for a checklist, see [Hardening](../operate/day-2/hardening.md).
 
 ## Read this first
 
-1. **With `SH_REQUIRE_AUTH` not set to `true`, anyone who can reach port 8080 can run turns on the operator's model
-   credential.** (The P5 design also had unauthenticated callers name a subject with `X-SH-Subject`; that flow is
-   _designed, not built_: the header is read only for the `subject_conflict` check when a token is present.) Compose defaults to `false` and passes the operator's
+1. **With `SH_REQUIRE_AUTH` not set to `true`, anyone who can reach port 8080 can run Moca Harness turns on the
+   operator's model credential.** `X-SH-Subject` does not identify an unauthenticated caller: the header is read only
+   for the `subject_conflict` check when a token is present. Compose defaults to `false` and passes the operator's
    `ANTHROPIC_*` variables into the supervisor, so adding the control plane does not close this. The single-VM template
    and the Kubernetes manifest set it to `true`. `MOCA_TENANCY=multi` refuses to boot unless it is `true`, but no
    shipped deployment sets `MOCA_TENANCY`.
 2. **Every shipped deployment runs credential "direct" mode.** The control plane returns the user's real model key to
    the supervisor's worker for the length of a turn, so a worker process shared between users holds every concurrent
    user's key. "Placeholder" mode needs an injector (`SH_INJECTOR_CONFIGURED=true`), and none is shipped.
-3. **The control plane has no user allowlist.** Anyone with a GitHub account who can reach it can log in and create
-   sessions. If the operator fallback is on, any such user can spend the operator's key.
+3. **A Moca Harness control plane lets any identity log in.** On the `harness` route profile (the default), anyone
+   with a GitHub account (or an identity from the configured OIDC provider) who can reach it can log in and create
+   sessions; enrollment gates only sandboxes and templates. If the operator fallback is on, any such user can spend
+   the operator's key. The `sandbox` profile (Moca Sandbox) admits only enrolled subjects, checked at login and at
+   every refresh ([Who can log in on each route profile](users-and-roles.md#who-can-log-in-on-each-route-profile)).
 4. **Container sandboxes do not isolate sessions or users from each other** (see [Isolation](#isolation-by-tier)).
 
 ## Components and what they hold
@@ -27,12 +36,12 @@
 | Supervisor and workers | Redis URL (with a password on Kubernetes only); the relay exec token; the exchange token; the control plane's **public** keys; a user's real model key for the length of a turn (direct mode). Compose also holds the operator's `ANTHROPIC_*` |
 | Control plane          | The Ed25519 signing key, the credential KEK ring, the exchange token, the operator's inference token (not wired on Kubernetes), sealed user credentials, refresh-token hashes, the ownership index, config bundles, the audit stream           |
 | Relay                  | The sandbox attach token(s), the exec token, the Redis password (Kubernetes only)                                                                                                                                                              |
-| Container sandbox      | The attach token. Not the exec token, the Redis password or the MU1 keys                                                                                                                                                                       |
+| Container sandbox      | The attach token. Not the exec token, the Redis password or the control-plane keys                                                                                                                                                             |
 | Redis                  | Sessions, ownership, sandbox records (which decide where a turn executes), leases, hashed refresh tokens, audit streams, bundles                                                                                                               |
 
 Tool commands run in a sandbox with an explicit environment that strips the worker's own settings
 (`SANDBOX_TOKEN`, `RELAY_ADDR`, `RELAY_TLS`, `RELAY_CA_FILE`, `SH_*`, `MOCA_*` and others; any other `RELAY_`-prefixed name is not stripped). But commands run as the same Unix user as the sandbox
-worker, so its token remains readable through `/proc` _(documented only; inferred from the shared uid)_. The
+worker, so assume a command can read the worker's token through `/proc`. The
 container tier uses one shared attach token, so a compromised container sandbox holds the credential for all of them.
 
 ### Who can reach what (Kubernetes)
@@ -49,19 +58,43 @@ container tier uses one shared attach token, so a compromised container sandbox 
 
 Default-deny applies in both directions in `moca`, `moca-sandbox` and `moca-credentials`. It only works on a CNI that
 enforces NetworkPolicy; on one that does not, every row above is open. Because the three components share one Redis
-password, a compromised worker could rewrite the ownership index _(inferred)_; the VM README says whoever can write it
-can make another user's session their own.
+password, a compromised worker could rewrite the ownership index, and whoever can write it can make another user's
+session their own.
 
 The control plane has no rate limiting; its only caps are the request body size (64 KiB by default, 12 MiB for config bundles) and the bundle byte quota (429 `bundle_quota_exceeded`). A credential's
 `endpoint` is accepted as any absolute http(s) URL with no private-range check, and the supervisor's egress rule is
-`0.0.0.0/0:443`, so a user-supplied endpoint can aim a worker at in-cluster port-443 targets _(inferred)_.
+`0.0.0.0/0:443`, so a user-supplied endpoint could aim a worker at in-cluster port-443 targets.
+
+## Moca Sandbox
+
+Moca Sandbox runs a coding agent's commands for a user whose agent stays on their own machine. It
+is deployed as a control plane on the `sandbox` route profile, the relay, Redis and KVM hosts that
+run `microvm-worker` ([Install Moca Sandbox](../operate/sandbox-service/install.md)).
+
+- **Who can use it.** Only enrolled subjects: by the settings (`SH_ALLOWED_SUBJECTS`,
+  `SH_ADMIN_SUBJECTS`) or, with a template store, through `/v1/subjects`
+  ([Users, enrollment and roles](users-and-roles.md)).
+- **Who can run code in a sandbox.** Only its owner. A sandbox token is minted only for the owner and
+  is short-lived ([Credentials and their lifetimes](users-and-roles.md#credentials-and-their-lifetimes));
+  no admin can mint one for another user's sandbox.
+- **What a command can do.** Each command runs in a fresh Firecracker microVM by default, with no
+  network device. A template with egress reaches only the hosts the operator allowlisted, through a
+  proxy on the KVM host, which adds a stored credential to requests on the way out; the guest sees
+  only a placeholder. The VM holds no tokens and none of the user's files except those pushed to it.
+  A [lease mode](../sandbox/how-to/lease-mode.md) keeps the guest between commands, if the
+  deployment allows it.
+- **What it does not protect.** A user's code sits on a KVM host that other users' sandboxes may
+  run on, so users should push no secrets.
+
+What the user sees is in [Isolation and data handling](../sandbox/concepts/isolation.md). The relay,
+worker and control-socket rules below apply to Moca Sandbox's workers as well.
 
 ## Authentication and authorization
 
 ### Tokens
 
 All JWS and refresh tokens are issued by the control plane; the data plane gets only public keys, so a compromised harness can verify
-tokens but not mint them. No credential travels in a token. The sandbox service's tokens, the turn grants and the
+tokens but not mint them. No credential travels in a token. Moca Sandbox's tokens, the turn grants and the
 installer token are listed in [Users, enrollment and roles](users-and-roles.md#credentials-and-their-lifetimes).
 
 | Token          | Scope                       | Lifetime                       | Notes                                                                                                                                                                                                                                                                                                                                                              |
@@ -75,7 +108,7 @@ Tokens are EdDSA (Ed25519) JWS with `aud: harness`. A session token for one sess
 (`session_mismatch`), and an `X-SH-Subject` that differs from the token's subject is refused (`subject_conflict`). A
 present but invalid token is refused even when `SH_REQUIRE_AUTH` is off. The `/workloads` routes require an API
 token regardless. Reads of run status verify the token locally and do not consult the control plane, so a deleted
-session's token can still read run status until it expires _(inferred)_.
+session's token can still read run status until it expires.
 
 ### Identity and roles
 
@@ -83,15 +116,13 @@ A user is `github:<numeric id>` from the GitHub device flow, or `oidc:<sub>` fro
 `SH_ADMIN_SUBJECTS` or, on a control plane with a template store (`SH_PROVENANCE_DIR`), from an API grant on
 `/v1/subjects`. Without a store, a token's roles are those of `SH_ADMIN_SUBJECTS` (read at boot) at its mint or refresh;
 with one, the router replaces them on every request with the subject's roles now, so a grant or revoke takes effect at
-the next request (`server.ts`, `members.ts`). Only an admin named in `SH_ADMIN_SUBJECTS`, or the sandbox or combined
+the next request. Only an admin named in `SH_ADMIN_SUBJECTS`, or the sandbox or combined
 profile's installer token (`SH_INSTALLER_TOKEN`), may change enrollment or roles. The installer token can grant the admin
 role (`PUT /v1/subjects/{subject}/roles/admin`), so it reaches admin powers in one indirect step, through that subject's
 own login: treat it as admin-equivalent. On the harness profile an admin can list another
 user's sessions (`?owner=`) and delete any config bundle, and with a template store it also administers templates, the
 template policy and quotas. It does not bypass session ownership. See
 [Users, enrollment and roles](users-and-roles.md). Another user's session answers 404, never 403, so ids cannot be probed.
-
-A `403 single_tenant_deployment` appears in specs and the VM README but not in the code _(designed, not built)_.
 
 ### Relay tokens
 
@@ -101,7 +132,7 @@ with worker tokens on: see [Worker tokens](#worker-tokens)). The exec token is r
 to boot if it equals any sandbox token, and the exec listener is separate (loopback on a VM, the brain network in
 Compose, a cluster service on Kubernetes). Container sandbox ids contain dashes, so they use the shared token. Anyone
 holding it can attach under any id that is not currently attached and advertise its own tier label, and would then
-receive the executions routed to that id _(inferred)_.
+receive the executions routed to that id.
 
 With `MOCA_ATTACH_PUBLIC_KEYS` set, the `moca.dev/workload` and `moca.dev/owner` labels are trusted: the relay sets them
 only from a signed `moca-attach+jwt` attach token, and strips them from every `Hello` admitted by a relay token. The
@@ -111,17 +142,15 @@ sandbox can read that workload's token, so it can register an absent ordinal of 
 reaches no other workload or user. The tier and capability labels a sandbox sends are still not trusted. Selection
 keeps workload runs on sandboxes whose workload and owner labels both match the run's, keeps other runs off them,
 and the relay refuses an Exec whose `workload` does not match its sandbox's. That
-check catches routing bugs, not a compromised worker: the worker fills in the field
-([workload sandboxes spec §3.3](../specs/2026-10-16-workload-sandboxes-design.md)). The relay ignores a sandbox
+check catches routing bugs, not a compromised worker: the worker fills in the field. The relay ignores a sandbox
 caller's `workload` field, so its Exec is refused on every workload sandbox: by design, sandbox
 callers cannot reach workload sandboxes.
 
 ### Worker tokens
 
-With `SH_WORKER_TOKENS=1` on the control plane and the relay (off by default; `deploy/sbx/setup.sh`
+This applies to Moca Sandbox's template workers. With `SH_WORKER_TOKENS=1` on the control plane and the relay (off by default; `deploy/sbx/setup.sh`
 sets it with `SBX_TEMPLATE_AUTO_INSTALL=1`),
-a store-built worker can attach with a worker token instead of a static relay token
-([self-serve templates design §3](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+a store-built worker can attach with a worker token instead of a static relay token.
 It is a `moca-worker+jwt` signed with the sandbox signing key and verified by the relay with
 `SH_SANDBOX_TOKEN_PUBLIC_KEYS`, so no new key is added. Its own `typ` and audience
 (`moca-relay-worker`) keep it apart from the sandbox and set-mode tokens: it can't run an Exec or
@@ -159,14 +188,12 @@ set a mode, and they can't attach a worker.
   (`/etc/sbx/host-agent/worker-defaults.env`, `relay-ca.crt`) the operator copied. The only thing
   taken from the control plane's answer is the token, checked for a three-part JWS shape and
   written 0600 to `/etc/sbx/workers/<worker>.token`, never to argv or a log. The agent never
-  installs over or re-tokens an operator's worker
-  ([self-serve templates design §9](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+  installs over or re-tokens an operator's worker.
 
 ### The worker's control socket
 
-Each template worker serves one local call for the host agent, used to stop an idle personal
-worker that a system-wide template needs room for
-([self-serve templates design §7.3](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)).
+Each Moca Sandbox template worker serves one local call for the host agent, used to stop an idle
+personal worker that a system-wide template needs room for.
 
 - **Root only, local only.** It is a unix socket, `/run/sbx/workers/<worker>/control.sock`, mode
   0600, in the unit's own runtime directory (0700). The worker refuses to listen when that
@@ -195,8 +222,10 @@ worker that a system-wide template needs room for
    id it read off the queue to `/internal/turn-credentials` with the same exchange bearer. The
    control plane resolves the credential NAME recorded on the turn, after checking the turn is
    claimable and its session still exists and still belongs to the same owner. No credential and no
-   bearer token is ever written to the work queue. Today this returns a real key and is therefore
-   confined to `MOCA_TENANCY=single`; the scoped grants that replace it are M2 of ADR-0047.
+   bearer token is ever written to the work queue. Under `MOCA_TENANCY=single` this returns the real
+   key. Under `MOCA_TENANCY=multi` it returns short-lived grants instead: the worker spends the
+   inference grant at the control plane's inference listener and never holds the key. The sandbox
+   grant has no redeemer yet, so an async turn's egress is not isolated.
 5. The worker puts the key in the request headers only; its environment holds a constant sentinel. If the control
    plane is unreachable the turn fails; there is no fallback to the environment.
 6. Under `MOCA_TENANCY=multi` the worker also scrubs every ambient provider credential from its environment at boot.
@@ -209,22 +238,22 @@ single host), or Vault (the value is still sealed under the KEK; `VAULT_ADDR` ma
 The operator fallback is off by default, needs a token and a default endpoint or the control plane refuses to boot, and
 applies only to a session created with no credential name. Each use is audited as `operator_fallback_used`. On Kubernetes the switch
 (`SH_ALLOW_OPERATOR_FALLBACK`) is wired but the token (`SH_OPERATOR_INFERENCE_TOKEN`) is not, so enabling it makes the
-control plane refuse to boot (#368).
+control plane refuse to boot.
 
 ### Where secrets live
 
-| Path       | MU1 keys and tokens                                                                                                                                                                | Relay and Redis                                                      |
+| Path       | Control-plane keys and tokens                                                                                                                                                      | Relay and Redis                                                      |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
 | Kubernetes | One Secret, `moca-mu1`, holding all four values, so anyone who can read secrets in `moca` reads the signing key and the KEK; files at 0400 in the pods                             | Secrets via `secretKeyRef`; `requirepass` in a config file, not argv |
 | Single VM  | Root-only files (0700 directory, 0600 files) loaded with `LoadCredential=`; all three units run as the same user, so a supervisor compromise reads the control plane's credentials | Plain `EnvironmentFile` lines (0640)                                 |
 | Compose    | Environment variables from `.env` (written under `umask 077`)                                                                                                                      | Environment variables; Redis has no password                         |
 
-`setup.sh` on Kubernetes passes secrets on stdin, not argv, and never rotates them. The MU1 keys are generated in a pod
+`setup.sh` on Kubernetes passes secrets on stdin, not argv, and never rotates them. The control-plane keys are generated in a pod
 whose log holds them for a few seconds; if `setup.sh` is killed the pod can be left behind (delete it).
 
 ## Isolation by tier
 
-|                        | Container (Kubernetes)                                                                                                                                                | Container (single VM)                                                                                                                                                                            | Container (Compose)                                       | MicroVM (P4)                                                                                                                                         |
+|                        | Container (Kubernetes)                                                                                                                                                | Container (single VM)                                                                                                                                                                            | Container (Compose)                                       | MicroVM                                                                                                                                              |
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Process isolation      | Non-root uid 1001, all capabilities dropped, no privilege escalation, default seccomp, no service-account token; root filesystem **not** read-only; memory limit only | A podman container; **no** `--cap-drop`, `--read-only`, security options or limits                                                                                                               | A container; no capability, filesystem or resource limits | A Firecracker microVM per `Exec`, launched under the jailer (chroot and cgroup; the same uid/gid as the worker, which is root with the shipped unit) |
 | Network                | NetworkPolicy: relay and public internet; private, CGNAT and link-local blocked (including cloud metadata)                                                            | Dedicated `isolate=strict` network; an input firewall drops traffic to the host except the relay port and DNS. **Forwarded traffic is untouched**: the internet and cloud metadata are reachable | Own network, routed to the internet                       | **No NIC**, no DNS: the guest cannot reach any network                                                                                               |
@@ -238,15 +267,16 @@ whose log holds them for a few seconds; if `setup.sh` is killed the pod can be l
 - **Egress is open** to the internet on every container path, and there is no credentialed-egress proxy.
 - **No per-session grants.** Anyone holding the relay exec token can target any workspace key, including on the
   microVM tier, where the workspace key is the session id but is not bound to a user.
-- **A silent workspace reset** (#338): idle reclaim deletes a workspace without telling the next turn.
+- **Workspaces are reclaimed.** Idle reclaim deletes a workspace; the next turn is told (`workspace_reset`, reason
+  `reclaimed`), but the files are gone.
 
-### Designed, not built
+### Not built yet
 
-The multi-user isolation design (MI1) lists signed per-session grants, a credentialed-egress proxy, owner-bound
-sandboxes and bundle ACLs. Its registry status is "design, proposed". Only its first slice (hardening: the exec/attach
-token split, the environment allowlist, the ambient-credential scrub, no sandbox means the turn fails, caller-supplied
-`tenant` refused) is visible in code. The Z-track zero-trust credential plane is design-stage, apart from a static
-single-tenant slice delivered for the since-removed Knative path.
+Signed per-session sandbox grants, a credentialed-egress proxy for harness sandboxes, owner-bound shared sandboxes and
+bundle ACLs are not built. What is built: separate exec and attach tokens, the environment allowlist, the
+ambient-credential scrub, a turn that fails when no sandbox is available, refusal of a caller-supplied `tenant`, and,
+under `MOCA_TENANCY=multi`, inference grants for async turns. A [workload](../harness/how-to/workloads.md#own-sandboxes)
+can also have sandboxes only its owner's runs use.
 
 If your users do not trust each other, run a separate deployment, or at least a separate sandbox set, per trust
 domain.
@@ -255,7 +285,7 @@ domain.
 
 A worker serves many sessions, so process-wide state matters. The harness takes identity from the verified token on
 every request, runs Pi with extensions, context files and skills switched off, and pins four pieces of process-wide Pi
-state with tests rather than refactoring them, and documents a fifth (`fileMutationQueues`) unchanged. The design records residual hazards: a write error in the output guard
+state with tests rather than refactoring them, and leaves a fifth (`fileMutationQueues`) unchanged. Known residual hazards: a write error in the output guard
 would exit the whole process (pinned unreachable in server mode), the project-settings trust gate defaults to open, and
 a settings lock can busy-wait for up to about 200 ms. The worker's sentinel assignment to `ANTHROPIC_API_KEY` is also
 process-wide, though it is the same constant for every caller. One subject cannot take every turn slot: the worker caps
@@ -264,15 +294,15 @@ each authenticated subject at `SH_TURNS_PER_SUBJECT` in-flight turns (default ha
 
 ## Transport security
 
-| Hop                                   | Encryption                                                                                                                                                                         |
-| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Client to supervisor (OpenShift)      | TLS by a ghostunnel sidecar behind a **passthrough** Route; server-side TLS only, no client certificates; a self-signed fallback certificate is generated if you do not supply one |
-| Client to control plane (OpenShift)   | An **edge** Route: TLS ends at the router, plaintext to the pod                                                                                                                    |
-| Client to anything else               | Plaintext HTTP. On a VM the supported access is an SSH tunnel or a firewall allowlist; an allowlist sends tokens and credentials in clear                                          |
-| Supervisor to control plane           | **Plaintext HTTP** on every path. This hop carries the exchange bearer, the session token and, in direct mode, the real model key                                                  |
-| Supervisor and sandboxes to relay     | Plaintext gRPC in-cluster, on the VM host and in Compose                                                                                                                           |
-| External P4 host to relay (OpenShift) | TLS 1.2 or later through a sidecar; opt in with `RELAY_TLS=true` and `RELAY_CA_FILE`. Not available on other targets                                                               |
-| Components to Redis                   | Plaintext TCP                                                                                                                                                                      |
+| Hop                                    | Encryption                                                                                                                                                                         |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Client to supervisor (OpenShift)       | TLS by a ghostunnel sidecar behind a **passthrough** Route; server-side TLS only, no client certificates; a self-signed fallback certificate is generated if you do not supply one |
+| Client to control plane (OpenShift)    | An **edge** Route: TLS ends at the router, plaintext to the pod                                                                                                                    |
+| Client to anything else                | Plaintext HTTP. On a VM the supported access is an SSH tunnel or a firewall allowlist; an allowlist sends tokens and credentials in clear                                          |
+| Supervisor to control plane            | **Plaintext HTTP** on every path. This hop carries the exchange bearer, the session token and, in direct mode, the real model key                                                  |
+| Supervisor and sandboxes to relay      | Plaintext gRPC in-cluster, on the VM host and in Compose                                                                                                                           |
+| External KVM host to relay (OpenShift) | TLS 1.2 or later through a sidecar; opt in with `RELAY_TLS=true` and `RELAY_CA_FILE`. Not available on other targets                                                               |
+| Components to Redis                    | Plaintext TCP                                                                                                                                                                      |
 
 The supervisor must be reached at layer 4 only. An Ingress, edge Route or mesh sidecar in front of it defeats the
 per-connection hand-off and the turn cap; that is a correctness constraint, not a confidentiality one.
@@ -281,8 +311,7 @@ per-connection hand-off and the turn cap; that is a correctness constraint, not 
 
 The control plane records credential issuance, the operator fallback, session create and delete, credential writes,
 bundle uploads and refresh-token decisions in a Redis stream, with names and ids but never secret values. Errors leave
-the control plane as opaque codes. A search of the obvious paths found no logging of tokens or headers, but that was a
-grep, not an audit. See [Observability](../operate/day-2/observability.md#the-audit-stream).
+the control plane as opaque codes. See [Observability](../operate/day-2/observability.md#the-audit-stream).
 
 ## Supply chain
 
@@ -294,9 +323,3 @@ attested**. The harness image has no `USER` line (the manifests impose non-root)
 remote-worker images are `:latest` unless you pass `--image` (harness) and `--sandbox-image` (remote worker; the
 VM uses `SANDBOX_IMAGE`). Valkey is digest-pinned only in the Kubernetes manifests; the VM and Compose use
 `valkey/valkey:9-alpine` by tag.
-
-## Known gaps in `SECURITY.md`
-
-`SECURITY.md` says dependency vulnerabilities are detected with `pnpm audit` (no workflow runs it), and describes
-non-root, read-only-rootfs, capability-dropped containers on Kubernetes (true of every container, except that the sandbox's
-root filesystem is writable). Treat this page as the more accurate description until `SECURITY.md` is corrected.
