@@ -409,8 +409,7 @@ port-forward listens on another local port, re-run setup.sh with
 On a single VM, the operator sets it in `/etc/serverless-harness/control-plane.env` and re-runs
 `setup-vm.sh` ([Single VM](../../operate/harness/single-vm.md#bring-it-up)). If the control plane
 advertises none, ask its operator to set it. Until then, pass `--harness-url`. A control plane
-older than `/v1/discovery` needs upgrading, or
-`--harness-url` in the meantime.
+older than `/v1/discovery` needs upgrading.
 
 If it reports that the harness does not trust this control plane, the harness is missing the
 control plane's public keyset, the exchange token, or `SH_CONTROL_PLANE_URL`/`SH_REQUIRE_AUTH`. On
