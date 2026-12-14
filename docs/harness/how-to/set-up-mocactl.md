@@ -52,7 +52,7 @@ curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/scripts/install-
 export SH_CONTROL_PLANE_URL=http://localhost:8090   # the only URL mocactl needs
 
 mocactl login     # open the printed URL, enter the code
-mocactl           # first run: onboarding
+mocactl harness   # first run: onboarding
 ```
 
 `MOCACTL_VERSION=edge` matches images pulled from `main`, as these are. Against a released
@@ -62,9 +62,9 @@ checkout instead.
 You stay logged in for 30 days after you last used `mocactl`, and 90 days at most. `mocactl logout`
 ends the login.
 
-Onboarding asks for the server URL (already filled in; press Enter). It skips login if you're
-already logged in, and then asks for an **inference credential**: the key and gateway your
-sessions use. For a LiteLLM-style gateway at `https://litellm.example.com`:
+Onboarding (`mocactl harness`, the first time) asks for the server URL (already filled in; press
+Enter). It skips login if you're already logged in, and then asks for an **inference credential**:
+the key and gateway your sessions use. For a LiteLLM-style gateway at `https://litellm.example.com`:
 
 | Field             | Value                                                                           |
 | ----------------- | ------------------------------------------------------------------------------- |

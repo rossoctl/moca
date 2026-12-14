@@ -47,8 +47,8 @@ Exit codes for `promote`:
 
 ## In the TUI
 
-Inside `mocactl`, `/promote DIR` builds and uploads the bundle and **attaches it to the next session
-you create**; a toast counts skills, commands and warnings. With exactly one inference credential
+Inside `mocactl harness`, `/promote DIR` builds and uploads the bundle and **attaches it to the
+next session you create**; a toast counts skills, commands and warnings. With exactly one inference credential
 and no presets, the new-session overlay creates the session as soon as it opens, so `/promote DIR`
 starts the session right away.
 
@@ -57,8 +57,10 @@ starts the session right away.
 - **A session's bundle is fixed when it is created.** `--config` cannot be combined with
   `--session`, and the client never sends the bundle reference to the harness, so it cannot change
   mid-session. To use a different bundle, start a new session.
-- **A missing or expired bundle fails the turn** (`410 config_bundle_not_found`); the turn never
-  runs without its skills.
+- **A missing or expired bundle fails.** Naming a digest that does not exist (or has expired) is
+  refused when the session is created (`404 config_bundle_not_found`); a bundle that expires or is
+  deleted later fails the next turn (`410 config_bundle_not_found`). The turn never runs without
+  its skills.
 - **Budget.** Stored bundles count against a per-account and a deployment-wide byte budget; the
   upload fails with `429` when full. `mocactl bundles delete DIGEST` deletes a bundle you promoted
   and frees its share (an admin may delete anyone's). Sessions created on a deleted bundle fail
@@ -69,8 +71,9 @@ starts the session right away.
 ## Dispatching a promoted run from an orchestrator
 
 **The digest lives on the session.** Create it with the bundle (`POST /v1/sessions` with
-`configRef`, which is what `mocactl subagent spawn --config DIGEST` does), and an authenticated
-`POST /v1/runs` picks it up from the credential exchange — the body needs no `configRef` at all:
+`configRef`, which is what `mocactl spawn "PROMPT" --kind prompt --config DIGEST` does), and an
+authenticated `POST /v1/runs` picks it up from the credential exchange — the body needs no
+`configRef` at all:
 
 ```json
 { "sessionId": "run-1/item-1", "kind": "prompt", "prompt": "…" }
