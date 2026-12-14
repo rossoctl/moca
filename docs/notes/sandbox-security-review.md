@@ -418,6 +418,18 @@ failed, none skipped, no Firecracker process left (`ok ... 521.9s`). The SBX0 li
 passed live against the same deployment (`1 ok, 0 not ok`). If the v0.13.0 release candidate changes
 `remote-worker`, re-run at that commit before the tag, as v0.12.0 did.
 
+**Re-run at the v0.13.0 release candidate (2026-12-14).** At `dc5a8323`, then the head of `main`,
+on the SBX0 KVM host, from a clean `git archive` of that commit and against a snapshot built from
+it — `default-main-dc5a832` (manifest hash `51065ba5`), the deployed kernel (`946e164b`),
+`/srv/sbx-build/rootfs`, 256 MiB guests and the egress CA, advertising `lease-v1`,
+`lease-processes-v1` and `balloon-fpr-v1`. The level-2 guest root tests (`tracked_linux_test.go`)
+passed: 20 of 20, none skipped (root and cgroup v2). The whole `guestagent` package passed as root
+too: 182 passed, 4 skipped (the vsock loopback tests, which need `/dev/vhost-vsock`), none failed.
+The whole `-run TestGateLease` suite passed — 16 gates, none failed, none skipped
+(`ok ... 521.9s`) — and left no Firecracker process, cgroup or gate jail behind. SBX0's live
+worker stayed active throughout. A tag at a later commit with no change under `remote-worker/` or
+`deploy/microvm/` keeps this result.
+
 ### 7.3 Robustness findings the gates caught, fixed before the passing run
 
 The first rig run passed 18 of the 25 level-2 checks. The failures came from two defects, both fixed
@@ -472,7 +484,9 @@ on the branch before the second run:
 - **Smoke step 9 (live).** Done: passed live on SBX0 on 2026-12-10 (v0.12.1, snapshot
   `default-70f59799004e`), `1 ok, 0 not ok` (§7.2).
 - **The KVM gates and guest root tests at the deployed commit.** Done: passed at `afc7b7ff` on
-  2026-12-11 — guest root 45/45, `TestGateLease` 16/16, none skipped (§7.2).
+  2026-12-11 — guest root 45/45, `TestGateLease` 16/16, none skipped (§7.2). Re-run at the v0.13.0
+  release candidate `dc5a8323` on 2026-12-14: `TestGateLease` 16/16 and the level-2 guest root tests
+  20/20, none skipped (§7.2).
 - **The relay residual** (§7.4). **Accepted** (security owner, 2026-12-11): the relay is bounded by
   shipping with the control plane, not by a check of its own. Upgrading the workers before allowing
   `lease+processes` stays the advice, as defence in depth: a worker that is not upgraded refuses the
