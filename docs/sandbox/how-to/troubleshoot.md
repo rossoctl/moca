@@ -264,10 +264,11 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
 - **"every host holding this build reports its memory file is not the guest's size"** (an
   activation, a sandbox create, a sandbox token mint or a command such as `run`,
   `409 template_unavailable` with `reason: memfile_mismatch`), or `templates activate --wait`
-  exiting 1 with the same: waiting won't fix it. Delete the sandboxes on the build first (a retire
-  is refused `409 build_in_use` while one runs on it), retire the build and wait for it
-  (`mocactl sbx templates retire ID --build B --wait`), then create it again; or change the spec or
-  image. On a template you don't own, tell its owner.
+  exiting 1, or `templates show`'s `why`, with "every host holding it reports its memory file is
+  not the guest's size (rebuild it)": waiting won't fix it. Delete the sandboxes on the build
+  first (a retire is refused `409 build_in_use` while one runs on it or a session is pinned to
+  it), retire the build and wait for it (`mocactl sbx templates retire ID --build B --wait`), then
+  create it again; or change the spec or image. On a template you don't own, tell its owner.
 - **Exit 5**: a `templates follow`, `templates activate --wait` or `templates retire --wait`, or a
   create waiting for a queue slot, ran out of time, with what it was waiting for; nothing was
   undone. Run it again, or with a longer `--timeout`. A `retire --wait` waits until each host has
