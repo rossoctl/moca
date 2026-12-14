@@ -247,7 +247,7 @@ describe('mocactl sbx admin settings', () => {
     );
     // dev: what it means.
     expect((await run({ ...VIEW, version: 'dev' }))[0]).toBe(
-      'control plane: dev (a build without a release version: an image built without --build-arg MOCA_VERSION, or a from-source run)',
+      'control plane: dev (no release version)',
     );
     // A control plane that reports none, as mocactl --version says it.
     expect((await run({ ...VIEW, version: null }))[0]).toBe('control plane: version unknown');

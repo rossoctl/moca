@@ -1769,18 +1769,16 @@ function settingCell(st: SbxSetting): string {
 
 /**
  * The first line of `sbx admin settings` (API 1.58.0, #1345): the version of the control plane that
- * answered, as `mocactl --version` shows a discovery's (at most 64 code points; `version unknown`
- * for null), on one line, so a version cannot forge a row. `dev` gets a note on what it means.
+ * answered, cleaned to one line, so a version cannot forge a row, and cut at 64 code points;
+ * `version unknown` for null, as `mocactl --version` says it. `dev` gets a short note.
  * Empty for an older control plane's answer, which has no `version`.
  */
 function versionLine(v: unknown): string {
   if (v === undefined) return '';
   const safe = typeof v === 'string' ? [...sanitizeCell(v)].slice(0, 64).join('').trim() : '';
   const shown = safe || 'version unknown';
-  const note =
-    shown === 'dev'
-      ? ' (a build without a release version: an image built without --build-arg MOCA_VERSION, or a from-source run)'
-      : '';
+  // dev: an image built without --build-arg MOCA_VERSION, or a from-source run.
+  const note = shown === 'dev' ? ' (no release version)' : '';
   return `control plane: ${shown}${note}\n`;
 }
 
