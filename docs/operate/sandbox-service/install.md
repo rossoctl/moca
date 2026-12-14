@@ -36,9 +36,15 @@ On your machine, the **cluster side** needs:
 - The numeric GitHub user ids of your first users and admins:
   `gh api users/<login> --jq .id`.
 
-Each **KVM host** needs what the [microVM tier](../harness/microvm-tier.md) lists (`/dev/kvm`,
-Firecracker, jailer), outbound TCP 443 to the attach host, a Moca checkout of the same version, and
-Go to build two binaries:
+Each **KVM host** needs:
+
+- `/dev/kvm`, cgroups v2 and no swap: bare metal, or an instance type with nested virtualization;
+- Firecracker and the jailer at `/usr/local/bin/firecracker` and `/usr/local/bin/jailer`
+  (Firecracker v1.17.0 from its release tarball works);
+- outbound TCP 443 to the attach host, and a Moca checkout of the same version;
+- Go.
+
+On each KVM host, build two binaries with it:
 
 - Moca Sandbox's own worker, at `/usr/local/libexec/sbx/microvm-worker`, built from the
   checkout's root:
@@ -121,7 +127,8 @@ kept.
 ## 3. Build a snapshot for each template
 
 On the KVM host, build each template's golden snapshot under `/srv/sbx/snapshots/<image>` with
-`deploy/microvm/build-snapshot.sh` ([microVM tier](../harness/microvm-tier.md)). To make one
+`deploy/microvm/build-snapshot.sh` (the steps, from the guest kernel to checking the manifest, are
+in [Build the golden snapshot](../harness/microvm-tier.md#build-the-golden-snapshot)). To make one
 from a container image instead, use `deploy/sbx/template-onboarding/template-build.sh`
 ([the runbook, §5](runbook.md#5-adding-updating-and-removing-a-template)).
 
@@ -288,9 +295,10 @@ remove one, change `SBX_ALLOWED_SUBJECTS` and re-run `setup.sh`, or, with a temp
 
 - [The runbook](runbook.md): users, templates, key rotation, outages, disk and status.
 - [Offer templates to every user](offer-templates.md).
-- [Upgrades](../day-2/upgrades.md), and [uninstalling](runbook.md#12-uninstalling).
-- [Moca Sandbox settings](settings.md): every input, and
-  [one control plane for sessions and sandboxes](settings.md#one-control-plane-for-sessions-and-sandboxes).
+- [Upgrading](runbook.md#2-upgrading), [the upgrade notes](upgrade-notes.md), and
+  [uninstalling](runbook.md#12-uninstalling).
+- [Hardening checklist](hardening.md).
+- [Moca Sandbox settings](settings.md): every input.
 
 Tested on a running deployment at v0.12.0, 2026-12-09: the pods in step 2, all of step 7 (with
 live smoke steps 8 and 9) and step 8 (`admin subjects enroll` and `unenroll`).

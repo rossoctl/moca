@@ -145,7 +145,7 @@ that **widens** the policy is refused `403 forbidden` unless the admin is named 
   (`mocactl sbx templates retire ID`). An admin can also reject a registered build after the fact,
   `POST /v1/templates/{id}/builds/{build}/reject` with `{reason}`; it has no `mocactl` command and
   cannot be undone. A retire or reject is refused `409 build_in_use` while a sandbox runs on the
-  build or a session is pinned to it.
+  build.
 
 The trust rules in full (one subject per self-attested record, what a self-attested record must
 show) are in

@@ -785,7 +785,7 @@ Additive.
 
 A config bundle's format version, checked where a bundle is stored and where it is applied
 ([#510](https://github.com/rossoctl/moca/issues/510)), per the
-[change policy](../reference/change-policy.md#version-markers) (decision 7). Additive on the wire.
+[change policy](../harness/reference/change-policy.md#version-markers) (decision 7). Additive on the wire.
 
 - POST /v1/config-bundles refuses a bundle whose `format.json` names a format newer than this
   release reads, or is not a format version, with `400 invalid_request` and the reason in

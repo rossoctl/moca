@@ -6,7 +6,7 @@ sidebar_label: Overview
 # Moca Harness
 
 > **Preview.** Moca Harness is implemented but not yet declared Stable; interfaces and limits may
-> change. Known limits: [Maturity and lifecycle](../reference/maturity-and-lifecycle.md).
+> change. Known limits: [Moca Harness maturity](reference/maturity.md).
 
 Moca Harness runs agent sessions for you. You send it a prompt over HTTP or with `mocactl`, and it
 runs the agent loop, keeps the conversation, and runs the agent's tools in a remote sandbox.

@@ -8,11 +8,11 @@ Single-VM and Compose notes appear only where they differ.
 | Page                                                  | Covers                                                                                    |
 | ----------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | [Upgrades](upgrades.md)                               | Re-running `setup.sh`, image pinning, rollout behaviour, version skew, rollback           |
-| [Upgrade notes](upgrade-notes.md)                     | Changes that need an action from you when you upgrade, for both products                  |
+| [Upgrade notes](upgrade-notes.md)                     | Changes that need an action from you when you upgrade Moca Harness                        |
 | [Redis backup and recovery](redis-backup-recovery.md) | What lives in Redis, what a loss costs, which secrets to back up separately, key rotation |
 | [Observability](observability.md)                     | Health endpoints, the JSON metrics, probes, log lines, the audit stream                   |
 | [Sizing and scaling](sizing-and-scaling.md)           | Resource defaults, workers and turns per worker, replicas, sandbox capacity               |
-| [Hardening](hardening.md)                             | A checklist per deployment path, Moca Sandbox included                                    |
+| [Hardening](hardening.md)                             | A checklist per Moca Harness deployment path                                              |
 | [Troubleshooting](troubleshooting.md)                 | Symptom, cause, check and fix                                                             |
 
 ## Other deployment paths
@@ -42,5 +42,6 @@ Plan around these properties of the current deployment:
 - **A drain protects only short turns** (about 15 to 20 seconds), although the pod's grace period is 120 seconds.
 - **No capacity numbers are published.** The worker and turn defaults are trial values, not measurements.
 
-For the Moca Sandbox upgrade notes and hardening items, see [Upgrade notes](upgrade-notes.md#moca-sandbox) and
-[Hardening](hardening.md#moca-sandbox-deploysbx).
+For the Moca Sandbox upgrade notes and hardening items, see
+[Moca Sandbox upgrade notes](../sandbox-service/upgrade-notes.md) and
+[Hardening checklist](../sandbox-service/hardening.md).

@@ -8,7 +8,7 @@ sidebar_position: 1
 > limits may change. Known limits: [What survives what](#what-survives-what).
 
 A **session** is the durable, owned, resumable unit of work; a **turn** is one exchange within it
-([glossary](../../glossary.md)). This page explains where a session lives and what survives a
+([glossary](../glossary.md)). This page explains where a session lives and what survives a
 failure. The point of the design is that the agent process holds nothing a restart can lose: the
 conversation lives in Redis, and any worker can pick a session up.
 

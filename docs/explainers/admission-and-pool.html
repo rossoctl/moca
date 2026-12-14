@@ -375,7 +375,7 @@
         "The pool counts the unparked runs. 42 is less than 64. SH_MAX_RUNS is a backstop, not the primary control.",
         "The committed bytes plus 288 MiB stay under the budget. The pool admits the warm.",
         "The pool builds the workspace and restores the VM from the golden snapshot. A warming VM is charged at the full price.",
-        "A refusal gets the reason memory-budget or max-runs. The harness maps the reason to HTTP 503. The call stays retryable."
+        "A refusal gets the reason memory-budget or max-runs. The service maps the reason to HTTP 503. The call stays retryable."
       ],
       comp: [
         "perVM = SH_GUEST_RAM_MB + overhead = 256 + 32 = 288 MiB",

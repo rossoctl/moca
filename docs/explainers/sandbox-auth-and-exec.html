@@ -389,7 +389,7 @@
     {
       phase: AUTH,
       title: 'Return the token',
-      detail: 'The control plane returns the token, the exec endpoint and the exec CA. The harness audience cannot use this token, and this token cannot use the harness.',
+      detail: 'The control plane returns the token, the exec endpoint and the exec CA. The token works only for sandbox exec, and tokens for other audiences do not work here.',
       packets: [{ from: 'cp', to: 'client', edge: 'cp>client', label: 'JWT + execEndpoint', start: 0, span: 0.8 }],
       token: 'mint'
     },

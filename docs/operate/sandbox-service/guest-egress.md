@@ -1,5 +1,5 @@
 ---
-sidebar_position: 7
+sidebar_position: 9
 title: Guest egress and credentials
 description: What a Moca Sandbox guest may reach, how its egress is recorded, how stored credentials are injected, and how to keep them in Vault.
 ---
@@ -52,19 +52,19 @@ instructions carry the rule.
   with a list. `MOCA_EGRESS_PERMIT_CIDRS` still lets a chosen internal prefix through. Use it for a
   research rig that wants open internet egress without exposing the rig itself (sshd, postfix, any
   loopback service) to its sandboxes. The startup log says `allow-public mode`.
-- **Another install's `moca-egress.service`.** A host that also runs a Moca Harness microVM worker
-  (`deploy/microvm`) already has one. If `/etc/systemd/system/moca-egress.service` exists and
-  `/etc/sbx/manifest` has no `egress unit` line for it, `install-host.sh` logs
+- **A `moca-egress.service` this script did not install.** If
+  `/etc/systemd/system/moca-egress.service` exists and `/etc/sbx/manifest` has no `egress unit`
+  line for it, `install-host.sh` logs
   `reusing the existing moca-egress.service (not installed by this script)`, wires the workers to
-  its socket, and touches nothing else. Its allowlist is then that install's
-  `/etc/serverless-harness/moca-egress.env`.
+  its socket, and touches nothing else. Its allowlist is then that install's, not
+  `/etc/sbx/moca-egress.env`. Use hosts dedicated to Moca Sandbox to avoid this.
 - **Ownership is by content.** The manifest records a digest of the unit it installed. If another
-  install (`setup-microvm.sh`) later replaces `moca-egress.service`, a re-run logs
+  install later replaces `moca-egress.service`, a re-run logs
   `changed by another install; reusing it` and leaves it alone, and the last uninstall keeps it.
 - **`--no-egress`** installs a worker without `MOCA_EGRESS_CONTROL_SOCK` and installs no egress
   unit. The guest has no network.
 - **Snapshots.** A golden snapshot from an older `build-snapshot.sh` has no guest egress listener.
-  Rebuild it with the current one ([microVM tier](../harness/microvm-tier.md)).
+  Rebuild it with the current one ([Install, step 3](install.md#3-build-a-snapshot-for-each-template)).
 - **If it fails to start,** the install names `journalctl -u moca-egress` (often a bad
   `/etc/sbx/moca-egress.env`). Fix it and re-run `install-host.sh`.
 - **Uninstalling** the last worker also stops and removes the `moca-egress.service` this script
@@ -91,7 +91,7 @@ only. A secret a guest puts in a URL path segment is logged as sent.
   `"egress":"off"`.
 - **Only this host's sandboxes' events leave it.** The wanted state names them (`egressSids`: the
   workspace keys of the sandboxes on this host's workers, live or ended within 600 s). An event
-  with any other `sid`, such as a Moca Harness session's on the same proxy, stays in the journal and
+  with any other `sid`, such as another install's on the same proxy, stays in the journal and
   is only counted (`egressNotOurs`). The list is read before the journal, so for a batch with a
   `sid` not in it (a sandbox created in between, at its first egress) the agent reads the wanted
   state again before it leaves anything out. If that read fails, nothing is sent and the cursor
@@ -177,8 +177,8 @@ What `install-host.sh --egress` does:
   `moca-egress`.
 - On a host with no worker yet, it first installs `moca-egress` itself, as a worker install does,
   so the CA exists before the first build that needs it.
-- It refuses a host whose `moca-egress.service` it did not install (the Moca Harness unit is
-  configured by its own installer).
+- It refuses a host whose `moca-egress.service` it did not install: that unit is configured by
+  its own installer.
 - `--egress-ca-out` prints the CA path (generating the CA if absent) and does nothing else.
 - Once the drop-in exists, a worker install refuses a snapshot whose `manifest.json`
   `egress_ca_sha256` is missing or differs, before systemd is touched. The exception is a worker

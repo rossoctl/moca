@@ -13,7 +13,7 @@ that the machine-readable contracts do not spell out. The contracts are
 [`harness-openapi.yaml`](../../api/harness-openapi.yaml) (data plane). Workload routes are in
 [Context Service and workloads](../how-to/workloads.md#routes).
 
-What to do about each error code, and when to retry, is in [Build a client](../../api/client-guide.md).
+What to do about each error code, and when to retry, is in [Build a client](client-guide.md).
 
 ## Two APIs
 
@@ -66,7 +66,7 @@ Send `Authorization: Bearer <session token>`. The token is an Ed25519 JWT checke
 
 The unprefixed `POST /turn`, `POST /runs` and `GET /runs/status` are supported, frozen aliases of the `/v1` routes: the
 same handler, so the same auth, parameters, body and responses, with no removal date
-([change policy](../../reference/change-policy.md), decision 3). New features appear under `/v1` only, so the
+([change policy](change-policy.md), decision 3). New features appear under `/v1` only, so the
 detachable-turn routes have no unprefixed form; a new client should use `/v1`. `harness-openapi.yaml` describes all
 three aliases.
 
@@ -96,7 +96,7 @@ A model-level failure still returns 200 with `stopReason` `error` or `aborted` a
 
 **Streaming:** send `Accept: text/event-stream` and read server-sent events (below).
 
-**Errors before any output** (what to do about each: [Build a client](../../api/client-guide.md#errors)):
+**Errors before any output** (what to do about each: [Build a client](client-guide.md#errors)):
 
 | Status | Body `error`                                                                            | Meaning                                                                                                                                                                                                                                             |
 | ------ | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -238,7 +238,7 @@ Another user's session returns 404, not 403. Control-plane error codes and statu
 (`quota_exceeded`, `bundle_quota_exceeded`, `async_quota_exhausted`), 500 `internal_error`, 501
 `workload_runs_unavailable`, 502 `identity_provider_misconfigured`, 503
 (`credential_unavailable`, `redis_unavailable`, `model_catalog_unavailable`). Every code is in the `Error` schema of
-[`openapi.yaml`](../../api/openapi.yaml); what to do about each is in [Build a client](../../api/client-guide.md#errors).
+[`openapi.yaml`](../../api/openapi.yaml); what to do about each is in [Build a client](client-guide.md#errors).
 
 Note that the same `config_bundle_not_found` is 404 on the control plane and 410 on the harness.
 

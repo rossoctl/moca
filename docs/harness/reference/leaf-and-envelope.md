@@ -7,7 +7,7 @@ sidebar_position: 3
 > **Preview.** `POST /v1/runs` is implemented but not yet declared Stable; interfaces and limits may
 > change. Known limits: [Session ids of prompt leaves](#session-ids-of-prompt-leaves).
 
-A **leaf** is one unit of agent work an orchestrator dispatches ([glossary](../../glossary.md#leaf)).
+A **leaf** is one unit of agent work an orchestrator dispatches ([glossary](../glossary.md#leaf)).
 This page specifies what you send to `POST /v1/runs` (the envelope) and what comes back (the
 result). Inputs and the gate decision are **inline** in the request, the result is the **response
 body**, and a copy is stored in Redis for polling. A leaf's tools still run in a sandbox with its own

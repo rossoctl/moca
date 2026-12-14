@@ -290,7 +290,7 @@ host.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`). To remove the template for good, retire it once no
-sandbox runs on it and no active session is pinned to it (else `409 build_in_use`):
+sandbox runs on it (else `409 build_in_use`):
 
 ```bash
 mocactl sbx templates retire my-python --wait
@@ -359,8 +359,7 @@ Every rule id and error code is in the [Template API](../reference/templates-api
 
 ## Next
 
-- [Manage your templates](templates.md): new builds, tags, retiring, your memory allowance, and
-  pinning a Moca Harness session to a build.
+- [Manage your templates](templates.md): new builds, tags, retiring and your memory allowance.
 - [Run a long job](work-with-a-sandbox.md#run-a-long-job): one command runs for at most 14
   minutes by default. A longer job runs as a tracked process in `lease+processes` mode, for up to
   4 hours plus the grace by default, or as steps that save their progress under `/workspace`.

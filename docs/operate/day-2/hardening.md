@@ -87,26 +87,10 @@ isolation is designed but not built. Give each trust domain its own deployment.
 
 ## Moca Sandbox ([`deploy/sbx`](../sandbox-service/install.md))
 
-- [ ] **Give Moca Sandbox a namespace of its own.** Its default-deny and relay NetworkPolicies cut off anything else
-      running there, and `setup.sh` refuses a `moca-mu1` Secret it did not create.
-- [ ] **Keep `SBX_ALLOWED_SUBJECTS` and `SBX_ADMIN_SUBJECTS` short.** Unlike Moca Harness, Moca Sandbox admits only
-      enrolled users. A removed user's sandbox token stays valid for up to `SBX_TOKEN_TTL_MINUTES` plus 30 s.
-- [ ] **Supply real certificates for the three Routes** (`SBX_{API,ATTACH,EXEC}_TLS_{CERT,KEY}`). Without them the
-      attach and exec Routes use self-signed certificates and the API Route the router's default. The API Route is
-      edge TLS, and OpenShift keeps its key in the Route spec, so give the `view` role in the namespace only to
-      operators.
-- [ ] **Protect `deploy/sbx/.generated/`.** It holds the worker and janitor bundles, with their tokens. Keep it on
-      the machine you run `setup.sh` from, and delete each bundle copy from a host after its install.
-- [ ] **Keep the guest egress allowlist short.** A guest reaches only the hosts in `MOCA_EGRESS_ALLOW`
-      (`/etc/sbx/moca-egress.env`) through `moca-egress`. Do not use `MOCA_EGRESS_ALLOW=*` on a host that runs anything
-      else: it lets a sandbox reach every service on the KVM host. `MOCA_EGRESS_ALLOW=public` opens the internet but
-      still refuses private and host addresses.
-- [ ] **Treat each KVM host as holding every workspace on it.** The worker runs as root, so root on the host reads
-      every sandbox's files. Use hosts dedicated to Moca Sandbox.
-- [ ] **On the combined profile, treat `SH_INSTALLER_TOKEN` as admin-equivalent.** It can grant the admin role.
-- [ ] **Leave template auto-install off unless you need it** (`SBX_TEMPLATE_AUTO_INSTALL`). On, the host agent
-      installs workers as root with tokens it obtains from the control plane
-      ([Worker tokens](../../reference/security-model.md#worker-tokens)).
+The Moca Sandbox checklist is in [Hardening checklist](../sandbox-service/hardening.md). On the
+combined profile (Moca Sandbox and Moca Harness on one control plane), also:
+
+- [ ] **Treat `SH_INSTALLER_TOKEN` as admin-equivalent.** It can grant the admin role.
 
 ## Reporting a problem
 

@@ -32,7 +32,7 @@ mocactl sbx --help
 `mocactl sbx --help` starts with `An sbx sandbox is a workspace on the sandbox service`. If it
 prints mocactl's general `usage:` list instead (and a bare `mocactl sbx` says
 `unknown command "sbx"`), your `mocactl` predates v0.7.0: run the installer again.
-The installer's closing hint about `SH_CONTROL_PLANE_URL` is for the harness: skip it.
+Skip the installer's closing hint about `SH_CONTROL_PLANE_URL`: `mocactl sbx` does not use it.
 
 ## Log in
 

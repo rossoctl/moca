@@ -56,6 +56,3 @@ agent's work as a patch.
 
 Operators: see [Install Moca Sandbox](../operate/sandbox-service/install.md) and
 [the runbook](../operate/sandbox-service/runbook.md).
-
-Moca Harness, which runs whole agent sessions on its own workers, uses a different sandbox:
-`mocactl sbx` neither sees nor manages it.

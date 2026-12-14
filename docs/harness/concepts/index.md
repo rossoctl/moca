@@ -5,7 +5,7 @@ sidebar_position: 0
 # Concepts
 
 These pages explain how Moca Harness works and why it is shaped that way. For terms, see the
-[glossary](../../glossary.md); for settings, see the [configuration reference](../../reference/configuration.md).
+[glossary](../glossary.md); for settings, see the [configuration reference](../../reference/configuration.md).
 
 | Page                                            | Question it answers                                                            |
 | ----------------------------------------------- | ------------------------------------------------------------------------------ |

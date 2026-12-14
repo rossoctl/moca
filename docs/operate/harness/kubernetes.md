@@ -12,7 +12,7 @@ sidebar_position: 5
 Use these pages to run Moca Harness on a Kubernetes cluster: Kind on your laptop, or OpenShift. This
 page explains what runs and how it is kept apart; the pages listed below install it. Kubernetes is
 the first path planned for Stable. What Stable requires is in
-[Maturity and lifecycle](../../reference/maturity-and-lifecycle.md).
+[Moca Harness maturity](../../harness/reference/maturity.md).
 
 Kubernetes runs the same processes, with the same settings, as [Single VM](single-vm.md) and
 [Docker Compose](compose.md). Only the process manager, the addressing and the way isolation is
@@ -102,7 +102,7 @@ The settings you are most likely to change:
 - **`SH_GITHUB_CLIENT_ID`**: the GitHub OAuth app users log in with. It needs **Enable Device Flow**
   ticked ([The GitHub OAuth app](single-vm.md#the-github-oauth-app)). Without it, the control plane
   is installed with 0 replicas, because nobody could log in. To use an OIDC provider instead, see
-  [OIDC login](../oidc-login.md).
+  [OIDC login](oidc-login.md).
 - **`SH_ADMIN_SUBJECTS`**: the subjects with the admin role, for example `github:12345`.
 - **`SH_API_TOKEN_TTL_SECONDS`, `SH_SESSION_TOKEN_TTL_SECONDS`**: token lifetimes in whole seconds.
   Empty means the control plane's defaults: 900 for the API token a login gets, 300 for a session
