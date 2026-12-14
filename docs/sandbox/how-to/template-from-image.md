@@ -37,8 +37,8 @@ What a template, a build and a tag are is in
   when the operator's own registry is `ghcr.io`. The default policy lists the common public
   registries (`docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`,
   `public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev`). A deployment set up
-  before that default, or whose admin narrowed the list, may list fewer: an image from a registry
-  it does not list is refused (rule `registry`) until an admin adds the registry to
+  before that default, or whose operator or admin set its own policy, may list fewer: an image from
+  a registry it does not list is refused (rule `registry`) until an admin adds the registry to
   `allowedRegistries`. On a deployment whose own registry is not Docker Hub, write a Docker Hub
   image with its host, `docker.io/library/python@sha256:…`; on a Docker-Hub-backed deployment,
   `library/python@sha256:…` is the Docker Hub image and is admitted as `<default>`. Only listed
@@ -54,9 +54,10 @@ What a template, a build and a tag are is in
   mocactl sbx quota
   ```
 
-  A new template needs a free `templates` slot and a free `buildsQueued` slot. Activating it later
-  is charged to your memory allowance (next), or, on a deployment where none applies, takes an
-  `active` slot. The defaults are in the
+  A new template needs a free `templates` slot, a free `buildsQueued` slot and, for a new id, a
+  free `owned` slot (the ids you own in any status, failed and cancelled ones included). Activating
+  it later is charged to your memory allowance (next), or, on a deployment where none applies, takes
+  an `active` slot. The defaults are in the
   [Template API's quota table](../reference/templates-api.md#quotas).
 
 - **A memory allowance**, which an admin gives you. `mocactl sbx quota` shows it as
@@ -255,12 +256,12 @@ Then follow the build. A host claims it, builds the snapshot and runs your probe
 mocactl sbx templates follow my-python
 ```
 
-It says each status it passes (`queued`, `building`, `probing`), and exits 0 once the build is
-`registered`, printing the build's id (`sha256:…`) and its `default` tag. While it is `queued`, it
-also says why when no host can take it yet: no build host has reported, every one is low on disk,
-or every one is busy. The first two need your operator. A deployment with no build host at all
-refuses the create at once (`no_build_host`). It exits 1 on `failed`
-or `rejected`, with the reason, and 5 past its timeout (3600 s by default).
+It says each status it passes (`queued`, `building`, `probing`, `built`), and exits 0 once the
+build is `registered`, printing the build's id (`sha256:…`) and its `default` tag. While it is
+`queued`, it also says why when no host can take it yet: no build host has reported, every one is
+low on disk, or every one is busy. The first two need your operator. A deployment with no build host
+at all refuses the create at once (`no_build_host`). It exits 1 on any other end (`failed`, a
+cancel, `rejected` or `retired`), with the reason, and 5 past its timeout (3600 s by default).
 
 ## 6. Activate it and try it
 
@@ -380,9 +381,16 @@ and so is what to do when the gate itself refuses your image.
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
 `409 template_exists` when the id is someone else's. A build that fails later, on the host, is
 `failed` with a reason: `image_refused` (step `image`) when the build's light image check
-refused the image, naming why (today: an `/etc/hosts` that is a symlink or not a file, or an
-`/etc` outside the image; fix the image as the moca-ready list above says), and `probe_failed` when the probe printed something else (match
-its output exactly, and check the moca-ready list above). A build also warns in its log, without
+refused the image, naming why (today: no `/etc`, an `/etc` that is an absolute symlink or resolves
+outside the image, or an `/etc/hosts` that is a symlink or not a regular file; fix the image as the
+moca-ready list above says), and `probe_failed` when the probe printed something else (match its
+output exactly, and check the moca-ready list above); `pull_failed` (step `pull`) when the host
+could not pull the image (check that it is public, or that the deployment may pull it);
+`leak_refused` when the template record or manifest names the deployment's own registry (name the
+image without its registry); `spec_refused` (step `spec`) when the host refused the spec (fix the
+spec, as the spec rules above say); and `disk_floor`, `bound_refused` (step `bound`: the build host
+cannot hold the build's VMs to a memory bound), `build_failed` or `agent_error` for a problem on the
+host: tell your operator. A build also warns in its log, without
 failing, when the spec has no `guest_home` or the image's `/etc/hosts` does not map `localhost`. A build `rejected` at registration with rule `W.id`
 was built by a host that isn't set up to install workers itself, on a deployment with
 auto-install: tell an admin, and once the host is fixed, create it again (a rejected build is never

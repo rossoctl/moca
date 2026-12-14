@@ -54,8 +54,9 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
   Ctrl-C stops it with exit 130: the specs not yet posted are not posted.
 - A create on an id already yours is a new build of it. The same create again (same image, spec,
   profile and gate record) answers the build it already made (`reused`), not a second one; a
-  changed spec, image or profile queues a new build. An id someone else owns is refused with its
-  owner's name.
+  changed spec, image or profile queues a new build. An id another user owns is refused with
+  its owner's name (`409 template_exists`), or as not found (`404 template_not_found`) when that
+  template is private.
 - `follow` polls until the build is `registered` (exit 0), `failed` or `rejected` (exit 1, with
   its reason). `templates show ID` prints it once; `templates cancel ID --build B` withdraws one not
   yet built. `templates build ID --spec F` is a new build of your template.
@@ -78,16 +79,19 @@ mocactl sbx create --template my-python --seed      # the build's seed first, th
 mocactl sbx templates deactivate my-python --stop-now
 ```
 
-`activate --wait` prints why a start waits (queued at position N, no slot, memory, or a memory
-file to rebuild); a refusal other than a full slot fails at once. On a deployment with template
-auto-install, a registered build's worker is installed by its host the first time a lease wants it,
-with no operator step: the wait reads `activating` meanwhile, and keeps waiting when the install
-failed, since the host tries again every 5 minutes (tell an admin if it persists). It stops with
-exit 1 when the build's worker failed to start, which only an operator can fix, or is not installed
-on its host: on a deployment without auto-install, where an operator installs each build's worker,
-or for a build registered before the deployment turned auto-install on, whose worker its host never
-installs. For that one, retire the old build (`templates retire ID --build B`), then create it
-again with the same spec, or change the spec or image; or an operator installs its worker.
+`activate --wait` prints why a start waits (queued at position N, no slot, memory); a refusal other
+than a full slot fails at once. On a deployment with template auto-install, a registered build's
+worker is installed by its host the first time a lease wants it, with no operator step: the wait
+reads `activating` meanwhile, and keeps waiting when the install failed, since the host tries again
+every 5 minutes (tell an admin if it persists). It stops with exit 1 when the build's worker failed
+to start, which only an operator can fix; when every host holding it reports a memory file of the
+wrong size, which a new build fixes (retire this build with `templates retire ID --build B --wait`,
+then create it again; a create with the same image and spec while this build is registered answers
+this build, and one sent before the retire has finished is refused `T.unique`); or when it is not
+installed on its host: on a deployment without auto-install, where an operator installs each build's
+worker, or for a build registered before the deployment turned auto-install on, whose worker its
+host never installs. For that one, retire the old build (`templates retire ID --build B`), then
+create it again with the same spec, or change the spec or image; or an operator installs its worker.
 `mocactl sbx templates show` says which, in a sentence (`why`).
 `create --template ID@BUILD` pins one build. `create --seed` runs the build's seed as the sandbox's
 first command, then checks that `/workspace` is a clean git tree; a failure keeps the sandbox, for
