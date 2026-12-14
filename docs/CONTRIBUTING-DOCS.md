@@ -119,7 +119,10 @@ published pages: its automatic layout does not match the other diagrams.
 - Interactive explainers in `docs/explainers/*.html` are linked with `pathname://` links.
 - Moving a file: move it, leave a stub at the old path (front matter `unlisted: true`, a "Moved"
   heading and a link to the new place, as `docs/harness/quickstart.md` does), and fix inbound links
-  in the same change. Before removing or renaming a heading, search `docs/` for links to its anchor.
+  in the same change. Before removing or renaming a heading, search the whole repository (not
+  only `docs/`) for links to its anchor and for plain-text citations of it, such as
+  `runbook.md §14` or `runbook.md, Turning auto-install off` in `deploy/` scripts, comments and
+  messages. `make check-links` checks links, not plain-text citations.
 - Run `make check-links` before pushing; CI runs the same check.
 
 ## Status vocabulary

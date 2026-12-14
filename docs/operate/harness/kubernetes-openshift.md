@@ -262,7 +262,7 @@ these:
   not render. This target has container sandboxes only and is never tiered.
 - `SH_WORKLOAD_SANDBOXES=1` and `SH_RELAY_RELEASE_CONTROL=1` are refused.
 
-### Verify
+### Verify ocp-single
 
 ```bash
 K8S_LIVE_SMOKE=1 SMOKE_MODEL_URL=<endpoint> SMOKE_MODEL_TOKEN=<token> \

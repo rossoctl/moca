@@ -17,15 +17,15 @@ means building a snapshot, giving it a worker id, and installing that worker.
 
 ## The process at a glance
 
-| Step                | Where              | What                                                                                       | Check                                                                          |
-| ------------------- | ------------------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| 0. The spec         | anywhere           | Describe the template: image by digest, guest size, egress, seed, probe                    | `template-build.sh` validates every field before it runs anything              |
-| 1. Build            | KVM host, root     | `template-build.sh SPEC --kernel K`: pull by digest, rootfs, snapshot                      | the digest pulled matches; `/etc/hosts` as pinned; free disk                   |
-| 2. Probe            | (inside step 1)    | The seed and the probe run in a VM restored from the new snapshot                          | the probe's exit code and output patterns; a failure publishes nothing         |
-| 3. Register         | operator's machine | `template-register.sh --env-file F RECORD`, then `setup.sh`                                | one worker per template; the old worker is kept on an update                   |
-| 4. Install          | KVM host, root     | `install-host.sh BUNDLE --snapshot S --budget-mb N [--no-egress]`                          | the worker attaches to the relay                                               |
-| 5. Live check       | operator's machine | `templates-check.sh` ([the runbook](../../../docs/operate/sandbox-service/runbook.md) §14) | a client creates a sandbox of the template, and its commands run on that image |
-| 6. Update or retire | both               | A new image gets a new worker; the old one drains, then `--retire`                         | no live sandbox on the old worker                                              |
+| Step                | Where              | What                                                                                                                         | Check                                                                          |
+| ------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| 0. The spec         | anywhere           | Describe the template: image by digest, guest size, egress, seed, probe                                                      | `template-build.sh` validates every field before it runs anything              |
+| 1. Build            | KVM host, root     | `template-build.sh SPEC --kernel K`: pull by digest, rootfs, snapshot                                                        | the digest pulled matches; `/etc/hosts` as pinned; free disk                   |
+| 2. Probe            | (inside step 1)    | The seed and the probe run in a VM restored from the new snapshot                                                            | the probe's exit code and output patterns; a failure publishes nothing         |
+| 3. Register         | operator's machine | `template-register.sh --env-file F RECORD`, then `setup.sh`                                                                  | one worker per template; the old worker is kept on an update                   |
+| 4. Install          | KVM host, root     | `install-host.sh BUNDLE --snapshot S --budget-mb N [--no-egress]`                                                            | the worker attaches to the relay                                               |
+| 5. Live check       | operator's machine | `templates-check.sh` ([Checking the templates](../../../docs/operate/sandbox-service/live-checks.md#checking-the-templates)) | a client creates a sandbox of the template, and its commands run on that image |
+| 6. Update or retire | both               | A new image gets a new worker; the old one drains, then `--retire`                                                           | no live sandbox on the old worker                                              |
 
 ## 0. The spec
 
@@ -201,7 +201,7 @@ command refused before it started and exit 75 if every try is refused (125 is an
 
 ## 5. Check it live
 
-`deploy/sbx/templates-check.sh` ([the runbook](../../../docs/operate/sandbox-service/runbook.md) §14) lists the templates and creates a sandbox of each. It
+`deploy/sbx/templates-check.sh` ([Checking the templates](../../../docs/operate/sandbox-service/live-checks.md#checking-the-templates)) lists the templates and creates a sandbox of each. It
 shows that each one's commands run on that template's worker, and that a token for one template
 cannot reach another's.
 

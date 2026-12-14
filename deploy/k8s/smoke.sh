@@ -87,7 +87,7 @@ wait_for() { local n="$1"; shift; for _ in $(seq "$n"); do "$@" && return 0; sle
 note() { echo "  note $1"; }
 summary() { printf '\nPASS=%s FAIL=%s\n' "$PASS" "$FAIL"; [[ "$FAIL" == 0 ]]; }
 
-# kind-ci runs the in-pod mock model; ocp-single has no mock (docs/operate/harness/kubernetes-openshift.md#verify-1), so its smoke needs a
+# kind-ci runs the in-pod mock model; ocp-single has no mock (docs/operate/harness/kubernetes-openshift.md#verify-ocp-single), so its smoke needs a
 # real model credential like --target ocp does.
 if [[ "$TARGET" == kind-ci ]]; then
   : "${SMOKE_MODEL_URL:=http://127.0.0.1:18099}" "${SMOKE_MODEL_TOKEN:=mock-not-a-secret}"

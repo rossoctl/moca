@@ -1049,7 +1049,7 @@ read_live_max() {
 # the operator decides, and "Turning auto-install off" in docs/operate/sandbox-service/template-hosts.md says how to recover.
 warn_auto_install_off() {
   [[ -z "$AUTO_INSTALL" && "$LIVE_WORKER_TOKENS" == 1 ]] || return 0
-  log "WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. On each template host, uninstall each one (deploy/sbx/install-host.sh --uninstall <worker> --keep-shared) or reinstall it as an operator's worker with a static token (docs/operate/sandbox-service/runbook.md, Turning auto-install off)"
+  log "WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. On each template host, uninstall each one (deploy/sbx/install-host.sh --uninstall <worker> --keep-shared) or reinstall it as an operator's worker with a static token (docs/operate/sandbox-service/template-hosts.md, Turning auto-install off)"
 }
 
 # check_host_idle compares against the bundles last written; with none (deploy/sbx/.generated lost,
