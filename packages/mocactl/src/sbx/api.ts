@@ -186,9 +186,10 @@ export interface SbxSetting {
 }
 
 /**
- * The answering replica's heap and container memory (openapi RuntimeRead, API 1.58.0, #1332):
- * bytes, measured at `readAt` (epoch seconds), not settings. `memoryMax` is `'max'` for no limit;
- * a cgroup value is null when the control plane could not read it.
+ * The answering replica's heap and cgroup memory (openapi RuntimeRead, API 1.58.0, #1332): bytes,
+ * measured at `readAt` (epoch seconds), not settings. `memoryMax` is `'max'` for no limit;
+ * `memoryCurrent` is the cgroup's whole charge (page cache and kernel memory included), not the
+ * process's RSS; a cgroup value is null when the control plane could not read it.
  */
 export interface SbxRuntimeRead {
   heap: { heapSizeLimit: number; usedHeapSize: number; totalHeapSize: number };

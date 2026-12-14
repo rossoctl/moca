@@ -3755,7 +3755,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   // Effective settings spec §2: admins only, on both profiles. The policy is read as getPolicy reads
   // it (its digest and record), only where a template store is kept; the hosts as their agents last
   // reported to this replica. Every value goes through effectiveSettings' secret rule. The
-  // `runtime` block (#1332) is this replica's heap and container memory, measured now: beside the
+  // `runtime` block (#1332) is this replica's heap and own cgroup's memory, measured now: beside the
   // settings, not among them, so no secret rule, settings hash or policy digest is involved.
   getAdminSettings: async (ctx, deps) => {
     const p = requireEnrolled(ctx, deps);
@@ -3774,7 +3774,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         schema: SETTINGS_SCHEMA,
         policy: cur ? { digest: policyDigest(cur.policy), record: cur.record } : null,
         settings,
-        runtime: await runtimeRead(seconds(deps), deps.cgroupDir),
+        runtime: await runtimeRead(seconds(deps), deps.cgroupDir, deps.procDir),
       },
     };
   },

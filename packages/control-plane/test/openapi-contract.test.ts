@@ -145,7 +145,7 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(settings.properties.runtime.$ref).toBe('#/components/schemas/RuntimeRead');
     const r = d.components.schemas.RuntimeRead;
     // No cgroup at this path: every field is still answered, null where the file is absent.
-    const answer = await runtimeRead(0, '/nonexistent-cgroup');
+    const answer = await runtimeRead(0, '/nonexistent-cgroup', '/nonexistent-proc');
     const keys = (o: object) => Object.keys(o).sort();
     expect([...r.required].sort()).toEqual(keys(answer));
     expect(keys(r.properties)).toEqual(keys(answer));

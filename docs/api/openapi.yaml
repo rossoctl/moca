@@ -1366,8 +1366,8 @@ components:
       required: [heap, cgroup, readAt]
       additionalProperties: false
       description: |
-        1.58.0 (#1332). The replica that answered: its V8 heap ceiling and heap use, and its
-        container's memory limit and use, measured when it answered. Not settings: no entry of
+        1.58.0 (#1332). The replica that answered: its V8 heap ceiling and heap use, and its own
+        cgroup's memory limit and use, measured when it answered. Not settings: no entry of
         `settings`, in no settings hash or policy digest, never a secret; reading it changes
         nothing. Another replica may answer other values. Absent from an older control plane.
       properties:
@@ -1389,9 +1389,11 @@ components:
           required: [memoryMax, memoryCurrent]
           additionalProperties: false
           description: |
-            bytes, from the container's cgroup v2 `memory.max` and `memory.current` (cgroup v1's
+            bytes, of the process's own cgroup (the one /proc/self/cgroup names, below the cgroup
+            mount): cgroup v2's `memory.max` and `memory.current` (cgroup v1's
             `memory.limit_in_bytes` and `memory.usage_in_bytes` where v2's are absent); null when
-            the file cannot be read
+            the file cannot be read, or at a cgroup namespace's root that cannot be told from the
+            node's (cgroup v1)
           properties:
             memoryMax:
               description: the memory limit; the string `max` for no limit
@@ -1400,7 +1402,11 @@ components:
                 - type: string
                   enum: [max]
                 - type: 'null'
-            memoryCurrent: { type: [integer, 'null'], description: the memory in use }
+            memoryCurrent:
+              type: [integer, 'null']
+              description: |
+                the memory in use: the cgroup's whole charge, page cache and kernel memory
+                included, not the process's RSS
         readAt: { type: integer, description: epoch seconds when the values were taken }
     SettingEntry:
       type: object
@@ -4373,7 +4379,7 @@ paths:
         that never reported answers only `reportedAt: null`, with `source: no-report:<id>`). A token, key or CA is answered
         `set: true|false`, never a value: only the settings on an allowlist answer `value`. Each entry names its `source`, who may
         change it (`writeRole`) and how (`writer`). From 1.58.0, `runtime` beside the settings:
-        the answering replica's heap ceiling and use and its container's memory limit and use,
+        the answering replica's heap ceiling and use and its own cgroup's memory limit and use,
         measured, not settings.
       security: [{ sessionToken: [] }]
       responses:

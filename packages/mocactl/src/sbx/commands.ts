@@ -1776,8 +1776,10 @@ function mib(v: unknown): string {
 
 /**
  * The runtime block (API 1.58.0, #1332) under its own heading: the answering replica's heap ceiling
- * and use, and its container's memory limit and use, as measured at `readAt`. Not settings, so not
- * rows of the table. Empty for an older control plane's answer, which has no block.
+ * and use, and its cgroup's memory limit and charge, as measured at `readAt`. The cgroup line is
+ * labeled `cgroup`, not `container`: its use is the cgroup's whole charge, page cache and kernel
+ * memory included, so it can sit well above the heap's. Not settings, so not rows of the table.
+ * Empty for an older control plane's answer, which has no block.
  */
 function runtimeLines(r: SbxRuntimeRead | undefined): string {
   if (!r || typeof r !== 'object') return '';
@@ -1788,14 +1790,14 @@ function runtimeLines(r: SbxRuntimeRead | undefined): string {
   return (
     `\nruntime: this replica, measured at ${at} (not settings)\n` +
     `  heap       limit ${mib(heap.heapSizeLimit)}, used ${mib(heap.usedHeapSize)}, allocated ${mib(heap.totalHeapSize)}\n` +
-    `  container  limit ${mib(cg.memoryMax)}, used ${mib(cg.memoryCurrent)}\n`
+    `  cgroup     limit ${mib(cg.memoryMax)}, used ${mib(cg.memoryCurrent)}\n`
   );
 }
 
 /**
  * `sbx admin settings` (effective settings spec): the settings the control plane runs with, one
  * line each: its value (a token, key or CA only as set or unset), where the value came from, who
- * may change it and how; then, from API 1.58.0, the answering replica's heap and container memory.
+ * may change it and how; then, from API 1.58.0, the answering replica's heap and cgroup memory.
  * `--json` prints the answer as sent.
  */
 export async function cmdAdminSettings(c: SbxCtx): Promise<number> {

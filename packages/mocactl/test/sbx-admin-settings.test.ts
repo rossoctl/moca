@@ -76,7 +76,10 @@ const VIEW = {
   ],
 };
 
-/** API 1.58.0 (#1332): the answering replica's heap and container memory, in bytes. */
+/**
+ * API 1.58.0 (#1332): the answering replica's heap and cgroup memory, in bytes. The cgroup's use
+ * (its whole charge, page cache included) sits above the heap's, as it can.
+ */
 const RUNTIME = {
   heap: { heapSizeLimit: 436207616, usedHeapSize: 52428800, totalHeapSize: 62914560 },
   cgroup: { memoryMax: 536870912, memoryCurrent: 146800640 },
@@ -102,7 +105,7 @@ describe('mocactl sbx admin settings', () => {
     expect(lines[heading + 1]).toBe(
       '  heap       limit 416.0 MiB, used 50.0 MiB, allocated 60.0 MiB',
     );
-    expect(lines[heading + 2]).toBe('  container  limit 512.0 MiB, used 140.0 MiB');
+    expect(lines[heading + 2]).toBe('  cgroup     limit 512.0 MiB, used 140.0 MiB');
     // Not a row of the settings table.
     expect(lines.filter((l) => /^(heap|cgroup|runtime)\./.test(l))).toEqual([]);
   });
@@ -116,7 +119,7 @@ describe('mocactl sbx admin settings', () => {
     expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
       0,
     );
-    expect(io.outs.join('')).toContain('\n  container  limit no limit, used -\n');
+    expect(io.outs.join('')).toContain('\n  cgroup     limit no limit, used -\n');
     const io2 = setup();
     const unread = { ...RUNTIME, cgroup: { memoryMax: null, memoryCurrent: null } };
     const cp2 = fakeCp({
@@ -128,7 +131,7 @@ describe('mocactl sbx admin settings', () => {
         fetchImpl: cp2.fetchImpl,
       }),
     ).toBe(0);
-    expect(io2.io.outs.join('')).toContain('\n  container  limit -, used -\n');
+    expect(io2.io.outs.join('')).toContain('\n  cgroup     limit -, used -\n');
   });
 
   it('carries the runtime block with --json as answered', async () => {

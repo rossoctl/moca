@@ -28,9 +28,12 @@ The control plane's heap and container memory in the admin settings read
 - `GET /v1/admin/settings` (`EffectiveSettings`) may hold `runtime` (`RuntimeRead`), beside
   `settings`: for the replica that answered, `heap.heapSizeLimit`, `heap.usedHeapSize` and
   `heap.totalHeapSize` (bytes, from `v8.getHeapStatistics()`), `cgroup.memoryMax` and
-  `cgroup.memoryCurrent` (bytes, from the container's cgroup v2 `memory.max` and `memory.current`,
-  or cgroup v1's `memory.limit_in_bytes` and `memory.usage_in_bytes`; `memoryMax` is the string
-  `max` for no limit, and either is null when it cannot be read), and `readAt` (epoch seconds).
+  `cgroup.memoryCurrent` (bytes, from the process's own cgroup, as /proc/self/cgroup names it:
+  cgroup v2's `memory.max` and `memory.current`, or cgroup v1's `memory.limit_in_bytes` and
+  `memory.usage_in_bytes`; `memoryMax` is the string `max` for no limit, and either is null when it
+  cannot be read or the cgroup cannot be told from the node's root), and `readAt` (epoch seconds).
+  `memoryCurrent` is the cgroup's whole charge, page cache and kernel memory included, not the
+  process's RSS.
 - These are measurements, not settings: no `settings` entry, no settings hash, no policy digest,
   and nothing secret. They show the ceiling whatever set it (the image's entrypoint, an operator's
   `NODE_OPTIONS`, the pod's limit). Another replica may answer other values.

@@ -54,10 +54,19 @@ may change it, or how.
 - **The runtime block** (`runtime`, API 1.58.0,
   [#1332](https://github.com/rossoctl/moca/issues/1332)). Beside `settings`, the replica that
   answered gives its V8 heap ceiling and heap use (`heap.heapSizeLimit`, `heap.usedHeapSize`,
-  `heap.totalHeapSize`, bytes, from `v8.getHeapStatistics()`) and its container's memory limit and
+  `heap.totalHeapSize`, bytes, from `v8.getHeapStatistics()`) and its own cgroup's memory limit and
   use (`cgroup.memoryMax`, `cgroup.memoryCurrent`, bytes, from cgroup v2's `memory.max` and
   `memory.current`, or cgroup v1's `memory.limit_in_bytes` and `memory.usage_in_bytes`), with
-  `readAt`, the epoch second they were taken.
+  `readAt`, the epoch second they were taken. `memoryCurrent` is the cgroup's whole charge, page
+  cache and kernel memory included, not the process's RSS.
+  - **The process's own cgroup.** The files are read in the cgroup `/proc/self/cgroup` names (v2's
+    `0::<path>` line, or v1's memory controller line), below the cgroup mount that
+    `/proc/self/mountinfo` shows, not at `/sys/fs/cgroup` itself: with the host's cgroup namespace
+    the mount's top is the node's root cgroup. At the namespace's root (path `/`), cgroup v2 answers
+    only where `memory.max` exists, which the kernel's cgroup v2 documentation gives non-root
+    cgroups alone (a private namespace's root is the container's cgroup; the true root has none).
+    On cgroup v1 the root has the files too, so path `/` answers null by choice: a rare private v1
+    namespace gives up its figures so the node's root is never reported as the container's.
   - **Not a setting.** These are measurements, not rows of `SETTINGS`: the secret rule and
     `PUBLIC_SETTINGS` do not apply (nothing in them is secret), they enter no settings hash and no
     policy digest, and reading them changes nothing. They show what the process runs with whatever
