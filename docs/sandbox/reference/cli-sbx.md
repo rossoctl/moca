@@ -105,7 +105,10 @@ a repository's sandbox, in the order you use it:
                                                  disabled, so local execution is restricted, not
                                                  denied: use Codex's own sandbox_mode as well
   mocactl sbx mcp [--sandbox SANDBOX]            the stdio MCP server for Claude Code / OpenCode
-                                                 (--sandbox: the sandbox it serves)
+                                                 (--sandbox: the sandbox it serves;
+                                                 MOCACTL_SBX_READ_IMAGES=0: read describes an
+                                                 image instead of sending it, for a model that
+                                                 takes no images)
   mocactl sbx run [--sandbox SANDBOX] [--timeout S] [-- CMD ...]   run CMD (or the script on stdin) in /workspace
                                                  (CMD's words are quoted, so they run exactly as typed:
                                                  for pipes, $VARS or globs use stdin or -- sh -c '...';

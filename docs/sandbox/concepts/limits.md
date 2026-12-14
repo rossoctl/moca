@@ -95,10 +95,24 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
   3000 pixels on each side. An animated PNG is not sent as an image. The side limit keeps a long
   session working: once a conversation holds more than 20 images, the model's API applies a
   stricter limit to every image in it.
-- **`read` does not resize images.** It refuses a larger one, and tells the agent to make a
-  smaller copy in the sandbox and read that. That needs ImageMagick or Python's Pillow, which a
-  template may not carry; Pillow installs into `/workspace` with pip, as
-  [above](#what-a-sandbox-keeps).
+- **`read` does not resize images.** It refuses a larger one, and gives the agent an ImageMagick
+  command that makes a smaller JPEG copy in `/workspace/.sbx`, for the agent to read instead. The
+  copy outlasts the command, and a pull never brings it back. ImageMagick or Python's Pillow
+  must be in the sandbox, and a template may not carry either; Pillow installs into `/workspace`
+  with pip, as [above](#what-a-sandbox-keeps).
+- **`read` does not send an image the model's API would refuse.** It does not decode the
+  pixels; it checks the header and the end of the file.
+  - An image cut short, such as a screenshot still being written or a partial download, is
+    refused, and the agent is told to read it again once the file is complete.
+  - A lossless, hierarchical, arithmetic-coded or 12-bit JPEG is refused, with a command that
+    makes a copy the model can take.
+  - An image damaged in its middle is still sent, and the model's API refuses the request that
+    carries it.
+- **For an agent whose model takes no images, `read` can describe an image instead of sending
+  it.** Start the agent with `MOCACTL_SBX_READ_IMAGES=0` in its environment. The agent starts
+  `mocactl sbx mcp`, which reads the variable. Claude Code and OpenCode pass their environment
+  on, and `mocactl sbx codex` names the variable for Codex. With another agent, check that it
+  took: `read`'s description then says images are turned off.
 - **Other binary files are not shown.** `read` gives only their size; the agent inspects them
   with `bash`.
 

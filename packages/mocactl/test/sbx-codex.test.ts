@@ -101,15 +101,18 @@ describe('mocactl sbx codex (#593)', () => {
     // read a different login and target a different control plane than the launcher (#639 review).
     // MOCACTL_PROFILE is in the list because it moves `sbx-auth.json` too: without it the nested
     // server reads the default profile's login while the launcher used the named one (#404).
+    // MOCACTL_SBX_READ_IMAGES is there so the images opt-out reaches the server (#1355).
     expect(FORWARDED_ENV).toEqual([
       'MOCACTL_SBX_URL',
       'XDG_CONFIG_HOME',
       'XDG_STATE_HOME',
       'MOCACTL_PROFILE',
+      'MOCACTL_SBX_READ_IMAGES',
     ]);
     for (const name of FORWARDED_ENV) expect(serverOverride()).toContain(`"${name}"`);
     expect(serverOverride()).toContain(
-      'env_vars=["MOCACTL_SBX_URL","XDG_CONFIG_HOME","XDG_STATE_HOME","MOCACTL_PROFILE"]',
+      'env_vars=["MOCACTL_SBX_URL","XDG_CONFIG_HOME","XDG_STATE_HOME","MOCACTL_PROFILE",' +
+        '"MOCACTL_SBX_READ_IMAGES"]',
     );
   });
 

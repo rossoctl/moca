@@ -385,9 +385,10 @@ export async function cmdMcp(
   id: string,
   transport?: Transport,
   factory?: ExecFactory,
+  images = true,
 ): Promise<number> {
   try {
-    await serveSbxMcp(c, id, transport ?? (await stdioTransport()), factory);
+    await serveSbxMcp(c, id, transport ?? (await stdioTransport()), factory, images);
     return SBX_EXIT.ok;
   } catch (err) {
     return execFailed(c, err);

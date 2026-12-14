@@ -41,7 +41,7 @@ import {
   type SandboxTool,
   type ToolContent,
 } from '../src/tools.js';
-import { chunk, gif, jpeg, png, webp } from './helpers/images.js';
+import { chunk, gif, jpeg, png, riff, vp8, webp, webpChunk } from './helpers/images.js';
 
 const res = (over: Partial<ExecResult> = {}): ExecResult => ({
   stdout: Buffer.alloc(0),
@@ -501,12 +501,18 @@ describe('sandbox tools (SBX0 §6.4)', () => {
     /** `read` of /workspace/pic, whose `cat` answers `stdout`. */
     const readOf = async (stdout: Buffer, over: Partial<ExecResult> = {}) =>
       t(remote(), 'read').run({ path: 'pic' }, scripted(res({ stdout, ...over })).exec);
-    const SHRINK =
-      "make a smaller copy with bash (ImageMagick's `magick '/workspace/pic' -resize 2000x2000 " +
-      "/tmp/small.png`, or Python's Pillow, if the sandbox has them) and read that";
-    const unreadable = (bytes: number, mimeType: string) =>
-      `/workspace/pic is a binary file (${bytes} bytes) that starts like an ${mimeType} image, ` +
-      'but its header could not be read; not shown';
+    const copy = (what: string) =>
+      `make ${what} with bash and read that: \`mkdir -p '/workspace/.sbx' && magick ` +
+      "'/workspace/pic[0]' -resize '2000x2000>' -background white -flatten -quality 85 " +
+      "'/workspace/.sbx/small.jpg'` (`convert` in ImageMagick 6; Python's Pillow works too). " +
+      'Keep the copy under /workspace/.sbx: it outlasts the call, and a pull never brings it back';
+    const SHRINK = copy('a smaller copy');
+    /** The refusal of an image the model's API would refuse, and what to do instead. */
+    const refused = (mimeType: string, problem: string, then = '') =>
+      `/workspace/pic is an ${mimeType} image that ${problem}; not sent, as the model's API ` +
+      `would refuse it${then}`;
+    const WAIT = '. If it is still being written, read it again once it is complete';
+    const CONVERT = `; to see it, ${copy('a copy')}`;
 
     it("a PNG comes back as the image after Pi's text line, from one cat through a real shell", async () => {
       const l = local();
@@ -535,7 +541,20 @@ describe('sandbox tools (SBX0 §6.4)', () => {
         'image/jpeg',
         '640x480',
       ],
-      ['a progressive JPEG (SOF2)', jpeg(800, 600, 0xc2), 'image/jpeg', '800x600'],
+      ['an extended JPEG (SOF1)', jpeg(800, 600, { sof: 0xc1 }), 'image/jpeg', '800x600'],
+      ['a progressive JPEG (SOF2)', jpeg(800, 600, { sof: 0xc2 }), 'image/jpeg', '800x600'],
+      [
+        'a JPEG with an EXIF thumbnail and data after its end (a motion photo)',
+        Buffer.concat([jpeg(320, 240, { thumbnail: true }), Buffer.from('....ftypmp42')]),
+        'image/jpeg',
+        '320x240',
+      ],
+      [
+        'a PNG with bytes after its IEND',
+        Buffer.concat([png(6, 2), Buffer.from('trailing')]),
+        'image/png',
+        '6x2',
+      ],
       ['a GIF', gif(300, 200), 'image/gif', '300x200'],
       [
         'a lossy WebP, its scale bits masked off',
@@ -545,6 +564,25 @@ describe('sandbox tools (SBX0 §6.4)', () => {
       ],
       ['a lossless WebP', webp('VP8L', 500, 400), 'image/webp', '500x400'],
       ['an extended WebP', webp('VP8X', 1024, 768), 'image/webp', '1024x768'],
+      [
+        'a WebP with an odd-length chunk before its image: chunks are padded to an even length',
+        riff([
+          webpChunk('VP8X', Buffer.from([0x10, 0, 0, 0, 63, 0, 0, 47, 0, 0])),
+          webpChunk('ALPH', Buffer.alloc(3)),
+          webpChunk('VP8 ', vp8(64, 48)),
+        ]),
+        'image/webp',
+        '64x48',
+      ],
+      [
+        'an animated WebP: the canvas size, and a frame in an ANMF chunk',
+        riff([
+          webpChunk('VP8X', Buffer.from([0x02, 0, 0, 0, 99, 0, 0, 49, 0, 0])),
+          webpChunk('ANMF', Buffer.alloc(16)),
+        ]),
+        'image/webp',
+        '100x50',
+      ],
     ])('%s is sent with its type and size', async (_, file, mimeType, dims) => {
       const r = await readOf(file);
       expect(r.isError).toBeFalsy();
@@ -577,11 +615,115 @@ describe('sandbox tools (SBX0 §6.4)', () => {
         [png(0, 2), 'image/png'], // width 0
         [noScan, 'image/jpeg'],
         [jpeg(640, 480).subarray(0, 32), 'image/jpeg'], // cut inside the frame header
+        [riff([webpChunk('VP8X', Buffer.alloc(4))]), 'image/webp'], // a VP8X too short for its size
       ] as const) {
         const r = await readOf(file);
-        expect(r.isError).toBeFalsy();
-        expect(txt(r)).toBe(unreadable(file.length, mimeType));
+        expect(r.isError).toBe(true);
+        expect(txt(r)).toBe(refused(mimeType, 'has a header that cannot be read'));
       }
+    });
+
+    it('an image cut short (still being written, or a partial download) is not sent', async () => {
+      const whole = jpeg(320, 240, { thumbnail: true });
+      const lossy = webp('VP8 ', 64, 64);
+      for (const [file, mimeType, why] of [
+        [png(4, 4).subarray(0, -12), 'image/png', 'no IEND chunk'],
+        [gif(8, 8).subarray(0, -1), 'image/gif', 'no GIF trailer'],
+        // The thumbnail's own EOI comes before the scan, so it does not count.
+        [whole.subarray(0, -2), 'image/jpeg', 'no end-of-image marker after its scan'],
+        [jpeg(8, 8, { scan: false }), 'image/jpeg', 'no scan after its frame header'],
+        [
+          lossy.subarray(0, -1),
+          'image/webp',
+          `its RIFF header gives ${lossy.length} bytes, and the file has ${lossy.length - 1}`,
+        ],
+        [
+          // The RIFF size fits the file, but the VP8L chunk claims more than it holds.
+          riff([Buffer.concat([Buffer.from('VP8L', 'latin1'), Buffer.from([40, 0, 0, 0])])]),
+          'image/webp',
+          'its VP8L chunk runs past the end',
+        ],
+      ] as const) {
+        const r = await readOf(file);
+        expect(r.isError).toBe(true);
+        expect(txt(r)).toBe(refused(mimeType, `is cut short (${why})`, WAIT));
+      }
+    });
+
+    it('a WebP without image data is not sent', async () => {
+      for (const [file, problem] of [
+        [riff([webpChunk('VP8 ', vp8(64, 64, 1))]), 'has no VP8 keyframe'], // an interframe
+        [
+          riff([webpChunk('VP8 ', Buffer.from([0, 0, 0, 0x9d, 0x01, 0x2b, 64, 0, 64, 0]))]),
+          'has no VP8 keyframe', // a damaged start code
+        ],
+        [
+          riff([webpChunk('VP8L', Buffer.from([0x2e, 0, 0, 0, 0]))]),
+          'has a VP8L chunk without its signature',
+        ],
+        [
+          riff([webpChunk('VP8X', Buffer.from([0, 0, 0, 0, 9, 0, 0, 9, 0, 0]))]),
+          'has no image data (no VP8, VP8L or ANMF chunk)',
+        ],
+      ] as const) {
+        expect(txt(await readOf(file))).toBe(refused('image/webp', problem));
+      }
+    });
+
+    it.each([
+      ['SOF3', 0xc3, 'lossless'],
+      ['SOF5', 0xc5, 'hierarchical'],
+      ['SOF9', 0xc9, 'arithmetic-coded'],
+      ['SOF13', 0xcd, 'hierarchical arithmetic-coded'],
+    ])('a JPEG frame of kind %s is refused with how to convert it', async (_, sof, kind) => {
+      const r = await readOf(jpeg(64, 64, { sof }));
+      expect(r.isError).toBe(true);
+      expect(txt(r)).toBe(
+        refused(
+          'image/jpeg',
+          `is a ${kind} JPEG (SOF${sof - 0xc0}), which the model's API may not decode`,
+          CONVERT,
+        ),
+      );
+    });
+
+    it('a 12-bit JPEG is refused with how to convert it', async () => {
+      const r = await readOf(jpeg(64, 64, { sof: 0xc1, precision: 12 }));
+      expect(txt(r)).toBe(
+        refused('image/jpeg', "is a 12-bit JPEG, which the model's API may not decode", CONVERT),
+      );
+    });
+
+    it('with images off, an image is described, not sent, and the description says so', async () => {
+      const off = new Map(
+        sandboxTools({ info: async () => '', images: false }).map((x) => [x.name, x]),
+      );
+      const file = png(3, 2);
+      const r = await t(off, 'read').run({ path: 'pic' }, scripted(res({ stdout: file })).exec);
+      expect(r).toEqual({
+        content: [
+          {
+            type: 'text',
+            text:
+              `/workspace/pic is an image/png image (${file.length}B); not shown, since images ` +
+              'are turned off for this server',
+          },
+        ],
+      });
+      const capped = await t(off, 'read').run(
+        { path: 'pic' },
+        scripted(res({ stdout: file, truncated: true })).exec,
+      );
+      expect(txt(capped)).toMatch(/is an image\/png image \(over 8 MiB\); not shown/);
+      expect(t(off, 'read').description).toMatch(
+        /^Read the contents of a text file in the sandbox\. Images are turned off for this server, so an image file is described, not shown\. Output is truncated/,
+      );
+      // Text files read as before.
+      const text = await t(off, 'read').run(
+        { path: 'f' },
+        scripted(res({ stdout: Buffer.from('hi\n') })).exec,
+      );
+      expect(txt(text)).toBe('hi\n');
     });
 
     it('3000 pixels a side is sent, 3001 is refused with how to shrink it', async () => {
