@@ -1,12 +1,17 @@
+---
+sidebar_position: 4
+---
+
 # Session multiplexing
 
-> **Preview.** Describes the P6 runtime on `main` as of 2026-10-12. No density or latency measurements for
-> P6 are published in this repository; the sizing knobs below have no measured recommendation yet.
+> **Preview.** Session multiplexing is implemented but not yet declared Stable; interfaces and limits
+> may change. Known limits: no density or latency measurements are published yet, so the sizing
+> knobs below have no measured recommendation.
 
-On the removed Knative path one request meant one scaled-to-zero process. P6 turns that around: a
-**supervisor** keeps a fixed pool of warm **workers**, each serving many sessions. Scale-to-zero and high
-density trade against each other ([ADR-0034](../../adrs/0034-vm-process-manager-socket-handoff.md)), so
-idle capacity costs memory, in exchange for no cold start and no autoscaler to operate.
+A **supervisor** keeps a fixed pool of warm **workers**, and each worker serves many sessions. This
+page explains how a request reaches a worker, how to size the pool, and what happens at overload.
+Scale-to-zero and high density trade against each other, so Moca chose density: idle capacity costs
+memory, in exchange for no cold start and no autoscaler to operate.
 
 ## How a request travels
 
@@ -59,7 +64,6 @@ Sharing a process is only safe if no session can see another's identity or crede
 enforces this per request: an authenticated turn takes its identity from the verified session token (a
 conflicting `X-SH-Subject` is rejected), the process holds no ambient provider credential under
 `MOCA_TENANCY=multi` (it is scrubbed and replaced by a sentinel), and the worker's Pi loader is locked
-down. Some process-wide state in Pi cannot be isolated and is pinned by tests rather than refactored; the
-[P5 design](../../specs/2026-09-06-p5-session-isolation-design.md) lists the residual hazards (for example, a write error in the output guard can exit the whole process,
-which the spec calls a fleet-wide outage triggered by one session). The P5 spec's `X-SH-Subject` flow for
-unauthenticated callers does not appear in the current server code.
+down. Some process-wide state in Pi cannot be isolated and is pinned by tests instead. One residual
+hazard: a write error in the output guard would exit the whole process, ending every session's
+in-flight turn on that worker; in server mode tests pin that path as unreachable. `X-SH-Subject` does not name a subject for an unauthenticated caller.

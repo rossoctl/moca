@@ -33,7 +33,7 @@ curl -s -H 'Content-Type: application/json' -d '{"prompt":"Run uname -a and tell
   http://127.0.0.1:8080/turn
 ```
 
-Next step: the [harness quickstart](docs/harness/quickstart.md).
+Next step: the [harness quickstart](docs/get-started/harness-quickstart.md).
 
 **Sandbox service.** You need a [sandbox service deployment](docs/operate/sandbox-service/install.md),
 its URL, and a GitHub account enrolled in it:
@@ -45,15 +45,15 @@ cd <your repository> && mocactl sbx up     # then run claude or opencode as usua
 mocactl sbx pull --apply                   # take the agent's work back
 ```
 
-Next step: the [sandbox quickstart](docs/sandbox/quickstart.md).
+Next step: the [sandbox quickstart](docs/get-started/sandbox-quickstart.md).
 
 ## Documentation
 
 | You are…                    | Start at                                                                                |
 | --------------------------- | --------------------------------------------------------------------------------------- |
 | Evaluating moca             | [Overview](docs/index.md): the two capabilities, how they relate, and when to use each  |
-| Using the sandbox service   | [Sandbox quickstart](docs/sandbox/quickstart.md)                                        |
-| Building on the harness     | [Harness quickstart](docs/harness/quickstart.md)                                        |
+| Using the sandbox service   | [Sandbox quickstart](docs/get-started/sandbox-quickstart.md)                            |
+| Building on the harness     | [Harness quickstart](docs/get-started/harness-quickstart.md)                            |
 | Deploying or operating moca | [Deploy and operate](docs/operate/index.md): which deployment delivers which capability |
 
 ## Status
@@ -66,7 +66,7 @@ Every deployment path is **Preview**: this is explorative work, and interfaces m
 | [Docker Compose](docs/operate/harness/compose.md)            | Harness (trial)                 | Preview, trial only              |
 | [Single VM](docs/operate/harness/single-vm.md)               | Harness                         | Preview                          |
 | [Kubernetes / OpenShift](docs/operate/harness/kubernetes.md) | Harness                         | Preview, first target for Stable |
-| [MicroVM tier (P4)](docs/operate/harness/microvm-tier.md)    | The harness's microVM sandboxes | Preview                          |
+| [MicroVM tier](docs/operate/harness/microvm-tier.md)         | The harness's microVM sandboxes | Preview                          |
 | [Sandbox service](docs/operate/sandbox-service/install.md)   | Sandbox service                 | Preview                          |
 
 Roadmap and the evidence behind moca's design: [Project](docs/project/index.md) (a draft).

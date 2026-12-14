@@ -18,7 +18,7 @@
 #
 # --egress-ca PATH bakes the KVM host's TLS-interception CA (the public certificate, from
 # `install-host.sh --egress-ca-out`) into the snapshot, for a template whose sandboxes use egress
-# credentials (docs/operate/sandbox-service/runbook.md, guest egress). Only for a spec with egress true. The record keeps its
+# credentials (docs/operate/sandbox-service/guest-egress.md). Only for a spec with egress true. The record keeps its
 # fingerprint (egress_ca_sha256), and a snapshot built with another CA, or none, is rebuilt.
 #
 # --workspace-mb N sizes the snapshot's Firecracker workspace drive, the guest's /workspace, in MiB

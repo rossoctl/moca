@@ -1,19 +1,26 @@
 ---
-sidebar_position: 2
+sidebar_position: 1
 ---
 
 # Use mocactl
+
+> **Preview.** `mocactl` is implemented but not yet declared Stable; interfaces and limits may
+> change. Known limits: [Troubleshooting](#troubleshooting).
+
+`mocactl` is the terminal client for Moca Harness: an interactive UI, headless commands for
+scripts, and subagent commands for delegating tasks. This page shows how to install it and use each
+part. Every flag is in the [`mocactl` command reference](../reference/cli-mocactl.md).
 
 ## Install and run it
 
 **New here?** [Set up mocactl against the Compose trial](set-up-mocactl.md) goes from nothing to a
 streamed reply on the Docker Compose trial.
 
-**Install** (macOS or Linux, Node.js 22 or later):
+**Install** (macOS or Linux, Node.js 22 or later; see [Prerequisites](../../prerequisites.md)):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/scripts/install-mocactl.sh | sh
-export SH_CONTROL_PLANE_URL=https://moca.example.com   # your moca server; the only URL mocactl needs
+export SH_CONTROL_PLANE_URL=https://moca.example.com   # your Moca server; the only URL mocactl needs
 mocactl harness           # interactive; the first run walks you through setup
 mocactl harness --setup   # re-run setup on a configured machine
 ```
@@ -23,10 +30,6 @@ the `PATH` line to add if that directory isn't on your `PATH` yet. Re-run it to 
 `MOCACTL_VERSION=edge` installs the build of `main`, `MOCACTL_VERSION=v0.6.0` a given release, and
 `MOCACTL_INSTALL_DIR` sets another directory. `mocactl --version` says which one you have. To
 uninstall, `rm ~/.local/bin/mocactl ~/.local/bin/mocactl.mjs` (and `~/.config/mocactl` for its config and login).
-
-**From a checkout** (contributors): `pnpm install`, then `node packages/mocactl/bin/mocactl.mjs`,
-which runs the TypeScript sources directly. `pnpm --filter @moca/mocactl build` writes the
-release bundle to `packages/mocactl/dist/mocactl.mjs`.
 
 `mocactl` needs one URL: the server's (the control plane). It comes from `--control-plane-url`, then
 `SH_CONTROL_PLANE_URL`, then the saved config. The control plane says where the harness is
@@ -39,32 +42,23 @@ onboarding never saves a discovered harness URL, so a harness the operator moves
 
 ## Keys
 
-| Action                               | Slash                   | Keys                   |
-| ------------------------------------ | ----------------------- | ---------------------- |
-| Command palette                      | —                       | `ctrl+p`               |
-| Sessions (resume, rename, delete)    | `/sessions`, `/resume`  | `ctrl+x l`             |
-| New session                          | `/new`                  | `ctrl+x n`             |
-| Rename session                       | `/rename <title>`       | `ctrl+x r`             |
-| Promote skills for the next session  | `/promote DIR`          | —                      |
-| Drop the pending promoted bundle     | `/promote --clear`      | —                      |
-| Credentials                          | `/credentials`          | `ctrl+x k`             |
-| Toggle tool details / thinking       | `/details`, `/thinking` | `ctrl+x d`, `ctrl+x t` |
-| Copy last reply / export to Markdown | `/copy`, `/export`      | `ctrl+x y`, `ctrl+x x` |
-| Compose in `$EDITOR`                 | `/editor`               | `ctrl+x e`             |
-| Theme, diagnostics                   | `/theme`, `/doctor`     | —                      |
-| Help                                 | `/help`                 | `?` on an empty input  |
-| Switch model                         | `/model [ID\|default]`  | `ctrl+x m`             |
-| Quit                                 | `/quit`, `/exit`, `/q`  | `ctrl+x q`, `ctrl+c`   |
+In the interactive UI (`mocactl harness`), `ctrl+p` opens the command palette and `?` on an empty
+input lists every key. The leader key is `ctrl+x`: `ctrl+x n` starts a new session, `ctrl+x l`
+resumes one, `ctrl+x k` manages credentials, and `ctrl+x q` (or `ctrl+c`) quits. Every slash command
+and key, and the command ids for overriding them, are in
+[Interactive slash commands and keys](../reference/cli-mocactl.md#interactive-slash-commands-and-keys).
 
 `Enter` sends, `alt+enter` adds a newline, `↑`/`↓` walk your prompt history. `Esc` closes any
 overlay (including a loading or error screen) and, on the chat view, cancels the running turn; a
 second `Esc` within a second also clears queued messages (after a cancel, the next queued message
-waits that second before it is sent). `$EDITOR` (or `$VISUAL`) runs with the
-terminal suspended — if it cannot start, a toast says so and your draft is unchanged. It runs
-without a shell: the value is split into words (quotes work, e.g. `code --wait` or
-`"/path/with spaces/subl" -w`), but nothing is expanded, so write `$HOME/bin/ed` out in full, and
-on Windows name an `.exe`. Override
-keys in `config.json` under `keybinds`, e.g. `{ "session.new": "ctrl+x s" }`.
+waits that second before it is sent). `/promote DIR` attaches a promoted bundle to the next session
+you create ([Promote a Claude Code workflow](promote-claude-workflow.md)).
+
+`$EDITOR` (or `$VISUAL`) runs with the terminal suspended; if it cannot start, a toast says so and
+your draft is unchanged. It runs without a shell: the value is split into words (quotes work, e.g.
+`code --wait` or `"/path/with spaces/subl" -w`), but nothing is expanded, so write `$HOME/bin/ed`
+out in full, and on Windows name an `.exe`. Override keys in `config.json` under `keybinds`, e.g.
+`{ "session.new": "ctrl+x s" }`.
 
 ## Headless
 
@@ -238,28 +232,8 @@ on its own line between the text, formatted as the TUI formats it (`$ ls /tmp`, 
 and marks a tool call that failed; a successful call's output is not printed. It is refused with
 `--json`, which already streams the `tool_use` and `tool_result` frames themselves.
 
-`mocactl promote` prints what it built and the preflight report (warnings on stderr) BEFORE
-uploading, then the bundle digest to pass to `run --config`. `--dry-run` builds and prints without
-uploading, and needs no login. It exits `2` when refused before upload (a usage error, not logged
-in, or preflight errors), `3` on a structural credential match, and `1` for anything else. In the
-TUI, `/promote DIR` attaches it to the next session you create; its toast counts skills, commands
-and warnings. With exactly one inference credential and no presets, the new-session overlay creates
-the session as soon as it opens, so `/promote DIR` starts the session right away. A session's
-bundle is fixed when it is created, so
-`--config` cannot be combined with `--session`.
-
-Stored bundles count against a per-account and a deployment-wide byte budget (`429` when full).
-`mocactl bundles list` prints the bundles you own — digest, the bytes each is charged, when it was
-promoted and when it expires — newest first, so a digest you lost after `promote` is still
-recoverable instead of holding your budget until it expires. It prints the digest in full because
-that is what `delete` takes. `BYTES` is the charge, not the size of your directory: a small bundle
-is still charged a 4 KiB minimum. A bundle promoted by the harness's own `promote` tool writes
-Redis directly, keeps no budget entry, and so does not appear.
-`mocactl bundles delete DIGEST` deletes a bundle you promoted and frees its share; an admin may
-delete anyone's. Sessions created on it then fail their next turn as for an expired bundle.
-`mocactl promote DIR --dry-run` prints a directory's digest without uploading. Rollout order: upgrade the harness before the
-control plane — an older harness ignores `configRef`, so turns would run without the skills and
-report no error.
+`mocactl promote` and `mocactl bundles` are covered in
+[Promote a Claude Code workflow](promote-claude-workflow.md).
 
 `mocactl credentials add` reads the secret from stdin, never from the command line, so it stays
 out of shell history and `ps`; it refuses a terminal on stdin (`read -rs KEY` first, or use
@@ -274,14 +248,13 @@ fields, never values. It says on stderr when it starts reading stdin.
 
 Exit codes, for every command: `0` it worked, `1` it failed (the turn, or the control plane
 refused), `2` a usage or setup problem (bad flags, not logged in, no destination for the turn),
-`130` cancelled (Ctrl-C, which also stops a listing or a stdin read that is waiting).
-Exceptions: `auth token` exits `3` (log in first) or `4` (control plane unreachable), and `promote`
-exits `3` on a credential match.
+`130` cancelled (Ctrl-C, which also stops a listing or a stdin read that is waiting). A few commands
+add their own; see [Exit codes](../reference/cli-mocactl.md#exit-codes).
 
 ### Delegate with context
 
 A workload gives a subagent files to work from: a context, uploaded once and available read-only
-to every run on it ([`docs/harness/how-to/workloads.md`](workloads.md)). Build the context
+to every run on it ([Context Service and workloads](workloads.md)). Build the context
 file with `contextctl` (`mocactl` never calls it), then:
 
 ```bash
@@ -293,12 +266,11 @@ mocactl workloads delete "$id"
 ```
 
 `ctx pack` puts the directory's files under the bundle's `workspace/` directory. It needs a Context
-Service with [rossoctl/context-service#56](https://github.com/rossoctl/context-service/pull/56)
-(workspace bundles). A run starts in its context: the agent's working directory shows the bundle's
+Service with workspace bundles. A run starts in its context: the agent's working directory shows the bundle's
 `workspace/` directory (`src/`, not `workspace/src/`), or the whole bundle when it has no
 `workspace/` directory or has other content too. A read-only run gets the session's own working
-directory (`/workspace/<session>` on container workers) as writable scratch space. See "Runs" in
-[`docs/harness/how-to/workloads.md`](workloads.md).
+directory (`/workspace/<session>` on container workers) as writable scratch space. See
+[Runs](workloads.md#runs).
 
 `workloads create` creates the workload (`POST /workloads` on the harness, with your API token),
 uploads the file straight to Context Service with the one-time grant it returns, then activates the
@@ -313,7 +285,7 @@ request, so if the reply is lost (Ctrl-C, a dropped connection) it can still nam
 delete.
 
 `workloads list` shows what you own, newest first, when you no longer have the id `create` printed
-(`GET /workloads`, [#552](https://github.com/rossoctl/moca/issues/552)). It is the way out of a
+(`GET /workloads`). It is the way out of a
 workload holding a quota unit under a name nothing recorded:
 
 ```bash
@@ -329,14 +301,12 @@ A `deleting` workload is listed, because it still holds its quota unit and a rep
 how to clear it; a `deleted` one is not, though `workloads get` still reads it for a day. The
 listing never settles a `provisioning` workload, so `SANDBOXES` can lag — `workloads get ID` is
 what settles one. `CREATED` is `-` for a workload created before the harness recorded the field;
-those are also absent from the listing (see "Upgrading" in
-[`docs/harness/how-to/workloads.md`](workloads.md)). With no workloads at all, it says
+those are also absent from the listing (see [Upgrading](workloads.md#upgrading)). With no workloads at all, it says
 `no workloads` on stderr and prints no table, so `mocactl workloads list | wc -l` counts workloads;
 `--json` prints `{"workloads": []}`.
 
 `--sandboxes N` gives the workload N sandboxes of its own instead of the operator's shared pool
-(phase 2, [#476](https://github.com/rossoctl/moca/issues/476); "Own sandboxes" in
-[`docs/harness/how-to/workloads.md`](workloads.md)). `--mount read-only` or
+([Own sandboxes](workloads.md#own-sandboxes)). `--mount read-only` or
 `--mount writable`, which needs `--sandboxes`, also gives it a volume of its own holding the
 context, mounted into those sandboxes, so runs use it with no per-run copy; with `writable`, what
 one run writes the next sees. The deployment must run `moca-provisioner`, or the harness refuses
@@ -396,12 +366,13 @@ local history (the control plane stores no titles).
 
 ## Sandboxes and templates
 
-`mocactl sbx` is the sandbox service's client: log in with `mocactl sbx login`, list templates with
-`mocactl sbx templates list`, and create a sandbox of one with `mocactl sbx create --template ID` (or
-`sbx up --template ID` in a repository). On a deployment with the template store,
-`mocactl sbx templates` also creates, follows, activates and retires your own templates. The
-[sandbox service user guide](../../sandbox/user-guide.md) has every command; turning a container image into a
-template is the template onboarding guide, `deploy/sbx/template-onboarding/GUIDE.md`.
+`mocactl sbx` is Moca Sandbox's client, a separate product from Moca Harness: log in with
+`mocactl sbx login`, list templates with `mocactl sbx templates list`, and create a sandbox of one
+with `mocactl sbx create --template ID` (or `sbx up --template ID` in a repository). On a deployment
+with the template store, `mocactl sbx templates` also creates, follows, activates and retires your
+own templates. The [Moca Sandbox user guide](../../sandbox/user-guide.md) has every command, and
+[Make a template from a container image](../../sandbox/how-to/template-from-image.md) turns an image
+into a template.
 
 ## Files
 
@@ -429,22 +400,24 @@ Falls back to `~/.config/mocactl/` and `~/.local/state/mocactl/` when the `XDG_*
 
 Run `mocactl doctor`. Its "harness located" line says where the harness was found and how. The
 control plane advertises `SH_PUBLIC_HARNESS_URL`, the harness as clients reach it (not the
-in-cluster address). On Kubernetes, `deploy/k8s/setup.sh` writes it on every stack, to the
-`moca-settings` ConfigMap that `deploy/moca-control-plane` reads. On a stack reached by
-port-forward (kind, kind-ci, or ocp-single without Routes) that is the `SH_PUBLIC_HARNESS_URL` you
-give it, else the one a previous run stored, else the supervisor port-forward's local URL,
-`http://127.0.0.1:8080`; with Routes, the Route host. If your port-forward listens on another
-local port, re-run setup.sh with `SH_PUBLIC_HARNESS_URL=http://127.0.0.1:PORT`
-([Kubernetes, §2](../../operate/harness/kubernetes.md#2-try-it-on-kind)). On a single VM, the
-operator sets it in `/etc/serverless-harness/control-plane.env`, which `sh-control-plane.service`
-reads, and re-runs `setup-vm.sh`. A control plane older than `/v1/discovery` needs upgrading, or
+in-cluster address). On Kubernetes, `deploy/k8s/setup.sh` sets it on every stack: on a stack
+reached by port-forward (kind, kind-ci, or ocp-single without Routes) it is the
+`SH_PUBLIC_HARNESS_URL` you give, else the one a previous run stored, else the supervisor
+port-forward's local URL, `http://127.0.0.1:8080`; with Routes, the Route host. If your
+port-forward listens on another local port, re-run setup.sh with
+`SH_PUBLIC_HARNESS_URL=http://127.0.0.1:PORT` ([Try it on Kind](../../operate/harness/kubernetes-kind.md#log-in)).
+On a single VM, the operator sets it in `/etc/serverless-harness/control-plane.env` and re-runs
+`setup-vm.sh` ([Single VM](../../operate/harness/single-vm.md#bring-it-up)). If the control plane
+advertises none, ask its operator to set it. Until then, pass `--harness-url`. A control plane
+older than `/v1/discovery` needs upgrading, or
 `--harness-url` in the meantime.
 
 If it reports that the harness does not trust this control plane, the harness is missing the
 control plane's public keyset, the exchange token, or `SH_CONTROL_PLANE_URL`/`SH_REQUIRE_AUTH`. On
-the VM/P6 path, re-run `sudo ./deploy/vm/setup-vm.sh`, which installs the control plane beside the
-supervisor and wires all four ([Single VM](../../operate/harness/single-vm.md#the-control-plane), "The control plane"). There the exchange token
-is a systemd credential, not a `supervisor.env` line.
+the single-VM path, the operator re-runs `sudo ./deploy/vm/setup-vm.sh`, which installs the control
+plane beside the supervisor and wires all four
+([Single VM](../../operate/harness/single-vm.md#the-control-plane)). There the exchange token is a
+systemd credential, not a `supervisor.env` line.
 
 Resuming a session started on another machine shows no history: the control plane has no route
 that returns a session's messages yet, so history is kept locally.

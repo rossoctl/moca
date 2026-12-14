@@ -305,8 +305,7 @@
 # [+ api-ca.crt], for install-host.sh --janitor) and, with SBX_EGRESS_CREDENTIALS=1, egress/<host id>/
 # (egress.env, egress.token [+ api-ca.crt], for install-host.sh --egress). Copy each bundle straight to its host and delete
 # the copy. With SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS, also host-agent/<host id>/
-# (host-agent.env, host-agent.token [+ api-ca.crt]) for deploy/sbx/host-agent.sh (the runbook's (docs/operate/sandbox-service/runbook.md) host
-# agent section). Users log in with `mocactl sbx login`; nothing here is handed to them. With
+# (host-agent.env, host-agent.token [+ api-ca.crt]) for deploy/sbx/host-agent.sh (docs/operate/sandbox-service/template-hosts.md). Users log in with `mocactl sbx login`; nothing here is handed to them. With
 # SBX_PROFILE=combined all of it goes to deploy/sbx/.generated-<SBX_NAMESPACE>/ instead, with
 # moca-ca.crt (the supervisor Route's self-signed certificate, the CA its clients trust, e.g.
 # NODE_EXTRA_CA_CERTS) beside the other CAs.
@@ -1047,10 +1046,10 @@ read_live_max() {
 # Turning template auto-install off (its design §8.1): with SBX_TEMPLATE_AUTO_INSTALL off, this run
 # writes no SH_WORKER_TOKENS, so where the live sbx-settings has it on, the relay stops admitting
 # worker tokens and every agent-installed worker is refused when it next connects. Said, not refused:
-# the operator decides, and the runbook's "Turning auto-install off" says how to recover.
+# the operator decides, and "Turning auto-install off" in docs/operate/sandbox-service/template-hosts.md says how to recover.
 warn_auto_install_off() {
   [[ -z "$AUTO_INSTALL" && "$LIVE_WORKER_TOKENS" == 1 ]] || return 0
-  log "WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. On each template host, uninstall each one (deploy/sbx/install-host.sh --uninstall <worker> --keep-shared) or reinstall it as an operator's worker with a static token (docs/operate/sandbox-service/runbook.md, Turning auto-install off)"
+  log "WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. On each template host, uninstall each one (deploy/sbx/install-host.sh --uninstall <worker> --keep-shared) or reinstall it as an operator's worker with a static token (docs/operate/sandbox-service/template-hosts.md, Turning auto-install off)"
 }
 
 # check_host_idle compares against the bundles last written; with none (deploy/sbx/.generated lost,
@@ -2092,7 +2091,7 @@ write_egress_bundles() {
   done
 }
 
-# The host-agent bundle of each template host (the runbook's (docs/operate/sandbox-service/runbook.md) host agent section): host-agent.env (the API URL,
+# The host-agent bundle of each template host (docs/operate/sandbox-service/template-hosts.md): host-agent.env (the API URL,
 # the host id and SBX_AGENT_INSTALL; no secret), host-agent.token (the host's bearer alone, no
 # newline) and, with SBX_API_CA_FILE, api-ca.crt. With auto-install on (template auto-install design
 # §4.4) also worker-defaults.env, the settings install-host.sh --agent gives every worker the agent
@@ -2149,7 +2148,7 @@ write_store_bundles() {
   for id in $STORE_HOSTS; do
     where="host-agent.env and host-agent.token as /etc/sbx/host-agent.env and /etc/sbx/host-agent.token"
     [[ -z "$AUTO_INSTALL" ]] || where+=", worker-defaults.env and relay-ca.crt (if present) into /etc/sbx/host-agent/; a host that keeps its old copy keeps SBX_AGENT_INSTALL=0 and never installs; merge the new line into its /etc/sbx/host-agent.env"
-    log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id: $where; then run install-host.sh --host-agent <copy> --kernel PATH there (the runbook's (docs/operate/sandbox-service/runbook.md) host agent section), which also re-installs it over a running agent; delete the copy)"
+    log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id: $where; then run install-host.sh --host-agent <copy> --kernel PATH there (docs/operate/sandbox-service/template-hosts.md), which also re-installs it over a running agent; delete the copy)"
   done
 }
 

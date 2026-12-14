@@ -4,8 +4,8 @@ sidebar_position: 3
 
 # Take the work back, and send more
 
-> **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
-> limits may change.
+> **Preview.** Moca Sandbox is implemented but not yet declared Stable; interfaces and
+> limits may change. Known limits: [Limits](../concepts/limits.md).
 
 This page shows how to bring the agent's changes from the sandbox into your working tree, and how
 to send later local edits to the sandbox. Nothing is copied either way until you run one of
@@ -103,4 +103,4 @@ A change to an agent's instruction file (`CLAUDE.md`, `AGENTS.md`, `AGENTS.overr
 `.bobrules`) outside the `sbx` block is applied, with a warning: review it before your next agent
 session.
 
-Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09.
+Tested on a Moca Sandbox deployment at v0.12.0 with mocactl from main, 2026-12-09.
