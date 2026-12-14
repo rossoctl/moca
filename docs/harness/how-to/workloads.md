@@ -113,10 +113,11 @@ deleted (a repeated `DELETE` finishes it). Every record write is a compare-and-s
 upload grants refuse it, and it expires after `MOCA_WORKLOAD_DELETED_TTL_SECONDS` (a day by
 default), after which the name is reusable. A re-created name gets a new `generation` and a new
 Context, so a request from before the delete cannot act on the workload that now owns the name.
-`GET` reports the stored status, `deleting` and `deleted` included. It writes only to move a
-`provisioning` record to `ready` once all its sandboxes have attached, or to record its
-`error: seed_bundle_missing` ([below](#a-mounted-context-workspacemount)), by the same
-compare-and-set, so a read can neither resurrect a deleted workload nor overwrite a concurrent
+`GET` reports the stored status, `deleting` and `deleted` included. It writes only a
+`provisioning` record: to move it to `ready` once all its sandboxes have attached, or, for a
+mounted workload whose sandboxes have not all attached, to record `error: seed_bundle_missing`
+when the provisioner no longer holds the bundle ([below](#a-mounted-context-workspacemount)), by
+the same compare-and-set, so a read can neither resurrect a deleted workload nor overwrite a concurrent
 lifecycle change.
 
 A request that loses a race with another lifecycle request, such as an activation racing a delete,
