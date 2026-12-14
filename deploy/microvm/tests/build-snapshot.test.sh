@@ -1211,10 +1211,14 @@ check "the virtio-fs preflight message tells the operator Firecracker CI kernels
 check "the virtio-fs preflight message directs the operator to cloud-hypervisor's own recommended kernel" \
   "$([ "$(printf '%s\n' "$pf_body" | grep -cF 'recommended kernel')" -ge 1 ] && echo yes || echo no)" "yes"
 
-check "the virtio-fs preflight distinguishes a missing/unreadable --kernel from a kernel merely lacking the driver" \
-  "$([ "$(printf '%s\n' "$pf_body" | grep -cF 'is missing or unreadable')" -eq 1 ] && echo yes || echo no)" "yes"
-check "the virtio-fs preflight requires the 'strings' tool and names the binutils package if absent" \
-  "$([ "$(printf '%s\n' "$pf_body" | grep -cF "'strings' is required")" -eq 1 ] && [ "$(printf '%s\n' "$pf_body" | grep -cF 'binutils')" -eq 1 ] && echo yes || echo no)" "yes"
+# Two kernel checks live in preflight now -- the guest-version floor and the
+# virtio-fs arm -- and each says 'is missing or unreadable', requires 'strings'
+# and names binutils for its own refusal. Exactly two of each: one more is a
+# third copy nobody owns, one fewer is a check that lost its guard.
+check "the two kernel checks in preflight each distinguish a missing/unreadable --kernel" \
+  "$([ "$(printf '%s\n' "$pf_body" | grep -cF 'is missing or unreadable')" -eq 2 ] && echo yes || echo no)" "yes"
+check "the two kernel checks in preflight each require the 'strings' tool and name the binutils package if absent" \
+  "$([ "$(printf '%s\n' "$pf_body" | grep -cF "'strings' is required")" -eq 2 ] && [ "$(printf '%s\n' "$pf_body" | grep -cF 'binutils')" -eq 2 ] && echo yes || echo no)" "yes"
 
 # Behavioral assertion, not just source inspection: extract the virtio-fs
 # if-block's own source (same extraction-and-sourcing pattern already used for
@@ -1382,6 +1386,114 @@ if [ "$vfs_host_has_strings" = "yes" ]; then
   check "virtio-fs preflight check, actually run: a kernel with virtio_fs strings passes (exit 0)" "$vfs_ok_has_driver" "yes"
 fi
 check "virtio-fs preflight check, actually run: 'strings' missing from PATH fails naming binutils" "$vfs_ok_no_strings" "yes"
+
+echo "== the 5.18 kernel floor reads the GUEST kernel's version banner, not the host's uname"
+# The fixed check (preflight, before the virtio-fs block): the --kernel file must
+# carry a 'Linux version' banner -- an uncompressed vmlinux has one, a compressed
+# bzImage does not -- of at least 5.18. Behavioral, the same extraction-and-
+# sourcing pattern the virtio-fs scenarios above use, so the suite's synthetic
+# kernels (no banner) no longer silently bypass the check: each outcome gets its
+# own case, bannerless refusal included.
+# Comment mentions do not count (the block's header describes the old bug this
+# fixed); what must be gone is any EXECUTED uname, in command position.
+check "preflight consults the guest kernel's banner, never the host's uname -r" \
+  "$([ "$(printf '%s\n' "$pf_body" | grep 'uname -r' | grep -cv '^[[:space:]]*#')" -eq 0 ] && echo yes || echo no)" "yes"
+
+gk_anchor_line=$(grep -n '^  # The 5.18 floor is the GUEST kernel' "$SCRIPT" | head -n1 | cut -d: -f1)
+gk_block_body=""
+if [ -n "$gk_anchor_line" ]; then
+  gk_block_start=$(awk -v s="$gk_anchor_line" 'NR>s && /^  if \[/{print NR; exit}' "$SCRIPT")
+  gk_block_end=$(awk -v s="$gk_block_start" 'NR>=s && /guest kernel >= 5.18/{print NR; exit}' "$SCRIPT")
+  if [ -n "$gk_block_start" ] && [ -n "$gk_block_end" ]; then
+    gk_block_body="$(sed -n "${gk_block_start},${gk_block_end}p" "$SCRIPT")"
+  fi
+fi
+gk_ok_block=yes
+[ -n "$gk_block_body" ] || gk_ok_block=no
+check "the guest-version check's block is extractable by its anchor comment" "$gk_ok_block" "yes"
+
+gk_ok_new=no; gk_ok_new_log=no
+gk_rc_old=9; gk_ok_old_msg=no
+gk_rc_bannerless=9; gk_ok_bannerless_msg=no
+gk_rc_missing=9; gk_ok_missing_msg=no
+if [ -n "$gk_block_body" ]; then
+  # kernel_at_least, the helper the block calls, comes along (same
+  # extraction-and-sourcing precedent as hardlink_or_copy_bin above).
+  ka_start=$(grep -n '^kernel_at_least()' "$SCRIPT" | head -n1 | cut -d: -f1)
+  ka_end=$(awk -v s="$ka_start" 'NR>s && /^}$/{print NR; exit}' "$SCRIPT")
+  gk_tmpdir="$(mktemp -d)"
+  gk_snippet="$gk_tmpdir/gk_check.sh"
+  {
+    echo 'log() { echo "log: $*"; }'
+    sed -n "${ka_start},${ka_end}p" "$SCRIPT"
+    echo 'run_gk_check() {'
+    printf '%s\n' "$gk_block_body"
+    echo '}'
+  } >"$gk_snippet"
+
+  # 1) a 5.18+ banner passes, and the log line names the release it read.
+  (
+    KERNEL="$gk_tmpdir/new-kernel.bin"
+    printf 'Linux version 6.8.0-31-generic\n' >"$KERNEL"
+    : "$KERNEL"  # read by the sourced snippet; see the vfs scenarios' comment
+    # shellcheck disable=SC1090
+    . "$gk_snippet"
+    run_gk_check
+  ) >"$gk_tmpdir/new.out" 2>&1 && gk_ok_new=yes
+  grep -qF 'guest kernel >= 5.18' "$gk_tmpdir/new.out" && grep -qF '6.8.0-31-generic' "$gk_tmpdir/new.out" && gk_ok_new_log=yes
+
+  # 2) an older banner is refused naming the floor and the release it read.
+  gk_rc_old=$(
+    (
+      KERNEL="$gk_tmpdir/old-kernel.bin"
+      printf 'Linux version 5.15.0-91-generic\n' >"$KERNEL"
+      : "$KERNEL"
+      # shellcheck disable=SC1090
+      . "$gk_snippet"
+      run_gk_check
+    ) >"$gk_tmpdir/old.out" 2>"$gk_tmpdir/old.err"
+    echo $?
+  )
+  grep -qF 'older than the' "$gk_tmpdir/old.err" && grep -qF '5.15.0-91-generic' "$gk_tmpdir/old.err" && gk_ok_old_msg=yes
+
+  # 3) a bannerless file is refused as not a vmlinux (the compressed-bzImage
+  #    case), not as an old kernel.
+  gk_rc_bannerless=$(
+    (
+      KERNEL="$gk_tmpdir/bannerless-kernel.bin"
+      printf 'not a vmlinux, no banner here\n' >"$KERNEL"
+      : "$KERNEL"
+      # shellcheck disable=SC1090
+      . "$gk_snippet"
+      run_gk_check
+    ) >"$gk_tmpdir/bannerless.out" 2>"$gk_tmpdir/bannerless.err"
+    echo $?
+  )
+  grep -qF 'carries no version banner' "$gk_tmpdir/bannerless.err" && gk_ok_bannerless_msg=yes
+
+  # 4) a missing file is refused as missing/unreadable, before any version read.
+  gk_rc_missing=$(
+    (
+      KERNEL="$gk_tmpdir/does-not-exist.bin"
+      : "$KERNEL"
+      # shellcheck disable=SC1090
+      . "$gk_snippet"
+      run_gk_check
+    ) >"$gk_tmpdir/missing.out" 2>"$gk_tmpdir/missing.err"
+    echo $?
+  )
+  grep -qF 'missing or unreadable' "$gk_tmpdir/missing.err" && gk_ok_missing_msg=yes
+
+  rm -rf "$gk_tmpdir"
+fi
+check "guest-version check, actually run: a kernel with a 5.18+ banner passes and the log names its release" "$gk_ok_new" "yes"
+check "...and the log line says which kernel the release came from" "$gk_ok_new_log" "yes"
+check "guest-version check, actually run: an older banner fails (exit != 0) naming the release and the floor" \
+  "$([ "$gk_rc_old" -ne 0 ] && [ "$gk_ok_old_msg" = yes ] && echo yes || echo no)" "yes"
+check "guest-version check, actually run: a bannerless file fails as 'carries no version banner' (the bzImage case)" \
+  "$([ "$gk_rc_bannerless" -ne 0 ] && [ "$gk_ok_bannerless_msg" = yes ] && echo yes || echo no)" "yes"
+check "guest-version check, actually run: a missing --kernel fails as 'missing or unreadable'" \
+  "$([ "$gk_rc_missing" -ne 0 ] && [ "$gk_ok_missing_msg" = yes ] && echo yes || echo no)" "yes"
 
 echo "== fix-round-12/13: the A/B is not a clean VMM swap -- three differences, none chosen, recorded together for the Task 20/21 write-up"
 check "the manifest or a header comment records that the two VMM arms use different kernels (caveat for any A/B comparison)" \

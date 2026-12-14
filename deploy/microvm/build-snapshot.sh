@@ -1025,7 +1025,7 @@ preflight() {
     log "preflight: --kernel $KERNEL has virtio-fs support ($virtiofs_hits strings hits)"
   fi
 
-  log "preflight: ok (kernel $release)"
+  log "preflight: ok (guest kernel $guest_release)"
 }
 
 # ---------------------------------------------------------------------------
