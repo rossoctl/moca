@@ -1062,25 +1062,29 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
     expect(existsSync(join(h.r, '.sbx'))).toBe(false);
   });
 
-  it('rm reports a file system error as a message naming the file, not a stack trace', async () => {
-    const h = harness();
-    expect(await h.run(['up'])).toBe(0);
-    // A read-only .claude/: the settings file there cannot be rewritten or deleted.
-    chmodSync(join(h.r, '.claude'), 0o500);
-    try {
-      expect(await h.run(['rm'])).toBe(1);
-    } finally {
-      chmodSync(join(h.r, '.claude'), 0o700);
-    }
-    expect(h.err()).toMatch(
-      /^sbx: \.claude\/settings\.json: the file could not be (deleted|written) \(EACCES\)/m,
-    );
-    expect(h.err()).toContain('run mocactl sbx rm again');
-    expect(h.err()).not.toMatch(/\n\s+at /); // no stack trace
-    expect(existsSync(join(h.r, '.sbx/agent-config.json'))).toBe(true);
-    expect(await h.run(['rm'])).toBe(0);
-    expect(existsSync(join(h.r, '.claude'))).toBe(false);
-  });
+  // Permissions do not stop root: the read-only .claude/ would not fail the rewrite.
+  it.skipIf(process.getuid?.() === 0)(
+    'rm reports a file system error as a message naming the file, not a stack trace',
+    async () => {
+      const h = harness();
+      expect(await h.run(['up'])).toBe(0);
+      // A read-only .claude/: the settings file there cannot be rewritten or deleted.
+      chmodSync(join(h.r, '.claude'), 0o500);
+      try {
+        expect(await h.run(['rm'])).toBe(1);
+      } finally {
+        chmodSync(join(h.r, '.claude'), 0o700);
+      }
+      expect(h.err()).toMatch(
+        /^sbx: \.claude\/settings\.json: the file could not be (deleted|written) \(EACCES\)/m,
+      );
+      expect(h.err()).toContain('run mocactl sbx rm again');
+      expect(h.err()).not.toMatch(/\n\s+at /); // no stack trace
+      expect(existsSync(join(h.r, '.sbx/agent-config.json'))).toBe(true);
+      expect(await h.run(['rm'])).toBe(0);
+      expect(existsSync(join(h.r, '.claude'))).toBe(false);
+    },
+  );
 
   it('rm reports a configuration it cannot take back, keeps the record, and a second rm finishes', async () => {
     const h = harness();
