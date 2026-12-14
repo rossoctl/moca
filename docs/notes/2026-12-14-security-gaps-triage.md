@@ -33,7 +33,7 @@ over every user's workspace.
 
 The project's own security notes say so:
 [`docs/notes/sandbox-security-review.md` L131-132](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/notes/sandbox-security-review.md#L131-L132):
-_"a relay that is compromised can run anything in any workspace."_
+_"a relay that is compromised can run anything in any workspace on its workers."_
 
 Most of the original bullet points are the same problem seen from different angles.
 Underneath them is one open design question:
@@ -51,9 +51,10 @@ Underneath them is one open design question:
 
 - `/internal/turn-credentials` returns a user's model-provider key. In multi-tenant mode it
   returns a grant instead.
-- It asks only for a password shared by every worker (`SH_EXCHANGE_TOKEN`) plus a turn ID.
-  It doesn't require a token signed by the user.
-- Turn IDs sit in a Redis queue that workers can read.
+- It asks only for a password held by the control plane and the harness's supervisor
+  (`SH_EXCHANGE_TOKEN`) plus a turn ID. It doesn't require a token signed by the user.
+- Turn IDs sit in the `leaf-queue` Redis stream, readable by the harness's leaf worker. The
+  KVM remote workers cannot read them: they have no Redis client.
 
 **Why it matters.**
 
@@ -68,13 +69,20 @@ Underneath them is one open design question:
 - The turn-ID exchange: [`packages/control-plane/src/turn-exchange.ts` L69-112](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/control-plane/src/turn-exchange.ts#L69-L112)
 - The OpenShift route that exposes every path: [`deploy/k8s/overlays/ocp/routes.yaml`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/k8s/overlays/ocp/routes.yaml)
 
+**Fix.**
+
+- Full fix (architectural): give the exchange a per-session caller identity, as ADR-0033's
+  Z1 per-session SVIDs would, instead of a shared password plus a turn ID.
+- Quick partial fix: keep `/internal/*` off the public OpenShift route, so the exchange is
+  reachable only from inside the cluster.
+
 ### 2. Redis can be used to forge logins _(inferred, untested)_
 
 **What happens.**
 
 - Redis is the shared database, and it stores login state: refresh-token records.
 - The control plane, the relay, the supervisor and the harness all use **the same Redis
-  password**. The workers have no Redis client at all.
+  password**. The KVM remote workers have no Redis client at all.
 - The harness is the party that matters here: ADR-0010 requires a binding store "the
   harness cannot write", and this is that store.
 - So anything that can write to Redis could plant a fake login record for any user, admins
@@ -153,7 +161,7 @@ plane then signs their tokens with an Ed25519 key.
 password: an operator generates it once, it is copied to hosts by hand in a bundle, and it is
 never rotated automatically. The repo has no workload identity of any kind: no SPIFFE, no client
 certificates, no host attestation. [`docs/operate/harness/remote-sandboxes.md` L82-90](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/operate/harness/remote-sandboxes.md#L82-L90)
-says outright: _"mTLS and SPIFFE identities are not implemented."_
+says outright: _"mTLS and SPIFFE identities are not implemented; the worker authenticates with a bearer token only."_
 
 The identity review owns the design side of this question: Gap A (ADR-0010 specifies SPIFFE, the
 tree contains none), §1.7 (the relay's unencrypted listeners, one-way TLS, the sidecar that does
@@ -193,9 +201,11 @@ But the system **assumes every host is honest**:
   its sandboxes' egress credentials.
   [`host-handlers.ts` L1177-1242](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/control-plane/src/host-handlers.ts#L1177-L1242)
 - **One cleanup password (`SH_JANITOR_TOKEN`) is copied to every host.** It can list every
-  sandbox on every host. The spec says the janitor uses one password per host, which doesn't
-  match the code.
-  [`deploy/sbx/setup.sh` L1812-1816](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/sbx/setup.sh#L1812-L1816), [`sandbox-handlers.ts` L4214-4232](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/control-plane/src/sandbox-handlers.ts#L4214-L4232), [template lifecycle spec L506](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/specs/2026-11-03-template-lifecycle-and-provenance-design.md#L506)
+  sandbox on every host: the endpoint answers `store.listAll` with no host filter. The
+  spec matches the code — SBX0 §8.3 defines a single janitor token, and its per-host
+  scoping is only the janitor script's own client-side filter, which a host can bypass by
+  calling the API directly.
+  [`deploy/sbx/setup.sh` L1812-1816](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/deploy/sbx/setup.sh#L1812-L1816), [`sandbox-handlers.ts` L4214-4232](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/control-plane/src/sandbox-handlers.ts#L4214-L4232), [SBX0 spec §8.3](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/specs/2026-10-15-sbx0-internal-sandbox-service-design.md#L847-L861)
 - **A sandbox with no attach binding keeps the `tier` label it sent.** `trustedLabels`
   strips the owner and workload labels unconditionally and sets `tier` from the signed
   binding when there is one, so the gap is limited to shared-pool sandboxes on a relay with
@@ -218,8 +228,12 @@ Deleting a sandbox doesn't take effect right away.
   only every 15 minutes. The worker keeps its list of deleted workspaces in memory, so it
   forgets them when it restarts.
   [`remote-worker/internal/vmpool/release.go`](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/remote-worker/internal/vmpool/release.go)
-- **A long-running sandbox VM can keep running for up to about 90 minutes after a delete
-  done through the API.** Only `mocactl sbx rm` on the user's machine tells the VM to stop.
+- **A deleted lease sandbox's VM can keep running until its lease expires.** A per-`Exec`
+  command is cancelled within one token lifetime plus the leeway (at most 15.5 minutes by
+  default), but a lease VM's bound is its lease: 5 minutes idle by default, up to 8 hours
+  at the maximum. The API delete sends only the best-effort stop above; ending the lease
+  first (`sandbox_deleted`) is what `mocactl sbx rm` does that the API delete does not.
+  [SBX0 spec §5.4 L477-482](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/docs/specs/2026-10-15-sbx0-internal-sandbox-service-design.md#L477-L482), [`remote-worker/internal/vmpool/config.go` L65-69](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/remote-worker/internal/vmpool/config.go#L65-L69), [`packages/mocactl/src/sbx/commands.ts` L1039-1048](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/packages/mocactl/src/sbx/commands.ts#L1039-L1048)
 - **Cached GitHub credentials stay usable for up to 300 seconds (60 by default).**
   [`remote-worker/internal/egress/cpcreds.go` L20-22](https://github.com/rossoctl/moca/blob/7d7d941f6642cca49c62d21ca439c7cfc1af190a/remote-worker/internal/egress/cpcreds.go#L20-L22)
 - **Disk files are deleted but not wiped.** No path was found that lets the next user see
@@ -232,9 +246,10 @@ Deleting a sandbox doesn't take effect right away.
 **Only partly.** The identity review owns the design side: Gap C (the store accepts only a
 static token, which proposal 15 replaces with Kubernetes or JWT authentication), Gap D (no
 external key management; the signing key and the key-encryption key sit in plain etcd) and
-proposals 15 and 16. It also records the point that moving the KEK to Vault Transit does not by
-itself fix the weakness, since the KEK would sit in a Secret in the same namespace. What follows
-is what a deployment meets:
+proposals 15 and 16. It also records that Vault Transit "changes where the key lives" and
+"is not a reason to remove this code". This note's own point: moving the KEK to Vault
+Transit does not by itself fix the weakness, since the KEK would sit in a Secret in the
+same namespace. What follows is what a deployment meets:
 
 - **The shipped setup can't start it:**
   - nothing writes the token file;
@@ -257,9 +272,12 @@ Turning Vault on later is a configuration task, not a redesign.
 
 ### Decide now (design decisions; every release makes them harder)
 
-1. **Get login data out of the shared Redis**, or have the control plane sign it so it
+1. **Give the turn-credentials exchange a per-session caller identity** — ADR-0033's Z1
+   per-session SVIDs — so a shared password plus a turn ID is no longer enough to reach a
+   user's model-provider key.
+2. **Get login data out of the shared Redis**, or have the control plane sign it so it
    can't be forged. Quick partial fix: a separate Redis user per component.
-2. **Design two things as one effort:** signed permission slips on relay-to-worker messages,
+3. **Design two things as one effort:** signed permission slips on relay-to-worker messages,
    and how workers and hosts prove who they are. This covers per-execution authorization,
    the compromised-relay problem, per-host mTLS and multiple hosts. Instant revocation and
    where the master key lives fit naturally into the same design.
