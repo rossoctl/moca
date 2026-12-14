@@ -3753,7 +3753,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
 
   // Effective settings spec §2: admins only, on both profiles. The policy is read as getPolicy reads
   // it (its digest and record), only where a template store is kept; the hosts as their agents last
-  // reported to this replica. Every value goes through effectiveSettings' secret rule.
+  // reported to this replica. Every value goes through effectiveSettings' secret rule. `version`
+  // (#1345) is the value GET /v1/discovery advertises, null included, so a saved answer names the
+  // control plane that gave it; not a setting, so not an entry of `settings`.
   getAdminSettings: async (ctx, deps) => {
     const p = requireEnrolled(ctx, deps);
     if (!isAdmin(p)) throw new CpError('forbidden', 'reading the settings requires the admin role');
@@ -3769,6 +3771,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       status: 200,
       body: {
         schema: SETTINGS_SCHEMA,
+        version: deps.config.version ?? null,
         policy: cur ? { digest: policyDigest(cur.policy), record: cur.record } : null,
         settings,
       },

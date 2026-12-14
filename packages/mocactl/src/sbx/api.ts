@@ -188,6 +188,11 @@ export interface SbxSetting {
 /** `GET /v1/admin/settings`: the settings, with the policy's digest and record (null: no store). */
 export interface SbxSettingsView {
   schema: string;
+  /**
+   * The control plane's version, as GET /v1/discovery advertises it (API 1.58.0, #1345): `dev`
+   * for a build without a release version, null where it reports none. Absent before 1.58.0.
+   */
+  version?: string | null;
   policy: { digest: string; record: string } | null;
   settings: SbxSetting[];
 }

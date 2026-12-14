@@ -19,7 +19,8 @@ ConfigMap `moca-settings`, the sandbox profile's and the relay's to `sbx-setting
 tokens and keys to Secrets, and the workers' settings to each worker bundle. The
 [configuration reference](../../reference/configuration.md#sandbox-service-deploysbx-where-each-key-lives)
 maps every input to its runtime key, names the ConfigMap, Secret or bundle it lives in, and says what
-a change restarts. `mocactl sbx admin settings` shows what a running control plane uses.
+a change restarts. `mocactl sbx admin settings` shows what a running control plane uses, after a
+first line with the control plane's version.
 
 ## Required inputs
 
