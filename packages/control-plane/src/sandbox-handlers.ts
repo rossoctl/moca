@@ -3774,7 +3774,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         schema: SETTINGS_SCHEMA,
         policy: cur ? { digest: policyDigest(cur.policy), record: cur.record } : null,
         settings,
-        runtime: await runtimeRead(deps.now(), deps.cgroupDir),
+        runtime: await runtimeRead(seconds(deps), deps.cgroupDir),
       },
     };
   },

@@ -53,6 +53,8 @@ function bytes(raw: string | undefined): number | null {
 }
 
 async function cgroupMemory(dir: string): Promise<RuntimeRead['cgroup']> {
+  // With the host's cgroup namespace on v2, /sys/fs/cgroup is the root, which has no memory.max:
+  // the read falls to v1's files, finds none, and answers null.
   const v2Max = await readCgroupFile(join(dir, 'memory.max'));
   if (v2Max !== undefined) {
     return {
@@ -71,8 +73,11 @@ async function cgroupMemory(dir: string): Promise<RuntimeRead['cgroup']> {
   return { memoryMax: null, memoryCurrent: null };
 }
 
-/** The block, read now; `cgroupDir` is a test seam (CpDeps.cgroupDir), CGROUP_DIR by default. */
-export async function runtimeRead(nowMs: number, cgroupDir = CGROUP_DIR): Promise<RuntimeRead> {
+/**
+ * The block, read now; `readAt` is the caller's clock in epoch seconds, `cgroupDir` a test seam
+ * (CpDeps.cgroupDir), CGROUP_DIR by default.
+ */
+export async function runtimeRead(readAt: number, cgroupDir = CGROUP_DIR): Promise<RuntimeRead> {
   const h = getHeapStatistics();
   return {
     heap: {
@@ -81,6 +86,6 @@ export async function runtimeRead(nowMs: number, cgroupDir = CGROUP_DIR): Promis
       totalHeapSize: h.total_heap_size,
     },
     cgroup: await cgroupMemory(cgroupDir),
-    readAt: Math.floor(nowMs / 1000),
+    readAt,
   };
 }
