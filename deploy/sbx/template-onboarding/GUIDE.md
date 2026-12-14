@@ -136,7 +136,7 @@ means the same build again. The host agent passes it with auto-install on
 A store build on a deployment with template auto-install (`SBX_TEMPLATE_AUTO_INSTALL=1`) skips
 steps 3-5: its host agent installs the worker itself with `install-host.sh --agent` and a worker
 token, so the operator does nothing per build
-([the runbook](../../../docs/operate/sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
+([the runbook](../../../docs/operate/sandbox-service/template-hosts.md#template-auto-install-the-agent-installs-the-workers)).
 
 ## 3. The template spec
 
@@ -223,7 +223,7 @@ This spec is `examples/default.json` in this folder:
 ```
 
 `egress: true` gives the guest the host's allowlisted egress (GitHub by default,
-[the runbook](../../../docs/operate/sandbox-service/runbook.md#guest-egress)). Use `false` for a template that must stay offline.
+[the runbook](../../../docs/operate/sandbox-service/guest-egress.md#guest-egress)). Use `false` for a template that must stay offline.
 
 ### 4.2 Build and probe on the KVM host
 
@@ -287,7 +287,7 @@ template on a KVM host and registers it by policy; nobody approves it. On a depl
 template auto-install, the host that built it also installs its worker the first time a lease wants
 it, so no step is an operator's. Without auto-install, an operator installs each registered build's
 worker (its id in `SBX_WORKERS`, `setup.sh` for its relay token, then `install-host.sh` on the host
-that built it; [the runbook](../../../docs/operate/sandbox-service/runbook.md#the-template-host-agent)), and until then an activation's host
+that built it; [the runbook](../../../docs/operate/sandbox-service/template-hosts.md)), and until then an activation's host
 reports it `refused` (`worker not installed`). Sections 4 and 5 are the operator's path for the same
 result.
 
@@ -667,7 +667,7 @@ names the builds it narrowed.
   events that arrive in the 600 s after the end produce a later `sandbox` record with
   `state: egress`. Check a saved copy only once the log is `sealed` (600 s after the end):
   `mocactl sbx egress ID --verify`, and `--ndjson` for the log to give `verify-provenance.py
---egress` ([the runbook](../../../docs/operate/sandbox-service/runbook.md#egress-records)). Paths are logged without query, fragment or
+--egress` ([the runbook](../../../docs/operate/sandbox-service/guest-egress.md#egress-records)). Paths are logged without query, fragment or
   userinfo, and an injected credential appears by name only, but a secret a guest puts in a URL path
   segment is logged as sent. With egress off (both recorded paths), the log is empty, complete, and
   its digest is the sha256 of no bytes (seen on both paths); a log with events is _(unverified)_ on
@@ -929,7 +929,7 @@ Moca's own agent sessions (Moca Pi, P6) can name a template too: `mocactl run --
 sandboxTemplate=ID`. A worker serves a template when `SANDBOX_TEMPLATE` is set; a session with no
 template never lands on one; the harness runs the seed once, before the agent's first tool call.
 A templated P4 worker is installed beside the main one with `setup-microvm.sh --template ID
---snapshot DIR`; set-up is in [MicroVM tier (P4)](../../../docs/operate/harness/microvm-tier.md), "A templated P4 worker".
+--snapshot DIR`; set-up is in [MicroVM tier](../../../docs/operate/harness/microvm-tier.md), "A templated P4 worker".
 Only one worker per host may use guest egress (moca-egress keys VMs by id, which workers share), so
 the installer refuses `--egress` beside another worker that uses it.
 Checked live on a Moca-VM (P6+P4), with a scripted mock model: a session naming
@@ -1004,7 +1004,7 @@ budget allows far fewer commands at once than memory holds: raise `--budget-mb` 
 4 GiB guest). With snapshots on a general-purpose cloud block volume of about 125 MB/s, cold 4 GiB
 starts one at a time took 78 s on average (at most 120 s; the runbook's cold-start pacing has the
 measurement). Two settings shorten it: the verify cache,
-which spares the re-hash of files already checked on the host ([MicroVM tier (P4)](../../../docs/operate/harness/microvm-tier.md)), and
+which spares the re-hash of files already checked on the host ([MicroVM tier](../../../docs/operate/harness/microvm-tier.md)), and
 `install-host.sh`'s snapshot read-ahead (`SBX_READ_AHEAD_KB`, the runbook's "Snapshot read-ahead").
 A host starts at most `SBX_START_CONCURRENCY` workers at once; a client's activation waits its turn
 (`activating`, `queued`, §4b.4).

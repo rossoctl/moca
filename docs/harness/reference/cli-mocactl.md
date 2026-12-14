@@ -1,21 +1,22 @@
+---
+sidebar_position: 1
+---
+
 # `mocactl` command reference
 
-> **Preview.** Install `mocactl` with the
-> [one-line installer](../../get-started/index.md#install-the-client); how to use it, with its key
-> bindings and troubleshooting, is [Use mocactl](../how-to/use-mocactl.md). `mocactl` talks to the
-> multi-user control plane, which tells it where the harness is. The sandbox service's commands are
-> [`mocactl sbx`](../../sandbox/reference/cli-sbx.md).
+> **Preview.** `mocactl` is implemented but not yet declared Stable; interfaces and limits may
+> change. Known limits: [Use mocactl, Troubleshooting](../how-to/use-mocactl.md#troubleshooting).
+
+Every `mocactl` command, flag, exit code and file, for Moca Harness. Install it with the
+[one-line installer](../how-to/use-mocactl.md#install-and-run-it); how to use it is
+[Use mocactl](../how-to/use-mocactl.md). `mocactl` talks to the control plane, which tells it where
+the harness is. Moca Sandbox's commands are [`mocactl sbx`](../../sandbox/reference/cli-sbx.md).
 
 ## Usage
 
 `mocactl` and `mocactl --help` print a summary: what mocactl is and its commands, one line each.
-The block below is every command's syntax, generated from `USAGE` in
-`packages/mocactl/src/cli.ts`; a test fails when the two disagree. `mocactl COMMAND --help` prints
-only that command's part of it. To update the block after changing the help text:
-
-```bash
-UPDATE_MOCACTL_REFERENCE=1 pnpm -C packages/mocactl exec vitest run test/mocactl-reference.test.ts
-```
+The block below is every command's syntax, taken from the CLI's own help text.
+`mocactl COMMAND --help` prints only that command's part of it.
 
 <!-- BEGIN GENERATED: mocactl --help -->
 
@@ -161,8 +162,9 @@ MOCACTL_DEBUG=http: print each HTTP call's method, URL, status and time to stder
 
 <!-- END GENERATED: mocactl --help -->
 
-`mocactl --version` prints a release tag or `edge-<sha>`; run from a source checkout it prints
-`dev-<sha>` (the checkout's commit, `-dirty` if tracked files differ from it), or `dev` where git can't say.
+`mocactl --version` prints `CLI version: V`, where `V` is a release tag or `edge-<sha>` (run from a
+source checkout, `dev-<sha>`, with `-dirty` if tracked files differ, or `dev` where git can't say),
+then the version and URL of each configured control plane, or `unreachable`.
 
 All flags are accepted by one parser. An unknown flag, or a missing flag value, prints the usage and
 exits 2. Some flags are always rejected (exit 2) outside their command: `--consumer`, `--host` and
@@ -233,6 +235,10 @@ reachable?` instead; `auth token` exits 3 (login required) or 4; `logout` while 
 | `mocactl subagents [--tag T] [--json]`                                                                                            | Lists spawned subagents from the ledger joined with `GET /runs/status`                                                                                                                                                                                                                                                                                                                                                   |
 | `mocactl watch [--tag T] [--json]`                                                                                                | Prints one line per state change of the watched subagents and exits when every one is finished. See below                                                                                                                                                                                                                                                                                                                |
 | `mocactl get SESSIONID [--out DIR] [--json]`                                                                                      | Fetches a terminal result from `GET /runs/status` and writes `<sid>.text` / `<sid>.verdict.json` / `<sid>.patch`                                                                                                                                                                                                                                                                                                         |
+| `mocactl approve SESSIONID` / `mocactl reject SESSIONID` `[--gate N] [--feedback TEXT] [--json]`                                  | Answers a subagent parked at a gate (`spawn --require-approval`). See [Use mocactl](../how-to/use-mocactl.md#headless)                                                                                                                                                                                                                                                                                                   |
+| `mocactl follow-up SESSIONID "prompt" [--out DIR] [--json]`                                                                       | Sends a finished subagent a second turn on the same session, after saving its current result. See [`follow-up`](#follow-up)                                                                                                                                                                                                                                                                                              |
+| `mocactl cancel SESSIONID [--json]`                                                                                               | Stops a subagent spawned with `--async` (`DELETE /v1/sessions/{id}/turns/{turnId}`). A subagent spawned without `--async` cannot be cancelled                                                                                                                                                                                                                                                                            |
+| `mocactl mcp`                                                                                                                     | Serves the subagent commands to a coding agent as MCP tools over stdin/stdout. See [Delegate from a coding agent](../how-to/delegate-from-coding-agent.md)                                                                                                                                                                                                                                                               |
 | `mocactl workloads create --context FILE [--name NAME] [--sandboxes N [--mount read-only\|writable]] [--json]`                    | `POST /workloads` (with `sandboxes: {count: N}` and `workspace: {mount}` when given), uploads `FILE` to the returned grant, then `POST /workloads/{id}/activate`, and with `--sandboxes` waits until the workload is `ready`. Prints the workload id                                                                                                                                                                     |
 | `mocactl workloads list [--json]`                                                                                                 | Lists your own live workloads, newest first (`GET /workloads`, following its cursor to the end). See [`workloads list`](#workloads-list)                                                                                                                                                                                                                                                                                 |
 | `mocactl workloads get ID [--json]`                                                                                               | Reads a workload (`GET /workloads/{id}`)                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -289,13 +295,13 @@ server the agent starts.
 ### `workloads list`
 
 Your own live workloads, newest first; nobody else's, and there is no route that lists another
-user's ([#552](https://github.com/rossoctl/moca/issues/552)). Takes no id: finding one without
+user's. Takes no id: finding one without
 already holding its id is the point, so `workloads list ID` exits 2.
 
 - A table of `WORKLOAD STATUS TYPE SIZE SANDBOXES CREATED REVISION`. `CREATED` is relative
   (`4m ago`), `REVISION` is the first 12 characters, and `-` means unset — `CREATED` is `-` for a
   workload created before the harness recorded the field, which is also absent from the listing
-  (see "Upgrading" in [Context Service and workloads](../how-to/workloads.md)).
+  (see [Upgrading](../how-to/workloads.md#upgrading)).
 - `--json` prints one document, `{"workloads": [...]}`, with `null` for what a workload lacks and
   `createdAt` in ISO 8601.
 - With no workloads it says `no workloads` on stderr and prints no table, so
@@ -334,9 +340,8 @@ caller.
 
 ### `spawn`, `subagents`, `watch`, `get`
 
-See [Use mocactl](../how-to/use-mocactl.md) and
-[`docs/specs/2026-10-12-mocactl-subagent-commands-design.md`](../../specs/2026-10-12-mocactl-subagent-commands-design.md)
-for behavior; this section covers only CLI-reference details.
+How to use them is in [Use mocactl](../how-to/use-mocactl.md#headless); this section covers only
+reference details.
 
 - `spawn` exit 2: empty prompt, prompt over 64 KiB, bundle digest not matching `sha256:<64 lowercase
 hex>`, `--kind` other than `prompt`/`solve`, `--kind solve` without both `--repo` and `--ref`, or
@@ -370,7 +375,7 @@ hex>`, `--kind` other than `prompt`/`solve`, `--kind solve` without both `--repo
   `GET /runs/status`), and persisted the same way. The first sweep reports every row, so watching a
   batch that is already over says so rather than printing nothing; after that a row is printed only
   when its state or detail changes. It follows the owner-scoped event stream
-  `GET /v1/events` (#392), so a transition appears within about a second instead of at the next poll,
+  `GET /v1/events`, so a transition appears within about a second instead of at the next poll,
   and a turn that starts and finishes quickly still produces its `running` line. `--since C` resumes
   the stream after cursor `C`; every `--json` line carries the `cursor` of the event that produced
   it (`null` on a line from the fallback read), which is what a reattach hook stores. A cursor older
@@ -418,19 +423,32 @@ hex>`, `--kind` other than `prompt`/`solve`, `--kind solve` without both `--repo
     `{"sessionId","status":"queued"}` with nothing to collect, or
     `{"sessionId","status":"unknown","detail"}` when `--wait` stops because no result is coming.
 
-### Following up on a subagent
+### `follow-up`
 
-There is no `follow-up` command: `mocactl run "prompt" --session ID` already is one, on a session
-`spawn` created. It sends the new turn to `/v1/turn`, which writes no leaf result record —
-`writeResult` is called only from the `/v1/runs` handler — so the result a previous `mocactl get`
-would collect survives the follow-up rather than being overwritten. Collect first anyway if you
-want the files on disk before the session moves on.
+`mocactl follow-up SESSIONID "prompt"` sends a finished subagent a second turn on the same session,
+so it keeps the first turn's context. It writes the current result to `--out DIR` (default: the
+current directory) **before** dispatching, as the same files `get` writes, because a sync subagent
+keeps one result record per session and the new turn overwrites it; `--json` lists them under
+`files`. A record that has aged out prints `no result to preserve` and the follow-up goes ahead; a
+result that could not be read refuses the follow-up. An `--async` subagent keeps each turn's
+artifacts, so nothing is copied.
+
+- The follow-up is always a prompt turn, and inherits the subagent's bundle, workload and
+  `--require-approval`.
+- It needs the subagent's ledger row on this machine. Exit 1 while the subagent is still `running`
+  or parked at a gate. A sync subagent whose worker died is not refused once its process is gone and
+  the 60 s grace has passed.
+- Afterwards the ledger row describes the new turn: the same `tag` and `--label`, a new pid or turn
+  id.
+
+`mocactl run "prompt" --session ID` also continues a spawned session. It sends a `/v1/turn`, which
+writes no leaf result, so the result `get` collects is not overwritten.
 
 ### `workloads`
 
 See [Delegate with context](../how-to/use-mocactl.md#delegate-with-context) and
-[`docs/harness/how-to/workloads.md`](../how-to/workloads.md). The routes are on the harness and take the API
-token. There is no list command: the harness has no list route.
+[Context Service and workloads](../how-to/workloads.md). The routes are on the harness and take the API
+token.
 
 - `create` exit 2: no `--context`, a missing, empty or non-regular file, an invalid `--name`, a
   `--sandboxes` that is not a whole number of at least 1, a `--mount` other than `read-only` or
@@ -444,7 +462,7 @@ token. There is no list command: the harness has no list route.
 - `get`/`delete` exit 2 for an invalid id, exit 1 for `404 workload_not_found` or another refusal.
 - `delete` on a workload that is already deleted exits 0: the workload is gone, which is what was
   asked for, so a cleanup script can delete every id it knows without telling "already done" from a
-  real failure ([#602](https://github.com/rossoctl/moca/issues/602)). Only `404
+  real failure. Only `404
 workload_already_deleted` is treated this way — `workload_not_found` still exits 1, because there
   the id may simply be wrong.
 - `--json`:
@@ -522,16 +540,21 @@ id, and deletes the session. `--json` is an array of `{id,name,status,fix?,detai
 | `VISUAL`, then `EDITOR` | External editor for `/editor` and `/export`; `vi` if neither is set                  |
 
 `MOCACTL_DEBUG` is a comma-separated list of categories; `http` is the only one. Any other value
-(`1`, `true`) prints a warning and turns nothing on. A line's duration runs until the answer's
-headers arrive; a streamed answer gets a second line when it ends, timed to its last byte. A line
-shows the method, the URL and the status or error. The URL keeps its query, but a value that looks
-secret (under a key such as `code` or `token`, or shaped like a token) is printed as `REDACTED`,
-and no header or body is ever printed. A call made again within one command (a retry, the one
-after a token refresh included, or a poll) ends in `[try N]`, its Nth attempt; the count is per
-run, so a script that runs the same command twice sees it start again at 1. With nothing secret
-on a line, it is on for every command, `login` and `auth token` too (unlike `run --record`, which
-keeps redacted bodies), except `mocactl harness`: the interactive UI draws on stderr, so it says
-the variable is off there and prints no line. stdout, `--json` included, is unchanged.
+(`1`, `true`) prints a warning and turns nothing on. With `http`:
+
+- **Each line** shows the method, the URL and the status or error. Its duration runs until the
+  answer's headers arrive. A streamed answer gets a second line when it ends, timed to its last
+  byte.
+- **No secrets.** The URL keeps its query, but a value that looks secret (under a key such as
+  `code` or `token`, or shaped like a token) is printed as `REDACTED`. No header or body is ever
+  printed.
+- **`[try N]`** ends a call made again within one command: a retry (the one after a token refresh
+  included) or a poll, as its Nth attempt. The count is per run, so a script that runs the same
+  command twice sees it start again at 1.
+- **Every command** prints the lines, `login` and `auth token` too (unlike `run --record`, which
+  keeps redacted bodies). The exception is `mocactl harness`: its interactive UI draws on stderr,
+  so it says the variable is off there and prints no line.
+- **stdout is unchanged**, `--json` included.
 
 ### Profiles
 
@@ -592,9 +615,3 @@ using the command id.
 `Esc` cancels the running turn (twice within a second also clears the queue); `Enter` sends;
 `alt+enter` or `shift+enter` adds a newline; `ctrl+c` quits, asking first if a detachable turn would be
 left behind. `/promote DIR` uploads the bundle and attaches it to the next session you create.
-
-## Known gaps
-
-- The keys inside the Sessions, Credentials and Palette overlays are not listed here.
-- [Use mocactl](../how-to/use-mocactl.md) states exit codes as `0, 1, 2, 130` for every command and documents
-  `promote`'s exit 3, but not `auth token`'s exits 3 and 4 (only `auth token` uses 4).

@@ -1,13 +1,19 @@
+---
+sidebar_position: 2
+---
+
 # HTTP API guide
 
-> **Preview.** Describes the P6 runtime on `main` as of 2026-11-12. The machine-readable contracts are
-> [`docs/api/openapi.yaml`](../../api/openapi.yaml) (control plane) and
-> [`docs/api/harness-openapi.yaml`](../../api/harness-openapi.yaml) (data plane); this page explains how
-> they fit together and records behaviour the specs do not. Workload routes are covered in
-> [`docs/harness/how-to/workloads.md`](../how-to/workloads.md).
+> **Preview.** The Moca Harness HTTP API is implemented but not yet declared Stable; interfaces and
+> limits may change. Known limits: [Not in the OpenAPI files](#not-in-the-openapi-files).
 
-For the error codes a client meets, with what to do about each, and the retry rules, see
-[Build a client](../../api/client-guide.md).
+This page explains how the two Moca Harness APIs fit together, and the behaviour a client needs
+that the machine-readable contracts do not spell out. The contracts are
+[`openapi.yaml`](../../api/openapi.yaml) (control plane) and
+[`harness-openapi.yaml`](../../api/harness-openapi.yaml) (data plane). Workload routes are in
+[Context Service and workloads](../how-to/workloads.md#routes).
+
+What to do about each error code, and when to retry, is in [Build a client](../../api/client-guide.md).
 
 ## Two APIs
 
@@ -40,9 +46,8 @@ Send `Authorization: Bearer <session token>`. The token is an Ed25519 JWT checke
 - For authenticated turns the harness exchanges the token with the control plane for the user's
   inference credential, the config bundle (`configRef`) and the sandbox tier. On `/turn` these always
   come from the control plane, never from the request. An authenticated `/v1/runs` takes `configRef`
-  from the exchange too, and refuses an envelope value that disagrees with 400 `configRef_conflict`
-  (#459) — a leaf and a turn of one session share one overlay link, so a session may only ever name
-  one bundle. Only an _unauthenticated_ `/v1/runs` reads it from the envelope (see
+  from the exchange too, and refuses an envelope value that disagrees with 400 `configRef_conflict`:
+  a leaf and a turn of one session share one bundle, so a session only ever names one. Only an _unauthenticated_ `/v1/runs` reads it from the envelope (see
   [Leaf envelope and result](leaf-and-envelope.md#request)).
 - An unreachable control plane fails the turn with 503 `credential_unavailable`; it never falls back
   to the environment.
@@ -61,10 +66,9 @@ Send `Authorization: Bearer <session token>`. The token is an Ed25519 JWT checke
 
 The unprefixed `POST /turn`, `POST /runs` and `GET /runs/status` are supported, frozen aliases of the `/v1` routes: the
 same handler, so the same auth, parameters, body and responses, with no removal date
-([change policy](../../reference/change-policy.md), decision 3). `/runs/status` was the canonical path until
-[#508](https://github.com/rossoctl/moca/issues/508) put the whole client surface under `/v1` — additively, so nothing had
-to migrate. New features appear under `/v1` only, so the detachable-turn routes have no unprefixed form; a new client
-should use `/v1`. `docs/api/harness-openapi.yaml` describes all three aliases.
+([change policy](../../reference/change-policy.md), decision 3). New features appear under `/v1` only, so the
+detachable-turn routes have no unprefixed form; a new client should use `/v1`. `harness-openapi.yaml` describes all
+three aliases.
 
 Matching is by URL and not uniform. `/health`, `/turn`, `/v1/turn` (POST), `/v1/turn/cancel`, `/runs`,
 `/v1/runs` and `/run-leaf` match the exact URL, so a query string defeats them. `GET /v1/turn` requires
@@ -92,7 +96,7 @@ A model-level failure still returns 200 with `stopReason` `error` or `aborted` a
 
 **Streaming:** send `Accept: text/event-stream` and read server-sent events (below).
 
-**Errors before any output:**
+**Errors before any output** (what to do about each: [Build a client](../../api/client-guide.md#errors)):
 
 | Status | Body `error`                                                                            | Meaning                                                                                                                                                                                                                                             |
 | ------ | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -181,14 +185,11 @@ is the leaf result; both are specified in [Leaf envelope and result](leaf-and-en
 - `GET /v1/runs/status?sessionId=ID` returns the stored result: `{status: "queued"}` until one exists
   (also for a session that never existed), then the result for that status. 400 `sessionId_required`.
 - An authenticated caller may not pass `tenant` (400 `tenant_not_allowed`).
-- **`async: true` is removed, and stays removed.** It returns 400 `async_removed`: the KEDA drainer
-  that consumed the queue went with the Knative/KEDA path (ADR-0041). This route is not coming back
-  — it is unauthenticated when `SH_REQUIRE_AUTH` is off, which would be a second trust model for one
-  queue. Its replacement is the authenticated, owner-scoped `POST /v1/sessions/{id}/turns` with
-  `async: true` → `202 {sessionId, turnId}`, designed in
-  [ADR-0047](../../adrs/0047-p6-async-fan-out-in-worker-drain.md) and documented in
-  [`docs/api/openapi.yaml`](../../api/openapi.yaml). **That path works**, on one condition: each
-  worker needs `SH_ASYNC_DRAIN=1` (off by default) to drain the queue. Under `MOCA_TENANCY=multi` the
+- **`async: true` is not accepted here.** It returns 400 `async_removed`, permanently: this route
+  is unauthenticated when `SH_REQUIRE_AUTH` is off, which would be a second trust model for one
+  queue. Submit async work to the authenticated, owner-scoped `POST /v1/sessions/{id}/turns` with
+  `async: true` → `202 {sessionId, turnId}` instead (in [`openapi.yaml`](../../api/openapi.yaml)).
+  Each worker needs `SH_ASYNC_DRAIN=1` (off by default) to drain that queue. Under `MOCA_TENANCY=multi` the
   dequeue hands the worker grants instead of a key, so the control plane needs the grant ring and the
   inference listener configured — it refuses to boot without them. Poll
   `GET /v1/sessions/{id}/turns/{turnId}` for state and result. That body is **bounded**: the turn's
@@ -198,13 +199,13 @@ is the leaf result; both are specified in [Leaf envelope and result](leaf-and-en
   sha256, size, diffstat) and `result.artifacts` names what
   `GET /v1/sessions/{id}/turns/{turnId}/artifacts/{kind}` will serve whole, with an `ETag` — `patch`
   for the diff, `text` for the assistant's full reply that `summary` only clips. See
-  [dispatch archetypes](../concepts/dispatch-archetypes.md) for the operator steps.
+  [Dispatch work from an orchestrator](../concepts/dispatch-archetypes.md#async-fan-out) for the steps.
 - On a saturated pool the sync path waits with backoff (up to `KAGENTI_SYNC_SATURATION_WAIT_MS`, 30 s)
   and then returns 503 with `Retry-After` and `{"status":"failed","reason":"saturated"}`.
 
 ## Control plane
 
-The control-plane routes are listed in [`docs/api/openapi.yaml`](../../api/openapi.yaml). In outline:
+The control-plane routes are listed in [`openapi.yaml`](../../api/openapi.yaml). In outline:
 
 | Area           | Routes                                                                                                                                                                                                                                                     |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -212,110 +213,22 @@ The control-plane routes are listed in [`docs/api/openapi.yaml`](../../api/opena
 | Login          | `POST /v1/auth/device`, `/v1/auth/device/token`, `/v1/auth/token` (refresh), `/v1/auth/revoke`, `/v1/auth/revoke-all`, `GET /v1/me`                                                                                                                        |
 | Sessions       | `POST` and `GET /v1/sessions`, `GET`, `PATCH` and `DELETE /v1/sessions/{id}`, `GET /v1/sessions/{id}/resources`, `POST /v1/sessions/{id}/token`                                                                                                            |
 | Async turns    | `POST /v1/sessions/{id}/turns` (submit, `202`), `GET /v1/sessions/{id}/turns/{turnId}` (state, attempts, bounded result), `GET …/turns/{turnId}/artifacts/{kind}` (`patch` or `text`, whole), `DELETE` the turn path (cancel a `queued` or `running` turn) |
-| Events         | `GET /v1/events?since=` (SSE: the caller's own turn transitions, resumable by cursor) (API 1.34.0)                                                                                                                                                         |
+| Events         | `GET /v1/events?since=` (SSE: the caller's own turn transitions, resumable by cursor)                                                                                                                                                                      |
 | Models         | `GET /v1/models?credential=` (the models a credential's endpoint lists), `GET /v1/sessions/{id}/models` (the models the session's credential lists)                                                                                                        |
 | Credentials    | `GET /v1/credentials`, `PUT` and `DELETE /v1/credentials/{name}`                                                                                                                                                                                           |
 | Config bundles | `POST` and `GET /v1/config-bundles` (your own, newest first), `DELETE /v1/config-bundles/{digest}`                                                                                                                                                         |
+| Subjects       | `GET /v1/subjects`; `PUT`, `DELETE /v1/subjects/{subject}[/roles/admin]` (enroll, unenroll; grant with an optional `until`, revoke). See [Users, enrollment and roles](../../reference/users-and-roles.md)                                                 |
+| Templates      | `/v1/templates*`, `/v1/policy`, `/v1/quota*`, `/v1/hosts/*`. Mounted on every route profile, so a session and a Moca Sandbox client read the same templates. See the [Template API](../../sandbox/reference/templates-api.md)                              |
+| Sandboxes      | `/v1/sandboxes*`, on the `sandbox` and `combined` route profiles: Moca Sandbox's sandboxes, their tokens, modes and egress records. See [Call the sandbox API](../../sandbox/reference/direct-api.md)                                                      |
 | Internal       | `POST /internal/credentials` (session token → credential) and `POST /internal/turn-credentials` (queued turn id → credential, at dequeue): data plane only, both authenticated with `SH_EXCHANGE_TOKEN`                                                    |
-| Templates      | `GET /v1/templates`, `GET /v1/templates/{id}`, `GET /v1/templates/{id}/builds[/{build}]`, `GET /v1/templates/{id}/tags`: both route profiles (API 1.4.0)                                                                                                   |
-| Self-serve     | `POST /v1/templates`, `POST /v1/templates/{id}/builds`, `POST /v1/templates/{id}/builds/{build}/cancel`, `GET` and `PUT /v1/policy`, `GET /v1/quota`: both route profiles (API 1.5.0)                                                                      |
-| Template admin | `POST /v1/templates/{id}/tags`, `DELETE /v1/templates/{id}/tags/{tag}`, `PATCH /v1/templates/{id}` (the owner, or an admin), `PUT /v1/templates/{id}/owner` (an admin): both route profiles (API 1.8.0)                                                    |
-| Host agents    | `POST /v1/hosts/{host}/inventory`, `/builds/claim`, `/builds/{build}/log` and `/report`, `GET /v1/hosts/{host}/blobs/{digest}`: a host's own bearer, both route profiles (API 1.10.0)                                                                      |
-| Activation     | `POST /v1/templates/{id}/activate` and `/deactivate` (both route profiles); `GET /v1/hosts/{host}/wanted`, `POST /v1/hosts/{host}/workers/report` (a host's own bearer) (API 1.11.0)                                                                       |
-| Egress records | `GET /v1/sandboxes/{id}/egress` (the owner or an admin; sandbox profile); `POST /v1/hosts/{host}/egress` (a host's own bearer) (API 1.14.0)                                                                                                                |
-| Retire         | `POST /v1/templates/{id}/retire`, `DELETE /v1/templates/{id}/builds/{build}`: both route profiles (API 1.18.0)                                                                                                                                             |
-| Subjects       | `GET /v1/subjects`; `PUT`, `DELETE /v1/subjects/{subject}[/roles/admin]` (enroll, unenroll; grant with an optional `until`, revoke): both route profiles (API 1.20.0)                                                                                      |
-| Admin          | `PUT /v1/quota/{subject\|default}`, `POST /v1/templates/{id}/builds/{build}/reject`: admins, both route profiles (API 1.21.0)                                                                                                                              |
 
 `POST /v1/sessions` takes an optional `model`, and `PATCH /v1/sessions/{id}` with `{"model": ID}` switches it (`null`
 returns the session to the deployment default). A turn already running keeps its model; the next turn uses the new one.
-An async turn is the exception, and it is not a next turn either: a turn already **queued** keeps the model it was
-submitted with, however long it waits, because the turn record pins `model` and `sandboxTier` at submission and
-`/internal/turn-credentials` reads them from the record ([#388](https://github.com/rossoctl/moca/issues/388)). The
-switch applies to turns submitted after it.
+An async turn that is already **queued** also keeps the model it was submitted with, however long it waits, because the
+turn record pins `model` and `sandboxTier` at submission. The switch applies to turns submitted after it.
 The id is checked against the credential's catalog (400 `model_unavailable` when it is not listed); when the endpoint
 cannot list its models, the id is accepted unverified and the answer has `modelVerified: false`. Only the two list routes
-answer 503 `model_catalog_unavailable`. These routes came with API 1.1.0; see the [changelog](../../api/CHANGELOG.md).
-
-The template read routes came with API 1.4.0 and mount on both route profiles, so a session's brain and a sandbox client
-read the same templates. With `SH_PROVENANCE_DIR` set, templates live in the control plane's template store
-(`SH_SANDBOX_TEMPLATES` is imported into it once); unset, they come from the env list at every start. Each template is a
-name over its builds, with tags naming builds (`default` is what a bare id names), and each registered build reports its
-readiness from the relay's presence: `active`, `inactive`, or `unknown` when presence cannot be read. A sandbox create
-names `id`, `id:tag` or `id@<build id>`, resolved to one build at creation and kept for the sandbox's life (the Sandbox
-shows `buildId`). A `private` template, like an unknown id or build, answers 404 `template_not_found` to anyone but its
-owner and admins. See the [template lifecycle spec](../../specs/2026-11-03-template-lifecycle-and-provenance-design.md).
-
-The self-serve routes came with API 1.5.0 and need `SH_PROVENANCE_DIR`. An enrolled client creates a template from an
-image pinned by digest; the deployment's policy (`GET /v1/policy`, set by an admin with `PUT`) checks it before anything
-is queued, and a refusal is 422 `policy_refused` naming the gating rule
-([GATING-RULES.md](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md)). Ids are unique per deployment
-(409 `template_exists`); quotas are per subject (429 `quota_exceeded` naming which; `GET /v1/quota` shows them). A create
-with the same inputs as a build of the caller's own template answers that build, `reused: true`.
-
-The template admin routes came with API 1.8.0 and need `SH_PROVENANCE_DIR`. A template's owner, or an admin, moves tags
-onto a registered build (`id:tag`, and the bare `id` for `default`, then name it for new sandboxes and sessions; those
-already created keep their build), removes a tag (never `default`; the build stays), and changes the description or the
-visibility (`private` hides it from other subjects, as a 404). An admin transfers a template to another enrolled subject
-(`github:<id>` or `oidc:<sub>`), including one the deployment declared, which has no owner until then. Each change is a
-provenance record (`tag`, `visibility` or `owner`) naming the new value and the one before.
-The host routes came with API 1.10.0. A KVM host's agent (`deploy/sbx/host-agent.sh`) claims queued builds, builds them
-with `template-build.sh` and reports them, with its own bearer (`SH_TEMPLATE_HOSTS`, `SH_HOST_TOKEN_<ID>`); the control
-plane registers a built build or rejects it, by policy, naming the rule. A client follows its build by the create's handle
-through `queued`, `building`, `probing` and `registered` (or `failed` with `reason.step`, `rejected` with `reason.rule`).
-
-Activation came with API 1.11.0. A client takes or renews a lease on a registered build (`activate`, 60 s to a day a
-grant, renewals unlimited); a build is wanted running only while a lease stands, and the host agents start and stop the
-installed workers by each host's wanted state. A build no host holds is 409 `template_unavailable`; one whose holders are
-all at their active limit with leased builds is 409 `no_active_slot` with `Retry-After`; over the subject's `active` quota
-is 429 `quota_exceeded`. With template hosts configured, a sandbox create on a build that is not active takes the
-caller's lease and answers 409 `template_not_active` with `Retry-After` (`activate: false` starts nothing). A template
-imported from `SH_SANDBOX_TEMPLATES` is never gated (the deployment runs its worker) and takes no lease.
-
-Egress records came with API 1.14.0. A sandbox's egress log (`GET /v1/sandboxes/{id}/egress`) holds the KVM host's
-egress proxy events for it, shipped by the host agent; the sandbox's end record names the log's sha256. Paths are logged
-without query, fragment or userinfo, and an injected credential appears by name only, but a secret a guest puts in a URL
-path segment is logged as sent. See the [egress records spec](../../specs/2026-11-08-sandbox-egress-records-design.md).
-
-Retire came with API 1.18.0. The template's owner, or an admin, retires a whole template (`POST
-/v1/templates/{id}/retire`, with an optional `reason`) or one build (`DELETE /v1/templates/{id}/builds/{build}`). A
-retired build's leases go and its holding hosts are told to stop its worker; it is never served again: a sandbox create
-or an activation naming it, a tag of it or a template whose every build is retired is 410 `template_retired`. A retire
-is refused 409 `build_in_use` while a live sandbox runs on the build, and is idempotent. Each build retired writes a
-`retire` record naming the caller, the status before and the build's `build` record. A retire cannot be undone: a new
-build of the template is the way back. Each build lists `heldBy`, the hosts still holding its snapshot, and a retired
-build reports `capacity` while its worker still runs (null once its host has stopped it). Since API 1.19.0
-([#743](https://github.com/rossoctl/moca/issues/743)) each holding host's agent then removes the build's worker and
-snapshot (the wanted state's `remove`) and reports it, a `retire` record by `host:<id>` with `event: removed`, and
-`heldBy` drops the host. `mocactl sbx templates retire --wait` waits for the stop and for `heldBy` to empty, and
-returns at once for a build no host holds (`heldBy` null or empty: no host agent stops its worker) and for a `shared`
-one (its snapshot or worker serves a build neither retired nor rejected, so its worker is kept running for that build).
-
-Who is enrolled and who is an admin (API 1.20.0, with a template store): the deployment's settings
-(`SH_ALLOWED_SUBJECTS`, `SH_ADMIN_SUBJECTS`) are the bootstrap, and admins add to them through `/v1/subjects`: any admin
-reads the list, only an admin named in `SH_ADMIN_SUBJECTS` changes it. Roles and enrollment are evaluated per request, so
-a grant, a revoke or a lapsed `until` takes effect at the subject's next request; a token's `roles` claim reports what
-held when it was minted. A subject is `github:<numeric id>` or `oidc:<provider sub>`, never `test:<n>`. See the
-[enrollment and roles spec](../../specs/2026-11-08-enrollment-and-roles-api-design.md).
-
-The admin routes came with API 1.21.0. An admin sets the deployment default quota (`PUT /v1/quota/default`) or one
-subject's override (`PUT /v1/quota/{subject}`, `github:<numeric id>` or `oidc:<provider sub>`; a body of `null` removes
-it). A quota holds `templates`, `buildsQueued`, `active` and, optionally, `owned` (a write without `owned` keeps the
-target's; a subject whose override has none has the default's). Overrides live in the policy (`quotaBySubject`), so each
-change is a `policy` record naming the admin, enforced at once; `?expect=` (the value read, as JSON percent-encoded into the query, e.g.
-`?expect=%7B%22templates%22%3A3%2C%22buildsQueued%22%3A1%2C%22active%22%3A1%7D`, or `?expect=null` for no override)
-makes it a compare-and-set on the four counters, 409 `quota_changed` with nothing written when the quota is no longer
-that value. A `PUT /v1/policy` stores the whole policy, overrides included: with `?expect=` (the `digest` that
-`GET /v1/policy` answered) it is refused 409 `policy_changed`, nothing written and the body's `digest` the policy's now,
-if anything changed since that read; without it, it replaces the policy as sent. `GET /v1/quota` shows the limits that apply to the caller, `quotaSource` (`subject` or `default`) and
-`ownedSource`, the same for `owned` alone. An admin also
-rejects a registered build after the fact (`POST /v1/templates/{id}/builds/{build}/reject {reason}`): it becomes
-`rejected` (`reason.rule: admin`), its leases go and its holding hosts are told to stop its worker, as for a retire (but not to remove it), and a
-sandbox create naming it is 400 `unknown_template`. A `reject` record names the admin, the reason and the build's `build`
-record; a reject is refused 409 `build_in_use` under a live sandbox, is idempotent, and cannot be undone.
-`mocactl sbx templates quota TARGET` sets a quota from the terminal (`--owned N` for `owned`). A quota write without
-`owned` keeps the target's current `owned`, so to return one subject's `owned` to the default, remove its override
-(`--clear`, or a body of `null`) and then set its quota again.
+answer 503 `model_catalog_unavailable`.
 
 Another user's session returns 404, not 403. Control-plane error codes and statuses: 400
 (`invalid_json`, `invalid_request`, `invalid_grant`, `subject_conflict`, `session_mismatch`,
@@ -324,14 +237,14 @@ Another user's session returns 404, not 403. Control-plane error codes and statu
 `credential_not_found`, `template_not_found`, `turn_not_found`), 409 (`template_exists`, `turn_not_cancellable`, `turn_not_claimable`, `no_active_slot`, `template_unavailable`, `template_not_active`, `build_in_use`, `bootstrap_subject`, `self_revoke`, `admin_granted`, `quota_changed`, `policy_changed`), 410 (`device_code_expired`, `template_retired`), 422 `policy_refused`, 428 `authorization_pending`, 429
 (`quota_exceeded`, `bundle_quota_exceeded`, `async_quota_exhausted`), 500 `internal_error`, 501
 `workload_runs_unavailable`, 502 `identity_provider_misconfigured`, 503
-(`credential_unavailable`, `redis_unavailable`, `model_catalog_unavailable`). The list may not be complete; the mapping is in
-`packages/control-plane/src/errors.ts`.
+(`credential_unavailable`, `redis_unavailable`, `model_catalog_unavailable`). Every code is in the `Error` schema of
+[`openapi.yaml`](../../api/openapi.yaml); what to do about each is in [Build a client](../../api/client-guide.md#errors).
 
 Note that the same `config_bundle_not_found` is 404 on the control plane and 410 on the harness.
 
-## Known gaps
+## Not in the OpenAPI files
 
-- The supervisor's 429 `overloaded` answer is not in `docs/api/harness-openapi.yaml`.
+- The supervisor's 429 `overloaded` answer is not in `harness-openapi.yaml`.
 - `harness-openapi.yaml` describes `/v1/runs/status` as for an async run; sync runs are stored and
   pollable too.
 - `prompt` is only checked for presence; how a non-string behaves is not specified.

@@ -1,21 +1,26 @@
+---
+sidebar_position: 3
+---
+
 # Sandboxes and tiers
 
-> **Preview.** Describes the P6 runtime on `main` as of 2026-10-12. The microVM tier is implemented with
-> documented limits; see [MicroVM tier (P4)](../../operate/harness/microvm-tier.md).
+> **Preview.** Harness sandboxes and tiers are implemented but not yet declared Stable; interfaces
+> and limits may change. Known limits: [MicroVM limits](#microvm-limits).
 
 A **sandbox** is where a session's tools run ([Brain and hands](brain-and-hands.md)). A **tier** is an
 operator-defined class of sandbox. A deployment can offer one tier or several, and each session picks one
-when it is created.
+when it is created. This page explains what each tier isolates and how a session finds its sandbox.
+Installing the microVM tier is [MicroVM tier](../../operate/harness/microvm-tier.md).
 
 ## The two tiers
 
-|               | Container tier                                  | MicroVM tier (P4)                                                                                                    |
-| ------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| What it is    | A container running a `remote-worker`           | A `microvm-worker` that runs each `Exec` in its own Firecracker microVM, behind the same `Attach` contract           |
-| Typical host  | Any Docker, podman or Kubernetes host           | A Linux host with `/dev/kvm` (verified on an AWS `m8i.xlarge` with nested virtualization)                            |
-| Workspace     | Container-local; lost if the container restarts | Persists between turns in a per-workspace disk image; a fresh VM per tool call                                       |
-| Network       | See below                                       | **None**: the guest has no NIC, so `curl` and `git` to the internet fail                                             |
-| Where it runs | VM, Compose, Kubernetes                         | On a P6 VM host, or on an external KVM host attached to an in-cluster relay over TLS (documented for OpenShift only) |
+|               | Container tier                                  | MicroVM tier                                                                                                             |
+| ------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| What it is    | A container running a `remote-worker`           | A `microvm-worker` that runs each `Exec` in its own Firecracker microVM, behind the same `Attach` contract               |
+| Typical host  | Any Docker, podman or Kubernetes host           | A Linux host with `/dev/kvm` (verified on an AWS `m8i.xlarge` with nested virtualization)                                |
+| Workspace     | Container-local; lost if the container restarts | Persists between turns in a per-workspace disk image; a fresh VM per tool call                                           |
+| Network       | See below                                       | **None**: the guest has no NIC, so `curl` and `git` to the internet fail                                                 |
+| Where it runs | VM, Compose, Kubernetes                         | On a single-VM host, or on an external KVM host attached to an in-cluster relay over TLS (documented for OpenShift only) |
 
 MicroVMs inside a Kubernetes cluster are not supported; the KVM host stays outside the cluster.
 
@@ -34,13 +39,12 @@ MicroVMs inside a Kubernetes cluster are not supported; the KVM host stays outsi
 
 ### MicroVM limits
 
-From the verified install notes: the guest has no network device, and reaches only the hosts on
-`moca-egress`'s allowlist, through the host's proxy and without credentials (P4.1, #277); each tool
-call starts a fresh VM, by design (ADR-0035), and destroying it dominates latency (#307); an idle
-workspace is silently reset after its idle time, which the turn is not told about (#338, open); and nothing binds a `workspace_key` to a user, so any holder
-of the relay exec token can target any workspace. Warm standby VMs, the design that keeps VM creation off the
-request path, are in [ADR-0035](../../adrs/0035-per-exec-microvm-warm-standby.md); the install notes do not
-verify them, and no published density or latency figures exist in this repository.
+- The guest has no network device. It reaches only the hosts on `moca-egress`'s allowlist, through
+  the host's proxy and without credentials.
+- Each tool call starts a fresh VM, by design. Destroying the VM dominates a call's latency.
+- Nothing binds a `workspace_key` to a user, so any holder of the relay exec token can target any
+  workspace.
+- No density or latency figures are published yet.
 
 ## How a sandbox joins
 
@@ -92,10 +96,8 @@ saturated the turn gets 503 `sandbox_unavailable` with `Retry-After`.
   (`.moca-seeded`) keeps it from running again; after a workspace reset it runs again. Its output is in
   the workspace's `.moca-seed.log`. A seed must be safe to re-run: a failed one leaves no marker.
 - An affine sandbox that now serves another template (or none) moves the session at once, with reason
-  `retiered`. The design is
-  [`docs/specs/2026-10-30-session-sandbox-templates-design.md`](../../specs/2026-10-30-session-sandbox-templates-design.md);
-  installing a templated P4 worker is in
-  [MicroVM tier (P4)](../../operate/harness/microvm-tier.md#a-templated-p4-worker-session-templates).
+  `retiered`. Installing a templated microVM worker is in
+  [MicroVM tier](../../operate/harness/microvm-operations.md#session-templates).
 
-An affinity move never loses a workspace silently: the session either waits or is told it was reset. Idle
-reclaim (`SH_WORKSPACE_IDLE`) is still silent on both tiers (#338).
+A workspace is never lost silently: on a move the session either waits or is told it was reset, and an
+idle reclaim (`SH_WORKSPACE_IDLE`) on either tier is reported on the next turn with reason `reclaimed`.
