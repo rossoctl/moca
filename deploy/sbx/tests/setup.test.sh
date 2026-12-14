@@ -2617,3 +2617,40 @@ pol_reset
 ! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NO_CP_POD=1 || fail 'no ready pod, yet the run passed'
 grep -q 'no ready moca-control-plane pod' "$TMP/out" && [[ -z "$(reqs)" ]] || fail "no ready pod: $(tail -2 "$TMP/out")"
 pass 'a PUT the control plane refuses, and no ready pod, fail the run with the reason, nothing written'
+
+# 23. SBX_CP_MEMORY_MI and SBX_CP_HEAP_MI (#1331): the control plane's memory limit, its request and
+# Node's heap ceiling, together. Unset, the base's values render and the entrypoint sizes the heap.
+cp_mem() { robj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | [.resources.requests.memory, .resources.limits.memory, ([.env[]? | select(.name == "NODE_OPTIONS") | .value] | join(","))] | join(" ")'; }
+reset_state
+run_setup true || fail "the run without SBX_CP_MEMORY_MI failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '256Mi 512Mi ' ]] || fail "unset, the base's values should render with no NODE_OPTIONS: '$(cp_mem)'"
+cp_hash0="$(pod_hash moca-control-plane)" relay_hash0="$(pod_hash sandbox-relay)"
+run_setup export SBX_CP_MEMORY_MI=2048 || fail "SBX_CP_MEMORY_MI=2048 failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '1024Mi 2048Mi --max-old-space-size=1536' ]] || fail "2048: '$(cp_mem)'"
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash0" && "$(pod_hash sandbox-relay)" == "$relay_hash0" ]] ||
+  fail 'SBX_CP_MEMORY_MI moved a settings hash: it is in no setting'
+[[ "$(robj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | [.resources.requests.cpu, .resources.limits.cpu] | join(" ")')" == '100m 500m' ]] ||
+  fail 'the CPU request and limit did not survive the merge'
+[[ "$(robj Deployment moca-control-plane | jq '[.spec.template.spec.containers[] | select(.name == "control-plane") | .env[] | select(.name == "SH_ROUTE_PROFILE")] | length')" == 1 ]] ||
+  fail 'the env merge lost the overlay settings'
+[[ "$(robj Deployment moca-control-plane | jq '[.spec.template.spec.containers[] | select(.name == "control-plane") | .env[] | select(.name == "CONTAINER_MEMORY_LIMIT_MI")] | length')" == 1 ]] ||
+  fail "the env merge lost the entrypoint's Downward API limit"
+render_a="$(robj Deployment moca-control-plane)"
+run_setup export SBX_CP_MEMORY_MI=2048 || fail "the second SBX_CP_MEMORY_MI=2048 run failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(robj Deployment moca-control-plane)" == "$render_a" ]] || fail 'the same input rendered another control plane'
+run_setup export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=700 || fail "an explicit heap failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '512Mi 1024Mi --max-old-space-size=700' ]] || fail "1024/700: '$(cp_mem)'"
+reset_state
+refuse_each reset_state '' \
+  'export SBX_CP_MEMORY_MI=256 => SBX_CP_MEMORY_MI must be the control plane.s memory limit in MiB, 512-16384' \
+  'export SBX_CP_MEMORY_MI=2Gi => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_MEMORY_MI=20000 => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_MEMORY_MI=01024 => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI' \
+  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI must be at least 256 and under SBX_CP_MEMORY_MI \(1024\)' \
+  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=128 => SBX_CP_HEAP_MI must be at least 256'
+pass 'SBX_CP_MEMORY_MI renders the limit, half as the request and NODE_OPTIONS (3/4 by default), moves no settings hash, keeps the CPU values and the env; unset renders the base; bad values are refused before anything is applied'

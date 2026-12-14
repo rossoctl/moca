@@ -27,6 +27,13 @@ advice in the deploy README and not tested. If `SH_WORKERS` were unset, W would 
 | Each sandbox              | 10m / 64Mi       | memory 512Mi               |
 | ghostunnel (OpenShift)    | 10m / 32Mi       | memory 64Mi                |
 
+The control plane's image sets Node's heap ceiling (`--max-old-space-size`) to three quarters of the container's
+memory limit, 384 MiB under the base's 512Mi, unless `NODE_OPTIONS` already pins one (#1094). Its sandbox creates are
+capped per replica by `SH_SANDBOX_MAX_CONCURRENT_CREATES` (`SBX_MAX_CONCURRENT_CREATES` in `deploy/sbx/setup.sh`). A
+sandbox service deployment raises the limit with `setup.sh`'s `SBX_CP_MEMORY_MI` (and the heap ceiling with
+`SBX_CP_HEAP_MI`; [settings](../sandbox-service/settings.md#optional-inputs)); other overlays set the limit in a patch
+of their own.
+
 ## Adding capacity
 
 - **More concurrent turns:** add supervisor pods (`replicas` in an overlay). Workers share only Redis. The Service
