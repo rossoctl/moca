@@ -14,7 +14,7 @@
 # replaces the credentials projected volume's whole source list, which would collide with this
 # overlay's, and it requires a Secret (sbx-template-hosts) that deploy/k8s/setup.sh does not write.
 # Without SH_PROVENANCE_DIR the control plane serves templates from SH_SANDBOX_TEMPLATES and
-# `sbx quota` answers 400 (docs/operate/harness/kubernetes.md §12.6).
+# `sbx quota` answers 400 (docs/operate/harness/kubernetes-options.md#moca-sandbox-in-the-same-namespace---profile).
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 # The sandbox service's own objects: the exec Route and its TLS sidecar (reused from
