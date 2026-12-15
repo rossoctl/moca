@@ -1211,14 +1211,16 @@ check "the virtio-fs preflight message tells the operator Firecracker CI kernels
 check "the virtio-fs preflight message directs the operator to cloud-hypervisor's own recommended kernel" \
   "$([ "$(printf '%s\n' "$pf_body" | grep -cF 'recommended kernel')" -ge 1 ] && echo yes || echo no)" "yes"
 
-# Two kernel checks live in preflight now -- the guest-version floor and the
-# virtio-fs arm -- and each says 'is missing or unreadable', requires 'strings'
-# and names binutils for its own refusal. Exactly two of each: one more is a
-# third copy nobody owns, one fewer is a check that lost its guard.
+# Two kernel checks live in preflight -- the guest-version floor and the
+# virtio-fs arm -- and each says 'is missing or unreadable' for its own
+# refusal: exactly two. Only the virtio-fs arm still requires 'strings'
+# (binutils): the guest-version read is a plain grep with no prerequisite,
+# so exactly one of each of those -- one more is a copy nobody owns, one
+# fewer is a check that lost its guard.
 check "the two kernel checks in preflight each distinguish a missing/unreadable --kernel" \
   "$([ "$(printf '%s\n' "$pf_body" | grep -cF 'is missing or unreadable')" -eq 2 ] && echo yes || echo no)" "yes"
-check "the two kernel checks in preflight each require the 'strings' tool and name the binutils package if absent" \
-  "$([ "$(printf '%s\n' "$pf_body" | grep -cF "'strings' is required")" -eq 2 ] && [ "$(printf '%s\n' "$pf_body" | grep -cF 'binutils')" -eq 2 ] && echo yes || echo no)" "yes"
+check "only the virtio-fs kernel check requires the 'strings' tool and names the binutils package if absent (the guest-version read is a plain grep)" \
+  "$([ "$(printf '%s\n' "$pf_body" | grep -cF "'strings' is required")" -eq 1 ] && [ "$(printf '%s\n' "$pf_body" | grep -cF 'binutils')" -eq 1 ] && echo yes || echo no)" "yes"
 
 # Behavioral assertion, not just source inspection: extract the virtio-fs
 # if-block's own source (same extraction-and-sourcing pattern already used for
@@ -1472,12 +1474,14 @@ if [ -n "$gk_block_body" ]; then
   )
   grep -qF 'carries no version banner' "$gk_tmpdir/bannerless.err" && gk_ok_bannerless_msg=yes
 
-  # 4b) a vmlinux-SIZED kernel passes under set -euo pipefail: the banner sits
-  #     early and megabytes of strings follow, so awk's exit SIGPIPEs strings
-  #     past the 64 KiB pipe buffer and, without the || true on the pipeline,
-  #     pipefail returns 141 and set -e ends preflight silently -- on exactly
-  #     the real kernels the check exists to admit. The tiny fixtures above
-  #     cannot trip it: strings finishes writing before awk exits.
+  # 4b) a vmlinux-SIZED kernel passes under set -euo pipefail. This is the
+  #     regression guard for the round-3 bug (awk's exit SIGPIPEd strings
+  #     mid-write on a real vmlinux; pipefail turned it into a silent abort
+  #     on exactly the kernels the check admits) and stays even though the
+  #     read is now a single grep with no pipeline to SIGPIPE: any future
+  #     reintroduction of an early-exiting reader shows up here first. The
+  #     tiny fixtures above cannot trip that class: their writers finish
+  #     before any reader could exit.
   # Captured the way the vfs scenarios capture theirs (out="$( ( ... ) 2>&1 )";
   # rc=$?): a `(...) || handler` would put the subshell in a tested context,
   # and set -e is then disabled INSIDE it entirely -- the 141 the scenario

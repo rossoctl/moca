@@ -12,7 +12,9 @@
 #
 #   1. preflight   -- confirm THIS host can produce a snapshot THIS host (or one
 #                      identical to it) can later restore: /dev/kvm, cgroups v2, no
-#                      swap, kernel new enough for what the VMM needs. Restore
+#                      swap, and that the supplied --kernel is a vmlinux whose own
+#                      version banner is >= 5.18 (the VMGenId PRNG reseed, spec
+#                      §2.4 -- a guest-kernel property, not this host's). Restore
 #                      requires identical hardware and software (spec §2.4), so the
 #                      snapshot is built on the target instance type, not cross-built.
 #                      For --vmm cloud-hypervisor specifically, also confirms the
@@ -952,18 +954,16 @@ preflight() {
     echo "build-snapshot.sh: --kernel $KERNEL is missing or unreadable" >&2
     exit 1
   fi
-  if ! command -v strings >/dev/null 2>&1; then
-    echo "build-snapshot.sh: 'strings' is required to read --kernel's version" >&2
-    echo "  (binutils; the same tool the virtio-fs preflight below uses)" >&2
-    exit 1
-  fi
-  local guest_release
-  # || true as the virtio-fs check below guards its own strings pipeline: awk's
-  # exit on the first match closes the pipe while strings still has a real
-  # vmlinux's megabytes to write, so strings dies on SIGPIPE; under set -o
-  # pipefail the substitution returns 141 and set -e would end preflight here,
-  # silently, on exactly the kernels this check exists to admit.
-  guest_release="$(strings "$KERNEL" 2>/dev/null | awk '/^Linux version /{print $3; exit}' || true)"
+  local guest_release banner
+  # The banner is compiled into every vmlinux; grep reads it with no extra
+  # tool prerequisite (unlike the virtio-fs arm below) and, as a
+  # single command with no pipeline, nothing an early-exiting reader can
+  # SIGPIPE mid-write (the round-3 bug: awk's exit killed strings while it
+  # still had a real vmlinux's megabytes to write, and pipefail turned that
+  # into a silent abort on exactly the kernels this check admits). || true:
+  # no match is the bannerless refusal below, not an abort.
+  banner="$(grep -a -m1 -o 'Linux version [^ ]*' -- "$KERNEL" 2>/dev/null || true)"
+  guest_release="${banner#Linux version }"
   if [ -z "$guest_release" ]; then
     echo "build-snapshot.sh: --kernel $KERNEL carries no version banner" >&2
     echo "  (not a vmlinux? a compressed bzImage, e.g. a distro /boot/vmlinuz," >&2
