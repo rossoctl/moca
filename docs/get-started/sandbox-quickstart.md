@@ -124,7 +124,8 @@ mocactl sbx status
 
 ```text
 the sandbox has changed 1 file (+1 -1) since the last pull:
-  M src/app.py  +1 -1
+  M src/app.py  9 B  +1 -1
+the patch is 133 B: mocactl sbx pull prints it; mocactl sbx pull --apply applies it here, unless it writes files a pull never changes
 ```
 
 Apply the changes to your working tree:
