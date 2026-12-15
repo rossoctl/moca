@@ -184,7 +184,9 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
 - **"sandbox failure: … no live worker for sandbox …"**: the template's worker is not attached,
   usually because the KVM host is down or being maintained. For a template made with
   `mocactl sbx templates create`, `mocactl sbx templates show ID` says why, when its host has
-  reported a reason. Nothing you can fix; tell your operator, and wait.
+  reported a reason: in a sentence (`why`), or as a code in the build's row
+  (`unavailable (memfile_mismatch)`). If it names a reason listed under [Templates](#templates), do
+  what that entry says; otherwise there is nothing you can fix: tell your operator, and wait.
 - **"template busy; retry later"**: too many users on that template at once. Retry in a while.
 - **`403` or `CONNECT tunnel failed` from `curl`, `pip` or `git`**: the host is not on the
   deployment's egress allowlist, or the template has no egress. Retrying does not help: ask your
@@ -251,6 +253,15 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   **"template '…' build … cannot start yet: installing its worker on host … failed (…); the host
   tries again in N s"**: the host retries on its own. If it still fails after a few retries, tell
   an admin.
+- **"every host holding this build reports its memory file is not the guest's size"** (an
+  activation, a sandbox create, a sandbox token mint or a command such as `run`,
+  `409 template_unavailable` with `reason: memfile_mismatch`), or `templates activate --wait`
+  exiting 1 with "cannot become active: unavailable: every host holding it reports its memory file
+  is not the guest's size (rebuild it)"; `templates show` gives the code in the build's row,
+  `unavailable (memfile_mismatch)`. Waiting won't fix it. Delete the sandboxes on the build first
+  (a retire is refused `409 build_in_use` while one runs on it or a session is pinned to it),
+  retire the build and wait for it (`mocactl sbx templates retire ID --build B --wait`), then
+  create it again; or change the spec or image. On a template you don't own, tell its owner.
 - **Exit 5**: a `templates follow`, `templates activate --wait` or `templates retire --wait`, or a
   create waiting for a queue slot, ran out of time, with what it was waiting for; nothing was
   undone. Run it again, or with a longer `--timeout`
