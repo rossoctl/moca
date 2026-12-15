@@ -105,6 +105,7 @@ func Cases() []Case {
 		{"lookup_cached_single_flight", lookupCachedSingleFlight},
 		{"credential_revoked_mid_connection_401", credentialRevokedMidConnection401},
 		{"credential_selected_by_path_prefix", credentialSelectedByPathPrefix},
+		{"credential_repo_scoped_git_clone_path", credentialRepoScopedGitClonePath},
 		{"path_traversal_refused_when_path_scoped", pathTraversalRefusedWhenPathScoped},
 		{"credential_sets_every_header", credentialSetsEveryHeader},
 		{"credential_port_scoped", credentialPortScoped},
