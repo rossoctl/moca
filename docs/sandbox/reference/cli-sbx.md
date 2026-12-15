@@ -122,11 +122,18 @@ a repository's sandbox, in the order you use it:
                                                  whole; a refusal before start: retried, 75, as
                                                  run's; --sandbox: the sandbox to write to)
   mocactl sbx status [--sandbox SANDBOX]         the files the sandbox has changed since the last
-                                                 pull, with their line counts (changes nothing;
-                                                 --sandbox: the sandbox to look at)
-  mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
+                                                 pull, biggest first, with their sizes and line
+                                                 counts (a new or removed directory of over 20
+                                                 files is one line), then the patch's size and
+                                                 whether one pull carries it (at any size; changes
+                                                 nothing; --sandbox: the sandbox to look at)
+  mocactl sbx pull [--apply] [-o FILE] [--exclude PATH]... [PATH ...]
+                                                 the sandbox's changes as a patch, on stdout or in
                                                  FILE (--apply: apply it here, list the files it
-                                                 changed, then advance the sandbox's baseline)
+                                                 changed, then advance the sandbox's baseline;
+                                                 PATH: only the changes there, a file or a
+                                                 directory, from here; --exclude: not those; the
+                                                 rest stays to pull)
   mocactl sbx push [--force] [--include-secrets] [--max-push MiB] [--max-file MiB]
                                                  push the working tree again
                                                  (refused while the sandbox has changes not yet

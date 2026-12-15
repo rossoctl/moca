@@ -1,5 +1,5 @@
-import { rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { ApiError, TOKEN_CODES } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
 import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
@@ -44,20 +44,24 @@ import {
   bindingUrl,
   capture,
   hasUnpulled,
+  listChanges,
+  MAX_STDOUT,
   patchChanges,
   planPush,
   pushTree,
   repoId,
   UnpulledError,
   writeBinding,
+  type ChangeList,
   type FileChange,
+  type PullSelection,
   type PushPlan,
 } from './push.js';
 
 /**
  * `mocactl sbx up`, `push` and `pull` (SBX0 §6.1, §6.2): the commands over push.ts. Every message
  * is on stderr; stdout carries only what a script reads (the sandbox id from `up`, the patch from
- * `pull`, the file list from `status`).
+ * `pull`, the list of changes from `status`).
  */
 
 /** The template `up` and `create` use when none is given (spec §6.1). */
@@ -194,6 +198,46 @@ export interface PullFlags {
   out?: string;
   /** Where `--apply` applies: the repository root. */
   root?: string;
+  /** The changes to take: PATHs and --exclude PATHs, from the root (pullSelection). */
+  select?: PullSelection;
+}
+
+/**
+ * pull's PATHs and --exclude PATHs as PullSelection's paths from the root, or why one cannot be:
+ * in a repository (`root`), each relative to `cwd`, as git takes them; outside one (`pull
+ * --sandbox` reads no repository), each from the workspace's root. A path need not exist here: the
+ * sandbox's new files do not.
+ */
+export function pullSelection(
+  root: string | undefined,
+  cwd: string,
+  paths: string[],
+  exclude: string[],
+): PullSelection | string {
+  const top = root === undefined ? undefined : realpathSync(root);
+  // The real directory, as git gives the root: on macOS, /tmp is /private/tmp.
+  const here = top === undefined ? undefined : realpathSync(cwd);
+  const from = (p: string): string | undefined => {
+    if (top === undefined && posix.isAbsolute(p)) return undefined;
+    const rel = top === undefined ? posix.normalize(p) : relative(top, resolve(here!, p));
+    if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return undefined;
+    return rel === '' || rel === '.' || rel === './' ? '.' : rel.replace(/\/+$/, '');
+  };
+  const out: PullSelection = { paths: [], exclude: [] };
+  for (const [list, given] of [
+    [out.paths, paths],
+    [out.exclude, exclude],
+  ] as const) {
+    for (const p of given) {
+      if (p === '') return 'a PATH is empty';
+      const rel = from(p);
+      if (rel === undefined) {
+        return `${p} is outside the ${top === undefined ? "sandbox's workspace" : 'repository'}`;
+      }
+      list.push(rel);
+    }
+  }
+  return out;
 }
 
 /**
@@ -208,7 +252,7 @@ export async function cmdPull(
   factory?: ExecFactory,
 ): Promise<number> {
   return withExec(c, id, factory, async (x) => {
-    const { patch, tree } = await capture(x.exec, undefined, { signal: c.signal });
+    const { patch, tree, rest } = await capture(x.exec, undefined, { signal: c.signal }, f.select);
     if (patch.length === 0) {
       c.io.err('nothing to pull');
       return SBX_EXIT.ok;
@@ -252,32 +296,115 @@ export async function cmdPull(
         changesText(changes.slice(0, MAX_LISTED)) +
         (more ? `\n${more}` : ''),
     );
+    if (rest) {
+      c.io.err('the sandbox has other changes still to pull; mocactl sbx status lists them');
+    }
     return SBX_EXIT.ok;
   });
 }
 
 /**
- * `mocactl sbx status`: every file in the sandbox's patch since the last pull, one a line, on
- * stdout (empty when there is none); the heading and the hint are on stderr. It runs none of
- * `pull --apply`'s checks, which may still refuse the patch whole (agent configuration, hooks,
- * .git, .sbx, a nested repository). Read-only: nothing is applied and the baseline stays.
+ * `mocactl sbx status`: what the sandbox changed since the last pull, one file a line with its size
+ * (statusRows), on stdout (empty when there is none); the heading, and the patch's size with
+ * whether a pull carries it, are on stderr. The list is built in the sandbox, so it works at any
+ * patch size, and counts new files as a pull does. It runs none of `pull --apply`'s checks, which
+ * may still refuse the patch whole (agent configuration, hooks, .git, .sbx, a nested repository).
+ * Read-only: nothing is applied and the baseline stays.
  */
 export async function cmdStatus(c: SbxCtx, id: string, factory?: ExecFactory): Promise<number> {
   return withExec(c, id, factory, async (x) => {
-    const { patch } = await capture(x.exec, undefined, { signal: c.signal, listing: true });
-    if (patch.length === 0) {
+    const list = await listChanges(x.exec, undefined, { signal: c.signal });
+    if (list.changes.length === 0) {
       c.io.err('no changes in the sandbox since the last pull');
       return SBX_EXIT.ok;
     }
-    const changes = await patchChanges(patch);
-    c.io.err(`the sandbox has changed ${changesHead(changes)} since the last pull:`);
-    c.io.out(changesText(changes) + '\n');
-    c.io.err(
-      'mocactl sbx pull prints the patch; mocactl sbx pull --apply applies it here, unless it ' +
-        'writes files a pull never changes',
-    );
+    c.io.err(`the sandbox has changed ${changesHead(list.changes)} since the last pull:`);
+    c.io.out(changesText(statusRows(list)) + '\n');
+    c.io.err(patchSizeText(list));
     return SBX_EXIT.ok;
   });
+}
+
+/** The patch's size, and whether one pull carries it (with the tree id's line before it). */
+export function patchSizeText(l: ChangeList): string {
+  if (l.pullBytes <= MAX_STDOUT) {
+    return (
+      `the patch is ${sizeText(l.patchBytes)}: mocactl sbx pull prints it; mocactl sbx pull ` +
+      '--apply applies it here, unless it writes files a pull never changes'
+    );
+  }
+  // Just over the limit, a size to one decimal reads as the limit itself: give the bytes.
+  const limit = MAX_STDOUT - (l.pullBytes - l.patchBytes);
+  const near = sizeText(l.patchBytes) === sizeText(MAX_STDOUT);
+  return (
+    `the patch is ${near ? `${l.patchBytes} bytes` : sizeText(l.patchBytes)}, over the ` +
+    `${near ? `${limit} bytes` : `${MAX_STDOUT >> 20} MiB`} one pull carries, so a pull of all ` +
+    'of it is refused; a pull can name the paths to take, or to leave out (--exclude)'
+  );
+}
+
+/** A new or deleted directory of more files than this is one line in `status`. */
+export const MAX_DIR_FILES = 20;
+
+/**
+ * `status`'s lines, biggest first (then by path): each file, except that a directory the baseline
+ * lacks, holding more than MAX_DIR_FILES new files, is one line (`A dir/`, with their count and
+ * total size), and so is a directory the agent removed with more than MAX_DIR_FILES files (`D
+ * dir/`). The outermost such directory is the one listed. A file renamed or copied into a new
+ * directory keeps a line of its own.
+ */
+export function statusRows(l: ChangeList): FileChange[] {
+  const dirs = { A: new Set(l.addedDirs), D: new Set(l.deletedDirs) };
+  const rows: FileChange[] = [];
+  const groups = new Map<string, { status: 'A' | 'D'; dir: string; files: FileChange[] }>();
+  for (const ch of l.changes) {
+    const kind = ch.status === 'A' || ch.status === 'D' ? ch.status : undefined;
+    const top = kind && outermost(ch.path, dirs[kind]);
+    if (!kind || top === undefined) {
+      rows.push(ch);
+      continue;
+    }
+    const key = `${kind}${top}`;
+    const g = groups.get(key) ?? { status: kind, dir: top, files: [] };
+    g.files.push(ch);
+    groups.set(key, g);
+  }
+  for (const g of groups.values()) {
+    if (g.files.length <= MAX_DIR_FILES) rows.push(...g.files);
+    else {
+      rows.push({
+        status: g.status,
+        path: `${g.dir}/`,
+        files: g.files.length,
+        size: g.files.reduce((n, ch) => n + (ch.size ?? 0), 0),
+      });
+    }
+  }
+  return rows.sort(
+    (a, b) => (b.size ?? 0) - (a.size ?? 0) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
+  );
+}
+
+/** The outermost of `dirs` that holds `path`, if any. */
+function outermost(path: string, dirs: Set<string>): string | undefined {
+  for (let i = path.indexOf('/'); i > 0; i = path.indexOf('/', i + 1)) {
+    if (dirs.has(path.slice(0, i))) return path.slice(0, i);
+  }
+  return undefined;
+}
+
+/** `512 B`, `4.1 KiB`, `46.2 MiB`: binary units, to one decimal above a KiB. */
+export function sizeText(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let v = n / 1024;
+  let i = 0;
+  // 1023.96 KiB would read as 1024.0 KiB: it is 1.0 MiB.
+  while (v >= 1023.95 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(1)} ${units[i]}`;
 }
 
 /** How many files a list names before it says how many more. */
@@ -291,9 +418,10 @@ function changesHead(changes: FileChange[]): string {
 }
 
 /**
- * One line per file: its status (A, M, D, R, C), its path (a rename's `old -> new`) and its line
- * counts. Every path is the sandbox's to choose, so each is made safe for a terminal and kept to
- * one line, and padded by its display width (displayWidth), not its UTF-16 length.
+ * One line per file: its status (A, M, D, R, C), its path (a rename's `old -> new`), its size when
+ * known (`status` gives one; right-aligned) and its line counts. Every path is the sandbox's to
+ * choose, so each is made safe for a terminal and kept to one line, and padded by its display
+ * width (displayWidth), not its UTF-16 length.
  */
 export function changesText(changes: FileChange[]): string {
   const names = changes.map((ch) =>
@@ -303,8 +431,11 @@ export function changesText(changes: FileChange[]): string {
   );
   const width = Math.min(60, Math.max(...names.map(displayWidth)));
   const pad = (s: string) => s + ' '.repeat(Math.max(0, width - displayWidth(s)));
+  const sizes = changes.map((ch) => (ch.size === undefined ? '' : sizeText(ch.size)));
+  const sizeWidth = Math.max(0, ...sizes.map((s) => s.length));
+  const size = (i: number) => (sizeWidth ? `${sizes[i]!.padStart(sizeWidth)}  ` : '');
   return changes
-    .map((ch, i) => `  ${ch.status} ${pad(names[i]!)}  ${countText(ch)}`.trimEnd())
+    .map((ch, i) => `  ${ch.status} ${pad(names[i]!)}  ${size(i)}${countText(ch)}`.trimEnd())
     .join('\n');
 }
 
@@ -318,6 +449,7 @@ export function moreText(changes: FileChange[], max: number): string | undefined
 }
 
 function countText(ch: FileChange): string {
+  if (ch.files !== undefined) return `${ch.files} files`;
   if (ch.added === undefined || ch.deleted === undefined) return '(binary)';
   return [ch.added ? `+${ch.added}` : '', ch.deleted ? `-${ch.deleted}` : '']
     .filter(Boolean)

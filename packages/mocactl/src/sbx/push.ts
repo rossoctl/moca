@@ -766,8 +766,6 @@ interface SyncOpts {
   signal?: AbortSignal;
   /** Each Exec's timeout, if not SYNC_TIMEOUT_S (doctor's state check: a short one). */
   timeoutS?: number;
-  /** For `status`, which only lists the changes: a refusal says so, not that nothing was pulled. */
-  listing?: boolean;
 }
 
 function outcome(r: ExecResult): string {
@@ -991,46 +989,219 @@ function noBaseline(r: ExecResult): PushError | undefined {
 }
 
 /**
+ * The most stdout one Exec returns: the worker drops the rest and marks the result `truncated`
+ * (remote-worker's `OutputCapBytes`).
+ */
+export const MAX_STDOUT = 8 << 20;
+
+/** The patch a pull returns: the binary diff from the baseline `$b` to the tree `$t` (STATE's). */
+const PATCH = `${G} diff --binary --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ "$b" "$t"`;
+
+/**
+ * What a pull takes (#1357): the changes under `paths` (all of them when empty), less those under
+ * `exclude`. Each is a literal path from the workspace's root (`.` for all of it): a file, or a
+ * directory and everything in it.
+ */
+export interface PullSelection {
+  paths: string[];
+  exclude: string[];
+}
+
+const NO_MATCH = 4;
+/**
+ * Narrows `$t` to the paths on stdin (records of `I` to take or `X` to leave out, then the path,
+ * NUL-ended): the baseline, with those paths as the workspace has them, built in the scratch
+ * index from the two trees, so no file is hashed again. `restore --staged` refreshes nothing
+ * (`reset -q` rehashes every file from git 2.37, and `--no-refresh` is newer than the 2.26 the
+ * sandbox needs). A path without a change is refused, by its record's number, so a misspelt
+ * `--exclude` cannot quietly pull what it meant to leave. `$w` keeps the whole workspace's tree.
+ */
+const SELECT =
+  `: > "$x/specs" && i=0 && while IFS= read -r -d '' r; do p=\${r#?}; ` +
+  `if ${G} diff --quiet "$b" "$t" -- ":(literal)$p" < /dev/null; then echo "sbx-nomatch:$i" >&2; exit ${NO_MATCH}; fi; ` +
+  `case $r in X*) printf '%s\\0' ":(exclude,literal)$p";; *) printf '%s\\0' ":(literal)$p";; esac >> "$x/specs"; ` +
+  `i=$((i + 1)); done && w=$t && ${SG} read-tree "$b" && ` +
+  `${SG} restore --staged --source="$t" --pathspec-from-file="$x/specs" --pathspec-file-nul >&2 && t=$(${SG} write-tree)`;
+
+/**
  * The agent's changes: the binary diff from the baseline to the workspace as it is now, and that
  * tree's id (for `advanceBaseline`). Refused when stdout was cut at the worker's 8 MiB cap: a cut
- * patch is never returned (spec §10.3).
+ * patch is never returned (spec §10.3). With `select`, only the changes it names, and `tree` is
+ * the baseline with just those: advancing to it leaves the rest to pull, and `rest` says whether
+ * there is any.
  */
 export async function capture(
   exec: Exec,
   ws = WORKSPACE,
   o: SyncOpts = {},
-): Promise<{ patch: Buffer; tree: string }> {
-  const command =
-    `cd ${q(ws)} && ${STATE} && ${NEED_BASELINE} && printf '%s\\n' "$t" && ` +
-    `${G} diff --binary --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ "$b" "$t"`;
+  select?: PullSelection,
+): Promise<{ patch: Buffer; tree: string; rest: boolean }> {
+  const records = select && [
+    ...select.paths.map((p) => `I${p}`),
+    ...select.exclude.map((p) => `X${p}`),
+  ];
+  const narrow = records?.length
+    ? `${SELECT} && printf '%s %s\\n' "$t" "$w"`
+    : `printf '%s\\n' "$t"`;
+  const command = `cd ${q(ws)} && ${STATE} && ${NEED_BASELINE} && ${narrow} && ${PATCH}`;
   const r = await exec(command, {
+    timeoutS: SYNC_TIMEOUT_S,
+    ...(records?.length ? { stdin: Buffer.from(records.map((s) => `${s}\0`).join('')) } : {}),
+    ...(o.signal ? { signal: o.signal } : {}),
+  });
+  const nb = noBaseline(r);
+  if (nb) throw nb;
+  const miss = /sbx-nomatch:(\d+)/.exec(r.stderr.toString())?.[1];
+  const missed =
+    r.exitCode === NO_MATCH && miss !== undefined ? records?.[Number(miss)] : undefined;
+  if (missed !== undefined) {
+    throw new PushError(
+      `${missed[0] === 'X' ? '--exclude ' : ''}${missed.slice(1)}: the sandbox has no changes ` +
+        'there since the last pull, so nothing was pulled; mocactl sbx status lists the changes',
+    );
+  }
+  if (r.exitCode !== 0) {
+    throw new PushError(`capturing the patch failed in the sandbox: ${outcome(r)}`);
+  }
+  if (r.truncated) {
+    throw new PushError(
+      records?.length
+        ? 'the changes at those paths are over 8 MiB as a patch, more than one Exec returns, so ' +
+            'nothing was pulled; mocactl sbx status lists the changes, biggest first, with their sizes'
+        : "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so nothing " +
+            'was pulled; mocactl sbx status lists them, biggest first, with their sizes, and a ' +
+            'pull can name the paths to take, or to leave out (--exclude)',
+    );
+  }
+  const nl = r.stdout.indexOf(0x0a);
+  const [tree = '', whole = tree, ...more] =
+    nl > 0 ? r.stdout.subarray(0, nl).toString().split(' ') : [];
+  if (!TREE_RE.test(tree) || !TREE_RE.test(whole) || more.length) {
+    throw new PushError('capturing the patch: unexpected answer from the sandbox');
+  }
+  return { patch: r.stdout.subarray(nl + 1), tree, rest: tree !== whole };
+}
+
+export async function capturePatch(exec: Exec, ws = WORKSPACE, o: SyncOpts = {}): Promise<Buffer> {
+  return (await capture(exec, ws, o)).patch;
+}
+
+/** What `sbx status` lists: the files a pull would change, with their sizes, and the patch's. */
+export interface ChangeList {
+  /** Each changed file, in git's order, with its size; never a directory. */
+  changes: FileChange[];
+  /** The directories the baseline lacks, and those the workspace no longer has. */
+  addedDirs: string[];
+  deletedDirs: string[];
+  /** The patch's size, and what a pull returns: the patch after its line with the tree id. */
+  patchBytes: number;
+  pullBytes: number;
+}
+
+/**
+ * The listing, run after STATE: the patch's size (built and counted in the sandbox, never sent),
+ * then the scratch file `$x/l`'s line count and lines, then two `cat-file` size lines for each of
+ * its records (old side, new side).
+ *
+ * `$x/l` holds one raw record for each changed file and, with `-t`, each changed directory, then
+ * one numstat line for each file, in the same order. git quotes a path with a line break or a tab,
+ * and with `core.quotePath` one with a byte over 0x7f, so each line is one record in ASCII, and a
+ * name cannot pass for a record or move the ids cat-file gets.
+ */
+const LIST =
+  `p=$(${PATCH} | wc -c) && ` +
+  `${G} -c core.quotePath=true diff --raw -t --numstat --no-abbrev --no-color --no-ext-diff --no-textconv "$b" "$t" > "$x/l" && ` +
+  `n=$(wc -l < "$x/l") && printf '%s %s %s\\n' $p \${#t} $n && cat "$x/l" && ` +
+  `while read -r m _ o w _; do case $m in :*) printf '%s\\n%s\\n' "$o" "$w";; esac; done < "$x/l" | ` +
+  `${G} cat-file --batch-check='%(objectsize)'`;
+
+const RAW_RE = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*\t(.+)$/;
+const NUMSTAT_RE = /^(\d+|-)\t(\d+|-)\t/;
+const TREE = '040000';
+const GITLINK = '160000';
+/** git's raw status letters; a type change (a file that became a link) is a change to the file. */
+const RAW_STATUS: Record<string, FileChange['status']> = {
+  A: 'A',
+  M: 'M',
+  D: 'D',
+  R: 'R',
+  C: 'C',
+  T: 'M',
+};
+
+/**
+ * The sandbox's changes since the baseline, file by file, with sizes, and the patch's size: what
+ * `sbx status` shows. Built in the sandbox from the same tree a pull diffs, new files included, so
+ * only the listing comes back, whatever the patch's size. Refused only when the listing itself is
+ * over the 8 MiB cap (tens of thousands of files).
+ */
+export async function listChanges(
+  exec: Exec,
+  ws = WORKSPACE,
+  o: SyncOpts = {},
+): Promise<ChangeList> {
+  const r = await exec(`cd ${q(ws)} && ${STATE} && ${NEED_BASELINE} && ${LIST}`, {
     timeoutS: SYNC_TIMEOUT_S,
     ...(o.signal ? { signal: o.signal } : {}),
   });
   const nb = noBaseline(r);
   if (nb) throw nb;
   if (r.exitCode !== 0) {
-    throw new PushError(`capturing the patch failed in the sandbox: ${outcome(r)}`);
+    throw new PushError(`listing the changes failed in the sandbox: ${outcome(r)}`);
   }
   if (r.truncated) {
     throw new PushError(
-      o.listing
-        ? "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so they " +
-            'cannot be listed here; list them in the sandbox: mocactl sbx run -- git diff --stat sbx/baseline'
-        : "the sandbox's changes are over 8 MiB as a patch, more than one Exec returns, so nothing was " +
-            'pulled; pull them in parts: mocactl sbx run -- git diff --binary sbx/baseline -- PATH ...',
+      'the sandbox has changed too many files to list here: the list is over 8 MiB, more than ' +
+        'one Exec returns',
     );
   }
-  const nl = r.stdout.indexOf(0x0a);
-  const tree = nl > 0 ? r.stdout.subarray(0, nl).toString() : '';
-  if (!TREE_RE.test(tree)) {
-    throw new PushError('capturing the patch: unexpected answer from the sandbox');
-  }
-  return { patch: r.stdout.subarray(nl + 1), tree };
+  const list = parseList(r.stdout.toString('utf8'));
+  if (!list) throw new PushError('listing the changes: unexpected answer from the sandbox');
+  return list;
 }
 
-export async function capturePatch(exec: Exec, ws = WORKSPACE, o: SyncOpts = {}): Promise<Buffer> {
-  return (await capture(exec, ws, o)).patch;
+/** LIST's output as a ChangeList; undefined if it is not in LIST's shape. */
+function parseList(out: string): ChangeList | undefined {
+  const lines = out.split('\n');
+  if (lines.pop() !== '') return undefined;
+  const head = /^(\d+) (\d+) (\d+)$/.exec(lines[0] ?? '');
+  if (!head) return undefined;
+  const [patchBytes, treeLine, n] = head.slice(1).map(Number) as [number, number, number];
+  const sizes = lines.slice(1 + n);
+  const sizeAt = (i: number): number | undefined =>
+    /^\d+$/.test(sizes[i] ?? '') ? Number(sizes[i]) : undefined;
+  const changes: FileChange[] = [];
+  const addedDirs: string[] = [];
+  const deletedDirs: string[] = [];
+  const counts: Pick<FileChange, 'added' | 'deleted'>[] = [];
+  let records = 0;
+  for (const line of lines.slice(1, 1 + n)) {
+    const raw = RAW_RE.exec(line);
+    if (raw) {
+      const [, before = '', after = '', letter = '', rest = ''] = raw;
+      const names = rest.split('\t').map(headerPath);
+      const at = 2 * records++;
+      if (before === TREE || after === TREE) {
+        if (letter === 'A') addedDirs.push(names[0]!);
+        else if (letter === 'D') deletedDirs.push(names[0]!);
+        continue;
+      }
+      const status = RAW_STATUS[letter] ?? '?';
+      const ch: FileChange = { status, path: names.at(-1)! };
+      if (names.length > 1) ch.from = names[0]!;
+      // A deletion's size is the file's at the baseline; a submodule's commit has none here.
+      const [mode, size] = status === 'D' ? [before, sizeAt(at)] : [after, sizeAt(at + 1)];
+      if (mode !== GITLINK && size !== undefined) ch.size = size;
+      changes.push(ch);
+      continue;
+    }
+    const num = NUMSTAT_RE.exec(line);
+    if (!num) return undefined;
+    counts.push(num[1] === '-' ? {} : { added: Number(num[1]), deleted: Number(num[2]) });
+  }
+  if (counts.length !== changes.length || sizes.length !== 2 * records) return undefined;
+  changes.forEach((ch, i) => Object.assign(ch, counts[i]));
+  return { changes, addedDirs, deletedDirs, patchBytes, pullBytes: treeLine + 1 + patchBytes };
 }
 
 /**
@@ -1119,6 +1290,13 @@ export interface FileChange {
   /** Lines added and deleted; undefined for a binary file. */
   added?: number;
   deleted?: number;
+  /**
+   * `status` only: the file's size in bytes (a deletion's at the baseline); for a directory listed
+   * as one line, its files' total.
+   */
+  size?: number;
+  /** `status` only: a new or deleted directory listed as one line (`path` ends in `/`), its files. */
+  files?: number;
 }
 
 /**
