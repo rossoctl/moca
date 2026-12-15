@@ -41,7 +41,7 @@ import {
   type SandboxTool,
   type ToolContent,
 } from '../src/tools.js';
-import { chunk, gif, jpeg, png, riff, vp8, webp, webpChunk } from './helpers/images.js';
+import { chunk, gif, jpeg, png, riff, vp8, vp8l, webp, webpChunk } from './helpers/images.js';
 
 const res = (over: Partial<ExecResult> = {}): ExecResult => ({
   stdout: Buffer.alloc(0),
@@ -512,6 +512,8 @@ describe('sandbox tools (SBX0 §6.4)', () => {
       `/workspace/pic is an ${mimeType} image that ${problem}; not sent, as the model's API ` +
       `would refuse it${then}`;
     const WAIT = '. If it is still being written, read it again once it is complete';
+    /** Why an image cut inside its header is cut short. */
+    const HEADER_CUT = 'it ends inside its header';
     const CONVERT = `; to see it, ${copy('a copy')}`;
 
     it("a PNG comes back as the image after Pi's text line, from one cat through a real shell", async () => {
@@ -608,14 +610,14 @@ describe('sandbox tools (SBX0 §6.4)', () => {
     });
 
     it('a file that starts like an image but whose header cannot be read is not sent', async () => {
-      const cut = png(2, 2).subarray(0, 18); // IHDR cut off before the height
       const noScan = Buffer.from([0xff, 0xd8, 0xff, 0xda, 0, 2, 0]); // a scan before any frame header
+      const shortVp8x = webpChunk('VP8X', Buffer.alloc(4)); // too short for its canvas size
       for (const [file, mimeType] of [
-        [cut, 'image/png'],
         [png(0, 2), 'image/png'], // width 0
         [noScan, 'image/jpeg'],
-        [jpeg(640, 480).subarray(0, 32), 'image/jpeg'], // cut inside the frame header
-        [riff([webpChunk('VP8X', Buffer.alloc(4))]), 'image/webp'], // a VP8X too short for its size
+        [riff([shortVp8x]), 'image/webp'],
+        // With a chunk after it, unchecked, its canvas was read from that chunk: 3690583x1357.
+        [riff([shortVp8x, webpChunk('VP8L', vp8l(64, 64))]), 'image/webp'],
       ] as const) {
         const r = await readOf(file);
         expect(r.isError).toBe(true);
@@ -631,7 +633,11 @@ describe('sandbox tools (SBX0 §6.4)', () => {
         [gif(8, 8).subarray(0, -1), 'image/gif', 'no GIF trailer'],
         // The thumbnail's own EOI comes before the scan, so it does not count.
         [whole.subarray(0, -2), 'image/jpeg', 'no end-of-image marker after its scan'],
-        [jpeg(8, 8, { scan: false }), 'image/jpeg', 'no scan after its frame header'],
+        // Cut inside the header: a screenshot caught in its first write, or a partial download.
+        [png(2, 2).subarray(0, 18), 'image/png', HEADER_CUT], // inside IHDR, before the height
+        [gif(8, 8).subarray(0, 8), 'image/gif', HEADER_CUT], // before the screen's height
+        [jpeg(640, 480).subarray(0, 32), 'image/jpeg', HEADER_CUT], // inside the frame header
+        [whole.subarray(0, 12), 'image/jpeg', HEADER_CUT], // inside EXIF, before the frame header
         [
           lossy.subarray(0, -1),
           'image/webp',
@@ -648,6 +654,14 @@ describe('sandbox tools (SBX0 §6.4)', () => {
         expect(r.isError).toBe(true);
         expect(txt(r)).toBe(refused(mimeType, `is cut short (${why})`, WAIT));
       }
+    });
+
+    it('a JPEG that ends before any scan is whole, so it is not sent and not waited for', async () => {
+      const r = await readOf(jpeg(8, 8, { scan: false }));
+      expect(r.isError).toBe(true);
+      expect(txt(r)).toBe(
+        refused('image/jpeg', 'has no image data (no scan before its end-of-image marker)'),
+      );
     });
 
     it('a WebP without image data is not sent', async () => {

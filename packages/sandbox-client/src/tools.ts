@@ -322,6 +322,8 @@ const PNG_IEND = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x
 const JPEG_EOI = Buffer.from([0xff, 0xd9]);
 const UNREADABLE: ImageCheck = { problem: 'has a header that cannot be read' };
 const cutShort = (why: string): ImageCheck => ({ problem: `is cut short (${why})`, fix: 'wait' });
+/** The file ends before its header does: a screenshot caught mid-write, or a partial download. */
+const HEADER_CUT = cutShort('it ends inside its header');
 
 /**
  * An image's width and height, or why the model's API would refuse it (#1355). A refused image
@@ -338,8 +340,8 @@ export function checkImage(b: Buffer, mimeType: string): ImageCheck {
     else if (mimeType === 'image/jpeg') c = checkJpeg(b);
     else c = checkWebp(b);
   } catch {
-    // A read past the end (RangeError): the header is cut short.
-    return UNREADABLE;
+    // A read past the end (RangeError): the file ends where its header says there is more.
+    return HEADER_CUT;
   }
   return 'problem' in c || (c.width > 0 && c.height > 0) ? c : UNREADABLE;
 }
@@ -379,7 +381,9 @@ const JPEG_KINDS: Record<number, string> = {
 function checkJpeg(b: Buffer): ImageCheck {
   let size: { width: number; height: number } | undefined;
   let at = 2;
-  while (at + 4 <= b.length) {
+  // While a marker is left: an EOI can be a file's last two bytes. A segment's length or frame
+  // header past the end throws, and checkImage takes that as a file cut short.
+  while (at + 2 <= b.length) {
     if (b[at] !== 0xff) return UNREADABLE;
     const marker = b[at + 1]!;
     if (marker === 0xff) {
@@ -391,7 +395,12 @@ function checkJpeg(b: Buffer): ImageCheck {
       at += 2;
       continue;
     }
-    if (marker === 0xd9) break; // EOI before any scan
+    if (marker === 0xd9) {
+      // EOI before any scan: the file is whole, but holds no image, so waiting will not help.
+      return size
+        ? { problem: 'has no image data (no scan before its end-of-image marker)' }
+        : UNREADABLE;
+    }
     if (marker === 0xda) {
       if (!size) return UNREADABLE; // a scan before any frame header
       return b.indexOf(JPEG_EOI, at + 2) >= 0
@@ -418,7 +427,9 @@ function checkJpeg(b: Buffer): ImageCheck {
     }
     at += 2 + b.readUInt16BE(at + 2);
   }
-  return size ? cutShort('no scan after its frame header') : UNREADABLE;
+  // The segments ran to the file's end with no scan. A phone's EXIF block, tens of KB, comes
+  // before the frame header, so a partial download often stops there.
+  return HEADER_CUT;
 }
 
 /**
@@ -438,6 +449,8 @@ function checkWebp(b: Buffer): ImageCheck {
     const data = at + 8;
     if (data + n > end) return cutShort(`its ${fourcc.trim()} chunk runs past the end`);
     if (fourcc === 'VP8X') {
+      // Shorter than its 10 bytes, the canvas size would be read from the next chunk.
+      if (n < 10) return UNREADABLE;
       size ??= { width: 1 + b.readUIntLE(data + 4, 3), height: 1 + b.readUIntLE(data + 7, 3) };
     } else if (fourcc === 'VP8 ') {
       // A keyframe: the frame-type bit clear, then the start code 9d 01 2a.
