@@ -1445,6 +1445,44 @@ if [ -n "$gk_block_body" ]; then
   ) >"$gk_tmpdir/new.out" 2>&1 && gk_ok_new=yes
   grep -qF 'guest kernel >= 5.18' "$gk_tmpdir/new.out" && grep -qF '6.8.0-31-generic' "$gk_tmpdir/new.out" && gk_ok_new_log=yes
 
+  # 1b) a mid-string mention of the banner text BEFORE the real banner must
+  #     not win: the match is anchored to the start of a printable run
+  #     (a preceding non-printable byte), the semantics strings' line
+  #     anchoring had, so an image that merely mentions the words in some
+  #     driver string cannot shadow the real banner.
+  gk_ok_midstring=no
+  (
+    KERNEL="$gk_tmpdir/midstring-kernel.bin"
+    {
+      printf 'some driver string mentions Linux version 9.9.0-fake mid-string\n'
+      printf 'Linux version 6.8.0-31-generic\n'
+    } >"$KERNEL"
+    : "$KERNEL"
+    # shellcheck disable=SC1090
+    . "$gk_snippet"
+    run_gk_check
+  ) >"$gk_tmpdir/midstring.out" 2>&1
+  # " (guest kernel" pins the token's END: a [^ ]* token that swallowed the
+  # strings after the banner's NUL would read "6.8.0-31-genericmorebytes"
+  # and still match a bare 'is 6.8.0-31-generic' grep
+  grep -qF 'is 6.8.0-31-generic (guest kernel' "$gk_tmpdir/midstring.out" && gk_ok_midstring=yes
+
+  # 1c) the real-vmlinux shape: the banner is a C string in the image, a NUL
+  #     before and after, other strings around it. The token must end at the
+  #     NUL (a [^ ]* token would swallow the following strings whole; bash
+  #     drops NULs in the substitution and glues the pieces), and the NUL
+  #     anchor must let the match happen at all.
+  gk_ok_nul=no
+  (
+    KERNEL="$gk_tmpdir/nul-kernel.bin"
+    printf 'ELF-junk\000Linux version 6.8.0-31-generic\000more\000bytes\n' >"$KERNEL"
+    : "$KERNEL"
+    # shellcheck disable=SC1090
+    . "$gk_snippet"
+    run_gk_check
+  ) >"$gk_tmpdir/nul.out" 2>&1
+  grep -qF 'is 6.8.0-31-generic (guest kernel' "$gk_tmpdir/nul.out" && gk_ok_nul=yes
+
   # 2) an older banner is refused naming the floor and the release it read.
   gk_rc_old=$(
     (
@@ -1538,6 +1576,8 @@ check "guest-version check, actually run: a bannerless file fails as 'carries no
 check "guest-version check, actually run: a missing --kernel fails as 'missing or unreadable'" \
   "$([ "$gk_rc_missing" -ne 0 ] && [ "$gk_ok_missing_msg" = yes ] && echo yes || echo no)" "yes"
 check "guest-version check, actually run: a vmlinux-sized kernel passes under set -euo pipefail (the SIGPIPE trap)" "$gk_ok_big" "yes"
+check "guest-version check, actually run: a mid-string banner mention does not shadow the real banner" "$gk_ok_midstring" "yes"
+check "guest-version check, actually run: a NUL-delimited banner (the real-vmlinux shape) reads exactly its release" "$gk_ok_nul" "yes"
 
 echo "== fix-round-12/13: the A/B is not a clean VMM swap -- three differences, none chosen, recorded together for the Task 20/21 write-up"
 check "the manifest or a header comment records that the two VMM arms use different kernels (caveat for any A/B comparison)" \

@@ -962,7 +962,26 @@ preflight() {
   # still had a real vmlinux's megabytes to write, and pipefail turned that
   # into a silent abort on exactly the kernels this check admits). || true:
   # no match is the bannerless refusal below, not an abort.
-  banner="$(grep -a -m1 -o 'Linux version [^ ]*' -- "$KERNEL" 2>/dev/null || true)"
+  #
+  # (^|[^[:print:]]) anchors the match to the START of a printable run --
+  # line start (a newline ends the previous run, and grep cannot match the
+  # separator itself) or a non-printable byte like the NUL that precedes a
+  # C string in the image -- which is the semantics the strings|awk form
+  # had by line-anchoring strings' output. A mid-string mention of the
+  # banner text earlier in the image (a driver string quoting the words)
+  # therefore cannot win over the real banner. The version token itself is
+  # bounded by [^[:space:][:cntrl:]], not [^ ]: in the image the banner is a
+  # C string, so what follows the release is a NUL then other strings, and a
+  # [^ ]* token would swallow them whole (bash drops NULs in the
+  # substitution, gluing the pieces). The anchor byte, when the second
+  # alternative matched it, is stripped after -- a NUL anchor is dropped by
+  # the substitution itself; LC_ALL=C pins the classes to byte semantics
+  # whatever the invoking locale.
+  banner="$(LC_ALL=C grep -a -m1 -oE '(^|[^[:print:]])Linux version [^[:space:][:cntrl:]]*' -- "$KERNEL" 2>/dev/null || true)"
+  case "$banner" in
+    "Linux version"*) ;;                 # anchored at a line start: no byte to strip
+    *) banner="${banner#?}" ;;           # strip the non-printable anchor byte
+  esac
   guest_release="${banner#Linux version }"
   if [ -z "$guest_release" ]; then
     echo "build-snapshot.sh: --kernel $KERNEL carries no version banner" >&2
