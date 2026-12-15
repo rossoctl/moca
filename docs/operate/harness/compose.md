@@ -7,7 +7,7 @@ sidebar_position: 1
 > **Preview.** The Docker Compose trial is implemented but not yet declared Stable; interfaces
 > and limits may change. Known limits: [What the trial does not claim](#what-the-trial-does-not-claim).
 > It is a trial by design and will not be promoted to Stable. Labels are explained in
-> [Maturity and lifecycle](../../reference/maturity-and-lifecycle.md).
+> [Moca Harness maturity](../../harness/reference/maturity.md).
 
 Use this page to try Moca Harness on a dev machine in about five minutes, with no root. It runs
 the supervisor and its worker pool, the sandbox relay, Redis and one container sandbox under

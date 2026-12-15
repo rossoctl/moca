@@ -20,7 +20,7 @@ how to collect the results.
 | **Scheduled**                   | A timer submits async work                                   | Not available. Known issue: [#536](https://github.com/rossoctl/moca/issues/536) |
 
 Interactive turns (`POST /v1/turn`) work everywhere too; see the [HTTP API](../reference/http-api.md).
-The glossary calls these patterns [archetypes](../../glossary.md#archetype): A is async fan-out, B
+The glossary calls these patterns [archetypes](../glossary.md#archetype): A is async fan-out, B
 the human gate, C scheduled dispatch.
 
 ## What every pattern relies on
@@ -34,7 +34,7 @@ the human gate, C scheduled dispatch.
 - **Back-pressure:** a 503 with `Retry-After` means no sandbox is available right now (the pool is
   saturated, or the session's sandbox is busy or briefly absent). A 429 from the supervisor means no
   worker has a free slot. Retry after the delay. A detachable turn can also return 503
-  `redis_unavailable`. What to do about each code is in [Build a client](../../api/client-guide.md#when-to-retry).
+  `redis_unavailable`. What to do about each code is in [Build a client](../reference/client-guide.md#when-to-retry).
 
 ## The human gate
 

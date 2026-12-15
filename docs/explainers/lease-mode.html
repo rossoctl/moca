@@ -377,7 +377,7 @@ function drawConnections(){
 }
 function drawAgent(){
   drawBox(G.agent, 'Coding agent', null);
-  tiny('harness · MCP client', G.agent.x + 16, G.agent.y + 46);
+  tiny('agent · MCP client', G.agent.x + 16, G.agent.y + 46);
   tiny('runs tools, one at a time', G.agent.x + 16, G.agent.y + 64);
 }
 function drawMcp(){
@@ -726,7 +726,7 @@ var L1 = [
 },
 {
   title: 'The MCP server sends keepalives',
-  body: 'The MCP server sends a LeaseKeepalive every 30 s. The keepalive proves that the harness runs. It does not prove that anyone works. The keepalive never resets idle. If no keepalive arrives for 120 s, the lease ends right away.',
+  body: 'The MCP server sends a LeaseKeepalive every 30 s. The keepalive proves that the agent runs. It does not prove that anyone works. The keepalive never resets idle. If no keepalive arrives for 120 s, the lease ends right away.',
   wire: ['MCP server → relay → worker: LeaseKeepalive {sandbox_id} — every 30 s'],
   chips: ['keepalive ≠ activity', 'loss for 120 s → lease end'],
   dur: 4200,
@@ -773,7 +773,7 @@ var L1 = [
 },
 {
   title: 'The next tool result shows the notice',
-  body: 'The MCP server cannot push a message into the harness. The notice rides on the next tool result. The notice gives the reason. sandbox_info shows the same reason. The next Exec starts a cold guest. It pays one cold start.',
+  body: 'The MCP server cannot push a message into the agent. The notice rides on the next tool result. The notice gives the reason. sandbox_info shows the same reason. The next Exec starts a cold guest. It pays one cold start.',
   wire: ['tool result: [sandbox] guest restarted (idle, 14:02):',
          '  /tmp, installs outside /workspace and background processes are gone'],
   chips: ['no silent end', 'one notice per end', 'sandbox_info shows mode, lease state, last reason'],

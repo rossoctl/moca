@@ -30,7 +30,7 @@ You need:
 - a harness image the cluster can pull. The default is `ghcr.io/rossoctl/moca:latest`; pass your own
   with `--image` and `--sandbox-image`;
 - a GitHub OAuth app with **Enable Device Flow** ticked
-  ([The GitHub OAuth app](single-vm.md#the-github-oauth-app)), or an [OIDC provider](../oidc-login.md);
+  ([The GitHub OAuth app](single-vm.md#the-github-oauth-app)), or an [OIDC provider](oidc-login.md);
 - optionally, a certificate and key valid for the supervisor Route's host,
   `moca-moca.<apps domain>`;
 - access from the cluster to `docker.io`, for ghostunnel and `valkey/valkey:9-alpine`;

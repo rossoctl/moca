@@ -80,8 +80,8 @@ MOCACTL_DEBUG=http mocactl sbx list
   `mocactl sbx login` again.
 
 **Logging out.** `mocactl sbx logout` ends this login and deletes `sbx-auth.json` (in
-`~/.config/mocactl/`). It is kept apart from the Moca Harness login of `mocactl login`: you can
-have both, and logging out of one leaves the other.
+`~/.config/mocactl/`). It is kept apart from any login `mocactl login` made: you can have both,
+and logging out of one leaves the other.
 
 ## `mocactl sbx up` stops
 

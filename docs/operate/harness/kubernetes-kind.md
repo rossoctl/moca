@@ -25,7 +25,7 @@ You need:
 - A checkout of the Moca repository with its submodules
   (`git submodule update --init --recursive`), for `--build`.
 - A GitHub OAuth app with **Enable Device Flow** ticked
-  ([The GitHub OAuth app](single-vm.md#the-github-oauth-app)), or an [OIDC provider](../oidc-login.md).
+  ([The GitHub OAuth app](single-vm.md#the-github-oauth-app)), or an [OIDC provider](oidc-login.md).
 - `mocactl` ([Set up mocactl](../../harness/how-to/set-up-mocactl.md)).
 
 Most settings are environment variables with an `SH_` prefix. The prefix comes from Moca's former

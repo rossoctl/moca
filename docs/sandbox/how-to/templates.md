@@ -9,8 +9,7 @@ sidebar_position: 9
 > limits may change. Known limits: [Limits](../concepts/limits.md).
 
 This page covers the everyday template commands once you have made a first one: new builds,
-tags, sharing, retiring, freeing your memory allowance, and pinning a Moca Harness session to a
-build. To make your first template, follow
+tags, sharing, retiring and freeing your memory allowance. To make your first template, follow
 [Make a template from a container image](template-from-image.md). Every command below takes
 `--json` (the API's answer, never a token). Operators: see
 [Offer templates to every user](../../operate/sandbox-service/offer-templates.md).
@@ -86,7 +85,7 @@ mocactl sbx templates retire my-python --wait                    # every build; 
 ```
 
 - **A retire is refused while a build is in use** (`409 build_in_use`): a live sandbox runs on
-  it, or an active Moca Harness session is pinned to it. Delete those first.
+  it. Delete those sandboxes first.
 - **A retired build serves nothing.** A sandbox create naming it answers
   `410 template_retired`. A new `templates create` of your retired id queues a new build.
 - **`retire --wait`** returns once no host holds the build. A host removes a build 10 minutes after
@@ -186,30 +185,6 @@ Then ask an admin to promote it. Once it is promoted, `templates list` shows `sy
 `mocactl sbx quota` no longer lists its builds, and a new build of it is admitted even at an
 allowance of 0. You keep every owner action but one: making it `private` is refused
 `409 system_wide` until an admin demotes it.
-
-## Pin a session to a build
-
-A Moca Harness session (`mocactl run`, not a `mocactl sbx` sandbox) can name a template too, on a
-deployment that serves both sessions and templates (the `combined` route profile, say). Name it
-when the session is created, in the same forms a sandbox takes (`ID`, `ID:TAG` or `ID@BUILD`):
-
-```bash
-mocactl sbx templates activate my-python --wait
-mocactl run "fix the failing test" --option sandboxTemplate=my-python@sha256:<64 hex>
-```
-
-- The reference resolves to one registered build, kept for the session's life: the session shows
-  `sandboxTemplate`, `sandboxBuildId` and `templateManifestHash`. `--option` is ignored when
-  resuming a session.
-- Its turns run only on workers of that build. With none attached, a turn is refused
-  `503 sandbox_unavailable`, which a retry can clear. On an inactive build, the session create
-  answers `409 template_not_active`, so activate it first, as above.
-- The harness runs the build's seed once in the session's workspace, before the first tool call.
-  After every turn, the result's `workspace` holds the whole diff from the seed; a diff over 4 MiB
-  by default is left out (`patchRefused: too_large`), never cut
-  ([Sandboxes and tiers](../../harness/concepts/sandboxes-and-tiers.md#templates)).
-- An active session pinned to a build blocks its retire (`409 build_in_use`): delete it when you
-  are done (`mocactl sessions delete ID`).
 
 All the flags: [`mocactl sbx` reference](../reference/cli-sbx.md). The REST routes, error codes,
 rule ids and quotas: [Template API](../reference/templates-api.md).

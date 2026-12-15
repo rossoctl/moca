@@ -34,7 +34,8 @@ Throughout:
 | Add, update or remove a declared template    | [Adding, updating and removing a template](#5-adding-updating-and-removing-a-template), [Checking the templates](live-checks.md#checking-the-templates) |
 | Run self-serve templates                     | [Template hosts and auto-install](template-hosts.md), [Offer templates to every user](offer-templates.md)                                               |
 | Change the template policy or trust          | [Template policy and provenance](template-policy.md)                                                                                                    |
-| Upgrade                                      | [Upgrading](#2-upgrading), [Upgrades](../day-2/upgrades.md)                                                                                             |
+| Upgrade                                      | [Upgrading](#2-upgrading), [Upgrade notes](upgrade-notes.md)                                                                                            |
+| Harden the deployment                        | [Hardening checklist](hardening.md)                                                                                                                     |
 | Change the sandbox lifetime                  | [Changing the sandbox lifetime](#3-changing-the-sandbox-lifetime)                                                                                       |
 | Rotate keys                                  | [The signing key](#6-rotating-the-signing-key), [the credential KEK](#rotating-the-credential-kek)                                                      |
 | Change what guests may reach, or credentials | [Guest egress and credentials](guest-egress.md)                                                                                                         |
@@ -88,8 +89,8 @@ than v0.7.0 has no `sbx`: a bare `mocactl sbx` says `unknown command "sbx"`.
 
 **Maintenance: stopping new work before a restart.** The policy's `maintenance` flag closes the gap
 between reading 0 live sandboxes and restarting, in which a create could land. While it is set, a
-`POST /v1/sandboxes` and an activation (the activate route, and the lease a sandbox or session
-create takes on first use) are refused `503 maintenance` with `Retry-After: 30`. Execs, deletes,
+`POST /v1/sandboxes` and an activation (the activate route, and the lease a sandbox create takes
+on first use) are refused `503 maintenance` with `Retry-After: 30`. Execs, deletes,
 lease releases and every read go on, so nothing already running is disturbed. It is a policy change
 like any other: admin-only, recorded, and set with the compare-and-set `PUT /v1/policy`
 ([Writing the policy](template-policy.md#writing-the-policy)), or `mocactl sbx policy apply`:
@@ -148,10 +149,10 @@ SBX_ACK_HOSTS=1 deploy/sbx/setup.sh --env-file <env file>
 ```
 
 Then re-run `install-host.sh` with the new bundle for every worker; it refuses an old bundle. The
-run deletes the static client tokens and their bundles, and removes the relay's Moca Harness exec
-token once the new relay is up. **Old workspaces are not migrated:** each sandbox now has a
-workspace key of its own, which no old workspace matches, so tell users to pull their work out
-first.
+run deletes the static client tokens and their bundles, and removes the relay's old exec token
+(`MOCA_RELAY_EXEC_TOKEN`), which nothing uses now, once the new relay is up. **Old workspaces are
+not migrated:** each sandbox now has a workspace key of its own, which no old workspace matches, so
+tell users to pull their work out first.
 
 **The worker binary.** `install-host.sh` runs Moca Sandbox's own build at `SBX_WORKER_BIN` (default
 `/usr/local/libexec/sbx/microvm-worker`), not `/usr/local/bin/microvm-worker`. On a host installed
@@ -182,7 +183,7 @@ it ran, for example
 **Redis's memory limit.** `setup.sh`'s `redis.conf` sets `maxmemory 200mb` with
 `maxmemory-policy noeviction`, under the container's 256 MiB limit. A full Redis refuses writes (the
 control plane answers `503 redis_unavailable`) and evicts nothing, instead of being OOM-killed with
-every session and sandbox record. A new namespace gets it at Redis's first start. An existing one
+every sandbox record and login. A new namespace gets it at Redis's first start. An existing one
 does not, because the Secret's change does not restart `redis-0` (the StatefulSet has no settings
 hash). Apply it live, `kubectl -n <namespace> exec redis-0 -c redis -- redis-cli CONFIG SET maxmemory
 209715200` and `… CONFIG SET maxmemory-policy noeviction` (`REDISCLI_AUTH` is set in the container),
@@ -288,6 +289,9 @@ Edit the list and re-run `setup.sh`. The control plane rolls with the new list:
   (`mocactl sbx list --all`, `mocactl sbx rm --force <sandbox id>`) if their work must go. The
   `--force` is needed: `rm` first checks a sandbox for work not yet pulled, which takes a sandbox
   token, and an admin is never minted one for another user's sandbox.
+- **The refused refresh is audited.** The control plane records it in the Redis audit stream
+  `sh:cp:audit` as `refresh_revoked` with `reason: not_enrolled`, and revokes the login's refresh
+  family, so the client's last refresh token is later refused as `revoked`, not as reuse.
 
 Admins (`SBX_ADMIN_SUBJECTS`) may list, read and delete every sandbox, but never mint a token for
 another user's: they cannot run commands in another user's code.
@@ -361,7 +365,7 @@ worker it was created on for its whole life, whatever later happens to its templ
    commits, with a read-only rootfs) usually needs
    `build-snapshot.sh --skip-git-identity-check --guest-home /tmp/home`, and
    `--vcpus N --guest-ram-mb M` for its size (and `--workspace-mb N` for a `/workspace` larger than
-   the default 2048 MiB) ([microVM tier](../harness/microvm-tier.md#build-the-golden-snapshot)).
+   the default 2048 MiB).
 2. Pick a worker id (`^[A-Za-z_][A-Za-z0-9_]*$`, say `sbx_node22`) and add it to `SBX_WORKERS`.
 3. Add its entry, `{ "id", "worker", "description", "tools" }`, to `SBX_TEMPLATES_FILE`. One
    template per worker; every worker in the list.
@@ -428,7 +432,7 @@ the keyset).
 What users see:
 
 - `mocactl` mints a fresh sandbox token for its calls, and mints again once when the relay refuses
-  a token before the call started, so sessions carry on with the new key.
+  a token before the call started, so users carry on with the new key.
 - Refresh tokens are not signed and survive.
 - A token minted with the old key is refused by the new relay (an unknown key id): a direct client
   must run its `SBX_TOKEN_CMD` again. No old-key token outlives one token lifetime in any case.
@@ -596,16 +600,13 @@ NetworkPolicy opens to the control plane alone).
   - from the janitor's `GET /v1/janitor/sandboxes`, for every ended sandbox the worker has not yet
     answered. An expired sandbox is first noticed there, so its release waits for the next janitor
     run (every 15 minutes), and a delete whose release went unanswered is retried there too;
-  - on the combined profile, at a session's delete, to the worker the session last ran on.
 - **It never blocks.** Each release is best-effort and bounded (5 s). A DELETE does not wait for it
   (it runs after the delete commits); the janitor's read waits at most the bound. Neither fails for
   it, and a release is sent once even when a DELETE and a janitor run race.
 - **What is recorded.** The worker's answer (`released`, `kept_busy`, `unknown_key`, or
   `unsupported` for a worker without release) is written to the sandbox record and audited as
   `sandbox_workspace_release`. Anything else (the relay down, the worker detached) is logged and
-  retried by the next janitor run while the record is retained. A session's is audited as
-  `session_workspace_release`, with the worker under `worker`, or `no_worker` when it never ran on
-  one.
+  retried by the next janitor run while the record is retained.
 - The janitor keeps removing what is left after its wait, and idle reclaim stays the backstop
   everywhere.
 
@@ -704,6 +705,16 @@ kubectl logs deployment/sandbox-relay -c sandbox-relay -n <namespace> --since=1h
 - A `"audit":"sandbox_release"` line means a worker never ended an expired Exec within 60 s of its
   abort, and the relay gave its slot back anyway: look at that worker's host (a wedged guest, a
   stuck vsock).
+
+**Health checks.** The control plane's readiness probe is `/readyz`, which fails with
+`503 redis_unavailable` when Redis is not ready or does not answer within 500 ms. Its liveness
+probe, `/healthz`, does not depend on Redis, so a Redis outage does not restart it. The relay has
+no health endpoint: its probes are TCP on the attach port. Redis is probed with `redis-cli ping`.
+
+**Worth alerting on:** a `workers not attached` list that is not `none`; repeated
+`presence put failed` lines in the relay's log; `redis client error` or `audit write failed` in the
+control plane's log; and the audit decision `refresh_reuse_detected` in `sh:cp:audit`, a refresh
+token used twice.
 
 To follow one sandbox across the control plane, the relay and the host, see
 [Diagnose a user's issue](diagnose-issues.md).
@@ -832,9 +843,8 @@ rm -rf deploy/sbx/.generated
 ```
 
 `--ignore-not-found` covers the Secrets a deployment without egress credentials (`sbx-egress`), the
-template store (`sbx-template-hosts`) or the release listener (`moca-relay-release`) never had. With
-`SBX_PROFILE=combined`, the generated folder is `deploy/sbx/.generated-<namespace>/`, and
-`moca-supervisor-tls` is one more Secret to delete. A deployment that wrote its template policy with
+template store (`sbx-template-hosts`) or the release listener (`moca-relay-release`) never had. A
+deployment that wrote its template policy with
 `SBX_TEMPLATE_POLICY_FILE` also has the ConfigMap `sbx-policy-applied`
 ([Writing the policy at deploy time](template-policy.md#writing-the-policy-at-deploy-time)); delete
 it too.
@@ -842,7 +852,7 @@ it too.
 **`kubectl delete -k` deletes the template store's and the egress credentials' volumes.** They are
 resources of the components `setup.sh` adds when those features are on: `moca-sbx-templates` (the
 catalog, the policy and the provenance records) and the stored egress credentials' claim,
-`moca-sbx-credentials` (`moca-credentials` on the combined profile). Back them up first if you may
+`moca-sbx-credentials`. Back them up first if you may
 want them.
 
 The Redis volume (the StatefulSet's `data` claim, `data-redis-0`) is kept by the delete. Remove it

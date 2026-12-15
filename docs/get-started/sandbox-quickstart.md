@@ -39,7 +39,7 @@ CLI version: v0.12.0
 
 The installer writes `mocactl` to `~/.local/bin`. If that directory is not on your `PATH`, it
 prints the line to add to your shell's startup file. Its last line, about `SH_CONTROL_PLANE_URL`,
-is for the harness: skip it.
+does not apply to Moca Sandbox: skip it.
 
 ## 2. Log in
 

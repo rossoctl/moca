@@ -15,7 +15,7 @@ OpenShift relay.
 
 A sandbox you attach joins the shared pool and is not bound to any user. Read
 [Sandboxes and tiers](../../harness/concepts/sandboxes-and-tiers.md), the
-[security model](../../reference/security-model.md#isolation-by-tier) and the
+[security model](../../harness/reference/security-model.md#isolation-by-tier) and the
 [multi-user isolation notes](../../harness/concepts/multi-user.md#isolation-between-users-today)
 first.
 

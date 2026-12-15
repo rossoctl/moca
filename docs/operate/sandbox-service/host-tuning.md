@@ -1,5 +1,5 @@
 ---
-sidebar_position: 9
+sidebar_position: 11
 title: KVM host tuning and sampling
 description: The snapshot read-ahead a Moca Sandbox worker install sets, and the host sampler that records each KVM host's load.
 ---

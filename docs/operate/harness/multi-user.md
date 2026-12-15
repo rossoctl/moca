@@ -9,7 +9,7 @@ sidebar_position: 15
 
 Use this page to let several people share one Moca Harness deployment on a [single VM](single-vm.md):
 onboard each user, check that they cannot reach each other's sessions, and remove access. Read the
-[security model](../../reference/security-model.md) and
+[security model](../../harness/reference/security-model.md) and
 [multi-user concepts](../../harness/concepts/multi-user.md) first. Ownership is enforced at the API,
 but sandboxes are not isolated between users. These steps were tested with two GitHub accounts on
 one machine.
@@ -254,7 +254,7 @@ token expires. An already-open SSH tunnel keeps its rights until it closes.
 **There is no way to remove a user** from a harness control plane: login is open to any account that reaches it, and
 sessions are not gated by enrollment, so `DELETE /v1/subjects/{subject}` changes nothing a harness user can do.
 Removal means closing the network path. What stays behind on each profile is in
-[Users, enrollment and roles](../../reference/users-and-roles.md#when-a-user-leaves).
+[Users and roles on Moca Harness](../../harness/reference/users-and-roles.md#when-a-user-leaves).
 
 ## 7. Notifications
 

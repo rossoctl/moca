@@ -129,8 +129,6 @@ mocactl sbx create --template my-python@sha256:<64 hex>
 - An unknown id, tag or build, one you cannot see, or one not registered is
   `400 unknown_template`. A retired build is `410 template_retired`. A tag that points at a
   retired build still resolves to it: move the tag to a live build first.
-- A Moca Harness session names its template the same way
-  ([Pin a session to a build](../how-to/templates.md#pin-a-session-to-a-build)).
 
 ## Your memory allowance
 
