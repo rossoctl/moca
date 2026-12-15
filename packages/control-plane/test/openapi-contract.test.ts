@@ -11,6 +11,7 @@ import { LABEL_KEY_RE, SANDBOX_ID_RE } from '../src/sandbox-handlers.js';
 import { SANDBOX_MODE_NAMES } from '../src/sandbox-store.js';
 import { HANDLERS } from '../src/handlers.js';
 import { admin, ctx, makeDeps } from './helpers/deps.js';
+import { runtimeRead } from '../src/runtime-read.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const doc = () => parse(readFileSync(resolve(REPO_ROOT, 'docs/api/openapi.yaml'), 'utf8'));
@@ -157,6 +158,35 @@ describe('§9.3 test 3 — contract drift', () => {
     ).body as Record<string, unknown>;
     expect(body.version).toBe('0.13.0');
     for (const k of Object.keys(body)) expect(Object.keys(settings.properties)).toContain(k);
+  });
+
+  it("documents the admin settings read's runtime block as the code answers it (#1332)", async () => {
+    const d = doc();
+    const settings = d.components.schemas.EffectiveSettings;
+    // Optional, so an older control plane's answer, without it, still validates.
+    expect(settings.required).not.toContain('runtime');
+    expect(settings.properties.runtime.$ref).toBe('#/components/schemas/RuntimeRead');
+    const r = d.components.schemas.RuntimeRead;
+    // No cgroup at this path: every field is still answered, null where the file is absent.
+    const answer = await runtimeRead(0, '/nonexistent-cgroup', '/nonexistent-proc');
+    const keys = (o: object) => Object.keys(o).sort();
+    expect([...r.required].sort()).toEqual(keys(answer));
+    expect(keys(r.properties)).toEqual(keys(answer));
+    expect(r.additionalProperties).toBe(false);
+    for (const part of ['heap', 'cgroup'] as const) {
+      const s = r.properties[part];
+      expect([...s.required].sort(), part).toEqual(keys(answer[part]));
+      expect(keys(s.properties), part).toEqual(keys(answer[part]));
+      expect(s.additionalProperties, part).toBe(false);
+    }
+    for (const f of keys(answer.heap)) expect(r.properties.heap.properties[f].type).toBe('integer');
+    expect(r.properties.cgroup.properties.memoryMax.oneOf).toEqual([
+      { type: 'integer' },
+      { type: 'string', enum: ['max'] },
+      { type: 'null' },
+    ]);
+    expect(r.properties.cgroup.properties.memoryCurrent.type).toEqual(['integer', 'null']);
+    expect(r.properties.readAt.type).toBe('integer');
   });
 
   it('documents mode and idleTimeoutS on create and on PUT /mode, with the same bounds', () => {

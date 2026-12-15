@@ -41,8 +41,10 @@ mocactl sbx login --control-plane-url https://<api host>
 ```
 
 Open the link it prints and enter the code. `mocactl` keeps the URL, so this is the only command
-that needs it. If it says the account `is not enrolled`, send the `github:<id>` it names to whoever
-runs the deployment. To end the login, run `mocactl sbx logout`.
+that needs it. If it says the account `is not enrolled`, send the account it names
+(`github:<id>`, or `oidc:…` on a deployment with single sign-on) to whoever runs the deployment.
+On a deployment that enrolls by group, ask to be added to the group, then log in again. To end the
+login, run `mocactl sbx logout`.
 
 ## Bring a repository up with a template or a lifetime
 
@@ -60,7 +62,8 @@ and the deployment's maximum ([Limits](../concepts/limits.md#lifetime)):
 mocactl sbx up --lifetime 36h
 ```
 
-Check what you got with `mocactl sbx get`, which shows the template and the lifetime.
+Check what you got with `mocactl sbx get`, which shows the template, the build it was created from
+(with its memory and vCPUs), and the lifetime.
 
 Both flags apply only when `up` creates the sandbox. On a repository whose sandbox already
 exists:
@@ -78,8 +81,10 @@ exists:
 
 A sandbox belongs to one working tree. Another clone, or another `git worktree` of the same
 repository, gets its own sandbox at its first `up`, so two agents in two worktrees never share
-one tree. Each counts toward your limit of live sandboxes ([Limits](../concepts/limits.md#how-many)).
-`mocactl sbx list` shows yours, and `mocactl sbx rm <id>` deletes one you are done with.
+one tree. Each counts toward your cap of live sandboxes ([Limits](../concepts/limits.md#how-many)),
+which `mocactl sbx quota` shows. At the cap, `up` and `create` are refused
+(`at most N live sandboxes per user`): `mocactl sbx list` shows yours, and `mocactl sbx rm <id>`
+deletes one you are done with.
 
 ## Move to another deployment
 

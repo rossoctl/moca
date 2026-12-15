@@ -61,8 +61,10 @@ a deleted bundle fail their next turn as for an expired one. Details are in
 - **A session's bundle is fixed when it is created.** `--config` cannot be combined with
   `--session`, and the client never sends the bundle reference to the harness, so it cannot change
   mid-session. To use a different bundle, start a new session.
-- **A missing or expired bundle fails the turn** (`410 config_bundle_not_found`); the turn never
-  runs without its skills.
+- **A missing or expired bundle fails.** Naming a digest that does not exist (or has expired) is
+  refused when the session is created (`404 config_bundle_not_found`); a bundle that expires or is
+  deleted later fails the next turn (`410 config_bundle_not_found`). The turn never runs without
+  its skills.
 - **A digest is a bearer capability.** Anyone who holds it can start a session on the bundle, so the
   preflight keeps bundles free of secrets.
 - **Memory in a promoted run is read-only.** MCP servers and subagents are not promoted.
@@ -70,8 +72,9 @@ a deleted bundle fail their next turn as for an expired one. Details are in
 ## Dispatch a promoted run from an orchestrator
 
 The digest lives on the session. Create the session with the bundle (`POST /v1/sessions` with
-`configRef`, which is what `mocactl spawn --config DIGEST` does), and an authenticated
-`POST /v1/runs` picks it up from the credential exchange. The body needs no `configRef` at all:
+`configRef`, which is what `mocactl spawn "PROMPT" --kind prompt --config DIGEST` does), and an
+authenticated `POST /v1/runs` picks it up from the credential exchange. The body needs no
+`configRef` at all:
 
 ```json
 { "sessionId": "run-1/item-1", "kind": "prompt", "prompt": "…" }

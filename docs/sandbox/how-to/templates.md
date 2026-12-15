@@ -42,11 +42,13 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
   Only the server decides on gate-record trust, the registry and your quotas.
 - **A create on an id you own is a new build of it.** The same inputs again return the build
   already made (`reused`); a changed spec, image or profile queues a new build. An id someone else
-  owns is refused with its owner's name. `templates build ID --spec F` also makes a new build.
+  owns is refused with its owner's name (`409 template_exists`), or as not found
+  (`404 template_not_found`) when that template is private. `templates build ID --spec F` also
+  makes a new build.
 - **Several `--spec`** make one create each. When your `buildsQueued` quota is full, the next
   waits for a slot rather than failing.
-- **`follow`** exits 0 once the build is `registered`, and 1 on `failed` or `rejected`, with the
-  reason. `templates show ID` prints the template once, and
+- **`follow`** exits 0 once the build is `registered`, and 1 on `failed`, a cancel, `rejected` or
+  `retired`, with the reason. `templates show ID` prints the template once, and
   `templates cancel ID --build B` withdraws a build not yet built.
 
 Each build keeps its own spec, so builds of one template can differ in size.
@@ -63,7 +65,8 @@ mocactl sbx templates deactivate my-python --stop-now
 
 - **`activate --wait`** prints why a start waits (its place in the host's start line, no slot,
   memory). It stops with exit 1 when the build's worker cannot start without someone acting; the
-  message says why, and so does `mocactl sbx templates show`
+  message says why, and so does `mocactl sbx templates show` (for a memory file of the wrong size,
+  in the build's row: `unavailable (memfile_mismatch)`)
   ([step 6 of the tutorial](template-from-image.md#6-activate-it-and-try-it)).
 - **`create --template ID@BUILD`** pins one build.
 - **`create --seed`** runs the build's seed as the sandbox's first command, then checks that
@@ -155,8 +158,8 @@ workspaces, and your leases stay.
 - `mocactl sbx templates list` shows the build `unavailable (preempted)`, and
   `templates activate --wait` says
   `unavailable: stopped to make room for a system-wide template; it starts again when there is room`.
-- `mocactl sbx run`, `exec` and `up` wait up to 10 minutes for the worker to start again, and say
-  why on stderr:
+- Commands such as `mocactl sbx run`, `put`, `push`, `pull`, `status`, `proc`, `mode` and `up`
+  wait up to 10 minutes for the worker to start again, and say why on stderr:
 
   ```text
   sbx: template 'my-python' is unavailable: retry after the wait; waiting 30 s for the template's worker
