@@ -176,6 +176,35 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   does not carry that toolchain. `mocactl sbx templates list` shows what each one carries; pick
   another with `mocactl sbx up --template <id>`, or
   [make your own](template-from-image.md).
+- **`read` says an image "is a binary file (… bytes); not shown"**: `read` sends only JPEG, PNG,
+  GIF and WebP files as images, and not an animated PNG. Have the agent convert another format to
+  PNG in the sandbox. If the file is one of those, your `mocactl` is older than image support in
+  `read`: [upgrade it](set-up.md#install-or-upgrade-mocactl), then restart the agent so that it
+  starts the new `mocactl sbx mcp`.
+- **`read` refuses an image as "over the 3.4MB" or "over the 3000 pixels a side"**: `read` does
+  not resize images
+  ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). The
+  refusal gives the agent an ImageMagick command that makes a smaller copy in `/workspace/.sbx`.
+  If the template has no ImageMagick, the agent can install Pillow into `/workspace` with pip and
+  use that instead.
+- **`read` refuses an image that "is cut short"**: the file ends before its image data does.
+  Usually it is still being written (a screenshot or plot in progress) or is a partial
+  download. Have the agent read it again once the file is complete, or download it again.
+- **`read` refuses a JPEG as "lossless", "hierarchical", "arithmetic-coded" or "12-bit"**: the
+  model's API may not decode that kind. The refusal gives the agent a command that makes an
+  ordinary JPEG copy.
+- **`read` says an image is "not shown, since images are turned off for this server"**: the
+  agent was started with `MOCACTL_SBX_READ_IMAGES=0`. Unset it and restart the agent.
+- **The model's API refuses a request as too large (`request_too_large`), or as holding too many
+  images, after the agent has read many images**: every request carries every image read so far
+  in the conversation
+  ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). Start a
+  new conversation.
+- **The agent's model rejects a request because it holds an image**: the model takes no images.
+  Start the agent with `MOCACTL_SBX_READ_IMAGES=0`, so that `read` describes images instead of
+  sending them
+  ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). Then
+  start a new conversation: the old one may still carry the image.
 
 ## Commands and pulls
 

@@ -86,6 +86,48 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
   see [Templates, builds and activation](templates.md) and the
   [Template API's quotas](../reference/templates-api.md#quotas).
 
+## What the agent's tools return
+
+- **`read` shows a text file 2,000 lines or 50 KB at a time**, whichever comes first, and tells
+  the agent the offset to continue from.
+- **`read` refuses a file over 8 MiB**, the most output one command can return. The agent reads
+  such a file in parts with `bash`.
+- **`read` sends a JPEG, PNG, GIF or WebP file as an image**, of up to about 3.4 MiB and
+  3000 pixels on each side. An animated PNG is not sent as an image. Once a request holds more
+  than 20 images, the model's API applies a stricter limit to each one, counting every image from
+  earlier in the conversation. The API's docs give 3000 pixels as within that limit on every
+  platform.
+- **Nothing limits the images in a conversation as a whole.** The agent resends the whole
+  conversation with every request, images included, and the model's API limits each request:
+  - by size: 128 MB on the Claude API; 32 MB on Microsoft Foundry, Claude Platform on AWS and
+    Anthropic-managed Google Cloud; 30 MB on Google-managed Google Cloud; 20 MB on Amazon
+    Bedrock. An image at `read`'s limit takes about 4.7 MB of a request, so five of them exceed
+    Bedrock's limit and seven exceed 32 MB. Most screenshots are much smaller;
+  - by count: 100 images for a model with a 200,000-token context window, 600 for other models.
+
+  When a long session reaches one of these limits, start a new conversation.
+
+- **`read` does not resize images.** It refuses a larger one, and gives the agent an ImageMagick
+  command that makes a smaller JPEG copy in `/workspace/.sbx`, for the agent to read instead. The
+  copy outlasts the command, and a pull never brings it back. ImageMagick or Python's Pillow
+  must be in the sandbox, and a template may not carry either; Pillow installs into `/workspace`
+  with pip, as [above](#what-a-sandbox-keeps).
+- **`read` does not send an image the model's API would refuse.** It does not decode the
+  pixels; it checks the header and the end of the file.
+  - An image cut short, such as a screenshot still being written or a partial download, is
+    refused, and the agent is told to read it again once the file is complete.
+  - A lossless, hierarchical, arithmetic-coded or 12-bit JPEG is refused, with a command that
+    makes a copy the model can take.
+  - An image damaged in its middle is still sent, and the model's API refuses the request that
+    carries it.
+- **For an agent whose model takes no images, `read` can describe an image instead of sending
+  it.** Start the agent with `MOCACTL_SBX_READ_IMAGES=0` in its environment. The agent starts
+  `mocactl sbx mcp`, which reads the variable. Claude Code and OpenCode pass their environment
+  on, and `mocactl sbx codex` names the variable for Codex. With another agent, check that it
+  took: `read`'s description then says images are turned off.
+- **Other binary files are not shown.** `read` gives only their size; the agent inspects them
+  with `bash`.
+
 ## Push and pull
 
 - **Files over 12 MiB are not pushed.** `push` refuses and names them; `--max-file` sets another

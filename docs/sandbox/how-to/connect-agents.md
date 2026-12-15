@@ -22,7 +22,11 @@ from scripts. It assumes you have run `mocactl sbx up` in the repository
 Every agent gets the same tools from the sandbox: `bash`, `read`, `write`, `edit`, `grep`, `find`,
 `ls`, `sandbox_info` and `reset` (which only acts in a lease mode); a sandbox in `lease+processes`
 also gets `process_start`, `process_list`, `process_logs` and `process_stop`
-([Keep a guest between commands](lease-mode.md)). What `up` writes, file by file, is in
+([Keep a guest between commands](lease-mode.md)). `read` sends a JPEG, PNG, GIF or WebP file as an
+image, so an agent whose model takes images can look at screenshots and plots in the sandbox. Its
+size limits, and how to turn images off for a model that takes none, are in
+[What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return). What `up`
+writes, file by file, is in
 [What `sbx up` changes in your repository](../reference/agent-configuration.md).
 
 ## Claude Code
@@ -201,10 +205,10 @@ model's choice, not a guarantee. Add `-c sandbox_mode="read-only"` for Codex's o
 confinement as well.
 
 **To run Codex without the launcher**, pass the server yourself, with the environment variables
-it needs to find your login:
+it reads:
 
 ```bash
-codex -c 'mcp_servers.sandbox={command="mocactl",args=["sbx","mcp"],env_vars=["MOCACTL_SBX_URL","XDG_CONFIG_HOME","XDG_STATE_HOME"]}' \
+codex -c 'mcp_servers.sandbox={command="mocactl",args=["sbx","mcp"],env_vars=["MOCACTL_SBX_URL","XDG_CONFIG_HOME","XDG_STATE_HOME","MOCACTL_PROFILE","MOCACTL_SBX_READ_IMAGES"]}' \
   --disable shell_tool
 ```
 
@@ -218,8 +222,11 @@ sandbox  mocactl  sbx mcp  -    -    enabled  Unsupported
 
 `Auth Unsupported` is expected: the sandbox server does not use MCP's own authentication. Codex
 passes a stdio server only an allowlist of environment variables, which is why the line above
-names `MOCACTL_SBX_URL`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`. `mocactl sbx codex` names them
-for you, and forwards `--control-plane-url` when you pass one.
+names them: `MOCACTL_SBX_URL` for the control plane; `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
+`MOCACTL_PROFILE` for your login; and `MOCACTL_SBX_READ_IMAGES`, which
+[turns `read`'s images off](../concepts/limits.md#what-the-agents-tools-return). Codex skips one
+that is unset. `mocactl sbx codex` names them for you, and forwards `--control-plane-url` when
+you pass one.
 
 ## IBM Bob
 

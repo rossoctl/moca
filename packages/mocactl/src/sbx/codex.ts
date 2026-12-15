@@ -33,13 +33,15 @@ import { SERVER } from './agent-config.js';
  * the launcher did: `MOCACTL_SBX_URL` for the control plane, the XDG pair because `sbx-auth.json`
  * and the flight recorder live under them, and `MOCACTL_PROFILE` because it moves those same files
  * into a profile directory (#404) — without it the server falls back to the default profile's
- * login. A name that is unset is skipped by Codex, so listing all four is safe.
+ * login. `MOCACTL_SBX_READ_IMAGES=0` turns `read`'s images off, for Codex with a model that takes
+ * none (#1355). A name that is unset is skipped by Codex, so listing them all is safe.
  */
 export const FORWARDED_ENV = [
   'MOCACTL_SBX_URL',
   'XDG_CONFIG_HOME',
   'XDG_STATE_HOME',
   'MOCACTL_PROFILE',
+  'MOCACTL_SBX_READ_IMAGES',
 ] as const;
 
 /**
