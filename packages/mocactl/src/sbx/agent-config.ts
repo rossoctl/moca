@@ -188,8 +188,9 @@ const CLAUDE_SERVER = Object.freeze({ command: 'mocactl', args: ['sbx', 'mcp'] }
 const OPENCODE_SERVER = Object.freeze({
   type: 'local',
   command: ['mocactl', 'sbx', 'mcp'],
-  enabled: true,
+  codemode: false,
 });
+const OPENCODE_SERVER_PATH = ['mcp', 'servers', SERVER];
 export const CLAUDE_ALLOW = 'mcp__sandbox__*';
 /**
  * IBM Bob's server, in its repository-scoped config. The shape is `.mcp.json`'s, but kept apart
@@ -350,15 +351,16 @@ function isBobServer(v: unknown): boolean {
   );
 }
 
-/** `mocactl sbx mcp` as OpenCode's server, enabled. */
+/** `mocactl sbx mcp` as OpenCode 2's server (`mcp.servers.sandbox`), not routed through Code Mode. */
 function isOpencodeServer(v: unknown): boolean {
   return (
     isObj(v) &&
     v.type === 'local' &&
     same(v.command, OPENCODE_SERVER.command) &&
+    v.codemode === false &&
     (v.enabled === undefined || v.enabled === true) &&
     emptyOrNone(v.environment) &&
-    onlyKeys(v, ['type', 'command', 'enabled', 'environment'])
+    onlyKeys(v, ['type', 'command', 'codemode', 'enabled', 'environment'])
   );
 }
 
@@ -1444,14 +1446,14 @@ export function writeAgentConfig(
     }
   }
 
-  needObjects(oc, ['mcp']);
+  needObjects(oc, ['mcp', 'servers']);
   needObjects(oc, ['tools']);
-  const ocHave = at(oc.data, ['mcp', SERVER]);
+  const ocHave = at(oc.data, OPENCODE_SERVER_PATH);
   if (ocHave !== undefined && !isOpencodeServer(ocHave)) {
     throw new ConfigConflict(
       oc.rel,
-      `mcp.${SERVER}`,
-      'is there and is not an enabled mocactl sbx mcp',
+      OPENCODE_SERVER_PATH.join('.'),
+      'is there and is not an enabled mocactl sbx mcp with codemode off',
     );
   }
   for (const t of OPENCODE_OFF) {
@@ -1559,7 +1561,7 @@ export function writeAgentConfig(
   if (at(settings.data, ['autoMemoryEnabled']) === undefined) {
     setKey(settings, ['autoMemoryEnabled'], false, recs);
   }
-  if (ocHave === undefined) setKey(oc, ['mcp', SERVER], { ...OPENCODE_SERVER }, recs);
+  if (ocHave === undefined) setKey(oc, OPENCODE_SERVER_PATH, { ...OPENCODE_SERVER }, recs);
   for (const t of OPENCODE_OFF) {
     if (at(oc.data, ['tools', t]) === undefined) setKey(oc, ['tools', t], false, recs);
   }
@@ -1972,8 +1974,10 @@ export function checkAgentConfig(root: string, mode?: SandboxModeName): string[]
         (mem === undefined ? '' : `; set it to false in ${memFile}`),
     );
   }
-  if (!isOpencodeServer(at(oc, ['mcp', SERVER]))) {
-    problems.push(`OpenCode: ${ocFile} has no enabled ${SERVER} MCP server (mocactl sbx mcp)`);
+  if (!isOpencodeServer(at(oc, OPENCODE_SERVER_PATH))) {
+    problems.push(
+      `OpenCode: ${ocFile} has no enabled ${SERVER} MCP server with codemode off (mocactl sbx mcp)`,
+    );
   }
   const on = OPENCODE_OFF.filter((t) => at(oc, ['tools', t]) !== false);
   if (on.length) {

@@ -88,10 +88,10 @@ describe('agent configuration (SBX0 §6.3)', () => {
     // The laptop's auto-memory would load, and the denied Edit/Write could not correct it.
     expect(s.autoMemoryEnabled).toBe(false);
     const o = json(d, 'opencode.json');
-    expect(o.mcp.sandbox).toEqual({
+    expect(o.mcp.servers.sandbox).toEqual({
       type: 'local',
       command: ['mocactl', 'sbx', 'mcp'],
-      enabled: true,
+      codemode: false,
     });
     for (const t of OPENCODE_OFF) expect(o.tools[t]).toBe(false);
     // IBM Bob reads .bob/settings.json from the repository, so up merges into it as into the
@@ -799,15 +799,21 @@ describe('agent configuration (SBX0 §6.3)', () => {
     ['opencode.json', JSON.stringify({ tools: { lsp: 'yes' } }), 'tools.lsp'],
     [
       'opencode.json',
-      JSON.stringify({ mcp: { sandbox: { type: 'remote', url: 'https://x.example.invalid' } } }),
-      'mcp.sandbox',
+      JSON.stringify({
+        mcp: { servers: { sandbox: { type: 'remote', url: 'https://x.example.invalid' } } },
+      }),
+      'mcp.servers.sandbox',
     ],
     [
       'opencode.json',
       JSON.stringify({
-        mcp: { sandbox: { type: 'local', command: ['mocactl', 'sbx', 'mcp'], enabled: false } },
+        mcp: {
+          servers: {
+            sandbox: { type: 'local', command: ['mocactl', 'sbx', 'mcp'], codemode: true },
+          },
+        },
       }),
-      'mcp.sandbox',
+      'mcp.servers.sandbox',
     ],
     ['opencode.json', '{ not json', 'opencode.json'],
     // IBM Bob: a foreign server under our name, and a non-object where mcpServers goes.
@@ -1600,7 +1606,7 @@ describe('agent configuration (SBX0 §6.3)', () => {
     s.permissions.deny = s.permissions.deny.filter((t: string) => t !== 'Bash');
     writeFileSync(join(d, '.claude/settings.json'), JSON.stringify(s));
     const o = json(d, 'opencode.json');
-    delete o.mcp.sandbox;
+    delete o.mcp.servers.sandbox;
     writeFileSync(join(d, 'opencode.json'), JSON.stringify(o));
     const problems = checkAgentConfig(d);
     expect(problems.join('\n')).toMatch(/Claude Code.*Bash/);
