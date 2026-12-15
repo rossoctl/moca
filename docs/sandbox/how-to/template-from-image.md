@@ -44,7 +44,8 @@ a tag are is in [Templates, builds and activation](../concepts/templates.md).
   mocactl sbx quota
   ```
 
-  A new template needs a free `templates` slot and a free `buildsQueued` slot
+  A new template needs a free `templates` slot, a free `buildsQueued` slot and, for a new id, a
+  free `owned` slot (the ids you own in any status, failed, cancelled and retired ones included)
   ([the defaults](../reference/templates-api.md#quotas)).
 
 - **A memory allowance**, which an admin gives you. `mocactl sbx quota` shows it as
@@ -234,11 +235,12 @@ Then follow the build. A host claims it, builds the snapshot and runs your probe
 mocactl sbx templates follow my-python
 ```
 
-It says each status it passes (`queued`, `building`, `probing`), and exits 0 once the build is
-`registered`, printing the build's id (`sha256:…`) and its `default` tag. While it is `queued`, it
-says why when no host can take it yet: no build host has reported, every one is low on disk, or
-every one is busy. The first two need your operator. It exits 1 on `failed` or `rejected`, with
-the reason, and 5 past its timeout (3600 s by default).
+It says each status it passes (`queued`, `building`, `probing`, `built`), and exits 0 once the
+build is `registered`, printing the build's id (`sha256:…`) and its `default` tag. While it is
+`queued`, it says why when no host can take it yet: no build host has reported, every one is low
+on disk, or every one is busy. The first two need your operator. It exits 1 on any other end
+(`failed`, a cancel, `rejected` or `retired`), with the reason, and 5 past its timeout (3600 s by
+default).
 
 ## 6. Activate it and try it
 
@@ -287,6 +289,13 @@ your build was registered before auto-install was turned on. For the second case
 build (`mocactl sbx templates retire my-python --build <build id>`), then create it again: the host
 installs the new build's worker. _Its worker failed to start_ needs an operator to look at the
 host.
+
+**If `activate --wait` stops with _every host holding it reports its memory file is not the
+guest's size_**, waiting won't fix it, and a new build does; `mocactl sbx templates show my-python`
+reads `unavailable (memfile_mismatch)` in that build's row. Retire the build and wait for it
+(`mocactl sbx templates retire my-python --build <build id> --wait`), then create it again. A
+create with the same image and spec while that build is registered answers that build, and one
+sent before the retire has finished is refused `T.unique`.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`). To remove the template for good, retire it once no
@@ -342,14 +351,24 @@ and so is what to do when the gate itself refuses your image.
 Other refusals:
 
 - `429 quota_exceeded`: a quota is full (`mocactl sbx quota`).
-- `409 template_exists`: the id is someone else's.
+- `409 template_exists`: the id is someone else's (`404 template_not_found` when that template is
+  private).
 - `503 no_build_host`: the deployment has no host that builds templates. Ask your operator.
 - A build that fails later, on the host, is `failed` with a reason:
   - `image_refused` (step `image`): the build's light image check refused the image, and says
-    why. Today that is an `/etc/hosts` that is a symlink or not a file, or an `/etc` outside the
-    image. Fix the image as the moca-ready list above says.
+    why. Today that is no `/etc`, an `/etc` that is an absolute symlink or resolves outside the
+    image, or an `/etc/hosts` that is a symlink or not a regular file. Fix the image as the
+    moca-ready list above says.
   - `probe_failed`: the probe printed something else. Match its output exactly, and check the
     moca-ready list above.
+  - `pull_failed` (step `pull`): the host could not pull the image. Check that it is public, or
+    that the deployment may pull it.
+  - `leak_refused`: the template record or manifest names the deployment's own registry. Name the
+    image without its registry.
+  - `spec_refused` (step `spec`): the host refused the spec. Fix the spec, as the spec rules above
+    say.
+  - `disk_floor`, `bound_refused` (step `bound`: the build host cannot hold the build's VMs to a
+    memory bound), `build_failed` or `agent_error`: a problem on the host. Tell your operator.
 - A build also warns in its log, without failing, when the spec has no `guest_home` or the
   image's `/etc/hosts` does not map `localhost`.
 - A build `rejected` at registration with rule `W.id` was built by a host that is not set up to

@@ -149,4 +149,7 @@ const (
 	ColdFirstExec ColdCause = "first-exec" // an unseen workspace_key
 	ColdParked    ColdCause = "parked"     // StandbyIdle had dropped this run's standbys
 	ColdExhausted ColdCause = "exhausted"  // replenishment behind the Exec rate — the real signal
+	// ColdLeaseEnded: this run's lease ended and no Exec has run since. A leased run keeps
+	// no standbys and an ending lease starts none, so its next Exec is always cold.
+	ColdLeaseEnded ColdCause = "lease-ended"
 )

@@ -203,6 +203,8 @@ export interface SandboxMcpOptions {
   /** Epoch ms; tests only. */
   now?: () => number;
   workspace?: string;
+  /** Whether `read` sends image files as images (default true); `sandboxTools`' `images`. */
+  images?: boolean;
   /**
    * The sandbox's expiresAt (epoch s), named when the sandbox turns out to have expired. A function
    * is read when the text is built: the deadline moves with activity (idle-lifetime spec §4.2).
@@ -604,6 +606,7 @@ export function createSandboxMcpServer(o: SandboxMcpOptions): SandboxMcpServer {
   const toolOptions: Parameters<typeof sandboxTools>[0] = {
     info,
     workspace: ws,
+    ...(o.images === undefined ? {} : { images: o.images }),
     lease: o.lease,
     // Before the first mint the record read at start may be stale: read it again (one GET).
     currentMode: async () => tokenMode() ?? (await current()).mode,

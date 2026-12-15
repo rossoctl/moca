@@ -14,6 +14,7 @@ import type {
   SandboxApiClient,
   SbxDiscovery,
   SbxQuota,
+  SbxRuntimeRead,
   SbxSandbox,
   SbxSandboxCreate,
   SbxSetting,
@@ -1765,10 +1766,52 @@ function settingCell(st: SbxSetting): string {
     : points.join('');
 }
 
+/** A byte count from the runtime block in MiB, one decimal; `max` is no limit, anything else -. */
+function mib(v: unknown): string {
+  if (v === 'max') return 'no limit';
+  return typeof v === 'number' && Number.isFinite(v) ? `${(v / 1048576).toFixed(1)} MiB` : '-';
+}
+
 /**
- * `sbx admin settings` (effective settings spec): the settings the control plane runs with, one
- * line each: its value (a token, key or CA only as set or unset), where the value came from, who
- * may change it and how. `--json` prints the answer as sent.
+ * The runtime block (API 1.58.0, #1332) under its own heading: the answering replica's heap ceiling
+ * and use, and its cgroup's memory limit and charge, as measured at `readAt`. The cgroup line is
+ * labeled `cgroup`, not `container`: its use is the cgroup's whole charge, page cache and kernel
+ * memory included, so it can sit well above the heap's. Not settings, so not rows of the table.
+ * Empty for an older control plane's answer, which has no block.
+ */
+function runtimeLines(r: SbxRuntimeRead | undefined): string {
+  if (!r || typeof r !== 'object') return '';
+  const at =
+    typeof r.readAt === 'number' && Math.abs(r.readAt) <= MAX_EPOCH_S ? when(r.readAt) : '-';
+  const heap = r.heap ?? ({} as Partial<SbxRuntimeRead['heap']>);
+  const cg = r.cgroup ?? ({} as Partial<SbxRuntimeRead['cgroup']>);
+  return (
+    `\nruntime: this replica, measured at ${at} (not settings)\n` +
+    `  heap       limit ${mib(heap.heapSizeLimit)}, used ${mib(heap.usedHeapSize)}, allocated ${mib(heap.totalHeapSize)}\n` +
+    `  cgroup     limit ${mib(cg.memoryMax)}, used ${mib(cg.memoryCurrent)}\n`
+  );
+}
+
+/**
+ * The first line of `sbx admin settings` (API 1.59.0, #1345): the version of the control plane that
+ * answered, cleaned to one line, so a version cannot forge a row, and cut at 64 code points;
+ * `version unknown` for null, as `mocactl --version` says it. `dev` gets a short note.
+ * Empty for an older control plane's answer, which has no `version`.
+ */
+function versionLine(v: unknown): string {
+  if (v === undefined) return '';
+  const safe = typeof v === 'string' ? [...sanitizeCell(v)].slice(0, 64).join('').trim() : '';
+  const shown = safe || 'version unknown';
+  // dev: an image built without --build-arg MOCA_VERSION, or a from-source run.
+  const note = shown === 'dev' ? ' (no release version)' : '';
+  return `control plane: ${shown}${note}\n`;
+}
+
+/**
+ * `sbx admin settings` (effective settings spec): the control plane's version, from API 1.59.0;
+ * then the settings it runs with, one line each: its value (a token, key or CA only as set or
+ * unset), where the value came from, who may change it and how; then, from API 1.58.0, the
+ * answering replica's heap and cgroup memory. `--json` prints the answer as sent.
  */
 export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
   try {
@@ -1777,6 +1820,7 @@ export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
       c.io.out(JSON.stringify(v) + '\n');
       return SBX_EXIT.ok;
     }
+    c.io.out(versionLine(v.version));
     const rows = v.settings.map((st) => [
       sanitizeCell(st.key),
       settingCell(st),
@@ -1790,6 +1834,7 @@ export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
         ? `policy ${sanitizeRemote(v.policy.digest)} (record ${sanitizeRemote(v.policy.record)})\n`
         : 'no template store: no policy\n',
     );
+    c.io.out(runtimeLines(v.runtime));
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err, tooOldFor('sbx admin settings'));

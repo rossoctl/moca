@@ -105,7 +105,10 @@ a repository's sandbox, in the order you use it:
                                                  disabled, so local execution is restricted, not
                                                  denied: use Codex's own sandbox_mode as well
   mocactl sbx mcp [--sandbox SANDBOX]            the stdio MCP server for Claude Code / OpenCode
-                                                 (--sandbox: the sandbox it serves)
+                                                 (--sandbox: the sandbox it serves;
+                                                 MOCACTL_SBX_READ_IMAGES=0: read describes an
+                                                 image instead of sending it, for a model that
+                                                 takes no images)
   mocactl sbx run [--sandbox SANDBOX] [--timeout S] [-- CMD ...]   run CMD (or the script on stdin) in /workspace
                                                  (CMD's words are quoted, so they run exactly as typed:
                                                  for pipes, $VARS or globs use stdin or -- sh -c '...';
@@ -122,11 +125,18 @@ a repository's sandbox, in the order you use it:
                                                  whole; a refusal before start: retried, 75, as
                                                  run's; --sandbox: the sandbox to write to)
   mocactl sbx status [--sandbox SANDBOX]         the files the sandbox has changed since the last
-                                                 pull, with their line counts (changes nothing;
-                                                 --sandbox: the sandbox to look at)
-  mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
+                                                 pull, biggest first, with their sizes and line
+                                                 counts (a new or removed directory of over 20
+                                                 files is one line), then the patch's size and
+                                                 whether one pull carries it (at any size; changes
+                                                 nothing; --sandbox: the sandbox to look at)
+  mocactl sbx pull [--apply] [-o FILE] [--exclude PATH]... [PATH ...]
+                                                 the sandbox's changes as a patch, on stdout or in
                                                  FILE (--apply: apply it here, list the files it
-                                                 changed, then advance the sandbox's baseline)
+                                                 changed, then advance the sandbox's baseline;
+                                                 PATH: only the changes there, a file or a
+                                                 directory, from here; --exclude: not those; the
+                                                 rest stays to pull)
   mocactl sbx push [--force] [--include-secrets] [--max-push MiB] [--max-file MiB]
                                                  push the working tree again
                                                  (refused while the sandbox has changes not yet
@@ -428,7 +438,11 @@ admins only:
                                                  or unset), its source (env:NAME, default,
                                                  policy:FIELD, host-report:HOST, no-report:HOST
                                                  for a host that never reported), who may change
-                                                 it and how (admins only; a read, changes nothing)
+                                                 it and how, after the control plane's version
+                                                 (admins only; a read, changes nothing); then the
+                                                 answering replica's heap limit and use and its
+                                                 cgroup's memory limit and charge (page cache
+                                                 included, not the RSS), in MiB
   mocactl sbx admin subjects [--json]            every enrolled subject and its roles (admins only)
   mocactl sbx admin subjects enroll|unenroll SUBJECT [--json]
                                                  enroll SUBJECT (github:<id> or oidc:<sub>) or unenroll

@@ -2617,3 +2617,56 @@ pol_reset
 ! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NO_CP_POD=1 || fail 'no ready pod, yet the run passed'
 grep -q 'no ready moca-control-plane pod' "$TMP/out" && [[ -z "$(reqs)" ]] || fail "no ready pod: $(tail -2 "$TMP/out")"
 pass 'a PUT the control plane refuses, and no ready pod, fail the run with the reason, nothing written'
+
+# 23. SBX_CP_MEMORY_MI and SBX_CP_HEAP_MI (#1331): the control plane's memory limit, its request and
+# Node's heap ceiling, together. Unset, the base's values render and the entrypoint sizes the heap.
+cp_mem() { robj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | [.resources.requests.memory, .resources.limits.memory, ([.env[]? | select(.name == "NODE_OPTIONS") | .value] | join(","))] | join(" ")'; }
+reset_state
+run_setup true || fail "the run without SBX_CP_MEMORY_MI failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '256Mi 512Mi ' ]] || fail "unset, the base's values should render with no NODE_OPTIONS: '$(cp_mem)'"
+cp_hash0="$(pod_hash moca-control-plane)" relay_hash0="$(pod_hash sandbox-relay)"
+run_setup export SBX_CP_MEMORY_MI=2048 || fail "SBX_CP_MEMORY_MI=2048 failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '1024Mi 2048Mi --max-old-space-size=1536' ]] || fail "2048: '$(cp_mem)'"
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash0" && "$(pod_hash sandbox-relay)" == "$relay_hash0" ]] ||
+  fail 'SBX_CP_MEMORY_MI moved a settings hash: it is in no setting'
+[[ "$(robj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | [.resources.requests.cpu, .resources.limits.cpu] | join(" ")')" == '100m 500m' ]] ||
+  fail 'the CPU request and limit did not survive the merge'
+[[ "$(robj Deployment moca-control-plane | jq '[.spec.template.spec.containers[] | select(.name == "control-plane") | .env[] | select(.name == "SH_ROUTE_PROFILE")] | length')" == 1 ]] ||
+  fail 'the env merge lost the overlay settings'
+[[ "$(robj Deployment moca-control-plane | jq '[.spec.template.spec.containers[] | select(.name == "control-plane") | .env[] | select(.name == "CONTAINER_MEMORY_LIMIT_MI")] | length')" == 1 ]] ||
+  fail "the env merge lost the entrypoint's Downward API limit"
+render_a="$(robj Deployment moca-control-plane)"
+run_setup export SBX_CP_MEMORY_MI=2048 || fail "the second SBX_CP_MEMORY_MI=2048 run failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(robj Deployment moca-control-plane)" == "$render_a" ]] || fail 'the same input rendered another control plane'
+run_setup export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=700 || fail "an explicit heap failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '512Mi 1024Mi --max-old-space-size=700' ]] || fail "1024/700: '$(cp_mem)'"
+# The heap may reach three quarters of the limit, the entrypoint's own rule, and no further.
+run_setup export SBX_CP_MEMORY_MI=2048 SBX_CP_HEAP_MI=1536 || fail "2048/1536 (exactly 3/4) failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '1024Mi 2048Mi --max-old-space-size=1536' ]] || fail "2048/1536: '$(cp_mem)'"
+# A heap 1 MiB under the limit is refused, and the generated bundle and the cluster stay byte for byte.
+rm -rf "$TMP/gen-before"; cp -Rp "$GEN" "$TMP/gen-before"
+state_before="$(state_hash)" cms_before="$(cat "$MOCK_STATE"/configmap-*.json | { sha256sum 2>/dev/null || shasum -a 256; })"
+: >"$MOCK_LOG"
+! run_setup export SBX_CP_MEMORY_MI=512 SBX_CP_HEAP_MI=511 || fail '512/511 was accepted: the pod would be OOM-killed'
+grep -Eq "SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \\(512\\), 384 MiB \\(heap <= limit \\* 3 / 4.*got '511'" "$TMP/out" ||
+  fail "512/511 refused, but not with the three-quarters rule: $(tail -2 "$TMP/out")"
+! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail '512/511 changed something before refusing'
+diff -r "$TMP/gen-before" "$GEN" >/dev/null || fail 'the refused 512/511 run changed the generated bundle'
+[[ "$(state_hash)" == "$state_before" && "$(cat "$MOCK_STATE"/configmap-*.json | { sha256sum 2>/dev/null || shasum -a 256; })" == "$cms_before" ]] ||
+  fail 'the refused 512/511 run changed the Secrets or ConfigMaps'
+reset_state
+refuse_each reset_state '' \
+  'export SBX_CP_MEMORY_MI=256 => SBX_CP_MEMORY_MI must be the control plane.s memory limit in MiB, 512-16384' \
+  'export SBX_CP_MEMORY_MI=2Gi => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_MEMORY_MI=20000 => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_MEMORY_MI=01024 => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI' \
+  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \(1024\), 768 MiB' \
+  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=128 => SBX_CP_HEAP_MI must be at least 256' \
+  'export SBX_CP_MEMORY_MI=2048 SBX_CP_HEAP_MI=1537 => SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \(2048\), 1536 MiB.*got .1537.'
+pass 'SBX_CP_MEMORY_MI renders the limit, half as the request and NODE_OPTIONS (3/4 by default), moves no settings hash, keeps the CPU values and the env; unset renders the base; a heap up to 3/4 of the limit is kept, above it (512/511, 2048/1537) refused with the bundle left byte for byte; bad values are refused before anything is applied'

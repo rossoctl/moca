@@ -31,7 +31,7 @@ It exits 0 when every check passes, else 1, and each failure prints its fix. Wha
 
 | Check          | A failure means                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `login`        | Not logged in (run `mocactl sbx login`), not enrolled (send your operator the `github:<id>` it names), or the service is unreachable (check the URL and your network)                                                                                                                                                                                                                                                               |
+| `login`        | Not logged in (run `mocactl sbx login`), not enrolled (send your operator the account it names, `github:<id>` or `oidc:…`; on a deployment that enrolls by group, ask to be added to the group and log in again), or the service is unreachable (check the URL and your network)                                                                                                                                                    |
 | `sandbox`      | No sandbox is bound here, it no longer exists, or it is terminated (deleted or expired): `mocactl sbx up` creates a new one. "less than 24 h left": pull its work now                                                                                                                                                                                                                                                               |
 | `agent config` | A local tool or auto-memory is enabled again, or the `sandbox` server is missing, in this repository's project files: `mocactl sbx up` merges it again, except over a value you set, which the failure names. For IBM Bob it checks only that the server is there, since Bob has no deny list. It checks the project's files only, not your user-level or managed settings; a local tool you enable there still acts on your laptop |
 | `claude code`  | Shown only when it fails: the Claude Code on your `PATH` is older than 2.0.0, so its `MultiEdit`, `LS` and `NotebookRead` tools read or edit files on your laptop and are not denied. Run `claude update`                                                                                                                                                                                                                           |
@@ -69,9 +69,10 @@ MOCACTL_DEBUG=http mocactl sbx list
 
 ## Logging in
 
-- **"this account (github:&lt;id&gt;) is not enrolled"** or **"… is no longer enrolled"**: your
-  GitHub account is not on the deployment's list, or was removed from it. Send whoever runs the
-  deployment the `github:<id>` in the message, then log in again.
+- **"this account (…) is not enrolled"** or **"… is no longer enrolled"**: your account is not
+  on the deployment's list, or was removed from it. Send whoever runs the deployment the account
+  in the message (`github:<id>`, or `oidc:…` on a deployment with single sign-on); on a deployment
+  that enrolls by group, ask to be added to the group. Then log in again.
 - **TLS errors at login**: the service's certificate is not publicly trusted. Ask your operator for
   its CA and set `NODE_EXTRA_CA_CERTS=<ca.pem>` in your environment.
 - **"That sign-in window expired"**: `mocactl sbx login` prints a new code once and waits again.
@@ -124,9 +125,10 @@ the cause its message names, then run `up` again.
 
 - **A value conflicts with one `up` writes** (a `sandbox` MCP server of your own, say): the
   message names the file and key. Rename or remove yours.
-- **"at most 3 live sandboxes per user"** or **"the sandbox service is at capacity"**:
-  `mocactl sbx list` shows your sandboxes. Pull the work you want from one you no longer need,
-  then delete it with `mocactl sbx rm <id>`.
+- **"at most N live sandboxes per user"** or **"the sandbox service is at capacity"**:
+  `mocactl sbx quota` shows your cap and `mocactl sbx list` your sandboxes. Pull the work you want
+  from one you no longer need, then delete it with `mocactl sbx rm <id>`. At a cap of 0, ask an
+  admin.
 
 ## The agent
 
@@ -174,6 +176,35 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   does not carry that toolchain. `mocactl sbx templates list` shows what each one carries; pick
   another with `mocactl sbx up --template <id>`, or
   [make your own](template-from-image.md).
+- **`read` says an image "is a binary file (… bytes); not shown"**: `read` sends only JPEG, PNG,
+  GIF and WebP files as images, and not an animated PNG. Have the agent convert another format to
+  PNG in the sandbox. If the file is one of those, your `mocactl` is older than image support in
+  `read`: [upgrade it](set-up.md#install-or-upgrade-mocactl), then restart the agent so that it
+  starts the new `mocactl sbx mcp`.
+- **`read` refuses an image as "over the 3.4MB" or "over the 3000 pixels a side"**: `read` does
+  not resize images
+  ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). The
+  refusal gives the agent an ImageMagick command that makes a smaller copy in `/workspace/.sbx`.
+  If the template has no ImageMagick, the agent can install Pillow into `/workspace` with pip and
+  use that instead.
+- **`read` refuses an image that "is cut short"**: the file ends before its image data does.
+  Usually it is still being written (a screenshot or plot in progress) or is a partial
+  download. Have the agent read it again once the file is complete, or download it again.
+- **`read` refuses a JPEG as "lossless", "hierarchical", "arithmetic-coded" or "12-bit"**: the
+  model's API may not decode that kind. The refusal gives the agent a command that makes an
+  ordinary JPEG copy.
+- **`read` says an image is "not shown, since images are turned off for this server"**: the
+  agent was started with `MOCACTL_SBX_READ_IMAGES=0`. Unset it and restart the agent.
+- **The model's API refuses a request as too large (`request_too_large`), or as holding too many
+  images, after the agent has read many images**: every request carries every image read so far
+  in the conversation
+  ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). Start a
+  new conversation.
+- **The agent's model rejects a request because it holds an image**: the model takes no images.
+  Start the agent with `MOCACTL_SBX_READ_IMAGES=0`, so that `read` describes images instead of
+  sending them
+  ([What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return)). Then
+  start a new conversation: the old one may still carry the image.
 
 ## Commands and pulls
 
@@ -182,7 +213,9 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
 - **"sandbox failure: … no live worker for sandbox …"**: the template's worker is not attached,
   usually because the KVM host is down or being maintained. For a template made with
   `mocactl sbx templates create`, `mocactl sbx templates show ID` says why, when its host has
-  reported a reason. Nothing you can fix; tell your operator, and wait.
+  reported a reason: in a sentence (`why`), or as a code in the build's row
+  (`unavailable (memfile_mismatch)`). If it names a reason listed under [Templates](#templates), do
+  what that entry says; otherwise there is nothing you can fix: tell your operator, and wait.
 - **"template busy; retry later"**: too many users on that template at once. Retry in a while.
 - **`403` or `CONNECT tunnel failed` from `curl`, `pip` or `git`**: the host is not on the
   deployment's egress allowlist, or the template has no egress. Retrying does not help: ask your
@@ -241,14 +274,23 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   frees it.
 - **"… cannot become active: unavailable: its worker is not installed on its host (an operator
   installs it)"** (from `templates activate --wait`), or **"template '…' build … cannot start: its
-  worker is not installed on host …"** (a create, `run` or `exec`): tell an operator, or, for a
-  build registered before auto-install was turned on, retire it and create it again
-  ([step 6 of the tutorial](template-from-image.md#6-activate-it-and-try-it)). With _its worker
-  failed to start_ instead, an operator must look at the host.
+  worker is not installed on host …"** (a sandbox create, or a command such as `run` or `put`):
+  tell an operator, or, for a build registered before auto-install was turned on, retire it and
+  create it again ([step 6 of the tutorial](template-from-image.md#6-activate-it-and-try-it)). With
+  _its worker failed to start_ instead, an operator must look at the host.
 - **"waiting: unavailable: installing its worker failed; the host tries again every 5 minutes"**, or
   **"template '…' build … cannot start yet: installing its worker on host … failed (…); the host
   tries again in N s"**: the host retries on its own. If it still fails after a few retries, tell
   an admin.
+- **"every host holding this build reports its memory file is not the guest's size"** (an
+  activation, a sandbox create, a sandbox token mint or a command such as `run`,
+  `409 template_unavailable` with `reason: memfile_mismatch`), or `templates activate --wait`
+  exiting 1 with "cannot become active: unavailable: every host holding it reports its memory file
+  is not the guest's size (rebuild it)"; `templates show` gives the code in the build's row,
+  `unavailable (memfile_mismatch)`. Waiting won't fix it. Delete the sandboxes on the build first
+  (a retire is refused `409 build_in_use` while one runs on it or a session is pinned to it),
+  retire the build and wait for it (`mocactl sbx templates retire ID --build B --wait`), then
+  create it again; or change the spec or image. On a template you don't own, tell its owner.
 - **Exit 5**: a `templates follow`, `templates activate --wait` or `templates retire --wait`, or a
   create waiting for a queue slot, ran out of time, with what it was waiting for; nothing was
   undone. Run it again, or with a longer `--timeout`

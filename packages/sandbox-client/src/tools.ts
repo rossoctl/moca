@@ -47,6 +47,20 @@ export const FILE_TOOL_TIMEOUT_S = 60;
  * stdin needs some of it. `write`, `edit` and `mocactl sbx push`/`put` refuse more.
  */
 export const MAX_STDIN_BYTES = 14 * 1024 * 1024;
+/**
+ * The largest image `read` returns (#1355): Pi's limit, 4.5 MB of base64, under Amazon Bedrock's
+ * 5 MB per image (the Claude API takes 10 MB). Pi resizes a larger image; this package has no
+ * image library (ADR-0042), so `read` refuses it and says how to make a smaller copy.
+ */
+export const MAX_IMAGE_BYTES = Math.floor((4.5 * 1024 * 1024) / 4) * 3;
+/**
+ * The longest side `read` sends. The API takes 8000 px, but once a request holds more than 20
+ * images it applies a stricter limit to each one, counting the images of earlier turns and tool
+ * results. A client resends the whole conversation, so a long session passes 20. The API docs give
+ * 3000 px as safe on every platform. Claude 4.7 and later scale a long edge over 2576 px down
+ * anyway, so the model loses no detail it would have seen.
+ */
+export const MAX_IMAGE_SIDE = 3000;
 export const TOOL_NAMES = [
   'bash',
   'read',
@@ -96,8 +110,12 @@ export const PROCESS_RULE =
 export const RESET_ENDED_TEXT = 'lease ended (reset): the next command starts a new guest';
 export const RESET_NONE_TEXT = 'no lease to reset';
 
+/** A tool result's content: text, or an image `read` returned, in MCP's ImageContent shape. */
+export type ToolContent =
+  { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+
 export interface ToolResult {
-  content: { type: 'text'; text: string }[];
+  content: ToolContent[];
   isError?: boolean;
 }
 
@@ -252,6 +270,292 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+const ascii = (b: Buffer, at: number, s: string): boolean =>
+  b.length >= at + s.length && b.toString('latin1', at, at + s.length) === s;
+
+/**
+ * The image types `read` returns as images (Pi's: jpg, png, gif, webp), told by their first bytes
+ * as Pi's `detectSupportedImageMimeType` tells them, so no image library is needed. Pi leaves out
+ * an animated PNG and a JPEG-LS file, so this does too: both are then binary files. One change: a
+ * GIF needs its whole signature, not just `GIF`. Pi decodes every image and drops one that fails,
+ * but nothing decodes here, so a text file starting "GIFs are…" would go to the API as an image.
+ */
+export function imageMimeType(b: Buffer): string | undefined {
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+    return b[3] === 0xf7 ? undefined : 'image/jpeg';
+  }
+  if (
+    b.length >= 16 &&
+    b.subarray(0, 8).equals(PNG_SIGNATURE) &&
+    b.readUInt32BE(8) === 13 &&
+    ascii(b, 12, 'IHDR')
+  ) {
+    return animatedPng(b) ? undefined : 'image/png';
+  }
+  if (ascii(b, 0, 'GIF87a') || ascii(b, 0, 'GIF89a')) return 'image/gif';
+  if (ascii(b, 0, 'RIFF') && ascii(b, 8, 'WEBP')) return 'image/webp';
+  return undefined;
+}
+
+/** A PNG with an `acTL` chunk before its first `IDAT` is animated (APNG). */
+function animatedPng(b: Buffer): boolean {
+  for (let at = 8; at + 8 <= b.length;) {
+    if (ascii(b, at + 4, 'acTL')) return true;
+    if (ascii(b, at + 4, 'IDAT')) return false;
+    at += 12 + b.readUInt32BE(at);
+  }
+  return false;
+}
+
+/** What `checkImage` finds: the image's size, or why the model's API would refuse it. */
+export type ImageCheck =
+  | { width: number; height: number }
+  | {
+      problem: string;
+      /** `wait`: the file ends early (still being written?); `convert`: a JPEG kind to convert. */
+      fix?: 'wait' | 'convert';
+    };
+
+const PNG_IEND = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+const UNREADABLE: ImageCheck = { problem: 'has a header that cannot be read' };
+const cutShort = (why: string): ImageCheck => ({ problem: `is cut short (${why})`, fix: 'wait' });
+/** The file ends before its header does: a screenshot caught mid-write, or a partial download. */
+const HEADER_CUT = cutShort('it ends inside its header');
+
+/**
+ * An image's width and height, or why the model's API would refuse it (#1355). A refused image
+ * stays in the conversation the client resends, so it can fail every later request too. Nothing
+ * here decodes pixels, so this checks what a header and the file's end show: the header itself,
+ * a file cut short (a screenshot still being written, a partial download), and the JPEG kinds a
+ * decoder may not take. A file damaged in its middle still gets through; only decoding finds that.
+ */
+export function checkImage(b: Buffer, mimeType: string): ImageCheck {
+  let c: ImageCheck;
+  try {
+    if (mimeType === 'image/png') c = checkPng(b);
+    else if (mimeType === 'image/gif') c = checkGif(b);
+    else if (mimeType === 'image/jpeg') c = checkJpeg(b);
+    else c = checkWebp(b);
+  } catch {
+    // A read past the end (RangeError): the file ends where its header says there is more.
+    return HEADER_CUT;
+  }
+  return 'problem' in c || (c.width > 0 && c.height > 0) ? c : UNREADABLE;
+}
+
+/** IHDR's size, and an IEND chunk. Bytes after IEND are allowed. */
+function checkPng(b: Buffer): ImageCheck {
+  const size = { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+  return b.includes(PNG_IEND) ? size : cutShort('no IEND chunk');
+}
+
+/** The logical screen's size, and the trailer byte a GIF ends with. */
+function checkGif(b: Buffer): ImageCheck {
+  const size = { width: b.readUInt16LE(6), height: b.readUInt16LE(8) };
+  return b[b.length - 1] === 0x3b ? size : cutShort('no GIF trailer');
+}
+
+/** The frame kinds besides baseline (SOF0), extended (SOF1) and progressive (SOF2). */
+const JPEG_KINDS: Record<number, string> = {
+  0xc3: 'lossless',
+  0xc5: 'hierarchical',
+  0xc6: 'hierarchical',
+  0xc7: 'hierarchical',
+  0xc9: 'arithmetic-coded',
+  0xca: 'arithmetic-coded',
+  0xcb: 'arithmetic-coded',
+  0xcd: 'hierarchical arithmetic-coded',
+  0xce: 'hierarchical arithmetic-coded',
+  0xcf: 'hierarchical arithmetic-coded',
+};
+
+/**
+ * The first frame header's size, walking the segments to the first scan, and an end-of-image
+ * marker after that scan's start. An EXIF thumbnail ends with its own EOI before the frame
+ * header, so it does not count; data after the EOI (a phone's motion photo) is allowed. Only an
+ * 8-bit baseline, extended or progressive frame is taken, the kinds every decoder reads.
+ */
+function checkJpeg(b: Buffer): ImageCheck {
+  let size: { width: number; height: number } | undefined;
+  let at = 2;
+  // While a marker is left: an EOI can be a file's last two bytes. A segment's length or frame
+  // header past the end throws, and checkImage takes that as a file cut short.
+  while (at + 2 <= b.length) {
+    if (b[at] !== 0xff) return UNREADABLE;
+    const marker = b[at + 1]!;
+    if (marker === 0xff) {
+      at++; // a fill byte
+      continue;
+    }
+    // TEM, RSTn and SOI have no length.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      at += 2;
+      continue;
+    }
+    if (marker === 0xd9) {
+      // EOI before any scan: the file is whole, but holds no image, so waiting will not help.
+      return size
+        ? { problem: 'has no image data (no scan before its end-of-image marker)' }
+        : UNREADABLE;
+    }
+    if (marker === 0xda) {
+      if (!size) return UNREADABLE; // a scan before any frame header
+      return b.indexOf(JPEG_EOI, at + 2) >= 0
+        ? size
+        : cutShort('no end-of-image marker after its scan');
+    }
+    // SOF0-SOF15 less DHT (C4), JPG (C8) and DAC (CC): length, precision, height, width.
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      const kind = JPEG_KINDS[marker];
+      if (kind) {
+        return {
+          problem: `is a ${kind} JPEG (SOF${marker - 0xc0}), which the model's API may not decode`,
+          fix: 'convert',
+        };
+      }
+      const precision = b.readUInt8(at + 4);
+      if (precision !== 8) {
+        return {
+          problem: `is a ${precision}-bit JPEG, which the model's API may not decode`,
+          fix: 'convert',
+        };
+      }
+      size = { height: b.readUInt16BE(at + 5), width: b.readUInt16BE(at + 7) };
+    }
+    at += 2 + b.readUInt16BE(at + 2);
+  }
+  // The segments ran to the file's end with no scan. A phone's EXIF block, tens of KB, comes
+  // before the frame header, so a partial download often stops there.
+  return HEADER_CUT;
+}
+
+/**
+ * The canvas size from a WebP's chunks. The RIFF size must fit the file and no chunk may run past
+ * it, and there must be image data: a VP8 keyframe, a VP8L stream or an animation frame (ANMF).
+ */
+function checkWebp(b: Buffer): ImageCheck {
+  const end = 8 + b.readUInt32LE(4);
+  if (end > b.length) {
+    return cutShort(`its RIFF header gives ${end} bytes, and the file has ${b.length}`);
+  }
+  let size: { width: number; height: number } | undefined;
+  let image = false;
+  for (let at = 12; at + 8 <= end;) {
+    const fourcc = b.toString('latin1', at, at + 4);
+    const n = b.readUInt32LE(at + 4);
+    const data = at + 8;
+    if (data + n > end) return cutShort(`its ${fourcc.trim()} chunk runs past the end`);
+    if (fourcc === 'VP8X') {
+      // Shorter than its 10 bytes, the canvas size would be read from the next chunk.
+      if (n < 10) return UNREADABLE;
+      size ??= { width: 1 + b.readUIntLE(data + 4, 3), height: 1 + b.readUIntLE(data + 7, 3) };
+    } else if (fourcc === 'VP8 ') {
+      // A keyframe: the frame-type bit clear, then the start code 9d 01 2a.
+      if (n < 10 || (b[data]! & 1) !== 0 || b.readUIntBE(data + 3, 3) !== 0x9d012a) {
+        return { problem: 'has no VP8 keyframe' };
+      }
+      size ??= {
+        width: b.readUInt16LE(data + 6) & 0x3fff,
+        height: b.readUInt16LE(data + 8) & 0x3fff,
+      };
+      image = true;
+    } else if (fourcc === 'VP8L') {
+      if (n < 5 || b[data] !== 0x2f) return { problem: 'has a VP8L chunk without its signature' };
+      const v = b.readUInt32LE(data + 1);
+      size ??= { width: 1 + (v & 0x3fff), height: 1 + ((v >>> 14) & 0x3fff) };
+      image = true;
+    } else if (fourcc === 'ANMF') {
+      image = true;
+    }
+    at = data + n + (n & 1); // a chunk is padded to an even length
+  }
+  if (!image) return { problem: 'has no image data (no VP8, VP8L or ANMF chunk)' };
+  return size ?? UNREADABLE;
+}
+
+/**
+ * How to make a copy the model can take, with bash: a JPEG under the workspace's `.sbx/`. In
+ * per-exec mode only the workspace outlasts the call (`/tmp` is gone by the next one), and a pull
+ * never brings `.sbx/` back. `[0]`: an animation's first frame (otherwise one file per frame);
+ * `>`: only ever shrink; JPEG at quality 85: a PNG of a photo can be larger than the original;
+ * flattened on white: a JPEG has no transparency, and a transparent area would turn black.
+ */
+function copyHint(what: string, path: string, ws: string): string {
+  const dir = posix.join(ws, '.sbx');
+  const copy = posix.join(dir, 'small.jpg');
+  return (
+    `make ${what} with bash and read that: \`mkdir -p ${q(dir)} && magick ${q(`${path}[0]`)} ` +
+    `-resize '2000x2000>' -background white -flatten -quality 85 ${q(copy)}\` (\`convert\` in ` +
+    `ImageMagick 6; Python's Pillow works too). Keep the copy under ${dir}: it outlasts the ` +
+    'call, and a pull never brings it back'
+  );
+}
+
+/**
+ * `read`'s answer for an image (#1355): the image itself, after a text line as Pi's has it, or a
+ * refusal that says what to do instead. Never resized (see MAX_IMAGE_BYTES). With `images` off,
+ * for a client whose model takes none, the image is only described.
+ */
+function imageResult(
+  path: string,
+  mimeType: string,
+  r: ExecResult,
+  ws: string,
+  images: boolean,
+): ToolResult {
+  if (!images) {
+    const bytes = r.truncated ? 'over 8 MiB' : formatSize(r.stdout.length);
+    return ok(
+      `${path} is an ${mimeType} image (${bytes}); not shown, since images are turned off for ` +
+        'this server',
+    );
+  }
+  const shrink = copyHint('a smaller copy', path, ws);
+  if (r.truncated) {
+    return err(
+      `${path} is an ${mimeType} image larger than 8 MiB, the sandbox's output cap; ${shrink}`,
+    );
+  }
+  if (r.stdout.length > MAX_IMAGE_BYTES) {
+    return err(
+      `${path} is an ${mimeType} image of ${formatSize(r.stdout.length)}, over the ` +
+        `${formatSize(MAX_IMAGE_BYTES)} an image can be sent at; ${shrink}`,
+    );
+  }
+  const size = checkImage(r.stdout, mimeType);
+  if ('problem' in size) {
+    const then =
+      size.fix === 'wait'
+        ? '. If it is still being written, read it again once it is complete'
+        : size.fix === 'convert'
+          ? `; to see it, ${copyHint('a copy', path, ws)}`
+          : '';
+    return err(
+      `${path} is an ${mimeType} image that ${size.problem}; not sent, as the model's API ` +
+        `would refuse it${then}`,
+    );
+  }
+  const dims = `${size.width}x${size.height}`;
+  if (size.width > MAX_IMAGE_SIDE || size.height > MAX_IMAGE_SIDE) {
+    return err(
+      `${path} is a ${dims} ${mimeType} image, over the ${MAX_IMAGE_SIDE} pixels a side an ` +
+        `image can be sent at; ${shrink}`,
+    );
+  }
+  return {
+    content: [
+      {
+        type: 'text',
+        text: `Read image file [${mimeType}] (${dims}, ${formatSize(r.stdout.length)})`,
+      },
+      { type: 'image', data: r.stdout.toString('base64'), mimeType },
+    ],
+  };
+}
+
 /** The last `max` bytes of `s`, starting on a character boundary. */
 function lastBytes(s: string, max: number): string {
   const b = Buffer.from(s);
@@ -309,8 +613,14 @@ export function sandboxTools(o: {
    * with reason `reset`). The MCP server also marks it seen, so the next result does not repeat it.
    */
   resetEnded?: (pending: LeaseEvent | undefined) => boolean;
+  /**
+   * Whether `read` sends an image file as an image (default true). Off, for a client whose model
+   * takes no images, it describes one instead: the server cannot tell what the model takes.
+   */
+  images?: boolean;
 }): SandboxTool[] {
   const ws = o.workspace ?? WORKSPACE;
+  const images = o.images ?? true;
   const leased = (o.mode ?? 'per-exec') !== 'per-exec'; // the texts' mode
   const level2 = o.mode === 'lease+processes';
   const at = (p: string): string => (posix.isAbsolute(p) ? posix.normalize(p) : posix.join(ws, p));
@@ -373,9 +683,15 @@ export function sandboxTools(o: {
   const read: SandboxTool = {
     name: 'read',
     description:
-      `Read the contents of a file in the sandbox. Output is truncated to ${size} (whichever is hit ` +
-      'first); use offset/limit for large files, and continue with offset until complete. ' +
-      rules,
+      (images
+        ? 'Read the contents of a file in the sandbox. Supports text files and images (jpg, png, ' +
+          'gif, webp); an image is sent as an attachment, not resized, up to ' +
+          `${formatSize(MAX_IMAGE_BYTES)} and ${MAX_IMAGE_SIDE} pixels a side. For a text file, ` +
+          'output'
+        : 'Read the contents of a text file in the sandbox. Images are turned off for this ' +
+          'server, so an image file is described, not shown. Output') +
+      ` is truncated to ${size} (whichever is hit first); use offset/limit for large ` +
+      `files, and continue with offset until complete. ${rules}`,
     inputSchema: PI_SCHEMAS.read as unknown as Record<string, unknown>,
     async run(a, exec, signal) {
       const path = at(str(a, 'path'));
@@ -384,6 +700,10 @@ export function sandboxTools(o: {
       const limit = optInt(a, 'limit', 1);
       const r = await exec(`cat -- ${q(path)}`, fileOpts(signal));
       if (r.exitCode !== 0) return err(`Could not read ${path}: ${why(r)}`);
+      // Before the 8 MiB check: a cut-off image still starts with its signature, and reading it
+      // in parts with sed is no use.
+      const mimeType = imageMimeType(r.stdout);
+      if (mimeType) return imageResult(path, mimeType, r, ws, images);
       if (r.truncated) {
         return err(
           `${path} is larger than 8 MiB, the sandbox's output cap; read it in parts with bash ` +
