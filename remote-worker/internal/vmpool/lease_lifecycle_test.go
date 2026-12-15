@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"testing"
 	"time"
+
+	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
 )
 
 // coldAfter runs one lease Exec on "k" and returns its cold cause.
@@ -121,6 +123,30 @@ func TestLeaseEndedByItsExecLogsNoIdle(t *testing.T) {
 	}
 	leaseEnded(t, p, lc, LeaseEndGraceLimit)
 	re := regexp.MustCompile(`vmpool: lease end workspace_key="k" .* reason=grace_limit age=\S+ idle=0s idle_timeout=`)
+	if !re.MatchString(logs.String()) {
+		t.Fatalf("no lease end line matching %s in:\n%s", re, logs.String())
+	}
+}
+
+// A lease a set_mode downgrade ends (its stop-all failed) was idle since its last command:
+// the end line says how long, not 0s.
+func TestLeaseEndedByADowngradeLogsItsIdle(t *testing.T) {
+	logs := captureLog(t)
+	p, lc, clk := processPool(t)
+	lc.setRunFn(func(_ *fakeVM, c Command, _ Sink) (Result, error) {
+		if c.Kind == execKindProcessStopAll {
+			return Result{TeardownFailed: true}, nil
+		}
+		return Result{}, nil
+	})
+	mustSetMode(t, p, "k", ModeLeaseProcesses, 1)
+	mustExec(t, p, "k", level2Exec("one", 1))
+	clk.Advance(2 * time.Minute)
+	if _, err := (Runner{Pool: p}).LeaseControl(t.Context(), "k", pb.LeaseOp_LEASE_OP_SET_MODE, pb.SandboxMode_SANDBOX_MODE_LEASE, 2); err != nil {
+		t.Fatalf("LeaseControl set_mode lease: %v", err)
+	}
+	leaseEnded(t, p, lc, LeaseEndTeardownFailed)
+	re := regexp.MustCompile(`vmpool: lease end workspace_key="k" .* reason=teardown_failed age=2m0s idle=2m0s idle_timeout=`)
 	if !re.MatchString(logs.String()) {
 		t.Fatalf("no lease end line matching %s in:\n%s", re, logs.String())
 	}
