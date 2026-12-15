@@ -22,7 +22,7 @@ coding agents to. You can't run the service on your laptop.
 | **A coding agent**                 | Claude Code, OpenCode, Codex, IBM Bob or Pi.                                               |
 | **A git repository**               | The agent works on a copy of it. Your files don't change until you apply the agent's work. |
 
-Next: the [Moca Sandbox quickstart](get-started/sandbox-quickstart.md).
+Next: the [Moca Sandbox quickstart](get-started/index.md).
 
 ## Host Moca Sandbox for your team
 

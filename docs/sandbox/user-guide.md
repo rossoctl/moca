@@ -30,7 +30,7 @@ agent's work as a patch.
 
 ## Where to start
 
-1. **New here?** Follow the [quickstart](../get-started/sandbox-quickstart.md): about ten minutes
+1. **New here?** Follow the [quickstart](../get-started/index.md): about ten minutes
    from installing `mocactl` to an agent's fix applied in your repository.
 2. Then use the how-to guides:
    - [Install, log in and bring a repository up](how-to/set-up.md)

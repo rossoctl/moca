@@ -276,7 +276,7 @@ The details (worker tokens, egress hosts, active limits) are in
    plane cannot check it: [the configuration reference](../../reference/configuration.md#moca-sandbox-deploysbx-where-each-key-lives)
    says where each one lives.
 
-4. As an enrolled user, run steps 1 to 3 of the [sandbox quickstart](../../get-started/sandbox-quickstart.md),
+4. As an enrolled user, run steps 1 to 3 of the [sandbox quickstart](../../get-started/index.md),
    then `mocactl sbx doctor` in that repository. Every check says `ok`. `mocactl sbx settings`
    shows what applies to that user.
 
@@ -285,7 +285,7 @@ The details (worker tokens, egress hosts, active limits) are in
 
 ## 8. Let users in
 
-Send your users the API host and the [sandbox quickstart](../../get-started/sandbox-quickstart.md). To add or
+Send your users the API host and the [sandbox quickstart](../../get-started/index.md). To add or
 remove one, change `SBX_ALLOWED_SUBJECTS` and re-run `setup.sh`, or, with a template store, use
 `mocactl sbx admin subjects enroll github:<id>`
 ([the runbook, §4](runbook.md#4-adding-or-removing-a-user)). Who may do what is in
