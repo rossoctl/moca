@@ -132,7 +132,7 @@ assuming E6 transfers.
 ### 2.4 Session rehydration is nearly free, which decides the routing question
 
 E2 measured `openFromCheckpoint` reading a **constant 6 entries / ~900 bytes** independent of session
-length, against a full-log read of 53→5003 entries (`docs/experiment-results.md:55-57`). Warm
+length, against a full-log read of 53→5003 entries (`docs/archive/experiment-results.md:55-57`). Warm
 in-process session state is therefore worth far less than intuition suggests, and stateless routing
 becomes the honest default (§3.4). What genuinely benefits from warmth is the **promoted config
 bundle**, not the session log — `run-leaf.ts:434` describes pushing a multi-MB bundle into the pod,
@@ -646,7 +646,7 @@ number.
 
 ### 5.6 Where results live
 
-`deploy/vm/EXPERIMENTS.md`, with a pointer from `docs/experiment-results.md` — matching how E1/E3/E4
+`deploy/vm/EXPERIMENTS.md`, with a pointer from `docs/archive/experiment-results.md` — matching how E1/E3/E4
 and E2/E5 are already split between driver-local and consolidated homes.
 
 ### 5.7 How the claim will read

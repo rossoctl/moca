@@ -849,7 +849,7 @@ Each of these would silently invalidate a rung.
 ### 7.6 Where results live
 
 Drivers in `deploy/microvm/`, results in `deploy/microvm/EXPERIMENTS.md`, pointer from
-`docs/experiment-results.md` — the same driver-local / consolidated split E1/E3/E4 and E2/E5 already
+`docs/archive/experiment-results.md` — the same driver-local / consolidated split E1/E3/E4 and E2/E5 already
 use.
 
 ### 7.7 How the claim will read
@@ -964,7 +964,7 @@ note, not this paragraph, is the current state of the question.
 | `remote-worker/internal/guestagent/`               | **New** — the in-guest static binary (framed vsock protocol, parked `bash`, §5.4)      |
 | `deploy/microvm/`                                  | **New** — snapshot build script, systemd units, E10/E11 drivers, `EXPERIMENTS.md`      |
 | `deploy/microvm/predictions.json`                  | **New** — §7.4's four predictions, written before the first rung, pinned by a test     |
-| `docs/experiment-results.md`                       | Pointer to `deploy/microvm/EXPERIMENTS.md` (§7.6)                                      |
+| `docs/archive/experiment-results.md`               | Pointer to `deploy/microvm/EXPERIMENTS.md` (§7.6)                                      |
 | `docs/specs/README.md`                             | P4 row: `planned` → this design                                                        |
 
 **Go layout.** One module at `remote-worker/go.mod` (`github.com/kagenti/serverless-harness/remote-worker`,
