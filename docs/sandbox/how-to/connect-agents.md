@@ -20,7 +20,9 @@ from scripts. It assumes you have run `mocactl sbx up` in the repository
 | **[IBM Bob](#ibm-bob)**         | `up` writes `.bob/mcp.json` and `.bob/settings.json`                         | **Not turned off, and preferred**: name the sandbox tools in the prompt |
 
 Every agent gets the same tools from the sandbox: `bash`, `read`, `write`, `edit`, `grep`, `find`,
-`ls` and `sandbox_info`. What `up` writes, file by file, is in
+`ls`, `sandbox_info` and `reset` (which only acts in a lease mode); a sandbox in `lease+processes`
+also gets `process_start`, `process_list`, `process_logs` and `process_stop`
+([Keep a guest between commands](lease-mode.md)). What `up` writes, file by file, is in
 [What `sbx up` changes in your repository](../reference/agent-configuration.md).
 
 ## Claude Code
