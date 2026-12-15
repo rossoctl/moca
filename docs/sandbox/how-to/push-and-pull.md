@@ -96,6 +96,10 @@ the sandbox has changed 1215 files (+1 -1) since the last pull:
 the patch is 58.7 MiB, over the 8 MiB one pull carries, so a pull of all of it is refused; a pull can name the paths to take, or to leave out (--exclude)
 ```
 
+To measure the patch, `status` builds it in the sandbox, which reads every changed file whole.
+When the changed files come to over 256 MiB, counting each file before and after, it lists them
+without building the patch, and the last line says so.
+
 Often the biggest change is something the agent left behind, here an `imagetest/` directory of
 experiments. To pull the rest, leave it out:
 

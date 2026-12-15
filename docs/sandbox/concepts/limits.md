@@ -94,8 +94,9 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
 - **A tree over 256 MiB is refused** (`--max-push` sets another cap), whatever `--max-file`
   allows.
 - **A pull larger than 8 MiB as a patch is refused**, never cut. `mocactl sbx status` still lists
-  the changes, biggest first, and gives the patch's size; a pull of some paths, or one that leaves
-  the biggest out with `--exclude`, can fit
+  the changes, biggest first, and gives the patch's size (unless the changed files come to over
+  256 MiB, before and after, too much to build the patch to measure); a pull of some paths, or
+  one that leaves the biggest out with `--exclude`, can fit
   ([When the patch is over 8 MiB](../how-to/push-and-pull.md#when-the-patch-is-over-8-mib)). One
   change over 8 MiB cannot be pulled.
 - **`status` refuses a list of tens of thousands of changed files**: the list itself is then over
