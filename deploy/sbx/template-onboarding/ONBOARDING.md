@@ -263,7 +263,7 @@ baseline. So:
    store: `mocactl sbx create --template <id> --json`, then
    `mocactl sbx run --sandbox <id> -- bash -c '<seed>'`);
 2. point the agent's MCP server at that sandbox: `mocactl sbx mcp --sandbox <id>` (for OpenCode,
-   in `opencode.json`'s `mcp.sandbox.command`, keeping `sbx up`'s `tools` block that switches the
+   in `opencode.json`'s `mcp.servers.sandbox.command`, keeping `sbx up`'s `tools` block that switches the
    local tools off);
 3. after the run, take the agent's change: with `--seed`, `sbx pull` returns the changes since the
    seeded baseline; on a sandbox seeded by hand, take it from the sandbox, for example with

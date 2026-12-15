@@ -587,7 +587,7 @@ Every curated template ships `tar` and `git` (§8.2).
     the Claude Code on `PATH` is older than 2.0.0. A repository configured before those three were
     dropped still lists them, so `sbx up` takes back the ones its own record says it added, and
     leaves one the developer wrote (#574).
-- **OpenCode:** `opencode.json` gets `mcp.sandbox = { "type": "local", "command": ["mocactl", "sbx", "mcp"], "enabled": true }`,
+- **OpenCode:** `opencode.json` gets `mcp.servers.sandbox = { "type": "local", "command": ["mocactl", "sbx", "mcp"], "codemode": false }`,
   and `tools` set to `false` for `bash`, `read`, `edit`, `write`, `patch`, `apply_patch`
   (`patch`'s newer name), `glob`, `grep`, `list`, `lsp`, `webfetch`, `websearch`, `task`,
   older versions' `multiedit`, `skill` (it reads the laptop's SKILL.md files into the session),
