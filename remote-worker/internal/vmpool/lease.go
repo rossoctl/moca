@@ -885,7 +885,7 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 	switch {
 	case !live:
 	case reason != "":
-		l.lastEnd = now // ended by its own Exec: never idle, so the end line says idle=0s
+		l.lastEnd = now // a command was running (its own, or one a cut ended): idle=0s
 		v = p.endLeaseLocked(rp, reason)
 	case p.closed:
 		v = p.detachLeaseLocked(rp)
@@ -995,8 +995,9 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 }
 
 // leaseEndFacts is the lease end line's idle, idle_timeout and charge_mib fields: how long
-// the lease sat idle before it ended (from its last Exec's end, or its start before then;
-// 0s when its own Exec ended it), the idle timeout that applied, and what the lease was
+// the lease sat idle before it ended (from its last Exec's end, or its start before then,
+// whatever the reason; 0s when a command was running as it ended: its own Exec ending it,
+// or a reset or mode change cutting one), the idle timeout that applied, and what the lease was
 // charged against the budget in MiB (its last sample with headroom, or LeaseStartBytes
 // before the first sample).
 func leaseEndFacts(l *vmLease, now time.Time, charge int64) string {

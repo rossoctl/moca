@@ -98,6 +98,94 @@ func TestMaxRunsDoesNotCountParkedRuns(t *testing.T) {
 	}
 }
 
+// parkRun leaves key parked with no VMs: primed, then idle past StandbyIdle and swept.
+func parkRun(t *testing.T, p Pool, clk *fakeClock, key string) *pool {
+	t.Helper()
+	primed(t, p, clk, key)
+	clk.Advance(DefaultStandbyIdle)
+	pp := p.(*pool)
+	pp.sweepOnce(clk.Now())
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	if rp := pp.runs[key]; rp == nil || !rp.parked || len(rp.ready) != 0 {
+		t.Fatalf("setup: %s is not parked with no standbys", key)
+	}
+	return pp
+}
+
+// refuseOnce runs one Exec on key against a 1 MiB budget, which admits nothing, and
+// restores the budget.
+func refuseOnce(t *testing.T, pp *pool, key string) {
+	t.Helper()
+	pp.mu.Lock()
+	budget := pp.cfg.MaxCommittedBytes
+	pp.cfg.MaxCommittedBytes = 1 << 20
+	pp.mu.Unlock()
+	_, err := pp.Exec(context.Background(), key, Exec{Command: "refused"}, &capturingSink{})
+	pp.mu.Lock()
+	pp.cfg.MaxCommittedBytes = budget
+	pp.mu.Unlock()
+	if ReasonOf(err) != RefuseMemoryBudget {
+		t.Fatalf("Exec on a 1 MiB budget: err = %v, want %s", err, RefuseMemoryBudget)
+	}
+}
+
+// A refused acquire on a parked run holds no VM, so the run stays parked: /stats still
+// counts it, it takes no MaxRuns slot, and its retry is cold because it was parked.
+func TestARefusedAcquireLeavesTheRunParked(t *testing.T) {
+	p, _, clk := budgetPool(t, 4, 4)
+	pp := parkRun(t, p, clk, "a")
+	refuseOnce(t, pp, "a")
+
+	if s := p.Stats(); s.ParkedRuns != 1 {
+		t.Fatalf("ParkedRuns after the refusal = %d, want 1", s.ParkedRuns)
+	}
+	pp.mu.Lock()
+	unparked := pp.unparkedRunsLocked()
+	pp.mu.Unlock()
+	if unparked != 0 {
+		t.Fatalf("unparked runs after the refusal = %d, want 0", unparked)
+	}
+	var ph Phases
+	if _, err := pp.ExecPhased(context.Background(), "a", Exec{Command: "retry"}, &capturingSink{}, &ph); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if ph.Cold != ColdParked {
+		t.Fatalf("retry after the refusal: cold cause = %q, want %q", ph.Cold, ColdParked)
+	}
+}
+
+// With MaxRuns taken only by a parked run, a refused acquire on it must not make a new
+// workspace look over MaxRuns.
+func TestARefusedAcquireOnAParkedRunTakesNoMaxRunsSlot(t *testing.T) {
+	p, _, clk := budgetPool(t, 4, 1)
+	pp := parkRun(t, p, clk, "a")
+	refuseOnce(t, pp, "a")
+
+	if _, err := p.Exec(context.Background(), "b", Exec{Command: "new"}, &capturingSink{}); err != nil {
+		t.Fatalf("a new workspace beside a parked run, MaxRuns=1: %v", err)
+	}
+}
+
+// A parked run that got standbys anyway (a replenish that raced the sweep's park, here the
+// FillStandbys hook) is unparked by the warm acquire that takes one: it holds a VM.
+func TestAWarmAcquireUnparksTheRun(t *testing.T) {
+	p, _, clk := budgetPool(t, 4, 4)
+	pp := parkRun(t, p, clk, "a")
+	if err := pp.FillStandbys(context.Background(), "a", 1); err != nil {
+		t.Fatalf("FillStandbys: %v", err)
+	}
+	if _, err := p.Exec(context.Background(), "a", Exec{Command: "warm"}, &capturingSink{}); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	pp.mu.Lock()
+	parked, unparked := pp.runs["a"].parked, pp.unparkedRunsLocked()
+	pp.mu.Unlock()
+	if parked || unparked != 1 {
+		t.Fatalf("after a warm acquire: parked = %v, unparked runs = %d, want false and 1", parked, unparked)
+	}
+}
+
 func TestMemoryBudgetRefusesPastTheCeiling(t *testing.T) {
 	p, lc, _ := budgetPool(t, 2, 100)
 	release, entered := hold(lc)
