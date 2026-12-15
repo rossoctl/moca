@@ -47,7 +47,7 @@ jobs:
           # Without this, sarif format scans every severity and exit-code trips on
           # UNKNOWN/LOW findings, ignoring the CRITICAL,HIGH gate above.
           limit-severities-for-sarif: true
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         if: always()
         with:
           sarif_file: trivy-results.sarif
@@ -62,11 +62,11 @@ jobs:
         language: [javascript-typescript]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: ${{ matrix.language }}
           queries: security-extended
-      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
 
   shellcheck:
     runs-on: ubuntu-latest
