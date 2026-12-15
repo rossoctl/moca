@@ -31,13 +31,14 @@ const PLANTED = [JANITOR, 'PLANTEDCAPEMBODY', HOST_TOKEN, SILENT_TOKEN, EGRESS_T
 
 type Body = {
   schema: string;
+  version?: string | null;
   policy: { digest: string; record: string } | null;
   settings: SettingEntry[];
   runtime?: RuntimeRead;
 };
 
-function setup(opts: { store?: boolean; secrets?: boolean } = {}): TestDeps {
-  const { store = true, secrets = true } = opts;
+function setup(opts: { store?: boolean; secrets?: boolean; version?: string } = {}): TestDeps {
+  const { store = true, secrets = true, version } = opts;
   const dir = mkdtempSync(join(tmpdir(), 'cp-settings-'));
   const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
   const base = makeDeps();
@@ -52,6 +53,7 @@ function setup(opts: { store?: boolean; secrets?: boolean } = {}): TestDeps {
     hosts: new HostRegistry(),
     config: {
       routeProfile: 'sandbox',
+      ...(version !== undefined ? { version } : {}),
       settingsEnv: ['SH_SANDBOX_IDLE_CEILING_S', 'SH_ALLOWED_SUBJECTS', 'SH_TEMPLATE_HOSTS'],
       workerTokens: true,
       templateHosts: [
@@ -183,6 +185,31 @@ describe('GET /v1/admin/settings (effective settings spec)', () => {
     expect(await codeOf(() => HANDLERS.getAdminSettings!(ctx(), d))).toBe('token_required');
     const stranger = { ...alice, sub: 'github:5555', tenant: 'github:5555' };
     expect(await codeOf(() => read(d, stranger))).toBe('not_enrolled');
+  });
+
+  it("answers the control plane's version, the value discovery advertises, null included (#1345)", async () => {
+    const discovered = async (d: TestDeps) =>
+      ((await HANDLERS.getDiscovery!(ctx(), d)).body as { version: string | null }).version;
+    for (const [version, want] of [
+      ['0.13.0', '0.13.0'],
+      ['main-0123abc', 'main-0123abc'],
+      ['dev', 'dev'],
+      [undefined, null],
+    ] as const) {
+      const d = setup(version !== undefined ? { version } : {});
+      const b = await read(d);
+      expect(b.version, String(version)).toBe(want);
+      expect(b.version, String(version)).toBe(await discovered(d));
+      // Beside schema and policy, not a setting (runtime, #1332, last).
+      expect(Object.keys(b)).toEqual(['schema', 'version', 'policy', 'settings', 'runtime']);
+      expect(b.settings.some((s) => s.key.toLowerCase().includes('version'))).toBe(false);
+    }
+    // The rest of the answer is the same whatever the version (runtime, measured, aside).
+    const { version: _a, runtime: _ra, ...rest } = await read(setup({ version: '0.13.0' }));
+    const { version: _b, runtime: _rb, ...restDev } = await read(setup({ version: 'dev' }));
+    expect(rest).toEqual(restDev);
+    // A non-admin is still refused.
+    expect(await codeOf(() => read(setup({ version: '0.13.0' }), alice))).toBe('forbidden');
   });
 
   it('answers no policy without a template store, and the store as off', async () => {

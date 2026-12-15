@@ -308,6 +308,47 @@ describe('mocactl sbx admin settings', () => {
     ).toBe('NAME    TEMPLATE\n\u{17000}\u{1B170}\u{1B171}  tmpl-a\nplain   tmpl-b\n');
   });
 
+  it("prints the control plane's version on the first line (#1345)", async () => {
+    const run = async (body: unknown) => {
+      const { home, env, io } = setup();
+      const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body }) });
+      expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+        0,
+      );
+      return io.outs.join('').split('\n');
+    };
+    const tagged = await run({ ...VIEW, version: '0.13.0' });
+    expect(tagged[0]).toBe('control plane: 0.13.0');
+    expect(tagged[1]).toMatch(/^KEY +VALUE +SOURCE +WHO +HOW$/);
+    expect(tagged.filter((l) => l.startsWith('control plane:'))).toHaveLength(1);
+    expect((await run({ ...VIEW, version: 'main-0123abc' }))[0]).toBe(
+      'control plane: main-0123abc',
+    );
+    // dev: what it means.
+    expect((await run({ ...VIEW, version: 'dev' }))[0]).toBe(
+      'control plane: dev (no release version)',
+    );
+    // A control plane that reports none, as mocactl --version says it.
+    expect((await run({ ...VIEW, version: null }))[0]).toBe('control plane: version unknown');
+    // A version cannot forge a line.
+    const forged = await run({ ...VIEW, version: '0.13.0\nsandbox.janitorToken  unset' });
+    expect(forged[0]).toMatch(/^control plane: 0\.13\.0/);
+    expect(forged[1]).toMatch(/^KEY +VALUE/);
+    // An older control plane's answer has no version: no line, the table first.
+    expect((await run(VIEW))[0]).toMatch(/^KEY +VALUE +SOURCE +WHO +HOW$/);
+  });
+
+  it('passes the version through with --json (#1345)', async () => {
+    for (const version of ['0.13.0', 'dev', null]) {
+      const { home, env, io } = setup();
+      const body = { ...VIEW, version };
+      const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body }) });
+      const opts = { home, fetchImpl: cp.fetchImpl };
+      expect(await sbxMain(['admin', 'settings', '--json'], env, io, opts)).toBe(0);
+      expect(JSON.parse(io.outs.join(''))).toEqual(body);
+    }
+  });
+
   it('prints the answer as sent with --json', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body: VIEW }) });

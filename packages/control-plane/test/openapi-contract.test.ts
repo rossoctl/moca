@@ -9,6 +9,8 @@ import { CURSOR_RE, MINTED_TURN_ID_RE, TURN_STATES } from '../src/turn-record.js
 import { CREDENTIAL_NAME_RE } from '../src/credential-store.js';
 import { LABEL_KEY_RE, SANDBOX_ID_RE } from '../src/sandbox-handlers.js';
 import { SANDBOX_MODE_NAMES } from '../src/sandbox-store.js';
+import { HANDLERS } from '../src/handlers.js';
+import { admin, ctx, makeDeps } from './helpers/deps.js';
 import { runtimeRead } from '../src/runtime-read.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -135,6 +137,27 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(s.properties.mode.enum).toEqual([...SANDBOX_MODE_NAMES]);
     expect(s.properties.idleTimeoutS.type).toBe('integer');
     expect(s.properties.modeEpoch.type).toBe('integer');
+  });
+
+  it("documents the admin settings read's version as the code answers it (#1345)", async () => {
+    const d = doc();
+    const settings = d.components.schemas.EffectiveSettings;
+    // Optional, so an older control plane's answer, without it, still validates.
+    expect(settings.required).not.toContain('version');
+    expect(settings.properties.version.type).toEqual(['string', 'null']);
+    // The same type as discovery's version, which it repeats.
+    const harness =
+      d.paths['/v1/discovery'].get.responses['200'].content['application/json'].schema.oneOf[0];
+    expect(settings.properties.version.type).toEqual(harness.properties.version.type);
+    // Every field the code answers is documented, version among them.
+    const body = (
+      await HANDLERS.getAdminSettings!(
+        ctx({ principal: admin }),
+        makeDeps({ config: { version: '0.13.0' } }),
+      )
+    ).body as Record<string, unknown>;
+    expect(body.version).toBe('0.13.0');
+    for (const k of Object.keys(body)) expect(Object.keys(settings.properties)).toContain(k);
   });
 
   it("documents the admin settings read's runtime block as the code answers it (#1332)", async () => {

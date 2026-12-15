@@ -20,6 +20,20 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.59.0
+
+The control plane's version in the admin settings read
+([#1345](https://github.com/rossoctl/moca/issues/1345)). Additive:
+
+- `GET /v1/admin/settings` (`EffectiveSettings`) may hold `version`, beside `schema` and
+  `policy`: the value `GET /v1/discovery` advertises (`MOCA_VERSION`, baked in at image build),
+  `null` where discovery answers `null`. `dev` means a build without a release version: an image
+  built without `--build-arg MOCA_VERSION`, or a from-source run. Not a setting: no `settings`
+  entry, no settings hash, no policy digest.
+- `mocactl sbx admin settings` prints it on its first line (`control plane: 0.13.0`), with a note
+  when it reads `dev`; `--json` passes it as answered. An older control plane's answer has no
+  `version`, and prints as before.
+
 ## 1.58.0
 
 The control plane's heap and container memory in the admin settings read

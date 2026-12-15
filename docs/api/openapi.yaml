@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.58.0
+  version: 1.59.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1345,6 +1345,14 @@ components:
         order. A setting that is a token, key or CA answers `set` only, never its value.
       properties:
         schema: { type: string, enum: [moca-settings/1] }
+        version:
+          type: [string, 'null']
+          description: |
+            1.59.0 (#1345). The version of the control plane that answered: the value GET
+            /v1/discovery advertises (MOCA_VERSION, baked in at image build), null where discovery
+            answers null. `dev` when nothing was baked in: an image built without `--build-arg
+            MOCA_VERSION`, or a from-source run. Not a setting: no entry of `settings`. Absent
+            from an older control plane.
         policy:
           description: |
             The policy's digest and record, as GET /v1/policy answers them; null without a
@@ -4380,7 +4388,8 @@ paths:
         `set: true|false`, never a value: only the settings on an allowlist answer `value`. Each entry names its `source`, who may
         change it (`writeRole`) and how (`writer`). From 1.58.0, `runtime` beside the settings:
         the answering replica's heap ceiling and use and its own cgroup's memory limit and use,
-        measured, not settings.
+        measured, not settings. From 1.59.0, `version` beside `schema`: the control plane's
+        version, as GET /v1/discovery advertises it.
       security: [{ sessionToken: [] }]
       responses:
         '200':

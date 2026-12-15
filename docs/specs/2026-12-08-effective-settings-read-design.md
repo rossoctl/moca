@@ -51,6 +51,15 @@ may change it, or how.
   - `writeRole` and `writer` name who may change it (operator, host operator, admin, settings
     admin) and how (a mocactl command, a route, or the deploy step: `deploy/sbx/setup.sh` re-run,
     `host-agent.env`).
+- **The version** (`version`, API 1.59.0,
+  [#1345](https://github.com/rossoctl/moca/issues/1345)). Beside `schema` and `policy`, the
+  version of the control plane that answered: the value `GET /v1/discovery` advertises
+  (`MOCA_VERSION`, baked in at image build), null where discovery answers null. `dev` means a
+  build without a release version: an image built without `--build-arg MOCA_VERSION`, or a
+  from-source run. A saved answer is read against the release that gave it, since setting names,
+  defaults and the fields the read returns change between releases. Not a setting: no entry of
+  `settings`. mocactl prints it on its first line (`control plane: 0.13.0`), with a note when it
+  reads `dev`; an older control plane answers no `version`, and mocactl prints no line for it.
 - **The runtime block** (`runtime`, API 1.58.0,
   [#1332](https://github.com/rossoctl/moca/issues/1332)). Beside `settings`, the replica that
   answered gives its V8 heap ceiling and heap use (`heap.heapSizeLimit`, `heap.usedHeapSize`,

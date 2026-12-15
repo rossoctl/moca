@@ -1793,10 +1793,25 @@ function runtimeLines(r: SbxRuntimeRead | undefined): string {
 }
 
 /**
- * `sbx admin settings` (effective settings spec): the settings the control plane runs with, one
- * line each: its value (a token, key or CA only as set or unset), where the value came from, who
- * may change it and how; then, from API 1.58.0, the answering replica's heap and cgroup memory.
- * `--json` prints the answer as sent.
+ * The first line of `sbx admin settings` (API 1.59.0, #1345): the version of the control plane that
+ * answered, cleaned to one line, so a version cannot forge a row, and cut at 64 code points;
+ * `version unknown` for null, as `mocactl --version` says it. `dev` gets a short note.
+ * Empty for an older control plane's answer, which has no `version`.
+ */
+function versionLine(v: unknown): string {
+  if (v === undefined) return '';
+  const safe = typeof v === 'string' ? [...sanitizeCell(v)].slice(0, 64).join('').trim() : '';
+  const shown = safe || 'version unknown';
+  // dev: an image built without --build-arg MOCA_VERSION, or a from-source run.
+  const note = shown === 'dev' ? ' (no release version)' : '';
+  return `control plane: ${shown}${note}\n`;
+}
+
+/**
+ * `sbx admin settings` (effective settings spec): the control plane's version, from API 1.59.0;
+ * then the settings it runs with, one line each: its value (a token, key or CA only as set or
+ * unset), where the value came from, who may change it and how; then, from API 1.58.0, the
+ * answering replica's heap and cgroup memory. `--json` prints the answer as sent.
  */
 export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
   try {
@@ -1805,6 +1820,7 @@ export async function cmdAdminSettings(c: SbxCtx): Promise<number> {
       c.io.out(JSON.stringify(v) + '\n');
       return SBX_EXIT.ok;
     }
+    c.io.out(versionLine(v.version));
     const rows = v.settings.map((st) => [
       sanitizeCell(st.key),
       settingCell(st),
