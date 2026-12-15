@@ -84,7 +84,7 @@
 #      (one guest); after 45 s idle it is gone and stderr has the `guest restarted (idle, ...)` notice;
 #      `sbx reset` prints `lease ended (reset)`; after one more command, `sbx mode per-exec` prints
 #      `lease ended (mode_change)`. A create refused as `... is not allowed on this deployment` (403
-#      mode_not_allowed: lease is off, the default) is a SKIP. Needs `script` on PATH.
+#      mode_not_allowed: SBX_MODES_ALLOWED leaves lease out) is a SKIP. Needs `script` on PATH.
 #   9. lease mode, level 2 (the lease-mode spec §7, §8.2): `sbx create --mode lease+processes` on a
 #      pseudo-terminal, its set_mode applied; `sbx proc start --name web -- python3 -m http.server
 #      8080 --bind 127.0.0.1` prints `p<id> web pid <n>`; a later `sbx run -- curl` of
@@ -92,7 +92,8 @@
 #      while it binds);
 #      `sbx proc list` shows web running with that pid; `sbx mode lease` prints
 #      `stopped 1 tracked process: web (pid <n>)`; the same curl then fails. A create refused as not
-#      allowed (403 mode_not_allowed: lease+processes is off, the default) is a SKIP. Needs `script`.
+#      allowed (403 mode_not_allowed: SBX_MODES_ALLOWED leaves lease+processes out) is a SKIP.
+#      Needs `script`.
 #
 # What it creates: temp directories (sample repositories, a mocactl install, token files) and
 # credentials (smoke-<ts>-<pid>-gh and -gh-mcp, named per run so two runs as the same user cannot
@@ -935,8 +936,8 @@ step9() {
   N=$((N + 1))
   ttyx "create-procs-$N" "$WORK/bin-a/mocactl" sbx create --template "$TEMPLATE" --name "$RUN-$N-procs" --mode lease+processes --json
   f="$LOGS/create-procs-$N.out"
-  # 403 mode_not_allowed, as in step 8: level 2 is off by default, and stays off until its section
-  # of docs/notes/sandbox-security-review.md is signed off.
+  # 403 mode_not_allowed, as in step 8: the deployment's SBX_MODES_ALLOWED leaves level 2 out (it is
+  # allowed by default since docs/notes/sandbox-security-review.md §7 was signed off).
   if [[ "$RC" != 0 ]] && grep -q 'is not allowed on this deployment' "$f"; then WHY='lease+processes not allowed'; return 3; fi
   read -r id mode setmode code <<<"$(lease_created "$f")"
   [[ "${id:-}" =~ $ID_RE ]] && record a "$id" ||
