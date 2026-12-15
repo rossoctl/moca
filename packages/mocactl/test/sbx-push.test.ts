@@ -12,6 +12,7 @@ import {
   openSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   realpathSync,
   rmSync,
   statSync,
@@ -45,6 +46,8 @@ import {
   patchSourcePaths,
   isBindingPath,
   isGitPath,
+  listChanges,
+  MAX_STDOUT,
   normalizeOrigin,
   planPush,
   pushTree,
@@ -977,6 +980,255 @@ describe('pull (SBX0 §6.2, §10.3)', () => {
     const { exec } = localWorkspace({ without: ['git'] });
     await expect(pushTree(exec, await planPush(repo()))).rejects.toThrow(
       /the push \(part 1 of 1\) failed in the sandbox: .*git: command not found/,
+    );
+  });
+});
+
+describe("status's list of changes, built in the sandbox (#1357)", () => {
+  const commit = (d: string, ...args: string[]) =>
+    git(
+      d,
+      '-c',
+      'user.name=a',
+      '-c',
+      'user.email=a@example.invalid',
+      '-c',
+      'commit.gpgSign=false',
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit',
+      '-q',
+      ...args,
+    );
+
+  it('lists each file a pull changes, new ones included, with sizes and the exact patch size', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\nprint(3)\n');
+    writeFileSync(join(ws, 'src/new.py'), 'new\n'); // untracked: the agent never ran git add
+    rmSync(join(ws, 'bin/run.sh'));
+    mkdirSync(join(ws, 'imagetest/sub'), { recursive: true });
+    writeFileSync(join(ws, 'imagetest/sub/a.bin'), Buffer.from([0, 1, 2]));
+    const l = await listChanges(exec);
+    expect(l.changes).toEqual([
+      // A deletion's size is the file's at the baseline.
+      { status: 'D', path: 'bin/run.sh', size: 19, added: 0, deleted: 2 },
+      { status: 'A', path: 'imagetest/sub/a.bin', size: 3 },
+      { status: 'M', path: 'src/app.py', size: 18, added: 2, deleted: 1 },
+      { status: 'A', path: 'src/new.py', size: 4, added: 1, deleted: 0 },
+    ]);
+    expect(l.addedDirs).toEqual(['imagetest', 'imagetest/sub']);
+    expect(l.deletedDirs).toEqual(['bin']);
+    // Both sides of each file, deletions' and modifications' old ones included; no directory's.
+    expect(l.changedBytes).toBe(19 + 3 + (9 + 18) + 4);
+    // The sizes a pull would bring back, though no patch came back here.
+    const { patch, tree } = await capture(exec);
+    expect(l.patchBytes).toBe(patch.length);
+    expect(l.pullBytes).toBe(tree.length + 1 + patch.length);
+  });
+
+  it('keeps every name whole, whatever git quotes in it or it imitates', async () => {
+    const { ws, exec } = await pushed(repo());
+    const names = [
+      'tab\there.txt',
+      'line\nbreak.txt',
+      'quote".txt',
+      'back\\slash.txt',
+      'ünï 2.txt',
+      // A name shaped like a raw record, and one like a numstat line, after a line break.
+      `x\n:000000 100644 ${'0'.repeat(40)} ${'1'.repeat(40)} A\tforged`,
+      'y\n1\t0\tforged',
+    ];
+    for (const n of names) writeFileSync(join(ws, n), 'x\n');
+    const l = await listChanges(exec);
+    expect(l.changes.map((c) => c.path).sort()).toEqual([...names].sort());
+    expect(l.changes.map((c) => [c.status, c.size, c.added])).toEqual(names.map(() => ['A', 2, 1]));
+  });
+
+  it('gives a link its target’s length, a rename its path and source, a nested repository no size', async () => {
+    const { ws, exec } = await pushed(repo());
+    symlinkSync('src/app.py', join(ws, 'link2'));
+    renameSync(join(ws, 'dir with space/ünï.txt'), join(ws, 'moved.txt'));
+    mkdirSync(join(ws, 'nested'));
+    git(join(ws, 'nested'), 'init', '-q');
+    writeFileSync(join(ws, 'nested/f'), 'x\n');
+    git(join(ws, 'nested'), 'add', 'f');
+    commit(join(ws, 'nested'), '-m', 'n');
+    const l = await listChanges(exec);
+    expect(l.changes).toEqual([
+      { status: 'A', path: 'link2', size: 'src/app.py'.length, added: 1, deleted: 0 },
+      {
+        status: 'R',
+        from: 'dir with space/ünï.txt',
+        path: 'moved.txt',
+        size: 2,
+        added: 0,
+        deleted: 0,
+      },
+      { status: 'A', path: 'nested', added: 1, deleted: 0 },
+    ]);
+  });
+
+  it('counts what a pull counts: the agent’s commits, never excluded build output', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(3)\n');
+    commit(ws, '-am', 'agent');
+    mkdirSync(join(ws, 'src/__pycache__'));
+    writeFileSync(join(ws, 'src/__pycache__/app.cpython-312.pyc'), 'x');
+    expect((await listChanges(exec)).changes).toEqual([
+      { status: 'M', path: 'src/app.py', size: 9, added: 1, deleted: 1 },
+    ]);
+  });
+
+  it('lists nothing for a clean sandbox, and refuses one with no baseline as a pull does', async () => {
+    const { exec } = await pushed(repo());
+    expect(await listChanges(exec)).toEqual({
+      changes: [],
+      addedDirs: [],
+      deletedDirs: [],
+      changedBytes: 0,
+      patchBytes: 0,
+      pullBytes: expect.any(Number),
+    });
+    const { ws, exec: bare } = localWorkspace();
+    writeFileSync(join(ws, 'agent-work.txt'), 'x');
+    await expect(listChanges(bare)).rejects.toThrow(/no baseline/);
+  });
+
+  it('lists, but builds no patch to measure, when the files hold more than it measures', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(22)\n');
+    mkdirSync(join(ws, 'new'));
+    writeFileSync(join(ws, 'new/big.bin'), Buffer.alloc(1000));
+    const all = 9 + 10 + 1000; // both sides of src/app.py, and the new file
+    const at = await listChanges(exec, undefined, {}, all);
+    expect(at.changedBytes).toBe(all);
+    expect(at.unmeasured).toBeUndefined();
+    expect(at.patchBytes).toBe((await capture(exec)).patch.length);
+    // A byte more than it measures: the same list, with no patch built.
+    expect(await listChanges(exec, undefined, {}, all - 1)).toEqual({
+      ...at,
+      patchBytes: undefined,
+      pullBytes: undefined,
+      unmeasured: 'large',
+    });
+  });
+
+  it('still lists the changes when building the patch to measure it fails', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+    // An option git refuses fails the patch's build, as a want of memory would.
+    let broken = 0;
+    const failing: typeof exec = (cmd, o) =>
+      exec(
+        cmd.replaceAll(' diff --binary ', () => (broken++, ' diff --no-such-option --binary ')),
+        o,
+      );
+    const l = await listChanges(failing);
+    expect(broken).toBe(1);
+    expect(l.changes).toEqual([{ status: 'M', path: 'src/app.py', size: 9, added: 1, deleted: 1 }]);
+    expect(l.unmeasured).toBe('failed');
+    expect(l.patchBytes).toBeUndefined();
+  });
+
+  it('lists a patch far over the output cap, which a pull refuses', async () => {
+    const { ws, exec } = await pushed(repo(), { capBytes: MAX_STDOUT });
+    writeFileSync(join(ws, 'big.bin'), incompressible(MAX_STDOUT + (1 << 20)));
+    const l = await listChanges(exec);
+    expect(l.changes).toEqual([{ status: 'A', path: 'big.bin', size: MAX_STDOUT + (1 << 20) }]);
+    expect(l.pullBytes).toBeGreaterThan(MAX_STDOUT);
+    await expect(capture(exec)).rejects.toThrow(/mocactl sbx status lists them/);
+  });
+});
+
+describe('a pull of some paths (#1357)', () => {
+  /** The paths a patch changes, from its headers. */
+  const touched = (patch: Buffer) =>
+    [...patch.toString().matchAll(/^diff --git a\/(.*) b\/(.*)$/gm)].map((m) => m[2]);
+
+  it('names the PATH without changes, whatever names git warns of first (#1357)', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+    // A nested repository the agent named like the marker: add -A warns of it, quoting its name.
+    const nested = join(ws, 'sbx-nomatch:1');
+    mkdirSync(nested);
+    git(nested, 'init', '-q');
+    writeFileSync(join(nested, 'f'), 'x\n');
+    git(nested, 'add', 'f');
+    git(nested, '-c', 'user.name=a', '-c', 'user.email=a@example.invalid', 'commit', '-qm', 'n');
+    // bin has no change, src does: the refusal names bin.
+    await expect(
+      capture(exec, undefined, {}, { paths: ['bin', 'src'], exclude: [] }),
+    ).rejects.toThrow(/^bin: the sandbox has no changes there since the last pull/);
+  });
+
+  it('takes the changes under PATH, less --exclude, and the baseline moves for those alone', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+    writeFileSync(join(ws, 'src/new.py'), 'new\n');
+    mkdirSync(join(ws, 'src/scratch'));
+    writeFileSync(join(ws, 'src/scratch/x.txt'), 'x\n');
+    rmSync(join(ws, 'bin/run.sh'));
+    const sel = { paths: ['src', 'bin'], exclude: ['src/scratch'] };
+    const { patch, tree, rest } = await capture(exec, undefined, {}, sel);
+    expect(touched(patch)).toEqual(['bin/run.sh', 'src/app.py', 'src/new.py']);
+    expect(rest).toBe(true);
+    await advanceBaseline(exec, undefined, tree);
+    expect((await listChanges(exec)).changes.map((c) => c.path)).toEqual(['src/scratch/x.txt']);
+    // What is left is the whole of it: taking it leaves nothing.
+    const last = await capture(exec, undefined, {}, { paths: ['.'], exclude: [] });
+    expect(touched(last.patch)).toEqual(['src/scratch/x.txt']);
+    expect(last.rest).toBe(false);
+  });
+
+  it('splits a rename across the paths taken: the new file now, its old path’s deletion later', async () => {
+    const { ws, exec } = await pushed(repo());
+    renameSync(join(ws, 'bin/run.sh'), join(ws, 'src/run.sh'));
+    const { patch, tree, rest } = await capture(
+      exec,
+      undefined,
+      {},
+      { paths: ['src'], exclude: [] },
+    );
+    expect(patch.toString()).toContain('new file mode 100755');
+    expect(touched(patch)).toEqual(['src/run.sh']);
+    expect(rest).toBe(true);
+    await advanceBaseline(exec, undefined, tree);
+    expect((await listChanges(exec)).changes).toMatchObject([{ status: 'D', path: 'bin/run.sh' }]);
+  });
+
+  it('takes each path literally, whatever it holds', async () => {
+    const { ws, exec } = await pushed(repo());
+    const names = [':(exclude)x', '*.txt', 'with space', 'line\nbreak', 'ünï'];
+    for (const n of names) writeFileSync(join(ws, n), 'x\n');
+    writeFileSync(join(ws, 'other.txt'), 'x\n'); // what `*.txt` would match as a glob
+    const got = await capture(exec, undefined, {}, { paths: names, exclude: [] });
+    // Quoted in the headers (a line break, ünï), so counted by block.
+    expect(got.patch.toString().match(/^diff --git /gm)).toHaveLength(names.length);
+    expect(got.patch.toString()).not.toContain('other.txt');
+    expect(got.rest).toBe(true);
+  });
+
+  it('refuses a path without changes by name, the second as well as the first', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+    await expect(
+      capture(exec, undefined, {}, { paths: ['src'], exclude: ['src/missing.py'] }),
+    ).rejects.toThrow(/^--exclude src\/missing\.py: the sandbox has no changes there/);
+    await expect(
+      capture(exec, undefined, {}, { paths: ['src', 'latest'], exclude: [] }),
+    ).rejects.toThrow(/^latest: the sandbox has no changes there/);
+  });
+
+  it('pulls part of a patch over the output cap, and refuses a part that is over it', async () => {
+    const { ws, exec } = await pushed(repo(), { capBytes: MAX_STDOUT });
+    writeFileSync(join(ws, 'big.bin'), incompressible(MAX_STDOUT));
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+    await expect(capture(exec)).rejects.toThrow(/name the paths to take, or to leave out/);
+    const some = await capture(exec, undefined, {}, { paths: [], exclude: ['big.bin'] });
+    expect(touched(some.patch)).toEqual(['src/app.py']);
+    expect(some.rest).toBe(true);
+    await expect(capture(exec, undefined, {}, { paths: ['big.bin'], exclude: [] })).rejects.toThrow(
+      /^the changes at those paths are over 8 MiB as a patch/,
     );
   });
 });

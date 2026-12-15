@@ -136,7 +136,14 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
   ignored, so `git rm --cached` it too; once committed, that removes it for everyone.
 - **A tree over 256 MiB is refused** (`--max-push` sets another cap), whatever `--max-file`
   allows.
-- **A pull larger than 8 MiB as a patch is refused**, never cut.
+- **A pull larger than 8 MiB as a patch is refused**, never cut. `mocactl sbx status` still lists
+  the changes, biggest first, and gives the patch's size (unless the changed files come to over
+  256 MiB, before and after, too much to build the patch to measure); a pull of some paths, or
+  one that leaves the biggest out with `--exclude`, can fit
+  ([When the patch is over 8 MiB](../how-to/push-and-pull.md#when-the-patch-is-over-8-mib)). One
+  change over 8 MiB cannot be pulled.
+- **`status` refuses a list of tens of thousands of changed files**: the list itself is then over
+  8 MiB.
 - **A pull does not bring back new files in build output**, at any depth: `node_modules/`,
   `.venv/`, `venv/`, `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `*.pyc`, and any `build/`,
   `dist/` or `target/` directory.

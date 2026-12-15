@@ -74,7 +74,7 @@ import {
   type RunRetry,
 } from './run.js';
 import { readImages } from './mcp.js';
-import { PushError, repoRoot } from './push.js';
+import { PushError, repoRoot, type PullSelection } from './push.js';
 import { findSandboxFile, readBinding, readBoundSandbox, SANDBOX_ID_RE } from './state.js';
 import {
   checkBeforeRm,
@@ -83,6 +83,7 @@ import {
   cmdStatus,
   cmdUp,
   DEFAULT_TEMPLATE,
+  pullSelection,
   unbind,
 } from './sync.js';
 import { type AgentopExec } from './agentop.js';
@@ -232,11 +233,18 @@ a repository's sandbox, in the order you use it:
                                                  whole; a refusal before start: retried, 75, as
                                                  run's; --sandbox: the sandbox to write to)
   mocactl sbx status [--sandbox SANDBOX]         the files the sandbox has changed since the last
-                                                 pull, with their line counts (changes nothing;
-                                                 --sandbox: the sandbox to look at)
-  mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
+                                                 pull, biggest first, with their sizes and line
+                                                 counts (a new or removed directory of over 20
+                                                 files is one line), then the patch's size and
+                                                 whether one pull carries it (at any size; changes
+                                                 nothing; --sandbox: the sandbox to look at)
+  mocactl sbx pull [--apply] [-o FILE] [--exclude PATH]... [PATH ...]
+                                                 the sandbox's changes as a patch, on stdout or in
                                                  FILE (--apply: apply it here, list the files it
-                                                 changed, then advance the sandbox's baseline)
+                                                 changed, then advance the sandbox's baseline;
+                                                 PATH: only the changes there, a file or a
+                                                 directory, from here; --exclude: not those; the
+                                                 rest stays to pull)
   mocactl sbx push [--force] [--include-secrets] [--max-push MiB] [--max-file MiB]
                                                  push the working tree again
                                                  (refused while the sandbox has changes not yet
@@ -586,7 +594,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   mcp: 'the stdio MCP server for your agent',
   run: 'run a command in /workspace',
   put: 'write a file under /workspace',
-  status: 'the files the sandbox has changed since the last pull',
+  status: 'the files the sandbox has changed since the last pull, and their sizes',
   pull: "the sandbox's changes as a patch, or applied here",
   push: 'send local edits to the sandbox',
   list: 'list your sandboxes',
@@ -988,6 +996,7 @@ const SYNC_FLAGS: [
     | 'max-file'
     | 'apply'
     | 'out'
+    | 'exclude'
     | 'no-agent-config'
     | 'no-move-allow'
     | 'cortex'
@@ -1015,6 +1024,7 @@ const SYNC_FLAGS: [
   ['max-file', ['up', 'push']],
   ['apply', ['pull']],
   ['out', ['pull']],
+  ['exclude', ['pull']],
   ['no-agent-config', ['up']],
   ['no-move-allow', ['up']],
   ['cortex', ['up']],
@@ -1147,6 +1157,7 @@ const SBX_OPTIONS = {
   'max-file': { type: 'string' },
   apply: { type: 'boolean' },
   out: { type: 'string', short: 'o' },
+  exclude: { type: 'string', multiple: true },
   'no-agent-config': { type: 'boolean' },
   'no-move-allow': { type: 'boolean' },
   cortex: { type: 'boolean' },
@@ -1607,11 +1618,12 @@ async function sbxMainWith(
     );
     return SBX_EXIT.usage;
   }
-  // `run` takes everything after the command (after `--`) as CMD; `put` exactly one PATH; rm, token,
-  // env and egress at most one ID; every other command no argument at all.
+  // `run` takes everything after the command (after `--`) as CMD; `put` exactly one PATH; `pull`
+  // any number of PATHs; rm, token, env and egress at most one ID; every other command no argument.
   const argsOk =
     // run quotes its CMD; claude and codex forward their own flags and prompt to the child.
     command === 'run' ||
+    command === 'pull' ||
     // proc's arguments are its subcommand's: parseProcArgs checks them.
     command === 'proc' ||
     (command === 'templates' && arg !== undefined) ||
@@ -1658,6 +1670,25 @@ async function sbxMainWith(
         return SBX_EXIT.usage;
       }
     }
+  }
+  // pull's PATHs and --exclude PATHs, from the repository's root (#1357). `pull --sandbox` alone
+  // reads no repository, but in one its PATHs are still taken from here, as git takes them.
+  let pullSelect: PullSelection | undefined;
+  if (command === 'pull' && (arg !== undefined || values.exclude?.length)) {
+    let top = root;
+    if (top === undefined) {
+      try {
+        top = await repoRoot(cwd);
+      } catch (err) {
+        if (!(err instanceof PushError)) throw err;
+      }
+    }
+    const sel = pullSelection(top, cwd, positionals.slice(1), values.exclude ?? []);
+    if (typeof sel === 'string') {
+      io.err(`sbx: ${sel}`);
+      return SBX_EXIT.usage;
+    }
+    pullSelect = sel;
   }
   let id: string | undefined;
   let boundUrl: string | undefined;
@@ -2220,6 +2251,15 @@ async function sbxMainWith(
           apply: values.apply === true,
           ...(values.out !== undefined ? { out: values.out } : {}),
           ...(root ? { root } : {}),
+          ...(pullSelect
+            ? {
+                select: pullSelect,
+                args: [
+                  ...positionals.slice(1),
+                  ...(values.exclude ?? []).flatMap((p) => ['--exclude', p]),
+                ],
+              }
+            : {}),
         },
         deps.cwd ?? process.cwd(),
         deps.execFactory,
