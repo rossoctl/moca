@@ -9,9 +9,10 @@
 # rossoctl/.github's "Deploy site to Pages" workflow listens for (type:
 # docs-updated), so the site rebuilds within minutes of the merge.
 #
-# A published release sends it too: the site serves the latest release's docs
-# at /moca/* and main's at /moca/next/*, and looks the release up when it
-# builds, so the new release's pages go live within minutes of publishing it.
+# A published release sends it too: the site serves main's docs at /moca/* (the
+# default) and the latest release's at /moca/vX.Y.Z/*, and looks the release up
+# when it builds, so the new release's pages go live within minutes of
+# publishing it.
 #
 # ONE-TIME SETUP: the secret SITE_DISPATCH_TOKEN.
 #   GITHUB_TOKEN is scoped to this repository, so it cannot dispatch to another
