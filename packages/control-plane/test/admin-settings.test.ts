@@ -1,10 +1,11 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
 import { HostRegistry, type HostState } from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
+import type { RuntimeRead } from '../src/runtime-read.js';
 import {
   PUBLIC_SETTINGS,
   SETTINGS,
@@ -32,6 +33,7 @@ type Body = {
   schema: string;
   policy: { digest: string; record: string } | null;
   settings: SettingEntry[];
+  runtime?: RuntimeRead;
 };
 
 function setup(opts: { store?: boolean; secrets?: boolean } = {}): TestDeps {
@@ -392,5 +394,228 @@ describe('the secret rule is structural', () => {
     expect(set.sort()).toEqual(['SH_JANITOR_TOKEN', 'SH_SANDBOX_IDLE_CEILING_S']);
     expect(SETTINGS_ENV_NAMES).not.toContain('SH_HOST_TOKEN_{ID}');
     expect(JSON.stringify(set)).not.toContain(JANITOR);
+  });
+});
+
+describe("the runtime block: this replica's heap and cgroup memory (#1332)", () => {
+  /** mountinfo lines: the v2 hierarchy, and v1's memory controller (`sub` below the cgroup dir). */
+  const V2_MOUNT = (root = '/') =>
+    `30 23 0:26 ${root} AT rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate`;
+  const V1_MOUNT = (root = '/', sub = 'memory') =>
+    `35 25 0:31 ${root} AT/${sub} rw,nosuid,nodev,noexec,relatime - cgroup cgroup rw,${sub}`;
+  /**
+   * A cgroup mount and a /proc beside it: `files` under the mount (a path relative to it, then its
+   * content), `self` as /proc/self/cgroup, `mounts` as /proc/self/mountinfo (AT is the mount's
+   * directory). By default a private cgroup v2 namespace: `0::/`, the hierarchy mounted from `/`.
+   */
+  const cgroup = (files: Record<string, string>, self = '0::/', mounts = [V2_MOUNT()]) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-cgroup-'));
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(join(dir, rel, '..'), { recursive: true });
+      writeFileSync(join(dir, rel), text);
+    }
+    const proc = mkdtempSync(join(tmpdir(), 'cp-proc-'));
+    mkdirSync(join(proc, 'self'));
+    writeFileSync(join(proc, 'self', 'cgroup'), `${self}\n`);
+    writeFileSync(
+      join(proc, 'self', 'mountinfo'),
+      mounts.map((m) => m.replace('AT', dir)).join('\n') + '\n',
+    );
+    return { dir, proc };
+  };
+  const withCgroup = (c: { dir: string; proc: string }) => {
+    const d = setup();
+    d.cgroupDir = c.dir;
+    d.procDir = c.proc;
+    return d;
+  };
+  const absent = () => {
+    const c = cgroup({});
+    return { dir: join(c.dir, 'absent'), proc: join(c.proc, 'absent') };
+  };
+  /** The node's root figures, which a read must never answer as the container's. */
+  const NODE = { 'memory.max': 'max\n', 'memory.current': '68719476736\n' };
+
+  it("answers V8's heap figures, in bytes, and when they were taken", async () => {
+    const b = await read(withCgroup(cgroup({})));
+    const heap = b.runtime!.heap;
+    for (const v of Object.values(heap)) expect(Number.isSafeInteger(v) && v > 0).toBe(true);
+    expect(heap.heapSizeLimit).toBeGreaterThan(heap.usedHeapSize);
+    expect(heap.totalHeapSize).toBeGreaterThanOrEqual(heap.usedHeapSize);
+    expect(b.runtime!.readAt).toBe(Math.floor(NOW_MS / 1000));
+  });
+
+  it("answers cgroup v2's memory.max and memory.current, and keeps max as the string", async () => {
+    const limited = cgroup({ 'memory.max': '536870912\n', 'memory.current': '201326592\n' });
+    expect((await read(withCgroup(limited))).runtime!.cgroup).toEqual({
+      memoryMax: 536870912,
+      memoryCurrent: 201326592,
+    });
+    const unlimited = cgroup({ 'memory.max': 'max\n', 'memory.current': '4096\n' });
+    expect((await read(withCgroup(unlimited))).runtime!.cgroup).toEqual({
+      memoryMax: 'max',
+      memoryCurrent: 4096,
+    });
+  });
+
+  it("falls back to cgroup v1's files, reading its page-counter maximum as no limit", async () => {
+    // Docker's mount on v1 with the host's namespace: only the container's subtree, its root shown.
+    const self = '5:memory:/docker/abc';
+    const mounts = [V1_MOUNT('/docker/abc')];
+    const v1 = cgroup(
+      {
+        'memory/memory.limit_in_bytes': '268435456\n',
+        'memory/memory.usage_in_bytes': '1048576\n',
+      },
+      self,
+      mounts,
+    );
+    expect((await read(withCgroup(v1))).runtime!.cgroup).toEqual({
+      memoryMax: 268435456,
+      memoryCurrent: 1048576,
+    });
+    const v1NoLimit = cgroup(
+      { 'memory/memory.limit_in_bytes': '9223372036854771712\n' },
+      self,
+      mounts,
+    );
+    expect((await read(withCgroup(v1NoLimit))).runtime!.cgroup).toEqual({
+      memoryMax: 'max',
+      memoryCurrent: null,
+    });
+  });
+
+  describe("the process's own cgroup, from /proc/self/cgroup and mountinfo", () => {
+    it("a private v2 namespace: 0::/ is the container's cgroup, its files at the mount", async () => {
+      const c = cgroup({ 'memory.max': '536870912\n', 'memory.current': '146800640\n' });
+      expect((await read(withCgroup(c))).runtime!.cgroup).toEqual({
+        memoryMax: 536870912,
+        memoryCurrent: 146800640,
+      });
+    });
+
+    it("the host's v2 namespace: the nested path's files, never the root's", async () => {
+      const self = '0::/kubepods/burstable/pod1/c1';
+      const nested = cgroup(
+        {
+          ...NODE,
+          'kubepods/burstable/pod1/c1/memory.max': '536870912\n',
+          'kubepods/burstable/pod1/c1/memory.current': '146800640\n',
+        },
+        self,
+      );
+      expect((await read(withCgroup(nested))).runtime!.cgroup).toEqual({
+        memoryMax: 536870912,
+        memoryCurrent: 146800640,
+      });
+      // The path's directory not there: null, not the root's.
+      const missing = cgroup(NODE, self);
+      expect((await read(withCgroup(missing))).runtime!.cgroup).toEqual({
+        memoryMax: null,
+        memoryCurrent: null,
+      });
+    });
+
+    it('takes the last of mounts stacked on one mount point, the visible one', async () => {
+      // An earlier v2 mount of the whole hierarchy, covered by the container's own (its root).
+      const stacked = cgroup(
+        {
+          'memory.max': '536870912\n',
+          'memory.current': '146800640\n',
+          'kubepods/pod1/c1/memory.max': '1\n',
+          'kubepods/pod1/c1/memory.current': '1\n',
+        },
+        '0::/kubepods/pod1/c1',
+        [V2_MOUNT('/'), V2_MOUNT('/kubepods/pod1/c1')],
+      );
+      expect((await read(withCgroup(stacked))).runtime!.cgroup).toEqual({
+        memoryMax: 536870912,
+        memoryCurrent: 146800640,
+      });
+    });
+
+    it('the true v2 root (0::/ with no memory.max) answers null', async () => {
+      const root = cgroup({ 'memory.stat': 'anon 1\n', 'cgroup.procs': '1\n' });
+      expect((await read(withCgroup(root))).runtime!.cgroup).toEqual({
+        memoryMax: null,
+        memoryCurrent: null,
+      });
+    });
+
+    it("v1's hierarchy root answers null, not its no-limit counter as max", async () => {
+      const root = cgroup(
+        {
+          'memory/memory.limit_in_bytes': '9223372036854771712\n',
+          'memory/memory.usage_in_bytes': '68719476736\n',
+        },
+        '5:memory:/',
+        [V1_MOUNT('/')],
+      );
+      expect((await read(withCgroup(root))).runtime!.cgroup).toEqual({
+        memoryMax: null,
+        memoryCurrent: null,
+      });
+    });
+
+    it("v1 with the whole hierarchy mounted: the nested path's files, never the root's", async () => {
+      const nested = cgroup(
+        {
+          'memory/memory.limit_in_bytes': '9223372036854771712\n',
+          'memory/memory.usage_in_bytes': '68719476736\n',
+          'cpu,memory/kubepods/pod1/c1/memory.limit_in_bytes': '268435456\n',
+          'cpu,memory/kubepods/pod1/c1/memory.usage_in_bytes': '1048576\n',
+        },
+        '4:cpu,memory:/kubepods/pod1/c1',
+        [V1_MOUNT('/', 'cpu,memory')],
+      );
+      expect((await read(withCgroup(nested))).runtime!.cgroup).toEqual({
+        memoryMax: 268435456,
+        memoryCurrent: 1048576,
+      });
+      // A path outside the mounted subtree cannot be read.
+      const outside = cgroup({ 'memory/memory.limit_in_bytes': '268435456\n' }, '5:memory:/other', [
+        V1_MOUNT('/docker/abc'),
+      ]);
+      expect((await read(withCgroup(outside))).runtime!.cgroup).toEqual({
+        memoryMax: null,
+        memoryCurrent: null,
+      });
+    });
+  });
+
+  it('answers null for a cgroup file that is absent or unreadable, and still answers 200', async () => {
+    const d = withCgroup(absent());
+    const r = await HANDLERS.getAdminSettings!(ctx({ principal: admin }), d);
+    expect(r.status).toBe(200);
+    expect((r.body as Body).runtime!.cgroup).toEqual({ memoryMax: null, memoryCurrent: null });
+    const garbled = cgroup({ 'memory.max': 'lots\n', 'memory.current': '-1\n' });
+    expect((await read(withCgroup(garbled))).runtime!.cgroup).toEqual({
+      memoryMax: null,
+      memoryCurrent: null,
+    });
+  });
+
+  it('changes nothing in the settings or the policy, and is not a setting', async () => {
+    const d = withCgroup(cgroup({ 'memory.max': '536870912\n', 'memory.current': '1\n' }));
+    const before = (await HANDLERS.getPolicy!(ctx({ principal: admin }), d)).body as {
+      digest: string;
+      record: string;
+    };
+    const b = await read(d);
+    const { runtime: _r, ...rest } = b;
+    const { runtime: _w, ...restWithout } = await read(withCgroup(absent()));
+    expect(rest.settings).toEqual(restWithout.settings);
+    expect(b.policy).toEqual({ digest: before.digest, record: before.record });
+    const after = (await HANDLERS.getPolicy!(ctx({ principal: admin }), d)).body as {
+      digest: string;
+      record: string;
+    };
+    expect(after).toMatchObject(before);
+    expect(b.settings.some((s) => /heap|cgroup|runtime/i.test(s.key))).toBe(false);
+  });
+
+  it('is refused to a non-admin with the rest of the read', async () => {
+    const d = withCgroup(cgroup({ 'memory.max': 'max\n' }));
+    expect(await codeOf(() => read(d, alice))).toBe('forbidden');
   });
 });

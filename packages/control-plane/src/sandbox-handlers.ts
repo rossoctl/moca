@@ -61,6 +61,7 @@ import {
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { SubjectQueue } from './subject-document.js';
+import { runtimeRead } from './runtime-read.js';
 import { effectiveSettings, SETTINGS_SCHEMA } from './settings.js';
 import {
   checkCreate,
@@ -3753,7 +3754,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
 
   // Effective settings spec §2: admins only, on both profiles. The policy is read as getPolicy reads
   // it (its digest and record), only where a template store is kept; the hosts as their agents last
-  // reported to this replica. Every value goes through effectiveSettings' secret rule.
+  // reported to this replica. Every value goes through effectiveSettings' secret rule. The
+  // `runtime` block (#1332) is this replica's heap and own cgroup's memory, measured now: beside the
+  // settings, not among them, so no secret rule, settings hash or policy digest is involved.
   getAdminSettings: async (ctx, deps) => {
     const p = requireEnrolled(ctx, deps);
     if (!isAdmin(p)) throw new CpError('forbidden', 'reading the settings requires the admin role');
@@ -3771,6 +3774,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         schema: SETTINGS_SCHEMA,
         policy: cur ? { digest: policyDigest(cur.policy), record: cur.record } : null,
         settings,
+        runtime: await runtimeRead(seconds(deps), deps.cgroupDir, deps.procDir),
       },
     };
   },

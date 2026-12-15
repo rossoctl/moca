@@ -19,7 +19,11 @@ ConfigMap `moca-settings`, the sandbox profile's and the relay's to `sbx-setting
 tokens and keys to Secrets, and the workers' settings to each worker bundle. The
 [configuration reference](../../reference/configuration.md#moca-sandbox-deploysbx-where-each-key-lives)
 maps every input to its runtime key, names the ConfigMap, Secret or bundle it lives in, and says what
-a change restarts. `mocactl sbx admin settings` shows what a running control plane uses.
+a change restarts. `mocactl sbx admin settings` shows what a running control plane uses. After the
+settings it also shows the answering replica's Node heap ceiling and heap use and its own cgroup's
+memory limit and use, as measured when it answered. The cgroup's use is `memory.current`, the
+cgroup's whole charge with page cache and kernel memory, not the process's RSS, so it can sit well
+above the heap's use.
 
 ## Required inputs
 

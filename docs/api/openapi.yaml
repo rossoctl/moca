@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.57.0
+  version: 1.58.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1359,6 +1359,55 @@ components:
         settings:
           type: array
           items: { $ref: '#/components/schemas/SettingEntry' }
+        runtime:
+          $ref: '#/components/schemas/RuntimeRead'
+    RuntimeRead:
+      type: object
+      required: [heap, cgroup, readAt]
+      additionalProperties: false
+      description: |
+        1.58.0 (#1332). The replica that answered: its V8 heap ceiling and heap use, and its own
+        cgroup's memory limit and use, measured when it answered. Not settings: no entry of
+        `settings`, in no settings hash or policy digest, never a secret; reading it changes
+        nothing. Another replica may answer other values. Absent from an older control plane.
+      properties:
+        heap:
+          type: object
+          required: [heapSizeLimit, usedHeapSize, totalHeapSize]
+          additionalProperties: false
+          description: bytes, from Node's v8.getHeapStatistics()
+          properties:
+            heapSizeLimit:
+              type: integer
+              description: |
+                `heap_size_limit`: the ceiling V8 enforces, a little above a
+                `--max-old-space-size` the process was started with
+            usedHeapSize: { type: integer, description: '`used_heap_size`' }
+            totalHeapSize: { type: integer, description: '`total_heap_size`: the heap allocated' }
+        cgroup:
+          type: object
+          required: [memoryMax, memoryCurrent]
+          additionalProperties: false
+          description: |
+            bytes, of the process's own cgroup (the one /proc/self/cgroup names, below the cgroup
+            mount): cgroup v2's `memory.max` and `memory.current` (cgroup v1's
+            `memory.limit_in_bytes` and `memory.usage_in_bytes` where v2's are absent); null when
+            the file cannot be read, or at a cgroup namespace's root that cannot be told from the
+            node's (cgroup v1)
+          properties:
+            memoryMax:
+              description: the memory limit; the string `max` for no limit
+              oneOf:
+                - type: integer
+                - type: string
+                  enum: [max]
+                - type: 'null'
+            memoryCurrent:
+              type: [integer, 'null']
+              description: |
+                the memory in use: the cgroup's whole charge, page cache and kernel memory
+                included, not the process's RSS
+        readAt: { type: integer, description: epoch seconds when the values were taken }
     SettingEntry:
       type: object
       required: [key, scope, source, writeRole, writer]
@@ -4329,7 +4378,9 @@ paths:
         each host's next inventory after a restart; `reportedAt` shows the age; a configured host
         that never reported answers only `reportedAt: null`, with `source: no-report:<id>`). A token, key or CA is answered
         `set: true|false`, never a value: only the settings on an allowlist answer `value`. Each entry names its `source`, who may
-        change it (`writeRole`) and how (`writer`).
+        change it (`writeRole`) and how (`writer`). From 1.58.0, `runtime` beside the settings:
+        the answering replica's heap ceiling and use and its own cgroup's memory limit and use,
+        measured, not settings.
       security: [{ sessionToken: [] }]
       responses:
         '200':

@@ -185,11 +185,25 @@ export interface SbxSetting {
   writer: string;
 }
 
+/**
+ * The answering replica's heap and cgroup memory (openapi RuntimeRead, API 1.58.0, #1332): bytes,
+ * measured at `readAt` (epoch seconds), not settings. `memoryMax` is `'max'` for no limit;
+ * `memoryCurrent` is the cgroup's whole charge (page cache and kernel memory included), not the
+ * process's RSS; a cgroup value is null when the control plane could not read it.
+ */
+export interface SbxRuntimeRead {
+  heap: { heapSizeLimit: number; usedHeapSize: number; totalHeapSize: number };
+  cgroup: { memoryMax: number | 'max' | null; memoryCurrent: number | null };
+  readAt: number;
+}
+
 /** `GET /v1/admin/settings`: the settings, with the policy's digest and record (null: no store). */
 export interface SbxSettingsView {
   schema: string;
   policy: { digest: string; record: string } | null;
   settings: SbxSetting[];
+  /** Absent from a control plane before API 1.58.0. */
+  runtime?: SbxRuntimeRead;
 }
 
 /** Why placement left a wanted build waiting (openapi ReadinessReason, template lifecycle spec §6.2). */

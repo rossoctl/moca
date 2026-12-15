@@ -428,7 +428,10 @@ admins only:
                                                  or unset), its source (env:NAME, default,
                                                  policy:FIELD, host-report:HOST, no-report:HOST
                                                  for a host that never reported), who may change
-                                                 it and how (admins only; a read, changes nothing)
+                                                 it and how (admins only; a read, changes nothing);
+                                                 then the answering replica's heap limit and use
+                                                 and its cgroup's memory limit and charge (page
+                                                 cache included, not the RSS), in MiB
   mocactl sbx admin subjects [--json]            every enrolled subject and its roles (admins only)
   mocactl sbx admin subjects enroll|unenroll SUBJECT [--json]
                                                  enroll SUBJECT (github:<id> or oidc:<sub>) or unenroll

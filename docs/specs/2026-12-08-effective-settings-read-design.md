@@ -51,6 +51,30 @@ may change it, or how.
   - `writeRole` and `writer` name who may change it (operator, host operator, admin, settings
     admin) and how (a mocactl command, a route, or the deploy step: `deploy/sbx/setup.sh` re-run,
     `host-agent.env`).
+- **The runtime block** (`runtime`, API 1.58.0,
+  [#1332](https://github.com/rossoctl/moca/issues/1332)). Beside `settings`, the replica that
+  answered gives its V8 heap ceiling and heap use (`heap.heapSizeLimit`, `heap.usedHeapSize`,
+  `heap.totalHeapSize`, bytes, from `v8.getHeapStatistics()`) and its own cgroup's memory limit and
+  use (`cgroup.memoryMax`, `cgroup.memoryCurrent`, bytes, from cgroup v2's `memory.max` and
+  `memory.current`, or cgroup v1's `memory.limit_in_bytes` and `memory.usage_in_bytes`), with
+  `readAt`, the epoch second they were taken. `memoryCurrent` is the cgroup's whole charge, page
+  cache and kernel memory included, not the process's RSS.
+  - **The process's own cgroup.** The files are read in the cgroup `/proc/self/cgroup` names (v2's
+    `0::<path>` line, or v1's memory controller line), below the cgroup mount that
+    `/proc/self/mountinfo` shows, not at `/sys/fs/cgroup` itself: with the host's cgroup namespace
+    the mount's top is the node's root cgroup. At the namespace's root (path `/`), cgroup v2 answers
+    only where `memory.max` exists, which the kernel's cgroup v2 documentation gives non-root
+    cgroups alone (a private namespace's root is the container's cgroup; the true root has none).
+    On cgroup v1 the root has the files too, so path `/` answers null by choice: a rare private v1
+    namespace gives up its figures so the node's root is never reported as the container's.
+  - **Not a setting.** These are measurements, not rows of `SETTINGS`: the secret rule and
+    `PUBLIC_SETTINGS` do not apply (nothing in them is secret), they enter no settings hash and no
+    policy digest, and reading them changes nothing. They show what the process runs with whatever
+    set it: the image's entrypoint, an operator's own `NODE_OPTIONS`, or the pod's limit.
+  - **Per replica.** Each replica answers its own, so two replicas may answer differently.
+  - **Never an error.** `memoryMax` is the string `max` for no limit; a cgroup file that cannot be
+    read gives null, and the read still answers 200. An older control plane answers no `runtime`.
+  - mocactl prints them after the settings, under their own heading, in MiB.
 - **Settings the control plane does not hold** are not listed: a value read only by the relay or
   only by the workers (`SH_SANDBOX_MAX_INFLIGHT`, the workers' `SH_LEASE_*`, a worker's memory
   budget) would be a claim the control plane cannot check. The `writer` of a control-plane setting
