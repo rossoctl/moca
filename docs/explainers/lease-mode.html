@@ -189,7 +189,7 @@
     <a href="https://github.com/rossoctl/moca/blob/main/docs/specs/2026-11-08-sbx-lease-mode-design.md" target="_blank" rel="noopener">Spec (2026-11-08)</a>
     <a href="https://github.com/rossoctl/moca/blob/main/docs/adrs/0035-per-exec-microvm-warm-standby.md" target="_blank" rel="noopener">ADR-0035</a>
     <a href="https://github.com/rossoctl/moca-experiments/issues/21" target="_blank" rel="noopener">E17</a>
-    <span>status: built (v0.11.0); level 1 allowed by default from v0.12.0 (<span class="mono">SH_SANDBOX_MODES_ALLOWED=per-exec,lease</span>)</span>
+    <span>status: built (v0.11.0); level 1 allowed by default from v0.12.0, level 2 from v0.13.0 (<span class="mono">SH_SANDBOX_MODES_ALLOWED=per-exec,lease,lease+processes</span>)</span>
   </footer>
 </div>
 
@@ -793,7 +793,7 @@ var L2 = [
   title: 'The parts, level 2',
   body: 'The sandbox already runs a lease at level 1. Level 2 adds the tracked/ cgroup. It sits under the root cgroup. The end-of-Exec kill does not touch it. The process tools work only at this level. The strict rule holds: only process_start processes survive an Exec.',
   wire: ['level 2 = lease + process_start processes'],
-  chips: ['off until the security review', 'SH_SANDBOX_MODES_ALLOWED', 'SH_LEASE_MAX_PROCESSES = 4'],
+  chips: ['allowed by default; the owner opts in', 'SH_SANDBOX_MODES_ALLOWED', 'SH_LEASE_MAX_PROCESSES = 4'],
   dur: 3800,
   setup: function(){
     scene.mode = 'lease'; scene.epoch = 3;
