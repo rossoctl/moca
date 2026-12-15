@@ -638,7 +638,7 @@ the new ordering (§4), not an oversight.
   the new direction depends on" and "PoC built and run entirely on K8s (Kind+OCP)." §6/§8 above
   assume the _mechanism_ survives and the _K8s PoC deployment_ is what gets deprecated — confirm
   this reading holds once P4.1 has real code.
-- **`docs/registry-hardening-hygiene-design.md` / ADR-0017** — conditional on whether any
+- **`docs/specs/2026-06-28-registry-hardening-hygiene-design.md` / ADR-0017** — conditional on whether any
   Kubernetes-shaped deployment detail survives anywhere in the repo, which under this plan it does
   (deprecated, not removed) — so its `Superseded` marking in Phase 4 should say so explicitly
   rather than implying the underlying concern is moot.
