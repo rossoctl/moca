@@ -294,6 +294,27 @@ still gets an `error` event with no `truncated` field.
 `template` and `manifest` name the build the worker serves: its `SANDBOX_TEMPLATE` (`""` when it
 serves none) and its snapshot manifest's hash.
 
+**`cold`** says why a command started a new VM, and is empty for a warm start: `first-exec` (a
+workspace the worker has not seen, or one dropped after `WorkspaceIdle`), `parked` (its standbys
+were dropped after `StandbyIdle` with no command), `lease-ended` (its lease ended, and a leased
+workspace keeps no standbys), or `exhausted` (no standby was ready: replenishment is behind the
+command rate, or a lease failed to start).
+
+**Lease ends.** A lease logs one `vmpool: lease end` line when it ends:
+
+```
+vmpool: lease end workspace_key="<session id>" vm=vm-9 mode=lease reason=idle age=31m2s idle=5m0s idle_timeout=5m0s charge_mib=152
+```
+
+- **`idle`** is how long the lease sat idle before it ended, from its last command's end: `0s`
+  when its own command ended it (`grace_limit`, for example).
+- **`idle_timeout`** is the idle timeout that applied: the owner's request within the worker's floor
+  and ceiling.
+- **`charge_mib`** is what the lease was charged against the memory budget: its last memory sample
+  with headroom, or the lease's start price before the first sample.
+- After a worker restart, the line is rebuilt from the lease's state file, and these three fields
+  are `-`.
+
 **Per build, without reading every line.** A worker that runs with `SH_DIAG_STATS_ADDR` (see "The
 host sampler" in the [Moca Sandbox runbook](../sandbox-service/runbook.md)) also reports these
 figures over its own commands on `/stats`: `guestPeakMaxKB`, `guestPeakP95KB`,

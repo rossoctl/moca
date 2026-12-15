@@ -285,6 +285,7 @@ func (p *pool) stopTrackedUnderGate(rp *runPool, l *vmLease) (notice *LeaseEvent
 	}
 	switch {
 	case reason != "":
+		l.lastEnd = p.clk.Now() // ended by its own Exec: never idle (endLeaseLocked's idle=0s)
 		return nil, p.endLeaseLocked(rp, reason)
 	case p.closed:
 		return nil, p.detachLeaseLocked(rp)

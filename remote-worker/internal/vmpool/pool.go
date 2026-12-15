@@ -736,6 +736,7 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 				}
 			}
 			rp.ready = rp.ready[:n-1]
+			rp.leaseEnded = false
 			if lease {
 				rp.lease = newVMLease(vm)
 			} else {
@@ -753,6 +754,10 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 			switch {
 			case fresh:
 				cause = ColdFirstExec
+			case rp.leaseEnded:
+				// Before parked: the sweep parks a leased run once it has been idle for
+				// StandbyIdle, but its standbys went with the lease, not with the idle.
+				cause = ColdLeaseEnded
 			case rp.parked:
 				cause = ColdParked
 			}
@@ -760,6 +765,7 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 			counted = true
 		}
 		rp.parked = false
+		rp.leaseEnded = false
 
 		if rp.warming > 0 {
 			settled := rp.settled
