@@ -31,7 +31,7 @@ It exits 0 when every check passes, else 1, and each failure prints its fix. Wha
 
 | Check          | A failure means                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `login`        | Not logged in (run `mocactl sbx login`), not enrolled (send your operator the `github:<id>` it names), or the service is unreachable (check the URL and your network)                                                                                                                                                                                                                                                               |
+| `login`        | Not logged in (run `mocactl sbx login`), not enrolled (send your operator the account it names, `github:<id>` or `oidc:…`; on a deployment that enrolls by group, ask to be added to the group and log in again), or the service is unreachable (check the URL and your network)                                                                                                                                                    |
 | `sandbox`      | No sandbox is bound here, it no longer exists, or it is terminated (deleted or expired): `mocactl sbx up` creates a new one. "less than 24 h left": pull its work now                                                                                                                                                                                                                                                               |
 | `agent config` | A local tool or auto-memory is enabled again, or the `sandbox` server is missing, in this repository's project files: `mocactl sbx up` merges it again, except over a value you set, which the failure names. For IBM Bob it checks only that the server is there, since Bob has no deny list. It checks the project's files only, not your user-level or managed settings; a local tool you enable there still acts on your laptop |
 | `claude code`  | Shown only when it fails: the Claude Code on your `PATH` is older than 2.0.0, so its `MultiEdit`, `LS` and `NotebookRead` tools read or edit files on your laptop and are not denied. Run `claude update`                                                                                                                                                                                                                           |
@@ -69,9 +69,10 @@ MOCACTL_DEBUG=http mocactl sbx list
 
 ## Logging in
 
-- **"this account (github:&lt;id&gt;) is not enrolled"** or **"… is no longer enrolled"**: your
-  GitHub account is not on the deployment's list, or was removed from it. Send whoever runs the
-  deployment the `github:<id>` in the message, then log in again.
+- **"this account (…) is not enrolled"** or **"… is no longer enrolled"**: your account is not
+  on the deployment's list, or was removed from it. Send whoever runs the deployment the account
+  in the message (`github:<id>`, or `oidc:…` on a deployment with single sign-on); on a deployment
+  that enrolls by group, ask to be added to the group. Then log in again.
 - **TLS errors at login**: the service's certificate is not publicly trusted. Ask your operator for
   its CA and set `NODE_EXTRA_CA_CERTS=<ca.pem>` in your environment.
 - **"That sign-in window expired"**: `mocactl sbx login` prints a new code once and waits again.
@@ -124,9 +125,10 @@ the cause its message names, then run `up` again.
 
 - **A value conflicts with one `up` writes** (a `sandbox` MCP server of your own, say): the
   message names the file and key. Rename or remove yours.
-- **"at most 3 live sandboxes per user"** or **"the sandbox service is at capacity"**:
-  `mocactl sbx list` shows your sandboxes. Pull the work you want from one you no longer need,
-  then delete it with `mocactl sbx rm <id>`.
+- **"at most N live sandboxes per user"** or **"the sandbox service is at capacity"**:
+  `mocactl sbx quota` shows your cap and `mocactl sbx list` your sandboxes. Pull the work you want
+  from one you no longer need, then delete it with `mocactl sbx rm <id>`. At a cap of 0, ask an
+  admin.
 
 ## The agent
 

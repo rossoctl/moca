@@ -54,8 +54,9 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
 
 ## How many
 
-- **3 live sandboxes per person**, and a total for the whole service. Each worktree or clone you
-  run `up` in uses one.
+- **3 live sandboxes per person**, and a total for the whole service. An admin may set a lower
+  cap, for one person or for everyone, 0 included; `mocactl sbx quota` shows yours. Each worktree
+  or clone you run `up` in uses one.
 - **One command at a time per sandbox.** A second call waits behind the first, and a third is
   refused as busy.
 
