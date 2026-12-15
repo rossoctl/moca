@@ -31,14 +31,14 @@ This design moves that decision into moca: clients only report facts about a ses
 ```proto
 service SandboxExec {
   rpc LeaseKeepalive(LeaseKeepaliveRequest) returns (LeaseKeepaliveResponse);  // today; gains fields
-  rpc LeaseHint(LeaseHintRequest) returns (LeaseHintResponse);                 // new; always answered OK
+  rpc LeaseHint(LeaseHintRequest) returns (LeaseHintResponse);                 // new; success unless the token is bad
 }
 
-message LeaseKeepaliveRequest {  // today: every 30 s, from a lease-mode MCP server's first call
+message LeaseKeepaliveRequest {  // every 30 s; today only after the MCP server's first call
   string sandbox_id      = 1;
-  string session_id      = 2;    // new: the MCP server's session; keepalive loss ends it
+  string session_id      = 2;    // new: the MCP server's session; keepalive loss removes it
   string agent           = 3;    // new: "claude-code", "codex", … from MCP clientInfo
-  string session_kind    = 4;    // new: "attended", "unattended", …; empty: none (not `workload`: taken)
+  string session_kind    = 4;    // new: "attended", "unattended", …; empty: not set
 }
 
 message Exec {                   // today; read by the worker
@@ -50,13 +50,13 @@ message LeaseHintRequest {
   string   sandbox_id              = 1;
   string   session_id              = 2;
   HintKind kind                    = 3;
-  uint64   seq                     = 4;   // per session; at or below the last applied: ignored
-  string   agent                   = 5;   // 5, 10: only for a session with no keepalives
+  uint64   seq                     = 4;   // per session; an older one is ignored
+  string   agent                   = 5;   // only if the session sends no keepalives
   int64    at_unix_ms              = 6;   // the sender's clock, for logs only
-  optional uint32 background_tasks = 7;   // > 0: the after-turn value waits; unset: unknown
-  optional bool ends_with_question = 8;
-  optional uint32 msg_chars        = 9;
-  string   session_kind            = 10;
+  optional uint32 background_tasks = 7;   // > 0: no after-turn end; unset: unknown
+  optional bool ends_with_question = 8;   // logged; no rule uses it yet
+  optional uint32 msg_chars        = 9;   // logged; no rule uses it yet
+  string   session_kind            = 10;  // only if the session sends no keepalives
   string   seq_domain              = 11;  // empty: this host's monotonic clock
   string   conversation_id         = 12;  // the agent's own conversation, for logs only
 }
@@ -74,16 +74,16 @@ enum HintKind {
 message ServerFrame { oneof msg { /* 1–5 as today */ LeaseHintFrame hint = 6; } }
 message LeaseHintFrame {
   string workspace_key = 1;
-  bytes  hint          = 2;   // the encoded LeaseHintRequest, passed through
+  bytes  hint          = 2;   // the encoded LeaseHintRequest, forwarded unchanged
 }
 message LeaseKeepaliveFrame {
   string workspace_key = 1;   // today
-  bytes  keepalive     = 2;   // new: the encoded LeaseKeepaliveRequest, passed through
+  bytes  keepalive     = 2;   // new: the encoded LeaseKeepaliveRequest, forwarded unchanged
 }
 ```
 
 ```sh
-# worker settings: a timing record per key; a value not set here comes from the next setting down (format illustrative)
+# worker settings; a value not set here comes from the next setting down (format illustrative)
 SH_LEASE_HINTS=1                         # off by default; the worker advertises sbx:lease-hints-v1
 SH_LEASE_TIMING='after_turn:60'          # first release: the default, the only timing setting,
                                          # beside SH_LEASE_IDLE_DEFAULT_S
@@ -129,7 +129,7 @@ Rules:
 - **An Exec with no `session_id`** counts for an anonymous session in turn, so the lease cannot end early while untagged Execs are recent. That covers an older MCP server and every client without one (`mocactl sbx exec`, the static `sbx` client, code calling `sandbox/v1`): they keep today's behavior unless they send keepalives and hints with a session of their own.
 - **Running work:** while a tracked process runs or `background_tasks > 0`, the after-turn and waiting values do not apply (the idle timeout still does).
 - **Maximum duration:** a hint deadline on an expiring lease ends it as `max_duration`, as its next idle would.
-- **Lost or unsupported:** a lost, late or rejected hint changes nothing. `LeaseHint` is answered OK whether or not the worker acts on it; the relay drops hints for a worker that does not advertise `sbx:lease-hints-v1`, and counts them.
+- **Lost or unsupported:** a lost, late or rejected hint changes nothing. `LeaseHint` returns success whether or not the hint is used; only a bad token is refused; the relay drops hints for a worker that does not advertise `sbx:lease-hints-v1`, and counts them.
 - **Forward compatible:** a worker ignores a `HintKind` or field it does not know, and the relay passes requests through as bytes (§3.3), so later kinds and fields need no relay change. The no-op-without-a-lease rule holds for these four kinds; a later kind that would start or hold a lease needs its own bound before it ships.
 
 ### 3.2 Timing: one default now, layers when the data asks for them
