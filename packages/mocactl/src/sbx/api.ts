@@ -349,6 +349,11 @@ export interface SbxTagsMoved {
 /** One KVM host as `GET /v1/templates` reports it (template lifecycle spec §6.2). */
 export interface SbxHost {
   id: string;
+  /**
+   * The moca commit this host's agent IS (its inventory's version): beside the control
+   * plane's own /v1/discovery version, a version skew is a query. Absent from an older agent.
+   */
+  version?: string;
   active: { limit: number; used: number };
   idleLimitSeconds: number;
   /**

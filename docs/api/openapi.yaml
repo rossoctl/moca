@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.59.0
+  version: 1.60.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -3150,12 +3150,23 @@ paths:
                       (1.12.0) only from an agent that reports it: then placement also needs the memory
                       for each new worker. `start` (1.13.0) only from an agent that reports its start
                       limit; `idleGraceSeconds` and `graced` (1.13.0) only from an agent that sets an idle
-                      grace
+                      grace. `version` (1.60.0) only from an agent that reports it: the
+                      moca commit the host's agent is, so a control plane / backend skew is a query
                     items:
                       type: object
                       required: [id, active, idleLimitSeconds, disk]
                       properties:
                         id: { type: string }
+                        version:
+                          type: string
+                          pattern: '^[0-9a-f]{7,40}$'
+                          description: |
+                            1.60.0, present only from an agent that reports it: the moca commit
+                            the host's agent IS (the checkout its units run, $SBX_SRV/src by
+                            default), so a control plane / backend version skew is a query, not
+                            host archaeology. Absent from an older agent; not directly comparable
+                            as a string with /v1/discovery's version (main-<sha> on main builds, a
+                            release tag on releases)
                         active: { $ref: '#/components/schemas/LimitUse' }
                         idleLimitSeconds: { type: integer }
                         narrowed:
@@ -4912,6 +4923,12 @@ paths:
         other host no worker is ever asked, so nothing is stopped there, and a system-wide build
         that only such a host could make room for is not kept: its activation (and a first use) is
         refused `409 no_active_slot` with Retry-After, as before 1.48.0.
+
+        `version` (1.60.0) is optional: the moca commit the reporting agent IS (the checkout its
+        units run, $SBX_SRV/src by default). Absent from an older agent, or from a checkout that
+        is not a git tree; a value that does not match the pattern is dropped. The control plane
+        shows it beside each host so a control plane / backend version skew is a query. A control
+        plane before 1.60.0 ignores it.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4922,6 +4939,13 @@ paths:
             schema:
               type: object
               properties:
+                version:
+                  type: string
+                  pattern: '^[0-9a-f]{7,40}$'
+                  description: |
+                    1.60.0, optional: the moca commit the reporting agent is (the checkout its
+                    units run, $SBX_SRV/src by default). Absent from an older agent; a non-sha
+                    value is dropped
                 holds:
                   type: array
                   items:

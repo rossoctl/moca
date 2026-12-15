@@ -24,7 +24,7 @@ notes. A **Legacy** surface does not change except for security and breakage fix
 
 ## What is the contract today
 
-- **HTTP routes.** The control-plane document (`docs/api/openapi.yaml`) says `version: 1.59.0`, and every change to it
+- **HTTP routes.** The control-plane document (`docs/api/openapi.yaml`) says `version: 1.60.0`, and every change to it
   is listed in the
   [API changelog](https://github.com/rossoctl/moca/blob/main/docs/api/CHANGELOG.md). The `/v1` prefix is the only
   version marker on the wire.
@@ -118,6 +118,6 @@ Decisions 3, 4 and 7 cover surfaces these docs do not describe, so they are not 
 | --- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 1   | Unit of notice                                                                   | The longer of one minor release and the period in rule 2 (releases have come about two weeks apart, so releases alone are too short)                                                                         |
 | 2   | Deprecation period                                                               | 90 days for the HTTP API and the sandbox wire contract; 30 days for the CLI, configuration and anything else                                                                                                 |
-| 5   | `version` in the OpenAPI file (control plane 1.59.0, in `docs/api/openapi.yaml`) | The version of the `/v1` contract: bump the minor for additive changes and the major only with a `/v2`; every change is in the [changelog](https://github.com/rossoctl/moca/blob/main/docs/api/CHANGELOG.md) |
+| 5   | `version` in the OpenAPI file (control plane 1.60.0, in `docs/api/openapi.yaml`) | The version of the `/v1` contract: bump the minor for additive changes and the major only with a `/v2`; every change is in the [changelog](https://github.com/rossoctl/moca/blob/main/docs/api/CHANGELOG.md) |
 | 6   | Stored-data compatibility                                                        | Readable by the previous release, no migrations yet; a schema-version key in Redis guards the first change that needs one                                                                                    |
 | 8   | Who approves a breaking change                                                   | A breaking change to a Stable surface needs a recorded design decision and sign-off from the owner in `CODEOWNERS` for the affected area                                                                     |

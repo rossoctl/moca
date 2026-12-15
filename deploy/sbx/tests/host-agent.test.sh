@@ -320,6 +320,19 @@ grep -q -- "$TOKEN" "$MOCK_LOG" "$TMP/out" && fail 'the token reached argv or ou
 jq -e '.limits.diskFloorGb == 0 and .limits.agentInstall == false and (.holds | length) == 0 and (has("registrySha256") | not)' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'inventory'
 pass 'a claimed build is built and reported built with its template record and manifest; the token stays in a 0600 header file'
 
+# The inventory's version field: the moca commit the agent IS. The test runs the agent
+# from this repository, so with a git checkout the field is a sha; a tree exported
+# without .git (or a deployed host whose $SBX_SRV/src is not a checkout) omits the
+# field, and the control plane treats a non-sha value as absent (host-handlers.ts).
+# Both outcomes pass here; only a non-sha VALUE would fail.
+# if/else, not `or`: jq evaluates the left arm first, and `.version | test(...)`
+# RAISES on a null field (an absent version) before the right arm's
+# has("version") | not could save it -- the assertion errored instead of
+# passing in exactly the no-git case it was written to cover.
+jq -e 'if has("version") then (.version | test("^[0-9a-f]{7,40}$")) else true end' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null ||
+  fail 'the inventory version is neither a sha nor absent'
+pass 'the inventory reports the agent checkout as its version (or omits it without a git checkout)'
+
 # 2. The next poll's inventory names the snapshot it now holds.
 job ''
 printf '{"builds":[]}' >"$TMP/state/claim-answer"

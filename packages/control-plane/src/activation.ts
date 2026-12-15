@@ -73,6 +73,8 @@ export interface HostRefusal {
 
 export interface HostView {
   id: string;
+  /** The moca commit this host's agent IS (its inventory's `version`); absent from an older agent. */
+  version?: string;
   /** manifest hash -> template id */
   holds: Record<string, string>;
   activeLimit: number;

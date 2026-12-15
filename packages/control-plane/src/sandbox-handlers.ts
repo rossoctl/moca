@@ -1827,6 +1827,9 @@ function hostsBlock(deps: CpDeps, f: ReadinessFacts) {
         : undefined;
     return {
       id,
+      // The moca commit this host's agent IS (from its inventory; absent from an older
+      // agent), so a control plane / backend version skew shows in `mocactl sbx hosts`.
+      ...(h.version ? { version: h.version } : {}),
       active: { limit: h.limits.activeLimit, used: used.get(id) ?? 0 },
       idleLimitSeconds: h.limits.idleLimitSeconds,
       // An admin narrowed this host's limits (#1210): the values above are the narrowed ones;
