@@ -1,5 +1,5 @@
 ---
-sidebar_position: 8
+sidebar_position: 10
 title: Diagnose a user's issue
 description: How a Moca Sandbox operator gathers one bundle for a sandbox — the user's call record, the egress log, and the control plane's, relay's and KVM host's lines for that window.
 ---
@@ -43,10 +43,9 @@ file:
 
 ```bash
 mocactl sbx up --record issue.ndjson        # or the command that failed: run, push, pull, …
-mocactl run "prompt" --record issue.ndjson  # a Moca Harness session's calls
 ```
 
-- **Where the flag goes.** After `sbx <command>` or `run`: `mocactl --record F sbx …` is refused
+- **Where the flag goes.** After `sbx <command>`: `mocactl --record F sbx …` is refused
   (exit 2). Every `mocactl sbx` command that calls the API takes it, except `token`, `login`,
   `logout` and `credentials`, which refuse it because it would record a secret.
 - **What it records.** One JSON line per HTTP attempt, the login's refresh included: the command,
@@ -56,8 +55,7 @@ mocactl run "prompt" --record issue.ndjson  # a Moca Harness session's calls
   and a `stream_end` line with its bytes, sha256 and frame count, never its contents.
 - **What it hides.** Token-named fields, gate records and credential values, and any string that
   looks like a JWT or a refresh token, are kept only as their sha256. Exec endpoints and CAs, a
-  proxy's `dial_addr`, a build log and any absolute URL are kept only as their length. Under `run`,
-  the prompt, the reply, the patch and other free text are kept only as their length too.
+  proxy's `dial_addr`, a build log and any absolute URL are kept only as their length.
 - **The file** is created 0600 and opened for appending. An existing file readable or writable by
   anyone but its owner is refused (exit 2).
 - **It has no Exec in it.** Commands go to the relay over gRPC, which is not recorded. For
@@ -108,8 +106,8 @@ kubectl logs deployment/moca-control-plane -c control-plane -n "$NS" \
 `sandbox_release`, `sandbox_lease_control` and `sandbox_workspace_release` lines (the last is a
 client's `Release` of its workspace at its end). Each has its own `ts`, and `sub` and `sbx` when the
 token verified. A `sandbox_exec` line also carries `wid`, the id the worker logs the Exec under
-(its `req=`), so it joins the worker's journal exactly; `call_id`, a client's `x-moca-call-id` when
-valid; and, on Moca Harness's own Execs, `caller: "harness"`.
+(its `req=`), so it joins the worker's journal exactly; and `call_id`, a client's `x-moca-call-id`
+when valid.
 
 ```bash
 kubectl logs deployment/sandbox-relay -c sandbox-relay -n "$NS" --since-time="${FROM/ /T}Z" |

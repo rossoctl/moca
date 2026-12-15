@@ -1,5 +1,5 @@
 ---
-sidebar_position: 6
+sidebar_position: 8
 title: Template hosts and auto-install
 description: How the Moca Sandbox host agent builds self-serve templates, runs the workers the control plane wants, places them by memory, paces cold starts, preempts idle workers, and installs workers itself with template auto-install.
 ---
@@ -84,8 +84,7 @@ agent starts claiming builds as soon as it is installed.
   `/srv/sbx/src`, not from the checkout you upgrade from. Update it to the release's commit with
   every upgrade ([Upgrading](runbook.md#2-upgrading)).
 
-**The store's claim on a multi-zone cluster.** With egress credentials on (or
-`SBX_PROFILE=combined`), turning the store on adds a second block claim to the control plane (the
+**The store's claim on a multi-zone cluster.** With egress credentials on, turning the store on adds a second block claim to the control plane (the
 credential PVC beside `moca-sbx-templates`), and both must attach to the same node. An `Immediate`
 block class provisions each claim in a fixed zone, so on a multi-zone cluster the second claim may
 never attach (`FailedAttachVolume ... different zone ...`). Put the store's claim on a
@@ -382,7 +381,7 @@ personal worker's, for a system-wide build.
     `GET /v1/templates`' hosts block (`memory.floorMib`).
 - **`SBX_MEM_FLOOR_MIB`**: the memory never placed into, a whole number of MiB. Unset, it is 10% of
   MemTotal, at least 4096 (a host of 256 GiB: 26214 MiB). Set a fixed amount on a host shared with
-  other work, such as Moca Harness sessions.
+  other work.
 - **`SBX_MEM_PRESSURE_LIMIT`** (default 10): while `full avg10` is above it, the host takes no new
   start; what it runs is kept. With **no `/proc/pressure`** (an older kernel, or `psi=0` at boot),
   the field is left out, which means **no brake**, never "no starts"; the agent's summary says
@@ -515,7 +514,7 @@ read at all).
 Once a client retires a template or a build (`POST /v1/templates/{id}/retire`,
 `DELETE /v1/templates/{id}/builds/{build}`, or `mocactl sbx templates retire`), each host holding it
 gets it in its wanted state's `stop` and `remove`. That happens as soon as no live sandbox runs on
-its worker and no pinned session's hold keeps it. A worker whose sandbox ended less than 600 s ago
+its worker. A worker whose sandbox ended less than 600 s ago
 is in `stop` only until then, so the host still ships that sandbox's last egress events
 (`retire --wait`'s default `--timeout`, 900 s, covers that window).
 
@@ -619,7 +618,7 @@ first, and idle personal workers give way to them. What a user sees is in
   (`[{template, buildId, worker, for}]`, `for` the system-wide build): the fewest that make room,
   the most recently started first. A personal worker whose leases have ended, but whose live
   sandboxes keep it running, is picked like a leased one: its sandboxes' next command waits for it
-  (below). Never picked: a system-wide or declared worker, one a pinned session's recent turn holds,
+  (below). Never picked: a system-wide or declared worker,
   any worker on a stale or braked host, and the back-offs below. A build that would fit nowhere even
   with every candidate stopped is refused `409 no_active_slot`.
 - **Only an agent that says so is asked.** The agent's inventory reports `limits.preempt: true`. A
@@ -691,7 +690,7 @@ first, and idle personal workers give way to them. What a user sees is in
 With `SBX_TEMPLATE_AUTO_INSTALL=1`, a registered store build's worker is installed by the host that
 built it, with nobody touching the deployment. A new deployment sets it from the start
 ([settings](settings.md#self-serve-templates-the-template-store-and-auto-install)); an existing one
-turns it on in the order of [the upgrade notes](../day-2/upgrades.md#upgrade-notes). It is opt-in:
+turns it on in the order of [the upgrade notes](upgrade-notes.md#turning-on-template-auto-install). It is opt-in:
 re-running `setup.sh` never turns it on, because it also turns template creation off for every user
 without a memory allowance ([What an admin controls](offer-templates.md#what-an-admin-controls)).
 Review owners first ([owner review](template-policy.md#system-wide-templates-and-owner-review)).
@@ -904,10 +903,7 @@ new defaults. A reinstall restarts the worker, so it counts as a start: it takes
   and reinstalled in the same run. Busy, or with no slot free, it keeps running with the old
   defaults, logged
   `{"agent":"waiting","worker":"<id>","why":"worker-defaults.env changed: reinstalled once idle"}`
-  (or `… when a start slot is free`), and is tried again at the next run. Unlike preemption, the
-  reinstall does not spare a worker a pinned Moca Harness session holds: idle between its turns, it
-  is drained and restarted, and a session turn that lands in that moment fails once (once per
-  `worker-defaults.env` change).
+  (or `… when a start slot is free`), and is tried again at the next run.
 - **A failed reinstall** leaves no worker (`install-host.sh` rolls an agent install back): a stop it
   made is reported `detached`, and it is `install_failed` with the reason
   `reinstall for changed worker-defaults.env: <why>` and the usual 300 s back-off. The worker is then

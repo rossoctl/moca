@@ -9,7 +9,7 @@ description: One piece of work in a repository you already work in, from mocactl
 > limits may change. Known limits: [Limits](../concepts/limits.md).
 
 This page takes one piece of work from `mocactl sbx up` to a merged pull request, in a repository
-you already work in. It covers what the [quickstart](../../get-started/sandbox-quickstart.md)
+you already work in. It covers what the [quickstart](../../get-started/index.md)
 leaves out for a real project:
 
 - a repository that commits its own `.claude/settings.json` or `CLAUDE.md`,
@@ -52,7 +52,7 @@ mocactl sbx up
 ```
 
 `up` creates the sandbox (or reuses this checkout's), pushes your working tree, and writes agent
-configuration that points your agents at the sandbox. The [quickstart](../../get-started/sandbox-quickstart.md#3-bring-your-repository-up)
+configuration that points your agents at the sandbox. The [quickstart](../../get-started/index.md#3-bring-your-repository-up)
 shows its output. It **merges** into files you already have: every file and key is in
 [What `sbx up` changes in your repository](../reference/agent-configuration.md). To start from a
 template with your toolchain, pass `--template <id>`

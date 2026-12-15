@@ -25,8 +25,14 @@ Then you send the agent a turn, resume the session, and stream a reply.
 
 ## Before you start
 
-You need what [Prerequisites](../prerequisites.md#try-moca-harness-on-your-laptop) lists for the
-trial: Docker with Compose, `curl`, and a model credential. This page uses an Anthropic API key.
+The Moca Harness trial runs on your own machine under Docker Compose, without root.
+
+| You need                | Details                                                                    |
+| ----------------------- | -------------------------------------------------------------------------- |
+| **Docker with Compose** | `docker compose` or `docker-compose`. Podman's `docker` command works too. |
+| **`curl`**              | To run the installer and to send the agent work.                           |
+| **A model credential**  | For example an Anthropic API key. This page uses one.                      |
+| **Node.js 22 or later** | Optional. Only if you want to use the `mocactl` client in place of `curl`. |
 
 ## 1. Start the harness
 

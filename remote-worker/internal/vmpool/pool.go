@@ -736,7 +736,10 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 				}
 			}
 			rp.ready = rp.ready[:n-1]
-			rp.leaseEnded = false
+			// Cleared only once a VM is handed over, so a refused acquire keeps its cause.
+			// A ready standby on a parked run is rare (a replenish that raced the sweep's
+			// park), and the run is no longer parked once it holds a VM.
+			rp.leaseEnded, rp.parked = false, false
 			if lease {
 				rp.lease = newVMLease(vm)
 			} else {
@@ -764,7 +767,6 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 			p.counters.coldAcquire(cause)
 			counted = true
 		}
-		rp.parked = false
 
 		if rp.warming > 0 {
 			settled := rp.settled
@@ -785,8 +787,12 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 		}
 		if err := admit(key, false); err != nil {
 			p.mu.Unlock()
-			return nil, nil, "", p.countRefusal(err)
+			return nil, nil, "", p.countRefusal(err) // still parked: a refusal holds no VM
 		}
+		// Admitted: the run counts toward MaxRuns from here, while its VM restores, not
+		// before (a refused acquire would hold a MaxRuns slot with no VM until the sweep
+		// parked it again, and lose the parked cause for its retry).
+		rp.parked = false
 		// ONE charge for one VM. This used to increment inFlight here as well, and
 		// committedLocked sums ready + inFlight + warming — so every in-flight cold
 		// acquire was charged twice for exactly the duration of the restore, which is

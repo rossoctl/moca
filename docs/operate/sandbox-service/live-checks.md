@@ -1,5 +1,5 @@
 ---
-sidebar_position: 10
+sidebar_position: 12
 title: Live smoke and template checks
 description: The two end-to-end checks a Moca Sandbox operator runs against a live deployment — smoke.sh after a deploy or upgrade, templates-check.sh after a template change.
 ---

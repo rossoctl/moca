@@ -12,7 +12,9 @@
 #
 #   1. preflight   -- confirm THIS host can produce a snapshot THIS host (or one
 #                      identical to it) can later restore: /dev/kvm, cgroups v2, no
-#                      swap, kernel new enough for what the VMM needs. Restore
+#                      swap, and that the supplied --kernel is a vmlinux whose own
+#                      version banner is >= 5.18 (the VMGenId PRNG reseed, spec
+#                      §2.4 -- a guest-kernel property, not this host's). Restore
 #                      requires identical hardware and software (spec §2.4), so the
 #                      snapshot is built on the target instance type, not cross-built.
 #                      For --vmm cloud-hypervisor specifically, also confirms the
@@ -935,12 +937,65 @@ preflight() {
     exit 1
   fi
 
-  local release
-  release="$(uname -r)"
-  if ! kernel_at_least "$release" "5.18"; then
-    echo "build-snapshot.sh: kernel $release is older than the minimum 5.18" >&2
+  # The 5.18 floor is the GUEST kernel's (spec §2.4: the VMGenId PRNG reseed
+  # needs a 5.18+ guest kernel; the number comes from the spec's snapshot-layer
+  # table, whose "Kernel" row is the kernel the microVM boots). It was checked
+  # against the BUILD HOST's uname -r, which no spec requirement constrains
+  # (Firecracker's own host floor is 4.14) -- and which no RHCOS release can
+  # ever satisfy, the RHCOS kernel lineage being 4.18 -> 5.14 -> 6.x with no
+  # 5.18 in between, so a stock CoreOS host was refused builds of snapshots it
+  # demonstrably restores. Read the version from the --kernel we were handed
+  # instead: the banner string is compiled into every vmlinux. A --kernel with
+  # no banner is not a vmlinux (usually a compressed bzImage, e.g. a distro
+  # /boot/vmlinuz -- the wrong kind of kernel for Firecracker anyway, which
+  # boots without an initrd); refuse it here rather than as a vsock timeout
+  # two minutes into the build.
+  if [ ! -r "$KERNEL" ]; then
+    echo "build-snapshot.sh: --kernel $KERNEL is missing or unreadable" >&2
     exit 1
   fi
+  local guest_release banner
+  # The banner is compiled into every vmlinux; grep reads it with no extra
+  # tool prerequisite (unlike the virtio-fs arm below) and, as a
+  # single command with no pipeline, nothing an early-exiting reader can
+  # SIGPIPE mid-write (the round-3 bug: awk's exit killed strings while it
+  # still had a real vmlinux's megabytes to write, and pipefail turned that
+  # into a silent abort on exactly the kernels this check admits). || true:
+  # no match is the bannerless refusal below, not an abort.
+  #
+  # (^|[^[:print:]]) anchors the match to the START of a printable run --
+  # line start (a newline ends the previous run, and grep cannot match the
+  # separator itself) or a non-printable byte like the NUL that precedes a
+  # C string in the image -- which is the semantics the strings|awk form
+  # had by line-anchoring strings' output. A mid-string mention of the
+  # banner text earlier in the image (a driver string quoting the words)
+  # therefore cannot win over the real banner. The version token itself is
+  # bounded by [^[:space:][:cntrl:]], not [^ ]: in the image the banner is a
+  # C string, so what follows the release is a NUL then other strings, and a
+  # [^ ]* token would swallow them whole (bash drops NULs in the
+  # substitution, gluing the pieces). The anchor byte, when the second
+  # alternative matched it, is stripped after -- a NUL anchor is dropped by
+  # the substitution itself; LC_ALL=C pins the classes to byte semantics
+  # whatever the invoking locale.
+  banner="$(LC_ALL=C grep -a -m1 -oE '(^|[^[:print:]])Linux version [^[:space:][:cntrl:]]*' -- "$KERNEL" 2>/dev/null || true)"
+  case "$banner" in
+    "Linux version"*) ;;                 # anchored at a line start: no byte to strip
+    *) banner="${banner#?}" ;;           # strip the non-printable anchor byte
+  esac
+  guest_release="${banner#Linux version }"
+  if [ -z "$guest_release" ]; then
+    echo "build-snapshot.sh: --kernel $KERNEL carries no version banner" >&2
+    echo "  (not a vmlinux? a compressed bzImage, e.g. a distro /boot/vmlinuz," >&2
+    echo "  has none -- and Firecracker needs an uncompressed vmlinux anyway)" >&2
+    exit 1
+  fi
+  if ! kernel_at_least "$guest_release" "5.18"; then
+    echo "build-snapshot.sh: --kernel $KERNEL is $guest_release, older than the" >&2
+    echo "  minimum 5.18 (the VMGenId PRNG reseed needs a 5.18+ GUEST kernel;" >&2
+    echo "  the build host's kernel is not involved)" >&2
+    exit 1
+  fi
+  log "preflight: --kernel $KERNEL is $guest_release (guest kernel >= 5.18)"
 
   # Fix-round-12: cloud-hypervisor only, no inverse check on the firecracker arm.
   # Firecracker has no virtio-fs support at all, so absence of CONFIG_VIRTIO_FS
@@ -994,7 +1049,7 @@ preflight() {
     log "preflight: --kernel $KERNEL has virtio-fs support ($virtiofs_hits strings hits)"
   fi
 
-  log "preflight: ok (kernel $release)"
+  log "preflight: ok (guest kernel $guest_release)"
 }
 
 # ---------------------------------------------------------------------------

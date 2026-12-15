@@ -30,7 +30,7 @@ agent's work as a patch.
 
 ## Where to start
 
-1. **New here?** Follow the [quickstart](../get-started/sandbox-quickstart.md): about ten minutes
+1. **New here?** Follow the [quickstart](../get-started/index.md): about ten minutes
    from installing `mocactl` to an agent's fix applied in your repository.
 2. Then use the how-to guides:
    - [Install, log in and bring a repository up](how-to/set-up.md)
@@ -56,6 +56,3 @@ agent's work as a patch.
 
 Operators: see [Install Moca Sandbox](../operate/sandbox-service/install.md) and
 [the runbook](../operate/sandbox-service/runbook.md).
-
-Moca Harness, which runs whole agent sessions on its own workers, uses a different sandbox:
-`mocactl sbx` neither sees nor manages it.

@@ -8,12 +8,11 @@ sidebar_position: 4
 > and limits may change. Known limits: [Design limits](#design-limits).
 
 This page says who a user is to the control plane, who may log in and use what, who can change
-that, and what is left behind when a user goes. It covers both Moca Harness and Moca Sandbox. The procedures live elsewhere: adding and removing a user on the
-Moca Sandbox is [runbook §4](../operate/sandbox-service/runbook.md#4-adding-or-removing-a-user),
+that, and what is left behind when a user goes, on Moca Sandbox. The procedures live elsewhere: adding and removing a user is [runbook §4](../operate/sandbox-service/runbook.md#4-adding-or-removing-a-user),
 the first deployment is [Install Moca Sandbox](../operate/sandbox-service/install.md), and a
 user's own login is [Install, log in and bring a repository up](../sandbox/how-to/set-up.md). Every
-route named here is specified in [`docs/api/openapi.yaml`](../api/openapi.yaml), summarized in the
-[HTTP API guide](../harness/reference/http-api.md#control-plane).
+route named here is specified in [`docs/api/openapi.yaml`](../api/openapi.yaml); what a client does
+with them is in [Build a client](../api/client-guide.md).
 
 ## Subjects
 
@@ -28,7 +27,7 @@ the control plane mints it at login:
 
 An OIDC `sub` is 1 to 128 characters: a letter or digit, then letters, digits and `.`, `_`, `@`,
 `+`, `-`. No whitespace, no control characters and no colon (the separator). A subject is one
-tenant: sessions, credentials, sandboxes and templates are owned by it.
+tenant: sandboxes, templates and stored credentials are owned by it.
 
 | Subject                                              | A valid subject | Accepted by `/v1/subjects` and owner transfers                |
 | ---------------------------------------------------- | --------------- | ------------------------------------------------------------- |
@@ -39,8 +38,8 @@ tenant: sessions, credentials, sandboxes and templates are owned by it.
 | `github:octocat` (a login name)                      | no              | no                                                            |
 | `oidc:a:b` (a colon in the sub)                      | no              | no                                                            |
 
-To find a GitHub user's subject, `gh api users/<login> --jq .id` gives the numeric id. A user the
-Moca Sandbox refuses is shown their own subject by `mocactl sbx login`, and `GET /v1/me`
+To find a GitHub user's subject, `gh api users/<login> --jq .id` gives the numeric id. A user Moca
+Sandbox refuses is shown their own subject by `mocactl sbx login`, and `GET /v1/me`
 returns the caller's subject and roles.
 
 ## Enrollment and the admin role
@@ -53,13 +52,12 @@ enrolled(s) = s in SH_ALLOWED_SUBJECTS  or  the members store enrolls s  or  adm
 ```
 
 The members store and the API
-grants exist only on a control plane with a template store (`SH_PROVENANCE_DIR`; on Moca Sandbox,
-`SBX_TEMPLATE_STORE=1`); it keeps `members.json` in that directory.
+grants exist only on a control plane with a template store (`SH_PROVENANCE_DIR`, which
+`SBX_TEMPLATE_STORE=1` turns on); it keeps `members.json` in that directory.
 
 - **With a members store**, both answers are computed on every request, from the settings and one
   read of the store. The router replaces the `roles` claim of a verified token with the answer, so
-  a grant, a revoke or a lapsed `until` takes effect at the subject's next request, on every
-  profile. A token's `roles` only report what held when it was minted.
+  a grant, a revoke or a lapsed `until` takes effect at the subject's next request. A token's `roles` only report what held when it was minted.
 - **Without a store**, the token's `roles` stand until it expires. They come from
   `SH_ADMIN_SUBJECTS`, which the control plane reads at boot, at login and at each refresh.
 - **The settings are the bootstrap.** The API never edits `SH_ALLOWED_SUBJECTS` or
@@ -76,29 +74,28 @@ grants exist only on a control plane with a template store (`SH_PROVENANCE_DIR`;
 
 From most to least trusted:
 
-| Actor             | Comes from                                      | May                                                                                                                                                                                                                                                                                                                           |
-| ----------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Operator          | Access to the deployment's settings             | Edit the settings and re-deploy (`setup.sh`, a restart): the bootstrap lists, every setting below                                                                                                                                                                                                                             |
-| Settings admin    | `SH_ADMIN_SUBJECTS`                             | Everything an admin may, plus enroll, unenroll, grant and revoke through `/v1/subjects`, and widen the template policy                                                                                                                                                                                                        |
-| Installer token   | `SH_INSTALLER_TOKEN` (sandbox, combined)        | The `/v1/subjects*` routes and the operator routes (`/v1/policy`, `/v1/quota`, `/v1/hosts`), as a settings admin: list, enroll, unenroll, grant, revoke; read and write the template policy, quotas and host limits. Nothing else                                                                                             |
-| API-granted admin | A grant on `/v1/subjects/{subject}/roles/admin` | Every admin route except changing enrollment or roles (`403 forbidden`) and widening the template policy (`403`): read the subject list, templates, quotas, owner transfers, promoting templates to system-wide, the template owners list, narrowing the policy, another user's sessions (`?owner=`) and sandboxes (`?all=1`) |
-| Enrolled subject  | Any of the `enrolled(s)` terms                  | On `sandbox` and `combined`: sandboxes and template writes                                                                                                                                                                                                                                                                    |
-| Logged-in subject | A login                                         | On `harness` and `combined`: sessions, credentials, bundles, and reads of templates, policy and quota                                                                                                                                                                                                                         |
-| Anonymous         | Nothing                                         | `GET /v1/discovery` and the login routes                                                                                                                                                                                                                                                                                      |
+| Actor             | Comes from                                      | May                                                                                                                                                                                                                                                                                                  |
+| ----------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Operator          | Access to the deployment's settings             | Edit the settings and re-deploy (`setup.sh`, a restart): the bootstrap lists, every setting below                                                                                                                                                                                                    |
+| Settings admin    | `SH_ADMIN_SUBJECTS`                             | Everything an admin may, plus enroll, unenroll, grant and revoke through `/v1/subjects`, and widen the template policy                                                                                                                                                                               |
+| Installer token   | `SH_INSTALLER_TOKEN`                            | The `/v1/subjects*` routes and the operator routes (`/v1/policy`, `/v1/quota`, `/v1/hosts`), as a settings admin: list, enroll, unenroll, grant, revoke; read and write the template policy, quotas and host limits. Nothing else                                                                    |
+| API-granted admin | A grant on `/v1/subjects/{subject}/roles/admin` | Every admin route except changing enrollment or roles (`403 forbidden`) and widening the template policy (`403`): read the subject list, templates, quotas, owner transfers, promoting templates to system-wide, the template owners list, narrowing the policy, another user's sandboxes (`?all=1`) |
+| Enrolled subject  | Any of the `enrolled(s)` terms                  | Log in; sandboxes, stored credentials, template writes, and reads of templates, policy and quota                                                                                                                                                                                                     |
+| Anonymous         | Nothing                                         | `GET /v1/discovery` and the login routes                                                                                                                                                                                                                                                             |
 
 No admin, of either kind, can mint a token for another user's sandbox (run code in it) or change
 its mode: those routes are owner-only.
 
 **The installer token.** `SH_INSTALLER_TOKEN` is a static bearer for automation, an enrollment
-sync for example, that needs no login and no refresh tokens. It is read on the `sandbox` and
-`combined` profiles, must be at least 32 characters (or the control plane refuses to boot), and is compared in
+sync for example, that needs no login and no refresh tokens. It is read on the `sandbox` route
+profile, must be at least 32 characters (or the control plane refuses to boot), and is compared in
 constant time. A request bearing it on a `/v1/subjects*` route or an operator route (`/v1/policy`,
 `/v1/quota`, `/v1/hosts`) acts as the synthetic subject `installer` with the admin role, which no
 login can mint. The store counts it among the settings admins, so it can change enrollment and
 roles, write the template policy, quotas and host limits, and appears in `GET /v1/subjects` as an
 admin from the settings. `deploy/sbx/setup.sh` uses it to write the template policy at deploy time
 ([Writing the policy at deploy time](../operate/sandbox-service/template-policy.md#writing-the-policy-at-deploy-time)). On every other route it
-is not a token. On Moca Sandbox, `deploy/sbx/setup.sh` generates it once into the
+is not a token. `deploy/sbx/setup.sh` generates it once into the
 `moca-mu1` Secret; rotate it by deleting the key and re-running `setup.sh`, which rolls the control
 plane so the old token stops working. Treat it as you treat a settings admin's login.
 
@@ -171,27 +168,18 @@ closed for everyone the settings don't name:
 - every other subject's request fails, so API enrollments and grants count again only once the
   file is restored.
 
-## Who can log in on each route profile
+## Who can log in
 
-`SH_ROUTE_PROFILE` decides which routes the control plane serves
-([Configuration](configuration.md#control-plane)):
+Only enrolled subjects get a login. Enrollment is checked at login, before a login is issued, at
+each refresh, and on the sandbox and template routes. The control plane of Moca Sandbox runs the
+`sandbox` route profile (`SH_ROUTE_PROFILE=sandbox`), which is what makes enrollment the login
+gate.
 
-| Profile             | Who gets a login                                                                        | Where enrollment is checked                                                                                                                        |
-| ------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `harness` (default) | Any GitHub account (or OIDC identity) that reaches it; test users if configured         | Nowhere: sessions are not gated by enrollment                                                                                                      |
-| `sandbox`           | Enrolled subjects only, checked at login (before a login is issued) and at each refresh | Login, refresh, and the sandbox and template routes                                                                                                |
-| `combined`          | Anyone, as on `harness`; test users if configured                                       | The sandbox routes, the template writes and a session's first use of a template build; store enrollment and API grants count there as on `sandbox` |
+The `/v1/subjects*` routes answer `400` without a members store. A refusal is `403 not_enrolled`,
+and its message names the caller's own subject for the operator to enroll.
 
-The `/v1/subjects*` routes are mounted on all three profiles and
-answer `400` without a members store. On `harness`, enrolling a subject changes nothing it can do;
-only the admin role matters there, and `mocactl sbx admin subjects` does not drive a harness
-control plane, so call the API directly. A refusal is `403 not_enrolled`, and its message names the
-caller's own subject for the operator to enroll.
-
-A **test user** is a case of its own. `mocactl sbx login --test-user N` logs it in on `combined`
-(the login is open there, as on `harness`) and on `sandbox` (where enrollment is the login gate),
-and the sandbox routes check enrollment either way, so the subject must be enrolled, in one of
-three ways:
+A **test user** is a case of its own. `mocactl sbx login --test-user N` logs it in, and
+enrollment is the login gate, so the subject must be enrolled, in one of three ways:
 
 | How                                   | What it enrols                                                    | When to use it                           |
 | ------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------- |
@@ -199,13 +187,11 @@ three ways:
 | `SH_ADMIN_SUBJECTS=test:1`            | that subject, with the admin role as well                         | testing the admin path                   |
 | `SH_SANDBOX_TEST_USERS_ENROLLED=true` | `test:1` … `test:SH_TEST_USERS`, as a range check                 | a stack running tens or hundreds of them |
 
-Without one of them, on `combined`, the login succeeds and `mocactl sbx up` answers
-`403 not_enrolled` naming `test:<n>`. The range flag is for dev and test stacks only:
-the control plane refuses it without `SH_TEST_USERS`, and reads it as exactly `true`, so a typo
-cannot enrol a thousand subjects. On the `sandbox` profile `SH_TEST_USERS` boots and
-`POST /v1/auth/test-token` is mounted, but enrollment is that profile's own authentication, so one
-of the three rows above is what makes the **login** succeed at all -- unenrolled, a test user there
-is refused at login rather than at `sbx up`. The control plane refuses a count that none of the
+The range flag is for dev and test stacks only: the control plane refuses it without
+`SH_TEST_USERS`, and reads it as exactly `true`, so a typo cannot enrol a thousand subjects. With
+`SH_TEST_USERS` set, `POST /v1/auth/test-token` is mounted, but enrollment is the login's own
+authentication, so one of the three rows above is what makes the **login** succeed at all --
+unenrolled, a test user is refused at login. The control plane refuses a count that none of the
 three enrols, naming every way out, so the route is never served in a state where it can only
 refuse. A `test:0` or out-of-range entry does not count as enrolment: the login would refuse it
 too.
@@ -216,39 +202,32 @@ Remove the subject from the settings, or unenroll it through the API; the comman
 [runbook §4](../operate/sandbox-service/runbook.md#4-adding-or-removing-a-user). What happens to
 the user's things afterwards:
 
-| Thing                                 | After the user is unenrolled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Requests with a still-valid API token | On `sandbox`, the sandbox and template routes answer `403 not_enrolled` at the next request. On `combined` only the sandbox routes, the template writes and a session's first use of a build refuse                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| The login (refresh token)             | On `sandbox`, the next refresh answers `403 not_enrolled` and revokes the login's whole refresh family (audited as revoked, reason `not_enrolled`). On `combined` and `harness` login stays open, so refresh still succeeds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Live sandboxes                        | Not deleted. Each runs to its deadline, which only its owner's activity (a token or mode-token mint, a mode change) moves, and the owner is now refused. With idle lifetimes on (`SH_SANDBOX_MAX_LIFETIME_SECONDS` set) it ends its idle lifetime (`SH_SANDBOX_LIFETIME_SECONDS`, 7 days by default) after its last activity; without them, at the expiry fixed at create. An admin deletes them early with `mocactl sbx list --all` and `mocactl sbx rm --force <sandbox id>` (`--force`, because an admin is never minted a sandbox token for another user's sandbox)                                                                                                                                                                                                                                                                                                                                                 |
-| A sandbox token already issued        | Keeps working until it expires: within one token lifetime plus 30 s (15.5 minutes by default). A command still running then is cancelled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| A sandbox in a lease mode             | The lease ends as any lease does ([When a lease ends](../sandbox/how-to/lease-mode.md#when-a-lease-ends)). The mode routes are owner-only, so an admin can't change it: delete the sandbox instead                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Templates                             | Keep their owner. An admin transfers them with `mocactl sbx templates transfer ID SUBJECT` (`PUT /v1/templates/{id}/owner`); the new owner must be enrolled now, by the settings or the store                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Sessions (`harness`, `combined`)      | Not gated by enrollment: a logged-in subject keeps using its sessions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| A session's turn grants               | Not gated by enrollment either. A refresh re-reads the session and stops once it is deleted; a grant already issued lives out `MOCA_GRANT_TTL_S` (300 s), since there is no revocation list                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Notification sinks (`harness`)        | Not removed. The sink config, the webhook signing key and the ntfy token stay, the subject stays in the notifier's owner index, and events already in their stream are still pushed to their sink. Nothing new arrives, since they can no longer start a turn. `DELETE /v1/notifications` is the owner's own route, so an admin cannot clear it for them: to stop delivery deployment-wide, take the sink's host out of `MOCA_NOTIFY_ALLOW` -- the allowlist is re-checked on every delivery, not only at the `PUT`. That lever is deployment-wide, not per-subject: every remaining user with a sink on that host also stops being notified there -- their other sink, if it is on a host still listed, keeps working, and a user left with none is muted after `MOCA_NOTIFY_FAIL_MAX` passes until they re-`PUT` to a host still on the list. So it does not stop a leaver who also has a sink on another listed host |
+| Thing                                 | After the user is unenrolled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Requests with a still-valid API token | The sandbox and template routes answer `403 not_enrolled` at the next request                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| The login (refresh token)             | The next refresh answers `403 not_enrolled` and revokes the login's whole refresh family (audited as revoked, reason `not_enrolled`)                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Live sandboxes                        | Not deleted. Each runs to its deadline, which only its owner's activity (a token or mode-token mint, a mode change) moves, and the owner is now refused. With idle lifetimes on (`SH_SANDBOX_MAX_LIFETIME_SECONDS` set) it ends its idle lifetime (`SH_SANDBOX_LIFETIME_SECONDS`, 7 days by default) after its last activity; without them, at the expiry fixed at create. An admin deletes them early with `mocactl sbx list --all` and `mocactl sbx rm --force <sandbox id>` (`--force`, because an admin is never minted a sandbox token for another user's sandbox) |
+| A sandbox token already issued        | Keeps working until it expires: within one token lifetime plus 30 s (15.5 minutes by default). A command still running then is cancelled                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| A sandbox in a lease mode             | The lease ends as any lease does ([When a lease ends](../sandbox/how-to/lease-mode.md#when-a-lease-ends)). The mode routes are owner-only, so an admin can't change it: delete the sandbox instead                                                                                                                                                                                                                                                                                                                                                                      |
+| Templates                             | Keep their owner. An admin transfers them with `mocactl sbx templates transfer ID SUBJECT` (`PUT /v1/templates/{id}/owner`); the new owner must be enrolled now, by the settings or the store                                                                                                                                                                                                                                                                                                                                                                           |
 
-On `harness` there is no way to remove a user from the control plane itself: see
-[Manage multi-user sessions §6](../operate/harness/multi-user.md#6-revoke-access). On any profile,
 `mocactl logout --all` (`POST /v1/auth/revoke-all`) ends all of the caller's own logins, and no
 route ends another subject's logins.
 
 ## Credentials and their lifetimes
 
-The API, session and refresh tokens are described in the
-[Security model](security-model.md#tokens); their lifetimes are the defaults of the
-[configuration](configuration.md#control-plane) settings named below.
+The API and refresh tokens are described in the
+[Security model](security-model.md#tokens); their lifetimes are the defaults of the settings named
+below.
 
-| Credential                          | Lifetime (default)                                                                            | Renewed by                                                                                                | Ends                                                                                                               |
-| ----------------------------------- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Device code, OIDC login state       | The provider's expiry for GitHub (900 s if it gives none); 900 s for OIDC                     | A new `POST /v1/auth/device`                                                                              | At expiry, or when collected                                                                                       |
-| API token (`scope: api`)            | 900 s (`SH_API_TOKEN_TTL_SECONDS`)                                                            | `POST /v1/auth/token` with the refresh token                                                              | Only at expiry: it is stateless. With a members store its roles and enrollment are re-read on every request anyway |
-| Refresh token (`mrt_...`)           | 30 days idle, 90 days absolute (`SH_REFRESH_IDLE_TTL_SECONDS`, `SH_REFRESH_MAX_TTL_SECONDS`)  | Each use rotates it                                                                                       | `mocactl logout`, `logout --all`, a replay after the grace window, or, on `sandbox`, a refresh after unenrollment  |
-| Session token (`scope: turn:write`) | 300 s (`SH_SESSION_TOKEN_TTL_SECONDS`)                                                        | `POST /v1/sessions/{id}/token`                                                                            | At expiry                                                                                                          |
-| Sandbox token                       | 900 s (`SH_SANDBOX_TOKEN_TTL_SECONDS`, at most 3600; `SBX_TOKEN_TTL_MINUTES` on Moca Sandbox) | `POST /v1/sandboxes/{id}/token`, `mocactl sbx token` (`--renew-every S` prints a new one every S seconds) | At expiry, plus the relay's 30 s clock leeway; owner-only                                                          |
-| Set-mode token                      | 300 s                                                                                         | Minted by `PUT /v1/sandboxes/{id}/mode` and `POST /v1/sandboxes/{id}/mode-token`                          | At expiry; owner-only, sent once right after it is minted                                                          |
-| Turn grants                         | `MOCA_GRANT_TTL_S` (300 s), never past the turn's cap (`MOCA_TURN_MAX_S`, 1800 s)             | The worker refreshes them during the turn                                                                 | At expiry only: no revocation list                                                                                 |
-| Installer token                     | None: static                                                                                  | Not renewed                                                                                               | When the operator removes or rotates `SH_INSTALLER_TOKEN`                                                          |
+| Credential                    | Lifetime (default)                                                                           | Renewed by                                                                                                | Ends                                                                                                               |
+| ----------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Device code, OIDC login state | The provider's expiry for GitHub (900 s if it gives none); 900 s for OIDC                    | A new `POST /v1/auth/device`                                                                              | At expiry, or when collected                                                                                       |
+| API token (`scope: api`)      | 900 s (`SH_API_TOKEN_TTL_SECONDS`)                                                           | `POST /v1/auth/token` with the refresh token                                                              | Only at expiry: it is stateless. With a members store its roles and enrollment are re-read on every request anyway |
+| Refresh token (`mrt_...`)     | 30 days idle, 90 days absolute (`SH_REFRESH_IDLE_TTL_SECONDS`, `SH_REFRESH_MAX_TTL_SECONDS`) | Each use rotates it                                                                                       | `mocactl logout`, `logout --all`, a replay after the grace window, or a refresh after unenrollment                 |
+| Sandbox token                 | 900 s (`SH_SANDBOX_TOKEN_TTL_SECONDS`, at most 3600; set with `SBX_TOKEN_TTL_MINUTES`)       | `POST /v1/sandboxes/{id}/token`, `mocactl sbx token` (`--renew-every S` prints a new one every S seconds) | At expiry, plus the relay's 30 s clock leeway; owner-only                                                          |
+| Set-mode token                | 300 s                                                                                        | Minted by `PUT /v1/sandboxes/{id}/mode` and `POST /v1/sandboxes/{id}/mode-token`                          | At expiry; owner-only, sent once right after it is minted                                                          |
+| Installer token               | None: static                                                                                 | Not renewed                                                                                               | When the operator removes or rotates `SH_INSTALLER_TOKEN`                                                          |
 
 For scripts, `mocactl auth token` prints a valid API token (exit 0; 3 when a login is needed; 4
 when the control plane is unreachable).
@@ -301,6 +280,5 @@ latest records. The control plane serves no export route.
 - **No operator route** lists another subject's logins or ends them.
 - **One role, no groups.** There are no per-template roles, no self-enrollment requests and no
   groups or tenants beyond one subject each. An OIDC group can only enroll; it grants no role.
-- **Turn grants have no revocation list**: `MOCA_GRANT_TTL_S` is their revocation latency.
 - **OIDC login needs one control-plane replica** (or a shared pending-login store), and its login
   starts are bounded per client address; see [OIDC login](../operate/oidc-login.md#configuring-the-control-plane).

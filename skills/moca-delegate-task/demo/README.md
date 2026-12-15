@@ -2,7 +2,7 @@
 
 Runs the skill's flow end to end on a local Kind cluster: pack `example_repo/`, upload it as a
 workload, run a read-only and a writable task on it, collect both answers, delete the workload.
-`example_repo/` has a bug: `./test.sh` fails until `src/greet.py` returns `Hello, Ada!`.
+`example_repo/` has a bug: `example_repo/test.sh` fails until `src/greet.py` returns `Hello, Ada!`.
 
 ## Prerequisites
 

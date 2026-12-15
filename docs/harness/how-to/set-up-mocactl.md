@@ -10,7 +10,7 @@ trial's control plane serves.
 
 ## What you need
 
-- What [Prerequisites](../../prerequisites.md#try-moca-harness-on-your-laptop) lists for the
+- What [the quickstart](../../get-started/harness-quickstart.md#before-you-start) lists for the
   trial, and Node.js 22 or later for `mocactl`.
 - A GitHub account, and a model you can reach: an API key plus the base URL of an
   Anthropic-compatible gateway (for example LiteLLM). A gateway on a private network needs your

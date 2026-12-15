@@ -197,7 +197,7 @@ To make someone an admin (for example, to run `GET /v1/sessions?owner=…`), put
 `mocactl login` again. `GET /v1/me` with the new token shows the role.
 
 To log users in through your own identity provider instead of GitHub, see
-[OIDC login](../oidc-login.md).
+[OIDC login](oidc-login.md).
 
 **Network.** The VM must reach `https://github.com` and `https://api.github.com` outbound. Each
 user's browser must reach `https://github.com/login/device`. The laptop running `mocactl` talks only

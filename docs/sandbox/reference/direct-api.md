@@ -305,16 +305,16 @@ read after the op. For a live lease, `idle_timeout_s` and `effective_cache_drop_
 the worker applies. `reset`, `sandbox_deleted` and a downgrade wait for the lease to end, which can
 take as long as an Exec in flight needs (up to 30 minutes).
 
-| Code                  | Cause                                                                                                                                                                                       |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `UNAUTHENTICATED`     | Missing, expired or invalid sandbox token                                                                                                                                                   |
-| `PERMISSION_DENIED`   | A harness exec token (the harness never uses leases); `sandbox_id` is not the token's worker or is a workload sandbox; or the set-mode token was refused (one message, whatever the reason) |
-| `INVALID_ARGUMENT`    | No `op`                                                                                                                                                                                     |
-| `RESOURCE_EXHAUSTED`  | `sandbox busy`: the sandbox already has 4 `LeaseControl` calls in flight. Nothing was sent                                                                                                  |
-| `FAILED_PRECONDITION` | The worker refused the op; the details are its message (above, or `busy: too many lease calls in flight`, below)                                                                            |
-| `DEADLINE_EXCEEDED`   | The worker did not answer within 15 s (`status`) or 31 minutes (`reset`, `set_mode`, `sandbox_deleted`): it may predate lease mode                                                          |
-| `UNAVAILABLE`         | The template's worker is not attached, or it went away before answering                                                                                                                     |
-| `CANCELLED`           | You cancelled the call before the worker answered. The relay frees its place at once, but a `reset` or `set_mode` already sent runs on at the worker: read the outcome with `status`        |
+| Code                  | Cause                                                                                                                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `UNAUTHENTICATED`     | Missing, expired or invalid sandbox token                                                                                                                                            |
+| `PERMISSION_DENIED`   | `sandbox_id` is not the token's worker or is a workload sandbox, or the set-mode token was refused (one message, whatever the reason)                                                |
+| `INVALID_ARGUMENT`    | No `op`                                                                                                                                                                              |
+| `RESOURCE_EXHAUSTED`  | `sandbox busy`: the sandbox already has 4 `LeaseControl` calls in flight. Nothing was sent                                                                                           |
+| `FAILED_PRECONDITION` | The worker refused the op; the details are its message (above, or `busy: too many lease calls in flight`, below)                                                                     |
+| `DEADLINE_EXCEEDED`   | The worker did not answer within 15 s (`status`) or 31 minutes (`reset`, `set_mode`, `sandbox_deleted`): it may predate lease mode                                                   |
+| `UNAVAILABLE`         | The template's worker is not attached, or it went away before answering                                                                                                              |
+| `CANCELLED`           | You cancelled the call before the worker answered. The relay frees its place at once, but a `reset` or `set_mode` already sent runs on at the worker: read the outcome with `status` |
 
 On a `PERMISSION_DENIED` from `set_mode`, fetch a fresh set-mode token once and retry. A worker
 runs at most 2 `reset`, `set_mode` or `sandbox_deleted` calls per sandbox, and 16 in all, and
@@ -422,7 +422,7 @@ returns.
 | Code                  | Cause                                                                                                           |
 | --------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `UNAUTHENTICATED`     | Missing, expired or invalid sandbox token                                                                       |
-| `PERMISSION_DENIED`   | A harness exec token; `sandbox_id` is not the token's worker or is a workload sandbox                           |
+| `PERMISSION_DENIED`   | `sandbox_id` is not the token's worker or is a workload sandbox                                                 |
 | `FAILED_PRECONDITION` | `release_unsupported: …`: the worker predates release (nothing was sent); don't retry                           |
 | `UNIMPLEMENTED`       | A relay that predates `Release` (nothing was sent); don't retry                                                 |
 | `RESOURCE_EXHAUSTED`  | `busy: …`: 2 releases for this sandbox already in flight, or the worker is saturated; retry later               |

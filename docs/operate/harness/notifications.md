@@ -90,4 +90,4 @@ A push for a gate links to an approval page that does not exist yet, so the link
 Answer the gate from `mocactl` or the TUI.
 
 When a user leaves, their sink configuration stays and is still delivered to; see
-[Users, enrollment and roles](../../reference/users-and-roles.md#when-a-user-leaves).
+[Users and roles on Moca Harness](../../harness/reference/users-and-roles.md#when-a-user-leaves).

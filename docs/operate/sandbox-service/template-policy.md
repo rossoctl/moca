@@ -1,5 +1,5 @@
 ---
-sidebar_position: 5
+sidebar_position: 7
 title: Template policy and provenance
 description: How a Moca Sandbox admin writes the template policy, trusts gate records, promotes templates to system-wide, reviews owners, and exports, verifies and redacts provenance records.
 ---
@@ -122,8 +122,7 @@ trust a settings admin removed meanwhile.
 A settings admin logs in through the identity provider, so while GitHub or the OIDC provider is
 down, nobody can widen the policy through the API. `setup.sh` is the deploy-time channel for it, as
 for every other setting: give it the policy as a file and re-run it with the cluster-admin
-kubeconfig, with no login. It needs the template store (`SBX_TEMPLATE_STORE=1`, or
-`SBX_PROFILE=combined`).
+kubeconfig, with no login. It needs the template store (`SBX_TEMPLATE_STORE=1`).
 
 ```bash
 mocactl sbx policy --json > policy.json   # or the policy you keep in your deployment repository
@@ -222,7 +221,7 @@ attests, or the policy write is refused `409 system_wide`. Each change is a `pro
   their personal templates charged now (leased, running or busy, a superseded one included), each
   worker once. An allowance written at it never starts out exceeded.
 - **`(unset)`** reads as 0 once auto-install is on (`SBX_TEMPLATE_AUTO_INSTALL=1`; the order is in
-  [the upgrade notes](../day-2/upgrades.md#upgrade-notes)).
+  [the upgrade notes](upgrade-notes.md#turning-on-template-auto-install)).
 - Declared templates are not listed.
 
 Promote what everyone uses, then enable the rest with `mocactl sbx templates owners --enable`. For
@@ -289,7 +288,6 @@ to see both digests before you decide anything.
 | `promote`                    | an admin's promotion to system-wide or demotion (`{from, to}`)                                                                            |
 | `retire`, `reject`           | a retire or a reject; a host's removal of a retired build (`retire` by `host:<id>`); a rebuild superseding a build (`retire` by `policy`) |
 | `sandbox`                    | a sandbox's create and end (deleted, or expired by the janitor); its egress events arriving after the end                                 |
-| `session`                    | a pinned Moca Harness session's create and delete                                                                                         |
 | `member`, `role`             | enrollment and admin-role changes, on the `members` stream                                                                                |
 | `host`                       | an admin's narrowing of a host's limits set, changed or cleared (`{host, limits, before}`), on the `hosts` stream                         |
 
