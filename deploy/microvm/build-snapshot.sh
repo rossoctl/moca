@@ -958,7 +958,12 @@ preflight() {
     exit 1
   fi
   local guest_release
-  guest_release="$(strings "$KERNEL" 2>/dev/null | awk '/^Linux version /{print $3; exit}')"
+  # || true as the virtio-fs check below guards its own strings pipeline: awk's
+  # exit on the first match closes the pipe while strings still has a real
+  # vmlinux's megabytes to write, so strings dies on SIGPIPE; under set -o
+  # pipefail the substitution returns 141 and set -e would end preflight here,
+  # silently, on exactly the kernels this check exists to admit.
+  guest_release="$(strings "$KERNEL" 2>/dev/null | awk '/^Linux version /{print $3; exit}' || true)"
   if [ -z "$guest_release" ]; then
     echo "build-snapshot.sh: --kernel $KERNEL carries no version banner" >&2
     echo "  (not a vmlinux? a compressed bzImage, e.g. a distro /boot/vmlinuz," >&2

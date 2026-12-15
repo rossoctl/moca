@@ -1416,6 +1416,7 @@ gk_ok_new=no; gk_ok_new_log=no
 gk_rc_old=9; gk_ok_old_msg=no
 gk_rc_bannerless=9; gk_ok_bannerless_msg=no
 gk_rc_missing=9; gk_ok_missing_msg=no
+gk_ok_big=no  # set yes only by the vmlinux-sized scenario below
 if [ -n "$gk_block_body" ]; then
   # kernel_at_least, the helper the block calls, comes along (same
   # extraction-and-sourcing precedent as hardlink_or_copy_bin above).
@@ -1471,6 +1472,44 @@ if [ -n "$gk_block_body" ]; then
   )
   grep -qF 'carries no version banner' "$gk_tmpdir/bannerless.err" && gk_ok_bannerless_msg=yes
 
+  # 4b) a vmlinux-SIZED kernel passes under set -euo pipefail: the banner sits
+  #     early and megabytes of strings follow, so awk's exit SIGPIPEs strings
+  #     past the 64 KiB pipe buffer and, without the || true on the pipeline,
+  #     pipefail returns 141 and set -e ends preflight silently -- on exactly
+  #     the real kernels the check exists to admit. The tiny fixtures above
+  #     cannot trip it: strings finishes writing before awk exits.
+  # Captured the way the vfs scenarios capture theirs (out="$( ( ... ) 2>&1 )";
+  # rc=$?): a `(...) || handler` would put the subshell in a tested context,
+  # and set -e is then disabled INSIDE it entirely -- the 141 the scenario
+  # exists to catch would never abort anything, and the check would pass
+  # vacuously (found the hard way: the first version of this scenario did
+  # exactly that).
+  gk_big_out="$(
+    (
+      set -euo pipefail
+      KERNEL="$gk_tmpdir/big-kernel.bin"
+      {
+        printf 'Linux version 6.8.0-31-generic\n'
+        # ~13 MB past the banner: the SIGPIPE must actually reach strings,
+        # and with less the race can let strings finish before awk exits (the
+        # reviewer reproduced the 141 at ~11 MB; a small pad is not reliable)
+        for _ in $(seq 1 1200000); do printf 'padding_string_line_%s\n' "$_"; done
+        printf 'Linux version 5.4.0-not-the-first-banner\n'
+      } >"$KERNEL"
+      : "$KERNEL"
+      # shellcheck disable=SC1090
+      . "$gk_snippet"
+      run_gk_check
+    ) 2>&1
+  )"
+  gk_big_rc=$?
+  # <<<: the output is data, not a filename (the first version passed it as
+  # grep's FILE argument and grep failed with "No such file or directory",
+  # failing the check for the wrong reason).
+  if grep -qF '6.8.0-31-generic' <<<"$gk_big_out" && [ "$gk_big_rc" -eq 0 ]; then
+    gk_ok_big=yes
+  fi
+
   # 4) a missing file is refused as missing/unreadable, before any version read.
   gk_rc_missing=$(
     (
@@ -1494,6 +1533,7 @@ check "guest-version check, actually run: a bannerless file fails as 'carries no
   "$([ "$gk_rc_bannerless" -ne 0 ] && [ "$gk_ok_bannerless_msg" = yes ] && echo yes || echo no)" "yes"
 check "guest-version check, actually run: a missing --kernel fails as 'missing or unreadable'" \
   "$([ "$gk_rc_missing" -ne 0 ] && [ "$gk_ok_missing_msg" = yes ] && echo yes || echo no)" "yes"
+check "guest-version check, actually run: a vmlinux-sized kernel passes under set -euo pipefail (the SIGPIPE trap)" "$gk_ok_big" "yes"
 
 echo "== fix-round-12/13: the A/B is not a clean VMM swap -- three differences, none chosen, recorded together for the Task 20/21 write-up"
 check "the manifest or a header comment records that the two VMM arms use different kernels (caveat for any A/B comparison)" \
