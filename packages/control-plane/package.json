@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@moca/test-utils": "workspace:*",
-    "@types/node": "^22.20.7",
+    "@types/node": "^22.20.8",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
