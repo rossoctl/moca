@@ -343,7 +343,8 @@ func (p *pool) endLeasesOpenAtStart() {
 			log.Printf("vmpool: lease end for %q: %v", key, err)
 		}
 		p.counters.leaseEnded(LeaseEndWorkerRestart)
-		log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s%s",
+		// The state file keeps no idle clock, timeout or charge, so those fields are "-" here.
+		log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s idle=- idle_timeout=- charge_mib=-%s",
 			key, o.VMID, o.Mode, LeaseEndWorkerRestart, age.Round(time.Millisecond), trackedAuditField(o.Tracked))
 	}
 }

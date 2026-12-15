@@ -31,7 +31,7 @@ It exits 0 when every check passes, else 1, and each failure prints its fix. Wha
 
 | Check          | A failure means                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `login`        | Not logged in (run `mocactl sbx login`), not enrolled (send your operator the `github:<id>` it names), or the service is unreachable (check the URL and your network)                                                                                                                                                                                                                                                               |
+| `login`        | Not logged in (run `mocactl sbx login`), not enrolled (send your operator the account it names, `github:<id>` or `oidc:…`; on a deployment that enrolls by group, ask to be added to the group and log in again), or the service is unreachable (check the URL and your network)                                                                                                                                                    |
 | `sandbox`      | No sandbox is bound here, it no longer exists, or it is terminated (deleted or expired): `mocactl sbx up` creates a new one. "less than 24 h left": pull its work now                                                                                                                                                                                                                                                               |
 | `agent config` | A local tool or auto-memory is enabled again, or the `sandbox` server is missing, in this repository's project files: `mocactl sbx up` merges it again, except over a value you set, which the failure names. For IBM Bob it checks only that the server is there, since Bob has no deny list. It checks the project's files only, not your user-level or managed settings; a local tool you enable there still acts on your laptop |
 | `claude code`  | Shown only when it fails: the Claude Code on your `PATH` is older than 2.0.0, so its `MultiEdit`, `LS` and `NotebookRead` tools read or edit files on your laptop and are not denied. Run `claude update`                                                                                                                                                                                                                           |
@@ -69,9 +69,10 @@ MOCACTL_DEBUG=http mocactl sbx list
 
 ## Logging in
 
-- **"this account (github:&lt;id&gt;) is not enrolled"** or **"… is no longer enrolled"**: your
-  GitHub account is not on the deployment's list, or was removed from it. Send whoever runs the
-  deployment the `github:<id>` in the message, then log in again.
+- **"this account (…) is not enrolled"** or **"… is no longer enrolled"**: your account is not
+  on the deployment's list, or was removed from it. Send whoever runs the deployment the account
+  in the message (`github:<id>`, or `oidc:…` on a deployment with single sign-on); on a deployment
+  that enrolls by group, ask to be added to the group. Then log in again.
 - **TLS errors at login**: the service's certificate is not publicly trusted. Ask your operator for
   its CA and set `NODE_EXTRA_CA_CERTS=<ca.pem>` in your environment.
 - **"That sign-in window expired"**: `mocactl sbx login` prints a new code once and waits again.
@@ -124,9 +125,10 @@ the cause its message names, then run `up` again.
 
 - **A value conflicts with one `up` writes** (a `sandbox` MCP server of your own, say): the
   message names the file and key. Rename or remove yours.
-- **"at most 3 live sandboxes per user"** or **"the sandbox service is at capacity"**:
-  `mocactl sbx list` shows your sandboxes. Pull the work you want from one you no longer need,
-  then delete it with `mocactl sbx rm <id>`.
+- **"at most N live sandboxes per user"** or **"the sandbox service is at capacity"**:
+  `mocactl sbx quota` shows your cap and `mocactl sbx list` your sandboxes. Pull the work you want
+  from one you no longer need, then delete it with `mocactl sbx rm <id>`. At a cap of 0, ask an
+  admin.
 
 ## The agent
 
@@ -211,7 +213,9 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
 - **"sandbox failure: … no live worker for sandbox …"**: the template's worker is not attached,
   usually because the KVM host is down or being maintained. For a template made with
   `mocactl sbx templates create`, `mocactl sbx templates show ID` says why, when its host has
-  reported a reason. Nothing you can fix; tell your operator, and wait.
+  reported a reason: in a sentence (`why`), or as a code in the build's row
+  (`unavailable (memfile_mismatch)`). If it names a reason listed under [Templates](#templates), do
+  what that entry says; otherwise there is nothing you can fix: tell your operator, and wait.
 - **"template busy; retry later"**: too many users on that template at once. Retry in a while.
 - **`403` or `CONNECT tunnel failed` from `curl`, `pip` or `git`**: the host is not on the
   deployment's egress allowlist, or the template has no egress. Retrying does not help: ask your
@@ -270,14 +274,23 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   frees it.
 - **"… cannot become active: unavailable: its worker is not installed on its host (an operator
   installs it)"** (from `templates activate --wait`), or **"template '…' build … cannot start: its
-  worker is not installed on host …"** (a create, `run` or `exec`): tell an operator, or, for a
-  build registered before auto-install was turned on, retire it and create it again
-  ([step 6 of the tutorial](template-from-image.md#6-activate-it-and-try-it)). With _its worker
-  failed to start_ instead, an operator must look at the host.
+  worker is not installed on host …"** (a sandbox create, or a command such as `run` or `put`):
+  tell an operator, or, for a build registered before auto-install was turned on, retire it and
+  create it again ([step 6 of the tutorial](template-from-image.md#6-activate-it-and-try-it)). With
+  _its worker failed to start_ instead, an operator must look at the host.
 - **"waiting: unavailable: installing its worker failed; the host tries again every 5 minutes"**, or
   **"template '…' build … cannot start yet: installing its worker on host … failed (…); the host
   tries again in N s"**: the host retries on its own. If it still fails after a few retries, tell
   an admin.
+- **"every host holding this build reports its memory file is not the guest's size"** (an
+  activation, a sandbox create, a sandbox token mint or a command such as `run`,
+  `409 template_unavailable` with `reason: memfile_mismatch`), or `templates activate --wait`
+  exiting 1 with "cannot become active: unavailable: every host holding it reports its memory file
+  is not the guest's size (rebuild it)"; `templates show` gives the code in the build's row,
+  `unavailable (memfile_mismatch)`. Waiting won't fix it. Delete the sandboxes on the build first
+  (a retire is refused `409 build_in_use` while one runs on it or a session is pinned to it),
+  retire the build and wait for it (`mocactl sbx templates retire ID --build B --wait`), then
+  create it again; or change the spec or image. On a template you don't own, tell its owner.
 - **Exit 5**: a `templates follow`, `templates activate --wait` or `templates retire --wait`, or a
   create waiting for a queue slot, ran out of time, with what it was waiting for; nothing was
   undone. Run it again, or with a longer `--timeout`

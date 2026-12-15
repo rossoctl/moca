@@ -20,9 +20,11 @@ from scripts. It assumes you have run `mocactl sbx up` in the repository
 | **[IBM Bob](#ibm-bob)**         | `up` writes `.bob/mcp.json` and `.bob/settings.json`                         | **Not turned off, and preferred**: name the sandbox tools in the prompt |
 
 Every agent gets the same tools from the sandbox: `bash`, `read`, `write`, `edit`, `grep`, `find`,
-`ls` and `sandbox_info`. `read` sends a JPEG, PNG, GIF or WebP file as an image, so an agent whose
-model takes images can look at screenshots and plots in the sandbox. Its size limits, and how to
-turn images off for a model that takes none, are in
+`ls`, `sandbox_info` and `reset` (which only acts in a lease mode); a sandbox in `lease+processes`
+also gets `process_start`, `process_list`, `process_logs` and `process_stop`
+([Keep a guest between commands](lease-mode.md)). `read` sends a JPEG, PNG, GIF or WebP file as an
+image, so an agent whose model takes images can look at screenshots and plots in the sandbox. Its
+size limits, and how to turn images off for a model that takes none, are in
 [What the agent's tools return](../concepts/limits.md#what-the-agents-tools-return). What `up`
 writes, file by file, is in
 [What `sbx up` changes in your repository](../reference/agent-configuration.md).

@@ -373,6 +373,10 @@ func TestRestartEndsAnOpenLeaseOnce(t *testing.T) {
 	if n := strings.Count(logs.String(), "reason=worker_restart"); n != 1 {
 		t.Fatalf("worker_restart audit lines = %d, want 1", n)
 	}
+	// The state file keeps no idle clock, timeout or charge: those fields are "-".
+	if !strings.Contains(logs.String(), "reason=worker_restart age=1m40s idle=- idle_timeout=- charge_mib=-") {
+		t.Fatalf("no worker_restart end line with idle=- idle_timeout=- charge_mib=- in:\n%s", logs.String())
+	}
 
 	var ph Phases
 	if _, err := p3.ExecPhased(t.Context(), "k", leaseExec("two", 1), &capturingSink{}, &ph); err != nil {

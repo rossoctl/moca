@@ -26,7 +26,7 @@ notes. A **Legacy** surface does not change except for security and breakage fix
 
 - **HTTP routes.** The route table in `packages/server/src/routes.ts` marks each route's `surface` as
   `client` or `internal`, and a contract test keeps the OpenAPI document and that table in step. Only `client` routes
-  are described in the OpenAPI files. The control-plane document (`docs/api/openapi.yaml`) says `version: 1.57.0`, and every change to it is listed in the
+  are described in the OpenAPI files. The control-plane document (`docs/api/openapi.yaml`) says `version: 1.59.0`, and every change to it is listed in the
   [API changelog](../api/CHANGELOG.md); the harness document (`docs/api/harness-openapi.yaml`) says `version: 1.10.0`. The `/v1`
   prefix is the only version marker on the wire.
 - **Aliases.** `/turn`, `/runs` and `/runs/status` are unprefixed aliases of `/v1/turn`, `/v1/runs` and
@@ -132,7 +132,7 @@ deployment path as supported also satisfies the first Stable criterion for that 
 | 2   | Deprecation period                                                    | 90 days for the HTTP API and the sandbox wire contract; 30 days for the CLI, configuration and anything else                                                    |
 | 3   | The `/turn` and `/runs` aliases                                       | Keep them indefinitely as supported, frozen aliases of `/v1`; only `/run-leaf` and `/run-leaf/status` (already deprecated) are removed                          |
 | 4   | `GET /runs/status`                                                    | `GET /v1/runs/status` exists, and `/runs/status` is kept as an alias on decision 3's terms: supported and frozen, kept indefinitely                             |
-| 5   | `version` in the OpenAPI files (control plane 1.57.0, harness 1.10.0) | The version of the `/v1` contract: bump the minor for additive changes and the major only with a `/v2`; every change is in the [changelog](../api/CHANGELOG.md) |
+| 5   | `version` in the OpenAPI files (control plane 1.59.0, harness 1.10.0) | The version of the `/v1` contract: bump the minor for additive changes and the major only with a `/v2`; every change is in the [changelog](../api/CHANGELOG.md) |
 | 6   | Stored-data compatibility                                             | Readable by the previous release, no migrations yet; a schema-version key in Redis guards the first change that needs one                                       |
 | 7   | Config bundle format                                                  | A format version travels in the stored bundle, the harness checks it and fails loudly, and the previous version stays readable                                  |
 | 8   | Who approves a breaking change                                        | A breaking change to a Stable surface needs a recorded design decision and sign-off from the owner in `CODEOWNERS` for the affected area                        |

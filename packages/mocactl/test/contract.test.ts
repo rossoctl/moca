@@ -290,7 +290,7 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   { method: 'put', path: '/v1/subjects/{subject}/roles/admin', sends: ['until'] },
   { method: 'delete', path: '/v1/subjects/{subject}/roles/admin' },
   // `sbx admin settings`: the effective settings (admins).
-  { method: 'get', path: '/v1/admin/settings', reads: ['schema', 'policy', 'settings'] },
+  { method: 'get', path: '/v1/admin/settings', reads: ['schema', 'version', 'policy', 'settings'] },
 ];
 
 // The fields of each Sandbox and template `mocactl sbx list` / `templates list` print.
@@ -486,10 +486,26 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     expect(Object.keys(op.responses['200'].content)).toContain('application/x-ndjson');
   });
 
+  it('the settings read holds the version sbx admin settings prints (#1345)', () => {
+    const s = resolveSchema(openapi.components.schemas.EffectiveSettings);
+    expect(Object.keys(s.properties)).toContain('version');
+    expect(s.required).not.toContain('version');
+  });
+
   it('a setting holds the fields sbx admin settings prints', () => {
     const s = resolveSchema(openapi.components.schemas.SettingEntry);
     for (const f of ['key', 'scope', 'value', 'set', 'source', 'writeRole', 'writer'])
       expect(Object.keys(s.properties)).toContain(f);
+  });
+
+  it('the runtime block holds the fields sbx admin settings prints (#1332)', () => {
+    const settings = resolveSchema(openapi.components.schemas.EffectiveSettings);
+    const r = resolveSchema(settings.properties.runtime);
+    expect(Object.keys(r.properties)).toContain('readAt');
+    for (const f of ['heapSizeLimit', 'usedHeapSize', 'totalHeapSize'])
+      expect(Object.keys(r.properties.heap.properties)).toContain(f);
+    for (const f of ['memoryMax', 'memoryCurrent'])
+      expect(Object.keys(r.properties.cgroup.properties)).toContain(f);
   });
 
   it('the Sandbox items and templates hold the fields ls and templates print', () => {

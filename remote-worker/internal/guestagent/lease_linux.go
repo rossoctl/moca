@@ -154,7 +154,25 @@ var (
 	agentOomScoreAdjPath = "/proc/self/oom_score_adj"
 	// dropCachesPath is where the idle page-cache drop writes 1 (dropIdleCache).
 	dropCachesPath = "/proc/sys/vm/drop_caches"
+	// pageReportingOrderPath is the free-page reporting order (setPageReportingOrder).
+	pageReportingOrderPath = "/sys/module/page_reporting/parameters/page_reporting_order"
 )
+
+// setPageReportingOrder sets the guest's free-page reporting order, one of the first lease
+// request's one-time steps (#1314, E21): the kernel reports only free blocks of at least
+// 2^order pages to the balloon, and its x86 default is pageblock_order, 9 (2 MiB), so the
+// 4 KiB fragments an idle lease's page-cache drop and freed heap leave among live pages
+// never go back to the host. The reporting loop reads the order on every pass, so a write
+// after the restore takes effect without a reboot. Not set for a per-Exec VM, which lives
+// for one command. Best effort: a guest kernel without the parameter, or one that refuses
+// the value, is logged and the lease goes on, its memory returned at the kernel's order.
+func setPageReportingOrder(order uint32) {
+	if err := os.WriteFile(pageReportingOrderPath, []byte(strconv.FormatUint(uint64(order), 10)), 0); err != nil {
+		log.Printf("guest-agent: lease: page_reporting_order %d not set: %v; the kernel's order stays", order, err)
+		return
+	}
+	log.Printf("guest-agent: lease: page_reporting_order %d", order)
+}
 
 // protectAgentFromOOM sets the agent's oom_score_adj to -1000. It is defence in depth,
 // not what keeps the agent alive: in a lease guest the agent is PID 1, and the kernel
@@ -287,6 +305,9 @@ func (a *Agent) runLease(req Request, stdin []byte, w *frameWriter, conn io.Read
 			return End{}, err
 		}
 		protectAgentFromOOM()
+		if req.FPROrder != nil {
+			setPageReportingOrder(*req.FPROrder)
+		}
 	}
 	// The host sets the flag when root has written to the workspace since the last
 	// lease Exec (spec §3.3).

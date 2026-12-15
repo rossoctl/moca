@@ -50,7 +50,7 @@ a worker with the drop turned off ignores it.
 ## Check and change the mode
 
 ```bash
-mocactl sbx get [SANDBOX]               # the mode, epoch and idle timeout, and the lease's state
+mocactl sbx get [SANDBOX]               # the build (memory, vCPUs), mode, epoch, idle timeout and cache drop (for a live lease, the values the worker applies), and the lease's state
 mocactl sbx mode lease [SANDBOX]        # change the mode (keeps the idle timeout unless given)
 mocactl sbx mode per-exec [SANDBOX]     # a downgrade to per-exec ends the lease
 mocactl sbx reset [SANDBOX]             # end the lease now: the next command starts a new guest

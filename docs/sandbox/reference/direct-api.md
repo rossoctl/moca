@@ -46,8 +46,12 @@ service SandboxExec {
   rpc Abort(AbortRequest) returns (AbortResponse);    // cancel a running command
   rpc LeaseControl(LeaseControlRequest) returns (LeaseControlResponse);       // lease mode only
   rpc LeaseKeepalive(LeaseKeepaliveRequest) returns (LeaseKeepaliveResponse); // lease mode only
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);   // the sandbox has ended: free its workspace
 }
 ```
+
+`Release` is sent once, at delete: see
+[Releasing the workspace when you delete](#releasing-the-workspace-when-you-delete).
 
 The two lease calls matter only for a sandbox in a lease mode: see [Lease mode](#lease-mode). At
 `lease+processes`, an `Exec` can also start and manage a tracked process instead of running a
@@ -136,6 +140,17 @@ A sandbox token is an Ed25519-signed JWT (`typ: moca-sandbox+jwt`) bound to one 
 - **It lives 15 minutes by default** ([Limits](../concepts/limits.md#tokens-and-command-length)),
   and never past the sandbox's own expiry.
 - **Get one by running `SBX_TOKEN_CMD`.** Keep it in memory; never write it to disk or a log.
+- **If the token command fails**, nothing ran: it exits 1 with nothing on stdout, and its stderr
+  is `sbx: ` and the control plane's message, with no error code and no wait in seconds. A
+  message that ends `retry after the wait` means the sandbox's worker is starting, as in
+  `template 'ID' is activating; its activation has started: retry after the wait`: wait, then
+  run the command again. A quota message won't clear by waiting: stop and show it. That is
+  `over your active quota: at most N active templates per subject`, or a full memory allowance,
+  `your memory allowance (N MiB) is full: …` or `the owner's memory allowance is full (…)`,
+  then the templates that hold it. The codes (`template_not_active`, `no_active_slot`,
+  `quota_exceeded`, `template_retired`, `template_unavailable`) and `Retry-After` are on the
+  HTTP mint, `POST /v1/sandboxes/{id}/token`
+  ([When to retry](../../api/client-guide.md#when-to-retry)), not in the command's output.
 - **Run the command again:**
   - when the token is within 60 s of its `exp`;
   - once, on `UNAUTHENTICATED`, if no event of that call had arrived yet; then retry the call with
@@ -160,8 +175,9 @@ that names a timeout the held token cannot cover still gets a fresh token.
 
 The longest single command is therefore one token lifetime. Split longer work into several calls.
 
-A mint also moves the sandbox's deadline: to at least now plus the sandbox's idle lifetime
-(`idleLifetimeS`), never backwards. Send `{"activity": false}` as the body for a mint that runs no
+On a deployment with a maximum lifetime (`deploy/sbx` sets one by default), a mint also moves the
+sandbox's deadline: to at least now plus the sandbox's idle lifetime (`idleLifetimeS`), never
+backwards. Send `{"activity": false}` as the body for a mint that runs no
 command, such as a keepalive, so that it does not count. A client that mints without running
 commands should always send it. Each `mocactl sbx token` and each `--renew-every` mint counts as
 use, so a token pump keeps the sandbox alive whether or not its client runs commands. The token
@@ -281,11 +297,13 @@ the mode and run it per-`Exec`, without lease events. On `LeaseControl`, the con
 (`LEASE_OP_RESET`), applies a mode change (`LEASE_OP_SET_MODE`), or ends it because you are about to
 delete the sandbox (`LEASE_OP_SANDBOX_DELETED`, the end reason `sandbox_deleted`; send it before
 `DELETE /v1/sandboxes/{id}`, as `mocactl sbx rm` does, so the guest does not idle on after the
-record is gone). It carries your sandbox token, and
-`set_mode` also a set-mode token (`typ: moca-sandbox-mode+jwt`, valid 300 s) from
-`PUT .../mode` or `POST .../mode-token`. The answer is a `LeaseStatus {mode, epoch_known, state,
-age_ms, idle_timeout_s, pending}`, read after the op. `reset`, `sandbox_deleted` and a downgrade wait
-for the lease to end, which can take as long as an Exec in flight needs (up to 30 minutes).
+record is gone). It carries your sandbox token, and `set_mode` also a set-mode token
+(`typ: moca-sandbox-mode+jwt`, valid 300 s) from `PUT .../mode` or `POST .../mode-token`. The
+answer is a
+`LeaseStatus {mode, epoch_known, state, age_ms, idle_timeout_s, pending, processes, stopped, effective_cache_drop_s}`,
+read after the op. For a live lease, `idle_timeout_s` and `effective_cache_drop_s` are the values
+the worker applies. `reset`, `sandbox_deleted` and a downgrade wait for the lease to end, which can
+take as long as an Exec in flight needs (up to 30 minutes).
 
 | Code                  | Cause                                                                                                                                                                                       |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -379,7 +397,8 @@ that advertises it, and refuses it otherwise with `FAILED_PRECONDITION`
 reaches the worker. That covers an older worker, which does not know `Exec.kind` and would run a
 `process_start`'s command as a plain command. Nothing ran; retrying does not help until the
 operator upgrades the worker. Only a deployment that allows `lease+processes` (the default, unless
-its operator turns it off) issues a token whose mode claim is `lease+processes`.
+its operator turns it off) issues a token whose mode claim is `lease+processes`, and only for a
+sandbox whose owner picked that mode (`mocactl sbx mode lease+processes`).
 
 ## Releasing the workspace when you delete
 

@@ -82,6 +82,16 @@ const (
 	// syncs the guest's disk, and clamped to SH_LEASE_CACHE_DROP_CEILING_S.
 	MinLeaseCacheDrop            = 30 * time.Second
 	DefaultLeaseCacheDropCeiling = 1800 * time.Second
+	// DefaultLeaseFPROrder is SH_LEASE_FPR_ORDER's default (#1314, E21): a lease guest
+	// reports free blocks of 2^4 pages (64 KiB) to the balloon, not the x86 kernel's 2^9
+	// (2 MiB), so the fragments its page-cache drop and freed heap leave go back to the
+	// host. E21 measured an idle lease VM at -59% host memory at order 4 and -72% at 0, at
+	// a few ms on a small command that follows a large free. MaxLeaseFPROrder is the
+	// highest the guest kernel takes (MAX_PAGE_ORDER); LeaseFPROrderKernel leaves the
+	// kernel's order (SH_LEASE_FPR_ORDER=kernel).
+	DefaultLeaseFPROrder = 4
+	MaxLeaseFPROrder     = 10
+	LeaseFPROrderKernel  = -1
 	// DefaultLeaseMaxProcesses is SH_LEASE_MAX_PROCESSES' default (spec §7): the running
 	// tracked processes one lease may hold.
 	DefaultLeaseMaxProcesses = 4
@@ -180,6 +190,11 @@ type Config struct {
 	// LeaseCacheDropCeiling bounds an owner's delay (SH_LEASE_CACHE_DROP_CEILING_S), not
 	// LeaseCacheDropAfter. 0 fills DefaultLeaseCacheDropCeiling.
 	LeaseCacheDropCeiling time.Duration
+	// LeaseFPROrder is the free-page reporting order a lease guest is given
+	// (SH_LEASE_FPR_ORDER), sent on its first request and set by its agent (#1314). A
+	// pointer, as 0 is an order: nil fills DefaultLeaseFPROrder, and LeaseFPROrderKernel
+	// sends none, leaving the guest kernel's. Per-Exec VMs always keep the kernel's.
+	LeaseFPROrder *int
 }
 
 // Normalize fills defaults and then validates, returning the first violation.
@@ -303,6 +318,13 @@ func (c *Config) normalizeLease() error {
 		c.LeaseCacheDropAfter = DefaultLeaseCacheDrop
 	case c.LeaseCacheDropAfter > MaxLeaseCacheDrop:
 		return fmt.Errorf("vmpool: LeaseCacheDropAfter (%v) must be at most %v", c.LeaseCacheDropAfter, MaxLeaseCacheDrop)
+	}
+	switch {
+	case c.LeaseFPROrder == nil:
+		c.LeaseFPROrder = new(DefaultLeaseFPROrder)
+	case *c.LeaseFPROrder < LeaseFPROrderKernel || *c.LeaseFPROrder > MaxLeaseFPROrder:
+		return fmt.Errorf("vmpool: LeaseFPROrder (%d) must lie within [0, %d], or be LeaseFPROrderKernel",
+			*c.LeaseFPROrder, MaxLeaseFPROrder)
 	}
 	switch {
 	case c.LeaseCacheDropCeiling == 0:

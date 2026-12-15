@@ -86,21 +86,26 @@ mocactl credentials delete NAME [--json]    # exit 1 if you own no credential of
 ```
 
 > **Preview.** `mocactl spawn`, `mocactl subagents`, `mocactl watch`, `mocactl get`,
-> `mocactl approve`, `mocactl reject` and `mocactl follow-up` are implemented but not yet declared
-> Stable; flags, ledger format, and output shapes may change.
+> `mocactl approve`, `mocactl reject`, `mocactl follow-up`, `mocactl cancel` and `mocactl mcp` are
+> implemented but not yet declared Stable; flags, ledger format, and output shapes may change.
 
 ```bash
 mocactl spawn "prompt" [--config sha256:…] --kind prompt|solve \
   [--repo URL --ref REF] [--tag T] [--label L] [--json]  # fork a detached subagent; prints its sessionId
 mocactl spawn --prompt-file FILE [--kind prompt|solve] [...]  # read the prompt from FILE instead of argv
 mocactl subagents [--tag T] [--json]        # list spawned subagents + current honest state
-mocactl watch [--tag T] [--json]            # one line per state change, until all are finished
+mocactl watch [--tag T] [--since C] [--json]  # --since: resume after cursor C
 mocactl get SESSIONID [--out DIR] [--json]  # write result files + bounded summary
 mocactl spawn "prompt" --kind prompt --workload ID [--writable] [...]  # run it on a workload's context
 mocactl spawn "prompt" --require-approval [...]        # park it at a gate before it acts
 mocactl approve SESSIONID [--gate N] [--feedback TEXT] [--json]  # let it go ahead
 mocactl reject SESSIONID [--gate N] [--feedback TEXT] [--json]   # refuse, and say what to do instead
 mocactl follow-up SESSIONID "prompt" [--out DIR] [--json]  # a second turn on the same session; saves the result first
+mocactl spawn "prompt" --async [...]        # a cancellable async turn (needs SH_ASYNC_DRAIN; not with --workload)
+mocactl spawn "prompt" --max-concurrent N [...]  # refuse when N of your subagents run (default 4)
+mocactl get SESSIONID --wait [--timeout S]  # block until the result is there (default 300 s)
+mocactl cancel SESSIONID [--json]           # stop a subagent spawned with --async
+mocactl mcp                                 # serve the subagent commands as MCP tools over stdio
 ```
 
 ```bash
@@ -115,6 +120,10 @@ mocactl workloads delete ID [--json]        # delete the workload and its contex
 `kubectl delete` does, so a cleanup script can delete every id it knows without telling "already
 done" from a real failure. An id the harness knows nothing about still exits 1 — that one may be a
 typo. With `--json`, the already-deleted case adds `"alreadyDeleted": true` to the same document.
+
+`--profile NAME` (or `MOCACTL_PROFILE=NAME`) is a second login on this machine, with its own
+config, auth, transcripts and ledger. `MOCACTL_DEBUG=http` prints each HTTP call's method, URL,
+status and time to stderr (`[try N]` on a call made again); it is off in `mocactl harness`.
 
 `mocactl spawn` creates a session (pinned to the bundle if `--config` is given), writes a record
 to `$XDG_STATE_HOME/mocactl/subagents.jsonl`, then forks a detached worker that holds the sync
@@ -333,15 +342,17 @@ stable: fields may be added, but none is renamed or removed.
 
 | Command              | `--json` on stdout                                                                                                                                  |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sessions`           | `{"sessions":[{"sessionId","title","state","createdAt","lastTurnAt"}]}`                                                                             |
+| `sessions`           | `{"sessions":[{"sessionId","title","state","createdAt","lastTurnAt","turns"}]}`                                                                     |
 | `sessions delete`    | `{"sessionId","status"}`, `status` being `deleted`, or `accepted` while the control plane finishes                                                  |
 | `credentials`        | `{"credentials":[{"name","kind","consumer","hosts","endpoint"}]}`                                                                                   |
 | `credentials add`    | `{"name","status":"stored"}`                                                                                                                        |
 | `credentials delete` | `{"name","status":"deleted"}`                                                                                                                       |
-| `spawn`              | `{"type":"session","sessionId","pid"}`                                                                                                              |
-| `subagents`          | `{"subagents":[{"sessionId","tag","kind","state","detail","bundle","workload","submittedAt"}]}`                                                     |
-| `watch`              | NDJSON, one event per line: `{"sessionId","tag","label"?,"kind","state","detail","at"}`                                                             |
+| `spawn`              | `{"type":"session","sessionId","pid"}`, or `"turnId"` instead of `"pid"` with `--async`                                                             |
+| `subagents`          | `{"subagents":[{"sessionId","tag","label"?,"kind","state","detail","bundle","workload","writable"?,"submittedAt"}]}`                                |
+| `watch`              | NDJSON, one event per line: `{"sessionId","tag","label"?,"kind","state","detail","cursor","at"}`, `cursor` `null` on a line from a sweep            |
 | `get`                | `{"sessionId","status","files":["<path>",…],"reason"?,"message"?,"gate"?:{"gateId","summary","proposed_action"}}`                                   |
+| `follow-up`          | `{"type":"session","sessionId","pid"\|"turnId","files"}`                                                                                            |
+| `cancel`             | `{"sessionId","turnId","state","cancelRequested"?}`                                                                                                 |
 | `approve` / `reject` | `{"sessionId","gateId","action"}` plus `"turnId"` for an async row or `"pid"` for a sync one                                                        |
 | `workloads create`   | `{"workloadId","status","contextType","revision","files","bytes","sandboxes"?,"mount"?}`                                                            |
 | `workloads list`     | `{"workloads":[{"workloadId","status","contextType","workspace","createdAt","revision","sandboxes","error"?}]}`, `null` unset, `createdAt` ISO 8601 |
@@ -377,16 +388,28 @@ into a template.
 - `$XDG_STATE_HOME/mocactl/transcripts/` — local session history, per subject and per control plane
   (mode 0600). A session resumed from another machine shows no history — it belongs to a
   different transcript store.
+- `$XDG_STATE_HOME/mocactl/exports/` — the TUI's `/export` files, one Markdown file per session
+  (mode 0600).
+
+A profile (`--profile NAME` or `MOCACTL_PROFILE`) keeps its own copies of all of these under
+`mocactl/profiles/NAME/` in both directories.
 
 Falls back to `~/.config/mocactl/` and `~/.local/state/mocactl/` when the `XDG_*` variables are unset.
 
 ## Troubleshooting
 
-Run `mocactl doctor`. Its "harness located" line says where the harness was found and how. If the
-control plane advertises none, ask its operator to set `SH_PUBLIC_HARNESS_URL` to the harness as
-clients reach it (not the in-cluster address; behind a port-forward, the local one). Until then,
-pass `--harness-url`. A control plane older than `/v1/discovery` needs upgrading, or
-`--harness-url` in the meantime.
+Run `mocactl doctor`. Its "harness located" line says where the harness was found and how. The
+control plane advertises `SH_PUBLIC_HARNESS_URL`, the harness as clients reach it (not the
+in-cluster address). On Kubernetes, `deploy/k8s/setup.sh` sets it on every stack: on a stack
+reached by port-forward (kind, kind-ci, or ocp-single without Routes) it is the
+`SH_PUBLIC_HARNESS_URL` you give, else the one a previous run stored, else the supervisor
+port-forward's local URL, `http://127.0.0.1:8080`; with Routes, the Route host. If your
+port-forward listens on another local port, re-run setup.sh with
+`SH_PUBLIC_HARNESS_URL=http://127.0.0.1:PORT` ([Try it on Kind](../../operate/harness/kubernetes-kind.md#log-in)).
+On a single VM, the operator sets it in `/etc/serverless-harness/control-plane.env` and re-runs
+`setup-vm.sh` ([Single VM](../../operate/harness/single-vm.md#bring-it-up)). If the control plane
+advertises none, ask its operator to set it. Until then, pass `--harness-url`. A control plane
+older than `/v1/discovery` needs upgrading.
 
 If it reports that the harness does not trust this control plane, the harness is missing the
 control plane's public keyset, the exchange token, or `SH_CONTROL_PLANE_URL`/`SH_REQUIRE_AUTH`. On
