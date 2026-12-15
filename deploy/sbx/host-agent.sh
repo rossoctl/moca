@@ -673,7 +673,7 @@ memory_report() {
 # handles the wanted answer's `preempt` list (preemption()), so the control plane may ask this host to
 # make room; false (SBX_AGENT_PREEMPT=0, #1211) opts the host out, and it is never asked.
 inventory() {
-  local f w r out="$WORK/inventory.json" mem='{}' secs reg=''
+  local f w r out="$WORK/inventory.json" mem='{}' secs reg='' ver=''
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
   secs="$(start_seconds)"
   # The hash of this host's registry, not its name: enough for the control plane to recognise an
@@ -682,14 +682,15 @@ inventory() {
   # test a guessed name against it. SBX_AGENT_REPORT_REGISTRY=0 leaves it out (#1215).
   [[ -z "${SBX_REGISTRY:-}" || "$SBX_AGENT_REPORT_REGISTRY" == 0 ]] ||
     reg="$(printf '%s' "$SBX_REGISTRY" | tr '[:upper:]' '[:lower:]' | sha256sum | cut -d' ' -f1)"
-  # The moca checkout this agent IS (its units hard-wire /srv/sbx/src): the version
-  # the control plane can then show beside the host in `mocactl sbx hosts`, so a
-  # control plane / backend version skew is a query, not host archaeology.
-  local ver=''
-  # /srv/sbx/src is the checkout the units hard-wire (the installed script is a copy,
-  # so its own directory is not the checkout); the REPO_ROOT fallback covers a dev run
-  # straight from a checkout.
-  ver="$(git -C /srv/sbx/src rev-parse --short HEAD 2>/dev/null ||
+  # The moca checkout this agent IS: the version the control plane can then show
+  # beside the host in `mocactl sbx hosts`, so a control plane / backend version
+  # skew is a query, not host archaeology. $SBX_SRV/src is the checkout the
+  # installed units run (install-host.sh rewrites /srv/sbx to $SBX_SRV in every
+  # unit it installs, so a relocated install reads its own checkout, not the
+  # default path); the REPO_ROOT fallback covers a dev run straight from a
+  # checkout. A tree that is not a git checkout reports no version, and the
+  # control plane drops a value that is not a sha.
+  ver="$(git -C "${SBX_SRV:-/srv/sbx}/src" rev-parse --short HEAD 2>/dev/null ||
          git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null)" || ver=''
   {
     printf '{"holds":['

@@ -3102,11 +3102,14 @@ paths:
                         id: { type: string }
                         version:
                           type: string
+                          pattern: '^[0-9a-f]{7,40}$'
                           description: |
                             1.58.0, present only from an agent that reports it: the moca commit
-                            the host's agent IS (the checkout its units hard-wire, /srv/sbx/src),
-                            so a control plane / backend version skew is a query, not host
-                            archaeology. Absent from an older agent
+                            the host's agent IS (the checkout its units run, $SBX_SRV/src by
+                            default), so a control plane / backend version skew is a query, not
+                            host archaeology. Absent from an older agent; not directly comparable
+                            as a string with /v1/discovery's version (main-<sha> on main builds, a
+                            release tag on releases)
                         active: { $ref: '#/components/schemas/LimitUse' }
                         idleLimitSeconds: { type: integer }
                         narrowed:
@@ -4877,9 +4880,11 @@ paths:
               properties:
                 version:
                   type: string
+                  pattern: '^[0-9a-f]{7,40}$'
                   description: |
                     1.58.0, optional: the moca commit the reporting agent is (the checkout its
-                    units hard-wire, /srv/sbx/src). Absent from an older agent; a non-sha value is
+                    units run, $SBX_SRV/src by default). Absent from an older agent, or from a
+                    checkout that is not a git tree; a value that does not match the pattern is
                     dropped
                 holds:
                   type: array

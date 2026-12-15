@@ -87,6 +87,38 @@ const list = async (d: TestDeps, p: TokenClaims = admin) =>
   ((await HANDLERS.listTemplateHosts!(ctx({ principal: p }), d)).body as Body).hosts as Body[];
 const view = (d: TestDeps) => hostViewsOf(d).find((h) => h.id === HOST)!;
 
+describe("the inventory's version field (#1344)", () => {
+  it('keeps a sha the agent reports', async () => {
+    const d = setup();
+    await HANDLERS.hostInventory!(
+      {
+        ...ctx({
+          params: { host: HOST },
+          body: { holds: [], limits: { activeLimit: 4 }, version: 'dc5a8323' },
+        }),
+        host: HOST,
+      } as never,
+      d,
+    );
+    expect(view(d).version).toBe('dc5a8323');
+  });
+
+  it("drops a value that is not a sha, exactly as an older agent's absence", async () => {
+    const d = setup();
+    await HANDLERS.hostInventory!(
+      {
+        ...ctx({
+          params: { host: HOST },
+          body: { holds: [], limits: { activeLimit: 4 }, version: 'not-a-sha' },
+        }),
+        host: HOST,
+      } as never,
+      d,
+    );
+    expect(view(d).version).toBeUndefined();
+  });
+});
+
 describe('narrowLimits: the control plane only narrows', () => {
   const reported = { activeLimit: 8, idleLimitSeconds: 1800, agentInstall: true, diskFreeGb: 9 };
   it('takes the smaller of each, and keeps every other field', () => {

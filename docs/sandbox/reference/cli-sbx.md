@@ -284,7 +284,8 @@ templates: what a sandbox is created from:
                                                  made private. A control plane without the dry run
                                                  gets the field-by-field preview alone, with a
                                                  note (admins only)
-  mocactl sbx hosts [--json]                     per KVM host: active slots, start line, memory
+  mocactl sbx hosts [--json]                     per KVM host: its moca version (an agent that
+                                                 reports one), active slots, start line, memory
                                                  headroom and floor, idle grace, disk
   mocactl sbx templates create --spec F [--spec F ...] [--id ID] [--image REF] [--profile P]
                                [--visibility private|deployment] [--gate-record F] [--dry-run]

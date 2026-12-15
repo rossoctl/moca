@@ -1385,6 +1385,27 @@ describe('sbx hosts (§6.2)', () => {
     );
   });
 
+  it('prints the moca version an agent reports (#1344), first, beside the host facts', async () => {
+    const w = world({
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: {
+          templates: [],
+          hosts: [
+            { ...HOST, version: 'dc5a8323' },
+            { ...HOST, id: 'host-2' },
+          ],
+        },
+      }),
+    });
+    expect(await w.run(['hosts'])).toBe(0);
+    const lines = w.out().split('\n');
+    expect(lines[0].startsWith('host-1           moca dc5a8323; ')).toBe(true);
+    // an older agent reports none: no moca column, the facts as before
+    expect(lines[1].startsWith('host-2           active ')).toBe(true);
+    expect(lines[1]).not.toContain('moca');
+  });
+
   it('marks a host whose limits an admin narrowed (#1210)', async () => {
     const w = world({
       'GET /v1/templates': () => ({
