@@ -101,8 +101,8 @@ Every command runs under a sandbox token, which `mocactl` gets for you.
   conversation with every request, images included, and the model's API limits each request:
   - by size: 128 MB on the Claude API; 32 MB on Microsoft Foundry, Claude Platform on AWS and
     Anthropic-managed Google Cloud; 30 MB on Google-managed Google Cloud; 20 MB on Amazon
-    Bedrock. An image at `read`'s limit takes about 4.7 MB of a request, so five of them pass
-    Bedrock's limit and seven pass 32 MB. Most screenshots are much smaller;
+    Bedrock. An image at `read`'s limit takes about 4.7 MB of a request, so five of them exceed
+    Bedrock's limit and seven exceed 32 MB. Most screenshots are much smaller;
   - by count: 100 images for a model with a 200,000-token context window, 600 for other models.
 
   When a long session reaches one of these limits, start a new conversation.
