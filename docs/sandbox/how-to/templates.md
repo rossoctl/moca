@@ -155,8 +155,8 @@ workspaces, and your leases stay.
 - `mocactl sbx templates list` shows the build `unavailable (preempted)`, and
   `templates activate --wait` says
   `unavailable: stopped to make room for a system-wide template; it starts again when there is room`.
-- `mocactl sbx run`, `exec` and `up` wait up to 10 minutes for the worker to start again, and say
-  why on stderr:
+- Commands such as `mocactl sbx run`, `put`, `push`, `pull`, `status`, `proc`, `mode` and `up`
+  wait up to 10 minutes for the worker to start again, and say why on stderr:
 
   ```text
   sbx: template 'my-python' is unavailable: retry after the wait; waiting 30 s for the template's worker

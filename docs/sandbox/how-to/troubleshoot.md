@@ -243,10 +243,10 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   frees it.
 - **"… cannot become active: unavailable: its worker is not installed on its host (an operator
   installs it)"** (from `templates activate --wait`), or **"template '…' build … cannot start: its
-  worker is not installed on host …"** (a create, `run` or `exec`): tell an operator, or, for a
-  build registered before auto-install was turned on, retire it and create it again
-  ([step 6 of the tutorial](template-from-image.md#6-activate-it-and-try-it)). With _its worker
-  failed to start_ instead, an operator must look at the host.
+  worker is not installed on host …"** (a sandbox create, or a command such as `run` or `put`):
+  tell an operator, or, for a build registered before auto-install was turned on, retire it and
+  create it again ([step 6 of the tutorial](template-from-image.md#6-activate-it-and-try-it)). With
+  _its worker failed to start_ instead, an operator must look at the host.
 - **"waiting: unavailable: installing its worker failed; the host tries again every 5 minutes"**, or
   **"template '…' build … cannot start yet: installing its worker on host … failed (…); the host
   tries again in N s"**: the host retries on its own. If it still fails after a few retries, tell

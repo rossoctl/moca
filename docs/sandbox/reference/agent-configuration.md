@@ -89,7 +89,7 @@ mocactl sbx rm
 
 ```
 deleted sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a; tokens already issued stop working within one token lifetime plus 30 s (15.5 minutes by default)
-removed the agent configuration sbx up added: .mcp.json, .claude/settings.json, opencode.json, CLAUDE.md, AGENTS.md
+removed the agent configuration sbx up added: .claude/settings.json, .mcp.json, .bob/settings.json, .bob/mcp.json, .pi/mcp.json, .pi/settings.json, opencode.json, CLAUDE.md, AGENTS.md
 removed .sbx/ (the binding)
 ```
 
@@ -103,14 +103,18 @@ have not pulled:
 sbx: the sandbox has changes not yet pulled, so sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a was not deleted: run mocactl sbx pull --apply to keep them, or mocactl sbx rm --force to delete it with them
 ```
 
-An expired sandbox is deleted without the check: nothing can reach its files any more, so there
-is nothing left to pull. When the check cannot run for another reason (its template's
-worker is down), `rm` says so, deletes nothing, and needs `--force`:
+An expired sandbox is not checked: nothing can reach its files any more, so there is nothing left
+to pull. On a current control plane, `rm` takes it off `mocactl sbx list` (`--include-deleted`
+still shows it) and, for the sandbox bound here, takes back the agent configuration and `.sbx/` as
+usual. When the check cannot run for another reason (its template's worker is down), `rm` says
+so, deletes nothing, and needs `--force`:
 
 ```
 sbx: cannot check sbx-0f3a9c2e7b1d4a5f6e8c0b2d4a for changes not yet pulled: sandbox failure: UNKNOWN: no live worker for sandbox 'sbx_default'; nothing was deleted. Pull them first if you can, or delete it anyway with mocactl sbx rm --force
 ```
 
-When the template's worker was stopped, the check first waits for it to start again, as any
-command does (up to 10 minutes, saying why). `mocactl sbx rm --force` deletes without checking,
-and so without that wait. The same check applies to `rm ID` for a sandbox that is not bound here.
+When the template's worker was stopped, the check waits up to a minute for it (saying why), which
+also asks for it to start again. If the worker is not back by then, `rm` deletes nothing, as
+above: run `rm` again once the worker is up, or use `--force`. `mocactl sbx rm --force` deletes
+without checking, and so without that wait. The same check applies to `rm ID` for a sandbox that
+is not bound here.

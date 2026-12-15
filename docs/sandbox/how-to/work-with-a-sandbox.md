@@ -76,9 +76,9 @@ deployment allowlists, through a proxy on the KVM host; a template without egres
 nothing.
 
 - **See what you may reach.** `mocactl sbx policy` lists each profile's egress, and
-  `mocactl sbx templates list` lists the templates with their tools. The default allowlist
-  carries the common package registries (PyPI, npm, crates.io, the Go module proxy), but your
-  operator may have changed it.
+  `mocactl sbx templates list` lists the templates, with a description of each. The default
+  allowlist carries the common package registries (PyPI, npm, crates.io, the Go module proxy), but
+  your operator may have changed it.
 - **Recognize a refusal.** A host not on the allowlist is refused at the proxy. Most clients show
   only `403` or `CONNECT tunnel failed`:
 
@@ -99,9 +99,11 @@ nothing.
 ## Wait for a stopped worker
 
 If your template's worker was stopped to make room on a busy host, your workspace is kept, and
-the next `run`, `exec` or `up` waits up to 10 minutes for it to start again, saying why on stderr
+the next command such as `run`, `put`, `push`, `pull`, `status`, `proc`, `mode` or `up` waits up
+to 10 minutes for it to start again, saying why on stderr
 ([If your template was stopped to make room](templates.md#if-your-template-was-stopped-to-make-room)).
-Ctrl-C ends the wait.
+Ctrl-C ends the wait. An agent's tool call and `rm`'s check wait at most a minute, then fail with
+the reason; call again later.
 
 ## Run a long job
 
