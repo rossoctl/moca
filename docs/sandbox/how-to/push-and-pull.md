@@ -28,7 +28,9 @@ these commands.
    `A` is added, `M` modified, `D` deleted, `R` renamed (`old -> new`) and `C` copied, with the
    file's size (for a deleted file, its size before) and the lines added and deleted. The biggest
    files come first. A new directory of more than 20 files is one line, with its file count and
-   total size, and so is a deleted one. The last line gives the size of the patch a pull brings
+   total size, and so is a deleted one. Files in it that you might not think to look for keep a
+   line each: agent instructions such as `AGENTS.md`, agent configuration, and dotfiles. The
+   last line gives the size of the patch a pull brings
    back. It prints `no changes in the sandbox since the last pull` when there is nothing new.
 
 2. Optional: read the whole patch.
@@ -75,6 +77,9 @@ the sandbox has other changes still to pull; mocactl sbx status lists them
 While changes are left, `push` refuses without `--force`
 ([Send local edits to the sandbox](#send-local-edits-to-the-sandbox)). A file the agent moved
 into the paths you take comes back as a new file, and the deletion of its old path stays to pull.
+A file it moved out of them is the other way round: the pull deletes it here, and its new path
+stays to pull. Until you pull that path too, the file is only in the sandbox, and
+`push --force` would lose it.
 
 To keep the patch as a file instead, for review or to apply part of it:
 
