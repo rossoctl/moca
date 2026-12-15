@@ -77,7 +77,13 @@ func prefixMatches(prefix, path string) bool {
 		return strings.HasPrefix(path, "/")
 	}
 	prefix = strings.TrimSuffix(prefix, "/")
-	return path == prefix || strings.HasPrefix(path, prefix+"/")
+	if path == prefix || strings.HasPrefix(path, prefix+"/") {
+		return true
+	}
+	// A repository prefix also covers git's smart-HTTP clone form, which
+	// appends ".git" to the repository name: a destination of
+	// github.com/OWNER/REPO covers /OWNER/REPO.git/info/refs (#1340).
+	return path == prefix+".git" || strings.HasPrefix(path, prefix+".git/")
 }
 
 // pathScoped reports whether any element has a PathPrefix other than "/".

@@ -1794,6 +1794,49 @@ func credentialSelectedByPathPrefix(ctx context.Context, t Target) error {
 	})
 }
 
+// credentialRepoScopedGitClonePath: a repo-scoped destination covers git's
+// smart-HTTP clone URLs, which append ".git" to the repository name. With "/"
+// and "/OWNER/REPO" credentials on one host, /OWNER/REPO.git/info/refs gets
+// the repo token, and a sibling repository (.git on a different name) still
+// gets the broad one.
+//
+// pinned against: prefixMatches not accepting the ".git" form, so the clone
+// URL silently fell back to the broad host credential (#1340).
+func credentialRepoScopedGitClonePath(ctx context.Context, t Target) error {
+	var w *icWorld
+	return run(ctx, t, func(h *harness) (err error) {
+		w, err = h.interceptWorld()
+		if err == nil {
+			w.give("sid-git", 60, cred("host", "/", "Authorization: Bearer host-tok"),
+				cred("repo", "/OWNER/REPO", "Authorization: Bearer repo-tok"))
+		}
+		return err
+	}, func(h *harness) error {
+		v, err := h.register("vm-1", "sid-git")
+		if err != nil {
+			return err
+		}
+		g, err := h.tlsGuest(v, w.hp, trusting(w.icCA.pool))
+		if err != nil {
+			return err
+		}
+		defer g.close()
+		for _, c := range []struct{ path, want string }{
+			{"/OWNER/REPO.git/info/refs", "Bearer repo-tok"},
+			{"/OWNER/REPO.git/git-upload-pack", "Bearer repo-tok"},
+			{"/OWNER/REPO2.git/info/refs", "Bearer host-tok"},
+		} {
+			if err := g.getOK(c.path, w.hp); err != nil {
+				return err
+			}
+			if err := wantAuth(w.up, c.path, c.want); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // pathTraversalRefusedWhenPathScoped: while the owner holds a credential with
 // a path prefix on the host, a request-target whose raw form could be
 // normalised by an upstream into another path is refused 400 and never sent:
