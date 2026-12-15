@@ -32,6 +32,15 @@ const recordMode = (s: SbxSandbox): SandboxModeName =>
   s.mode === 'lease' || s.mode === 'lease+processes' ? s.mode : 'per-exec';
 
 /**
+ * MOCACTL_SBX_READ_IMAGES=0 turns `read`'s images off, for an agent whose model takes none (the
+ * server cannot tell what the model takes); any other value, or none, leaves them on. The agent
+ * starts `mocactl sbx mcp`, so it is set in the environment the agent is started from.
+ */
+export function readImages(env: NodeJS.ProcessEnv): boolean {
+  return env.MOCACTL_SBX_READ_IMAGES?.trim() !== '0';
+}
+
+/**
  * The stdio transport, closed when stdin ends: the SDK's own one only stops on a read error, so a
  * client that just closes the pipe would leave the server (and its gRPC channel) running.
  */
@@ -67,6 +76,7 @@ export async function serveSbxMcp(
   id: string,
   transport: Transport,
   factory?: ExecFactory,
+  images = true,
 ): Promise<void> {
   const s = await c.api.getSandbox(id);
   const mode = recordMode(s);
@@ -180,6 +190,7 @@ export async function serveSbxMcp(
     ...(c.execRecord?.run !== undefined ? { runId: c.execRecord.run } : {}),
     expiresAt: () => deadline,
     version: VERSION,
+    images,
   });
   const served = server;
   const stop = () => void served.close().catch(() => {});

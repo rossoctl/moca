@@ -76,7 +76,86 @@ const VIEW = {
   ],
 };
 
+/**
+ * API 1.58.0 (#1332): the answering replica's heap and cgroup memory, in bytes. The cgroup's use
+ * (its whole charge, page cache included) sits above the heap's, as it can.
+ */
+const RUNTIME = {
+  heap: { heapSizeLimit: 436207616, usedHeapSize: 52428800, totalHeapSize: 62914560 },
+  cgroup: { memoryMax: 536870912, memoryCurrent: 146800640 },
+  readAt: 1765224000,
+};
+
 describe('mocactl sbx admin settings', () => {
+  it("prints the runtime block after the settings, this replica's values at readAt, in MiB", async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({
+      'GET /v1/admin/settings': () => ({ status: 200, body: { ...VIEW, runtime: RUNTIME } }),
+    });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      0,
+    );
+    const out = io.outs.join('');
+    const lines = out.split('\n');
+    const heading = lines.indexOf(
+      'runtime: this replica, measured at 2025-12-08T20:00:00.000Z (not settings)',
+    );
+    // After the settings table and the policy line.
+    expect(heading).toBeGreaterThan(lines.findIndex((l) => l.startsWith('policy sha256:')));
+    expect(lines[heading + 1]).toBe(
+      '  heap       limit 416.0 MiB, used 50.0 MiB, allocated 60.0 MiB',
+    );
+    expect(lines[heading + 2]).toBe('  cgroup     limit 512.0 MiB, used 140.0 MiB');
+    // Not a row of the settings table.
+    expect(lines.filter((l) => /^(heap|cgroup|runtime)\./.test(l))).toEqual([]);
+  });
+
+  it('prints no limit for max and - for a cgroup value the control plane could not read', async () => {
+    const { home, env, io } = setup();
+    const runtime = { ...RUNTIME, cgroup: { memoryMax: 'max', memoryCurrent: null } };
+    const cp = fakeCp({
+      'GET /v1/admin/settings': () => ({ status: 200, body: { ...VIEW, runtime } }),
+    });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      0,
+    );
+    expect(io.outs.join('')).toContain('\n  cgroup     limit no limit, used -\n');
+    const io2 = setup();
+    const unread = { ...RUNTIME, cgroup: { memoryMax: null, memoryCurrent: null } };
+    const cp2 = fakeCp({
+      'GET /v1/admin/settings': () => ({ status: 200, body: { ...VIEW, runtime: unread } }),
+    });
+    expect(
+      await sbxMain(['admin', 'settings'], io2.env, io2.io, {
+        home: io2.home,
+        fetchImpl: cp2.fetchImpl,
+      }),
+    ).toBe(0);
+    expect(io2.io.outs.join('')).toContain('\n  cgroup     limit -, used -\n');
+  });
+
+  it('carries the runtime block with --json as answered', async () => {
+    const { home, env, io } = setup();
+    const body = { ...VIEW, runtime: RUNTIME };
+    const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body }) });
+    const opts = { home, fetchImpl: cp.fetchImpl };
+    expect(await sbxMain(['admin', 'settings', '--json'], env, io, opts)).toBe(0);
+    expect(JSON.parse(io.outs.join(''))).toEqual(body);
+  });
+
+  it("prints an older control plane's answer, without the block, as before", async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body: VIEW }) });
+    expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+      0,
+    );
+    const out = io.outs.join('');
+    expect(out).not.toContain('runtime');
+    expect(
+      out.endsWith(`policy sha256:${'d'.repeat(64)} (record sha256:${'e'.repeat(64)})\n`),
+    ).toBe(true);
+  });
+
   it('prints the settings as a table: value or set/unset, source, who and how', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body: VIEW }) });
@@ -227,6 +306,47 @@ describe('mocactl sbx admin settings', () => {
         ],
       ),
     ).toBe('NAME    TEMPLATE\n\u{17000}\u{1B170}\u{1B171}  tmpl-a\nplain   tmpl-b\n');
+  });
+
+  it("prints the control plane's version on the first line (#1345)", async () => {
+    const run = async (body: unknown) => {
+      const { home, env, io } = setup();
+      const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body }) });
+      expect(await sbxMain(['admin', 'settings'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+        0,
+      );
+      return io.outs.join('').split('\n');
+    };
+    const tagged = await run({ ...VIEW, version: '0.13.0' });
+    expect(tagged[0]).toBe('control plane: 0.13.0');
+    expect(tagged[1]).toMatch(/^KEY +VALUE +SOURCE +WHO +HOW$/);
+    expect(tagged.filter((l) => l.startsWith('control plane:'))).toHaveLength(1);
+    expect((await run({ ...VIEW, version: 'main-0123abc' }))[0]).toBe(
+      'control plane: main-0123abc',
+    );
+    // dev: what it means.
+    expect((await run({ ...VIEW, version: 'dev' }))[0]).toBe(
+      'control plane: dev (no release version)',
+    );
+    // A control plane that reports none, as mocactl --version says it.
+    expect((await run({ ...VIEW, version: null }))[0]).toBe('control plane: version unknown');
+    // A version cannot forge a line.
+    const forged = await run({ ...VIEW, version: '0.13.0\nsandbox.janitorToken  unset' });
+    expect(forged[0]).toMatch(/^control plane: 0\.13\.0/);
+    expect(forged[1]).toMatch(/^KEY +VALUE/);
+    // An older control plane's answer has no version: no line, the table first.
+    expect((await run(VIEW))[0]).toMatch(/^KEY +VALUE +SOURCE +WHO +HOW$/);
+  });
+
+  it('passes the version through with --json (#1345)', async () => {
+    for (const version of ['0.13.0', 'dev', null]) {
+      const { home, env, io } = setup();
+      const body = { ...VIEW, version };
+      const cp = fakeCp({ 'GET /v1/admin/settings': () => ({ status: 200, body }) });
+      const opts = { home, fetchImpl: cp.fetchImpl };
+      expect(await sbxMain(['admin', 'settings', '--json'], env, io, opts)).toBe(0);
+      expect(JSON.parse(io.outs.join(''))).toEqual(body);
+    }
   });
 
   it('prints the answer as sent with --json', async () => {

@@ -32,6 +32,7 @@ import { SandboxApiClient, type SbxToken } from '../src/sbx/api.js';
 import { sbxMain, sbxPaths } from '../src/sbx/cli.js';
 import { jwtMode, sandboxTokenFn, type ExecFactory } from '../src/sbx/exec.js';
 import { busyRetries } from '../src/sbx/run.js';
+import { readImages } from '../src/sbx/mcp.js';
 import { readRecords, recordCall } from '../src/sbx/recorder.js';
 import { fakeExecRelay } from '../../sandbox-client/test/helpers/fake-relay.js';
 import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
@@ -460,6 +461,15 @@ describe('mocactl sbx run (SBX0 §6.1, §6.5)', () => {
       expect(busyRetries({ MOCACTL_SBX_BUSY_RETRIES: '20' })).toBe(20);
       expect(busyRetries({ MOCACTL_SBX_BUSY_RETRIES: '500' })).toBe(20);
     });
+  });
+
+  it('MOCACTL_SBX_READ_IMAGES: only 0 turns images off', () => {
+    expect(readImages({})).toBe(true);
+    expect(readImages({ MOCACTL_SBX_READ_IMAGES: '0' })).toBe(false);
+    expect(readImages({ MOCACTL_SBX_READ_IMAGES: ' 0 ' })).toBe(false);
+    expect(readImages({ MOCACTL_SBX_READ_IMAGES: '' })).toBe(true);
+    expect(readImages({ MOCACTL_SBX_READ_IMAGES: '1' })).toBe(true);
+    expect(readImages({ MOCACTL_SBX_READ_IMAGES: 'no' })).toBe(true);
   });
 
   it('says when the sandbox cut the output or the timeout', async () => {
@@ -1289,6 +1299,54 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     expect(raw).not.toContain('echo');
     expect(raw).not.toContain('hi\\n');
     expect(raw).not.toContain(TOKEN.token);
+  });
+
+  it('read sends an image by default; MOCACTL_SBX_READ_IMAGES=0 has it describe one (#1355)', async () => {
+    // A PNG as far as read checks one: signature, IHDR (1x1) and IEND. Nothing decodes it.
+    const ihdr = Buffer.alloc(25);
+    ihdr.writeUInt32BE(13, 0);
+    ihdr.write('IHDR', 4, 'latin1');
+    ihdr.writeUInt32BE(1, 8);
+    ihdr.writeUInt32BE(1, 12);
+    const pngFile = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      ihdr,
+      Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]),
+    ]);
+    const readPng = async (
+      env: NodeJS.ProcessEnv,
+      home: string,
+      io: ReturnType<typeof setup>['io'],
+    ) => {
+      const cp = cpWithSandbox();
+      const x = fakeExec(() => res({ stdout: pngFile, stderr: Buffer.alloc(0) }));
+      const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+      const served = sbxMain(['mcp', '--sandbox', SBX], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+        execFactory: x.factory,
+        mcpTransport: serverSide,
+      });
+      const client = new Client({ name: 't', version: '0' });
+      await client.connect(clientSide);
+      const r = await client.callTool({ name: 'read', arguments: { path: 'p.png' } });
+      await client.close();
+      expect(await served).toBe(0);
+      return r.content as { type: string; text?: string }[];
+    };
+    const on = setup();
+    const sent = await readPng(on.env, on.home, on.io);
+    expect(sent.map((c) => c.type)).toEqual(['text', 'image']);
+    const off = setup();
+    const described = await readPng({ ...off.env, MOCACTL_SBX_READ_IMAGES: '0' }, off.home, off.io);
+    expect(described).toEqual([
+      {
+        type: 'text',
+        text:
+          `/workspace/p.png is an image/png image (${pngFile.length}B); not shown, since ` +
+          'images are turned off for this server',
+      },
+    ]);
   });
 
   it('a tool call waits a minute at most at the mint for its worker (§7.4)', async () => {

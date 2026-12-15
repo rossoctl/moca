@@ -1,13 +1,15 @@
 ---
 sidebar_position: 1
+title: Install Moca Sandbox
+description: Install Moca Sandbox from a Moca checkout - the cluster side on OpenShift, then a snapshot, a worker and the janitor on each KVM host.
 ---
 
-# Install the sandbox service
+# Install Moca Sandbox
 
-> **Preview.** The sandbox service is implemented but not yet declared Stable; interfaces and limits
+> **Preview.** Moca Sandbox is implemented but not yet declared Stable; interfaces and limits
 > may change. Known limits: [Limits operators must know](runbook.md#9-limits-operators-must-know).
 
-This page installs the sandbox service from a moca checkout, in the order the parts depend on
+This page installs Moca Sandbox from a Moca checkout, in the order the parts depend on
 each other. You deploy:
 
 - **On an OpenShift cluster**, in one namespace: the sandbox control plane, the sandbox relay and
@@ -17,15 +19,14 @@ each other. You deploy:
 - **On each KVM host**: one worker per template, the guests' egress proxy (`moca-egress`) and a
   janitor; for self-serve templates, a host agent too.
 
-Every setting, with its default and rule, is in [Sandbox service settings](settings.md). Day-to-day
-operation (users, templates, keys, outages, upgrades) is in [the runbook](runbook.md). The design
-is the sandbox service's design spec, in the repository's `docs/specs/`.
+Every setting, with its default and rule, is in [Moca Sandbox settings](settings.md). Day-to-day
+operation (users, templates, keys, outages, upgrades) is in [the runbook](runbook.md).
 
 ## Before you begin
 
 On your machine, the **cluster side** needs:
 
-- `kubectl` logged in with edit rights in an **existing namespace that only the sandbox service
+- `kubectl` logged in with edit rights in an **existing namespace that only Moca Sandbox
   uses**: its default-deny and relay NetworkPolicies cut off anything else running there.
 - `jq`, and an `openssl` that makes Ed25519 keys (OpenSSL 1.1.1 or later; on macOS,
   `brew install openssl@3`).
@@ -36,10 +37,10 @@ On your machine, the **cluster side** needs:
   `gh api users/<login> --jq .id`.
 
 Each **KVM host** needs what the [microVM tier](../harness/microvm-tier.md) lists (`/dev/kvm`,
-Firecracker, jailer), outbound TCP 443 to the attach host, a moca checkout of the same version, and
+Firecracker, jailer), outbound TCP 443 to the attach host, a Moca checkout of the same version, and
 Go to build two binaries:
 
-- the sandbox service's own worker, at `/usr/local/libexec/sbx/microvm-worker`, built from the
+- Moca Sandbox's own worker, at `/usr/local/libexec/sbx/microvm-worker`, built from the
   checkout's root:
 
   ```bash
@@ -92,11 +93,11 @@ letters, digits and dashes, and unique; `tools` is what `mocactl sbx templates l
 
 Everything else has a default. The optional inputs (lifetimes, quotas, lease mode, egress
 credentials, OIDC, storage classes, certificates) are in
-[Sandbox service settings](settings.md#optional-inputs).
+[Moca Sandbox settings](settings.md#optional-inputs).
 
 ## 2. Deploy the cluster side
 
-From the moca checkout:
+From the Moca checkout:
 
 ```bash
 deploy/sbx/setup.sh --env-file ~/sbx.env
@@ -134,12 +135,13 @@ ssh <host> sudo <checkout>/deploy/sbx/install-host.sh sbx-<id> --snapshot <image
 ssh <host> rm -r sbx-<id>
 ```
 
-`--budget-mb` must hold at least one session of the snapshot's guest:
-(guest RAM + 32) × 3 + 1024 MiB, 13408 for a 4096 MiB guest. Size it for the commands that may run
-at once on the template ([the runbook, §9](runbook.md#9-limits-operators-must-know)).
+`--budget-mb` must hold at least one session of the snapshot's guest; left out, the install picks
+a budget that does ([the rule](settings.md#what-install-hostsh-installs-on-a-kvm-host)). Size it
+for the commands that may run at once on the template
+([Limits](runbook.md#9-limits-operators-must-know)).
 
 The first worker's install also installs `moca-egress.service` (allowlist in
-`/etc/sbx/moca-egress.env`, [Guest egress](runbook.md#guest-egress)), the host sampler and the
+`/etc/sbx/moca-egress.env`, [Guest egress](guest-egress.md#guest-egress)), the host sampler and the
 snapshot read-ahead. The script waits up to 120 s for the worker to attach; a new worker's token
 can take about a minute to reach the relay, so the first attaches may be refused.
 [What install-host.sh installs](settings.md#what-install-hostsh-installs-on-a-kvm-host) lists
@@ -175,9 +177,9 @@ agent also installs the workers of the builds it made, so no operator step is le
 
    It writes one bundle per template host, `deploy/sbx/.generated/host-agent/<id>/`.
 
-2. On each template host, work from the moca checkout the agent builds from (`/srv/sbx/src` by
+2. On each template host, work from the Moca checkout the agent builds from (`/srv/sbx/src` by
    default). Copy the host's bundle there, for example to `~/host-agent-bundle`. With egress
-   credentials on (`SBX_EGRESS_CREDENTIALS=1`, which also needs `SBX_EGRESS_HOSTS`), copy
+   credentials on (`SBX_EGRESS_CREDENTIALS=1`, with the template host listed in `SBX_EGRESS_HOSTS`), copy
    `deploy/sbx/.generated/egress/<host id>` over too and install it first, because the agent
    starts claiming builds as soon as it is installed:
    `sudo /srv/sbx/src/deploy/sbx/install-host.sh --egress <copied egress bundle>`. Then install
@@ -201,8 +203,8 @@ agent also installs the workers of the builds it made, so no operator step is le
 
 The details (worker tokens, egress hosts, active limits) are in
 [Self-serve templates](settings.md#self-serve-templates-the-template-store-and-auto-install) and
-[the runbook's template host agent](runbook.md#the-template-host-agent). To offer a template to
-everyone, see [Offer templates to every user](offer-templates.md).
+[Template hosts and auto-install](template-hosts.md). To offer a template to everyone, see
+[Offer templates to every user](offer-templates.md).
 
 ## 7. Check the install
 
@@ -264,19 +266,19 @@ everyone, see [Offer templates to every user](offer-templates.md).
 
    A setting that only the relay or a worker holds (`SH_SANDBOX_MAX_INFLIGHT`, a worker's memory
    budget, a worker installed with `--no-egress`) is in neither settings read, because the control
-   plane cannot check it: [the configuration reference](../../reference/configuration.md#sandbox-service-deploysbx-where-each-key-lives)
+   plane cannot check it: [the configuration reference](../../reference/configuration.md#moca-sandbox-deploysbx-where-each-key-lives)
    says where each one lives.
 
-4. As an enrolled user, run steps 1 to 3 of the [sandbox quickstart](../../sandbox/quickstart.md),
+4. As an enrolled user, run steps 1 to 3 of the [sandbox quickstart](../../get-started/sandbox-quickstart.md),
    then `mocactl sbx doctor` in that repository. Every check says `ok`. `mocactl sbx settings`
    shows what applies to that user.
 
-5. Optional: run the live smoke ([the runbook, §13](runbook.md#13-live-smoke)), which checks
-   isolation between two users, deletion and the janitor.
+5. Optional: run the [live smoke](live-checks.md#live-smoke), which checks isolation between two
+   users, deletion and the janitor.
 
 ## 8. Let users in
 
-Send your users the API host and the [sandbox quickstart](../../sandbox/quickstart.md). To add or
+Send your users the API host and the [sandbox quickstart](../../get-started/sandbox-quickstart.md). To add or
 remove one, change `SBX_ALLOWED_SUBJECTS` and re-run `setup.sh`, or, with a template store, use
 `mocactl sbx admin subjects enroll github:<id>`
 ([the runbook, §4](runbook.md#4-adding-or-removing-a-user)). Who may do what is in
@@ -287,9 +289,8 @@ remove one, change `SBX_ALLOWED_SUBJECTS` and re-run `setup.sh`, or, with a temp
 - [The runbook](runbook.md): users, templates, key rotation, outages, disk and status.
 - [Offer templates to every user](offer-templates.md).
 - [Upgrades](../day-2/upgrades.md), and [uninstalling](runbook.md#12-uninstalling).
-- [Sandbox service settings](settings.md): every input, and
+- [Moca Sandbox settings](settings.md): every input, and
   [one control plane for sessions and sandboxes](settings.md#one-control-plane-for-sessions-and-sandboxes).
 
-Checked on 2026-12-09 against a running deployment at v0.12.0: the pods in step 2, all of step 7
-(with live smoke steps 8 and 9) and step 8 (`admin subjects enroll` and `unenroll`). Steps 1 to 6
-were not run from scratch _(unverified)_.
+Tested on a running deployment at v0.12.0, 2026-12-09: the pods in step 2, all of step 7 (with
+live smoke steps 8 and 9) and step 8 (`admin subjects enroll` and `unenroll`).

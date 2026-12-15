@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.58.0
+  version: 1.60.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1345,6 +1345,14 @@ components:
         order. A setting that is a token, key or CA answers `set` only, never its value.
       properties:
         schema: { type: string, enum: [moca-settings/1] }
+        version:
+          type: [string, 'null']
+          description: |
+            1.59.0 (#1345). The version of the control plane that answered: the value GET
+            /v1/discovery advertises (MOCA_VERSION, baked in at image build), null where discovery
+            answers null. `dev` when nothing was baked in: an image built without `--build-arg
+            MOCA_VERSION`, or a from-source run. Not a setting: no entry of `settings`. Absent
+            from an older control plane.
         policy:
           description: |
             The policy's digest and record, as GET /v1/policy answers them; null without a
@@ -1359,6 +1367,55 @@ components:
         settings:
           type: array
           items: { $ref: '#/components/schemas/SettingEntry' }
+        runtime:
+          $ref: '#/components/schemas/RuntimeRead'
+    RuntimeRead:
+      type: object
+      required: [heap, cgroup, readAt]
+      additionalProperties: false
+      description: |
+        1.58.0 (#1332). The replica that answered: its V8 heap ceiling and heap use, and its own
+        cgroup's memory limit and use, measured when it answered. Not settings: no entry of
+        `settings`, in no settings hash or policy digest, never a secret; reading it changes
+        nothing. Another replica may answer other values. Absent from an older control plane.
+      properties:
+        heap:
+          type: object
+          required: [heapSizeLimit, usedHeapSize, totalHeapSize]
+          additionalProperties: false
+          description: bytes, from Node's v8.getHeapStatistics()
+          properties:
+            heapSizeLimit:
+              type: integer
+              description: |
+                `heap_size_limit`: the ceiling V8 enforces, a little above a
+                `--max-old-space-size` the process was started with
+            usedHeapSize: { type: integer, description: '`used_heap_size`' }
+            totalHeapSize: { type: integer, description: '`total_heap_size`: the heap allocated' }
+        cgroup:
+          type: object
+          required: [memoryMax, memoryCurrent]
+          additionalProperties: false
+          description: |
+            bytes, of the process's own cgroup (the one /proc/self/cgroup names, below the cgroup
+            mount): cgroup v2's `memory.max` and `memory.current` (cgroup v1's
+            `memory.limit_in_bytes` and `memory.usage_in_bytes` where v2's are absent); null when
+            the file cannot be read, or at a cgroup namespace's root that cannot be told from the
+            node's (cgroup v1)
+          properties:
+            memoryMax:
+              description: the memory limit; the string `max` for no limit
+              oneOf:
+                - type: integer
+                - type: string
+                  enum: [max]
+                - type: 'null'
+            memoryCurrent:
+              type: [integer, 'null']
+              description: |
+                the memory in use: the cgroup's whole charge, page cache and kernel memory
+                included, not the process's RSS
+        readAt: { type: integer, description: epoch seconds when the values were taken }
     SettingEntry:
       type: object
       required: [key, scope, source, writeRole, writer]
@@ -3093,7 +3150,7 @@ paths:
                       (1.12.0) only from an agent that reports it: then placement also needs the memory
                       for each new worker. `start` (1.13.0) only from an agent that reports its start
                       limit; `idleGraceSeconds` and `graced` (1.13.0) only from an agent that sets an idle
-                      grace. `version` (1.58.0) only from an agent that reports it: the
+                      grace. `version` (1.60.0) only from an agent that reports it: the
                       moca commit the host's agent is, so a control plane / backend skew is a query
                     items:
                       type: object
@@ -3104,7 +3161,7 @@ paths:
                           type: string
                           pattern: '^[0-9a-f]{7,40}$'
                           description: |
-                            1.58.0, present only from an agent that reports it: the moca commit
+                            1.60.0, present only from an agent that reports it: the moca commit
                             the host's agent IS (the checkout its units run, $SBX_SRV/src by
                             default), so a control plane / backend version skew is a query, not
                             host archaeology. Absent from an older agent; not directly comparable
@@ -4340,7 +4397,10 @@ paths:
         each host's next inventory after a restart; `reportedAt` shows the age; a configured host
         that never reported answers only `reportedAt: null`, with `source: no-report:<id>`). A token, key or CA is answered
         `set: true|false`, never a value: only the settings on an allowlist answer `value`. Each entry names its `source`, who may
-        change it (`writeRole`) and how (`writer`).
+        change it (`writeRole`) and how (`writer`). From 1.58.0, `runtime` beside the settings:
+        the answering replica's heap ceiling and use and its own cgroup's memory limit and use,
+        measured, not settings. From 1.59.0, `version` beside `schema`: the control plane's
+        version, as GET /v1/discovery advertises it.
       security: [{ sessionToken: [] }]
       responses:
         '200':
@@ -4864,10 +4924,11 @@ paths:
         that only such a host could make room for is not kept: its activation (and a first use) is
         refused `409 no_active_slot` with Retry-After, as before 1.48.0.
 
-        `version` (1.58.0) is optional: the moca commit the reporting agent IS (the checkout its
-        units hard-wire, /srv/sbx/src). Absent from an older agent, or dropped when it is not a
-        commit sha; the control plane shows it beside each host so a control plane / backend
-        version skew is a query. A control plane before 1.58.0 ignores it.
+        `version` (1.60.0) is optional: the moca commit the reporting agent IS (the checkout its
+        units run, $SBX_SRV/src by default). Absent from an older agent, or from a checkout that
+        is not a git tree; a value that does not match the pattern is dropped. The control plane
+        shows it beside each host so a control plane / backend version skew is a query. A control
+        plane before 1.60.0 ignores it.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -4882,10 +4943,9 @@ paths:
                   type: string
                   pattern: '^[0-9a-f]{7,40}$'
                   description: |
-                    1.58.0, optional: the moca commit the reporting agent is (the checkout its
-                    units run, $SBX_SRV/src by default). Absent from an older agent, or from a
-                    checkout that is not a git tree; a value that does not match the pattern is
-                    dropped
+                    1.60.0, optional: the moca commit the reporting agent is (the checkout its
+                    units run, $SBX_SRV/src by default). Absent from an older agent; a non-sha
+                    value is dropped
                 holds:
                   type: array
                   items:

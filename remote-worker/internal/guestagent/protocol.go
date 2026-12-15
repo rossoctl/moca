@@ -92,6 +92,13 @@ type Request struct {
 	// it back to the host and the lease's charge falls toward its working set. 0: never.
 	// omitempty: an old agent ignores it, and an old host's request is byte-identical.
 	CacheDropAfterS uint32 `json:"cache_drop_after_s,omitempty"`
+	// FPROrder is the guest's free-page reporting order for the lease (the host's
+	// SH_LEASE_FPR_ORDER, #1314): the agent writes it to page_reporting_order on the first
+	// lease request, so the pages an idle lease frees go back to the host in blocks of
+	// 2^FPROrder pages rather than the kernel's 2 MiB. A pointer, as 0 (4 KiB pages) is an
+	// order: nil keeps the kernel's. omitempty: an old agent ignores it, and an old host's
+	// request is byte-identical.
+	FPROrder *uint32 `json:"fpr_order,omitempty"`
 	// ErrorEnd asks the agent to answer an error with an End that carries the error
 	// (End.Error) and the Exec's figures, instead of a KindError that carries the message
 	// only (#1117): a command that timed out or whose shell died still reports its guest

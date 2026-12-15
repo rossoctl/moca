@@ -325,7 +325,11 @@ pass 'a claimed build is built and reported built with its template record and m
 # without .git (or a deployed host whose $SBX_SRV/src is not a checkout) omits the
 # field, and the control plane treats a non-sha value as absent (host-handlers.ts).
 # Both outcomes pass here; only a non-sha VALUE would fail.
-jq -e '(.version | test("^[0-9a-f]{7,40}$")) or (has("version") | not)' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null ||
+# if/else, not `or`: jq evaluates the left arm first, and `.version | test(...)`
+# RAISES on a null field (an absent version) before the right arm's
+# has("version") | not could save it -- the assertion errored instead of
+# passing in exactly the no-git case it was written to cover.
+jq -e 'if has("version") then (.version | test("^[0-9a-f]{7,40}$")) else true end' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null ||
   fail 'the inventory version is neither a sha nor absent'
 pass 'the inventory reports the agent checkout as its version (or omits it without a git checkout)'
 

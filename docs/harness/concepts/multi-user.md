@@ -1,7 +1,11 @@
+---
+sidebar_position: 5
+---
+
 # Multi-user
 
-> **Preview.** Describes the multi-user control plane (MU1) on `main` as of 2026-10-12. The stronger
-> per-session isolation in the MI1 design is mostly not implemented; see the end of this page.
+> **Preview.** The multi-user control plane is implemented but not yet declared Stable; interfaces
+> and limits may change. Known limits: [Isolation between users today](#isolation-between-users-today).
 
 Several people can share one deployment. The **control plane** is the part that knows who they are: it
 logs users in, records which sessions each owns, stores their credentials, and issues the short-lived
@@ -66,8 +70,8 @@ can delete it.
 - A process shared between users holds no ambient credential under `MOCA_TENANCY=multi`, and the harness
   refuses a turn with no sandbox.
 - Sandboxes are **not** bound to users: a container sandbox serves whichever sessions are placed on it, and
-  there is no per-session sandbox grant. The MI1 design adds signed per-session grants, a credentialed
-  egress proxy and one-container-per-user sandboxes; none of that is implemented.
+  there is no per-session sandbox grant, no credentialed egress proxy and no one-container-per-user
+  sandbox. (A [workload](../how-to/workloads.md#own-sandboxes) can have sandboxes of its own, which
+  only its owner's runs use.)
 
-If your users do not trust each other, run one deployment (or at least one sandbox set) per trust domain
-until MI1 lands.
+If your users do not trust each other, run one deployment (or at least one sandbox set) per trust domain.

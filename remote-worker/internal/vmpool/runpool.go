@@ -27,6 +27,9 @@ type runPool struct {
 
 	lastExec time.Time
 	parked   bool
+	// leaseEnded is set when the run's lease ends (endLeaseLocked) and cleared by the next
+	// acquire, which attributes its cold start to ColdLeaseEnded. Dropping the run drops it.
+	leaseEnded bool
 
 	// backoff is the per-run replenishment backoff after a spawn failure
 	// (spec §6: "exponential backoff per run pool. Never a hang").

@@ -6,68 +6,61 @@ sidebar_position: 1
 
 > **Preview.** The Docker Compose trial is implemented but not yet declared Stable; interfaces
 > and limits may change. Known limits: [What the trial does not claim](#what-the-trial-does-not-claim).
-> It is a trial by design and will not be promoted to Stable. For production see
-> [`deploy/vm/`](single-vm.md) or [`deploy/k8s/`](kubernetes.md); labels are explained in [Maturity and lifecycle](../../reference/maturity-and-lifecycle.md).
+> It is a trial by design and will not be promoted to Stable. Labels are explained in
+> [Maturity and lifecycle](../../reference/maturity-and-lifecycle.md).
 
-A five-minute, no-root way to run the P6 (process-manager) runtime on a dev machine: the supervisor (with its worker
-pool), the sandbox relay, Redis and one remote-worker sandbox, under Docker Compose. Optionally, add
-the MU1 control plane that [`mocactl`](../../../packages/mocactl) logs in through (see
-"[Using mocactl](#using-mocactl-the-control-plane)").
+Use this page to try Moca Harness on a dev machine in about five minutes, with no root. It runs
+the supervisor and its worker pool, the sandbox relay, Redis and one container sandbox under
+Docker Compose. You can add the control plane that [`mocactl`](../../../packages/mocactl) logs in
+through (see [Using mocactl](#using-mocactl-the-control-plane)).
 
-**This is the trial path, not the production one.** For a dedicated VM or bare metal, use
-[`deploy/vm/`](single-vm.md) (`setup-vm.sh`, systemd units, podman). That path is the
-production path: it carries the systemd hardening, reboot handling and E8 run discipline this one
-deliberately leaves out. The two run the same processes with the same environment. Only the
-process manager and the addressing differ.
+**This is a trial, not a deployment for a team.** For that, use [Single VM](single-vm.md) or
+[Kubernetes and OpenShift](kubernetes.md). Kubernetes is the first path planned for Stable. The
+single VM carries the systemd hardening and reboot handling that this trial leaves out. All three
+run the same processes with the same environment. Only the process manager and the addressing
+differ.
 
 ## Try it
 
-Needs Docker (or podman's `docker` CLI) with Compose (`docker compose` or `docker-compose`), and
-`curl`. A turn needs a model, so pass a credential through:
+You need Docker (or podman's `docker` CLI) with Compose (`docker compose` or `docker-compose`),
+and `curl`. A turn needs a model, so pass a credential through:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/deploy/compose/install.sh \
   | ANTHROPIC_API_KEY=sk-ant-... sh
 ```
 
-`install.sh`:
+`install.sh` does four things:
 
-1. fetches `docker-compose.yml` into `~/.serverless-harness` (`SH_COMPOSE_DIR` overrides the
-   location),
-2. writes `~/.serverless-harness/.env` (mode 0600) **once**. A re-run never overwrites it. It
-   holds:
-   - `SH_RELAY_TOKEN`: yours if you set it, otherwise 32 random bytes from `/dev/urandom`. It
-     reaches the relay and the sandbox through `.env` only, never a command line.
-   - `MOCA_RELAY_EXEC_TOKEN`: 32 random bytes from `/dev/urandom`, the supervisor's credential for
-     the relay's `SandboxExec`. It reaches the relay and the supervisor through `.env` only, never
-     the sandbox. A re-run adds it to an existing `.env` that lacks it, and never replaces it.
-   - `SH_TURNS_PER_WORKER=4`: a trial value (see "Configuration" below).
-   - whichever model variables were set in your shell (`ANTHROPIC_*`, `OPENAI_*`, `SH_MODEL*`).
-   - when you pass `SH_GITHUB_CLIENT_ID` (see "Using mocactl"): that client ID,
-     `COMPOSE_PROFILES=control-plane`, and the control plane's four secrets
+1. It fetches `docker-compose.yml` into `~/.serverless-harness`. `SH_COMPOSE_DIR` changes the
+   location. (Moca was first called serverless-harness. That name survives in this directory and
+   in the `SH_` prefix of its environment variables.)
+2. It writes `~/.serverless-harness/.env` (mode 0600) **once**. A re-run never overwrites it, but
+   adds any credential that is missing. The file holds:
+   - `SH_RELAY_TOKEN`: yours if you set it, otherwise 32 random bytes. It reaches the relay and
+     the sandbox through `.env` only, never a command line. The script does not prompt for it,
+     because under `curl | sh` the script _is_ stdin.
+   - `MOCA_RELAY_EXEC_TOKEN`: 32 random bytes, the supervisor's credential for the relay's
+     `SandboxExec`. It reaches the relay and the supervisor, never the sandbox.
+   - `SH_TURNS_PER_WORKER=4`: a trial value, not a measured one.
+   - The model variables set in your shell (`ANTHROPIC_*`, `OPENAI_*`, `SH_MODEL*`).
+   - With `SH_GITHUB_CLIENT_ID` (see [Using mocactl](#using-mocactl-the-control-plane)): that
+     client ID, `COMPOSE_PROFILES=control-plane`, and the control plane's four secrets
      (`SH_SESSION_TOKEN_PRIVATE_KEY`, `SH_SESSION_TOKEN_PUBLIC_KEYS`, `SH_CREDENTIAL_KEK`,
-     `SH_EXCHANGE_TOKEN`). The harness image's own key generator
-     (`docker run --rm --network none ... genkeys.ts`) makes the secrets, so the host needs no
-     `openssl`, but it does need the `docker` CLI. They reach `.env` through stdout, never a command
-     line. A re-run adds any that are missing and never replaces one. Without a client ID, none of
-     this runs.
-3. pulls the images (`docker compose pull`). `up -d` on its own pulls only when _no_ local image
-   matches, so a `:latest` this machine already has — from a run weeks ago — would never be
-   re-resolved and the stack would silently come up on it (#349). The pull is fail-closed: if it
-   cannot reach the registry, nothing is started. `SH_SKIP_PULL=1` runs the local images instead,
-   for an offline host or an `SH_HARNESS_IMAGE` you built yourself.
-4. runs `docker compose up -d` in that directory.
+     `SH_EXCHANGE_TOKEN`). The harness image's own key generator makes them, so the host needs
+     the `docker` CLI but not `openssl`. They reach `.env` through stdout, never a command line.
+3. It pulls the images (`docker compose pull`). `up -d` alone pulls only when no local image
+   matches, so an old `:latest` would keep running. The pull is fail-closed: if the registry is
+   unreachable, nothing starts. `SH_SKIP_PULL=1` runs the local images instead, for an offline
+   host or an `SH_HARNESS_IMAGE` you built yourself.
+4. It runs `docker compose up -d` in that directory.
 
-The token isn't prompted for, because under `curl | sh` the script _is_ stdin. Set
-`SH_RELAY_TOKEN` in the environment to choose your own.
-
-Then:
+Then check that a turn runs:
 
 ```bash
 curl -s -H 'Content-Type: application/json' -d '{"prompt":"Run uname -a and tell me the kernel."}' \
   http://127.0.0.1:8080/turn
 cd ~/.serverless-harness && docker compose logs -f     # watch it
-cd ~/.serverless-harness && docker compose down        # stop it (sessions survive; down -v removes them)
 ```
 
 ## What runs, and the one constraint on its shape
@@ -78,91 +71,76 @@ cd ~/.serverless-harness && docker compose down        # stop it (sessions survi
 | `sandbox-relay` | `packages/sandbox-relay`: sandboxes attach here and it mirrors them into Redis | `moca-brain` + `moca-sandbox` | no                      |
 | `sandbox`       | one `remote-worker` (`SANDBOX_ID=sh-sandbox-0`) dialing the relay              | `moca-sandbox`                | no                      |
 | `redis`         | `docker.io/valkey/valkey:9-alpine`, the image `setup-vm.sh` pins               | `moca-brain`                  | no                      |
-| `control-plane` | `packages/control-plane` (MU1), only under the `control-plane` profile         | `moca-brain`                  | `127.0.0.1:8090` only   |
+| `control-plane` | `packages/control-plane`, only under the `control-plane` profile               | `moca-brain`                  | `127.0.0.1:8090` only   |
 
 **The supervisor and its whole worker pool are one container.** The supervisor starts its
-workers with `child_process.fork()` and hands accepted sockets to them over IPC (ADR-0034), and
-`fork()` can't create a process in another container. So scale W with `SH_WORKERS` inside the
-`supervisor` service. Don't add replicas or per-worker services. For more capacity than one
+workers with `child_process.fork()` and hands each accepted socket to a worker over IPC. `fork()`
+cannot create a process in another container. So scale the worker count with `SH_WORKERS` inside
+the `supervisor` service. Do not add replicas or per-worker services. For more capacity than one
 container's CPUs give you, run another copy of the whole stack (its own `SH_COMPOSE_DIR`,
-`SH_PORT` and project name) behind whatever fronts them. `tests/compose.test.sh` fails if the
-compose file ever grows a second worker-bearing service or a replica count.
+`SH_PORT` and project name) behind whatever fronts them.
 
-Redis is unpublished for the same reason `setup-vm.sh` binds it to loopback: it has no auth and
-holds `sh:sandbox:records`, so anyone who can write to it chooses the executor for every turn.
-The supervisor's unauthenticated admin listener (`8081`, `/metrics`) is unpublished too. Reach it
-from inside the container:
+**Redis is not published.** It holds `sh:sandbox:records`, so anyone who can write to it chooses
+the executor for every turn. The supervisor's unauthenticated admin listener (`8081`, `/metrics`)
+is not published either. Reach it from inside the container:
 
 ```bash
 docker compose exec supervisor wget -qO- http://127.0.0.1:8081/metrics
 ```
 
-**Two networks keep the sandbox off everything it must not reach (MI1 R8).** `redis` and
-`supervisor` join `moca-brain` only; `sandbox` joins `moca-sandbox` only; `sandbox-relay` bridges
-both, and binds its `SandboxExec` listener (`MOCA_RELAY_EXEC_ADDR`) to its `moca-brain` address
-alone: `SandboxExec` is not served on the `moca-sandbox` network, and the exec token is the
-control. `tests/compose.test.sh` asserts each service's network membership and that the exec
-listener binds only the brain side. The separation between the two networks is the Docker
-engine's, which isolates its bridge networks from each other. Under podman-compose the two networks
-are **not** isolated from each other, so this separation does not hold there; the exec token still
-guards `SandboxExec`. `moca-brain` uses a fixed subnet (`MOCA_BRAIN_SUBNET`, default
-`172.31.250.0/24`); override it in `.env` if that range collides with another network already on
-your machine.
+**Two networks keep the sandbox away from Redis and the supervisor.** `redis` and `supervisor`
+join `moca-brain` only. `sandbox` joins `moca-sandbox` only. `sandbox-relay` joins both, and
+serves `SandboxExec` only on its `moca-brain` address (`MOCA_RELAY_EXEC_ADDR`). The Docker engine
+isolates its bridge networks from each other. **Under podman-compose the two networks are not
+isolated**, so this separation does not hold there; the exec token still guards `SandboxExec`.
+`moca-brain` uses a fixed subnet (`MOCA_BRAIN_SUBNET`, default `172.31.250.0/24`). Change it in
+`.env` if that range collides with another network on your machine.
 
 ## Configuration
 
-Every service's environment mirrors [`deploy/vm/env/*.env.example`](../../../deploy/vm/env) var-for-var.
-Only the addressing changes: `REDIS_URL=redis://redis:6379` and
-`SH_RELAY_ADDR=sandbox-relay:<port>` name compose services instead of `127.0.0.1`. Set these in
-`.env`:
+Set variables in `~/.serverless-harness/.env`, then run `docker compose up -d` again to apply
+them. Every variable, with its default, is in the
+[Configuration reference](../../reference/configuration.md). The services read the same
+variables as the single-VM env files; only the addresses differ (`REDIS_URL=redis://redis:6379`,
+`SH_RELAY_ADDR=sandbox-relay:<port>`).
 
-| Variable                               | Default                                          | Notes                                                                                                                                                                                                                                                                                                                                  |
-| -------------------------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SH_RELAY_TOKEN`                       | **required**                                     | The relay's validation is fail-closed, so `docker compose` refuses to start without it.                                                                                                                                                                                                                                                |
-| `MOCA_RELAY_EXEC_TOKEN`                | **required**                                     | The supervisor's credential for the relay's `SandboxExec`, distinct from `SH_RELAY_TOKEN`. `install.sh` generates it; the relay refuses to boot without it, and `docker compose` refuses to start without it. Never give it to the sandbox.                                                                                            |
-| `SH_TURNS_PER_WORKER`                  | **required**                                     | `install.sh` writes `4`. The VM template ships none on purpose, because for E8 this value is a _measured output_. Treat `4` as a trial setting, not a result.                                                                                                                                                                          |
-| `SH_WORKERS`                           | CPUs this container may use                      | `os.availableParallelism()`, which respects a CPU limit since #341. Set it to pin W.                                                                                                                                                                                                                                                   |
-| `SH_RELAY_PORT`                        | `9443`                                           | Moves the relay's ATTACH bind port and the sandbox's dial address (`RELAY_ADDR`) together. A different wire from `MOCA_RELAY_EXEC_PORT` below.                                                                                                                                                                                         |
-| `MOCA_RELAY_EXEC_PORT`                 | `9444`                                           | Moves the relay's `SandboxExec` bind port and the supervisor's dial address (`SH_RELAY_ADDR`) together. That's the `relay.env.example` "must agree" footgun, removed by construction.                                                                                                                                                  |
-| `MOCA_BRAIN_SUBNET`                    | `172.31.250.0/24`                                | The `moca-brain` network's fixed subnet. Override it if this range collides with another network on your machine.                                                                                                                                                                                                                      |
-| `MOCA_RELAY_BRAIN_IP`                  | `172.31.250.10`                                  | The relay's fixed address on `moca-brain`, and where `MOCA_RELAY_EXEC_ADDR` binds. Must stay inside `MOCA_BRAIN_SUBNET`.                                                                                                                                                                                                               |
-| `SH_PORT`                              | `8080`                                           | Host port for the supervisor (always bound to `127.0.0.1`).                                                                                                                                                                                                                                                                            |
-| `SH_CP_PORT`                           | `8090`                                           | Host port for the control plane (always bound to `127.0.0.1`).                                                                                                                                                                                                                                                                         |
-| `COMPOSE_PROFILES`                     | unset                                            | `control-plane` runs the control plane. `install.sh` sets it when given `SH_GITHUB_CLIENT_ID`.                                                                                                                                                                                                                                         |
-| `SH_GITHUB_CLIENT_ID`                  | unset                                            | The control plane's GitHub OAuth app (device flow enabled). The control plane refuses to boot without it.                                                                                                                                                                                                                              |
-| MU1 secrets                            | generated by `install.sh` with the control plane | `SH_SESSION_TOKEN_PRIVATE_KEY` and `SH_CREDENTIAL_KEK` reach the control plane only. `SH_SESSION_TOKEN_PUBLIC_KEYS` and `SH_EXCHANGE_TOKEN` reach the supervisor too. Never change one on a running stack (see "Using mocactl").                                                                                                       |
-| `SH_REQUIRE_AUTH`                      | `false`                                          | `true` makes every supervisor turn need a control-plane session token, which turns plain `curl /turn` off.                                                                                                                                                                                                                             |
-| `SH_ALLOW_OPERATOR_FALLBACK`           | unset (off)                                      | Exactly `true`, with `SH_OPERATOR_INFERENCE_TOKEN` and `SH_DEFAULT_INFERENCE_ENDPOINT` (and `SH_OPERATOR_INFERENCE_HEADER=x-api-key` for an Anthropic API key), lets a user with no inference credential of their own run on the operator's. The control plane refuses to boot on a combination that cannot work. See "Using mocactl". |
-| `SH_MODEL_CATALOG_HOSTS`               | unset                                            | Comma-separated hostnames the control plane may ask which models a credential reaches, beyond `api.anthropic.com` and `SH_DEFAULT_INFERENCE_ENDPOINT`'s host. A credential on any other gateway lists no models; its model ids are accepted unverified. See [configuration](../../reference/configuration.md).                         |
-| `SH_HARNESS_IMAGE`, `SH_SANDBOX_IMAGE` | `ghcr.io/rossoctl/moca{,-remote-worker}:latest`  | Published by `.github/workflows/build.yaml` on every push to `main`. Mutable tags, so `install.sh` pulls on every run (see "Try it"); set `SH_SKIP_PULL=1` to run a local build of either.                                                                                                                                             |
-| model variables                        | unset                                            | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `SH_MODEL`, `SH_MODEL_PROVIDER`, `SH_MODEL_API`, `SH_MODEL_BASE_URL`, `SH_MODEL_AUTH`, `SH_MODEL_CUSTOM`. An unset one stays unset in the container, not empty.                                                                |
+What is specific to Compose:
 
-`SH_ASYNC_DRAIN=1` turns on the async drain: turns submitted to the control plane's
-`POST /v1/sessions/{id}/turns` run on the worker pool instead of over a held connection. It needs
-the `control-plane` profile — without it nothing can mint a turn — and it shares
-`SH_TURNS_PER_WORKER` with plain `/turn`, so on a one-worker trial a queued turn and an interactive
-one compete for the same slot.
+- **Required:** `SH_RELAY_TOKEN`, `MOCA_RELAY_EXEC_TOKEN` and `SH_TURNS_PER_WORKER`.
+  `docker compose` refuses to start without them. `install.sh` writes all three.
+- **Ports:** `SH_PORT` (default `8080`) and `SH_CP_PORT` (default `8090`) are the host ports of
+  the supervisor and the control plane, always bound to `127.0.0.1`. `SH_RELAY_PORT` (`9443`)
+  moves the relay's attach port and the sandbox's dial address together. `MOCA_RELAY_EXEC_PORT`
+  (`9444`) moves the relay's `SandboxExec` port and the supervisor's dial address together.
+- **Network:** `MOCA_BRAIN_SUBNET` (`172.31.250.0/24`) and `MOCA_RELAY_BRAIN_IP`
+  (`172.31.250.10`, which must stay inside that subnet).
+- **Images:** `SH_HARNESS_IMAGE` and `SH_SANDBOX_IMAGE` default to
+  `ghcr.io/rossoctl/moca{,-remote-worker}:latest`, published on every push to `main`.
+- **Async turns:** `SH_ASYNC_DRAIN=1` runs turns submitted to the control plane's
+  `POST /v1/sessions/{id}/turns` on the worker pool instead of over a held connection. It needs
+  the `control-plane` profile. It shares `SH_TURNS_PER_WORKER` with plain `/turn`, so on a
+  one-worker trial a queued turn and an interactive one compete for the same slot.
+- **Detachable turns:** `SH_TURN_DETACH=1` is the default here. A `mocactl` turn outlives its
+  client: quit mid-turn, reopen, resume the session, and the output is replayed, then streamed
+  live. A turn nobody watches ends after `SH_TURN_DETACHED_MAX_S` (1800 s). A finished turn stays
+  replayable for `SH_TURN_LOG_TTL_S` (86400 s).
 
-After editing `.env`, run `docker compose up -d` again to apply it.
-
-**Model ids on a gateway.** `SH_MODEL` must satisfy two lookups: the gateway's key must be allowed
-to call the id (a 403 `team_model_access_denied` from the gateway means it is not), and — unless
-`SH_MODEL_CUSTOM=1` is set — the id must be in the pi-ai registry the harness ships. A gateway
-often names models the registry has never heard of; set `SH_MODEL_CUSTOM=1` to send `SH_MODEL`
-to `ANTHROPIC_BASE_URL`/`SH_MODEL_BASE_URL` as-is. Also note compose reads your shell's model
-variables (`ANTHROPIC_*`, `OPENAI_*`, `SH_MODEL*`) before this `.env`; unset whatever the shell
-exports when it carries a different gateway.
+**Model ids on a gateway.** `SH_MODEL` must pass two checks. The gateway's key must be allowed to
+call the id (a 403 `team_model_access_denied` from the gateway means it is not). And, unless
+`SH_MODEL_CUSTOM=1` is set, the id must be in the model registry the harness ships. Gateways often
+use names the registry does not know. Set `SH_MODEL_CUSTOM=1` to send `SH_MODEL` to
+`ANTHROPIC_BASE_URL` or `SH_MODEL_BASE_URL` as-is. Compose reads your shell's model variables
+before `.env`, so unset any that point to a different gateway.
 
 ## Using mocactl: the control plane
 
-`mocactl` needs a control plane for login, sessions, credentials and session tokens. It's the
-`control-plane` profile, and it needs one thing from you: a **GitHub OAuth app with device flow
-enabled**. Device flow is off by default, and forgetting to enable it is the likeliest first-run
-failure.
+`mocactl` needs a control plane for login, sessions, credentials and session tokens. That is the
+`control-plane` profile. It needs one thing from you: a **GitHub OAuth app with device flow
+enabled**. Device flow is off by default, and forgetting it is the most common first-run failure.
 
 1. On GitHub, go to **Settings → Developer settings → OAuth Apps → New OAuth App**. Any homepage
-   and callback URL will do; the device flow doesn't use them. Tick **Enable Device Flow**, then
-   save. No client secret is needed: the device flow treats the app as a public client.
+   and callback URL will do; the device flow does not use them. Tick **Enable Device Flow**, then
+   save. You need no client secret.
 2. Install, or re-run the install, with its client ID:
 
    ```bash
@@ -170,7 +148,7 @@ failure.
      | SH_GITHUB_CLIENT_ID=Ov23li... sh
    ```
 
-3. Point `mocactl` at the control plane. It's the only URL you give it: the control plane
+3. Point `mocactl` at the control plane. It is the only URL you give it: the control plane
    advertises the harness (`GET /v1/discovery` returns `http://127.0.0.1:$SH_PORT`).
 
    ```bash
@@ -179,11 +157,11 @@ failure.
    mocactl --control-plane-url http://127.0.0.1:8090 run "hello"
    ```
 
-**Credentials are yours, not the operator's.** Under MU1 each user stores their own inference
-credential, and `mocactl` onboarding asks for it. The control plane hands it to the harness per
-turn, as `Authorization: Bearer` to the credential's endpoint, so it must be a gateway token (or
-another Bearer-accepted token) for that endpoint. The operator's `ANTHROPIC_*` in `.env` still
-serves plain, unauthenticated `curl /turn`.
+**Each user brings their own credential.** Each user stores their own inference credential, and
+`mocactl` onboarding asks for it. The control plane hands it to the harness per turn, as
+`Authorization: Bearer` to the credential's endpoint, so it must be a token that endpoint accepts
+as Bearer (for example, a gateway token). The operator's `ANTHROPIC_*` in `.env` still serves
+plain, unauthenticated `curl /turn`.
 
 **Operator-key fallback (opt-in).** For a one-key trial, uncomment these in `.env` and run
 `docker compose up -d`:
@@ -198,59 +176,56 @@ SH_DEFAULT_INFERENCE_ENDPOINT=https://your-gateway.example
 #SH_OPERATOR_INFERENCE_HEADER=x-api-key
 ```
 
-The control plane refuses to boot on a token, header and endpoint that cannot work together, and
-`docker compose logs control-plane` names the setting to fix.
-
-When it's on, **every user who has not stored an inference credential spends the operator's key.**
-It's off by default, and `install.sh` never turns it on.
+The control plane refuses to boot on a token, header and endpoint that cannot work together.
+`docker compose logs control-plane` names the setting to fix. When the fallback is on, **every
+user who has not stored a credential spends the operator's key.** It is off by default, and
+`install.sh` never turns it on.
 
 **Where credentials live.** The control plane uses the file credential store
-(`SH_CREDENTIAL_STORE=file`) on the `moca-credentials` named volume. Each subject has one file,
-named by the hash of its login, and holds ciphertext sealed under `SH_CREDENTIAL_KEK`. Credentials
-survive `docker compose down && up`. They don't survive `down -v`, which removes the volume, or
-losing `.env`, which holds the KEK. Never change `SH_CREDENTIAL_KEK` or the signing keypair in
-`.env` on a stack that has users. A new KEK makes every stored credential undecryptable, and a new
-signing key invalidates every live token. The file store is for this single-host trial. For a VM
-deployment (test, staging, production), use the Vault store (`SH_CREDENTIAL_STORE=vault`, see
-[`packages/control-plane`](../../../packages/control-plane/README.md)).
+(`SH_CREDENTIAL_STORE=file`) on the `moca-credentials` named volume. Each user has one file of
+ciphertext sealed under `SH_CREDENTIAL_KEK`. Credentials survive `docker compose down && up`. They
+do not survive `down -v`, which removes the volume, or the loss of `.env`, which holds the KEK.
+**Never change `SH_CREDENTIAL_KEK` or the signing keypair on a stack that has users.** A new KEK
+makes every stored credential unreadable, and a new signing key invalidates every live token. The
+file store is for this single-host trial. For a VM deployment, use the Vault store
+(`SH_CREDENTIAL_STORE=vault`, see [`packages/control-plane`](../../../packages/control-plane/README.md)).
 
-**Auth on the supervisor.** It verifies session tokens against `SH_SESSION_TOKEN_PUBLIC_KEYS` and
-reaches the control plane at `http://control-plane:8080`. A present-but-invalid token is refused
-even with `SH_REQUIRE_AUTH=false`, which is why the two tiers' keys must come from the same
-`install.sh` run. `SH_REQUIRE_AUTH=true` in `.env` closes plain `/turn` too.
+**Auth on the supervisor.** The supervisor checks session tokens against
+`SH_SESSION_TOKEN_PUBLIC_KEYS`, and reaches the control plane at `http://control-plane:8080`. It
+refuses a token that is present but invalid, even with `SH_REQUIRE_AUTH=false`. That is why both
+sides' keys must come from the same `install.sh` run. Set `SH_REQUIRE_AUTH=true` in `.env` to
+require a session token for every turn, which turns plain `curl /turn` off.
 
 ## Upgrading
 
 Re-run `install.sh` (the same `curl … | sh` line). It fetches the current `docker-compose.yml`,
-keeps your `.env`, adds any credential the current stack requires (`MOCA_RELAY_EXEC_TOKEN`, and the
-control plane's four secrets once it is enabled), pulls the current images and then runs
-`docker compose up -d`. A bare `docker compose pull && docker compose up -d` in an existing
-directory runs the new images under the old compose file, which does not hand the relay
-`MOCA_RELAY_EXEC_TOKEN`, and the relay refuses to boot without it.
+keeps your `.env`, adds any credential the new stack requires, pulls the current images and runs
+`docker compose up -d`. Do not run a bare `docker compose pull && docker compose up -d` instead: it
+runs the new images under the old compose file, which may lack a setting the new images need (an
+older file does not pass the relay `MOCA_RELAY_EXEC_TOKEN`, and the relay refuses to boot without
+it).
 
 ## What the trial does not claim
 
-- **Persistence, but no backup or upgrade story.** Redis keeps sessions, the ownership index and the
-  lease store on the `moca-redis` named volume with AOF on, the same as the VM path (#410), so
-  `docker compose down && up` keeps them — as do the control plane's credentials, on their own
-  volume. `docker compose down -v` removes both and starts clean. Nothing here backs either volume
-  up, migrates one across a Redis image change, or bounds its growth. (The Valkey swap keeps
-  existing volumes readable — Valkey 9 loads Redis 7.x AOF/RDB — but nothing here verifies that.)
-- **No offline login.** Logging in goes through GitHub's device flow, so it needs internet access
-  and an OAuth app. A loopback-only development identity provider is a possible follow-up; it is
-  security-sensitive enough to need its own ADR.
-- **No hardening parity.** None of the systemd `[Service]` sandboxing in `deploy/vm/systemd/`
-  applies here. Containers run as uid 1000 with Docker's defaults, and there's no egress control.
-- **No network separation under podman-compose.** `moca-brain` and `moca-sandbox` are isolated
-  from each other on the Docker engine only (see "What runs" above).
+- **Persistence, but no backup.** Redis keeps sessions on the `moca-redis` named volume with AOF
+  on, and the control plane keeps credentials on `moca-credentials`. Both survive
+  `docker compose down && up`. Nothing backs them up, migrates them across a Redis image change,
+  or bounds their growth.
+- **No offline login.** Login goes through GitHub's device flow, so it needs internet access and
+  an OAuth app.
+- **No hardening.** The single VM's systemd sandboxing does not apply here. Containers run as uid
+  1000 with Docker's defaults, and sandbox egress is not filtered.
+- **No network separation under podman-compose** (see [What runs](#what-runs-and-the-one-constraint-on-its-shape)).
 - **One sandbox.** To add another, copy the `sandbox` service with a new `SANDBOX_ID`. Replicas
-  would all share one id and collide on a single `sh:sandbox:records` entry.
-- **No Firecracker/KVM tier.** The P4 microVM tier stays bare-metal/systemd-only.
+  would share one id and collide on one `sh:sandbox:records` entry.
+- **No microVM tier.** The [microVM tier](microvm-tier.md) needs a Linux host with KVM and
+  systemd.
 
-## Detachable turns
+## Tear it down
 
-`SH_TURN_DETACH=1` (the default here) lets a `mocactl` turn outlive its client: quit mid-turn, reopen,
-resume the session, and the turn's output is replayed, then streamed live. `GET /v1/turn?sessionId=`
-re-attaches (send `Last-Event-ID` to resume after a frame), `POST /v1/turn/cancel` cancels. A turn
-nobody watches ends after `SH_TURN_DETACHED_MAX_S` (1800); a finished turn stays replayable for
-`SH_TURN_LOG_TTL_S` (86400). See `docs/specs/2026-10-09-turn-reattach-design.md`.
+```bash
+cd ~/.serverless-harness && docker compose down      # stop; sessions and credentials survive
+cd ~/.serverless-harness && docker compose down -v   # stop and delete both volumes
+```
+
+To remove everything, run `docker compose down -v`, then delete `~/.serverless-harness`.
