@@ -765,7 +765,6 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 			counted = true
 		}
 		rp.parked = false
-		rp.leaseEnded = false
 
 		if rp.warming > 0 {
 			settled := rp.settled
@@ -851,6 +850,7 @@ func (p *pool) acquire(ctx context.Context, key string, lease bool) (VM, *runPoo
 			rp.inFlight++
 		}
 		rp.backoff = 0
+		rp.leaseEnded = false // only once a VM is handed over: a refused acquire keeps the cause
 		p.mu.Unlock()
 		return vm, rp, cause, nil
 	}

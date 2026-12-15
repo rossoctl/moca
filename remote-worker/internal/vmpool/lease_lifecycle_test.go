@@ -67,8 +67,8 @@ func TestColdCauseAfterALeaseEnds(t *testing.T) {
 	}
 }
 
-// The cause is spent by the Exec it explains: a second lease that ends by reset gives the
-// next Exec lease-ended again, but an Exec on a live lease is warm, with no cause.
+// The cause is spent by the Exec it explains: the next Exec, on the live lease, is warm,
+// with no cause.
 func TestLeaseEndedCauseIsClearedByTheNextAcquire(t *testing.T) {
 	p, lc, clk := leasePool(t, nil)
 	mustSetMode(t, p, "k", ModeLease, 1)
@@ -149,5 +149,31 @@ func TestLeaseEndedByADowngradeLogsItsIdle(t *testing.T) {
 	re := regexp.MustCompile(`vmpool: lease end workspace_key="k" .* reason=teardown_failed age=2m0s idle=2m0s idle_timeout=`)
 	if !re.MatchString(logs.String()) {
 		t.Fatalf("no lease end line matching %s in:\n%s", re, logs.String())
+	}
+}
+
+// A refused acquire runs nothing, so it does not spend the cause: after a memory-budget
+// refusal, the retry is still lease-ended, not exhausted.
+func TestLeaseEndedCauseSurvivesARefusedAcquire(t *testing.T) {
+	p, lc, clk := leasePool(t, nil)
+	mustSetMode(t, p, "k", ModeLease, 1)
+	mustExec(t, p, "k", leaseExecIdle("one", 30*time.Second))
+	clk.Advance(31 * time.Second)
+	leaseEnded(t, p, lc, LeaseEndIdle)
+
+	p.mu.Lock()
+	budget := p.cfg.MaxCommittedBytes
+	p.cfg.MaxCommittedBytes = 1 << 20
+	p.mu.Unlock()
+	_, err := p.Exec(t.Context(), "k", leaseExec("refused", 1), &capturingSink{})
+	if ReasonOf(err) != RefuseMemoryBudget {
+		t.Fatalf("Exec on a 1 MiB budget: err = %v, want %s", err, RefuseMemoryBudget)
+	}
+	p.mu.Lock()
+	p.cfg.MaxCommittedBytes = budget
+	p.mu.Unlock()
+
+	if got := coldAfter(t, p, "the retry"); got != ColdLeaseEnded {
+		t.Fatalf("retry after the refusal: cold cause = %q, want %q", got, ColdLeaseEnded)
 	}
 }
