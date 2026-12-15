@@ -1145,6 +1145,22 @@ describe('a pull of some paths (#1357)', () => {
   const touched = (patch: Buffer) =>
     [...patch.toString().matchAll(/^diff --git a\/(.*) b\/(.*)$/gm)].map((m) => m[2]);
 
+  it('names the PATH without changes, whatever names git warns of first (#1357)', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+    // A nested repository the agent named like the marker: add -A warns of it, quoting its name.
+    const nested = join(ws, 'sbx-nomatch:1');
+    mkdirSync(nested);
+    git(nested, 'init', '-q');
+    writeFileSync(join(nested, 'f'), 'x\n');
+    git(nested, 'add', 'f');
+    git(nested, '-c', 'user.name=a', '-c', 'user.email=a@example.invalid', 'commit', '-qm', 'n');
+    // bin has no change, src does: the refusal names bin.
+    await expect(
+      capture(exec, undefined, {}, { paths: ['bin', 'src'], exclude: [] }),
+    ).rejects.toThrow(/^bin: the sandbox has no changes there since the last pull/);
+  });
+
   it('takes the changes under PATH, less --exclude, and the baseline moves for those alone', async () => {
     const { ws, exec } = await pushed(repo());
     writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');

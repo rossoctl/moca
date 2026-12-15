@@ -610,8 +610,9 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(existsSync(join(h.r, 'imagetest'))).toBe(false);
     expect(await h.run(['status'])).toBe(0);
     expect(h.io.outs).toEqual(['  A imagetest/  11.7 MiB  30 files\n']);
+    // imagetest/ is all that is left: leaving it out takes nothing, and the pull says it is there.
     expect(await h.run(['pull', '--apply', '--exclude', 'imagetest'])).toBe(0);
-    expect(h.err()).toBe('nothing to pull');
+    expect(h.err()).toMatch(/^the paths given take none of the sandbox's changes/);
   });
 
   it('status says so when the list itself is over the output cap', async () => {
@@ -704,6 +705,35 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(statusRows(list([...many, add('a/bc/d', 2)], ['a/b']))).toEqual([
       { status: 'A', path: 'a/b/', files: MAX_DIR_FILES + 1, size: MAX_DIR_FILES + 1 },
       add('a/bc/d', 2),
+    ]);
+  });
+
+  it('status keeps a line for each file in a folded directory a reader may not look for there', () => {
+    const add = (path: string, size = 1) => ({ status: 'A' as const, path, size });
+    const list = (changes: ReturnType<typeof add>[], addedDirs: string[]): ChangeList => ({
+      changes,
+      addedDirs,
+      deletedDirs: [],
+      changedBytes: 0,
+      patchBytes: 0,
+      pullBytes: 0,
+    });
+    const files = Array.from({ length: MAX_DIR_FILES + 1 }, (_, i) => add(`vendor/f${i}`));
+    const own = [
+      add('vendor/pkg/AGENTS.md', 6), // agent instructions, which a pull writes
+      add('vendor/pkg/opencode.json', 5), // agent configuration, which a pull refuses
+      add('vendor/pkg/.npmrc', 4), // a dotfile, which ls hides
+      add('vendor/.github/workflows/ci.yml', 3), // in a dot directory
+    ];
+    const dirs = ['vendor', 'vendor/pkg', 'vendor/.github', 'vendor/.github/workflows'];
+    expect(statusRows(list([...files, ...own], dirs))).toEqual([
+      { status: 'A', path: 'vendor/', files: MAX_DIR_FILES + 1, size: MAX_DIR_FILES + 1 },
+      ...own,
+    ]);
+    // A dot directory status folds is still one line: its own name shows.
+    const dots = Array.from({ length: MAX_DIR_FILES + 1 }, (_, i) => add(`.cache/f${i}`));
+    expect(statusRows(list(dots, ['.cache']))).toEqual([
+      { status: 'A', path: '.cache/', files: MAX_DIR_FILES + 1, size: MAX_DIR_FILES + 1 },
     ]);
   });
 
@@ -810,6 +840,12 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     );
     expect(await h.run(['pull', '--apply', 'bin'])).toBe(1);
     expect(h.err()).toMatch(/^sbx: bin: the sandbox has no changes there since the last pull/);
+    // Every change left out: not "nothing to pull", which would say the sandbox has none.
+    expect(await h.run(['pull', '--apply', '--exclude', 'src'])).toBe(0);
+    expect(h.err()).toBe(
+      "the paths given take none of the sandbox's changes, so nothing was pulled; mocactl sbx " +
+        'status lists them',
+    );
     expect(readFileSync(join(h.r, 'src/app.py'), 'utf8')).toBe('print(1)\n');
     expect(await h.run(['status'])).toBe(0);
     expect(h.io.outs).toEqual(['  M src/app.py  9 B  +1 -1\n']);
@@ -914,6 +950,20 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
       symlinkSync(r, `${r}-link`);
       expect(pullSelection(r, `${r}-link/src`, ['a.py'], [])).toEqual({
         paths: ['src/a.py'],
+        exclude: [],
+      });
+      // An absolute path through that link, as macOS's /tmp is /private/tmp: git takes it.
+      expect(pullSelection(r, r, [`${r}-link/src/a.py`, `${r}-link`], [`${r}-link/src/`])).toEqual({
+        paths: ['src/a.py', '.'],
+        exclude: ['src'],
+      });
+      expect(pullSelection(r, r, [`${r}-link/..`], [])).toBe(
+        `${r}-link/.. is outside the repository`,
+      );
+      // A link inside the repository is a path of its own, as git takes it, not where it points.
+      symlinkSync(join(r, 'src'), join(r, 'alias'));
+      expect(pullSelection(r, r, [`${r}/alias/a.py`, 'alias'], [])).toEqual({
+        paths: ['alias/a.py', 'alias'],
         exclude: [],
       });
       expect(pullSelection(r, r, ['/elsewhere'], [])).toBe('/elsewhere is outside the repository');

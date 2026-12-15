@@ -375,7 +375,8 @@ function nestedRepo(root: string, p: string): string | undefined {
   return undefined;
 }
 
-const isPromptPath = (p: string) => folds(segments(p).at(-1)!).some((f) => PROMPT_FILES.has(f));
+export const isPromptPath = (p: string) =>
+  folds(segments(p).at(-1)!).some((f) => PROMPT_FILES.has(f));
 
 /** A prompt file's text without the block `sbx up` keeps between its markers (when one pair). */
 function outsideBlock(text: string | undefined): string {
@@ -1051,7 +1052,8 @@ export async function capture(
   });
   const nb = noBaseline(r);
   if (nb) throw nb;
-  const miss = /sbx-nomatch:(\d+)/.exec(r.stderr.toString())?.[1];
+  // The last line only: git's warnings before it (`add -A`'s) can quote any name the agent chose.
+  const miss = /(?:^|\n)sbx-nomatch:(\d+)\n$/.exec(r.stderr.toString())?.[1];
   const missed =
     r.exitCode === NO_MATCH && miss !== undefined ? records?.[Number(miss)] : undefined;
   if (missed !== undefined) {

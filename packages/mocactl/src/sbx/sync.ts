@@ -45,6 +45,8 @@ import {
   bindingUrl,
   capture,
   hasUnpulled,
+  isAgentConfigPath,
+  isPromptPath,
   listChanges,
   MAX_STDOUT,
   patchChanges,
@@ -240,24 +242,52 @@ export function pullSelection(
   return out;
 }
 
+/** `p` through its symlinks, or undefined when it does not exist. */
+function realOrNone(p: string): string | undefined {
+  try {
+    return realpathSync(p);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * `p` as a path from the root `top`, given from `here`, in the sandbox's form (`/` between names,
- * `.` for the root); from the workspace's root when there is no `top`. Undefined when it leaves
- * the root. `path` is this machine's (`path.win32` on Windows, where `\` separates names too).
+ * `p` as a path from the root `top` (a real path), given from `here` (one too), in the sandbox's
+ * form (`/` between names, `.` for the root); from the workspace's root when there is no `top`.
+ * Undefined when it leaves the root. `path` is this machine's (`path.win32` on Windows, where `\`
+ * separates names too); `real` resolves a path's symlinks, undefined when it does not exist.
  */
 export function pathFromRoot(
   top: string | undefined,
   here: string | undefined,
   p: string,
   path: PlatformPath = nodePath,
+  real: (p: string) => string | undefined = realOrNone,
 ): string | undefined {
   const slashed = (s: string) => (path.sep === '\\' ? s.replaceAll('\\', '/') : s);
+  const leaves = (s: string) => path.isAbsolute(s) || s === '..' || slashed(s).startsWith('../');
   let rel: string;
   if (top === undefined) {
     if (path.isAbsolute(p) || posix.isAbsolute(slashed(p))) return undefined;
     rel = posix.normalize(slashed(p));
   } else {
-    const r = path.relative(top, path.resolve(here!, p));
+    const abs = path.resolve(here!, p);
+    let r = path.relative(top, abs);
+    // An absolute path through a link to the root (macOS's /tmp is /private/tmp), taken as git
+    // takes one: the shortest leading part that resolves to the root stands for it, and the rest
+    // is literal, so a link inside the repository stays a path of its own.
+    if (leaves(r)) {
+      const { root } = path.parse(abs);
+      const names = abs.slice(root.length).split(path.sep).filter(Boolean);
+      for (let i = 1; i <= names.length; i++) {
+        const resolved = real(path.join(root, ...names.slice(0, i)));
+        if (resolved === undefined) break;
+        if (resolved === top) {
+          r = names.slice(i).join(path.sep);
+          break;
+        }
+      }
+    }
     // Another drive, on Windows: relative() can only give its absolute path.
     if (path.isAbsolute(r)) return undefined;
     rel = slashed(r);
@@ -280,7 +310,12 @@ export async function cmdPull(
   return withExec(c, id, factory, async (x) => {
     const { patch, tree, rest } = await capture(x.exec, undefined, { signal: c.signal }, f.select);
     if (patch.length === 0) {
-      c.io.err('nothing to pull');
+      c.io.err(
+        rest
+          ? "the paths given take none of the sandbox's changes, so nothing was pulled; " +
+              'mocactl sbx status lists them'
+          : 'nothing to pull',
+      );
       return SBX_EXIT.ok;
     }
     if (f.out !== undefined && f.out !== '-') {
@@ -310,7 +345,7 @@ export async function cmdPull(
     }
     // Listed only once applied and recorded, so a listing that fails can neither block the
     // apply nor change what its refusals say.
-    let changes: FileChange[];
+    let changes: FileChange[] | undefined;
     try {
       changes = await patchChanges(patch);
     } catch (err) {
@@ -318,14 +353,15 @@ export async function cmdPull(
         `applied the sandbox's changes (listing them failed: ` +
           `${sanitizeRemote(err instanceof Error ? err.message : String(err))})`,
       );
-      return SBX_EXIT.ok;
     }
-    const more = moreText(changes, MAX_LISTED);
-    c.io.err(
-      `applied the sandbox's changes to ${changesHead(changes)}:\n` +
-        changesText(changes.slice(0, MAX_LISTED)) +
-        (more ? `\n${more}` : ''),
-    );
+    if (changes) {
+      const more = moreText(changes, MAX_LISTED);
+      c.io.err(
+        `applied the sandbox's changes to ${changesHead(changes)}:\n` +
+          changesText(changes.slice(0, MAX_LISTED)) +
+          (more ? `\n${more}` : ''),
+      );
+    }
     if (rest) {
       c.io.err('the sandbox has other changes still to pull; mocactl sbx status lists them');
     }
@@ -391,7 +427,8 @@ export const MAX_DIR_FILES = 20;
  * lacks, holding more than MAX_DIR_FILES new files, is one line (`A dir/`, with their count and
  * total size), and so is a directory the agent removed with more than MAX_DIR_FILES files (`D
  * dir/`). The outermost such directory is the one listed. A file renamed or copied into a new
- * directory keeps a line of its own.
+ * directory keeps a line of its own, and so does one a reader may not think to look for there
+ * (ownLine).
  */
 export function statusRows(l: ChangeList): FileChange[] {
   const dirs = { A: new Set(l.addedDirs), D: new Set(l.deletedDirs) };
@@ -400,7 +437,7 @@ export function statusRows(l: ChangeList): FileChange[] {
   for (const ch of l.changes) {
     const kind = ch.status === 'A' || ch.status === 'D' ? ch.status : undefined;
     const top = kind && outermost(ch.path, dirs[kind]);
-    if (!kind || top === undefined) {
+    if (!kind || top === undefined || ownLine(ch.path, top)) {
       rows.push(ch);
       continue;
     }
@@ -423,6 +460,19 @@ export function statusRows(l: ChangeList): FileChange[] {
   return rows.sort(
     (a, b) => (b.size ?? 0) - (a.size ?? 0) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
   );
+}
+
+/**
+ * Whether `path`, in the directory `dir` that status folds, keeps a line of its own: agent
+ * configuration (which a pull refuses), agent instructions (which a pull writes, and an agent
+ * session reads), and a dotfile or a file in a dot directory below `dir`, which `ls` hides.
+ */
+function ownLine(path: string, dir: string): boolean {
+  if (isAgentConfigPath(path) || isPromptPath(path)) return true;
+  return path
+    .slice(dir.length + 1)
+    .split('/')
+    .some((s) => s.startsWith('.'));
 }
 
 /** The outermost of `dirs` that holds `path`, if any. */
