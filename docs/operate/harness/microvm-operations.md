@@ -296,7 +296,8 @@ serves none) and its snapshot manifest's hash.
 
 **`cold`** says why a command started a new VM, and is empty for a warm start: `first-exec` (a
 workspace the worker has not seen, or one dropped after `WorkspaceIdle`), `parked` (its standbys
-were dropped after `StandbyIdle` with no command), `lease-ended` (its lease ended, and a leased
+were dropped: after `StandbyIdle` with no command, or to free memory for an admission, which
+`budgetEvictions` in `/stats` counts), `lease-ended` (its lease ended, and a leased
 workspace keeps no standbys), or `exhausted` (no standby was ready: replenishment is behind the
 command rate, or a lease failed to start).
 
@@ -306,8 +307,9 @@ command rate, or a lease failed to start).
 vmpool: lease end workspace_key="<session id>" vm=vm-9 mode=lease reason=idle age=31m2s idle=5m0s idle_timeout=5m0s charge_mib=152
 ```
 
-- **`idle`** is how long the lease sat idle before it ended, from its last command's end: `0s`
-  when its own command ended it (`grace_limit`, for example).
+- **`idle`** is how long the lease sat idle before it ended, from its last command's end, whatever
+  the reason. It is `0s` when a command was running as the lease ended: its own command ending it,
+  or a reset or mode change cancelling one.
 - **`idle_timeout`** is the idle timeout that applied: the owner's request within the worker's floor
   and ceiling.
 - **`charge_mib`** is what the lease was charged against the memory budget: its last memory sample
