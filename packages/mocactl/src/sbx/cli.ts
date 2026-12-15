@@ -2243,7 +2243,15 @@ async function sbxMainWith(
           apply: values.apply === true,
           ...(values.out !== undefined ? { out: values.out } : {}),
           ...(root ? { root } : {}),
-          ...(pullSelect ? { select: pullSelect } : {}),
+          ...(pullSelect
+            ? {
+                select: pullSelect,
+                args: [
+                  ...positionals.slice(1),
+                  ...(values.exclude ?? []).flatMap((p) => ['--exclude', p]),
+                ],
+              }
+            : {}),
         },
         deps.cwd ?? process.cwd(),
         deps.execFactory,

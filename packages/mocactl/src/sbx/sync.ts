@@ -1,5 +1,6 @@
 import { realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, posix, relative, resolve } from 'node:path';
+import nodePath, { join, posix, resolve, type PlatformPath } from 'node:path';
+import { q } from '@moca/sandbox-client';
 import { ApiError, TOKEN_CODES } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
 import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
@@ -200,7 +201,12 @@ export interface PullFlags {
   root?: string;
   /** The changes to take: PATHs and --exclude PATHs, from the root (pullSelection). */
   select?: PullSelection;
+  /** Those arguments as given (`src`, `--exclude`, `src/scratch`), for a hint to repeat. */
+  args?: string[];
 }
+
+/** `s` as one shell word: bare when it needs no quoting. */
+const shellWord = (s: string): string => (/^[\w@%+=:,./-]+$/.test(s) ? s : q(s));
 
 /**
  * pull's PATHs and --exclude PATHs as PullSelection's paths from the root, or why one cannot be:
@@ -217,12 +223,6 @@ export function pullSelection(
   const top = root === undefined ? undefined : realpathSync(root);
   // The real directory, as git gives the root: on macOS, /tmp is /private/tmp.
   const here = top === undefined ? undefined : realpathSync(cwd);
-  const from = (p: string): string | undefined => {
-    if (top === undefined && posix.isAbsolute(p)) return undefined;
-    const rel = top === undefined ? posix.normalize(p) : relative(top, resolve(here!, p));
-    if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return undefined;
-    return rel === '' || rel === '.' || rel === './' ? '.' : rel.replace(/\/+$/, '');
-  };
   const out: PullSelection = { paths: [], exclude: [] };
   for (const [list, given] of [
     [out.paths, paths],
@@ -230,7 +230,7 @@ export function pullSelection(
   ] as const) {
     for (const p of given) {
       if (p === '') return 'a PATH is empty';
-      const rel = from(p);
+      const rel = pathFromRoot(top, here, p);
       if (rel === undefined) {
         return `${p} is outside the ${top === undefined ? "sandbox's workspace" : 'repository'}`;
       }
@@ -238,6 +238,32 @@ export function pullSelection(
     }
   }
   return out;
+}
+
+/**
+ * `p` as a path from the root `top`, given from `here`, in the sandbox's form (`/` between names,
+ * `.` for the root); from the workspace's root when there is no `top`. Undefined when it leaves
+ * the root. `path` is this machine's (`path.win32` on Windows, where `\` separates names too).
+ */
+export function pathFromRoot(
+  top: string | undefined,
+  here: string | undefined,
+  p: string,
+  path: PlatformPath = nodePath,
+): string | undefined {
+  const slashed = (s: string) => (path.sep === '\\' ? s.replaceAll('\\', '/') : s);
+  let rel: string;
+  if (top === undefined) {
+    if (path.isAbsolute(p) || posix.isAbsolute(slashed(p))) return undefined;
+    rel = posix.normalize(slashed(p));
+  } else {
+    const r = path.relative(top, path.resolve(here!, p));
+    // Another drive, on Windows: relative() can only give its absolute path.
+    if (path.isAbsolute(r)) return undefined;
+    rel = slashed(r);
+  }
+  if (rel === '..' || rel.startsWith('../')) return undefined;
+  return rel === '' || rel === '.' || rel === './' ? '.' : rel.replace(/\/+$/, '');
 }
 
 /**
@@ -266,14 +292,18 @@ export async function cmdPull(
       else c.io.out(patch.toString());
     }
     if (!f.apply) return SBX_EXIT.ok;
-    await applyPatch(f.root!, patch, { warn: (w) => say(c, w) });
+    const pullArgs = (f.args ?? []).map((a) => ` ${shellWord(a)}`).join('');
+    await applyPatch(f.root!, patch, { warn: (w) => say(c, w), pullArgs, rest });
     try {
       await advanceBaseline(x.exec, undefined, tree, { signal: c.signal });
     } catch (err) {
       say(
         c,
         `applied the sandbox's changes here, but advancing its baseline failed, so the next pull ` +
-          `shows them again (mocactl sbx push --force makes the sandbox match this tree): ` +
+          'shows them again ' +
+          (rest
+            ? '(the sandbox has other changes, not pulled: take them before making it match this tree with mocactl sbx push --force, which discards them): '
+            : '(mocactl sbx push --force makes the sandbox match this tree): ') +
           (err instanceof Error ? err.message : String(err)),
       );
       return SBX_EXIT.failed;
@@ -327,6 +357,16 @@ export async function cmdStatus(c: SbxCtx, id: string, factory?: ExecFactory): P
 
 /** The patch's size, and whether one pull carries it (with the tree id's line before it). */
 export function patchSizeText(l: ChangeList): string {
+  const part = 'a pull can name the paths to take, or to leave out (--exclude)';
+  if (l.unmeasured === 'large') {
+    return (
+      `the changed files come to ${sizeText(l.changedBytes)}, before and after, too much to ` +
+      `build their patch here to measure it; ${part}`
+    );
+  }
+  if (l.patchBytes === undefined || l.pullBytes === undefined) {
+    return `building the patch to measure it failed in the sandbox; ${part}`;
+  }
   if (l.pullBytes <= MAX_STDOUT) {
     return (
       `the patch is ${sizeText(l.patchBytes)}: mocactl sbx pull prints it; mocactl sbx pull ` +
@@ -339,7 +379,7 @@ export function patchSizeText(l: ChangeList): string {
   return (
     `the patch is ${near ? `${l.patchBytes} bytes` : sizeText(l.patchBytes)}, over the ` +
     `${near ? `${limit} bytes` : `${MAX_STDOUT >> 20} MiB`} one pull carries, so a pull of all ` +
-    'of it is refused; a pull can name the paths to take, or to leave out (--exclude)'
+    `of it is refused; ${part}`
   );
 }
 

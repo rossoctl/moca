@@ -1093,27 +1093,47 @@ export interface ChangeList {
   /** The directories the baseline lacks, and those the workspace no longer has. */
   addedDirs: string[];
   deletedDirs: string[];
-  /** The patch's size, and what a pull returns: the patch after its line with the tree id. */
-  patchBytes: number;
-  pullBytes: number;
+  /** The changed files' sizes, before and after, added up: what building the patch reads. */
+  changedBytes: number;
+  /**
+   * The patch's size, and what a pull returns: the patch after its line with the tree id. Absent
+   * when the patch was not built (`unmeasured`).
+   */
+  patchBytes?: number;
+  pullBytes?: number;
+  /** Why not: the changed files are over MEASURE_MAX (`large`), or building the patch failed. */
+  unmeasured?: 'large' | 'failed';
 }
 
 /**
- * The listing, run after STATE: the patch's size (built and counted in the sandbox, never sent),
- * then the scratch file `$x/l`'s line count and lines, then two `cat-file` size lines for each of
- * its records (old side, new side).
+ * The most the changed files may hold, before and after, for `status` to build their patch to
+ * measure it. git reads both sides of a binary file whole to build its part of the patch, so a
+ * file of some GiB could exhaust the sandbox's memory, or the time an Exec has, before a list
+ * that needs none of that came back.
+ */
+export const MEASURE_MAX = 256 << 20;
+
+/**
+ * The listing, run after STATE: the scratch file `$x/l`'s length (with the tree id's) and lines,
+ * then `$x/s`, two `cat-file` size lines for each of its records (old side, new side; `- missing`
+ * for a directory's, which is no file's size), then the patch's size, built and counted in the
+ * sandbox and never sent: `-` when its files hold over `measureMax` bytes, `!` when building it
+ * failed (STATE's pipefail gives git's status, not wc's). The list comes first, so neither
+ * stops it.
  *
  * `$x/l` holds one raw record for each changed file and, with `-t`, each changed directory, then
  * one numstat line for each file, in the same order. git quotes a path with a line break or a tab,
  * and with `core.quotePath` one with a byte over 0x7f, so each line is one record in ASCII, and a
  * name cannot pass for a record or move the ids cat-file gets.
  */
-const LIST =
-  `p=$(${PATCH} | wc -c) && ` +
+const listCommand = (measureMax: number) =>
   `${G} -c core.quotePath=true diff --raw -t --numstat --no-abbrev --no-color --no-ext-diff --no-textconv "$b" "$t" > "$x/l" && ` +
-  `n=$(wc -l < "$x/l") && printf '%s %s %s\\n' $p \${#t} $n && cat "$x/l" && ` +
-  `while read -r m _ o w _; do case $m in :*) printf '%s\\n%s\\n' "$o" "$w";; esac; done < "$x/l" | ` +
-  `${G} cat-file --batch-check='%(objectsize)'`;
+  `{ while read -r m n o w _; do case $m in :*) case "$m $n" in *040000*) o=- w=-;; esac; printf '%s\\n%s\\n' "$o" "$w";; esac; done < "$x/l" | ` +
+  `${G} cat-file --batch-check='%(objectsize)' > "$x/s"; } && ` +
+  `n=$(wc -l < "$x/l") && printf '%s %s\\n' \${#t} $n && cat "$x/l" "$x/s" && ` +
+  `z=0 && while read -r v; do case $v in ''|*[!0-9]*) ;; *) z=$((z + v));; esac; done < "$x/s" && ` +
+  `if [ "$z" -gt ${measureMax} ]; then p=-; else p=$(${PATCH} | wc -c) || p='!'; fi && ` +
+  `printf '%s\\n' $p`;
 
 const RAW_RE = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*\t(.+)$/;
 const NUMSTAT_RE = /^(\d+|-)\t(\d+|-)\t/;
@@ -1133,14 +1153,16 @@ const RAW_STATUS: Record<string, FileChange['status']> = {
  * The sandbox's changes since the baseline, file by file, with sizes, and the patch's size: what
  * `sbx status` shows. Built in the sandbox from the same tree a pull diffs, new files included, so
  * only the listing comes back, whatever the patch's size. Refused only when the listing itself is
- * over the 8 MiB cap (tens of thousands of files).
+ * over the 8 MiB cap (tens of thousands of files). `measureMax`: a test's smaller MEASURE_MAX.
  */
 export async function listChanges(
   exec: Exec,
   ws = WORKSPACE,
   o: SyncOpts = {},
+  measureMax = MEASURE_MAX,
 ): Promise<ChangeList> {
-  const r = await exec(`cd ${q(ws)} && ${STATE} && ${NEED_BASELINE} && ${LIST}`, {
+  const command = `cd ${q(ws)} && ${STATE} && ${NEED_BASELINE} && ${listCommand(measureMax)}`;
+  const r = await exec(command, {
     timeoutS: SYNC_TIMEOUT_S,
     ...(o.signal ? { signal: o.signal } : {}),
   });
@@ -1160,13 +1182,14 @@ export async function listChanges(
   return list;
 }
 
-/** LIST's output as a ChangeList; undefined if it is not in LIST's shape. */
+/** listCommand's output as a ChangeList; undefined if it is not in that shape. */
 function parseList(out: string): ChangeList | undefined {
   const lines = out.split('\n');
   if (lines.pop() !== '') return undefined;
-  const head = /^(\d+) (\d+) (\d+)$/.exec(lines[0] ?? '');
-  if (!head) return undefined;
-  const [patchBytes, treeLine, n] = head.slice(1).map(Number) as [number, number, number];
+  const head = /^(\d+) (\d+)$/.exec(lines[0] ?? '');
+  const patch = /^(\d+|-|!)$/.exec(lines.pop() ?? '')?.[1];
+  if (!head || patch === undefined) return undefined;
+  const [treeLine, n] = head.slice(1).map(Number) as [number, number];
   const sizes = lines.slice(1 + n);
   const sizeAt = (i: number): number | undefined =>
     /^\d+$/.test(sizes[i] ?? '') ? Number(sizes[i]) : undefined;
@@ -1201,7 +1224,13 @@ function parseList(out: string): ChangeList | undefined {
   }
   if (counts.length !== changes.length || sizes.length !== 2 * records) return undefined;
   changes.forEach((ch, i) => Object.assign(ch, counts[i]));
-  return { changes, addedDirs, deletedDirs, patchBytes, pullBytes: treeLine + 1 + patchBytes };
+  // As the sandbox added them, to decide whether to build the patch: files only, both sides.
+  const changedBytes = sizes.reduce((n, s) => n + (/^\d+$/.test(s) ? Number(s) : 0), 0);
+  const list: ChangeList = { changes, addedDirs, deletedDirs, changedBytes };
+  if (patch === '-') list.unmeasured = 'large';
+  else if (patch === '!') list.unmeasured = 'failed';
+  else Object.assign(list, { patchBytes: Number(patch), pullBytes: treeLine + 1 + Number(patch) });
+  return list;
 }
 
 /**
@@ -1527,9 +1556,21 @@ export async function applyPatch(
   o: {
     /** A warning for the user (stderr): a prompt file changed outside the sbx block. */
     warn?: (s: string) => void;
+    /**
+     * The pull's own PATH and --exclude arguments, shell-quoted with a space before each, which
+     * each command a refusal suggests repeats: without them it would take what they left out.
+     */
+    pullArgs?: string;
+    /**
+     * The sandbox has changes this pull left out. `push --force` would discard them, so a refusal
+     * says to take them first.
+     */
+    rest?: boolean;
   } = {},
 ): Promise<string[]> {
   if (patch.length === 0) return [];
+  const args = o.pullArgs ?? '';
+  const look = `Look at it with mocactl sbx pull -o FILE${args}`;
   const dir = mkdtempSync(join(tmpdir(), 'sbx-pull-'));
   const f = join(dir, 'sbx.patch');
   writeFileSync(f, patch, { mode: 0o600 });
@@ -1541,7 +1582,7 @@ export async function applyPatch(
     if (gitPaths.length) {
       throw new PushError(
         `the patch writes ${list(gitPaths)}, inside a repository's .git, which a pull never ` +
-          'changes; nothing was changed. Look at it with mocactl sbx pull -o FILE',
+          `changes; nothing was changed. ${look}`,
       );
     }
     const nested = touched.flatMap((p) => {
@@ -1551,15 +1592,14 @@ export async function applyPatch(
     if (nested.length) {
       throw new PushError(
         `the patch writes ${list(nested)}, inside a submodule or nested repository, which a ` +
-          'push never sends and a pull never changes; nothing was changed. Look at it with ' +
-          'mocactl sbx pull -o FILE',
+          `push never sends and a pull never changes; nothing was changed. ${look}`,
       );
     }
     const binding = touched.filter(isBindingPath);
     if (binding.length) {
       throw new PushError(
         `the patch writes ${list(binding)}, this repository's sandbox binding, which a pull never ` +
-          'changes; nothing was changed. Look at it with mocactl sbx pull -o FILE',
+          `changes; nothing was changed. ${look}`,
       );
     }
     // The sandbox cannot be trusted with what runs on this machine: a patch that rewrites the
@@ -1573,8 +1613,8 @@ export async function applyPatch(
         `the patch writes ${list(config.map((p) => `${p} (${why(p)})`))}: local ` +
           'agent configuration, hooks, or what git reads to run them, which could run commands on ' +
           'this machine, outside the sandbox, so a pull never writes them; nothing was changed. ' +
-          'Save the patch with mocactl sbx pull -o FILE, review it, and apply what you want by hand ' +
-          '(git apply --exclude=PATH FILE leaves a file out)',
+          `Save the patch with mocactl sbx pull -o FILE${args}, review it, and apply what you ` +
+          'want by hand (git apply --exclude=PATH FILE leaves a file out)',
       );
     }
     const prompts = touched.filter(isPromptPath);
@@ -1605,7 +1645,7 @@ export async function applyPatch(
         `the patch does not apply here, and it touches files with local changes not yet ` +
           `committed (${list(local)}), so no 3-way merge was tried; nothing was changed. ` +
           (failing.length ? `It also does not apply to ${list(failing)} as committed. ` : '') +
-          'Commit or stash the local changes, then run mocactl sbx pull --apply again ' +
+          `Commit or stash the local changes, then run mocactl sbx pull --apply${args} again ` +
           `(git said: ${gitText(plainErr)})`,
       );
     }
@@ -1615,8 +1655,11 @@ export async function applyPatch(
     if (conflicts.length) {
       throw new PushError(
         `the patch conflicts with local commits in ${list(conflicts)}; nothing was applied. ` +
-          'Save it with mocactl sbx pull -o FILE and merge it by hand (git apply --3way FILE), ' +
-          'then make the sandbox match with mocactl sbx push --force',
+          `Save it with mocactl sbx pull -o FILE${args} and merge it by hand (git apply --3way ` +
+          'FILE), then make the sandbox match with mocactl sbx push --force' +
+          (o.rest
+            ? ", once you have taken the sandbox's other changes: it discards what was not pulled"
+            : ''),
       );
     }
     try {

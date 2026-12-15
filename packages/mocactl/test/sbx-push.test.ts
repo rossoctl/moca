@@ -1018,6 +1018,8 @@ describe("status's list of changes, built in the sandbox (#1357)", () => {
     ]);
     expect(l.addedDirs).toEqual(['imagetest', 'imagetest/sub']);
     expect(l.deletedDirs).toEqual(['bin']);
+    // Both sides of each file, deletions' and modifications' old ones included; no directory's.
+    expect(l.changedBytes).toBe(19 + 3 + (9 + 18) + 4);
     // The sizes a pull would bring back, though no patch came back here.
     const { patch, tree } = await capture(exec);
     expect(l.patchBytes).toBe(patch.length);
@@ -1083,12 +1085,49 @@ describe("status's list of changes, built in the sandbox (#1357)", () => {
       changes: [],
       addedDirs: [],
       deletedDirs: [],
+      changedBytes: 0,
       patchBytes: 0,
       pullBytes: expect.any(Number),
     });
     const { ws, exec: bare } = localWorkspace();
     writeFileSync(join(ws, 'agent-work.txt'), 'x');
     await expect(listChanges(bare)).rejects.toThrow(/no baseline/);
+  });
+
+  it('lists, but builds no patch to measure, when the files hold more than it measures', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(22)\n');
+    mkdirSync(join(ws, 'new'));
+    writeFileSync(join(ws, 'new/big.bin'), Buffer.alloc(1000));
+    const all = 9 + 10 + 1000; // both sides of src/app.py, and the new file
+    const at = await listChanges(exec, undefined, {}, all);
+    expect(at.changedBytes).toBe(all);
+    expect(at.unmeasured).toBeUndefined();
+    expect(at.patchBytes).toBe((await capture(exec)).patch.length);
+    // A byte more than it measures: the same list, with no patch built.
+    expect(await listChanges(exec, undefined, {}, all - 1)).toEqual({
+      ...at,
+      patchBytes: undefined,
+      pullBytes: undefined,
+      unmeasured: 'large',
+    });
+  });
+
+  it('still lists the changes when building the patch to measure it fails', async () => {
+    const { ws, exec } = await pushed(repo());
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+    // An option git refuses fails the patch's build, as a want of memory would.
+    let broken = 0;
+    const failing: typeof exec = (cmd, o) =>
+      exec(
+        cmd.replaceAll(' diff --binary ', () => (broken++, ' diff --no-such-option --binary ')),
+        o,
+      );
+    const l = await listChanges(failing);
+    expect(broken).toBe(1);
+    expect(l.changes).toEqual([{ status: 'M', path: 'src/app.py', size: 9, added: 1, deleted: 1 }]);
+    expect(l.unmeasured).toBe('failed');
+    expect(l.patchBytes).toBeUndefined();
   });
 
   it('lists a patch far over the output cap, which a pull refuses', async () => {

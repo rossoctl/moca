@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { randomFillSync } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 import {
   ExecMachineryError,
   leaseNotice,
@@ -30,6 +30,7 @@ import {
   MAX_DIR_FILES,
   MAX_LISTED,
   patchSizeText,
+  pathFromRoot,
   pullSelection,
   sizeText,
   statusRows,
@@ -690,6 +691,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
       changes,
       addedDirs,
       deletedDirs: [],
+      changedBytes: 0,
       patchBytes: 0,
       pullBytes: 0,
     });
@@ -710,6 +712,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
       changes: [],
       addedDirs: [],
       deletedDirs: [],
+      changedBytes: patchBytes,
       patchBytes,
       pullBytes: 41 + patchBytes, // a SHA-1 tree id and its line break
     });
@@ -723,6 +726,22 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(patchSizeText(at(48 << 20))).toBe(
       'the patch is 48.0 MiB, over the 8 MiB one pull carries, so a pull of all of it is ' +
         'refused; a pull can name the paths to take, or to leave out (--exclude)',
+    );
+    // Not measured: the files are too big to build their patch, or building it failed.
+    const unmeasured = (why: 'large' | 'failed'): ChangeList => ({
+      changes: [],
+      addedDirs: [],
+      deletedDirs: [],
+      changedBytes: 3 * 2 ** 30,
+      unmeasured: why,
+    });
+    expect(patchSizeText(unmeasured('large'))).toBe(
+      'the changed files come to 3.0 GiB, before and after, too much to build their patch here ' +
+        'to measure it; a pull can name the paths to take, or to leave out (--exclude)',
+    );
+    expect(patchSizeText(unmeasured('failed'))).toBe(
+      'building the patch to measure it failed in the sandbox; a pull can name the paths to ' +
+        'take, or to leave out (--exclude)',
     );
   });
 
@@ -796,6 +815,71 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(h.io.outs).toEqual(['  M src/app.py  9 B  +1 -1\n']);
   });
 
+  it('a refused pull of some paths repeats them in each command it suggests (#1357)', async () => {
+    const h = harness();
+    expect(await h.run(['up'])).toBe(0);
+    const ws = h.ws.get(NEW).ws;
+    writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+    writeFileSync(join(ws, 'todo.txt'), 'new\n');
+    mkdirSync(join(ws, 'src/my scratch'));
+    writeFileSync(join(ws, 'src/my scratch/x.txt'), 'x\n');
+    writeFileSync(join(h.r, 'src/app.py'), 'print("local")\n');
+    // Without them, the retry would take the scratch directory and todo.txt too.
+    const args = ['src', '--exclude', 'src/my scratch'];
+    expect(await h.run(['pull', '--apply', ...args])).toBe(1);
+    expect(h.err()).toContain(
+      "then run mocactl sbx pull --apply src --exclude 'src/my scratch' again (git said:",
+    );
+    // Committed, the edit conflicts. push --force would discard todo.txt and the scratch
+    // directory, not yet pulled, so it waits for them.
+    git(h.r, 'commit', '-qam', 'local');
+    expect(await h.run(['pull', '--apply', ...args])).toBe(1);
+    expect(h.err()).toBe(
+      'sbx: the patch conflicts with local commits in src/app.py; nothing was applied. Save it ' +
+        "with mocactl sbx pull -o FILE src --exclude 'src/my scratch' and merge it by hand " +
+        '(git apply --3way FILE), then make the sandbox match with mocactl sbx push --force, ' +
+        "once you have taken the sandbox's other changes: it discards what was not pulled",
+    );
+    // A pull of all of it leaves nothing for push --force to discard.
+    expect(await h.run(['pull', '--apply'])).toBe(1);
+    expect(h.err()).toMatch(
+      /Save it with mocactl sbx pull -o FILE and merge .*with mocactl sbx push --force$/,
+    );
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'when the baseline cannot advance after a pull of some paths, push --force waits for the rest',
+    async () => {
+      for (const [args, hint] of [
+        [
+          ['src'],
+          '(the sandbox has other changes, not pulled: take them before making it match this ' +
+            'tree with mocactl sbx push --force, which discards them): ',
+        ],
+        [[], '(mocactl sbx push --force makes the sandbox match this tree): '],
+      ] as const) {
+        const h = harness();
+        expect(await h.run(['up'])).toBe(0);
+        const ws = h.ws.get(NEW).ws;
+        writeFileSync(join(ws, 'src/app.py'), 'print(2)\n');
+        writeFileSync(join(ws, 'notes.md'), 'changed\n');
+        // The baseline's ref cannot be rewritten: its directory takes no lock file.
+        const refs = join(ws, '.git/refs/sbx');
+        chmodSync(refs, 0o500);
+        try {
+          expect(await h.run(['pull', '--apply', ...args])).toBe(1);
+        } finally {
+          chmodSync(refs, 0o755);
+        }
+        expect(h.err()).toContain(
+          "sbx: applied the sandbox's changes here, but advancing its baseline failed, so the " +
+            `next pull shows them again ${hint}`,
+        );
+        expect(readFileSync(join(h.r, 'src/app.py'), 'utf8')).toBe('print(2)\n');
+      }
+    },
+  );
+
   it("pull --sandbox outside a repository takes PATHs from the workspace's root", async () => {
     const h = harness();
     expect(await h.run(['up'])).toBe(0);
@@ -841,6 +925,26 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
       rmSync(r, { recursive: true, force: true });
       rmSync(`${r}-link`, { force: true });
     }
+  });
+
+  it("pathFromRoot gives a Windows path in the sandbox's form, and refuses one that leaves", () => {
+    const w = win32;
+    expect(pathFromRoot('C:\\repo', 'C:\\repo\\src', 'app.py', w)).toBe('src/app.py');
+    expect(pathFromRoot('C:\\repo', 'C:\\repo\\src', '..\\docs\\', w)).toBe('docs');
+    expect(pathFromRoot('C:\\repo', 'C:\\repo\\src', '.', w)).toBe('src');
+    expect(pathFromRoot('C:\\repo', 'C:\\repo', 'C:\\repo\\a\\b', w)).toBe('a/b');
+    expect(pathFromRoot('C:\\repo', 'C:\\repo', '.', w)).toBe('.');
+    expect(pathFromRoot('C:\\repo', 'C:\\repo\\src', '..\\..\\x', w)).toBeUndefined();
+    // Another drive: relative() can only give its absolute path.
+    expect(pathFromRoot('C:\\repo', 'C:\\repo', 'D:\\repo\\a', w)).toBeUndefined();
+    // Outside a repository, from the workspace's root, in either separator.
+    expect(pathFromRoot(undefined, undefined, 'src\\app.py', w)).toBe('src/app.py');
+    expect(pathFromRoot(undefined, undefined, 'src\\..\\..\\x', w)).toBeUndefined();
+    expect(pathFromRoot(undefined, undefined, 'C:\\x', w)).toBeUndefined();
+    expect(pathFromRoot(undefined, undefined, '\\x', w)).toBeUndefined();
+    // Elsewhere, \ is part of a name, as git takes it.
+    expect(pathFromRoot(undefined, undefined, 'a\\b', posix)).toBe('a\\b');
+    expect(pathFromRoot('/repo', '/repo', 'a\\b', posix)).toBe('a\\b');
   });
 
   it('pull -o FILE writes the patch there; pull --sandbox works outside a repository', async () => {
