@@ -115,7 +115,7 @@ function wrong(md: string, file: string): string[] {
 describe('the mocactl sbx commands in the docs', () => {
   it('each name a command in mocactl sbx --help', () => {
     const files = docFiles();
-    expect(files).toContain('docs/get-started/sandbox-quickstart.md');
+    expect(files).toContain('docs/get-started/index.md');
     const all = files.flatMap((f) => invocations(readFileSync(join(ROOT, f), 'utf8')));
     // A parse that finds nothing would pass vacuously.
     expect(all.length).toBeGreaterThan(50);

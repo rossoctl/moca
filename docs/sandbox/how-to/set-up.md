@@ -7,7 +7,7 @@ sidebar_position: 1
 > **Preview.** Moca Sandbox is implemented but not yet declared Stable; interfaces and
 > limits may change. Known limits: [Limits](../concepts/limits.md).
 
-This page covers the setup tasks beyond the [quickstart](../../get-started/sandbox-quickstart.md):
+This page covers the setup tasks beyond the [quickstart](../../get-started/index.md):
 installing or upgrading `mocactl`, picking a template and a lifetime, working in several
 worktrees, and moving to another deployment. For one piece of work end to end, through commit and
 pull request, see [From `sbx up` to a pull request](sbx-up-flow.md).

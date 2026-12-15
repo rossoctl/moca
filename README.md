@@ -45,14 +45,14 @@ cd <your repository> && mocactl sbx up     # then run claude or opencode as usua
 mocactl sbx pull --apply                   # take the agent's work back
 ```
 
-Next step: the [sandbox quickstart](docs/get-started/sandbox-quickstart.md).
+Next step: the [sandbox quickstart](docs/get-started/index.md).
 
 ## Documentation
 
 | You are…                    | Start at                                                                                           |
 | --------------------------- | -------------------------------------------------------------------------------------------------- |
 | Evaluating moca             | [Overview](docs/index.md): the two capabilities, how they relate, and when to use each             |
-| Using the sandbox service   | [Sandbox quickstart](docs/get-started/sandbox-quickstart.md)                                       |
+| Using the sandbox service   | [Sandbox quickstart](docs/get-started/index.md)                                                    |
 | Building on the harness     | [Harness quickstart](docs/get-started/harness-quickstart.md)                                       |
 | Deploying or operating moca | [Deploy Moca Sandbox](docs/operate/index.md); [deploy Moca Harness](docs/operate/harness/index.md) |
 
