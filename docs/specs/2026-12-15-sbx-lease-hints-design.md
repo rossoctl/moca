@@ -12,7 +12,7 @@ Builds on:
 
 - Clients report facts about a session's turns with a new `LeaseHint` call; the worker decides when to end the lease, never later than today's rules allow.
 - Sessions are known from keepalives and Execs; the lease ends once every session on the sandbox has passed its deadline.
-- Hints travel through the session's MCP server, or the direct path (a hint-only token) when there is none; the direct path ships first (§9).
+- Hints name the session's MCP server and travel through its socket, or the direct path (a hint-only token) until the socket ships; the direct path ships first (§9).
 - Timing starts as one worker default, in a lookup that later per-kind, per-template, per-sandbox and per-agent values can join as settings.
 - The relay forwards hints and keepalives as raw bytes, so later fields need no relay change.
 
@@ -103,7 +103,7 @@ SH_LEASE_TIMING_BY_AGENT='codex=after_turn:<s>'                              # l
 
 # senders (mocactl)
 mocactl sbx hint turn-end                          # via the session's MCP server
-mocactl sbx hint turn-end --session S --agent A    # direct path, when there is no MCP server
+mocactl sbx hint turn-end --session S              # direct path, naming an MCP server's session itself
 mocactl sbx hook stop --agent claude-code          # an agent's adapter, hook JSON on stdin; sbx up installs it
 mocactl sbx up --session-kind unattended           # later: the session's kind, in the MCP server's config
 ```
@@ -222,7 +222,7 @@ flowchart LR
 
 | Option                                                                        | For                                                                                                                                          | Against                                                                                                                            |
 | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| **MCP server, with the direct path when there is none (proposed)**            | No mint per hint; no detached process racing the hook's timeout; hints arrive in order; the session is the MCP server, so no id to correlate | A local socket in the MCP server; finding the right one when two windows share a repository                                        |
+| **MCP server, with the direct path until its socket ships (proposed)**        | No mint per hint; no detached process racing the hook's timeout; hints arrive in order; the session is the MCP server, so no id to correlate | A local socket in the MCP server; finding the right one when two windows share a repository                                        |
 | **The direct path only:** each hint mints its own token and goes to the relay | No new client-side channel; works for any sender                                                                                             | A mint and a gRPC call per hint; sent in the background, so out of order (hence `seq`); the session id must match the MCP server's |
 | **The control plane takes hints and decides when leases end**                 | One HTTPS call; policy in one place                                                                                                          | No path from the control plane to workers (they dial out to the relay); the decision sits away from the lease it acts on           |
 
@@ -326,7 +326,7 @@ A hint needs a sandbox token, whose holder can already keep the lease alive. No 
 
 ## 9. Calls made in this design (for review)
 
-- **Path:** hints go through the session's MCP server; the direct path is for when there is none (§4.1).
+- **Path:** hints go through the session's MCP server; the direct path carries them until its socket ships (§4.1).
 - **Direct path first:** it ships before the MCP server's socket, so shadow mode can start with no new channel between hooks and the MCP server. It names the session from the MCP server's record only when one live server has a record for the repository, and otherwise sends nothing; the socket follows once finding a hook's MCP server is verified per agent (§3.3).
 - **Call shape:** a new `LeaseHint` call, not a `LeaseControl` operation (§4.2).
 - **Sessions:** on keepalives and Execs, with keepalives from the MCP server's startup (§4.3).
