@@ -57,7 +57,7 @@ spec:
                 configMapKeyRef:
                   { name: sbx-settings, key: SH_SANDBOX_MAX_CONCURRENT_CREATES, optional: true }
             # The lease policy (lease-mode spec §8.1). Optional: absent, the control plane's
-            # defaults apply -- per-exec,lease,lease+processes (levels 1 and 2 allowed, #844) and
+            # defaults apply -- per-exec,lease,lease+processes (levels 1 and 2 allowed: #844, then #1288) and
             # 1800 s for both ceilings.
             - name: SH_SANDBOX_MODES_ALLOWED
               valueFrom:

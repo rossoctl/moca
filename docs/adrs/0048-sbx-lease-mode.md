@@ -74,8 +74,9 @@ Decisions taken during design, each recorded in the spec with its section:
    ends. E17 measures how often. _(user)_
 8. **The mode can change on a live sandbox, by its owner only, through `mocactl`**, with the user API
    token. The agent gets no tool to change the mode. An upgrade needs a TTY. Operator policy decides
-   which modes users may choose. Level 2 stays off until its security review. _(user: live switch,
-   user-only; TTY and policy gate: our call)_
+   which modes users may choose. Level 2 stayed off until its security review (§7, signed off
+   2026-12-11); it is allowed by default from v0.13.0. _(user: live switch, user-only; TTY and
+   policy gate: our call)_
 9. **The mode reaches the worker in the sandbox token.** The `mode` and `mode_epoch` claims are set
    on every frame by the relay, which overwrites client values. The worker refuses a stale epoch,
    keeps the epoch on disk across restarts, and fails closed to `per-exec`. A downgrade takes effect
