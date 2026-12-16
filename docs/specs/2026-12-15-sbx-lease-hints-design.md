@@ -292,7 +292,7 @@ Headless `claude -p` fires `SessionEnd` and exits its MCP server on every call, 
 
 1. Behind `SH_LEASE_HINTS`: `off` by default, `shadow`, or `on`; a worker in `shadow` or `on` advertises `sbx:lease-hints-v1`.
 2. Shadow mode: log hints, the session states and what the worker would have done, without acting. Its sender is the Claude Code adapter, opt-in with `sbx up --lease-hints`, over the direct path.
-3. The adapter on by default in `sbx up`, opt-out with `--no-lease-hints`. In an interactive session, Claude Code holds back settings-file hooks until the folder (or a parent) is trusted; under `claude -p` they run without a trust step.
+3. `sbx up` installs the adapter for everyone, opt-out with `--no-lease-hints`; workers still only log. In an interactive session, Claude Code holds back settings-file hooks until the folder (or a parent) is trusted; under `claude -p` they run without a trust step.
 4. Hints act by default once shadow mode shows no would-be end later than today's and sets the default: shadow mode logs each hint and the next Exec, so any value can be scored after the fact, and the default is a value whose savings and extra cold starts (the next Exec after the hint's deadline, before today's end) are accepted, by thresholds set before it starts. Hints act only for the agents and setups shadow mode covered. Gating stays worker-side (per worker, or `off` in a timing layer), so a later gate needs no API change.
 
 **Upgrade order:** the relay first. It rebuilds each Exec, overwriting the request id and the mode fields, so `Exec.session_id` needs a relay built from the new proto. Any mix of versions behaves as today:
