@@ -83,7 +83,7 @@ message LeaseKeepaliveFrame {
 message LeaseStatus { /* 1–9 as today */ repeated LeaseSession sessions = 10; }
 message LeaseSession {
   string              session_id   = 1;
-  string              state        = 2;   // "in_turn", "after_turn", "waiting", "leaving"
+  string              state        = 2;   // "unknown", "in_turn", "after_turn", "waiting", "leaving"
   uint32              in_turn_s    = 3;
   uint32              after_turn_s = 4;   // 0: off
   uint32              waiting_s    = 5;
@@ -116,10 +116,10 @@ Each hint moves one session to a state, and the lease follows its sessions.
 
 | State           | Entered by                                   | Idle value                                                                                     |
 | --------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| unknown         | its first keepalive or Exec, before any hint | the lease's idle timeout, as today                                                             |
+| unknown         | its first keepalive, before any hint or Exec | the lease's idle timeout, as today                                                             |
 | in turn         | `turn-start`, or any Exec                    | `in_turn`; unset: the lease's idle timeout                                                     |
 | after turn      | `turn-end`                                   | `after_turn`; `off`: as in turn                                                                |
-| waiting on user | `waiting-on-user`                            | `waiting`; unset: `after_turn`                                                                 |
+| waiting on user | `waiting-on-user`                            | the earlier of its current deadline and now plus `waiting`; unset: no change                   |
 | leaving         | `session-end`                                | no after-turn deadline: it ends at its keepalive-loss end, as today; then it is removed (§4.6) |
 | (removed)       | keepalive loss                               | none: it has been silent for the keepalive-loss window                                         |
 
@@ -135,14 +135,14 @@ So no deadline is later than today's rules allow. The lease ends when every sess
 Rules:
 
 - **Exec in flight:** while an Exec runs, no deadline passes; the next Exec moves its session back to in turn.
-- **No deadline moves later on a state change,** except back to in turn, or to leaving (today's `keepalive_lost` end).
+- **No deadline moves later on a state change,** except back to in turn, or to leaving (today's `keepalive_lost` end). Waiting only ever shortens a deadline: a permission prompt mid-turn keeps today's idle timeout unless `waiting` is set (§4.4).
 - **Repeated hints:** a second hint of the same kind for a session (two senders, or a retry) does not move its deadline.
-- **Unknown sessions:** an authenticated hint opens the session. Session records, with the last `seq`, are kept per workspace key, with or without a lease. A sender that cannot name one session sends nothing; no hint applies to every session.
-- **An Exec with no `session_id`** counts for an anonymous session in turn, so the lease cannot end early while untagged Execs are recent. Clients without an MCP server (`mocactl sbx run`, the static `sbx` client, `sandbox/v1` callers) keep today's behavior.
+- **Unknown sessions:** an authenticated hint opens the session; with no lease, it updates only the record. Session records, with the last `seq`, are kept per workspace key, with or without a lease, so `seq` survives a lease end: at most 64 per workspace key (the oldest dropped), removed with the workspace key. A sender that cannot name one session sends nothing; no hint applies to every session.
+- **An Exec or keepalive with no `session_id`** (an older client) counts for one anonymous session: an Exec puts it in turn, so the lease cannot end early while untagged Execs are recent, and the lease-wide keepalive end applies as today. Clients without an MCP server (`mocactl sbx run`, the static `sbx` client, `sandbox/v1` callers) keep today's behavior.
 - **Running work:** while a tracked process runs or `background_tasks > 0`, the after-turn and waiting values do not apply; the idle timeout still does, and today it ends a lease with tracked processes running. Other processes an Exec starts do not outlive it. `background_tasks` counts the agent's own background work, such as a background subagent; unset reads as 0.
 - **Maximum duration:** a hint deadline on an expiring lease ends it as `max_duration`, as its next idle would.
 - **Lost or unsupported:** a lost or late hint never keeps a lease longer than today; a lost `turn-start` or `session-end` can end one early. `LeaseHint` returns success whether or not the hint is used; only a bad token is refused. The relay drops and counts hints for a worker without `sbx:lease-hints-v1`.
-- **Forward compatible:** a worker ignores a `HintKind` or field it does not know, and the relay forwards requests as raw bytes (§3.3), so later kinds and fields need no relay change. A hint with no lease does nothing; a later kind that would start or hold a lease needs its own bound.
+- **Forward compatible:** a worker ignores a `HintKind` or field it does not know, and the relay forwards requests as raw bytes (§3.3), so later kinds and fields need no relay change. A hint with no lease starts none; a later kind that would start or hold a lease needs its own bound.
 
 ### 3.2 Timing: one default now, layers when the data asks for them
 
@@ -194,7 +194,7 @@ flowchart LR
   relay -- "LeaseHintFrame, unchanged" --> worker
 ```
 
-**Path.** A hook passes the hint to its window's MCP server (`mocactl sbx mcp`, which holds a token and a relay connection) over an owner-only Unix socket under `.sbx/run/`; a path too long for a Unix socket goes under mocactl's state directory instead (`run/<hash of the repository root>/<session>.sock`, also owner-only). The hook finds the server through the agent process they share, walking up the process tree for an in-process plugin (Pi, OpenCode; to verify per agent). With no MCP server found, `sbx hint` takes the **direct path**: it mints a hint-only token (`scope: ["lease-hint"]`, with `activity: false`, unlike `sbx reset`) and sends the hint to the relay itself.
+**Path.** A hook passes the hint to its window's MCP server (`mocactl sbx mcp`, which holds a token and a relay connection) over an owner-only Unix socket under `.sbx/run/`; a path too long for a Unix socket goes under mocactl's state directory instead (`run/<hash of the repository root>/<session>.sock`, also owner-only). The hook finds the server through the agent process they share, walking up the process tree for an in-process plugin (Pi, OpenCode; to verify per agent). With no socket to use, `sbx hint` takes the **direct path**: it mints a hint-only token (`scope: ["lease-hint"]`, with `activity: false`, unlike `sbx reset`) and sends the hint to the relay itself. It names the MCP server's session from its record in `.sbx/run/`, and only when exactly one live server (its process still running) has a record for the repository; with two, it sends nothing until finding a hook's own server is verified (§10). With no MCP server at all, the sender's own id opens a session.
 
 **Sessions.** The session is the MCP server. It mints and starts keepalives at startup (today it waits for its first call); if that mint is refused, as for an expired or deleted sandbox, it keeps serving and starts at its first successful mint. It publishes its record (`session_id`, `agent`, `session_kind`, its socket) in `.sbx/run/`, so a sender outside the agent can name it. Where one agent process hosts several conversations, adapters set `conversation_id` and filter out subagents.
 
@@ -242,10 +242,10 @@ flowchart LR
 
 ### 4.4 Kinds: all four, or `turn-end` and `turn-start` only
 
-| Option                                | For                                                       | Against                                          |
-| ------------------------------------- | --------------------------------------------------------- | ------------------------------------------------ |
-| **`turn-end` and `turn-start` first** | Smallest change; covers the common case                   | Permission prompts fall back to the idle timeout |
-| **All four (proposed)**               | One API change; `session-end` is only "this session left" | More to agree on and test before the first ship  |
+| Option                                | For                                                                                                           | Against                                                                                                                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`turn-end` and `turn-start` first** | Smallest change; covers the common case                                                                       | Permission prompts can never end sooner                                                                                                                                                   |
+| **All four (proposed)**               | One API change; `session-end` is only "this session left"; `waiting` can be set later without a client change | More to agree on and test before the first ship; with `waiting` unset (the default), a permission prompt keeps today's idle timeout, so an abandoned prompt saves nothing until it is set |
 
 ### 4.5 Where timing is set
 
@@ -303,19 +303,20 @@ A hint needs a sandbox token, whose holder can already keep the lease alive. No 
 
 ## 8. Testing
 
-- **Worker, unit:** the deadline formula and each rule in §3.1 (an Exec in flight, no deadline later on a state change, repeats, unknown sessions, untagged Execs, running work, maximum duration); a hint with no lease does nothing; session records and the last `seq` survive a lease end; a stale `seq` is ignored; a session that sends no keepalives, on a lease that has them, ends at `keepalive_lost`; a keepalive-flagged Exec refreshes that end.
+- **Worker, unit:** the deadline formula and each rule in §3.1 (an Exec in flight, no deadline later on a state change, repeats, unknown sessions, untagged Execs and keepalives, waiting never moving a deadline later, running work, maximum duration); session records are capped at 64 per workspace key; a hint with no lease starts none; session records and the last `seq` survive a lease end; a stale `seq` is ignored; a session that sends no keepalives, on a lease that has them, ends at `keepalive_lost`; a keepalive-flagged Exec refreshes that end.
 - **Relay:** a hint or keepalive with an unknown field reaches the worker unchanged; keepalives from two sessions within 1 s both arrive; `Exec`, `Abort`, `LeaseControl`, `Release` and `LeaseKeepalive` with a `lease-hint` token are refused; hints to a worker without `sbx:lease-hints-v1` are dropped and counted; a hint or keepalive over 4 KiB is refused; a forwarded request naming another sandbox does not change which workspace the worker acts on.
-- **mocactl:** the Claude Code hook mapping (§3.3); the direct path mints a `lease-hint` token with `activity: false`, and gets `exec` from a control plane without the `scope` field; the MCP server sends `session-end` before it exits on stdin close and on SIGTERM.
+- **mocactl:** the Claude Code hook mapping (§3.3); the direct path mints a `lease-hint` token with `activity: false`, and gets `exec` from a control plane without the `scope` field; the MCP server sends `session-end` before it exits on stdin close and on SIGTERM; the direct path names the one live MCP server's session, and sends nothing with two live records or only a dead one.
 - **End to end:** headless `claude -p` calls within 120 s of the previous call's last keepalive stay warm; a second window keeps its lease while the first sends `turn-end`; a lost hint never keeps a lease past today's ends.
 - **Live:** shadow mode (§5) logs what the worker would have done before anything acts on it.
 
 ## 9. Calls made in this design (for review)
 
 - **Path:** hints go through the session's MCP server; the direct path is for when there is none (§4.1).
-- **Direct path first:** it ships before the MCP server's socket, so shadow mode can start with no new channel between hooks and the MCP server; the socket follows once finding a hook's MCP server is verified per agent.
+- **Direct path first:** it ships before the MCP server's socket, so shadow mode can start with no new channel between hooks and the MCP server. It names the session from the MCP server's record only when one live server has a record for the repository, so two windows in one repository send nothing until finding a hook's MCP server is verified per agent; the socket follows then (§3.3).
 - **Call shape:** a new `LeaseHint` call, not a `LeaseControl` operation (§4.2).
 - **Sessions:** on keepalives and Execs, with keepalives from the MCP server's startup (§4.3).
 - **Kinds:** all four from the start (§4.4).
+- **Waiting:** a waiting hint only shortens a deadline, and changes nothing while `waiting` is unset (§3.1).
 - **Timing:** one worker default, in a lookup with places for later layers (§4.5).
 - **`session-end`:** the session is leaving: it ends at its keepalive-loss end, as today, and the MCP server sends it as it shuts down (§4.6).
 - **Optional facts:** typed fields only (§4.7).
