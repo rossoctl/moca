@@ -91,7 +91,7 @@ message LeaseSession {
 }
 ```
 
-Control plane: the token mint (`POST /v1/sandboxes/{id}/token`) gains `scope` (default `["exec"]`); the shared verifier accepts `exec` or `lease-hint`, and every route but `LeaseHint` still requires `exec` (§7). An older control plane mints `exec`, a superset.
+Control plane: the token mint (`POST /v1/sandboxes/{id}/token`) takes a `scope` option (today always `["exec"]`); the shared verifier accepts `exec` or `lease-hint`, and every route but `LeaseHint` still requires `exec` (§7). An older control plane mints `exec`, a superset.
 
 ```sh
 # worker settings; a value not set here comes from the next setting down (format illustrative)
@@ -208,7 +208,7 @@ flowchart LR
 
 **Relay.**
 
-- **Pass-through:** it checks a hint or keepalive against the token's worker and workspace, then forwards the request's raw bytes (`LeaseHintFrame`, `LeaseKeepaliveFrame.keepalive`), not a copy re-encoded by its generated code, so fields it does not know still reach the worker.
+- **Pass-through:** it checks a hint or keepalive against the token's worker and workspace, then forwards the request's raw bytes (`LeaseHintFrame`, `LeaseKeepaliveFrame.keepalive`), not a copy re-encoded by its generated code, so fields it does not know still reach the worker. The relay registers both methods with a deserializer that keeps the received buffer beside the decoded request; the checks run on the decoded copy.
 - **Raw bytes:** the worker takes the workspace only from the frame's `workspace_key` (set by the relay from the token), never from the forwarded request; the relay refuses a hint or keepalive over 4 KiB.
 - **Coalescing per session:** today it drops a keepalive within 1 s (`LEASE_KEEPALIVE_COALESCE_MS`) of the last one for the same workspace. Two sessions started within a second of each other send keepalives every 30 s at almost the same moment, so one of them would be dropped every time; coalesce per (workspace, session).
 - **Status:** `LeaseStatus` reaches `sbx get` whole, but the relay's generated code drops fields it does not know, so `sessions` needs a relay rebuilt from the new proto (no code change for this field).
@@ -298,13 +298,13 @@ Suspending or snapshotting a lease; changing the default idle timeout; session k
 
 A hint needs a sandbox token, whose holder can already keep the lease alive. No hint holds a lease past today's rules: a forged one (say, a `turn-start`) at worst holds memory to that bound, and a lost one at worst costs a cold start. Session ids and agent names are unauthenticated labels, but every session on a sandbox belongs to its owner.
 
-- **Direct-path tokens are hint-only** (`scope: ["lease-hint"]`; today every sandbox token is `exec`): only `LeaseHint` accepts one, and every other route (`Exec`, `LeaseControl`, `Release`, `LeaseKeepalive`) still requires `exec`. mocactl keeps the token in memory for the one call.
+- **Direct-path tokens are hint-only** (`scope: ["lease-hint"]`; today every sandbox token is `exec`): only `LeaseHint` accepts one, and every other route (`Exec`, `Abort`, `LeaseControl`, `Release`, `LeaseKeepalive`) still requires `exec`. mocactl keeps the token in memory for the one call.
 - **The MCP server's socket and its directory are owner-only** (0700 directory, 0600 socket, in `.sbx/run/` or the state directory), so another local user cannot send hints through them.
 
 ## 8. Testing
 
 - **Worker, unit:** the deadline formula and each rule in §3.1 (an Exec in flight, no deadline later on a state change, repeats, unknown sessions, untagged Execs, running work, maximum duration); a hint with no lease does nothing; session records and the last `seq` survive a lease end; a stale `seq` is ignored; a session that sends no keepalives, on a lease that has them, ends at `keepalive_lost`; a keepalive-flagged Exec refreshes that end.
-- **Relay:** a hint or keepalive with an unknown field reaches the worker unchanged; keepalives from two sessions within 1 s both arrive; `Exec`, `LeaseControl`, `Release` and `LeaseKeepalive` with a `lease-hint` token are refused; hints to a worker without `sbx:lease-hints-v1` are dropped and counted; a hint or keepalive over 4 KiB is refused; a forwarded request naming another sandbox does not change which workspace the worker acts on.
+- **Relay:** a hint or keepalive with an unknown field reaches the worker unchanged; keepalives from two sessions within 1 s both arrive; `Exec`, `Abort`, `LeaseControl`, `Release` and `LeaseKeepalive` with a `lease-hint` token are refused; hints to a worker without `sbx:lease-hints-v1` are dropped and counted; a hint or keepalive over 4 KiB is refused; a forwarded request naming another sandbox does not change which workspace the worker acts on.
 - **mocactl:** the Claude Code hook mapping (§3.3); the direct path mints a `lease-hint` token with `activity: false`, and gets `exec` from a control plane without the `scope` field; the MCP server sends `session-end` before it exits on stdin close and on SIGTERM.
 - **End to end:** headless `claude -p` calls within 120 s of the previous call's last keepalive stay warm; a second window keeps its lease while the first sends `turn-end`; a lost hint never keeps a lease past today's ends.
 - **Live:** shadow mode (§5) logs what the worker would have done before anything acts on it.
