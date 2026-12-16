@@ -332,6 +332,11 @@ refusals=(
   'export SBX_LEASE_CACHE_DROP_CEILING_S=060 => SBX_LEASE_CACHE_DROP_CEILING_S must be'
   'export SBX_LEASE_CACHE_DROP_CEILING_S=30m => SBX_LEASE_CACHE_DROP_CEILING_S must be'
   'export SBX_LEASE_CACHE_DROP_CEILING_S=86401 => SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
+  'export SBX_LEASE_FPR_ORDER=11 => SBX_LEASE_FPR_ORDER must be a page order from 0 to 10, or kernel'
+  'export SBX_LEASE_FPR_ORDER=-1 => SBX_LEASE_FPR_ORDER must be'
+  'export SBX_LEASE_FPR_ORDER=04 => SBX_LEASE_FPR_ORDER must be'
+  'export SBX_LEASE_FPR_ORDER=4.5 => SBX_LEASE_FPR_ORDER must be'
+  'export SBX_LEASE_FPR_ORDER=Kernel => SBX_LEASE_FPR_ORDER must be'
   'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
   'export SBX_MODES_ALLOWED=lease+processes SBX_IDLE_CEILING_S=2700 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed .* \(3630 s\)'
   'export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 => SBX_JANITOR_WAIT_MINUTES \(3660 s\) must exceed .* \(5430 s\)'
@@ -527,6 +532,7 @@ grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$W/worker.env" || fail 'worker bundle ima
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle idle ceiling is not the default 1800'
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$W/worker.env" || fail 'worker bundle cache drop is not the default 30'
 grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle cache drop ceiling is not the default 1800'
+grep -qx 'SH_LEASE_FPR_ORDER=4' "$W/worker.env" || fail 'worker bundle page order is not the default 4'
 [[ -f "$W/relay-ca.crt" ]] || fail 'self-signed attach certificate not shipped in the worker bundle'
 [[ "$(stat -c %a "$W/worker.env" 2>/dev/null || stat -f %Lp "$W/worker.env")" == 600 ]] || fail 'worker.env is not 0600'
 pass 'writes 0600 worker bundles in the P6.2 format, with the idle derived from the lifetime and the image size'
@@ -976,6 +982,31 @@ grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$GEN/workers/sbx_default/worker.e
 render
 [[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the hash did not return with the default cache drop ceiling'
 pass 'SBX_LEASE_CACHE_DROP_CEILING_S reaches sbx-settings and every worker bundle, moves the hash, and a change names the hosts'
+
+# 4d. SBX_LEASE_FPR_ORDER (#1349) reaches every worker bundle as SH_LEASE_FPR_ORDER, kernel
+# included, and is the workers' alone: the control plane's settings and hash do not move. A running
+# worker keeps its old order until install-host.sh is re-run, so a change warns and names the hosts.
+run_setup export SBX_LEASE_FPR_ORDER=kernel || fail 'a run with the kernel page order failed'
+for w in sbx_default sbx_py312; do
+  grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$GEN/workers/$w/worker.env" || fail "the $w bundle's page order is not kernel"
+  [[ "$(grep -c '^SH_LEASE_FPR_ORDER=' "$GEN/workers/$w/worker.env")" == 1 ]] || fail "the $w bundle has the page order twice"
+done
+grep -q 'WARNING: SH_LEASE_FPR_ORDER changes from 4 to kernel' "$TMP/out" ||
+  fail 'a page order change does not warn, naming SH_LEASE_FPR_ORDER and both values'
+grep -q 'WARNING: SH_LEASE_FPR_ORDER changed: re-run deploy/sbx/install-host.sh now on the host of each of: sbx_default sbx_py312' "$TMP/out" ||
+  fail 'a page order change does not end by naming the hosts to reinstall'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the page order moved the control plane hash'
+run_setup export SBX_LEASE_FPR_ORDER=kernel || fail 'a re-run with the same page order failed'
+! grep -q 'SH_LEASE_FPR_ORDER' "$TMP/out" || fail 'an unchanged page order still warns'
+# 0 is an order, not "unset": the operator's case for the most freed memory.
+run_setup export SBX_LEASE_FPR_ORDER=0 || fail 'a run with page order 0 failed'
+grep -qx 'SH_LEASE_FPR_ORDER=0' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle page order is not 0'
+grep -q 'WARNING: SH_LEASE_FPR_ORDER changes from kernel to 0' "$TMP/out" || fail 'the page order change to 0 does not warn'
+run_setup true || fail 'the run back to the default page order failed'
+grep -qx 'SH_LEASE_FPR_ORDER=4' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle page order did not return to 4'
+grep -q 'WARNING: SH_LEASE_FPR_ORDER changes from 0 to 4' "$TMP/out" || fail 'the page order back to 4 does not warn'
+pass 'SBX_LEASE_FPR_ORDER reaches every worker bundle, kernel included, and a change names the hosts to reinstall'
 
 # 4c''. A running worker keeps the SH_LEASE_IDLE_CEILING_S it was installed with until install-host.sh
 # is re-run on its host, so a ceiling change names the hosts to reinstall. A warning, not a refusal:
@@ -1961,8 +1992,8 @@ for id in kvm-a host-1; do
   [[ "$(cat "$HB/host-agent.env")" == "SBX_API_URL=https://sbx-api.apps.example.invalid"$'\n'"SBX_HOST_ID=$id"$'\n'"SBX_ACTIVE_LIMIT=8"$'\n'"SBX_AGENT_INSTALL=1"$'\n'"BUILD_VM_MEMORY_BOUND=required" ]] ||
     fail "auto-install on, host-agent.env of $id: $(cat "$HB/host-agent.env")"
   [[ -f "$WD" && "$(mode "$WD")" == 600 ]] || fail "no 0600 worker-defaults.env in the bundle of host $id"
-  [[ "$(cut -d= -f1 "$WD" | tr '\n' ' ')" == 'RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S ' ]] ||
-    fail "worker-defaults.env of $id does not hold exactly install-host.sh's seven keys: $(cut -d= -f1 "$WD" | tr '\n' ' ')"
+  [[ "$(cut -d= -f1 "$WD" | tr '\n' ' ')" == 'RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER ' ]] ||
+    fail "worker-defaults.env of $id does not hold exactly install-host.sh's eight keys: $(cut -d= -f1 "$WD" | tr '\n' ' ')"
   # The same values as the curated worker bundles, less the worker's own id and token.
   [[ "$(cat "$WD")" == "$(grep -vE '^SANDBOX_(ID|TOKEN)=' "$GEN/workers/sbx_default/worker.env")" ]] ||
     fail "worker-defaults.env of $id differs from a worker bundle's settings: $(cat "$WD")"
@@ -1976,7 +2007,7 @@ run_setup "${AI[@]}" SBX_WORKER_TOKEN_TTL_S=3600 || fail "auto-install on with a
 render
 [[ "$(pod_hash moca-control-plane)" != "$ai_cp1" && "$(pod_hash sandbox-relay)" == "$ai_relay1" ]] ||
   fail 'a token lifetime must roll the control plane alone (the relay does not read it)'
-pass 'auto-install on: SH_WORKER_TOKENS=1 for both, SBX_AGENT_INSTALL=1, a 0600 worker-defaults.env with exactly the seven keys a worker bundle has, the attach CA, and SBX_WORKER_TOKEN_TTL_S passed through'
+pass 'auto-install on: SH_WORKER_TOKENS=1 for both, SBX_AGENT_INSTALL=1, a 0600 worker-defaults.env with exactly the eight keys a worker bundle has, the attach CA, and SBX_WORKER_TOKEN_TTL_S passed through'
 
 run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' || fail "auto-install back off failed: $(cat "$TMP/out")"
 ! jq -e '.data | has("SH_WORKER_TOKENS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'turning auto-install off kept SH_WORKER_TOKENS'

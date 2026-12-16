@@ -704,9 +704,9 @@ What `setup.sh` writes for it (the bundle files, `SH_WORKER_TOKENS`, `SBX_WORKER
 Do it once at host setup, and again after every `setup.sh` run that changes the bundle: turning
 auto-install on or off, or a change to `SBX_API_HOST`, `SBX_API_CA_FILE`, `SBX_HOST_ACTIVE_LIMIT`,
 `SBX_ATTACH_HOST`, `SBX_WORKSPACE_IMAGE_MB`, `SBX_MAX_LIFETIME_DAYS`, `SBX_IDLE_CEILING_S`,
-`SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S` or the attach certificate. Copy the
-bundle to the host and run `install-host.sh --host-agent` on the copy (a first install also needs
-`--kernel`):
+`SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S`, `SBX_LEASE_FPR_ORDER` or the attach
+certificate. Copy the bundle to the host and run `install-host.sh --host-agent` on the copy (a
+first install also needs `--kernel`):
 
 ```bash
 scp -r deploy/sbx/.generated/host-agent/<id> <host>:host-agent-bundle
@@ -946,10 +946,11 @@ install-host.sh --agent DIR --token-file /etc/sbx/workers/<worker>.token --snaps
 
 - **`DIR`** is the host bundle (the agent passes `SBX_AGENT_BUNDLE`, `/etc/sbx/host-agent`). Its
   `worker-defaults.env` holds exactly `RELAY_ADDR`, `RELAY_TLS`, `SH_WORKSPACE_IDLE`,
-  `SH_WORKSPACE_IMAGE_MB`, `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S` and
-  `SH_LEASE_CACHE_DROP_CEILING_S`, checked as a worker bundle's are. Any other key, `SANDBOX_TOKEN`
-  and `SANDBOX_ID` included, is refused. It may also hold a `relay-ca.crt`. The worker id is the
-  template record's `worker`, which must be a template worker's (`sbx_<template>_<12 hex>`).
+  `SH_WORKSPACE_IMAGE_MB`, `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S`,
+  `SH_LEASE_CACHE_DROP_CEILING_S` and `SH_LEASE_FPR_ORDER`, checked as a worker bundle's are. Any
+  other key, `SANDBOX_TOKEN` and `SANDBOX_ID` included, is refused. It may also hold a
+  `relay-ca.crt`. The worker id is the template record's `worker`, which must be a template
+  worker's (`sbx_<template>_<12 hex>`).
 - **`--token-file`** names the worker token the agent wrote. It must be exactly
   `/etc/sbx/workers/<worker>.token`, a regular file of mode 0600 holding a three-part JWS (checked
   for shape only; the relay verifies it). The worker's env file names it (`SANDBOX_TOKEN_FILE`) and

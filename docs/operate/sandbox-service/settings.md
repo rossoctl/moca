@@ -92,15 +92,17 @@ keeps one guest across commands. `lease+processes` is a lease that can also keep
 running between commands. Owners pick a mode with `mocactl sbx create --mode` or `mocactl sbx mode`
 ([Lease mode](../../sandbox/how-to/lease-mode.md)).
 
-Lease mode has four inputs. `setup.sh` writes them to `sbx-settings`, which the control plane
-reads, except `SBX_LEASE_CACHE_DROP_S`, which goes only to the worker bundles:
+Lease mode has five inputs. `setup.sh` writes them to `sbx-settings`, which the control plane
+reads, except `SBX_LEASE_CACHE_DROP_S` and `SBX_LEASE_FPR_ORDER`, which go only to the worker
+bundles:
 
-| Variable                         | Default                          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| -------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SBX_MODES_ALLOWED`              | `per-exec,lease,lease+processes` | the modes an owner may pick (`SH_SANDBOX_MODES_ALLOWED`), a comma list of `per-exec`, `lease` and `lease+processes`, no spaces. `per-exec` is always allowed, listed or not; `per-exec` alone turns lease mode off                                                                                                                                                                                                                                                    |
-| `SBX_IDLE_CEILING_S`             | 1800                             | 300-86400: the longest lease idle timeout an owner may set, in seconds (`SH_SANDBOX_IDLE_CEILING_S`). An owner who sets none gets the worker's default, 300 s. It also goes into every worker bundle as `SH_LEASE_IDLE_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old ceiling)                                                                                    |
-| `SBX_LEASE_CACHE_DROP_S`         | 30                               | 0-86400: how long a lease stays idle, in seconds, before its guest drops its clean page cache, so the worker charges the lease only its working set; 0 turns the drop off. Only the workers read it, from every bundle as `SH_LEASE_CACHE_DROP_S`: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old value). A lease's next command after a drop rereads its files, about 1.2-1.3× slower in one measurement |
-| `SBX_LEASE_CACHE_DROP_CEILING_S` | 1800                             | 30-86400: the longest page-cache drop delay an owner may set (`--cache-drop`, `cacheDropS`), in seconds (`SH_SANDBOX_CACHE_DROP_CEILING_S`). An owner who sets none gets `SBX_LEASE_CACHE_DROP_S`, and a worker with its drop off ignores an owner's. It also goes into every worker bundle as `SH_LEASE_CACHE_DROP_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host                                |
+| Variable                         | Default                          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SBX_MODES_ALLOWED`              | `per-exec,lease,lease+processes` | the modes an owner may pick (`SH_SANDBOX_MODES_ALLOWED`), a comma list of `per-exec`, `lease` and `lease+processes`, no spaces. `per-exec` is always allowed, listed or not; `per-exec` alone turns lease mode off                                                                                                                                                                                                                                                                                                                                             |
+| `SBX_IDLE_CEILING_S`             | 1800                             | 300-86400: the longest lease idle timeout an owner may set, in seconds (`SH_SANDBOX_IDLE_CEILING_S`). An owner who sets none gets the worker's default, 300 s. It also goes into every worker bundle as `SH_LEASE_IDLE_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old ceiling)                                                                                                                                                                             |
+| `SBX_LEASE_CACHE_DROP_S`         | 30                               | 0-86400: how long a lease stays idle, in seconds, before its guest drops its clean page cache, so the worker charges the lease only its working set; 0 turns the drop off. Only the workers read it, from every bundle as `SH_LEASE_CACHE_DROP_S`: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old value). A lease's next command after a drop rereads its files, about 1.2-1.3× slower in one measurement                                                                                          |
+| `SBX_LEASE_CACHE_DROP_CEILING_S` | 1800                             | 30-86400: the longest page-cache drop delay an owner may set (`--cache-drop`, `cacheDropS`), in seconds (`SH_SANDBOX_CACHE_DROP_CEILING_S`). An owner who sets none gets `SBX_LEASE_CACHE_DROP_S`, and a worker with its drop off ignores an owner's. It also goes into every worker bundle as `SH_LEASE_CACHE_DROP_CEILING_S`, so the workers clamp alike: after a change, re-run `install-host.sh` with the new bundle on every host                                                                                                                         |
+| `SBX_LEASE_FPR_ORDER`            | 4                                | 0-10, or `kernel`: the free-page reporting order a lease guest gets on its first request, so it returns freed memory to the host in blocks of 2^order pages (64 KiB at 4; not the x86 kernel's 2 MiB). `0` returns 4 KiB blocks and frees the most, at a few ms more on a small command after a large free; `kernel` keeps the kernel's. Per-`Exec` VMs always keep it. Only the workers read it, from every bundle as `SH_LEASE_FPR_ORDER`: after a change, re-run `install-host.sh` with the new bundle on every host (a running worker keeps its old order) |
 
 **Allowed does not mean default.** The default list allows all three modes, but a create that names
 no mode is `per-exec`; an owner opts in. A microVM worker serves `lease` on its own once its
@@ -115,10 +117,10 @@ remove `lease+processes` from the list and re-run `setup.sh`.
   the balloon still serves leases, but warns at start: its guests never return freed memory to the
   host.
 - **Workers.** Upgrade every worker host first. Re-run `install-host.sh` with the new bundle
-  whenever `SBX_IDLE_CEILING_S`, `SBX_LEASE_CACHE_DROP_S` or `SBX_LEASE_CACHE_DROP_CEILING_S`
-  changes (a running worker keeps its old values). An owner's `cacheDropS` takes effect only once
-  the relay and the worker are upgraded too; an older one ignores it, and the worker's own delay
-  applies.
+  whenever `SBX_IDLE_CEILING_S`, `SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S` or
+  `SBX_LEASE_FPR_ORDER` changes (a running worker keeps its old values). An owner's `cacheDropS`
+  takes effect only once the relay and the worker are upgraded too; an older one ignores it, and
+  the worker's own delay applies.
 - **Tracked processes.** A worker that serves them says so in its Hello
   (`sbx:lease-processes-v1`), and the relay refuses a process call with `lease_unsupported:` for any
   worker that does not. So a worker host not yet upgraded refuses those calls instead of running
@@ -140,9 +142,10 @@ sandbox token keyset and issuer it already has.
 - **On a snapshot built before v0.12.0, a lease VM's memory stays near its ceiling.** The guest
   keeps its page cache, so an idle lease is charged close to its full guest RAM, and on a
   memory-bound host leases fit fewer sessions than their working sets suggest. On a newer snapshot
-  the guest drops its page cache once a lease has been idle for `SBX_LEASE_CACHE_DROP_S`, and the
-  worker does not charge a lease for the host's cache of its workspace. Under pressure the worker
-  reclaims the lease idle the longest before it refuses new work.
+  the guest drops its page cache once a lease has been idle for `SBX_LEASE_CACHE_DROP_S` and returns
+  its freed memory in blocks of 2^`SBX_LEASE_FPR_ORDER` pages, and the worker does not charge a
+  lease for the host's cache of its workspace. Under pressure the worker reclaims the lease idle
+  the longest before it refuses new work.
 - **On a snapshot built before v0.12.0, cancelling a running command ends its lease.** A client that
   aborts an Exec (Ctrl-C) ends the lease (`agent_dead`), and the next command starts a new guest;
   `/workspace` is kept. On a newer snapshot the guest kills the aborted command and the next one
@@ -331,11 +334,11 @@ per host in `SBX_TEMPLATE_HOSTS` (the Secret `sbx-template-hosts`). With a store
   `BUILD_VM_MEMORY_BOUND` (from `SBX_BUILD_VM_MEMORY_BOUND`, below);
 - `host-agent.token`: the host's bearer;
 - with auto-install on, `worker-defaults.env`: the settings every worker the agent installs gets,
-  exactly the seven keys `install-host.sh --agent` takes, with the worker bundles' values
+  exactly the eight keys `install-host.sh --agent` takes, with the worker bundles' values
   (`RELAY_ADDR`, `RELAY_TLS`, `SH_WORKSPACE_IDLE`, `SH_WORKSPACE_IMAGE_MB`,
-  `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S`, `SH_LEASE_CACHE_DROP_CEILING_S`), and
-  `relay-ca.crt` when the attach Route's certificate is self-signed. With auto-install off, those
-  two files are removed from the bundle;
+  `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S`, `SH_LEASE_CACHE_DROP_CEILING_S`,
+  `SH_LEASE_FPR_ORDER`), and `relay-ca.crt` when the attach Route's certificate is self-signed.
+  With auto-install off, those two files are removed from the bundle;
 - `api-ca.crt`, with `SBX_API_CA_FILE`.
 
 **`SBX_EGRESS_HOSTS`** (with `SBX_EGRESS_CREDENTIALS=1`) names each egress host and the declared

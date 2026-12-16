@@ -514,6 +514,7 @@ only as set or unset), and `mocactl sbx settings` (any user: the limits that app
 | `SH_LEASE_IDLE_CEILING_S`                                                                                                                             | each worker bundle's `worker.env` and, with auto-install, each host-agent bundle's `worker-defaults.env` | microVM worker       | `SBX_IDLE_CEILING_S`                                                                                             |
 | `SH_LEASE_CACHE_DROP_S`                                                                                                                               | each worker bundle's `worker.env` and, with auto-install, each host-agent bundle's `worker-defaults.env` | microVM worker       | `SBX_LEASE_CACHE_DROP_S`                                                                                         |
 | `SH_LEASE_CACHE_DROP_CEILING_S`                                                                                                                       | each worker bundle's `worker.env` and, with auto-install, each host-agent bundle's `worker-defaults.env` | microVM worker       | `SBX_LEASE_CACHE_DROP_CEILING_S`                                                                                 |
+| `SH_LEASE_FPR_ORDER`                                                                                                                                  | each worker bundle's `worker.env` and, with auto-install, each host-agent bundle's `worker-defaults.env` | microVM worker       | `SBX_LEASE_FPR_ORDER`                                                                                            |
 | `SH_WORKSPACE_IMAGE_MB`                                                                                                                               | each worker bundle's `worker.env` and, with auto-install, each host-agent bundle's `worker-defaults.env` | not used             | `SBX_WORKSPACE_IMAGE_MB`: `install-host.sh` logs and ignores it, see below                                       |
 
 With `SBX_PROFILE=combined`, the harness's keys join `moca-mu1` (`SH_SESSION_TOKEN_PUBLIC_KEYS`,
@@ -553,7 +554,7 @@ what each one reads on its pod template, so the apply rolls the pod whose inputs
   from the host-agent bundle's `worker-defaults.env`, installed with `install-host.sh --host-agent`
   (into `/etc/sbx/host-agent/`); the agent then reinstalls each worker installed with other defaults
   once it drains idle, with no manual worker step. `setup.sh` warns when `SH_LEASE_IDLE_CEILING_S`,
-  `SH_LEASE_CACHE_DROP_S` or `SH_LEASE_CACHE_DROP_CEILING_S` changes, and refuses a
+  `SH_LEASE_CACHE_DROP_S`, `SH_LEASE_CACHE_DROP_CEILING_S` or `SH_LEASE_FPR_ORDER` changes, and refuses a
   `SH_WORKSPACE_IDLE` change without `SBX_ACK_HOSTS=1`. A lowered maximum lifetime keeps the higher idle in the bundles until
   `SBX_LOWER_WORKSPACE_IDLE=1`, as sandboxes keep the deadlines set under the old maximum.
 
