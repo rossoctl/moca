@@ -108,6 +108,10 @@
 #                           an owner may set (cacheDropS), in seconds. The control plane's
 #                           SH_SANDBOX_CACHE_DROP_CEILING_S and every worker bundle's
 #                           SH_LEASE_CACHE_DROP_CEILING_S, so both clamp alike
+#   SBX_LEASE_FPR_ORDER     optional; 0-10, or kernel, default 4: the free-page reporting order a lease
+#                           guest gets on its first request (#1314), in blocks of 2^order pages; 0
+#                           returns 4 KiB blocks, kernel keeps the kernel's. Every worker bundle's
+#                           SH_LEASE_FPR_ORDER; the control plane does not read it
 #   SBX_EGRESS_CREDENTIALS  optional; unset, 0 or 1 (SBX0.2b, spec §4.3). 1 turns on user-scoped egress
 #                           credentials: the control plane's file store (a PVC) and credential routes,
 #                           a KEK and one bearer per KVM host in the Secret sbx-egress, and an egress
@@ -523,7 +527,7 @@ validate() {
   : "${SBX_LIFETIME_DAYS:=7}" "${SBX_MAX_LIFETIME_DAYS:=30}" "${SBX_MAX_PER_SUBJECT:=3}" "${SBX_MAX_TOTAL:=40}" "${SBX_MAX_INFLIGHT:=2}"
   : "${SBX_WORKSPACE_IMAGE_MB:=2048}" "${SBX_TOKEN_TTL_MINUTES:=15}" "${SBX_RETENTION_DAYS:=14}"
   : "${SBX_MODES_ALLOWED:=per-exec,lease,lease+processes}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
-  : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}"
+  : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}" "${SBX_LEASE_FPR_ORDER:=4}"
   [[ "$SBX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30)$ ]] || die 'SBX_LIFETIME_DAYS must be a whole number of days, 1-30'
   [[ "$SBX_MAX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30|off)$ ]] ||
     die 'SBX_MAX_LIFETIME_DAYS must be a whole number of days, 1-30, or off'
@@ -565,6 +569,10 @@ validate() {
   [[ "$SBX_LEASE_CACHE_DROP_CEILING_S" =~ ^[1-9][0-9]{0,4}$ ]] &&
     ((SBX_LEASE_CACHE_DROP_CEILING_S >= 30 && SBX_LEASE_CACHE_DROP_CEILING_S <= 86400)) ||
     die 'SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
+  # microvm-worker's bounds (vmpool.MaxLeaseFPROrder): 0 is an order, and kernel leaves the kernel's.
+  # No leading zero, so the bundle compares as a string in check_host_value.
+  [[ "$SBX_LEASE_FPR_ORDER" == kernel || "$SBX_LEASE_FPR_ORDER" =~ ^(0|[1-9]|10)$ ]] ||
+    die 'SBX_LEASE_FPR_ORDER must be a page order from 0 to 10, or kernel'
   # A token minted just before a delete reaches the sandbox for its lifetime plus the relay's 30 s
   # leeway, and each Exec it sends restarts the lease's idle clock, so a lease can stay live that long
   # plus the idle timeout. The janitor must not free the workspace (and its lease state file) under
@@ -1029,6 +1037,7 @@ preflight() {
   check_host_ceiling
   check_host_value SH_LEASE_CACHE_DROP_S "$SBX_LEASE_CACHE_DROP_S" 30
   check_host_value SH_LEASE_CACHE_DROP_CEILING_S "$SBX_LEASE_CACHE_DROP_CEILING_S" 1800
+  check_host_value SH_LEASE_FPR_ORDER "$SBX_LEASE_FPR_ORDER" 4
   check_unknown_bundles
   check_policy_store
 }
@@ -2048,8 +2057,9 @@ write_bundles() {
       # SH_LEASE_IDLE_CEILING_S: the control plane's SH_SANDBOX_IDLE_CEILING_S, so both clamp alike.
       # SH_LEASE_CACHE_DROP_S: SBX_LEASE_CACHE_DROP_S, the workers' alone (#1011).
       # SH_LEASE_CACHE_DROP_CEILING_S: the control plane's SH_SANDBOX_CACHE_DROP_CEILING_S, likewise.
-      printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSANDBOX_ID=%s\nSANDBOX_TOKEN=%s\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\n' \
-        "$SBX_ATTACH_HOST" "$id" "$tok" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" >"$d/worker.env"
+      # SH_LEASE_FPR_ORDER: SBX_LEASE_FPR_ORDER, likewise the workers' alone (#1349).
+      printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSANDBOX_ID=%s\nSANDBOX_TOKEN=%s\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\n' \
+        "$SBX_ATTACH_HOST" "$id" "$tok" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" "$SBX_LEASE_FPR_ORDER" >"$d/worker.env"
       if [[ -f "$GEN/attach-ca.crt" ]]; then cp "$GEN/attach-ca.crt" "$d/relay-ca.crt"; else rm -f "$d/relay-ca.crt"; fi
     done
     chmod 700 "$GEN" "$GEN"/workers "$GEN"/workers/* 2>/dev/null || true
@@ -2129,7 +2139,7 @@ write_egress_bundles() {
 # the host id and SBX_AGENT_INSTALL; no secret), host-agent.token (the host's bearer alone, no
 # newline) and, with SBX_API_CA_FILE, api-ca.crt. With auto-install on (template auto-install design
 # §4.4) also worker-defaults.env, the settings install-host.sh --agent gives every worker the agent
-# installs (exactly its seven keys: the worker bundles' values, less a worker's id and token), and
+# installs (exactly its eight keys: the worker bundles' values, less a worker's id and token), and
 # relay-ca.crt with a self-signed attach certificate; off, those two are removed. On the host, the
 # env and token go to /etc/sbx/, worker-defaults.env and relay-ca.crt to /etc/sbx/host-agent/ (the
 # agent's SBX_AGENT_BUNDLE). A host no longer listed loses its directory.
@@ -2159,8 +2169,8 @@ write_store_bundles() {
       chmod 600 "$d/host-agent.env" "$d/host-agent.token"
       if [[ -n "$AUTO_INSTALL" ]]; then
         # The same values as write_bundles' worker.env (keep the two in step).
-        printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\n' \
-          "$SBX_ATTACH_HOST" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" >"$d/worker-defaults.env"
+        printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\n' \
+          "$SBX_ATTACH_HOST" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" "$SBX_LEASE_FPR_ORDER" >"$d/worker-defaults.env"
         chmod 600 "$d/worker-defaults.env"
         if [[ -f "$GEN/attach-ca.crt" ]]; then
           cp "$GEN/attach-ca.crt" "$d/relay-ca.crt.new" && chmod 600 "$d/relay-ca.crt.new" && mv "$d/relay-ca.crt.new" "$d/relay-ca.crt"

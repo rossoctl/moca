@@ -101,7 +101,8 @@ b="$(bundle sbx_bad)"; sed -i.bak 's/^SANDBOX_TOKEN=.*/SANDBOX_TOKEN=short/' "$b
 for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' \
   'SH_LEASE_IDLE_CEILING_S=30m' 'SH_LEASE_IDLE_CEILING_S=1.5' 'SH_LEASE_IDLE_CEILING_S=0' 'SH_LEASE_IDLE_CEILING_S=299' 'SH_LEASE_IDLE_CEILING_S=86401' 'SH_LEASE_IDLE_CEILING_S= ' \
   'SH_LEASE_CACHE_DROP_S=30s' 'SH_LEASE_CACHE_DROP_S=-1' 'SH_LEASE_CACHE_DROP_S=030' 'SH_LEASE_CACHE_DROP_S=86401' 'SH_LEASE_CACHE_DROP_S= ' \
-  'SH_LEASE_CACHE_DROP_CEILING_S=0' 'SH_LEASE_CACHE_DROP_CEILING_S=29' 'SH_LEASE_CACHE_DROP_CEILING_S=060' 'SH_LEASE_CACHE_DROP_CEILING_S=86401' 'SH_LEASE_CACHE_DROP_CEILING_S= '; do
+  'SH_LEASE_CACHE_DROP_CEILING_S=0' 'SH_LEASE_CACHE_DROP_CEILING_S=29' 'SH_LEASE_CACHE_DROP_CEILING_S=060' 'SH_LEASE_CACHE_DROP_CEILING_S=86401' 'SH_LEASE_CACHE_DROP_CEILING_S= ' \
+  'SH_LEASE_FPR_ORDER=11' 'SH_LEASE_FPR_ORDER=-1' 'SH_LEASE_FPR_ORDER=04' 'SH_LEASE_FPR_ORDER=4.5' 'SH_LEASE_FPR_ORDER=Kernel' 'SH_LEASE_FPR_ORDER= ' 'SH_LEASE_FPR_ORDER='; do
   : >"$MOCK_LOG"
   # The bad line last: env_value takes the last one, so it overrides the valid idle before it.
   ! bash "$INSTALL" "$(bundle sbx_bad $'SH_WORKSPACE_IDLE=216h\n'"$extra"$'\n')" --snapshot default >"$TMP/out" 2>&1 || fail "accepted $extra"
@@ -127,12 +128,12 @@ grep -q 'SH_LEASE_CACHE_DROP_S in .* must be a whole number of seconds, 0 (off) 
   fail 'accepted a cache drop ceiling below 30 s'
 grep -q 'SH_LEASE_CACHE_DROP_CEILING_S in .* must be a whole number of seconds, 30-86400' "$TMP/out" ||
   fail "the cache drop ceiling refusal does not name 30-86400: $(cat "$TMP/out")"
-pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (without printing it), a missing or bad idle, a bad or too large (#907) image size, idle ceiling, cache drop or cache drop ceiling'
+pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (without printing it), a missing or bad idle, a bad or too large (#907) image size, idle ceiling, cache drop, cache drop ceiling or page order'
 
 # py312 has a template record (template-build.sh's); default has none.
 mkdir -p "$SBX_SRV/templates" && printf '{\n  "schema": "moca-sbx-template/1",\n  "id": "py312",\n  "worker": "sbx_py312"\n}\n' >"$SBX_SRV/templates/py312.json"
 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_default'
-bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\n')" --snapshot py312 --budget-mb 8192 \
+bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\nSH_LEASE_FPR_ORDER=kernel\n')" --snapshot py312 --budget-mb 8192 \
   >"$TMP/out" 2>&1 || fail 'install sbx_py312'
 
 A="$SBX_ENV_DIR/workers/sbx_default.env" B="$SBX_ENV_DIR/workers/sbx_py312.env"
@@ -155,6 +156,9 @@ grep -qx 'SH_LEASE_CACHE_DROP_S=0' "$B" || fail "$B: SH_LEASE_CACHE_DROP_S is no
 grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$A" || fail "$A: SH_LEASE_CACHE_DROP_CEILING_S is not the 1800 default"
 grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=600' "$B" || fail "$B: SH_LEASE_CACHE_DROP_CEILING_S is not the bundle's 600"
 [[ "$(grep -c '^SH_LEASE_CACHE_DROP_CEILING_S=' "$B")" == 1 ]] || fail "$B: SH_LEASE_CACHE_DROP_CEILING_S written twice"
+grep -qx 'SH_LEASE_FPR_ORDER=4' "$A" || fail "$A: SH_LEASE_FPR_ORDER is not the 4 default"
+grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$B" || fail "$B: SH_LEASE_FPR_ORDER is not the bundle's kernel"
+[[ "$(grep -c '^SH_LEASE_FPR_ORDER=' "$B")" == 1 ]] || fail "$B: SH_LEASE_FPR_ORDER written twice"
 [[ "$(grep -c '^SH_WORKSPACE_IDLE=' "$B")" == 1 ]] || fail "$B: SH_WORKSPACE_IDLE written twice"
 grep -qx 'SH_SNAPSHOT_IMAGE=py312' "$B" || fail 'snapshot not set'
 grep -qx 'SH_MAX_COMMITTED_MB=8192' "$B" || fail 'budget not set'
@@ -168,7 +172,7 @@ grep -qx "SH_TEMPLATE_RECORD=$SBX_SRV/templates/py312.json" "$B" || fail "$B: SH
 grep -qx 'SANDBOX_TEMPLATE=py312' "$B" || fail "$B: SANDBOX_TEMPLATE is not the record's id"
 ! grep -q '^SANDBOX_TEMPLATE=' "$A" || fail "$A: SANDBOX_TEMPLATE set with no record"
 grep -qx "SH_VERIFY_CACHE_DIR=$SBX_SRV/verify-cache" "$B" || fail 'the verify cache is not under SBX_SRV'
-pass "two workers: 0600 env files, own slice, jail and workspace root, the bundle's idle, image size, idle ceiling and cache drop, the template record and its id as SANDBOX_TEMPLATE when there is one"
+pass "two workers: 0600 env files, own slice, jail and workspace root, the bundle's idle, image size, idle ceiling, cache drop and page order, the template record and its id as SANDBOX_TEMPLATE when there is one"
 
 # The jail is keyed by a short digest of the worker id, so the longest worker id SBX0 can have
 # (a 31-character template) still fits the VMs' API socket paths; too long a SBX_SRV is refused.
@@ -268,8 +272,13 @@ bash "$INSTALL" "$(bundle sbx_old $'SH_WORKSPACE_IDLE=216h\n')" --snapshot defau
 grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$SBX_ENV_DIR/workers/sbx_old.env" || fail "SH_WORKSPACE_IMAGE_MB is not snapshot default's 2048"
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$SBX_ENV_DIR/workers/sbx_old.env" || fail 'SH_LEASE_IDLE_CEILING_S is not the 1800 default'
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$SBX_ENV_DIR/workers/sbx_old.env" || fail 'SH_LEASE_CACHE_DROP_S is not the 30 default'
+grep -qx 'SH_LEASE_FPR_ORDER=4' "$SBX_ENV_DIR/workers/sbx_old.env" || fail 'SH_LEASE_FPR_ORDER is not the 4 default'
 bash "$INSTALL" --uninstall sbx_old >"$TMP/out" 2>&1 || fail 'uninstall sbx_old'
-pass 'a bundle without the image size or the idle ceiling gets the 2048 MiB and 1800 s defaults'
+# 0 is an order, not "unset": it reaches the worker's env as 0, not the 4 default.
+bash "$INSTALL" "$(bundle sbx_zero $'SH_WORKSPACE_IDLE=216h\nSH_LEASE_FPR_ORDER=0\n')" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_zero'
+grep -qx 'SH_LEASE_FPR_ORDER=0' "$SBX_ENV_DIR/workers/sbx_zero.env" || fail 'SH_LEASE_FPR_ORDER=0 did not reach the worker env'
+bash "$INSTALL" --uninstall sbx_zero >"$TMP/out" 2>&1 || fail 'uninstall sbx_zero'
+pass 'a bundle without the image size or the idle ceiling gets the 2048 MiB and 1800 s defaults, and page order 0 is kept'
 
 # A worker install deletes the lease boot marker (review #4569829075): a worker binary from before the
 # marker never writes lease=off, so after a rollback past it the marker could still say lease=on. With
@@ -1413,6 +1422,7 @@ bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$W.token
 E="$SBX_ENV_DIR/workers/$W.env"
 grep -qx "SANDBOX_TOKEN_FILE=$SBX_ENV_DIR/workers/$W.token" "$E" && ! grep -q '^SANDBOX_TOKEN=' "$E" || fail 'the env file does not name the token file alone'
 grep -qx "SANDBOX_ID=$W" "$E" && grep -qx 'RELAY_ADDR=sbx-attach.apps.example.invalid:443' "$E" || fail 'SANDBOX_ID or RELAY_ADDR not from the record and the defaults'
+grep -qx 'SH_LEASE_FPR_ORDER=4' "$E" || fail 'an --agent bundle without the page order did not get the worker default 4'
 grep -qx "SH_TEMPLATE_RECORD=$SBX_SRV/templates/ag-0123456789ab.json" "$E" || fail 'the record is not wired'
 grep -qx "SH_CONTROL_SOCKET=/run/sbx/workers/$W/control.sock" "$E" || fail 'the agent install has no SH_CONTROL_SOCKET of its own'
 grep -qx "RELAY_CA_FILE=$SBX_ENV_DIR/workers/$W-relay-ca.crt" "$E" && cmp -s "$TMP/hostagent/relay-ca.crt" "$SBX_ENV_DIR/workers/$W-relay-ca.crt" ||
@@ -1425,12 +1435,13 @@ grep -qx "systemctl restart sbx-worker@$W.service" "$MOCK_LOG" || fail 'an agent
 ! grep -q journalctl "$MOCK_LOG" || fail '--no-wait waited for the attach'
 grep -qF "sbx-worker@$W started; not waiting for it to attach (--no-wait)" "$TMP/out" || fail '--no-wait does not say it did not wait'
 [[ "$(cat "$SBX_ENV_DIR/workers/$W.token")" == aaa.bbb.ccc ]] || fail 'the install changed the token file'
-# A re-install with --force (decision 7) keeps both lines, once each.
-bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
+# A re-install with --force (decision 7) keeps both lines, once each, and takes the bundle's page order.
+bash "$INSTALL" --agent "$(abundle $'SH_LEASE_FPR_ORDER=kernel\n')" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
   fail "--agent re-install with --force: $(cat "$TMP/out")"
 [[ "$(grep -c "^agent-installing $W\$" "$SBX_ENV_DIR/manifest")" == 1 && "$(grep -c "^agent-installed $W " "$SBX_ENV_DIR/manifest")" == 1 ]] ||
   fail "a re-install recorded an agent line twice: $(cat "$SBX_ENV_DIR/manifest")"
-pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults, both manifest lines, not enabled for boot, no wait'
+grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$E" || fail "an --agent bundle's SH_LEASE_FPR_ORDER did not reach the worker env"
+pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults (page order included), both manifest lines, not enabled for boot, no wait'
 
 # arefuse WHAT WANT ARGS...: exit 1, saying WANT, with no systemctl call and no file under $SBX_ENV_DIR
 # or $SBX_UNIT_DIR added, removed or changed (the manifest included).
