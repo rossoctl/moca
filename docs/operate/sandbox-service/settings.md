@@ -142,10 +142,11 @@ sandbox token keyset and issuer it already has.
 - **On a snapshot built before v0.12.0, a lease VM's memory stays near its ceiling.** The guest
   keeps its page cache, so an idle lease is charged close to its full guest RAM, and on a
   memory-bound host leases fit fewer sessions than their working sets suggest. On a newer snapshot
-  the guest drops its page cache once a lease has been idle for `SBX_LEASE_CACHE_DROP_S` and returns
-  its freed memory in blocks of 2^`SBX_LEASE_FPR_ORDER` pages, and the worker does not charge a
-  lease for the host's cache of its workspace. Under pressure the worker reclaims the lease idle
-  the longest before it refuses new work.
+  whose guest agent supports it (#1314 and later), the guest drops its page cache once a lease has
+  been idle for `SBX_LEASE_CACHE_DROP_S` and returns its freed memory in blocks of
+  2^`SBX_LEASE_FPR_ORDER` pages, and the worker does not charge a lease for the host's cache of its
+  workspace. Under pressure the worker reclaims the lease idle the longest before it refuses new
+  work.
 - **On a snapshot built before v0.12.0, cancelling a running command ends its lease.** A client that
   aborts an Exec (Ctrl-C) ends the lease (`agent_dead`), and the next command starts a new guest;
   `/workspace` is kept. On a newer snapshot the guest kills the aborted command and the next one

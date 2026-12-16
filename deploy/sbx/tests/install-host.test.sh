@@ -1422,6 +1422,7 @@ bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$W.token
 E="$SBX_ENV_DIR/workers/$W.env"
 grep -qx "SANDBOX_TOKEN_FILE=$SBX_ENV_DIR/workers/$W.token" "$E" && ! grep -q '^SANDBOX_TOKEN=' "$E" || fail 'the env file does not name the token file alone'
 grep -qx "SANDBOX_ID=$W" "$E" && grep -qx 'RELAY_ADDR=sbx-attach.apps.example.invalid:443' "$E" || fail 'SANDBOX_ID or RELAY_ADDR not from the record and the defaults'
+grep -qx 'SH_LEASE_FPR_ORDER=4' "$E" || fail 'an --agent bundle without the page order did not get the worker default 4'
 grep -qx "SH_TEMPLATE_RECORD=$SBX_SRV/templates/ag-0123456789ab.json" "$E" || fail 'the record is not wired'
 grep -qx "SH_CONTROL_SOCKET=/run/sbx/workers/$W/control.sock" "$E" || fail 'the agent install has no SH_CONTROL_SOCKET of its own'
 grep -qx "RELAY_CA_FILE=$SBX_ENV_DIR/workers/$W-relay-ca.crt" "$E" && cmp -s "$TMP/hostagent/relay-ca.crt" "$SBX_ENV_DIR/workers/$W-relay-ca.crt" ||
@@ -1434,12 +1435,13 @@ grep -qx "systemctl restart sbx-worker@$W.service" "$MOCK_LOG" || fail 'an agent
 ! grep -q journalctl "$MOCK_LOG" || fail '--no-wait waited for the attach'
 grep -qF "sbx-worker@$W started; not waiting for it to attach (--no-wait)" "$TMP/out" || fail '--no-wait does not say it did not wait'
 [[ "$(cat "$SBX_ENV_DIR/workers/$W.token")" == aaa.bbb.ccc ]] || fail 'the install changed the token file'
-# A re-install with --force (decision 7) keeps both lines, once each.
-bash "$INSTALL" --agent "$(abundle)" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
+# A re-install with --force (decision 7) keeps both lines, once each, and takes the bundle's page order.
+bash "$INSTALL" --agent "$(abundle $'SH_LEASE_FPR_ORDER=kernel\n')" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
   fail "--agent re-install with --force: $(cat "$TMP/out")"
 [[ "$(grep -c "^agent-installing $W\$" "$SBX_ENV_DIR/manifest")" == 1 && "$(grep -c "^agent-installed $W " "$SBX_ENV_DIR/manifest")" == 1 ]] ||
   fail "a re-install recorded an agent line twice: $(cat "$SBX_ENV_DIR/manifest")"
-pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults, both manifest lines, not enabled for boot, no wait'
+grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$E" || fail "an --agent bundle's SH_LEASE_FPR_ORDER did not reach the worker env"
+pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults (page order included), both manifest lines, not enabled for boot, no wait'
 
 # arefuse WHAT WANT ARGS...: exit 1, saying WANT, with no systemctl call and no file under $SBX_ENV_DIR
 # or $SBX_UNIT_DIR added, removed or changed (the manifest included).

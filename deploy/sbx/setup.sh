@@ -2139,7 +2139,7 @@ write_egress_bundles() {
 # the host id and SBX_AGENT_INSTALL; no secret), host-agent.token (the host's bearer alone, no
 # newline) and, with SBX_API_CA_FILE, api-ca.crt. With auto-install on (template auto-install design
 # §4.4) also worker-defaults.env, the settings install-host.sh --agent gives every worker the agent
-# installs (exactly its seven keys: the worker bundles' values, less a worker's id and token), and
+# installs (exactly its eight keys: the worker bundles' values, less a worker's id and token), and
 # relay-ca.crt with a self-signed attach certificate; off, those two are removed. On the host, the
 # env and token go to /etc/sbx/, worker-defaults.env and relay-ca.crt to /etc/sbx/host-agent/ (the
 # agent's SBX_AGENT_BUNDLE). A host no longer listed loses its directory.

@@ -191,10 +191,10 @@ or let the next restart read the file. Check with `CONFIG GET maxmemory`. If you
 container's memory limit, raise `maxmemory` with it.
 
 **A host bundle change.** Re-run `install-host.sh` with the new worker bundle whenever `setup.sh`
-says so, and in particular after a change to a worker-only lease setting (`SBX_LEASE_CACHE_DROP_S`,
-`SBX_LEASE_CACHE_DROP_CEILING_S` or `SBX_LEASE_FPR_ORDER`): a running worker keeps its old values
-until then, and `setup.sh` warns and names the hosts. Re-run `install-host.sh --janitor` with the
-new janitor bundle after a change to
+says so, and in particular after a change to a lease setting that reaches the workers
+(`SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S` or `SBX_LEASE_FPR_ORDER`): a running
+worker keeps its old values until then, and `setup.sh` warns and names the hosts. Re-run
+`install-host.sh --janitor` with the new janitor bundle after a change to
 `SBX_JANITOR_WAIT_MINUTES`, `SBX_TOKEN_TTL_MINUTES` (its default wait follows the lifetime),
 `SBX_API_HOST` or `SBX_API_CA_FILE`. `status.sh --host` warns when a host's installed janitor wait
 no longer exceeds the token lifetime plus 30 s, or, when the policy allows a lease mode (the
@@ -771,9 +771,9 @@ To follow one sandbox across the control plane, the relay and the host, see
     never takes.
 - **An idle lease returns freed memory in blocks of `SBX_LEASE_FPR_ORDER` pages.** The default, 4,
   returns 64 KiB at a time; `0` returns 4 KiB and frees the most, at a few ms more on a small
-  command after a large free, and `kernel` keeps the kernel's 2 MiB blocks and frees the least. It
-  is a worker setting like the cache drop: a change needs `install-host.sh` on every host
-  ([Lease mode](settings.md#lease-mode)).
+  command after a large free; `kernel` keeps the kernel's 2 MiB blocks, while `10` returns 4 MiB
+  blocks and so frees less. It is a worker setting like the cache drop: a change needs
+  `install-host.sh` on every host ([Lease mode](settings.md#lease-mode)).
 - **Lease mode's limits** are in [Lease mode](settings.md#lease-mode).
 
 ## 10. A KVM-host outage
