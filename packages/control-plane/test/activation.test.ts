@@ -5843,7 +5843,7 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     const e = await refusal(() => activate(d, 't3', alice));
     expect(e).toMatchObject({
       code: 'quota_exceeded',
-      message: `your memory allowance (${2 * c} MiB) is full: ${2 * c} MiB held by your active templates`,
+      message: `your memory allowance (${2 * c} MiB) is full: this build takes ${c} MiB, and your active templates hold ${2 * c} MiB`,
     });
     expect(e!.extra).toEqual({
       quota: 'memory',
@@ -5868,7 +5868,7 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     const e = await refusal(() => activate(d, 't2', bob));
     expect(e).toMatchObject({
       code: 'quota_exceeded',
-      message: `the owner's memory allowance is full (${alice.sub}: ${c} of ${c} MiB)`,
+      message: `the owner's memory allowance is full (${alice.sub}: this build takes ${c} MiB, and ${c} of ${c} MiB held)`,
       extra: { quota: 'memory', owner: alice.sub, limitMib: c, usedMib: c, costMib: c },
     });
   });

@@ -2034,8 +2034,8 @@ async function takeLeaseLocked(
         throw new CpError(
           'quota_exceeded',
           owner === p.sub
-            ? `your memory allowance (${allowance.limitMib} MiB) is full: ${used} MiB held by your active templates`
-            : `the owner's memory allowance is full (${owner}: ${used} of ${allowance.limitMib} MiB)`,
+            ? `your memory allowance (${allowance.limitMib} MiB) is full: this build takes ${cost} MiB, and your active templates hold ${used} MiB`
+            : `the owner's memory allowance is full (${owner}: this build takes ${cost} MiB, and ${used} of ${allowance.limitMib} MiB held)`,
           undefined,
           {
             quota: 'memory',

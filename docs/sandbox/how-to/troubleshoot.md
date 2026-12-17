@@ -267,8 +267,11 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
 - **"making templates isn't enabled for you on this deployment; ask an admin"** (a template create,
   `403 templates_not_enabled`): your memory allowance is 0. Nothing was queued. Ask an admin for
   an allowance ([Your memory allowance](templates.md#your-memory-allowance)).
-- **"your memory allowance (N MiB) is full: …"** (an activation, `429 quota_exceeded`): the active
-  builds of your templates, whoever uses them, leave too little for this one. Free some
+- **"your memory allowance (N MiB) is full: this build takes X MiB, and your active templates hold
+  Y MiB"** (an activation, `429 quota_exceeded`): this build's cost (its guest RAM plus 128 MiB)
+  plus what the active builds of your templates hold, whoever uses them, is over your allowance.
+  When nothing is held (Y is 0), the build alone is too big for it: ask an admin for a bigger
+  allowance, or activate a smaller template. Otherwise free some
   ([Free your allowance](templates.md#your-memory-allowance)), or ask an admin for more.
   **"the owner's memory allowance is full (…)"** is the same on another user's template: its owner
   frees it.
