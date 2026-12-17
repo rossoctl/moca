@@ -312,3 +312,47 @@ func TestReleaseFieldNumbers(t *testing.T) {
 		t.Fatalf("WorkerFrame.release_result = % x (%v), want tag 0x42", wb, err)
 	}
 }
+
+// Lease hints: the relay forwards a LeaseHintRequest and a LeaseKeepaliveRequest as the bytes the
+// client sent, so the worker decodes them itself. A field this code does not know survives the
+// ServerFrame round trip and the decode, so a newer client's field reaches a newer worker intact.
+func TestLeaseHintFrameCarriesTheRequestBytes(t *testing.T) {
+	req, err := proto.Marshal(&LeaseHintRequest{
+		SandboxId: "w", SessionId: "s1", Kind: HintKind_HINT_KIND_TURN_END, Seq: 9,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	unknown := []byte{0x98, 0x06, 0x01} // field 99, varint 1
+	sent := append(append([]byte{}, req...), unknown...)
+	var back ServerFrame
+	roundTrip(t, &ServerFrame{Msg: &ServerFrame_Hint{Hint: &LeaseHintFrame{WorkspaceKey: "k", Hint: sent}}}, &back)
+	var got LeaseHintRequest
+	if err := proto.Unmarshal(back.GetHint().GetHint(), &got); err != nil {
+		t.Fatalf("unmarshal the forwarded hint: %v", err)
+	}
+	if got.GetSessionId() != "s1" || got.GetKind() != HintKind_HINT_KIND_TURN_END || got.GetSeq() != 9 {
+		t.Fatalf("forwarded hint = %v", &got)
+	}
+	if u := got.ProtoReflect().GetUnknown(); string(u) != string(unknown) {
+		t.Fatalf("unknown field = % x, want % x", u, unknown)
+	}
+}
+
+func TestLeaseHintFieldNumbers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		m   proto.Message
+		tag byte
+	}{
+		"ServerFrame.hint":              {&ServerFrame{Msg: &ServerFrame_Hint{Hint: &LeaseHintFrame{}}}, 0x32},
+		"Exec.session_id":               {&Exec{SessionId: "s"}, 0x72},
+		"LeaseKeepaliveFrame.keepalive": {&LeaseKeepaliveFrame{Keepalive: []byte{1}}, 0x12},
+		"LeaseKeepaliveRequest.agent":   {&LeaseKeepaliveRequest{Agent: "a"}, 0x1a},
+		"LeaseStatus.sessions":          {&LeaseStatus{Sessions: []*LeaseSession{{SessionId: "s"}}}, 0x52},
+	} {
+		b, err := proto.Marshal(tc.m)
+		if err != nil || len(b) == 0 || b[0] != tc.tag {
+			t.Errorf("%s = % x (%v), want tag %#x", name, b, err, tc.tag)
+		}
+	}
+}

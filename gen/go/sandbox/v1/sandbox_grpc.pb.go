@@ -125,6 +125,7 @@ const (
 	SandboxExec_Abort_FullMethodName          = "/sandbox.v1.SandboxExec/Abort"
 	SandboxExec_LeaseControl_FullMethodName   = "/sandbox.v1.SandboxExec/LeaseControl"
 	SandboxExec_LeaseKeepalive_FullMethodName = "/sandbox.v1.SandboxExec/LeaseKeepalive"
+	SandboxExec_LeaseHint_FullMethodName      = "/sandbox.v1.SandboxExec/LeaseHint"
 	SandboxExec_Release_FullMethodName        = "/sandbox.v1.SandboxExec/Release"
 )
 
@@ -145,6 +146,12 @@ type SandboxExecClient interface {
 	// keepalive-loss rule); it never resets idle, and the worker gives no answer.
 	LeaseControl(ctx context.Context, in *LeaseControlRequest, opts ...grpc.CallOption) (*LeaseControlResponse, error)
 	LeaseKeepalive(ctx context.Context, in *LeaseKeepaliveRequest, opts ...grpc.CallOption) (*LeaseKeepaliveResponse, error)
+	// Lease hints. A client reports a fact about one session's turns (a turn ended, the user is
+	// back, waiting on the user, the session is leaving); the worker decides when the lease ends,
+	// never later than today's rules allow. The relay forwards the request's encoded bytes
+	// unchanged, and only to a worker that advertises "sbx:lease-hints-v1"; it drops and counts
+	// the rest. The answer is empty and says nothing about whether the hint was used.
+	LeaseHint(ctx context.Context, in *LeaseHintRequest, opts ...grpc.CallOption) (*LeaseHintResponse, error)
 	// Release (#338). The caller's sandbox has ended: the relay sends a ReleaseFrame for the
 	// sandbox's own workspace key to its worker and returns the worker's outcome. Authorized as
 	// an Exec is (the sandbox token's worker and workspace key). Errors are gRPC statuses:
@@ -212,6 +219,16 @@ func (c *sandboxExecClient) LeaseKeepalive(ctx context.Context, in *LeaseKeepali
 	return out, nil
 }
 
+func (c *sandboxExecClient) LeaseHint(ctx context.Context, in *LeaseHintRequest, opts ...grpc.CallOption) (*LeaseHintResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LeaseHintResponse)
+	err := c.cc.Invoke(ctx, SandboxExec_LeaseHint_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *sandboxExecClient) Release(ctx context.Context, in *ReleaseRequest, opts ...grpc.CallOption) (*ReleaseResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ReleaseResponse)
@@ -239,6 +256,12 @@ type SandboxExecServer interface {
 	// keepalive-loss rule); it never resets idle, and the worker gives no answer.
 	LeaseControl(context.Context, *LeaseControlRequest) (*LeaseControlResponse, error)
 	LeaseKeepalive(context.Context, *LeaseKeepaliveRequest) (*LeaseKeepaliveResponse, error)
+	// Lease hints. A client reports a fact about one session's turns (a turn ended, the user is
+	// back, waiting on the user, the session is leaving); the worker decides when the lease ends,
+	// never later than today's rules allow. The relay forwards the request's encoded bytes
+	// unchanged, and only to a worker that advertises "sbx:lease-hints-v1"; it drops and counts
+	// the rest. The answer is empty and says nothing about whether the hint was used.
+	LeaseHint(context.Context, *LeaseHintRequest) (*LeaseHintResponse, error)
 	// Release (#338). The caller's sandbox has ended: the relay sends a ReleaseFrame for the
 	// sandbox's own workspace key to its worker and returns the worker's outcome. Authorized as
 	// an Exec is (the sandbox token's worker and workspace key). Errors are gRPC statuses:
@@ -268,6 +291,9 @@ func (UnimplementedSandboxExecServer) LeaseControl(context.Context, *LeaseContro
 }
 func (UnimplementedSandboxExecServer) LeaseKeepalive(context.Context, *LeaseKeepaliveRequest) (*LeaseKeepaliveResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method LeaseKeepalive not implemented")
+}
+func (UnimplementedSandboxExecServer) LeaseHint(context.Context, *LeaseHintRequest) (*LeaseHintResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method LeaseHint not implemented")
 }
 func (UnimplementedSandboxExecServer) Release(context.Context, *ReleaseRequest) (*ReleaseResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Release not implemented")
@@ -358,6 +384,24 @@ func _SandboxExec_LeaseKeepalive_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SandboxExec_LeaseHint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LeaseHintRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxExecServer).LeaseHint(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxExec_LeaseHint_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxExecServer).LeaseHint(ctx, req.(*LeaseHintRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _SandboxExec_Release_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ReleaseRequest)
 	if err := dec(in); err != nil {
@@ -394,6 +438,10 @@ var SandboxExec_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "LeaseKeepalive",
 			Handler:    _SandboxExec_LeaseKeepalive_Handler,
+		},
+		{
+			MethodName: "LeaseHint",
+			Handler:    _SandboxExec_LeaseHint_Handler,
 		},
 		{
 			MethodName: "Release",

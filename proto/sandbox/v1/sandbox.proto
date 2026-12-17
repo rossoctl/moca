@@ -22,6 +22,13 @@ service SandboxExec {
   rpc LeaseControl(LeaseControlRequest) returns (LeaseControlResponse);
   rpc LeaseKeepalive(LeaseKeepaliveRequest) returns (LeaseKeepaliveResponse);
 
+  // Lease hints. A client reports a fact about one session's turns (a turn ended, the user is
+  // back, waiting on the user, the session is leaving); the worker decides when the lease ends,
+  // never later than today's rules allow. The relay forwards the request's encoded bytes
+  // unchanged, and only to a worker that advertises "sbx:lease-hints-v1"; it drops and counts
+  // the rest. The answer is empty and says nothing about whether the hint was used.
+  rpc LeaseHint(LeaseHintRequest) returns (LeaseHintResponse);
+
   // Release (#338). The caller's sandbox has ended: the relay sends a ReleaseFrame for the
   // sandbox's own workspace key to its worker and returns the worker's outcome. Authorized as
   // an Exec is (the sandbox token's worker and workspace key). Errors are gRPC statuses:
@@ -54,6 +61,7 @@ message ServerFrame {
     LeaseControlFrame   lease_control = 3;   // status | reset | set_mode; answered by lease_result
     LeaseKeepaliveFrame keepalive     = 4;   // keepalive-loss heartbeat for a live lease; never resets idle; no answer
     ReleaseFrame        release       = 5;   // the workspace's session or sandbox has ended; answered by release_result
+    LeaseHintFrame      hint          = 6;   // a session's turn fact for a lease; no answer; only to a worker with sbx:lease-hints-v1
   }
 }
 
@@ -113,6 +121,11 @@ message Exec {
   // its own drop is off. Set by the relay from the token, as idle_timeout_s is, and zeroed on
   // the harness path.
   uint32      cache_drop_after_s = 13;
+
+  // Lease hints, ADDITIVE: the session that ran this Exec (the MCP server's session id). Empty
+  // counts for one anonymous session, as an Exec from a client that predates the field does.
+  // The relay carries it unchanged.
+  string      session_id         = 14;
 }
 
 // What an Exec asks the worker to do. COMMAND (0) is the default, so an Exec from a client
@@ -250,7 +263,20 @@ message LeaseControlFrame {
 
 // relay → worker: harness liveness for a live lease, without an Exec (the keepalive-loss
 // rule). It never resets idle. A no-op without a lease.
-message LeaseKeepaliveFrame { string workspace_key = 1; }
+message LeaseKeepaliveFrame {
+  string workspace_key = 1;   // set by the relay from the token; the worker takes the workspace only from here
+  // Lease hints, ADDITIVE: the client's LeaseKeepaliveRequest, encoded and forwarded unchanged,
+  // so its session fields reach the worker. Empty from a relay that predates the field.
+  bytes  keepalive     = 2;
+}
+
+// relay → worker: a client's LeaseHintRequest, encoded and forwarded unchanged, so fields the
+// relay does not know still reach the worker. The worker takes the workspace only from
+// workspace_key (set by the relay from the token), never from the forwarded request.
+message LeaseHintFrame {
+  string workspace_key = 1;
+  bytes  hint          = 2;   // the encoded LeaseHintRequest
+}
 
 message LeaseStatus {
   SandboxMode mode           = 1;
@@ -268,6 +294,19 @@ message LeaseStatus {
   // the worker's drop is off or there is no live lease. (idle_timeout_s above is already the
   // resolved value for a live lease.) #1254.
   uint32 effective_cache_drop_s = 9;
+  // Lease hints, ADDITIVE: the sessions on the live lease, for sbx get. Empty without a lease,
+  // and from a worker that predates the field.
+  repeated LeaseSession sessions = 10;
+}
+
+// One session on a lease, as the worker sees it (lease hints).
+message LeaseSession {
+  string              session_id   = 1;
+  string              state        = 2;   // "unknown", "in_turn", "after_turn", "waiting", "leaving"
+  uint32              in_turn_s    = 3;
+  uint32              after_turn_s = 4;   // 0: off
+  uint32              waiting_s    = 5;
+  map<string, string> source       = 6;   // which layer set each value: "after_turn" → "default", …
 }
 
 // worker → relay: the answer to a LeaseControlFrame. An empty error means OK; otherwise
@@ -285,8 +324,39 @@ message LeaseControlRequest {
   string  set_mode_token = 3;   // the signed set-mode token; required for SET_MODE only
 }
 message LeaseControlResponse   { LeaseStatus status = 1; }
-message LeaseKeepaliveRequest  { string sandbox_id = 1; }
+message LeaseKeepaliveRequest {
+  string sandbox_id   = 1;
+  // Lease hints, ADDITIVE: who is keeping the lease alive. Empty from a client that predates
+  // them, which counts for one anonymous session.
+  string session_id   = 2;   // the MCP server's session, at most 128 bytes; keepalive loss removes it
+  string agent        = 3;   // "claude-code", "codex", … from MCP's clientInfo
+  string session_kind = 4;   // "attended", "unattended", …; empty: not set
+}
 message LeaseKeepaliveResponse {}
+
+// ---- client ↔ relay (SandboxExec LeaseHint) ----
+message LeaseHintRequest {
+  string   sandbox_id         = 1;
+  string   session_id         = 2;    // the session the fact is about; required, at most 128 bytes
+  HintKind kind               = 3;
+  uint64   seq                = 4;    // per session; one at or below the last the worker recorded for the session is ignored
+  string   agent              = 5;    // only if the session sends no keepalives
+  int64    at_unix_ms         = 6;    // the sender's clock, for logs only
+  uint32   background_tasks   = 7;    // the agent's own background work; > 0: no after-turn end
+  bool     ends_with_question = 8;    // logged; no rule uses it yet
+  string   session_kind       = 9;    // only if the session sends no keepalives
+  string   conversation_id    = 10;   // the agent's own conversation, for logs only
+}
+message LeaseHintResponse {}
+
+// What a hint reports. A worker ignores a kind it does not know.
+enum HintKind {
+  HINT_KIND_UNSPECIFIED     = 0;
+  HINT_KIND_TURN_END        = 1;   // the session moves to after turn
+  HINT_KIND_TURN_START      = 2;   // the session moves to in turn
+  HINT_KIND_WAITING_ON_USER = 3;   // the session waits on the user, such as a permission prompt
+  HINT_KIND_SESSION_END     = 4;   // the session is leaving (not the lease)
+}
 
 // ---- client ↔ relay (SandboxExec Release) ----
 message ReleaseRequest  { string sandbox_id = 1; }
