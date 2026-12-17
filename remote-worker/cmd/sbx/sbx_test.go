@@ -71,6 +71,10 @@ func (f *fakeClient) LeaseKeepalive(context.Context, *pb.LeaseKeepaliveRequest, 
 	return &pb.LeaseKeepaliveResponse{}, nil
 }
 
+func (f *fakeClient) LeaseHint(context.Context, *pb.LeaseHintRequest, ...grpc.CallOption) (*pb.LeaseHintResponse, error) {
+	return &pb.LeaseHintResponse{}, nil
+}
+
 func (f *fakeClient) Release(context.Context, *pb.ReleaseRequest, ...grpc.CallOption) (*pb.ReleaseResponse, error) {
 	return &pb.ReleaseResponse{}, nil
 }
@@ -292,6 +296,10 @@ func (s *scriptedClient) LeaseControl(context.Context, *pb.LeaseControlRequest, 
 
 func (s *scriptedClient) LeaseKeepalive(context.Context, *pb.LeaseKeepaliveRequest, ...grpc.CallOption) (*pb.LeaseKeepaliveResponse, error) {
 	return &pb.LeaseKeepaliveResponse{}, nil
+}
+
+func (s *scriptedClient) LeaseHint(context.Context, *pb.LeaseHintRequest, ...grpc.CallOption) (*pb.LeaseHintResponse, error) {
+	return &pb.LeaseHintResponse{}, nil
 }
 
 func (s *scriptedClient) Release(context.Context, *pb.ReleaseRequest, ...grpc.CallOption) (*pb.ReleaseResponse, error) {

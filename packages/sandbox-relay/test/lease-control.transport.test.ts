@@ -670,11 +670,14 @@ const keepaliveBytes = (over: Partial<LeaseKeepaliveRequest> = {}, extra = UNKNO
   ]);
 
 /** A request whose conversation_id pads it to exactly `size` encoded bytes. */
-function sized<T>(
-  size: number,
-  encode: (over: { conversationId: string }) => Uint8Array,
-): Uint8Array {
-  for (let n = 0; n <= size; n++) {
+function sized(size: number, encode: (over: { conversationId: string }) => Uint8Array): Uint8Array {
+  // conversation_id (field 10) adds a 1-byte tag, its length as a varint, and its bytes: solve for
+  // the length directly, as a search over every length is too slow for a loaded CI runner.
+  const base = encode({ conversationId: '' }).length;
+  const varintLen = (n: number) => (n < 0x80 ? 1 : n < 0x4000 ? 2 : 3);
+  for (let len = 1; len <= 3; len++) {
+    const n = size - base - 1 - len;
+    if (n < 0 || varintLen(n) !== len) continue;
     const b = encode({ conversationId: 'x'.repeat(n) });
     if (b.length === size) return b;
   }
