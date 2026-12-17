@@ -419,7 +419,9 @@ export async function repoRoot(cwd: string): Promise<string> {
     if (!top) throw new Error('no work tree');
     return top;
   } catch {
-    throw new PushError('not inside a git repository: run sbx up, push and pull from your project');
+    throw new PushError(
+      "not inside a git repository: cd to your project's root (or git init a new one) and run it again",
+    );
   }
 }
 

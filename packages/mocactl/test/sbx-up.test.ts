@@ -309,7 +309,9 @@ describe('mocactl sbx up (SBX0 §6.1)', () => {
     const plain = realpathSync(mkdtempSync(join(tmpdir(), 'sbx-norepo-')));
     try {
       expect(await h.run(['up'], { cwd: plain })).toBe(2);
-      expect(h.err()).toMatch(/not inside a git repository/);
+      expect(h.err()).toMatch(
+        /not inside a git repository: cd to your project's root \(or git init a new one\)/,
+      );
     } finally {
       rmSync(plain, { recursive: true, force: true });
     }
