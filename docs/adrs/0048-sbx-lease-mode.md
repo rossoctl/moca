@@ -144,6 +144,10 @@ revision changes four decisions and adds two:
   level 1) and a recompute in 11.2 s against 17.4 s, holding about 500 MB of a 1 GiB guest (spec §16
   item 6). _(spike, 2026-11-12)_
 
+### Revision 2026-12-16: lease hints (ADR-0052)
+
+[ADR-0052](0052-sbx-lease-hints.md) refines decision 3. Clients may report a session's turns, and each session gets its own deadline; keepalive loss ends a session, and still ends the lease lease-wide, as today. No deadline is later than decision 3 allows, so a lease can only end sooner.
+
 ### Alternatives considered
 
 - **Keep per-`Exec` only (ADR-0035 as it stands):** leaves internal users with no warm environment

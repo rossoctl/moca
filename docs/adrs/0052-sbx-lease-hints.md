@@ -1,7 +1,7 @@
 # ADR-0052: Clients report a session's turns as facts; the worker decides when a lease ends, never later than today's rules allow
 
 - **Status:** Accepted <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
-- **Date:** 2026-12-16
+- **Date:** 2026-12-15
 - **Deciders:** MOCA team
 - **Spec:** [`../specs/2026-12-15-sbx-lease-hints-design.md`](../specs/2026-12-15-sbx-lease-hints-design.md)
 - **Refines:** [ADR-0048](0048-sbx-lease-mode.md) decision 3 (an idle lease ends at its idle timeout or on keepalive loss) and [ADR-0042](0042-sbx0-sandbox-service-on-sandbox-v1.md)'s per-sandbox token (every sandbox token is scoped `exec`).
@@ -34,7 +34,7 @@ Timing values, the senders and the rollout are in the spec (§3.2, §3.3, §5).
 - **The control plane decides:** it has no path to workers, which dial out to the relay.
 - **Sessions from hints only:** a second window that sends no hints could have its lease ended under it.
 - **Ending the lease on `session-end`:** every headless `claude -p` call would start cold.
-- The spec compares each in §4.
+- The spec argues the first in §1 and compares the others in §4.
 
 ## Consequences
 
