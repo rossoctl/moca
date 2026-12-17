@@ -5924,6 +5924,17 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
       code: 'quota_exceeded',
       message: `this build takes ${c} MiB, more than ${alice.sub}'s whole memory allowance (2048 MiB)`,
     });
+    // The boundary the split turns on: the build's cost exactly the allowance. With the smaller
+    // build held the allowance is full — freeing it really makes room — not more than the whole
+    // allowance; and at nothing held the build fits, for 0 + c is not over c.
+    await allow(d, { [alice.sub]: c });
+    const boundary = await refusal(() => activate(d, 't2', alice));
+    expect(boundary).toMatchObject({
+      code: 'quota_exceeded',
+      message: `your memory allowance (${c} MiB) is full: this build takes ${c} MiB, and your active templates hold ${small} MiB`,
+    });
+    await HANDLERS.deactivateTemplate!(ctx({ principal: alice, params: { id: 't1' } }), d);
+    expect((await activate(d, 't2', alice)).status).toBe(200);
   });
 
   it("names in heldBy only the owner's templates the caller can see; usedMib is the whole", async () => {

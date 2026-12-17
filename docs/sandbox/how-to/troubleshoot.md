@@ -274,8 +274,9 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   a smaller template. Otherwise the active builds of your templates, whoever uses them, leave too
   little for this one: free some
   ([Free your allowance](templates.md#your-memory-allowance)), or ask an admin for more.
-  **"the owner's memory allowance is full (…)"** and **"more than …'s whole memory allowance"** are
-  the same on another user's template: its owner frees it, or asks an admin for more.
+  On another user's template, **"the owner's memory allowance is full (…)"** is the same: its
+  owner frees it, or asks an admin for more. **"more than …'s whole memory allowance"** is too,
+  and only a bigger allowance helps: its owner asks an admin.
 - **"… cannot become active: unavailable: its worker is not installed on its host (an operator
   installs it)"** (from `templates activate --wait`), or **"template '…' build … cannot start: its
   worker is not installed on host …"** (a sandbox create, or a command such as `run` or `put`):
