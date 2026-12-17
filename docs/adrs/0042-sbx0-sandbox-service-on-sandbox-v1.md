@@ -163,6 +163,10 @@ for an abandoned sandbox and wrong for one in use.
   worker's idle clock runs. A silent reset needs that for more than `(max − L) + 48 h`: about 25 days
   at the 7-day default, 2 days at the 30-day maximum. Documented in the user guide's limits.
 
+### 2026-12-16 — A hint-only sandbox token (ADR-0052)
+
+[ADR-0052](0052-sbx-lease-hints.md) adds a second sandbox token scope, `lease-hint`, minted without activity for the direct path. Only `LeaseHint` accepts it; every other route still requires `exec`.
+
 ---
 
 _Assisted-By: Claude (Anthropic AI) <noreply@anthropic.com>_
