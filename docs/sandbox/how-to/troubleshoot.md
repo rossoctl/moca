@@ -268,13 +268,14 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   `403 templates_not_enabled`): your memory allowance is 0. Nothing was queued. Ask an admin for
   an allowance ([Your memory allowance](templates.md#your-memory-allowance)).
 - **"your memory allowance (N MiB) is full: this build takes X MiB, and your active templates hold
-  Y MiB"** (an activation, `429 quota_exceeded`): this build's cost (its guest RAM plus 128 MiB)
-  plus what the active builds of your templates hold, whoever uses them, is over your allowance.
-  When nothing is held (Y is 0), the build alone is too big for it: ask an admin for a bigger
-  allowance, or activate a smaller template. Otherwise free some
+  Y MiB"**, or **"this build takes X MiB, more than your whole memory allowance (N MiB)"** (an
+  activation, `429 quota_exceeded`): a build's cost is its guest RAM plus 128 MiB. When X alone is
+  more than N, freeing can never make room for it: ask an admin for a bigger allowance, or activate
+  a smaller template. Otherwise the active builds of your templates, whoever uses them, leave too
+  little for this one: free some
   ([Free your allowance](templates.md#your-memory-allowance)), or ask an admin for more.
-  **"the owner's memory allowance is full (…)"** is the same on another user's template: its owner
-  frees it.
+  **"the owner's memory allowance is full (…)"** and **"more than …'s whole memory allowance"** are
+  the same on another user's template: its owner frees it, or asks an admin for more.
 - **"… cannot become active: unavailable: its worker is not installed on its host (an operator
   installs it)"** (from `templates activate --wait`), or **"template '…' build … cannot start: its
   worker is not installed on host …"** (a sandbox create, or a command such as `run` or `put`):

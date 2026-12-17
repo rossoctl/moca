@@ -157,7 +157,7 @@ template's registered default build and every build of the owner's personal temp
   `429 quota_exceeded` with `quota: memory` and the fields `owner`, `limitMib`, `usedMib`,
   `costMib` (what this build would add) and `heldBy` (`[{template, buildId, costMib}]`, the
   owner's charged builds). If you are not the owner, `heldBy` lists only the templates you can see,
-  and the message says the owner's allowance is full. A build already charged is never refused
+  and the message names the owner's allowance, not yours. A build already charged is never refused
   ([Quotas](#quotas)).
 - **`all: true`** releases every subject's leases. The template's owner may send it, to free their
   allowance, and so may an admin; anyone else is refused `403 forbidden`. The `deactivate`
