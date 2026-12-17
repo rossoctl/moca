@@ -1,6 +1,7 @@
 import { status, type ServerWritableStream } from '@grpc/grpc-js';
 import {
   ExecKind,
+  HintKind,
   LeaseOp,
   SandboxMode,
   type Exec,
@@ -8,6 +9,7 @@ import {
   type ExecRequest,
   type LeaseControlRequest,
   type LeaseControlResponse,
+  type LeaseHintRequest,
   type LeaseKeepaliveRequest,
   type ProcessArgs,
   ReleaseOutcome,
@@ -17,6 +19,7 @@ import {
 import type { SandboxModeName, SandboxTokenClaims, SetModeClaims } from '@moca/control-plane';
 import {
   LEASE_PROCESSES_CAPABILITY,
+  LEASE_SESSION_ID_MAX_BYTES,
   WORKER_WITHOUT_PROCESSES,
   type Relay,
   type RelayTimers,
@@ -862,15 +865,63 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
   /**
    * A sandbox caller's LeaseKeepalive: its own worker only, its own workspace. Not audited. Answered
    * OK even when the relay coalesces it (LEASE_KEEPALIVE_COALESCE_MS) and writes no frame.
+   * `request` is the request as received, forwarded unchanged; the workspace is the token's.
    */
-  function sandboxLeaseKeepalive(claims: SandboxTokenClaims, req: LeaseKeepaliveRequest): void {
+  function sandboxLeaseKeepalive(
+    claims: SandboxTokenClaims,
+    req: LeaseKeepaliveRequest,
+    request?: Uint8Array,
+  ): void {
     if (req.sandboxId !== claims.wrk) {
       throw grpcError(
         status.PERMISSION_DENIED,
         "lease keepalive not permitted: sandbox_id is not this token's worker",
       );
     }
-    relay.routeKeepalive(req.sandboxId, claims.wsk);
+    checkSessionId('lease keepalive', req.sessionId);
+    relay.routeKeepalive(req.sandboxId, claims.wsk, req.sessionId, request);
+  }
+
+  /**
+   * A sandbox caller's LeaseHint: its own worker only, its own workspace, as LeaseKeepalive. Not
+   * audited (a client sends several per turn). `request` is the request as received, forwarded
+   * unchanged; the worker takes the workspace only from the frame, which is the token's. Answered
+   * OK whether or not the hint reaches a worker (routeHint counts the ones that don't).
+   */
+  function sandboxLeaseHint(
+    claims: SandboxTokenClaims,
+    req: LeaseHintRequest,
+    request: Uint8Array,
+  ): void {
+    if (req.sandboxId !== claims.wrk) {
+      throw grpcError(
+        status.PERMISSION_DENIED,
+        "lease hint not permitted: sandbox_id is not this token's worker",
+      );
+    }
+    // A hint is about one session, and says what happened: neither may be missing. A kind this relay
+    // does not know is a newer client's, so it goes through.
+    if (req.sessionId === '') {
+      throw grpcError(status.INVALID_ARGUMENT, 'lease hint: session_id is required');
+    }
+    if (req.kind === HintKind.HINT_KIND_UNSPECIFIED) {
+      throw grpcError(status.INVALID_ARGUMENT, 'lease hint: kind is required');
+    }
+    checkSessionId('lease hint', req.sessionId);
+    relay.routeHint(req.sandboxId, claims.wsk, request);
+  }
+
+  /** INVALID_ARGUMENT for a session id the relay will not key coalescing on: too long, or with NUL. */
+  function checkSessionId(what: string, sessionId: string): void {
+    if (Buffer.byteLength(sessionId, 'utf8') > LEASE_SESSION_ID_MAX_BYTES) {
+      throw grpcError(
+        status.INVALID_ARGUMENT,
+        `${what}: session_id over ${LEASE_SESSION_ID_MAX_BYTES} bytes`,
+      );
+    }
+    if (sessionId.includes('\u0000')) {
+      throw grpcError(status.INVALID_ARGUMENT, `${what}: session_id holds a NUL`);
+    }
   }
 
   const releaseTimeoutMs = opts.releaseTimeoutMs ?? RELEASE_TIMEOUT_MS;
@@ -959,6 +1010,7 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
     abort: sandboxAbort,
     leaseControl: sandboxLeaseControl,
     leaseKeepalive: sandboxLeaseKeepalive,
+    leaseHint: sandboxLeaseHint,
     release: sandboxRelease,
   };
 }

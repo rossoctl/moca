@@ -372,7 +372,7 @@ describe('relay lease routes: the workload check (SBX0 §3.3 parity with Exec)',
     modeEpoch: 0,
   };
 
-  it('a workload sandbox refuses LeaseControl and LeaseKeepalive, and its worker sees nothing', async () => {
+  it('a workload sandbox refuses LeaseControl, LeaseKeepalive and LeaseHint, and its worker sees nothing', async () => {
     const { signer, keysEnv } = attachSigner();
     const r = relayWith(keysEnv);
     const { stream } = await attach(r, `${WL}-0`, mint(signer));
@@ -382,7 +382,10 @@ describe('relay lease routes: the workload check (SBX0 §3.3 parity with Exec)',
     expect(() => r.relay.routeKeepalive(`${WL}-0`, 'wsk')).toThrow(
       expect.objectContaining({ code: status.PERMISSION_DENIED }),
     );
-    expect(stream.written.filter((f) => f.leaseControl || f.keepalive)).toHaveLength(0);
+    expect(() => r.relay.routeHint(`${WL}-0`, 'wsk', new Uint8Array([0x0a, 0x00]))).toThrow(
+      expect.objectContaining({ code: status.PERMISSION_DENIED }),
+    );
+    expect(stream.written.filter((f) => f.leaseControl || f.keepalive || f.hint)).toHaveLength(0);
   });
 
   it('a shared-pool sandbox on the same relay still gets both', async () => {

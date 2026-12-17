@@ -4,6 +4,7 @@ import type { RecordStore, SandboxRecord } from '@moca/harness';
 import {
   ExecKind,
   LeaseControlFrame,
+  LeaseHintFrame,
   LeaseKeepaliveFrame,
   ReleaseFrame,
   type Exec,
@@ -36,6 +37,45 @@ export const RELEASE_CAPABILITY = 'sbx:release-v1';
 /** The refusal, FAILED_PRECONDITION, of a release for a worker without the capability. */
 export const WORKER_WITHOUT_RELEASE =
   "release_unsupported: this sandbox's worker does not support release";
+
+/**
+ * The reserved Hello capability of a worker that reads a LeaseHintFrame (lease hints). A worker
+ * from before it would drop the frame unread, so a hint goes only to a worker whose Hello lists it;
+ * the rest are dropped and counted (hintCounts).
+ */
+export const LEASE_HINTS_CAPABILITY = 'sbx:lease-hints-v1';
+
+/**
+ * The largest LeaseHintRequest or LeaseKeepaliveRequest the relay forwards, in encoded bytes. Both
+ * are forwarded as the client sent them, so the cap keeps a token holder from pushing large frames
+ * down every relay-to-worker stream; real ones are well under 1 KiB.
+ */
+export const LEASE_HINT_MAX_BYTES = 4 * 1024;
+
+/**
+ * The longest session id the relay accepts on a LeaseHint or LeaseKeepalive, in UTF-8 bytes. A
+ * session id is a client string the relay keys keepalive coalescing on, so it is bounded; real ones
+ * (the MCP server's) are a few dozen bytes.
+ */
+export const LEASE_SESSION_ID_MAX_BYTES = 128;
+
+/**
+ * The most sessions one workspace's keepalives coalesce apart within a window. Past it, a keepalive
+ * from a new session coalesces with the workspace's overflow, so a token holder cycling session ids
+ * cannot get more than this many frames a window through, or grow the coalescing map past it.
+ */
+export const LEASE_KEEPALIVE_MAX_SESSIONS = 64;
+
+/** Why routeHint did not write a hint, and how many it did write. */
+export interface HintCounts {
+  forwarded: number;
+  /** No worker attached for the sandbox. */
+  noWorker: number;
+  /** The worker's Hello lacks LEASE_HINTS_CAPABILITY. */
+  noCapability: number;
+  /** The stream write threw. */
+  writeFailed: number;
+}
 
 export interface AttachStream {
   metadata?: { get: (k: string) => string[] };
@@ -159,8 +199,11 @@ interface Parked {
   cancelExpiry?: () => void;
   // Cancels a pending presence-put retry; set by Hello, called by teardown.
   cancelPresence?: () => void;
-  // When routeKeepalive last wrote a keepalive frame, per workspace key; goes with the session.
+  // When routeKeepalive last wrote a keepalive frame, per (workspace key, session id); goes with
+  // the session.
   keepaliveAtMs: Map<string, number>;
+  // Whether a hint for this worker has been dropped for lacking LEASE_HINTS_CAPABILITY: logged once.
+  hintDropLogged?: boolean;
   // This stream's teardown, so drain can run it; settles once the remove and the mark have.
   teardown: () => Promise<void>;
 }
@@ -316,11 +359,27 @@ export interface Relay {
   ): Promise<ReleaseResult>;
   /**
    * Activity on a live lease, without an Exec. Fire-and-forget: a no-op without a live worker, and
-   * a write that fails is logged, not thrown. Coalesced: at most one frame per workspace per
-   * LEASE_KEEPALIVE_COALESCE_MS, the rest dropped silently. Throws PERMISSION_DENIED only for a
-   * workload sandbox (the workload check, as routeLeaseControl's).
+   * a write that fails is logged, not thrown. Coalesced: at most one frame per (workspace, session)
+   * per LEASE_KEEPALIVE_COALESCE_MS, the rest dropped silently, so two sessions on one workspace
+   * both get through. `request` is the client's encoded LeaseKeepaliveRequest, forwarded unchanged.
+   * Throws PERMISSION_DENIED only for a workload sandbox (the workload check, as
+   * routeLeaseControl's).
    */
-  routeKeepalive(sandboxId: string, workspaceKey: string): void;
+  routeKeepalive(
+    sandboxId: string,
+    workspaceKey: string,
+    sessionId?: string,
+    request?: Uint8Array,
+  ): void;
+  /**
+   * A lease hint: `request`, the client's encoded LeaseHintRequest, forwarded unchanged with the
+   * token's `workspaceKey`. Fire-and-forget, as routeKeepalive: a hint not written (no worker, a
+   * worker without LEASE_HINTS_CAPABILITY, a failed write) is counted in hintCounts, not thrown.
+   * Throws PERMISSION_DENIED only for a workload sandbox.
+   */
+  routeHint(sandboxId: string, workspaceKey: string, request: Uint8Array): void;
+  /** What routeHint has done since the relay started. */
+  hintCounts(): Readonly<HintCounts>;
   /**
    * Graceful stop (#453): refuse every later Hello and every later Exec, wait up to `graceMs` for
    * the Execs already in flight to end (#1066, step 3), then run each parked session's teardown and
@@ -833,29 +892,82 @@ export function createRelay(deps: RelayDeps): Relay {
     });
   }
 
-  function routeKeepalive(sandboxId: string, workspaceKey: string): void {
+  function routeKeepalive(
+    sandboxId: string,
+    workspaceKey: string,
+    sessionId = '',
+    request?: Uint8Array,
+  ): void {
     const parked = sessions.get(sandboxId);
     if (!parked) return;
     const refused = leaseOnWorkload(sandboxId, parked, 'lease keepalive');
     if (refused) throw refused;
     const t = now();
-    const last = parked.keepaliveAtMs.get(workspaceKey);
+    // The session id follows the first NUL: a token's workspace key holds none, and the caller has
+    // refused a session id that does, so the overflow key (a second NUL) is no session's.
+    const prefix = `${workspaceKey}\u0000`;
+    let key = prefix + sessionId;
+    if (!parked.keepaliveAtMs.has(key)) {
+      let live = 0;
+      for (const [k, at] of parked.keepaliveAtMs) {
+        if (k.startsWith(prefix) && t - at < LEASE_KEEPALIVE_COALESCE_MS) live += 1;
+      }
+      if (live >= LEASE_KEEPALIVE_MAX_SESSIONS) key = `${prefix}\u0000`;
+    }
+    const last = parked.keepaliveAtMs.get(key);
     if (last !== undefined && t - last < LEASE_KEEPALIVE_COALESCE_MS) return;
     try {
       parked.stream.write({
-        keepalive: LeaseKeepaliveFrame.fromPartial({ workspaceKey }),
+        keepalive: LeaseKeepaliveFrame.fromPartial({
+          workspaceKey,
+          ...(request ? { keepalive: request } : {}),
+        }),
       } as ServerFrame);
       // Only a frame written opens a window: after a failed write the next keepalive tries again.
       // Entries past their window go too, so the map holds only workspaces active in the last one.
       for (const [k, at] of parked.keepaliveAtMs) {
         if (t - at >= LEASE_KEEPALIVE_COALESCE_MS) parked.keepaliveAtMs.delete(k);
       }
-      parked.keepaliveAtMs.set(workspaceKey, t);
+      parked.keepaliveAtMs.set(key, t);
     } catch (err) {
       // Fire-and-forget: the caller is answered OK either way, and a stream this broken is torn
       // down by its own end or error event.
       console.error(
         `lease keepalive not sent to sandbox '${sandboxId}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  const hints: HintCounts = { forwarded: 0, noWorker: 0, noCapability: 0, writeFailed: 0 };
+
+  function routeHint(sandboxId: string, workspaceKey: string, request: Uint8Array): void {
+    const parked = sessions.get(sandboxId);
+    if (!parked) {
+      hints.noWorker += 1;
+      return;
+    }
+    const refused = leaseOnWorkload(sandboxId, parked, 'lease hint');
+    if (refused) throw refused;
+    if (!parked.capabilities.includes(LEASE_HINTS_CAPABILITY)) {
+      hints.noCapability += 1;
+      if (!parked.hintDropLogged) {
+        // Once per attach: enough to say this worker is too old for hints, without a line per turn.
+        parked.hintDropLogged = true;
+        console.error(
+          `lease hints for sandbox '${sandboxId}' dropped: its worker does not advertise ${LEASE_HINTS_CAPABILITY}`,
+        );
+      }
+      return;
+    }
+    try {
+      parked.stream.write({
+        hint: LeaseHintFrame.fromPartial({ workspaceKey, hint: request }),
+      } as ServerFrame);
+      hints.forwarded += 1;
+    } catch (err) {
+      hints.writeFailed += 1;
+      console.error(
+        `lease hint not sent to sandbox '${sandboxId}': ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -917,6 +1029,8 @@ export function createRelay(deps: RelayDeps): Relay {
     routeLeaseControl,
     routeRelease,
     routeKeepalive,
+    routeHint,
+    hintCounts: () => ({ ...hints }),
     drain,
   };
 }

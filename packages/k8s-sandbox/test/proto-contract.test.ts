@@ -16,9 +16,13 @@ import {
   LeaseControlResponse,
   LeaseControlResult,
   LeaseEvent,
+  HintKind,
+  LeaseHintFrame,
+  LeaseHintRequest,
   LeaseKeepaliveFrame,
   LeaseKeepaliveRequest,
   LeaseKeepaliveResponse,
+  LeaseSession,
   LeaseOp,
   LeaseStatus,
   SandboxMode,
@@ -245,7 +249,7 @@ describe('sandbox/v1 lease wire (additive)', () => {
       modeEpoch: 4,
     };
     expect(LeaseControlFrame.decode(LeaseControlFrame.encode(ctl).finish())).toEqual(ctl);
-    const ka: LeaseKeepaliveFrame = { workspaceKey: 'leaf-1' };
+    const ka = LeaseKeepaliveFrame.fromPartial({ workspaceKey: 'leaf-1' });
     expect(LeaseKeepaliveFrame.decode(LeaseKeepaliveFrame.encode(ka).finish())).toEqual(ka);
     const res: LeaseControlResult = { ctlId: 5, status, error: 'stale_mode: epoch 3 < 4' };
     expect(LeaseControlResult.decode(LeaseControlResult.encode(res).finish())).toEqual(res);
@@ -257,7 +261,7 @@ describe('sandbox/v1 lease wire (additive)', () => {
     expect(LeaseControlRequest.decode(LeaseControlRequest.encode(req).finish())).toEqual(req);
     const resp: LeaseControlResponse = { status };
     expect(LeaseControlResponse.decode(LeaseControlResponse.encode(resp).finish())).toEqual(resp);
-    const kreq: LeaseKeepaliveRequest = { sandboxId: 'sbx-1' };
+    const kreq = LeaseKeepaliveRequest.fromPartial({ sandboxId: 'sbx-1' });
     expect(LeaseKeepaliveRequest.decode(LeaseKeepaliveRequest.encode(kreq).finish())).toEqual(kreq);
     expect(LeaseKeepaliveResponse.decode(LeaseKeepaliveResponse.encode({}).finish())).toEqual({});
   });
@@ -368,5 +372,94 @@ describe('sandbox/v1 process wire (additive)', () => {
     expect(
       LeaseStatus.encode(LeaseStatus.fromPartial({ stopped: [{ id: 'p' }] })).finish()[0],
     ).toBe(0x42);
+  });
+});
+
+describe('sandbox/v1 lease hints wire (additive)', () => {
+  it('pins the HintKind numbers', () => {
+    expect(HintKind.HINT_KIND_UNSPECIFIED).toBe(0);
+    expect(HintKind.HINT_KIND_TURN_END).toBe(1);
+    expect(HintKind.HINT_KIND_TURN_START).toBe(2);
+    expect(HintKind.HINT_KIND_WAITING_ON_USER).toBe(3);
+    expect(HintKind.HINT_KIND_SESSION_END).toBe(4);
+  });
+
+  it('pins each LeaseHintRequest field number', () => {
+    const tag = (over: Partial<LeaseHintRequest>) =>
+      LeaseHintRequest.encode(LeaseHintRequest.fromPartial(over)).finish()[0];
+    expect(tag({ sandboxId: 'x' })).toBe(0x0a);
+    expect(tag({ sessionId: 'x' })).toBe(0x12);
+    expect(tag({ kind: HintKind.HINT_KIND_TURN_END })).toBe(0x18);
+    expect(tag({ seq: 1 })).toBe(0x20);
+    expect(tag({ agent: 'x' })).toBe(0x2a);
+    expect(tag({ atUnixMs: 1 })).toBe(0x30);
+    expect(tag({ backgroundTasks: 1 })).toBe(0x38);
+    expect(tag({ endsWithQuestion: true })).toBe(0x40);
+    expect(tag({ sessionKind: 'x' })).toBe(0x4a);
+    expect(tag({ conversationId: 'x' })).toBe(0x52);
+  });
+
+  it('carries the keepalive session fields (2-4), and an old request reads them as empty', () => {
+    const tag = (over: Partial<LeaseKeepaliveRequest>) =>
+      LeaseKeepaliveRequest.encode(LeaseKeepaliveRequest.fromPartial(over)).finish()[0];
+    expect(tag({ sessionId: 'x' })).toBe(0x12);
+    expect(tag({ agent: 'x' })).toBe(0x1a);
+    expect(tag({ sessionKind: 'x' })).toBe(0x22);
+    // sandbox_id = "s", as a client from before the fields encodes it.
+    const old = LeaseKeepaliveRequest.decode(Uint8Array.from([0x0a, 0x01, 0x73]));
+    expect(old).toEqual({ sandboxId: 's', sessionId: '', agent: '', sessionKind: '' });
+  });
+
+  it('pins Exec.session_id as field 14, ServerFrame.hint as 6 and LeaseStatus.sessions as 10', () => {
+    expect(Array.from(Exec.encode(Exec.fromPartial({ sessionId: 's' })).finish())).toEqual([
+      0x72, 0x01, 0x73,
+    ]);
+    const hint = ServerFrame.encode(
+      ServerFrame.fromPartial({ hint: { workspaceKey: 'k' } }),
+    ).finish();
+    expect(hint[0]).toBe(0x32);
+    const st = LeaseStatus.encode(LeaseStatus.fromPartial({ sessions: [{ sessionId: 's' }] }));
+    expect(st.finish()[0]).toBe(0x52);
+  });
+
+  it('forwards request bytes intact in LeaseHintFrame.hint and LeaseKeepaliveFrame.keepalive', () => {
+    const req = LeaseHintRequest.encode(
+      LeaseHintRequest.fromPartial({
+        sandboxId: 'w',
+        sessionId: 's',
+        kind: HintKind.HINT_KIND_TURN_END,
+        seq: 9,
+      }),
+    ).finish();
+    // An unknown field (99, varint 1) after the known ones, as a newer client would send.
+    const sent = Uint8Array.from([...req, 0x98, 0x06, 0x01]);
+    const frame = ServerFrame.decode(
+      ServerFrame.encode(
+        ServerFrame.fromPartial({ hint: { workspaceKey: 'k', hint: sent } }),
+      ).finish(),
+    );
+    expect(Array.from(frame.hint!.hint)).toEqual(Array.from(sent));
+    expect(LeaseHintRequest.decode(frame.hint!.hint).seq).toBe(9);
+    const ka = LeaseKeepaliveFrame.decode(
+      LeaseKeepaliveFrame.encode(
+        LeaseKeepaliveFrame.fromPartial({ workspaceKey: 'k', keepalive: sent }),
+      ).finish(),
+    );
+    expect(Array.from(ka.keepalive)).toEqual(Array.from(sent));
+    expect(LeaseHintFrame.encode(LeaseHintFrame.fromPartial({ hint: sent })).finish()[0]).toBe(
+      0x12,
+    );
+  });
+
+  it('round-trips a LeaseSession with its sources', () => {
+    const ls = LeaseSession.fromPartial({
+      sessionId: 's',
+      state: 'after_turn',
+      inTurnS: 300,
+      afterTurnS: 0,
+      waitingS: 60,
+      source: { after_turn: 'default' },
+    });
+    expect(LeaseSession.decode(LeaseSession.encode(ls).finish())).toEqual(ls);
   });
 });

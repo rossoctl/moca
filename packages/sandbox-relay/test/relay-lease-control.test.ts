@@ -3,7 +3,7 @@ import { status } from '@grpc/grpc-js';
 import { describe, expect, it, vi } from 'vitest';
 import { LeaseOp, SandboxMode } from '@moca/k8s-sandbox';
 import type { RecordStore } from '@moca/harness';
-import { createRelay } from '../src/relay.js';
+import { LEASE_HINTS_CAPABILITY, LEASE_KEEPALIVE_MAX_SESSIONS, createRelay } from '../src/relay.js';
 
 // Relay.routeLeaseControl's bookkeeping against a hand-driven attach stream: every way a call
 // settles removes its pending entry at once, so nothing waits for the per-op timeout to be cleaned.
@@ -43,7 +43,7 @@ function heldTimers() {
   };
 }
 
-function parked(write?: (f: any) => void, now?: () => number) {
+function parked(write?: (f: any) => void, now?: () => number, capabilities: string[] = []) {
   const t = heldTimers();
   const relay = createRelay({
     records,
@@ -57,7 +57,7 @@ function parked(write?: (f: any) => void, now?: () => number) {
     hello: {
       sandboxId: 'sbx-1',
       labels: {},
-      capabilities: [],
+      capabilities,
       image: '',
       arch: 'amd64',
       capacityMax: 1,
@@ -128,12 +128,15 @@ describe('relay routeLeaseControl bookkeeping', () => {
  * keepalive for key sets the key on: routeKeepalive's only Map writes are to that map, so the relay
  * needs no test hook for it to be watched.
  */
+/** A coalescing map key: the workspace and the session (empty for a client that sends none). */
+const K = (workspaceKey: string, sessionId = '') => `${workspaceKey}\u0000${sessionId}`;
+
 function keepaliveMap(relay: ReturnType<typeof createRelay>, key: string): Map<string, number> {
   const set = vi.spyOn(Map.prototype, 'set');
   let map: Map<string, number> | undefined;
   try {
     relay.routeKeepalive('sbx-1', key);
-    const i = set.mock.calls.findIndex(([k]) => k === key);
+    const i = set.mock.calls.findIndex(([k]) => k === K(key));
     map = set.mock.contexts[i] as unknown as Map<string, number> | undefined;
   } finally {
     set.mockRestore();
@@ -179,26 +182,26 @@ describe('relay routeKeepalive', () => {
     let t = 10_000;
     const { relay } = parked(undefined, () => t);
     const map = keepaliveMap(relay, 'ws-a');
-    expect([...map]).toEqual([['ws-a', 10_000]]);
+    expect([...map]).toEqual([[K('ws-a'), 10_000]]);
 
     t += 500;
     relay.routeKeepalive('sbx-1', 'ws-b');
-    expect([...map.keys()]).toEqual(['ws-a', 'ws-b']); // ws-a is 500 ms old: inside its window
+    expect([...map.keys()]).toEqual([K('ws-a'), K('ws-b')]); // ws-a is 500 ms old: inside its window
     t += 200;
     relay.routeKeepalive('sbx-1', 'ws-a'); // coalesced: nothing written, so nothing pruned or moved
     expect([...map]).toEqual([
-      ['ws-a', 10_000],
-      ['ws-b', 10_500],
+      [K('ws-a'), 10_000],
+      [K('ws-b'), 10_500],
     ]);
     t += 300;
     relay.routeKeepalive('sbx-1', 'ws-c'); // ws-a is 1 000 ms old, past its window; ws-b is not
     expect([...map]).toEqual([
-      ['ws-b', 10_500],
-      ['ws-c', 11_000],
+      [K('ws-b'), 10_500],
+      [K('ws-c'), 11_000],
     ]);
     t += 5_000;
     relay.routeKeepalive('sbx-1', 'ws-d'); // both left long ago: the map holds only the last
-    expect([...map]).toEqual([['ws-d', 16_000]]);
+    expect([...map]).toEqual([[K('ws-d'), 16_000]]);
   });
 
   it('a failed write puts no entry in the coalescing map: it opens no window', () => {
@@ -217,7 +220,7 @@ describe('relay routeKeepalive', () => {
       t += 2_000;
       relay.routeKeepalive('sbx-1', 'ws-b'); // tried, and failed
       expect(err).toHaveBeenCalledTimes(1);
-      expect(map.has('ws-b')).toBe(false);
+      expect(map.has(K('ws-b'))).toBe(false);
     } finally {
       err.mockRestore();
     }
@@ -239,5 +242,79 @@ describe('relay routeKeepalive', () => {
     const ctlId = s.written.at(-1).leaseControl.ctlId;
     s.emit('data', { leaseResult: { ctlId, error: '' } });
     return expect(p).resolves.toMatchObject({ ctlId });
+  });
+});
+
+// Relay.routeHint: where a hint goes, and what hintCounts says about the ones that went nowhere
+// (lease hints spec §3.1, "drops and counts").
+const REQUEST = Uint8Array.from([0x0a, 0x01, 0x73, 0x98, 0x06, 0x01]);
+
+describe('relay routeHint', () => {
+  it('writes one frame with the given workspace and the request bytes, and counts it', () => {
+    const { relay, s } = parked(undefined, undefined, [LEASE_HINTS_CAPABILITY]);
+    relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST);
+    expect(s.written.filter((f) => f.hint)).toEqual([
+      { hint: { workspaceKey: 'sbx-aaaa', hint: REQUEST } },
+    ]);
+    expect(relay.hintCounts()).toEqual({
+      forwarded: 1,
+      noWorker: 0,
+      noCapability: 0,
+      writeFailed: 0,
+    });
+  });
+
+  it('drops and counts a hint for a worker without the capability, or for no worker', () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { relay, s } = parked(undefined, undefined, ['sbx:release-v1']);
+      relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST);
+      relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST);
+      relay.routeHint('sbx-unattached', 'sbx-bbbb', REQUEST);
+      expect(s.written.filter((f) => f.hint)).toEqual([]);
+      expect(relay.hintCounts()).toMatchObject({ forwarded: 0, noCapability: 2, noWorker: 1 });
+      // Said once per attach, not once per hint.
+      expect(err.mock.calls.map((c) => String(c[0]))).toEqual([
+        "lease hints for sandbox 'sbx-1' dropped: its worker does not advertise sbx:lease-hints-v1",
+      ]);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it('a write that throws is counted and not thrown: the caller is answered OK either way', () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { relay } = parked(
+      (f) => {
+        if (f.hint) throw new Error('write after end');
+      },
+      undefined,
+      [LEASE_HINTS_CAPABILITY],
+    );
+    try {
+      expect(() => relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST)).not.toThrow();
+      expect(relay.hintCounts()).toMatchObject({ forwarded: 0, writeFailed: 1 });
+    } finally {
+      err.mockRestore();
+    }
+  });
+});
+
+describe('relay routeKeepalive session cap', () => {
+  it(`coalesces apart at most ${LEASE_KEEPALIVE_MAX_SESSIONS} sessions a window per workspace; the rest share one`, () => {
+    let t = 10_000;
+    const { relay, s } = parked(undefined, () => t);
+    const frames = () => s.written.filter((f) => f.keepalive).length;
+    for (let i = 0; i < LEASE_KEEPALIVE_MAX_SESSIONS + 50; i++)
+      relay.routeKeepalive('sbx-1', 'ws', `s${i}`);
+    // The first 64 sessions each get a frame; the 50 past them share the overflow, which gets one.
+    expect(frames()).toBe(LEASE_KEEPALIVE_MAX_SESSIONS + 1);
+    // Another workspace on the same worker has its own allowance.
+    relay.routeKeepalive('sbx-1', 'ws-other', 's0');
+    expect(frames()).toBe(LEASE_KEEPALIVE_MAX_SESSIONS + 2);
+    // Next window: the old entries are past it, so new sessions get through again.
+    t += 1_000;
+    relay.routeKeepalive('sbx-1', 'ws', 'fresh');
+    expect(frames()).toBe(LEASE_KEEPALIVE_MAX_SESSIONS + 3);
   });
 });

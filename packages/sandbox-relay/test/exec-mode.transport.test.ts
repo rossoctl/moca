@@ -521,3 +521,16 @@ describe("routeExec's capability backstop is audited refused (final review P4)",
     ]);
   });
 });
+
+describe('Exec.session_id (lease hints §2)', () => {
+  it('reaches the worker on the sandbox path and is cleared on the harness path', async () => {
+    const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS });
+    const w = await worker(r.attach, 'sbx_default');
+    const fields = { sessionId: 'session-1' };
+    expect((await exec(r.exec, { token: token(), reqId: 1, fields }).done).code).toBe(status.OK);
+    expect((await exec(r.exec, { token: HARNESS, reqId: 2, wsk: 'run-1', fields }).done).code).toBe(
+      status.OK,
+    );
+    expect(w.execs.map((e) => e.sessionId)).toEqual(['session-1', '']);
+  });
+});

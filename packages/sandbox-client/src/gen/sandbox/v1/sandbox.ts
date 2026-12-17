@@ -229,6 +229,62 @@ export function leaseOpToJSON(object: LeaseOp): string {
   }
 }
 
+/** What a hint reports. A worker ignores a kind it does not know. */
+export enum HintKind {
+  HINT_KIND_UNSPECIFIED = 0,
+  /** HINT_KIND_TURN_END - the session moves to after turn */
+  HINT_KIND_TURN_END = 1,
+  /** HINT_KIND_TURN_START - the session moves to in turn */
+  HINT_KIND_TURN_START = 2,
+  /** HINT_KIND_WAITING_ON_USER - the session waits on the user, such as a permission prompt */
+  HINT_KIND_WAITING_ON_USER = 3,
+  /** HINT_KIND_SESSION_END - the session is leaving (not the lease) */
+  HINT_KIND_SESSION_END = 4,
+  UNRECOGNIZED = -1,
+}
+
+export function hintKindFromJSON(object: any): HintKind {
+  switch (object) {
+    case 0:
+    case "HINT_KIND_UNSPECIFIED":
+      return HintKind.HINT_KIND_UNSPECIFIED;
+    case 1:
+    case "HINT_KIND_TURN_END":
+      return HintKind.HINT_KIND_TURN_END;
+    case 2:
+    case "HINT_KIND_TURN_START":
+      return HintKind.HINT_KIND_TURN_START;
+    case 3:
+    case "HINT_KIND_WAITING_ON_USER":
+      return HintKind.HINT_KIND_WAITING_ON_USER;
+    case 4:
+    case "HINT_KIND_SESSION_END":
+      return HintKind.HINT_KIND_SESSION_END;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return HintKind.UNRECOGNIZED;
+  }
+}
+
+export function hintKindToJSON(object: HintKind): string {
+  switch (object) {
+    case HintKind.HINT_KIND_UNSPECIFIED:
+      return "HINT_KIND_UNSPECIFIED";
+    case HintKind.HINT_KIND_TURN_END:
+      return "HINT_KIND_TURN_END";
+    case HintKind.HINT_KIND_TURN_START:
+      return "HINT_KIND_TURN_START";
+    case HintKind.HINT_KIND_WAITING_ON_USER:
+      return "HINT_KIND_WAITING_ON_USER";
+    case HintKind.HINT_KIND_SESSION_END:
+      return "HINT_KIND_SESSION_END";
+    case HintKind.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 /** What a release did. */
 export enum ReleaseOutcome {
   RELEASE_OUTCOME_UNSPECIFIED = 0,
@@ -337,7 +393,11 @@ export interface ServerFrame {
     | LeaseKeepaliveFrame
     | undefined;
   /** the workspace's session or sandbox has ended; answered by release_result */
-  release?: ReleaseFrame | undefined;
+  release?:
+    | ReleaseFrame
+    | undefined;
+  /** a session's turn fact for a lease; no answer; only to a worker with sbx:lease-hints-v1 */
+  hint?: LeaseHintFrame | undefined;
 }
 
 export interface Hello {
@@ -422,6 +482,12 @@ export interface Exec {
    * the harness path.
    */
   cacheDropAfterS: number;
+  /**
+   * Lease hints, ADDITIVE: the session that ran this Exec (the MCP server's session id). Empty
+   * counts for one anonymous session, as an Exec from a client that predates the field does.
+   * The relay carries it unchanged.
+   */
+  sessionId: string;
 }
 
 /**
@@ -576,7 +642,24 @@ export interface LeaseControlFrame {
  * rule). It never resets idle. A no-op without a lease.
  */
 export interface LeaseKeepaliveFrame {
+  /** set by the relay from the token; the worker takes the workspace only from here */
   workspaceKey: string;
+  /**
+   * Lease hints, ADDITIVE: the client's LeaseKeepaliveRequest, encoded and forwarded unchanged,
+   * so its session fields reach the worker. Empty from a relay that predates the field.
+   */
+  keepalive: Uint8Array;
+}
+
+/**
+ * relay → worker: a client's LeaseHintRequest, encoded and forwarded unchanged, so fields the
+ * relay does not know still reach the worker. The worker takes the workspace only from
+ * workspace_key (set by the relay from the token), never from the forwarded request.
+ */
+export interface LeaseHintFrame {
+  workspaceKey: string;
+  /** the encoded LeaseHintRequest */
+  hint: Uint8Array;
 }
 
 export interface LeaseStatus {
@@ -605,6 +688,29 @@ export interface LeaseStatus {
    * resolved value for a live lease.) #1254.
    */
   effectiveCacheDropS: number;
+  /**
+   * Lease hints, ADDITIVE: the sessions on the live lease, for sbx get. Empty without a lease,
+   * and from a worker that predates the field.
+   */
+  sessions: LeaseSession[];
+}
+
+/** One session on a lease, as the worker sees it (lease hints). */
+export interface LeaseSession {
+  sessionId: string;
+  /** "unknown", "in_turn", "after_turn", "waiting", "leaving" */
+  state: string;
+  inTurnS: number;
+  /** 0: off */
+  afterTurnS: number;
+  waitingS: number;
+  /** which layer set each value: "after_turn" → "default", … */
+  source: { [key: string]: string };
+}
+
+export interface LeaseSession_SourceEntry {
+  key: string;
+  value: string;
 }
 
 /**
@@ -631,9 +737,43 @@ export interface LeaseControlResponse {
 
 export interface LeaseKeepaliveRequest {
   sandboxId: string;
+  /**
+   * Lease hints, ADDITIVE: who is keeping the lease alive. Empty from a client that predates
+   * them, which counts for one anonymous session.
+   */
+  sessionId: string;
+  /** "claude-code", "codex", … from MCP's clientInfo */
+  agent: string;
+  /** "attended", "unattended", …; empty: not set */
+  sessionKind: string;
 }
 
 export interface LeaseKeepaliveResponse {
+}
+
+/** ---- client ↔ relay (SandboxExec LeaseHint) ---- */
+export interface LeaseHintRequest {
+  sandboxId: string;
+  /** the session the fact is about; required, at most 128 bytes */
+  sessionId: string;
+  kind: HintKind;
+  /** per session; one at or below the last the worker recorded for the session is ignored */
+  seq: number;
+  /** only if the session sends no keepalives */
+  agent: string;
+  /** the sender's clock, for logs only */
+  atUnixMs: number;
+  /** the agent's own background work; > 0: no after-turn end */
+  backgroundTasks: number;
+  /** logged; no rule uses it yet */
+  endsWithQuestion: boolean;
+  /** only if the session sends no keepalives */
+  sessionKind: string;
+  /** the agent's own conversation, for logs only */
+  conversationId: string;
+}
+
+export interface LeaseHintResponse {
 }
 
 /** ---- client ↔ relay (SandboxExec Release) ---- */
@@ -874,7 +1014,14 @@ export const WorkerFrame: MessageFns<WorkerFrame> = {
 };
 
 function createBaseServerFrame(): ServerFrame {
-  return { exec: undefined, abort: undefined, leaseControl: undefined, keepalive: undefined, release: undefined };
+  return {
+    exec: undefined,
+    abort: undefined,
+    leaseControl: undefined,
+    keepalive: undefined,
+    release: undefined,
+    hint: undefined,
+  };
 }
 
 export const ServerFrame: MessageFns<ServerFrame> = {
@@ -893,6 +1040,9 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     }
     if (message.release !== undefined) {
       ReleaseFrame.encode(message.release, writer.uint32(42).fork()).join();
+    }
+    if (message.hint !== undefined) {
+      LeaseHintFrame.encode(message.hint, writer.uint32(50).fork()).join();
     }
     return writer;
   },
@@ -944,6 +1094,14 @@ export const ServerFrame: MessageFns<ServerFrame> = {
           message.release = ReleaseFrame.decode(reader, reader.uint32());
           continue;
         }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.hint = LeaseHintFrame.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -960,6 +1118,7 @@ export const ServerFrame: MessageFns<ServerFrame> = {
       leaseControl: isSet(object.leaseControl) ? LeaseControlFrame.fromJSON(object.leaseControl) : undefined,
       keepalive: isSet(object.keepalive) ? LeaseKeepaliveFrame.fromJSON(object.keepalive) : undefined,
       release: isSet(object.release) ? ReleaseFrame.fromJSON(object.release) : undefined,
+      hint: isSet(object.hint) ? LeaseHintFrame.fromJSON(object.hint) : undefined,
     };
   },
 
@@ -980,6 +1139,9 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     if (message.release !== undefined) {
       obj.release = ReleaseFrame.toJSON(message.release);
     }
+    if (message.hint !== undefined) {
+      obj.hint = LeaseHintFrame.toJSON(message.hint);
+    }
     return obj;
   },
 
@@ -998,6 +1160,9 @@ export const ServerFrame: MessageFns<ServerFrame> = {
       : undefined;
     message.release = (object.release !== undefined && object.release !== null)
       ? ReleaseFrame.fromPartial(object.release)
+      : undefined;
+    message.hint = (object.hint !== undefined && object.hint !== null)
+      ? LeaseHintFrame.fromPartial(object.hint)
       : undefined;
     return message;
   },
@@ -1314,6 +1479,7 @@ function createBaseExec(): Exec {
     kind: 0,
     process: undefined,
     cacheDropAfterS: 0,
+    sessionId: "",
   };
 }
 
@@ -1357,6 +1523,9 @@ export const Exec: MessageFns<Exec> = {
     }
     if (message.cacheDropAfterS !== 0) {
       writer.uint32(104).uint32(message.cacheDropAfterS);
+    }
+    if (message.sessionId !== "") {
+      writer.uint32(114).string(message.sessionId);
     }
     return writer;
   },
@@ -1472,6 +1641,14 @@ export const Exec: MessageFns<Exec> = {
           message.cacheDropAfterS = reader.uint32();
           continue;
         }
+        case 14: {
+          if (tag !== 114) {
+            break;
+          }
+
+          message.sessionId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1496,6 +1673,7 @@ export const Exec: MessageFns<Exec> = {
       kind: isSet(object.kind) ? execKindFromJSON(object.kind) : 0,
       process: isSet(object.process) ? ProcessArgs.fromJSON(object.process) : undefined,
       cacheDropAfterS: isSet(object.cacheDropAfterS) ? globalThis.Number(object.cacheDropAfterS) : 0,
+      sessionId: isSet(object.sessionId) ? globalThis.String(object.sessionId) : "",
     };
   },
 
@@ -1540,6 +1718,9 @@ export const Exec: MessageFns<Exec> = {
     if (message.cacheDropAfterS !== 0) {
       obj.cacheDropAfterS = Math.round(message.cacheDropAfterS);
     }
+    if (message.sessionId !== "") {
+      obj.sessionId = message.sessionId;
+    }
     return obj;
   },
 
@@ -1563,6 +1744,7 @@ export const Exec: MessageFns<Exec> = {
       ? ProcessArgs.fromPartial(object.process)
       : undefined;
     message.cacheDropAfterS = object.cacheDropAfterS ?? 0;
+    message.sessionId = object.sessionId ?? "";
     return message;
   },
 };
@@ -2815,13 +2997,16 @@ export const LeaseControlFrame: MessageFns<LeaseControlFrame> = {
 };
 
 function createBaseLeaseKeepaliveFrame(): LeaseKeepaliveFrame {
-  return { workspaceKey: "" };
+  return { workspaceKey: "", keepalive: new Uint8Array(0) };
 }
 
 export const LeaseKeepaliveFrame: MessageFns<LeaseKeepaliveFrame> = {
   encode(message: LeaseKeepaliveFrame, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.workspaceKey !== "") {
       writer.uint32(10).string(message.workspaceKey);
+    }
+    if (message.keepalive.length !== 0) {
+      writer.uint32(18).bytes(message.keepalive);
     }
     return writer;
   },
@@ -2841,6 +3026,14 @@ export const LeaseKeepaliveFrame: MessageFns<LeaseKeepaliveFrame> = {
           message.workspaceKey = reader.string();
           continue;
         }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.keepalive = reader.bytes();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2851,13 +3044,19 @@ export const LeaseKeepaliveFrame: MessageFns<LeaseKeepaliveFrame> = {
   },
 
   fromJSON(object: any): LeaseKeepaliveFrame {
-    return { workspaceKey: isSet(object.workspaceKey) ? globalThis.String(object.workspaceKey) : "" };
+    return {
+      workspaceKey: isSet(object.workspaceKey) ? globalThis.String(object.workspaceKey) : "",
+      keepalive: isSet(object.keepalive) ? bytesFromBase64(object.keepalive) : new Uint8Array(0),
+    };
   },
 
   toJSON(message: LeaseKeepaliveFrame): unknown {
     const obj: any = {};
     if (message.workspaceKey !== "") {
       obj.workspaceKey = message.workspaceKey;
+    }
+    if (message.keepalive.length !== 0) {
+      obj.keepalive = base64FromBytes(message.keepalive);
     }
     return obj;
   },
@@ -2868,6 +3067,83 @@ export const LeaseKeepaliveFrame: MessageFns<LeaseKeepaliveFrame> = {
   fromPartial<I extends Exact<DeepPartial<LeaseKeepaliveFrame>, I>>(object: I): LeaseKeepaliveFrame {
     const message = createBaseLeaseKeepaliveFrame();
     message.workspaceKey = object.workspaceKey ?? "";
+    message.keepalive = object.keepalive ?? new Uint8Array(0);
+    return message;
+  },
+};
+
+function createBaseLeaseHintFrame(): LeaseHintFrame {
+  return { workspaceKey: "", hint: new Uint8Array(0) };
+}
+
+export const LeaseHintFrame: MessageFns<LeaseHintFrame> = {
+  encode(message: LeaseHintFrame, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.workspaceKey !== "") {
+      writer.uint32(10).string(message.workspaceKey);
+    }
+    if (message.hint.length !== 0) {
+      writer.uint32(18).bytes(message.hint);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): LeaseHintFrame {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseLeaseHintFrame();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.workspaceKey = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.hint = reader.bytes();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): LeaseHintFrame {
+    return {
+      workspaceKey: isSet(object.workspaceKey) ? globalThis.String(object.workspaceKey) : "",
+      hint: isSet(object.hint) ? bytesFromBase64(object.hint) : new Uint8Array(0),
+    };
+  },
+
+  toJSON(message: LeaseHintFrame): unknown {
+    const obj: any = {};
+    if (message.workspaceKey !== "") {
+      obj.workspaceKey = message.workspaceKey;
+    }
+    if (message.hint.length !== 0) {
+      obj.hint = base64FromBytes(message.hint);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<LeaseHintFrame>, I>>(base?: I): LeaseHintFrame {
+    return LeaseHintFrame.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<LeaseHintFrame>, I>>(object: I): LeaseHintFrame {
+    const message = createBaseLeaseHintFrame();
+    message.workspaceKey = object.workspaceKey ?? "";
+    message.hint = object.hint ?? new Uint8Array(0);
     return message;
   },
 };
@@ -2883,6 +3159,7 @@ function createBaseLeaseStatus(): LeaseStatus {
     processes: [],
     stopped: [],
     effectiveCacheDropS: 0,
+    sessions: [],
   };
 }
 
@@ -2914,6 +3191,9 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
     }
     if (message.effectiveCacheDropS !== 0) {
       writer.uint32(72).uint32(message.effectiveCacheDropS);
+    }
+    for (const v of message.sessions) {
+      LeaseSession.encode(v!, writer.uint32(82).fork()).join();
     }
     return writer;
   },
@@ -2997,6 +3277,14 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
           message.effectiveCacheDropS = reader.uint32();
           continue;
         }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.sessions.push(LeaseSession.decode(reader, reader.uint32()));
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -3021,6 +3309,9 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
         ? object.stopped.map((e: any) => TrackedProcess.fromJSON(e))
         : [],
       effectiveCacheDropS: isSet(object.effectiveCacheDropS) ? globalThis.Number(object.effectiveCacheDropS) : 0,
+      sessions: globalThis.Array.isArray(object?.sessions)
+        ? object.sessions.map((e: any) => LeaseSession.fromJSON(e))
+        : [],
     };
   },
 
@@ -3053,6 +3344,9 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
     if (message.effectiveCacheDropS !== 0) {
       obj.effectiveCacheDropS = Math.round(message.effectiveCacheDropS);
     }
+    if (message.sessions?.length) {
+      obj.sessions = message.sessions.map((e) => LeaseSession.toJSON(e));
+    }
     return obj;
   },
 
@@ -3072,6 +3366,242 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
     message.processes = object.processes?.map((e) => TrackedProcess.fromPartial(e)) || [];
     message.stopped = object.stopped?.map((e) => TrackedProcess.fromPartial(e)) || [];
     message.effectiveCacheDropS = object.effectiveCacheDropS ?? 0;
+    message.sessions = object.sessions?.map((e) => LeaseSession.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseLeaseSession(): LeaseSession {
+  return { sessionId: "", state: "", inTurnS: 0, afterTurnS: 0, waitingS: 0, source: {} };
+}
+
+export const LeaseSession: MessageFns<LeaseSession> = {
+  encode(message: LeaseSession, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.sessionId !== "") {
+      writer.uint32(10).string(message.sessionId);
+    }
+    if (message.state !== "") {
+      writer.uint32(18).string(message.state);
+    }
+    if (message.inTurnS !== 0) {
+      writer.uint32(24).uint32(message.inTurnS);
+    }
+    if (message.afterTurnS !== 0) {
+      writer.uint32(32).uint32(message.afterTurnS);
+    }
+    if (message.waitingS !== 0) {
+      writer.uint32(40).uint32(message.waitingS);
+    }
+    Object.entries(message.source).forEach(([key, value]) => {
+      LeaseSession_SourceEntry.encode({ key: key as any, value }, writer.uint32(50).fork()).join();
+    });
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): LeaseSession {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseLeaseSession();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.sessionId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.state = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.inTurnS = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.afterTurnS = reader.uint32();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.waitingS = reader.uint32();
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          const entry6 = LeaseSession_SourceEntry.decode(reader, reader.uint32());
+          if (entry6.value !== undefined) {
+            message.source[entry6.key] = entry6.value;
+          }
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): LeaseSession {
+    return {
+      sessionId: isSet(object.sessionId) ? globalThis.String(object.sessionId) : "",
+      state: isSet(object.state) ? globalThis.String(object.state) : "",
+      inTurnS: isSet(object.inTurnS) ? globalThis.Number(object.inTurnS) : 0,
+      afterTurnS: isSet(object.afterTurnS) ? globalThis.Number(object.afterTurnS) : 0,
+      waitingS: isSet(object.waitingS) ? globalThis.Number(object.waitingS) : 0,
+      source: isObject(object.source)
+        ? Object.entries(object.source).reduce<{ [key: string]: string }>((acc, [key, value]) => {
+          acc[key] = String(value);
+          return acc;
+        }, {})
+        : {},
+    };
+  },
+
+  toJSON(message: LeaseSession): unknown {
+    const obj: any = {};
+    if (message.sessionId !== "") {
+      obj.sessionId = message.sessionId;
+    }
+    if (message.state !== "") {
+      obj.state = message.state;
+    }
+    if (message.inTurnS !== 0) {
+      obj.inTurnS = Math.round(message.inTurnS);
+    }
+    if (message.afterTurnS !== 0) {
+      obj.afterTurnS = Math.round(message.afterTurnS);
+    }
+    if (message.waitingS !== 0) {
+      obj.waitingS = Math.round(message.waitingS);
+    }
+    if (message.source) {
+      const entries = Object.entries(message.source);
+      if (entries.length > 0) {
+        obj.source = {};
+        entries.forEach(([k, v]) => {
+          obj.source[k] = v;
+        });
+      }
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<LeaseSession>, I>>(base?: I): LeaseSession {
+    return LeaseSession.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<LeaseSession>, I>>(object: I): LeaseSession {
+    const message = createBaseLeaseSession();
+    message.sessionId = object.sessionId ?? "";
+    message.state = object.state ?? "";
+    message.inTurnS = object.inTurnS ?? 0;
+    message.afterTurnS = object.afterTurnS ?? 0;
+    message.waitingS = object.waitingS ?? 0;
+    message.source = Object.entries(object.source ?? {}).reduce<{ [key: string]: string }>((acc, [key, value]) => {
+      if (value !== undefined) {
+        acc[key] = globalThis.String(value);
+      }
+      return acc;
+    }, {});
+    return message;
+  },
+};
+
+function createBaseLeaseSession_SourceEntry(): LeaseSession_SourceEntry {
+  return { key: "", value: "" };
+}
+
+export const LeaseSession_SourceEntry: MessageFns<LeaseSession_SourceEntry> = {
+  encode(message: LeaseSession_SourceEntry, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.key !== "") {
+      writer.uint32(10).string(message.key);
+    }
+    if (message.value !== "") {
+      writer.uint32(18).string(message.value);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): LeaseSession_SourceEntry {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseLeaseSession_SourceEntry();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.key = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.value = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): LeaseSession_SourceEntry {
+    return {
+      key: isSet(object.key) ? globalThis.String(object.key) : "",
+      value: isSet(object.value) ? globalThis.String(object.value) : "",
+    };
+  },
+
+  toJSON(message: LeaseSession_SourceEntry): unknown {
+    const obj: any = {};
+    if (message.key !== "") {
+      obj.key = message.key;
+    }
+    if (message.value !== "") {
+      obj.value = message.value;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<LeaseSession_SourceEntry>, I>>(base?: I): LeaseSession_SourceEntry {
+    return LeaseSession_SourceEntry.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<LeaseSession_SourceEntry>, I>>(object: I): LeaseSession_SourceEntry {
+    const message = createBaseLeaseSession_SourceEntry();
+    message.key = object.key ?? "";
+    message.value = object.value ?? "";
     return message;
   },
 };
@@ -3323,13 +3853,22 @@ export const LeaseControlResponse: MessageFns<LeaseControlResponse> = {
 };
 
 function createBaseLeaseKeepaliveRequest(): LeaseKeepaliveRequest {
-  return { sandboxId: "" };
+  return { sandboxId: "", sessionId: "", agent: "", sessionKind: "" };
 }
 
 export const LeaseKeepaliveRequest: MessageFns<LeaseKeepaliveRequest> = {
   encode(message: LeaseKeepaliveRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.sandboxId !== "") {
       writer.uint32(10).string(message.sandboxId);
+    }
+    if (message.sessionId !== "") {
+      writer.uint32(18).string(message.sessionId);
+    }
+    if (message.agent !== "") {
+      writer.uint32(26).string(message.agent);
+    }
+    if (message.sessionKind !== "") {
+      writer.uint32(34).string(message.sessionKind);
     }
     return writer;
   },
@@ -3349,6 +3888,30 @@ export const LeaseKeepaliveRequest: MessageFns<LeaseKeepaliveRequest> = {
           message.sandboxId = reader.string();
           continue;
         }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.sessionId = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.agent = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.sessionKind = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -3359,13 +3922,27 @@ export const LeaseKeepaliveRequest: MessageFns<LeaseKeepaliveRequest> = {
   },
 
   fromJSON(object: any): LeaseKeepaliveRequest {
-    return { sandboxId: isSet(object.sandboxId) ? globalThis.String(object.sandboxId) : "" };
+    return {
+      sandboxId: isSet(object.sandboxId) ? globalThis.String(object.sandboxId) : "",
+      sessionId: isSet(object.sessionId) ? globalThis.String(object.sessionId) : "",
+      agent: isSet(object.agent) ? globalThis.String(object.agent) : "",
+      sessionKind: isSet(object.sessionKind) ? globalThis.String(object.sessionKind) : "",
+    };
   },
 
   toJSON(message: LeaseKeepaliveRequest): unknown {
     const obj: any = {};
     if (message.sandboxId !== "") {
       obj.sandboxId = message.sandboxId;
+    }
+    if (message.sessionId !== "") {
+      obj.sessionId = message.sessionId;
+    }
+    if (message.agent !== "") {
+      obj.agent = message.agent;
+    }
+    if (message.sessionKind !== "") {
+      obj.sessionKind = message.sessionKind;
     }
     return obj;
   },
@@ -3376,6 +3953,9 @@ export const LeaseKeepaliveRequest: MessageFns<LeaseKeepaliveRequest> = {
   fromPartial<I extends Exact<DeepPartial<LeaseKeepaliveRequest>, I>>(object: I): LeaseKeepaliveRequest {
     const message = createBaseLeaseKeepaliveRequest();
     message.sandboxId = object.sandboxId ?? "";
+    message.sessionId = object.sessionId ?? "";
+    message.agent = object.agent ?? "";
+    message.sessionKind = object.sessionKind ?? "";
     return message;
   },
 };
@@ -3419,6 +3999,264 @@ export const LeaseKeepaliveResponse: MessageFns<LeaseKeepaliveResponse> = {
   },
   fromPartial<I extends Exact<DeepPartial<LeaseKeepaliveResponse>, I>>(_: I): LeaseKeepaliveResponse {
     const message = createBaseLeaseKeepaliveResponse();
+    return message;
+  },
+};
+
+function createBaseLeaseHintRequest(): LeaseHintRequest {
+  return {
+    sandboxId: "",
+    sessionId: "",
+    kind: 0,
+    seq: 0,
+    agent: "",
+    atUnixMs: 0,
+    backgroundTasks: 0,
+    endsWithQuestion: false,
+    sessionKind: "",
+    conversationId: "",
+  };
+}
+
+export const LeaseHintRequest: MessageFns<LeaseHintRequest> = {
+  encode(message: LeaseHintRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.sandboxId !== "") {
+      writer.uint32(10).string(message.sandboxId);
+    }
+    if (message.sessionId !== "") {
+      writer.uint32(18).string(message.sessionId);
+    }
+    if (message.kind !== 0) {
+      writer.uint32(24).int32(message.kind);
+    }
+    if (message.seq !== 0) {
+      writer.uint32(32).uint64(message.seq);
+    }
+    if (message.agent !== "") {
+      writer.uint32(42).string(message.agent);
+    }
+    if (message.atUnixMs !== 0) {
+      writer.uint32(48).int64(message.atUnixMs);
+    }
+    if (message.backgroundTasks !== 0) {
+      writer.uint32(56).uint32(message.backgroundTasks);
+    }
+    if (message.endsWithQuestion !== false) {
+      writer.uint32(64).bool(message.endsWithQuestion);
+    }
+    if (message.sessionKind !== "") {
+      writer.uint32(74).string(message.sessionKind);
+    }
+    if (message.conversationId !== "") {
+      writer.uint32(82).string(message.conversationId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): LeaseHintRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseLeaseHintRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.sandboxId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.sessionId = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.kind = reader.int32() as any;
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.seq = longToNumber(reader.uint64());
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.agent = reader.string();
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.atUnixMs = longToNumber(reader.int64());
+          continue;
+        }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.backgroundTasks = reader.uint32();
+          continue;
+        }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.endsWithQuestion = reader.bool();
+          continue;
+        }
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.sessionKind = reader.string();
+          continue;
+        }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.conversationId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): LeaseHintRequest {
+    return {
+      sandboxId: isSet(object.sandboxId) ? globalThis.String(object.sandboxId) : "",
+      sessionId: isSet(object.sessionId) ? globalThis.String(object.sessionId) : "",
+      kind: isSet(object.kind) ? hintKindFromJSON(object.kind) : 0,
+      seq: isSet(object.seq) ? globalThis.Number(object.seq) : 0,
+      agent: isSet(object.agent) ? globalThis.String(object.agent) : "",
+      atUnixMs: isSet(object.atUnixMs) ? globalThis.Number(object.atUnixMs) : 0,
+      backgroundTasks: isSet(object.backgroundTasks) ? globalThis.Number(object.backgroundTasks) : 0,
+      endsWithQuestion: isSet(object.endsWithQuestion) ? globalThis.Boolean(object.endsWithQuestion) : false,
+      sessionKind: isSet(object.sessionKind) ? globalThis.String(object.sessionKind) : "",
+      conversationId: isSet(object.conversationId) ? globalThis.String(object.conversationId) : "",
+    };
+  },
+
+  toJSON(message: LeaseHintRequest): unknown {
+    const obj: any = {};
+    if (message.sandboxId !== "") {
+      obj.sandboxId = message.sandboxId;
+    }
+    if (message.sessionId !== "") {
+      obj.sessionId = message.sessionId;
+    }
+    if (message.kind !== 0) {
+      obj.kind = hintKindToJSON(message.kind);
+    }
+    if (message.seq !== 0) {
+      obj.seq = Math.round(message.seq);
+    }
+    if (message.agent !== "") {
+      obj.agent = message.agent;
+    }
+    if (message.atUnixMs !== 0) {
+      obj.atUnixMs = Math.round(message.atUnixMs);
+    }
+    if (message.backgroundTasks !== 0) {
+      obj.backgroundTasks = Math.round(message.backgroundTasks);
+    }
+    if (message.endsWithQuestion !== false) {
+      obj.endsWithQuestion = message.endsWithQuestion;
+    }
+    if (message.sessionKind !== "") {
+      obj.sessionKind = message.sessionKind;
+    }
+    if (message.conversationId !== "") {
+      obj.conversationId = message.conversationId;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<LeaseHintRequest>, I>>(base?: I): LeaseHintRequest {
+    return LeaseHintRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<LeaseHintRequest>, I>>(object: I): LeaseHintRequest {
+    const message = createBaseLeaseHintRequest();
+    message.sandboxId = object.sandboxId ?? "";
+    message.sessionId = object.sessionId ?? "";
+    message.kind = object.kind ?? 0;
+    message.seq = object.seq ?? 0;
+    message.agent = object.agent ?? "";
+    message.atUnixMs = object.atUnixMs ?? 0;
+    message.backgroundTasks = object.backgroundTasks ?? 0;
+    message.endsWithQuestion = object.endsWithQuestion ?? false;
+    message.sessionKind = object.sessionKind ?? "";
+    message.conversationId = object.conversationId ?? "";
+    return message;
+  },
+};
+
+function createBaseLeaseHintResponse(): LeaseHintResponse {
+  return {};
+}
+
+export const LeaseHintResponse: MessageFns<LeaseHintResponse> = {
+  encode(_: LeaseHintResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): LeaseHintResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseLeaseHintResponse();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(_: any): LeaseHintResponse {
+    return {};
+  },
+
+  toJSON(_: LeaseHintResponse): unknown {
+    const obj: any = {};
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<LeaseHintResponse>, I>>(base?: I): LeaseHintResponse {
+    return LeaseHintResponse.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<LeaseHintResponse>, I>>(_: I): LeaseHintResponse {
+    const message = createBaseLeaseHintResponse();
     return message;
   },
 };
@@ -3795,6 +4633,22 @@ export const SandboxExecService = {
     responseDeserialize: (value: Buffer) => LeaseKeepaliveResponse.decode(value),
   },
   /**
+   * Lease hints. A client reports a fact about one session's turns (a turn ended, the user is
+   * back, waiting on the user, the session is leaving); the worker decides when the lease ends,
+   * never later than today's rules allow. The relay forwards the request's encoded bytes
+   * unchanged, and only to a worker that advertises "sbx:lease-hints-v1"; it drops and counts
+   * the rest. The answer is empty and says nothing about whether the hint was used.
+   */
+  leaseHint: {
+    path: "/sandbox.v1.SandboxExec/LeaseHint",
+    requestStream: false,
+    responseStream: false,
+    requestSerialize: (value: LeaseHintRequest) => Buffer.from(LeaseHintRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer) => LeaseHintRequest.decode(value),
+    responseSerialize: (value: LeaseHintResponse) => Buffer.from(LeaseHintResponse.encode(value).finish()),
+    responseDeserialize: (value: Buffer) => LeaseHintResponse.decode(value),
+  },
+  /**
    * Release (#338). The caller's sandbox has ended: the relay sends a ReleaseFrame for the
    * sandbox's own workspace key to its worker and returns the worker's outcome. Authorized as
    * an Exec is (the sandbox token's worker and workspace key). Errors are gRPC statuses:
@@ -3827,6 +4681,14 @@ export interface SandboxExecServer extends UntypedServiceImplementation {
    */
   leaseControl: handleUnaryCall<LeaseControlRequest, LeaseControlResponse>;
   leaseKeepalive: handleUnaryCall<LeaseKeepaliveRequest, LeaseKeepaliveResponse>;
+  /**
+   * Lease hints. A client reports a fact about one session's turns (a turn ended, the user is
+   * back, waiting on the user, the session is leaving); the worker decides when the lease ends,
+   * never later than today's rules allow. The relay forwards the request's encoded bytes
+   * unchanged, and only to a worker that advertises "sbx:lease-hints-v1"; it drops and counts
+   * the rest. The answer is empty and says nothing about whether the hint was used.
+   */
+  leaseHint: handleUnaryCall<LeaseHintRequest, LeaseHintResponse>;
   /**
    * Release (#338). The caller's sandbox has ended: the relay sends a ReleaseFrame for the
    * sandbox's own workspace key to its worker and returns the worker's outcome. Authorized as
@@ -3894,6 +4756,28 @@ export interface SandboxExecClient extends Client {
     metadata: Metadata,
     options: Partial<CallOptions>,
     callback: (error: ServiceError | null, response: LeaseKeepaliveResponse) => void,
+  ): ClientUnaryCall;
+  /**
+   * Lease hints. A client reports a fact about one session's turns (a turn ended, the user is
+   * back, waiting on the user, the session is leaving); the worker decides when the lease ends,
+   * never later than today's rules allow. The relay forwards the request's encoded bytes
+   * unchanged, and only to a worker that advertises "sbx:lease-hints-v1"; it drops and counts
+   * the rest. The answer is empty and says nothing about whether the hint was used.
+   */
+  leaseHint(
+    request: LeaseHintRequest,
+    callback: (error: ServiceError | null, response: LeaseHintResponse) => void,
+  ): ClientUnaryCall;
+  leaseHint(
+    request: LeaseHintRequest,
+    metadata: Metadata,
+    callback: (error: ServiceError | null, response: LeaseHintResponse) => void,
+  ): ClientUnaryCall;
+  leaseHint(
+    request: LeaseHintRequest,
+    metadata: Metadata,
+    options: Partial<CallOptions>,
+    callback: (error: ServiceError | null, response: LeaseHintResponse) => void,
   ): ClientUnaryCall;
   /**
    * Release (#338). The caller's sandbox has ended: the relay sends a ReleaseFrame for the

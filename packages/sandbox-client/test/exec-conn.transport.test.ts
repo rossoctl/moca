@@ -1228,7 +1228,13 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
     const r = await fakeRelay(ok);
     const { c } = conn(r.addr);
     await expect(c.leaseKeepalive()).resolves.toBeUndefined();
-    expect(r.keepalives).toEqual([{ req: { sandboxId: 'sbx_default' }, auth: 'Bearer stale' }]);
+    // The session fields are the MCP server's to set (lease hints); this client leaves them empty.
+    expect(r.keepalives).toEqual([
+      {
+        req: { sandboxId: 'sbx_default', sessionId: '', agent: '', sessionKind: '' },
+        auth: 'Bearer stale',
+      },
+    ]);
     const denied = await fakeRelay(ok, undefined, {
       keepalive: () => ({ code: status.PERMISSION_DENIED, details: 'not permitted' }),
     });

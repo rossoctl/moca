@@ -25,6 +25,8 @@ import {
   type AbortResponse,
   type LeaseControlRequest,
   type LeaseControlResponse,
+  type LeaseHintRequest,
+  type LeaseHintResponse,
   type LeaseKeepaliveRequest,
   type LeaseKeepaliveResponse,
   type ReleaseRequest,
@@ -43,8 +45,10 @@ import {
   verifyAttachToken,
   type SandboxTokenClaims,
 } from '@moca/control-plane';
+import { keepReceived, receivedOf } from './received-request.js';
 import {
   createRelay,
+  LEASE_HINT_MAX_BYTES,
   PRESENCE_REFRESH_MS,
   type Relay,
   type RelayDeps,
@@ -344,6 +348,25 @@ function addWorkerService(server: Server, relay: ReturnType<typeof createRelay>)
 
 /** The lease calls are a sandbox's own (lease-mode §8.2): the harness never uses leases. */
 const HARNESS_NO_LEASES = 'lease calls not permitted: the harness never uses leases';
+
+/**
+ * The bytes of a LeaseHint or LeaseKeepalive as received, or the error to answer: INVALID_ARGUMENT
+ * over LEASE_HINT_MAX_BYTES (both are forwarded to the worker as received, so the relay bounds what
+ * a token holder can push down the stream), or INTERNAL when keepReceived did not record them (only
+ * a server built without it): re-encoding instead would drop the fields this relay does not know.
+ */
+function leaseRequestBytes(what: string, request: object): Uint8Array | Error {
+  const got = receivedOf(request);
+  if (got && got.size > LEASE_HINT_MAX_BYTES) {
+    return grpcError(
+      status.INVALID_ARGUMENT,
+      `${what} too large: ${got.size} bytes (at most ${LEASE_HINT_MAX_BYTES})`,
+    );
+  }
+  if (!got?.bytes) return grpcError(status.INTERNAL, `${what}: the request bytes were not kept`);
+  return got.bytes;
+}
+
 /**
  * Release is a sandbox's own call here (#338): the harness's exec token is unrestricted, so it never
  * carries a release; the control plane's release comes with its own release-only bearer.
@@ -422,6 +445,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         cacheDropAfterS: 0,
         kind: ExecKind.EXEC_KIND_COMMAND,
         process: undefined,
+        sessionId: '',
       };
       const r = await pumpExec(call, relay, req.sandboxId, harnessExec, { workload: req.workload });
       // The harness's Execs get the same line (on a relay with sandbox keys), marked caller=harness:
@@ -521,8 +545,42 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         );
         return;
       }
+      const bytes = leaseRequestBytes('lease keepalive', call.request);
+      if (bytes instanceof Error) {
+        cb(bytes, null);
+        return;
+      }
       try {
-        sandbox.leaseKeepalive(caller.claims, call.request);
+        sandbox.leaseKeepalive(caller.claims, call.request, bytes);
+      } catch (err) {
+        cb(err as Error, null);
+        return;
+      }
+      cb(null, {});
+    },
+    // Lease hints: a sandbox caller's fact about one session's turns, forwarded as received.
+    leaseHint: (
+      call: ServerUnaryCall<LeaseHintRequest, LeaseHintResponse>,
+      cb: sendUnaryData<LeaseHintResponse>,
+    ) => {
+      // Not audited, as LeaseKeepalive: a client sends several per turn.
+      const caller = execCaller(call.metadata, auth);
+      if (caller.kind !== 'sandbox') {
+        cb(
+          caller.kind === 'harness'
+            ? grpcError(status.PERMISSION_DENIED, HARNESS_NO_LEASES)
+            : unauthenticated(),
+          null,
+        );
+        return;
+      }
+      const bytes = leaseRequestBytes('lease hint', call.request);
+      if (bytes instanceof Error) {
+        cb(bytes, null);
+        return;
+      }
+      try {
+        sandbox.leaseHint(caller.claims, call.request, bytes);
       } catch (err) {
         cb(err as Error, null);
         return;
@@ -564,7 +622,11 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
       );
     },
   };
-  server.addService(SandboxExecService, execImpl);
+  // LeaseKeepalive and LeaseHint are forwarded as received (lease hints): keep their bytes.
+  server.addService(
+    keepReceived(SandboxExecService, ['leaseKeepalive', 'leaseHint'], LEASE_HINT_MAX_BYTES),
+    execImpl,
+  );
 }
 
 /**
