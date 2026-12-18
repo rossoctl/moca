@@ -475,11 +475,53 @@ export async function cmdApplyPolicy(
   input: { policy: SbxPolicy; expect: string },
   opts: { yes?: boolean; dryRun?: boolean } = {},
 ): Promise<number> {
-  const changed = (read: string, now: string) =>
-    `sbx: nothing written: the policy changed since the file was read (read ${sanitizeRemote(read)}, ` +
-    `now ${sanitizeRemote(now)}): read it again (mocactl sbx policy --json), redo the change, then apply`;
+  return changePolicy(
+    c,
+    (v) =>
+      v.digest !== input.expect
+        ? { stale: input.expect }
+        : { policy: input.policy, same: "the file's policy is the stored one" },
+    {
+      write: opts.yes === true && opts.dryRun !== true,
+      dryRun: opts.dryRun === true,
+      confirm: true,
+      changed: (read, now) =>
+        `the policy changed since the file was read (read ${sanitizeRemote(read)}, ` +
+        `now ${sanitizeRemote(now)}): read it again (mocactl sbx policy --json), redo the change, then apply`,
+    },
+  );
+}
+
+/**
+ * One policy change, as `change` makes it from the policy read: the policy to write, and the line
+ * that says the write would change nothing (`same`, for a change that can), with any notes for
+ * stderr; or `refused`, why this change cannot be made on the policy read (exit 1, nothing sent);
+ * or `stale`, the digest a file was read with when the policy has changed since.
+ */
+type PolicyEdit =
+  { policy: SbxPolicy; same?: string; notes?: string[] } | { refused: string } | { stale: string };
+
+/**
+ * A policy write, from the read to the write, for `policy apply` and each targeted verb (#1393):
+ * the login check (when it writes), `GET /v1/policy`, the change made on the policy read, what it
+ * changes field by field, the control plane's dry run of it (its verdict and the builds it would
+ * make private), then the write as a compare-and-set on the digest read (`?expect=`). `write`
+ * false: the preview alone (`dryRun`: as a dry run; `confirm`: with the hint that `--yes` writes
+ * it). `changed`: what a policy changed since it was read says, and what to do next.
+ */
+async function changePolicy(
+  c: SbxCtx,
+  change: (v: SbxPolicyView) => PolicyEdit,
+  opts: {
+    write: boolean;
+    dryRun: boolean;
+    confirm: boolean;
+    changed: (read: string, now: string) => string;
+  },
+): Promise<number> {
+  const changed = (read: string, now: string) => `sbx: nothing written: ${opts.changed(read, now)}`;
   try {
-    if (opts.yes) {
+    if (opts.write) {
       const mismatch = await loginMismatch(c);
       if (mismatch) {
         c.io.err(`sbx: refused: ${mismatch}`);
@@ -487,16 +529,23 @@ export async function cmdApplyPolicy(
       }
     }
     const v = await c.api.getPolicy();
-    if (v.digest !== input.expect) {
-      c.io.err(changed(input.expect, v.digest));
+    const edit = change(v);
+    if ('stale' in edit) {
+      c.io.err(changed(edit.stale, v.digest));
       return SBX_EXIT.failed;
     }
+    if ('refused' in edit) {
+      c.io.err(`sbx: nothing written: ${edit.refused}`);
+      return SBX_EXIT.failed;
+    }
+    const input = { policy: edit.policy, expect: v.digest };
     const changes = policyChanges(v.policy, input.policy);
     if (changes.length === 0) {
       if (c.json) c.io.out(JSON.stringify({ written: false, digest: v.digest, changes }) + '\n');
-      c.io.err("sbx: no change: the file's policy is the stored one; nothing to write");
+      c.io.err(`sbx: no change: ${edit.same ?? 'the policy already has it'}; nothing to write`);
       return SBX_EXIT.ok;
     }
+    for (const n of edit.notes ?? []) c.io.err(`sbx: ${n}`);
     if (!c.json) c.io.out(changes.map((l) => l + '\n').join(''));
     // The control plane's verdict, before anything is written.
     let check: PolicyCheck;
@@ -534,14 +583,14 @@ export async function cmdApplyPolicy(
     if (check.verdict === 'unavailable')
       c.io.err(
         'sbx: note: this control plane has no policy dry run (API before 1.55.0): the changes ' +
-          'above are the file against the stored policy, not checked; the control plane checks ' +
+          'above are against the stored policy, not checked; the control plane checks ' +
           'the write when it is made (a widening needs an admin named in the settings, and a ' +
           'trust removal names the builds it makes private)',
       );
-    if (opts.dryRun || !opts.yes) {
+    if (!opts.write) {
       if (c.json) c.io.out(JSON.stringify(preview) + '\n');
       c.io.err(
-        opts.dryRun
+        opts.dryRun || !opts.confirm
           ? 'sbx: dry run: no policy stored or changed, no audit entry'
           : 'sbx: preview: no policy stored or changed, no audit entry: run again with --yes to ' +
               'write it',
