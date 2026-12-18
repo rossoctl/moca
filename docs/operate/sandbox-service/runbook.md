@@ -93,7 +93,8 @@ between reading 0 live sandboxes and restarting, in which a create could land. W
 on first use) are refused `503 maintenance` with `Retry-After: 30`. Execs, deletes,
 lease releases and every read go on, so nothing already running is disturbed. It is a policy change
 like any other: admin-only, recorded, and set with the compare-and-set `PUT /v1/policy`
-([Writing the policy](template-policy.md#writing-the-policy)), or `mocactl sbx policy apply`:
+([Writing the policy](template-policy.md#writing-the-policy)), or with mocactl:
+`mocactl sbx policy maintenance on`, and `off` to clear it. With curl:
 
 ```bash
 # On: $CP and $HDR as at the top of this page. Clearing it is the same with `maintenance: false`.
