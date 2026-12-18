@@ -334,8 +334,8 @@ session that sends it.
 `session_id` on that session's `Exec`s. No worker acts on a hint yet: the relay answers OK once the
 token checks pass, and passes at most 16 hints per sandbox per second, only to a worker that
 supports hints. It refuses `INVALID_ARGUMENT` a hint with no `session_id` or `kind`, a `session_id`
-over 128 bytes or holding a NUL (on `LeaseKeepalive` and `Exec` too), and a `LeaseHint` or
-`LeaseKeepalive` over 4 KiB.
+over 128 bytes or containing a NUL character, U+0000 (on `LeaseKeepalive` and `Exec` too), and a
+`LeaseHint` or `LeaseKeepalive` over 4 KiB.
 
 ## Tracked processes (`lease+processes`)
 
