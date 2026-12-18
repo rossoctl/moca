@@ -3,7 +3,12 @@ import { status } from '@grpc/grpc-js';
 import { describe, expect, it, vi } from 'vitest';
 import { LeaseOp, SandboxMode } from '@moca/k8s-sandbox';
 import type { RecordStore } from '@moca/harness';
-import { LEASE_HINTS_CAPABILITY, LEASE_KEEPALIVE_MAX_SESSIONS, createRelay } from '../src/relay.js';
+import {
+  LEASE_HINTS_CAPABILITY,
+  LEASE_HINTS_PER_WINDOW,
+  LEASE_KEEPALIVE_MAX_SESSIONS,
+  createRelay,
+} from '../src/relay.js';
 
 // Relay.routeLeaseControl's bookkeeping against a hand-driven attach stream: every way a call
 // settles removes its pending entry at once, so nothing waits for the per-op timeout to be cleaned.
@@ -261,6 +266,7 @@ describe('relay routeHint', () => {
       noWorker: 0,
       noCapability: 0,
       writeFailed: 0,
+      rateLimited: 0,
     });
   });
 
@@ -280,6 +286,22 @@ describe('relay routeHint', () => {
     } finally {
       err.mockRestore();
     }
+  });
+
+  it(`passes at most ${LEASE_HINTS_PER_WINDOW} hints a window per workspace; the rest are counted`, () => {
+    let t = 10_000;
+    const { relay, s } = parked(undefined, () => t, [LEASE_HINTS_CAPABILITY]);
+    const hints = (ws: string) => s.written.filter((f) => f.hint?.workspaceKey === ws).length;
+    for (let i = 0; i <= LEASE_HINTS_PER_WINDOW; i++) relay.routeHint('sbx-1', 'ws', REQUEST);
+    expect(hints('ws')).toBe(LEASE_HINTS_PER_WINDOW);
+    expect(relay.hintCounts()).toMatchObject({ forwarded: LEASE_HINTS_PER_WINDOW, rateLimited: 1 });
+    // Another workspace on the same worker has its own budget.
+    relay.routeHint('sbx-1', 'ws-other', REQUEST);
+    expect(hints('ws-other')).toBe(1);
+    // A new window, a new budget.
+    t += 1_000;
+    relay.routeHint('sbx-1', 'ws', REQUEST);
+    expect(hints('ws')).toBe(LEASE_HINTS_PER_WINDOW + 1);
   });
 
   it('a write that throws is counted and not thrown: the caller is answered OK either way', () => {

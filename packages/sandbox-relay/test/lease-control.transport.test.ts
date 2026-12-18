@@ -123,7 +123,7 @@ function leaseKeepalive(
   ).finally(() => client.close());
 }
 
-/** The workspace each keepalive frame names (lease-hint.transport.test.ts checks the bytes). */
+/** The workspace each keepalive frame names (the LeaseHint describe below checks the bytes). */
 const wsOf = (ks: Array<{ workspaceKey: string }>) => ks.map((k) => k.workspaceKey);
 
 const leaseLines = (lines: string[]) =>

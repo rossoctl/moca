@@ -2347,7 +2347,7 @@ type LeaseKeepaliveRequest struct {
 	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	// Lease hints, ADDITIVE: who is keeping the lease alive. Empty from a client that predates
 	// them, which counts for one anonymous session.
-	SessionId     string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`       // the MCP server's session, at most 128 bytes; keepalive loss removes it
+	SessionId     string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`       // the MCP server's session, at most 128 bytes, no NUL; keepalive loss removes it
 	Agent         string `protobuf:"bytes,3,opt,name=agent,proto3" json:"agent,omitempty"`                                // "claude-code", "codex", … from MCP's clientInfo
 	SessionKind   string `protobuf:"bytes,4,opt,name=session_kind,json=sessionKind,proto3" json:"session_kind,omitempty"` // "attended", "unattended", …; empty: not set
 	unknownFields protoimpl.UnknownFields
@@ -2452,7 +2452,7 @@ func (*LeaseKeepaliveResponse) Descriptor() ([]byte, []int) {
 type LeaseHintRequest struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId        string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	SessionId        string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // the session the fact is about; required, at most 128 bytes
+	SessionId        string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // the session the fact is about; required, at most 128 bytes, no NUL
 	Kind             HintKind               `protobuf:"varint,3,opt,name=kind,proto3,enum=sandbox.v1.HintKind" json:"kind,omitempty"`
 	Seq              uint64                 `protobuf:"varint,4,opt,name=seq,proto3" json:"seq,omitempty"`                                                     // per session; one at or below the last the worker recorded for the session is ignored
 	Agent            string                 `protobuf:"bytes,5,opt,name=agent,proto3" json:"agent,omitempty"`                                                  // only if the session sends no keepalives

@@ -754,7 +754,7 @@ export interface LeaseKeepaliveResponse {
 /** ---- client ↔ relay (SandboxExec LeaseHint) ---- */
 export interface LeaseHintRequest {
   sandboxId: string;
-  /** the session the fact is about; required, at most 128 bytes */
+  /** the session the fact is about; required, at most 128 bytes, no NUL */
   sessionId: string;
   kind: HintKind;
   /** per session; one at or below the last the worker recorded for the session is ignored */

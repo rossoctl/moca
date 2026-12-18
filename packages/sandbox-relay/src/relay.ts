@@ -60,11 +60,18 @@ export const LEASE_HINT_MAX_BYTES = 4 * 1024;
 export const LEASE_SESSION_ID_MAX_BYTES = 128;
 
 /**
- * The most sessions one workspace's keepalives coalesce apart within a window. Past it, a keepalive
- * from a new session coalesces with the workspace's overflow, so a token holder cycling session ids
- * cannot get more than this many frames a window through, or grow the coalescing map past it.
+ * The most sessions one workspace's keepalives coalesce apart within a window. Past it, keepalives
+ * from new sessions share one overflow window, so a token holder cycling session ids gets at most
+ * this many frames plus one a window through, and the map holds at most that many entries.
  */
 export const LEASE_KEEPALIVE_MAX_SESSIONS = 64;
+
+/**
+ * The most hints the relay passes to one workspace per LEASE_KEEPALIVE_COALESCE_MS; the rest are
+ * dropped and counted (hintCounts.rateLimited). A safety cap, not a tuning: a sender reports a few
+ * hints per turn, and a dropped hint costs at most what a lost one does, a cold start.
+ */
+export const LEASE_HINTS_PER_WINDOW = 16;
 
 /** Why routeHint did not write a hint, and how many it did write. */
 export interface HintCounts {
@@ -75,6 +82,8 @@ export interface HintCounts {
   noCapability: number;
   /** The stream write threw. */
   writeFailed: number;
+  /** The workspace had already had LEASE_HINTS_PER_WINDOW hints this window. */
+  rateLimited: number;
 }
 
 export interface AttachStream {
@@ -204,6 +213,8 @@ interface Parked {
   keepaliveAtMs: Map<string, number>;
   // Whether a hint for this worker has been dropped for lacking LEASE_HINTS_CAPABILITY: logged once.
   hintDropLogged?: boolean;
+  // Per workspace key: when its current hint window opened, and how many hints it has passed.
+  hintWindows: Map<string, { openedMs: number; count: number }>;
   // This stream's teardown, so drain can run it; settles once the remove and the mark have.
   teardown: () => Promise<void>;
 }
@@ -567,6 +578,7 @@ export function createRelay(deps: RelayDeps): Relay {
           controls: new Map(),
           releases: new Map(),
           keepaliveAtMs: new Map(),
+          hintWindows: new Map(),
           teardown,
           ...(binding ? { workload: binding.workload } : {}),
         };
@@ -938,7 +950,13 @@ export function createRelay(deps: RelayDeps): Relay {
     }
   }
 
-  const hints: HintCounts = { forwarded: 0, noWorker: 0, noCapability: 0, writeFailed: 0 };
+  const hints: HintCounts = {
+    forwarded: 0,
+    noWorker: 0,
+    noCapability: 0,
+    writeFailed: 0,
+    rateLimited: 0,
+  };
 
   function routeHint(sandboxId: string, workspaceKey: string, request: Uint8Array): void {
     const parked = sessions.get(sandboxId);
@@ -958,6 +976,21 @@ export function createRelay(deps: RelayDeps): Relay {
         );
       }
       return;
+    }
+    const t = now();
+    const win = parked.hintWindows.get(workspaceKey);
+    if (win && t - win.openedMs < LEASE_KEEPALIVE_COALESCE_MS) {
+      if (win.count >= LEASE_HINTS_PER_WINDOW) {
+        hints.rateLimited += 1;
+        return;
+      }
+      win.count += 1;
+    } else {
+      // A new window: the others past theirs go too, so the map holds only active workspaces.
+      for (const [k, w] of parked.hintWindows) {
+        if (t - w.openedMs >= LEASE_KEEPALIVE_COALESCE_MS) parked.hintWindows.delete(k);
+      }
+      parked.hintWindows.set(workspaceKey, { openedMs: t, count: 1 });
     }
     try {
       parked.stream.write({

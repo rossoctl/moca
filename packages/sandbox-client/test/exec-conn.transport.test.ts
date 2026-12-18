@@ -1228,7 +1228,7 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
     const r = await fakeRelay(ok);
     const { c } = conn(r.addr);
     await expect(c.leaseKeepalive()).resolves.toBeUndefined();
-    // The session fields are the MCP server's to set (lease hints); this client leaves them empty.
+    // This client sends no session fields yet (lease hints): the MCP server's senders add them later.
     expect(r.keepalives).toEqual([
       {
         req: { sandboxId: 'sbx_default', sessionId: '', agent: '', sessionKind: '' },

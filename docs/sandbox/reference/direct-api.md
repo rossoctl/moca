@@ -324,16 +324,18 @@ answers `busy` past either. It runs at most 32 `status` calls at once, apart fro
 
 **`LeaseKeepalive {sandbox_id}`** answers OK once the token checks pass, even when no worker is
 attached; it does nothing without a live lease. The relay does not audit it, and it passes on at
-most one keepalive per sandbox and session per second: the others are answered OK and dropped.
-Every 30 s is enough (`mocactl sbx mcp` sends one every 30 s while its token's mode is a lease
-mode). Its optional `session_id`, `agent` and `session_kind` name the session that sends it.
+most one keepalive per sandbox and session per second, for up to 64 sessions per sandbox: the others
+are answered OK and dropped. Every 30 s is enough (`mocactl sbx mcp` sends one every 30 s while its
+token's mode is a lease mode). Its optional `session_id`, `agent` and `session_kind` name the
+session that sends it.
 
 **`LeaseHint {sandbox_id, session_id, kind, seq, …}`** reports a fact about one session's turns
 (`HINT_KIND_TURN_END`, `TURN_START`, `WAITING_ON_USER`, `SESSION_END`); the client sets the same
 `session_id` on that session's `Exec`s. No worker acts on a hint yet: the relay answers OK once the
-token checks pass, and passes it only to a worker that supports hints. It refuses
-`INVALID_ARGUMENT` a hint with no `session_id` or `kind`, a `session_id` over 128 bytes (on
-`LeaseKeepalive` too), and a `LeaseHint` or `LeaseKeepalive` over 4 KiB.
+token checks pass, and passes at most 16 hints per sandbox per second, only to a worker that
+supports hints. It refuses `INVALID_ARGUMENT` a hint with no `session_id` or `kind`, a `session_id`
+over 128 bytes or holding a NUL (on `LeaseKeepalive` and `Exec` too), and a `LeaseHint` or
+`LeaseKeepalive` over 4 KiB.
 
 ## Tracked processes (`lease+processes`)
 

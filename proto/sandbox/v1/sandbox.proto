@@ -328,7 +328,7 @@ message LeaseKeepaliveRequest {
   string sandbox_id   = 1;
   // Lease hints, ADDITIVE: who is keeping the lease alive. Empty from a client that predates
   // them, which counts for one anonymous session.
-  string session_id   = 2;   // the MCP server's session, at most 128 bytes; keepalive loss removes it
+  string session_id   = 2;   // the MCP server's session, at most 128 bytes, no NUL; keepalive loss removes it
   string agent        = 3;   // "claude-code", "codex", … from MCP's clientInfo
   string session_kind = 4;   // "attended", "unattended", …; empty: not set
 }
@@ -337,7 +337,7 @@ message LeaseKeepaliveResponse {}
 // ---- client ↔ relay (SandboxExec LeaseHint) ----
 message LeaseHintRequest {
   string   sandbox_id         = 1;
-  string   session_id         = 2;    // the session the fact is about; required, at most 128 bytes
+  string   session_id         = 2;    // the session the fact is about; required, at most 128 bytes, no NUL
   HintKind kind               = 3;
   uint64   seq                = 4;    // per session; one at or below the last the worker recorded for the session is ignored
   string   agent              = 5;    // only if the session sends no keepalives

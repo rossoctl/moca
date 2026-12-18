@@ -601,6 +601,14 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
       failExecStream(call, grpcError(status.INVALID_ARGUMENT, why));
       return;
     }
+    // The session id's bounds, as LeaseHint's and LeaseKeepalive's: the worker keys a session on it.
+    const sessionProblem = sessionIdProblem(e.sessionId);
+    if (sessionProblem) {
+      const why = `exec: ${sessionProblem}`;
+      log({ outcome: 'refused', reason: why });
+      failExecStream(call, grpcError(status.INVALID_ARGUMENT, why));
+      return;
+    }
     if (kind !== 'command' && claims.mode !== 'lease+processes') {
       const why = `processes_not_enabled: this sandbox's mode is ${claims.mode}`;
       log({ outcome: 'refused', reason: why });
@@ -913,15 +921,8 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
 
   /** INVALID_ARGUMENT for a session id the relay will not key coalescing on: too long, or with NUL. */
   function checkSessionId(what: string, sessionId: string): void {
-    if (Buffer.byteLength(sessionId, 'utf8') > LEASE_SESSION_ID_MAX_BYTES) {
-      throw grpcError(
-        status.INVALID_ARGUMENT,
-        `${what}: session_id over ${LEASE_SESSION_ID_MAX_BYTES} bytes`,
-      );
-    }
-    if (sessionId.includes('\u0000')) {
-      throw grpcError(status.INVALID_ARGUMENT, `${what}: session_id holds a NUL`);
-    }
+    const problem = sessionIdProblem(sessionId);
+    if (problem) throw grpcError(status.INVALID_ARGUMENT, `${what}: ${problem}`);
   }
 
   const releaseTimeoutMs = opts.releaseTimeoutMs ?? RELEASE_TIMEOUT_MS;
@@ -1013,4 +1014,13 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
     leaseHint: sandboxLeaseHint,
     release: sandboxRelease,
   };
+}
+
+/** Why a client's session id is refused: over LEASE_SESSION_ID_MAX_BYTES, or holding a NUL. */
+function sessionIdProblem(sessionId: string): string | undefined {
+  if (Buffer.byteLength(sessionId, 'utf8') > LEASE_SESSION_ID_MAX_BYTES) {
+    return `session_id over ${LEASE_SESSION_ID_MAX_BYTES} bytes`;
+  }
+  if (sessionId.includes('\u0000')) return 'session_id holds a NUL';
+  return undefined;
 }
