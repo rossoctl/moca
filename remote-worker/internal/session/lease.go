@@ -60,6 +60,16 @@ type LeaseController interface {
 	LeaseKeepalive(workspaceKey string)
 }
 
+// LeaseHinter is what a runner that reads lease hints adds: the relay's LeaseHintFrame, and
+// the LeaseKeepaliveRequest every keepalive frame carries (empty from an older relay), each
+// as the request's raw bytes, which the runner decodes. The workspace is the frame's, set by
+// the relay from the token, never the request's. Both are called ON the receive loop and
+// must not block.
+type LeaseHinter interface {
+	LeaseHint(workspaceKey string, hint []byte)
+	LeaseSessionKeepalive(workspaceKey string, keepalive []byte)
+}
+
 // errLeaseNotQueued is frameSink.Lease's answer when the connection ended before the event
 // could be queued. The runner then leaves the event unacknowledged, so the next Exec on the
 // workspace carries it instead.
@@ -246,5 +256,16 @@ func (s *Session) takeLeaseStatusSlot() (release func(), admitted bool) {
 func (s *Session) leaseKeepalive(f *pb.LeaseKeepaliveFrame) {
 	if lc, ok := s.runner.(LeaseController); ok {
 		lc.LeaseKeepalive(f.GetWorkspaceKey())
+	}
+	if lh, ok := s.runner.(LeaseHinter); ok {
+		lh.LeaseSessionKeepalive(f.GetWorkspaceKey(), f.GetKeepalive())
+	}
+}
+
+// leaseHint passes a relay's hint to the runner, and drops it for a runner without
+// LeaseHinter: the relay sends hints only to a worker that advertises sbx:lease-hints-v1.
+func (s *Session) leaseHint(f *pb.LeaseHintFrame) {
+	if lh, ok := s.runner.(LeaseHinter); ok {
+		lh.LeaseHint(f.GetWorkspaceKey(), f.GetHint())
 	}
 }

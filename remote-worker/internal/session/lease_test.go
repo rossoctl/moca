@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
@@ -78,6 +79,14 @@ func (r *leaseRunner) keepaliveKeys() []string {
 
 func (f *fakeStream) leaseControl(lc *pb.LeaseControlFrame) {
 	f.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_LeaseControl{LeaseControl: lc}}
+}
+
+func (f *fakeStream) sessionKeepalive(key string, req []byte) {
+	f.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Keepalive{Keepalive: &pb.LeaseKeepaliveFrame{WorkspaceKey: key, Keepalive: req}}}
+}
+
+func (f *fakeStream) hint(key string, req []byte) {
+	f.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Hint{Hint: &pb.LeaseHintFrame{WorkspaceKey: key, Hint: req}}}
 }
 
 func (f *fakeStream) keepalive(key string) {
@@ -469,7 +478,59 @@ func TestKeepaliveCallsController(t *testing.T) {
 	}
 }
 
-// Without the interface a keepalive is ignored: no frame, and the session keeps serving.
+// hintRunner is a leaseRunner that is also a session.LeaseHinter, recording what reached it.
+type hintRunner struct {
+	leaseRunner
+	hints, sessionKeepalives []string // "key:bytes"
+}
+
+var _ session.LeaseHinter = (*hintRunner)(nil)
+
+func (r *hintRunner) LeaseHint(key string, hint []byte) {
+	r.lmu.Lock()
+	r.hints = append(r.hints, key+":"+string(hint))
+	r.lmu.Unlock()
+	session.Changed()
+}
+
+func (r *hintRunner) LeaseSessionKeepalive(key string, keepalive []byte) {
+	r.lmu.Lock()
+	r.sessionKeepalives = append(r.sessionKeepalives, key+":"+string(keepalive))
+	r.lmu.Unlock()
+	session.Changed()
+}
+
+func (r *hintRunner) seen() (hints, sessionKeepalives []string) {
+	r.lmu.Lock()
+	defer r.lmu.Unlock()
+	return slices.Clone(r.hints), slices.Clone(r.sessionKeepalives)
+}
+
+// A hint frame reaches the runner with the frame's workspace and the request's bytes, and is
+// not answered; every keepalive frame's request bytes reach it too, empty from an older relay.
+func TestHintsAndSessionKeepalivesReachTheRunner(t *testing.T) {
+	st := newFakeStream()
+	r := &hintRunner{}
+	s := session.New(testConfig(), r)
+	serve(t, s, st)
+	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
+
+	st.hint("leaf-a", []byte("h1"))
+	st.sessionKeepalive("leaf-a", []byte("k1"))
+	st.keepalive("leaf-b")
+	waitFor(t, "a hint and two session keepalives", func() bool {
+		h, sk := r.seen()
+		return len(h) == 1 && len(sk) == 2
+	})
+	if h, sk := r.seen(); !slices.Equal(h, []string{"leaf-a:h1"}) || !slices.Equal(sk, []string{"leaf-a:k1", "leaf-b:"}) {
+		t.Fatalf("hints %v session keepalives %v", h, sk)
+	}
+	if len(st.sent()) != 1 {
+		t.Errorf("sent %v, want only the hello: a hint has no reply", st.sent())
+	}
+}
+
+// Without the interfaces a keepalive or hint is ignored: no frame, and the session keeps serving.
 func TestKeepaliveIgnoredWithoutController(t *testing.T) {
 	st := newFakeStream()
 	s := session.New(testConfig(), &scriptedRunner{})
@@ -477,8 +538,9 @@ func TestKeepaliveIgnoredWithoutController(t *testing.T) {
 	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
 
 	st.keepalive("leaf-a")
+	st.hint("leaf-a", []byte("h1"))
 	st.exec(&pb.Exec{ReqId: 1, Command: "true"})
-	waitFor(t, "the exec after a keepalive", func() bool { return terminalFor(st.sent(), 1) != nil })
+	waitFor(t, "the exec after a keepalive and a hint", func() bool { return terminalFor(st.sent(), 1) != nil })
 	for _, f := range st.sent() {
 		if f.GetLeaseResult() != nil || f.GetLease() != nil {
 			t.Errorf("unexpected lease frame for a keepalive: %+v", f)
@@ -511,6 +573,7 @@ func TestSpecCarriesLeaseFields(t *testing.T) {
 			st.exec(&pb.Exec{
 				ReqId: 1, Command: "true", WorkspaceKey: "leaf-a",
 				Mode: tc.mode, ModeEpoch: 7, IdleTimeoutS: 120, Keepalive: true, CacheDropAfterS: 90,
+				SessionId: "mcp-1",
 			})
 			waitFor(t, "terminal frame", func() bool { return terminalFor(st.sent(), 1) != nil })
 			if r.count() != 1 {
@@ -521,6 +584,9 @@ func TestSpecCarriesLeaseFields(t *testing.T) {
 				t.Errorf("Spec lease fields = {Mode:%q ModeEpoch:%d IdleTimeoutS:%d Keepalive:%v CacheDropAfterS:%d}, "+
 					"want {Mode:%q ModeEpoch:7 IdleTimeoutS:120 Keepalive:true CacheDropAfterS:90}",
 					got.Mode, got.ModeEpoch, got.IdleTimeoutS, got.Keepalive, got.CacheDropAfterS, tc.want)
+			}
+			if got.SessionID != "mcp-1" {
+				t.Errorf("Spec.SessionID = %q, want mcp-1", got.SessionID)
 			}
 		})
 	}

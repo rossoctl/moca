@@ -1,10 +1,11 @@
 # `sbx` lease hints: report a session's turns so the worker can end an idle lease sooner — Design
 
-Version: 0.3 — December 17, 2026
+Version: 0.4 — December 18, 2026
 Status: Accepted (2026-12-16).
 Decision record: [ADR-0052](../adrs/0052-sbx-lease-hints.md).
 v0.2 aligns the direct path with the agreed design: it names an MCP server's session and carries every hint until the MCP server's socket ships (§2, §3.3, §4.1, §9).
 v0.3 records the relay's limits from the first implementation (§3.3).
+v0.4 records what shadow mode logs and counts: facts only, scored afterwards (§3.3, §5, §8).
 Builds on:
 
 - [Lease mode](2026-11-08-sbx-lease-mode-design.md) (ADR-0048): the lease, its idle timeout and its ends.
@@ -217,7 +218,7 @@ flowchart LR
 - **Coalescing per session:** today it drops a keepalive within 1 s (`LEASE_KEEPALIVE_COALESCE_MS`) of the last one for the same workspace. Two sessions started within a second of each other send keepalives every 30 s at almost the same moment, so one of them would be dropped every time; coalesce per (workspace, session).
 - **Status:** `LeaseStatus` reaches `sbx get` whole, but the relay's generated code drops fields it does not know, so `sessions` needs a relay rebuilt from the new proto (no code change for this field).
 
-**Observability:** a lease end reason `turn_end_hint` and hint counters in `/stats` (applied, stale, dropped, no lease), beside today's `lease-ended` cold cause.
+**Observability:** a lease end reason `turn_end_hint` once hints act, beside today's `lease-ended` cold cause. In `/stats`, the worker counts hints by outcome (applied, repeat, stale, unknown kind, no workspace, full, malformed, off), the applied or repeated ones with no live lease, and session records held, evicted and lost; the relay counts the hints it drops. Shadow mode logs one line per hint, a line when a session opens, joins a lease, comes back, changes its agent, is evicted or goes silent, each with the worker's clock (the Exec line's `session=` is logged in every mode), at most 120 lines a minute per workspace.
 
 ## 4. Decisions and tradeoffs
 
@@ -294,9 +295,9 @@ Headless `claude -p` fires `SessionEnd` and exits its MCP server on every call, 
 ## 5. Rollout
 
 1. Behind `SH_LEASE_HINTS`: `off` by default, `shadow`, or `on`; a worker in `shadow` or `on` advertises `sbx:lease-hints-v1`.
-2. Shadow mode: log hints, the session states and what the worker would have done, without acting. Its sender is the Claude Code adapter, opt-in with `sbx up --lease-hints`, over the direct path.
+2. Shadow mode: log hints and the session states, without acting; what the worker would have done is scored from the logs afterwards (step 4). Its sender is the Claude Code adapter, opt-in with `sbx up --lease-hints`, over the direct path.
 3. `sbx up` installs the adapter for everyone, opt-out with `--no-lease-hints`; workers still only log. In an interactive session, Claude Code holds back settings-file hooks until the folder (or a parent) is trusted; under `claude -p` they run without a trust step.
-4. Hints act by default once shadow mode shows no would-be end later than today's and sets the default: shadow mode logs each hint and the next Exec, so any value can be scored after the fact, and the default is a value whose savings and extra cold starts (the next Exec after the hint's deadline, before today's end) are accepted, by thresholds set before it starts. Hints act only for the agents and setups shadow mode covered. Gating stays worker-side (per worker, or `off` in a timing layer), so a later gate needs no API change.
+4. Hints act by default once shadow mode shows no would-be end later than today's and sets the default: shadow mode logs each hint and the next Exec, so any value can be scored after the fact, and the default is a value whose savings and extra cold starts (the next Exec after the hint's deadline, before today's end) are accepted, by thresholds set before it starts. Hints the relay drops reach no worker log, so the scoring checks the relay's forwarded count against the worker's. Hints act only for the agents and setups shadow mode covered. Gating stays worker-side (per worker, or `off` in a timing layer), so a later gate needs no API change.
 
 **Upgrade order:** the relay first. It rebuilds each Exec, overwriting the request id and the mode fields, so `Exec.session_id` needs a relay built from the new proto. Any mix of versions behaves as today:
 
@@ -325,7 +326,7 @@ A hint needs a sandbox token, whose holder can already keep the lease alive. No 
 - **mocactl:** the Claude Code hook mapping (§3.3); the direct path mints a `lease-hint` token with `activity: false`, and gets `exec` from a control plane without the `scope` field; the MCP server's startup mint is `activity: false`, and it sends `session-end` before it exits on stdin close and on SIGTERM; the direct path names the one live MCP server's session, and sends nothing with two live records, none, a dead one (a reused PID included), or a `--session` that is not a live record, and `sbx get` says so; a sender exits 0 on any error.
 - **Version skew:** each row of §5's table behaves as today.
 - **End to end:** headless `claude -p` calls within `LeaseKeepaliveLoss` of the previous call's last keepalive stay warm; a second window keeps its lease while the first sends `turn-end`; a lost hint never keeps a lease past today's ends.
-- **Live:** `SH_LEASE_HINTS=shadow` advertises the capability but never ends a lease; shadow mode (§5) logs what the worker would have done, and the measures step 4 is judged on, before anything acts on it.
+- **Live:** `SH_LEASE_HINTS=shadow` advertises the capability but never ends a lease; shadow mode (§5) logs the facts step 4 scores, before anything acts on them.
 
 ## 9. Calls made in this design
 

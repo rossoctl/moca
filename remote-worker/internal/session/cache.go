@@ -51,8 +51,9 @@ const CacheSize = 256
 // ride on the same Exec. None changes the Exec's result -- they set what the lease does while
 // idle -- and each can differ between a genuine retry and its original: the relay stamps
 // idle_timeout_s and cache_drop_after_s from the token, and a token re-minted after a lowered
-// ceiling carries a clamped value. Hashing
-// them would turn such a retry into a second run of a possibly non-idempotent command.
+// ceiling carries a clamped value. Hashing them would turn such a retry into a second run of a
+// possibly non-idempotent command. session_id is out of scope too: it names the client session
+// for lease hints, and a retry from another session is the same Exec.
 func Fingerprint(e *pb.Exec) [32]byte {
 	h := sha256.New()
 	var n [8]byte

@@ -44,6 +44,10 @@ type Exec struct {
 	// for process_start the command stays in Command.
 	Kind    ExecKind
 	Process ProcessArgs
+
+	// SessionID is the client session the Exec belongs to (Exec.session_id), "" for an
+	// untagged Exec. In shadow mode a lease Exec puts its session in turn (lease_hints.go).
+	SessionID string
 }
 
 // ExecKind is an Exec's kind, in the guest protocol's spelling (guestagent.RequestKind*).
@@ -183,6 +187,12 @@ type Pool interface {
 	// applies until the lease ends. It never resets the idle clock, and without a live
 	// lease it is a no-op. Spec §4.
 	Keepalive(key string) error
+	// LeaseHint applies a LeaseHintRequest's bytes to key's session records and logs it
+	// (lease_hints.go). SessionKeepalive records the session a LeaseKeepaliveRequest's bytes
+	// name. Neither changes a lease; each takes the pool lock and writes a few bounded
+	// log lines.
+	LeaseHint(key string, raw []byte) HintOutcome
+	SessionKeepalive(key string, raw []byte)
 	// LeaseStatus reports key's stored mode, whether its epoch is known, the live lease
 	// (none, active or expiring, its age and idle timeout, and an expiring lease's
 	// deadline) and the unacknowledged lease event. Spec §5, §8.3's LeaseControl status.
@@ -1063,6 +1073,11 @@ func (p *pool) Stats() Stats {
 			s.LeaseVMs++
 			if rp.lease.running {
 				s.LeaseExecuting++
+			}
+		}
+		for _, hs := range rp.hintSessions {
+			if hs.state != sessionGone {
+				s.LeaseHintSessions++
 			}
 		}
 	}

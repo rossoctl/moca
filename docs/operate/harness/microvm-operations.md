@@ -262,13 +262,14 @@ GiB free, a host holds roughly 350 idle short sessions.
 ## Read the worker's journal
 
 The worker logs one `vmpool: exec` line per command, always on. It names the session's workspace,
-the kind, the VM that ran it, and the command's start (`start_ms`, epoch ms) and duration
+the client session that sent it (`session=`, the MCP server's session; `""` for an untagged
+Exec), the kind, the VM that ran it, and the command's start (`start_ms`, epoch ms) and duration
 (`dur_ms`), never the command itself. `start_ms` and `dur_ms` match the opt-in `exec-timing` line
 (`SH_EXEC_TIMING=1`), which adds the phases and the VM's CPU.
 
 ```
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688 priv_dirty_peak_kb=541696 priv_dirty_end_kb=539904 oom_kills=0 template="<template>" manifest="sha256:…"
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808 oom_kills=0 template="<template>" manifest="sha256:…"
+vmpool: exec req=… workspace_key="<session id>" session="" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688 priv_dirty_peak_kb=541696 priv_dirty_end_kb=539904 oom_kills=0 template="<template>" manifest="sha256:…"
+vmpool: exec req=… workspace_key="<session id>" session="" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808 oom_kills=0 template="<template>" manifest="sha256:…"
 ```
 
 The memory fields help you size a template:
