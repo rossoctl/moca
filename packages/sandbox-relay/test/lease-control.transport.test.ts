@@ -1,15 +1,32 @@
-import { Metadata, Server, credentials, status, type ServerUnaryCall } from '@grpc/grpc-js';
+import {
+  Metadata,
+  Server,
+  credentials,
+  makeGenericClientConstructor,
+  status,
+  type ServerUnaryCall,
+  type ServiceDefinition,
+} from '@grpc/grpc-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  HintKind,
+  LeaseHintRequest,
+  LeaseKeepaliveRequest,
   LeaseOp,
   LeaseStatus,
   SandboxExecClient,
+  SandboxExecService,
   SandboxMode,
   type LeaseControlResponse,
 } from '@moca/k8s-sandbox';
 import { LEASE_CONTROL_MAX_INFLIGHT, makeAudit, makeSandboxCaller } from '../src/sandbox-caller.js';
 import { makeSandboxTokenVerifier, makeSetModeTokenVerifier } from '../src/sandbox-auth.js';
-import type { Relay } from '../src/relay.js';
+import {
+  LEASE_HINTS_CAPABILITY,
+  LEASE_HINT_MAX_BYTES,
+  LEASE_SESSION_ID_MAX_BYTES,
+  type Relay,
+} from '../src/relay.js';
 import {
   HARNESS,
   ISS,
@@ -100,11 +117,14 @@ function leaseKeepalive(
   const md = new Metadata();
   if (t !== undefined) md.set('authorization', `Bearer ${t}`);
   return new Promise<CallResult>((resolve) =>
-    client.leaseKeepalive({ sandboxId }, md, (err) =>
+    client.leaseKeepalive(LeaseKeepaliveRequest.fromPartial({ sandboxId }), md, (err) =>
       resolve(err ? { code: err.code, details: err.details } : { code: status.OK, details: '' }),
     ),
   ).finally(() => client.close());
 }
+
+/** The workspace each keepalive frame names (the LeaseHint describe below checks the bytes). */
+const wsOf = (ks: Array<{ workspaceKey: string }>) => ks.map((k) => k.workspaceKey);
 
 const leaseLines = (lines: string[]) =>
   reasons(lines).filter((l) => l.audit === 'sandbox_lease_control') as unknown as Array<
@@ -570,7 +590,7 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     const got = await leaseKeepalive(r.exec, token());
     expect(got.code).toBe(status.OK);
     await w.untilLength(w.keepalives, 1);
-    expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }]);
+    expect(wsOf(w.keepalives)).toEqual(['sbx-aaaa']);
     expect(r.lines).toEqual([]);
   });
 
@@ -580,7 +600,7 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     const w = await worker(r.attach, 'sbx_default');
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
     await w.untilLength(w.keepalives, 1);
-    expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }]);
+    expect(wsOf(w.keepalives)).toEqual(['sbx-aaaa']);
   });
 
   it('ten keepalives in 100 ms reach the worker once; one after 1 s reaches it again', async () => {
@@ -596,15 +616,11 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     expect((await leaseKeepalive(r.exec, tokenB())).code).toBe(status.OK);
     // Frames on one stream keep their order: any coalesced keepalive would have come before this.
     await w.until(() => w.keepalives.some((k) => k.workspaceKey === 'sbx-bbbb'));
-    expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }, { workspaceKey: 'sbx-bbbb' }]);
+    expect(wsOf(w.keepalives)).toEqual(['sbx-aaaa', 'sbx-bbbb']);
     clock = 1_000_000 + 1_000;
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
     await w.untilLength(w.keepalives, 3);
-    expect(w.keepalives).toEqual([
-      { workspaceKey: 'sbx-aaaa' },
-      { workspaceKey: 'sbx-bbbb' },
-      { workspaceKey: 'sbx-aaaa' },
-    ]);
+    expect(wsOf(w.keepalives)).toEqual(['sbx-aaaa', 'sbx-bbbb', 'sbx-aaaa']);
     expect(r.lines).toEqual([]);
   });
 
@@ -619,6 +635,241 @@ describe('LeaseKeepalive (lease-mode §4)', () => {
     // One let through comes after any refused one would have, on the same stream.
     expect((await leaseKeepalive(r.exec, token())).code).toBe(status.OK);
     await w.until(() => w.keepalives.length > 0);
-    expect(w.keepalives).toEqual([{ workspaceKey: 'sbx-aaaa' }]);
+    expect(wsOf(w.keepalives)).toEqual(['sbx-aaaa']);
+  });
+});
+
+// Lease hints spec §3.3: LeaseHint and LeaseKeepalive reach the worker as the client sent them, so a
+// field the relay does not know still arrives; the workspace comes only from the token; a hint goes
+// only to a worker with the capability; both are capped at LEASE_HINT_MAX_BYTES; keepalives coalesce
+// per (workspace, session).
+
+/** Field 99, varint 1: a field no generated code here knows, as a newer client would send. */
+const UNKNOWN_FIELD = [0x98, 0x06, 0x01];
+
+const hintBytes = (over: Partial<LeaseHintRequest> = {}, extra: number[] = UNKNOWN_FIELD) =>
+  Uint8Array.from([
+    ...LeaseHintRequest.encode(
+      LeaseHintRequest.fromPartial({
+        sandboxId: 'sbx_default',
+        sessionId: 'session-1',
+        kind: HintKind.HINT_KIND_TURN_END,
+        seq: 7,
+        ...over,
+      }),
+    ).finish(),
+    ...extra,
+  ]);
+
+const keepaliveBytes = (over: Partial<LeaseKeepaliveRequest> = {}, extra = UNKNOWN_FIELD) =>
+  Uint8Array.from([
+    ...LeaseKeepaliveRequest.encode(
+      LeaseKeepaliveRequest.fromPartial({ sandboxId: 'sbx_default', ...over }),
+    ).finish(),
+    ...extra,
+  ]);
+
+/** A request whose conversation_id pads it to exactly `size` encoded bytes. */
+function sized(size: number, encode: (over: { conversationId: string }) => Uint8Array): Uint8Array {
+  // conversation_id (field 10) adds a 1-byte tag, its length as a varint, and its bytes: solve for
+  // the length directly, as a search over every length is too slow for a loaded CI runner.
+  const base = encode({ conversationId: '' }).length;
+  const varintLen = (n: number) => (n < 0x80 ? 1 : n < 0x4000 ? 2 : 3);
+  for (let len = 1; len <= 3; len++) {
+    const n = size - base - 1 - len;
+    if (n < 0 || varintLen(n) !== len) continue;
+    const b = encode({ conversationId: 'x'.repeat(n) });
+    if (b.length === size) return b;
+  }
+  throw new Error(`no padding gives ${size} bytes`);
+}
+
+// A client that sends the bytes it is given, unchanged: what a newer client puts on the wire.
+const raw = (b: Uint8Array) => Buffer.from(b);
+const RAW_EXEC = {
+  leaseHint: { ...SandboxExecService.leaseHint, requestSerialize: raw },
+  leaseKeepalive: { ...SandboxExecService.leaseKeepalive, requestSerialize: raw },
+} as unknown as ServiceDefinition;
+const RawExecClient = makeGenericClientConstructor(RAW_EXEC, 'SandboxExec');
+
+interface Answer {
+  code: number;
+  details: string;
+}
+
+function send(
+  addr: string,
+  method: 'leaseHint' | 'leaseKeepalive',
+  bytes: Uint8Array,
+  /** The bearer token; null sends none. */
+  t: string | null = token(),
+): Promise<Answer> {
+  const client = new RawExecClient(addr, credentials.createInsecure()) as unknown as Record<
+    string,
+    (b: Uint8Array, md: Metadata, cb: (err: Answer | null) => void) => void
+  > & { close: () => void };
+  const md = new Metadata();
+  if (t !== null) md.set('authorization', `Bearer ${t}`);
+  return new Promise<Answer>((resolve) =>
+    client[method](bytes, md, (err) =>
+      resolve(err ? { code: err.code, details: err.details } : { code: status.OK, details: '' }),
+    ),
+  ).finally(() => client.close());
+}
+
+/** A worker with the hint capability, on the default sandbox. */
+const hintWorker = (addr: string) =>
+  worker(addr, 'sbx_default', 'auto', undefined, undefined, undefined, [LEASE_HINTS_CAPABILITY]);
+
+describe('LeaseHint (lease hints §3.3)', () => {
+  it("reaches a worker with the capability as the client sent it, with the token's workspace", async () => {
+    const r = await relay();
+    const w = await hintWorker(r.attach);
+    const sent = hintBytes();
+    expect(await send(r.exec, 'leaseHint', sent)).toEqual({ code: status.OK, details: '' });
+    await w.untilLength(w.hints, 1);
+    // The token's workspace, not anything the request could name; the bytes exactly as sent.
+    expect(w.hints[0]!.workspaceKey).toBe('sbx-aaaa');
+    expect(Array.from(w.hints[0]!.hint)).toEqual(Array.from(sent));
+    expect(LeaseHintRequest.decode(w.hints[0]!.hint)).toMatchObject({
+      sessionId: 'session-1',
+      kind: HintKind.HINT_KIND_TURN_END,
+      seq: 7,
+    });
+    // Not audited: a client sends several per turn.
+    expect(r.lines).toEqual([]);
+  });
+
+  it('a worker without the capability gets no hint, and the caller is still answered OK', async () => {
+    const r = await relay();
+    const w = await worker(r.attach, 'sbx_default');
+    expect((await send(r.exec, 'leaseHint', hintBytes())).code).toBe(status.OK);
+    // A keepalive sent after it arrives after it would have, on the same stream.
+    expect((await send(r.exec, 'leaseKeepalive', keepaliveBytes())).code).toBe(status.OK);
+    await w.untilLength(w.keepalives, 1);
+    expect(w.hints).toEqual([]);
+  });
+
+  it('with no worker attached: OK', async () => {
+    const r = await relay();
+    expect((await send(r.exec, 'leaseHint', hintBytes())).code).toBe(status.OK);
+  });
+
+  it('refuses another worker, a harness caller and an unauthenticated one; the worker sees none', async () => {
+    const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS });
+    const w = await hintWorker(r.attach);
+    const other = await send(r.exec, 'leaseHint', hintBytes({ sandboxId: 'sbx_other' }));
+    expect(other.code).toBe(status.PERMISSION_DENIED);
+    expect(other.details).toMatch(/not this token's worker/);
+    expect((await send(r.exec, 'leaseHint', hintBytes(), HARNESS)).code).toBe(
+      status.PERMISSION_DENIED,
+    );
+    expect((await send(r.exec, 'leaseHint', hintBytes(), null)).code).toBe(status.UNAUTHENTICATED);
+    // One let through comes after any refused one would have.
+    expect((await send(r.exec, 'leaseHint', hintBytes({ seq: 8 }))).code).toBe(status.OK);
+    await w.untilLength(w.hints, 1);
+    expect(LeaseHintRequest.decode(w.hints[0]!.hint).seq).toBe(8);
+  });
+
+  it('refuses a hint with no session or kind, and a session id over the cap or with a NUL', async () => {
+    const r = await relay();
+    const w = await hintWorker(r.attach);
+    const refused = async (method: 'leaseHint' | 'leaseKeepalive', b: Uint8Array) => {
+      const a = await send(r.exec, method, b);
+      expect(a.code).toBe(status.INVALID_ARGUMENT);
+      return a.details;
+    };
+    expect(await refused('leaseHint', hintBytes({ sessionId: '' }))).toBe(
+      'lease hint: session_id is required',
+    );
+    expect(await refused('leaseHint', hintBytes({ kind: HintKind.HINT_KIND_UNSPECIFIED }))).toBe(
+      'lease hint: kind is required',
+    );
+    const long = 'x'.repeat(LEASE_SESSION_ID_MAX_BYTES + 1);
+    expect(await refused('leaseHint', hintBytes({ sessionId: long }))).toMatch(/session_id over/);
+    expect(await refused('leaseKeepalive', keepaliveBytes({ sessionId: long }))).toMatch(
+      /^lease keepalive: session_id over/,
+    );
+    expect(await refused('leaseHint', hintBytes({ sessionId: 'a\u0000b' }))).toMatch(/NUL/);
+    // A kind this relay does not know is a newer client's: it goes through, at the cap's length.
+    const unknownKind = hintBytes({
+      kind: 99 as HintKind,
+      sessionId: 'y'.repeat(LEASE_SESSION_ID_MAX_BYTES),
+    });
+    expect((await send(r.exec, 'leaseHint', unknownKind)).code).toBe(status.OK);
+    await w.untilLength(w.hints, 1);
+    expect(LeaseHintRequest.decode(w.hints[0]!.hint).kind).toBe(99);
+  });
+
+  it(`forwards ${LEASE_HINT_MAX_BYTES} bytes and refuses one more, for hints and keepalives`, async () => {
+    const r = await relay();
+    const w = await hintWorker(r.attach);
+    const hintAt = (n: number) => sized(n, (o) => hintBytes(o, []));
+    const keepaliveAt = (n: number) =>
+      sized(n, (o) =>
+        Uint8Array.from([
+          ...LeaseKeepaliveRequest.encode(
+            LeaseKeepaliveRequest.fromPartial({ sandboxId: 'sbx_default', sessionId: 'big' }),
+          ).finish(),
+          // A conversation_id is no keepalive field: carried as an unknown one, as a newer client's.
+          ...LeaseHintRequest.encode(LeaseHintRequest.fromPartial(o)).finish(),
+        ]),
+      );
+    // Authentication comes first: an unauthenticated caller learns nothing about the cap.
+    expect((await send(r.exec, 'leaseHint', hintAt(LEASE_HINT_MAX_BYTES + 1), null)).code).toBe(
+      status.UNAUTHENTICATED,
+    );
+    const overHint = await send(r.exec, 'leaseHint', hintAt(LEASE_HINT_MAX_BYTES + 1));
+    expect(overHint.code).toBe(status.INVALID_ARGUMENT);
+    expect(overHint.details).toBe(
+      `lease hint too large: ${LEASE_HINT_MAX_BYTES + 1} bytes (at most ${LEASE_HINT_MAX_BYTES})`,
+    );
+    const overKeepalive = await send(
+      r.exec,
+      'leaseKeepalive',
+      keepaliveAt(LEASE_HINT_MAX_BYTES + 1),
+    );
+    expect(overKeepalive.code).toBe(status.INVALID_ARGUMENT);
+    expect(overKeepalive.details).toMatch(/^lease keepalive too large/);
+    const atHint = hintAt(LEASE_HINT_MAX_BYTES);
+    expect((await send(r.exec, 'leaseHint', atHint)).code).toBe(status.OK);
+    const atKeepalive = keepaliveAt(LEASE_HINT_MAX_BYTES);
+    expect((await send(r.exec, 'leaseKeepalive', atKeepalive)).code).toBe(status.OK);
+    // Only the two at the cap reached the worker, in order after any refused one would have.
+    await w.untilLength(w.keepalives, 1);
+    expect(w.hints.map((h) => h.hint.length)).toEqual([LEASE_HINT_MAX_BYTES]);
+    expect(Array.from(w.keepalives[0]!.keepalive)).toEqual(Array.from(atKeepalive));
+  });
+});
+
+describe('LeaseKeepalive carries the request (lease hints §3.3)', () => {
+  it('reaches the worker unchanged, its session fields and an unknown field included', async () => {
+    const r = await relay();
+    const w = await worker(r.attach, 'sbx_default');
+    const sent = keepaliveBytes({ sessionId: 's1', agent: 'claude-code', sessionKind: 'attended' });
+    expect((await send(r.exec, 'leaseKeepalive', sent)).code).toBe(status.OK);
+    await w.untilLength(w.keepalives, 1);
+    expect(w.keepalives[0]!.workspaceKey).toBe('sbx-aaaa');
+    expect(Array.from(w.keepalives[0]!.keepalive)).toEqual(Array.from(sent));
+  });
+
+  it("coalesces per session: two sessions' keepalives in one window both arrive, a repeat does not", async () => {
+    let clock = 1_000_000;
+    const r = await relay({}, { now: () => clock });
+    const w = await worker(r.attach, 'sbx_default');
+    // Each keepalive's agent names it, so a coalesced one would show if it got through.
+    const ka = (sessionId: string, agent: string) =>
+      send(r.exec, 'leaseKeepalive', keepaliveBytes({ sessionId, agent }));
+    expect((await ka('s1', 'first')).code).toBe(status.OK);
+    clock += 10;
+    expect((await ka('s2', 'other-session')).code).toBe(status.OK);
+    clock += 10;
+    expect((await ka('s1', 'coalesced')).code).toBe(status.OK); // inside s1's window
+    clock = 1_000_000 + 1_000;
+    expect((await ka('s1', 'next-window')).code).toBe(status.OK);
+    expect((await ka('s3', 'sentinel')).code).toBe(status.OK); // after any coalesced one would be
+    await w.untilLength(w.keepalives, 4);
+    const agents = w.keepalives.map((k) => LeaseKeepaliveRequest.decode(k.keepalive).agent);
+    expect(agents).toEqual(['first', 'other-session', 'next-window', 'sentinel']);
   });
 });

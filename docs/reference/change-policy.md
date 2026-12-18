@@ -79,13 +79,13 @@ response fields and tolerate unknown error codes.** Text output meant for people
 
 ### By surface
 
-| Surface           | Additive (allowed in a patch)                   | Breaking                                                                                                                  |
-| ----------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| HTTP API, `/v1`   | New optional fields, routes, error codes        | Removing or retyping anything; a new required field. Introduce `/v2` for a real break, or deprecate and remove per rule 2 |
-| `mocactl`         | New commands, flags, `--json` fields            | Removing a flag or command, changing an exit code or a documented `--json` field                                          |
-| Configuration     | New optional variables with a safe default      | Removing or renaming a variable; a new required one; a default that changes capacity or security                          |
-| `sandbox/v1` wire | New fields (additive, as `workspace_key` was)   | Anything else: introduce `sandbox/v2` and keep `v1` for the deprecation period                                            |
-| Stored data       | New keys and new fields that older code ignores | A change the previous release cannot read. Stored data must be readable by the previous release                           |
+| Surface           | Additive (allowed in a patch)                                          | Breaking                                                                                                                  |
+| ----------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| HTTP API, `/v1`   | New optional fields, routes, error codes                               | Removing or retyping anything; a new required field. Introduce `/v2` for a real break, or deprecate and remove per rule 2 |
+| `mocactl`         | New commands, flags, `--json` fields                                   | Removing a flag or command, changing an exit code or a documented `--json` field                                          |
+| Configuration     | New optional variables with a safe default                             | Removing or renaming a variable; a new required one; a default that changes capacity or security                          |
+| `sandbox/v1` wire | New fields and calls (additive, as `workspace_key` and `Release` were) | Anything else: introduce `sandbox/v2` and keep `v1` for the deprecation period                                            |
+| Stored data       | New keys and new fields that older code ignores                        | A change the previous release cannot read. Stored data must be readable by the previous release                           |
 
 ### Version markers
 

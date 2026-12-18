@@ -46,6 +46,7 @@ service SandboxExec {
   rpc Abort(AbortRequest) returns (AbortResponse);    // cancel a running command
   rpc LeaseControl(LeaseControlRequest) returns (LeaseControlResponse);       // lease mode only
   rpc LeaseKeepalive(LeaseKeepaliveRequest) returns (LeaseKeepaliveResponse); // lease mode only
+  rpc LeaseHint(LeaseHintRequest) returns (LeaseHintResponse);                // lease mode only; no effect yet
   rpc Release(ReleaseRequest) returns (ReleaseResponse);   // the sandbox has ended: free its workspace
 }
 ```
@@ -53,7 +54,7 @@ service SandboxExec {
 `Release` is sent once, at delete: see
 [Releasing the workspace when you delete](#releasing-the-workspace-when-you-delete).
 
-The two lease calls matter only for a sandbox in a lease mode: see [Lease mode](#lease-mode). At
+The lease calls matter only for a sandbox in a lease mode: see [Lease mode](#lease-mode). At
 `lease+processes`, an `Exec` can also start and manage a tracked process instead of running a
 command: see [Tracked processes](#tracked-processes-leaseprocesses).
 
@@ -257,11 +258,11 @@ change, mint a fresh token: the old one still carries the old epoch. For a sandb
 worker serves an epoch-0 Exec per-`Exec`, and that ends a live lease. A sandbox created in a lease
 mode starts at epoch 1 (below), so none of its tokens carries 0.
 
-- **`Exec.keepalive`** is the one lease field that is yours. Setting it, or calling
-  `LeaseKeepalive`, turns the keepalive rule on for the rest of the lease: the lease then ends when
-  no keepalive has arrived for 120 s (the worker's default). Use either only from a program that
-  calls `LeaseKeepalive` every 30 s while it runs. Without them, the lease ends by its idle timeout,
-  which a keepalive never resets.
+- **`Exec.keepalive`** and **`Exec.session_id`** are the lease fields that are yours (the second is
+  for `LeaseHint`, below). Setting `keepalive`, or calling `LeaseKeepalive`, turns the keepalive
+  rule on for the rest of the lease: the lease then ends when no keepalive has arrived for 120 s
+  (the worker's default). Use either only from a program that calls `LeaseKeepalive` every 30 s
+  while it runs. Without them, the lease ends by its idle timeout, which a keepalive never resets.
 - **The first `set_mode`.** A sandbox created in a lease mode is at epoch 1, and the worker runs its
   Execs per-`Exec` until a `LeaseControl set_mode` makes its epoch known. After the create, fetch a
   set-mode token with `POST /v1/sandboxes/{id}/mode-token` and send it in a `set_mode`. Send it again
@@ -326,8 +327,18 @@ answers `busy` past either. It runs at most 32 `status` calls at once, apart fro
 
 **`LeaseKeepalive {sandbox_id}`** answers OK once the token checks pass, even when no worker is
 attached; it does nothing without a live lease. The relay does not audit it, and it passes on at
-most one keepalive per sandbox per second: the others are answered OK and dropped. Every 30 s is
-enough (`mocactl sbx mcp` sends one every 30 s while its token's mode is a lease mode).
+most one keepalive per sandbox and session per second, for up to 64 sessions per sandbox: the others
+are answered OK and dropped. Every 30 s is enough (`mocactl sbx mcp` sends one every 30 s while its
+token's mode is a lease mode). Its optional `session_id`, `agent` and `session_kind` name the
+session that sends it.
+
+**`LeaseHint {sandbox_id, session_id, kind, seq, …}`** reports a fact about one session's turns
+(`HINT_KIND_TURN_END`, `TURN_START`, `WAITING_ON_USER`, `SESSION_END`); the client sets the same
+`session_id` on that session's `Exec`s. No worker acts on a hint yet: the relay answers OK once the
+token checks pass, and passes at most 16 hints per sandbox per second, only to a worker that
+supports hints. It refuses `INVALID_ARGUMENT` a hint with no `session_id` or `kind`, a `session_id`
+over 128 bytes or containing a NUL character, U+0000 (on `LeaseKeepalive` and `Exec` too), and a
+`LeaseHint` or `LeaseKeepalive` over 4 KiB.
 
 ## Tracked processes (`lease+processes`)
 

@@ -1,9 +1,10 @@
 # `sbx` lease hints: report a session's turns so the worker can end an idle lease sooner — Design
 
-Version: 0.2 — December 16, 2026
+Version: 0.3 — December 17, 2026
 Status: Accepted (2026-12-16).
 Decision record: [ADR-0052](../adrs/0052-sbx-lease-hints.md).
 v0.2 aligns the direct path with the agreed design: it names an MCP server's session and carries every hint until the MCP server's socket ships (§2, §3.3, §4.1, §9).
+v0.3 records the relay's limits from the first implementation (§3.3).
 Builds on:
 
 - [Lease mode](2026-11-08-sbx-lease-mode-design.md) (ADR-0048): the lease, its idle timeout and its ends.
@@ -212,7 +213,7 @@ flowchart LR
 **Relay.**
 
 - **Pass-through:** it checks a hint or keepalive against the token's worker and workspace, then forwards the request's raw bytes (`LeaseHintFrame`, `LeaseKeepaliveFrame.keepalive`), not a copy re-encoded by its generated code, so fields it does not know still reach the worker. The relay registers both methods with a deserializer that keeps the received buffer beside the decoded request; the checks run on the decoded copy.
-- **Raw bytes:** the worker takes the workspace only from the frame's `workspace_key` (set by the relay from the token), never from the forwarded request; the relay refuses a hint or keepalive over 4 KiB.
+- **Raw bytes:** the worker takes the workspace only from the frame's `workspace_key` (set by the relay from the token), never from the forwarded request; the relay refuses a hint or keepalive over 4 KiB, and a `session_id` over 128 bytes or containing a NUL character (on Execs too). It coalesces keepalives apart for at most 64 sessions per workspace a window, and passes at most 16 hints per workspace per second, dropping and counting the rest.
 - **Coalescing per session:** today it drops a keepalive within 1 s (`LEASE_KEEPALIVE_COALESCE_MS`) of the last one for the same workspace. Two sessions started within a second of each other send keepalives every 30 s at almost the same moment, so one of them would be dropped every time; coalesce per (workspace, session).
 - **Status:** `LeaseStatus` reaches `sbx get` whole, but the relay's generated code drops fields it does not know, so `sessions` needs a relay rebuilt from the new proto (no code change for this field).
 

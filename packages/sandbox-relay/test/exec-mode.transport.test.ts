@@ -521,3 +521,30 @@ describe("routeExec's capability backstop is audited refused (final review P4)",
     ]);
   });
 });
+
+describe('Exec.session_id (lease hints §2)', () => {
+  it('reaches the worker on the sandbox path and is cleared on the harness path', async () => {
+    const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS });
+    const w = await worker(r.attach, 'sbx_default');
+    const fields = { sessionId: 'session-1' };
+    expect((await exec(r.exec, { token: token(), reqId: 1, fields }).done).code).toBe(status.OK);
+    expect((await exec(r.exec, { token: HARNESS, reqId: 2, wsk: 'run-1', fields }).done).code).toBe(
+      status.OK,
+    );
+    expect(w.execs.map((e) => e.sessionId)).toEqual(['session-1', '']);
+  });
+
+  it('refuses a session id over 128 bytes or holding a NUL, as LeaseHint does; the worker sees neither', async () => {
+    const r = await relay();
+    const w = await worker(r.attach, 'sbx_default');
+    const run = (sessionId: string, reqId: number) =>
+      exec(r.exec, { token: token(), reqId, fields: { sessionId } }).done;
+    const long = await run('x'.repeat(129), 1);
+    expect(long.code).toBe(status.INVALID_ARGUMENT);
+    expect(long.details).toBe('exec: session_id over 128 bytes');
+    expect((await run('a\u0000b', 2)).details).toBe('exec: session_id holds a NUL');
+    // One let through comes after either refused one would have.
+    expect((await run('y'.repeat(128), 3)).code).toBe(status.OK);
+    expect(w.execs.map((e) => e.sessionId)).toEqual(['y'.repeat(128)]);
+  });
+});

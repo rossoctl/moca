@@ -18,6 +18,7 @@ import {
   type ExecEvent,
   type ReleaseFrame,
   type LeaseControlFrame,
+  type LeaseHintFrame,
   type LeaseKeepaliveFrame,
   type ServerFrame,
   type WorkerFrame,
@@ -239,6 +240,7 @@ export async function worker(
   const aborts: number[] = [];
   const controls: LeaseControlFrame[] = [];
   const keepalives: LeaseKeepaliveFrame[] = [];
+  const hints: LeaseHintFrame[] = [];
   const releases: ReleaseFrame[] = [];
   const seen = conditions();
   const client = new WorkerClient(addr, credentials.createInsecure()) as unknown as Client & {
@@ -298,6 +300,10 @@ export async function worker(
       keepalives.push(f.keepalive);
       return;
     }
+    if (f.hint) {
+      hints.push(f.hint);
+      return;
+    }
     if (f.abort) {
       aborts.push(f.abort.reqId);
       if (mode === 'hold')
@@ -336,6 +342,7 @@ export async function worker(
     aborts,
     controls,
     keepalives,
+    hints,
     releases,
     close,
     /** Resolves once `pred` holds, re-checked as each frame from the relay arrives. */
