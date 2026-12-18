@@ -6,6 +6,7 @@ import type { RecordStore } from '@moca/harness';
 import {
   LEASE_HINTS_CAPABILITY,
   LEASE_HINTS_PER_WINDOW,
+  LEASE_HINT_WINDOW_MS,
   LEASE_KEEPALIVE_MAX_SESSIONS,
   createRelay,
 } from '../src/relay.js';
@@ -299,7 +300,7 @@ describe('relay routeHint', () => {
     relay.routeHint('sbx-1', 'ws-other', REQUEST);
     expect(hints('ws-other')).toBe(1);
     // A new window, a new budget.
-    t += 1_000;
+    t += LEASE_HINT_WINDOW_MS;
     relay.routeHint('sbx-1', 'ws', REQUEST);
     expect(hints('ws')).toBe(LEASE_HINTS_PER_WINDOW + 1);
   });

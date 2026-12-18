@@ -483,9 +483,9 @@ export interface Exec {
    */
   cacheDropAfterS: number;
   /**
-   * Lease hints, ADDITIVE: the session that ran this Exec (the MCP server's session id). Empty
-   * counts for one anonymous session, as an Exec from a client that predates the field does.
-   * The relay carries it unchanged.
+   * Lease hints, ADDITIVE: the session that ran this Exec (the MCP server's session id), at most
+   * 128 bytes, no NUL: the relay refuses more. Empty counts for one anonymous session, as an Exec
+   * from a client that predates the field does. The relay carries it unchanged.
    */
   sessionId: string;
 }

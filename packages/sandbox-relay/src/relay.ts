@@ -67,9 +67,15 @@ export const LEASE_SESSION_ID_MAX_BYTES = 128;
 export const LEASE_KEEPALIVE_MAX_SESSIONS = 64;
 
 /**
- * The most hints the relay passes to one workspace per LEASE_KEEPALIVE_COALESCE_MS; the rest are
- * dropped and counted (hintCounts.rateLimited). A safety cap, not a tuning: a sender reports a few
- * hints per turn, and a dropped hint costs at most what a lost one does, a cold start.
+ * The window LEASE_HINTS_PER_WINDOW counts over: one second, the rate the docs state. Its own
+ * constant, so retuning keepalive coalescing does not change the hint budget.
+ */
+export const LEASE_HINT_WINDOW_MS = 1_000;
+
+/**
+ * The most hints the relay passes to one workspace per LEASE_HINT_WINDOW_MS; the rest are dropped
+ * and counted (hintCounts.rateLimited). A safety cap, not a tuning: a sender reports a few hints per
+ * turn, and a dropped hint costs at most what a lost one does, a cold start.
  */
 export const LEASE_HINTS_PER_WINDOW = 16;
 
@@ -979,7 +985,7 @@ export function createRelay(deps: RelayDeps): Relay {
     }
     const t = now();
     const win = parked.hintWindows.get(workspaceKey);
-    if (win && t - win.openedMs < LEASE_KEEPALIVE_COALESCE_MS) {
+    if (win && t - win.openedMs < LEASE_HINT_WINDOW_MS) {
       if (win.count >= LEASE_HINTS_PER_WINDOW) {
         hints.rateLimited += 1;
         return;
@@ -988,7 +994,7 @@ export function createRelay(deps: RelayDeps): Relay {
     } else {
       // A new window: the others past theirs go too, so the map holds only active workspaces.
       for (const [k, w] of parked.hintWindows) {
-        if (t - w.openedMs >= LEASE_KEEPALIVE_COALESCE_MS) parked.hintWindows.delete(k);
+        if (t - w.openedMs >= LEASE_HINT_WINDOW_MS) parked.hintWindows.delete(k);
       }
       parked.hintWindows.set(workspaceKey, { openedMs: t, count: 1 });
     }

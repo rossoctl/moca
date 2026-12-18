@@ -850,9 +850,9 @@ type Exec struct {
 	// its own drop is off. Set by the relay from the token, as idle_timeout_s is, and zeroed on
 	// the harness path.
 	CacheDropAfterS uint32 `protobuf:"varint,13,opt,name=cache_drop_after_s,json=cacheDropAfterS,proto3" json:"cache_drop_after_s,omitempty"`
-	// Lease hints, ADDITIVE: the session that ran this Exec (the MCP server's session id). Empty
-	// counts for one anonymous session, as an Exec from a client that predates the field does.
-	// The relay carries it unchanged.
+	// Lease hints, ADDITIVE: the session that ran this Exec (the MCP server's session id), at most
+	// 128 bytes, no NUL: the relay refuses more. Empty counts for one anonymous session, as an Exec
+	// from a client that predates the field does. The relay carries it unchanged.
 	SessionId     string `protobuf:"bytes,14,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
