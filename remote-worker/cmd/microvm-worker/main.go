@@ -356,6 +356,22 @@ func leaseConfig(get func(string) string, cfg *vmpool.Config) error {
 			cfg.LeaseFPROrder = new(int(n))
 		}
 	}
+	if v := get("SH_LEASE_HINTS"); v != "" {
+		switch v {
+		case "off":
+			cfg.LeaseHints = vmpool.LeaseHintsOff
+		case "shadow":
+			cfg.LeaseHints = vmpool.LeaseHintsShadow
+		case "on":
+			if err == nil {
+				err = fmt.Errorf("SH_LEASE_HINTS=on is not available yet: use off or shadow")
+			}
+		default:
+			if err == nil {
+				err = fmt.Errorf("SH_LEASE_HINTS=%q must be off or shadow", v)
+			}
+		}
+	}
 	if get("SH_LEASE_MAX_PROCESSES") != "" {
 		// Level 2's cap on running tracked processes (spec §7), at most the tracked uids
 		// a level-2 image has.
@@ -382,6 +398,10 @@ func leaseConfig(get func(string) string, cfg *vmpool.Config) error {
 // does, because vmpool.New normalizes its own.
 func leaseBanner(cfg vmpool.Config) string {
 	if !vmpool.LeaseSupported(cfg) {
+		if cfg.LeaseHints != vmpool.LeaseHintsOff {
+			// Hints need lease mode: the capability is not advertised.
+			return "lease=off lease_hints=" + cfg.LeaseHints.String() + "(not_advertised)"
+		}
 		return "lease=off"
 	}
 	c := cfg
@@ -397,10 +417,10 @@ func leaseBanner(cfg vmpool.Config) string {
 		fpr = strconv.Itoa(*c.LeaseFPROrder)
 	}
 	return fmt.Sprintf("lease=on lease_idle=%s/%s lease_max=%s/%s lease_grace=%s lease_start=%dMiB "+
-		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s/%s lease_fpr_order=%s",
+		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s/%s lease_fpr_order=%s lease_hints=%s",
 		c.LeaseIdleDefault, c.LeaseIdleCeiling, c.LeaseMaxDuration, c.LeaseMaxDurationProcesses,
 		c.LeaseGraceLimit, c.LeaseStartBytes>>20, strconv.FormatFloat(c.LeaseHeadroom, 'g', -1, 64),
-		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop, c.LeaseCacheDropCeiling, fpr)
+		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop, c.LeaseCacheDropCeiling, fpr, c.LeaseHints)
 }
 
 // balloonWarning is the start-up warning for a lease-v1 snapshot built without the
@@ -792,6 +812,14 @@ type diagStats struct {
 	LeaseExecuting      int               `json:"leaseExecuting,omitempty"`
 	LeaseCommittedBytes int64             `json:"leaseCommittedBytes,omitempty"`
 	LeaseEnds           map[string]uint64 `json:"leaseEnds,omitempty"`
+	// Lease hints (vmpool.Stats' LeaseHint fields), omitempty: a worker with SH_LEASE_HINTS
+	// off serves the /stats it served before.
+	LeaseHints               map[string]uint64 `json:"leaseHints,omitempty"`
+	LeaseHintSessions        int               `json:"leaseHintSessions,omitempty"`
+	LeaseHintSessionsEvicted uint64            `json:"leaseHintSessionsEvicted,omitempty"`
+	LeaseHintSessionsLost    uint64            `json:"leaseHintSessionsLost,omitempty"`
+	LeaseHintsNoLease        uint64            `json:"leaseHintsNoLease,omitempty"`
+	LeaseHintLinesSuppressed uint64            `json:"leaseHintLinesSuppressed,omitempty"`
 	// Per-build memory peaks (#1064), omitempty for the same reason as the lease fields: a
 	// worker whose launcher measures neither figure serves exactly the /stats it served
 	// before. A worker serves one template build, so these ARE that build's figures.
@@ -868,6 +896,17 @@ func toDiagStats(st vmpool.Stats, maxConcurrent int) diagStats {
 			out.LeaseEnds[string(k)] = v
 		}
 	}
+	if len(st.LeaseHints) > 0 {
+		out.LeaseHints = make(map[string]uint64, len(st.LeaseHints))
+		for k, v := range st.LeaseHints {
+			out.LeaseHints[string(k)] = v
+		}
+	}
+	out.LeaseHintSessions = st.LeaseHintSessions
+	out.LeaseHintSessionsEvicted = st.LeaseHintSessionsEvicted
+	out.LeaseHintSessionsLost = st.LeaseHintSessionsLost
+	out.LeaseHintsNoLease = st.LeaseHintsNoLease
+	out.LeaseHintLinesSuppressed = st.LeaseHintLinesSuppressed
 	for k, v := range st.ColdAcquires {
 		out.ColdAcquires[string(k)] = v
 	}

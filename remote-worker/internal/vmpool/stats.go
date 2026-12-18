@@ -75,6 +75,18 @@ type Stats struct {
 	LeaseCommittedBytes int64
 	LeaseEnds           map[LeaseEndReason]uint64
 
+	// Lease hints (lease_hints.go). LeaseHints counts hints by outcome, and NoLease the
+	// applied or repeated ones on a workspace with no live lease. LeaseHintSessions is the
+	// session records held now, gone ones excluded; Evicted counts records dropped at
+	// MaxHintSessions, Lost the sessions marked gone at keepalive loss, and
+	// LinesSuppressed the hint and session lines over a workspace's log budget.
+	LeaseHints               map[HintOutcome]uint64
+	LeaseHintsNoLease        uint64
+	LeaseHintSessions        int
+	LeaseHintSessionsEvicted uint64
+	LeaseHintSessionsLost    uint64
+	LeaseHintLinesSuppressed uint64
+
 	// Memory peaks over this worker's Execs (#1064 item 3), which is PER BUILD: a worker
 	// serves exactly one template build, so its whole life is that build and these reset
 	// when it restarts. Guest* is the guest's own MemTotal-MemAvailable peak, the figure a
@@ -115,6 +127,11 @@ type counters struct {
 	budgetEvictions   uint64
 	leaseEnds         map[LeaseEndReason]uint64
 	releases          map[ReleaseOutcome]uint64
+	hints             map[HintOutcome]uint64
+	hintEvicted       uint64
+	hintLost          uint64
+	hintNoLeases      uint64
+	hintSuppressed    uint64
 	guestPeak         memPeaks
 	privDirtyPeak     memPeaks
 	oomKills          uint64
@@ -123,7 +140,7 @@ type counters struct {
 
 func newCounters() *counters {
 	return &counters{cold: map[ColdCause]uint64{}, refusals: map[RefusalReason]uint64{}, leaseEnds: map[LeaseEndReason]uint64{},
-		releases: map[ReleaseOutcome]uint64{}}
+		releases: map[ReleaseOutcome]uint64{}, hints: map[HintOutcome]uint64{}}
 }
 
 func (c *counters) warmAcquire() { c.mu.Lock(); c.warm++; c.mu.Unlock() }
@@ -146,6 +163,12 @@ func (c *counters) timeoutClamped() { c.mu.Lock(); c.timeoutsClamped++; c.mu.Unl
 
 // leaseEnded is called with pool.mu held (endLeaseLocked), safe for evicted's reason.
 func (c *counters) leaseEnded(r LeaseEndReason) { c.mu.Lock(); c.leaseEnds[r]++; c.mu.Unlock() }
+
+func (c *counters) hinted(o HintOutcome) { c.mu.Lock(); c.hints[o]++; c.mu.Unlock() }
+func (c *counters) hintSessionEvicted()  { c.mu.Lock(); c.hintEvicted++; c.mu.Unlock() }
+func (c *counters) hintSessionLost()     { c.mu.Lock(); c.hintLost++; c.mu.Unlock() }
+func (c *counters) hintNoLease()         { c.mu.Lock(); c.hintNoLeases++; c.mu.Unlock() }
+func (c *counters) hintLineSuppressed()  { c.mu.Lock(); c.hintSuppressed++; c.mu.Unlock() }
 
 // memPeaked records one Exec's two memory peaks, in KiB. Called once per Exec, from the
 // site that already stamps them onto the Exec's phases. Either figure may be 0, which
@@ -203,4 +226,12 @@ func (c *counters) snapshot(into *Stats) {
 	for k, v := range c.leaseEnds {
 		into.LeaseEnds[k] = v
 	}
+	into.LeaseHints = make(map[HintOutcome]uint64, len(c.hints))
+	for k, v := range c.hints {
+		into.LeaseHints[k] = v
+	}
+	into.LeaseHintSessionsEvicted = c.hintEvicted
+	into.LeaseHintSessionsLost = c.hintLost
+	into.LeaseHintsNoLease = c.hintNoLeases
+	into.LeaseHintLinesSuppressed = c.hintSuppressed
 }

@@ -195,6 +195,8 @@ type Config struct {
 	// pointer, as 0 is an order: nil fills DefaultLeaseFPROrder, and LeaseFPROrderKernel
 	// sends none, leaving the guest kernel's. Per-Exec VMs always keep the kernel's.
 	LeaseFPROrder *int
+	// LeaseHints is SH_LEASE_HINTS (lease_hints.go); the zero value is LeaseHintsOff.
+	LeaseHints LeaseHintsMode
 }
 
 // Normalize fills defaults and then validates, returning the first violation.

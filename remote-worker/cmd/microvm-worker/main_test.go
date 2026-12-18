@@ -737,6 +737,30 @@ func TestPoolConfigLeaseFPROrder(t *testing.T) {
 	}
 }
 
+// SH_LEASE_HINTS is off (the default) or shadow. on is refused until the worker can act on
+// hints, as is anything else, naming the variable.
+func TestPoolConfigLeaseHints(t *testing.T) {
+	for v, want := range map[string]vmpool.LeaseHintsMode{"off": vmpool.LeaseHintsOff, "shadow": vmpool.LeaseHintsShadow} {
+		cfg, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_HINTS": v}))
+		if err != nil || cfg.LeaseHints != want {
+			t.Errorf("SH_LEASE_HINTS=%s: LeaseHints %v, err %v; want %v", v, cfg.LeaseHints, err, want)
+		}
+	}
+	if cfg, err := poolConfig(baseEnv(nil)); err != nil || cfg.LeaseHints != vmpool.LeaseHintsOff {
+		t.Errorf("unset: LeaseHints %v, err %v; want off", cfg.LeaseHints, err)
+	}
+	_, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_HINTS": "on"}))
+	if err == nil || !strings.Contains(err.Error(), "SH_LEASE_HINTS=on is not available yet") {
+		t.Errorf("SH_LEASE_HINTS=on: err = %v, want not available yet", err)
+	}
+	for _, bad := range []string{"Shadow", "true", "1", " "} {
+		if _, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_HINTS": bad})); err == nil ||
+			!strings.Contains(err.Error(), "SH_LEASE_HINTS") {
+			t.Errorf("SH_LEASE_HINTS=%q: err = %v, want a refusal naming the variable", bad, err)
+		}
+	}
+}
+
 // SH_LEASE_CACHE_DROP_CEILING_S, the most an owner's delay may be, is whole seconds like the
 // other _S knobs: unset leaves the default to Normalize, and 0 or anything unparsable refuses.
 func TestPoolConfigLeaseCacheDropCeiling(t *testing.T) {
@@ -832,9 +856,14 @@ func TestLeaseBannerReportsResolvedValues(t *testing.T) {
 	if !strings.Contains(off, "lease=off") {
 		t.Errorf("banner without lease-v1 = %q, want lease=off", off)
 	}
+	cfg.LeaseHints = vmpool.LeaseHintsShadow
+	if b := leaseBanner(cfg); !strings.Contains(b, "lease_hints=shadow(not_advertised)") {
+		t.Errorf("banner in shadow without lease-v1 = %q, want lease_hints=shadow(not_advertised)", b)
+	}
+	cfg.LeaseHints = vmpool.LeaseHintsOff
 	cfg.ManifestFeatures = []string{vmpool.FeatureLeaseV1}
 	on := leaseBanner(cfg)
-	for _, want := range []string{"lease=on", "lease_idle=5m0s/30m0s", "lease_max=8h0m0s/4h0m0s", "lease_start=192MiB", "lease_reclaim_free=2624MiB", "lease_cache_drop=30s/30m0s", "lease_fpr_order=4"} {
+	for _, want := range []string{"lease=on", "lease_idle=5m0s/30m0s", "lease_max=8h0m0s/4h0m0s", "lease_start=192MiB", "lease_reclaim_free=2624MiB", "lease_cache_drop=30s/30m0s", "lease_fpr_order=4", "lease_hints=off"} {
 		if !strings.Contains(on, want) {
 			t.Errorf("banner %q lacks %q", on, want)
 		}
@@ -846,6 +875,10 @@ func TestLeaseBannerReportsResolvedValues(t *testing.T) {
 	cfg.LeaseFPROrder = new(vmpool.LeaseFPROrderKernel)
 	if b := leaseBanner(cfg); !strings.Contains(b, "lease_fpr_order=kernel") {
 		t.Errorf("banner with the kernel's order = %q, want lease_fpr_order=kernel", b)
+	}
+	cfg.LeaseHints = vmpool.LeaseHintsShadow
+	if b := leaseBanner(cfg); !strings.Contains(b, "lease_hints=shadow") {
+		t.Errorf("banner in shadow mode = %q, want lease_hints=shadow", b)
 	}
 }
 

@@ -27,6 +27,13 @@ type runPool struct {
 
 	lastExec time.Time
 	parked   bool
+	// hintSessions is the workspace's client session records (lease_hints.go), kept across
+	// leases and dropped with the run. Guarded by pool.mu.
+	hintSessions map[string]*hintSession
+	// The workspace's hint and session log budget (hintLogLocked): the window's start, the
+	// lines written in it and the lines suppressed. Guarded by pool.mu.
+	hintLogStart                 time.Time
+	hintLogCount, hintLogDropped int
 	// leaseEnded is set when the run's lease ends (endLeaseLocked) and cleared by the next
 	// acquire, which attributes its cold start to ColdLeaseEnded. Dropping the run drops it.
 	leaseEnded bool

@@ -690,6 +690,9 @@ func (s *Session) recvLoop(ctx context.Context, c *conn) error {
 		case *pb.ServerFrame_Keepalive:
 			// Inline: LeaseController.LeaseKeepalive must not block.
 			s.leaseKeepalive(m.Keepalive)
+		case *pb.ServerFrame_Hint:
+			// Inline, like a keepalive: LeaseHinter.LeaseHint must not block.
+			s.leaseHint(m.Hint)
 		case *pb.ServerFrame_Release:
 			// Off this loop, like LeaseControl: the release removes a workspace tree.
 			if err := s.release(ctx, c, m.Release); err != nil {
@@ -1029,6 +1032,7 @@ func (s *Session) runOne(ctx context.Context, connDone <-chan struct{}, send fun
 		IdleTimeoutS:    e.GetIdleTimeoutS(),
 		Keepalive:       e.GetKeepalive(),
 		CacheDropAfterS: e.GetCacheDropAfterS(),
+		SessionID:       e.GetSessionId(),
 		Kind:            specKind(e.GetKind()),
 		Process:         specProcess(e.GetProcess()),
 	}, sink)

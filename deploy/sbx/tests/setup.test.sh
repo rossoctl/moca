@@ -337,6 +337,9 @@ refusals=(
   'export SBX_LEASE_FPR_ORDER=04 => SBX_LEASE_FPR_ORDER must be'
   'export SBX_LEASE_FPR_ORDER=4.5 => SBX_LEASE_FPR_ORDER must be'
   'export SBX_LEASE_FPR_ORDER=Kernel => SBX_LEASE_FPR_ORDER must be'
+  'export SBX_LEASE_HINTS=on => SBX_LEASE_HINTS=on is not available yet: use off or shadow'
+  'export SBX_LEASE_HINTS=Shadow => SBX_LEASE_HINTS must be off or shadow'
+  'export SBX_LEASE_HINTS=1 => SBX_LEASE_HINTS must be off or shadow'
   'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
   'export SBX_MODES_ALLOWED=lease+processes SBX_IDLE_CEILING_S=2700 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed .* \(3630 s\)'
   'export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 => SBX_JANITOR_WAIT_MINUTES \(3660 s\) must exceed .* \(5430 s\)'
@@ -533,6 +536,7 @@ grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle i
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$W/worker.env" || fail 'worker bundle cache drop is not the default 30'
 grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle cache drop ceiling is not the default 1800'
 grep -qx 'SH_LEASE_FPR_ORDER=4' "$W/worker.env" || fail 'worker bundle page order is not the default 4'
+! grep -q '^SH_LEASE_HINTS=' "$W/worker.env" || fail 'a worker bundle with lease hints off carries SH_LEASE_HINTS'
 [[ -f "$W/relay-ca.crt" ]] || fail 'self-signed attach certificate not shipped in the worker bundle'
 [[ "$(stat -c %a "$W/worker.env" 2>/dev/null || stat -f %Lp "$W/worker.env")" == 600 ]] || fail 'worker.env is not 0600'
 pass 'writes 0600 worker bundles in the P6.2 format, with the idle derived from the lifetime and the image size'
@@ -1007,6 +1011,26 @@ run_setup true || fail 'the run back to the default page order failed'
 grep -qx 'SH_LEASE_FPR_ORDER=4' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle page order did not return to 4'
 grep -q 'WARNING: SH_LEASE_FPR_ORDER changes from 0 to 4' "$TMP/out" || fail 'the page order back to 4 does not warn'
 pass 'SBX_LEASE_FPR_ORDER reaches every worker bundle, kernel included, and a change names the hosts to reinstall'
+
+# 4d''. SBX_LEASE_HINTS reaches every worker bundle as SH_LEASE_HINTS and is the workers' alone, and a
+# change warns and names the hosts, as for the page order. off, the default, writes no line.
+run_setup export SBX_LEASE_HINTS=shadow || fail 'a run with shadow lease hints failed'
+for w in sbx_default sbx_py312; do
+  grep -qx 'SH_LEASE_HINTS=shadow' "$GEN/workers/$w/worker.env" || fail "the $w bundle's lease hints are not shadow"
+  [[ "$(grep -c '^SH_LEASE_HINTS=' "$GEN/workers/$w/worker.env")" == 1 ]] || fail "the $w bundle has lease hints twice"
+done
+grep -q 'WARNING: SH_LEASE_HINTS changes from off to shadow' "$TMP/out" ||
+  fail 'a lease hints change does not warn, naming SH_LEASE_HINTS and both values'
+grep -q 'WARNING: SH_LEASE_HINTS changed: re-run deploy/sbx/install-host.sh now on the host of each of: sbx_default sbx_py312' "$TMP/out" ||
+  fail 'a lease hints change does not end by naming the hosts to reinstall'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'lease hints moved the control plane hash'
+run_setup export SBX_LEASE_HINTS=shadow || fail 'a re-run with the same lease hints failed'
+! grep -q 'SH_LEASE_HINTS' "$TMP/out" || fail 'unchanged lease hints still warn'
+run_setup true || fail 'the run back to the default lease hints failed'
+! grep -q '^SH_LEASE_HINTS=' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle lease hints did not return to off (no line)'
+grep -q 'WARNING: SH_LEASE_HINTS changes from shadow to off' "$TMP/out" || fail 'lease hints back to off do not warn'
+pass 'SBX_LEASE_HINTS reaches every worker bundle, and a change names the hosts to reinstall'
 
 # 4c''. A running worker keeps the SH_LEASE_IDLE_CEILING_S it was installed with until install-host.sh
 # is re-run on its host, so a ceiling change names the hosts to reinstall. A warning, not a refusal:

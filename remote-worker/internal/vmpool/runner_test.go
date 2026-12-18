@@ -188,14 +188,14 @@ func TestRunnerLogsTheWorkspaceKeyAndVMOfEveryExec(t *testing.T) {
 	t.Cleanup(func() { execLog = prev })
 
 	_, _ = Runner{Pool: p}.Run(context.Background(), wexec.Spec{
-		ReqID: 9, Command: "echo SECRET-VALUE", WorkspaceKey: "sess-abc",
+		ReqID: 9, Command: "echo SECRET-VALUE", WorkspaceKey: "sess-abc", SessionID: "mcp-1",
 	}, newFrameSink())
 
 	if len(lines) != 1 {
 		t.Fatalf("got %d exec log lines, want exactly 1: %q", len(lines), lines)
 	}
 	l := lines[0]
-	for _, want := range []string{`req=9`, `workspace_key="sess-abc"`, "kind=command", "vm=" + restoredID, "exit=3", "err=<nil>"} {
+	for _, want := range []string{`req=9`, `workspace_key="sess-abc"`, `session="mcp-1"`, "kind=command", "vm=" + restoredID, "exit=3", "err=<nil>"} {
 		if !strings.Contains(l, want) {
 			t.Fatalf("exec log %q lacks %q", l, want)
 		}

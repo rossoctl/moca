@@ -193,9 +193,9 @@ container's memory limit, raise `maxmemory` with it.
 
 **A host bundle change.** Re-run `install-host.sh` with the new worker bundle whenever `setup.sh`
 says so, and in particular after a change to a lease setting that reaches the workers
-(`SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S` or `SBX_LEASE_FPR_ORDER`): a running
-worker keeps its old values until then, and `setup.sh` warns and names the hosts. Re-run
-`install-host.sh --janitor` with the new janitor bundle after a change to
+(`SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S`, `SBX_LEASE_FPR_ORDER` or
+`SBX_LEASE_HINTS`): a running worker keeps its old values until then, and `setup.sh` warns and names
+the hosts. Re-run `install-host.sh --janitor` with the new janitor bundle after a change to
 `SBX_JANITOR_WAIT_MINUTES`, `SBX_TOKEN_TTL_MINUTES` (its default wait follows the lifetime),
 `SBX_API_HOST` or `SBX_API_CA_FILE`. `status.sh --host` warns when a host's installed janitor wait
 no longer exceeds the token lifetime plus 30 s, or, when the policy allows a lease mode (the

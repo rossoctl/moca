@@ -66,6 +66,7 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 		Keepalive:      s.Keepalive,
 		CacheDropAfter: time.Duration(s.CacheDropAfterS) * time.Second,
 		Kind:           kind,
+		SessionID:      s.SessionID,
 		Process: ProcessArgs{
 			Name: s.Process.Name, ID: s.Process.ID, Cwd: s.Process.Cwd,
 			Tail: int(s.Process.Tail), Signal: s.Process.Signal,
@@ -86,9 +87,9 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 	if kerr != nil {
 		logKind = s.Kind // an unknown kind is logged as the session spelled it, never as a command
 	}
-	execLog("vmpool: exec req=%d workspace_key=%q kind=%s vm=%s cold=%q exit=%d err=%v start_ms=%d dur_ms=%.1f"+
+	execLog("vmpool: exec req=%d workspace_key=%q session=%q kind=%s vm=%s cold=%q exit=%d err=%v start_ms=%d dur_ms=%.1f"+
 		" guest_peak_kb=%d priv_dirty_peak_kb=%d priv_dirty_end_kb=%d oom_kills=%d template=%q manifest=%q",
-		s.ReqID, s.WorkspaceKey, logKind, ph.VMID, string(ph.Cold), res.ExitCode, err,
+		s.ReqID, s.WorkspaceKey, s.SessionID, logKind, ph.VMID, string(ph.Cold), res.ExitCode, err,
 		start.UnixMilli(), float64(dur.Microseconds())/1000, res.GuestPeakKB,
 		ph.PrivDirtyPeakKB, ph.PrivDirtyEndKB, oomKillsForLog(res.OOMKills), r.Template, r.Manifest)
 
@@ -304,6 +305,14 @@ func (o ReleaseOutcome) Proto() pb.ReleaseOutcome {
 // only takes the pool lock, so it is safe on the session's receive loop. Its only errors
 // are an invalid key and a closed pool, neither of which a keepalive can act on.
 func (r Runner) LeaseKeepalive(key string) { _ = r.Pool.Keepalive(key) }
+
+// LeaseHint and LeaseSessionKeepalive pass the relay's raw requests to the pool
+// (session.LeaseHinter).
+func (r Runner) LeaseHint(key string, hint []byte) { r.Pool.LeaseHint(key, hint) }
+
+func (r Runner) LeaseSessionKeepalive(key string, keepalive []byte) {
+	r.Pool.SessionKeepalive(key, keepalive)
+}
 
 // leaseEventProto is ev on the wire. The tracked processes' ages are at the event (ev.At):
 // what they had run for when the lease ended.
