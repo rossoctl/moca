@@ -101,7 +101,9 @@ off); see [The idle grace](template-hosts.md#the-idle-grace).
 The stored policy (`GET /v1/policy`, `mocactl sbx policy`) gates every create. An admin changes it
 with `PUT /v1/policy`, the whole policy as read plus the change, sent with `?expect=` the digest it
 was read with, or with `mocactl sbx policy apply`, which does the same from a file and first
-shows the control plane's verdict from its dry run (`POST /v1/policy/dry-run`, no policy stored)
+shows the control plane's verdict from its dry run (`POST /v1/policy/dry-run`, no policy stored).
+For one part, the targeted verbs (`mocactl sbx policy trust`, `registry`, `repo`, `profile set`,
+`default-profile`, `maintenance`, `edit`) do the same in one step
 ([Writing the policy](template-policy.md#writing-the-policy)). A write
 that **widens** the policy is refused `403 forbidden` unless the admin is named in
 `SBX_ADMIN_SUBJECTS`.

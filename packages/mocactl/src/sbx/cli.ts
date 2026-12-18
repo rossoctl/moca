@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -95,17 +96,25 @@ import {
   cmdCreateTemplates,
   cmdDeactivate,
   cmdDryRun,
+  cmdEditPolicy,
   cmdFollowTemplate,
   cmdHosts,
   cmdPolicy,
+  cmdPolicyVerb,
   cmdPromote,
   cmdQuota,
   cmdRetire,
   cmdSettings,
   cmdShowTemplate,
+  parsePolicyVerb,
+  POLICY_SUBS,
   readCreateInputs,
   readPolicyFile,
+  readProfileFile,
+  type PolicyVerb,
+  type SbxPolicyProfile,
 } from './templates.js';
+import { editorArgv, editorCommand } from '../os.js';
 import { cortexMode } from './agent-config.js';
 import { commandUsage, typedWords } from '../core/usage.js';
 import { isModeName, MODE_NAMES, modeRank, UPGRADE_NEEDS_TTY } from './mode.js';
@@ -400,6 +409,53 @@ templates: what a sandbox is created from:
                                                  made private. A control plane without the dry run
                                                  gets the field-by-field preview alone, with a
                                                  note (admins only)
+  mocactl sbx policy edit [--dry-run] [--json]   open the policy in $VISUAL or $EDITOR, then apply
+                                                 it as policy apply does, with the digest it read
+                                                 (no --yes: the edit is the change). An editor
+                                                 that exits non-zero cancels the write. An edit
+                                                 that is not a policy, a write refused or changed,
+                                                 or a cancel keeps the file and names it.
+                                                 --dry-run: the preview only, and the file kept
+                                                 with the policy apply --file F --yes that writes
+                                                 it (admins only)
+  mocactl sbx policy profile set NAME --file PROFILE.json [--dry-run] [--json]
+                                                 add or replace one profile, from --file: one
+                                                 entry of \`sbx policy --json\`'s "profiles". A new
+                                                 or wider profile needs an admin named in the
+                                                 settings. --dry-run: the preview only
+  mocactl sbx policy trust add|remove SHA [--dry-run | --yes] [--json]
+                                                 trust a gate record's sha256 (add), or stop
+                                                 trusting it (remove). To swap records, add the
+                                                 new record first, then remove the old one. remove
+                                                 shows the builds that would turn private (the
+                                                 control plane's dry run) and writes only with
+                                                 --yes; it is refused while a system-wide template
+                                                 depends on the record (demote it first). add
+                                                 needs an admin named in the settings. --dry-run:
+                                                 the preview only
+  mocactl sbx policy registry add|remove HOST [--dry-run] [--json]
+                                                 allow image registry HOST (<default>: the build
+                                                 host's own), or stop allowing it, with its
+                                                 repository list. --dry-run: the preview only
+  mocactl sbx policy repo add|remove REGISTRY PATH [--dry-run] [--json]
+                                                 add PATH (a/b, or a/* for a prefix) to REGISTRY's
+                                                 repository list, or remove it. A registry with no
+                                                 list allows every repository: the first add
+                                                 narrows it to the list; its last entry is not
+                                                 removed (use registry remove). --dry-run: the
+                                                 preview only
+  mocactl sbx policy default-profile NAME [--dry-run] [--json]
+                                                 set the default profile: a create or build
+                                                 without --profile uses this profile. base
+                                                 requires no X rule; a warning says when NAME
+                                                 requires none. A default that accepts more than
+                                                 the old one needs an admin named in the settings.
+                                                 --dry-run: the preview only
+  mocactl sbx policy maintenance on|off [--dry-run] [--json]
+                                                 the drain switch for restarts: on refuses only
+                                                 new sandboxes and activations (503 maintenance);
+                                                 running work goes on. sbx policy shows it.
+                                                 --dry-run: the preview only
   mocactl sbx hosts [--json]                     per KVM host: its moca version (an agent that
                                                  reports one), active slots, start line, memory
                                                  headroom and floor, idle grace, disk
@@ -692,6 +748,11 @@ function sbxCommandUsage(words: string[], opts: { forError?: boolean } = {}): st
       ? undefined
       : 'MOCACTL_DEBUG=http: print each HTTP call (method, URL, status, time) to stderr.',
     words[0] === 'login' || words[0] === 'logout' ? SBX_CONTROL_PLANE_NOTE : undefined,
+    words[0] === 'policy' && words[1] !== undefined && words[1] !== 'apply'
+      ? "A policy write reads the policy, prints what changes and the control plane's dry run, then\n" +
+        'writes only if the policy is still the one read (exit 1, nothing written, if it changed).\n' +
+        'The preview writes nothing. Admins only.'
+      : undefined,
     opts.forError
       ? undefined
       : 'exit codes: 0 ok, 1 failed, 2 usage error, 3 not logged in, 4 control plane unreachable,\n' +
@@ -741,6 +802,26 @@ export interface SbxDeps {
   claude?: ClaudeDeps;
   /** `login`'s clipboard and browser; absent when nobody is at this machine's screen. */
   loginHelpers?: LoginHelpers;
+  /**
+   * `policy edit`'s editor: opens the file and answers its exit status when it closes (default:
+   * $VISUAL or $EDITOR, policyEditor).
+   */
+  editor?: (file: string) => Promise<number> | number;
+}
+
+/**
+ * `policy edit`'s editor: $VISUAL or $EDITOR, run as mocactl's other edits run it (no shell:
+ * editorArgv), but answering its exit status, so a non-zero exit (vim's `:cq`) cancels the write.
+ * Only here: the shared runEditor (os.ts) leaves an exit status alone for the prompt and the
+ * transcript export. An editor that cannot start, or is killed, throws.
+ */
+function policyEditor(env: NodeJS.ProcessEnv, file: string): number {
+  const editor = editorCommand(env);
+  const [cmd, ...args] = editorArgv(editor);
+  const r = spawnSync(cmd!, [...args, file], { stdio: 'inherit' });
+  if (r.error) throw new Error(`could not start editor "${editor}": ${r.error.message}`);
+  if (r.signal) throw new Error(`editor "${editor}" was killed by signal ${r.signal}`);
+  return r.status ?? 1;
 }
 
 function resolveSbxUrl(
@@ -1281,24 +1362,46 @@ async function sbxMainWith(
     io.err(`sbx: --sandbox does not apply to ${command}\n${usage}`);
     return SBX_EXIT.usage;
   }
-  // `policy apply` (#1206): the policy from --file, --expect for a bare one, --yes to write,
-  // --dry-run to stop after the control plane's check.
-  const applying = command === 'policy' && arg === 'apply';
-  if (values.verbose && (command !== 'policy' || applying)) {
-    io.err(`sbx: --verbose only applies to policy (not policy apply)\n${usage}`);
+  // `policy apply` (#1206) and the targeted verbs (#1393): the policy from --file (one profile for
+  // `profile set`), --expect for a bare one, --yes to write what needs it, --dry-run to stop after
+  // the control plane's check.
+  const policySub = command === 'policy' ? arg : undefined;
+  if (policySub !== undefined && !POLICY_SUBS.includes(policySub)) {
+    io.err(`sbx: unknown policy command '${sanitizeRemote(policySub)}'\n${usage}`);
     return SBX_EXIT.usage;
   }
-  const applyFlag = (['file', 'expect', 'yes'] as const).find((f) => values[f] !== undefined);
-  if (applyFlag && !applying) {
-    io.err(`sbx: --${applyFlag} only applies to policy apply\n${usage}`);
+  const applying = policySub === 'apply';
+  const settingProfile = policySub === 'profile';
+  // The writes that preview and wait for --yes: the whole policy, and a trust removal.
+  const confirming = applying || (policySub === 'trust' && extra[0] === 'remove');
+  if (values.verbose && (command !== 'policy' || policySub !== undefined)) {
+    io.err(`sbx: --verbose only applies to policy (not its subcommands)\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.expect !== undefined && !applying) {
+    io.err(`sbx: --expect only applies to policy apply\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.file !== undefined && !(applying || settingProfile)) {
+    io.err(`sbx: --file only applies to policy apply and policy profile set\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.yes !== undefined && !confirming) {
+    io.err(`sbx: --yes only applies to policy apply and policy trust remove\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (applying && values.file === undefined) {
     io.err(`sbx: policy apply needs --file F\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (applying && values.yes && values['dry-run']) {
-    io.err(`sbx: policy apply takes --dry-run or --yes, not both\n${usage}`);
+  if (settingProfile && values.file === undefined) {
+    io.err(`sbx: policy profile set needs --file PROFILE.json\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (confirming && values.yes && values['dry-run']) {
+    io.err(
+      `sbx: policy ${applying ? 'apply' : 'trust remove'} takes --dry-run or --yes, not both\n${usage}`,
+    );
     return SBX_EXIT.usage;
   }
   if ((values.ndjson || values.verify) && command !== 'egress') {
@@ -1333,11 +1436,11 @@ async function sbxMainWith(
   if (
     createFlag &&
     !(sub === 'create' || sub === 'build') &&
-    !(applying && createFlag === 'dry-run')
+    !(policySub !== undefined && createFlag === 'dry-run')
   ) {
     io.err(
       `sbx: --${createFlag} only applies to templates create and build` +
-        (createFlag === 'dry-run' ? ', and policy apply' : '') +
+        (createFlag === 'dry-run' ? ', and the policy writes' : '') +
         `\n${usage}`,
     );
     return SBX_EXIT.usage;
@@ -1630,7 +1733,9 @@ async function sbxMainWith(
     (command === 'templates' && arg !== undefined) ||
     command === 'claude' ||
     command === 'codex' ||
-    (applying && extra.length === 0) ||
+    ((applying || policySub === 'edit') && extra.length === 0) ||
+    // The targeted verbs' arguments are their own: parsePolicyVerb checks them.
+    (policySub !== undefined && !applying && policySub !== 'edit') ||
     (command === 'admin'
       ? (arg === 'settings' && extra.length === 0) ||
         (arg === 'subjects' &&
@@ -1836,6 +1941,25 @@ async function sbxMainWith(
     }
     policyInput = read;
   }
+  // A targeted verb's words, and `profile set`'s file, before any request too.
+  let policyVerb: PolicyVerb | undefined;
+  if (policySub !== undefined && !applying && policySub !== 'edit') {
+    let profile: SbxPolicyProfile | undefined;
+    if (settingProfile) {
+      const read = readProfileFile(resolve(cwd, values.file!));
+      if (typeof read === 'string') {
+        io.err(`sbx: ${read}\n${usage}`);
+        return SBX_EXIT.usage;
+      }
+      profile = read;
+    }
+    const parsedVerb = parsePolicyVerb(positionals.slice(1), profile);
+    if (typeof parsedVerb === 'string') {
+      io.err(`sbx: ${parsedVerb}\n${usage}`);
+      return SBX_EXIT.usage;
+    }
+    policyVerb = parsedVerb;
+  }
   let script: string | undefined;
   if (command === 'run') {
     // Each word quoted: `run -- grep 'a b' f` runs exactly that, and `$HOME` stays literal. Shell
@@ -2038,6 +2162,15 @@ async function sbxMainWith(
     case 'policy':
       if (applying)
         return cmdApplyPolicy(ctx, policyInput!, {
+          yes: values.yes === true,
+          dryRun: values['dry-run'] === true,
+        });
+      if (policySub === 'edit')
+        return cmdEditPolicy(ctx, deps.editor ?? ((f) => policyEditor(env, f)), {
+          dryRun: values['dry-run'] === true,
+        });
+      if (policyVerb)
+        return cmdPolicyVerb(ctx, policyVerb, {
           yes: values.yes === true,
           dryRun: values['dry-run'] === true,
         });

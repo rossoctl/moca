@@ -75,6 +75,36 @@ mocactl sbx policy apply --file policy.json             # the same, then how to 
 mocactl sbx policy apply --file policy.json --yes       # the write; exit 1, nothing written, if refused or changed
 ```
 
+For a change to one part, the targeted verbs do the same in one step. Each reads the policy,
+changes one part, prints what changes and the control plane's dry run, then writes with `?expect=`
+the digest it read. So a verb widens nothing `policy apply` could not, and a write never replaces a
+change it did not see (`409 policy_changed`: nothing written, run it again). `--dry-run` stops after
+the dry run. Each needs the same admin as the write it makes
+([Which policy writes need an admin named in the settings](#which-policy-writes-need-an-admin-named-in-the-settings)).
+
+```bash
+mocactl sbx policy edit                                  # $VISUAL or $EDITOR, then applied with the digest read
+mocactl sbx policy profile set team-small --file team-small.json   # add or replace one profile
+mocactl sbx policy trust add sha256:<64 hex>             # trust a gate record
+mocactl sbx policy trust remove sha256:<64 hex>          # the builds that would turn private; writes only with --yes
+mocactl sbx policy registry add ghcr.io                  # or remove: its repository list goes with it
+mocactl sbx policy repo add docker.io library/python     # or remove; the last entry stays
+mocactl sbx policy default-profile benchmark             # what a create or build without --profile uses
+mocactl sbx policy maintenance on                        # or off
+```
+
+- **Swapping a trusted gate record:** add the new record first, then remove the old one.
+  `trust remove` is refused while a system-wide template depends on the record: demote it first.
+- **A registry's first repository narrows it.** A registry with no `allowedRepositories` list allows
+  every repository, so `repo add` on it allows only the listed ones from then on. `repo remove` keeps
+  the last entry, since an empty list would open the registry again: use `registry remove` to close
+  it, or `policy apply` to open it.
+- **`default-profile` warns** when the profile requires no X rule (`base` requires none).
+- **`edit` keeps your edit** when it writes nothing: the editor exited non-zero (vim's `:cq`
+  cancels), the edit is not a policy, the write was refused, or the policy changed meanwhile (run
+  `policy edit` again and redo the change). With `--dry-run` it names the file and the
+  `mocactl sbx policy apply --file F --yes` that writes it.
+
 ```bash
 # Or with curl. CP: the control plane's URL; HDR: a 0600 file with one line,
 # "Authorization: Bearer <an admin's session token>" (never the token in argv).
