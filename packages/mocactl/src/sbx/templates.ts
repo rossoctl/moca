@@ -867,15 +867,17 @@ export async function cmdPolicyVerb(
 /**
  * `sbx policy edit [--dry-run]` (#1393; admins): writes the policy read, as `sbx policy --json`
  * prints it (with its digest), to a 0600 file in a new directory, opens it in the editor (`edit`:
- * mocactl's editor, $VISUAL or $EDITOR), then applies it with the digest it read, through `policy
- * apply`'s path. The edit is the confirmation: no `--yes`. An editor that cannot start writes
- * nothing (its exit status is not read, as for mocactl's other edits); an edit that is not a policy,
- * or a write that is refused or finds the policy changed, keeps the file and names it, so the edit
- * can be fixed and applied (`policy apply --file`). An edit that changed nothing writes nothing.
+ * $VISUAL or $EDITOR, answering its exit status), then applies it with the digest it read, through
+ * `policy apply`'s path. The edit is the confirmation: no `--yes`. An editor that cannot start
+ * writes nothing; one that exits non-zero (vim's `:cq`) cancels the write, and the file is kept. An
+ * edit that is not a policy, or a write that is refused or finds the policy changed, keeps the file
+ * and names it, so the edit can be fixed or redone. `--dry-run` keeps an edit that changes something,
+ * and names the `policy apply --file F --yes` that writes it (its digest is the one read). An edit
+ * that changed nothing writes nothing.
  */
 export async function cmdEditPolicy(
   c: SbxCtx,
-  edit: (file: string) => Promise<void> | void,
+  edit: (file: string) => Promise<number> | number,
   opts: { dryRun?: boolean } = {},
 ): Promise<number> {
   let file: string | undefined;
@@ -888,19 +890,28 @@ export async function cmdEditPolicy(
       JSON.stringify({ policy: v.policy, digest: v.digest, record: v.record }, null, 2) + '\n',
       { mode: 0o600 },
     );
+    const kept = ` (your edit is kept in ${file})`;
+    let status: number;
     try {
-      await edit(file);
+      status = await edit(file);
     } catch (err) {
       c.io.err(`sbx: nothing written: ${sanitizeRemote((err as Error).message)}`);
       return SBX_EXIT.failed;
     }
-    const kept = ` (your edit is kept in ${file})`;
+    if (status !== 0) {
+      keep = true;
+      c.io.err(`sbx: nothing written: the editor exited ${status}${kept}`);
+      return SBX_EXIT.failed;
+    }
     const read = readPolicyFile(file, v.digest);
     if (typeof read === 'string') {
       keep = true;
       c.io.err(`sbx: nothing written: ${read}${kept}`);
       return SBX_EXIT.failed;
     }
+    // A policy changed since the read: `policy edit` again starts from the new one, so the change
+    // is redone there; the message names the kept file.
+    let stale = false;
     const code = await changePolicy(
       c,
       (now) =>
@@ -911,12 +922,23 @@ export async function cmdEditPolicy(
         write: !opts.dryRun,
         dryRun: opts.dryRun === true,
         confirm: false,
-        changed: verbChanged,
+        changed: (r, n) => {
+          stale = true;
+          return (
+            `the policy changed since it was read (read ${sanitizeRemote(r)}, now ` +
+            `${sanitizeRemote(n)}): run policy edit again and redo the change${kept}`
+          );
+        },
       },
     );
     if (code !== SBX_EXIT.ok) {
       keep = true;
-      c.io.err(`sbx: your edit is kept in ${file}`);
+      if (!stale) c.io.err(`sbx: your edit is kept in ${file}`);
+    } else if (opts.dryRun && policyChanges(v.policy, read.policy).length > 0) {
+      keep = true;
+      c.io.err(
+        `sbx: your edit is kept in ${file}: write it with mocactl sbx policy apply --file ${file} --yes`,
+      );
     }
     return code;
   } catch (err) {

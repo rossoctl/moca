@@ -3899,6 +3899,7 @@ describe('sbx policy: the targeted verbs (#1393; admins)', () => {
       seen.push(doc.digest);
       doc.policy.maintenance = true;
       writeFileSync(f, JSON.stringify(doc));
+      return 0;
     };
     expect(await w.run(['policy', 'edit'], { editor })).toBe(0);
     expect(seen).toEqual([READ]);
@@ -3906,7 +3907,7 @@ describe('sbx policy: the targeted verbs (#1393; admins)', () => {
     expect(w.out()).toContain('maintenance: added true\n');
     // Left as it was: nothing to write.
     const w2 = cpWith();
-    expect(await w2.run(['policy', 'edit'], { editor: () => undefined })).toBe(0);
+    expect(await w2.run(['policy', 'edit'], { editor: () => 0 })).toBe(0);
     expect(w2.err()).toContain('no change: the edited policy is the stored one; nothing to write');
     expect(puts(w2)).toEqual([]);
     // --dry-run: the check alone.
@@ -3929,6 +3930,7 @@ describe('sbx policy: the targeted verbs (#1393; admins)', () => {
     const broken = (f: string) => {
       kept = f;
       writeFileSync(f, '{ not json');
+      return 0;
     };
     expect(await w2.run(['policy', 'edit'], { editor: broken })).toBe(1);
     expect(w2.err()).toContain(`nothing written: cannot read --file ${kept}`);
@@ -3936,5 +3938,78 @@ describe('sbx policy: the targeted verbs (#1393; admins)', () => {
     expect(readFileSync(kept, 'utf8')).toBe('{ not json');
     expect(puts(w2)).toEqual([]);
     expect(await w2.run(['policy', 'edit', 'extra'], { editor: broken })).toBe(2);
+  });
+  /** An editor that turns maintenance on, saving the file's path in `at.file`. */
+  const maintenanceOn =
+    (at: { file: string }, status = 0) =>
+    (f: string) => {
+      at.file = f;
+      const doc = JSON.parse(readFileSync(f, 'utf8'));
+      doc.policy.maintenance = true;
+      writeFileSync(f, JSON.stringify(doc));
+      return status;
+    };
+
+  it('edit --dry-run: the check alone, and the edit is kept with how to apply it', async () => {
+    const w = cpWith();
+    const at = { file: '' };
+    expect(await w.run(['policy', 'edit', '--dry-run'], { editor: maintenanceOn(at) })).toBe(0);
+    expect(dries(w)).toHaveLength(1);
+    expect(puts(w)).toEqual([]);
+    expect(w.err()).toContain(
+      `your edit is kept in ${at.file}: write it with mocactl sbx policy apply --file ${at.file} --yes`,
+    );
+    expect(JSON.parse(readFileSync(at.file, 'utf8'))).toMatchObject({
+      digest: READ,
+      policy: { maintenance: true },
+    });
+    // The kept file applies as it is: its digest is the one read.
+    expect(await w.run(['policy', 'apply', '--file', at.file, '--yes'])).toBe(0);
+    expect(written(w).maintenance).toBe(true);
+  });
+
+  it('edit: an editor that exits non-zero cancels the write and keeps the file', async () => {
+    const w = cpWith();
+    const at = { file: '' };
+    expect(await w.run(['policy', 'edit'], { editor: maintenanceOn(at, 1) })).toBe(1);
+    expect(w.err()).toContain(
+      `nothing written: the editor exited 1 (your edit is kept in ${at.file})`,
+    );
+    expect(dries(w)).toEqual([]);
+    expect(puts(w)).toEqual([]);
+    expect(JSON.parse(readFileSync(at.file, 'utf8')).policy.maintenance).toBe(true);
+  });
+
+  it('edit: a policy changed between the read and the write keeps the edit, to redo on the new one', async () => {
+    const w = cpWith(
+      {},
+      {
+        put: () => ({
+          status: 409,
+          body: { error: 'policy_changed', message: 'the policy changed', digest: NEW },
+        }),
+      },
+    );
+    const at = { file: '' };
+    expect(await w.run(['policy', 'edit'], { editor: maintenanceOn(at) })).toBe(1);
+    expect(w.err()).toContain(
+      `nothing written: the policy changed since it was read (read ${READ}, now ${READ}): run ` +
+        `policy edit again and redo the change (your edit is kept in ${at.file})`,
+    );
+    expect(w.err()).not.toContain('run the command again');
+    expect(JSON.parse(readFileSync(at.file, 'utf8')).policy.maintenance).toBe(true);
+    // Changed while the editor was open: seen at the second read, nothing sent.
+    let reads = 0;
+    const w2 = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: { ...policyView(), digest: reads++ === 0 ? READ : NEW },
+      }),
+    });
+    expect(await w2.run(['policy', 'edit'], { editor: maintenanceOn(at) })).toBe(1);
+    expect(w2.err()).toContain(
+      `(read ${READ}, now ${NEW}): run policy edit again and redo the change (your edit is kept in ${at.file})`,
+    );
+    expect(w2.cp.calls.filter((r) => r.method !== 'GET')).toEqual([]);
   });
 });

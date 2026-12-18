@@ -294,10 +294,13 @@ templates: what a sandbox is created from:
                                                  note (admins only)
   mocactl sbx policy edit [--dry-run] [--json]   open the policy in $VISUAL or $EDITOR, then apply
                                                  it as policy apply does, with the digest it read
-                                                 (no --yes: the edit is the change). An edit that
-                                                 is not a policy, or a write refused or changed,
-                                                 keeps the file and names it. --dry-run: the
-                                                 preview only (admins only)
+                                                 (no --yes: the edit is the change). An editor
+                                                 that exits non-zero cancels the write. An edit
+                                                 that is not a policy, a write refused or changed,
+                                                 or a cancel keeps the file and names it.
+                                                 --dry-run: the preview only, and the file kept
+                                                 with the policy apply --file F --yes that writes
+                                                 it (admins only)
   mocactl sbx policy profile set NAME --file PROFILE.json [--dry-run] [--json]
                                                  add or replace one profile, from --file: one
                                                  entry of `sbx policy --json`'s "profiles". A new

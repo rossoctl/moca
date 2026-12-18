@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -113,7 +114,7 @@ import {
   type PolicyVerb,
   type SbxPolicyProfile,
 } from './templates.js';
-import { realOs } from '../os.js';
+import { editorArgv, editorCommand } from '../os.js';
 import { cortexMode } from './agent-config.js';
 import { commandUsage, typedWords } from '../core/usage.js';
 import { isModeName, MODE_NAMES, modeRank, UPGRADE_NEEDS_TTY } from './mode.js';
@@ -410,10 +411,13 @@ templates: what a sandbox is created from:
                                                  note (admins only)
   mocactl sbx policy edit [--dry-run] [--json]   open the policy in $VISUAL or $EDITOR, then apply
                                                  it as policy apply does, with the digest it read
-                                                 (no --yes: the edit is the change). An edit that
-                                                 is not a policy, or a write refused or changed,
-                                                 keeps the file and names it. --dry-run: the
-                                                 preview only (admins only)
+                                                 (no --yes: the edit is the change). An editor
+                                                 that exits non-zero cancels the write. An edit
+                                                 that is not a policy, a write refused or changed,
+                                                 or a cancel keeps the file and names it.
+                                                 --dry-run: the preview only, and the file kept
+                                                 with the policy apply --file F --yes that writes
+                                                 it (admins only)
   mocactl sbx policy profile set NAME --file PROFILE.json [--dry-run] [--json]
                                                  add or replace one profile, from --file: one
                                                  entry of \`sbx policy --json\`'s "profiles". A new
@@ -798,8 +802,26 @@ export interface SbxDeps {
   claude?: ClaudeDeps;
   /** `login`'s clipboard and browser; absent when nobody is at this machine's screen. */
   loginHelpers?: LoginHelpers;
-  /** `policy edit`'s editor: opens the file and returns when it closes (default: $VISUAL or $EDITOR). */
-  editor?: (file: string) => Promise<void> | void;
+  /**
+   * `policy edit`'s editor: opens the file and answers its exit status when it closes (default:
+   * $VISUAL or $EDITOR, policyEditor).
+   */
+  editor?: (file: string) => Promise<number> | number;
+}
+
+/**
+ * `policy edit`'s editor: $VISUAL or $EDITOR, run as mocactl's other edits run it (no shell:
+ * editorArgv), but answering its exit status, so a non-zero exit (vim's `:cq`) cancels the write.
+ * Only here: the shared runEditor (os.ts) leaves an exit status alone for the prompt and the
+ * transcript export. An editor that cannot start, or is killed, throws.
+ */
+function policyEditor(env: NodeJS.ProcessEnv, file: string): number {
+  const editor = editorCommand(env);
+  const [cmd, ...args] = editorArgv(editor);
+  const r = spawnSync(cmd!, [...args, file], { stdio: 'inherit' });
+  if (r.error) throw new Error(`could not start editor "${editor}": ${r.error.message}`);
+  if (r.signal) throw new Error(`editor "${editor}" was killed by signal ${r.signal}`);
+  return r.status ?? 1;
 }
 
 function resolveSbxUrl(
@@ -2144,7 +2166,7 @@ async function sbxMainWith(
           dryRun: values['dry-run'] === true,
         });
       if (policySub === 'edit')
-        return cmdEditPolicy(ctx, deps.editor ?? ((f) => realOs(env).openInEditor(f)), {
+        return cmdEditPolicy(ctx, deps.editor ?? ((f) => policyEditor(env, f)), {
           dryRun: values['dry-run'] === true,
         });
       if (policyVerb)
