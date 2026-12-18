@@ -292,6 +292,50 @@ templates: what a sandbox is created from:
                                                  made private. A control plane without the dry run
                                                  gets the field-by-field preview alone, with a
                                                  note (admins only)
+  mocactl sbx policy edit [--dry-run] [--json]   open the policy in $VISUAL or $EDITOR, then apply
+                                                 it as policy apply does, with the digest it read
+                                                 (no --yes: the edit is the change). An edit that
+                                                 is not a policy, or a write refused or changed,
+                                                 keeps the file and names it. --dry-run: the
+                                                 preview only (admins only)
+  mocactl sbx policy profile set NAME --file PROFILE.json [--dry-run] [--json]
+                                                 add or replace one profile, from --file: one
+                                                 entry of `sbx policy --json`'s "profiles". A new
+                                                 or wider profile needs an admin named in the
+                                                 settings. --dry-run: the preview only
+  mocactl sbx policy trust add|remove SHA [--dry-run | --yes] [--json]
+                                                 trust a gate record's sha256 (add), or stop
+                                                 trusting it (remove). To swap records, add the
+                                                 new record first, then remove the old one. remove
+                                                 shows the builds that would turn private (the
+                                                 control plane's dry run) and writes only with
+                                                 --yes; it is refused while a system-wide template
+                                                 depends on the record (demote it first). add
+                                                 needs an admin named in the settings. --dry-run:
+                                                 the preview only
+  mocactl sbx policy registry add|remove HOST [--dry-run] [--json]
+                                                 allow image registry HOST (<default>: the build
+                                                 host's own), or stop allowing it, with its
+                                                 repository list. --dry-run: the preview only
+  mocactl sbx policy repo add|remove REGISTRY PATH [--dry-run] [--json]
+                                                 add PATH (a/b, or a/* for a prefix) to REGISTRY's
+                                                 repository list, or remove it. A registry with no
+                                                 list allows every repository: the first add
+                                                 narrows it to the list; its last entry is not
+                                                 removed (use registry remove). --dry-run: the
+                                                 preview only
+  mocactl sbx policy default-profile NAME [--dry-run] [--json]
+                                                 set the default profile: a create or build
+                                                 without --profile uses this profile. base
+                                                 requires no X rule; a warning says when NAME
+                                                 requires none. A default that accepts more than
+                                                 the old one needs an admin named in the settings.
+                                                 --dry-run: the preview only
+  mocactl sbx policy maintenance on|off [--dry-run] [--json]
+                                                 the drain switch for restarts: on refuses only
+                                                 new sandboxes and activations (503 maintenance);
+                                                 running work goes on. sbx policy shows it.
+                                                 --dry-run: the preview only
   mocactl sbx hosts [--json]                     per KVM host: its moca version (an agent that
                                                  reports one), active slots, start line, memory
                                                  headroom and floor, idle grace, disk

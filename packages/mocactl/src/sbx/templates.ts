@@ -1,4 +1,14 @@
-import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { TOKEN_MARGIN_S, WORKSPACE } from '@moca/sandbox-client';
 import { ApiError } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
@@ -188,7 +198,7 @@ const RULE_SUMMARIES: Record<string, string> = {
 };
 
 type SbxPolicy = SbxPolicyView['policy'];
-type SbxPolicyProfile = SbxPolicy['profiles'][string];
+export type SbxPolicyProfile = SbxPolicy['profiles'][string];
 
 /**
  * A server value as one line of text safe to print in a padded column (a number the server sent as
@@ -616,6 +626,303 @@ async function changePolicy(
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);
+  }
+}
+
+/**
+ * A targeted policy verb (#1393): a shortcut for one change `policy apply` can make. Each reads the
+ * policy, changes one part, and writes it back with the digest read, so no verb widens what an
+ * admin could not already, and no write replaces a change it did not see.
+ */
+export type PolicyVerb =
+  | { verb: 'profile set'; name: string; profile: SbxPolicyProfile }
+  | { verb: 'trust add' | 'trust remove'; sha: string }
+  | { verb: 'registry add' | 'registry remove'; host: string }
+  | { verb: 'repo add' | 'repo remove'; registry: string; path: string }
+  | { verb: 'default-profile'; name: string }
+  | { verb: 'maintenance'; on: boolean };
+
+/** The words after `policy` each verb takes: its subcommand (if any), then its arguments. */
+const POLICY_VERB_ARGS: Record<string, { subs?: string[]; args: string[] }> = {
+  profile: { subs: ['set'], args: ['NAME'] },
+  trust: { subs: ['add', 'remove'], args: ['SHA'] },
+  registry: { subs: ['add', 'remove'], args: ['HOST'] },
+  repo: { subs: ['add', 'remove'], args: ['REGISTRY', 'PATH'] },
+  'default-profile': { args: ['NAME'] },
+  maintenance: { args: ['on|off'] },
+};
+
+/** The policy commands: `apply` and `edit`, and the targeted verbs. */
+export const POLICY_SUBS = ['apply', 'edit', ...Object.keys(POLICY_VERB_ARGS)];
+
+/** A registry host as the policy lists it: `<default>`, or a host with no space or path. */
+const REGISTRY_HOST_RE = /^(?:<default>|[^\s/<>]+)$/;
+
+/**
+ * `sbx policy VERB ...`'s words (after `policy`), checked before any request, with `--file`'s
+ * profile for `profile set` already read. Returns the verb, or the usage error.
+ */
+export function parsePolicyVerb(
+  words: string[],
+  profile: SbxPolicyProfile | undefined,
+): PolicyVerb | string {
+  const [verb, ...rest] = words;
+  const spec = POLICY_VERB_ARGS[verb!]!;
+  const sub = spec.subs ? rest.shift() : undefined;
+  const form = `policy ${verb}${spec.subs ? ` ${spec.subs.join('|')}` : ''} ${spec.args.join(' ')}`;
+  if ((spec.subs && !spec.subs.includes(sub!)) || rest.length !== spec.args.length)
+    return `${form}: takes ${spec.args.join(' and ')}`;
+  if (rest.some((x) => !x.trim())) return `${form}: takes no empty argument`;
+  switch (verb) {
+    case 'profile':
+      return { verb: 'profile set', name: rest[0]!, profile: profile! };
+    case 'trust':
+      if (!POLICY_DIGEST_RE.test(rest[0]!))
+        return `policy trust ${sub}: SHA must be a gate record's sha256, 'sha256:<64 hex>'`;
+      return { verb: `trust ${sub as 'add' | 'remove'}`, sha: rest[0]! };
+    case 'registry':
+      if (!REGISTRY_HOST_RE.test(rest[0]!))
+        return `policy registry ${sub}: HOST must be a registry host (ghcr.io, registry.example.com:5000) or <default>`;
+      return { verb: `registry ${sub as 'add' | 'remove'}`, host: rest[0]! };
+    case 'repo':
+      if (!REGISTRY_HOST_RE.test(rest[0]!))
+        return `policy repo ${sub}: REGISTRY must be a registry host or <default>`;
+      return { verb: `repo ${sub as 'add' | 'remove'}`, registry: rest[0]!, path: rest[1]! };
+    case 'default-profile':
+      return { verb: 'default-profile', name: rest[0]! };
+    default:
+      if (rest[0] !== 'on' && rest[0] !== 'off') return 'policy maintenance takes on or off';
+      return { verb: 'maintenance', on: rest[0] === 'on' };
+  }
+}
+
+/**
+ * `policy profile set NAME --file PROFILE.json`'s file: one profile, as `sbx policy --json` prints
+ * each under `profiles`. Only the shape is checked here (an object with `requires` and `envelope`);
+ * the profile itself is the control plane's to check. Returns the refusal line.
+ */
+export function readProfileFile(file: string): SbxPolicyProfile | string {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (err) {
+    return `cannot read --file ${file}: ${(err as Error).message}`;
+  }
+  if (!isRecord(doc) || !Array.isArray(doc.requires) || !isRecord(doc.envelope))
+    return `--file ${file} is not a profile: give one profile as \`mocactl sbx policy --json\` prints it under "profiles" (requires, envelope)`;
+  return doc as unknown as SbxPolicyProfile;
+}
+
+/** The keys of `map` that name `host`: hosts compare case-insensitively, as the control plane's. */
+const keysFor = (map: Record<string, string[]> | undefined, host: string) =>
+  Object.keys(map ?? {}).filter((k) => k.toLowerCase() === host.toLowerCase());
+
+/** A verb's change, made on the policy read. */
+function policyVerbEdit(p: SbxPolicy, v: PolicyVerb): PolicyEdit {
+  const listed = (host: string) =>
+    p.allowedRegistries.some((r) => r.toLowerCase() === host.toLowerCase());
+  switch (v.verb) {
+    case 'profile set':
+      return {
+        policy: { ...p, profiles: { ...p.profiles, [v.name]: v.profile } },
+        same: `profile ${cell(v.name)} is already the one in the file`,
+      };
+    case 'trust add':
+      return {
+        policy: { ...p, trustedGateRecords: [...new Set([...p.trustedGateRecords, v.sha])] },
+        same: `the policy already trusts ${v.sha}`,
+      };
+    case 'trust remove':
+      if (!p.trustedGateRecords.includes(v.sha))
+        return {
+          refused: `the policy does not trust ${v.sha} (mocactl sbx policy --json lists trustedGateRecords)`,
+        };
+      return {
+        policy: { ...p, trustedGateRecords: p.trustedGateRecords.filter((g) => g !== v.sha) },
+      };
+    case 'registry add':
+      return {
+        policy: listed(v.host) ? p : { ...p, allowedRegistries: [...p.allowedRegistries, v.host] },
+        same: `${cell(v.host)} is already an allowed registry`,
+      };
+    case 'registry remove': {
+      if (!listed(v.host)) return { refused: `${cell(v.host)} is not an allowed registry` };
+      // Its repository list goes with it: the control plane refuses a list for a registry not
+      // allowed.
+      const drop = new Set(keysFor(p.allowedRepositories, v.host));
+      return {
+        policy: {
+          ...p,
+          allowedRegistries: p.allowedRegistries.filter(
+            (r) => r.toLowerCase() !== v.host.toLowerCase(),
+          ),
+          ...(p.allowedRepositories
+            ? {
+                allowedRepositories: Object.fromEntries(
+                  Object.entries(p.allowedRepositories).filter(([k]) => !drop.has(k)),
+                ),
+              }
+            : {}),
+        },
+      };
+    }
+    case 'repo add': {
+      if (!listed(v.registry))
+        return {
+          refused: `${cell(v.registry)} is not an allowed registry: add it first (mocactl sbx policy registry add ${cell(v.registry)})`,
+        };
+      const keys = keysFor(p.allowedRepositories, v.registry);
+      const same = `${cell(v.path)} is already in ${cell(v.registry)}'s repository list`;
+      if (keys.some((k) => p.allowedRepositories![k]!.includes(v.path))) return { policy: p, same };
+      const key = keys[0] ?? v.registry;
+      return {
+        policy: {
+          ...p,
+          allowedRepositories: {
+            ...p.allowedRepositories,
+            [key]: [...(p.allowedRepositories?.[key] ?? []), v.path],
+          },
+        },
+        same,
+        // A registry with no list allows every repository it serves: its first entry narrows it.
+        notes:
+          keys.length === 0
+            ? [
+                `note: ${cell(v.registry)} had no repository list (every repository allowed): now only the ones listed`,
+              ]
+            : [],
+      };
+    }
+    case 'repo remove': {
+      const keys = keysFor(p.allowedRepositories, v.registry);
+      const lists = keys.map((k) => p.allowedRepositories![k]!);
+      if (!lists.some((l) => l.includes(v.path)))
+        return {
+          refused: `${cell(v.path)} is not in ${cell(v.registry)}'s repository list`,
+        };
+      // An empty list is no list, which allows every repository: the last entry stays.
+      if (lists.flat().every((x) => x === v.path))
+        return {
+          refused:
+            `${cell(v.path)} is ${cell(v.registry)}'s last listed repository: without a list the ` +
+            'registry allows every repository. To close the registry, use mocactl sbx policy ' +
+            `registry remove ${cell(v.registry)}; to open it to every repository, use policy apply`,
+        };
+      const repos = { ...p.allowedRepositories };
+      for (const k of keys) {
+        const left = repos[k]!.filter((x) => x !== v.path);
+        if (left.length > 0) repos[k] = left;
+        else delete repos[k];
+      }
+      return { policy: { ...p, allowedRepositories: repos } };
+    }
+    case 'default-profile': {
+      if (!Object.hasOwn(p.profiles, v.name))
+        return { refused: `no profile ${cell(v.name)} (mocactl sbx policy lists them)` };
+      return {
+        policy: { ...p, defaultProfile: v.name },
+        same: `${cell(v.name)} is already the default profile`,
+        notes:
+          p.profiles[v.name]!.requires.length === 0
+            ? [
+                `warning: profile ${cell(v.name)} requires no X rule: a create or build without --profile will need none`,
+              ]
+            : [],
+      };
+    }
+    case 'maintenance':
+      return {
+        policy: (p.maintenance === true) === v.on ? p : { ...p, maintenance: v.on },
+        same: `maintenance is already ${v.on ? 'on' : 'off'}`,
+      };
+  }
+}
+
+/** What a targeted verb's write says when the policy changed since it read it. */
+const verbChanged = (read: string, now: string) =>
+  `the policy changed since it was read (read ${sanitizeRemote(read)}, now ${sanitizeRemote(now)}): ` +
+  'run the command again';
+
+/**
+ * `sbx policy VERB ...` (#1393; admins): a targeted verb, through `policy apply`'s path
+ * (changePolicy): the read, the change, what it changes, the control plane's dry run, then the
+ * write as a compare-and-set on the digest read. Each verb writes when the check passes, but
+ * `trust remove`, which makes the builds the record attested private: it previews them and writes
+ * only with `--yes`. `--dry-run`: the preview alone.
+ */
+export async function cmdPolicyVerb(
+  c: SbxCtx,
+  verb: PolicyVerb,
+  opts: { yes?: boolean; dryRun?: boolean } = {},
+): Promise<number> {
+  const confirm = verb.verb === 'trust remove';
+  return changePolicy(c, (v) => policyVerbEdit(v.policy, verb), {
+    write: !opts.dryRun && (!confirm || opts.yes === true),
+    dryRun: opts.dryRun === true,
+    confirm,
+    changed: verbChanged,
+  });
+}
+
+/**
+ * `sbx policy edit [--dry-run]` (#1393; admins): writes the policy read, as `sbx policy --json`
+ * prints it (with its digest), to a 0600 file in a new directory, opens it in the editor (`edit`:
+ * mocactl's editor, $VISUAL or $EDITOR), then applies it with the digest it read, through `policy
+ * apply`'s path. The edit is the confirmation: no `--yes`. An editor that cannot start writes
+ * nothing (its exit status is not read, as for mocactl's other edits); an edit that is not a policy,
+ * or a write that is refused or finds the policy changed, keeps the file and names it, so the edit
+ * can be fixed and applied (`policy apply --file`). An edit that changed nothing writes nothing.
+ */
+export async function cmdEditPolicy(
+  c: SbxCtx,
+  edit: (file: string) => Promise<void> | void,
+  opts: { dryRun?: boolean } = {},
+): Promise<number> {
+  let file: string | undefined;
+  let keep = false;
+  try {
+    const v = await c.api.getPolicy();
+    file = join(mkdtempSync(join(tmpdir(), 'mocactl-policy-')), 'policy.json');
+    writeFileSync(
+      file,
+      JSON.stringify({ policy: v.policy, digest: v.digest, record: v.record }, null, 2) + '\n',
+      { mode: 0o600 },
+    );
+    try {
+      await edit(file);
+    } catch (err) {
+      c.io.err(`sbx: nothing written: ${sanitizeRemote((err as Error).message)}`);
+      return SBX_EXIT.failed;
+    }
+    const kept = ` (your edit is kept in ${file})`;
+    const read = readPolicyFile(file, v.digest);
+    if (typeof read === 'string') {
+      keep = true;
+      c.io.err(`sbx: nothing written: ${read}${kept}`);
+      return SBX_EXIT.failed;
+    }
+    const code = await changePolicy(
+      c,
+      (now) =>
+        now.digest !== read.expect
+          ? { stale: read.expect }
+          : { policy: read.policy, same: 'the edited policy is the stored one' },
+      {
+        write: !opts.dryRun,
+        dryRun: opts.dryRun === true,
+        confirm: false,
+        changed: verbChanged,
+      },
+    );
+    if (code !== SBX_EXIT.ok) {
+      keep = true;
+      c.io.err(`sbx: your edit is kept in ${file}`);
+    }
+    return code;
+  } catch (err) {
+    return failed(c, err);
+  } finally {
+    if (file && !keep) rmSync(dirname(file), { recursive: true, force: true });
   }
 }
 

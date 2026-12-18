@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ApiError, errorFromResponse } from '../src/api/errors.js';
 import { saveAuth } from '../src/config.js';
 import { openSbxRuntime, sbxMain, sbxPaths } from '../src/sbx/cli.js';
-import type { SbxHost } from '../src/sbx/api.js';
+import type { SbxHost, SbxPolicyView } from '../src/sbx/api.js';
 import { refusalText, SBX_EXIT } from '../src/sbx/commands.js';
 import { dryRun } from '../src/sbx/dry-run.js';
 import {
@@ -3578,5 +3578,363 @@ describe('sbx templates owners [--enable] (self-serve §8.2; admins)', () => {
     expect(await w.run(['templates', 'owners', 'github:9'])).toBe(2);
     expect(w.err()).toContain('templates owners takes no argument');
     expect(w.cp.calls).toEqual([]);
+  });
+});
+
+describe('sbx policy: the targeted verbs (#1393; admins)', () => {
+  const READ = policyView().digest;
+  const NEW = `sha256:${'f'.repeat(64)}`;
+  const REC = `sha256:${'9'.repeat(64)}`;
+  const GATE = `sha256:${'a'.repeat(64)}`;
+  const OTHER_GATE = `sha256:${'c'.repeat(64)}`;
+  /** A control plane with the dry run and the write; `over` changes the policy it serves. */
+  const cpWith = (
+    over: Record<string, unknown> = {},
+    handlers: { dry?: Handler; put?: Handler } = {},
+  ) =>
+    world({
+      'GET /v1/policy': () => ({ status: 200, body: policyView(over) }),
+      'POST /v1/policy/dry-run':
+        handlers.dry ??
+        ((req) => ({
+          status: 200,
+          body: { dryRun: true, policy: req.body, digest: NEW },
+        })),
+      'PUT /v1/policy':
+        handlers.put ??
+        ((req) => ({ status: 200, body: { policy: req.body, digest: NEW, record: REC } })),
+    });
+  const puts = (w: ReturnType<typeof world>) => w.cp.calls.filter((r) => r.method === 'PUT');
+  const dries = (w: ReturnType<typeof world>) =>
+    w.cp.calls.filter((r) => r.method === 'POST' && r.path.startsWith('/v1/policy/dry-run'));
+  /** The one write's body, checked to be a compare-and-set on the digest read. */
+  const written = (w: ReturnType<typeof world>) => {
+    const p = puts(w);
+    expect(p).toHaveLength(1);
+    expect(p[0]!.path).toBe(`/v1/policy?expect=${encodeURIComponent(READ)}`);
+    return p[0]!.body as SbxPolicyView['policy'];
+  };
+  const file = (doc: unknown) => {
+    const f = join(mkdtempSync(join(tmpdir(), 'sbx-policy-')), 'doc.json');
+    writeFileSync(f, typeof doc === 'string' ? doc : JSON.stringify(doc));
+    return f;
+  };
+
+  it('trust add: the dry run, then the write with ?expect=, and the new digest and record', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'trust', 'add', GATE])).toBe(0);
+    expect(written(w)).toEqual(policyView({ trustedGateRecords: [GATE] }).policy);
+    expect(dries(w)[0]!.path).toBe(`/v1/policy/dry-run?expect=${encodeURIComponent(READ)}`);
+    expect(w.out()).toBe(
+      `trustedGateRecords: + ${GATE}\n` +
+        `control plane check: would apply, digest ${NEW}\n` +
+        `policy written: digest ${NEW}, record ${REC}\n`,
+    );
+    expect(w.err()).toContain(`admin write to ${URL_}`);
+  });
+
+  it('trust add of a record already trusted: no change, nothing sent', async () => {
+    const w = cpWith({ trustedGateRecords: [GATE] });
+    expect(await w.run(['policy', 'trust', 'add', GATE])).toBe(0);
+    expect(w.err()).toContain(`no change: the policy already trusts ${GATE}; nothing to write`);
+    expect(dries(w)).toEqual([]);
+    expect(puts(w)).toEqual([]);
+  });
+
+  it('trust remove: shows the builds that would turn private and writes only with --yes', async () => {
+    const dry: Handler = (req) => ({
+      status: 200,
+      body: {
+        dryRun: true,
+        policy: req.body,
+        digest: NEW,
+        narrowed: [{ template: 'team-py', buildId: BUILD_ID }],
+      },
+    });
+    const w = cpWith({ trustedGateRecords: [GATE, OTHER_GATE] }, { dry });
+    expect(await w.run(['policy', 'trust', 'remove', GATE])).toBe(0);
+    expect(w.out()).toBe(
+      `trustedGateRecords: - ${GATE}\n` +
+        `control plane check: would apply, digest ${NEW}\n` +
+        `  would turn private: team-py build ${BUILD_ID}\n`,
+    );
+    expect(w.err()).toContain('run again with --yes to write it');
+    expect(puts(w)).toEqual([]);
+    expect(await w.run(['policy', 'trust', 'remove', GATE, '--yes'])).toBe(0);
+    expect(written(w).trustedGateRecords).toEqual([OTHER_GATE]);
+  });
+
+  it('trust remove: refused while a system-wide template depends on the record, --yes or not', async () => {
+    const dry: Handler = () => ({
+      status: 409,
+      body: {
+        error: 'system_wide',
+        message:
+          'removing that trust would make system-wide template team-py self-attested: demote it first',
+      },
+    });
+    const w = cpWith({ trustedGateRecords: [GATE] }, { dry });
+    expect(await w.run(['policy', 'trust', 'remove', GATE, '--yes'])).toBe(1);
+    expect(w.err()).toContain('the control plane would refuse this write (system_wide)');
+    expect(w.err()).toContain('demote it first');
+    expect(puts(w)).toEqual([]);
+  });
+
+  it('trust remove of a record not trusted: refused, nothing sent', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'trust', 'remove', GATE, '--yes'])).toBe(1);
+    expect(w.err()).toContain(`nothing written: the policy does not trust ${GATE}`);
+    expect(dries(w)).toEqual([]);
+    expect(puts(w)).toEqual([]);
+  });
+
+  it('trust: its help states the swap rule; a malformed SHA is a usage error', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'trust', '--help'])).toBe(0);
+    expect(w.out().replace(/\s+/g, ' ')).toContain(
+      'add the new record first, then remove the old one',
+    );
+    expect(await w.run(['policy', 'trust', 'add', 'abc'])).toBe(2);
+    expect(w.err()).toContain("a gate record's sha256, 'sha256:<64 hex>'");
+    expect(await w.run(['policy', 'trust', 'add'])).toBe(2);
+    expect(await w.run(['policy', 'trust', 'drop', GATE])).toBe(2);
+    expect(w.cp.calls).toEqual([]);
+  });
+
+  it('a policy changed between the read and the write: nothing written, exit 1', async () => {
+    const w = cpWith(
+      {},
+      {
+        put: () => ({
+          status: 409,
+          body: { error: 'policy_changed', message: 'the policy changed', digest: NEW },
+        }),
+      },
+    );
+    expect(await w.run(['policy', 'trust', 'add', GATE])).toBe(1);
+    expect(w.err()).toContain(
+      `nothing written: the policy changed since it was read (read ${READ}, now ${READ}): run the command again`,
+    );
+    expect(puts(w)).toHaveLength(1);
+  });
+
+  it('a widening refused for an admin by API grant is printed as the control plane gave it', async () => {
+    const dry: Handler = () => ({
+      status: 403,
+      body: {
+        error: 'forbidden',
+        message:
+          'widening trustedGateRecords requires an admin named in the settings (SH_ADMIN_SUBJECTS)',
+      },
+    });
+    const w = cpWith({}, { dry });
+    expect(await w.run(['policy', 'trust', 'add', GATE])).toBe(1);
+    expect(w.err()).toContain(
+      'widening trustedGateRecords requires an admin named in the settings',
+    );
+    expect(puts(w)).toEqual([]);
+  });
+
+  it('--dry-run on a verb: the check alone; --yes only for apply and trust remove', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'registry', 'add', 'ghcr.io', '--dry-run'])).toBe(0);
+    expect(w.out()).toContain(`control plane check: would apply, digest ${NEW}`);
+    expect(w.err()).toContain('dry run: no policy stored or changed, no audit entry');
+    expect(puts(w)).toEqual([]);
+    const calls = w.cp.calls.length;
+    expect(await w.run(['policy', 'registry', 'add', 'ghcr.io', '--yes'])).toBe(2);
+    expect(w.err()).toContain('--yes only applies to policy apply and policy trust remove');
+    expect(await w.run(['policy', 'trust', 'remove', GATE, '--yes', '--dry-run'])).toBe(2);
+    expect(await w.run(['policy', 'maintenance', 'on', '--verbose'])).toBe(2);
+    expect(await w.run(['policy', 'maintenance', 'on', '--expect', READ])).toBe(2);
+    expect(await w.run(['policy', 'frob'])).toBe(2);
+    expect(w.err()).toContain("unknown policy command 'frob'");
+    expect(w.cp.calls.length).toBe(calls);
+  });
+
+  it('--json: the changes, the check and the write', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'maintenance', 'on', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toMatchObject({
+      written: true,
+      changes: ['maintenance: added true'],
+      check: { verdict: 'apply', digest: NEW },
+      digest: NEW,
+      record: REC,
+    });
+  });
+
+  it('registry add and remove; a removed registry takes its repository list with it', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'registry', 'add', 'ghcr.io'])).toBe(0);
+    expect(written(w).allowedRegistries).toEqual(['<default>', 'ghcr.io']);
+    const w2 = cpWith({ allowedRegistries: ['<default>', 'GHCR.io'] });
+    expect(await w2.run(['policy', 'registry', 'add', 'ghcr.io'])).toBe(0);
+    expect(w2.err()).toContain('no change: ghcr.io is already an allowed registry');
+    expect(puts(w2)).toEqual([]);
+    const w3 = cpWith({
+      allowedRegistries: ['<default>', 'docker.io'],
+      allowedRepositories: { 'docker.io': ['library/python'], '<default>': ['team/*'] },
+    });
+    expect(await w3.run(['policy', 'registry', 'remove', 'docker.io'])).toBe(0);
+    expect(w3.out()).toContain('allowedRegistries: - docker.io\n');
+    expect(w3.out()).toContain('allowedRepositories.docker.io: removed\n');
+    const body = written(w3);
+    expect(body.allowedRegistries).toEqual(['<default>']);
+    expect(body.allowedRepositories).toEqual({ '<default>': ['team/*'] });
+    const w4 = cpWith();
+    expect(await w4.run(['policy', 'registry', 'remove', 'ghcr.io'])).toBe(1);
+    expect(w4.err()).toContain('nothing written: ghcr.io is not an allowed registry');
+    expect(puts(w4)).toEqual([]);
+  });
+
+  it('repo add and remove: the registry must be allowed, and its last repository stays', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'repo', 'add', 'docker.io', 'library/python'])).toBe(1);
+    expect(w.err()).toContain(
+      'docker.io is not an allowed registry: add it first (mocactl sbx policy registry add docker.io)',
+    );
+    expect(puts(w)).toEqual([]);
+    // A registry with no list allowed every repository: the first one narrows it.
+    const w2 = cpWith({ allowedRegistries: ['<default>', 'docker.io'] });
+    expect(await w2.run(['policy', 'repo', 'add', 'docker.io', 'library/python'])).toBe(0);
+    expect(w2.err()).toContain(
+      'note: docker.io had no repository list (every repository allowed): now only the ones listed',
+    );
+    expect(written(w2).allowedRepositories).toEqual({ 'docker.io': ['library/python'] });
+    const listed = {
+      allowedRegistries: ['docker.io'],
+      allowedRepositories: { 'docker.io': ['a/b', 'c/*'] },
+    };
+    const w3 = cpWith(listed);
+    expect(await w3.run(['policy', 'repo', 'add', 'Docker.IO', 'x/y'])).toBe(0);
+    expect(written(w3).allowedRepositories).toEqual({ 'docker.io': ['a/b', 'c/*', 'x/y'] });
+    const w4 = cpWith(listed);
+    expect(await w4.run(['policy', 'repo', 'remove', 'docker.io', 'a/b'])).toBe(0);
+    expect(written(w4).allowedRepositories).toEqual({ 'docker.io': ['c/*'] });
+    const w5 = cpWith({
+      allowedRegistries: ['docker.io'],
+      allowedRepositories: { 'docker.io': ['a/b'] },
+    });
+    expect(await w5.run(['policy', 'repo', 'remove', 'docker.io', 'a/b'])).toBe(1);
+    expect(w5.err()).toContain("a/b is docker.io's last listed repository");
+    expect(puts(w5)).toEqual([]);
+    const w6 = cpWith(listed);
+    expect(await w6.run(['policy', 'repo', 'remove', 'docker.io', 'q/r'])).toBe(1);
+    expect(w6.err()).toContain("nothing written: q/r is not in docker.io's repository list");
+    expect(await w6.run(['policy', 'repo', 'add', 'docker.io'])).toBe(2);
+  });
+
+  it('default-profile: its help, the change, and a warning for a profile that requires no X rule', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'default-profile', '--help'])).toBe(0);
+    expect(w.out().replace(/\s+/g, ' ')).toContain('without --profile uses this profile');
+    expect(w.out().replace(/\s+/g, ' ')).toContain('base requires no X rule');
+    expect(await w.run(['policy', 'default-profile', 'benchmark'])).toBe(0);
+    expect(w.out()).toContain('defaultProfile: "base" -> "benchmark"\n');
+    expect(written(w).defaultProfile).toBe('benchmark');
+    expect(w.err()).not.toContain('warning');
+    const w2 = cpWith({ defaultProfile: 'benchmark' });
+    expect(await w2.run(['policy', 'default-profile', 'base'])).toBe(0);
+    expect(w2.err()).toContain('warning: profile base requires no X rule');
+    expect(written(w2).defaultProfile).toBe('base');
+    const w3 = cpWith();
+    expect(await w3.run(['policy', 'default-profile', 'nope'])).toBe(1);
+    expect(w3.err()).toContain('nothing written: no profile nope (mocactl sbx policy lists them)');
+    expect(await w3.run(['policy', 'default-profile', 'base'])).toBe(0);
+    expect(w3.err()).toContain('no change: base is already the default profile');
+    expect(puts(w3)).toEqual([]);
+  });
+
+  it('maintenance on and off', async () => {
+    const w = cpWith();
+    expect(await w.run(['policy', 'maintenance', 'on'])).toBe(0);
+    expect(written(w).maintenance).toBe(true);
+    const w2 = cpWith({ maintenance: true });
+    expect(await w2.run(['policy', 'maintenance', 'off'])).toBe(0);
+    expect(w2.out()).toContain('maintenance: true -> false\n');
+    expect(written(w2).maintenance).toBe(false);
+    const w3 = cpWith();
+    expect(await w3.run(['policy', 'maintenance', 'off'])).toBe(0);
+    expect(w3.err()).toContain('no change: maintenance is already off');
+    expect(puts(w3)).toEqual([]);
+    expect(await w3.run(['policy', 'maintenance', 'maybe'])).toBe(2);
+    expect(await w3.run(['policy', 'maintenance', '--help'])).toBe(0);
+    expect(w3.out().replace(/\s+/g, ' ')).toContain('refuses only new sandboxes and activations');
+  });
+
+  it('profile set NAME --file: adds or replaces one profile', async () => {
+    const small = {
+      requires: [],
+      envelope: { maxGuestMb: 2048, maxVcpus: 1, maxWorkspaceMb: 4096 },
+    };
+    const w = cpWith();
+    expect(await w.run(['policy', 'profile', 'set', 'team-small', '--file', file(small)])).toBe(0);
+    expect(w.out()).toContain(
+      'profiles.team-small: added {"envelope":{"maxGuestMb":2048,"maxVcpus":1,"maxWorkspaceMb":4096},"requires":[]}\n',
+    );
+    expect(written(w).profiles).toEqual({ ...policyView().policy.profiles, 'team-small': small });
+    const w2 = cpWith();
+    const narrower = {
+      requires: [],
+      envelope: { maxGuestMb: 8192, maxVcpus: 8, maxWorkspaceMb: 16_384 },
+    };
+    expect(await w2.run(['policy', 'profile', 'set', 'base', '--file', file(narrower)])).toBe(0);
+    expect(w2.out()).toContain('profiles.base.envelope.maxGuestMb: 16384 -> 8192\n');
+    expect(await w2.run(['policy', 'profile', 'set', 'base'])).toBe(2);
+    expect(w2.err()).toContain('policy profile set needs --file PROFILE.json');
+    expect(
+      await w2.run(['policy', 'profile', 'set', 'base', '--file', file({ envelope: 1 })]),
+    ).toBe(2);
+    expect(w2.err()).toContain('is not a profile');
+    expect(await w2.run(['policy', 'trust', 'add', GATE, '--file', file(small)])).toBe(2);
+    expect(w2.err()).toContain('--file only applies to policy apply and policy profile set');
+  });
+
+  it('edit: opens the policy read in the editor, then applies it with the digest it read', async () => {
+    const w = cpWith();
+    const seen: string[] = [];
+    const editor = (f: string) => {
+      const doc = JSON.parse(readFileSync(f, 'utf8'));
+      seen.push(doc.digest);
+      doc.policy.maintenance = true;
+      writeFileSync(f, JSON.stringify(doc));
+    };
+    expect(await w.run(['policy', 'edit'], { editor })).toBe(0);
+    expect(seen).toEqual([READ]);
+    expect(written(w)).toEqual(policyView({ maintenance: true }).policy);
+    expect(w.out()).toContain('maintenance: added true\n');
+    // Left as it was: nothing to write.
+    const w2 = cpWith();
+    expect(await w2.run(['policy', 'edit'], { editor: () => undefined })).toBe(0);
+    expect(w2.err()).toContain('no change: the edited policy is the stored one; nothing to write');
+    expect(puts(w2)).toEqual([]);
+    // --dry-run: the check alone.
+    const w3 = cpWith();
+    expect(await w3.run(['policy', 'edit', '--dry-run'], { editor })).toBe(0);
+    expect(dries(w3)).toHaveLength(1);
+    expect(puts(w3)).toEqual([]);
+  });
+
+  it('edit: an editor that cannot start, or an edit that is not a policy, writes nothing and keeps the file', async () => {
+    const w = cpWith();
+    const missing = () => {
+      throw new Error('could not start editor "nope": spawnSync nope ENOENT');
+    };
+    expect(await w.run(['policy', 'edit'], { editor: missing })).toBe(1);
+    expect(w.err()).toContain('nothing written: could not start editor "nope"');
+    expect(puts(w)).toEqual([]);
+    const w2 = cpWith();
+    let kept = '';
+    const broken = (f: string) => {
+      kept = f;
+      writeFileSync(f, '{ not json');
+    };
+    expect(await w2.run(['policy', 'edit'], { editor: broken })).toBe(1);
+    expect(w2.err()).toContain(`nothing written: cannot read --file ${kept}`);
+    expect(w2.err()).toContain(`your edit is kept in ${kept}`);
+    expect(readFileSync(kept, 'utf8')).toBe('{ not json');
+    expect(puts(w2)).toEqual([]);
+    expect(await w2.run(['policy', 'edit', 'extra'], { editor: broken })).toBe(2);
   });
 });
