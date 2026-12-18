@@ -100,6 +100,10 @@ mocactl sbx policy maintenance on                        # or off
   the last entry, since an empty list would open the registry again: use `registry remove` to close
   it, or `policy apply` to open it.
 - **`default-profile` warns** when the profile requires no X rule (`base` requires none).
+- **`edit` keeps your edit** when it writes nothing: the editor exited non-zero (vim's `:cq`
+  cancels), the edit is not a policy, the write was refused, or the policy changed meanwhile (run
+  `policy edit` again and redo the change). With `--dry-run` it names the file and the
+  `mocactl sbx policy apply --file F --yes` that writes it.
 
 ```bash
 # Or with curl. CP: the control plane's URL; HDR: a 0600 file with one line,
