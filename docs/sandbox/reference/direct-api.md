@@ -147,8 +147,11 @@ A sandbox token is an Ed25519-signed JWT (`typ: moca-sandbox+jwt`) bound to one 
   run the command again. A quota message won't clear by waiting: stop and show it. That is
   `over your active quota: at most N active templates per subject`, or a full memory allowance,
   `your memory allowance (N MiB) is full: …` or `the owner's memory allowance is full (…)`,
-  then the templates that hold it. The codes (`template_not_active`, `no_active_slot`,
-  `quota_exceeded`, `template_retired`, `template_unavailable`) and `Retry-After` are on the
+  then the templates that hold it. Or a build over the whole allowance:
+  `this build takes X MiB, more than your whole memory allowance (N MiB)` (the owner's, on
+  another user's template), which names no held builds and freeing cannot help. The codes
+  (`template_not_active`, `no_active_slot`, `quota_exceeded`, `template_retired`,
+  `template_unavailable`) and `Retry-After` are on the
   HTTP mint, `POST /v1/sandboxes/{id}/token`
   ([When to retry](../../api/client-guide.md#when-to-retry)), not in the command's output.
 - **Run the command again:**

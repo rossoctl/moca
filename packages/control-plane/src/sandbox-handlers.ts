@@ -2033,9 +2033,14 @@ async function takeLeaseLocked(
             : heldBy.filter((x) => canSee(byId.get(x.template)!, p, trusted));
         throw new CpError(
           'quota_exceeded',
+          // A build over the whole allowance would fit at nothing held: say that, not "is full".
           owner === p.sub
-            ? `your memory allowance (${allowance.limitMib} MiB) is full: ${used} MiB held by your active templates`
-            : `the owner's memory allowance is full (${owner}: ${used} of ${allowance.limitMib} MiB)`,
+            ? cost > allowance.limitMib
+              ? `this build takes ${cost} MiB, more than your whole memory allowance (${allowance.limitMib} MiB)`
+              : `your memory allowance (${allowance.limitMib} MiB) is full: this build takes ${cost} MiB, and your active templates hold ${used} MiB`
+            : cost > allowance.limitMib
+              ? `this build takes ${cost} MiB, more than ${owner}'s whole memory allowance (${allowance.limitMib} MiB)`
+              : `the owner's memory allowance is full (${owner}: this build takes ${cost} MiB, and their active templates hold ${used} of ${allowance.limitMib} MiB)`,
           undefined,
           {
             quota: 'memory',

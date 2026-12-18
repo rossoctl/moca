@@ -105,6 +105,7 @@ async function registered(
   opts: {
     another?: boolean;
     vcpus?: number;
+    guestRamMb?: number;
     sourceDigest?: string;
     status?: string;
     spec?: Record<string, unknown>;
@@ -136,7 +137,7 @@ async function reportBuilt(
   id: string,
   h: string,
   worker: string,
-  opts: { vcpus?: number; sourceDigest?: string; status?: string } = {},
+  opts: { vcpus?: number; guestRamMb?: number; sourceDigest?: string; status?: string } = {},
 ): Promise<void> {
   const r = (
     await HANDLERS.hostBuildReport!(
@@ -151,13 +152,13 @@ async function reportBuilt(
             worker,
             snapshot: `${id}-x`,
             image: IMAGE,
-            guest_ram_mb: 4096,
+            guest_ram_mb: opts.guestRamMb ?? 4096,
             manifest_hash: h,
           }),
           manifest: JSON.stringify({
             hash_version: 2,
             hash: h,
-            guest_ram_mb: 4096,
+            guest_ram_mb: opts.guestRamMb ?? 4096,
             vcpus: opts.vcpus ?? 2,
             source_image_digest: opts.sourceDigest ?? DIGEST,
           }),
@@ -5837,18 +5838,21 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     const d = await three();
     const c = await cost(d, 't1');
     expect(c).toBe(4096 + workerOverheadMib);
-    await allow(d, { [alice.sub]: 2 * c });
+    // The limit fits both held builds but not this build too, and differs from each figure in
+    // the message, so a swapped figure cannot pass as another.
+    const limit = 2 * c + 512;
+    await allow(d, { [alice.sub]: limit });
     expect((await activate(d, 't1', bob)).status).toBe(200);
     expect((await activate(d, 't2', alice)).status).toBe(200);
     const e = await refusal(() => activate(d, 't3', alice));
     expect(e).toMatchObject({
       code: 'quota_exceeded',
-      message: `your memory allowance (${2 * c} MiB) is full: ${2 * c} MiB held by your active templates`,
+      message: `your memory allowance (${limit} MiB) is full: this build takes ${c} MiB, and your active templates hold ${2 * c} MiB`,
     });
     expect(e!.extra).toEqual({
       quota: 'memory',
       owner: alice.sub,
-      limitMib: 2 * c,
+      limitMib: limit,
       usedMib: 2 * c,
       costMib: c,
       heldBy: [
@@ -5861,16 +5865,85 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
   });
 
   it("says it is the owner's allowance when the caller is not the owner", async () => {
-    const d = await three();
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    // t2's guest is 256 MiB: its cost differs from t1's and from the limit, so the message's
+    // cost, held and allowance figures cannot be swapped without the test seeing it.
+    await registered(d, 't2', hash('2'), 'sbx_t2', alice, {
+      spec: { ...BASE_SPEC, guest_ram_mb: 256 },
+      guestRamMb: 256,
+    });
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 8);
     const c = await cost(d, 't1');
-    await allow(d, { [alice.sub]: c, [bob.sub]: 100_000 });
+    const small = await cost(d, 't2');
+    expect(small).toBe(256 + workerOverheadMib);
+    // Each fits alone; both do not.
+    const limit = c + 256;
+    await allow(d, { [alice.sub]: limit, [bob.sub]: 100_000 });
     await activate(d, 't1', alice);
     const e = await refusal(() => activate(d, 't2', bob));
     expect(e).toMatchObject({
       code: 'quota_exceeded',
-      message: `the owner's memory allowance is full (${alice.sub}: ${c} of ${c} MiB)`,
-      extra: { quota: 'memory', owner: alice.sub, limitMib: c, usedMib: c, costMib: c },
+      message: `the owner's memory allowance is full (${alice.sub}: this build takes ${small} MiB, and their active templates hold ${c} of ${limit} MiB)`,
+      extra: { quota: 'memory', owner: alice.sub, limitMib: limit, usedMib: c, costMib: small },
     });
+  });
+
+  it('says a build over the whole allowance directly, held or not (#1397)', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1', alice, {
+      spec: { ...BASE_SPEC, guest_ram_mb: 256 },
+      guestRamMb: 256,
+    });
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 8);
+    const c = await cost(d, 't2');
+    const small = await cost(d, 't1');
+    await allow(d, { [alice.sub]: 2048, [bob.sub]: 100_000 });
+    // Nothing held: the allowance is not full; the build alone is over it.
+    const none = await refusal(() => activate(d, 't2', alice));
+    expect(none).toMatchObject({
+      code: 'quota_exceeded',
+      message: `this build takes ${c} MiB, more than your whole memory allowance (2048 MiB)`,
+    });
+    expect(none!.extra).toMatchObject({ usedMib: 0, costMib: c, limitMib: 2048 });
+    // The smaller template held besides: still the build alone over the allowance, not "is
+    // full" — freeing what is held can never make room for it.
+    expect((await activate(d, 't1', alice)).status).toBe(200);
+    const held = await refusal(() => activate(d, 't2', alice));
+    expect(held).toMatchObject({
+      code: 'quota_exceeded',
+      message: `this build takes ${c} MiB, more than your whole memory allowance (2048 MiB)`,
+    });
+    expect(held!.extra).toMatchObject({ usedMib: small, costMib: c, limitMib: 2048 });
+    // A caller who is not the owner: the owner's whole allowance.
+    const owners = await refusal(() => activate(d, 't2', bob));
+    expect(owners).toMatchObject({
+      code: 'quota_exceeded',
+      message: `this build takes ${c} MiB, more than ${alice.sub}'s whole memory allowance (2048 MiB)`,
+    });
+    // The boundary the split turns on: the build's cost exactly the allowance. With the smaller
+    // build held the allowance is full — freeing it really makes room — not more than the whole
+    // allowance; and at nothing held the build fits, for 0 + c is not over c. Both variants: the
+    // caller's own allowance, and the owner's for a caller who is not the owner.
+    await allow(d, { [alice.sub]: c });
+    const boundary = await refusal(() => activate(d, 't2', alice));
+    expect(boundary).toMatchObject({
+      code: 'quota_exceeded',
+      message: `your memory allowance (${c} MiB) is full: this build takes ${c} MiB, and your active templates hold ${small} MiB`,
+    });
+    const theirs = await refusal(() => activate(d, 't2', bob));
+    expect(theirs).toMatchObject({
+      code: 'quota_exceeded',
+      message: `the owner's memory allowance is full (${alice.sub}: this build takes ${c} MiB, and their active templates hold ${small} of ${c} MiB)`,
+    });
+    await HANDLERS.deactivateTemplate!(ctx({ principal: alice, params: { id: 't1' } }), d);
+    expect((await activate(d, 't2', alice)).status).toBe(200);
+    // And for a caller who is not the owner, at nothing held: the same fit.
+    await HANDLERS.deactivateTemplate!(ctx({ principal: alice, params: { id: 't2' } }), d);
+    expect((await activate(d, 't2', bob)).status).toBe(200);
   });
 
   it("names in heldBy only the owner's templates the caller can see; usedMib is the whole", async () => {

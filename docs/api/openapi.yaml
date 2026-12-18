@@ -214,7 +214,8 @@ components:
           type: string
           description: |
             1.45.0, quota_exceeded with `quota: memory`: the template's owner, whose memory
-            allowance is full (the caller, or another subject when the caller is not the owner)
+            allowance the refusal is about (the caller, or another subject when the caller is not
+            the owner)
         limitMib:
           type: integer
           minimum: 0
@@ -4222,7 +4223,7 @@ paths:
         it, at its guest RAM plus 128 MiB. Over the allowance the activation is refused
         `429 quota_exceeded` with `quota: memory`, `owner`, `limitMib`, `usedMib`, `costMib` and
         `heldBy` (the owner's charged builds; a caller who is not the owner sees only those of
-        templates it can see, and its message says the owner's allowance is full). A build is
+        templates it can see, and its message names the owner's allowance). A build is
         charged while anyone holds a live lease on it, or its worker runs (a graced one too) or is
         busy (a live sandbox, a pinned session) on a fresh host; a lease on a build already
         charged adds nothing and is never refused, even over the allowance. Otherwise (no

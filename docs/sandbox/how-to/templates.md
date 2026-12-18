@@ -130,9 +130,11 @@ and `(unset)` that none is set, so it reads as 0. With no `memory` line, no allo
 your deployment. At `0 of 0 MiB` a create is refused `403 templates_not_enabled`: ask an admin.
 
 **Free your allowance.** When an activation is refused `429 quota_exceeded` with
-`quota: memory`, the answer lists the builds that hold it (`heldBy`). Another user's lease on
-your template holds your allowance too, so release everyone's leases on a template you no longer
-need:
+`quota: memory`, the answer lists the builds that hold it (`heldBy`). When it instead says
+`this build takes X MiB, more than your whole memory allowance (N MiB)`, the build alone is over
+it, so freeing cannot help: ask an admin for a bigger allowance, or activate a smaller template
+([Troubleshooting](troubleshoot.md)). Another user's lease on your template holds your
+allowance too, so release everyone's leases on a template you no longer need:
 
 ```bash
 mocactl sbx templates deactivate my-node --all              # every user's leases, not only yours
