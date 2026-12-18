@@ -2040,7 +2040,7 @@ async function takeLeaseLocked(
               : `your memory allowance (${allowance.limitMib} MiB) is full: this build takes ${cost} MiB, and your active templates hold ${used} MiB`
             : cost > allowance.limitMib
               ? `this build takes ${cost} MiB, more than ${owner}'s whole memory allowance (${allowance.limitMib} MiB)`
-              : `the owner's memory allowance is full (${owner}: this build takes ${cost} MiB, and ${used} of ${allowance.limitMib} MiB held)`,
+              : `the owner's memory allowance is full (${owner}: this build takes ${cost} MiB, and their active templates hold ${used} of ${allowance.limitMib} MiB)`,
           undefined,
           {
             quota: 'memory',

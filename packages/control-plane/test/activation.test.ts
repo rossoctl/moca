@@ -5885,7 +5885,7 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     const e = await refusal(() => activate(d, 't2', bob));
     expect(e).toMatchObject({
       code: 'quota_exceeded',
-      message: `the owner's memory allowance is full (${alice.sub}: this build takes ${small} MiB, and ${c} of ${limit} MiB held)`,
+      message: `the owner's memory allowance is full (${alice.sub}: this build takes ${small} MiB, and their active templates hold ${c} of ${limit} MiB)`,
       extra: { quota: 'memory', owner: alice.sub, limitMib: limit, usedMib: c, costMib: small },
     });
   });
@@ -5926,15 +5926,24 @@ describe('the memory allowance (self-serve templates §5.2)', () => {
     });
     // The boundary the split turns on: the build's cost exactly the allowance. With the smaller
     // build held the allowance is full — freeing it really makes room — not more than the whole
-    // allowance; and at nothing held the build fits, for 0 + c is not over c.
+    // allowance; and at nothing held the build fits, for 0 + c is not over c. Both variants: the
+    // caller's own allowance, and the owner's for a caller who is not the owner.
     await allow(d, { [alice.sub]: c });
     const boundary = await refusal(() => activate(d, 't2', alice));
     expect(boundary).toMatchObject({
       code: 'quota_exceeded',
       message: `your memory allowance (${c} MiB) is full: this build takes ${c} MiB, and your active templates hold ${small} MiB`,
     });
+    const theirs = await refusal(() => activate(d, 't2', bob));
+    expect(theirs).toMatchObject({
+      code: 'quota_exceeded',
+      message: `the owner's memory allowance is full (${alice.sub}: this build takes ${c} MiB, and their active templates hold ${small} of ${c} MiB)`,
+    });
     await HANDLERS.deactivateTemplate!(ctx({ principal: alice, params: { id: 't1' } }), d);
     expect((await activate(d, 't2', alice)).status).toBe(200);
+    // And for a caller who is not the owner, at nothing held: the same fit.
+    await HANDLERS.deactivateTemplate!(ctx({ principal: alice, params: { id: 't2' } }), d);
+    expect((await activate(d, 't2', bob)).status).toBe(200);
   });
 
   it("names in heldBy only the owner's templates the caller can see; usedMib is the whole", async () => {

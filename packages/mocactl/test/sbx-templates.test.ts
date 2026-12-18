@@ -1503,6 +1503,8 @@ describe('errors keep the rule and the quota', () => {
         message:
           'your memory allowance (512 MiB) is full: this build takes 384 MiB, and your active templates hold 768 MiB',
         quota: 'memory',
+        costMib: 384,
+        limitMib: 512,
         heldBy: [
           { template: 'u2-py', buildId: 'sha256:aa', costMib: 384 },
           { template: 'u2-two', buildId: 'sha256:bb', costMib: 384 },
@@ -1514,9 +1516,27 @@ describe('errors keep the rule and the quota', () => {
       { template: 'u2-py', costMib: 384 },
       { template: 'u2-two', costMib: 384 },
     ]);
+    expect(m.costMib).toBe(384);
+    expect(m.limitMib).toBe(512);
     expect(refusalText(m)).toBe(
       'your memory allowance (512 MiB) is full: this build takes 384 MiB, and your active ' +
         'templates hold 768 MiB (u2-py 384 MiB, u2-two 384 MiB)',
+    );
+    // A build over the whole allowance: the held builds cannot make room for it, so they are not
+    // named beside the message, which already says only a bigger allowance helps.
+    const w = await errorFromResponse(
+      'control-plane',
+      res(429, {
+        error: 'quota_exceeded',
+        message: 'this build takes 4224 MiB, more than your whole memory allowance (2048 MiB)',
+        quota: 'memory',
+        costMib: 4224,
+        limitMib: 2048,
+        heldBy: [{ template: 'u1', buildId: 'sha256:cc', costMib: 384 }],
+      }),
+    );
+    expect(refusalText(w)).toBe(
+      'this build takes 4224 MiB, more than your whole memory allowance (2048 MiB)',
     );
     // An admin acting for another owner: the owner's sentence, with no "over your" prefix.
     const o = await errorFromResponse(
@@ -1524,13 +1544,13 @@ describe('errors keep the rule and the quota', () => {
       res(429, {
         error: 'quota_exceeded',
         message:
-          "the owner's memory allowance is full (github:2: this build takes 384 MiB, and 800 of 512 MiB held)",
+          "the owner's memory allowance is full (github:2: this build takes 384 MiB, and their active templates hold 800 of 512 MiB)",
         quota: 'memory',
         heldBy: [],
       }),
     );
     expect(refusalText(o)).toBe(
-      "the owner's memory allowance is full (github:2: this build takes 384 MiB, and 800 of 512 MiB held)",
+      "the owner's memory allowance is full (github:2: this build takes 384 MiB, and their active templates hold 800 of 512 MiB)",
     );
     const n = await errorFromResponse(
       'control-plane',

@@ -203,9 +203,16 @@ export function refusalText(err: ApiError): string {
   // acts for them), so it takes no "over your" prefix; it names what holds the allowance
   // (self-serve templates §1.2 item 3).
   if (err.quota === 'memory') {
-    const held = err.heldBy?.length
-      ? ` (${err.heldBy.map((h) => `${sanitizeRemote(h.template)} ${h.costMib} MiB`).join(', ')})`
-      : '';
+    // A build whose cost alone is over the allowance — its message says "more than your whole
+    // memory allowance" — can fit at nothing held: what is held cannot make room for it, so the
+    // held builds are not named (the suffix would invite freeing what cannot help). An older
+    // control plane that sends no figures keeps the suffix.
+    const over =
+      err.costMib !== undefined && err.limitMib !== undefined && err.costMib > err.limitMib;
+    const held =
+      !over && err.heldBy?.length
+        ? ` (${err.heldBy.map((h) => `${sanitizeRemote(h.template)} ${h.costMib} MiB`).join(', ')})`
+        : '';
     return `${text}${held}`;
   }
   if (err.quota !== undefined) return `over your ${sanitizeRemote(err.quota)} quota: ${text}`;

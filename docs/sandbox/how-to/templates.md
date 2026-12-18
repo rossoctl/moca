@@ -131,8 +131,8 @@ your deployment. At `0 of 0 MiB` a create is refused `403 templates_not_enabled`
 
 **Free your allowance.** When an activation is refused `429 quota_exceeded` with
 `quota: memory`, the answer lists the builds that hold it (`heldBy`). When it instead says
-`this build takes X MiB, more than your whole memory allowance (N MiB)`, nothing is held and
-freeing cannot help: ask an admin for a bigger allowance, or activate a smaller template
+`this build takes X MiB, more than your whole memory allowance (N MiB)`, the build alone is over
+it, so freeing cannot help: ask an admin for a bigger allowance, or activate a smaller template
 ([Troubleshooting](troubleshoot.md)). Another user's lease on your template holds your
 allowance too, so release everyone's leases on a template you no longer need:
 

@@ -18,6 +18,13 @@ export class ApiError extends Error {
   readonly quota?: string;
   /** `quota_exceeded` with `quota: memory`: the templates holding the allowance, and what each costs. */
   readonly heldBy?: readonly HeldBy[];
+  /**
+   * `quota_exceeded` with `quota: memory`: the refused build's cost, and the allowance's limit, MiB
+   * — the build alone is over the allowance when costMib > limitMib, and no held build can make
+   * room for it.
+   */
+  readonly costMib?: number;
+  readonly limitMib?: number;
   constructor(
     readonly source: ErrorSource,
     readonly status: number,
@@ -35,6 +42,8 @@ export class ApiError extends Error {
     if (details.rule !== undefined) this.rule = details.rule;
     if (details.quota !== undefined) this.quota = details.quota;
     if (details.heldBy !== undefined) this.heldBy = details.heldBy;
+    if (details.costMib !== undefined) this.costMib = details.costMib;
+    if (details.limitMib !== undefined) this.limitMib = details.limitMib;
   }
 }
 
@@ -43,6 +52,8 @@ export interface ApiErrorDetails {
   rule?: string;
   quota?: string;
   heldBy?: HeldBy[];
+  costMib?: number;
+  limitMib?: number;
 }
 
 /** One entry of a memory refusal's `heldBy`: a charged template and its cost. */
@@ -75,6 +86,8 @@ export async function errorFromResponse(source: ErrorSource, res: Response): Pro
     if (typeof body.message === 'string') message = body.message;
     if (typeof body.rule === 'string') details.rule = body.rule;
     if (typeof body.quota === 'string') details.quota = body.quota;
+    if (typeof body.costMib === 'number') details.costMib = body.costMib;
+    if (typeof body.limitMib === 'number') details.limitMib = body.limitMib;
     if (Array.isArray(body.heldBy)) {
       details.heldBy = body.heldBy.flatMap((h: unknown) => {
         const x = h as Record<string, unknown> | null;
