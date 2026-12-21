@@ -122,7 +122,7 @@ func hintState(k pb.HintKind) (sessionState, bool) {
 // untagged Execs and keepalives.
 type hintSession struct {
 	state         sessionState
-	entered       time.Time // when it entered state; an in-turn Exec's end restarts it
+	entered       time.Time // when it entered state, logged as state_age_ms; an in-turn Exec's end restarts it
 	lease         uint64    // the serial of the lease it last joined; 0 for none
 	seq           uint64    // the last applied hint's
 	agent, kind   string
@@ -135,9 +135,10 @@ func validHintSessionID(id string) bool {
 	return len(id) <= maxHintSessionID && !strings.ContainsRune(id, 0)
 }
 
+// clipLabel cuts s to at most maxHintLabel bytes at a rune boundary.
 func clipLabel(s string) string {
 	if len(s) > maxHintLabel {
-		return s[:maxHintLabel]
+		return strings.ToValidUTF8(s[:maxHintLabel], "")
 	}
 	return s
 }
@@ -187,7 +188,8 @@ func (p *pool) hintLogLocked(rp *runPool, now time.Time, out *hintLines, format 
 // sessionEventLocked queues a session line, with the record's labels and the worker's clock.
 func (p *pool) sessionEventLocked(rp *runPool, id string, s *hintSession, now time.Time, out *hintLines, event, by string) {
 	p.hintLogLocked(rp, now, out, "vmpool: lease session workspace_key=%q session=%q event=%s by=%s agent=%q session_kind=%q"+
-		" state=%s lease=%t now_ms=%d", rp.key, id, event, by, s.agent, s.kind, s.state, leaseLiveLocked(rp), now.UnixMilli())
+		" state=%s state_age_ms=%d lease=%t now_ms=%d", rp.key, id, event, by, s.agent, s.kind, s.state,
+		now.Sub(s.entered).Milliseconds(), leaseLiveLocked(rp), now.UnixMilli())
 }
 
 // touchSessionLocked returns rp's record for id at a hint, keepalive or Exec (by), opening
@@ -297,6 +299,7 @@ func (p *pool) LeaseHint(key string, raw []byte) HintOutcome {
 	}
 	live := leaseLiveLocked(rp)
 	outcome, state, agent, kind := HintUnknownKind, "", clipLabel(h.GetAgent()), clipLabel(h.GetSessionKind())
+	var stateAge int64
 	if known {
 		s := rp.hintSessions[id]
 		opened := s == nil
@@ -324,12 +327,13 @@ func (p *pool) LeaseHint(key string, raw []byte) HintOutcome {
 		}
 		if s != nil {
 			state, agent, kind = s.state.String(), s.agent, s.kind
+			stateAge = now.Sub(s.entered).Milliseconds()
 		}
 	}
 	p.hintLogLocked(rp, now, &out, "vmpool: lease hint workspace_key=%q session=%q kind=%s seq=%d agent=%q session_kind=%q"+
-		" conversation=%q background_tasks=%d ends_with_question=%t at_ms=%d now_ms=%d lease=%t outcome=%s state=%s",
+		" conversation=%q background_tasks=%d ends_with_question=%t at_ms=%d now_ms=%d lease=%t outcome=%s state=%s state_age_ms=%d",
 		key, id, hintKindName(h.GetKind()), h.GetSeq(), agent, kind, clipLabel(h.GetConversationId()),
-		h.GetBackgroundTasks(), h.GetEndsWithQuestion(), h.GetAtUnixMs(), now.UnixMilli(), live, outcome, state)
+		h.GetBackgroundTasks(), h.GetEndsWithQuestion(), h.GetAtUnixMs(), now.UnixMilli(), live, outcome, state, stateAge)
 	p.mu.unlockQuiet()
 	out.flush()
 	p.counters.hinted(outcome)

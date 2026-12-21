@@ -262,6 +262,11 @@ func (c *Config) Normalize() error {
 	default:
 		return fmt.Errorf("vmpool: VMM %q is not one of %q, %q, %q", c.VMM, CloudHypervisor, Firecracker, FakeVMM)
 	}
+	switch c.LeaseHints {
+	case LeaseHintsOff, LeaseHintsShadow:
+	default:
+		return fmt.Errorf("vmpool: LeaseHints %s is not off or shadow", c.LeaseHints)
+	}
 	if c.SnapshotDir == "" {
 		return fmt.Errorf("vmpool: SnapshotDir is required (the golden snapshot has no default location)")
 	}

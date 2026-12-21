@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
 	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
@@ -330,6 +331,11 @@ func TestSessionKeepaliveRecords(t *testing.T) {
 	if n := linesWith(lines(), `session="s1"`, "event=labelled", `agent="claude-code"`); n != 1 {
 		t.Fatalf("%d labelled lines for one agent change, want 1: %q", n, lines())
 	}
+	// A long label is clipped at a rune boundary.
+	sessionKeepalive(t, p, "s1", "x"+strings.Repeat("é", maxHintLabel/2))
+	if s, _ := record(p, "s1"); len(s.agent) > maxHintLabel || !utf8.ValidString(s.agent) {
+		t.Fatalf("clipped agent %q: %d bytes, valid UTF-8 %v", s.agent, len(s.agent), utf8.ValidString(s.agent))
+	}
 	for name, raw := range map[string][]byte{
 		"undecodable": {0xff, 0xff},
 		"oversized":   mustMarshal(t, &pb.LeaseKeepaliveRequest{SessionId: "s9", Agent: strings.Repeat("x", maxHintBytes)}),
@@ -528,5 +534,23 @@ func TestUncountedExecEndLeavesTheRecord(t *testing.T) {
 	}
 	if s, _ := record(p, "late"); s.execs != 0 || s.state != sessionAfterTurn {
 		t.Fatalf("late after the uncounted Exec ended: execs %d state %s, want 0 after_turn", s.execs, s.state)
+	}
+}
+
+// Hint and session lines carry the state's age, so a later line recovers when the session
+// entered its state even if the transition line was suppressed.
+func TestHintLinesCarryTheStateAge(t *testing.T) {
+	lines := captureHintLines(t)
+	p, _, clk := shadowPool(t)
+	mustSetMode(t, p, "k", ModeLease, 1)
+	mustExec(t, p, "k", leaseExecIdle("one", 3600*time.Second))
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(5 * time.Second)
+	hint(t, p, "s1", turnEnd, 2) // a repeat: the state, and its entry time, stay
+	sessionKeepalive(t, p, "s1", "claude-code")
+	if linesWith(lines(), "lease hint ", "seq=1", "outcome=applied", "state_age_ms=0") != 1 ||
+		linesWith(lines(), "lease hint ", "seq=2", "outcome=repeat", "state_age_ms=5000") != 1 ||
+		linesWith(lines(), "event=labelled", "state_age_ms=5000") != 1 {
+		t.Fatalf("lines %q", lines())
 	}
 }
