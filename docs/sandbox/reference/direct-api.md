@@ -136,7 +136,7 @@ as the example client does.
 ## Tokens
 
 A sandbox token is an Ed25519-signed JWT (`typ: moca-sandbox+jwt`) bound to one sandbox: its
-`wrk`, its `wsk`, and the `exec` scope.
+`wrk`, its `wsk`, and a scope, `exec` or the hint-only `lease-hint`.
 
 - **It lives 15 minutes by default** ([Limits](../concepts/limits.md#tokens-and-command-length)),
   and never past the sandbox's own expiry.
@@ -188,6 +188,11 @@ use, so a token pump keeps the sandbox alive whether or not its client runs comm
 response's `sandboxExpiresAt` is the deadline after the mint; track it, since it moves. `mocactl sbx token --json` prints it beside
 the token and its `expiresAt`.
 
+For a lease hint alone, mint with `{"scope": ["lease-hint"], "activity": false}`: the token is
+accepted by `LeaseHint` only, is never activity, and lives at most 300 s. The response's `scope` says
+what was minted. Send `"activity": false` too: a control plane without the option mints an `exec`
+token, which `LeaseHint` accepts, and counts the mint as activity unless told not to.
+
 **A delete or a removed account is not immediate.** A token already issued keeps working until its
 `exp`, plus the relay's 30 s leeway. An Exec still running at that point is cancelled
 (`DEADLINE_EXCEEDED`). No new token is issued after either.
@@ -229,7 +234,7 @@ a non-OK status. There is no exit status to report. Four have a meaning of their
 | Code                                                    | Cause                                                                                                                                                                               |
 | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `UNAUTHENTICATED`                                       | Missing, expired or invalid token. Refresh once, as above                                                                                                                           |
-| `PERMISSION_DENIED`                                     | `sandbox_id` is not the token's worker; `workspace_key` is not its workspace; or `Abort` of an Exec that is not yours, or has finished                                              |
+| `PERMISSION_DENIED`                                     | `sandbox_id` is not the token's worker; `workspace_key` is not its workspace; `Abort` of an Exec that is not yours, or has finished; or the token is hint-only                      |
 | `ALREADY_EXISTS`                                        | The `req_id` is already in flight in this sandbox                                                                                                                                   |
 | `RESOURCE_EXHAUSTED`                                    | The sandbox is busy                                                                                                                                                                 |
 | `DEADLINE_EXCEEDED`                                     | The token expired during the Exec                                                                                                                                                   |
@@ -312,7 +317,7 @@ take as long as an Exec in flight needs (up to 30 minutes).
 | Code                  | Cause                                                                                                                                                                                |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `UNAUTHENTICATED`     | Missing, expired or invalid sandbox token                                                                                                                                            |
-| `PERMISSION_DENIED`   | `sandbox_id` is not the token's worker or is a workload sandbox, or the set-mode token was refused (one message, whatever the reason)                                                |
+| `PERMISSION_DENIED`   | `sandbox_id` is not the token's worker or is a workload sandbox, the set-mode token was refused (one message, whatever the reason), or the token is hint-only                        |
 | `INVALID_ARGUMENT`    | No `op`                                                                                                                                                                              |
 | `RESOURCE_EXHAUSTED`  | `sandbox busy`: the sandbox already has 4 `LeaseControl` calls in flight. Nothing was sent                                                                                           |
 | `FAILED_PRECONDITION` | The worker refused the op; the details are its message (above, or `busy: too many lease calls in flight`, below)                                                                     |
@@ -338,7 +343,9 @@ session that sends it.
 token checks pass, and passes at most 16 hints per sandbox per second, only to a worker that
 supports hints. It refuses `INVALID_ARGUMENT` a hint with no `session_id` or `kind`, a `session_id`
 over 128 bytes or containing a NUL character, U+0000 (on `LeaseKeepalive` and `Exec` too), and a
-`LeaseHint` or `LeaseKeepalive` over 4 KiB.
+`LeaseHint` or `LeaseKeepalive` over 4 KiB. `LeaseHint` takes an `exec` token or a hint-only one
+(see [Tokens](#tokens)); a relay older than hint-only tokens answers one `UNAUTHENTICATED`. Treat
+that, like any error from `LeaseHint`, as a lost hint: do not re-mint or retry.
 
 ## Tracked processes (`lease+processes`)
 
@@ -436,7 +443,7 @@ returns.
 | Code                  | Cause                                                                                                           |
 | --------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `UNAUTHENTICATED`     | Missing, expired or invalid sandbox token                                                                       |
-| `PERMISSION_DENIED`   | `sandbox_id` is not the token's worker or is a workload sandbox                                                 |
+| `PERMISSION_DENIED`   | `sandbox_id` is not the token's worker or is a workload sandbox, or the token is hint-only                      |
 | `FAILED_PRECONDITION` | `release_unsupported: …`: the worker predates release (nothing was sent); don't retry                           |
 | `UNIMPLEMENTED`       | A relay that predates `Release` (nothing was sent); don't retry                                                 |
 | `RESOURCE_EXHAUSTED`  | `busy: …`: 2 releases for this sandbox already in flight, or the worker is saturated; retry later               |

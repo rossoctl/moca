@@ -72,6 +72,18 @@ describe('sandbox token (SBX0 §4.3)', () => {
     );
   });
 
+  it('mints a lease-hint token on request, accepted only by a verifier that names the scope', () => {
+    const { signer, ring } = keys();
+    const opts = { issuer: DEFAULT_SANDBOX_ISSUER, now: NOW + 1 };
+    const both = { ...opts, scopes: ['exec', 'lease-hint'] as const };
+    const { token } = mintSandboxToken(signer, input({ scope: 'lease-hint' }));
+    expect(verifySandboxToken(token, ring, both).scope).toEqual(['lease-hint']);
+    // Exec alone by default: the verifier fails closed for a caller that does not name it.
+    expect(() => verifySandboxToken(token, ring, opts)).toThrow(
+      /^token scope includes none of exec$/,
+    );
+  });
+
   it('accepts 30 s of clock skew past exp, and no more', () => {
     const { signer, ring } = keys();
     const { token } = mintSandboxToken(signer, input());

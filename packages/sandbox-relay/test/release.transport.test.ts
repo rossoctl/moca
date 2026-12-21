@@ -9,6 +9,7 @@ import {
   manualTimers,
   reasons,
   relay,
+  release,
   token,
   tokenB,
   worker,
@@ -32,23 +33,6 @@ interface CallResult {
   code: number;
   details: string;
   res?: ReleaseResponse;
-}
-
-function release(
-  addr: string,
-  t: string | undefined,
-  sandboxId = 'sbx_default',
-): Promise<CallResult> {
-  const client = new SandboxExecClient(addr, credentials.createInsecure());
-  const md = new Metadata();
-  if (t !== undefined) md.set('authorization', `Bearer ${t}`);
-  return new Promise<CallResult>((resolve) =>
-    client.release({ sandboxId }, md, (err, res) =>
-      resolve(
-        err ? { code: err.code, details: err.details } : { code: status.OK, details: '', res },
-      ),
-    ),
-  ).finally(() => client.close());
 }
 
 const releaseLines = (lines: string[]) =>

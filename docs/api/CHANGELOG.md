@@ -20,6 +20,18 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.61.0
+
+Hint-only sandbox tokens, for lease hints. Additive:
+
+- `POST /v1/sandboxes/{id}/token` takes an optional `scope`: `["exec"]`, the default, or
+  `["lease-hint"]`; anything else is `400 invalid_request`. A `lease-hint` token is accepted by
+  the relay's `LeaseHint` alone (every other call answers `PERMISSION_DENIED`), is never activity
+  (`activity: true` with it is `400 invalid_request`) and lives at most 300 s.
+- The reply carries `scope`, what was minted. A reply without it is from an older control plane,
+  which ignores the option and mints `exec`, as activity unless the body says `activity: false`:
+  send both.
+
 ## 1.60.0
 
 The host agent reports its moca version; `sbx hosts` shows it

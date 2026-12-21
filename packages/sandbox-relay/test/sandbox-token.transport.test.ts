@@ -80,9 +80,9 @@ describe('the relay sandbox caller (SBX0 §3.2)', () => {
       /^token expired$/,
     ],
     [
-      'a missing exec scope',
+      'a scope with neither exec nor lease-hint',
       () => K.signer.signJws(SANDBOX_TOKEN_TYP, claims({ scope: ['files:read'] })),
-      /^token scope does not include exec$/,
+      /^token scope includes none of exec, lease-hint$/,
     ],
     ['a tampered signature', forged.tamperedSig, /^bad token signature$/],
     [

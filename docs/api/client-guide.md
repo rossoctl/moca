@@ -45,13 +45,13 @@ The contracts are the source of truth: [`openapi.yaml`](openapi.yaml) (control p
 Lifetimes and rotation are in the [security model](../reference/security-model.md#tokens) and, for
 the sandbox token, in [Tokens](../sandbox/reference/direct-api.md#tokens).
 
-| Credential     | Sent to                                                                       | How a client gets a new one                                                                                             |
-| -------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Device code    | `POST /v1/auth/device/token`, polled every `interval` s until its `expiresIn` | `POST /v1/auth/device` again (start a new login)                                                                        |
-| API token      | every control-plane `/v1` call, as `Authorization: Bearer`                    | `POST /v1/auth/token` with the refresh token; keep the rotated refresh token it returns                                 |
-| Refresh token  | `POST /v1/auth/token` only                                                    | rotated on each use; `400 invalid_grant` means log in again                                                             |
-| Sandbox token  | `SandboxExec` calls on one sandbox, as gRPC metadata                          | `POST /v1/sandboxes/{id}/token` (owner only); send `{"activity": false}` when the mint runs no command                  |
-| Set-mode token | `LeaseControl set_mode`, once                                                 | answered by `PUT /v1/sandboxes/{id}/mode`, or `POST /v1/sandboxes/{id}/mode-token`; re-mint once on `PERMISSION_DENIED` |
+| Credential     | Sent to                                                                       | How a client gets a new one                                                                                                                                                  |
+| -------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Device code    | `POST /v1/auth/device/token`, polled every `interval` s until its `expiresIn` | `POST /v1/auth/device` again (start a new login)                                                                                                                             |
+| API token      | every control-plane `/v1` call, as `Authorization: Bearer`                    | `POST /v1/auth/token` with the refresh token; keep the rotated refresh token it returns                                                                                      |
+| Refresh token  | `POST /v1/auth/token` only                                                    | rotated on each use; `400 invalid_grant` means log in again                                                                                                                  |
+| Sandbox token  | `SandboxExec` calls on one sandbox, as gRPC metadata                          | `POST /v1/sandboxes/{id}/token` (owner only); send `{"activity": false}` when the mint runs no command, `{"scope": ["lease-hint"], "activity": false}` for a hint-only token |
+| Set-mode token | `LeaseControl set_mode`, once                                                 | answered by `PUT /v1/sandboxes/{id}/mode`, or `POST /v1/sandboxes/{id}/mode-token`; re-mint once on `PERMISSION_DENIED`                                                      |
 
 A script that needs a token asks `mocactl` for it instead of reading its files: `mocactl auth token`
 for an API token, `mocactl sbx token` for a sandbox token.

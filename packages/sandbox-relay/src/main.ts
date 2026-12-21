@@ -40,6 +40,8 @@ import {
   ATTACH_CLOCK_LEEWAY_S,
   CpError,
   SANDBOX_CLOCK_LEEWAY_S,
+  SANDBOX_SCOPE_EXEC,
+  SANDBOX_SCOPE_LEASE_HINT,
   TEMPLATE_WORKER_RE,
   guardSchemaVersion,
   verifyAttachToken,
@@ -235,19 +237,32 @@ type ExecAuth = Pick<
 type ExecCaller =
   | { kind: 'harness' }
   | { kind: 'sandbox'; claims: SandboxTokenClaims }
+  | { kind: 'denied'; claims: SandboxTokenClaims }
   | { kind: 'none'; reason?: string };
+
+/** A verified sandbox token without the scope a route needs: a hint-only token off LeaseHint. */
+const SCOPE_NO_EXEC = 'token scope does not include exec';
 
 /**
  * The caller classification (SBX0 §3.1), first match wins: the harness's exec token (unrestricted,
- * exactly as before), then a sandbox token, else nobody. `reason` is set only when a sandbox
- * verifier looked at the token, and is for the refusal log alone.
+ * exactly as before), then a sandbox token, else nobody. A sandbox token whose scope holds none of
+ * `accepts` (exec, unless the route says otherwise) is `denied`: answered PERMISSION_DENIED.
+ * `reason` is set only when a sandbox verifier looked at the token, and is for the refusal log
+ * alone.
  */
-function execCaller(md: Metadata, auth: ExecAuth): ExecCaller {
+function execCaller(
+  md: Metadata,
+  auth: ExecAuth,
+  accepts: readonly string[] = [SANDBOX_SCOPE_EXEC],
+): ExecCaller {
   const presented = bearerOf(md);
   if (auth.validateExecToken(presented)) return { kind: 'harness' };
   if (!auth.verifySandboxToken) return { kind: 'none' };
   const v = auth.verifySandboxToken(presented);
-  return v.claims ? { kind: 'sandbox', claims: v.claims } : { kind: 'none', reason: v.reason };
+  if (!v.claims) return { kind: 'none', reason: v.reason };
+  return v.claims.scope.some((s) => accepts.includes(s))
+    ? { kind: 'sandbox', claims: v.claims }
+    : { kind: 'denied', claims: v.claims };
 }
 
 /**
@@ -349,6 +364,23 @@ function addWorkerService(server: Server, relay: ReturnType<typeof createRelay>)
 /** The lease calls are a sandbox's own (lease-mode §8.2): the harness never uses leases. */
 const HARNESS_NO_LEASES = 'lease calls not permitted: the harness never uses leases';
 
+/** The log reason for refusing a non-sandbox caller. */
+function refusalReason(
+  caller: Exclude<ExecCaller, { kind: 'sandbox' }>,
+  harnessWhy: string,
+): string | undefined {
+  if (caller.kind === 'harness') return harnessWhy;
+  if (caller.kind === 'denied') return SCOPE_NO_EXEC;
+  return caller.reason;
+}
+
+/** The answer to such a caller: PERMISSION_DENIED for the harness and a token without the scope. */
+function refusal(caller: Exclude<ExecCaller, { kind: 'sandbox' }>, harnessWhy: string): Error {
+  if (caller.kind === 'harness') return grpcError(status.PERMISSION_DENIED, harnessWhy);
+  if (caller.kind === 'denied') return grpcError(status.PERMISSION_DENIED, SCOPE_NO_EXEC);
+  return unauthenticated();
+}
+
 /**
  * The bytes of a LeaseHint or LeaseKeepalive as received, or the error to answer: INVALID_ARGUMENT
  * over LEASE_HINT_MAX_BYTES (both are forwarded to the worker as received, so the relay bounds what
@@ -415,6 +447,18 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         failExecStream(call, unauthenticated());
         return;
       }
+      if (caller.kind === 'denied') {
+        audit.exec(t0, {
+          wrk: req.sandboxId,
+          req_id: e?.reqId ?? 0,
+          claims: caller.claims,
+          outcome: 'refused',
+          reason: SCOPE_NO_EXEC,
+          out_bytes: 0,
+        });
+        failExecStream(call, grpcError(status.PERMISSION_DENIED, SCOPE_NO_EXEC));
+        return;
+      }
       if (!e) {
         // The request itself is malformed, so this one IS the caller's fault.
         const why = 'ExecRequest missing exec field';
@@ -475,6 +519,11 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         return;
       }
       const { sandboxId, reqId } = call.request;
+      if (caller.kind === 'denied') {
+        audit.abortRefused(sandboxId, reqId, SCOPE_NO_EXEC, caller.claims);
+        cb(grpcError(status.PERMISSION_DENIED, SCOPE_NO_EXEC), null);
+        return;
+      }
       if (caller.kind === 'harness') {
         relay.routeAbort(sandboxId, reqId);
         cb(null, {});
@@ -497,20 +546,16 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
       const caller = execCaller(call.metadata, auth);
       const req = call.request;
       if (caller.kind !== 'sandbox') {
-        const reason = caller.kind === 'harness' ? HARNESS_NO_LEASES : caller.reason;
+        const reason = refusalReason(caller, HARNESS_NO_LEASES);
         if (reason)
           audit.leaseControl(t0, {
             wrk: req.sandboxId,
             op: leaseOpName(req.op),
+            ...(caller.kind === 'denied' ? { claims: caller.claims } : {}),
             outcome: 'refused',
             reason,
           });
-        cb(
-          caller.kind === 'harness'
-            ? grpcError(status.PERMISSION_DENIED, HARNESS_NO_LEASES)
-            : unauthenticated(),
-          null,
-        );
+        cb(refusal(caller, HARNESS_NO_LEASES), null);
         return;
       }
       // A client that goes away withdraws its call: the relay drops the waiter and frees the slot.
@@ -537,12 +582,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
       // Not audited, refusals included: a client may send one every few seconds.
       const caller = execCaller(call.metadata, auth);
       if (caller.kind !== 'sandbox') {
-        cb(
-          caller.kind === 'harness'
-            ? grpcError(status.PERMISSION_DENIED, HARNESS_NO_LEASES)
-            : unauthenticated(),
-          null,
-        );
+        cb(refusal(caller, HARNESS_NO_LEASES), null);
         return;
       }
       const bytes = leaseRequestBytes('lease keepalive', call.request);
@@ -563,15 +603,13 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
       call: ServerUnaryCall<LeaseHintRequest, LeaseHintResponse>,
       cb: sendUnaryData<LeaseHintResponse>,
     ) => {
-      // Not audited, as LeaseKeepalive: a client sends several per turn.
-      const caller = execCaller(call.metadata, auth);
+      // Not audited, as LeaseKeepalive. The one route a hint-only token reaches.
+      const caller = execCaller(call.metadata, auth, [
+        SANDBOX_SCOPE_EXEC,
+        SANDBOX_SCOPE_LEASE_HINT,
+      ]);
       if (caller.kind !== 'sandbox') {
-        cb(
-          caller.kind === 'harness'
-            ? grpcError(status.PERMISSION_DENIED, HARNESS_NO_LEASES)
-            : unauthenticated(),
-          null,
-        );
+        cb(refusal(caller, HARNESS_NO_LEASES), null);
         return;
       }
       const bytes = leaseRequestBytes('lease hint', call.request);
@@ -596,14 +634,15 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
       const caller = execCaller(call.metadata, auth);
       const req = call.request;
       if (caller.kind !== 'sandbox') {
-        const reason = caller.kind === 'harness' ? HARNESS_NO_RELEASE : caller.reason;
-        if (reason) audit.release(t0, { wrk: req.sandboxId, outcome: 'refused', reason });
-        cb(
-          caller.kind === 'harness'
-            ? grpcError(status.PERMISSION_DENIED, HARNESS_NO_RELEASE)
-            : unauthenticated(),
-          null,
-        );
+        const reason = refusalReason(caller, HARNESS_NO_RELEASE);
+        if (reason)
+          audit.release(t0, {
+            wrk: req.sandboxId,
+            ...(caller.kind === 'denied' ? { claims: caller.claims } : {}),
+            outcome: 'refused',
+            reason,
+          });
+        cb(refusal(caller, HARNESS_NO_RELEASE), null);
         return;
       }
       const cancelled = new AbortController();
