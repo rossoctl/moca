@@ -368,6 +368,62 @@ describe('mocactl sbx credentials list and delete', () => {
     expect(out).not.toContain(PAT);
   });
 
+  it('adds a SCOPE column: all, the project with this worktree marked, and - from an older control plane', async () => {
+    const wt = repo();
+    const project = await repoId(wt);
+    const row = (name: string, extra: object) => ({ ...listed.credentials[0], name, ...extra });
+    const body = {
+      credentials: [
+        row('github-read', { scope: null }),
+        row('github-write', { scope: [{ project }] }),
+        row('github-other', { scope: [{ project: 'elsewhere' }, { team: 'a' }] }),
+        row('old-cp', {}),
+      ],
+    };
+    const r = run(
+      ['credentials', 'list'],
+      { 'GET /v1/credentials': () => ({ status: 200, body }) },
+      { cwd: wt },
+    );
+    expect(await r.code).toBe(0);
+    const lines = r.s.io.outs.join('').split('\n');
+    expect(lines[0]).toMatch(/ SCOPE$/);
+    expect(lines.find((l) => l.startsWith('github-read '))).toMatch(/ all$/);
+    expect(lines.find((l) => l.startsWith('github-write '))).toMatch(
+      new RegExp(`project=${project} \\(this worktree\\)$`),
+    );
+    expect(lines.find((l) => l.startsWith('github-other '))).toMatch(/project=elsewhere; team=a$/);
+    expect(lines.find((l) => l.startsWith('old-cp '))).toMatch(/ -$/);
+  });
+
+  it('marks no worktree outside a repository, and --json carries scope as returned and omits it when absent', async () => {
+    const outside = tmp('no-repo-');
+    const body = {
+      credentials: [
+        { ...listed.credentials[0], name: 'a', scope: null },
+        { ...listed.credentials[0], name: 'b', scope: [{ project: 'p' }] },
+        { ...listed.credentials[0], name: 'c' },
+      ],
+    };
+    const t = run(
+      ['credentials', 'list'],
+      { 'GET /v1/credentials': () => ({ status: 200, body }) },
+      { cwd: outside },
+    );
+    expect(await t.code).toBe(0);
+    expect(t.s.io.outs.join('')).not.toContain('this worktree');
+    const j = run(
+      ['credentials', 'list', '--json'],
+      { 'GET /v1/credentials': () => ({ status: 200, body }) },
+      { cwd: outside },
+    );
+    expect(await j.code).toBe(0);
+    const rows = JSON.parse(j.s.io.outs.join('')).credentials;
+    expect(rows[0].scope).toBeNull();
+    expect(rows[1].scope).toEqual([{ project: 'p' }]);
+    expect('scope' in rows[2]).toBe(false);
+  });
+
   it('lists with `credentials ls` (the old name) as with `list`; both refuse extra arguments', async () => {
     for (const sub of ['list', 'ls']) {
       const r = run(['credentials', sub], {

@@ -12,6 +12,7 @@ import { SBX_EXIT, failed, type SbxCtx } from './commands.js';
 import { formatScope, sameScope, sameSelector, selectorMatches } from './credential-scope.js';
 import type { ResolvedTarget } from './credential-target.js';
 import { PRESETS } from './presets.js';
+import { repoId, repoRoot } from './push.js';
 
 interface PresetCredential {
   /** '' for the first; appended as NAME-<suffix> otherwise. */
@@ -345,13 +346,22 @@ export function listPresets(
 }
 
 /** `mocactl sbx credentials list` and `delete NAME`: the MOCA commands on the sandbox login. */
-export const listCredentials = (c: SbxCtx): Promise<number> =>
-  cmdCredentials(c.rt, c.io, {
+export async function listCredentials(c: SbxCtx, cwd: string): Promise<number> {
+  // Outside a git worktree nothing is marked; the list still works.
+  let thisProject: string | undefined;
+  try {
+    thisProject = await repoId(await repoRoot(cwd));
+  } catch {
+    thisProject = undefined;
+  }
+  return cmdCredentials(c.rt, c.io, {
     json: c.json,
     signal: c.signal,
     readiness: 'cp',
     onError: (err) => credentialFailure(c, err),
+    scopeColumn: thisProject === undefined ? {} : { thisProject },
   });
+}
 
 export const deleteCredential = (c: SbxCtx, name: string): Promise<number> =>
   cmdCredentialDelete(c.rt, c.io, {
