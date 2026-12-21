@@ -29,6 +29,33 @@ export function selectorProblem(s: CredentialSelector): string | undefined {
   return undefined;
 }
 
+/** Why a `--label key=value` list was refused, and the one entry that was. */
+export type LabelRefusal = { refused: 'malformed' | 'key' | 'duplicate'; key?: string; at: string };
+
+/**
+ * `--label key=value ...` as a label map, for `create` and a credential's target alike. Each key is
+ * checked before it is used (so `__proto__` is refused, not silently dropped as a property
+ * assignment would), and a key given twice is refused rather than the last one winning: either
+ * would make a stored scope wider than what was typed. The caller words the refusal: a label
+ * value is the user's and only some callers may echo it.
+ */
+export function parseLabelPairs(
+  raw: readonly string[],
+): { labels: Record<string, string> } | LabelRefusal {
+  const pairs: [string, string][] = [];
+  const seen = new Set<string>();
+  for (const l of raw) {
+    const m = /^([^=]+)=(.*)$/s.exec(l);
+    if (!m) return { refused: 'malformed', at: l };
+    const key = m[1]!;
+    if (!LABEL_KEY_RE.test(key)) return { refused: 'key', key, at: l };
+    if (seen.has(key)) return { refused: 'duplicate', key, at: l };
+    seen.add(key);
+    pairs.push([key, m[2]!]);
+  }
+  return { labels: Object.fromEntries(pairs) };
+}
+
 /** The selector as a string that is equal exactly when the selectors are (keys sorted). */
 export function canonicalSelector(s: CredentialSelector): string {
   return JSON.stringify(sortedEntries(s));

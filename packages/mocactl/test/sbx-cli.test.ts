@@ -1587,6 +1587,26 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     ).toBe(2);
   });
 
+  it('create refuses a repeated --label key and a bad key, sending nothing (#1411)', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({ 'POST /v1/sandboxes': () => ({ status: 201, body: sandbox() }) });
+    expect(
+      await sbxMain(['create', '--label', 'team=a', '--label', 'team=b'], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+      }),
+    ).toBe(2);
+    expect(io.errs.join('')).toContain("sbx: --label gives key 'team' twice");
+    expect(
+      await sbxMain(['create', '--label', '__proto__=x'], env, io, {
+        home,
+        fetchImpl: cp.fetchImpl,
+      }),
+    ).toBe(2);
+    expect(io.errs.join('')).toContain('sbx: --label keys must match');
+    expect(cp.calls).toEqual([]);
+  });
+
   it('create --lifetime sends idleLifetimeS and prints the lifetime (#770)', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({

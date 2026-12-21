@@ -129,6 +129,7 @@ import { commandUsage, typedWords } from '../core/usage.js';
 import { isModeName, MODE_NAMES, modeRank, UPGRADE_NEEDS_TTY } from './mode.js';
 import { cmdGet, cmdMode, cmdReset } from './lease-commands.js';
 import { cmdProc, parseProcArgs, PROC_FLAG_OWNER, type ProcArgs } from './proc.js';
+import { LABEL_KEY_RE, parseLabelPairs } from './credential-scope.js';
 
 /**
  * What an sbx sandbox is, before the usage on `--help` and a bare `mocactl sbx` (#599): the plain
@@ -1197,16 +1198,17 @@ function parseLifetimeFlag(io: Io, raw: string | undefined): number | undefined 
 }
 
 function parseLabels(io: Io, raw: string[]): Record<string, string> | undefined {
-  const labels: Record<string, string> = {};
-  for (const l of raw) {
-    const m = /^([^=]+)=(.*)$/s.exec(l);
-    if (!m) {
-      io.err(`sbx: --label must be key=value, got '${l}'`);
-      return undefined;
-    }
-    labels[m[1]!] = m[2]!;
-  }
-  return labels;
+  const parsed = parseLabelPairs(raw);
+  if (!('refused' in parsed)) return parsed.labels;
+  const got = sanitizeRemote(parsed.at);
+  io.err(
+    parsed.refused === 'malformed'
+      ? `sbx: --label must be key=value, got '${got}'`
+      : parsed.refused === 'key'
+        ? `sbx: --label keys must match ${LABEL_KEY_RE}, got '${got}'`
+        : `sbx: --label gives key '${sanitizeRemote(parsed.key!)}' twice`,
+  );
+  return undefined;
 }
 
 export async function sbxMain(

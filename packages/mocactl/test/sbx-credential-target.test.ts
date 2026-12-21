@@ -108,6 +108,24 @@ describe('resolveTarget (#1411 spec 4.2)', () => {
     );
   });
 
+  it('--label refuses __proto__ and a repeated key: the stored scope is never wider than typed', async () => {
+    const w = world();
+    const proto = await resolveTarget(
+      w.ctx(),
+      { ...none, labels: ['__proto__=x', 'team=a'] },
+      tmp('x-'),
+    );
+    expect(proto).toEqual({ usage: expect.stringContaining('scope label keys must match') });
+    const twice = await resolveTarget(
+      w.ctx(),
+      { ...none, labels: ['team=a', 'team=b'] },
+      tmp('x-'),
+    );
+    expect(twice).toEqual({ usage: '--label gives the same key twice' });
+    // The refusal never echoes what was typed: a label value is the user's.
+    expect(JSON.stringify(twice)).not.toContain('team=b');
+  });
+
   it('--sandbox takes the project of a name, an id, and a terminated one', async () => {
     const live = sandbox({ name: 'my-box', labels: { project: 'p1' } });
     const dead = sandbox({

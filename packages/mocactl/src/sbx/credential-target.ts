@@ -6,7 +6,7 @@
 import type { CredentialSelector } from '../api/types.js';
 import { sanitizeRemote } from '../core/sanitize.js';
 import { failed, resolveSandboxName, SANDBOX_NAME_RE, type SbxCtx } from './commands.js';
-import { selectorProblem } from './credential-scope.js';
+import { LABEL_KEY_RE, parseLabelPairs, selectorProblem } from './credential-scope.js';
 import { repoId, repoRoot } from './push.js';
 import { readBinding, SANDBOX_ID_RE } from './state.js';
 
@@ -44,12 +44,19 @@ export async function resolveTarget(
 }
 
 function fromLabels(raw: string[]): ResolvedTarget | { usage: string } {
-  const selector: CredentialSelector = {};
-  for (const l of raw) {
-    const m = /^([^=]+)=(.*)$/s.exec(l);
-    if (!m) return { usage: '--label must be key=value' };
-    selector[m[1]!] = m[2]!;
+  const parsed = parseLabelPairs(raw);
+  // The refusal names the rule, never what was typed.
+  if ('refused' in parsed) {
+    return {
+      usage:
+        parsed.refused === 'malformed'
+          ? '--label must be key=value'
+          : parsed.refused === 'key'
+            ? `scope label keys must match ${LABEL_KEY_RE}`
+            : '--label gives the same key twice',
+    };
   }
+  const selector: CredentialSelector = parsed.labels;
   const problem = selectorProblem(selector);
   return problem ? { usage: problem } : { selector };
 }
