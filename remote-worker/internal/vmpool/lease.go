@@ -80,6 +80,7 @@ type vmLease struct {
 	vm            VM
 	mode          Mode
 	started       time.Time     // the lease's first Exec, after Resume
+	serial        uint64        // unique per lease in this process (newVMLease)
 	lastEnd       time.Time     // the last Exec's end: idle is measured from here (spec §4)
 	idle          time.Duration // the resolved idle timeout (Config.leaseIdle), from the latest Exec
 	cacheDrop     time.Duration // the resolved page-cache drop delay (Config.leaseCacheDrop), from the latest Exec
@@ -111,7 +112,13 @@ type vmLease struct {
 	stopTracked bool
 }
 
-func newVMLease(vm VM) *vmLease { return &vmLease{vm: vm, gone: make(chan struct{})} }
+// leaseSerials numbers leases in this process, so a session record can tell one lease from
+// the next (lease_hints.go) even when two start at the same instant.
+var leaseSerials atomic.Uint64
+
+func newVMLease(vm VM) *vmLease {
+	return &vmLease{vm: vm, gone: make(chan struct{}), serial: leaseSerials.Add(1)}
+}
 
 // leaseVictim is a lease VM detached from its run, its key's execGate held by
 // whoever detached it. destroyLeaseVictims destroys it, then releases the gate.
@@ -793,7 +800,10 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 	defer cancel()
 	l.running, l.cancel = true, cancel
 	rp.lastExec = p.clk.Now()
+	var hintOut hintLines
+	hintCounted := p.hintExecStartLocked(rp, e.SessionID, rp.lastExec, &hintOut)
 	p.mu.Unlock()
+	hintOut.flush()
 
 	t0 := p.clk.Now()
 	c := Command{
@@ -868,6 +878,7 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 	p.mu.Lock()
 	now := p.clk.Now()
 	rp.lastExec = now
+	p.hintExecEndLocked(rp, e.SessionID, now, hintCounted)
 	live := rp.lease == l
 	if live {
 		l.running, l.cancel = false, nil

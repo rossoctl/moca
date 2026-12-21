@@ -116,6 +116,9 @@ type Spec struct {
 	IdleTimeoutS    uint32
 	Keepalive       bool
 	CacheDropAfterS uint32
+	// SessionID is Exec.session_id: the client session the Exec belongs to, "" for an
+	// untagged one. BashRunner ignores it; vmpool.Runner forwards it to the pool.
+	SessionID string
 	// Kind is Exec.kind (plan 5): KindCommand ("") for a command, else one of the process
 	// kinds below, in the guest protocol's spelling. A proto value the session does not know
 	// arrives as "unknown(<n>)", so a runner refuses it (UnknownKind) rather than running it

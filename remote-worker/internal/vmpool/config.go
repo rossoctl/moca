@@ -195,6 +195,8 @@ type Config struct {
 	// pointer, as 0 is an order: nil fills DefaultLeaseFPROrder, and LeaseFPROrderKernel
 	// sends none, leaving the guest kernel's. Per-Exec VMs always keep the kernel's.
 	LeaseFPROrder *int
+	// LeaseHints is SH_LEASE_HINTS (lease_hints.go); the zero value is LeaseHintsOff.
+	LeaseHints LeaseHintsMode
 }
 
 // Normalize fills defaults and then validates, returning the first violation.
@@ -259,6 +261,11 @@ func (c *Config) Normalize() error {
 	case CloudHypervisor, Firecracker, FakeVMM:
 	default:
 		return fmt.Errorf("vmpool: VMM %q is not one of %q, %q, %q", c.VMM, CloudHypervisor, Firecracker, FakeVMM)
+	}
+	switch c.LeaseHints {
+	case LeaseHintsOff, LeaseHintsShadow:
+	default:
+		return fmt.Errorf("vmpool: LeaseHints %s is not off or shadow", c.LeaseHints)
 	}
 	if c.SnapshotDir == "" {
 		return fmt.Errorf("vmpool: SnapshotDir is required (the golden snapshot has no default location)")

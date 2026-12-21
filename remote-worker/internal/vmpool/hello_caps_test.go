@@ -41,6 +41,35 @@ func TestHelloCapabilitiesAdvertiseLeaseProcessesOnlyWhenSupported(t *testing.T)
 	}
 }
 
+// A microVM worker advertises CapabilityLeaseHintsV1 when it serves leases and its hints are
+// not off; the relay sends hints only to a worker that does.
+func TestHelloCapabilitiesAdvertiseLeaseHints(t *testing.T) {
+	lease := []string{FeatureLeaseV1}
+	cases := []struct {
+		name     string
+		vmm      VMMKind
+		features []string
+		hints    LeaseHintsMode
+		want     int
+	}{
+		{"shadow with lease", Firecracker, lease, LeaseHintsShadow, 1},
+		{"off with lease", Firecracker, lease, LeaseHintsOff, 0},
+		{"shadow without lease-v1", Firecracker, nil, LeaseHintsShadow, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := HelloCapabilities(Config{VMM: c.vmm, ManifestFeatures: c.features, LeaseHints: c.hints},
+				[]string{"bash", CapabilityLeaseHintsV1})
+			if n := countOf(got, CapabilityLeaseHintsV1); n != c.want {
+				t.Fatalf("HelloCapabilities = %v: %s %d times, want %d", got, CapabilityLeaseHintsV1, n, c.want)
+			}
+		})
+	}
+	if CapabilityLeaseHintsV1 != "sbx:lease-hints-v1" {
+		t.Fatalf("CapabilityLeaseHintsV1 = %q: the relay matches the exact string sbx:lease-hints-v1", CapabilityLeaseHintsV1)
+	}
+}
+
 // A manifest that itself lists the reserved name (a build script's mistake, or a probe of
 // a tool by that name) never passes it on: only the worker's own rule advertises it.
 func TestHelloCapabilitiesNeverPassOnAReservedNameFromTheManifest(t *testing.T) {

@@ -181,18 +181,22 @@ const CapabilityLeaseProcessesV1 = "sbx:lease-processes-v1"
 
 // HelloCapabilities is what a microVM worker advertises in Hello: the snapshot manifest's
 // probed capabilities, in order, with CapabilityLeaseProcessesV1 added when, and only
-// when, LeaseProcessesSupported(cfg), and wexec.ReleaseCapability always (#338). The
-// manifest's own copy of either reserved name, if it has one, is never passed on: only
-// this rule advertises them.
+// when, LeaseProcessesSupported(cfg), CapabilityLeaseHintsV1 when the worker serves leases
+// and its LeaseHints is not off, and wexec.ReleaseCapability always (#338). The manifest's
+// own copy of a reserved name, if it has one, is never passed on: only this rule
+// advertises them.
 func HelloCapabilities(cfg Config, manifest []string) []string {
-	out := make([]string, 0, len(manifest)+2)
+	out := make([]string, 0, len(manifest)+3)
 	for _, c := range manifest {
-		if c != CapabilityLeaseProcessesV1 && c != wexec.ReleaseCapability {
+		if c != CapabilityLeaseProcessesV1 && c != CapabilityLeaseHintsV1 && c != wexec.ReleaseCapability {
 			out = append(out, c)
 		}
 	}
 	if LeaseProcessesSupported(cfg) {
 		out = append(out, CapabilityLeaseProcessesV1)
+	}
+	if LeaseSupported(cfg) && cfg.LeaseHints != LeaseHintsOff {
+		out = append(out, CapabilityLeaseHintsV1)
 	}
 	// The worker, not the snapshot, serves Release (#338): every vmpool worker does.
 	out = append(out, wexec.ReleaseCapability)

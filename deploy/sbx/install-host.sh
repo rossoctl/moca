@@ -83,9 +83,9 @@
 #   install-host.sh --agent DIR --token-file $SBX_ENV_DIR/workers/<id>.token --snapshot IMAGE --no-wait [--no-egress] [--force]
 # DIR is the host bundle (the agent passes /etc/sbx/host-agent): worker-defaults.env holds the
 # deployment's worker settings, exactly RELAY_ADDR, RELAY_TLS, SH_WORKSPACE_IDLE, SH_WORKSPACE_IMAGE_MB,
-# SH_LEASE_IDLE_CEILING_S, SH_LEASE_CACHE_DROP_S, SH_LEASE_CACHE_DROP_CEILING_S and SH_LEASE_FPR_ORDER
-# (any other line, a SANDBOX_TOKEN or SANDBOX_ID included, is refused, naming the key and not its
-# value), checked by the rules a bundle's worker.env is; relay-ca.crt, if present, is the relay's CA.
+# SH_LEASE_IDLE_CEILING_S, SH_LEASE_CACHE_DROP_S, SH_LEASE_CACHE_DROP_CEILING_S, SH_LEASE_FPR_ORDER
+# and, when set, SH_LEASE_HINTS (any other line, a SANDBOX_TOKEN or SANDBOX_ID included, is refused,
+# naming the key and not its value), checked by the rules a bundle's worker.env is; relay-ca.crt, if present, is the relay's CA.
 # The worker id is the template record's `worker` ($SBX_SRV/templates/IMAGE.json, which must exist),
 # and must be a template worker's (sbx_<template>_<12 hex>). The token file must be exactly
 # $SBX_ENV_DIR/workers/<id>.token, a regular file (not a symlink) owned by the user running this
@@ -242,6 +242,8 @@ DEFAULT_CACHE_DROP_S=30
 DEFAULT_CACHE_DROP_CEILING_S=1800
 # SH_LEASE_FPR_ORDER (#1349): microvm-worker's default, for a bundle from before setup.sh wrote it.
 DEFAULT_FPR_ORDER=4
+# SH_LEASE_HINTS: microvm-worker's default, for a bundle without the line (setup.sh writes none for off).
+DEFAULT_LEASE_HINTS=off
 DEFAULT_BUDGET_MB=8192
 # The unit's own values (sbx-worker@.service: SH_STANDBY_DEPTH, SH_MEMORY_RESERVE_MB) and the VMM's
 # fixed per-VM cost outside guest RAM (vmpool.DefaultVMOverheadBytes), for check_snapshot_ram.
@@ -868,10 +870,10 @@ remove_sampler() {
 
 # check_worker_settings ENV_FILE: the deployment's worker settings in a bundle's worker.env or the host
 # bundle's worker-defaults.env, each refused naming the setting and ENV_FILE. Sets W_ADDR, W_IDLE,
-# W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING and W_FPR_ORDER. SH_WORKSPACE_IMAGE_MB is not one:
-# the snapshot decides the workspace image (snapshot_workspace, from check_worker_target).
+# W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER and W_LEASE_HINTS.
+# SH_WORKSPACE_IMAGE_MB is not one: the snapshot decides the workspace image (snapshot_workspace, from check_worker_target).
 check_worker_settings() {
-  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order
+  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order hints
   addr="$(env_value RELAY_ADDR "$env")"
   [[ "$addr" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || die "RELAY_ADDR in $env must be host:port"
   [[ "$(env_value RELAY_TLS "$env")" == true ]] || die "RELAY_TLS in $env must be true"
@@ -907,8 +909,18 @@ check_worker_settings() {
   # No leading zero: 0 is an order, not padding, and check_host_value compares the bundle as a string.
   [[ "$fpr_order" == kernel || "$fpr_order" =~ ^(0|[1-9]|10)$ ]] ||
     die "SH_LEASE_FPR_ORDER in $env must be a page order from 0 to 10, or kernel"
+  hints="$(env_value SH_LEASE_HINTS "$env")"
+  if [[ -z "$hints" ]]; then
+    # As for the page order: absent keeps the worker's default, an empty line is refused.
+    if grep -q '^SH_LEASE_HINTS=' "$env"; then
+      die "SH_LEASE_HINTS in $env must be off or shadow"
+    fi
+    hints="$DEFAULT_LEASE_HINTS"
+  fi
+  # microvm-worker's values; on is not available yet.
+  [[ "$hints" =~ ^(off|shadow)$ ]] || die "SH_LEASE_HINTS in $env must be off or shadow"
   W_ADDR="$addr" W_IDLE="$idle" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
-  W_CACHE_DROP_CEILING="$cache_drop_ceiling" W_FPR_ORDER="$fpr_order"
+  W_CACHE_DROP_CEILING="$cache_drop_ceiling" W_FPR_ORDER="$fpr_order" W_LEASE_HINTS="$hints"
 }
 
 # check_snapshot_arg: --snapshot is given and names a directory, not a path.
@@ -943,8 +955,8 @@ check_worker_target() {
 
 # validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
 # CA to copy, if it exists) and, through check_worker_settings and check_worker_target, W_ADDR, W_IDLE,
-# W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_GUEST_MB, W_RECORD and
-# W_TEMPLATE.
+# W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS, W_GUEST_MB,
+# W_RECORD and W_TEMPLATE.
 # It writes nothing and touches no unit, so a refusal comes before install_egress starts one.
 validate_worker() {
   local env="$BUNDLE/worker.env" id tok
@@ -960,7 +972,7 @@ validate_worker() {
 
 # The keys of the host bundle's worker-defaults.env (see the header): validate_worker's keys of a
 # worker.env, minus SANDBOX_ID and SANDBOX_TOKEN.
-AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER'
+AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER SH_LEASE_HINTS'
 # A template worker's id, the relay's shape for a worker that attaches with a worker token:
 # sbx_<template id with - as _>_<12 hex>.
 TEMPLATE_WORKER_RE='^sbx_[a-z0-9_]+_[0-9a-f]{12}$'
@@ -1106,7 +1118,7 @@ check_template_record() {
 
 install_worker() {
   local id="$W_ID" addr="$W_ADDR" tok="$W_TOK" idle="$W_IDLE" image_mb="$W_IMAGE_MB" guest_mb="$W_GUEST_MB" ceiling="$W_IDLE_CEILING" cache_drop="$W_CACHE_DROP" ca=''
-  local cache_drop_ceiling="$W_CACHE_DROP_CEILING" fpr_order="$W_FPR_ORDER" ca_src="$W_CA_SRC"
+  local cache_drop_ceiling="$W_CACHE_DROP_CEILING" fpr_order="$W_FPR_ORDER" hints="$W_LEASE_HINTS" ca_src="$W_CA_SRC"
   install -d -m 0700 "$SBX_ENV_DIR" "$SBX_ENV_DIR/workers"
   if [[ -n "$AGENT_DIR" ]]; then
     # The old agent-installed line goes first, so a re-install that dies part way (or a host that
@@ -1145,8 +1157,8 @@ install_worker() {
       # The verify cache under SBX0's own tree, where template-build.sh's seed writes it.
       printf 'SH_VERIFY_CACHE_DIR=%s\n' "$SBX_SRV/verify-cache"
       printf 'SH_MAX_COMMITTED_MB=%s\nSH_WORKSPACE_IDLE=%s\nSH_WORKSPACE_IMAGE_MB=%s\n' "$BUDGET_MB" "$idle" "$image_mb"
-      printf 'SH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\n' \
-        "$ceiling" "$cache_drop" "$cache_drop_ceiling" "$fpr_order"
+      printf 'SH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\nSH_LEASE_HINTS=%s\n' \
+        "$ceiling" "$cache_drop" "$cache_drop_ceiling" "$fpr_order" "$hints"
       [[ -n "$NO_EGRESS" ]] || printf 'MOCA_EGRESS_CONTROL_SOCK=/run/moca-egress/control.sock\n'
     } >"$SBX_ENV_DIR/workers/$id.env"
   )

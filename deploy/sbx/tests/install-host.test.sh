@@ -102,7 +102,8 @@ for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' \
   'SH_LEASE_IDLE_CEILING_S=30m' 'SH_LEASE_IDLE_CEILING_S=1.5' 'SH_LEASE_IDLE_CEILING_S=0' 'SH_LEASE_IDLE_CEILING_S=299' 'SH_LEASE_IDLE_CEILING_S=86401' 'SH_LEASE_IDLE_CEILING_S= ' \
   'SH_LEASE_CACHE_DROP_S=30s' 'SH_LEASE_CACHE_DROP_S=-1' 'SH_LEASE_CACHE_DROP_S=030' 'SH_LEASE_CACHE_DROP_S=86401' 'SH_LEASE_CACHE_DROP_S= ' \
   'SH_LEASE_CACHE_DROP_CEILING_S=0' 'SH_LEASE_CACHE_DROP_CEILING_S=29' 'SH_LEASE_CACHE_DROP_CEILING_S=060' 'SH_LEASE_CACHE_DROP_CEILING_S=86401' 'SH_LEASE_CACHE_DROP_CEILING_S= ' \
-  'SH_LEASE_FPR_ORDER=11' 'SH_LEASE_FPR_ORDER=-1' 'SH_LEASE_FPR_ORDER=04' 'SH_LEASE_FPR_ORDER=4.5' 'SH_LEASE_FPR_ORDER=Kernel' 'SH_LEASE_FPR_ORDER= ' 'SH_LEASE_FPR_ORDER='; do
+  'SH_LEASE_FPR_ORDER=11' 'SH_LEASE_FPR_ORDER=-1' 'SH_LEASE_FPR_ORDER=04' 'SH_LEASE_FPR_ORDER=4.5' 'SH_LEASE_FPR_ORDER=Kernel' 'SH_LEASE_FPR_ORDER= ' 'SH_LEASE_FPR_ORDER=' \
+  'SH_LEASE_HINTS=on' 'SH_LEASE_HINTS=Shadow' 'SH_LEASE_HINTS=1' 'SH_LEASE_HINTS= ' 'SH_LEASE_HINTS='; do
   : >"$MOCK_LOG"
   # The bad line last: env_value takes the last one, so it overrides the valid idle before it.
   ! bash "$INSTALL" "$(bundle sbx_bad $'SH_WORKSPACE_IDLE=216h\n'"$extra"$'\n')" --snapshot default >"$TMP/out" 2>&1 || fail "accepted $extra"
@@ -133,7 +134,7 @@ pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (witho
 # py312 has a template record (template-build.sh's); default has none.
 mkdir -p "$SBX_SRV/templates" && printf '{\n  "schema": "moca-sbx-template/1",\n  "id": "py312",\n  "worker": "sbx_py312"\n}\n' >"$SBX_SRV/templates/py312.json"
 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_default'
-bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\nSH_LEASE_FPR_ORDER=kernel\n')" --snapshot py312 --budget-mb 8192 \
+bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\nSH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=shadow\n')" --snapshot py312 --budget-mb 8192 \
   >"$TMP/out" 2>&1 || fail 'install sbx_py312'
 
 A="$SBX_ENV_DIR/workers/sbx_default.env" B="$SBX_ENV_DIR/workers/sbx_py312.env"
@@ -159,6 +160,9 @@ grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=600' "$B" || fail "$B: SH_LEASE_CACHE_DR
 grep -qx 'SH_LEASE_FPR_ORDER=4' "$A" || fail "$A: SH_LEASE_FPR_ORDER is not the 4 default"
 grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$B" || fail "$B: SH_LEASE_FPR_ORDER is not the bundle's kernel"
 [[ "$(grep -c '^SH_LEASE_FPR_ORDER=' "$B")" == 1 ]] || fail "$B: SH_LEASE_FPR_ORDER written twice"
+grep -qx 'SH_LEASE_HINTS=off' "$A" || fail "$A: SH_LEASE_HINTS is not the off default"
+grep -qx 'SH_LEASE_HINTS=shadow' "$B" || fail "$B: SH_LEASE_HINTS is not the bundle's shadow"
+[[ "$(grep -c '^SH_LEASE_HINTS=' "$B")" == 1 ]] || fail "$B: SH_LEASE_HINTS written twice"
 [[ "$(grep -c '^SH_WORKSPACE_IDLE=' "$B")" == 1 ]] || fail "$B: SH_WORKSPACE_IDLE written twice"
 grep -qx 'SH_SNAPSHOT_IMAGE=py312' "$B" || fail 'snapshot not set'
 grep -qx 'SH_MAX_COMMITTED_MB=8192' "$B" || fail 'budget not set'
@@ -1423,6 +1427,7 @@ E="$SBX_ENV_DIR/workers/$W.env"
 grep -qx "SANDBOX_TOKEN_FILE=$SBX_ENV_DIR/workers/$W.token" "$E" && ! grep -q '^SANDBOX_TOKEN=' "$E" || fail 'the env file does not name the token file alone'
 grep -qx "SANDBOX_ID=$W" "$E" && grep -qx 'RELAY_ADDR=sbx-attach.apps.example.invalid:443' "$E" || fail 'SANDBOX_ID or RELAY_ADDR not from the record and the defaults'
 grep -qx 'SH_LEASE_FPR_ORDER=4' "$E" || fail 'an --agent bundle without the page order did not get the worker default 4'
+grep -qx 'SH_LEASE_HINTS=off' "$E" || fail 'an --agent bundle without lease hints did not get the worker default off'
 grep -qx "SH_TEMPLATE_RECORD=$SBX_SRV/templates/ag-0123456789ab.json" "$E" || fail 'the record is not wired'
 grep -qx "SH_CONTROL_SOCKET=/run/sbx/workers/$W/control.sock" "$E" || fail 'the agent install has no SH_CONTROL_SOCKET of its own'
 grep -qx "RELAY_CA_FILE=$SBX_ENV_DIR/workers/$W-relay-ca.crt" "$E" && cmp -s "$TMP/hostagent/relay-ca.crt" "$SBX_ENV_DIR/workers/$W-relay-ca.crt" ||
@@ -1436,11 +1441,12 @@ grep -qx "systemctl restart sbx-worker@$W.service" "$MOCK_LOG" || fail 'an agent
 grep -qF "sbx-worker@$W started; not waiting for it to attach (--no-wait)" "$TMP/out" || fail '--no-wait does not say it did not wait'
 [[ "$(cat "$SBX_ENV_DIR/workers/$W.token")" == aaa.bbb.ccc ]] || fail 'the install changed the token file'
 # A re-install with --force (decision 7) keeps both lines, once each, and takes the bundle's page order.
-bash "$INSTALL" --agent "$(abundle $'SH_LEASE_FPR_ORDER=kernel\n')" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
+bash "$INSTALL" --agent "$(abundle $'SH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=shadow\n')" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
   fail "--agent re-install with --force: $(cat "$TMP/out")"
 [[ "$(grep -c "^agent-installing $W\$" "$SBX_ENV_DIR/manifest")" == 1 && "$(grep -c "^agent-installed $W " "$SBX_ENV_DIR/manifest")" == 1 ]] ||
   fail "a re-install recorded an agent line twice: $(cat "$SBX_ENV_DIR/manifest")"
 grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$E" || fail "an --agent bundle's SH_LEASE_FPR_ORDER did not reach the worker env"
+grep -qx 'SH_LEASE_HINTS=shadow' "$E" || fail "an --agent bundle's SH_LEASE_HINTS did not reach the worker env"
 pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults (page order included), both manifest lines, not enabled for boot, no wait'
 
 # arefuse WHAT WANT ARGS...: exit 1, saying WANT, with no systemctl call and no file under $SBX_ENV_DIR

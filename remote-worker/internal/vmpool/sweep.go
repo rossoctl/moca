@@ -208,6 +208,8 @@ func (p *pool) armTickerLocked() {
 // closed pool ends no lease: Close has detached the idle ones and kept their open records
 // for worker_restart.
 func (p *pool) sweepLeases(now time.Time) {
+	var hintOut hintLines
+	defer hintOut.flush() // after every return's unlock
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -215,6 +217,7 @@ func (p *pool) sweepLeases(now time.Time) {
 	}
 	p.refreshLeaseChargesLocked()
 	vs := p.sweepLeasesLocked(now)
+	p.sweepHintSessionsLocked(now, &hintOut)
 	// After the sweep, so that a lease due to end for its own clocks ends with that reason,
 	// and its charge has already left committedLocked.
 	over := p.committedLocked() - (p.cfg.MaxCommittedBytes - p.cfg.MemoryReserveBytes)

@@ -262,13 +262,14 @@ GiB free, a host holds roughly 350 idle short sessions.
 ## Read the worker's journal
 
 The worker logs one `vmpool: exec` line per command, always on. It names the session's workspace,
-the kind, the VM that ran it, and the command's start (`start_ms`, epoch ms) and duration
+the client session that sent it (`session=`, the MCP server's session; `""` for an untagged
+Exec), the kind, the VM that ran it, and the command's start (`start_ms`, epoch ms) and duration
 (`dur_ms`), never the command itself. `start_ms` and `dur_ms` match the opt-in `exec-timing` line
 (`SH_EXEC_TIMING=1`), which adds the phases and the VM's CPU.
 
 ```
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688 priv_dirty_peak_kb=541696 priv_dirty_end_kb=539904 oom_kills=0 template="<template>" manifest="sha256:…"
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808 oom_kills=0 template="<template>" manifest="sha256:…"
+vmpool: exec req=… workspace_key="<session id>" session="" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688 priv_dirty_peak_kb=541696 priv_dirty_end_kb=539904 oom_kills=0 template="<template>" manifest="sha256:…"
+vmpool: exec req=… workspace_key="<session id>" session="" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808 oom_kills=0 template="<template>" manifest="sha256:…"
 ```
 
 The memory fields help you size a template:
@@ -316,6 +317,22 @@ vmpool: lease end workspace_key="<session id>" vm=vm-9 mode=lease reason=idle ag
   with headroom, or the lease's start price before the first sample.
 - After a worker restart, the line is rebuilt from the lease's state file, and these three fields
   are `-`.
+
+**Lease hints (shadow mode).** With `SH_LEASE_HINTS=shadow`, a worker logs each hint and each
+change to a session's record; leases still end as they do with hints off:
+
+```
+vmpool: lease hint workspace_key="<session id>" session="<mcp session>" kind=turn_end seq=… agent="claude-code" session_kind="" conversation="" background_tasks=0 ends_with_question=false at_ms=… now_ms=… lease=true outcome=applied state=after_turn state_age_ms=0
+vmpool: lease session workspace_key="<session id>" session="<mcp session>" event=keepalive_lost by=sweep agent="claude-code" session_kind="" state=waiting state_age_ms=… lease=true now_ms=…
+```
+
+- **`outcome`**: `applied`, `repeat` (already in that state), `stale` (`seq` not above the
+  last), or why the hint was ignored.
+- **`state`** and **`state_age_ms`**: the session's state and how long it has been in it, so
+  `now_ms - state_age_ms` is when it entered it.
+- **`lease`**: whether a lease was live. **`now_ms`**: the worker's clock, epoch ms.
+- At most 120 such lines per workspace a minute; a `lease hint lines suppressed` line counts the
+  rest.
 
 **Per build, without reading every line.** A worker that runs with `SH_DIAG_STATS_ADDR` (see "The
 host sampler" in the [Moca Sandbox runbook](../sandbox-service/runbook.md)) also reports these
