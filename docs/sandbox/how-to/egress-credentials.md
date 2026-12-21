@@ -99,15 +99,21 @@ Where a scoped credential applies to a destination, it replaces your unscoped on
 sandboxes keep using the unscoped credential. Two credentials for one destination at the same
 level are still refused.
 
-To change a scope later, without the secret:
+To change a scope later, without the secret (here `github-write` from above, and the unscoped
+`jira` credential from the previous section):
 
 ```bash
 mocactl sbx credentials grant github-write --label team=infra   # add a target (default: --here)
-mocactl sbx credentials revoke github-write --here              # remove one; the credential stays
-mocactl sbx credentials scope github-write --all                # reach every sandbox again
-mocactl sbx credentials grant github-read --only --here         # restrict an unscoped one: preview
-mocactl sbx credentials grant github-read --only --here --yes   # ... and write
+mocactl sbx credentials revoke github-write --label team=infra  # remove one; the credential stays
+mocactl sbx credentials grant jira --only --here                # restrict an unscoped one: preview
+mocactl sbx credentials grant jira --only --here --yes          # ... and write
+mocactl sbx credentials scope jira --all                        # reach every sandbox again
 ```
+
+`scope --all` and `grant --only` are refused (`409 destination_conflict`) when another of your
+credentials would then hold the same destination at the same level: `scope github-write --all` is,
+while `github-read` reaches every sandbox, and so is `grant github-read --only --here` in the
+worktree `github-write` is scoped to.
 
 `--label K=V` (repeatable) matches sandboxes that carry every label, set with `sbx create --label`;
 `--sandbox NAME` means the project of that sandbox. `grant --only` first lists the sandboxes that
