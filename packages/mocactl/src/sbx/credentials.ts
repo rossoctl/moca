@@ -188,10 +188,10 @@ export async function addCredential(
     return SBX_EXIT.usage;
   }
   const preset = o.preset !== undefined ? presetById(o.preset, catalog) : undefined;
+  let listed: CredentialDescriptor[] = [];
   if (o.target) {
     if (o.target.warning) c.io.err(`sbx: ${o.target.warning}`);
     // Before the secret is read: a control plane without scopes must never be handed it.
-    let listed: CredentialDescriptor[];
     try {
       listed = await c.api.listCredentials();
     } catch (err) {
@@ -241,6 +241,13 @@ export async function addCredential(
   }
   const stored: { name: string; hosts: string[] }[] = [];
   for (const w of writes) {
+    // A PUT replaces the whole credential, scope included: say so when that changes who gets it.
+    const before = listed.find((d) => d.name === w.name);
+    if (o.target && before && !sameScope(before.scope, [o.target.selector])) {
+      c.io.err(
+        `sbx: replacing the scope of '${sanitizeRemote(w.name)}' (${showScope(before.scope)}) with ${shown(o.target.selector)}`,
+      );
+    }
     try {
       await c.api.putCredential(
         w.name,
@@ -249,9 +256,13 @@ export async function addCredential(
     } catch (err) {
       const code = credentialFailure(c, err);
       if (stored.length > 0) {
+        // With a target, what was stored is checked next and deleted if it lost its scope.
         c.io.err(
           `sbx: stored ${stored.map((s) => sanitizeRemote(s.name)).join(', ')}, but not ${sanitizeRemote(w.name)}; ` +
-            'nothing is rolled back: fix the cause and re-run the same command',
+            (o.target
+              ? 'what was stored is kept only if it reads back with its scope'
+              : 'nothing is rolled back') +
+            ': fix the cause and re-run the same command',
         );
         // What was stored must still be scoped as sent, or it reaches every sandbox.
         if (o.target) await rollBackUnscoped(c, stored, [o.target.selector]);
@@ -439,19 +450,30 @@ function scopeWriteFailure(
     return SBX_EXIT.usage;
   }
   const code = credentialFailure(c, err);
-  // A refusal (the destination conflict) wrote nothing; any other failure may have landed.
-  if (!(err instanceof ApiError && err.status === 409)) {
+  // A 4xx is a refusal and wrote nothing; no answer, or a server error, may have landed.
+  const unanswered = !(err instanceof ApiError) || err.status === 0 || err.status >= 500;
+  if (unanswered) {
     c.io.err(
-      `sbx: credential '${n}': its scope may not have changed: run 'mocactl sbx credentials list' to check`,
+      `sbx: credential '${n}': its scope may or may not have changed: run 'mocactl sbx credentials list' to check`,
     );
   }
   return code;
 }
 
-/** The descriptor's scope as `--json` prints it. */
+/**
+ * The descriptor's scope as `--json` prints it, or `text`. An answer without a `scope` key says
+ * nothing of the scope now, so nothing is claimed (`--json` omits it rather than print `null`,
+ * which would read as every sandbox).
+ */
 function printScope(c: SbxCtx, name: string, d: CredentialDescriptor, text: string): void {
-  if (c.json) c.io.out(JSON.stringify({ name, scope: d.scope ?? null }) + '\n');
-  else c.io.err(text);
+  const known = 'scope' in d;
+  if (c.json) c.io.out(JSON.stringify(known ? { name, scope: d.scope ?? null } : { name }) + '\n');
+  else if (known) c.io.err(text);
+  else {
+    c.io.err(
+      `credential '${sanitizeRemote(name)}': scope changed, but the answer did not say to what: run 'mocactl sbx credentials list' to check`,
+    );
+  }
 }
 
 /** A scope as printed: label values come from the control plane (or a user), so no control characters. */
@@ -556,7 +578,17 @@ export async function revokeCredential(
       c.io.err(`sbx: credential '${n}' was not granted to ${shown(t.selector)}`);
       return { exit: SBX_EXIT.ok };
     }
-    return { scope: current.filter((s) => !sameSelector(s, t.selector)) };
+    // Removing the entry must also stop the credential reaching the target, or it changes nothing
+    // the user asked for: name the selector that still covers it.
+    const rest = current.filter((s) => !sameSelector(s, t.selector));
+    const still = rest.find((s) => selectorMatches(s, t.labels ?? t.selector));
+    if (still) {
+      c.io.err(
+        `sbx: credential '${n}' still applies through ${shown(still)}: revoke that one instead`,
+      );
+      return { exit: SBX_EXIT.usage };
+    }
+    return { scope: rest };
   });
   if (typeof r === 'number') return r;
   printScope(

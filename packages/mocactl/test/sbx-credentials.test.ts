@@ -850,6 +850,48 @@ describe('mocactl sbx credentials add with a target (#1411)', () => {
     expect(cp.calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual([
       '/v1/credentials/x',
     ]);
+    // The partial-write line and the rollback line cannot contradict each other.
+    const text = s.io.errs.join('\n');
+    expect(text).not.toContain('nothing is rolled back');
+    expect(text).toContain(
+      'sbx: stored x, but not x-api; what was stored is kept only if it reads back with its scope: fix the cause and re-run the same command',
+    );
+    expect(text).toContain("the control plane stored 'x' without its scope; deleted it");
+  });
+
+  it('replaces the scope of a listed credential with a line saying so, before the write', async () => {
+    const r = run(
+      ['credentials', 'add', 'g', '--host', 'a.example', '--label', 'a=1'],
+      {
+        'GET /v1/credentials': lists(
+          [{ name: 'g', scope: [{ x: '\x1b[31my' }] }],
+          [{ name: 'g', scope: [{ a: '1' }] }],
+        ),
+        'PUT /v1/credentials/g': ok,
+      },
+      { stdin: 'tok' },
+    );
+    expect(await r.code).toBe(0);
+    const errs = r.s.io.errs;
+    const at = errs.findIndex((e) => e.includes("sbx: replacing the scope of 'g' ("));
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(errs[at]).toMatch(/^sbx: replacing the scope of 'g' \(x=.*y\) with a=1$/);
+    expect(errs[at]).not.toContain('\x1b');
+    expect(at).toBeLessThan(errs.findIndex((e) => e.includes('stored credential g')));
+    // The same scope again is not a replacement.
+    const same = run(
+      ['credentials', 'add', 'g', '--host', 'a.example', '--label', 'a=1'],
+      {
+        'GET /v1/credentials': lists(
+          [{ name: 'g', scope: [{ a: '1' }] }],
+          [{ name: 'g', scope: [{ a: '1' }] }],
+        ),
+        'PUT /v1/credentials/g': ok,
+      },
+      { stdin: 'tok' },
+    );
+    expect(await same.code).toBe(0);
+    expect(same.text()).not.toContain('replacing the scope');
   });
 
   it('prints the target warning on stderr before the write', async () => {
@@ -1098,6 +1140,36 @@ describe('mocactl sbx credentials grant, revoke and scope --all (#1411)', () => 
     expect(patches(r).map((c) => c.body)).toEqual([{ scope: [X], expect: [A, X] }]);
   });
 
+  it('revoke --sandbox refuses when another selector still covers the sandbox, sending no PATCH', async () => {
+    const r = run(['credentials', 'revoke', 'g', '--sandbox', 'sbx-0123456789abcdef0123456789'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [{ project: 'P' }, { role: 'w' }] }),
+      'GET /v1/sandboxes/sbx-0123456789abcdef0123456789': () => ({
+        status: 200,
+        body: {
+          id: 'sbx-0123456789abcdef0123456789',
+          state: 'ready',
+          labels: { project: 'P', role: 'w' },
+        },
+      }),
+    });
+    expect(await r.code).toBe(2);
+    expect(patches(r)).toEqual([]);
+    expect(r.text()).toContain(
+      "sbx: credential 'g' still applies through role=w: revoke that one instead",
+    );
+  });
+
+  it('revoke of a present selector another one still covers says which, exit 2, no PATCH', async () => {
+    const r = run(['credentials', 'revoke', 'g', '--label', 'a=1', '--label', 'b=2'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [A, { a: '1' }] }),
+    });
+    expect(await r.code).toBe(2);
+    expect(patches(r)).toEqual([]);
+    expect(r.text()).toContain(
+      "sbx: credential 'g' still applies through a=1: revoke that one instead",
+    );
+  });
+
   it('revoke on an unscoped credential is refused', async () => {
     const r = run(['credentials', 'revoke', 'g', '--label', 'a=1'], {
       'GET /v1/credentials': list({ name: 'g', scope: null }),
@@ -1184,6 +1256,24 @@ describe('mocactl sbx credentials grant, revoke and scope --all (#1411)', () => 
     });
     expect(await r.code).toBe(2);
     expect(r.text()).toContain('github.com is held by another credential');
+  });
+
+  it('a PATCH answer without a scope key claims no scope', async () => {
+    for (const argv of [
+      ['credentials', 'grant', 'g', '--label', 'a=1'],
+      ['credentials', 'revoke', 'g', '--label', 'x=y'],
+      ['credentials', 'scope', 'g', '--all'],
+    ]) {
+      const r = run(argv, {
+        'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+        'PATCH /v1/credentials/g': () => ({ status: 200, body: { name: 'g' } }),
+      });
+      expect(await r.code, argv.join(' ')).toBe(0);
+      expect(r.text(), argv.join(' ')).not.toContain('now reaches');
+      expect(r.text(), argv.join(' ')).toContain(
+        "credential 'g': scope changed, but the answer did not say to what: run 'mocactl sbx credentials list' to check",
+      );
+    }
   });
 
   it('grant --json prints name and scope', async () => {
@@ -1304,14 +1394,30 @@ describe('mocactl sbx credentials grant, revoke: review round 1 (#1411)', () => 
     expect(r.cp.calls.filter((c) => c.path === '/v1/sandboxes')).toHaveLength(1);
   });
 
-  it('a 5xx on the PATCH names the credential and says its scope may not have changed', async () => {
-    const r = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+  it('a 5xx or a dead network on the PATCH says the scope may or may not have changed; a 4xx does not', async () => {
+    const NOTE =
+      "sbx: credential 'g': its scope may or may not have changed: run 'mocactl sbx credentials list' to check";
+    const five = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
       'GET /v1/credentials': list({ name: 'g', scope: [X] }),
       'PATCH /v1/credentials/g': () => ({ status: 500, body: { error: 'boom' } }),
     });
-    expect(await r.code).toBe(1);
-    expect(r.text()).toContain(
-      "sbx: credential 'g': its scope may not have changed: run 'mocactl sbx credentials list' to check",
-    );
+    expect(await five.code).toBe(1);
+    expect(five.text()).toContain(NOTE);
+    const net = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': () => new TypeError('fetch failed'),
+    });
+    expect(await net.code).toBe(4); // unreachable
+    expect(net.text()).toContain(NOTE);
+    const four = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': () => ({
+        status: 400,
+        body: { error: 'invalid_request', message: 'bad scope' },
+      }),
+    });
+    expect(await four.code).not.toBe(0);
+    expect(four.text()).toContain('bad scope');
+    expect(four.text()).not.toContain('may or may not have changed');
   });
 });
