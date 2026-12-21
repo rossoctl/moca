@@ -100,6 +100,25 @@ describe('ControlPlaneClient', () => {
     expect(calls[1].body.secret).toEqual({ token: 'x' });
   });
 
+  it('PATCHes a credential scope and returns the descriptor', async () => {
+    const cred = {
+      name: 'a/b',
+      kind: 'bearer',
+      consumer: 'sandbox-egress',
+      destination: { hosts: ['h'] },
+      binding: { header: 'Authorization', format: 'Bearer {token}' },
+      scope: [{ team: 'x' }],
+    };
+    const { fetch, calls } = scriptedFetch(json(cred));
+    const got = await client(fetch).updateCredentialScope('a/b', {
+      scope: [{ team: 'x' }],
+      expect: null,
+    });
+    expect(got).toEqual(cred);
+    expect(calls[0]).toMatchObject({ url: 'http://cp/v1/credentials/a%2Fb', method: 'PATCH' });
+    expect(calls[0].body).toEqual({ scope: [{ team: 'x' }], expect: null });
+  });
+
   it('throws a typed ApiError for an error response', async () => {
     const { fetch } = scriptedFetch(
       json({ error: 'credential_ambiguous', message: 'pick one' }, 400),

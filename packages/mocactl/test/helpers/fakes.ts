@@ -79,6 +79,7 @@ export function fakeControlPlane(
     mintSessionToken: async () => ({ token: 'st2', expiresAt: 4_000_000_000 }),
     listCredentials: async () => [],
     putCredential: async () => undefined,
+    updateCredentialScope: async (name, req) => credential(name, { scope: req.scope }),
     deleteCredential: async () => undefined,
     putConfigBundle: async (req) => ({ digest: req.digest, uploaded: true }),
     listConfigBundles: async () => ({ bundles: [] }),
