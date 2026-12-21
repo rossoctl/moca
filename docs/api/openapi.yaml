@@ -124,6 +124,7 @@ components:
             - idempotency_conflict
             - idempotency_in_flight
             - credential_unsafe
+            - scope_changed
             - destination_conflict
             - destination_ambiguous
             - no_credential
