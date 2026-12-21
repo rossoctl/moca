@@ -131,6 +131,8 @@ export interface SbxToken {
   execCa: string | null;
   /** The sandbox's current deadline (epoch seconds); absent from an older control plane. */
   sandboxExpiresAt?: number;
+  /** The scope minted (`["exec"]` or `["lease-hint"]`); absent from an older control plane: exec. */
+  scope?: string[];
 }
 
 /**
@@ -768,14 +770,23 @@ export class SandboxApiClient extends ControlPlaneClient {
   /**
    * `signal` aborts the request (`rm`'s bounded lease step). `activity: false` asks the control
    * plane not to count the mint as use; an activity mint sends no body (older control planes).
+   * `scope: 'lease-hint'` mints a hint-only token, always with `activity: false`, which an older
+   * control plane that ignores `scope` still reads; a 401 is not refreshed and retried.
    */
   mintSandboxToken(
     id: string,
-    opts: { signal?: AbortSignal; activity?: boolean } = {},
+    opts: { signal?: AbortSignal; activity?: boolean; scope?: 'exec' | 'lease-hint' } = {},
   ): Promise<SbxToken> {
+    const body =
+      opts.scope === 'lease-hint'
+        ? { scope: ['lease-hint'], activity: false }
+        : opts.activity === false
+          ? { activity: false }
+          : undefined;
     return this.json('POST', `/v1/sandboxes/${encodeURIComponent(id)}/token`, {
       signal: opts.signal,
-      ...(opts.activity === false ? { body: { activity: false } } : {}),
+      ...(body ? { body } : {}),
+      ...(opts.scope === 'lease-hint' ? { retried: true } : {}),
     });
   }
 

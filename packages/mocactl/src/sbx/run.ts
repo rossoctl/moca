@@ -27,7 +27,7 @@ import {
   refusedBeforeStart,
   type ExecFactory,
 } from './exec.js';
-import { serveSbxMcp, stdioTransport } from './mcp.js';
+import { serveSbxMcp, stdioTransport, type McpSessionOptions } from './mcp.js';
 import { noticingExec, printNotices } from './notices.js';
 
 /** `put`'s timeout, per Exec: a write of at most 14 MiB, well inside any token's life (no extra mint). */
@@ -376,9 +376,17 @@ export async function cmdPut(
   }
 }
 
+/** Runs `fn` on SIGTERM until the returned function is called. */
+export type OnTerminate = (fn: () => void) => () => void;
+const onSigterm: OnTerminate = (fn) => {
+  process.once('SIGTERM', fn);
+  return () => void process.removeListener('SIGTERM', fn);
+};
+
 /**
- * `mocactl sbx mcp` (SBX0 §6.4): serves until the client closes stdin or the signal aborts. Only
- * MCP frames go to stdout; a failure to start is reported on stderr.
+ * `mocactl sbx mcp` (SBX0 §6.4): serves until the client closes stdin, the signal aborts, or
+ * SIGTERM, which shuts it down as the signal does (its `session-end` sent first). Only MCP frames
+ * go to stdout; a failure to start is reported on stderr.
  */
 export async function cmdMcp(
   c: SbxCtx,
@@ -386,11 +394,24 @@ export async function cmdMcp(
   transport?: Transport,
   factory?: ExecFactory,
   images = true,
+  so: McpSessionOptions & { onTerminate?: OnTerminate } = {},
 ): Promise<number> {
+  const term = new AbortController();
+  const off = (so.onTerminate ?? onSigterm)(() => term.abort());
+  const signal = c.signal ? AbortSignal.any([c.signal, term.signal]) : term.signal;
   try {
-    await serveSbxMcp(c, id, transport ?? (await stdioTransport()), factory, images);
+    await serveSbxMcp(
+      { ...c, signal },
+      id,
+      transport ?? (await stdioTransport()),
+      factory,
+      images,
+      so,
+    );
     return SBX_EXIT.ok;
   } catch (err) {
-    return execFailed(c, err);
+    return execFailed({ ...c, signal }, err);
+  } finally {
+    off();
   }
 }

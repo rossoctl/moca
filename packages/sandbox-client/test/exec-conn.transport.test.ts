@@ -8,6 +8,7 @@ import { Server, ServerCredentials, status, type ServerWritableStream } from '@g
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ExecKind,
+  HintKind,
   LeaseEvent,
   LeaseOp,
   LeaseStatus,
@@ -19,6 +20,7 @@ import {
   type ExecRequest,
   type LeaseControlRequest,
   type LeaseControlResponse,
+  type LeaseHintRequest,
   type LeaseKeepaliveRequest,
   type ReleaseRequest,
   type ReleaseResponse,
@@ -55,6 +57,7 @@ type UnaryAnswer<R> = { code: number; details: string } | typeof HANG | R;
 interface LeaseBehaviour {
   control?: (req: LeaseControlRequest) => UnaryAnswer<LeaseControlResponse>;
   keepalive?: (req: LeaseKeepaliveRequest) => UnaryAnswer<object>;
+  hint?: (req: LeaseHintRequest) => UnaryAnswer<object>;
   release?: (req: ReleaseRequest) => UnaryAnswer<ReleaseResponse>;
 }
 
@@ -84,6 +87,7 @@ async function fakeRelay(
   const aborts: { req: AbortRequest; auth: string | undefined }[] = [];
   const controls: { req: LeaseControlRequest; auth: string | undefined }[] = [];
   const keepalives: { req: LeaseKeepaliveRequest; auth: string | undefined }[] = [];
+  const hints: { req: LeaseHintRequest; auth: string | undefined }[] = [];
   const releases: { req: ReleaseRequest; auth: string | undefined }[] = [];
   const cancelled: number[] = [];
   const handled = conditions();
@@ -119,6 +123,7 @@ async function fakeRelay(
     ),
     leaseControl: watched(unary(controls, lease.control)),
     leaseKeepalive: watched(unary(keepalives, lease.keepalive)),
+    leaseHint: watched(unary(hints, lease.hint)),
     release: watched(unary(releases, lease.release)),
   });
   const creds = tls
@@ -135,6 +140,7 @@ async function fakeRelay(
     cancelled,
     controls,
     keepalives,
+    hints,
     releases,
     until: handled.until,
     untilLength: handled.untilLength,
@@ -1228,10 +1234,22 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
     const r = await fakeRelay(ok);
     const { c } = conn(r.addr);
     await expect(c.leaseKeepalive()).resolves.toBeUndefined();
-    // This client sends no session fields yet (lease hints): the MCP server's senders add them later.
+    await expect(
+      c.leaseKeepalive({ sessionId: 'ms_1', agent: 'claude-code', sessionKind: 'attended' }),
+    ).resolves.toBeUndefined();
+    // No session given: the anonymous session, as a client that predates the fields.
     expect(r.keepalives).toEqual([
       {
         req: { sandboxId: 'sbx_default', sessionId: '', agent: '', sessionKind: '' },
+        auth: 'Bearer stale',
+      },
+      {
+        req: {
+          sandboxId: 'sbx_default',
+          sessionId: 'ms_1',
+          agent: 'claude-code',
+          sessionKind: 'attended',
+        },
         auth: 'Bearer stale',
       },
     ]);
@@ -1242,6 +1260,82 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
       name: 'LeaseControlError',
       code: 'denied',
     });
+  });
+
+  it('sends a lease hint once under the held token, not counted as use', async () => {
+    const r = await fakeRelay(ok);
+    const { c, asks } = conn(r.addr);
+    await c.leaseHint({
+      sessionId: 'ms_1',
+      kind: 'turn-end',
+      seq: 2 ** 50,
+      agent: 'claude-code',
+      atUnixMs: 1_800_000_000_123,
+    });
+    expect(r.hints).toEqual([
+      {
+        req: {
+          sandboxId: 'sbx_default',
+          sessionId: 'ms_1',
+          kind: HintKind.HINT_KIND_TURN_END,
+          seq: 2 ** 50,
+          agent: 'claude-code',
+          atUnixMs: 1_800_000_000_123,
+          backgroundTasks: 0,
+          endsWithQuestion: false,
+          sessionKind: '',
+          conversationId: '',
+        },
+        auth: 'Bearer stale',
+      },
+    ]);
+    expect(asks).toEqual([{ force: false, minValidS: 60, activity: false }]);
+    for (const [kind, want] of [
+      ['turn-start', HintKind.HINT_KIND_TURN_START],
+      ['waiting-on-user', HintKind.HINT_KIND_WAITING_ON_USER],
+      ['session-end', HintKind.HINT_KIND_SESSION_END],
+    ] as const) {
+      await c.leaseHint({ sessionId: 'ms_1', kind });
+      expect(r.hints.at(-1)!.req.kind).toBe(want);
+    }
+  });
+
+  it("a lease hint is never retried or re-minted: any refusal is the caller's to log", async () => {
+    for (const [code, name] of [
+      [status.UNAUTHENTICATED, 'unauthenticated'],
+      [status.UNIMPLEMENTED, 'failed'],
+      [status.PERMISSION_DENIED, 'denied'],
+      [status.UNAVAILABLE, 'unavailable'],
+    ] as const) {
+      const r = await fakeRelay(ok, undefined, { hint: () => ({ code, details: 'no' }) });
+      const { c, asks } = conn(r.addr);
+      await expect(c.leaseHint({ sessionId: 'ms_1', kind: 'turn-end' })).rejects.toMatchObject({
+        name: 'LeaseControlError',
+        code: name,
+        grpcCode: code,
+      });
+      expect(r.hints).toHaveLength(1);
+      expect(asks).toEqual([{ force: false, minValidS: 60, activity: false }]);
+    }
+    // The caller's signal reaches the token ask, so a pending mint ends with it.
+    const ok2 = await fakeRelay(ok);
+    const live = new AbortController();
+    const withSignal = conn(ok2.addr);
+    await withSignal.c.leaseHint({ sessionId: 'ms_1', kind: 'turn-end' }, { signal: live.signal });
+    expect(withSignal.asks[0]!.signal).toBe(live.signal);
+    // A relay that never answers: the deadline ends the call.
+    const hung = await fakeRelay(ok, undefined, { hint: () => HANG });
+    await expect(
+      conn(hung.addr).c.leaseHint({ sessionId: 'ms_1', kind: 'turn-end' }, { deadlineMs: 0 }),
+    ).rejects.toMatchObject({ code: 'timeout' });
+    // Already cancelled: nothing is sent.
+    const ac = new AbortController();
+    ac.abort();
+    const none = await fakeRelay(ok);
+    await expect(
+      conn(none.addr).c.leaseHint({ sessionId: 'ms_1', kind: 'turn-end' }, { signal: ac.signal }),
+    ).rejects.toMatchObject({ code: 'cancelled' });
+    expect(none.hints).toEqual([]);
   });
 
   it('retries a lease call once with a forced fresh token after UNAUTHENTICATED (P4-R7)', async () => {
@@ -1412,6 +1506,15 @@ describe('SandboxExecConn process calls (plan 5, spec §7)', () => {
     // A short timeout of its own, so it fits the held token rather than minting a fresh one.
     expect(e.timeoutS).toBe(60);
     expect(r.seen[0]!.req.sandboxId).toBe('sbx_default');
+    expect(e.sessionId).toBe('');
+  });
+
+  it("every Exec carries the connection's session, the process kinds' too", async () => {
+    const r = await fakeRelay(answers('{"id":"3","name":"web","pid":412}', [end]));
+    const { c } = conn(r.addr, { sessionId: 'ms_1' });
+    await c.process('start', { command: 'sleep 9', name: 'web' });
+    await c.exec('true').catch(() => undefined);
+    expect(r.seen.map((x) => x.req.exec!.sessionId)).toEqual(['ms_1', 'ms_1']);
   });
 
   it('list sends PROCESS_LIST with no command and reads the table, oldest first, ages by this clock', async () => {

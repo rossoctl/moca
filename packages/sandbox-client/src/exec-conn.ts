@@ -4,7 +4,9 @@ import { credentials, Metadata, status, type ServiceError } from '@grpc/grpc-js'
 import {
   Exec as ExecMessage,
   ExecKind,
+  HintKind,
   LeaseControlRequest,
+  LeaseHintRequest,
   LeaseKeepaliveRequest,
   LeaseOp,
   ProcessArgs,
@@ -398,6 +400,8 @@ export interface TokenRequest {
    * sandbox_deleted.
    */
   activity: boolean;
+  /** Ends this ask (a mint it waits on); the hint's own bound. */
+  signal?: AbortSignal;
 }
 
 export interface SandboxTokenGrant {
@@ -442,6 +446,8 @@ export interface ExecConnOptions {
    * Exec, after its token, so the flag can follow the mode of each re-minted token (P4-R6).
    */
   keepalive?: boolean | (() => boolean);
+  /** `Exec.session_id` on every Exec: the MCP server's session (empty: the anonymous session). */
+  sessionId?: string;
 }
 
 export interface ExecOptions {
@@ -488,6 +494,45 @@ const BACKSTOP_MARGIN_S = 90;
 const LEASE_STATUS_BACKSTOP_MS = 30_000;
 const LEASE_MUTATE_BACKSTOP_MS = 32 * 60_000;
 const LEASE_KEEPALIVE_BACKSTOP_MS = 15_000;
+/** A lease hint's default deadline: the relay answers at once, and a lost hint costs little. */
+const LEASE_HINT_DEADLINE_MS = 5_000;
+
+/** The lease hint kinds a sender names (sandbox.proto HintKind). */
+export const LEASE_HINT_KINDS = [
+  'turn-start',
+  'turn-end',
+  'waiting-on-user',
+  'session-end',
+] as const;
+export type LeaseHintKindName = (typeof LEASE_HINT_KINDS)[number];
+const HINT_KINDS: Record<LeaseHintKindName, HintKind> = {
+  'turn-start': HintKind.HINT_KIND_TURN_START,
+  'turn-end': HintKind.HINT_KIND_TURN_END,
+  'waiting-on-user': HintKind.HINT_KIND_WAITING_ON_USER,
+  'session-end': HintKind.HINT_KIND_SESSION_END,
+};
+
+/** A keepalive's session: which MCP server sends it, and its agent once known. */
+export interface LeaseSessionFields {
+  sessionId?: string;
+  agent?: string;
+  sessionKind?: string;
+}
+
+/** One fact about a session's turns (sandbox.proto LeaseHintRequest; the sandbox is the conn's). */
+export interface LeaseHint {
+  sessionId: string;
+  kind: LeaseHintKindName;
+  /** The sender's increasing stamp for the session; 0 is unordered. */
+  seq?: number;
+  agent?: string;
+  /** The sender's clock (epoch ms), for logs only. */
+  atUnixMs?: number;
+  backgroundTasks?: number;
+  endsWithQuestion?: boolean;
+  sessionKind?: string;
+  conversationId?: string;
+}
 /** Release's backstop (#338): the relay's own 15 s timeout plus a margin. */
 const RELEASE_BACKSTOP_MS = 30_000;
 
@@ -866,9 +911,17 @@ export class SandboxExecConn {
     return name;
   };
 
-  /** Records harness liveness for a live lease (spec §4, §8.3); the relay answers OK at once. */
-  leaseKeepalive = async (): Promise<void> => {
-    const req = LeaseKeepaliveRequest.fromPartial({ sandboxId: this.o.sandboxId });
+  /**
+   * Records harness liveness for a live lease (spec §4, §8.3); the relay answers OK at once. `s`
+   * names the session sending it.
+   */
+  leaseKeepalive = async (s: LeaseSessionFields = {}): Promise<void> => {
+    const req = LeaseKeepaliveRequest.fromPartial({
+      sandboxId: this.o.sandboxId,
+      sessionId: s.sessionId ?? '',
+      agent: s.agent ?? '',
+      sessionKind: s.sessionKind ?? '',
+    });
     await this.leaseCall(
       false,
       (md) =>
@@ -882,6 +935,58 @@ export class SandboxExecConn {
           ),
         ),
     );
+  };
+
+  /**
+   * One lease hint, sent once under the held token (not counted as use). Never retried and never
+   * re-minted, a token refusal included: any failure is a lost hint, a LeaseControlError for the
+   * caller to log. `deadlineMs` bounds the call (default 5 s); an abort of `signal` cancels it.
+   */
+  leaseHint = async (
+    h: LeaseHint,
+    opts: { signal?: AbortSignal; deadlineMs?: number } = {},
+  ): Promise<void> => {
+    const req = LeaseHintRequest.fromPartial({
+      sandboxId: this.o.sandboxId,
+      sessionId: h.sessionId,
+      kind: HINT_KINDS[h.kind],
+      seq: h.seq ?? 0,
+      agent: h.agent ?? '',
+      atUnixMs: h.atUnixMs ?? 0,
+      backgroundTasks: h.backgroundTasks ?? 0,
+      endsWithQuestion: h.endsWithQuestion ?? false,
+      sessionKind: h.sessionKind ?? '',
+      conversationId: h.conversationId ?? '',
+    });
+    const { signal } = opts;
+    if (signal?.aborted) throw new LeaseControlError('cancelled', 'the lease hint was cancelled');
+    const { token } = await this.o.token({
+      force: false,
+      minValidS: TOKEN_MARGIN_S,
+      activity: false,
+      ...(signal ? { signal } : {}),
+    });
+    const md = new Metadata();
+    md.set('authorization', `Bearer ${token}`);
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new LeaseControlError('cancelled', 'the lease hint was cancelled'));
+        return;
+      }
+      const call = this.client.leaseHint(
+        req,
+        md,
+        // Real wall time: grpc-js measures the deadline against the system clock.
+        { deadline: Date.now() + (opts.deadlineMs ?? LEASE_HINT_DEADLINE_MS) },
+        (e) => {
+          signal?.removeEventListener('abort', cancel);
+          if (e) reject(LeaseControlError.fromStatus(e.code, e.details || e.message));
+          else resolve();
+        },
+      );
+      const cancel = () => call.cancel();
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
   };
 
   /**
@@ -1031,6 +1136,7 @@ export class SandboxExecConn {
               : (this.o.keepalive ?? false),
           kind: kind.kind,
           ...(kind.process ? { process: kind.process } : {}),
+          sessionId: this.o.sessionId ?? '',
         }),
       },
       md,

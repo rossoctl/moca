@@ -596,9 +596,11 @@ describe('mocactl sbx doctor, the command', () => {
     const h = cli();
     expect(await h.run(['doctor'])).toBe(0);
     const lines = h.out().trimEnd().split('\n');
-    expect(lines).toHaveLength(6);
+    expect(lines).toHaveLength(7);
     for (const l of lines) expect(l).toMatch(/^ok - /);
     expect(lines[3]).toMatch(/^ok - exec: one `true` in a fresh VM: \d+ ms$/);
+    // The bound repository's live `sbx mcp` sessions, for `sbx hint`.
+    expect(lines[6]).toMatch(/^ok - hint sessions: none /);
   });
 
   it('exits 1 with FAIL and the fix when a check fails; a warning alone exits 0', async () => {
@@ -629,7 +631,7 @@ describe('mocactl sbx doctor, the command', () => {
     expect(await h.run(['doctor', '--json'])).toBe(0);
     const j = JSON.parse(h.out());
     expect(j.ok).toBe(true);
-    expect(j.checks).toHaveLength(6);
+    expect(j.checks).toHaveLength(7);
     expect(j.checks[0]).toMatchObject({ name: 'login', ok: true });
   });
 
