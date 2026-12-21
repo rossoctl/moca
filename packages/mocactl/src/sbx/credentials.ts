@@ -9,7 +9,7 @@ import { CREDENTIAL_NAME, descriptionProblem, secretFromStdin } from '../core/cr
 import { sanitizeRemote } from '../core/sanitize.js';
 import { cmdCredentialDelete, cmdCredentials } from '../headless.js';
 import { SBX_EXIT, failed, type SbxCtx } from './commands.js';
-import { sameScope } from './credential-scope.js';
+import { formatScope, sameScope, sameSelector, selectorMatches } from './credential-scope.js';
 import type { ResolvedTarget } from './credential-target.js';
 import { PRESETS } from './presets.js';
 
@@ -361,3 +361,170 @@ export const deleteCredential = (c: SbxCtx, name: string): Promise<number> =>
     readiness: 'cp',
     onError: (err) => credentialFailure(c, err),
   });
+
+/** What a scope edit decides, from the scope it read: send this one, or stop with this exit. */
+type ScopeEdit = { scope: CredentialSelector[] | null } | { exit: number };
+
+/**
+ * Reads `name`, lets `edit` choose the new scope, and sends it with `expect` set to what was read,
+ * so a change made in between is a `scope_changed` and not a lost update. One `scope_changed` is
+ * read again and retried; the second is the server's to explain. Returns the answered descriptor,
+ * or the exit code.
+ */
+async function editScope(
+  c: SbxCtx,
+  name: string,
+  edit: (current: CredentialSelector[] | null, attempt: number) => Promise<ScopeEdit> | ScopeEdit,
+): Promise<CredentialDescriptor | number> {
+  const n = sanitizeRemote(name);
+  for (let attempt = 0; ; attempt++) {
+    let listed: CredentialDescriptor[];
+    try {
+      listed = await c.api.listCredentials();
+    } catch (err) {
+      return credentialFailure(c, err);
+    }
+    const d = listed.find((x) => x.name === name);
+    if (!d) {
+      c.io.err(`sbx: no credential '${n}'`);
+      return SBX_EXIT.usage;
+    }
+    if (!('scope' in d)) {
+      c.io.err(`sbx: ${SCOPES_UNSUPPORTED}`);
+      return SBX_EXIT.usage;
+    }
+    const current = d.scope ?? null;
+    const next = await edit(current, attempt);
+    if ('exit' in next) return next.exit;
+    try {
+      return await c.api.updateCredentialScope(name, { scope: next.scope, expect: current });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'scope_changed') {
+        if (attempt === 0) continue;
+        c.io.err(
+          `sbx: credential '${n}': ${sanitizeRemote(err.message)}; its scope is unchanged, run the command again`,
+        );
+        return SBX_EXIT.failed;
+      }
+      if (err instanceof ApiError && err.status === 404 && err.code === 'credential_not_found') {
+        c.io.err(`sbx: no credential '${n}' (deleted while its scope was being changed)`);
+        return SBX_EXIT.usage;
+      }
+      // The list answered, so egress is on: a route that is not there is a control plane without scopes.
+      if (err instanceof ApiError && err.status === 404 && err.code === 'not_found') {
+        c.io.err(`sbx: ${SCOPES_UNSUPPORTED}`);
+        return SBX_EXIT.usage;
+      }
+      return credentialFailure(c, err);
+    }
+  }
+}
+
+/** The descriptor's scope as `--json` prints it. */
+function printScope(c: SbxCtx, name: string, d: CredentialDescriptor, text: string): void {
+  if (c.json) c.io.out(JSON.stringify({ name, scope: d.scope ?? null }) + '\n');
+  else c.io.err(text);
+}
+
+const shown = (s: CredentialSelector): string => formatScope([s]);
+
+/** `mocactl sbx credentials grant NAME [TARGET] [--only [--yes]]`. */
+export async function grantCredential(
+  c: SbxCtx,
+  name: string,
+  t: ResolvedTarget,
+  o: { only: boolean; yes: boolean },
+): Promise<number> {
+  const n = sanitizeRemote(name);
+  if (t.warning) c.io.err(`sbx: ${t.warning}`);
+  const r = await editScope(c, name, async (current, attempt) => {
+    if (current === null) {
+      if (!o.only) {
+        c.io.err(
+          `sbx: credential '${n}' already reaches every sandbox: store a second credential for the stronger token with a target (it takes precedence where it applies), or run 'grant ${n} --only' to restrict this one`,
+        );
+        return { exit: SBX_EXIT.usage };
+      }
+      // Narrowing is what the user is told before it is done: who stops getting the credential.
+      if (attempt === 0 || !o.yes) {
+        let losing: string[];
+        try {
+          losing = (await c.api.listSandboxes())
+            .filter((s) => s.state === 'ready' && !selectorMatches(t.selector, s.labels ?? {}))
+            .map((s) => `${sanitizeRemote(s.id)}${s.name ? ` (${sanitizeRemote(s.name)})` : ''}`);
+        } catch (err) {
+          return { exit: failed(c, err) };
+        }
+        c.io.err(
+          losing.length === 0
+            ? `sbx: no sandbox of yours would stop getting '${n}'`
+            : `sbx: '${n}' would stop reaching ${losing.length} of your sandboxes: ${losing.join(', ')}`,
+        );
+      }
+      if (!o.yes) {
+        c.io.err('sbx: preview: no scope changed: run again with --yes to write it');
+        return { exit: SBX_EXIT.ok };
+      }
+      return { scope: [t.selector] };
+    }
+    if (current.some((s) => sameSelector(s, t.selector))) {
+      c.io.err(`sbx: credential '${n}' already has ${shown(t.selector)}`);
+      return { exit: SBX_EXIT.ok };
+    }
+    return { scope: [...current, t.selector] };
+  });
+  if (typeof r === 'number') return r;
+  printScope(c, name, r, `credential '${n}' now reaches ${formatScope(r.scope)}`);
+  return SBX_EXIT.ok;
+}
+
+/** `mocactl sbx credentials revoke NAME [TARGET]`: scopes are allow-lists, so this removes one entry. */
+export async function revokeCredential(
+  c: SbxCtx,
+  name: string,
+  t: ResolvedTarget,
+): Promise<number> {
+  const n = sanitizeRemote(name);
+  if (t.warning) c.io.err(`sbx: ${t.warning}`);
+  const r = await editScope(c, name, (current) => {
+    if (current === null) {
+      c.io.err(
+        `sbx: credential '${n}' reaches every sandbox and scopes have no deny entries: run 'grant ${n} --only' with each target that should keep it`,
+      );
+      return { exit: SBX_EXIT.usage };
+    }
+    if (!current.some((s) => sameSelector(s, t.selector))) {
+      // Another selector may still cover the target: removing nothing must not read as "revoked".
+      const labels = t.labels ?? t.selector;
+      const via = current.find((s) => selectorMatches(s, labels));
+      if (via) {
+        c.io.err(
+          `sbx: credential '${n}' still applies through ${shown(via)}: revoke that one instead`,
+        );
+        return { exit: SBX_EXIT.usage };
+      }
+      c.io.err(`sbx: credential '${n}' was not granted to ${shown(t.selector)}`);
+      return { exit: SBX_EXIT.ok };
+    }
+    return { scope: current.filter((s) => !sameSelector(s, t.selector)) };
+  });
+  if (typeof r === 'number') return r;
+  printScope(
+    c,
+    name,
+    r,
+    r.scope != null && r.scope.length === 0
+      ? `credential '${n}' now reaches no sandbox; 'mocactl sbx credentials delete ${n}' removes it`
+      : `credential '${n}' now reaches ${formatScope(r.scope)}`,
+  );
+  return SBX_EXIT.ok;
+}
+
+/** `mocactl sbx credentials scope NAME --all`: every sandbox again. */
+export async function scopeAllCredential(c: SbxCtx, name: string): Promise<number> {
+  const n = sanitizeRemote(name);
+  const r = await editScope(c, name, () => ({ scope: null }));
+  if (typeof r === 'number') return r;
+  printScope(c, name, r, `credential '${n}' now reaches every sandbox`);
+  return SBX_EXIT.ok;
+}

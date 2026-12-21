@@ -130,12 +130,15 @@ describe('resolveTarget (#1411 spec 4.2)', () => {
     const cwd = tmp('x-');
     expect(await resolveTarget(w.ctx(), { ...none, sandbox: 'my-box' }, cwd)).toEqual({
       selector: { project: 'p1' },
+      labels: { project: 'p1' },
     });
     expect(await resolveTarget(w.ctx(), { ...none, sandbox: SBX }, cwd)).toEqual({
       selector: { project: 'p1' },
+      labels: { project: 'p1' },
     });
     expect(await resolveTarget(w.ctx(), { ...none, sandbox: 'old-box' }, cwd)).toEqual({
       selector: { project: 'p2' },
+      labels: { project: 'p2' },
     });
     expect(await resolveTarget(w.ctx(), { ...none, sandbox: 'bare' }, cwd)).toEqual({
       usage: 'sandbox bare has no project label: use --label instead',

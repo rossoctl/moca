@@ -838,3 +838,315 @@ describe('mocactl sbx credentials add with a target (#1411)', () => {
     expect(r.cp.calls).toEqual([]);
   });
 });
+
+describe('mocactl sbx credentials grant, revoke and scope --all (#1411)', () => {
+  const list =
+    (...cs: unknown[]): Handler =>
+    () => ({ status: 200, body: { credentials: cs } });
+  /** The list answers each of `answers` in turn, then repeats the last. */
+  const seq = (...answers: unknown[][]): Handler => {
+    let n = 0;
+    return () => ({
+      status: 200,
+      body: { credentials: answers[Math.min(n++, answers.length - 1)] },
+    });
+  };
+  const patched =
+    (scope: unknown): Handler =>
+    () => ({ status: 200, body: { name: 'g', scope } });
+  const changed: Handler = () => ({
+    status: 409,
+    body: { error: 'scope_changed', message: 'the credential scope changed; read it again' },
+  });
+  const patches = (r: ReturnType<typeof run>) => r.cp.calls.filter((c) => c.method === 'PATCH');
+  const A = { a: '1', b: '2' };
+  const X = { x: 'y' };
+
+  it('grant adds the selector and sends expect equal to the listed scope', async () => {
+    const r = run(['credentials', 'grant', 'g', '--label', 'role=w'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': patched([X, { role: 'w' }]),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r).map((c) => c.body)).toEqual([{ scope: [X, { role: 'w' }], expect: [X] }]);
+  });
+
+  it('grant to a selector already present sends nothing and exits 0', async () => {
+    const r = run(['credentials', 'grant', 'g', '--label', 'b=2', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [A] }),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r)).toEqual([]);
+    expect(r.text()).toContain("sbx: credential 'g' already has a=1,b=2");
+  });
+
+  it('grant defaults to --here: the worktree project', async () => {
+    const wt = repo();
+    const project = await repoId(wt);
+    const r = run(
+      ['credentials', 'grant', 'g'],
+      {
+        'GET /v1/credentials': list({ name: 'g', scope: [] }),
+        'PATCH /v1/credentials/g': patched([{ project }]),
+      },
+      { cwd: wt },
+    );
+    expect(await r.code).toBe(0);
+    expect(patches(r).map((c) => c.body)).toEqual([{ scope: [{ project }], expect: [] }]);
+  });
+
+  it('grant on an unscoped credential is refused (exit 2, no PATCH)', async () => {
+    const r = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: null }),
+    });
+    expect(await r.code).toBe(2);
+    expect(patches(r)).toEqual([]);
+    expect(r.text()).toContain(
+      "sbx: credential 'g' already reaches every sandbox: store a second credential for the stronger token with a target (it takes precedence where it applies), or run 'grant g --only' to restrict this one",
+    );
+  });
+
+  it('grant --only on an unscoped credential previews the sandboxes that lose it and writes nothing', async () => {
+    const mk = (id: string, state: string, labels: Record<string, string>) => ({
+      id,
+      owner: 'o',
+      name: null,
+      template: 't',
+      state,
+      reason: null,
+      createdAt: 1,
+      expiresAt: 2,
+      terminatedAt: null,
+      labels,
+      idleTimeoutS: 0,
+    });
+    const r = run(['credentials', 'grant', 'g', '--only', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: null }),
+      'GET /v1/sandboxes': () => ({
+        status: 200,
+        body: {
+          sandboxes: [
+            mk('sbx-keep', 'ready', { a: '1' }),
+            mk('sbx-lose', 'ready', { a: '2' }),
+            mk('sbx-dead', 'terminated', { a: '2' }),
+          ],
+        },
+      }),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r)).toEqual([]);
+    expect(r.text()).toContain('sbx-lose');
+    expect(r.text()).not.toContain('sbx-keep');
+    expect(r.text()).not.toContain('sbx-dead');
+    expect(r.text()).toContain('sbx: preview: no scope changed: run again with --yes to write it');
+  });
+
+  it('grant --only --yes sends scope [selector] with expect null', async () => {
+    const r = run(['credentials', 'grant', 'g', '--only', '--yes', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: null }),
+      'GET /v1/sandboxes': () => ({ status: 200, body: { sandboxes: [] } }),
+      'PATCH /v1/credentials/g': patched([{ a: '1' }]),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r).map((c) => c.body)).toEqual([{ scope: [{ a: '1' }], expect: null }]);
+  });
+
+  it('grant --only on a scoped credential just grants', async () => {
+    const r = run(['credentials', 'grant', 'g', '--only', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': patched([X, { a: '1' }]),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r)).toHaveLength(1);
+  });
+
+  it('grant retries once after scope_changed with a recomputed expect', async () => {
+    let n = 0;
+    const r = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': seq(
+        [{ name: 'g', scope: [X] }],
+        [{ name: 'g', scope: [X, { q: '1' }] }],
+      ),
+      'PATCH /v1/credentials/g': (req) =>
+        n++ === 0 ? changed(req) : patched([X, { q: '1' }, { a: '1' }])(req),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r).map((c) => c.body)).toEqual([
+      { scope: [X, { a: '1' }], expect: [X] },
+      { scope: [X, { q: '1' }, { a: '1' }], expect: [X, { q: '1' }] },
+    ]);
+  });
+
+  it('a second scope_changed prints the server message and exits 1', async () => {
+    const r = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': changed,
+    });
+    expect(await r.code).toBe(1);
+    expect(patches(r)).toHaveLength(2);
+    expect(r.text()).toContain("credential 'g': the credential scope changed; read it again");
+  });
+
+  it('a missing name is "no credential", exit 2; no scope key is the unsupported copy', async () => {
+    const none = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'other', scope: null }),
+    });
+    expect(await none.code).toBe(2);
+    expect(none.text()).toContain("sbx: no credential 'g'");
+    for (const verb of ['grant', 'revoke']) {
+      const old = run(['credentials', verb, 'g', '--label', 'a=1'], {
+        'GET /v1/credentials': list({ name: 'g' }),
+      });
+      expect(await old.code).toBe(2);
+      expect(old.text()).toContain('sbx: this control plane does not support credential scopes');
+      expect(patches(old)).toEqual([]);
+    }
+    const all = run(['credentials', 'scope', 'g', '--all'], {
+      'GET /v1/credentials': list({ name: 'g' }),
+    });
+    expect(await all.code).toBe(2);
+    expect(patches(all)).toEqual([]);
+  });
+
+  it('a PATCH answered not_found (route gone between list and write) is unsupported, not egress-off', async () => {
+    const r = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+    });
+    expect(await r.code).toBe(2);
+    expect(r.text()).toContain('sbx: this control plane does not support credential scopes');
+  });
+
+  it('a credential deleted between the list and the PATCH is named', async () => {
+    const r = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': () => ({ status: 404, body: { error: 'credential_not_found' } }),
+    });
+    expect(await r.code).toBe(2);
+    expect(r.text()).toContain("sbx: no credential 'g'");
+  });
+
+  it('revoke --label b=2 --label a=1 removes the equal selector {a:1,b:2} (Review Focus 3)', async () => {
+    const r = run(['credentials', 'revoke', 'g', '--label', 'b=2', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [A, X] }),
+      'PATCH /v1/credentials/g': patched([X]),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r).map((c) => c.body)).toEqual([{ scope: [X], expect: [A, X] }]);
+  });
+
+  it('revoke on an unscoped credential is refused', async () => {
+    const r = run(['credentials', 'revoke', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: null }),
+    });
+    expect(await r.code).toBe(2);
+    expect(patches(r)).toEqual([]);
+    expect(r.text()).toContain(
+      "sbx: credential 'g' reaches every sandbox and scopes have no deny entries: run 'grant g --only' with each target that should keep it",
+    );
+  });
+
+  it('revoke of an absent selector another one still covers says which, exit 2', async () => {
+    const r = run(
+      ['credentials', 'revoke', 'g', '--label', 'a=1', '--label', 'b=2', '--label', 'c=3'],
+      {
+        'GET /v1/credentials': list({ name: 'g', scope: [{ a: '1' }] }),
+      },
+    );
+    expect(await r.code).toBe(2);
+    expect(patches(r)).toEqual([]);
+    expect(r.text()).toContain(
+      "sbx: credential 'g' still applies through a=1: revoke that one instead",
+    );
+  });
+
+  it("revoke --sandbox matches other selectors against the sandbox record's labels", async () => {
+    const r = run(['credentials', 'revoke', 'g', '--sandbox', 'sbx-0123456789abcdef0123456789'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [{ role: 'w' }] }),
+      'GET /v1/sandboxes/sbx-0123456789abcdef0123456789': () => ({
+        status: 200,
+        body: {
+          id: 'sbx-0123456789abcdef0123456789',
+          state: 'ready',
+          labels: { project: 'p1', role: 'w' },
+        },
+      }),
+    });
+    expect(await r.code).toBe(2);
+    expect(r.text()).toContain("sbx: credential 'g' still applies through role=w");
+    expect(patches(r)).toEqual([]);
+  });
+
+  it('revoke of an absent selector nothing covers says it was not granted, exit 0', async () => {
+    const r = run(['credentials', 'revoke', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r)).toEqual([]);
+    expect(r.text()).toContain("sbx: credential 'g' was not granted to a=1");
+  });
+
+  it('revoking the last selector sends [] and says the credential now reaches no sandbox', async () => {
+    const r = run(['credentials', 'revoke', 'g', '--label', 'x=y'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': patched([]),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r).map((c) => c.body)).toEqual([{ scope: [], expect: [X] }]);
+    expect(r.text()).toContain(
+      "credential 'g' now reaches no sandbox; 'mocactl sbx credentials delete g' removes it",
+    );
+  });
+
+  it('scope --all sends scope null; --json prints name and scope from the answer', async () => {
+    const r = run(['credentials', 'scope', 'g', '--all', '--json'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': patched(null),
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r).map((c) => c.body)).toEqual([{ scope: null, expect: [X] }]);
+    expect(JSON.parse(r.s.io.outs.join(''))).toEqual({ name: 'g', scope: null });
+  });
+
+  it('scope --all prints a destination_conflict as it does for add (exit 2)', async () => {
+    const r = run(['credentials', 'scope', 'g', '--all'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': () => ({
+        status: 409,
+        body: {
+          error: 'destination_conflict',
+          message: 'github.com is held by another credential',
+        },
+      }),
+    });
+    expect(await r.code).toBe(2);
+    expect(r.text()).toContain('github.com is held by another credential');
+  });
+
+  it('grant --json prints name and scope', async () => {
+    const r = run(['credentials', 'grant', 'g', '--label', 'a=1', '--json'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [] }),
+      'PATCH /v1/credentials/g': patched([{ a: '1' }]),
+    });
+    expect(await r.code).toBe(0);
+    expect(JSON.parse(r.s.io.outs.join(''))).toEqual({ name: 'g', scope: [{ a: '1' }] });
+  });
+
+  it('flag misuse is a usage error with no request', async () => {
+    for (const argv of [
+      ['credentials', 'grant', 'g', '--yes'],
+      ['credentials', 'revoke', 'g', '--only'],
+      ['credentials', 'add', 'g', '--preset', 'github', '--only'],
+      ['credentials', 'list', '--yes'],
+      ['credentials', 'grant', 'g', '--only', '--yes', '--dry-run'],
+      ['credentials', 'scope', 'g'],
+      ['credentials', 'scope', 'g', '--all', '--label', 'a=1'],
+      ['credentials', 'grant', 'g', '--all'],
+      ['list', '--only'],
+      ['credentials', 'grant'],
+    ]) {
+      const r = run(argv, {});
+      expect(await r.code, argv.join(' ')).toBe(2);
+      expect(r.cp.calls, argv.join(' ')).toEqual([]);
+    }
+  });
+});

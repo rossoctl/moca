@@ -1822,7 +1822,9 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     ]) {
       expect(await sbxMain(argv, env, io, opts), argv.join(' ')).toBe(2);
     }
-    expect(io.errs.join('\n')).toContain('--all only applies to list and templates deactivate');
+    expect(io.errs.join('\n')).toContain(
+      '--all only applies to list, templates deactivate and credentials scope',
+    );
     expect(cp.calls).toEqual([]);
   });
 

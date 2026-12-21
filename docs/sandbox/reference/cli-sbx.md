@@ -257,6 +257,19 @@ the credentials the host swaps in:
                                                  (repeatable); --sandbox: only the sandboxes of
                                                  the project of sandbox S (an id or name); with
                                                  none the credential reaches every sandbox
+  mocactl sbx credentials grant NAME [--here | --label K=V ... | --sandbox S] [--only [--yes]] [--json]
+                                                 add that target to the sandboxes NAME reaches;
+                                                 --here (the default): this worktree's project;
+                                                 --label: sandboxes with every K=V (repeatable);
+                                                 --sandbox: the project of sandbox S (an id or name);
+                                                 a credential that reaches every sandbox is
+                                                 narrowed only with --only, which previews the
+                                                 sandboxes that would lose it, and --yes writes
+  mocactl sbx credentials revoke NAME [--here | --label K=V ... | --sandbox S] [--json]
+                                                 remove that target (as grant's --here, --label
+                                                 and --sandbox name it); the credential is kept
+  mocactl sbx credentials scope NAME --all [--json]
+                                                 --all: NAME reaches every sandbox again
   mocactl sbx credentials presets [--json]       the presets `add --preset` knows
   mocactl sbx credentials delete NAME            delete one
 

@@ -18,6 +18,8 @@ export interface TargetFlags {
 
 export interface ResolvedTarget {
   selector: CredentialSelector;
+  /** `--sandbox`: every label the sandbox carries, for telling which selectors cover it. */
+  labels?: Record<string, string>;
   /** Printed on stderr before the write: the bound sandbox will not match the selector. */
   warning?: string;
 }
@@ -100,11 +102,12 @@ async function fromSandbox(
     id = r;
   }
   try {
-    const project = (await c.api.getSandbox(id)).labels?.project;
+    const labels = (await c.api.getSandbox(id)).labels;
+    const project = labels?.project;
     if (typeof project !== 'string' || project === '') {
       return { usage: `sandbox ${shown} has no project label: use --label instead` };
     }
-    return { selector: { project } };
+    return { selector: { project }, labels };
   } catch (err) {
     return { exit: failed(c, err) };
   }
