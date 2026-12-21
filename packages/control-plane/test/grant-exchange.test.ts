@@ -92,6 +92,23 @@ describe('issueTurnGrants (MI1 §6.2)', () => {
     expect((sbx as { egress: string[] }).egress).not.toContain('my-anthropic');
   });
 
+  it('lists only unscoped egress credentials in the grant', async () => {
+    await seedEgress(d, 'github-read', 'github.com');
+    const w = parseCredentialBody('github-write', {
+      kind: 'bearer',
+      consumer: 'sandbox-egress',
+      destination: { hosts: ['github.com'] },
+      secret: { token: 'ghp-fake' }, // notsecret
+    });
+    w.descriptor.scope = [{ project: 'p1' }];
+    await d.credentials.put('github:1234', w);
+    const res = await issueTurnGrants(await sessionToken(d), d);
+    const sbx = verifyGrant(res.sandboxGrant, d.grantVerifyKeys!, SANDBOX_GRANT_AUDIENCE, {
+      now: nowS(d),
+    });
+    expect((sbx as { egress: string[] }).egress).toEqual(['github-read']);
+  });
+
   it('omits cfg when the session binds no bundle', async () => {
     const res = await issueTurnGrants(await sessionToken(d), d);
     expect(res.cfg).toBeUndefined();
