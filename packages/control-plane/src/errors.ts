@@ -72,6 +72,7 @@ export const CP_ERROR_CODES = [
   'credential_not_found',
   'credential_unavailable',
   'credential_unsafe',
+  'scope_changed',
   'destination_conflict',
   'destination_ambiguous',
   'no_credential',
@@ -228,6 +229,9 @@ const STATUS: Record<CpErrorCode, number> = {
   credential_unavailable: 503,
   // 500: a stored egress secret renders to a header value with CR/LF/NUL; never forwarded.
   credential_unsafe: 500,
+  // 409: a scope write's `expect` is not the credential's scope now: another writer changed it since
+  // the client read it, and nothing was written. Read again, then write (spec §3.2).
+  scope_changed: 409,
   // 409: another credential of the owner already holds the identical normalized destination.
   destination_conflict: 409,
   // 500: two of an owner's egress destinations are identical; stored state from a write race.

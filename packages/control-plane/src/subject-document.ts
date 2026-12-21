@@ -3,7 +3,13 @@ import { forLog } from './audit-log.js';
 import { countAsync } from './counters.js';
 import { open, seal, type Opened } from './envelope.js';
 import { CpError } from './errors.js';
-import type { Consumer, CredentialDescriptor, StoredCredential } from './credential-store.js';
+import { parseScope, sameScope, type Scope } from './credential-scope.js';
+import type {
+  Consumer,
+  CredentialDescriptor,
+  PutOptions,
+  StoredCredential,
+} from './credential-store.js';
 
 /**
  * The at-rest shape the non-Kubernetes stores share (file-store.ts, vault-store.ts): ONE document
@@ -40,9 +46,21 @@ export interface SubjectDocument {
   [field: string]: unknown;
 }
 
+/**
+ * A scoped credential's real hosts and scope. The entry's own `descriptor.destination.hosts` is
+ * written EMPTY beside it, so a reader that predates scopes (it parses the descriptor and ignores
+ * `scoped`) sees a credential with no destinations and injects it nowhere -- never into every sandbox.
+ */
+interface ScopedRecord {
+  hosts: string[];
+  scope: Scope;
+}
+
 interface Entry {
   descriptor: CredentialDescriptor;
   sealed: string;
+  /** Present only for a scoped credential. */
+  scoped?: ScopedRecord;
 }
 
 export const emptyDocument = (): SubjectDocument => ({ v: 1, credentials: {} });
@@ -85,16 +103,43 @@ function parseEntry(name: string, entry: unknown): Entry | null {
   ) {
     return null;
   }
+  const descriptor: CredentialDescriptor = {
+    name,
+    kind: d.kind,
+    consumer: d.consumer as Consumer,
+    destination: { hosts: d.destination.hosts as string[] },
+    binding: d.binding as unknown as CredentialDescriptor['binding'],
+    endpoint: typeof d.endpoint === 'string' ? d.endpoint : null,
+  };
+  if (!Object.hasOwn(entry, 'scoped')) return { descriptor, sealed: entry.sealed };
+  // A scoped entry. Anything short of the exact scoped form is UNREADABLE, never read as unscoped:
+  // an entry this code half-understands must not become one that applies to every sandbox.
+  const sc = entry.scoped;
+  if (!isRecord(sc) || descriptor.destination.hosts.length !== 0) return null;
+  if (!Array.isArray(sc.hosts) || !sc.hosts.every((h) => typeof h === 'string')) return null;
+  let scope: Scope | null;
+  try {
+    scope = parseScope(sc.scope);
+  } catch {
+    return null;
+  }
+  if (scope === null) return null;
+  const hosts = sc.hosts as string[];
   return {
-    descriptor: {
-      name,
-      kind: d.kind,
-      consumer: d.consumer as Consumer,
-      destination: { hosts: d.destination.hosts as string[] },
-      binding: d.binding as unknown as CredentialDescriptor['binding'],
-      endpoint: typeof d.endpoint === 'string' ? d.endpoint : null,
-    },
+    descriptor: { ...descriptor, destination: { hosts }, scope },
     sealed: entry.sealed,
+    scoped: { hosts, scope },
+  };
+}
+
+/** The stored entry for `descriptor` and `sealed`: split form when `scope` is set, else unscoped. */
+function toEntry(descriptor: CredentialDescriptor, sealed: string): Record<string, unknown> {
+  const { scope, ...plain } = descriptor;
+  if (scope === undefined) return { descriptor: plain, sealed };
+  return {
+    descriptor: { ...plain, destination: { hosts: [] } },
+    sealed,
+    scoped: { hosts: plain.destination.hosts, scope },
   };
 }
 
@@ -107,13 +152,63 @@ export function withCredential(
   keks: Buffer[],
   subject: string,
   cred: StoredCredential,
+  opts?: PutOptions,
 ): SubjectDocument {
-  const { descriptor, secret } = cred;
-  const entry: Entry = {
-    descriptor,
-    sealed: seal(keks, subject, descriptor.name, JSON.stringify(secret)),
-  };
+  const { secret } = cred;
+  let descriptor = cred.descriptor;
+  if (opts?.keepScope) {
+    // A rotation names no scope: the stored one stands. An entry that is unreadable AND carries a
+    // `scoped` key may be a scoped credential this code cannot read; overwriting it unscoped would
+    // widen it, so refuse and let the owner delete and re-add it.
+    const name = descriptor.name;
+    const raw = Object.hasOwn(doc.credentials, name) ? doc.credentials[name] : undefined;
+    const stored = raw === undefined ? null : parseEntry(name, raw);
+    if (raw !== undefined && stored === null && isRecord(raw) && Object.hasOwn(raw, 'scoped')) {
+      throw new CpError(
+        'invalid_request',
+        `credential '${name}' is unreadable: delete it and add it again`,
+      );
+    }
+    const { scope: _drop, ...rest } = descriptor;
+    descriptor = stored?.descriptor.scope ? { ...rest, scope: stored.descriptor.scope } : rest;
+  }
+  const entry = toEntry(descriptor, seal(keks, subject, descriptor.name, JSON.stringify(secret)));
   return { ...doc, credentials: { ...doc.credentials, [descriptor.name]: entry } };
+}
+
+/**
+ * A copy with `name`'s scope set to `scope` (`null` = unscoped), `sealed` untouched. `expect` is the
+ * scope the caller read: a different stored scope means someone else changed it since, so nothing is
+ * written (`scope_changed`). Only an egress credential has a scope.
+ */
+export function withScope(
+  doc: SubjectDocument,
+  name: string,
+  expect: Scope | null,
+  scope: Scope | null,
+): { doc: SubjectDocument; descriptor: CredentialDescriptor } {
+  const entry = Object.hasOwn(doc.credentials, name)
+    ? parseEntry(name, doc.credentials[name])
+    : null;
+  if (!entry) throw new CpError('credential_not_found', `no credential named '${name}'`);
+  if (entry.descriptor.consumer !== 'sandbox-egress') {
+    throw new CpError('invalid_request', 'a scope is only valid for consumer: sandbox-egress');
+  }
+  if (!sameScope(entry.descriptor.scope, expect)) {
+    throw new CpError(
+      'scope_changed',
+      "the credential's scope changed since it was read; read it again",
+    );
+  }
+  const { scope: _old, ...rest } = entry.descriptor;
+  const descriptor: CredentialDescriptor = scope === null ? rest : { ...rest, scope };
+  return {
+    doc: {
+      ...doc,
+      credentials: { ...doc.credentials, [name]: toEntry(descriptor, entry.sealed) },
+    },
+    descriptor,
+  };
 }
 
 /** A copy without `name`, everything else as stored; the input document is not mutated. */

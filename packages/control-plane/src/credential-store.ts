@@ -1,5 +1,6 @@
 import { CpError } from './errors.js';
 import { checkEgressBindings } from './egress-binding.js';
+import type { Scope } from './credential-scope.js';
 import { formatDestination, parseDestination } from './egress-destination.js';
 
 /**
@@ -112,6 +113,18 @@ export interface CredentialDescriptor {
   binding: CredentialBinding | CredentialBinding[];
   /** Full gateway origin; meaningful only for consumer `inference`, else null (spec §6.2). */
   endpoint: string | null;
+  /**
+   * Which sandboxes this credential applies to (consumer `sandbox-egress` only; spec §3.2).
+   * `undefined` is unscoped (every sandbox), `[]` is dormant (none), else the sandbox label selectors
+   * it applies to. Stored apart from `destination` so an older reader sees no hosts, never "all".
+   */
+  scope?: Scope;
+}
+
+/** Options for a credential write. */
+export interface PutOptions {
+  /** Keep the stored credential's scope (a rotation does not name one); the request's is ignored. */
+  keepScope?: boolean;
 }
 
 /** The single binding every non-egress consumer holds (parse refuses an array for them). */

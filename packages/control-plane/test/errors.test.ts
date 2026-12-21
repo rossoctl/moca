@@ -79,6 +79,7 @@ const EXPECTED: Record<CpErrorCode, number> = {
   credential_not_found: 404,
   credential_unavailable: 503,
   credential_unsafe: 500,
+  scope_changed: 409,
   destination_conflict: 409,
   destination_ambiguous: 500,
   no_credential: 404,
