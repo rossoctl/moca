@@ -1,8 +1,10 @@
 # `sbx` scoped egress credentials: limit a credential to some of the owner's sandboxes — Design
 
-Version: 0.2 — December 21, 2026
+Version: 0.3 — December 21, 2026
 v0.2 settles the two open items (§12) and records the builder review: the Kubernetes store refuses
 scopes, `mocactl` proves support before a scoped write, and `--here` handles older bindings.
+v0.3 (PR #1416 review): a rotation's `put` re-attaches the stored scope inside its write, and an
+entry with both shapes is unreadable, not unscoped (§3.2, §9).
 Status: Proposed.
 Issue: [#1411](https://github.com/rossoctl/moca/issues/1411).
 Decision record: [ADR-0053](../adrs/0053-sbx-egress-credential-scopes.md).
@@ -220,11 +222,21 @@ credential:
 
 - **File and Vault (subject document).** A scoped entry stores `descriptor.destination.hosts: []`
   and an entry-level `scoped: {hosts: [...], scope: [...]}` beside `descriptor` and `sealed`. An
-  unscoped entry is stored exactly as today. A new reader takes the hosts and scope from `scoped`
-  when it is present and `destination.hosts` is empty; otherwise the entry is unscoped. An old
-  reader lists the credential with no destinations, and its lookup never matches it.
-- A `scoped` record that does not parse makes the **credential** unreadable (skipped, as a bad
-  row is today). It is never read as unscoped.
+  unscoped entry is stored exactly as today, with no `scoped` record. A new reader reads an entry
+  with a `scoped` record and an empty `destination.hosts` as scoped, taking the hosts and scope
+  from `scoped`, and an entry with no `scoped` record as unscoped. An old reader lists a scoped
+  credential with no destinations, and its lookup never matches it.
+- **Keeping the scope on rotation.** Today's `withCredential` builds the written entry afresh as
+  `{descriptor, sealed}` and carries over only the other entries, so a plain `put` would drop the
+  `scoped` record of the name it writes and leave the credential unscoped: exactly the rotation
+  from an older client that §3.1's keep rule protects. In keep mode, `put` reads the stored entry
+  for that name inside the same read-modify-write and writes the new entry in scoped form: the
+  hosts from the request in `scoped.hosts`, the stored `scoped.scope`, and `destination.hosts: []`.
+  If the stored entry is unscoped or absent, the new entry is unscoped.
+- A `scoped` record that does not parse, or an entry carrying a `scoped` record and a non-empty
+  `destination.hosts` (a shape this design never writes), makes the **credential** unreadable
+  (skipped, as a bad row is today). Neither is ever read as unscoped. `delete` still removes it by
+  name, and a new `put` replaces it.
 - An old control plane that re-puts the same name writes an unscoped entry in today's form, which
   replaces the scoped one. That is the user's latest write and is honoured.
 
@@ -439,9 +451,13 @@ Tests wait on events, never the clock (`CLAUDE.md`, Tests and time). Each fix is
 - Conflict table (§3.4), including the live-sandbox overlap, on both `PUT` and `PATCH`.
 - `PUT` without `scope` keeps the stored scope; `null` clears it.
 - `PATCH` with a stale `expect` → `scope_changed`, nothing written.
-- Store round trips for file and Vault (its existing fake), including `put` keeping the scope
-  and `updateScope` racing a rotation; the Kubernetes store refusing a scope and listing
-  `scope: null`.
+- Store round trips for file and Vault (its existing fake). `put` keeping the scope asserts on the
+  **stored entry**, not only on what the API shows: after a keep-mode `put` with new hosts, the
+  entry still carries its `scoped` record with the stored scope and the new hosts, and
+  `destination.hosts` is `[]`. Also `updateScope` racing a rotation, and the Kubernetes store
+  refusing a scope and listing `scope: null`.
+- An entry with both a `scoped` record and a non-empty `destination.hosts` is skipped, not read as
+  unscoped.
 - **Older-reader test:** a document written by the new store, read through a frozen copy of
   today's `parseEntry` and step 3, yields no element for a scoped credential.
 - Scope refused on the harness profile; `PATCH` on a missing name → `credential_not_found`.
