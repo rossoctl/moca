@@ -276,6 +276,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
     const b = r.body as Record<string, string | number | null>;
     expect(b).toEqual({
       token: b.token,
+      scope: ['exec'],
       expiresAt: NOW + 900,
       sandboxExpiresAt: NOW + 7 * 86_400,
       execEndpoint: 'sbx-exec.apps.example.invalid:443',
@@ -376,6 +377,69 @@ describe('sandbox handlers (SBX0 §5)', () => {
       execCa,
       sandboxExpiresAt: old - 60 + 7 * 86_400,
       expiresAt: old - 60 + 900,
+    });
+  });
+
+  it('mints a lease-hint token on request: never activity, at most 300 s, its scope in the reply', async () => {
+    const d = sbxDeps();
+    const { id, expiresAt } = await create(d);
+    const old = expiresAt as number;
+    const late = { ...d, now: () => (old - 3600) * 1000 };
+    const mint = (body?: unknown) =>
+      HANDLERS.mintSandboxToken!(
+        ctx({ principal: alice, params: { id: id as string }, body }),
+        late,
+      );
+    const hint = (await mint({ scope: ['lease-hint'] })).body as Record<string, unknown>;
+    expect(hint).toMatchObject({
+      scope: ['lease-hint'],
+      expiresAt: old - 3600 + 300,
+      sandboxExpiresAt: old,
+    });
+    expect((await d.sandboxes!.get(id as string, old - 3600))?.expiresAt).toBe(old);
+    expect((await mint({ scope: ['lease-hint'], activity: false })).status).toBe(200);
+    for (const body of [
+      { scope: ['lease-hint'], activity: true },
+      { scope: ['lease-hint'], activity: 'true' },
+      { scope: ['lease-hint'], activity: null },
+      { scope: ['exec', 'lease-hint'] },
+      { scope: [] },
+      { scope: 'exec' },
+      { scope: ['files:read'] },
+    ]) {
+      const err = await mint(body).catch((e) => e);
+      expect(err, JSON.stringify(body)).toMatchObject({ code: 'invalid_request' });
+    }
+    // The body is checked before the sandbox's state: a terminated one still answers 400.
+    const ended = (body: unknown) =>
+      HANDLERS.mintSandboxToken!(ctx({ principal: alice, params: { id: id as string }, body }), {
+        ...d,
+        now: () => (old + 60) * 1000,
+      }).catch((e) => e);
+    expect(await ended({ scope: ['files:read'] })).toMatchObject({ code: 'invalid_request' });
+    expect(await ended({ scope: ['lease-hint'], activity: true })).toMatchObject({
+      code: 'invalid_request',
+    });
+    expect(await ended({ scope: ['lease-hint'] })).toMatchObject({ code: 'sandbox_terminated' });
+  });
+
+  it('a hint token never outlives a deployment token lifetime shorter than 300 s', async () => {
+    const d = sbxDeps({ config: { sandbox: { ...makeDeps().config.sandbox!, tokenTtlS: 60 } } });
+    const { id, expiresAt } = await create(d);
+    const late = { ...d, now: () => ((expiresAt as number) - 3600) * 1000 };
+    const mint = (body: unknown) =>
+      HANDLERS.mintSandboxToken!(
+        ctx({ principal: alice, params: { id: id as string }, body }),
+        late,
+      );
+    const at = (expiresAt as number) - 3600;
+    expect((await mint({ scope: ['lease-hint'] })).body).toMatchObject({
+      scope: ['lease-hint'],
+      expiresAt: at + 60,
+    });
+    expect((await mint({ activity: false })).body).toMatchObject({
+      scope: ['exec'],
+      expiresAt: at + 60,
     });
   });
 

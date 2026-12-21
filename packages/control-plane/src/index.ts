@@ -17,10 +17,12 @@ export {
 } from './token.js';
 export {
   DEFAULT_SANDBOX_ISSUER,
+  LEASE_HINT_TOKEN_TTL_S,
   SANDBOX_CLOCK_LEEWAY_S,
   SANDBOX_MODE_TOKEN_TTL_S,
   SANDBOX_MODE_TOKEN_TYP,
   SANDBOX_SCOPE_EXEC,
+  SANDBOX_SCOPE_LEASE_HINT,
   SANDBOX_TOKEN_AUDIENCE,
   SANDBOX_TOKEN_TYP,
   TEMPLATE_WORKER_RE,
@@ -33,6 +35,7 @@ export {
   verifySetModeToken,
   verifyWorkerToken,
   type SandboxMintInput,
+  type SandboxScope,
   type SandboxTokenClaims,
   type SetModeClaims,
   type SetModeMintInput,
