@@ -124,7 +124,7 @@ type hintSession struct {
 	state         sessionState
 	entered       time.Time // when it entered state, logged as state_age_ms; an in-turn Exec's end restarts it
 	lease         uint64    // the serial of the lease it last joined; 0 for none
-	seq           uint64    // the last applied hint's
+	seq           uint64    // the last applied hint's; 0 until a stamped one, so hints apply in arrival order
 	agent, kind   string
 	lastKeepalive time.Time // zero until it sends one
 	execs         int       // lease Execs in flight
@@ -305,6 +305,10 @@ func (p *pool) LeaseHint(key string, raw []byte) HintOutcome {
 		opened := s == nil
 		joined := s != nil && live && s.lease != rp.lease.serial
 		switch {
+		// A zero seq is unordered: until a session's first stamped hint, every hint applies in
+		// arrival order, so a sender that never stamps seq gets no protection from a late, older
+		// hint. Refusing a zero seq instead would drop all of that sender's hints. After a
+		// stamped hint, one at or below it, a zero seq included, is stale.
 		case s != nil && s.seq != 0 && h.GetSeq() <= s.seq:
 			outcome = HintStale
 		default:

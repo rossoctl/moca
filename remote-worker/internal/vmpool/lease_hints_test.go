@@ -144,6 +144,35 @@ func TestLeaseHintOutcomes(t *testing.T) {
 	}
 }
 
+// A sender that never stamps seq gets arrival order: a late, older hint still applies. Once a
+// stamped hint arrives, a zero seq is at or below it, so stale.
+func TestZeroSeqIsUnordered(t *testing.T) {
+	p, _, _ := shadowPool(t)
+	mustSetMode(t, p, "k", ModeLease, 1)
+	mustExec(t, p, "k", leaseExec("one", 1))
+
+	steps := []struct {
+		kind pb.HintKind
+		seq  uint64
+		want HintOutcome
+		st   sessionState
+	}{
+		{turnEnd, 0, HintApplied, sessionAfterTurn},
+		{turnStart, 0, HintApplied, sessionInTurn}, // sent before the turn-end, delivered after
+		{turnEnd, 0, HintApplied, sessionAfterTurn},
+		{turnStart, 5, HintApplied, sessionInTurn},
+		{turnEnd, 0, HintStale, sessionInTurn},
+	}
+	for i, s := range steps {
+		if got := hint(t, p, "s1", s.kind, s.seq); got != s.want {
+			t.Fatalf("step %d (%s seq=%d) = %s, want %s", i, s.kind, s.seq, got, s.want)
+		}
+		if got := stateOf(t, p, "s1"); got != s.st {
+			t.Fatalf("step %d: state %s, want %s", i, got, s.st)
+		}
+	}
+}
+
 func TestLeaseHintMalformedAndUnknownKind(t *testing.T) {
 	p, _, _ := shadowPool(t)
 	mustSetMode(t, p, "k", ModeLease, 1)

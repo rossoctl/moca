@@ -203,7 +203,7 @@ flowchart LR
 
 **Sessions.** The session is the MCP server. It mints (with `activity: false`) and starts keepalives at startup (today it waits for its first call); if that mint is refused, as for an expired or deleted sandbox, it keeps serving and starts at its first successful mint. It publishes its record (`session_id`, `agent`, `session_kind`, its PID and start time, its socket) in `.sbx/run/`, so a sender outside the agent can name it. Where one agent process hosts several conversations, adapters set `conversation_id` and filter out subagents.
 
-**`seq`.** Each sender stamps its own increasing value. mocactl stamps it in `sbx hint` when it starts, or in the MCP server for a hint it originates, from the host's monotonic clock in nanoseconds, so hints through either path order correctly for one session. Ordering hints from senders on different hosts needs a later, additive field.
+**`seq`.** Each sender stamps its own increasing value. mocactl stamps it in `sbx hint` when it starts, or in the MCP server for a hint it originates, from the host's monotonic clock in nanoseconds, so hints through either path order correctly for one session. Ordering needs a stamped `seq`: a hint with `seq` 0 is unordered, so until a session's first stamped hint, hints apply in arrival order, and a late, older one still applies. After a stamped hint, one at or below it, `seq` 0 included, is stale. Ordering hints from senders on different hosts needs a later, additive field.
 
 **Cortex** (the `moca-lease` script in Cortex, observe-only, sending through `mocactl sbx hint`; a follow-up) reports main-agent requests only (no subagent, title or compaction calls):
 
