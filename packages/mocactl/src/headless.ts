@@ -24,7 +24,6 @@ import { formatDiagnostics, runDiagnostics } from './core/diagnostics.js';
 import { describeError, describeLoginError } from './core/messages.js';
 import { PromoteError, promoteDirectory, type PromoteSummary } from './core/promote.js';
 import { sanitizeRemote } from './core/sanitize.js';
-import { formatScope } from './sbx/credential-scope.js';
 import { SessionManager, type ActiveSession } from './core/session-manager.js';
 import {
   SESSION_OPTION_FIELDS,
@@ -36,6 +35,7 @@ import { workspaceResetText } from './render/blocks.js';
 import { toolSummary } from './render/tools.js';
 import { openableUrl, type OsDeps } from './os.js';
 import { ensureRuntimeAuth, sessionManager, setAuth, type Runtime } from './runtime.js';
+import { formatScope } from './sbx/credential-scope.js';
 
 export interface Io {
   /** mocactl's own text on stdout. */
@@ -754,11 +754,12 @@ function scopeCell(
   thisProject: string | undefined,
 ): string {
   if (scope === undefined) return '-';
-  const here =
-    thisProject !== undefined &&
-    scope !== null &&
-    scope.some((s) => Object.keys(s).length === 1 && s.project === thisProject);
-  return formatScope(scope) + (here ? ' (this worktree)' : '');
+  // The mark goes on the selector that is exactly this worktree's project, not on the cell.
+  return formatScope(scope, (s) =>
+    thisProject !== undefined && Object.keys(s).length === 1 && s.project === thisProject
+      ? ' (this worktree)'
+      : '',
+  );
 }
 
 export async function cmdCredentials(

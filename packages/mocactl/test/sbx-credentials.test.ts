@@ -376,6 +376,8 @@ describe('mocactl sbx credentials list and delete', () => {
       credentials: [
         row('github-read', { scope: null }),
         row('github-write', { scope: [{ project }] }),
+        row('mixed-first', { scope: [{ env: 'a' }, { project }] }),
+        row('mixed-last', { scope: [{ project }, { team: 'a' }] }),
         row('github-other', { scope: [{ project: 'elsewhere' }, { team: 'a' }] }),
         row('old-cp', {}),
       ],
@@ -391,6 +393,12 @@ describe('mocactl sbx credentials list and delete', () => {
     expect(lines.find((l) => l.startsWith('github-read '))).toMatch(/ all$/);
     expect(lines.find((l) => l.startsWith('github-write '))).toMatch(
       new RegExp(`project=${project} \\(this worktree\\)$`),
+    );
+    expect(lines.find((l) => l.startsWith('mixed-first '))).toMatch(
+      new RegExp(`env=a; project=${project} \\(this worktree\\)$`),
+    );
+    expect(lines.find((l) => l.startsWith('mixed-last '))).toMatch(
+      new RegExp(`project=${project} \\(this worktree\\); team=a$`),
     );
     expect(lines.find((l) => l.startsWith('github-other '))).toMatch(/project=elsewhere; team=a$/);
     expect(lines.find((l) => l.startsWith('old-cp '))).toMatch(/ -$/);

@@ -49,8 +49,14 @@ export function sameScope(
   return ca.size === cb.size && [...ca].every((c) => cb.has(c));
 }
 
-/** A human rendering: `all`, `none`, or `k=v,k=v; k=v` with selectors in canonical order. */
-export function formatScope(scope: CredentialSelector[] | null | undefined): string {
+/**
+ * A human rendering: `all`, `none`, or `k=v,k=v; k=v` with selectors in canonical order.
+ * `suffix` adds text after one selector (the list's "this worktree" mark).
+ */
+export function formatScope(
+  scope: CredentialSelector[] | null | undefined,
+  suffix?: (s: CredentialSelector) => string,
+): string {
   if (scope == null) return 'all';
   if (scope.length === 0) return 'none';
   return [...scope]
@@ -59,10 +65,11 @@ export function formatScope(scope: CredentialSelector[] | null | undefined): str
       const cb = canonicalSelector(b);
       return ca < cb ? -1 : ca > cb ? 1 : 0;
     })
-    .map((s) =>
-      sortedEntries(s)
-        .map(([k, v]) => `${k}=${v}`)
-        .join(','),
+    .map(
+      (s) =>
+        sortedEntries(s)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(',') + (suffix?.(s) ?? ''),
     )
     .join('; ');
 }
