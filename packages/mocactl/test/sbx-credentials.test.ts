@@ -535,7 +535,7 @@ describe('mocactl sbx credentials add with a target (#1411)', () => {
       ['credentials', 'add', 'g', '--preset', 'github', '--here'],
       {
         'GET /v1/credentials': lists([], []),
-        'PATCH /v1/credentials/g': () => ({ status: 500, body: { error: 'boom' } }),
+        'PATCH /v1/credentials/g': () => ({ status: 400, body: { error: 'boom' } }),
       },
       { stdin: PAT, cwd: wt },
     );
@@ -662,6 +662,129 @@ describe('mocactl sbx credentials add with a target (#1411)', () => {
     expect(puts.map((c) => (c.body as { scope: unknown }).scope)).toEqual([[sel], [sel]]);
     expect(cp.calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual([
       '/v1/credentials/x-api',
+    ]);
+  });
+
+  it('a credential missing from the post-write list is unverified: deleted, exit 1', async () => {
+    const wt = repo();
+    const r = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': lists([], []),
+        'PATCH /v1/credentials/g': found,
+        'PUT /v1/credentials/g': ok,
+        'DELETE /v1/credentials/g': () => ({
+          status: 404,
+          body: { error: 'credential_not_found' },
+        }),
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await r.code).toBe(1);
+    expect(methods(r)).toContain('DELETE /v1/credentials/g');
+    expect(r.text()).toContain("sbx: could not confirm 'g' was stored with its scope; deleted it");
+  });
+
+  it('a failed rollback DELETE says the unscoped credential is live and how to remove it', async () => {
+    const wt = repo();
+    const r = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': lists([], [{ name: 'g', scope: null }]),
+        'PATCH /v1/credentials/g': found,
+        'PUT /v1/credentials/g': ok,
+        'DELETE /v1/credentials/g': () => ({ status: 500, body: { error: 'boom' } }),
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await r.code).toBe(1);
+    expect(r.text()).toContain(
+      "sbx: the control plane stored 'g' without its scope and deleting it failed: run 'mocactl sbx credentials delete g'",
+    );
+    expect(r.text()).not.toContain('; deleted it');
+  });
+
+  it('a failed post-write list names each written credential to check', async () => {
+    const wt = repo();
+    let n = 0;
+    const r = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': () =>
+          n++ === 0
+            ? { status: 200, body: { credentials: [] } }
+            : { status: 500, body: { error: 'boom' } },
+        'PATCH /v1/credentials/g': found,
+        'PUT /v1/credentials/g': ok,
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await r.code).toBe(1);
+    expect(r.text()).toContain(
+      "sbx: could not confirm 'g' was stored with its scope: run 'mocactl sbx credentials list' to check, or 'mocactl sbx credentials delete g'",
+    );
+  });
+
+  it('a probe answered 503 or 429 is a failure, not unsupported: no PUT, stdin unread', async () => {
+    const wt = repo();
+    for (const status of [503, 429]) {
+      const r = run(
+        ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+        {
+          'GET /v1/credentials': lists([], []),
+          'PATCH /v1/credentials/g': () => ({ status, body: { error: 'busy' } }),
+        },
+        { stdin: PAT, cwd: wt },
+      );
+      expect(await r.code).toBe(1);
+      expect(methods(r)).not.toContain('PUT /v1/credentials/g');
+      expect(r.reads()).toBe(0);
+      expect(r.text()).not.toContain('does not support');
+    }
+  });
+
+  it('a preset write failing partway still checks and rolls back what was stored', async () => {
+    const two: Preset = {
+      id: 'two',
+      description: 'd',
+      hint: 'h',
+      credentials: [
+        { suffix: '', kind: 'bearer', destinations: ['a.example'], fixed: {}, stdinField: 'token' },
+        {
+          suffix: 'api',
+          kind: 'bearer',
+          destinations: ['b.example'],
+          fixed: {},
+          stdinField: 'token',
+        },
+      ],
+    };
+    const s = setup();
+    const sel = { role: 'w' };
+    const cp = fakeCp({
+      'GET /v1/credentials': lists([], [{ name: 'x', scope: null }]),
+      'PATCH /v1/credentials/x': found,
+      'PUT /v1/credentials/x': ok,
+      'PUT /v1/credentials/x-api': () => ({ status: 400, body: { error: 'invalid_request' } }),
+      'DELETE /v1/credentials/x': ok,
+    });
+    const opened = await openSbx({}, s.env, s.io, { home: s.home, fetchImpl: cp.fetchImpl });
+    if (typeof opened === 'number') throw new Error('not logged in');
+    const code = await addCredential(
+      { ...opened, io: s.io, json: false },
+      {
+        name: 'x',
+        preset: 'two',
+        hosts: [],
+        readStdin: async () => PAT,
+        stdinIsTTY: false,
+        target: { selector: sel },
+      },
+      [two],
+    );
+    expect(code).toBe(1);
+    expect(cp.calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual([
+      '/v1/credentials/x',
     ]);
   });
 

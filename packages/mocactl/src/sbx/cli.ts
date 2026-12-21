@@ -154,6 +154,9 @@ moca's own server, SH_CONTROL_PLANE_URL: these commands do not see it.)`;
  * The commands, grouped, each group in the order a user reaches for them (#599): the everyday
  * workflow first, from login to rm and logout, then the by-hand, credential, template and admin
  * commands.
+ *
+ * `credentials add` names its flag `--sandbox S`, not `SANDBOX`: the latter makes the generated help
+ * add "defaults to .sbx/sandbox.json", which is wrong for a credential target.
  */
 export const SBX_USAGE = `usage (the sandbox service):
 a repository's sandbox, in the order you use it:

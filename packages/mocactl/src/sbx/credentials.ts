@@ -154,7 +154,15 @@ export async function scopeSupport(
     }
     // Any other answer is not the route's own: no support proven. No answer at all (the network)
     // and a refused login are the failures `failed` words.
-    if (err instanceof ApiError && err.status > 0 && err.status !== 401 && err.status !== 403) {
+    // A server that is down or busy (5xx, 429) proves nothing either way: that is a failure too.
+    if (
+      err instanceof ApiError &&
+      err.status > 0 &&
+      err.status !== 401 &&
+      err.status !== 403 &&
+      err.status !== 429 &&
+      err.status < 500
+    ) {
       return unsupported();
     }
     return failed(c, err);
@@ -244,6 +252,8 @@ export async function addCredential(
           `sbx: stored ${stored.map((s) => sanitizeRemote(s.name)).join(', ')}, but not ${sanitizeRemote(w.name)}; ` +
             'nothing is rolled back: fix the cause and re-run the same command',
         );
+        // What was stored must still be scoped as sent, or it reaches every sandbox.
+        if (o.target) await rollBackUnscoped(c, stored, [o.target.selector]);
       }
       return code;
     }
@@ -264,7 +274,8 @@ export async function addCredential(
 
 /**
  * After a scoped write: each credential written must read back with the scope sent. One that does
- * not (a control plane that dropped the key) would reach every sandbox, so it is deleted. Returns
+ * not (a control plane that dropped the key) would reach every sandbox, so it is deleted; one that
+ * is not listed cannot be verified, so it is deleted too. Returns
  * whether any was.
  */
 async function rollBackUnscoped(
@@ -277,21 +288,36 @@ async function rollBackUnscoped(
     now = await c.api.listCredentials();
   } catch (err) {
     failed(c, err);
+    for (const s of stored) {
+      const n = sanitizeRemote(s.name);
+      c.io.err(
+        `sbx: could not confirm '${n}' was stored with its scope: run 'mocactl sbx credentials list' to check, or 'mocactl sbx credentials delete ${n}'`,
+      );
+    }
     return true;
   }
   let rolledBack = false;
   for (const s of stored) {
     const d = now.find((x) => x.name === s.name);
-    if (!d || sameScope(d.scope, sent)) continue;
+    if (d && sameScope(d.scope, sent)) continue;
     rolledBack = true;
+    const n = sanitizeRemote(s.name);
     try {
       await c.api.deleteCredential(s.name);
     } catch (err) {
-      failed(c, err);
-      continue;
+      // Not there to delete is as good as deleted, when it was not there to begin with.
+      if (!(d === undefined && err instanceof ApiError && err.status === 404)) {
+        failed(c, err);
+        c.io.err(
+          `sbx: the control plane stored '${n}' without its scope and deleting it failed: run 'mocactl sbx credentials delete ${n}'`,
+        );
+        continue;
+      }
     }
     c.io.err(
-      `sbx: the control plane stored '${sanitizeRemote(s.name)}' without its scope; deleted it`,
+      d
+        ? `sbx: the control plane stored '${n}' without its scope; deleted it`
+        : `sbx: could not confirm '${n}' was stored with its scope; deleted it`,
     );
   }
   return rolledBack;
