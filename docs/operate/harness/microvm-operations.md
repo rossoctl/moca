@@ -318,6 +318,22 @@ vmpool: lease end workspace_key="<session id>" vm=vm-9 mode=lease reason=idle ag
 - After a worker restart, the line is rebuilt from the lease's state file, and these three fields
   are `-`.
 
+**Lease hints (shadow mode).** With `SH_LEASE_HINTS=shadow`, a worker logs each hint and each
+change to a session's record; leases still end as they do with hints off:
+
+```
+vmpool: lease hint workspace_key="<session id>" session="<mcp session>" kind=turn_end seq=… agent="claude-code" session_kind="" conversation="" background_tasks=0 ends_with_question=false at_ms=… now_ms=… lease=true outcome=applied state=after_turn state_age_ms=0
+vmpool: lease session workspace_key="<session id>" session="<mcp session>" event=keepalive_lost by=sweep agent="claude-code" session_kind="" state=waiting state_age_ms=… lease=true now_ms=…
+```
+
+- **`outcome`**: `applied`, `repeat` (already in that state), `stale` (`seq` not above the
+  last), or why the hint was ignored.
+- **`state`** and **`state_age_ms`**: the session's state and how long it has been in it, so
+  `now_ms - state_age_ms` is when it entered it.
+- **`lease`**: whether a lease was live. **`now_ms`**: the worker's clock, epoch ms.
+- At most 120 such lines per workspace a minute; a `lease hint lines suppressed` line counts the
+  rest.
+
 **Per build, without reading every line.** A worker that runs with `SH_DIAG_STATS_ADDR` (see "The
 host sampler" in the [Moca Sandbox runbook](../sandbox-service/runbook.md)) also reports these
 figures over its own commands on `/stats`: `guestPeakMaxKB`, `guestPeakP95KB`,

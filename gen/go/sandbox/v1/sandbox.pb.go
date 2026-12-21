@@ -2454,7 +2454,7 @@ type LeaseHintRequest struct {
 	SandboxId        string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	SessionId        string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // the session the fact is about; required, at most 128 bytes, no NUL
 	Kind             HintKind               `protobuf:"varint,3,opt,name=kind,proto3,enum=sandbox.v1.HintKind" json:"kind,omitempty"`
-	Seq              uint64                 `protobuf:"varint,4,opt,name=seq,proto3" json:"seq,omitempty"`                                                     // per session; one at or below the last the worker recorded for the session is ignored
+	Seq              uint64                 `protobuf:"varint,4,opt,name=seq,proto3" json:"seq,omitempty"`                                                     // per session; one at or below the last the worker recorded for the session is ignored; 0 is unordered until the session's first nonzero
 	Agent            string                 `protobuf:"bytes,5,opt,name=agent,proto3" json:"agent,omitempty"`                                                  // only if the session sends no keepalives
 	AtUnixMs         int64                  `protobuf:"varint,6,opt,name=at_unix_ms,json=atUnixMs,proto3" json:"at_unix_ms,omitempty"`                         // the sender's clock, for logs only
 	BackgroundTasks  uint32                 `protobuf:"varint,7,opt,name=background_tasks,json=backgroundTasks,proto3" json:"background_tasks,omitempty"`      // the agent's own background work; > 0: no after-turn end

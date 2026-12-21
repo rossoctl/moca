@@ -757,7 +757,7 @@ export interface LeaseHintRequest {
   /** the session the fact is about; required, at most 128 bytes, no NUL */
   sessionId: string;
   kind: HintKind;
-  /** per session; one at or below the last the worker recorded for the session is ignored */
+  /** per session; one at or below the last the worker recorded for the session is ignored; 0 is unordered until the session's first nonzero */
   seq: number;
   /** only if the session sends no keepalives */
   agent: string;

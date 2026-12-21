@@ -339,7 +339,7 @@ message LeaseHintRequest {
   string   sandbox_id         = 1;
   string   session_id         = 2;    // the session the fact is about; required, at most 128 bytes, no NUL
   HintKind kind               = 3;
-  uint64   seq                = 4;    // per session; one at or below the last the worker recorded for the session is ignored
+  uint64   seq                = 4;    // per session; one at or below the last the worker recorded for the session is ignored; 0 is unordered until the session's first nonzero
   string   agent              = 5;    // only if the session sends no keepalives
   int64    at_unix_ms         = 6;    // the sender's clock, for logs only
   uint32   background_tasks   = 7;    // the agent's own background work; > 0: no after-turn end

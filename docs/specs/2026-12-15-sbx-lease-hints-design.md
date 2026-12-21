@@ -54,7 +54,7 @@ message LeaseHintRequest {
   string   sandbox_id         = 1;
   string   session_id         = 2;
   HintKind kind               = 3;
-  uint64   seq                = 4;    // per session; an older one is ignored
+  uint64   seq                = 4;    // per session; one at or below the last is ignored; 0 is unordered until the first nonzero
   string   agent              = 5;    // only if the session sends no keepalives
   int64    at_unix_ms         = 6;    // the sender's clock, for logs only
   uint32   background_tasks   = 7;    // > 0: no after-turn end
@@ -294,7 +294,7 @@ Headless `claude -p` fires `SessionEnd` and exits its MCP server on every call, 
 
 ## 5. Rollout
 
-1. Behind `SH_LEASE_HINTS`: `off` by default, `shadow`, or `on`; a worker in `shadow` or `on` advertises `sbx:lease-hints-v1`.
+1. Behind `SH_LEASE_HINTS`: `off` by default, or `shadow`; a worker in `shadow` advertises `sbx:lease-hints-v1`. `on` is refused, by the worker and by `setup.sh` (`SBX_LEASE_HINTS`), until step 4 makes hints act.
 2. Shadow mode: log hints and the session states, without acting; what the worker would have done is scored from the logs afterwards (step 4). Its sender is the Claude Code adapter, opt-in with `sbx up --lease-hints`, over the direct path.
 3. `sbx up` installs the adapter for everyone, opt-out with `--no-lease-hints`; workers still only log. In an interactive session, Claude Code holds back settings-file hooks until the folder (or a parent) is trusted; under `claude -p` they run without a trust step.
 4. Hints act by default once shadow mode shows no would-be end later than today's and sets the default: shadow mode logs each hint and the next Exec, so any value can be scored after the fact, and the default is a value whose savings and extra cold starts (the next Exec after the hint's deadline, before today's end) are accepted, by thresholds set before it starts. Hints the relay drops reach no worker log, so the scoring checks the relay's forwarded count against the worker's. Hints act only for the agents and setups shadow mode covered. Gating stays worker-side (per worker, or `off` in a timing layer), so a later gate needs no API change.
