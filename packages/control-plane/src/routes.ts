@@ -410,6 +410,15 @@ export const ROUTES: readonly RouteSpec[] = [
     operationId: 'putCredential',
   },
   {
+    method: 'PATCH',
+    path: '/v1/credentials/{name}',
+    auth: 'api',
+    sessionScoped: false,
+    profiles: BOTH,
+    requiresEgress: true,
+    operationId: 'updateCredentialScope',
+  },
+  {
     method: 'DELETE',
     path: '/v1/credentials/{name}',
     auth: 'api',

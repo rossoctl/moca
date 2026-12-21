@@ -39,6 +39,7 @@ describe('the route table', () => {
         'DELETE /v1/notifications',
         'GET /v1/credentials',
         'PUT /v1/credentials/{name}',
+        'PATCH /v1/credentials/{name}',
         'DELETE /v1/credentials/{name}',
         'POST /v1/config-bundles',
         'GET /v1/config-bundles',

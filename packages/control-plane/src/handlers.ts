@@ -39,6 +39,7 @@ import {
   validateCredentialName,
   type CredentialDescriptor,
   type CredentialStore,
+  type StoredCredential,
   type InferenceAuthHeader,
 } from './credential-store.js';
 import {
@@ -78,7 +79,14 @@ import {
 import type { ProvenanceStore } from './provenance.js';
 import type { PresenceReader, TemplateBuild, TemplateCatalog } from './template-catalog.js';
 import type { PolicyStore } from './template-policy.js';
-import type { SandboxStore } from './sandbox-store.js';
+import { viewOf, type SandboxStore } from './sandbox-store.js';
+import { formatScope, parseScope, type Scope } from './credential-scope.js';
+import {
+  egressConflict,
+  normalizeStored,
+  type EgressCandidate,
+  type LiveSandbox,
+} from './egress-conflict.js';
 import {
   RELEASE_BOUND_MS,
   inBackground,
@@ -103,18 +111,83 @@ import type { ResultRedisLike } from './turn-result.js';
 import type { TurnStore } from './turn-store.js';
 import type { EgressHost } from './egress-config.js';
 import type { EgressStore } from './egress-log.js';
-import { formatDestination, parseDestination, type Destination } from './egress-destination.js';
+import type { Destination } from './egress-destination.js';
 import { NOTIFY_HANDLERS } from './notify-handlers.js';
 import type { NotifyStore } from './notify-store.js';
 import type { WantedWake } from './wanted-wake.js';
 
-/** A stored destination in normalized form; a legacy or corrupt entry compares as written. */
-function normalizeStored(h: string): string {
-  try {
-    return formatDestination(parseDestination(h));
-  } catch {
-    return h;
+/** The profiles that serve sandboxes, where egress credentials conflict and scopes exist (#1411). */
+function servesSandboxes(deps: Pick<CpDeps, 'config'>): boolean {
+  return deps.config.routeProfile === 'sandbox' || deps.config.routeProfile === 'combined';
+}
+
+/**
+ * A request's `scope` value, parsed canonical (`null` is unscoped). A scope other than `null` needs
+ * a profile that serves sandboxes (spec §3.1); the caller refuses it on a non-egress credential, and
+ * the store refuses one it has no place for (Kubernetes).
+ */
+function requestScope(deps: Pick<CpDeps, 'config'>, raw: unknown): Scope | null {
+  const scope = parseScope(raw);
+  if (scope !== null && !servesSandboxes(deps)) {
+    throw new CpError(
+      'invalid_request',
+      'credential scopes apply only on a control plane that serves sandboxes',
+    );
   }
+  return scope;
+}
+
+const refuseNonEgressScope = (): never => {
+  throw new CpError('invalid_request', 'a scope is only valid for consumer: sandbox-egress');
+};
+
+function setScope(cred: StoredCredential, scope: Scope | null): void {
+  const { scope: _drop, ...rest } = cred.descriptor;
+  cred.descriptor = scope === null ? rest : { ...rest, scope };
+}
+
+/**
+ * Refuses `c` when it may not coexist with another of the subject's egress credentials (spec §3.4),
+ * against the subject's sandboxes that are not terminated (a starting one counts). The message
+ * names credentials and a sandbox id, never a label value.
+ */
+async function refuseEgressConflict(
+  deps: Pick<CpDeps, 'sandboxes' | 'now'>,
+  sub: string,
+  c: EgressCandidate,
+  others: readonly CredentialDescriptor[],
+): Promise<void> {
+  const now = seconds(deps);
+  const live: LiveSandbox[] = deps.sandboxes
+    ? (await deps.sandboxes.listByOwner(sub, now))
+        .filter((rec) => viewOf(rec, now).state !== 'terminated')
+        .map((rec) => ({ id: rec.id, labels: rec.labels }))
+    : [];
+  const hit = egressConflict(c, others, live);
+  if (hit === null) return;
+  throw new CpError(
+    'destination_conflict',
+    hit.sandbox === undefined
+      ? `destination '${hit.destination}' is already held by credential '${hit.other}'`
+      : `destination '${hit.destination}' is also held by credential '${hit.other}' for sandbox ${hit.sandbox}`,
+  );
+}
+
+/**
+ * A descriptor as `GET /v1/credentials` lists it, and `PATCH` answers it: metadata only. Every
+ * sandbox-egress descriptor carries `scope` (`null` when unscoped), which is how a client tells a
+ * control plane that knows scopes from one that does not (spec §3.1, §4.4); no other has the key.
+ */
+function wireDescriptor(d: CredentialDescriptor): Record<string, unknown> {
+  return {
+    name: d.name,
+    kind: d.kind,
+    consumer: d.consumer,
+    destination: d.destination,
+    binding: d.binding,
+    endpoint: d.endpoint,
+    ...(d.consumer === 'sandbox-egress' ? { scope: d.scope ?? null } : {}),
+  };
 }
 
 /** The `iss` this control plane mints API tokens under and accepts on API routes. */
@@ -1600,23 +1673,30 @@ export const HANDLERS: Record<string, Handler> = {
         'the sandbox service stores only consumer: sandbox-egress credentials',
       );
     }
-    // Two egress credentials of one subject never hold one destination: keyed on the consumer, so
-    // it holds on `combined` (whose credential routes keep the harness behaviour) as on `sandbox`.
-    const servesSandboxes = sandbox || deps.config.routeProfile === 'combined';
-    if (servesSandboxes && cred.descriptor.consumer === 'sandbox-egress') {
-      const mine = new Set(cred.descriptor.destination.hosts);
-      for (const other of await deps.credentials.list(p.sub)) {
-        if (other.consumer !== 'sandbox-egress' || other.name === name) continue;
-        const hit = other.destination.hosts.find((h) => mine.has(normalizeStored(h)));
-        if (hit !== undefined) {
-          throw new CpError(
-            'destination_conflict',
-            `destination '${hit}' is already held by credential '${other.name}'`,
-          );
-        }
-      }
+    // A body without a `scope` key is a rotation (an older client, or one not changing the scope):
+    // the store keeps the stored scope inside its write, so it cannot undo a concurrent revoke
+    // (spec §3.1, §3.2). `null` is unscoped; a list is parsed and stored canonical.
+    const keepScope = !Object.hasOwn(asRecord(ctx.body), 'scope');
+    if (!keepScope) {
+      const scope = requestScope(deps, asRecord(ctx.body).scope);
+      if (scope !== null && cred.descriptor.consumer !== 'sandbox-egress') refuseNonEgressScope();
+      setScope(cred, scope);
     }
-    await deps.credentials.put(p.sub, cred);
+    // Two egress credentials of one subject never hold one destination for one sandbox: keyed on
+    // the consumer, so it holds on `combined` (whose credential routes keep the harness behaviour)
+    // as on `sandbox`.
+    if (servesSandboxes(deps) && cred.descriptor.consumer === 'sandbox-egress') {
+      const others = await deps.credentials.list(p.sub);
+      // In keep mode the write carries the STORED scope, so that is the one to check.
+      const scope = keepScope ? others.find((o) => o.name === name)?.scope : cred.descriptor.scope;
+      await refuseEgressConflict(
+        deps,
+        p.sub,
+        { name, hosts: cred.descriptor.destination.hosts, scope },
+        others,
+      );
+    }
+    await deps.credentials.put(p.sub, cred, { keepScope });
     await auditBestEffort(deps, 'putCredential', `credential=${name}`, {
       subject: p.sub,
       credential: name,
@@ -1636,16 +1716,54 @@ export const HANDLERS: Record<string, Handler> = {
     return {
       status: 200,
       body: {
-        credentials: descriptors.map((d) => ({
-          name: d.name,
-          kind: d.kind,
-          consumer: d.consumer,
-          destination: d.destination,
-          binding: d.binding,
-          endpoint: d.endpoint,
-        })),
+        credentials: descriptors.map(wireDescriptor),
       },
     };
+  },
+
+  /**
+   * Sets (or, with `null`, clears) a sandbox-egress credential's scope without its secret (spec
+   * §3.1). `expect` is the scope the caller read: the store compares it with the stored one
+   * atomically with the write, so two grant/revoke runs cannot silently undo each other.
+   */
+  updateCredentialScope: async (ctx, deps) => {
+    const sandbox = deps.config.routeProfile === 'sandbox';
+    const p = sandbox ? requireEnrolledPrincipal(ctx, deps.config) : requirePrincipal(ctx);
+    const name = validateCredentialName(ctx.params.name ?? '');
+    const body = asRecord(ctx.body);
+    if (!Object.hasOwn(body, 'scope') || !Object.hasOwn(body, 'expect')) {
+      throw new CpError(
+        'invalid_request',
+        'scope and expect are both required (null for unscoped)',
+      );
+    }
+    const scope = requestScope(deps, body.scope);
+    const expect = parseScope(body.expect);
+    // Read for the conflict check; the store's write re-checks existence, consumer and `expect`.
+    const all = await deps.credentials.list(p.sub);
+    const stored = all.find((d) => d.name === name);
+    if (!stored) throw new CpError('credential_not_found', `no credential named '${name}'`);
+    if (stored.consumer !== 'sandbox-egress') refuseNonEgressScope();
+    if (servesSandboxes(deps)) {
+      await refuseEgressConflict(
+        deps,
+        p.sub,
+        {
+          name,
+          hosts: stored.destination.hosts.map(normalizeStored),
+          scope: scope ?? undefined,
+        },
+        all,
+      );
+    }
+    const updated = await deps.credentials.updateScope(p.sub, name, expect, scope);
+    await auditBestEffort(deps, 'updateCredentialScope', `credential=${name}`, {
+      subject: p.sub,
+      credential: name,
+      decision: 'credential_scope_written',
+      scope: formatScope(scope),
+    });
+    return { status: 200, body: wireDescriptor(updated) };
   },
 
   deleteCredential: async (ctx, deps) => {

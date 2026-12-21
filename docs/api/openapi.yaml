@@ -520,6 +520,27 @@ components:
           type: [string, 'null']
           maxLength: 2048
           description: full gateway origin; meaningful only for consumer `inference`
+        scope:
+          type: [array, 'null']
+          maxItems: 16
+          items: { $ref: '#/components/schemas/CredentialSelector' }
+          description: |
+            The sandboxes a `sandbox-egress` credential applies to (#1411): those whose labels
+            satisfy ANY selector. `null` is unscoped (every sandbox of the owner), `[]` is dormant
+            (none). No two selectors are the same. Always present on a listed `sandbox-egress`
+            descriptor, and absent on any other consumer's. Accepted only on a control plane that
+            serves sandboxes (`sandbox` or `combined` profile) with the file or Vault credential
+            store; elsewhere a scope other than `null` is `400 invalid_request`.
+    CredentialSelector:
+      description: |
+        A label selector of a credential scope: a sandbox satisfies it when it carries every pair.
+        Key order does not matter; selectors are compared and stored with their keys sorted. Same
+        rules as sandbox `labels`.
+      type: object
+      minProperties: 1
+      maxProperties: 16
+      propertyNames: { pattern: '^[a-z0-9][a-z0-9._-]{0,62}$' }
+      additionalProperties: { type: string, description: at most 256 UTF-8 bytes }
     NotifySinkList:
       description: |
         At most one sink of each `kind` (#394). A `webhook` sink takes only `url`; an `ntfy` sink
@@ -2989,10 +3010,73 @@ paths:
                         Exactly the fields the `kind` declares (bearer -> token, basic ->
                         username+password, api-key -> key, oauth2-token -> accessToken). Encrypted at
                         rest and never returned.
+                    scope:
+                      description: |
+                        Optional (#1411). Absent: a rotation, which KEEPS the stored credential's
+                        scope (unscoped when the credential is new), so an older client cannot widen
+                        a scoped token. `null`: unscoped. A list: scoped (`[]` is dormant).
       responses:
         '204': { description: stored }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: |
+            `destination_conflict`: another of the caller's `sandbox-egress` credentials holds one
+            of these destinations for the same sandboxes: both unscoped, or both scoped with a
+            selector in common or a live sandbox matching one selector of each (named in `message`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    patch:
+      operationId: updateCredentialScope
+      summary: Set a sandbox-egress credential's scope, without its secret
+      description: |
+        Metadata only (#1411): the secret is neither read nor written. `expect` is the scope the
+        caller read (`null` for unscoped), compared with the stored one in canonical form,
+        atomically with the write; a mismatch is `409 scope_changed` and nothing is written. Runs
+        the same destination-conflict check as `PUT`. Answers the descriptor as
+        `GET /v1/credentials` lists it. A control plane without this route (or with egress off)
+        answers `404 not_found`, which a client tells apart from `404 credential_not_found`.
+      security: [{ sessionToken: [] }]
+      parameters: [{ $ref: '#/components/parameters/credentialName' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope, expect]
+              properties:
+                scope:
+                  type: [array, 'null']
+                  maxItems: 16
+                  items: { $ref: '#/components/schemas/CredentialSelector' }
+                  description: the new scope; `null` is unscoped, `[]` dormant
+                expect:
+                  type: [array, 'null']
+                  maxItems: 16
+                  items: { $ref: '#/components/schemas/CredentialSelector' }
+                  description: the scope the caller last read; `null` for unscoped
+      responses:
+        '200':
+          description: the credential's descriptor after the write
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CredentialDescriptor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404':
+          description: '`credential_not_found`: the caller has no credential with that name'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `scope_changed`: the stored scope is not `expect`; read it again. Or
+            `destination_conflict`, as on `PUT`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
     delete:
       operationId: deleteCredential
       summary: Delete a credential

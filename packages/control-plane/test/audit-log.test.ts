@@ -38,6 +38,7 @@ const ALLOWED_KEYS = new Set([
   'reaper', // boolean; marks a run_finalized written by the run-lease reaper, not the holder (#558)
   'leafSid',
   'attempt',
+  'scope', // an egress credential's scope in formatScope form: owner-chosen labels (#1411)
 ]);
 
 // Field names that must NEVER appear as keys regardless of their values.
@@ -104,6 +105,29 @@ async function driveAuditingRoutes(
     ctx({ principal: subject, params: { name: 'cred-' + subject.sub.slice(-4) } }),
     deps,
   ).catch(() => {});
+  // credential_scope_written (the harness profile takes only `scope: null`)
+  const egressName = 'egress-' + subject.sub.slice(-4);
+  await HANDLERS.putCredential!(
+    ctx({
+      principal: subject,
+      params: { name: egressName },
+      body: {
+        kind: 'bearer',
+        consumer: 'sandbox-egress',
+        destination: { hosts: ['api.github.com'] },
+        secret: { token: PLANTED_TOKEN },
+      },
+    }),
+    deps,
+  ).catch(() => {});
+  await HANDLERS.updateCredentialScope!(
+    ctx({ principal: subject, params: { name: egressName }, body: { scope: null, expect: null } }),
+    deps,
+  ).catch(() => {});
+  await HANDLERS.deleteCredential!(
+    ctx({ principal: subject, params: { name: egressName } }),
+    deps,
+  ).catch(() => {});
   // config_bundle_deleted (upload path requires signed body; delete alone exercises the audit site)
   const fakeDigest = 'sha256:0000000000000000000000000000000000000000000000000000000000000000';
   await HANDLERS.deleteConfigBundle!(
@@ -150,6 +174,9 @@ describe('data-handling policy across the auditing surface', () => {
     // Sanity floor: a regression that stops emission must not silently shrink the array.
     const decisions = new Set(deps.logLines.map((l) => l.decision));
     expect(decisions.has('session_created'), 'session_created should emit').toBe(true);
+    expect(decisions.has('credential_scope_written'), 'credential_scope_written should emit').toBe(
+      true,
+    );
 
     for (const line of deps.logLines) {
       const text = lineToSearchable(line);

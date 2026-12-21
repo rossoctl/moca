@@ -470,6 +470,11 @@ export class OwnershipIndex {
     fromMode?: string;
     toMode?: string;
     modeEpoch?: number;
+    /**
+     * An egress credential's new scope, `formatScope` form (#1411): selectors are labels the owner
+     * chose, not secrets (spec §3.1).
+     */
+    scope?: string;
   }): Promise<void> {
     await this.guard(() =>
       this.redis.xAdd(
@@ -502,6 +507,7 @@ export class OwnershipIndex {
           ...(entry.fromMode ? { fromMode: entry.fromMode } : {}),
           ...(entry.toMode ? { toMode: entry.toMode } : {}),
           ...(entry.modeEpoch !== undefined ? { modeEpoch: String(entry.modeEpoch) } : {}),
+          ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
         },
         { TRIM: { strategy: 'MAXLEN', strategyModifier: '~', threshold: AUDIT_MAXLEN } },
       ),

@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { CpError } from '../src/errors.js';
+import { statusFor, type CpError } from '../src/errors.js';
 import { HANDLERS, type CpDeps, type RequestCtx } from '../src/handlers.js';
 import { InMemoryCredentialStore } from '../src/credential-store.js';
-import { makeDeps, ctx, alice, bob, codeOf } from './helpers/deps.js';
+import type { SandboxRecord } from '../src/sandbox-store.js';
+import { makeDeps, ctx, alice, bob, codeOf, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 const body = (over: Record<string, unknown> = {}) => ({
   kind: 'bearer',
@@ -142,15 +143,12 @@ describe('GET /v1/credentials', () => {
     // the literal template placeholder `{token}`, which is why a blunt `not.toContain('token')`
     // assertion would be wrong here: it would fail on correct output and pressure an implementer
     // into stripping a documented field to make the test pass.
+    // `scope` is on every sandbox-egress descriptor (null when unscoped) and on no other (#1411).
+    const fields = ['binding', 'consumer', 'destination', 'endpoint', 'kind', 'name'];
     for (const cred of creds) {
-      expect(Object.keys(cred).sort()).toEqual([
-        'binding',
-        'consumer',
-        'destination',
-        'endpoint',
-        'kind',
-        'name',
-      ]);
+      expect(Object.keys(cred).sort()).toEqual(
+        cred.consumer === 'sandbox-egress' ? [...fields, 'scope'].sort() : fields,
+      );
     }
   });
 
@@ -226,7 +224,7 @@ describe('DELETE /v1/credentials/{name}', () => {
 });
 
 describe('sandbox profile', () => {
-  const egressDeps = (): CpDeps => {
+  const egressDeps = (): TestDeps => {
     const base = makeDeps().config.sandbox!;
     return makeDeps({
       credentials: new InMemoryCredentialStore(),
@@ -361,6 +359,248 @@ describe('sandbox profile', () => {
       const r = await HANDLERS.listCredentials!(ctx({ principal: alice }), d);
       const list = (r.body as { credentials: { binding: unknown }[] }).credentials;
       expect(Array.isArray(list[0]!.binding)).toBe(true);
+    });
+  });
+  describe('scopes (#1411)', () => {
+    const NOW_S = Math.floor(NOW_MS / 1000);
+    const sbxP = 'sbx-' + 'p'.repeat(26);
+    const LIMITS = { perSubject: 99, total: 99, retentionS: 1000 };
+    const rec = (id: string, labels: Record<string, string>): SandboxRecord => ({
+      id,
+      owner: 'github:1234',
+      tenant: 'github:1234',
+      name: '',
+      template: 'default',
+      worker: 'sbx_default',
+      wsk: id,
+      labels,
+      createdAt: NOW_S - 10,
+      expiresAt: NOW_S + 1000,
+      mode: 'per-exec',
+      idleTimeoutS: 0,
+      modeEpoch: 0,
+    });
+    const put = (d: CpDeps, name: string, over: Record<string, unknown> = {}) =>
+      HANDLERS.putCredential!(ctx({ principal: alice, params: { name }, body: body(over) }), d);
+    const patch = (d: CpDeps, name: string, b: unknown) =>
+      HANDLERS.updateCredentialScope!(ctx({ principal: alice, params: { name }, body: b }), d);
+    const listed = async (d: CpDeps) =>
+      (
+        (await HANDLERS.listCredentials!(ctx({ principal: alice }), d)).body as {
+          credentials: Record<string, unknown>[];
+        }
+      ).credentials;
+    const scopeOf = async (d: CpDeps, name: string) =>
+      (await listed(d)).find((c) => c.name === name)?.scope;
+    const failure = async (fn: () => Promise<unknown>): Promise<CpError> => {
+      try {
+        await fn();
+      } catch (e) {
+        return e as CpError;
+      }
+      throw new Error('expected a refusal');
+    };
+    const GH = { destination: { hosts: ['github.com', 'api.github.com'] } };
+
+    it('stores a scope on PUT and lists it; an unscoped credential lists scope: null', async () => {
+      const d = egressDeps();
+      await put(d, 'scoped', { scope: [{ project: 'p1' }] });
+      await put(d, 'plain', { destination: { hosts: ['gitlab.com'] } });
+      expect(await scopeOf(d, 'scoped')).toEqual([{ project: 'p1' }]);
+      const plain = (await listed(d)).find((c) => c.name === 'plain')!;
+      expect(Object.hasOwn(plain, 'scope')).toBe(true);
+      expect(plain.scope).toBeNull();
+    });
+
+    it('stores the read/write split: unscoped github-read beside scoped github-write', async () => {
+      const d = egressDeps();
+      expect((await put(d, 'github-read', GH)).status).toBe(204);
+      expect((await put(d, 'github-write', { ...GH, scope: [{ project: 'p1' }] })).status).toBe(
+        204,
+      );
+      expect((await listed(d)).map((c) => c.name).sort()).toEqual(['github-read', 'github-write']);
+    });
+
+    it('refuses a second unscoped credential on the destination with the existing message', async () => {
+      const d = egressDeps();
+      await put(d, 'a', GH);
+      const err = await failure(() => put(d, 'b', GH));
+      expect(err.code).toBe('destination_conflict');
+      expect(err.message).toBe("destination 'github.com' is already held by credential 'a'");
+    });
+
+    it('refuses two scoped credentials sharing a selector given in another key order', async () => {
+      const d = egressDeps();
+      await put(d, 'a', { ...GH, scope: [{ a: '1', b: '2' }] });
+      const err = await failure(() => put(d, 'b', { ...GH, scope: [{ b: '2', a: '1' }] }));
+      expect(err.code).toBe('destination_conflict');
+      expect(err.message).toBe("destination 'github.com' is already held by credential 'a'");
+      expect(await d.credentials.get('github:1234', 'b')).toBeNull();
+    });
+
+    it('refuses two scoped credentials a live sandbox matches both of, naming the sandbox', async () => {
+      const d = egressDeps();
+      await d.sandboxes!.create(rec(sbxP, { project: 'p1', role: 'w' }), LIMITS, NOW_S);
+      await put(d, 'a', { ...GH, scope: [{ project: 'p1' }] });
+      const err = await failure(() => put(d, 'b', { ...GH, scope: [{ role: 'w' }] }));
+      expect(err.code).toBe('destination_conflict');
+      expect(err.message).toBe(
+        `destination 'github.com' is also held by credential 'a' for sandbox ${sbxP}`,
+      );
+      // A label value never reaches the message.
+      expect(err.message).not.toContain('p1');
+      expect(await d.credentials.get('github:1234', 'b')).toBeNull();
+    });
+
+    it('stores the same pair when that sandbox is terminated', async () => {
+      const d = egressDeps();
+      await d.sandboxes!.create(rec(sbxP, { project: 'p1', role: 'w' }), LIMITS, NOW_S);
+      await d.sandboxes!.markDeleted(sbxP, NOW_S, 1000);
+      await put(d, 'a', { ...GH, scope: [{ project: 'p1' }] });
+      expect((await put(d, 'b', { ...GH, scope: [{ role: 'w' }] })).status).toBe(204);
+    });
+
+    it('keeps the stored scope on a rotation without a scope key; scope: null clears it', async () => {
+      const d = egressDeps();
+      await put(d, 'gh', { scope: [{ project: 'p1' }] });
+      await put(d, 'gh', { secret: { token: 'rotated' } }); // notsecret
+      expect(await scopeOf(d, 'gh')).toEqual([{ project: 'p1' }]);
+      expect((await d.credentials.get('github:1234', 'gh'))!.secret.token).toBe('rotated'); // notsecret
+      await put(d, 'gh', { scope: null });
+      expect(await scopeOf(d, 'gh')).toBeNull();
+    });
+
+    it('checks a keep-mode rotation against the stored scope', async () => {
+      // `a` scoped to p1 and `b` unscoped share github.com; rotating `a` without a scope key is a
+      // scoped write (its stored scope), which an unscoped holder does not clash with.
+      const d = egressDeps();
+      await put(d, 'a', { ...GH, scope: [{ project: 'p1' }] });
+      await put(d, 'b', GH);
+      expect((await put(d, 'a', GH)).status).toBe(204);
+      expect(await scopeOf(d, 'a')).toEqual([{ project: 'p1' }]);
+    });
+
+    it('PATCH grants, revokes to [] and clears back to null, answering the listed descriptor', async () => {
+      const d = egressDeps();
+      await put(d, 'gh');
+      const granted = await patch(d, 'gh', { scope: [{ project: 'p1' }], expect: null });
+      expect(granted.status).toBe(200);
+      expect(granted.body).toEqual((await listed(d)).find((c) => c.name === 'gh'));
+      expect(granted.body).toMatchObject({ name: 'gh', scope: [{ project: 'p1' }] });
+      const revoked = await patch(d, 'gh', { scope: [], expect: [{ project: 'p1' }] });
+      expect((revoked.body as { scope: unknown }).scope).toEqual([]);
+      expect(await scopeOf(d, 'gh')).toEqual([]);
+      const cleared = await patch(d, 'gh', { scope: null, expect: [] });
+      expect((cleared.body as { scope: unknown }).scope).toBeNull();
+      expect(await scopeOf(d, 'gh')).toBeNull();
+    });
+
+    it('PATCH compares expect in canonical form', async () => {
+      const d = egressDeps();
+      await put(d, 'gh', { scope: [{ a: '1', b: '2' }] });
+      const res = await patch(d, 'gh', { scope: [], expect: [{ b: '2', a: '1' }] });
+      expect(res.status).toBe(200);
+    });
+
+    it('PATCH refuses a stale expect with scope_changed (409) and writes nothing', async () => {
+      const d = egressDeps();
+      await put(d, 'gh', { scope: [{ project: 'p1' }] });
+      const err = await failure(() => patch(d, 'gh', { scope: [], expect: null }));
+      expect(err.code).toBe('scope_changed');
+      expect(statusFor(err.code)).toBe(409);
+      expect(await scopeOf(d, 'gh')).toEqual([{ project: 'p1' }]);
+    });
+
+    it('PATCH on a missing credential is credential_not_found (404)', async () => {
+      const err = await failure(() => patch(egressDeps(), 'nope', { scope: null, expect: null }));
+      expect(err.code).toBe('credential_not_found');
+      expect(statusFor(err.code)).toBe(404);
+    });
+
+    it('PATCH needs both keys', async () => {
+      const d = egressDeps();
+      await put(d, 'gh');
+      expect(await codeOf(() => patch(d, 'gh', { scope: [{ project: 'p1' }] }))).toBe(
+        'invalid_request',
+      );
+      expect(await codeOf(() => patch(d, 'gh', { expect: null }))).toBe('invalid_request');
+      expect(await scopeOf(d, 'gh')).toBeNull();
+    });
+
+    it('PATCH runs the conflict check against the new scope', async () => {
+      const d = egressDeps();
+      await put(d, 'a', { ...GH, scope: [{ project: 'p1' }] });
+      await put(d, 'b', { ...GH, scope: [] });
+      const err = await failure(() => patch(d, 'b', { scope: [{ project: 'p1' }], expect: [] }));
+      expect(err.code).toBe('destination_conflict');
+      expect(await scopeOf(d, 'b')).toEqual([]);
+    });
+
+    it('PATCH refuses an unenrolled subject', async () => {
+      expect(
+        await codeOf(() =>
+          HANDLERS.updateCredentialScope!(
+            ctx({
+              principal: outsider,
+              params: { name: 'gh' },
+              body: { scope: null, expect: null },
+            }),
+            egressDeps(),
+          ),
+        ),
+      ).toBe('not_enrolled');
+    });
+
+    it('audits the PATCH as credential_scope_written with the canonical scope, no secret', async () => {
+      const d = egressDeps();
+      await put(d, 'gh');
+      await patch(d, 'gh', { scope: [{ project: 'p1' }], expect: null });
+      const line = d.logLines.find((l) => l.decision === 'credential_scope_written');
+      expect(line).toMatchObject({
+        event: 'audit',
+        subject: 'github:1234',
+        credential: 'gh',
+        scope: 'project=p1',
+      });
+      expect(JSON.stringify(d.logLines)).not.toContain('ghp-fake'); // notsecret
+    });
+
+    it('refuses a non-null scope on the harness profile, on PUT and PATCH; scope: null stores', async () => {
+      const d = makeDeps();
+      for (const scope of [[{ project: 'p1' }], []]) {
+        const err = await failure(() => put(d, 'gh', { scope }));
+        expect(err.code).toBe('invalid_request');
+        expect(err.message).toBe(
+          'credential scopes apply only on a control plane that serves sandboxes',
+        );
+      }
+      expect(await d.credentials.get('github:1234', 'gh')).toBeNull();
+      expect((await put(d, 'gh', { scope: null })).status).toBe(204);
+      const err = await failure(() => patch(d, 'gh', { scope: [{ project: 'p1' }], expect: null }));
+      expect(err.message).toBe(
+        'credential scopes apply only on a control plane that serves sandboxes',
+      );
+    });
+
+    it('refuses a scope on a non-egress consumer on combined', async () => {
+      const d = egressDeps();
+      d.config.routeProfile = 'combined';
+      const err = await failure(() =>
+        put(d, 'inf', {
+          consumer: 'inference',
+          endpoint: 'https://litellm.internal/v1',
+          scope: [{ project: 'p1' }],
+        }),
+      );
+      expect(err.code).toBe('invalid_request');
+      expect(err.message).toBe('a scope is only valid for consumer: sandbox-egress');
+      expect(await d.credentials.get('github:1234', 'inf')).toBeNull();
+      await put(d, 'inf', { consumer: 'inference', endpoint: 'https://litellm.internal/v1' });
+      const patched = await failure(() =>
+        patch(d, 'inf', { scope: [{ project: 'p1' }], expect: null }),
+      );
+      expect(patched.code).toBe('invalid_request');
+      expect(patched.message).toBe('a scope is only valid for consumer: sandbox-egress');
     });
   });
 });
