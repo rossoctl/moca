@@ -45,6 +45,7 @@ import {
   TEMPLATE_WORKER_RE,
   guardSchemaVersion,
   verifyAttachToken,
+  type SandboxScope,
   type SandboxTokenClaims,
 } from '@moca/control-plane';
 import { keepReceived, receivedOf } from './received-request.js';
@@ -253,14 +254,16 @@ const SCOPE_NO_EXEC = 'token scope does not include exec';
 function execCaller(
   md: Metadata,
   auth: ExecAuth,
-  accepts: readonly string[] = [SANDBOX_SCOPE_EXEC],
+  accepts: readonly SandboxScope[] = [SANDBOX_SCOPE_EXEC],
 ): ExecCaller {
   const presented = bearerOf(md);
   if (auth.validateExecToken(presented)) return { kind: 'harness' };
   if (!auth.verifySandboxToken) return { kind: 'none' };
   const v = auth.verifySandboxToken(presented);
   if (!v.claims) return { kind: 'none', reason: v.reason };
-  return v.claims.scope.some((s) => accepts.includes(s))
+  // A token's scope can hold values this relay does not know, so it is compared as strings.
+  const accepted: readonly string[] = accepts;
+  return v.claims.scope.some((s) => accepted.includes(s))
     ? { kind: 'sandbox', claims: v.claims }
     : { kind: 'denied', claims: v.claims };
 }

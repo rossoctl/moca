@@ -331,7 +331,8 @@ answers `busy` past either. It runs at most 32 `status` calls at once, apart fro
 `busy` past that; calls blocked in a `reset` or `set_mode` never make a `status` busy.
 
 **`LeaseKeepalive {sandbox_id}`** answers OK once the token checks pass, even when no worker is
-attached; it does nothing without a live lease. The relay does not audit it, and it passes on at
+attached; it does nothing without a live lease. It takes an `exec` token: a hint-only one is
+refused `PERMISSION_DENIED`. The relay does not audit it, and it passes on at
 most one keepalive per sandbox and session per second, for up to 64 sessions per sandbox: the others
 are answered OK and dropped. Every 30 s is enough (`mocactl sbx mcp` sends one every 30 s while its
 token's mode is a lease mode). Its optional `session_id`, `agent` and `session_kind` name the
