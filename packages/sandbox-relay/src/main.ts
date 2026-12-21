@@ -367,21 +367,22 @@ function addWorkerService(server: Server, relay: ReturnType<typeof createRelay>)
 /** The lease calls are a sandbox's own (lease-mode §8.2): the harness never uses leases. */
 const HARNESS_NO_LEASES = 'lease calls not permitted: the harness never uses leases';
 
-/** The log reason for refusing a non-sandbox caller. */
-function refusalReason(
+/**
+ * The refusal of a non-sandbox caller, from one mapping so the logged reason and the answer agree:
+ * PERMISSION_DENIED for the harness and a token without the scope, else UNAUTHENTICATED. `reason`
+ * is undefined for a token no verifier looked at, which is not logged.
+ */
+function refusalOf(
   caller: Exclude<ExecCaller, { kind: 'sandbox' }>,
   harnessWhy: string,
-): string | undefined {
-  if (caller.kind === 'harness') return harnessWhy;
-  if (caller.kind === 'denied') return SCOPE_NO_EXEC;
-  return caller.reason;
-}
-
-/** The answer to such a caller: PERMISSION_DENIED for the harness and a token without the scope. */
-function refusal(caller: Exclude<ExecCaller, { kind: 'sandbox' }>, harnessWhy: string): Error {
-  if (caller.kind === 'harness') return grpcError(status.PERMISSION_DENIED, harnessWhy);
-  if (caller.kind === 'denied') return grpcError(status.PERMISSION_DENIED, SCOPE_NO_EXEC);
-  return unauthenticated();
+): { reason: string | undefined; error: Error } {
+  if (caller.kind === 'harness') {
+    return { reason: harnessWhy, error: grpcError(status.PERMISSION_DENIED, harnessWhy) };
+  }
+  if (caller.kind === 'denied') {
+    return { reason: SCOPE_NO_EXEC, error: grpcError(status.PERMISSION_DENIED, SCOPE_NO_EXEC) };
+  }
+  return { reason: caller.reason, error: unauthenticated() };
 }
 
 /**
@@ -549,7 +550,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
       const caller = execCaller(call.metadata, auth);
       const req = call.request;
       if (caller.kind !== 'sandbox') {
-        const reason = refusalReason(caller, HARNESS_NO_LEASES);
+        const { reason, error } = refusalOf(caller, HARNESS_NO_LEASES);
         if (reason)
           audit.leaseControl(t0, {
             wrk: req.sandboxId,
@@ -558,7 +559,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
             outcome: 'refused',
             reason,
           });
-        cb(refusal(caller, HARNESS_NO_LEASES), null);
+        cb(error, null);
         return;
       }
       // A client that goes away withdraws its call: the relay drops the waiter and frees the slot.
@@ -585,7 +586,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
       // Not audited, refusals included: a client may send one every few seconds.
       const caller = execCaller(call.metadata, auth);
       if (caller.kind !== 'sandbox') {
-        cb(refusal(caller, HARNESS_NO_LEASES), null);
+        cb(refusalOf(caller, HARNESS_NO_LEASES).error, null);
         return;
       }
       const bytes = leaseRequestBytes('lease keepalive', call.request);
@@ -612,7 +613,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         SANDBOX_SCOPE_LEASE_HINT,
       ]);
       if (caller.kind !== 'sandbox') {
-        cb(refusal(caller, HARNESS_NO_LEASES), null);
+        cb(refusalOf(caller, HARNESS_NO_LEASES).error, null);
         return;
       }
       const bytes = leaseRequestBytes('lease hint', call.request);
@@ -637,7 +638,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
       const caller = execCaller(call.metadata, auth);
       const req = call.request;
       if (caller.kind !== 'sandbox') {
-        const reason = refusalReason(caller, HARNESS_NO_RELEASE);
+        const { reason, error } = refusalOf(caller, HARNESS_NO_RELEASE);
         if (reason)
           audit.release(t0, {
             wrk: req.sandboxId,
@@ -645,7 +646,7 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
             outcome: 'refused',
             reason,
           });
-        cb(refusal(caller, HARNESS_NO_RELEASE), null);
+        cb(error, null);
         return;
       }
       const cancelled = new AbortController();

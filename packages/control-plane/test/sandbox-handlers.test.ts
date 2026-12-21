@@ -423,6 +423,26 @@ describe('sandbox handlers (SBX0 §5)', () => {
     expect(await ended({ scope: ['lease-hint'] })).toMatchObject({ code: 'sandbox_terminated' });
   });
 
+  it('a hint token never outlives a deployment token lifetime shorter than 300 s', async () => {
+    const d = sbxDeps({ config: { sandbox: { ...makeDeps().config.sandbox!, tokenTtlS: 60 } } });
+    const { id, expiresAt } = await create(d);
+    const late = { ...d, now: () => ((expiresAt as number) - 3600) * 1000 };
+    const mint = (body: unknown) =>
+      HANDLERS.mintSandboxToken!(
+        ctx({ principal: alice, params: { id: id as string }, body }),
+        late,
+      );
+    const at = (expiresAt as number) - 3600;
+    expect((await mint({ scope: ['lease-hint'] })).body).toMatchObject({
+      scope: ['lease-hint'],
+      expiresAt: at + 60,
+    });
+    expect((await mint({ activity: false })).body).toMatchObject({
+      scope: ['exec'],
+      expiresAt: at + 60,
+    });
+  });
+
   it('mints slide the deadline: a mint every 6 days keeps a 7-day sandbox alive for 60 days', async () => {
     const d = sbxDeps();
     const { id } = await create(d);
