@@ -8,16 +8,21 @@ import {
 } from '../src/credential-scope.js';
 import { CpError } from '../src/errors.js';
 
-const refused = (raw: unknown): CpError => {
+/** The refusal must be invalid_request AND name the rule, so it cannot pass for another reason. */
+const refused = (raw: unknown, rule: string): CpError => {
   try {
     parseScope(raw);
   } catch (e) {
     expect(e).toBeInstanceOf(CpError);
     expect((e as CpError).code).toBe('invalid_request');
+    expect((e as CpError).message).toContain(rule);
     return e as CpError;
   }
   throw new Error('expected parseScope to throw');
 };
+
+const pairs = (n: number): Record<string, string> =>
+  Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, 'v']));
 
 describe('parseScope', () => {
   it('maps null and undefined to unscoped, and [] to an empty scope', () => {
@@ -32,25 +37,33 @@ describe('parseScope', () => {
     expect(Object.keys(s![0]!)).toEqual(['project', 'role']);
   });
 
-  it('refuses malformed scopes', () => {
-    refused({});
-    refused(Array.from({ length: 17 }, (_, i) => ({ a: String(i) })));
-    refused([{}]);
-    refused([Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, 'v']))]);
-    refused([{ Role: 'x' }]);
-    refused([{ 'a/b': 'x' }]);
-    refused([{ a: 1 }]);
-    refused([{ a: 'é'.repeat(128) + 'x' }]);
-    refused([
-      { a: '1', b: '2' },
-      { b: '2', a: '1' },
-    ]);
-  });
-
-  it('names the duplicate rule', () => {
-    expect(refused([{ a: '1' }, { a: '1' }]).message).toContain(
+  it('refuses malformed scopes, each for its own rule', () => {
+    refused({}, 'scope must be an array');
+    refused(
+      Array.from({ length: 17 }, (_, i) => ({ a: String(i) })),
+      'at most 16 selectors',
+    );
+    refused([{}], 'between 1 and 16 label pairs');
+    refused([pairs(17)], 'between 1 and 16 label pairs');
+    refused(['x'], 'must be an object');
+    refused([{ Role: 'x' }], 'scope label keys must match');
+    refused([{ 'a/b': 'x' }], 'scope label keys must match');
+    refused([{ ['a'.repeat(64)]: 'x' }], 'scope label keys must match');
+    refused([{ a: 1 }], 'scope label values must be strings');
+    refused([{ a: 'é'.repeat(128) + 'x' }], 'at most 256 bytes');
+    refused(
+      [
+        { a: '1', b: '2' },
+        { b: '2', a: '1' },
+      ],
       'scope lists the same selector twice',
     );
+  });
+
+  it('accepts the upper bounds', () => {
+    expect(parseScope(Array.from({ length: 16 }, (_, i) => ({ a: String(i) })))).toHaveLength(16);
+    expect(Object.keys(parseScope([pairs(16)])![0]!)).toHaveLength(16);
+    expect(parseScope([{ ['a'.repeat(63)]: 'x' }])).toHaveLength(1);
   });
 
   it('accepts a 256-byte value', () => {
@@ -58,7 +71,7 @@ describe('parseScope', () => {
   });
 
   it('never echoes a value in an error', () => {
-    const e = refused([{ a: 'SECRETISH'.repeat(40) }]);
+    const e = refused([{ a: 'SECRETISH'.repeat(40) }], 'at most 256 bytes');
     expect(e.message).not.toContain('SECRETISH');
   });
 });
@@ -75,10 +88,13 @@ describe('matching', () => {
   it('selectorMatches requires every pair', () => {
     expect(selectorMatches({ project: 'p' }, { project: 'p', other: 'x' })).toBe(true);
     expect(selectorMatches({ project: 'p', role: 'w' }, { project: 'p' })).toBe(false);
+    // An inherited property is not a label.
+    expect(selectorMatches({ project: 'p' }, Object.create({ project: 'p' }))).toBe(false);
   });
 
   it('scopeApplies', () => {
     expect(scopeApplies(undefined, {})).toBe(true);
+    expect(scopeApplies(null, {})).toBe(true);
     expect(scopeApplies([], { project: 'p' })).toBe(false);
     expect(scopeApplies([{ project: 'p' }], {})).toBe(false);
     expect(scopeApplies([{ project: 'p' }], { project: 'p' })).toBe(true);

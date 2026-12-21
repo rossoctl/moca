@@ -74,10 +74,10 @@ export function selectorMatches(s: Selector, labels: Readonly<Record<string, str
 
 /** Whether a credential with this scope applies to a sandbox with these labels. */
 export function scopeApplies(
-  scope: Scope | undefined,
+  scope: Scope | null | undefined,
   labels: Readonly<Record<string, string>>,
 ): boolean {
-  return scope === undefined || scope.some((s) => selectorMatches(s, labels));
+  return scope == null || scope.some((s) => selectorMatches(s, labels));
 }
 
 /** A human rendering: `all`, `none`, or `k=v,k=v; k=v` with selectors in canonical order. */
