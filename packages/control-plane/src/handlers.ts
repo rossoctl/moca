@@ -1753,18 +1753,16 @@ export const HANDLERS: Record<string, Handler> = {
     const stored = all.find((d) => d.name === name);
     if (!stored) throw new CpError('credential_not_found', `no credential named '${name}'`);
     if (stored.consumer !== 'sandbox-egress') refuseNonEgressScope();
-    if (servesSandboxes(deps)) {
-      await refuseEgressConflict(
-        deps,
-        p.sub,
-        {
-          name,
-          hosts: stored.destination.hosts.map(normalizeStored),
-          scope: scope ?? undefined,
-        },
-        all,
-      );
-    }
+    await refuseEgressConflict(
+      deps,
+      p.sub,
+      {
+        name,
+        hosts: stored.destination.hosts.map(normalizeStored),
+        scope: scope ?? undefined,
+      },
+      all,
+    );
     const updated = await deps.credentials.updateScope(p.sub, name, expect, scope);
     await auditBestEffort(deps, 'updateCredentialScope', `credential=${name}`, {
       subject: p.sub,
