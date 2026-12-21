@@ -92,7 +92,7 @@ async function mintFor(
   // Unscoped only: the grant is the owner's, not a sandbox's, and a scoped credential is served by
   // the egress lookup alone, to the sandboxes whose labels match (spec §3.5).
   const egress = descriptors
-    .filter((d) => d.consumer === 'sandbox-egress' && d.scope === undefined)
+    .filter((d) => d.consumer === 'sandbox-egress' && d.scope == null)
     .map((d) => d.name);
   const minted = mintGrants(signer, {
     sub: src.owner,

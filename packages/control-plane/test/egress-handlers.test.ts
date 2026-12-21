@@ -387,7 +387,6 @@ describe('lookupEgressCredential', () => {
   });
 });
 
-// #1146: a store-built sandbox's worker is in no host's `workers`; the build's claim names its host.
 describe('scoped credentials (#1411)', () => {
   const sbxP = 'sbx-' + 'e'.repeat(26);
   const sbxQ = 'sbx-' + 'f'.repeat(26);
@@ -481,6 +480,14 @@ describe('scoped credentials (#1411)', () => {
     );
   });
 
+  it('a null scope behaves as unscoped: no precedence over another unscoped credential', async () => {
+    await putScoped('a', ['github.com'], null as unknown as undefined);
+    await putScoped('b', ['github.com'], undefined);
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxQ, host: 'github.com' }))).toBe(
+      'destination_ambiguous',
+    );
+  });
+
   it('a dormant credential (empty scope) is served to no sandbox', async () => {
     await putScoped('dormant', ['github.com'], []);
     for (const s of [sbxP, sbxQ, sbxNone]) {
@@ -498,6 +505,7 @@ describe('scoped credentials (#1411)', () => {
   });
 });
 
+// #1146: a store-built sandbox's worker is in no host's `workers`; the build's claim names its host.
 describe('lookupEgressCredential for a store-built sandbox (#1146)', () => {
   const BUILD = 'sha256:' + '1'.repeat(64);
   const WORKER = 'sbx_store1_' + '2'.repeat(12);

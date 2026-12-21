@@ -135,7 +135,7 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
           name: d.name,
           port: dest.port,
           pathPrefix: dest.pathPrefix,
-          scoped: d.scope !== undefined,
+          scoped: d.scope != null,
           descriptor: d,
         });
       }
