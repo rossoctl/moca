@@ -195,5 +195,16 @@ describe('FileCredentialStore', () => {
         code: 'credential_not_found',
       });
     });
+
+    it('updateScope on a missing name inside an existing subject file is credential_not_found', async () => {
+      const dir = freshDir();
+      const store = new FileCredentialStore({ dir, keks: [newKek()] });
+      await store.put(ALICE, cred('other'));
+      const before = readFileSync(fileOf(dir), 'utf8');
+      await expect(store.updateScope(ALICE, 'gh', null, P1)).rejects.toMatchObject({
+        code: 'credential_not_found',
+      });
+      expect(readFileSync(fileOf(dir), 'utf8')).toBe(before);
+    });
   });
 });

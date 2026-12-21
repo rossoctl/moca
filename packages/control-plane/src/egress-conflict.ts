@@ -52,17 +52,20 @@ export function egressConflict(
     const held = new Set(o.destination.hosts.map(normalizeStored));
     const destination = c.hosts.find((h) => held.has(h));
     if (destination === undefined) continue;
-    if (c.scope === undefined) {
-      if (o.scope === undefined) return { destination, other: o.name };
+    const mineScope = c.scope;
+    const theirScope = o.scope;
+    if (mineScope == null) {
+      if (theirScope == null) return { destination, other: o.name };
       continue;
     }
-    if (o.scope === undefined) continue;
-    const mine = new Set(c.scope.map(canonicalSelector));
-    if (o.scope.some((s) => mine.has(canonicalSelector(s)))) return { destination, other: o.name };
+    if (theirScope == null) continue;
+    const mine = new Set(mineScope.map(canonicalSelector));
+    if (theirScope.some((s) => mine.has(canonicalSelector(s))))
+      return { destination, other: o.name };
     const hit = sorted.find(
       (sb) =>
-        c.scope!.some((s) => selectorMatches(s, sb.labels)) &&
-        o.scope!.some((s) => selectorMatches(s, sb.labels)),
+        mineScope.some((s) => selectorMatches(s, sb.labels)) &&
+        theirScope.some((s) => selectorMatches(s, sb.labels)),
     );
     if (hit) return { destination, other: o.name, sandbox: hit.id };
   }

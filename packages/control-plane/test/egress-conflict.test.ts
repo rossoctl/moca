@@ -43,6 +43,16 @@ describe('egressConflict', () => {
     expect(egressConflict(cand(undefined), [other('gh-b', [{ project: 'p' }])], [])).toBeNull();
   });
 
+  it('a null scope is unscoped, on the candidate and on the other', () => {
+    const nul = null as unknown as undefined;
+    expect(egressConflict(cand(nul), [other('gh-b', nul)], [])).toEqual({
+      destination: 'github.com',
+      other: 'gh-b',
+    });
+    expect(egressConflict(cand(nul), [other('gh-b', [{ project: 'p' }])], [])).toBeNull();
+    expect(egressConflict(cand([{ project: 'p' }]), [other('gh-b', nul)], [])).toBeNull();
+  });
+
   it('a dormant candidate never conflicts', () => {
     expect(egressConflict(cand([]), [other('gh-b', undefined)], [])).toBeNull();
     expect(egressConflict(cand([]), [other('gh-b', [{ project: 'p' }])], [])).toBeNull();

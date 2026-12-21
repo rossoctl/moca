@@ -1687,7 +1687,8 @@ export const HANDLERS: Record<string, Handler> = {
     // as on `sandbox`.
     if (servesSandboxes(deps) && cred.descriptor.consumer === 'sandbox-egress') {
       const others = await deps.credentials.list(p.sub);
-      // In keep mode the write carries the STORED scope, so that is the one to check.
+      // In keep mode the write carries the STORED scope, so that is the one to check. A concurrent
+      // PATCH may change it, so this is best effort: the lookup fails closed on any overlap (§3.4).
       const scope = keepScope ? others.find((o) => o.name === name)?.scope : cred.descriptor.scope;
       await refuseEgressConflict(
         deps,
@@ -1735,6 +1736,14 @@ export const HANDLERS: Record<string, Handler> = {
       throw new CpError(
         'invalid_request',
         'scope and expect are both required (null for unscoped)',
+      );
+    }
+    // Without sandboxes the conflict check cannot run and a scope means nothing. A 400, never a
+    // 404 credential_not_found: a client probing for the route reads that as "supported".
+    if (!servesSandboxes(deps)) {
+      throw new CpError(
+        'invalid_request',
+        'credential scopes apply only on a control plane that serves sandboxes',
       );
     }
     const scope = requestScope(deps, body.scope);

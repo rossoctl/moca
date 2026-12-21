@@ -582,6 +582,26 @@ describe('sandbox profile', () => {
       );
     });
 
+    it('PATCH on the harness profile is invalid_request, never credential_not_found, even for scope: null', async () => {
+      const d = makeDeps();
+      await put(d, 'gh', { scope: null });
+      for (const name of ['gh', 'nope']) {
+        const err = await failure(() => patch(d, name, { scope: null, expect: null }));
+        expect(err.code).toBe('invalid_request');
+        expect(err.message).toBe(
+          'credential scopes apply only on a control plane that serves sandboxes',
+        );
+      }
+    });
+
+    it('a PATCH that changes nothing still audits credential_scope_written', async () => {
+      const d = egressDeps();
+      await put(d, 'gh', { scope: [{ project: 'p1' }] });
+      const res = await patch(d, 'gh', { scope: [{ project: 'p1' }], expect: [{ project: 'p1' }] });
+      expect(res.status).toBe(200);
+      expect(d.logLines.filter((l) => l.decision === 'credential_scope_written')).toHaveLength(1);
+    });
+
     it('refuses a scope on a non-egress consumer on combined', async () => {
       const d = egressDeps();
       d.config.routeProfile = 'combined';

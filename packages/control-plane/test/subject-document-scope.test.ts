@@ -154,14 +154,9 @@ describe('scoped entries in the subject document', () => {
   it('refuses to write a scoped descriptor whose consumer is not sandbox-egress', () => {
     const c = scoped();
     const bad = { ...c, descriptor: { ...c.descriptor, consumer: 'inference' as const } };
-    let message = '';
-    try {
-      withCredential(emptyDocument(), keks, ALICE, bad);
-    } catch (e) {
-      message = (e as CpError).message;
-      expect((e as CpError).code).toBe('invalid_request');
-    }
-    expect(message).toBe('a scope is only valid for consumer: sandbox-egress');
+    const write = () => withCredential(emptyDocument(), keks, ALICE, bad);
+    expect(write).toThrow('a scope is only valid for consumer: sandbox-egress');
+    expect(codeOf(write)).toBe('invalid_request');
     // A dormant scope ([]) is a scope too.
     const dormant = { ...bad, descriptor: { ...bad.descriptor, scope: [] as Scope } };
     expect(codeOf(() => withCredential(emptyDocument(), keks, ALICE, dormant))).toBe(

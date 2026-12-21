@@ -3035,8 +3035,10 @@ paths:
         caller read (`null` for unscoped), compared with the stored one in canonical form,
         atomically with the write; a mismatch is `409 scope_changed` and nothing is written. Runs
         the same destination-conflict check as `PUT`. Answers the descriptor as
-        `GET /v1/credentials` lists it. A control plane without this route (or with egress off)
-        answers `404 not_found`, which a client tells apart from `404 credential_not_found`.
+        `GET /v1/credentials` lists it. On the `harness` profile, which serves no sandboxes, the
+        route is mounted but answers `400 invalid_request` before reading the store (scopes mean
+        nothing there). The `sandbox` profile with egress off answers `404 not_found`, which a
+        client tells apart from `404 credential_not_found`.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/credentialName' }]
       requestBody:

@@ -32,7 +32,8 @@ Sandbox-egress credentials scoped to sandbox label selectors
   Its body needs both `scope` and `expect`, the scope the caller last read (`null` for unscoped);
   when `expect` is not the stored scope the answer is the new `409 scope_changed` and nothing is
   written. `200` with the descriptor as `GET` lists it; `404 credential_not_found` for a name that
-  does not exist.
+  does not exist. On the `harness` profile, which serves no sandboxes, it answers
+  `400 invalid_request`.
 - `GET /v1/credentials` lists `scope` on every `sandbox-egress` descriptor, `null` when unscoped;
   other consumers carry no `scope` key.
 - `PUT /v1/credentials/{name}` now documents its existing `409 destination_conflict`. Two scoped

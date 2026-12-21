@@ -105,7 +105,7 @@ async function driveAuditingRoutes(
     ctx({ principal: subject, params: { name: 'cred-' + subject.sub.slice(-4) } }),
     deps,
   ).catch(() => {});
-  // credential_scope_written (the harness profile takes only `scope: null`)
+  // credential_scope_written (the PATCH needs a profile that serves sandboxes)
   const egressName = 'egress-' + subject.sub.slice(-4);
   await HANDLERS.putCredential!(
     ctx({
@@ -120,10 +120,13 @@ async function driveAuditingRoutes(
     }),
     deps,
   ).catch(() => {});
+  const profile = deps.config.routeProfile;
+  deps.config.routeProfile = 'combined';
   await HANDLERS.updateCredentialScope!(
     ctx({ principal: subject, params: { name: egressName }, body: { scope: null, expect: null } }),
     deps,
   ).catch(() => {});
+  deps.config.routeProfile = profile;
   await HANDLERS.deleteCredential!(
     ctx({ principal: subject, params: { name: egressName } }),
     deps,
