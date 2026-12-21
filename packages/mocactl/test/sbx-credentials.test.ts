@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { openSbx, sbxMain } from '../src/sbx/cli.js';
 import {
   addCredential,
@@ -7,7 +7,10 @@ import {
   presetById,
   type Preset,
 } from '../src/sbx/credentials.js';
-import { fakeCp, setup, type Handler } from './helpers/sbx.js';
+import { repoId } from '../src/sbx/push.js';
+import { cleanupTmp, fakeCp, repo, setup, tmp, type Handler } from './helpers/sbx.js';
+
+afterEach(cleanupTmp);
 
 const PAT = 'ghp_x';
 const ok: Handler = () => ({ status: 204 });
@@ -15,7 +18,7 @@ const ok: Handler = () => ({ status: 204 });
 function run(
   argv: string[],
   routes: Record<string, Handler>,
-  o: { stdin?: string; tty?: boolean } = {},
+  o: { stdin?: string; tty?: boolean; cwd?: string } = {},
 ) {
   const s = setup();
   const cp = fakeCp(routes);
@@ -23,6 +26,7 @@ function run(
   const code = sbxMain(argv, s.env, s.io, {
     home: s.home,
     fetchImpl: cp.fetchImpl,
+    ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
     stdinIsTTY: o.tty === true,
     readStdin: async () => (stdinReads++, o.stdin ?? ''),
   });
@@ -461,5 +465,253 @@ describe('mocactl sbx credentials, errors', () => {
     );
     expect(await r.code).toBe(1);
     expect(r.s.io.errs.join('\n')).toContain('ask an operator');
+  });
+});
+
+describe('mocactl sbx credentials add with a target (#1411)', () => {
+  const NOT_SUPPORTED = 'this control plane does not support credential scopes; nothing was stored';
+  const found: Handler = () => ({ status: 404, body: { error: 'credential_not_found' } });
+  /** A list answering `before` the first time and `after` from the second on. */
+  const lists = (before: unknown[], after: unknown[]): Handler => {
+    let n = 0;
+    return () => ({ status: 200, body: { credentials: n++ === 0 ? before : after } });
+  };
+  const methods = (r: ReturnType<typeof run>) => r.cp.calls.map((c) => `${c.method} ${c.path}`);
+
+  it('--here probes, PUTs the worktree project as the scope, checks, and never prints the PAT', async () => {
+    const wt = repo();
+    const project = await repoId(wt);
+    const r = run(
+      ['credentials', 'add', 'github-write', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': lists([], [{ name: 'github-write', scope: [{ project }] }]),
+        'PATCH /v1/credentials/github-write': found,
+        'PUT /v1/credentials/github-write': ok,
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await r.code).toBe(0);
+    expect(methods(r)).toEqual([
+      'GET /v1/credentials',
+      'PATCH /v1/credentials/github-write',
+      'PUT /v1/credentials/github-write',
+      'GET /v1/credentials',
+    ]);
+    expect(r.cp.calls[1]!.body).toEqual({ scope: null, expect: null });
+    expect((r.cp.calls[2]!.body as { scope: unknown }).scope).toEqual([{ project }]);
+    expect(r.text()).not.toContain(PAT);
+  });
+
+  it('a probe answered not_found is the unsupported copy, exit 2, and no PUT', async () => {
+    const wt = repo();
+    const r = run(
+      ['credentials', 'add', 'github-write', '--preset', 'github', '--here'],
+      { 'GET /v1/credentials': lists([], []) },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await r.code).toBe(2);
+    expect(methods(r)).toEqual(['GET /v1/credentials', 'PATCH /v1/credentials/github-write']);
+    expect(r.text()).toContain(NOT_SUPPORTED);
+  });
+
+  it('a probe answered invalid_request (a harness-profile control plane) is unsupported too', async () => {
+    const wt = repo();
+    const r = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': lists([], []),
+        'PATCH /v1/credentials/g': () => ({ status: 400, body: { error: 'invalid_request' } }),
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await r.code).toBe(2);
+    expect(methods(r)).not.toContain('PUT /v1/credentials/g');
+    expect(r.text()).toContain(NOT_SUPPORTED);
+  });
+
+  it('a probe answered by anything but credential_not_found stores nothing, and a dead network is a failure', async () => {
+    const wt = repo();
+    const r = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': lists([], []),
+        'PATCH /v1/credentials/g': () => ({ status: 500, body: { error: 'boom' } }),
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await r.code).toBe(2);
+    expect(methods(r)).not.toContain('PUT /v1/credentials/g');
+    const down = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': lists([], []),
+        'PATCH /v1/credentials/g': () => new Error('connection refused'),
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await down.code).toBe(4);
+    expect(methods(down)).not.toContain('PUT /v1/credentials/g');
+  });
+
+  it('a name already listed is not probed: scope null means supported, no scope key means not', async () => {
+    const wt = repo();
+    const project = await repoId(wt);
+    const yes = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': lists(
+          [{ name: 'g', scope: null }],
+          [{ name: 'g', scope: [{ project }] }],
+        ),
+        'PUT /v1/credentials/g': ok,
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await yes.code).toBe(0);
+    expect(methods(yes)).toEqual([
+      'GET /v1/credentials',
+      'PUT /v1/credentials/g',
+      'GET /v1/credentials',
+    ]);
+    const no = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      { 'GET /v1/credentials': lists([{ name: 'g' }], []), 'PUT /v1/credentials/g': ok },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await no.code).toBe(2);
+    expect(methods(no)).toEqual(['GET /v1/credentials']);
+    expect(no.text()).toContain(NOT_SUPPORTED);
+  });
+
+  it('deletes a credential the control plane stored unscoped, and exits 1', async () => {
+    const wt = repo();
+    const r = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here'],
+      {
+        'GET /v1/credentials': lists([], [{ name: 'g', scope: null }]),
+        'PATCH /v1/credentials/g': found,
+        'PUT /v1/credentials/g': ok,
+        'DELETE /v1/credentials/g': ok,
+      },
+      { stdin: PAT, cwd: wt },
+    );
+    expect(await r.code).toBe(1);
+    expect(methods(r)).toContain('DELETE /v1/credentials/g');
+    expect(r.text()).toContain("the control plane stored 'g' without its scope; deleted it");
+    expect(r.text()).not.toContain(PAT);
+  });
+
+  it('without a target sends no scope key and makes no probe or list', async () => {
+    const r = run(
+      ['credentials', 'add', 'g', '--preset', 'github'],
+      { 'PUT /v1/credentials/g': ok },
+      { stdin: PAT },
+    );
+    expect(await r.code).toBe(0);
+    expect(methods(r)).toEqual(['PUT /v1/credentials/g']);
+    expect('scope' in (r.cp.calls[0]!.body as object)).toBe(false);
+  });
+
+  it('scopes every credential of a preset and rolls back only the one that came back unscoped', async () => {
+    const two: Preset = {
+      id: 'two',
+      description: 'd',
+      hint: 'h',
+      credentials: [
+        { suffix: '', kind: 'bearer', destinations: ['a.example'], fixed: {}, stdinField: 'token' },
+        {
+          suffix: 'api',
+          kind: 'bearer',
+          destinations: ['b.example'],
+          fixed: {},
+          stdinField: 'token',
+        },
+      ],
+    };
+    const s = setup();
+    const sel = { role: 'w' };
+    const cp = fakeCp({
+      'GET /v1/credentials': lists(
+        [],
+        [
+          { name: 'x', scope: [sel] },
+          { name: 'x-api', scope: null },
+        ],
+      ),
+      'PATCH /v1/credentials/x': found,
+      'PUT /v1/credentials/x': ok,
+      'PUT /v1/credentials/x-api': ok,
+      'DELETE /v1/credentials/x-api': ok,
+    });
+    const opened = await openSbx({}, s.env, s.io, { home: s.home, fetchImpl: cp.fetchImpl });
+    if (typeof opened === 'number') throw new Error('not logged in');
+    const code = await addCredential(
+      { ...opened, io: s.io, json: false },
+      {
+        name: 'x',
+        preset: 'two',
+        hosts: [],
+        readStdin: async () => PAT,
+        stdinIsTTY: false,
+        target: { selector: sel },
+      },
+      [two],
+    );
+    expect(code).toBe(1);
+    const puts = cp.calls.filter((c) => c.method === 'PUT');
+    expect(puts.map((c) => (c.body as { scope: unknown }).scope)).toEqual([[sel], [sel]]);
+    expect(cp.calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual([
+      '/v1/credentials/x-api',
+    ]);
+  });
+
+  it('prints the target warning on stderr before the write', async () => {
+    const s = setup();
+    const cp = fakeCp({
+      'GET /v1/credentials': lists(
+        [{ name: 'g', scope: null }],
+        [{ name: 'g', scope: [{ a: '1' }] }],
+      ),
+      'PUT /v1/credentials/g': ok,
+    });
+    const opened = await openSbx({}, s.env, s.io, { home: s.home, fetchImpl: cp.fetchImpl });
+    if (typeof opened === 'number') throw new Error('not logged in');
+    const code = await addCredential(
+      { ...opened, io: s.io, json: false },
+      {
+        name: 'g',
+        hosts: ['a.example'],
+        readStdin: async () => 'tok',
+        stdinIsTTY: false,
+        target: { selector: { a: '1' }, warning: 'WARN-TEXT' },
+      },
+    );
+    expect(code).toBe(0);
+    expect(s.io.errs.some((e) => e.includes('WARN-TEXT'))).toBe(true);
+  });
+
+  it('refuses --sandbox on credentials list, and list works outside a repository', async () => {
+    const bad = run(['credentials', 'list', '--sandbox', 'x'], {});
+    expect(await bad.code).toBe(2);
+    expect(bad.cp.calls).toEqual([]);
+    const lbl = run(['credentials', 'list', '--label', 'a=1'], {});
+    expect(await lbl.code).toBe(2);
+    const outside = tmp('no-repo-');
+    const ok2 = run(
+      ['credentials', 'list'],
+      { 'GET /v1/credentials': () => ({ status: 200, body: { credentials: [] } }) },
+      { cwd: outside },
+    );
+    expect(await ok2.code).toBe(0);
+  });
+
+  it('refuses several target kinds', async () => {
+    const r = run(
+      ['credentials', 'add', 'g', '--preset', 'github', '--here', '--label', 'a=1'],
+      {},
+      { stdin: PAT },
+    );
+    expect(await r.code).toBe(2);
+    expect(r.cp.calls).toEqual([]);
   });
 });

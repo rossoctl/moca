@@ -1,9 +1,16 @@
 import { ApiError } from '../api/errors.js';
-import type { CredentialBinding, PutCredentialRequest } from '../api/types.js';
+import type {
+  CredentialBinding,
+  CredentialDescriptor,
+  CredentialSelector,
+  PutCredentialRequest,
+} from '../api/types.js';
 import { CREDENTIAL_NAME, descriptionProblem, secretFromStdin } from '../core/credential-checks.js';
 import { sanitizeRemote } from '../core/sanitize.js';
 import { cmdCredentialDelete, cmdCredentials } from '../headless.js';
 import { SBX_EXIT, failed, type SbxCtx } from './commands.js';
+import { sameScope } from './credential-scope.js';
+import type { ResolvedTarget } from './credential-target.js';
 import { PRESETS } from './presets.js';
 
 interface PresetCredential {
@@ -81,6 +88,8 @@ export interface AddOptions {
   /** The secret comes only from stdin, never argv. */
   readStdin: () => Promise<string>;
   stdinIsTTY: boolean;
+  /** The sandboxes the credential reaches (#1411); absent, the write sends no `scope` at all. */
+  target?: ResolvedTarget;
 }
 
 /** What is wrong with the arguments, before stdin is read or a request made. */
@@ -115,6 +124,43 @@ export function addProblem(
   });
 }
 
+export const SCOPES_UNSUPPORTED = 'this control plane does not support credential scopes';
+
+/**
+ * Whether the control plane keeps credential scopes, proven before a scoped secret is sent: an
+ * older one would store it unscoped, for every sandbox. A listed credential answers by its `scope`
+ * key; otherwise a no-op `PATCH` on `name` does, and only `credential_not_found` (the route of a
+ * control plane with scopes, for a name it does not hold) counts as support. Any other answer,
+ * `not_found` and a harness profile's `invalid_request` included, is unsupported (no PUT is sent).
+ */
+export async function scopeSupport(
+  c: SbxCtx,
+  name: string,
+  listed: CredentialDescriptor[],
+): Promise<true | number> {
+  const unsupported = (): number => {
+    c.io.err(`sbx: ${SCOPES_UNSUPPORTED}; nothing was stored`);
+    return SBX_EXIT.usage;
+  };
+  const known = listed.find((d) => d.name === name);
+  if (known) return 'scope' in known ? true : unsupported();
+  try {
+    await c.api.updateCredentialScope(name, { scope: null, expect: null });
+    // A name that did not exist cannot have been updated: an answer that says it did is no proof.
+    return unsupported();
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404 && err.code === 'credential_not_found') {
+      return true;
+    }
+    // Any other answer is not the route's own: no support proven. No answer at all (the network)
+    // and a refused login are the failures `failed` words.
+    if (err instanceof ApiError && err.status > 0 && err.status !== 401 && err.status !== 403) {
+      return unsupported();
+    }
+    return failed(c, err);
+  }
+}
+
 /** `mocactl sbx credentials add`. Returns the exit code. */
 export async function addCredential(
   c: SbxCtx,
@@ -133,6 +179,18 @@ export async function addCredential(
     return SBX_EXIT.usage;
   }
   const preset = o.preset !== undefined ? presetById(o.preset, catalog) : undefined;
+  if (o.target) {
+    if (o.target.warning) c.io.err(`sbx: ${o.target.warning}`);
+    // Before the secret is read: a control plane without scopes must never be handed it.
+    let listed: CredentialDescriptor[];
+    try {
+      listed = await c.api.listCredentials();
+    } catch (err) {
+      return credentialFailure(c, err);
+    }
+    const supported = await scopeSupport(c, o.name, listed);
+    if (supported !== true) return supported;
+  }
   c.io.err('reading the secret from stdin…');
   let text: string;
   try {
@@ -175,7 +233,10 @@ export async function addCredential(
   const stored: { name: string; hosts: string[] }[] = [];
   for (const w of writes) {
     try {
-      await c.api.putCredential(w.name, w.req);
+      await c.api.putCredential(
+        w.name,
+        o.target ? { ...w.req, scope: [o.target.selector] } : w.req,
+      );
     } catch (err) {
       const code = credentialFailure(c, err);
       if (stored.length > 0) {
@@ -191,6 +252,7 @@ export async function addCredential(
       `stored credential ${sanitizeRemote(w.name)} for ${w.req.destination.hosts.map(sanitizeRemote).join(', ')}`,
     );
   }
+  if (o.target && (await rollBackUnscoped(c, stored, [o.target.selector]))) return SBX_EXIT.failed;
   if (c.json) {
     c.io.out(
       JSON.stringify({ credentials: stored.map((s) => ({ ...s, status: 'stored' })) }) + '\n',
@@ -198,6 +260,41 @@ export async function addCredential(
   }
   if (preset) c.io.err(preset.hint);
   return SBX_EXIT.ok;
+}
+
+/**
+ * After a scoped write: each credential written must read back with the scope sent. One that does
+ * not (a control plane that dropped the key) would reach every sandbox, so it is deleted. Returns
+ * whether any was.
+ */
+async function rollBackUnscoped(
+  c: SbxCtx,
+  stored: { name: string }[],
+  sent: CredentialSelector[],
+): Promise<boolean> {
+  let now: CredentialDescriptor[];
+  try {
+    now = await c.api.listCredentials();
+  } catch (err) {
+    failed(c, err);
+    return true;
+  }
+  let rolledBack = false;
+  for (const s of stored) {
+    const d = now.find((x) => x.name === s.name);
+    if (!d || sameScope(d.scope, sent)) continue;
+    rolledBack = true;
+    try {
+      await c.api.deleteCredential(s.name);
+    } catch (err) {
+      failed(c, err);
+      continue;
+    }
+    c.io.err(
+      `sbx: the control plane stored '${sanitizeRemote(s.name)}' without its scope; deleted it`,
+    );
+  }
+  return rolledBack;
 }
 
 /** `mocactl sbx credentials presets`: local, no login, no stdin. */

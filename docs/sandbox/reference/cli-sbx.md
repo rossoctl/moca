@@ -243,6 +243,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
 the credentials the host swaps in:
   mocactl sbx credentials list [--json]         the credentials the host swaps into your sandboxes' HTTPS requests
   mocactl sbx credentials add NAME (--host DEST ... [--kind K] | --preset ID)
+                                       [--here | --label K=V ... | --sandbox S]
                                                  store one (the secret is read from stdin, never argv);
                                                  --host: where it is swapped in, DEST is
                                                  host[:port][/prefix] (repeatable); --kind: K is
@@ -250,7 +251,12 @@ the credentials the host swaps in:
                                                  (basic: stdin is username=... and password=...
                                                  lines); --preset: a preset's hosts and kind
                                                  instead (sbx credentials presets lists them; it
-                                                 may also store NAME-<suffix> credentials)
+                                                 may also store NAME-<suffix> credentials);
+                                                 --here: only the sandboxes of this worktree's
+                                                 project; --label: only sandboxes with every K=V
+                                                 (repeatable); --sandbox: only the sandboxes of
+                                                 the project of sandbox S (an id or name); with
+                                                 none the credential reaches every sandbox
   mocactl sbx credentials presets [--json]       the presets `add --preset` knows
   mocactl sbx credentials delete NAME            delete one
 
