@@ -41,7 +41,9 @@ example). It is not a secret and is useless anywhere else: sent straight to GitH
    `200` means the proxy injected your token: in the sandbox, `GH_TOKEN` is still
    `moca-placeholder`. `401` means no credential was injected. The proxy caches a missing
    credential for up to 60 s by default, so a check right after `credentials add` may still say
-   `401`; there is nothing to add again.
+   `401`; there is nothing to add again. A `401` that persists past that minute means the proxy
+   is not injecting for your account at all — nothing you store or re-store changes that; ask
+   your operator (your account may not be enrolled for the sandbox service on that deployment).
 
 In the sandbox, `git clone`, `git push` and `gh pr create` now work against those repositories.
 

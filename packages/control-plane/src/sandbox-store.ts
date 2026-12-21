@@ -69,6 +69,19 @@ export interface SandboxRecord {
    * lifetimes (the deployment default applies).
    */
   idleLifetimeS?: number;
+  /**
+   * The owner's enrollment at create was proven by the signed login claim (the IdP group mark,
+   * #1282) rather than a durable source (the allow list, an admin role, the members store). A
+   * sandbox can only be created by an enrolled principal, so the record itself is enrollment
+   * evidence -- but the mark lives in the owner's LOGIN token only, which the gates that
+   * re-evaluate the OWNER server-side (the egress credential lookup is machine-to-machine: the
+   * caller is moca-egress, the owner is read off this record) can never see. The stamp carries
+   * the login's decision for the record's life; the durable sources are still evaluated live
+   * alongside it, so an operator's revoke or allowlist removal takes effect at the next lookup.
+   * Absent: no claim was present at create (durable enrollment, or a record from before the
+   * field), and those gates evaluate the durable sources alone.
+   */
+  ownerIdpEnrolled?: boolean;
 }
 
 export type SandboxState = 'ready' | 'terminated';

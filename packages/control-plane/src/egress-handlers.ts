@@ -95,6 +95,23 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
       });
       throw new CpError('no_credential', 'no credential for this destination');
     };
+    // Distinct from `none` (the owner has no credential for this destination): the owner is not
+    // enrolled, so their credentials are not even consulted. The wire answer is the same
+    // `no_credential` -- moca-egress treats both as an uncovered destination -- but the audit
+    // says which it was, because "no credential" for an enrolled owner with a stored credential
+    // and "not enrolled" for a group-enrolled one read identically otherwise, and that cost a
+    // very real misdiagnosis (credentials re-added over days against a refusal no store could
+    // lift).
+    const notEnrolled = async (): Promise<never> => {
+      await auditBestEffort(deps, 'lookupEgressCredential', sandboxId, {
+        subject: owner,
+        sandboxId,
+        decision: 'egress_not_enrolled',
+        destination: requested,
+        egressHost: host.id,
+      });
+      throw new CpError('no_credential', 'no credential for this destination');
+    };
     // A 500 is the lookup refusing what it found, which `none` must not hide: it is audited with the
     // error code and the credential names involved (never a value), then thrown unchanged.
     const refused = async (err: CpError, names: string[]): Promise<never> => {
@@ -110,9 +127,20 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
       throw err;
     };
     // The route gate, not the login gate: on `combined` login is open, the sandbox service is not.
-    // Roles and store enrollment now, as a request of the owner's would be.
+    // Roles and store enrollment now, as a request of the owner's would be -- plus the record's
+    // creation-time claim (`ownerIdpEnrolled`): a sandbox can only be created by an enrolled
+    // principal (requireEnrolledPrincipal accepts the IdP group mark, #1282), and that mark rides
+    // the owner's LOGIN token only. This lookup is machine-to-machine (moca-egress's token; the
+    // owner is read off the record), so the mark is otherwise invisible here and a group-enrolled
+    // owner -- enrolled for login, create and every token-carried gate -- would be refused. The
+    // stamp carries the login's decision for the record's life; the durable sources beside it are
+    // still evaluated live, so an operator's revoke takes effect at the next lookup.
     const m = await membershipNow(deps, owner, deps.identity.rolesFor(owner));
-    if (!isEnrolledForSandbox(owner, m.roles, deps.config, m.enrolled)) return none();
+    if (
+      !isEnrolledForSandbox(owner, m.roles, deps.config, m.enrolled) &&
+      rec.ownerIdpEnrolled !== true
+    )
+      return notEnrolled();
 
     // 3. Credentials: one element per (credential, matching destination entry).
     const elements: Element[] = [];

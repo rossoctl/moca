@@ -174,6 +174,57 @@ describe('lookupEgressCredential', () => {
     );
   });
 
+  it('answers egress_not_enrolled, audited, for an unenrolled owner with no claim on the record', async () => {
+    d.config.sandbox!.allowedSubjects = [];
+    // The wire answer stays no_credential (moca-egress treats both as an uncovered
+    // destination); the audit says which it was.
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
+      'no_credential',
+    );
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({
+        decision: 'egress_not_enrolled',
+        subject: ALICE,
+        sandboxId: sbxA,
+        destination: 'github.com',
+        egressHost: 'kvm',
+      }),
+    );
+    // And it is distinct from a genuine no-match for an enrolled owner.
+    d.config.sandbox!.allowedSubjects = [ALICE];
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'gitlab.com' }))).toBe(
+      'no_credential',
+    );
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({ decision: 'egress_credential_none', destination: 'gitlab.com' }),
+    );
+  });
+
+  it('serves an IdP-group-enrolled owner from the record’s creation-time claim', async () => {
+    // The group mark (#1282) rides the owner's LOGIN token, which this machine-to-machine
+    // lookup never sees; the sandbox record's stamp is what carries the decision. The owner
+    // here is enrolled by NOTHING durable: the allowlist is empty and there is no store.
+    const stamped = 'sbx-' + 'd'.repeat(26);
+    const limits = { perSubject: 99, total: 99, retentionS: 1000 };
+    await d.sandboxes!.create(
+      rec(stamped, 'sbx_default', { ownerIdpEnrolled: true }),
+      limits,
+      NOW_S,
+    );
+    d.config.sandbox!.allowedSubjects = [];
+    const r = await call(d, KVM, { sandbox: stamped, host: 'github.com' });
+    expect(r.status).toBe(200);
+    expect((r.body as Body).credentials.map((x) => x.name)).toEqual(['gh']);
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({
+        decision: 'egress_credential_issued',
+        subject: ALICE,
+        sandboxId: stamped,
+        credential: 'gh',
+      }),
+    );
+  });
+
   it('returns every path-scoped credential for a gateway host, longest prefix first', async () => {
     const r = await call(d, KVM, { sandbox: sbxA, host: 'mcp.corp' });
     const c = (r.body as Body).credentials;

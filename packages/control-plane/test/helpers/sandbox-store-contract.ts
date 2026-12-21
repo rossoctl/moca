@@ -362,6 +362,18 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       await done();
     });
 
+    it('round-trips ownerIdpEnrolled, and leaves it absent when not given', async () => {
+      const { store, done } = await make();
+      const stamped = rec({ ownerIdpEnrolled: true });
+      const plain = rec();
+      await store.create(stamped, LIMITS, T0);
+      await store.create(plain, LIMITS, T0);
+      expect(await store.get(stamped.id, T0)).toEqual(stamped);
+      const got = (await store.get(plain.id, T0))!;
+      expect('ownerIdpEnrolled' in got).toBe(false);
+      await done();
+    });
+
     it('markReleased records releasedAt on an ended record only, once, keeping its retention', async () => {
       const { store, done } = await make();
       const live = rec();
