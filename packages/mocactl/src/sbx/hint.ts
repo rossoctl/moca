@@ -1,8 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -194,10 +198,13 @@ const pidOk = (x: unknown): x is number => Number.isSafeInteger(x) && (x as numb
 
 /** A record file, or undefined for one too large, of another `v`, or of a bad shape. */
 function readRecord(f: string, session: string): HintSessionRecord | undefined {
+  let fd: number | undefined;
   try {
-    const st = lstatSync(f);
+    // One open, never through a symlink: the checks and the read are of the same file.
+    fd = openSync(f, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
     if (!st.isFile() || st.size > RECORD_MAX_BYTES) return undefined;
-    const r = JSON.parse(readFileSync(f, 'utf8')) as Record<string, unknown>;
+    const r = JSON.parse(readFileSync(fd, 'utf8')) as Record<string, unknown>;
     if (
       r.v !== RECORD_V ||
       r.session_id !== session ||
@@ -223,6 +230,8 @@ function readRecord(f: string, session: string): HintSessionRecord | undefined {
     };
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -293,7 +302,8 @@ export function pickSession(
 }
 
 /** `p`, or a rejection once `signal` aborts first (what `p` was doing is left to finish). */
-export function bounded<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+export function bounded<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p;
   if (signal.aborted) {
     p.catch(() => undefined);
     return Promise.reject(signal.reason);
@@ -417,17 +427,22 @@ export async function sendHint(api: SandboxApiClient, a: HintArgs): Promise<Hint
     );
     out.callMs = now() - t1;
   } catch (err) {
-    out.error = lostText(err, a.signal);
+    out.error = lostText(err, a.signal, HINT_BUDGET_MS);
   } finally {
     conn?.close();
   }
   return out;
 }
 
-/** ` (code): message` or `: message` for a lost hint. */
-export function lostText(err: unknown, signal?: AbortSignal): string {
+/**
+ * ` (code): message` or `: message` for a lost hint; once `signal` (its bound) has aborted, no
+ * answer within `withinMs`, or in time.
+ */
+export function lostText(err: unknown, signal?: AbortSignal, withinMs?: number): string {
   if (signal?.aborted) {
-    return `: no answer within ${HINT_BUDGET_MS / 1000} s`;
+    return withinMs !== undefined
+      ? `: no answer within ${withinMs / 1000} s`
+      : ': no answer in time';
   }
   if (err instanceof LeaseControlError) return ` (${err.code}): ${err.message}`;
   return `: ${describeError(err)}`;

@@ -33,7 +33,15 @@ export const segments = (p: string): string[] => p.split(/[\\/]/);
  * the repository's say-so, not this laptop's (#554 review). `sbx up` keeps `.sbx/` untracked by
  * excluding it, so neither is ever its own doing.
  */
-export function sbxDirProblem(root: string, timeoutMs?: number): string | undefined {
+export function sbxDirProblem(
+  root: string,
+  o: {
+    /** git's bound: a check cut short is not trusted. */
+    timeoutMs?: number;
+    /** `git ls-files -z` (tests pass a fake). */
+    lsFiles?: (root: string, timeoutMs?: number) => string;
+  } = {},
+): string | undefined {
   const dir = join(root, '.sbx');
   let st;
   try {
@@ -45,15 +53,9 @@ export function sbxDirProblem(root: string, timeoutMs?: number): string | undefi
   if (!st.isDirectory()) return 'is not a directory';
   let tracked = '';
   try {
-    tracked = execFileSync('git', ['ls-files', '-z'], {
-      cwd: root,
-      encoding: 'utf8',
-      maxBuffer: 1 << 30,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
-    });
+    tracked = (o.lsFiles ?? gitLsFiles)(root, o.timeoutMs);
   } catch (err) {
-    // Cut short by `timeoutMs`: unchecked, so not trusted.
+    // Killed at `timeoutMs`: unchecked, so not trusted.
     if ((err as { signal?: unknown }).signal) return 'could not be checked in time';
     return undefined; // not a git repository: nothing can be tracked
   }
@@ -63,6 +65,16 @@ export function sbxDirProblem(root: string, timeoutMs?: number): string | undefi
     .split('\0')
     .some((p) => p !== '' && folds(segments(p)[0]!).includes('.sbx'));
   return isTracked ? 'is tracked by git (it came with the repository)' : undefined;
+}
+
+function gitLsFiles(root: string, timeoutMs?: number): string {
+  return execFileSync('git', ['ls-files', '-z'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 1 << 30,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
+  });
 }
 
 /**
@@ -75,7 +87,9 @@ export function findSandboxFile(cwd: string, timeoutMs?: number): string | undef
   for (;;) {
     const f = join(dir, '.sbx', 'sandbox.json');
     // A symlinked or tracked .sbx/ is never this laptop's binding (sbxDirProblem).
-    if (existsSync(f)) return sbxDirProblem(dir, timeoutMs) ? undefined : f;
+    if (existsSync(f)) {
+      return sbxDirProblem(dir, timeoutMs !== undefined ? { timeoutMs } : {}) ? undefined : f;
+    }
     if (existsSync(join(dir, '.git'))) return undefined;
     const up = dirname(dir);
     if (up === dir) return undefined;

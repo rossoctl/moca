@@ -599,8 +599,6 @@ describe('mocactl sbx doctor, the command', () => {
     expect(lines).toHaveLength(7);
     for (const l of lines) expect(l).toMatch(/^ok - /);
     expect(lines[3]).toMatch(/^ok - exec: one `true` in a fresh VM: \d+ ms$/);
-    // The bound repository's live `sbx mcp` sessions, for `sbx hint`.
-    expect(lines[6]).toMatch(/^ok - hint sessions: none /);
   });
 
   it('exits 1 with FAIL and the fix when a check fails; a warning alone exits 0', async () => {

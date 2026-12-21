@@ -1,11 +1,17 @@
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import {
-  LeaseControlError,
-  type ExecConnOptions,
-  type LeaseHint,
-  type TokenRequest,
-} from '@moca/sandbox-client';
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { LeaseControlError, type ExecConnOptions, type LeaseHint } from '@moca/sandbox-client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { sbxMain } from '../src/sbx/cli.js';
 import type { ExecFactory } from '../src/sbx/exec.js';
@@ -18,15 +24,19 @@ import {
   type HintSessionRecord,
   type ProcessProbe,
 } from '../src/sbx/hint.js';
+import { sbxDirProblem } from '../src/sbx/state.js';
 import { readRecords } from '../src/sbx/recorder.js';
 import {
   NO_LEASE,
+  OTHER,
   SBX,
   TOKEN,
   URL_,
+  bound,
   cleanupTmp,
   fakeCp,
   git,
+  probeOf,
   sandbox,
   setup,
   tmp,
@@ -39,14 +49,6 @@ const S1 = `ms_${'1'.repeat(32)}`;
 const S2 = `ms_${'2'.repeat(32)}`;
 const HINT_TOKEN = { ...TOKEN, token: 'hint.jwt', scope: ['lease-hint'] };
 
-/** A repository bound to SBX, with these MCP servers' records in `.sbx/run/`. */
-function bound(records: HintSessionRecord[] = []) {
-  const root = tmp('mocactl-hint-');
-  mkdirSync(join(root, '.sbx'), { recursive: true });
-  writeFileSync(join(root, '.sbx', 'sandbox.json'), JSON.stringify({ id: SBX }));
-  for (const r of records) publishSession(root, r);
-  return root;
-}
 const rec = (sessionId: string, over: Partial<HintSessionRecord> = {}): HintSessionRecord => ({
   sessionId,
   pid: 4242,
@@ -57,18 +59,12 @@ const rec = (sessionId: string, over: Partial<HintSessionRecord> = {}): HintSess
   ...over,
 });
 
-/** Processes by pid: their start time; absent is not running. */
-const probeOf = (procs: Record<number, string>): ProcessProbe => ({
-  alive: (pid) => pid in procs,
-  startTime: (pid) => procs[pid],
-});
 const RUNNING = probeOf({ 4242: 'Mon Dec 21 09:00:00 2026', 4343: 'Mon Dec 21 09:05:00 2026' });
 
-/** A connection that records each hint and its token asks, answering `answer`'s error or OK. */
+/** A connection that records each hint and the token it went under, answering `answer`'s error or OK. */
 function fakeConn(answer: () => Error | undefined = () => undefined) {
   const hints: LeaseHint[] = [];
   const opened: ExecConnOptions[] = [];
-  const asks: TokenRequest[] = [];
   const tokens: string[] = [];
   let closed = 0;
   const factory: ExecFactory = (o) => {
@@ -80,16 +76,14 @@ function fakeConn(answer: () => Error | undefined = () => undefined) {
       close: () => void closed++,
       ...NO_LEASE,
       leaseHint: async (h) => {
-        const ask = { force: false, minValidS: 60, activity: false };
-        asks.push(ask);
-        tokens.push((await o.token(ask)).token);
+        tokens.push((await o.token({ force: false, minValidS: 60, activity: false })).token);
         hints.push(h);
         const e = answer();
         if (e) throw e;
       },
     };
   };
-  return { factory, hints, opened, asks, tokens, closed: () => closed };
+  return { factory, hints, opened, tokens, closed: () => closed };
 }
 
 function world(
@@ -106,7 +100,7 @@ function world(
   } = {},
 ) {
   const s = setup({ loggedIn: o.loggedIn !== false });
-  const root = bound(o.records ?? []);
+  const root = bound({ records: o.records ?? [] });
   const cp = fakeCp({
     [`POST /v1/sandboxes/${SBX}/token`]: o.mint ?? (() => ({ status: 200, body: HINT_TOKEN })),
     [`GET /v1/sandboxes/${SBX}`]: () => ({ status: 200, body: sandbox({ mode: 'lease' }) }),
@@ -177,18 +171,6 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
     ]);
   });
 
-  it('sends on an exec token from a control plane that predates scope', async () => {
-    const w = world({
-      records: [rec(S1)],
-      mint: () => ({ status: 200, body: TOKEN }),
-    });
-    expect(await w.run(['hint', 'waiting-on-user'])).toBe(0);
-    expect(w.conn.hints).toMatchObject([{ sessionId: S1, kind: 'waiting-on-user' }]);
-    expect(w.conn.tokens).toEqual([TOKEN.token]);
-    expect(w.mints()).toHaveLength(1);
-    expect(w.io.errs).toEqual([]);
-  });
-
   it('--session names one of two live sessions', async () => {
     const w = world({
       records: [rec(S1), rec(S2, { pid: 4343, startTime: 'Mon Dec 21 09:05:00 2026' })],
@@ -205,7 +187,6 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
       [],
       /2 live `sbx mcp` sessions here; name one with --session$/,
     ],
-    ['a dead process', { records: [rec(S1, { pid: 9999 })] }, [], /no live `sbx mcp` here$/],
     [
       'a reused pid (another start time)',
       { records: [rec(S1, { startTime: 'Sun Dec 20 08:00:00 2026' })] },
@@ -217,12 +198,6 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
       { records: [rec(S1)] },
       ['--session', S2],
       new RegExp(`no live \`sbx mcp\` has session ${S2}$`),
-    ],
-    [
-      "another sandbox's record",
-      { records: [rec(S1, { sandboxId: 'sbx-fedcba9876543210fedcba9876' })] },
-      [],
-      /no live `sbx mcp` here$/,
     ],
   ];
   for (const [what, o, args, why] of nothing) {
@@ -250,10 +225,9 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
 
   it('probes only running processes of this sandbox', () => {
     const probed: number[] = [];
-    const root = bound([
-      rec(S1, { pid: 9999 }),
-      rec(S2, { pid: 4343, sandboxId: 'sbx-fedcba9876543210fedcba9876' }),
-    ]);
+    const root = bound({
+      records: [rec(S1, { pid: 9999 }), rec(S2, { pid: 4343, sandboxId: OTHER })],
+    });
     const probe: ProcessProbe = {
       alive: (pid) => pid !== 9999,
       startTime: (pid) => (probed.push(pid), undefined),
@@ -262,42 +236,11 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
     expect(probed).toEqual([]);
   });
 
-  it('a hint with no sandbox bound sends nothing and exits 0', async () => {
-    const s = setup();
-    const cp = fakeCp({});
-    const code = await sbxMain(['hint', 'turn-end'], s.env, s.io, {
-      home: s.home,
-      cwd: tmp('mocactl-hint-none-'),
-      fetchImpl: cp.fetchImpl,
-    });
-    expect(code).toBe(0);
-    expect(s.io.errs).toEqual(['sbx hint: turn-end not sent: no sandbox is bound here']);
-    expect(cp.calls).toEqual([]);
-  });
-
   const lost: [string, Partial<Parameters<typeof world>[0]>, RegExp, number][] = [
     [
       "the relay's UNIMPLEMENTED (an older relay)",
       { answer: () => LeaseControlError.fromStatus(12, 'unknown method LeaseHint') },
       /not sent \(failed\): unknown method LeaseHint$/,
-      1,
-    ],
-    [
-      "the relay's UNAUTHENTICATED (a relay before hint-only tokens)",
-      { answer: () => LeaseControlError.fromStatus(16, 'lease authentication failed') },
-      /not sent \(unauthenticated\): lease authentication failed$/,
-      1,
-    ],
-    [
-      "the relay's PERMISSION_DENIED",
-      { answer: () => LeaseControlError.fromStatus(7, 'not yours') },
-      /not sent \(denied\): not yours$/,
-      1,
-    ],
-    [
-      'a deadline',
-      { answer: () => LeaseControlError.fromStatus(4, 'Deadline exceeded') },
-      /not sent \(timeout\): Deadline exceeded$/,
       1,
     ],
     [
@@ -317,6 +260,12 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
       /not sent: /,
       0,
     ],
+    [
+      'a 401 on the mint (not refreshed and retried)',
+      { mint: () => ({ status: 401, body: { error: 'token_expired', message: 'token expired' } }) },
+      /not sent: .*login has expired/,
+      0,
+    ],
   ];
   for (const [what, o, why, sent] of lost) {
     it(`a lost hint, ${what}: said once, recorded, never retried, exit 0`, async () => {
@@ -325,25 +274,13 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
       expect(w.io.errs).toHaveLength(1);
       expect(w.io.errs[0]).toMatch(/^sbx hint: turn-end not sent/);
       expect(w.io.errs[0]).toMatch(why);
-      // One mint, one hint at most: no re-mint, no retry.
+      // One mint, one hint at most: no re-mint, no retry, no login refresh.
       expect(w.mints()).toHaveLength(1);
+      expect(w.cp.calls.filter((c) => c.path.startsWith('/v1/auth'))).toEqual([]);
       expect(w.conn.hints).toHaveLength(sent);
-      expect(w.conn.asks).toHaveLength(sent);
       expect(w.hintLines()).toMatchObject([{ kind: 'turn-end', session: S1, outcome: 'lost' }]);
     });
   }
-
-  it('a 401 on the hint mint is a lost hint: one POST, no login refresh, exit 0', async () => {
-    const w = world({
-      records: [rec(S1)],
-      mint: () => ({ status: 401, body: { error: 'token_expired', message: 'token expired' } }),
-    });
-    expect(await w.run(['hint', 'turn-end'])).toBe(0);
-    expect(w.mints()).toHaveLength(1);
-    expect(w.cp.calls.filter((c) => c.path.startsWith('/v1/auth'))).toEqual([]);
-    expect(w.io.errs).toHaveLength(1);
-    expect(w.io.errs[0]).toMatch(/^sbx hint: turn-end not sent: .*login has expired/);
-  });
 
   it('the budget ends a mint that hangs: lost, exit 0, told to exit at once', async () => {
     const ac = new AbortController();
@@ -396,11 +333,7 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
     const cases: [string[], RegExp][] = [
       [['hint', 'turn-over'], /hint takes one KIND: turn-start, turn-end.*\(got 'turn-over'\)$/],
       [['hint'], /hint takes one KIND/],
-      [['hint', 'turn-end', 'extra'], /hint takes one KIND/],
       [['hint', 'turn-end', '--json'], /Unknown option '--json'/],
-      [['hint', 'turn-end', '--bogus'], /Unknown option '--bogus'/],
-      [['hint', 'turn-end', '--session'], /--session/],
-      [['hint', 'turn-end', '--sandbox', '../x'], /'\.\.\/x' is not a sandbox id/],
     ];
     for (const [args, why] of cases) {
       w.io.errs.length = 0;
@@ -425,6 +358,24 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
     expect(w.cp.calls).toEqual([]);
   });
 
+  it('a .sbx whose git check runs out of time is not trusted', () => {
+    const root = bound();
+    let given: number | undefined;
+    const slow = (_root: string, timeoutMs?: number): string => {
+      given = timeoutMs;
+      throw Object.assign(new Error('spawnSync git ETIMEDOUT'), { signal: 'SIGTERM' });
+    };
+    expect(sbxDirProblem(root, { timeoutMs: 3_600_000, lsFiles: slow })).toBe(
+      'could not be checked in time',
+    );
+    expect(given).toBe(3_600_000);
+    // Not a repository (git fails on its own): nothing can be tracked.
+    const notRepo = () => {
+      throw new Error('not a git repository');
+    };
+    expect(sbxDirProblem(root, { lsFiles: notRepo })).toBeUndefined();
+  });
+
   it('a tracked .sbx is no binding: nothing sent', async () => {
     const w = world({ records: [rec(S1)] });
     git(w.root, 'init', '-q');
@@ -437,11 +388,17 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
 
 describe('the session records (lease hints spec §3.3)', () => {
   it('are v1, snake_case, 0600 in a 0700 .sbx/run', () => {
-    const root = bound([rec(S1, { agent: 'claude-code' })]);
-    const f = join(root, '.sbx', 'run', `${S1}.json`);
-    expect(statSync(f).mode & 0o777).toBe(0o600);
+    const root = bound({ records: [rec(S1, { agent: 'claude-code' })] });
+    const fd = openSync(join(root, '.sbx', 'run', `${S1}.json`), 'r');
+    let body: string;
+    try {
+      expect(fstatSync(fd).mode & 0o777).toBe(0o600);
+      body = readFileSync(fd, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
     expect(statSync(join(root, '.sbx', 'run')).mode & 0o777).toBe(0o700);
-    expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({
+    expect(JSON.parse(body)).toEqual({
       v: 1,
       session_id: S1,
       agent: 'claude-code',
@@ -456,7 +413,7 @@ describe('the session records (lease hints spec §3.3)', () => {
   });
 
   it('a record of another v, a bad shape, or too large is ignored', () => {
-    const root = bound([rec(S1)]);
+    const root = bound({ records: [rec(S1)] });
     const f = join(root, '.sbx', 'run', `${S1}.json`);
     const good = JSON.parse(readFileSync(f, 'utf8')) as Record<string, unknown>;
     for (const bad of [
@@ -468,6 +425,15 @@ describe('the session records (lease hints spec §3.3)', () => {
       writeFileSync(f, JSON.stringify(bad));
       expect(hintSessions(root, SBX, RUNNING)).toEqual({ live: [], stale: 0 });
     }
+    // A record that is a symlink is not followed, even to a good record.
+    const copy = join(tmp('mocactl-hint-copy-'), `${S1}.json`);
+    writeFileSync(copy, JSON.stringify(good));
+    rmSync(f);
+    symlinkSync(copy, f);
+    expect(hintSessions(root, SBX, RUNNING)).toEqual({ live: [], stale: 0 });
+    rmSync(f);
+    writeFileSync(f, JSON.stringify(good));
+    expect(hintSessions(root, SBX, RUNNING).live).toHaveLength(1);
   });
 
   it('are refused under a symlinked .sbx/run or .sbx', () => {

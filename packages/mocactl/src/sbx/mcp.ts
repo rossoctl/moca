@@ -23,6 +23,8 @@ import {
 } from './exec.js';
 import {
   agentName,
+  bounded,
+  lostText,
   monotonicUs,
   publishSession,
   realProbe,
@@ -59,17 +61,6 @@ export interface McpSessionOptions {
 /** MOCACTL_SBX_LEASE_HINTS=1: the interim opt-in to the startup beat, beside the binding's. */
 export function leaseHintsEnv(env: NodeJS.ProcessEnv): boolean {
   return env.MOCACTL_SBX_LEASE_HINTS?.trim() === '1';
-}
-
-/** `p`, or the signal's reason once it aborts first. */
-function untilAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return p;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    p.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
-  });
 }
 
 /** The record's mode: absent, or one this client does not know, reads as per-exec. */
@@ -116,12 +107,8 @@ export async function stdioTransport(): Promise<Transport> {
  * only, and the server tells the client (`notifications/tools/list_changed`) when a mint changes
  * the mode (`tokenMinted`).
  *
- * The session (lease hints spec §3.3) is the server's `mcp_session`: its keepalives (with the
- * agent, from the client's `initialize`) and Execs carry it. On a lease record the connection
- * opens at startup, with an `activity: false` mint, and the first keepalive goes at once; a refused
- * mint leaves it to the first call. With a binding root it publishes its record in `.sbx/run/`
- * for `sbx hint`, and as it shuts down (stdin closed, or `c.signal`) sends `session-end` on a
- * lease, bounded, then removes the record.
+ * The session (lease hints spec §3.3) is the server's `mcp_session`, on its keepalives and Execs;
+ * McpSessionOptions says when it starts, and where its record goes.
  */
 export async function serveSbxMcp(
   c: SbxCtx,
@@ -225,7 +212,7 @@ export async function serveSbxMcp(
    * its own cancel, and opens on its own if that opening fails.
    */
   const open = async (signal?: AbortSignal): Promise<OpenedExec> => {
-    if (!conn && starting) await untilAbort(starting, signal);
+    if (!conn && starting) await bounded(starting, signal);
     return (conn ??= opening(signal, true).catch((err: unknown) => {
       conn = undefined; // the next call asks again; this one fails as it is
       throw err;
@@ -389,7 +376,7 @@ export async function serveSbxMcp(
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), ms);
     try {
-      await untilAbort(
+      await bounded(
         x.leaseHint(
           {
             sessionId: session,
@@ -407,12 +394,7 @@ export async function serveSbxMcp(
       if (err instanceof LeaseControlError && err.grpcCode === GRPC_UNIMPLEMENTED) {
         return 'unsupported';
       }
-      const why = ac.signal.aborted
-        ? ': no answer in time'
-        : err instanceof LeaseControlError
-          ? ` (${err.code}): ${err.message}`
-          : `: ${err instanceof Error ? err.message : String(err)}`;
-      c.io.err(`sbx mcp: session-end hint not sent${sanitizeRemote(why)}`);
+      c.io.err(`sbx mcp: session-end hint not sent${sanitizeRemote(lostText(err, ac.signal))}`);
       return 'lost';
     } finally {
       clearTimeout(timer);

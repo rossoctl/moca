@@ -71,8 +71,9 @@ A lease ends in one of these ways, and `mocactl sbx` and its MCP server print a 
   end of the last command. An open agent session does not keep a lease alive on its own.
 - **The agent went away.** While your agent runs, `mocactl sbx mcp` tells the sandbox every 30 s,
   from its first command (from its start, when the repository
-  [opts in](#report-the-agents-turns-sbx-hint)), that it is still there. If 2 minutes pass without that signal (the agent exited, the laptop went
-  to sleep, the network dropped), the lease ends without waiting for the idle timeout. A lease with
+  [opts in](#report-the-agents-turns-sbx-hint)), that it is still there. If 2 minutes pass
+  without that signal (the agent exited, the laptop went to sleep, the network dropped), the
+  lease ends without waiting for the idle timeout. A lease with
   no client keepalive (from `mocactl sbx run`, `put`, `pull` or `push`, or a `sandbox/v1` client
   that leaves `Exec.keepalive` false) ends by the idle timeout only. A client that sets it, and calls
   `LeaseKeepalive` every 30 s, gets the 2-minute rule too
@@ -94,10 +95,8 @@ Each `mocactl sbx mcp` is one session on the sandbox: its keepalives and command
 it publishes a record of itself in `.sbx/run/` (owner-only) while it runs. As it shuts down (its
 agent closes it, or SIGTERM) it removes the record and, on a lease, sends `session-end`.
 
-To have the session start when the agent does, rather than at its first command, opt in: set
-`"leaseHints": true` in `.sbx/sandbox.json`, or for now `MOCACTL_SBX_LEASE_HINTS=1` in the
-environment the agent starts from. The keepalives then run from startup, so a lease that has them
-ends about 2 minutes after they stop (the agent exited, the laptop slept), not at the idle timeout.
+To start the session with the agent rather than at its first command, set `"leaseHints": true` in
+`.sbx/sandbox.json`, or `MOCACTL_SBX_LEASE_HINTS=1`.
 
 An agent hook reports where the session is in its turn:
 
@@ -111,11 +110,11 @@ mocactl sbx hint turn-end --session ms_…
 - It names the session of the one live `sbx mcp` in this repository, or `--session`'s. With none,
   or two or more, it sends nothing and says so on stderr; `mocactl sbx get` and `mocactl sbx doctor`
   show the live sessions.
-- Each hint is sent once, on a hint-only token minted for it. The mint is never activity on a
-  control plane from 1.25.0 on; an older one counts it as use.
+- Each hint is sent once, on a hint-only token minted for it. From control plane 1.25.0 the mint
+  is not counted as use; an older one counts it.
 - The whole command takes at most 5 s. A hint not sent (a usage error, no login, an older relay, no
   answer in time) is said on stderr; the command still exits 0, so a hook never fails over it.
-- No worker acts on a hint yet: none ends a lease sooner.
+- Workers only log hints for now (shadow mode).
 
 ## Run a process that outlives the command (`lease+processes`)
 

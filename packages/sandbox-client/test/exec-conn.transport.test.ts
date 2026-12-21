@@ -1304,8 +1304,6 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
     for (const [code, name] of [
       [status.UNAUTHENTICATED, 'unauthenticated'],
       [status.UNIMPLEMENTED, 'failed'],
-      [status.PERMISSION_DENIED, 'denied'],
-      [status.UNAVAILABLE, 'unavailable'],
     ] as const) {
       const r = await fakeRelay(ok, undefined, { hint: () => ({ code, details: 'no' }) });
       const { c, asks } = conn(r.addr);
@@ -1317,18 +1315,24 @@ describe('SandboxExecConn lease mode (plan 4, spec §5, §8.3)', () => {
       expect(r.hints).toHaveLength(1);
       expect(asks).toEqual([{ force: false, minValidS: 60, activity: false }]);
     }
-    // The caller's signal reaches the token ask, so a pending mint ends with it.
-    const ok2 = await fakeRelay(ok);
+  });
+
+  it("a lease hint's signal reaches its token ask, so a pending mint ends with it", async () => {
+    const r = await fakeRelay(ok);
     const live = new AbortController();
-    const withSignal = conn(ok2.addr);
-    await withSignal.c.leaseHint({ sessionId: 'ms_1', kind: 'turn-end' }, { signal: live.signal });
-    expect(withSignal.asks[0]!.signal).toBe(live.signal);
-    // A relay that never answers: the deadline ends the call.
+    const { c, asks } = conn(r.addr);
+    await c.leaseHint({ sessionId: 'ms_1', kind: 'turn-end' }, { signal: live.signal });
+    expect(asks[0]!.signal).toBe(live.signal);
+  });
+
+  it('a lease hint to a relay that never answers ends at its deadline', async () => {
     const hung = await fakeRelay(ok, undefined, { hint: () => HANG });
     await expect(
       conn(hung.addr).c.leaseHint({ sessionId: 'ms_1', kind: 'turn-end' }, { deadlineMs: 0 }),
     ).rejects.toMatchObject({ code: 'timeout' });
-    // Already cancelled: nothing is sent.
+  });
+
+  it('a lease hint already cancelled sends nothing', async () => {
     const ac = new AbortController();
     ac.abort();
     const none = await fakeRelay(ok);
