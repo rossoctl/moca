@@ -20,6 +20,33 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.61.0
+
+Sandbox-egress credentials scoped to sandbox label selectors
+([#1411](https://github.com/rossoctl/moca/issues/1411)). Additive:
+
+- `PUT /v1/credentials/{name}` takes an optional `scope`: a list of label selectors
+  (`CredentialSelector`); a sandbox-egress credential then applies only to the owner's sandboxes
+  whose labels satisfy one of them. `null` is unscoped (every sandbox), `[]` is dormant (none).
+- New `PATCH /v1/credentials/{name}` (`updateCredentialScope`) sets the scope without the secret.
+  Its body needs both `scope` and `expect`, the scope the caller last read (`null` for unscoped);
+  when `expect` is not the stored scope the answer is the new `409 scope_changed` and nothing is
+  written. `200` with the descriptor as `GET` lists it; `404 credential_not_found` for a name that
+  does not exist.
+- `GET /v1/credentials` lists `scope` on every `sandbox-egress` descriptor, `null` when unscoped;
+  other consumers carry no `scope` key.
+- `PUT /v1/credentials/{name}` now documents its existing `409 destination_conflict`. Two scoped
+  credentials on one destination conflict when they share a selector or a live sandbox matches
+  one of each (the sandbox is named); a scoped one beside an unscoped one does not.
+
+What clients should know:
+
+- A `PUT` without a `scope` key is a rotation and KEEPS the stored scope, so an older client
+  cannot widen a scoped credential. Send `"scope": null` to clear it.
+- Scopes are accepted only on a control plane that serves sandboxes (`sandbox` or `combined`
+  profile), only for `consumer: sandbox-egress`, and only with the file or Vault credential store:
+  the Kubernetes store refuses them with `400 invalid_request`.
+
 ## 1.60.0
 
 The host agent reports its moca version; `sbx hosts` shows it
