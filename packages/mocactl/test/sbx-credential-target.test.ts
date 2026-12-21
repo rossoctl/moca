@@ -78,6 +78,23 @@ describe('resolveTarget (#1411 spec 4.2)', () => {
     });
   });
 
+  it('finds the binding at the worktree top when run from a subdirectory', async () => {
+    const r = repo();
+    bind(r, SBX);
+    // A binding nearer the working directory would win a walk up from it; the worktree top's must.
+    bind(join(r, 'src'), 'sbx-nearer');
+    const project = await repoId(r);
+    const w = world({
+      [`GET /v1/sandboxes/${SBX}`]: () => ({
+        status: 200,
+        body: sandbox({ labels: { project: 'old' } }),
+      }),
+    });
+    const got = await resolveTarget(w.ctx(), { ...none, here: true }, join(r, 'src'));
+    expect(got).toMatchObject({ selector: { project } });
+    expect(got).toHaveProperty('warning');
+  });
+
   it('--label builds a selector and refuses a bad key', async () => {
     const w = world();
     expect(
