@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import type { Scope } from './credential-scope.js';
 import { CpError } from './errors.js';
 import type {
   CredentialDescriptor,
   CredentialStore,
+  PutOptions,
   StoredCredential,
 } from './credential-store.js';
 import {
@@ -15,6 +17,7 @@ import {
   SubjectQueue,
   withCredential,
   withoutCredential,
+  withScope,
   type SubjectDocument,
 } from './subject-document.js';
 
@@ -210,10 +213,28 @@ export class VaultCredentialStore implements CredentialStore {
     );
   }
 
-  async put(subject: string, cred: StoredCredential): Promise<void> {
+  async put(subject: string, cred: StoredCredential, opts?: PutOptions): Promise<void> {
     await this.update(subject, (doc) =>
-      withCredential(doc ?? emptyDocument(), this.keks, subject, cred),
+      withCredential(doc ?? emptyDocument(), this.keks, subject, cred, opts),
     );
+  }
+
+  async updateScope(
+    subject: string,
+    name: string,
+    expect: Scope | null,
+    scope: Scope | null,
+  ): Promise<CredentialDescriptor> {
+    let descriptor: CredentialDescriptor | undefined;
+    // `change` runs again on every check-and-set attempt over the re-read document, so the `expect`
+    // check is made against what is stored NOW, not what the first attempt saw.
+    await this.update(subject, (doc) => {
+      if (!doc) throw new CpError('credential_not_found', `no credential named '${name}'`);
+      const next = withScope(doc, name, expect, scope);
+      descriptor = next.descriptor;
+      return next.doc;
+    });
+    return descriptor!;
   }
 
   async get(subject: string, name: string): Promise<StoredCredential | null> {

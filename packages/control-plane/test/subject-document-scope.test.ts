@@ -142,6 +142,33 @@ describe('scoped entries in the subject document', () => {
     }
   });
 
+  it('keep mode does not carry a stored scope onto a non-egress consumer', () => {
+    const stored = withCredential(emptyDocument(), keks, ALICE, scoped());
+    const c = cred('gh');
+    const inference = { ...c, descriptor: { ...c.descriptor, consumer: 'inference' as const } };
+    const doc = withCredential(stored, keks, ALICE, inference, { keepScope: true });
+    expect(entryOf(doc)).not.toHaveProperty('scoped');
+    expect(describeAll(doc)[0]!.scope).toBeUndefined();
+  });
+
+  it('refuses to write a scoped descriptor whose consumer is not sandbox-egress', () => {
+    const c = scoped();
+    const bad = { ...c, descriptor: { ...c.descriptor, consumer: 'inference' as const } };
+    let message = '';
+    try {
+      withCredential(emptyDocument(), keks, ALICE, bad);
+    } catch (e) {
+      message = (e as CpError).message;
+      expect((e as CpError).code).toBe('invalid_request');
+    }
+    expect(message).toBe('a scope is only valid for consumer: sandbox-egress');
+    // A dormant scope ([]) is a scope too.
+    const dormant = { ...bad, descriptor: { ...bad.descriptor, scope: [] as Scope } };
+    expect(codeOf(() => withCredential(emptyDocument(), keks, ALICE, dormant))).toBe(
+      'invalid_request',
+    );
+  });
+
   it('keep mode over an unreadable entry that carries a scoped key refuses', () => {
     const base = withCredential(emptyDocument(), keks, ALICE, scoped());
     const doc = {

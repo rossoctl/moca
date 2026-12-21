@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { subjectHash } from '../src/subject-document.js';
 import { VaultCredentialStore, vaultTokenSource, type VaultFetch } from '../src/vault-store.js';
-import { ALICE, BOB, cred, newKek, storeContract } from './helpers/store-contract.js';
+import { ALICE, BOB, cred, newKek, scopedCred, storeContract } from './helpers/store-contract.js';
 
 const TOKEN = 'hvs.fake-token'; // notsecret
 
@@ -135,6 +135,80 @@ describe('VaultCredentialStore', () => {
     };
     await store.put(ALICE, cred('theirs'));
     expect((await store.list(ALICE)).map((d) => d.name)).toEqual(['mine', 'theirs']);
+  });
+
+  describe('scopes', () => {
+    const P1 = [{ project: 'p1' }];
+    const P2 = [{ project: 'p2' }];
+    const P3 = [{ project: 'p3' }];
+    const path = `moca/credentials/${subjectHash(ALICE)}`;
+    const rawEntry = (v: ReturnType<typeof fakeVault>, name = 'gh') =>
+      (v.kv.get(path)!.data as any).credentials[name];
+
+    it('round-trips a scope, keeps it on a keep-mode put, and updateScope changes it', async () => {
+      const v = fakeVault();
+      const store = makeStore(v, [newKek()]);
+      await store.put(ALICE, scopedCred('gh', P1));
+      expect((await store.list(ALICE))[0]!.scope).toEqual(P1);
+      await store.put(ALICE, cred('gh'), { keepScope: true });
+      expect(rawEntry(v).scoped.scope).toEqual(P1);
+      const d = await store.updateScope(ALICE, 'gh', P1, P2);
+      expect(d.scope).toEqual(P2);
+      expect(rawEntry(v).scoped.scope).toEqual(P2);
+    });
+
+    it('a stale expect is scope_changed and writes nothing', async () => {
+      const v = fakeVault();
+      const store = makeStore(v, [newKek()]);
+      await store.put(ALICE, scopedCred('gh', P1));
+      const version = v.kv.get(path)!.version;
+      await expect(store.updateScope(ALICE, 'gh', P2, null)).rejects.toMatchObject({
+        code: 'scope_changed',
+      });
+      expect(v.kv.get(path)!.version).toBe(version);
+    });
+
+    it('a lost race where the competing write changed the scope: the retry gets scope_changed', async () => {
+      const v = fakeVault();
+      const store = makeStore(v, [newKek()]);
+      await store.put(ALICE, scopedCred('gh', P1));
+      let raced = false;
+      v.hooks.beforeWrite = () => {
+        if (raced) return;
+        raced = true;
+        const cur = v.kv.get(path)!;
+        const data = structuredClone(cur.data) as any;
+        data.credentials.gh.scoped.scope = P2;
+        v.kv.set(path, { version: cur.version + 1, data });
+      };
+      await expect(store.updateScope(ALICE, 'gh', P1, P3)).rejects.toMatchObject({
+        code: 'scope_changed',
+      });
+      expect(rawEntry(v).scoped.scope).toEqual(P2);
+    });
+
+    it('a lost race that left the scope alone: the retry applies the update', async () => {
+      const v = fakeVault();
+      const store = makeStore(v, [newKek()]);
+      await store.put(ALICE, scopedCred('gh', P1));
+      let raced = false;
+      v.hooks.beforeWrite = () => {
+        if (raced) return;
+        raced = true;
+        const cur = v.kv.get(path)!;
+        v.kv.set(path, { version: cur.version + 1, data: cur.data });
+      };
+      const d = await store.updateScope(ALICE, 'gh', P1, P3);
+      expect(d.scope).toEqual(P3);
+      expect(rawEntry(v).scoped.scope).toEqual(P3);
+    });
+
+    it('updateScope on a subject with no document is credential_not_found', async () => {
+      const store = makeStore(fakeVault(), [newKek()]);
+      await expect(store.updateScope(ALICE, 'gh', null, P1)).rejects.toMatchObject({
+        code: 'credential_not_found',
+      });
+    });
   });
 
   it('gives up with credential_unavailable after repeated lost races, rather than looping', async () => {

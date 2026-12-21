@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { Scope } from '../src/credential-scope.js';
 import { CpError } from '../src/errors.js';
 import {
   CREDENTIAL_NAME_RE,
@@ -462,5 +463,76 @@ describe('the hmac-sha256 kind (#394)', () => {
     });
     expect((await store.get('github:1234', 'notify-webhook'))?.secret.key).toBe('ab'.repeat(32));
     expect((await store.list('github:1234')).map((d) => d.kind)).toContain('hmac-sha256');
+  });
+});
+
+describe('InMemoryCredentialStore scopes', () => {
+  const P1 = [{ project: 'p1' }];
+  const P2 = [{ project: 'p2' }];
+  const egress = (scope?: Scope): StoredCredential => {
+    const c = parseCredentialBody('gh', bearerBody());
+    return scope === undefined ? c : { ...c, descriptor: { ...c.descriptor, scope } };
+  };
+  const codeOfAsync = async (p: Promise<unknown>): Promise<string> => {
+    try {
+      await p;
+    } catch (e) {
+      return (e as CpError).code;
+    }
+    throw new Error('expected a rejection');
+  };
+
+  it('keep mode keeps a stored scope and ignores the request one', async () => {
+    const s = new InMemoryCredentialStore();
+    await s.put('u', egress(P1));
+    await s.put('u', egress(P2), { keepScope: true });
+    expect((await s.list('u'))[0]!.scope).toEqual(P1);
+    expect((await s.get('u', 'gh'))!.descriptor.scope).toEqual(P1);
+  });
+
+  it('keep mode over an unscoped or absent entry is unscoped', async () => {
+    const s = new InMemoryCredentialStore();
+    await s.put('u', egress(P1), { keepScope: true });
+    expect((await s.list('u'))[0]!.scope).toBeUndefined();
+  });
+
+  it('keep mode does not carry a scope onto a non-egress consumer', async () => {
+    const s = new InMemoryCredentialStore();
+    await s.put('u', egress(P1));
+    const c = egress();
+    await s.put(
+      'u',
+      { ...c, descriptor: { ...c.descriptor, consumer: 'inference' } },
+      { keepScope: true },
+    );
+    expect((await s.list('u'))[0]!.scope).toBeUndefined();
+  });
+
+  it('refuses a scoped non-egress put', async () => {
+    const s = new InMemoryCredentialStore();
+    const c = egress(P1);
+    expect(
+      await codeOfAsync(
+        s.put('u', { ...c, descriptor: { ...c.descriptor, consumer: 'inference' } }),
+      ),
+    ).toBe('invalid_request');
+  });
+
+  it('updateScope sets, clears, and refuses a stale expect without changing anything', async () => {
+    const s = new InMemoryCredentialStore();
+    await s.put('u', egress());
+    expect((await s.updateScope('u', 'gh', null, P1)).scope).toEqual(P1);
+    expect(await codeOfAsync(s.updateScope('u', 'gh', P2, null))).toBe('scope_changed');
+    expect((await s.list('u'))[0]!.scope).toEqual(P1);
+    expect((await s.updateScope('u', 'gh', P1, null)).scope).toBeUndefined();
+    expect((await s.list('u'))[0]!.scope).toBeUndefined();
+  });
+
+  it('updateScope refuses a missing credential and a non-egress one', async () => {
+    const s = new InMemoryCredentialStore();
+    expect(await codeOfAsync(s.updateScope('u', 'gh', null, P1))).toBe('credential_not_found');
+    const c = egress();
+    await s.put('u', { ...c, descriptor: { ...c.descriptor, consumer: 'inference' } });
+    expect(await codeOfAsync(s.updateScope('u', 'gh', null, P1))).toBe('invalid_request');
   });
 });

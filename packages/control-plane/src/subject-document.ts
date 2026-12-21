@@ -170,7 +170,14 @@ export function withCredential(
       );
     }
     const { scope: _drop, ...rest } = descriptor;
-    descriptor = stored?.descriptor.scope ? { ...rest, scope: stored.descriptor.scope } : rest;
+    // Only an egress credential has a scope: a rotation that changes the consumer must not carry one over.
+    descriptor =
+      stored?.descriptor.scope && descriptor.consumer === 'sandbox-egress'
+        ? { ...rest, scope: stored.descriptor.scope }
+        : rest;
+  }
+  if (descriptor.scope !== undefined && descriptor.consumer !== 'sandbox-egress') {
+    throw new CpError('invalid_request', 'a scope is only valid for consumer: sandbox-egress');
   }
   const entry = toEntry(descriptor, seal(keks, subject, descriptor.name, JSON.stringify(secret)));
   return { ...doc, credentials: { ...doc.credentials, [descriptor.name]: entry } };
