@@ -1150,3 +1150,104 @@ describe('mocactl sbx credentials grant, revoke and scope --all (#1411)', () => 
     }
   });
 });
+
+describe('mocactl sbx credentials grant, revoke: review round 1 (#1411)', () => {
+  const list =
+    (...cs: unknown[]): Handler =>
+    () => ({ status: 200, body: { credentials: cs } });
+  const patches = (r: ReturnType<typeof run>) => r.cp.calls.filter((c) => c.method === 'PATCH');
+  const X = { x: 'y' };
+  const ESC = '\x1b[31mred';
+  const sbxRec = (id: string, labels: Record<string, string>) => ({
+    id,
+    owner: 'o',
+    name: null,
+    template: 't',
+    state: 'ready',
+    reason: null,
+    createdAt: 1,
+    expiresAt: 2,
+    terminatedAt: null,
+    labels,
+    idleTimeoutS: 0,
+  });
+
+  it('control characters in a listed selector never reach the success line', async () => {
+    const done = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [{ k: ESC }] }),
+      'PATCH /v1/credentials/g': () => ({
+        status: 200,
+        body: { name: 'g', scope: [{ k: ESC }, { a: '1' }] },
+      }),
+    });
+    expect(await done.code).toBe(0);
+    expect(done.text()).toContain('now reaches');
+    expect(done.text()).not.toContain('\x1b');
+  });
+
+  it('"still applies through" names the covering selector without control characters', async () => {
+    const r = run(['credentials', 'revoke', 'g', '--label', 'k=\u001b[31mv', '--label', 'z=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [{ k: '\u001b[31mv' }] }),
+    });
+    expect(await r.code).toBe(2);
+    expect(r.text()).toContain('still applies through');
+    expect(r.text()).not.toContain('\x1b');
+  });
+
+  it('--json: a no-op prints name and the scope read; the --only preview adds written:false and losing', async () => {
+    const noop = run(['credentials', 'grant', 'g', '--label', 'x=y', '--json'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+    });
+    expect(await noop.code).toBe(0);
+    expect(JSON.parse(noop.s.io.outs.join(''))).toEqual({ name: 'g', scope: [X] });
+    const not = run(['credentials', 'revoke', 'g', '--label', 'a=1', '--json'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+    });
+    expect(await not.code).toBe(0);
+    expect(JSON.parse(not.s.io.outs.join(''))).toEqual({ name: 'g', scope: [X] });
+    const prev = run(['credentials', 'grant', 'g', '--only', '--label', 'a=1', '--json'], {
+      'GET /v1/credentials': list({ name: 'g', scope: null }),
+      'GET /v1/sandboxes': () => ({
+        status: 200,
+        body: { sandboxes: [sbxRec('sbx-keep', { a: '1' }), sbxRec('sbx-lose', { a: '2' })] },
+      }),
+    });
+    expect(await prev.code).toBe(0);
+    expect(JSON.parse(prev.s.io.outs.join(''))).toEqual({
+      name: 'g',
+      scope: null,
+      written: false,
+      losing: ['sbx-lose'],
+    });
+    expect(patches(prev)).toEqual([]);
+  });
+
+  it('--only --yes survives one scope_changed and lists the sandboxes once', async () => {
+    let p = 0;
+    const r = run(['credentials', 'grant', 'g', '--only', '--yes', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: null }),
+      'GET /v1/sandboxes': () => ({ status: 200, body: { sandboxes: [] } }),
+      'PATCH /v1/credentials/g': () =>
+        p++ === 0
+          ? { status: 409, body: { error: 'scope_changed', message: 'changed' } }
+          : { status: 200, body: { name: 'g', scope: [{ a: '1' }] } },
+    });
+    expect(await r.code).toBe(0);
+    expect(patches(r).map((c) => c.body)).toEqual([
+      { scope: [{ a: '1' }], expect: null },
+      { scope: [{ a: '1' }], expect: null },
+    ]);
+    expect(r.cp.calls.filter((c) => c.path === '/v1/sandboxes')).toHaveLength(1);
+  });
+
+  it('a 5xx on the PATCH names the credential and says its scope may not have changed', async () => {
+    const r = run(['credentials', 'grant', 'g', '--label', 'a=1'], {
+      'GET /v1/credentials': list({ name: 'g', scope: [X] }),
+      'PATCH /v1/credentials/g': () => ({ status: 500, body: { error: 'boom' } }),
+    });
+    expect(await r.code).toBe(1);
+    expect(r.text()).toContain(
+      "sbx: credential 'g': its scope may not have changed: run 'mocactl sbx credentials list' to check",
+    );
+  });
+});

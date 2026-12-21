@@ -399,25 +399,43 @@ async function editScope(
     try {
       return await c.api.updateCredentialScope(name, { scope: next.scope, expect: current });
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && err.code === 'scope_changed') {
-        if (attempt === 0) continue;
-        c.io.err(
-          `sbx: credential '${n}': ${sanitizeRemote(err.message)}; its scope is unchanged, run the command again`,
-        );
-        return SBX_EXIT.failed;
-      }
-      if (err instanceof ApiError && err.status === 404 && err.code === 'credential_not_found') {
-        c.io.err(`sbx: no credential '${n}' (deleted while its scope was being changed)`);
-        return SBX_EXIT.usage;
-      }
-      // The list answered, so egress is on: a route that is not there is a control plane without scopes.
-      if (err instanceof ApiError && err.status === 404 && err.code === 'not_found') {
-        c.io.err(`sbx: ${SCOPES_UNSUPPORTED}`);
-        return SBX_EXIT.usage;
-      }
-      return credentialFailure(c, err);
+      const code = scopeWriteFailure(c, n, err, attempt);
+      if (code !== undefined) return code;
     }
   }
+}
+
+/** One failed PATCH, in words; undefined means "read again and retry". */
+function scopeWriteFailure(
+  c: SbxCtx,
+  n: string,
+  err: unknown,
+  attempt: number,
+): number | undefined {
+  if (err instanceof ApiError && err.status === 409 && err.code === 'scope_changed') {
+    if (attempt === 0) return undefined;
+    c.io.err(
+      `sbx: credential '${n}': ${sanitizeRemote(err.message)}; its scope is unchanged, run the command again`,
+    );
+    return SBX_EXIT.failed;
+  }
+  if (err instanceof ApiError && err.status === 404 && err.code === 'credential_not_found') {
+    c.io.err(`sbx: no credential '${n}' (deleted while its scope was being changed)`);
+    return SBX_EXIT.usage;
+  }
+  // The list answered, so egress is on: a route that is not there is a control plane without scopes.
+  if (err instanceof ApiError && err.status === 404 && err.code === 'not_found') {
+    c.io.err(`sbx: ${SCOPES_UNSUPPORTED}`);
+    return SBX_EXIT.usage;
+  }
+  const code = credentialFailure(c, err);
+  // A refusal (the destination conflict) wrote nothing; any other failure may have landed.
+  if (!(err instanceof ApiError && err.status === 409)) {
+    c.io.err(
+      `sbx: credential '${n}': its scope may not have changed: run 'mocactl sbx credentials list' to check`,
+    );
+  }
+  return code;
 }
 
 /** The descriptor's scope as `--json` prints it. */
@@ -426,7 +444,20 @@ function printScope(c: SbxCtx, name: string, d: CredentialDescriptor, text: stri
   else c.io.err(text);
 }
 
-const shown = (s: CredentialSelector): string => formatScope([s]);
+/** A scope as printed: label values come from the control plane (or a user), so no control characters. */
+const showScope = (scope: CredentialSelector[] | null | undefined): string =>
+  sanitizeRemote(formatScope(scope));
+const shown = (s: CredentialSelector): string => showScope([s]);
+
+/** `--json` on a path that writes nothing: the scope as read, as `policy apply`'s preview does. */
+function printUnchanged(
+  c: SbxCtx,
+  name: string,
+  scope: CredentialSelector[] | null,
+  more: Record<string, unknown> = {},
+): void {
+  if (c.json) c.io.out(JSON.stringify({ name, scope, ...more }) + '\n');
+}
 
 /** `mocactl sbx credentials grant NAME [TARGET] [--only [--yes]]`. */
 export async function grantCredential(
@@ -446,35 +477,43 @@ export async function grantCredential(
         return { exit: SBX_EXIT.usage };
       }
       // Narrowing is what the user is told before it is done: who stops getting the credential.
-      if (attempt === 0 || !o.yes) {
-        let losing: string[];
+      let losing: { id: string; name: string | null }[] = [];
+      if (attempt === 0) {
         try {
-          losing = (await c.api.listSandboxes())
-            .filter((s) => s.state === 'ready' && !selectorMatches(t.selector, s.labels ?? {}))
-            .map((s) => `${sanitizeRemote(s.id)}${s.name ? ` (${sanitizeRemote(s.name)})` : ''}`);
+          losing = (await c.api.listSandboxes()).filter(
+            (s) => s.state === 'ready' && !selectorMatches(t.selector, s.labels ?? {}),
+          );
         } catch (err) {
           return { exit: failed(c, err) };
         }
+        const words = losing.map(
+          (s) => `${sanitizeRemote(s.id)}${s.name ? ` (${sanitizeRemote(s.name)})` : ''}`,
+        );
         c.io.err(
           losing.length === 0
             ? `sbx: no sandbox of yours would stop getting '${n}'`
-            : `sbx: '${n}' would stop reaching ${losing.length} of your sandboxes: ${losing.join(', ')}`,
+            : `sbx: '${n}' would stop reaching ${losing.length} of your sandboxes: ${words.join(', ')}`,
         );
       }
       if (!o.yes) {
+        printUnchanged(c, name, current, {
+          written: false,
+          losing: losing.map((s) => sanitizeRemote(s.id)),
+        });
         c.io.err('sbx: preview: no scope changed: run again with --yes to write it');
         return { exit: SBX_EXIT.ok };
       }
       return { scope: [t.selector] };
     }
     if (current.some((s) => sameSelector(s, t.selector))) {
+      printUnchanged(c, name, current);
       c.io.err(`sbx: credential '${n}' already has ${shown(t.selector)}`);
       return { exit: SBX_EXIT.ok };
     }
     return { scope: [...current, t.selector] };
   });
   if (typeof r === 'number') return r;
-  printScope(c, name, r, `credential '${n}' now reaches ${formatScope(r.scope)}`);
+  printScope(c, name, r, `credential '${n}' now reaches ${showScope(r.scope)}`);
   return SBX_EXIT.ok;
 }
 
@@ -503,6 +542,7 @@ export async function revokeCredential(
         );
         return { exit: SBX_EXIT.usage };
       }
+      printUnchanged(c, name, current);
       c.io.err(`sbx: credential '${n}' was not granted to ${shown(t.selector)}`);
       return { exit: SBX_EXIT.ok };
     }
@@ -515,7 +555,7 @@ export async function revokeCredential(
     r,
     r.scope != null && r.scope.length === 0
       ? `credential '${n}' now reaches no sandbox; 'mocactl sbx credentials delete ${n}' removes it`
-      : `credential '${n}' now reaches ${formatScope(r.scope)}`,
+      : `credential '${n}' now reaches ${showScope(r.scope)}`,
   );
   return SBX_EXIT.ok;
 }
