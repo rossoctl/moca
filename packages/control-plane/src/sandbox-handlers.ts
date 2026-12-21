@@ -115,6 +115,7 @@ import {
   type EgressStore,
 } from './egress-log.js';
 import type { TokenClaims } from './token.js';
+import { LABEL_KEY_RE, MAX_LABELS, MAX_LABEL_BYTES } from './sandbox-labels.js';
 import {
   RELEASE_BOUND_MS,
   RELEASE_CLAIM_TTL_S,
@@ -138,10 +139,7 @@ import {
 export const SANDBOX_ID_RE = /^sbx-[0-9a-f]{26}$/;
 const ID_HEX = 26;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-/** A label key; openapi.yaml's `propertyNames` states the same pattern (openapi-contract.test.ts). */
-export const LABEL_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/;
-const MAX_LABELS = 16;
-const MAX_LABEL_BYTES = 256;
+export { LABEL_KEY_RE };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function service(deps: CpDeps): { cfg: SandboxConfig; store: SandboxStore } {
