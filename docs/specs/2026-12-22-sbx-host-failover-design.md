@@ -1,6 +1,6 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.4 — December 22, 2026
+Version: 0.5 — December 22, 2026
 Status: Draft, for review. Nothing built.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
@@ -13,6 +13,9 @@ v0.4 answers the re-review: ownership records exist before failover is turned on
 static-token workers stay outside failover (§6.2, §11); the exec fsync is part of every deployment's
 latency budget (§1.2, §3); `T_fsync` bounds the report, not the syscall (§6.7); references re-derived
 at `c3aedcb4`.
+v0.5: the signed worker-token path cited correctly (§6.2); missing ownership records heal on the
+next wanted-state pass (§6.2); acceptance 1 scoped to store builds; the forced-unmount recovery gets
+an experiment and a fallback (§6.7, §9 item 6).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -65,7 +68,8 @@ should run on another host, against the same files.
 
 ### 1.2 Acceptance
 
-1. **Crash.** Host A is powered off while a user's per-Exec sandbox is idle. Within 6 minutes, the
+1. **Crash.** Host A is powered off while a user's per-Exec sandbox of a store build is idle
+   (static-token workers, including the default template until §10 item 6, are out of scope, §11). Within 6 minutes, the
    user's next `exec` runs on host B and sees every file written by the last exec that finished on A.
 2. **Crash mid-exec.** As 1, but A dies during an exec that is writing. That exec is reported
    failed. The next exec on B sees a consistent filesystem (ext4 replayed its journal): every exec
@@ -183,8 +187,9 @@ of being refused as a duplicate (today's rule, `relay.ts:568-577`, keeps the fir
 back after a takeover can't attach its old worker, so it gets no exec, so it starts no VM.
 
 **The check fails closed.** The relay reads the ownership record at attach (it already holds a Redis
-connection, for presence). **The check applies to signed worker tokens only** (the
-`verifyAttachToken` path, `sandbox-relay/src/main.ts:868`): those are store builds, the only ones
+connection, for presence). **The check applies to signed worker tokens only** (`moca-worker+jwt`, verified through
+`deps.verifyWorker` at `relay.ts:540`, `makeWorkerTokenVerifier` at `sandbox-auth.ts:115`, and
+`verifyWorkerToken` at `control-plane/src/sandbox-token.ts:319`): those are store builds, the only ones
 placement can move. Workers that attach with a static relay token (`makeDefaultValidateToken`,
 `main.ts:740`: the default template's per-host workers and every declared template) carry no epoch
 and stay on today's path, pinned to their host (§11). The default template joins failover when it
@@ -193,7 +198,15 @@ becomes copied builds (§10 item 6).
 **Where the records come from.** From rollout item 3 on, placement maintains the ownership record
 for every store build it places, whether or not failover is on, and that control plane's first
 start backfills `{host, epoch: 0}` for every build already placed. By the time anyone turns failover
-on, every placed build has a record.
+on, every placed build has a record. A record can still go missing later: a build placed by an
+older control plane during the rolling restart, after the backfill ran, or a Redis restore to a
+snapshot from before the feature. Each wanted-state pass heals it. That pass recomputes `place()`
+over every build each time a host agent asks (`wantedAnswer`, `host-handlers.ts:1814`, every 15 s),
+and it writes the record for any placed build that lacks one. The owner comes from the host whose
+inventory shows the worker running, else placement's choice. Until then, that build's attaches are
+refused as retryable, so the gap is a transient 503 of at most one pass, never a sandbox that can't
+attach again. A record rewritten at epoch 0 admits nothing extra, because the token's host must
+also be the record's owner.
 
 **How the relay knows failover is on**: from its own `SH_FAILOVER`, not from a record's presence.
 Reading "no record, no check" would reopen the fail-open this section closes. With its flag on, the
@@ -310,7 +323,7 @@ I/O on the dead mount. A worker that kept the relay but briefly lost CephFS coul
 an exec done, and durable, when it isn't.
 
 **Rule.** The worker bounds the fsync at the end of an exec by `T_fsync`, set below
-`session_timeout` (30 s by default). If the bound is exceeded, or the storage probe failed at any
+`session_timeout` (60 s by default): 30 s by default. If the bound is exceeded, or the storage probe failed at any
 point during the exec, the exec is reported failed, never done, and the worker self-fences (§6.3).
 It doesn't re-attach until the host agent has remounted the shared root and reported it healthy.
 
@@ -328,6 +341,16 @@ CephFS that aborts the pending requests, so the blocked call returns an error, t
 and the process ends. The agent then mounts again (or uses `recover_session=clean`, builder's
 choice), reports the shared root healthy, and only then lets systemd start the worker again. A
 blocklisted kernel mount doesn't recover on its own, so this step is required, not optional.
+
+**Unverified, and the fallback.** That `umount -f` aborts a request stuck on a blocklisted client
+has not been measured yet (§9 item 6). If it fails on some kernel or Ceph release, the worker can't
+restart and the mount stays wedged, which would strand every other build on that host too. So the
+agent bounds its own recovery: if the worker's process hasn't ended within a bound after
+`umount -f`, the agent reports the shared root **stale, needs reboot**. The control plane then
+treats the host as lost for all its builds. They fail over as in a crash (§6.4), with this host's
+own report saying it can no longer write, and the operator reboots it. Ceph-side eviction isn't
+available to moca (§11). The runbook is written from §9 item 6's result, not from this
+assumption.
 
 ## 7. Lease and process mode
 
@@ -362,6 +385,11 @@ These need no moca change and decide whether the design holds:
 4. **Fsync cost in a real VM**: confirm §6.6's synthetic figures with exec latency before and after
    the fsync, on a workload that writes through ext4 (a `git clone`, a package install).
 5. **Copy cost**: **done** with item 1: about 300 MiB/s from the distribution copy to local disk (§9.2).
+6. **Recovery of a wedged mount by forced unmount** (§6.7): extend §9.1's rig. After the writer
+   hangs in D state on the blocklisted mount, run `umount -f`. Record whether the blocked call
+   returns, with what errno, and how long it takes; whether the process then exits; and whether a
+   fresh mount of the same filesystem works afterwards. Repeat with `umount -l` and with
+   `recover_session=clean`. Open.
 
 ### 9.1 Fencing experiment, 2026-12-22
 
