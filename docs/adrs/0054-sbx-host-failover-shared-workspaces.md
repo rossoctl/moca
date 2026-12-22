@@ -49,17 +49,20 @@ Facts that shape the choice:
    any host that holds the build.
 3. **Single-host ownership per build, with an epoch.** The ownership record is part of placement.
    The epoch goes up when the owning host changes. The relay refuses an attach with a lower epoch,
-   and an attach with a higher epoch replaces the live session. The check fails closed: an
-   unreadable or missing record, or a signed token with no epoch, is refused. It covers signed
-   worker tokens only; static-token workers (declared templates, and the default template until it
-   is copied builds) stay pinned to their host. The relay is upgraded first, and no ownership moves
-   until every relay carries the check.
+   and an ownership move and an attach can't interleave (conditional writes on the record and the
+   presence key). The check fails closed: an unreadable or missing record, or a signed token with no
+   epoch, is refused. It covers signed worker tokens only; static-token workers (declared
+   templates, and the default template until it is copied builds) stay pinned to their host. The
+   relay is upgraded first, and the worker enforces it: a relay with the check acknowledges an
+   accepted attach, and a worker on shared storage serves nothing without that acknowledgement, so
+   an old relay fails closed.
 4. **Fence by waiting, not by Ceph eviction.** A crashed or unreachable host's build moves only
    after `T_fence`, which exceeds the time Ceph takes to evict and blocklist the client. The
    timeouts are filesystem-wide and read with moca's own Ceph credential; the control plane keeps
    each host's last report and uses the largest, including the failed host's. Measured:
-   about 60 s (`session_timeout`) once another client wants its caps. The target is about 100 s; the
-   default stays 330 s (`session_autoclose`) until a repeat run confirms it. Workers fence themselves
+   about 60 s (`session_timeout`) with another client waiting for its caps, within 1–3 s of a
+   contending open after that, and 109 s with no contention. The target is about 100 s; the
+   default stays 330 s (`session_autoclose`) until a frozen-client run confirms it. Workers fence themselves
    on losing the relay or their shared storage, and fail an exec whose fsync exceeds a bound below
    `session_timeout`, because an fsync that spans an eviction can report success for lost data. A
    worker writes no shared state before it has attached with a current epoch. A planned drain
