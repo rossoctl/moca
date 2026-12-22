@@ -208,7 +208,7 @@ Checks, in order. Each one fails closed:
    answer is audited as `egress_credential_none`, which is cheap and makes "why was this
    unauthenticated" answerable; an owner not enrolled for the sandbox service is audited as
    `egress_not_enrolled` (same wire answer, distinct cause). A `500 credential_unsafe` or `500
-   destination_ambiguous` is audited as `egress_credential_refused`, with the code as `reason` and
+destination_ambiguous` is audited as `egress_credential_refused`, with the code as `reason` and
    the credential names involved.
 
 `ttlSeconds` is the smaller of `SH_EGRESS_CREDENTIAL_TTL_SECONDS` (default 60, range 5–300) and the
