@@ -3,8 +3,11 @@ package selffence
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 func TestDetachedBeforeAnyAttachDoesNotFence(t *testing.T) {
@@ -222,4 +225,36 @@ func newTestGuard(t *testing.T, probe func(string) error) (*Guard, *fakeClock, *
 		Probe:          probe,
 	}, fs.fence)
 	return g, clk, fs
+}
+
+// A later trigger returns while the first fence is still running: the fence ends in exit, and a
+// trigger that waited for it (an exec settling after the loss) would never get to clean up.
+func TestLaterTriggerDoesNotWaitForARunningFence(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	g := New(Config{AfterFunc: newFakeClock().AfterFunc}, func(string) {
+		calls.Add(1)
+		close(entered)
+		<-release
+	})
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		g.StorageLost("a")
+	}()
+	testwait.Recv(t, entered, "the first fence to start")
+	second := make(chan struct{})
+	go func() {
+		defer close(second)
+		g.StorageLost("b")
+	}()
+	testwait.Recv(t, second, "the second trigger to return while the first fence runs")
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("fence called %d times, want 1", n)
+	}
+	if g.Healthy() {
+		t.Fatal("Healthy during the fence")
+	}
+	close(release)
+	testwait.Recv(t, first, "the first trigger to return")
 }

@@ -3,6 +3,8 @@ package selffence
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,6 +168,14 @@ func TestWaitHealthyRetriesUntilAProbeSucceeds(t *testing.T) {
 		}
 		return nil
 	})
+	var logMu sync.Mutex
+	var lines []string
+	logf = func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() { logf = log.Printf })
 	res := waitHealthy(context.Background(), g)
 	for i := 0; i < 2; i++ {
 		nextTimer(t, clk, "a probe's bound")
@@ -184,29 +194,10 @@ func TestWaitHealthyRetriesUntilAProbeSucceeds(t *testing.T) {
 	if got := fs.got(); len(got) != 0 || !g.Healthy() {
 		t.Fatalf("WaitHealthy's failures fenced: %q, healthy %v", got, g.Healthy())
 	}
-}
-
-// A hung probe at start-up is a failure to retry, not a loss.
-func TestWaitHealthyRetriesAHungProbe(t *testing.T) {
-	p := newBlockingProbe()
-	var calls atomic.Int32
-	g, clk, fs := newTestGuard(t, func(path string) error {
-		if calls.Add(1) == 1 {
-			return p.probe(path)
-		}
-		return nil
-	})
-	res := waitHealthy(context.Background(), g)
-	bound := nextTimer(t, clk, "the first probe's bound")
-	testwait.Recv(t, p.entered, "the probe to start")
-	bound.fire()
-	nextTimer(t, clk, "the wait before a retry").fire()
-	if err := testwait.Recv(t, res, "WaitHealthy to return"); err != nil {
-		t.Fatalf("WaitHealthy = %v, want nil", err)
-	}
-	close(p.release)
-	if got := fs.got(); len(got) != 0 || !g.Healthy() {
-		t.Fatalf("a hung start-up probe fenced: %q, healthy %v", got, g.Healthy())
+	logMu.Lock()
+	defer logMu.Unlock()
+	if len(lines) != 2 || !strings.Contains(lines[0], "/shared/.probe-test") || !strings.Contains(lines[0], "ENOTCONN") {
+		t.Fatalf("retry log = %q, want two lines naming the path and the error", lines)
 	}
 }
 
@@ -264,5 +255,34 @@ func TestDefaultProbeOverwritesOneEightByteFile(t *testing.T) {
 func TestDefaultProbeFailsOnAMissingRoot(t *testing.T) {
 	if err := writeProbe(filepath.Join(t.TempDir(), "gone", ".probe")); err == nil {
 		t.Fatal("probe under a missing directory succeeded")
+	}
+}
+
+// A hung probe at start-up is a failure to retry, not a loss. Under a hung outage WaitHealthy
+// keeps waiting on the one outstanding probe, each bound a failed attempt, instead of starting a
+// goroutine per retry.
+func TestWaitHealthyWaitsOnTheHungProbeRatherThanStartAnother(t *testing.T) {
+	p := newBlockingProbe()
+	var calls atomic.Int32
+	g, clk, fs := newTestGuard(t, func(path string) error {
+		calls.Add(1)
+		return p.probe(path)
+	})
+	res := waitHealthy(context.Background(), g)
+	testwait.Recv(t, p.entered, "the probe to start")
+	for i := 0; i < 3; i++ {
+		nextTimer(t, clk, "a probe's bound").fire()
+		nextTimer(t, clk, "the wait before a retry").fire()
+	}
+	nextTimer(t, clk, "the fourth attempt's bound")
+	p.release <- nil // the one hung probe answers at last
+	if err := testwait.Recv(t, res, "WaitHealthy to return"); err != nil {
+		t.Fatalf("WaitHealthy = %v, want nil", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("probes started = %d, want 1", n)
+	}
+	if got := fs.got(); len(got) != 0 {
+		t.Fatalf("WaitHealthy fenced: %q", got)
 	}
 }

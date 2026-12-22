@@ -14,8 +14,9 @@ func (g *Guard) RunProbes(ctx context.Context) {
 	if g.cfg.ProbePath == "" {
 		return
 	}
+	var pending chan error
 	for {
-		err := g.probe(ctx)
+		err := g.probe(ctx, &pending)
 		if ctx.Err() != nil {
 			return
 		}
@@ -36,8 +37,9 @@ func (g *Guard) WaitHealthy(ctx context.Context) error {
 	if g.cfg.ProbePath == "" {
 		return nil
 	}
+	var pending chan error
 	for {
-		err := g.probe(ctx)
+		err := g.probe(ctx, &pending)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -51,18 +53,23 @@ func (g *Guard) WaitHealthy(ctx context.Context) error {
 	}
 }
 
-// probe runs one probe on its own goroutine, bounded by ProbeEvery. A probe hung on a dead
-// mount (D state on CephFS) cannot be interrupted, so on the bound its goroutine is left
-// behind: the fence follows, and its late answer goes to a buffered channel nobody reads, so
-// it can neither clear the loss nor fence again.
-func (g *Guard) probe(ctx context.Context) error {
-	res := make(chan error, 1)
+// probe waits, up to ProbeEvery, for the answer of the probe outstanding on *pending, starting
+// one first if none is. A probe hung on a dead mount (D state on CephFS) cannot be interrupted,
+// so on the bound it is left outstanding: the next call waits on the same answer rather than
+// start another goroutine, so retries under a hung outage leak one goroutine, not one each.
+// The answer channel is buffered, so a late answer nobody waits for still lets the goroutine
+// exit; it can neither clear a loss nor fence again.
+func (g *Guard) probe(ctx context.Context, pending *chan error) error {
+	if *pending == nil {
+		*pending = make(chan error, 1)
+		go g.runProbe(*pending)
+	}
 	expired := make(chan struct{})
 	bound := g.cfg.AfterFunc(g.cfg.ProbeEvery, func() { close(expired) })
 	defer bound.Stop()
-	go g.runProbe(res)
 	select {
-	case err := <-res:
+	case err := <-*pending:
+		*pending = nil
 		return err
 	case <-expired:
 		return fmt.Errorf("no answer within %v", g.cfg.ProbeEvery)

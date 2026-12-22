@@ -40,7 +40,10 @@ var logf = log.Printf
 type Guard struct {
 	cfg   Config
 	fence func(reason string)
-	once  sync.Once
+	// fired is won by the first trigger, which runs fence. Not a sync.Once: Once holds its lock
+	// across fence, and the fence ends in exit, so every later trigger (an exec settling after
+	// the loss, say) would block until exit instead of returning to clean up.
+	fired atomic.Bool
 
 	// lost latches: once storage was lost it stays lost for the life of the process, so an
 	// exec that finished after the loss is not reported done (vmpool's StorageHealthy).
@@ -120,4 +123,8 @@ func (g *Guard) StorageLost(reason string) {
 // Healthy reports false once storage was lost; nothing makes it true again.
 func (g *Guard) Healthy() bool { return !g.lost.Load() }
 
-func (g *Guard) fenceOnce(reason string) { g.once.Do(func() { g.fence(reason) }) }
+func (g *Guard) fenceOnce(reason string) {
+	if g.fired.CompareAndSwap(false, true) {
+		g.fence(reason)
+	}
+}
