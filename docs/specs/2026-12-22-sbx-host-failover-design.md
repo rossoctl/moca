@@ -1,6 +1,6 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.3 — December 23, 2026
+Version: 0.4 — December 22, 2026
 Status: Draft, for review. Nothing built.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
@@ -9,6 +9,10 @@ spans an eviction can report success for lost data, so a bound on it is added (�
 v0.3 answers the design review: the fencing timeouts are filesystem-wide and read with moca's own
 credential (§6.4); the epoch check fails closed and failover waits for every relay to carry it
 (§6.2, §10); the 16 GiB-memfile portability case stays open (§9, §9.2).
+v0.4 answers the re-review: ownership records exist before failover is turned on (§6.2, §10);
+static-token workers stay outside failover (§6.2, §11); the exec fsync is part of every deployment's
+latency budget (§1.2, §3); `T_fsync` bounds the report, not the syscall (§6.7); references re-derived
+at `c3aedcb4`.
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -35,29 +39,29 @@ should run on another host, against the same files.
 ### 1.1 Current state (`rossoctl/main` @ `c3aedcb4`, and a two-host deployment on CephFS, 2026-12-22)
 
 - **A sandbox is bound to a worker id, not a host.** The record's `worker` comes from its build at
-  create (`sandbox-handlers.ts:3964-3978`), goes into the exec token as `wrk`
-  (`sandbox-token.ts:25-26`), and the relay routes to whichever live worker attached with that id
-  (`relay.ts:342`, `:515`). A store build's worker id is derived from the build
-  (`sbx_<template>_<HEX12>`, `host-handlers.ts:516-518`), not from the host.
-- **A build runs on one host at a time**, chosen by `place()` (`activation.ts:199`, `:437`). The
-  control plane only issues a worker token to the host that built the build (self-serve spec
-  §3.2), so a build can't run anywhere else.
-- **No failover.** A dead worker answers `no live worker for sandbox` (`relay.ts:643`) or
-  `worker disconnected` (`relay.ts:598-599`); nothing reassigns the sandbox.
+  create (`worker: template.worker`, `sandbox-handlers.ts:4066`), goes into the exec token as `wrk`
+  (the `wrk` claim, `sandbox-token.ts:30`), and the relay routes to whichever live worker attached
+  with that id (the `sessions` map, `relay.ts:418`, set at Hello `:592`). A store build's worker id
+  is derived from the build (`sbx_<template>_<HEX12>`, `host-handlers.ts:584`), not from the host.
+- **A build runs on one host at a time**, chosen by `place()` (`activation.ts:439`;
+  `Placement.placed` maps a build to one host, `:202`). The control plane only issues a worker token
+  to the host that built the build (self-serve spec §3.2), so a build can't run anywhere else.
+- **No failover.** A dead worker answers `no live worker for sandbox` (`relay.ts:718`) or
+  `worker disconnected` (`relay.ts:676-685`); nothing reassigns the sandbox.
 - **Everything is on one filesystem per worker, by necessity.** Restore hardlinks the golden
   snapshot's files (`vmstate`, `memfile`, kernel, rootfs, agent) into the VM's jail
-  (`launcher_firecracker.go:497`; CH: `launcher_chv.go:760`) so every VM shares one page-cache
-  copy of `memfile`, and hardlinks the sandbox's `workspace.img` into the jail too (`:528`).
+  (`launcher_firecracker.go:497`; CH: `launcher_chv.go:760`) so every VM shares one page-cache copy
+  of `memfile`, and hardlinks the sandbox's `workspace.img` into the jail too (`:528`).
   `SH_SNAPSHOT_DIR`, `SH_WORKSPACE_ROOT` and `SH_CHROOT_BASE` must therefore share a filesystem.
 - **Workspace exclusion is in-process only**: `p.mu`, a `runs` map keyed by workspace key and a
-  per-run exec gate (`pool.go:220`, `:916-940`). No file lock. Two workers on one workspace would
-  corrupt it.
+  per-run exec gate (`Pool.runs`, `pool.go:230`; `rp.execGate`, `:593`). No file lock. Two workers
+  on one workspace would corrupt it.
 - **A deployment can already run on a distributed filesystem**: two KVM hosts run all of `SBX_SRV`
   on one CephFS volume, each under its own subtree (`<cephfs>/<worker>`): snapshots, workspaces,
-  jails, verify cache. It
-  works (exec 250–550 ms), but nothing is shared: each host's subtree is private to it, so a lost
-  host still strands its sandboxes. The default template runs as one operator-installed worker per
-  host (`<default>_1`, `<default>_2`), so a default sandbox is pinned to a host by its worker name.
+  jails, verify cache. It works (exec 250–550 ms), but nothing is shared: each host's subtree is
+  private to it, so a lost host still strands its sandboxes. The default template runs as one
+  operator-installed worker per host (`<default>_1`, `<default>_2`), so a default sandbox is pinned
+  to a host by its worker name.
 
 ### 1.2 Acceptance
 
@@ -76,8 +80,9 @@ should run on another host, against the same files.
    it up to a bound and then fails it).
 5. **Lease and process mode.** A sandbox in lease mode on A runs per-Exec on B after the move and
    the user is told the session was reset (§7). Files are kept.
-6. **No regression**: exec latency on a host that never fails is unchanged (the golden snapshot
-   stays on local disk, §4).
+6. **No regression**: exec latency on a host that never fails is unchanged apart from the exec
+   fsync (§6.6), on every deployment, with or without failover: the golden snapshot stays on local
+   disk (§4). The fsync's measured cost (§6.6) is the budget, a few milliseconds for a typical exec.
 
 ## 2. Decision summary
 
@@ -117,8 +122,9 @@ Two roots per host instead of one:
   `Destroy`. A crashed worker leaves stale mounts; the worker clears its own jail's mounts at start,
   before serving (it already removes stale jail links, `:496`). CH references disks by absolute
   path, unjailed, so its workspace path just points at the shared root.
-- With `SBX_SHARED` unset, everything is as today: one root, hardlinks. This is the default and
-  how every other deployment keeps running.
+- With `SBX_SHARED` unset the layout is as today: one root, hardlinks. This is the default and how
+  every other deployment keeps running. The one change every deployment gets is the exec fsync
+  (§6.6), which also closes a crash window on a single host.
 
 ## 4. What does not move to shared storage, and why
 
@@ -177,15 +183,28 @@ of being refused as a duplicate (today's rule, `relay.ts:568-577`, keeps the fir
 back after a takeover can't attach its old worker, so it gets no exec, so it starts no VM.
 
 **The check fails closed.** The relay reads the ownership record at attach (it already holds a Redis
-connection, for presence). With failover on (`SH_FAILOVER`, §8), placement writes a record for
-every build it places, and the relay refuses:
+connection, for presence). **The check applies to signed worker tokens only** (the
+`verifyAttachToken` path, `sandbox-relay/src/main.ts:868`): those are store builds, the only ones
+placement can move. Workers that attach with a static relay token (`makeDefaultValidateToken`,
+`main.ts:740`: the default template's per-host workers and every declared template) carry no epoch
+and stay on today's path, pinned to their host (§11). The default template joins failover when it
+becomes copied builds (§10 item 6).
+
+**Where the records come from.** From rollout item 3 on, placement maintains the ownership record
+for every store build it places, whether or not failover is on, and that control plane's first
+start backfills `{host, epoch: 0}` for every build already placed. By the time anyone turns failover
+on, every placed build has a record.
+
+**How the relay knows failover is on**: from its own `SH_FAILOVER`, not from a record's presence.
+Reading "no record, no check" would reopen the fail-open this section closes. With its flag on, the
+relay refuses a signed-token attach when:
 
 - **No readable record** (Redis unreachable, a read error, or the key missing): refused, as
   retryable. An attach is never accepted on the strength of the token alone.
 - **A token with no epoch** (minted before this feature, or from an older control plane): refused.
 - **A token whose host is not the record's owner**: refused, whatever its epoch.
 
-With failover off, attaches are checked as today and no epoch is read.
+With its flag off, attaches are checked as today and no epoch is read.
 
 ### 6.3 The fences, each covering a failure
 
@@ -196,7 +215,7 @@ With failover off, attaches are checked as today and no epoch is read.
 | A lost CephFS, still has the relay | **Ceph**, as in the first row, plus **worker self-fence on storage loss**: a worker whose shared root fails a probe (a bounded stat or small write under `SBX_SHARED`), or whose fsync exceeds its bound (§6.7), detaches from the relay and stops. Its detach starts the orphan clock, and the host agent reports the stale mount. Without this the worker stays attached and nothing triggers a takeover |
 
 **A worker never writes shared state before it has attached.** Today a worker ends open leases at
-start (`lease_event.go:303-311`), which writes `.lease-state` on the shared root. That step moves to
+start (the `LeaseEndWorkerRestart` end, `lease_event.go:338-348`), which writes `.lease-state` on the shared root. That step moves to
 after a successful attach (with a current epoch). The same holds for the worker's idle workspace
 reclaim (`SH_WORKSPACE_IDLE`) and the janitor: they touch shared workspaces only for a build this
 host owns.
@@ -294,25 +313,38 @@ an exec done, and durable, when it isn't.
 `session_timeout` (30 s by default). If the bound is exceeded, or the storage probe failed at any
 point during the exec, the exec is reported failed, never done, and the worker self-fences (§6.3).
 It doesn't re-attach until the host agent has remounted the shared root and reported it healthy.
-A blocklisted kernel mount doesn't recover on its own. The agent remounts it (lazy unmount, then
-mount, or `recover_session=clean`, builder's choice) only after the worker has stopped.
+
+**The bound is on the report, not on the syscall.** A blocked `fsync` can't be cancelled from Go: in
+uninterruptible I/O (the D state §9.1 saw) it has no timeout, and `SetDeadline` doesn't apply to a
+file. So the worker issues the fsync on its own goroutine and waits for whichever comes first: the
+fsync's result or the `T_fsync` timer. On the timer it reports the exec failed at once and
+self-fences, abandoning the goroutine and the OS thread under it. Whatever that fsync later
+returns, including a false success after the mount comes back, is discarded: the exec has already
+been reported, and the worker is detached.
+
+**The stuck thread and the restart.** A thread in D state keeps its process from exiting. The
+worker therefore exits after fencing, and the host agent recovers the mount with `umount -f`. On
+CephFS that aborts the pending requests, so the blocked call returns an error, the thread unblocks
+and the process ends. The agent then mounts again (or uses `recover_session=clean`, builder's
+choice), reports the shared root healthy, and only then lets systemd start the worker again. A
+blocklisted kernel mount doesn't recover on its own, so this step is required, not optional.
 
 ## 7. Lease and process mode
 
 A move ends every open lease, as a worker restart does today: the new worker sees each sandbox's
 `.lease-state` (now shared, §3), ends open leases with `worker_restart`, and runs per-Exec
-(`lease_state.go:48-60`). The Redis record keeps `mode: lease`, and the next lease opens on the new
+(`leaseState{Known: false}`, `lease_state.go:47`). The Redis record keeps `mode: lease`, and the next lease opens on the new
 host as normal. The user sees a lease end with a new reason, `host_moved`, so the client can say
 "your session was reset because its host went away; files are kept" rather than a silent change.
 
 ## 8. Settings
 
-| Setting                        | Where             | Default             | Meaning                                              |
-| ------------------------------ | ----------------- | ------------------- | ---------------------------------------------------- |
-| `SBX_SHARED`                   | host bundle       | unset (feature off) | Shared root for workspaces and the distribution copy |
-| `SH_FAILOVER`                  | control plane     | off                 | Allow ownership moves of orphaned builds             |
-| `SH_FAILOVER_MARGIN_SECONDS`   | control plane     | 30                  | Added to the largest reported fence time             |
-| `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`) | 60                  | No relay for this long: kill VMs, close workspaces   |
+| Setting                        | Where                   | Default             | Meaning                                                                                                                 |
+| ------------------------------ | ----------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `SBX_SHARED`                   | host bundle             | unset (feature off) | Shared root for workspaces and the distribution copy                                                                    |
+| `SH_FAILOVER`                  | control plane and relay | off                 | Control plane: allow ownership moves of orphaned builds. Relay: enforce the epoch check on signed-token attaches (§6.2) |
+| `SH_FAILOVER_MARGIN_SECONDS`   | control plane           | 30                  | Added to the largest reported fence time                                                                                |
+| `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`)       | 60                  | No relay for this long: kill VMs, close workspaces                                                                      |
 
 Names are suggestions; the builder may fold them into existing groups.
 
@@ -376,7 +408,9 @@ target.
 1. Experiments (§9).
 2. Worker: bind-mount path, attach-before-write rule, self-fence. Inert with `SBX_SHARED` unset.
 3. Control plane and host agent: distribution copy, held builds, tokens for holders, ownership record
-   and epoch, relay epoch check.
+   and epoch (maintained by placement with failover off too, plus a one-time backfill of
+   `{host, epoch: 0}` for builds already placed, §6.2), relay epoch check behind the relay's
+   `SH_FAILOVER`.
 4. Failover: orphan detection, `T_fence`, `503 host_unavailable`, `host_moved` lease end, drain.
    **Upgrade order: the relay first.** In a mixed fleet an old relay would ignore the epoch and admit
    a stale attach, so the control plane moves no ownership until every relay that serves attaches
@@ -397,6 +431,8 @@ target.
 - Shared golden snapshots or shared jails.
 - Running one build on several hosts at once (more capacity per template). Ownership stays single-host.
 - Failover for the container tier.
+- Failover for workers that attach with a static relay token: declared templates, and the default
+  template until it becomes copied builds (§6.2, §10 item 6).
 
 ## 12. ADR
 
