@@ -216,8 +216,9 @@ func (p *pool) sweepLeases(now time.Time) {
 		return
 	}
 	p.refreshLeaseChargesLocked()
-	vs := p.sweepLeasesLocked(now)
+	// Sessions first, so a lease ends on hints at the tick its last other session went gone.
 	p.sweepHintSessionsLocked(now, &hintOut)
+	vs := p.sweepLeasesLocked(now)
 	// After the sweep, so that a lease due to end for its own clocks ends with that reason,
 	// and its charge has already left committedLocked.
 	over := p.committedLocked() - (p.cfg.MaxCommittedBytes - p.cfg.MemoryReserveBytes)

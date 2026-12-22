@@ -77,6 +77,7 @@ func TestNormalizeRejects(t *testing.T) {
 		{"no workspace root", func(c *Config) { c.WorkspaceRoot = "" }, "WorkspaceRoot"},
 		{"unknown vmm", func(c *Config) { c.VMM = "qemu" }, "VMM"},
 		{"unknown lease hints mode", func(c *Config) { c.LeaseHints = 7 }, "LeaseHints"},
+		{"negative lease timing", func(c *Config) { c.LeaseTiming.Waiting = -time.Second }, "LeaseTiming"},
 		{"no memory budget", func(c *Config) { c.MaxCommittedBytes = 0 }, "MaxCommittedBytes"},
 		{"reserve swallows budget", func(c *Config) { c.MemoryReserveBytes = c.MaxCommittedBytes }, "MemoryReserveBytes"},
 		{"no run cap", func(c *Config) { c.MaxRuns = 0 }, "MaxRuns"},

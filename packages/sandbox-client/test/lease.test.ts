@@ -274,6 +274,22 @@ describe('tracked processes as a client shows them (plan 5, spec §7)', () => {
     expect(leaseStatusView(LeaseStatus.fromPartial({ state: 'none' })).effectiveCacheDropS).toBe(0);
   });
 
+  it('carries the live lease sessions, and none from a worker that sends none', () => {
+    const session = {
+      sessionId: 'mcp-1',
+      state: 'after_turn',
+      inTurnS: 300,
+      afterTurnS: 60,
+      waitingS: 300,
+      source: { in_turn: 'lease_idle', after_turn: 'default', waiting: 'lease_idle' },
+    };
+    const s = LeaseStatus.fromPartial({ state: 'active', sessions: [session] });
+    expect(leaseStatusView(s).sessions).toEqual([session]);
+    expect(leaseStatusView(LeaseStatus.fromPartial({ state: 'active' }))).not.toHaveProperty(
+      'sessions',
+    );
+  });
+
   it("carries a set_mode downgrade's stopped processes, and none when it is empty (plan 5 Task 10)", () => {
     const s = LeaseStatus.fromPartial({
       mode: SandboxMode.SANDBOX_MODE_LEASE,

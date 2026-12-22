@@ -1393,6 +1393,41 @@ describe('mocactl sbx get (spec §5, §8.2)', () => {
     expect(u.out()).not.toContain('processes    ');
   });
 
+  it("get lists the live lease's sessions, and nothing from a worker that sends none", async () => {
+    const idle = { in_turn: 'lease_idle', after_turn: 'default', waiting: 'lease_idle' };
+    const sessions = [
+      {
+        sessionId: '',
+        state: 'unknown',
+        inTurnS: 300,
+        afterTurnS: 60,
+        waitingS: 300,
+        source: idle,
+      },
+      {
+        sessionId: 'mcp-1\nforged',
+        state: 'after_turn',
+        inTurnS: 120,
+        afterTurnS: 0,
+        waitingS: 300,
+        source: { ...idle, in_turn: 'default' },
+      },
+    ];
+    const w = leaseWorld({ record: { mode: 'lease' }, lease: () => ({ ...ACTIVE, sessions }) });
+    expect(await w.run(['get', SBX])).toBe(0);
+    expect(w.out()).toContain(
+      [
+        'lease         active (age 42 s)',
+        'sessions      (untagged) unknown: in_turn idle timeout, after_turn 60 s, waiting idle timeout',
+        '              mcp-1 forged after_turn: in_turn 120 s, after_turn off, waiting idle timeout',
+        '',
+      ].join('\n'),
+    );
+    const old = leaseWorld({ record: { mode: 'lease' } });
+    expect(await old.run(['get', SBX])).toBe(0);
+    expect(old.out()).not.toContain('sessions');
+  });
+
   it('get on a lease sandbox mints with activity: false, its set-mode re-send too', async () => {
     const w = leaseWorld({
       record: { mode: 'lease', modeEpoch: 1 },

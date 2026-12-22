@@ -54,6 +54,7 @@ export {
   processStateText,
   trackedProcessView,
   type LeaseControlErrorCode,
+  type LeaseSessionView,
   type LeaseState,
   type LeaseStatusView,
   type SandboxModeName,

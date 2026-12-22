@@ -2,6 +2,7 @@ import { hintSessionsJson, hintSessionsText, liveSessions, type ProcessProbe } f
 import {
   LeaseControlError,
   type LeaseEvent,
+  type LeaseSessionView,
   type LeaseStatusView,
   type SandboxModeName,
 } from '@moca/sandbox-client';
@@ -400,6 +401,10 @@ export async function cmdGet(
     if (ps.length) ps.push('(as of the last call)');
     rows.push(['processes', ps.length ? ps.join(`\n${' '.repeat(14)}`) : 'none']);
   }
+  // The sessions on the live lease, from a worker with lease hints on: one per line.
+  if (liveStatus?.sessions) {
+    rows.push(['sessions', liveStatus.sessions.map(leaseSessionText).join(`\n${' '.repeat(14)}`)]);
+  }
   if (live) rows.push(['hint session', hintSessionsText(live)]);
   for (const [k, v] of rows) c.io.out(`${k.padEnd(14)}${v}\n`);
   return code;
@@ -471,6 +476,24 @@ function buildText(s: SbxSandbox, b: SbxBuild | undefined): string {
 /** A build spec's size, or `(unknown)` when the lookup failed or its spec leaves it out. */
 const sizeText = (v: unknown, text: (n: number) => string): string =>
   typeof v === 'number' && Number.isFinite(v) ? text(v) : '(unknown)';
+
+/**
+ * One lease session for `sbx get`: `mcp-1 after_turn: in_turn idle timeout, after_turn 60 s,
+ * waiting idle timeout`; an unset value reads as the idle timeout it falls back to, an untagged
+ * client's session as `(untagged)`.
+ */
+function leaseSessionText(v: LeaseSessionView): string {
+  const value = (key: string, s: number): string =>
+    v.source[key] === 'lease_idle'
+      ? `${key} idle timeout`
+      : key === 'after_turn' && s === 0
+        ? `${key} off`
+        : `${key} ${s} s`;
+  return sanitizeCell(
+    `${v.sessionId === '' ? '(untagged)' : v.sessionId} ${v.state}: ${value('in_turn', v.inTurnS)}, ` +
+      `${value('after_turn', v.afterTurnS)}, ${value('waiting', v.waitingS)}`,
+  );
+}
 
 function leaseText(lease: LeaseInfo): string {
   if (lease === null) return 'none (per-exec sandboxes have no lease)';

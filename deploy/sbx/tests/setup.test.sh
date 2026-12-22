@@ -337,9 +337,17 @@ refusals=(
   'export SBX_LEASE_FPR_ORDER=04 => SBX_LEASE_FPR_ORDER must be'
   'export SBX_LEASE_FPR_ORDER=4.5 => SBX_LEASE_FPR_ORDER must be'
   'export SBX_LEASE_FPR_ORDER=Kernel => SBX_LEASE_FPR_ORDER must be'
-  'export SBX_LEASE_HINTS=on => SBX_LEASE_HINTS=on is not available yet: use off or shadow'
-  'export SBX_LEASE_HINTS=Shadow => SBX_LEASE_HINTS must be off or shadow'
-  'export SBX_LEASE_HINTS=1 => SBX_LEASE_HINTS must be off or shadow'
+  'export SBX_LEASE_HINTS=On => SBX_LEASE_HINTS must be off, shadow or on'
+  'export SBX_LEASE_HINTS=1 => SBX_LEASE_HINTS must be off, shadow or on'
+  'export SBX_LEASE_TIMING=waiting:120 => SBX_LEASE_TIMING must be after_turn:<s> or after_turn:off'
+  'export SBX_LEASE_TIMING=after_turn:0 => SBX_LEASE_TIMING must be'
+  'export SBX_LEASE_TIMING=after_turn:86401 => SBX_LEASE_TIMING must be'
+  'export SBX_LEASE_TIMING=after_turn:60, => SBX_LEASE_TIMING must be'
+  'export SBX_LEASE_TIMING=after_turn:60,after_turn:61 => SBX_LEASE_TIMING must be'
+  'export SBX_LEASE_TIMING=after_turn:60,in_turn:off => SBX_LEASE_TIMING must be'
+  'export SBX_LEASE_TIMING=after_turn:60,idle:30 => SBX_LEASE_TIMING must be'
+  'export SBX_LEASE_TIMING=after_turn:60\;waiting:120 => SBX_LEASE_TIMING must be'
+  'export SBX_LEASE_TIMING=after_turn=60 => SBX_LEASE_TIMING must be'
   'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
   'export SBX_MODES_ALLOWED=lease+processes SBX_IDLE_CEILING_S=2700 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed .* \(3630 s\)'
   'export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 => SBX_JANITOR_WAIT_MINUTES \(3660 s\) must exceed .* \(5430 s\)'
@@ -1031,6 +1039,25 @@ run_setup true || fail 'the run back to the default lease hints failed'
 ! grep -q '^SH_LEASE_HINTS=' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle lease hints did not return to off (no line)'
 grep -q 'WARNING: SH_LEASE_HINTS changes from shadow to off' "$TMP/out" || fail 'lease hints back to off do not warn'
 pass 'SBX_LEASE_HINTS reaches every worker bundle, and a change names the hosts to reinstall'
+
+# 4d'''. SBX_LEASE_HINTS=on and SBX_LEASE_TIMING reach every worker bundle; unset timing writes no
+# line, and a change warns as for the hints.
+run_setup export SBX_LEASE_HINTS=on SBX_LEASE_TIMING=after_turn:off,waiting:120 || fail 'a run with hints on and a timing failed'
+for w in sbx_default sbx_py312; do
+  grep -qx 'SH_LEASE_TIMING=after_turn:off,waiting:120' "$GEN/workers/$w/worker.env" || fail "the $w bundle has no lease timing"
+done
+grep -q 'WARNING: SH_LEASE_TIMING changes from unset to after_turn:off,waiting:120' "$TMP/out" ||
+  fail 'a lease timing change does not warn, naming SH_LEASE_TIMING and both values'
+! grep -q 'has no effect' "$TMP/out" || fail 'a timing with hints on warns that it has no effect'
+run_setup export SBX_LEASE_HINTS=on || fail 'the run back to unset timing failed'
+! grep -q '^SH_LEASE_TIMING=' "$GEN/workers/sbx_default/worker.env" || fail 'unset timing kept a line'
+grep -q 'WARNING: SH_LEASE_TIMING changes from after_turn:off,waiting:120 to unset' "$TMP/out" || fail 'timing back to unset does not warn'
+# A timing with hints not on is accepted, so it can be staged, and warned about.
+run_setup export SBX_LEASE_HINTS=shadow SBX_LEASE_TIMING=after_turn:60 || fail 'a timing with hints shadow was refused'
+grep -q 'WARNING: SBX_LEASE_TIMING has no effect unless SBX_LEASE_HINTS=on' "$TMP/out" ||
+  fail 'a timing with hints shadow does not warn'
+run_setup true || fail 'the run back to the default lease hints failed'
+pass 'SBX_LEASE_HINTS=on and SBX_LEASE_TIMING reach every worker bundle; a timing without on warns'
 
 # 4c''. A running worker keeps the SH_LEASE_IDLE_CEILING_S it was installed with until install-host.sh
 # is re-run on its host, so a ceiling change names the hosts to reinstall. A warning, not a refusal:

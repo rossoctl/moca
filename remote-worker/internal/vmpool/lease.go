@@ -87,6 +87,7 @@ type vmLease struct {
 	keepalive     bool          // the keepalive-loss rule applies (spec §4); never turns off
 	lastKeepalive time.Time
 	expiring      bool  // past its maximum duration (sweepLeasesLocked)
+	hintsBlind    bool  // an Exec on it was not recorded on a session: it never ends on hints
 	charge        int64 // the last LeaseBytes sample
 	sampled       bool  // charge holds a sample
 	running       bool  // an Exec is inside Run
@@ -956,6 +957,7 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 	if l != nil && l.cut != "" {
 		reason = l.cut
 	}
+	sessions := leaseEndSessions(p.leaseSessionsLocked(rp)) // before the detach: the lease's own
 	v := p.detachLeaseLocked(rp)
 	if v == nil {
 		return nil
@@ -997,9 +999,9 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 	// Idle clocks (StandbyIdle, WorkspaceIdle) run from the lease's end, not its last
 	// Exec's start (Review Focus 5).
 	rp.lastExec = now
-	log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s%s%s",
+	log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s%s%s%s",
 		rp.key, vmID(l.vm), l.mode, reason, age.Round(time.Millisecond),
-		leaseEndFacts(l, now, p.leaseChargeLocked(l)), trackedAuditField(l.tracked))
+		leaseEndFacts(l, now, p.leaseChargeLocked(l)), trackedAuditField(l.tracked), sessions)
 	// The next Exec on this run is cold because of this end (ColdLeaseEnded).
 	rp.leaseEnded = true
 	return v
@@ -1291,7 +1293,7 @@ func (p *pool) sweepLeasesLocked(now time.Time) []*leaseVictim {
 		}
 		reason := l.cut // a caller's end, cut while no Exec ran (endLeaseWaiting)
 		if reason == "" {
-			reason = p.leaseEndDueLocked(l, now, graceOver)
+			reason = p.leaseEndDueLocked(rp, l, now, graceOver)
 		}
 		if reason == "" || len(out) >= p.cfg.MaxReclaimsPerScan {
 			continue
@@ -1309,19 +1311,25 @@ func (p *pool) sweepLeasesLocked(now time.Time) []*leaseVictim {
 	return out
 }
 
-// leaseEndDueLocked is the reason l's clocks say it ends at now, or "" (spec §4). Idle is
-// measured from the last Exec's end, and a keepalive never resets it; the keepalive-loss
-// rule applies only once the lease opted in. An expiring lease ends at its next idle as
-// max_duration, and at the grace limit whatever its idle clock says. Caller holds p.mu.
-func (p *pool) leaseEndDueLocked(l *vmLease, now time.Time, graceOver bool) LeaseEndReason {
+// leaseEndDueLocked is the reason rp's lease l's clocks say it ends at now, or "" (spec §4).
+// Idle is measured from the last Exec's end, and a keepalive never resets it; the
+// keepalive-loss rule applies only once the lease opted in. Before its idle end, a lease
+// whose sessions are all past their deadlines ends turn_end_hint (hintEndDueLocked). An
+// expiring lease ends at its next idle or hint end as max_duration, and at the grace limit
+// whatever its idle clock says. Caller holds p.mu.
+func (p *pool) leaseEndDueLocked(rp *runPool, l *vmLease, now time.Time, graceOver bool) LeaseEndReason {
 	switch {
 	case graceOver:
 		return LeaseEndGraceLimit
 	case l.keepalive && now.Sub(l.lastKeepalive) >= p.cfg.LeaseKeepaliveLoss:
 		return LeaseEndKeepaliveLost
-	case now.Sub(l.lastEnd) < l.idle:
+	case now.Sub(l.lastEnd) >= l.idle:
+	case !p.hintEndDueLocked(rp, l, now):
 		return ""
-	case l.expiring:
+	case !l.expiring:
+		return LeaseEndTurnEndHint
+	}
+	if l.expiring {
 		return LeaseEndMaxDuration
 	}
 	return LeaseEndIdle

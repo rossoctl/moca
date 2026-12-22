@@ -766,10 +766,11 @@ func TestPoolConfigLeaseFPROrder(t *testing.T) {
 	}
 }
 
-// SH_LEASE_HINTS is off (the default) or shadow. on is refused until the worker can act on
-// hints, as is anything else, naming the variable.
+// SH_LEASE_HINTS is off (the default), shadow or on; anything else is refused, naming the
+// variable.
 func TestPoolConfigLeaseHints(t *testing.T) {
-	for v, want := range map[string]vmpool.LeaseHintsMode{"off": vmpool.LeaseHintsOff, "shadow": vmpool.LeaseHintsShadow} {
+	for v, want := range map[string]vmpool.LeaseHintsMode{"off": vmpool.LeaseHintsOff, "shadow": vmpool.LeaseHintsShadow,
+		"on": vmpool.LeaseHintsOn} {
 		cfg, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_HINTS": v}))
 		if err != nil || cfg.LeaseHints != want {
 			t.Errorf("SH_LEASE_HINTS=%s: LeaseHints %v, err %v; want %v", v, cfg.LeaseHints, err, want)
@@ -778,14 +779,47 @@ func TestPoolConfigLeaseHints(t *testing.T) {
 	if cfg, err := poolConfig(baseEnv(nil)); err != nil || cfg.LeaseHints != vmpool.LeaseHintsOff {
 		t.Errorf("unset: LeaseHints %v, err %v; want off", cfg.LeaseHints, err)
 	}
-	_, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_HINTS": "on"}))
-	if err == nil || !strings.Contains(err.Error(), "SH_LEASE_HINTS=on is not available yet") {
-		t.Errorf("SH_LEASE_HINTS=on: err = %v, want not available yet", err)
-	}
-	for _, bad := range []string{"Shadow", "true", "1", " "} {
+	for _, bad := range []string{"Shadow", "On", "true", "1", " "} {
 		if _, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_HINTS": bad})); err == nil ||
 			!strings.Contains(err.Error(), "SH_LEASE_HINTS") {
 			t.Errorf("SH_LEASE_HINTS=%q: err = %v, want a refusal naming the variable", bad, err)
+		}
+	}
+}
+
+// SH_LEASE_TIMING reaches the pool as parsed (vmpool.ParseLeaseTiming); a refusal names the
+// variable and its value.
+func TestPoolConfigLeaseTiming(t *testing.T) {
+	cfg, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_TIMING": "after_turn:60,waiting:120"}))
+	if want := (vmpool.LeaseTiming{AfterTurn: time.Minute, Waiting: 2 * time.Minute}); err != nil || cfg.LeaseTiming != want {
+		t.Errorf("LeaseTiming %+v, err %v; want %+v", cfg.LeaseTiming, err, want)
+	}
+	if cfg, err := poolConfig(baseEnv(nil)); err != nil || cfg.LeaseTiming != (vmpool.LeaseTiming{}) {
+		t.Errorf("unset: LeaseTiming %+v, err %v; want unset", cfg.LeaseTiming, err)
+	}
+	_, err = poolConfig(baseEnv(map[string]string{"SH_LEASE_TIMING": "after_turn:6O"}))
+	if err == nil || !strings.Contains(err.Error(), `SH_LEASE_TIMING="after_turn:6O"`) {
+		t.Errorf("a bad value: err = %v, want a refusal naming the variable", err)
+	}
+}
+
+// SH_LEASE_TIMING with hints not on is accepted, so a setting can be staged, and warned about.
+func TestLeaseTimingWarning(t *testing.T) {
+	timing := vmpool.LeaseTiming{AfterTurn: time.Minute}
+	for _, c := range []struct {
+		hints  vmpool.LeaseHintsMode
+		timing vmpool.LeaseTiming
+		warn   bool
+	}{
+		{vmpool.LeaseHintsShadow, timing, true},
+		{vmpool.LeaseHintsOff, timing, true},
+		{vmpool.LeaseHintsOn, timing, false},
+		{vmpool.LeaseHintsShadow, vmpool.LeaseTiming{}, false},
+	} {
+		w := leaseTimingWarning(vmpool.Config{LeaseHints: c.hints, LeaseTiming: c.timing})
+		if want := "SH_LEASE_TIMING has no effect unless SH_LEASE_HINTS=on"; c.warn != strings.Contains(w, want) ||
+			!c.warn && w != "" {
+			t.Errorf("hints %s timing %v: warning %q, want warning=%v", c.hints, c.timing, w, c.warn)
 		}
 	}
 }
@@ -906,8 +940,8 @@ func TestLeaseBannerReportsResolvedValues(t *testing.T) {
 		t.Errorf("banner with the kernel's order = %q, want lease_fpr_order=kernel", b)
 	}
 	cfg.LeaseHints = vmpool.LeaseHintsShadow
-	if b := leaseBanner(cfg); !strings.Contains(b, "lease_hints=shadow") {
-		t.Errorf("banner in shadow mode = %q, want lease_hints=shadow", b)
+	if b := leaseBanner(cfg); !strings.Contains(b, "lease_hints=shadow lease_timing=unset") {
+		t.Errorf("banner in shadow mode = %q, want lease_hints=shadow lease_timing=unset", b)
 	}
 }
 

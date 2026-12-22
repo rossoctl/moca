@@ -348,6 +348,16 @@ func leaseStatusProto(info LeaseInfo) *pb.LeaseStatus {
 	if info.Pending != nil {
 		st.Pending = leaseEventProto(info.Pending)
 	}
+	for _, ss := range info.Sessions {
+		st.Sessions = append(st.Sessions, &pb.LeaseSession{
+			SessionId:  ss.ID,
+			State:      ss.State,
+			InTurnS:    uint32(ss.Timing.InTurn / time.Second),
+			AfterTurnS: uint32(ss.Timing.AfterTurn / time.Second),
+			WaitingS:   uint32(ss.Timing.Waiting / time.Second),
+			Source:     ss.Timing.Source,
+		})
+	}
 	return st
 }
 

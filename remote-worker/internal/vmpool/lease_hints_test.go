@@ -32,8 +32,13 @@ func hint(t *testing.T, p *pool, id string, k pb.HintKind, seq uint64) HintOutco
 	return p.LeaseHint("k", mustMarshal(t, &pb.LeaseHintRequest{SessionId: id, Kind: k, Seq: seq}))
 }
 
+// sessionKeepalive is session id's keepalive, with the lease-wide keepalive the worker's
+// session pairs it with (internal/session/lease.go).
 func sessionKeepalive(t *testing.T, p *pool, id, agent string) {
 	t.Helper()
+	if err := p.Keepalive("k"); err != nil {
+		t.Fatalf("Keepalive: %v", err)
+	}
 	p.SessionKeepalive("k", mustMarshal(t, &pb.LeaseKeepaliveRequest{SessionId: id, Agent: agent}))
 }
 
@@ -221,22 +226,35 @@ func TestLeaseHintsOffRecordsNothing(t *testing.T) {
 	}
 }
 
-// Shadow mode never changes when a lease ends: after a turn end and a session end, the
-// lease ends at the idle timeout. off is the control.
-func TestShadowHintsNeverEndALease(t *testing.T) {
+// Shadow mode, and on mode with SH_LEASE_TIMING unset, never change when a lease ends: after
+// a turn start before the last Exec, turn ends, a wait, a session end and the last Exec's
+// session's keepalive loss, the lease ends at the idle timeout from the last Exec. off is the
+// control.
+func TestHintsWithoutTimingNeverEndALeaseEarlier(t *testing.T) {
 	idle := 300 * time.Second
-	for _, mode := range []LeaseHintsMode{LeaseHintsOff, LeaseHintsShadow} {
+	for _, mode := range []LeaseHintsMode{LeaseHintsOff, LeaseHintsShadow, LeaseHintsOn} {
 		t.Run(mode.String(), func(t *testing.T) {
 			p, lc, clk := leasePool(t, func(c *Config) { c.LeaseHints = mode })
 			mustSetMode(t, p, "k", ModeLease, 1)
-			e := leaseExecIdle("one", idle)
-			e.SessionID = "s1"
-			mustExec(t, p, "k", e)
+			mustExec(t, p, "k", idleSessionExec("one", "s1"))
+			hint(t, p, "s2", turnStart, 1)
+			clk.Advance(100 * time.Second)
+			mustExec(t, p, "k", idleSessionExec("two", "s1"))
+			sessionKeepalive(t, p, "s1", "claude-code")
 			hint(t, p, "s1", turnEnd, 1)
-			hint(t, p, "s1", leaving, 2)
-			clk.Advance(idle - time.Second)
-			leaseAlive(t, p, "a second before the idle end, after a turn end and a session end")
-			clk.Advance(2 * time.Second)
+			hint(t, p, "s1", waiting, 2)
+			clk.Advance(time.Second)
+			hint(t, p, "s1", leaving, 3)
+			hint(t, p, "s1", turnEnd, 4)
+			for range 2 { // s1 goes gone; the relay's lease-wide keepalive runs on
+				clk.Advance(100 * time.Second)
+				if err := p.Keepalive("k"); err != nil {
+					t.Fatalf("Keepalive: %v", err)
+				}
+			}
+			clk.Advance(idle - 2*time.Second - 200*time.Second)
+			leaseAlive(t, p, "a second before the idle end")
+			clk.Advance(time.Second)
 			leaseEnded(t, p, lc, LeaseEndIdle)
 		})
 	}
@@ -268,9 +286,9 @@ func TestLeaseExecMovesItsSession(t *testing.T) {
 	if s, _ := record(p, "s1"); s.state != sessionAfterTurn || s.execs != 0 {
 		t.Fatalf("after the Exec: state %s execs %d, want after_turn 0", s.state, s.execs)
 	}
-	// The untagged Exec is the anonymous session.
-	if got := stateOf(t, p, ""); got != sessionInTurn {
-		t.Fatalf("anonymous session state %s, want in_turn", got)
+	// The untagged Exec is the anonymous session, unknown: it has sent no hint.
+	if got := stateOf(t, p, ""); got != sessionUnknown {
+		t.Fatalf("anonymous session state %s, want unknown", got)
 	}
 	// An Exec whose session_id the relay would refuse is not recorded.
 	lc.setRunFn(nil)
@@ -281,8 +299,8 @@ func TestLeaseExecMovesItsSession(t *testing.T) {
 }
 
 // A session that sent keepalives and then none for LeaseKeepaliveLoss is marked gone once,
-// unless an Exec of its own is running; the lease, which never opted into the keepalive
-// rule, runs on. A later hint brings it back, and says so.
+// unless an Exec of its own is running; the lease, with that Exec running, runs on. A later
+// hint brings it back, and says so.
 func TestSessionKeepaliveLoss(t *testing.T) {
 	lines := captureHintLines(t)
 	p, lc, clk := shadowPool(t)
@@ -316,8 +334,8 @@ func TestSessionKeepaliveLoss(t *testing.T) {
 	if got := stateOf(t, p, "s1"); got != sessionGone {
 		t.Fatalf("state %s at LeaseKeepaliveLoss, want gone", got)
 	}
-	if got := stateOf(t, p, "s2"); got != sessionInTurn {
-		t.Fatalf("s2, with its Exec running: %s, want in_turn", got)
+	if got := stateOf(t, p, "s2"); got != sessionUnknown {
+		t.Fatalf("s2, with its Exec running: %s, want unknown", got)
 	}
 	if linesWith(lines(), `session="s1"`, "event=keepalive_lost") != 1 {
 		t.Fatalf("keepalive loss not logged exactly once: %q", lines())
@@ -467,6 +485,9 @@ func TestGoneSessionsMakeRoomOnALiveLease(t *testing.T) {
 		sessionKeepalive(t, p, fmt.Sprintf("s%d", i), "claude-code")
 	}
 	clk.Advance(p.cfg.LeaseKeepaliveLoss)
+	if err := p.Keepalive("k"); err != nil { // the lease's other clients still beat
+		t.Fatalf("Keepalive: %v", err)
+	}
 	p.sweepLeases(clk.Now())
 	leaseAlive(t, p, "after its sessions went gone")
 	if got := hint(t, p, "new", turnEnd, 1); got != HintApplied {
@@ -529,8 +550,8 @@ func TestRunnerCarriesTheSessionToThePool(t *testing.T) {
 	}, newFrameSink()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := stateOf(t, p, "mcp-1"); got != sessionInTurn {
-		t.Fatalf("session after a Runner Exec: %s, want in_turn", got)
+	if s, ok := record(p, "mcp-1"); !ok || s.lease == 0 {
+		t.Fatalf("session after a Runner Exec: %+v %v, want a record on the lease", s, ok)
 	}
 }
 
@@ -653,5 +674,397 @@ func TestHintCountLineWithHintsOff(t *testing.T) {
 	}
 	if got := countLines(lines()); len(got) != 1 || !strings.HasSuffix(got[0], " malformed=0 off=1") {
 		t.Fatalf("count lines %q, want one with off=1", got)
+	}
+}
+
+// onPool is a pool with hints on and SH_LEASE_TIMING timing, its lease started by session s1's
+// Exec with a 300 s idle timeout.
+func onPool(t *testing.T, timing string, tweak func(*Config)) (*pool, *leaseLauncher, *fakeClock) {
+	t.Helper()
+	lt, err := ParseLeaseTiming(timing)
+	if err != nil {
+		t.Fatalf("ParseLeaseTiming(%q): %v", timing, err)
+	}
+	p, lc, clk := leasePool(t, func(c *Config) {
+		c.LeaseHints, c.LeaseTiming = LeaseHintsOn, lt
+		if tweak != nil {
+			tweak(c)
+		}
+	})
+	mustSetMode(t, p, "k", ModeLease, 1)
+	mustExec(t, p, "k", idleSessionExec("one", "s1"))
+	return p, lc, clk
+}
+
+func idleSessionExec(cmd, id string) Exec {
+	e := leaseExecIdle(cmd, 300*time.Second)
+	e.SessionID = id
+	return e
+}
+
+func hintWith(t *testing.T, p *pool, r *pb.LeaseHintRequest) HintOutcome {
+	t.Helper()
+	return p.LeaseHint("k", mustMarshal(t, r))
+}
+
+func TestParseLeaseTiming(t *testing.T) {
+	for v, want := range map[string]LeaseTiming{
+		"after_turn:60":                        {AfterTurn: time.Minute},
+		"after_turn:off,waiting:120":           {AfterTurn: LeaseTimingOff, Waiting: 2 * time.Minute},
+		"waiting:5,in_turn:86400,after_turn:1": {InTurn: 24 * time.Hour, AfterTurn: time.Second, Waiting: 5 * time.Second},
+	} {
+		got, err := ParseLeaseTiming(v)
+		if err != nil || got != want {
+			t.Errorf("ParseLeaseTiming(%q) = %+v, %v; want %+v", v, got, err, want)
+		}
+	}
+	if got := (LeaseTiming{InTurn: time.Minute, AfterTurn: LeaseTimingOff}).String(); got != "in_turn:60,after_turn:off" {
+		t.Errorf("String = %q", got)
+	}
+	for v, want := range map[string]string{
+		"after_turn:60,":              `"" is not in_turn`,
+		"after:60":                    `"after:60" is not`,
+		"after_turn":                  `"after_turn" is not in_turn`,
+		"after_turn:60,after_turn:61": "after_turn is set twice",
+		"after_turn:0":                "whole seconds from 1 to 86400, or off",
+		"after_turn:060":              "whole seconds",
+		"after_turn:86401":            "whole seconds",
+		"after_turn: 60":              "whole seconds",
+		"after_turn:60,in_turn:off":   "in_turn:off must be whole seconds from 1 to 86400",
+		"waiting:120":                 "after_turn is required",
+	} {
+		if _, err := ParseLeaseTiming(v); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ParseLeaseTiming(%q) = %v, want an error with %q", v, err, want)
+		}
+	}
+}
+
+// A session after its turn ends the lease at its after-turn deadline, from the hint's arrival,
+// with turn_end_hint; the end line logs the timing and each session's state.
+func TestTurnEndHintEndsTheLease(t *testing.T) {
+	logs := captureLog(t)
+	p, lc, clk := onPool(t, "after_turn:60", nil)
+	clk.Advance(10 * time.Second)
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(59 * time.Second)
+	leaseAlive(t, p, "a second before the after-turn deadline")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+	if !strings.Contains(logs.String(), `reason=turn_end_hint`) ||
+		!strings.Contains(logs.String(), ` timing=in_turn:unset,after_turn:60,waiting:unset sessions=["s1":after_turn/60s]`) {
+		t.Fatalf("end line: %s", logs.String())
+	}
+	if p.Stats().LeaseEnds[LeaseEndTurnEndHint] != 1 {
+		t.Fatalf("LeaseEnds %v", p.Stats().LeaseEnds)
+	}
+}
+
+// Every session on the lease, of at least one, must be past its deadline: one with no hint
+// (unknown) holds it until it goes gone, which holds nothing, while the others beat on. With
+// none left, today's ends apply.
+func TestEverySessionMustBePastItsDeadline(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60", nil)
+	sessionKeepalive(t, p, "s1", "claude-code")
+	sessionKeepalive(t, p, "s2", "codex")
+	hint(t, p, "s1", turnEnd, 1)
+	beat := p.cfg.LeaseKeepaliveLoss / 4
+	for range 3 { // s1 beats; s2 is silent
+		clk.Advance(beat)
+		sessionKeepalive(t, p, "s1", "claude-code")
+	}
+	clk.Advance(beat - time.Second)
+	leaseAlive(t, p, "with s2 unknown")
+	clk.Advance(time.Second)
+	if got := stateOf(t, p, "s2"); got != sessionGone {
+		t.Fatalf("s2 %s, want gone", got)
+	}
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+
+	// s1 goes gone while the relay's lease-wide keepalive runs on.
+	p, lc, clk = onPool(t, "after_turn:60", nil)
+	sessionKeepalive(t, p, "s1", "claude-code")
+	for range 2 {
+		clk.Advance(100 * time.Second)
+		if err := p.Keepalive("k"); err != nil {
+			t.Fatalf("Keepalive: %v", err)
+		}
+	}
+	if got := stateOf(t, p, "s1"); got != sessionGone {
+		t.Fatalf("s1 %s, want gone", got)
+	}
+	clk.Advance(99 * time.Second)
+	leaseAlive(t, p, "with every session gone")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndIdle)
+}
+
+// An Exec puts only a session that has sent a hint in turn: untagged Execs (the anonymous
+// session), and a tagged session with no hint, stay unknown and hold the lease to today's
+// ends whatever in_turn says.
+func TestExecsWithoutAHintHoldTheLease(t *testing.T) {
+	for _, id := range []string{"", "s1"} {
+		t.Run(fmt.Sprintf("session %q", id), func(t *testing.T) {
+			p, lc, clk := leasePool(t, func(c *Config) {
+				c.LeaseHints, c.LeaseTiming = LeaseHintsOn, LeaseTiming{InTurn: time.Minute, AfterTurn: time.Minute}
+			})
+			mustSetMode(t, p, "k", ModeLease, 1)
+			mustExec(t, p, "k", idleSessionExec("one", id))
+			clk.Advance(100 * time.Second)
+			mustExec(t, p, "k", idleSessionExec("two", id))
+			if got := stateOf(t, p, id); got != sessionUnknown {
+				t.Fatalf("state %s, want unknown", got)
+			}
+			clk.Advance(299 * time.Second)
+			leaseAlive(t, p, "a second before the idle end")
+			clk.Advance(time.Second)
+			leaseEnded(t, p, lc, LeaseEndIdle)
+		})
+	}
+}
+
+// Each session's own deadline counts: the lease ends at the later one.
+func TestTheLeaseEndsAtTheLastDeadline(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60", nil)
+	mustExec(t, p, "k", idleSessionExec("two", "s2"))
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(30 * time.Second)
+	hint(t, p, "s2", turnEnd, 1)
+	clk.Advance(59 * time.Second)
+	leaseAlive(t, p, "past s1's deadline, before s2's")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+}
+
+// A repeat, and any change of state but back to in turn or to leaving, never moves a deadline
+// later; waiting only ever brings it earlier.
+func TestDeadlinesNeverMoveLater(t *testing.T) {
+	for _, c := range []struct {
+		name, timing string
+		steps        []pb.HintKind // one every 20 s after the first turn end at 0
+		alive, end   time.Duration
+	}{
+		{"waiting later than after_turn", "after_turn:60,waiting:120", []pb.HintKind{waiting}, 59 * time.Second, 60 * time.Second},
+		{"waiting earlier", "after_turn:120,waiting:30", []pb.HintKind{waiting}, 49 * time.Second, 50 * time.Second},
+		{"after_turn after waiting", "after_turn:120,waiting:30", []pb.HintKind{waiting, turnEnd}, 49 * time.Second, 50 * time.Second},
+		{"back to in turn", "in_turn:200,after_turn:60", []pb.HintKind{turnStart}, 219 * time.Second, 220 * time.Second},
+		{"in turn repeat", "in_turn:200,after_turn:60", []pb.HintKind{turnStart, turnStart}, 219 * time.Second, 220 * time.Second},
+		{"in turn, then after it", "in_turn:200,after_turn:60", []pb.HintKind{turnStart, turnEnd}, 99 * time.Second, 100 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, lc, clk := onPool(t, c.timing, nil)
+			hint(t, p, "s1", turnEnd, 1)
+			for i, k := range c.steps {
+				clk.Advance(20 * time.Second)
+				hint(t, p, "s1", k, uint64(i+2))
+			}
+			clk.Advance(c.alive - time.Duration(len(c.steps))*20*time.Second)
+			leaseAlive(t, p, "before the deadline")
+			clk.Advance(c.end - c.alive)
+			leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+		})
+	}
+}
+
+// A session that leaves holds the lease until it goes gone, its after-turn deadline cleared;
+// one back from gone takes its new state's deadline from then, not its old one.
+func TestLeavingAndAReturnFromGoneTakeTheirOwnDeadline(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60", nil)
+	sessionKeepalive(t, p, "s1", "claude-code")
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(20 * time.Second)
+	hint(t, p, "s1", leaving, 2)
+	clk.Advance(p.cfg.LeaseKeepaliveLoss - 21*time.Second)
+	leaseAlive(t, p, "leaving, past its after-turn deadline")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndKeepaliveLost)
+
+	p, lc, clk = onPool(t, "after_turn:60", nil)
+	sessionKeepalive(t, p, "s1", "claude-code")
+	hintWith(t, p, &pb.LeaseHintRequest{SessionId: "s1", Kind: turnEnd, Seq: 1, BackgroundTasks: 1})
+	clk.Advance(60 * time.Second) // past its deadline, held by its background task
+	if err := p.Keepalive("k"); err != nil {
+		t.Fatalf("Keepalive: %v", err)
+	}
+	clk.Advance(90 * time.Second)
+	if got := stateOf(t, p, "s1"); got != sessionGone {
+		t.Fatalf("s1 %s, want gone", got)
+	}
+	sessionKeepalive(t, p, "s1", "claude-code")
+	hint(t, p, "s1", turnEnd, 2)
+	clk.Advance(59 * time.Second)
+	leaseAlive(t, p, "back from gone, before its new after-turn deadline")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+}
+
+// waiting unset changes nothing; after_turn off keeps the in-turn value.
+func TestUnsetWaitingAndAfterTurnOff(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60", nil)
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(20 * time.Second)
+	hint(t, p, "s1", waiting, 2)
+	clk.Advance(39 * time.Second)
+	leaseAlive(t, p, "waiting unset, before the after-turn deadline")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+
+	// s2's first event is its turn end: off gives it in_turn from then.
+	p, lc, clk = onPool(t, "in_turn:100,after_turn:off", nil)
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(50 * time.Second)
+	hint(t, p, "s2", turnEnd, 1)
+	clk.Advance(99 * time.Second)
+	leaseAlive(t, p, "after_turn off with in_turn 100")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+}
+
+// An Exec in flight holds the lease past its session's after-turn deadline, and an Exec,
+// waiting included, returns its session to in turn, its deadline restarting at the Exec's end.
+func TestExecsHoldAndReturnToInTurn(t *testing.T) {
+	p, lc, clk := onPool(t, "in_turn:120,after_turn:60,waiting:60", nil)
+	hint(t, p, "s1", turnEnd, 1)
+	hint(t, p, "s1", waiting, 2)
+	entered, release := blockRuns(lc)
+	long := idleSessionExec("long", "s1")
+	long.TimeoutS = 3600
+	done := execAsync(p, "k", long)
+	<-entered
+	if got := stateOf(t, p, "s1"); got != sessionInTurn {
+		t.Fatalf("an Exec in waiting: %s, want in_turn", got)
+	}
+	clk.Advance(150 * time.Second)
+	leaseAlive(t, p, "an Exec in flight past every deadline")
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	clk.Advance(119 * time.Second)
+	leaseAlive(t, p, "in turn before in_turn from the Exec's end")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+}
+
+// A turn end during an Exec counts from its arrival; past it when the Exec ends, the session
+// takes after_turn's value from then, so the lease does not end at the next tick.
+func TestTurnEndDuringAnExec(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60", nil)
+	entered, release := blockRuns(lc)
+	long := idleSessionExec("long", "s1")
+	long.TimeoutS = 3600
+	done := execAsync(p, "k", long)
+	<-entered
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(90 * time.Second)
+	leaseAlive(t, p, "an Exec in flight")
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	clk.Advance(59 * time.Second)
+	leaseAlive(t, p, "before after_turn from the Exec's end")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+}
+
+// Running work holds a session after its turn or waiting until today's idle end: its
+// background_tasks, or a tracked process on the lease.
+func TestRunningWorkSuspendsAfterTurn(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60,waiting:60", nil)
+	hintWith(t, p, &pb.LeaseHintRequest{SessionId: "s1", Kind: turnEnd, Seq: 1, BackgroundTasks: 1})
+	clk.Advance(100 * time.Second)
+	leaseAlive(t, p, "with background tasks")
+	hintWith(t, p, &pb.LeaseHintRequest{SessionId: "s1", Kind: turnEnd, Seq: 2}) // a repeat: none now
+	leaseEndedAtNextTick(t, p, lc, clk, LeaseEndTurnEndHint)
+
+	p, lc, clk = onPool(t, "after_turn:60,waiting:60", nil)
+	p.mu.Lock()
+	p.runs["k"].lease.tracked = []TrackedProcess{{ID: "1", State: "running"}}
+	p.mu.Unlock()
+	hint(t, p, "s1", waiting, 1)
+	clk.Advance(299 * time.Second)
+	leaseAlive(t, p, "with a tracked process running")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndIdle)
+}
+
+// leaseEndedAtNextTick advances the clock one lease scan and checks the lease ended for reason.
+func leaseEndedAtNextTick(t *testing.T, p *pool, lc *leaseLauncher, clk *fakeClock, reason LeaseEndReason) {
+	t.Helper()
+	clk.Advance(p.cfg.LeaseScanInterval)
+	leaseEnded(t, p, lc, reason)
+}
+
+// A hint deadline on an expiring lease ends it as max_duration.
+func TestHintEndOnAnExpiringLeaseIsMaxDuration(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60", func(c *Config) { c.LeaseMaxDuration = 30 * time.Second })
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(59 * time.Second)
+	leaseAlive(t, p, "expiring, before the deadline")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndMaxDuration)
+}
+
+// A lease with an Exec no session recorded never ends on hints.
+func TestUnrecordedExecBlindsTheLease(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60", nil)
+	mustExec(t, p, "k", idleSessionExec("bad", "s\x00x"))
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(299 * time.Second)
+	leaseAlive(t, p, "after an unrecorded Exec")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndIdle)
+}
+
+// A record kept from an earlier lease holds nothing on a later one until its next event, which
+// computes its deadline then.
+func TestKeptRecordDeadlineOnALaterLease(t *testing.T) {
+	p, lc, clk := onPool(t, "after_turn:60", nil)
+	hint(t, p, "s1", turnEnd, 1)
+	if err := p.EndLease("k", LeaseEndReset); err != nil {
+		t.Fatalf("EndLease: %v", err)
+	}
+	leaseEnded(t, p, lc, LeaseEndReset)
+	mustExec(t, p, "k", idleSessionExec("two", "s2"))
+	hint(t, p, "s2", turnEnd, 1)
+	clk.Advance(10 * time.Second)
+	hint(t, p, "s1", turnEnd, 2) // joins, after its turn from now
+	clk.Advance(59 * time.Second)
+	leaseAlive(t, p, "past s2's deadline, before s1's")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+}
+
+// LeaseStatus lists the live lease's sessions in on mode, with each resolved value and its
+// source, clamped to [LeaseIdleMin, the lease's idle timeout]; none in shadow mode.
+func TestLeaseStatusSessions(t *testing.T) {
+	p, _, _ := onPool(t, "in_turn:10,after_turn:off", nil)
+	hint(t, p, "s1", turnEnd, 1)
+	sessionKeepalive(t, p, "s2", "codex")
+	st := leaseStatusProto(p.LeaseStatus("k"))
+	want := []*pb.LeaseSession{
+		{SessionId: "s1", State: "after_turn", InTurnS: 30, AfterTurnS: 0, WaitingS: 300,
+			Source: map[string]string{"in_turn": "default", "after_turn": "default", "waiting": "lease_idle"}},
+		{SessionId: "s2", State: "unknown", InTurnS: 30, AfterTurnS: 0, WaitingS: 300,
+			Source: map[string]string{"in_turn": "default", "after_turn": "default", "waiting": "lease_idle"}},
+	}
+	if len(st.Sessions) != len(want) {
+		t.Fatalf("sessions %v, want %v", st.Sessions, want)
+	}
+	for i := range want {
+		if !proto.Equal(st.Sessions[i], want[i]) {
+			t.Fatalf("session %d = %v, want %v", i, st.Sessions[i], want[i])
+		}
+	}
+	if got := (LeaseTiming{AfterTurn: 600 * time.Second}); (Config{LeaseIdleMin: 30 * time.Second, LeaseTiming: got}).
+		sessionTiming(300*time.Second).AfterTurn != 300*time.Second {
+		t.Fatal("after_turn above the lease's idle timeout is not clamped to it")
+	}
+
+	sp, _, _ := shadowPool(t)
+	mustSetMode(t, sp, "k", ModeLease, 1)
+	mustExec(t, sp, "k", sessionExec("one", "s1"))
+	if ss := sp.LeaseStatus("k").Sessions; ss != nil {
+		t.Fatalf("shadow mode listed sessions %v", ss)
 	}
 }

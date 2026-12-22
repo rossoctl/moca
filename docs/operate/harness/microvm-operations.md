@@ -318,8 +318,8 @@ vmpool: lease end workspace_key="<session id>" vm=vm-9 mode=lease reason=idle ag
 - After a worker restart, the line is rebuilt from the lease's state file, and these three fields
   are `-`.
 
-**Lease hints (shadow mode).** With `SH_LEASE_HINTS=shadow`, a worker logs each hint and each
-change to a session's record; leases still end as they do with hints off:
+**Lease hints.** With `SH_LEASE_HINTS=shadow` or `on`, a worker logs each hint and each change to
+a session's record. In `shadow`, leases still end as they do with hints off:
 
 ```
 vmpool: lease hint workspace_key="<session id>" session="<mcp session>" kind=turn_end seq=… agent="claude-code" session_kind="" conversation="" background_tasks=0 ends_with_question=false at_ms=… now_ms=… lease=true outcome=applied state=after_turn state_age_ms=0
@@ -333,6 +333,27 @@ vmpool: lease session workspace_key="<session id>" session="<mcp session>" event
 - **`lease`**: whether a lease was live. **`now_ms`**: the worker's clock, epoch ms.
 - At most 120 such lines per workspace a minute; a `lease hint lines suppressed` line counts the
   rest.
+
+With `SH_LEASE_HINTS=on`, a lease also ends `reason=turn_end_hint` once every session on it is past
+its deadline: after its turn, `after_turn` seconds from the `turn-end`; waiting, at most `waiting`
+seconds; in turn, `in_turn` seconds from its last command's end or `turn-start` (`SH_LEASE_TIMING`,
+for example `after_turn:60,waiting:120`; format in the
+[configuration reference](../../reference/configuration.md#microvm-worker-remote-workercmdmicrovm-worker)).
+These hold the lease until its idle end: a session whose state's value is unset, one with no hint
+yet (commands with no session included), one after its `session-end` until it is gone, and one
+after its turn or waiting while a tracked process runs or its `background_tasks` is above 0. A lease
+with a command no session record took never ends on hints. A session gone silent for
+`SH_LEASE_KEEPALIVE_LOSS_S` holds nothing, even if it still sends commands (the relay coalesces
+keepalives past its session cap); with every session gone, the lease ends as without hints. The end
+line lists each value as applied, unset as `unset`, and each session's state and age:
+
+```
+vmpool: lease end workspace_key="<workspace key>" vm=vm-9 mode=lease reason=turn_end_hint age=4m10s idle=1m2s idle_timeout=5m0s charge_mib=152 timing=in_turn:unset,after_turn:60,waiting:unset sessions=["ms_1":after_turn/62s "ms_2":waiting/41s]
+```
+
+`""` is the session of commands with no session (an older client). `mocactl sbx get` shows the
+same sessions and values, an unset one as `idle timeout`; `--json` adds each value's source
+(`default`, or `lease_idle` for an unset one).
 
 **Hint counts.** The relay and each worker that advertises hints log their hint totals since they
 started: at most once a minute, only after a hint has arrived since the last line, and at a
