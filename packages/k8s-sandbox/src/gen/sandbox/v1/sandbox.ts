@@ -986,10 +986,10 @@ export const WorkerFrame: MessageFns<WorkerFrame> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<WorkerFrame>, I>>(base?: I): WorkerFrame {
-    return WorkerFrame.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<WorkerFrame>): WorkerFrame {
+    return WorkerFrame.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<WorkerFrame>, I>>(object: I): WorkerFrame {
+  fromPartial(object: DeepPartial<WorkerFrame>): WorkerFrame {
     const message = createBaseWorkerFrame();
     message.hello = (object.hello !== undefined && object.hello !== null) ? Hello.fromPartial(object.hello) : undefined;
     message.heartbeat = (object.heartbeat !== undefined && object.heartbeat !== null)
@@ -1145,10 +1145,10 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ServerFrame>, I>>(base?: I): ServerFrame {
-    return ServerFrame.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ServerFrame>): ServerFrame {
+    return ServerFrame.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ServerFrame>, I>>(object: I): ServerFrame {
+  fromPartial(object: DeepPartial<ServerFrame>): ServerFrame {
     const message = createBaseServerFrame();
     message.exec = (object.exec !== undefined && object.exec !== null) ? Exec.fromPartial(object.exec) : undefined;
     message.abort = (object.abort !== undefined && object.abort !== null) ? Abort.fromPartial(object.abort) : undefined;
@@ -1324,10 +1324,10 @@ export const Hello: MessageFns<Hello> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<Hello>, I>>(base?: I): Hello {
-    return Hello.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<Hello>): Hello {
+    return Hello.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<Hello>, I>>(object: I): Hello {
+  fromPartial(object: DeepPartial<Hello>): Hello {
     const message = createBaseHello();
     message.sandboxId = object.sandboxId ?? "";
     message.labels = Object.entries(object.labels ?? {}).reduce<{ [key: string]: string }>((acc, [key, value]) => {
@@ -1410,10 +1410,10 @@ export const Hello_LabelsEntry: MessageFns<Hello_LabelsEntry> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<Hello_LabelsEntry>, I>>(base?: I): Hello_LabelsEntry {
-    return Hello_LabelsEntry.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<Hello_LabelsEntry>): Hello_LabelsEntry {
+    return Hello_LabelsEntry.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<Hello_LabelsEntry>, I>>(object: I): Hello_LabelsEntry {
+  fromPartial(object: DeepPartial<Hello_LabelsEntry>): Hello_LabelsEntry {
     const message = createBaseHello_LabelsEntry();
     message.key = object.key ?? "";
     message.value = object.value ?? "";
@@ -1455,10 +1455,10 @@ export const Heartbeat: MessageFns<Heartbeat> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<Heartbeat>, I>>(base?: I): Heartbeat {
-    return Heartbeat.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<Heartbeat>): Heartbeat {
+    return Heartbeat.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<Heartbeat>, I>>(_: I): Heartbeat {
+  fromPartial(_: DeepPartial<Heartbeat>): Heartbeat {
     const message = createBaseHeartbeat();
     return message;
   },
@@ -1724,10 +1724,10 @@ export const Exec: MessageFns<Exec> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<Exec>, I>>(base?: I): Exec {
-    return Exec.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<Exec>): Exec {
+    return Exec.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<Exec>, I>>(object: I): Exec {
+  fromPartial(object: DeepPartial<Exec>): Exec {
     const message = createBaseExec();
     message.reqId = object.reqId ?? 0;
     message.command = object.command ?? "";
@@ -1859,10 +1859,10 @@ export const ProcessArgs: MessageFns<ProcessArgs> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ProcessArgs>, I>>(base?: I): ProcessArgs {
-    return ProcessArgs.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ProcessArgs>): ProcessArgs {
+    return ProcessArgs.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ProcessArgs>, I>>(object: I): ProcessArgs {
+  fromPartial(object: DeepPartial<ProcessArgs>): ProcessArgs {
     const message = createBaseProcessArgs();
     message.name = object.name ?? "";
     message.id = object.id ?? "";
@@ -1921,10 +1921,10 @@ export const Abort: MessageFns<Abort> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<Abort>, I>>(base?: I): Abort {
-    return Abort.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<Abort>): Abort {
+    return Abort.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<Abort>, I>>(object: I): Abort {
+  fromPartial(object: DeepPartial<Abort>): Abort {
     const message = createBaseAbort();
     message.reqId = object.reqId ?? 0;
     return message;
@@ -2011,10 +2011,10 @@ export const Chunk: MessageFns<Chunk> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<Chunk>, I>>(base?: I): Chunk {
-    return Chunk.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<Chunk>): Chunk {
+    return Chunk.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<Chunk>, I>>(object: I): Chunk {
+  fromPartial(object: DeepPartial<Chunk>): Chunk {
     const message = createBaseChunk();
     message.reqId = object.reqId ?? 0;
     message.data = object.data ?? new Uint8Array(0);
@@ -2103,10 +2103,10 @@ export const End: MessageFns<End> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<End>, I>>(base?: I): End {
-    return End.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<End>): End {
+    return End.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<End>, I>>(object: I): End {
+  fromPartial(object: DeepPartial<End>): End {
     const message = createBaseEnd();
     message.reqId = object.reqId ?? 0;
     message.exitCode = object.exitCode ?? 0;
@@ -2180,10 +2180,10 @@ export const ExecError: MessageFns<ExecError> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ExecError>, I>>(base?: I): ExecError {
-    return ExecError.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ExecError>): ExecError {
+    return ExecError.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ExecError>, I>>(object: I): ExecError {
+  fromPartial(object: DeepPartial<ExecError>): ExecError {
     const message = createBaseExecError();
     message.reqId = object.reqId ?? 0;
     message.message = object.message ?? "";
@@ -2271,10 +2271,10 @@ export const ExecRequest: MessageFns<ExecRequest> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ExecRequest>, I>>(base?: I): ExecRequest {
-    return ExecRequest.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ExecRequest>): ExecRequest {
+    return ExecRequest.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ExecRequest>, I>>(object: I): ExecRequest {
+  fromPartial(object: DeepPartial<ExecRequest>): ExecRequest {
     const message = createBaseExecRequest();
     message.sandboxId = object.sandboxId ?? "";
     message.exec = (object.exec !== undefined && object.exec !== null) ? Exec.fromPartial(object.exec) : undefined;
@@ -2378,10 +2378,10 @@ export const ExecEvent: MessageFns<ExecEvent> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ExecEvent>, I>>(base?: I): ExecEvent {
-    return ExecEvent.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ExecEvent>): ExecEvent {
+    return ExecEvent.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ExecEvent>, I>>(object: I): ExecEvent {
+  fromPartial(object: DeepPartial<ExecEvent>): ExecEvent {
     const message = createBaseExecEvent();
     message.chunk = (object.chunk !== undefined && object.chunk !== null) ? Chunk.fromPartial(object.chunk) : undefined;
     message.end = (object.end !== undefined && object.end !== null) ? End.fromPartial(object.end) : undefined;
@@ -2460,10 +2460,10 @@ export const AbortRequest: MessageFns<AbortRequest> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<AbortRequest>, I>>(base?: I): AbortRequest {
-    return AbortRequest.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<AbortRequest>): AbortRequest {
+    return AbortRequest.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<AbortRequest>, I>>(object: I): AbortRequest {
+  fromPartial(object: DeepPartial<AbortRequest>): AbortRequest {
     const message = createBaseAbortRequest();
     message.sandboxId = object.sandboxId ?? "";
     message.reqId = object.reqId ?? 0;
@@ -2505,10 +2505,10 @@ export const AbortResponse: MessageFns<AbortResponse> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<AbortResponse>, I>>(base?: I): AbortResponse {
-    return AbortResponse.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<AbortResponse>): AbortResponse {
+    return AbortResponse.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<AbortResponse>, I>>(_: I): AbortResponse {
+  fromPartial(_: DeepPartial<AbortResponse>): AbortResponse {
     const message = createBaseAbortResponse();
     return message;
   },
@@ -2698,10 +2698,10 @@ export const LeaseEvent: MessageFns<LeaseEvent> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseEvent>, I>>(base?: I): LeaseEvent {
-    return LeaseEvent.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseEvent>): LeaseEvent {
+    return LeaseEvent.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseEvent>, I>>(object: I): LeaseEvent {
+  fromPartial(object: DeepPartial<LeaseEvent>): LeaseEvent {
     const message = createBaseLeaseEvent();
     message.reqId = object.reqId ?? 0;
     message.state = object.state ?? "";
@@ -2856,10 +2856,10 @@ export const TrackedProcess: MessageFns<TrackedProcess> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<TrackedProcess>, I>>(base?: I): TrackedProcess {
-    return TrackedProcess.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<TrackedProcess>): TrackedProcess {
+    return TrackedProcess.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<TrackedProcess>, I>>(object: I): TrackedProcess {
+  fromPartial(object: DeepPartial<TrackedProcess>): TrackedProcess {
     const message = createBaseTrackedProcess();
     message.id = object.id ?? "";
     message.name = object.name ?? "";
@@ -2982,10 +2982,10 @@ export const LeaseControlFrame: MessageFns<LeaseControlFrame> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseControlFrame>, I>>(base?: I): LeaseControlFrame {
-    return LeaseControlFrame.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseControlFrame>): LeaseControlFrame {
+    return LeaseControlFrame.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseControlFrame>, I>>(object: I): LeaseControlFrame {
+  fromPartial(object: DeepPartial<LeaseControlFrame>): LeaseControlFrame {
     const message = createBaseLeaseControlFrame();
     message.ctlId = object.ctlId ?? 0;
     message.workspaceKey = object.workspaceKey ?? "";
@@ -3061,10 +3061,10 @@ export const LeaseKeepaliveFrame: MessageFns<LeaseKeepaliveFrame> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseKeepaliveFrame>, I>>(base?: I): LeaseKeepaliveFrame {
-    return LeaseKeepaliveFrame.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseKeepaliveFrame>): LeaseKeepaliveFrame {
+    return LeaseKeepaliveFrame.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseKeepaliveFrame>, I>>(object: I): LeaseKeepaliveFrame {
+  fromPartial(object: DeepPartial<LeaseKeepaliveFrame>): LeaseKeepaliveFrame {
     const message = createBaseLeaseKeepaliveFrame();
     message.workspaceKey = object.workspaceKey ?? "";
     message.keepalive = object.keepalive ?? new Uint8Array(0);
@@ -3137,10 +3137,10 @@ export const LeaseHintFrame: MessageFns<LeaseHintFrame> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseHintFrame>, I>>(base?: I): LeaseHintFrame {
-    return LeaseHintFrame.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseHintFrame>): LeaseHintFrame {
+    return LeaseHintFrame.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseHintFrame>, I>>(object: I): LeaseHintFrame {
+  fromPartial(object: DeepPartial<LeaseHintFrame>): LeaseHintFrame {
     const message = createBaseLeaseHintFrame();
     message.workspaceKey = object.workspaceKey ?? "";
     message.hint = object.hint ?? new Uint8Array(0);
@@ -3350,10 +3350,10 @@ export const LeaseStatus: MessageFns<LeaseStatus> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseStatus>, I>>(base?: I): LeaseStatus {
-    return LeaseStatus.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseStatus>): LeaseStatus {
+    return LeaseStatus.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseStatus>, I>>(object: I): LeaseStatus {
+  fromPartial(object: DeepPartial<LeaseStatus>): LeaseStatus {
     const message = createBaseLeaseStatus();
     message.mode = object.mode ?? 0;
     message.epochKnown = object.epochKnown ?? false;
@@ -3510,10 +3510,10 @@ export const LeaseSession: MessageFns<LeaseSession> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseSession>, I>>(base?: I): LeaseSession {
-    return LeaseSession.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseSession>): LeaseSession {
+    return LeaseSession.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseSession>, I>>(object: I): LeaseSession {
+  fromPartial(object: DeepPartial<LeaseSession>): LeaseSession {
     const message = createBaseLeaseSession();
     message.sessionId = object.sessionId ?? "";
     message.state = object.state ?? "";
@@ -3595,10 +3595,10 @@ export const LeaseSession_SourceEntry: MessageFns<LeaseSession_SourceEntry> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseSession_SourceEntry>, I>>(base?: I): LeaseSession_SourceEntry {
-    return LeaseSession_SourceEntry.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseSession_SourceEntry>): LeaseSession_SourceEntry {
+    return LeaseSession_SourceEntry.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseSession_SourceEntry>, I>>(object: I): LeaseSession_SourceEntry {
+  fromPartial(object: DeepPartial<LeaseSession_SourceEntry>): LeaseSession_SourceEntry {
     const message = createBaseLeaseSession_SourceEntry();
     message.key = object.key ?? "";
     message.value = object.value ?? "";
@@ -3686,10 +3686,10 @@ export const LeaseControlResult: MessageFns<LeaseControlResult> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseControlResult>, I>>(base?: I): LeaseControlResult {
-    return LeaseControlResult.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseControlResult>): LeaseControlResult {
+    return LeaseControlResult.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseControlResult>, I>>(object: I): LeaseControlResult {
+  fromPartial(object: DeepPartial<LeaseControlResult>): LeaseControlResult {
     const message = createBaseLeaseControlResult();
     message.ctlId = object.ctlId ?? 0;
     message.status = (object.status !== undefined && object.status !== null)
@@ -3780,10 +3780,10 @@ export const LeaseControlRequest: MessageFns<LeaseControlRequest> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseControlRequest>, I>>(base?: I): LeaseControlRequest {
-    return LeaseControlRequest.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseControlRequest>): LeaseControlRequest {
+    return LeaseControlRequest.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseControlRequest>, I>>(object: I): LeaseControlRequest {
+  fromPartial(object: DeepPartial<LeaseControlRequest>): LeaseControlRequest {
     const message = createBaseLeaseControlRequest();
     message.sandboxId = object.sandboxId ?? "";
     message.op = object.op ?? 0;
@@ -3840,10 +3840,10 @@ export const LeaseControlResponse: MessageFns<LeaseControlResponse> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseControlResponse>, I>>(base?: I): LeaseControlResponse {
-    return LeaseControlResponse.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseControlResponse>): LeaseControlResponse {
+    return LeaseControlResponse.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseControlResponse>, I>>(object: I): LeaseControlResponse {
+  fromPartial(object: DeepPartial<LeaseControlResponse>): LeaseControlResponse {
     const message = createBaseLeaseControlResponse();
     message.status = (object.status !== undefined && object.status !== null)
       ? LeaseStatus.fromPartial(object.status)
@@ -3947,10 +3947,10 @@ export const LeaseKeepaliveRequest: MessageFns<LeaseKeepaliveRequest> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseKeepaliveRequest>, I>>(base?: I): LeaseKeepaliveRequest {
-    return LeaseKeepaliveRequest.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseKeepaliveRequest>): LeaseKeepaliveRequest {
+    return LeaseKeepaliveRequest.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseKeepaliveRequest>, I>>(object: I): LeaseKeepaliveRequest {
+  fromPartial(object: DeepPartial<LeaseKeepaliveRequest>): LeaseKeepaliveRequest {
     const message = createBaseLeaseKeepaliveRequest();
     message.sandboxId = object.sandboxId ?? "";
     message.sessionId = object.sessionId ?? "";
@@ -3994,10 +3994,10 @@ export const LeaseKeepaliveResponse: MessageFns<LeaseKeepaliveResponse> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseKeepaliveResponse>, I>>(base?: I): LeaseKeepaliveResponse {
-    return LeaseKeepaliveResponse.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseKeepaliveResponse>): LeaseKeepaliveResponse {
+    return LeaseKeepaliveResponse.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseKeepaliveResponse>, I>>(_: I): LeaseKeepaliveResponse {
+  fromPartial(_: DeepPartial<LeaseKeepaliveResponse>): LeaseKeepaliveResponse {
     const message = createBaseLeaseKeepaliveResponse();
     return message;
   },
@@ -4199,10 +4199,10 @@ export const LeaseHintRequest: MessageFns<LeaseHintRequest> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseHintRequest>, I>>(base?: I): LeaseHintRequest {
-    return LeaseHintRequest.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseHintRequest>): LeaseHintRequest {
+    return LeaseHintRequest.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseHintRequest>, I>>(object: I): LeaseHintRequest {
+  fromPartial(object: DeepPartial<LeaseHintRequest>): LeaseHintRequest {
     const message = createBaseLeaseHintRequest();
     message.sandboxId = object.sandboxId ?? "";
     message.sessionId = object.sessionId ?? "";
@@ -4252,10 +4252,10 @@ export const LeaseHintResponse: MessageFns<LeaseHintResponse> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<LeaseHintResponse>, I>>(base?: I): LeaseHintResponse {
-    return LeaseHintResponse.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<LeaseHintResponse>): LeaseHintResponse {
+    return LeaseHintResponse.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<LeaseHintResponse>, I>>(_: I): LeaseHintResponse {
+  fromPartial(_: DeepPartial<LeaseHintResponse>): LeaseHintResponse {
     const message = createBaseLeaseHintResponse();
     return message;
   },
@@ -4309,10 +4309,10 @@ export const ReleaseRequest: MessageFns<ReleaseRequest> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ReleaseRequest>, I>>(base?: I): ReleaseRequest {
-    return ReleaseRequest.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ReleaseRequest>): ReleaseRequest {
+    return ReleaseRequest.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ReleaseRequest>, I>>(object: I): ReleaseRequest {
+  fromPartial(object: DeepPartial<ReleaseRequest>): ReleaseRequest {
     const message = createBaseReleaseRequest();
     message.sandboxId = object.sandboxId ?? "";
     return message;
@@ -4367,10 +4367,10 @@ export const ReleaseResponse: MessageFns<ReleaseResponse> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ReleaseResponse>, I>>(base?: I): ReleaseResponse {
-    return ReleaseResponse.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ReleaseResponse>): ReleaseResponse {
+    return ReleaseResponse.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ReleaseResponse>, I>>(object: I): ReleaseResponse {
+  fromPartial(object: DeepPartial<ReleaseResponse>): ReleaseResponse {
     const message = createBaseReleaseResponse();
     message.outcome = object.outcome ?? 0;
     return message;
@@ -4442,10 +4442,10 @@ export const ReleaseFrame: MessageFns<ReleaseFrame> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ReleaseFrame>, I>>(base?: I): ReleaseFrame {
-    return ReleaseFrame.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ReleaseFrame>): ReleaseFrame {
+    return ReleaseFrame.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ReleaseFrame>, I>>(object: I): ReleaseFrame {
+  fromPartial(object: DeepPartial<ReleaseFrame>): ReleaseFrame {
     const message = createBaseReleaseFrame();
     message.ctlId = object.ctlId ?? 0;
     message.workspaceKey = object.workspaceKey ?? "";
@@ -4533,10 +4533,10 @@ export const ReleaseResult: MessageFns<ReleaseResult> = {
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ReleaseResult>, I>>(base?: I): ReleaseResult {
-    return ReleaseResult.fromPartial(base ?? ({} as any));
+  create(base?: DeepPartial<ReleaseResult>): ReleaseResult {
+    return ReleaseResult.fromPartial(base ?? {});
   },
-  fromPartial<I extends Exact<DeepPartial<ReleaseResult>, I>>(object: I): ReleaseResult {
+  fromPartial(object: DeepPartial<ReleaseResult>): ReleaseResult {
     const message = createBaseReleaseResult();
     message.ctlId = object.ctlId ?? 0;
     message.outcome = object.outcome ?? 0;
@@ -4847,10 +4847,6 @@ export type DeepPartial<T> = T extends Builtin ? T
   : T extends {} ? { [K in keyof T]?: DeepPartial<T[K]> }
   : Partial<T>;
 
-type KeysOfUnion<T> = T extends T ? keyof T : never;
-export type Exact<P, I extends P> = P extends Builtin ? P
-  : P & { [K in keyof P]: Exact<P[K], I[K]> } & { [K in Exclude<keyof I, KeysOfUnion<P>>]: never };
-
 function longToNumber(int64: { toString(): string }): number {
   const num = globalThis.Number(int64.toString());
   if (num > globalThis.Number.MAX_SAFE_INTEGER) {
@@ -4875,6 +4871,6 @@ export interface MessageFns<T> {
   decode(input: BinaryReader | Uint8Array, length?: number): T;
   fromJSON(object: any): T;
   toJSON(message: T): unknown;
-  create<I extends Exact<DeepPartial<T>, I>>(base?: I): T;
-  fromPartial<I extends Exact<DeepPartial<T>, I>>(object: I): T;
+  create(base?: DeepPartial<T>): T;
+  fromPartial(object: DeepPartial<T>): T;
 }
