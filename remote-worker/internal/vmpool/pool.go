@@ -1134,6 +1134,7 @@ func (p *pool) Stats() Stats {
 func (p *pool) perVMBytes() int64 { return PerVMBytes(p.cfg) }
 
 func (p *pool) Close() error {
+	defer p.lockOutAdopt()()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()

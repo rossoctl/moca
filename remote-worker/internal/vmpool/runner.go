@@ -106,8 +106,9 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 	// Lease events ride before the result, and before an error too (stale_mode,
 	// lease_ended, a timeout): the client learns the lease ended even when this Exec failed.
 	// Not for an unknown kind: its refusal is answered before any lease work, so a pending
-	// event stays pending for the next Exec.
-	if mode != ModePerExec && kerr == nil {
+	// event stays pending for the next Exec. Nor for a not-attached refusal: until Adopt the
+	// pending event may be another host's (adopt.go).
+	if mode != ModePerExec && kerr == nil && ReasonOf(err) != RefuseNotAttached {
 		r.deliverLeaseEvents(s.WorkspaceKey, sink, res.ProcessesStopped)
 	}
 

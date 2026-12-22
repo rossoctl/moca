@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // sharedStartupPool is startupPool with SharedWorkspaces set as given: New then sees what
@@ -200,4 +203,125 @@ func TestStartupSweepLeavesProbeFile(t *testing.T) {
 		t.Fatalf("Adopt: %v", err)
 	}
 	requireExists(t, probe, "Adopt's startup sweep removed the probe file")
+}
+
+// sharedLeasePool is leasePoolOn in shared mode: a lease-capable pool over root, not yet
+// adopted.
+func sharedLeasePool(t *testing.T, root string) *pool {
+	t.Helper()
+	plentyOfHostMemory(t)
+	lc := newLeaseLauncher()
+	p, err := New(Config{
+		VMM:               lc.Kind(),
+		SnapshotDir:       t.TempDir(),
+		WorkspaceRoot:     root,
+		MaxRuns:           16,
+		MaxCommittedBytes: 32 << 30,
+		ManifestFeatures:  []string{FeatureLeaseV1},
+		SharedWorkspaces:  true,
+	}, lc, newFakeClock())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	return p.(*pool)
+}
+
+// leftPendingEvent writes key's state file holding an unacknowledged lease end, as the
+// host that owns the root may have left it, and returns the event and the file's bytes.
+func leftPendingEvent(t *testing.T, root, key string) (LeaseEvent, []byte) {
+	t.Helper()
+	ev := LeaseEvent{State: leaseEventEnd, Reason: LeaseEndIdle, At: leaseEventAt(startupClockNow.Add(-time.Minute)), Mode: ModeLease}
+	if err := saveLeaseState(root, key, leaseState{Mode: ModeLease, Epoch: 1, Known: true, Pending: &ev}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(leaseStatePath(root, key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ev, b
+}
+
+func requireFileBytes(t *testing.T, path string, want []byte, why string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("%s: %s = %q (err %v), want %q", why, path, got, err, want)
+	}
+}
+
+// A relay's SET_MODE before Adopt (an old relay sends no welcome, so frames can come in
+// the welcome window) would save the key's state file on the shared root: refused
+// not-attached, the file untouched.
+func TestSharedPoolRefusesSetModeBeforeAdopt(t *testing.T) {
+	root := t.TempDir()
+	state := leftOpenLease(t, root, "k")
+	p := sharedLeasePool(t, root)
+	if _, err := p.SetMode("k", ModeLease, 2); ReasonOf(err) != RefuseNotAttached {
+		t.Fatalf("SetMode before Adopt: err = %v, want a not-attached refusal", err)
+	}
+	requireFileBytes(t, leaseStatePath(root, "k"), state, "SetMode before Adopt wrote the state file")
+	if err := p.Adopt(); err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	if _, err := p.SetMode("k", ModeLease, 2); err != nil {
+		t.Fatalf("SetMode after Adopt: %v", err)
+	}
+}
+
+// AckLeaseEvent before Adopt would save (or remove) the state file of a key another host
+// may own: it does nothing.
+func TestSharedPoolIgnoresAckBeforeAdopt(t *testing.T) {
+	root := t.TempDir()
+	ev, state := leftPendingEvent(t, root, "k")
+	p := sharedLeasePool(t, root)
+	p.AckLeaseEvent("k", ev.At)
+	requireFileBytes(t, leaseStatePath(root, "k"), state, "AckLeaseEvent before Adopt wrote the state file")
+}
+
+// A lease-mode Exec refused not-attached delivers no lease event: the pending one is
+// another host's until this worker has adopted the root, and delivering it would
+// acknowledge it there.
+func TestRunnerDeliversNoLeaseEventBeforeAdopt(t *testing.T) {
+	root := t.TempDir()
+	_, state := leftPendingEvent(t, root, "k")
+	p := sharedLeasePool(t, root)
+	sink := newLeaseSink()
+	_, err := Runner{Pool: p}.Run(t.Context(), wexec.Spec{ReqID: 1, Command: "true", TimeoutS: 30, WorkspaceKey: "k",
+		Mode: ModeLease.String(), ModeEpoch: 1}, sink)
+	if err == nil || !strings.Contains(err.Error(), "not-attached") {
+		t.Fatalf("Run before Adopt: err = %v, want a not-attached refusal", err)
+	}
+	if got := sink.got(); len(got) != 0 {
+		t.Fatalf("lease events delivered before Adopt = %v, want none", got)
+	}
+	requireFileBytes(t, leaseStatePath(root, "k"), state, "a refused lease Exec wrote the state file")
+}
+
+// A Close that starts while Adopt is between its closed check and its writes does not
+// return before those writes are done: nothing is written under the root after Close.
+func TestCloseWaitsForAnAdoptInProgress(t *testing.T) {
+	root := t.TempDir()
+	p := sharedStartupPool(t, root, true).(*pool)
+	closed := make(chan error, 1)
+	afterAdoptCheck = func() {
+		afterAdoptCheck = nil
+		go func() { closed <- p.Close() }()
+		testwait.PollUntil(t, "Close to wait for Adopt, or return", func() bool {
+			return testwait.LockingIn("(*pool).lockOutAdopt") == 1 || len(closed) == 1
+		})
+		if len(closed) == 1 {
+			t.Error("Close returned while Adopt had its writes still to do")
+		}
+	}
+	t.Cleanup(func() { afterAdoptCheck = nil })
+	if err := p.Adopt(); err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	if err := testwait.Recv(t, closed, "Close to return"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := p.Adopt(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Adopt after Close: err = %v, want ErrClosed", err)
+	}
 }

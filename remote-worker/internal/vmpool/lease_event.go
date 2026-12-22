@@ -110,6 +110,10 @@ func (p *pool) AckLeaseEvent(key string, at time.Time) {
 	if checkKey(key) != nil {
 		return
 	}
+	// The file may be another host's before Adopt (adopt.go): left as it is.
+	if p.refuseNotAttached(key) != nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rp := p.runs[key]

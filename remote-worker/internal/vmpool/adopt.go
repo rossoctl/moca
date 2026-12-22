@@ -14,10 +14,17 @@ import (
 // succeeded, ExecPhased and Release refuse with RefuseNotAttached.
 //
 // Once per pool: a later call returns nil and changes nothing, so a lease opened since the
-// first is not reported as a restart. A failed markLeaseBoot is returned and leaves the
-// pool unadopted (the caller treats it as storage lost); nothing after it has run. adoptMu
-// serializes two callers, so the writes run once even when two welcomes race; p.mu is not
-// held across them, since the sweep takes it itself.
+// first is not reported as a restart. After Close it returns ErrClosed. A failed
+// markLeaseBoot is returned and leaves the pool unadopted (the caller treats it as storage
+// lost); nothing after it has run. adoptMu serializes two callers, so the writes run once
+// even when two welcomes race, and Close takes it too (lockOutAdopt), so no write lands
+// after Close has returned. p.mu is not held across the writes, since the sweep takes it
+// itself.
+// afterAdoptCheck is a test seam: when set, Adopt calls it after its closed check, before
+// the writes, so a test can start a Close there deterministically. Always nil outside
+// tests; tests that set it must not use t.Parallel.
+var afterAdoptCheck func()
+
 func (p *pool) Adopt() error {
 	if !p.cfg.SharedWorkspaces {
 		return nil
@@ -28,10 +35,13 @@ func (p *pool) Adopt() error {
 	adopted, closed := p.adopted, p.closed
 	p.mu.Unlock()
 	switch {
-	case adopted:
-		return nil
 	case closed:
 		return ErrClosed
+	case adopted:
+		return nil
+	}
+	if afterAdoptCheck != nil {
+		afterAdoptCheck()
 	}
 	if err := markLeaseBoot(p.cfg.WorkspaceRoot, p.cfg.LeaseEnabled); err != nil {
 		return err
@@ -71,4 +81,17 @@ func checkSharedVMM(cfg Config) error {
 			"fsyncs; Config.VMM is %q", Firecracker, cfg.VMM)
 	}
 	return nil
+}
+
+// lockOutAdopt is Close's exclusion of Adopt in shared mode: it waits for an Adopt already
+// past its closed check to finish its writes, and holds adoptMu until Close returns, by
+// which time p.closed refuses any later one. The unlock is deferred. On storage that hangs
+// mid-Adopt, Close hangs with it; that is the storage-lost case the worker's self-fence
+// ends. Without SharedWorkspaces it does nothing.
+func (p *pool) lockOutAdopt() (unlock func()) {
+	if !p.cfg.SharedWorkspaces {
+		return func() {}
+	}
+	p.adoptMu.Lock()
+	return p.adoptMu.Unlock
 }
