@@ -334,22 +334,20 @@ vmpool: lease session workspace_key="<session id>" session="<mcp session>" event
 - At most 120 such lines per workspace a minute; a `lease hint lines suppressed` line counts the
   rest.
 
-**Hint counts.** The relay and each worker (hints `off` too) log their hint totals since they
-started: at most once a minute, only after a hint has arrived since the last line, and once more at
-a graceful stop (the relay's drain, the worker's pool close). These lines are not capped.
+**Hint counts.** The relay and each worker that advertises hints log their hint totals since they
+started: at most once a minute, only after a hint has arrived since the last line, and at a
+graceful stop (the relay's drain, the worker's pool close) if one has. These lines are not capped.
 
 ```
 lease hint counts: started_ms=… now_ms=… received_exec=3 received_lease_hint=12 forwarded=14 no_worker=1 no_capability=0 rate_limited=0 write_failed=0
 vmpool: lease hint counts: started_ms=… now_ms=… applied=9 repeat=3 stale=0 unknown_kind=0 no_workspace=2 full=0 malformed=0 off=0
 ```
 
-- **`started_ms`**: when the process started, epoch ms; a new value is a restart. The last line per
-  process and `started_ms` holds its totals.
+- **`started_ms`**: when the relay or the worker's pool started, epoch ms; a new value is a restart.
 - The relay's two `received_` counts split by the caller's token scope and add up to `forwarded`
-  plus the four drops.
-- A crash loses up to a minute of counts; at a graceful stop a few hints in flight may go unlogged.
-- With several relay replicas, keep every relay pod's logs, replaced pods included. How the lines
-  are scored: [lease hints spec](../../specs/2026-12-15-sbx-lease-hints-design.md) §5 step 4.
+  plus the drop counts.
+- On Kubernetes, a replaced relay pod's logs go with it: scoring needs a log collector. How the
+  lines are scored: [lease hints spec](../../specs/2026-12-15-sbx-lease-hints-design.md) §5 step 4.
 
 **Per build, without reading every line.** A worker that runs with `SH_DIAG_STATS_ADDR` (see "The
 host sampler" in the [Moca Sandbox runbook](../sandbox-service/runbook.md)) also reports these

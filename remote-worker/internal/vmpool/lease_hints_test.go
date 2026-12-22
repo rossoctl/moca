@@ -601,11 +601,26 @@ func TestHintCountLine(t *testing.T) {
 	lines := captureHintLines(t)
 	p, _, clk := shadowPool(t)
 	start := clk.Now().UnixMilli()
+	// Live timers due when the first window closes: the count line's must be one, however many hints.
+	due := func() (n int) {
+		clk.mu.Lock()
+		defer clk.mu.unlockQuiet()
+		for _, tm := range clk.timers {
+			if !tm.stopped && tm.at.Equal(time.UnixMilli(start).Add(hintCountEvery)) {
+				n++
+			}
+		}
+		return n
+	}
+	before := due()
 	hint(t, p, "s1", turnEnd, 1) // no_workspace
 	mustSetMode(t, p, "k", ModeLease, 1)
 	mustExec(t, p, "k", leaseExecIdle("one", 3600*time.Second))
 	hint(t, p, "s1", turnEnd, 1)
 	p.LeaseHint("k", []byte{0xff})
+	if got := due() - before; got != 1 {
+		t.Fatalf("%d count-line timers armed for three hints, want 1", got)
+	}
 	clk.Advance(hintCountEvery)
 	clk.Advance(hintCountEvery) // no hint since the last line: no line
 	want := []string{fmt.Sprintf("vmpool: lease hint counts: started_ms=%d now_ms=%d applied=1 repeat=0 stale=0"+
