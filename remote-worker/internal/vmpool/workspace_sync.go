@@ -1,6 +1,7 @@
 package vmpool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -41,6 +42,14 @@ func fsyncFile(path string) error {
 // A failure is logged; with SharedWorkspaces it also reaches OnStorageLost, since a shared
 // mount that cannot fsync is lost to this host rather than to one Exec.
 func (p *pool) syncWorkspace(key string) error {
+	return p.syncWorkspaceUntil(context.Background(), key)
+}
+
+// syncWorkspaceUntil is syncWorkspace that also settles, as failed, when ctx ends first: a
+// lease end's fsync runs under the pool's syncCtx, so at Close it shares Close's one bound
+// (LeaseCloseSyncTimeout) with the guest syncs rather than adding an ExecFsyncTimeout after
+// them.
+func (p *pool) syncWorkspaceUntil(ctx context.Context, key string) error {
 	im, ok := p.lc.(workspaceImager)
 	if !ok {
 		return nil
@@ -68,7 +77,28 @@ func (p *pool) syncWorkspace(key string) error {
 		t.Stop()
 		settle(err)
 	})
-	return <-settled
+	select {
+	case err := <-settled:
+		return err
+	case <-ctx.Done():
+		t.Stop()
+		settle(fmt.Errorf("shutdown bound passed: %w", ctx.Err()))
+		return <-settled // the first settle's, which may be the fsync's own
+	}
+}
+
+// syncWorkspaces fsyncs every key's workspace concurrently under ctx (syncWorkspaceUntil),
+// returning when all have settled. A failure is logged by settleSync.
+func (p *pool) syncWorkspaces(ctx context.Context, keys []string) {
+	var wg sync.WaitGroup
+	for _, k := range keys {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = p.syncWorkspaceUntil(ctx, k)
+		}()
+	}
+	wg.Wait()
 }
 
 // runImageSync is the fsync goroutine, named so a test can wait for an abandoned one to

@@ -1180,13 +1180,20 @@ func (p *pool) Close() error {
 		}
 	}
 	// The detached leases: synced concurrently under one bound (LeaseCloseSyncTimeout,
-	// below the units' TimeoutStopSec), then destroyed, each gate released after its VM.
+	// below the units' TimeoutStopSec), then destroyed and their workspaces fsynced, each
+	// gate released after its VM.
 	waitSyncs := p.syncLeaseVictimsWithin(leases, LeaseCloseSyncTimeout)
+	keys := make([]string, 0, len(leases))
 	for _, v := range leases {
-		if err := p.destroyLeaseVM(v.key, v.vm); err != nil && firstErr == nil {
+		if err := p.tearDownLeaseVM(v.key, v.vm); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		keys = append(keys, v.key)
 	}
+	// Their workspace fsyncs, concurrently and under the same bound (syncCtx, which
+	// boundTimer cancels): serially, each at ExecFsyncTimeout, wedged storage would hold
+	// Close past TimeoutStopSec.
+	p.syncWorkspaces(p.syncCtx, keys)
 	waitSyncs()
 	for _, v := range leases {
 		<-v.gate

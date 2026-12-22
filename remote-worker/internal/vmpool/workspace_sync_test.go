@@ -273,3 +273,48 @@ func TestLeaseEndFsyncsTheWorkspace(t *testing.T) {
 		t.Fatalf("events = %v, want the lease VM destroyed", lc.eventLog())
 	}
 }
+
+// Task 3 review: Close fsyncs its detached leases' workspaces concurrently, under the one
+// bound it already gives their guest syncs (LeaseCloseSyncTimeout, below the units'
+// TimeoutStopSec=30). Serially, wedged storage would hold Close an ExecFsyncTimeout per lease.
+func TestCloseFsyncsLeaseWorkspacesConcurrentlyUnderItsBound(t *testing.T) {
+	plentyOfHostMemory(t)
+	keys := []string{"a", "b"}
+	entered := make(chan string, len(keys))
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) }) // runs before syncPool's Close: the fsyncs end first
+	lc := imagerLeaseLauncher{newLeaseLauncher()}
+	p, clk := syncPool(t, lc, func(c *Config) {
+		c.ManifestFeatures = []string{FeatureLeaseV1}
+		c.syncImage = func(path string) error {
+			entered <- path
+			<-release // wedged storage
+			return nil
+		}
+	})
+	for _, k := range keys {
+		mustSetMode(t, p, k, ModeLease, 1)
+		mustExec(t, p, k, leaseExec("lease", 1))
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	var got []string
+	for range keys {
+		got = append(got, testwait.Recv(t, entered, "every lease's fsync to start with the first one wedged"))
+	}
+	slices.Sort(got)
+	want := []string{
+		filepath.Join(p.cfg.WorkspaceRoot, "a", "workspace.img"),
+		filepath.Join(p.cfg.WorkspaceRoot, "b", "workspace.img"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("fsynced %v, want %v", got, want)
+	}
+	clk.Advance(LeaseCloseSyncTimeout)
+	if err := testwait.Recv(t, closed, "Close to return at its bound"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if lc.liveCount() != 0 {
+		t.Fatalf("live VMs after Close = %d, want 0", lc.liveCount())
+	}
+}
