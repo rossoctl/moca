@@ -1,11 +1,14 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.2 — December 22, 2026
+Version: 0.3 — December 23, 2026
 Status: Draft, for review. Nothing built.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
 when another client wants its caps, so the takeover target is about 100 s (§6.4); and an fsync that
 spans an eviction can report success for lost data, so a bound on it is added (§6.7).
+v0.3 answers the design review: the fencing timeouts are filesystem-wide and read with moca's own
+credential (§6.4); the epoch check fails closed and failover waits for every relay to carry it
+(§6.2, §10); the 16 GiB-memfile portability case stays open (§9, §9.2).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -173,6 +176,17 @@ record's, and an attach with a **higher** epoch than the live session's closes t
 of being refused as a duplicate (today's rule, `relay.ts:568-577`, keeps the first). A host that comes
 back after a takeover can't attach its old worker, so it gets no exec, so it starts no VM.
 
+**The check fails closed.** The relay reads the ownership record at attach (it already holds a Redis
+connection, for presence). With failover on (`SH_FAILOVER`, §8), placement writes a record for
+every build it places, and the relay refuses:
+
+- **No readable record** (Redis unreachable, a read error, or the key missing): refused, as
+  retryable. An attach is never accepted on the strength of the token alone.
+- **A token with no epoch** (minted before this feature, or from an older control plane): refused.
+- **A token whose host is not the record's owner**: refused, whatever its epoch.
+
+With failover off, attaches are checked as today and no epoch is read.
+
 ### 6.3 The fences, each covering a failure
 
 | Failure                            | What stops host A writing                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -223,10 +237,17 @@ that reports it off gets no failover.
 **Mid-exec crash**: the interrupted exec is failed. Its partial writes are whatever reached Ceph;
 ext4's journal replay on the next mount makes the filesystem consistent (acceptance 2).
 
-`T_fence` must be read from the cluster, not assumed: a deployment that raises
-`session_timeout` or `session_autoclose` must raise `T_fence`. The host agent reports the value it reads (it has the
-Ceph mount; a read-only `ceph` config query or the mount's session timeout, builder's choice), and
-the control plane uses the largest reported value. Without a report, failover is off for that host.
+`T_fence` must be read from the cluster, not assumed. `session_timeout` and `session_autoclose` are
+**filesystem-wide** MDS settings (`ceph fs get <fs>`), not kernel mount options (the kernel client
+has `mount_timeout` and `recover_session`, but no session timeout), and
+`mds_session_blocklist_on_timeout` is an MDS option (`ceph config get mds …`). All three can be read
+with the workspace credential moca already holds, which has `mon "allow r"`: no Ceph administrator
+credential is needed (checked on the deployment, §9.1). The host agent reads them and reports them
+with its inventory. The control plane **retains each host's last report** after the host stops
+reporting, and a takeover of A's build uses the largest value over every host's last report,
+including A's. The values should agree, since they are one setting. A disagreement means a report
+predates a change, so taking the largest is the safe reading, and it is logged as drift. A host that
+has never reported, or that reported blocklisting off, gets no failover.
 
 ### 6.5 Maintenance drain
 
@@ -299,8 +320,9 @@ Names are suggestions; the builder may fold them into existing groups.
 
 These need no moca change and decide whether the design holds:
 
-1. **Snapshot portability**: **done**, results in §9.2. Three snapshots built on two hosts restored
-   and ran on a third.
+1. **Snapshot portability**: **done for 256 MiB and 2 GiB builds** (§9.2): three snapshots built on two
+   hosts restored and ran on a third. **Still open: a 16 GiB-memfile build**, the largest guest the
+   self-serve policy allows for `base`. It needs such a build to exist first.
 2. **Ceph fencing by waiting**: **done**, results in §9.1. Still to run: a repeat, and a frozen
    client (`SIGSTOP` of a whole VM standing in for a host) rather than a partitioned one.
 3. **Bind-mounted workspace in a jail**: bind-mount a `workspace.img` from CephFS into a Firecracker
@@ -314,7 +336,8 @@ These need no moca change and decide whether the design holds:
 Two kernel CephFS clients in privileged pods with their own network namespaces (so each is its own
 client session at its own address), on a storage node that runs no sandbox workers, mounting a
 scratch directory on the workspace volume. Ceph 20.2, `session_timeout` 60 s, `session_autoclose`
-300 s, `mds_session_blocklist_on_timeout` true, `mds_cap_revoke_eviction_timeout` 0. A writes block 0
+300 s, `mds_session_blocklist_on_timeout` true, `mds_cap_revoke_eviction_timeout` 0. All but the last were also
+read with the workspace credential (`mon "allow r"`), not the administrator's. A writes block 0
 and fsyncs it, writes block 1 without fsync and keeps the file open. B opens the file, reads blocks 0
 and 1, writes block 2 and fsyncs.
 
@@ -327,7 +350,7 @@ and 1, writes block 2 and fsyncs.
 ### 9.2 Snapshot portability and copy cost, 2026-12-22
 
 Three hosts of one instance type (`SYS-1029U-TN10RT`, Xeon Platinum 8260, microcode `0x5003901`,
-the same host kernel, Firecracker v1.18.0). Three sealed snapshots, each built on its own host, were
+the same host kernel, Firecracker v1.18.0). Three sealed snapshots, built on two of the three hosts, were
 copied from CephFS to the local disk of a third host that had never built one, checked against
 their manifest hashes, and restored there by `vmpoolctl` (no relay), with five execs each writing a
 line to `/workspace`:
@@ -341,8 +364,12 @@ line to `/workspace`:
 A snapshot restores on another host of the same instance type, so **build once, copy everywhere
 holds** (§5). The worker already refuses a snapshot whose `instance_type` differs from the host's
 (`verifyInstanceType`, `cmd/microvm-worker/main.go`), which is the guard §5's probe restore backs up.
-Copying runs at about 300 MiB/s: eager copying of a 2 GiB-RAM build costs under 20 s per host, far
-outside any takeover window.
+Copying runs at about 300 MiB/s. **Sizing rule:** copy time is linear in a build's on-disk size,
+which is its memfile (the guest's RAM) plus a rootfs and kernel that don't grow with RAM (about
+3.7 GiB for this template). A 16 GiB build is about 20 GiB on disk: about 70 s per host at this
+rate, and that much disk per host. Eager copying at registration (§5) keeps the copy out of every
+takeover window whatever the build's size. Without it, a large build's copy would not fit the 100 s
+target.
 
 ## 10. Rollout
 
@@ -351,6 +378,11 @@ outside any takeover window.
 3. Control plane and host agent: distribution copy, held builds, tokens for holders, ownership record
    and epoch, relay epoch check.
 4. Failover: orphan detection, `T_fence`, `503 host_unavailable`, `host_moved` lease end, drain.
+   **Upgrade order: the relay first.** In a mixed fleet an old relay would ignore the epoch and admit
+   a stale attach, so the control plane moves no ownership until every relay that serves attaches
+   reports that it carries the epoch check (a capability in its presence record). `SH_FAILOVER` stays
+   off until then. `503 host_unavailable` and the `host_moved` lease end are client-visible: they get
+   an OpenAPI contract entry, a CHANGELOG line and a change-policy decision when this phase lands.
 5. A deployment already on CephFS: set `SBX_SHARED` to a directory on the CephFS volume, move snapshots and jails back to local
    `/srv/sbx`. Existing workspaces already live on the same CephFS volume, so moving them into the
    shared tree is a rename, not a copy.
@@ -375,8 +407,8 @@ holder, not only the builder).
 
 ## 13. Calls made in this design (for review)
 
-- **Eager copy** of every build to every eligible host at registration, not on demand (§5); measured
-  at about 300 MiB/s (§9.2).
+- **Eager copy** of every build to every eligible host at registration, not on demand (§5). Measured
+  at about 300 MiB/s; it costs about 70 s and about 20 GiB of disk per host for a 16 GiB build (§9.2).
 - **Ownership is per build**, not per workspace: a build runs on one host, so one record covers all
   of its sandboxes (§6.2). It is part of placement; the epoch bumps only on a change of host.
 - **A higher-epoch attach displaces the live session** in the relay (§6.2).
