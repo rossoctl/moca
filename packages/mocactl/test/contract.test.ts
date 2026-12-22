@@ -58,6 +58,12 @@ const USED: Array<{ method: string; path: string; reads?: string[]; sends?: stri
   { method: 'post', path: '/v1/sessions/{id}/token', reads: ['token', 'expiresAt'] },
   { method: 'get', path: '/v1/credentials', reads: ['credentials'] },
   { method: 'put', path: '/v1/credentials/{name}' },
+  {
+    method: 'patch',
+    path: '/v1/credentials/{name}',
+    reads: ['scope'],
+    sends: ['scope', 'expect'],
+  },
   { method: 'delete', path: '/v1/credentials/{name}' },
   {
     method: 'post',
@@ -375,7 +381,7 @@ describe('control-plane contract (docs/api/openapi.yaml)', () => {
 
   it('covers every call the client makes', async () => {
     const reply = () => json({ credentials: [], sessions: [], nextCursor: null });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 34 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 35 }, () => reply));
     const c = new ControlPlaneClient('http://cp', () => 't', fetch);
     const invokedMethods = new Set<string>();
     const handler: ProxyHandler<ControlPlaneClient> = {
@@ -416,6 +422,7 @@ describe('control-plane contract (docs/api/openapi.yaml)', () => {
       destination: { hosts: [] },
       secret: {},
     });
+    await cProxy.updateCredentialScope('NAME', { scope: null, expect: null });
     await cProxy.deleteCredential('NAME');
     await cProxy.putConfigBundle({ digest: 'sha256:x', tar: '' });
     await cProxy.listConfigBundles();

@@ -3767,7 +3767,9 @@ describe('sbx policy: the targeted verbs (#1393; admins)', () => {
     expect(puts(w)).toEqual([]);
     const calls = w.cp.calls.length;
     expect(await w.run(['policy', 'registry', 'add', 'ghcr.io', '--yes'])).toBe(2);
-    expect(w.err()).toContain('--yes only applies to policy apply and policy trust remove');
+    expect(w.err()).toContain(
+      '--yes only applies to policy apply, policy trust remove and credentials grant --only',
+    );
     expect(await w.run(['policy', 'trust', 'remove', GATE, '--yes', '--dry-run'])).toBe(2);
     expect(await w.run(['policy', 'maintenance', 'on', '--verbose'])).toBe(2);
     expect(await w.run(['policy', 'maintenance', 'on', '--expect', READ])).toBe(2);

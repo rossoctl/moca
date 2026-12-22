@@ -249,6 +249,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
 the credentials the host swaps in:
   mocactl sbx credentials list [--json]         the credentials the host swaps into your sandboxes' HTTPS requests
   mocactl sbx credentials add NAME (--host DEST ... [--kind K] | --preset ID)
+                                       [--here | --label K=V ... | --sandbox S]
                                                  store one (the secret is read from stdin, never argv);
                                                  --host: where it is swapped in, DEST is
                                                  host[:port][/prefix] (repeatable); --kind: K is
@@ -256,7 +257,24 @@ the credentials the host swaps in:
                                                  (basic: stdin is username=... and password=...
                                                  lines); --preset: a preset's hosts and kind
                                                  instead (sbx credentials presets lists them; it
-                                                 may also store NAME-<suffix> credentials)
+                                                 may also store NAME-<suffix> credentials);
+                                                 a target stores it scoped to that sandbox's labels;
+                                                 without one a new credential reaches every sandbox
+                                                 and a stored one keeps its scope; --here: this
+                                                 worktree's project; --label: sandboxes with every
+                                                 K=V (repeatable); --sandbox: the project of sandbox
+                                                 S (an id or name)
+  mocactl sbx credentials grant NAME [--here | --label K=V ... | --sandbox S] [--only [--yes]] [--json]
+                                                 add a target (default: this worktree's project) to
+                                                 NAME's scope; --only restricts a credential that
+                                                 reaches every sandbox: it previews the sandboxes
+                                                 that would lose it, and --yes writes; --here, --label
+                                                 and --sandbox name the target as for add
+  mocactl sbx credentials revoke NAME [--here | --label K=V ... | --sandbox S] [--json]
+                                                 remove a target (--here, --label and --sandbox name it
+                                                 as for add); the credential is kept
+  mocactl sbx credentials scope NAME --all [--json]
+                                                 --all: NAME reaches every sandbox again
   mocactl sbx credentials presets [--json]       the presets `add --preset` knows
   mocactl sbx credentials delete NAME            delete one
 

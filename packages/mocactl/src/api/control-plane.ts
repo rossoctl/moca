@@ -8,6 +8,7 @@ import type {
   CreateSessionRequest,
   CreatedSession,
   CredentialDescriptor,
+  CredentialSelector,
   DeviceStart,
   Discovery,
   GateDecisionRequest,
@@ -311,6 +312,15 @@ export class ControlPlaneClient implements ControlPlaneApi {
 
   async putCredential(name: string, req: PutCredentialRequest): Promise<void> {
     await this.request('PUT', `/v1/credentials/${encodeURIComponent(name)}`, { body: req });
+  }
+
+  async updateCredentialScope(
+    name: string,
+    req: { scope: CredentialSelector[] | null; expect: CredentialSelector[] | null },
+  ): Promise<CredentialDescriptor> {
+    return this.json<CredentialDescriptor>('PATCH', `/v1/credentials/${encodeURIComponent(name)}`, {
+      body: req,
+    });
   }
 
   async deleteCredential(name: string): Promise<void> {

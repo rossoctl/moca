@@ -2,6 +2,7 @@ import { ApiError } from './api/errors.js';
 import type {
   ConfigBundleSummary,
   CredentialConsumer,
+  CredentialSelector,
   DeviceStart,
   SessionSummary,
 } from './api/types.js';
@@ -34,6 +35,7 @@ import { workspaceResetText } from './render/blocks.js';
 import { toolSummary } from './render/tools.js';
 import { openableUrl, type OsDeps } from './os.js';
 import { ensureRuntimeAuth, sessionManager, setAuth, type Runtime } from './runtime.js';
+import { formatScope } from './sbx/credential-scope.js';
 
 export interface Io {
   /** mocactl's own text on stdout. */
@@ -747,10 +749,30 @@ export async function cmdSessionDelete(
   return 0;
 }
 
+function scopeCell(
+  scope: CredentialSelector[] | null | undefined,
+  thisProject: string | undefined,
+): string {
+  if (scope === undefined) return '-';
+  // The mark goes on the selector that is exactly this worktree's project, not on the cell.
+  return formatScope(scope, (s) =>
+    thisProject !== undefined && Object.keys(s).length === 1 && s.project === thisProject
+      ? ' (this worktree)'
+      : '',
+  );
+}
+
 export async function cmdCredentials(
   rt: Runtime,
   io: Io,
-  opts: ManageOptions & CredentialReadiness,
+  opts: ManageOptions &
+    CredentialReadiness & {
+      /**
+       * The sandbox CLI's SCOPE column (#1411): `thisProject` is the cwd worktree's project label,
+       * which marks the selector that names it. The harness listing has no column.
+       */
+      scopeColumn?: { thisProject?: string };
+    },
 ): Promise<number> {
   if (!credentialsReady(rt, io, opts)) return 2;
   let rows;
@@ -761,6 +783,8 @@ export async function cmdCredentials(
       consumer: c.consumer,
       hosts: c.destination.hosts,
       endpoint: c.endpoint ?? null,
+      // Absent from an older control plane: JSON omits it, the table says `-`, never `all`.
+      ...(opts.scopeColumn && c.scope !== undefined ? { scope: c.scope } : {}),
     }));
   } catch (err) {
     return opts.onError ? opts.onError(err) : failed(io, err);
@@ -773,9 +797,17 @@ export async function cmdCredentials(
     io.err('no credentials');
     return 0;
   }
-  const head = ['NAME', 'KIND', 'CONSUMER', 'HOSTS', 'ENDPOINT'];
+  const col = opts.scopeColumn;
+  const head = ['NAME', 'KIND', 'CONSUMER', 'HOSTS', 'ENDPOINT', ...(col ? ['SCOPE'] : [])];
   const body = rows.map((r) =>
-    [r.name, r.kind, r.consumer, r.hosts.join(','), r.endpoint ?? '-'].map(sanitizeRemote),
+    [
+      r.name,
+      r.kind,
+      r.consumer,
+      r.hosts.join(','),
+      r.endpoint ?? '-',
+      ...(col ? [scopeCell(r.scope, col.thisProject)] : []),
+    ].map(sanitizeRemote),
   );
   io.out(table([head, ...body]) + '\n');
   return 0;

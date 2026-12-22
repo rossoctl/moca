@@ -50,6 +50,8 @@ static in phase 1, refreshed (OAuth 2.1) or exchanged (RFC 8693) later. Adding a
 neither the lookup wire nor `moca-egress`. GitHub is the first preset, and presets are reviewed data
 (a catalog `mocactl` reads), so MCP servers and internal APIs are data additions.
 
+_Refined by ADR-0053 (2026-12-21): a credential may also carry a scope of sandbox labels, and one owner may hold two credentials for one destination at different levels._
+
 The proxy enforces no repository- or path-level **policy**: users scope their tokens, for example
 with a fine-grained PAT. Path-scoped credential **selection** (which credential a request carries,
 for example one token per MCP server behind a single gateway host) is part of the destination above,

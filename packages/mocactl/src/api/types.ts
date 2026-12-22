@@ -216,6 +216,9 @@ export interface CredentialBinding {
   format: string;
 }
 
+/** A sandbox label selector: a sandbox matches when it carries every pair (#1411). */
+export type CredentialSelector = Record<string, string>;
+
 export interface CredentialDescriptor {
   name: string;
   kind: string;
@@ -223,6 +226,8 @@ export interface CredentialDescriptor {
   destination: { hosts: string[] };
   binding: CredentialBinding | CredentialBinding[];
   endpoint?: string | null;
+  /** Sandbox-egress scope: null/absent is every sandbox, [] none. Absent from an older control plane. */
+  scope?: CredentialSelector[] | null;
 }
 
 export interface PutCredentialRequest {
@@ -232,6 +237,7 @@ export interface PutCredentialRequest {
   binding?: CredentialBinding | CredentialBinding[];
   endpoint?: string | null;
   secret: Record<string, string>;
+  scope?: CredentialSelector[] | null;
 }
 
 /** GET /v1/discovery: where the rest of the deployment is, readable before login. */
@@ -276,6 +282,14 @@ export interface ControlPlaneApi {
   mintSessionToken(id: string): Promise<SessionToken>;
   listCredentials(): Promise<CredentialDescriptor[]>;
   putCredential(name: string, req: PutCredentialRequest): Promise<void>;
+  /**
+   * Replace a sandbox-egress credential's scope; `expect` is the scope the caller read, and a
+   * differing stored scope answers 409 `scope_changed`.
+   */
+  updateCredentialScope(
+    name: string,
+    req: { scope: CredentialSelector[] | null; expect: CredentialSelector[] | null },
+  ): Promise<CredentialDescriptor>;
   deleteCredential(name: string): Promise<void>;
   putConfigBundle(req: {
     digest: string;

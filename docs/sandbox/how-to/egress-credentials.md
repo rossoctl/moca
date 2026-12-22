@@ -77,6 +77,58 @@ to that path (several MCP servers behind one gateway each get their own). Wildca
 supported. Two of your credentials cannot hold the identical destination (`destination 'github.com' is
 already held by credential 'github'`, `409 destination_conflict`); nested prefixes such as `mcp.corp.example` and `mcp.corp.example/jira` are fine, and the longest matching prefix wins.
 
+## Limit a credential to some sandboxes
+
+By default a credential reaches all of your sandboxes. To give one role a stronger token than
+another (read-only for a reviewer, write access for the sandbox that pushes), **scope** the stronger
+credential to sandboxes by label. `mocactl sbx up` labels each sandbox with a `project`, one per
+worktree, and `--here` scopes to the worktree you are in; the scope survives `sbx up` replacing an
+expired sandbox. Give each role its own worktree: two sessions in one worktree share one sandbox.
+
+```bash
+# The default token, for every sandbox:
+mocactl sbx credentials add github-read --preset github < read-token.txt
+
+# The write token, only for sandboxes of this worktree:
+cd ~/src/app-writer
+mocactl sbx credentials add github-write --preset github --here < write-token.txt
+mocactl sbx credentials list    # the SCOPE column: all, or the labels
+```
+
+Where a scoped credential applies to a destination, it replaces your unscoped ones for it; other
+sandboxes keep using the unscoped credential. Two credentials for one destination at the same
+level are still refused.
+
+To change a scope later, without the secret (here `github-write` from above, and the unscoped
+`jira` credential from the previous section):
+
+```bash
+mocactl sbx credentials grant github-write --label team=infra   # add a target (default: --here)
+mocactl sbx credentials revoke github-write --label team=infra  # remove one; the credential stays
+mocactl sbx credentials grant jira --only --here                # restrict an unscoped one: preview
+mocactl sbx credentials grant jira --only --here --yes          # ... and write
+mocactl sbx credentials scope jira --all                        # reach every sandbox again
+```
+
+`scope --all` and `grant --only` are refused (`409 destination_conflict`) when another of your
+credentials would then hold the same destination at the same level: `scope github-write --all` is,
+while `github-read` reaches every sandbox, and so is `grant github-read --only --here` in the
+worktree `github-write` is scoped to.
+
+`--label K=V` (repeatable) matches sandboxes that carry every label, set with `sbx create --label`;
+`--sandbox NAME` means the project of that sandbox. `grant --only` first lists the sandboxes that
+would lose the credential and writes only with `--yes`. Revoking the last target leaves a
+credential that reaches no sandbox; `delete` removes it.
+
+- **A revoke takes up to 60 s by default, 300 s at most**, as the proxy's cache expires. Delete
+  the token at the provider to stop it at once.
+- **Scoping holds for agents kept inside their sandbox.** An agent running on your machine with
+  a shell and your `mocactl` login can run commands in another of your sandboxes, or create one with
+  the same labels, so the scope does not stop it.
+- If the operator rolls the control plane back to a version without scopes, scoped credentials
+  stop matching (they hide, they do not widen). A control plane without scopes makes `mocactl`
+  refuse to store one.
+
 ## Kubernetes and OpenShift clusters
 
 A cluster API server is an internal service like any other, with two things special about it.

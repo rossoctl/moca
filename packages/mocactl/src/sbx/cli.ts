@@ -63,9 +63,18 @@ import {
   addCredential,
   addProblem,
   deleteCredential,
+  grantCredential,
   listCredentials,
   listPresets,
+  revokeCredential,
+  scopeAllCredential,
 } from './credentials.js';
+import {
+  resolveTarget,
+  targetGiven,
+  type ResolvedTarget,
+  type TargetFlags,
+} from './credential-target.js';
 import {
   busyRetries,
   cmdMcp,
@@ -142,6 +151,7 @@ import { commandUsage, typedWords } from '../core/usage.js';
 import { isModeName, MODE_NAMES, modeRank, UPGRADE_NEEDS_TTY } from './mode.js';
 import { cmdGet, cmdMode, cmdReset } from './lease-commands.js';
 import { cmdProc, parseProcArgs, PROC_FLAG_OWNER, type ProcArgs } from './proc.js';
+import { LABEL_KEY_RE, parseLabelPairs } from './credential-scope.js';
 
 /**
  * What an sbx sandbox is, before the usage on `--help` and a bare `mocactl sbx` (#599): the plain
@@ -170,6 +180,9 @@ moca's own server, SH_CONTROL_PLANE_URL: these commands do not see it.)`;
  * The commands, grouped, each group in the order a user reaches for them (#599): the everyday
  * workflow first, from login to rm and logout, then the by-hand, credential, template and admin
  * commands.
+ *
+ * `credentials add` names its flag `--sandbox S`, not `SANDBOX`: the latter makes the generated help
+ * add "defaults to .sbx/sandbox.json", which is wrong for a credential target.
  */
 export const SBX_USAGE = `usage (the sandbox service):
 a repository's sandbox, in the order you use it:
@@ -388,6 +401,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
 the credentials the host swaps in:
   mocactl sbx credentials list [--json]         the credentials the host swaps into your sandboxes' HTTPS requests
   mocactl sbx credentials add NAME (--host DEST ... [--kind K] | --preset ID)
+                                       [--here | --label K=V ... | --sandbox S]
                                                  store one (the secret is read from stdin, never argv);
                                                  --host: where it is swapped in, DEST is
                                                  host[:port][/prefix] (repeatable); --kind: K is
@@ -395,7 +409,24 @@ the credentials the host swaps in:
                                                  (basic: stdin is username=... and password=...
                                                  lines); --preset: a preset's hosts and kind
                                                  instead (sbx credentials presets lists them; it
-                                                 may also store NAME-<suffix> credentials)
+                                                 may also store NAME-<suffix> credentials);
+                                                 a target stores it scoped to that sandbox's labels;
+                                                 without one a new credential reaches every sandbox
+                                                 and a stored one keeps its scope; --here: this
+                                                 worktree's project; --label: sandboxes with every
+                                                 K=V (repeatable); --sandbox: the project of sandbox
+                                                 S (an id or name)
+  mocactl sbx credentials grant NAME [--here | --label K=V ... | --sandbox S] [--only [--yes]] [--json]
+                                                 add a target (default: this worktree's project) to
+                                                 NAME's scope; --only restricts a credential that
+                                                 reaches every sandbox: it previews the sandboxes
+                                                 that would lose it, and --yes writes; --here, --label
+                                                 and --sandbox name the target as for add
+  mocactl sbx credentials revoke NAME [--here | --label K=V ... | --sandbox S] [--json]
+                                                 remove a target (--here, --label and --sandbox name it
+                                                 as for add); the credential is kept
+  mocactl sbx credentials scope NAME --all [--json]
+                                                 --all: NAME reaches every sandbox again
   mocactl sbx credentials presets [--json]       the presets \`add --preset\` knows
   mocactl sbx credentials delete NAME            delete one
 
@@ -695,7 +726,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   token: 'print a sandbox token',
   env: 'shell exports for a direct sandbox/v1 client',
   egress: 'what a sandbox reached through its egress proxy',
-  credentials: 'list, add or delete them',
+  credentials: 'list, add, scope or delete them',
   templates: 'list, create, build and manage templates',
   quota: 'your template quotas and live-sandbox cap',
   settings: 'the settings that apply to you, and who changes each',
@@ -1216,16 +1247,17 @@ function parseLifetimeFlag(io: Io, raw: string | undefined): number | undefined 
 }
 
 function parseLabels(io: Io, raw: string[]): Record<string, string> | undefined {
-  const labels: Record<string, string> = {};
-  for (const l of raw) {
-    const m = /^([^=]+)=(.*)$/s.exec(l);
-    if (!m) {
-      io.err(`sbx: --label must be key=value, got '${l}'`);
-      return undefined;
-    }
-    labels[m[1]!] = m[2]!;
-  }
-  return labels;
+  const parsed = parseLabelPairs(raw);
+  if (!('refused' in parsed)) return parsed.labels;
+  const got = sanitizeRemote(parsed.at);
+  io.err(
+    parsed.refused === 'malformed'
+      ? `sbx: --label must be key=value, got '${got}'`
+      : parsed.refused === 'key'
+        ? `sbx: --label keys must match ${LABEL_KEY_RE}, got '${got}'`
+        : `sbx: --label gives key '${sanitizeRemote(parsed.key!)}' twice`,
+  );
+  return undefined;
 }
 
 export async function sbxMain(
@@ -1240,6 +1272,19 @@ export async function sbxMain(
   } finally {
     opened.recorder?.close();
   }
+}
+
+/** The credential commands' TARGET flags, as `resolveTarget` takes them (#1411). */
+export function parseTargetFlags(values: {
+  here?: boolean | undefined;
+  label?: string[] | undefined;
+  sandbox?: string | undefined;
+}): TargetFlags {
+  return {
+    here: values.here === true,
+    labels: values.label ?? [],
+    ...(values.sandbox !== undefined ? { sandbox: values.sandbox } : {}),
+  };
 }
 
 /** `mocactl sbx`'s flags: one table, for the parse and for typedWords. */
@@ -1261,12 +1306,14 @@ const SBX_OPTIONS = {
   signal: { type: 'string' },
   label: { type: 'string', multiple: true },
   all: { type: 'boolean' },
+  only: { type: 'boolean' },
   'include-deleted': { type: 'boolean' },
   json: { type: 'boolean' },
   ndjson: { type: 'boolean' },
   verify: { type: 'boolean' },
   verbose: { type: 'boolean' },
   sandbox: { type: 'string' },
+  here: { type: 'boolean' },
   fromfile: { type: 'string' },
   session: { type: 'string' },
   timeout: { type: 'string' },
@@ -1410,8 +1457,24 @@ async function sbxMainWith(
     io.err(`sbx: ${command} has no --json output\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values.sandbox !== undefined && !TAKES_SANDBOX_FLAG.has(command)) {
-    io.err(`sbx: --sandbox does not apply to ${command}\n${usage}`);
+  // A credential's TARGET (#1411): --sandbox, --here and --label on add, grant and revoke only.
+  // `credentials` is not a TAKES_SANDBOX_FLAG command: it has no binding default, so `list` and an
+  // unscoped `add` work outside a repository.
+  const targeting = command === 'credentials' && ['add', 'grant', 'revoke'].includes(arg ?? '');
+  if (values.sandbox !== undefined && !TAKES_SANDBOX_FLAG.has(command) && !targeting) {
+    io.err(
+      command === 'credentials'
+        ? `sbx: --sandbox only applies to credentials add, grant and revoke\n${usage}`
+        : `sbx: --sandbox does not apply to ${command}\n${usage}`,
+    );
+    return SBX_EXIT.usage;
+  }
+  if (values.here && !targeting) {
+    io.err(`sbx: --here only applies to credentials add, grant and revoke\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.label !== undefined && command !== 'create' && !targeting) {
+    io.err(`sbx: --label only applies to create and credentials add, grant and revoke\n${usage}`);
     return SBX_EXIT.usage;
   }
   // `policy apply` (#1206) and the targeted verbs (#1393): the policy from --file (one profile for
@@ -1438,8 +1501,16 @@ async function sbxMainWith(
     io.err(`sbx: --file only applies to policy apply and policy profile set\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values.yes !== undefined && !confirming) {
-    io.err(`sbx: --yes only applies to policy apply and policy trust remove\n${usage}`);
+  // `credentials grant NAME --only` narrows an unscoped credential: it previews, then needs --yes.
+  const grantingOnly = command === 'credentials' && arg === 'grant' && values.only === true;
+  if (values.only !== undefined && !(command === 'credentials' && arg === 'grant')) {
+    io.err(`sbx: --only only applies to credentials grant\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.yes !== undefined && !confirming && !grantingOnly) {
+    io.err(
+      `sbx: --yes only applies to policy apply, policy trust remove and credentials grant --only\n${usage}`,
+    );
     return SBX_EXIT.usage;
   }
   if (applying && values.file === undefined) {
@@ -1616,9 +1687,10 @@ async function sbxMainWith(
   if (
     values.all !== undefined &&
     command !== 'list' &&
-    !(command === 'templates' && arg === 'deactivate')
+    !(command === 'templates' && arg === 'deactivate') &&
+    !(command === 'credentials' && arg === 'scope')
   ) {
-    io.err(`sbx: --all only applies to list and templates deactivate\n${usage}`);
+    io.err(`sbx: --all only applies to list, templates deactivate and credentials scope\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (values['include-deleted'] !== undefined && command !== 'list') {
@@ -1631,6 +1703,10 @@ async function sbxMainWith(
   }
   const renewEvery = wholeSeconds(io, 'renew-every', values['renew-every']);
   if (renewEvery === null) return SBX_EXIT.usage;
+  if (command === 'credentials' && arg === 'scope' && !values.all) {
+    io.err(`sbx: credentials scope needs --all (every sandbox again)\n${usage}`);
+    return SBX_EXIT.usage;
+  }
   const credFlag = (['host', 'kind', 'preset'] as const).find((f) => values[f] !== undefined);
   if (credFlag && !(command === 'credentials' && arg === 'add')) {
     io.err(`sbx: --${credFlag} only applies to credentials add\n${usage}`);
@@ -1796,7 +1872,7 @@ async function sbxMainWith(
       : command === 'credentials'
         ? ['list', 'presets'].includes(arg!)
           ? extra.length === 0
-          : ['add', 'delete'].includes(arg!) && extra.length === 1
+          : ['add', 'delete', 'grant', 'revoke', 'scope'].includes(arg!) && extra.length === 1
         : command === 'put'
           ? arg !== undefined && extra.length === 0
           : command === 'mode'
@@ -2106,7 +2182,7 @@ async function sbxMainWith(
   if (command === 'credentials') {
     // The catalog is local: no login, no request, no stdin.
     if (arg === 'presets') return listPresets({ io, json: values.json === true });
-    if (arg === 'add' || arg === 'delete') {
+    if (['add', 'delete', 'grant', 'revoke', 'scope'].includes(arg ?? '')) {
       if (!extra[0]) {
         io.err(`sbx: credentials ${arg} needs a NAME\n${usage}`);
         return SBX_EXIT.usage;
@@ -2332,14 +2408,35 @@ async function sbxMainWith(
       return unbind(ctx, bindingRoot!);
     }
     case 'credentials':
-      if (arg === 'add') {
+      if (arg === 'scope') return scopeAllCredential(ctx, extra[0]!);
+      if (arg === 'add' || arg === 'grant' || arg === 'revoke') {
+        const flags = parseTargetFlags(values);
+        let target: ResolvedTarget | undefined;
+        // grant and revoke default to --here; add stays unscoped without a target.
+        if (arg !== 'add' || targetGiven(flags)) {
+          const t = await resolveTarget(ctx, flags, cwd);
+          if ('exit' in t) return t.exit;
+          if ('usage' in t) {
+            io.err(`sbx: ${t.usage}`);
+            return SBX_EXIT.usage;
+          }
+          target = t;
+        }
+        if (arg === 'grant') {
+          return grantCredential(ctx, extra[0]!, target!, {
+            only: values.only === true,
+            yes: values.yes === true,
+          });
+        }
+        if (arg === 'revoke') return revokeCredential(ctx, extra[0]!, target!);
         return addCredential(ctx, {
           ...addOpts(extra[0]!),
+          ...(target ? { target } : {}),
           readStdin: deps.readStdin ?? (async () => ''),
           stdinIsTTY: deps.stdinIsTTY === true || !deps.readStdin,
         });
       }
-      return arg === 'delete' ? deleteCredential(ctx, extra[0]!) : listCredentials(ctx);
+      return arg === 'delete' ? deleteCredential(ctx, extra[0]!) : listCredentials(ctx, cwd);
     case 'doctor':
       return cmdDoctor(
         ctx,
