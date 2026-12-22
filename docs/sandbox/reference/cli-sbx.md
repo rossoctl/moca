@@ -109,6 +109,12 @@ a repository's sandbox, in the order you use it:
                                                  MOCACTL_SBX_READ_IMAGES=0: read describes an
                                                  image instead of sending it, for a model that
                                                  takes no images)
+  mocactl sbx hint turn-start|turn-end|waiting-on-user|session-end [--session S] [--sandbox SANDBOX]
+                                                 tell the lease where the agent's turn is (for
+                                                 agent hooks): the one live sbx mcp here, or
+                                                 --session S's; nothing with none or several; at
+                                                 most 5 s; always exits 0, saying why on stderr
+                                                 (--sandbox: the sandbox whose lease it is)
   mocactl sbx run [--sandbox SANDBOX] [--timeout S] [-- CMD ...]   run CMD (or the script on stdin) in /workspace
                                                  (CMD's words are quoted, so they run exactly as typed:
                                                  for pipes, $VARS or globs use stdin or -- sh -c '...';

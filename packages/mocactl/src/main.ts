@@ -19,6 +19,18 @@ async function readStdinBytes(limit = Infinity): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 process.once('SIGINT', () => ac.abort());
+/** Set by a SIGTERM that `sbx mcp` handled: it then exits as Ctrl-C does. */
+let terminated = false;
+const onTerminate = (fn: () => void) => {
+  const h = () => {
+    terminated = true;
+    fn();
+  };
+  process.once('SIGTERM', h);
+  return () => void process.removeListener('SIGTERM', h);
+};
+/** Set by `sbx hint` when its budget ran out with a request pending: exit without waiting on it. */
+let pending = false;
 
 const code = await main(
   process.argv.slice(2),
@@ -36,6 +48,8 @@ const code = await main(
     readStdin: async () => (await readStdinBytes()).toString('utf8'),
     readStdinBytes,
     loginHelpers: helpers,
+    onTerminate,
+    leftPending: () => (pending = true),
     // Loaded lazily so the headless commands never load Ink or React.
     startInteractive: async (rt, opts) => (await import('./start.js')).startInteractive(rt, opts),
   },
@@ -43,5 +57,6 @@ const code = await main(
 // After a Ctrl-C, a listing or a stdin read may still be pending (they are abandoned, not
 // stopped), and either would keep the process alive; so would a login's clipboard helper that hung
 // (it cannot be killed, see LoginHelpersWithState.busy). Exit once stdout has drained.
-if (ac.signal.aborted || helpers?.busy()) process.stdout.write('', () => process.exit(code));
+if (ac.signal.aborted || terminated || pending || helpers?.busy())
+  process.stdout.write('', () => process.exit(code));
 else process.exitCode = code;

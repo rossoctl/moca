@@ -34,6 +34,12 @@ import { afterText, lifetimeText, validLifetime } from './lifetime.js';
 import { PushError, sandboxState } from './push.js';
 import { noticingExec } from './notices.js';
 import { readRecords } from './recorder.js';
+import {
+  hintSessions,
+  hintSessionsText,
+  type HintSessionRecord,
+  type ProcessProbe,
+} from './hint.js';
 
 /**
  * `mocactl sbx doctor` (SBX0 §6.1): the login, the bound sandbox and its expiry, the agent
@@ -462,6 +468,8 @@ export async function runDoctor(
   /** `pi --version`'s output (default: asked of the `pi` on PATH); tests pass their own. */
   piVersion: () => Promise<string | undefined> | string | undefined = installedPiVersion,
   agentop: AgentopExec = runAgentop,
+  /** The binding's root, for the live `sbx mcp` sessions `sbx hint` can name. */
+  hints?: { root: string; probe: ProcessProbe },
 ): Promise<DoctorCheck[]> {
   const out: DoctorCheck[] = [];
   const login = await loginCheck(c);
@@ -494,7 +502,30 @@ export async function runDoctor(
   }
   if (id && live) out.push(...(await execChecks(c, id, factory)));
   if (id) out.push(recorderCheck(c, id));
+  if (id && hints) out.push(hintSessionsCheck(hintSessions(hints.root, id, hints.probe)));
   return out;
+}
+
+/**
+ * The live sessions `sbx hint` names: two or more is a warning, as it then sends nothing; so is a
+ * stale record (its process gone, or in another PID namespace), which nothing removes.
+ */
+function hintSessionsCheck(s: { live: HintSessionRecord[]; stale: number }): DoctorCheck {
+  const stale = s.stale
+    ? `; ${s.stale} stale ${s.stale === 1 ? 'record' : 'records'} in .sbx/run (no such process here)`
+    : '';
+  const fix = [
+    s.live.length > 1
+      ? 'close the other agent windows here, or have the sender pass --session'
+      : '',
+    s.stale ? 'remove the stale records once their agents have exited' : '',
+  ].filter(Boolean);
+  return {
+    name: 'hint sessions',
+    ok: true,
+    detail: hintSessionsText(s.live) + stale,
+    ...(fix.length ? { warn: true, fix: fix.join('; ') } : {}),
+  };
 }
 
 /** `mocactl sbx doctor`: exit 0 when every check passes, else 1. */
@@ -506,8 +537,9 @@ export async function cmdDoctor(
   claudeVersion?: () => Promise<string | undefined> | string | undefined,
   piVersion?: () => Promise<string | undefined> | string | undefined,
   agentop?: AgentopExec,
+  hints?: { root: string; probe: ProcessProbe },
 ): Promise<number> {
-  const checks = await runDoctor(c, root, id, factory, claudeVersion, piVersion, agentop);
+  const checks = await runDoctor(c, root, id, factory, claudeVersion, piVersion, agentop, hints);
   const ok = checks.every((k) => k.ok);
   const clean = (k: DoctorCheck): DoctorCheck => ({
     ...k,

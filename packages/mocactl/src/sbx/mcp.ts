@@ -21,11 +21,47 @@ import {
   type ExecFactory,
   type OpenedExec,
 } from './exec.js';
+import {
+  agentName,
+  bounded,
+  lostText,
+  monotonicUs,
+  publishSession,
+  realProbe,
+  removeSession,
+  type HintSessionRecord,
+  type ProcessProbe,
+} from './hint.js';
 import { afterText } from './lifetime.js';
 import { recordCall } from './recorder.js';
 
 /** The lease keepalive's cadence (spec §8.3), while the current sandbox token is a lease mode's. */
 const KEEPALIVE_MS = 30_000;
+/** How long shutdown waits for its `session-end` hint: a lost one costs only a later lease end. */
+const SESSION_END_MS = 2_000;
+/** grpc-js's status.UNIMPLEMENTED: a relay that predates LeaseHint. */
+const GRPC_UNIMPLEMENTED = 12;
+
+/** `serveSbxMcp`'s session record and clock (tests pass fakes). */
+export interface McpSessionOptions {
+  /** The binding's root: the session record goes in its `.sbx/run/`. None: no record. */
+  hintRoot?: string;
+  probe?: ProcessProbe;
+  /** The host's monotonic clock in µs: the `seq` of the hints this server sends. */
+  monotonicUs?: () => bigint;
+  /**
+   * The repository opted in to lease hints (`leaseHints` in `.sbx/sandbox.json`, or
+   * MOCACTL_SBX_LEASE_HINTS=1): on a lease record, the session starts at startup.
+   */
+  startupBeat?: boolean;
+  /** session-end's bound (default 2 s); tests only. */
+  sessionEndMs?: number;
+}
+
+/** MOCACTL_SBX_LEASE_HINTS=1: the interim opt-in to the startup beat, beside the binding's. */
+export function leaseHintsEnv(env: NodeJS.ProcessEnv): boolean {
+  return env.MOCACTL_SBX_LEASE_HINTS?.trim() === '1';
+}
 
 /** The record's mode: absent, or one this client does not know, reads as per-exec. */
 const recordMode = (s: SbxSandbox): SandboxModeName =>
@@ -70,6 +106,9 @@ export async function stdioTransport(): Promise<Transport> {
  * The tool list follows the same claim (plan 5): the process tools are listed at lease+processes
  * only, and the server tells the client (`notifications/tools/list_changed`) when a mint changes
  * the mode (`tokenMinted`).
+ *
+ * The session (lease hints spec §3.3) is the server's `mcp_session`, on its keepalives and Execs;
+ * McpSessionOptions says when it starts, and where its record goes.
  */
 export async function serveSbxMcp(
   c: SbxCtx,
@@ -77,6 +116,7 @@ export async function serveSbxMcp(
   transport: Transport,
   factory?: ExecFactory,
   images = true,
+  so: McpSessionOptions = {},
 ): Promise<void> {
   const s = await c.api.getSandbox(id);
   const mode = recordMode(s);
@@ -90,6 +130,30 @@ export async function serveSbxMcp(
   /** The sandbox's deadline: each grant moves it (the owner's use extends a lifetime). */
   let deadline = s.expiresAt;
   let warned = false;
+  /** Set once the server exists, before any connection opens. */
+  let session = '';
+  /** The client's name, from its `initialize`. */
+  let agent: string | undefined;
+  /** Aborted at shutdown: ends any opening still pending, the startup one included. */
+  const life = new AbortController();
+  /** The startup opening (opt-in), while it may still give the connection. */
+  let starting: Promise<unknown> | undefined;
+  /** Where the keepalives started from, once they have. */
+  let beatFrom: 'startup' | 'first call' | undefined;
+  /** A flight-recorder line of this session; diagnostics, never failing anything. */
+  const note = (r: Record<string, unknown>) => {
+    try {
+      recordCall(c.rt.paths.stateDir, id, {
+        v: 2,
+        ts: new Date().toISOString(),
+        mcp_session: session,
+        sbx: id,
+        ...r,
+      });
+    } catch {
+      // The flight recorder is diagnostics.
+    }
+  };
   const stopBeat = () => {
     clearInterval(beat);
     beat = undefined;
@@ -98,7 +162,7 @@ export async function serveSbxMcp(
     const opened = conn;
     if (!opened || closed) return;
     opened
-      .then((x) => x.leaseKeepalive())
+      .then((x) => x.leaseKeepalive({ sessionId: session, ...(agent ? { agent } : {}) }))
       .catch((err: unknown) => {
         // A lost keepalive only risks the lease's keepalive_lost end; say so once, not every 30 s.
         if (warned || closed) return;
@@ -119,25 +183,41 @@ export async function serveSbxMcp(
     tokenMode = jwtMode(t.token);
     leased = tokenMode !== 'per-exec';
     if (!leased) stopBeat();
-    else if (!beat && !closed) beat = setInterval(keepalive, KEEPALIVE_MS);
+    else if (!beat && !closed) {
+      beat = setInterval(keepalive, KEEPALIVE_MS);
+      if (!beatFrom) {
+        beatFrom = starting ? 'startup' : 'first call';
+        note({ event: 'keepalive_start', from: beatFrom });
+      }
+    }
     server?.tokenMinted(tokenMode);
   };
-  /** The connection, opened at the first call; `signal` aborts that opening's requests. */
-  const open = (signal?: AbortSignal) =>
+  /** One opening; `signal` and shutdown abort its requests, `activity` is its first mint's. */
+  const opening = (signal: AbortSignal | undefined, activity: boolean) =>
     // No execRecord: this server records each call, its Execs listed in the call's line.
-    (conn ??= openExec({ api: c.api }, id, factory, {
+    openExec({ api: c.api }, id, factory, {
       sandboxExpiresAt: s.expiresAt,
       onToken,
       keepalive: () => leased,
+      sessionId: session,
+      activity,
       // A tool call waits at most a minute at the mint for its worker (§7.4), never silently
       // for ten: its client sees the refusal and may call again.
       waitBudgetMs: SHORT_MINT_WAIT_MS,
       sleep: c.sleep ?? c.rt.sleep,
-      ...(signal ? { signal } : {}),
-    }).catch((err: unknown) => {
+      signal: signal ? AbortSignal.any([signal, life.signal]) : life.signal,
+    });
+  /**
+   * The connection, opened at the first call. A call during the startup opening waits for it under
+   * its own cancel, and opens on its own if that opening fails.
+   */
+  const open = async (signal?: AbortSignal): Promise<OpenedExec> => {
+    if (!conn && starting) await bounded(starting, signal);
+    return (conn ??= opening(signal, true).catch((err: unknown) => {
       conn = undefined; // the next call asks again; this one fails as it is
       throw err;
     }));
+  };
   // The tool call's cancel signal reaches the opening (its first mint and that mint's wait).
   const exec: Exec = async (command, opts) => (await open(opts?.signal)).exec(command, opts);
   // The tool call's cancel signal reaches the lease call: a cancelled `reset` stops waiting.
@@ -187,12 +267,69 @@ export async function serveSbxMcp(
     mode,
     leaseMode: () => tokenMode,
     record: (r) => recordCall(c.rt.paths.stateDir, id, r),
+    initialized: () => {
+      agent = agentName(server?.getClientVersion()?.name);
+      if (!agent) return;
+      note({ event: 'agent', agent });
+      if (rec) publish({ ...rec, agent });
+    },
     ...(c.execRecord?.run !== undefined ? { runId: c.execRecord.run } : {}),
     expiresAt: () => deadline,
     version: VERSION,
     images,
   });
   const served = server;
+  session = served.mcpSession;
+  const probe = so.probe ?? realProbe;
+  const clock = so.monotonicUs ?? monotonicUs;
+  let rec: HintSessionRecord | undefined;
+  let recordWarned = false;
+  const noRecord = (why: string) => {
+    if (recordWarned) return;
+    recordWarned = true;
+    c.io.err(`sbx mcp: no session record for \`sbx hint\`: ${sanitizeRemote(why)}`);
+  };
+  /** Writes the record; a failure is said once, and the server serves on without one. */
+  const publish = (r: HintSessionRecord) => {
+    if (so.hintRoot === undefined) return;
+    try {
+      publishSession(so.hintRoot, r);
+      rec = r;
+    } catch (err) {
+      noRecord(err instanceof Error ? err.message : String(err));
+    }
+  };
+  if (so.hintRoot !== undefined) {
+    // The probe `sbx hint` compares with: a record it cannot check is not written.
+    const startTime = probe.startTime(process.pid);
+    if (startTime === undefined) {
+      noRecord("this process's start time is unreadable");
+    } else {
+      publish({
+        sessionId: session,
+        pid: process.pid,
+        ppid: process.ppid,
+        startTime,
+        sandboxId: id,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+  // Opted in, on a lease record: the session starts now, with a mint that is not use (§3.3).
+  // Refused (an expired or deleted sandbox, the control plane unreachable), the first call opens.
+  if (so.startupBeat && mode !== 'per-exec') {
+    starting = opening(undefined, false).then(
+      (x) => {
+        if (conn || closed) x.close();
+        else {
+          conn = Promise.resolve(x);
+          if (leased) keepalive();
+        }
+      },
+      () => {},
+    );
+    void starting.finally(() => (starting = undefined));
+  }
   const stop = () => void served.close().catch(() => {});
   try {
     await new Promise<void>((resolve, reject) => {
@@ -205,6 +342,12 @@ export async function serveSbxMcp(
   } finally {
     closed = true;
     stopBeat();
+    // The record first: `sbx hint` must not name a session that is leaving.
+    if (rec && so.hintRoot !== undefined) removeSession(so.hintRoot, session);
+    life.abort(); // a pending opening ends now
+    await starting;
+    const x = conn ? await conn.catch(() => undefined) : undefined;
+    const hint = x && leased ? await sessionEnd(x) : 'none';
     // Best effort: a SIGKILL or a crash writes none, so a reader takes a missing end as unknown.
     try {
       recordCall(c.rt.paths.stateDir, id, {
@@ -214,11 +357,47 @@ export async function serveSbxMcp(
         mcp_session: served.mcpSession,
         sbx: id,
         why: c.signal?.aborted ? 'signal' : 'eof',
+        hint,
       });
     } catch {
       // The flight recorder is diagnostics.
     }
     c.signal?.removeEventListener('abort', stop);
-    if (conn) (await conn.catch(() => undefined))?.close();
+    x?.close();
+  }
+
+  /**
+   * `session-end` for this session, once, within SESSION_END_MS (the token ask and the call both
+   * end then). A failure is a lost hint, said on stderr, except an older relay's UNIMPLEMENTED,
+   * which only the recorder's end line notes.
+   */
+  async function sessionEnd(x: OpenedExec): Promise<'sent' | 'unsupported' | 'lost'> {
+    const ms = so.sessionEndMs ?? SESSION_END_MS;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), ms);
+    try {
+      await bounded(
+        x.leaseHint(
+          {
+            sessionId: session,
+            kind: 'session-end',
+            seq: Number(clock()),
+            ...(agent ? { agent } : {}),
+            atUnixMs: Date.now(),
+          },
+          { signal: ac.signal, deadlineMs: ms },
+        ),
+        ac.signal,
+      );
+      return 'sent';
+    } catch (err) {
+      if (err instanceof LeaseControlError && err.grpcCode === GRPC_UNIMPLEMENTED) {
+        return 'unsupported';
+      }
+      c.io.err(`sbx mcp: session-end hint not sent${sanitizeRemote(lostText(err, ac.signal))}`);
+      return 'lost';
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

@@ -1,3 +1,4 @@
+import { hintSessionsJson, hintSessionsText, liveSessions, type ProcessProbe } from './hint.js';
 import {
   LeaseControlError,
   type LeaseEvent,
@@ -247,8 +248,14 @@ const errorCode = (err: unknown): string =>
  * worker does not know (a set_mode that was pending) gets its set_mode again, with a mode token
  * minted now (spec §8.2). A failed status is shown, not a failed get, and so is a failed build
  * lookup. `--json` is the record as the API answers it, its buildId included, with no build lookup.
+ * With `hints` (the binding's root), the live `sbx mcp` sessions `sbx hint` can name.
  */
-export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Promise<number> {
+export async function cmdGet(
+  c: SbxCtx,
+  id: string,
+  factory?: ExecFactory,
+  hints?: { root: string; probe: ProcessProbe },
+): Promise<number> {
   let s: SbxSandbox;
   try {
     s = await c.api.getSandbox(id);
@@ -311,8 +318,16 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
       }
     }
   }
+  const live = hints ? liveSessions(hints.root, id, hints.probe) : undefined;
   if (c.json) {
-    c.io.out(JSON.stringify({ sandbox: s, lease, ...(setMode ? { setMode } : {}) }) + '\n');
+    c.io.out(
+      JSON.stringify({
+        sandbox: s,
+        lease,
+        ...(setMode ? { setMode } : {}),
+        ...(live ? { hintSessions: hintSessionsJson(live) } : {}),
+      }) + '\n',
+    );
     return code;
   }
   // The build the sandbox keeps, not the template's default (#1260): its size is the build's spec.
@@ -385,6 +400,7 @@ export async function cmdGet(c: SbxCtx, id: string, factory?: ExecFactory): Prom
     if (ps.length) ps.push('(as of the last call)');
     rows.push(['processes', ps.length ? ps.join(`\n${' '.repeat(14)}`) : 'none']);
   }
+  if (live) rows.push(['hint session', hintSessionsText(live)]);
   for (const [k, v] of rows) c.io.out(`${k.padEnd(14)}${v}\n`);
   return code;
 }

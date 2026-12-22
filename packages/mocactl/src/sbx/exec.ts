@@ -6,7 +6,9 @@ import {
   type Exec,
   type ExecAttempt,
   type ExecConnOptions,
+  type LeaseHint,
   type LeaseOpName,
+  type LeaseSessionFields,
   type LeaseStatusView,
   type ProcessCall,
   type ReleaseOutcomeName,
@@ -41,23 +43,37 @@ export type ExecFactory = (o: ExecConnOptions) => {
   exec: Exec;
   close(): void;
   leaseControl: LeaseControlFn;
-  leaseKeepalive: () => Promise<void>;
+  leaseKeepalive: (s?: LeaseSessionFields) => Promise<void>;
+  /** One lease hint, never retried; optional so a fake need not have one. */
+  leaseHint?: LeaseHintFn;
   process?: ProcessCall;
   /** Release of the sandbox's workspace (#338); optional so a fake need not have one. */
   release?: ReleaseFn;
 };
+/** The connection's lease hint: sent once; any failure is a lost hint. */
+export type LeaseHintFn = (
+  h: LeaseHint,
+  opts?: { signal?: AbortSignal; deadlineMs?: number },
+) => Promise<void>;
 /** The connection's release call: what the worker did with the workspace. */
 export type ReleaseFn = (o?: { signal?: AbortSignal }) => Promise<ReleaseOutcomeName>;
-const realFactory: ExecFactory = (o) => {
+/** The real gRPC connection. */
+export const defaultExecFactory: ExecFactory = (o) => {
   const c = new SandboxExecConn(o);
   return {
     exec: c.exec,
     close: c.close,
     leaseControl: c.leaseControl,
     leaseKeepalive: c.leaseKeepalive,
+    leaseHint: c.leaseHint,
     process: c.process,
     release: c.release,
   };
+};
+
+/** A connection without lease hints (a test fake) fails a hint plainly. */
+const noHint: LeaseHintFn = async () => {
+  throw new Error('this connection has no lease hints');
 };
 
 /** A connection without release (a test fake, or a client before #338) fails a release plainly. */
@@ -116,7 +132,7 @@ export function jwtMode(token: string): SandboxModeName {
 }
 
 /** What the connection needs of a minted token: `lifetimeS` is `exp − iat`, 0 if unreadable. */
-function grantOf(t: SbxToken): SandboxTokenGrant {
+export function grantOf(t: SbxToken): SandboxTokenGrant {
   const times = jwtTimes(t.token);
   const lifetimeS = times && times.exp > times.iat ? times.exp - times.iat : 0;
   return {
@@ -276,7 +292,8 @@ export function sandboxTokenFn(
     return cur;
   };
   return {
-    token: async ({ force, minValidS, activity }) => grantOf(await get(force, minValidS, activity)),
+    token: async ({ force, minValidS, activity, signal }) =>
+      grantOf(await get(force, minValidS, activity, signal)),
     first: (signal?: AbortSignal, activity = true) => get(false, MIN_LEFT_S, activity, signal),
     force: (signal?: AbortSignal) => get(true, MIN_LEFT_S, true, signal),
   };
@@ -312,7 +329,8 @@ export interface OpenedExec {
   exec: Exec;
   close(): void;
   leaseControl: LeaseControlFn;
-  leaseKeepalive(): Promise<void>;
+  leaseKeepalive(s?: LeaseSessionFields): Promise<void>;
+  leaseHint: LeaseHintFn;
   /** The process calls (plan 5, spec §7). */
   process: ProcessCall;
   /** Releases the sandbox's workspace on its worker (#338): only at the sandbox's end. */
@@ -335,7 +353,7 @@ export interface OpenedExec {
 export async function openExec(
   ctx: { api: SandboxApiClient; execRecord?: ExecRecordTarget },
   id: string,
-  factory: ExecFactory = realFactory,
+  factory: ExecFactory = defaultExecFactory,
   o: {
     /** The client-side backstop beyond each Exec's timeout (sandbox-client's default: 90 s). */
     backstopMarginS?: number;
@@ -349,6 +367,8 @@ export async function openExec(
     signal?: AbortSignal;
     /** The first mint's activity hint (default true); false for a read (`sbx get`). */
     activity?: boolean;
+    /** `Exec.session_id` on every Exec (the MCP server's session). */
+    sessionId?: string;
   } & MintWait = {},
 ): Promise<OpenedExec> {
   const api = ctx.api;
@@ -378,6 +398,7 @@ export async function openExec(
     ...(o.backstopMarginS !== undefined ? { backstopMarginS: o.backstopMarginS } : {}),
     ...(sandboxExpiresAt ? { sandboxExpiresAt } : {}),
     ...(o.keepalive !== undefined ? { keepalive: o.keepalive } : {}),
+    ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
   });
   const tag = execTagger(ctx.execRecord, id);
   // A draining worker's refusal (decision 9): the command never started, so it is sent once
@@ -407,6 +428,7 @@ export async function openExec(
     close: c.close,
     leaseControl: c.leaseControl,
     leaseKeepalive: c.leaseKeepalive,
+    leaseHint: c.leaseHint ?? noHint,
     process,
     release: c.release ?? noRelease,
     remint: async (signal?: AbortSignal) => {
