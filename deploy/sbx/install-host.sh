@@ -964,12 +964,19 @@ check_worker_target() {
 }
 
 # check_shared: SBX_SHARED, when set, is an existing directory named by a plain absolute path (it goes
-# into the worker env as a line of its own). Sets W_ROOT_BASE, the directory the workspace roots go in.
+# into the worker env as a line of its own), and is neither SBX_SRV nor inside it nor around it: the
+# janitor frees SBX_SRV's workspaces, and only the owning worker may free a shared one. Sets
+# W_ROOT_BASE, the directory the workspace roots go in.
 check_shared() {
+  local shared srv
   W_ROOT_BASE="$SBX_SRV/workspaces"
   [[ -n "$SBX_SHARED" ]] || return 0
   [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE && -d "$SBX_SHARED" ]] ||
-    die "SBX_SHARED='$SBX_SHARED' must be an existing directory (the shared workspace storage), named by a plain absolute path"
+    die "SBX_SHARED='$SBX_SHARED' must be an existing directory (the shared workspace storage), named by an absolute path with no spaces and no trailing slash"
+  shared="$(cd "$SBX_SHARED" && pwd -P)" || die "cannot resolve SBX_SHARED='$SBX_SHARED'"
+  srv="$(cd "$SBX_SRV" && pwd -P)" || die "cannot resolve SBX_SRV='$SBX_SRV'"
+  [[ "$shared" != "$srv" && "$shared" != "$srv"/* && "$srv" != "$shared"/* ]] ||
+    die "SBX_SHARED='$SBX_SHARED' ($shared) must not be SBX_SRV ($srv), inside it or contain it: SBX_SRV is this host's own storage"
   W_ROOT_BASE="$SBX_SHARED/workspaces"
 }
 
@@ -1070,8 +1077,12 @@ check_lease_state() {
 # (<key>.json) whose `open` record is set, the ones the next start ends as worker_restart. The host
 # is read first, so an idle host asks systemd nothing; an inactive or failed unit has nothing a
 # start would not end too, but one between states (activating, deactivating, reloading) counts as active.
+# The leases are read in the workspace root (W_ROOT_BASE, check_shared): with SBX_SHARED, on the shared
+# root, read only, so from any host. There an open lease may be another host's (the owner of the root,
+# serving it), so the count fails closed and the refusal says so. A hung shared mount (CephFS) blocks
+# this read, and the install with it.
 check_worker_idle() {
-  local slice="${SBX_CGROUP_ROOT:-/sys/fs/cgroup}/sbx.slice/sbx-$1.slice" state="$SBX_SRV/workspaces/$1/.lease-state" d f vms=0 leases=0
+  local slice="${SBX_CGROUP_ROOT:-/sys/fs/cgroup}/sbx.slice/sbx-$1.slice" state="$W_ROOT_BASE/$1/.lease-state" d f vms=0 leases=0 shared=''
   for d in "$slice"/pool-*/; do
     d="${d%/}"
     [[ -d "$d" && "${d##*/}" =~ ^pool-[0-9]+$ ]] || continue
@@ -1092,7 +1103,9 @@ check_worker_idle() {
     *) return 0 ;;
     esac
   fi
-  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart). Re-run when it is idle, or pass --force to restart it anyway"
+  [[ -z "$SBX_SHARED" ]] ||
+    shared="; $state is on the shared root (SBX_SHARED), so its open leases may be served by another host: --force restarts this worker regardless"
+  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart). Re-run when it is idle, or pass --force to restart it anyway$shared"
 }
 
 # clear_boot_marker WORKER_ID: deletes the worker's lease boot marker, .lease-state/.boot, before the
@@ -1102,7 +1115,11 @@ check_worker_idle() {
 # known state, conservatively. A symlinked marker goes as the link (rm never follows it); the
 # directory itself was checked by check_lease_state.
 clear_boot_marker() {
-  local f="$SBX_SRV/workspaces/$1/.lease-state/.boot"
+  # Not on a shared root: this host may not own it, and nothing may write there before the worker
+  # attaches (attach-before-write, host failover spec §6.3). The worker's Adopt, after attach, writes
+  # the marker itself.
+  [[ -z "$SBX_SHARED" ]] || return 0
+  local f="$W_ROOT_BASE/$1/.lease-state/.boot"
   [[ -e "$f" || -L "$f" ]] || return 0
   rm -f -- "$f"
 }
@@ -1157,7 +1174,8 @@ install_worker() {
     record "file $ca"
   fi
   install -d -m 0700 "$SBX_SRV/workspaces/$id" "$(jail_dir "$id")"
-  [[ -z "$SBX_SHARED" ]] || install -d -m 0700 "$W_ROOT_BASE/$id"
+  # An existing shared root keeps its mode: other hosts' installs made it.
+  [[ -z "$SBX_SHARED" || -d "$W_ROOT_BASE/$id" ]] || install -d -m 0700 "$W_ROOT_BASE/$id"
   clear_boot_marker "$id"
   (
     umask 077
@@ -1690,6 +1708,8 @@ uninstall_worker() {
   fi
   systemctl daemon-reload
   log "left in place: $SBX_SRV/workspaces/$id and $(jail_dir "$id") (workspace data; remove by hand when no sandbox needs it)"
+  [[ -z "$SBX_SHARED" ]] ||
+    log "left in place: $SBX_SHARED/workspaces/$id (shared workspace data: do not remove it by hand while another host may serve worker $id)"
 }
 
 main() {

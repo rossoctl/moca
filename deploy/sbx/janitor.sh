@@ -211,7 +211,7 @@ fetch() {
 # §6.3) fails with one skip line, not an error: its root is on storage other hosts mount, where only
 # the worker that owns it may reclaim, and this janitor never learns which host that is.
 validate_root() {
-  local wrk="$1" root env idle sh_root
+  local wrk="$1" root env idle sh_root shared
   [[ "$wrk" =~ $WORKER_RE && -n "$SRV_REAL" ]] || return 1
   root="$SRV_REAL/workspaces/$wrk"
   if [[ -L "$root" || ! -d "$root" || "$(realpath "$root")" != "$root" ]]; then
@@ -219,7 +219,11 @@ validate_root() {
     return 1
   fi
   env="$SBX_ENV_DIR/workers/$wrk.env"
-  if [[ -f "$env" && "$(env_value SH_WORKSPACE_SHARED "$env")" == 1 ]]; then
+  # Any value but empty or 0 counts, so a hand-edited "1" or `1 ` (which systemd hands the worker as 1)
+  # fails safe.
+  shared=''
+  [[ ! -f "$env" ]] || shared="$(env_value SH_WORKSPACE_SHARED "$env")"
+  if [[ -n "$shared" && "$shared" != 0 ]]; then
     say "{\"janitor\":\"skip\",\"wrk\":\"$wrk\",\"why\":\"shared workspace root: the worker reclaims its own\"}"
     return 1
   fi

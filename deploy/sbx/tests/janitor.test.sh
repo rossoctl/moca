@@ -293,6 +293,18 @@ grep -qx '{"janitor":"skip","wrk":"sbx_default","why":"shared workspace root: th
 [[ -f "$D/$TERM_OLD/workspace.img" && -f "$D/$UNK_OLD/workspace.img" && -d "$D/.reclaiming-old" ]] ||
   fail "freed a workspace in the shared-mode worker's local root"
 [[ ! -e "$P/$PY_TERM" ]] || fail 'the other worker was not swept'
+# Fails safe: any value but empty or 0 is shared mode (systemd hands a quoted or padded 1 over as 1).
+for v in '"1"' '1 ' yes; do
+  printf 'SH_WORKSPACE_ROOT=%s\nSH_WORKSPACE_SHARED=%s\nSH_WORKSPACE_IDLE=216h\n' "$SH" "$v" >"$SBX_ENV_DIR/workers/sbx_default.env"
+  MOCK_STAT_PATH=.reclaiming-old MOCK_STAT_VAL=1000 bash "$J" >"$TMP/out" 2>&1 || fail 'janitor failed'
+  grep -q '"janitor":"skip","wrk":"sbx_default"' "$TMP/out" || fail "SH_WORKSPACE_SHARED=$v was not skipped"
+  [[ -f "$D/$TERM_OLD/workspace.img" && -d "$D/.reclaiming-old" ]] || fail "freed a workspace of a worker with SH_WORKSPACE_SHARED=$v"
+done
+# 0 is off: the root its env names is checked as before.
+printf 'SH_WORKSPACE_ROOT=%s\nSH_WORKSPACE_SHARED=0\nSH_WORKSPACE_IDLE=216h\n' "$D" >"$SBX_ENV_DIR/workers/sbx_default.env"
+bash "$J" >"$TMP/out" 2>&1 || fail 'janitor failed'
+! grep -q '"janitor":"skip"' "$TMP/out" || fail 'SH_WORKSPACE_SHARED=0 was skipped'
+[[ ! -e "$D/$TERM_OLD" ]] || fail 'SH_WORKSPACE_SHARED=0 did not free a terminated workspace'
 rm -rf "$TMP/shared"
 pass 'skips, with one skip line and not an error, a worker in shared mode: nothing of it freed'
 
