@@ -24,7 +24,7 @@ import {
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DEFAULT_CONFIG, saveAuth, saveConfig } from '../src/config.js';
 import { SBX_USAGE, sbxMain, sbxPaths } from '../src/sbx/cli.js';
-import { checkAgentConfig } from '../src/sbx/agent-config.js';
+import { checkAgentConfig, writeAgentConfig } from '../src/sbx/agent-config.js';
 import { hasUnpulled, MAX_FILE, MAX_STDOUT, repoId, type ChangeList } from '../src/sbx/push.js';
 import {
   MAX_DIR_FILES,
@@ -1537,6 +1537,17 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
     });
     expect(await h.run(['up', '--lease-hints'])).toBe(0);
     expect(JSON.parse(local(h)).hooks.Stop).toEqual([entry('Stop')]);
+    // After a downgrade (2.1.348 to CLAUDE_CURRENT's 2.1.304), the Interrupt hook goes too.
+    const down = harness();
+    writeAgentConfig(down.r, { leaseHints: true, claudeVersion: '2.1.348 (Claude Code)' });
+    expect(JSON.parse(local(down)).hooks).toHaveProperty('Interrupt');
+    expect(await down.run(['up', '--lease-hints'])).toBe(0);
+    expect(Object.keys(JSON.parse(local(down)).hooks)).toEqual([
+      'UserPromptSubmit',
+      'Stop',
+      'StopFailure',
+      'Notification',
+    ]);
   });
 
   it('up --no-lease-hints takes back the hooks and the opt-in, and leaves the rest', async () => {
@@ -1560,6 +1571,15 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
     expect(await fresh.run(['up', '--lease-hints'])).toBe(0);
     expect(await fresh.run(['rm'])).toBe(0);
     expect(local(fresh)).toBe('{}\n');
+    // Also when the developer took the hooks out by hand first: deleted, not just reported.
+    const byHand = harness();
+    expect(await byHand.run(['up', '--lease-hints'])).toBe(0);
+    writeFileSync(join(byHand.r, LOCAL), '{}\n');
+    expect(await byHand.run(['up', '--no-lease-hints'])).toBe(0);
+    expect(existsSync(join(byHand.r, LOCAL))).toBe(false);
+    withLocal(byHand, {});
+    expect(await byHand.run(['rm'])).toBe(0);
+    expect(local(byHand)).toBe('{}\n');
     // An empty one the developer wrote stays.
     const empty = harness();
     withLocal(empty, {});

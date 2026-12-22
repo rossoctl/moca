@@ -1590,8 +1590,12 @@ export function writeAgentConfig(
     if (Array.isArray(there) && there.some((x) => same(x, h.entry))) continue;
     addItems(localDoc!, h.path, [h.entry], recs);
   }
-  if (o.noLeaseHints && localDoc) {
-    for (const h of CLAUDE_HOOK_EVENTS) takeOut(['hooks', h.event]);
+  if ((o.leaseHints || o.noLeaseHints) && localDoc) {
+    // Our entries for events not installed now: all of them for --no-lease-hints, and after a
+    // Claude Code downgrade the ones it no longer has.
+    for (const h of CLAUDE_HOOK_EVENTS) {
+      if (!hooks.some((x) => x.path[1] === h.event)) takeOut(['hooks', h.event]);
+    }
     // The lists, and `hooks`, that an earlier `up` created and nothing is left in.
     const made = (prev?.json ?? [])
       .filter((r) => r.op === 'container' && r.file === localDoc.rel && r.path[0] === 'hooks')
@@ -1709,7 +1713,7 @@ export function writeAgentConfig(
   // The lease hooks' file stays out of git, by info/exclude (never .gitignore), unless it
   // already is.
   const exclude = o.leaseHints === true && !o.dryRun && localIgnored(root) === false;
-  if (o.dryRun || (!writes.length && !enteringCortex && !exclude))
+  if (o.dryRun || (!writes.length && !enteringCortex && !exclude && !dropLocal))
     return { changed, moved, removed };
 
   // The record first: if a write below fails, removal still knows what may have been added.
@@ -1737,9 +1741,9 @@ export function writeAgentConfig(
   // neither, and rm takes back the copy in settings.local.json (#1231).
   const first = localDoc ? writes.filter((w) => w.t.abs === localDoc.abs) : [];
   for (const w of [...first, ...writes.filter((w) => !first.includes(w))]) {
-    if (dropLocal && w.t.abs === localDoc?.abs) rmSync(w.t.abs, { force: true });
-    else writeAtomic(w.t.abs, w.body);
+    if (!(dropLocal && w.t.abs === localDoc?.abs)) writeAtomic(w.t.abs, w.body);
   }
+  if (dropLocal) rmSync(localDoc!.abs, { force: true });
   if (exclude) {
     // Appended, as the binding's line is: a linked or concurrently written file is kept.
     const f = excludeFile(root);
