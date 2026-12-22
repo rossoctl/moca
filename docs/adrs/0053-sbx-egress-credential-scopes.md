@@ -1,6 +1,6 @@
 # ADR-0053: Scope `sandbox-egress` credentials to sandbox labels; a scoped credential takes precedence over an unscoped one
 
-- **Status:** Proposed <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
+- **Status:** Accepted <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
 - **Date:** 2026-12-21
 - **Deciders:** MOCA team
 - **Spec:** [`../specs/2026-12-21-sbx-scoped-egress-credentials-design.md`](../specs/2026-12-21-sbx-scoped-egress-credentials-design.md)

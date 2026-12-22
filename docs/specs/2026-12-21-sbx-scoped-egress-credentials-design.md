@@ -5,7 +5,7 @@ v0.2 settles the two open items (§12) and records the builder review: the Kuber
 scopes, `mocactl` proves support before a scoped write, and `--here` handles older bindings.
 v0.3 (PR #1416 review): a rotation's `put` re-attaches the stored scope inside its write, and an
 entry with both shapes is unreadable, not unscoped (§3.2, §9).
-Status: Implemented (control plane and mocactl); live acceptance pending.
+Status: Implemented (control plane and mocactl); live acceptance passed 2026-12-21.
 Issue: [#1411](https://github.com/rossoctl/moca/issues/1411).
 Decision record: [ADR-0053](../adrs/0053-sbx-egress-credential-scopes.md).
 Builds on (reuse, no redesign):
