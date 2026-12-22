@@ -215,6 +215,11 @@ type Pool interface {
 	// adopt.go): it performs the start-up writes under WorkspaceRoot that New skipped and
 	// from then on serves. Once per pool; without SharedWorkspaces a no-op.
 	Adopt() error
+	// Kill SIGKILLs every VM the launcher has started, a lease VM gated by an Exec in flight
+	// included, and refuses any it starts after; it waits for no gate, guest or storage, and
+	// returns how many it signalled. The self-fence's first step (spec §6.3, kill.go); the
+	// pool is fit only for Close after it.
+	Kill() int
 	// Close stops the sweep and destroys everything. Beyond spec §4.1's listing:
 	// §6 requires a shutdown that leaves no orphan VMs.
 	Close() error

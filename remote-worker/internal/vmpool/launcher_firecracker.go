@@ -280,6 +280,8 @@ type firecrackerLauncher struct {
 	// cgroups hands out reusable per-VM cgroups (#258). Nil when ParentCgroup is unset, in which
 	// case jailer's own default placement is used and there is no cgroup of ours at all.
 	cgroups *cgroupPool
+	// live is every jailer this launcher started and has not killed, for KillAll (kill.go).
+	live *liveGroups
 }
 
 // NewFirecrackerLauncher validates opts, applies defaults, and returns a Launcher.
@@ -290,7 +292,7 @@ func NewFirecrackerLauncher(opts FirecrackerOptions) (Launcher, error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
-	l := &firecrackerLauncher{opts: opts}
+	l := &firecrackerLauncher{opts: opts, live: newLiveGroups(fcKillProcessGroup)}
 	if opts.ParentCgroup != "" {
 		l.cgroups = newCgroupPool(opts.ParentCgroup, opts.CgroupMemoryMaxBytes, opts.cgroupRoot)
 	}
@@ -298,6 +300,10 @@ func NewFirecrackerLauncher(opts FirecrackerOptions) (Launcher, error) {
 }
 
 func (l *firecrackerLauncher) Kind() VMMKind { return Firecracker }
+
+// KillAll implements groupKiller: Pool.Kill's SIGKILL of every jailer's process group, a
+// restore's still in flight included, and a refusal of every restore after it.
+func (l *firecrackerLauncher) KillAll() int { return l.live.killAll() }
 
 // WorkspaceImage implements workspaceImager: the run's ext4 image, which the VMM writes
 // without fsync (the drive has no cache_type, so Firecracker runs it Unsafe), so the pool
@@ -414,6 +420,7 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 			if err := fcKillProcessGroup(pid); err != nil && !fcProcessNotFound(err) {
 				errs = append(errs, fmt.Errorf("kill -%d: %w", pid, err))
 			}
+			l.live.remove(pid)
 			_ = cmd.Wait()
 		}
 		// SIGKILL, then Unregister, then unlink (P4.1 §6): nothing the dead guest could still
@@ -623,6 +630,11 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	if err := cmd.Start(); err != nil {
 		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: start jailer: %w", req.ID, err), cleanup())
 	}
+	// Recorded for KillAll before anything waits on the jailer, so a self-fence during the
+	// socket wait or the load reaches it. After a KillAll, cleanup kills it at once.
+	if !l.live.add(cmd.Process.Pid) {
+		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: %w", req.ID, errLauncherKilled), cleanup())
+	}
 
 	// phSpawn times cmd.Start() RETURNING, which is all it ever measured -- it used to be
 	// logged as jailer_us and read as the jailer's work (#328). The jailer's actual chroot
@@ -702,6 +714,7 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 		console:       jailerOut,
 		jailRoot:      jailRoot,
 		bindWorkspace: l.opts.BindWorkspace,
+		live:          l.live,
 		cgroups:       l.cgroups,
 		cgroupRel:     cgroupRel,
 		apiSockHost:   apiSockHost,
@@ -1218,6 +1231,9 @@ type firecrackerVM struct {
 	// bindWorkspace is FirecrackerOptions.BindWorkspace at restore: the jail's workspace.img is
 	// a mount, which Reap unmounts before it removes the jail.
 	bindWorkspace bool
+	// live is the launcher's KillAll record; kill removes this VM's group from it. Nil for a
+	// VM built outside the launcher.
+	live *liveGroups
 	// console is cmd's stdout and stderr: the guest's serial port, Firecracker's log and
 	// the jailer's own errors, last jailerOutputTail bytes only. The restore reads it for
 	// its error message; it is kept here for the VM's life because a guest that dies
@@ -1578,6 +1594,7 @@ func (v *firecrackerVM) kill(waitForBarrier bool) error {
 	if err := fcKillProcessGroup(pid); err != nil && !fcProcessNotFound(err) {
 		errs = append(errs, fmt.Errorf("kill -%d: %w", pid, err))
 	}
+	v.live.remove(pid)
 	phKill := time.Since(killStart)
 	var phBarrier time.Duration
 	seen := false
