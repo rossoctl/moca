@@ -118,6 +118,10 @@ SH_OIDC_ENROLL_GROUP=<group>       # membership in this group enrolls
   store and nothing needs syncing.
 - **The mark rides the signed API token and the refresh family,** so a user who leaves the group
   stays enrolled until their next login.
+- **Egress credentials follow the refresh family.** The proxy's lookup runs without the user's
+  token, so it counts the user as enrolled while one of their logins that carried the mark is
+  still live. Once those logins are revoked or expire, the sandbox's credentials stop being
+  injected.
 - **A missing claim reads as no groups.** A claim that is absent, or not an array of strings,
   enrolls nobody; the login itself still succeeds, and the other enrollment sources still apply.
 - **`SH_OIDC_ENROLL_GROUP` needs `SH_OIDC_GROUP_CLAIM`,** or the control plane refuses to boot. On

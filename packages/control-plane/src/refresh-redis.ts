@@ -39,6 +39,7 @@ export interface RefreshRedisLike {
   ): Promise<unknown>;
   zRange(key: string, start: number, stop: number): Promise<string[]>;
   zRem(key: string, member: string): Promise<unknown>;
+  hmGet(key: string, fields: string[]): Promise<(string | null)[]>;
 }
 
 export const DEFAULT_REFRESH_PREFIX = 'sh:cp:';
@@ -304,6 +305,35 @@ export class RedisRefreshStore implements RefreshStore {
         if (r === -1) await this.redis.zRem(owner, fid);
       }
       return revoked;
+    });
+  }
+
+  idpEnrolledNow(subject: string, nowMs: number): Promise<boolean> {
+    return this.guard(async () => {
+      const owner = this.ownerKey(subject);
+      for (const fid of await this.redis.zRange(owner, 0, -1)) {
+        const [idp, revokedAt, absExp, idleExp] = await this.redis.hmGet(this.familyKey(fid), [
+          'idpEnrolled',
+          'revokedAt',
+          'absExp',
+          'idleExp',
+        ]);
+        // The family's TTL already took it: drop the dangling member, as revokeAllFor does.
+        if (absExp === null) {
+          await this.redis.zRem(owner, fid);
+          continue;
+        }
+        // Live as ROTATE judges it: not revoked, before both limits.
+        if (
+          idp === '1' &&
+          !revokedAt &&
+          nowMs < Number(absExp) &&
+          idleExp !== null &&
+          nowMs < Number(idleExp)
+        )
+          return true;
+      }
+      return false;
     });
   }
 }

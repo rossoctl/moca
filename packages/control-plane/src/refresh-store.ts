@@ -88,6 +88,12 @@ export interface RefreshStore {
   ): Promise<boolean>;
   /** How many of the subject's families this call revoked. */
   revokeAllFor(subject: string, nowMs: number): Promise<number>;
+  /**
+   * Whether the subject holds a live family (not revoked, not idle- or abs-expired, judged as
+   * `rotate` judges it) whose login carried the IdP-group mark (#1282). For a caller with no token of
+   * the subject's to read the claim from: the egress lookup, which runs on a host token (#1425).
+   */
+  idpEnrolledNow(subject: string, nowMs: number): Promise<boolean>;
 }
 
 export type AuditFields = Record<string, string>;
@@ -251,5 +257,19 @@ export class MemoryRefreshStore implements RefreshStore {
       if (f.subject === subject && this.revokeFamily(fid, nowMs, 'logout_all')) n++;
     }
     return n;
+  }
+
+  async idpEnrolledNow(subject: string, nowMs: number): Promise<boolean> {
+    for (const f of this.families.values()) {
+      if (
+        f.subject === subject &&
+        f.idpEnrolled === true &&
+        f.revokedAt === undefined &&
+        nowMs < f.absExp &&
+        nowMs < f.idleExp
+      )
+        return true;
+    }
+    return false;
   }
 }

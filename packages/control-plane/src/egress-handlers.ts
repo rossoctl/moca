@@ -115,7 +115,13 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
     // The route gate, not the login gate: on `combined` login is open, the sandbox service is not.
     // Roles and store enrollment now, as a request of the owner's would be.
     const m = await membershipNow(deps, owner, deps.identity.rolesFor(owner));
-    if (!isEnrolledForSandbox(owner, m.roles, deps.config, m.enrolled)) return none();
+    // The IdP-group mark (#1282) is a claim on the owner's own tokens, and this call runs on a host
+    // token: read it from the owner's live refresh families instead, which carry it to every token
+    // they mint. Asked only when nothing cheaper enrolls (#1425).
+    const enrolled = (idp: boolean) =>
+      isEnrolledForSandbox(owner, m.roles, deps.config, m.enrolled || idp);
+    if (!enrolled(false) && !enrolled(await deps.refresh.idpEnrolledNow(owner, deps.now())))
+      return none();
 
     // 3. Credentials: one element per (credential, matching destination entry).
     const elements: Element[] = [];

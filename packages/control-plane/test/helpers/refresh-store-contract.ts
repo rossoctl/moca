@@ -535,6 +535,62 @@ export function refreshStoreContract(name: string, make: MakeStore): void {
       expect(result).toEqual({ ok: false, reason: 'idle_expired' });
     });
 
+    describe('idpEnrolledNow (#1425)', () => {
+      const marked = (subject = 'github:1', nowMs = T0) =>
+        cur().store.issue({
+          subject,
+          displayName: 'Ada',
+          label: 'laptop',
+          nowMs,
+          idpEnrolled: true,
+        });
+
+      it('is false for a subject with no family, or only unmarked ones', async () => {
+        await setup();
+        expect(await cur().store.idpEnrolledNow('github:1', T0)).toBe(false);
+        await login();
+        expect(await cur().store.idpEnrolledNow('github:1', T0)).toBe(false);
+      });
+
+      it('is true while a marked family is live, for that subject only', async () => {
+        await setup();
+        await login();
+        await marked();
+        expect(await cur().store.idpEnrolledNow('github:1', T0 + 60 * S)).toBe(true);
+        expect(await cur().store.idpEnrolledNow('github:2', T0 + 60 * S)).toBe(false);
+      });
+
+      it('is false once the marked family is revoked, by logout or logout_all', async () => {
+        await setup();
+        const i = await marked();
+        await cur().store.revoke(i.refreshToken, T0 + S);
+        expect(await cur().store.idpEnrolledNow('github:1', T0 + 2 * S)).toBe(false);
+        await marked('github:1', T0 + 3 * S);
+        await cur().store.revokeAllFor('github:1', T0 + 4 * S);
+        expect(await cur().store.idpEnrolledNow('github:1', T0 + 5 * S)).toBe(false);
+      });
+
+      it('is false once the marked family is idle- or abs-expired, judged as rotate judges it', async () => {
+        await setup({ idleTtlS: 60, maxTtlS: 100, graceS: 30 });
+        const i = await marked();
+        expect(await cur().store.idpEnrolledNow('github:1', T0 + 59 * S)).toBe(true);
+        expect(await cur().store.idpEnrolledNow('github:1', T0 + 60 * S)).toBe(false);
+        // A rotation slides idle, so the family is live again until the absolute limit.
+        const r = await cur().store.rotate(i.refreshToken, T0 + 50 * S);
+        expect(r).toMatchObject({ ok: true });
+        expect(await cur().store.idpEnrolledNow('github:1', T0 + 99 * S)).toBe(true);
+        expect(await cur().store.idpEnrolledNow('github:1', T0 + 100 * S)).toBe(false);
+      });
+
+      it('is true when any live family is marked, though another is revoked', async () => {
+        await setup();
+        const i = await marked();
+        await marked('github:1', T0 + S);
+        await cur().store.revoke(i.refreshToken, T0 + 2 * S);
+        expect(await cur().store.idpEnrolledNow('github:1', T0 + 3 * S)).toBe(true);
+      });
+    });
+
     it('never writes a token or a hash into the audit stream', async () => {
       await setup();
       const i = await login();

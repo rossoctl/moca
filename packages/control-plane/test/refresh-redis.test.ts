@@ -134,6 +134,9 @@ describe('RedisRefreshStore, Redis-only behaviour', () => {
       zRange: async () => {
         throw new Error('ECONNREFUSED');
       },
+      hmGet: async () => {
+        throw new Error('ECONNREFUSED');
+      },
       zRem: async () => {
         throw new Error('ECONNREFUSED');
       },
@@ -225,6 +228,7 @@ describe('RedisRefreshStore, Redis-only behaviour', () => {
       },
       zRange: (k, a, b) => redis.zRange(k, a, b),
       zRem: (k, m) => redis.zRem(k, m),
+      hmGet: (k, f) => redis.hmGet(k, f),
     };
     const prefix = `test:refresh:${process.pid}:${randomUUID()}:`;
     const store = new RedisRefreshStore(spy, POLICY, prefix);

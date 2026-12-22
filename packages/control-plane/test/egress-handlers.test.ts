@@ -174,6 +174,42 @@ describe('lookupEgressCredential', () => {
     );
   });
 
+  describe('an owner enrolled by IdP group, not on the allowlist (#1425)', () => {
+    const login = (idpEnrolled: boolean) =>
+      d.refresh.issue({
+        subject: ALICE,
+        displayName: 'Alice',
+        label: 'laptop',
+        nowMs: NOW_MS - 1000,
+        ...(idpEnrolled ? { idpEnrolled } : {}),
+      });
+    beforeEach(() => {
+      d.config.sandbox!.allowedSubjects = [];
+    });
+
+    it('is served while a login carrying the group mark is live', async () => {
+      await login(true);
+      const r = await call(d, KVM, { sandbox: sbxA, host: 'github.com' });
+      expect(r.status).toBe(200);
+      expect((r.body as Body).credentials.map((c) => c.name)).toEqual(['gh']);
+    });
+
+    it('answers no_credential with only an unmarked login', async () => {
+      await login(false);
+      expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
+        'no_credential',
+      );
+    });
+
+    it('answers no_credential once the marked login is logged out everywhere', async () => {
+      await login(true);
+      await d.refresh.revokeAllFor(ALICE, NOW_MS - 500);
+      expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
+        'no_credential',
+      );
+    });
+  });
+
   it('returns every path-scoped credential for a gateway host, longest prefix first', async () => {
     const r = await call(d, KVM, { sandbox: sbxA, host: 'mcp.corp' });
     const c = (r.body as Body).credentials;
