@@ -127,6 +127,13 @@ type FirecrackerOptions struct {
 	Egress EgressBinder
 	// EgressPort is the guest-initiated vsock port. Defaults to 1025 when zero.
 	EgressPort uint32
+
+	// BindWorkspace puts the run's workspace.img into the jail as a read-write bind mount over
+	// an empty file instead of a hardlink. A hardlink needs the jail and the run's image on one
+	// filesystem, which a shared workspace root (on another filesystem than ChrootBase) is not.
+	// Every jail removal then unmounts first and keeps the jail if that fails (jail_mount.go).
+	// Linux only. False is the hardlink, exactly as before.
+	BindWorkspace bool
 }
 
 func (o *FirecrackerOptions) setDefaults() {
@@ -424,8 +431,19 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 		if egressLn != nil {
 			_ = egressLn.Close() // unlinks the path (ListenUnix's unlink-on-close)
 		}
-		if err := os.RemoveAll(jailRoot); err != nil {
-			errs = append(errs, fmt.Errorf("remove jail %s: %w", jailRoot, err))
+		// Bind mode unmounts workspace.img first on every failure path, including the ones before
+		// it was mounted (nothing mounted is nil), and keeps the jail when that fails: RemoveAll
+		// would otherwise unlink through the mount into the run's image.
+		var unmountErr error
+		if l.opts.BindWorkspace {
+			if unmountErr = unmountJailWorkspace(jailRoot); unmountErr != nil {
+				errs = append(errs, unmountErr)
+			}
+		}
+		if unmountErr == nil {
+			if err := os.RemoveAll(jailRoot); err != nil {
+				errs = append(errs, fmt.Errorf("remove jail %s: %w", jailRoot, err))
+			}
 		}
 		// The same per-VM cgroup Destroy removes (#255), on the path that actually
 		// provokes the leak. cleanup() runs after cmd.Start(), so jailer has already
@@ -531,10 +549,28 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	}
 	phWsImg = time.Since(phaseStart) - phPrep
 	workspaceDst := filepath.Join(jailRoot, "workspace.img")
-	_ = os.Remove(workspaceDst)
-	if err := os.Link(imgPath, workspaceDst); err != nil {
-		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: hardlink workspace.img: %w", req.ID, err), cleanup())
+	if l.opts.BindWorkspace {
+		// A stale mount from an aborted attempt at this id is unmounted before the file under it
+		// is removed: never unlink through a mount.
+		if err := unmountFile(workspaceDst); err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: restore %s: unmount stale workspace.img: %w", req.ID, err), cleanup())
+		}
+		_ = os.Remove(workspaceDst)
+		f, err := os.OpenFile(workspaceDst, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: restore %s: create workspace.img mount point: %w", req.ID, err), cleanup())
+		}
+		_ = f.Close()
+		if err := bindMount(imgPath, workspaceDst); err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: restore %s: bind-mount workspace.img: %w", req.ID, err), cleanup())
+		}
+	} else {
+		_ = os.Remove(workspaceDst)
+		if err := os.Link(imgPath, workspaceDst); err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: restore %s: hardlink workspace.img: %w", req.ID, err), cleanup())
+		}
 	}
+	// Through the bind mount as through the hardlink, this reaches the run's image inode.
 	if err := os.Chown(workspaceDst, l.opts.UID, l.opts.GID); err != nil {
 		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: chown workspace.img to %d:%d: %w", req.ID, l.opts.UID, l.opts.GID, err), cleanup())
 	}
@@ -665,6 +701,7 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 		cmd:           cmd,
 		console:       jailerOut,
 		jailRoot:      jailRoot,
+		bindWorkspace: l.opts.BindWorkspace,
 		cgroups:       l.cgroups,
 		cgroupRel:     cgroupRel,
 		apiSockHost:   apiSockHost,
@@ -1178,6 +1215,9 @@ type firecrackerVM struct {
 
 	cmd      *exec.Cmd // the jailer process; execve's into FirecrackerBin, same pid
 	jailRoot string
+	// bindWorkspace is FirecrackerOptions.BindWorkspace at restore: the jail's workspace.img is
+	// a mount, which Reap unmounts before it removes the jail.
+	bindWorkspace bool
 	// console is cmd's stdout and stderr: the guest's serial port, Firecracker's log and
 	// the jailer's own errors, last jailerOutputTail bytes only. The restore reads it for
 	// its error message; it is kept here for the VM's life because a guest that dies
@@ -1668,8 +1708,18 @@ func (v *firecrackerVM) Reap() error {
 			inv.owned, inv.ownedBytes, inv.ownedBlocks512)
 	}
 	removeAllStart := time.Now()
-	if err := os.RemoveAll(v.jailRoot); err != nil {
-		errs = append(errs, fmt.Errorf("remove jail %s: %w", v.jailRoot, err))
+	// Bind mode: unmount, and keep a jail whose unmount failed, since RemoveAll would unlink
+	// through the mount into the run's image. The rest of the teardown still runs.
+	var unmountErr error
+	if v.bindWorkspace {
+		if unmountErr = unmountJailWorkspace(v.jailRoot); unmountErr != nil {
+			errs = append(errs, unmountErr)
+		}
+	}
+	if unmountErr == nil {
+		if err := os.RemoveAll(v.jailRoot); err != nil {
+			errs = append(errs, fmt.Errorf("remove jail %s: %w", v.jailRoot, err))
+		}
 	}
 	phRemoveAll = time.Since(removeAllStart)
 	// Issue #255. Until this existed, the per-VM cgroup was removed only by SweepOrphans,
