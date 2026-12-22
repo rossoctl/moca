@@ -51,6 +51,13 @@ export const WORKER_WITHOUT_RELEASE =
 export const LEASE_HINTS_CAPABILITY = 'sbx:lease-hints-v1';
 
 /**
+ * The reserved Hello capability of a worker that reads a Welcome frame. The relay writes one Welcome
+ * per accepted Hello, and only to a worker that lists this; a worker from before it would drop the
+ * frame unread. A refused Hello (bad token, duplicate sandboxId) gets none.
+ */
+export const WELCOME_CAPABILITY = 'sbx:welcome-v1';
+
+/**
  * The largest LeaseHintRequest or LeaseKeepaliveRequest the relay forwards, in encoded bytes. Both
  * are forwarded as the client sent them, so the cap keeps a token holder from pushing large frames
  * down every relay-to-worker stream; real ones are well under 1 KiB.
@@ -635,6 +642,10 @@ export function createRelay(deps: RelayDeps): Relay {
         // is FIFO, so the DEL reaches Redis first and no reader sees a present sandbox with a stale mark.
         void deps.detach?.clear(id).catch((e) => console.error('detach mark clear failed', e));
         putPresence(id, session, rec);
+        // epochChecked stays false until this relay enforces the ownership-epoch check itself.
+        if (frame.hello.capabilities.includes(WELCOME_CAPABILITY)) {
+          stream.write({ welcome: { epochChecked: false } });
+        }
         return;
       }
       // chunk/end/error/lease frames are dispatched to the per-reqId sink registered by routeExec
