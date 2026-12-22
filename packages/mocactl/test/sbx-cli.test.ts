@@ -132,6 +132,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         'codex',
         'mcp',
         'hint',
+        'hook',
         'run',
         'put',
         'status',

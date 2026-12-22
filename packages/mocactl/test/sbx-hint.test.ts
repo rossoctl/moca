@@ -16,8 +16,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { sbxMain } from '../src/sbx/cli.js';
 import type { ExecFactory } from '../src/sbx/exec.js';
 import {
+  ANCESTRY_MAX_DEPTH,
   agentName,
   hintSessions,
+  makeProcOf,
+  nearestAgent,
+  type ProcInfo,
   liveSessions,
   makeProbe,
   publishSession,
@@ -179,6 +183,61 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
     expect(w.conn.hints).toMatchObject([{ sessionId: S2, kind: 'turn-start' }]);
   });
 
+  it("sends with a hook's seq, at_ms, agent and conversation", async () => {
+    const w = world({ records: [rec(S1, { agent: 'claude' })] });
+    const handed = ['--seq', '42', '--at-ms', '1700000000000', '--agent', 'claude-code'];
+    expect(await w.run(['hint', 'turn-end', ...handed, '--conversation', 'c-1'])).toBe(0);
+    expect(w.conn.hints).toEqual([
+      {
+        sessionId: S1,
+        kind: 'turn-end',
+        seq: 42,
+        agent: 'claude-code',
+        atUnixMs: 1_700_000_000_000,
+        conversationId: 'c-1',
+      },
+    ]);
+  });
+
+  it("of two live sessions, names its agent's; none with no match or several", async () => {
+    const two = [
+      rec(S1),
+      rec(S2, { pid: 4343, ppid: 5000, startTime: 'Mon Dec 21 09:05:00 2026' }),
+    ];
+    const w = world({ records: two });
+    const hookRun = ['hint', 'turn-end', '--agent-pid', '5000', '--hook-event'];
+    expect(await w.run([...hookRun, 'Interrupt'])).toBe(0);
+    expect(w.conn.hints).toMatchObject([{ sessionId: S2 }]);
+    expect(w.hintLines().at(-1)).toMatchObject({
+      via: 'hook',
+      hook_event: 'Interrupt',
+      outcome: 'sent',
+    });
+    // A name that is not one word is left out of the line.
+    expect(await w.run([...hookRun, 'Stop\nx'])).toBe(0);
+    expect(w.hintLines().at(-1)).not.toHaveProperty('hook_event');
+    expect(await w.run(['hint', 'turn-end', '--session', S2, '--hook-event', 'Stop'])).toBe(0);
+    expect(w.hintLines().at(-1)).not.toHaveProperty('hook_event');
+    w.io.errs.length = 0;
+    const both = world({ records: [rec(S1), { ...two[1]!, ppid: 4000 }] });
+    expect(await both.run(['hint', 'turn-end', '--agent-pid', '4000'])).toBe(0);
+    expect(both.io.errs).toEqual([
+      expect.stringMatching(/this hook's agent has 2 live `sbx mcp` here$/),
+    ]);
+  });
+
+  it("a hook's hint never reaches the one live session of another agent", async () => {
+    const w = world({ records: [rec(S1)] });
+    for (const pid of ['900', '0']) {
+      w.io.errs.length = 0;
+      expect(await w.run(['hint', 'turn-end', '--agent-pid', pid])).toBe(0);
+      expect(w.io.errs).toEqual([
+        expect.stringMatching(/this hook's agent has no live `sbx mcp` here$/),
+      ]);
+    }
+    expect(w.conn.hints).toEqual([]);
+  });
+
   const nothing: [string, Partial<Parameters<typeof world>[0]>, string[], RegExp][] = [
     ['no record', {}, [], /no live `sbx mcp` here$/],
     [
@@ -240,7 +299,7 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
     [
       "the relay's UNIMPLEMENTED (an older relay)",
       { answer: () => LeaseControlError.fromStatus(12, 'unknown method LeaseHint') },
-      /not sent \(failed\): unknown method LeaseHint$/,
+      /not sent: the relay does not take lease hints yet \(it predates them\)$/,
       1,
     ],
     [
@@ -334,6 +393,15 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
       [['hint', 'turn-over'], /hint takes one KIND: turn-start, turn-end.*\(got 'turn-over'\)$/],
       [['hint'], /hint takes one KIND/],
       [['hint', 'turn-end', '--json'], /Unknown option '--json'/],
+      [['hint', 'turn-end', '--seq', '1e3'], /--seq, --at-ms and --agent-pid take a whole number$/],
+      [
+        ['hint', 'turn-end', '--at-ms', '1.5'],
+        /--seq, --at-ms and --agent-pid take a whole number$/,
+      ],
+      [
+        ['hint', 'turn-end', '--agent-pid', '4,5'],
+        /--seq, --at-ms and --agent-pid take a whole number$/,
+      ],
     ];
     for (const [args, why] of cases) {
       w.io.errs.length = 0;
@@ -483,8 +551,58 @@ describe('the session records (lease hints spec §3.3)', () => {
     expect(gone.startTime(42)).toBeUndefined();
   });
 
+  it('reads processes from /proc on Linux, from one ps elsewhere', () => {
+    const read: string[] = [];
+    const ran: string[][] = [];
+    const linux = makeProcOf({
+      platform: 'linux',
+      readFile: (p) => (read.push(p), '42 (a) b) S 7 2 3'),
+      run: () => '',
+    });
+    expect(linux(42)).toEqual({ ppid: 7, comm: 'a) b' });
+    expect(read).toEqual(['/proc/42/stat']);
+    const ps = makeProcOf({
+      platform: 'darwin',
+      readFile: () => '',
+      run: (_c, args) => (ran.push(args), '   42     7 /bin/zsh\n    7     1 /opt/my app\n'),
+    });
+    expect([ps(42), ps(7), ps(9)]).toEqual([
+      { ppid: 7, comm: '/bin/zsh' },
+      { ppid: 1, comm: '/opt/my app' },
+      undefined,
+    ]);
+    expect(ran).toEqual([['-A', '-o', 'pid=,ppid=,comm=']]);
+  });
+
+  it('finds the nearest agent: the first ancestor not a shell, pid 1 included', () => {
+    const of = (t: Record<number, ProcInfo>) => (p: number) => t[p];
+    // A nested agent (claude B run from window A's bash) is the nearest, not A.
+    expect(
+      nearestAgent(
+        10,
+        of({
+          10: { ppid: 20, comm: 'sh' },
+          20: { ppid: 30, comm: 'claude' },
+          30: { ppid: 40, comm: 'bash' },
+          40: { ppid: 1, comm: 'claude' },
+        }),
+      ),
+    ).toBe(20);
+    expect(
+      nearestAgent(10, of({ 10: { ppid: 1, comm: '/bin/sh' }, 1: { ppid: 0, comm: 'node' } })),
+    ).toBe(1);
+    expect(
+      nearestAgent(10, of({ 10: { ppid: 1, comm: 'zsh' }, 1: { ppid: 0, comm: 'sh' } })),
+    ).toBeUndefined();
+    expect(nearestAgent(10, of({ 10: { ppid: 20, comm: 'sh' } }))).toBeUndefined();
+    let reads = 0;
+    expect(nearestAgent(1000, (p) => (reads++, { ppid: p - 1, comm: 'fish' }))).toBeUndefined();
+    expect(reads).toBe(ANCESTRY_MAX_DEPTH);
+  });
+
   it('clips the agent to 128 bytes of UTF-8 at a character boundary, with no control character', () => {
     expect(agentName('claude-code')).toBe('claude-code');
+    expect(agentName('codex-mcp-client')).toBe('codex');
     expect(agentName(undefined)).toBeUndefined();
     expect(agentName('a\u0000b\nc\u0085d\u2028e\u2029f')).toBe('abcdef');
     const long = agentName('é'.repeat(100))!;

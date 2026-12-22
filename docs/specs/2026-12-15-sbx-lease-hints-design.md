@@ -1,6 +1,6 @@
 # `sbx` lease hints: report a session's turns so the worker can end an idle lease sooner — Design
 
-Version: 0.6 — December 21, 2026
+Version: 0.7 — December 21, 2026
 Status: Accepted (2026-12-16).
 Decision record: [ADR-0052](../adrs/0052-sbx-lease-hints.md).
 v0.2 aligns the direct path with the agreed design: it names an MCP server's session and carries every hint until the MCP server's socket ships (§2, §3.3, §4.1, §9).
@@ -8,6 +8,7 @@ v0.3 records the relay's limits from the first implementation (§3.3).
 v0.4 records what shadow mode logs and counts: facts only, scored afterwards (§3.3, §5, §8).
 v0.5 records the hint-only token as built: its mint, a relay that predates it, and why it is a scope (§2, §3.1, §5, §7).
 v0.6 records the senders as built: `seq` in microseconds, the opt-in startup beat, the session record, and the MCP server as `session-end`'s only sender (§2, §3.3, §5).
+v0.7 records the Claude Code adapter as built: detached sending, the window picked by its nearest agent, its install, and the shadow gate metric (§3.3, §4.6, §5, §8, §9, §10).
 Builds on:
 
 - [Lease mode](2026-11-08-sbx-lease-mode-design.md) (ADR-0048): the lease, its idle timeout and its ends.
@@ -110,7 +111,7 @@ SH_LEASE_TIMING_BY_AGENT='codex=after_turn:<s>'                              # l
 # senders (mocactl)
 mocactl sbx hint turn-end                          # via the session's MCP server
 mocactl sbx hint turn-end --session S              # names the session, if S is a live MCP server's record
-mocactl sbx hook stop --agent claude-code          # an agent's adapter, hook JSON on stdin; sbx up installs it
+mocactl sbx hook Stop --agent claude-code          # an agent's adapter, hook JSON on stdin; sbx up installs it
 mocactl sbx up --session-kind unattended           # later: the session's kind, in the MCP server's config
 ```
 
@@ -179,9 +180,13 @@ Each value is at least `LeaseIdleMin` (30 s today) and at most the lease's idle 
 | `UserPromptSubmit`                                                 | `turn-start`                                                                                                      |
 | `Interrupt` (v2.1.335+: `Esc`, `Ctrl+C` or a denial ends the turn) | `turn-end`                                                                                                        |
 | `Notification` with `permission_prompt`                            | `waiting-on-user` (it fires about 6 s into the prompt, later while the user types)                                |
+| `Notification` with `elicitation_dialog`                           | `waiting-on-user`: an MCP server asks the user                                                                    |
 | `Notification` with `idle_prompt`                                  | none: it fires about 60 s after Claude finishes, when the user has already been idle                              |
-| `StopFailure` (the turn ends on an API error)                      | `turn-end`                                                                                                        |
+| `StopFailure` (v2.1.78+: the turn ends on an API error)            | `turn-end`                                                                                                        |
 | `SessionEnd`                                                       | none: the MCP server sends `session-end` (§4.6); `SessionEnd` also fires on `/clear`, with the session still live |
+| `SubagentStop`, `PreCompact`, `SessionStart`                       | none, and not installed (`SubagentStop`'s absence is the subagent filter **Sessions** requires)                   |
+
+The hook (`sbx hook EVENT --agent claude-code`, installed by `sbx up --lease-hints` for the events the installed Claude Code has) reads the event's JSON from stdin, stamps `seq` and `at_unix_ms`, finds its agent, starts `sbx hint` detached with those and the agent's pid, holding none of its stdio, and exits 0 with no output. It sends the hook's `session_id` as `conversation_id`, so `/clear` starts a new conversation in the same MCP session.
 
 ```mermaid
 flowchart LR
@@ -201,11 +206,11 @@ flowchart LR
   relay -- "LeaseHintFrame, unchanged" --> worker
 ```
 
-**Path.** The first release sends every hint over the **direct path**: `sbx hint` mints a hint-only token (`scope: ["lease-hint"]`, with `activity: false`, unlike `sbx reset`) and sends the hint to the relay itself. It names the MCP server's session from its record in `.sbx/run/`, and only when exactly one live server has a record for the repository: the record holds the server's PID and start time, and a server is live while both match a running process (later, while its socket answers). With two or none it sends nothing, and with two `sbx get` and `sbx doctor` say so (§10). `--session S` names the session directly, for a sender that knows it (such as Cortex, from a tool result), and only if S is a live server's record; otherwise it too sends nothing. Once finding a hook's own MCP server is verified per agent (§10), a hook passes the hint to its window's MCP server (`mocactl sbx mcp`, which holds a token and a relay connection) over an owner-only Unix socket under `.sbx/run/`, with no mint per hint; a path too long for a Unix socket goes under mocactl's state directory instead (`run/<hash of the repository root>/<session>.sock`, also owner-only). The hook finds the server through the agent process they share, walking up the process tree for an in-process plugin (Pi, OpenCode; to verify per agent). A `sandbox/v1` caller that tags its own Execs with `session_id` can send `LeaseHint` itself.
+**Path.** The first release sends every hint over the **direct path**: `sbx hint` mints a hint-only token (`scope: ["lease-hint"]`, with `activity: false`, unlike `sbx reset`) and sends the hint to the relay itself. It names the MCP server's session from its record in `.sbx/run/`, and only when exactly one live server has a record for the repository: the record holds the server's PID and start time, and a server is live while both match a running process (later, while its socket answers). With two or none it sends nothing, and with two `sbx get` and `sbx doctor` say so. A hook's hint goes only to the live record whose `ppid` is the hook's agent, even when it is the only live record; with no such record, or several, it sends nothing. The agent is the nearest ancestor that is not a shell (`sh`, `bash`, `zsh`, `dash`, `fish`), walking up from the hook's parent (`/proc/<pid>/stat` on Linux, one `ps` elsewhere; at most 16 levels, pid 1 included); with none found the hook passes 0, and nothing is sent. Headless `claude -p` closes its MCP server right after `Stop`, so a late `Stop` hint must not reach another window's; and a `claude -p` that window A's Bash tool runs in the same repository is its own agent, so its hints never reach A's. `--session S` names the session directly, for a sender that knows it (such as Cortex, from a tool result), and only if S is a live server's record; otherwise it too sends nothing. Later, a hook passes the hint to its window's MCP server (`mocactl sbx mcp`, which holds a token and a relay connection) over an owner-only Unix socket under `.sbx/run/`, with no mint per hint; a path too long for a Unix socket goes under mocactl's state directory instead (`run/<hash of the repository root>/<session>.sock`, also owner-only). It finds the server through the agent process they share, as Claude Code's hooks do now; for other agents (Pi, OpenCode, in-process plugins) that is to verify per agent (§10). A `sandbox/v1` caller that tags its own Execs with `session_id` can send `LeaseHint` itself.
 
 **Sessions.** The session is the MCP server: its Execs and keepalives always carry its id. Where the repository opts in (`"leaseHints": true` in `.sbx/sandbox.json`, which `sbx up --lease-hints` writes), it mints with `activity: false` and starts keepalives at startup, otherwise at its first call; keepalives bring the lease's `keepalive_lost` end (§4). A refused startup mint does not stop it serving. It publishes an owner-only record in `.sbx/run/`, `{v: 1, session_id, agent?, session_kind?, pid, ppid, start_time, sandbox_id, created_at}`, so a sender outside the agent can name it; a record is live while its process runs with the same start time, and readers ignore other versions and remove none. As it shuts down it removes its record, then, on a lease, sends `session-end`. Where one agent process hosts several conversations, adapters set `conversation_id` and filter out subagents.
 
-**`seq`.** Each sender stamps its own increasing value. mocactl stamps it, and `at_unix_ms` beside it, in `sbx hint` when it starts, or in the MCP server for a hint it originates, from the host's monotonic clock in microseconds (exact in the relay's JavaScript decoding, which nanoseconds outgrow after about 104 days of uptime), so hints through either path order correctly for one session. Ordering needs a stamped `seq`: a hint with `seq` 0 is unordered, so until a session's first stamped hint, hints apply in arrival order, and a late, older one still applies. After a stamped hint, one at or below it, `seq` 0 included, is stale. Ordering hints from senders on different hosts needs a later, additive field.
+**`seq`.** Each sender stamps its own increasing value. mocactl stamps it, and `at_unix_ms` beside it, in `sbx hint` when it starts (for a hook, the hook stamps both and the detached `sbx hint` carries them), or in the MCP server for a hint it originates, from the host's monotonic clock in microseconds (exact in the relay's JavaScript decoding, which nanoseconds outgrow after about 104 days of uptime), so hints through either path order correctly for one session. Ordering needs a stamped `seq`: a hint with `seq` 0 is unordered, so until a session's first stamped hint, hints apply in arrival order, and a late, older one still applies. After a stamped hint, one at or below it, `seq` 0 included, is stale. Ordering hints from senders on different hosts needs a later, additive field.
 
 **Cortex** (the `moca-lease` script in Cortex, observe-only, sending through `mocactl sbx hint`; a follow-up) reports main-agent requests only (no subagent, title or compaction calls):
 
@@ -269,7 +274,7 @@ Every worker in a pool needs the same `SH_LEASE_TIMING`: the deployment sets it 
 
 ### 4.6 `session-end`: what it means, and who sends it
 
-Headless `claude -p` fires `SessionEnd` and exits its MCP server on every call, so this decides whether headless use stays warm between calls.
+Headless `claude -p` fires `SessionEnd` and exits its MCP server on every call, so this decides whether headless use stays warm between calls. Its `Stop` hint is lost (the MCP server's record is gone by the time it is sent), so a headless session carries `turn-start` and `session-end` only.
 
 **What it means:**
 
@@ -308,7 +313,7 @@ Headless `claude -p` fires `SessionEnd` and exits its MCP server on every call, 
    - **Release:** count lines ship in the same release as relay `LeaseHint` and worker shadow mode; on main images between those merges, a missing line means unknown.
    - **Fields** are parsed by key: fields may be added, names do not change.
 
-   Hints act only for the agents and setups shadow mode covered. Gating stays worker-side (per worker, or `off` in a timing layer), so a later gate needs no API change.
+   Hints act only for the agents and setups shadow mode covered. The gate metric: an Exec in after-turn with no `turn-start` since the `turn-end`, and its gap, with a threshold set before shadow mode starts. Claude Code reports no `background_tasks`, so setups with background tasks stay excluded. Headless sessions carry `turn-start` and `session-end` only (§4.6), so the scorer leaves them out of after-turn gaps; latency is scored from `at_unix_ms` against arrival. Gating stays worker-side (per worker, or `off` in a timing layer), so a later gate needs no API change.
 
 **Upgrade order:** the relay first. It rebuilds each Exec, overwriting the request id and the mode fields, so `Exec.session_id` needs a relay built from the new proto. Any mix of versions behaves as today:
 
@@ -335,7 +340,7 @@ A hint needs a sandbox token, whose holder can already keep the lease alive. No 
 
 - **Worker, unit:** the deadline formula and each rule in §3.1 (an Exec in flight, no deadline later on a state change, repeats, unknown sessions, untagged Execs and keepalives, waiting never moving a deadline later, running work, maximum duration); session records are capped at 64 per workspace key; a hint with no lease starts none; session records and the last `seq` survive a lease end, and a kept record joins a later lease only at its next keepalive, Exec or hint; a stale `seq` is ignored; a session that sends no keepalives, on a lease that has them, ends at `keepalive_lost`; a keepalive-flagged Exec refreshes that end; the count line carries every outcome's total since start, hints `off` included, after a hint at most once per window and at close if a hint came since, outside the per-workspace line cap.
 - **Relay:** a hint or keepalive with an unknown field reaches the worker unchanged; keepalives from two sessions within 1 s both arrive; `Exec`, `Abort`, `LeaseControl`, `Release` and `LeaseKeepalive` with a `lease-hint` token are refused; hints to a worker without `sbx:lease-hints-v1` are dropped and counted; the count line carries the totals since start, by token scope, after a hint at most once per window, and drain logs it first if a hint came since; a hint or keepalive over 4 KiB is refused; a forwarded request naming another sandbox does not change which workspace the worker acts on.
-- **mocactl:** the Claude Code hook mapping (§3.3); the direct path mints a `lease-hint` token with `activity: false`, and gets `exec` from a control plane without the `scope` field; the MCP server's startup mint is `activity: false`, and it sends `session-end` before it exits on stdin close and on SIGTERM; the direct path names the one live MCP server's session, and sends nothing with two live records, none, a dead one (a reused PID included), or a `--session` that is not a live record, and `sbx get` says so; a sender exits 0 on any error.
+- **mocactl:** the Claude Code hook mapping (§3.3); a hook's hint reaches only its nearest agent's MCP server, never a lone other one, nor an outer agent's from a nested `claude -p`; the direct path mints a `lease-hint` token with `activity: false`, and gets `exec` from a control plane without the `scope` field; the MCP server's startup mint is `activity: false`, and it sends `session-end` before it exits on stdin close and on SIGTERM; the direct path names the one live MCP server's session, and sends nothing with two live records, none, a dead one (a reused PID included), or a `--session` that is not a live record, and `sbx get` says so; a sender exits 0 on any error.
 - **Version skew:** each row of §5's table behaves as today.
 - **End to end:** headless `claude -p` calls within `LeaseKeepaliveLoss` of the previous call's last keepalive stay warm; a second window keeps its lease while the first sends `turn-end`; a lost hint never keeps a lease past today's ends.
 - **Live:** `SH_LEASE_HINTS=shadow` advertises the capability but never ends a lease; shadow mode (§5) logs the facts step 4 scores, before anything acts on them.
@@ -343,7 +348,7 @@ A hint needs a sandbox token, whose holder can already keep the lease alive. No 
 ## 9. Calls made in this design
 
 - **Path:** hints go through the session's MCP server; the direct path carries them until its socket ships (§4.1).
-- **Direct path first:** it ships before the MCP server's socket, so shadow mode can start with no new channel between hooks and the MCP server. It names the session from the MCP server's record only when one live server has a record for the repository, and otherwise sends nothing; the socket follows once finding a hook's MCP server is verified per agent (§3.3).
+- **Direct path first:** it ships before the MCP server's socket, so shadow mode can start with no new channel between hooks and the MCP server. It suits opt-in shadow mode; step 3 of §5 (on for everyone) needs the socket, or at least the hint-only token and an older relay's UNIMPLEMENTED cached per sandbox. Until then §4.1's "detached process racing the hook's timeout" is what ships. It names the session from the MCP server's record only when one live server has a record for the repository (a hook: only its agent's record, §3.3), and otherwise sends nothing; the socket follows.
 - **Call shape:** a new `LeaseHint` call, not a `LeaseControl` operation (§4.2).
 - **Sessions:** on keepalives and Execs, with keepalives from the MCP server's startup (§4.3).
 - **Upgrade order:** the relay first, not Execs forwarded raw, since the relay overwrites Exec fields (§5).
@@ -354,11 +359,12 @@ A hint needs a sandbox token, whose holder can already keep the lease alive. No 
 - **Timing:** one worker default, chosen from shadow mode's data before hints act, in a lookup with places for later layers (§4.5).
 - **`session-end`:** the session is leaving: it ends at its keepalive-loss end, as today, and the MCP server sends it as it shuts down (§4.6).
 - **Optional facts:** typed fields only (§4.7).
-- **Two windows in one repository:** the first release sends nothing while the session is ambiguous, so it helps one window per repository, and `sbx get` says so; finding a hook's own MCP server follows (§10). For Cortex, the planned fix is the session id in each sandbox tool result (exact from the first Exec, and appended after the cached prefix), not in the tool's description, which is cached with every request and could cost prompt-cache hits across sessions.
+- **Two windows in one repository:** Claude Code's hooks find each window's MCP server by its agent's pid (§3.3); `sbx hint` without a hook, and other agents, send nothing while the session is ambiguous, and `sbx get` says so. For Cortex, the planned fix is the session id in each sandbox tool result (exact from the first Exec, and appended after the cached prefix), not in the tool's description, which is cached with every request and could cost prompt-cache hits across sessions.
 - **Direct-path tokens:** hint-only (`scope: ["lease-hint"]`), through a `scope` field on the mint; only `LeaseHint` accepts one (§2, §7).
 - **Reporting:** a `LeaseStatus.sessions` field for `sbx get` (§2).
+- **Claude Code adapter:** the opt-in sticks (a later plain `sbx up` keeps it; `--no-lease-hints` takes back the hooks and the binding's flag); `settings.local.json` is kept out of git by `.git/info/exclude`, never `.gitignore`, and `sbx rm` leaves that line (linked worktrees share the file); a tracked `settings.local.json` is refused; `Interrupt` and `StopFailure` are installed only on versions that have them; a hook that finds no agent sends nothing rather than fall back to the one live record (§3.3).
 
 ## 10. Open items
 
-- How a hook finds its own window's MCP server on each agent, including when two windows run in one repository.
-- What each agent sends as `clientInfo.name`, for the `agent` field.
+- How a hook finds its own window's MCP server on each agent other than Claude Code, including when two windows run in one repository. For Claude Code, the MCP server's record names the agent as its `ppid`, and the hook's nearest non-shell ancestor is that agent (§3.3).
+- What each agent sends as `clientInfo.name`, for the `agent` field: Claude Code 2.1.348 sends `claude-code` and OpenCode 1.19.4 `opencode`; Codex's `codex-mcp-client`, mapped to `codex`, is not yet checked against a running Codex.

@@ -132,7 +132,11 @@ export async function cmdClaude(
   // prints none and a caller parsing stdout would get the TUI.
   const args = claudeArgs(rest, sandboxId, urlFromFlag, cortex);
   if (cortex) c.io.err(`sbx: ${CORTEX_NOTE}`);
-  const env = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
+  // The hooks `up --lease-hints` installs name the server's sandbox and control plane from these.
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
+  delete env.MOCACTL_SBX_HOOK_SANDBOX;
+  if (sandboxId) env.MOCACTL_SBX_HOOK_SANDBOX = sandboxId;
+  if (urlFromFlag) env.MOCACTL_SBX_URL = urlFromFlag;
   const child: ClaudeChild = deps.spawnClaude
     ? deps.spawnClaude(args, env)
     : spawn('claude', args, { stdio: 'inherit', env });

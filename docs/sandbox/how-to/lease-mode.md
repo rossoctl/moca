@@ -95,8 +95,9 @@ Each `mocactl sbx mcp` is one session on the sandbox: its keepalives and command
 it publishes a record of itself in `.sbx/run/` (owner-only) while it runs. As it shuts down (its
 agent closes it, or SIGTERM) it removes the record and, on a lease, sends `session-end`.
 
-To start the session with the agent rather than at its first command, set `"leaseHints": true` in
-`.sbx/sandbox.json`, or `MOCACTL_SBX_LEASE_HINTS=1`.
+To start the session with the agent rather than at its first command, run
+`mocactl sbx up --lease-hints` (below), set `"leaseHints": true` in `.sbx/sandbox.json`, or set
+`MOCACTL_SBX_LEASE_HINTS=1`.
 
 An agent hook reports where the session is in its turn:
 
@@ -115,6 +116,44 @@ mocactl sbx hint turn-end --session ms_…
 - The whole command takes at most 5 s. A hint not sent (a usage error, no login, an older relay, no
   answer in time) is said on stderr; the command still exits 0, so a hook never fails over it.
 - Workers only log hints for now (shadow mode).
+
+### Claude Code's hooks (`sbx up --lease-hints`)
+
+```bash
+mocactl sbx up --lease-hints
+```
+
+This writes `"leaseHints": true` to `.sbx/sandbox.json`, and adds Claude Code hooks to
+`.claude/settings.local.json` (your personal project settings), next to any hooks you have
+there. Each one runs `mocactl sbx hook EVENT --agent claude-code || true`:
+
+| Claude Code event                                          | Hint              |
+| ---------------------------------------------------------- | ----------------- |
+| `UserPromptSubmit`                                         | `turn-start`      |
+| `Stop`, `StopFailure` (2.1.78+), `Interrupt` (2.1.335+)    | `turn-end`        |
+| `Notification` (`permission_prompt`, `elicitation_dialog`) | `waiting-on-user` |
+
+- `up` installs only the events your `claude --version` has; run `up --lease-hints` again after
+  upgrading Claude Code.
+- The hook reads the event's JSON, starts `sbx hint` in the background, and returns at once. It
+  prints nothing and always exits 0.
+- It sends the hint with Claude Code's own session id as the conversation, so `/clear` starts a new
+  one.
+- The hint goes only to the `sbx mcp` its own Claude Code started; if none is live, or several,
+  nothing is sent. Headless `claude -p` closes its `sbx mcp` before `Stop`, so its last
+  `turn-end` is not sent.
+- `mocactl sbx claude --sandbox X` sets `MOCACTL_SBX_HOOK_SANDBOX`, so its hooks name X too. With
+  `--control-plane-url URL` it sets `MOCACTL_SBX_URL`, which points every mocactl the agent runs at
+  that control plane.
+- `mocactl sbx doctor` shows the last hook hint, its event and outcome, and warns if a hook is
+  missing or the hint was lost.
+- A later `mocactl sbx up` keeps both changes; `mocactl sbx up --no-lease-hints` takes them back.
+- `up` refuses a `settings.local.json` that git tracks, and adds it to `.git/info/exclude` unless
+  git already ignores it. That line stays.
+- `mocactl sbx rm` removes only the hooks `up` added, and the binding with `.sbx/`. It and
+  `--no-lease-hints` delete `settings.local.json` if `up` created it and nothing else is in it.
+- Claude Code runs hooks from a settings file only once you trust the folder, and a running session
+  picks up new hooks only after a restart.
 
 ## Run a process that outlives the command (`lease+processes`)
 

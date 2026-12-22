@@ -116,7 +116,7 @@ describe('sbx up moves allow rules for local tools to settings.local.json (#1231
     writeAgentConfig(d);
     const [s, l] = [text(d, SETTINGS), text(d, LOCAL)];
     const again = writeAgentConfig(d);
-    expect(again).toEqual({ changed: [], moved: [] });
+    expect(again).toEqual({ changed: [], moved: [], removed: [] });
     expect(text(d, SETTINGS)).toBe(s);
     expect(text(d, LOCAL)).toBe(l);
   });

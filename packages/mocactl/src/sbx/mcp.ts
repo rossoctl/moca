@@ -25,6 +25,7 @@ import {
   agentName,
   bounded,
   lostText,
+  GRPC_UNIMPLEMENTED,
   monotonicUs,
   publishSession,
   realProbe,
@@ -39,8 +40,6 @@ import { recordCall } from './recorder.js';
 const KEEPALIVE_MS = 30_000;
 /** How long shutdown waits for its `session-end` hint: a lost one costs only a later lease end. */
 const SESSION_END_MS = 2_000;
-/** grpc-js's status.UNIMPLEMENTED: a relay that predates LeaseHint. */
-const GRPC_UNIMPLEMENTED = 12;
 
 /** `serveSbxMcp`'s session record and clock (tests pass fakes). */
 export interface McpSessionOptions {

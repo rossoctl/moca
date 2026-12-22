@@ -1,5 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   lstatSync,
@@ -15,7 +17,14 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { sandboxRules, WORKSPACE, type SandboxModeName } from '@moca/sandbox-client';
-import { sbxDirProblem } from './state.js';
+import { excludeFile, sbxDirProblem } from './state.js';
+import {
+  CLAUDE_HOOK_EVENTS,
+  claudeHookEntry,
+  claudeHookEvents,
+  claudeVersionKnown,
+  isOurClaudeHook,
+} from './hook.js';
 import { parse, parseTree, ParseErrorCode, type Node, type ParseError } from 'jsonc-parser';
 import {
   append,
@@ -276,6 +285,8 @@ export interface AgentConfigResult {
    * `.claude/settings.local.json` (#1231): [] when none were.
    */
   moved: string[];
+  /** Files `--no-lease-hints` deleted: an earlier `up` created them and only `{}` was left. */
+  removed: string[];
 }
 
 type Json = Record<string, unknown>;
@@ -1288,6 +1299,22 @@ const uniq = <T>(xs: T[]): T[] => {
 };
 
 /**
+ * The `info/exclude` line for settings.local.json, which holds the lease hooks. Never removed:
+ * linked worktrees share the file, and the line is harmless.
+ */
+const LOCAL_EXCLUDE = `/${SETTINGS_LOCAL}`;
+
+/** Runs `git ARGS` in `root`: its exit status, or undefined when git cannot run there. */
+const gitStatus = (root: string, args: string[]) =>
+  spawnSync('git', args, { cwd: root, stdio: 'ignore' }).status ?? undefined;
+
+/** Whether git ignores settings.local.json here: undefined outside a repository. */
+function localIgnored(root: string): boolean | undefined {
+  const r = gitStatus(root, ['check-ignore', '-q', '--', SETTINGS_LOCAL]);
+  return r === 0 ? true : r === 1 ? false : undefined;
+}
+
+/**
  * Merges the agent configuration into the repository at `root` (spec §6.3). Everything is read and
  * checked before anything is written, so a conflict in any file (a `ConfigConflict`) writes
  * nothing anywhere. `dryRun` checks and reports what would change, writing nothing: `sbx up` runs
@@ -1300,7 +1327,18 @@ export function writeAgentConfig(
    * false` (`--no-move-allow`) stops on an allow rule for a local tool in settings.json, as before
    * #1231, instead of moving it to settings.local.json.
    */
-  o: { dryRun?: boolean; cortex?: boolean; mode?: SandboxModeName; moveAllow?: boolean } = {},
+  o: {
+    dryRun?: boolean;
+    cortex?: boolean;
+    mode?: SandboxModeName;
+    moveAllow?: boolean;
+    /** `--lease-hints`: Claude Code's `sbx hook` entries, in settings.local.json. */
+    leaseHints?: boolean;
+    /** `claude --version`'s output: which events the hooks cover. */
+    claudeVersion?: string;
+    /** `--no-lease-hints`: take those entries out, of any version, recorded or not. */
+    noLeaseHints?: boolean;
+  } = {},
 ): AgentConfigResult {
   const sbxBad = sbxDirProblem(root);
   if (sbxBad) throw new ConfigConflict('.sbx', '.sbx', sbxBad, SBX_DIR_HINT);
@@ -1415,16 +1453,38 @@ export function writeAgentConfig(
   }
   // The file the rules move to is the developer's own, so it is read as strictly as the files
   // `up` merges into: one that is not valid JSON, or not an object, stops `up` with nothing written.
-  const localDoc = moveAllow
-    ? loadDoc(
-        root,
-        SETTINGS_LOCAL,
-        false,
-        `nothing was changed; fix it, or move the rules by hand (mocactl sbx up --no-move-allow ` +
-          `stops instead of moving them)`,
-      )
-    : undefined;
-  if (localDoc) needArray(localDoc, ['permissions', 'allow']);
+  if (
+    o.leaseHints &&
+    gitStatus(root, ['ls-files', '--error-unmatch', '--', SETTINGS_LOCAL]) === 0
+  ) {
+    throw new ConfigConflict(
+      SETTINGS_LOCAL,
+      SETTINGS_LOCAL,
+      'is tracked in git, so the lease hooks would be committed',
+      `nothing was changed; untrack it (git rm --cached ${SETTINGS_LOCAL}), or run mocactl ` +
+        'sbx up without --lease-hints',
+    );
+  }
+  const localDoc =
+    moveAllow || o.leaseHints || (o.noLeaseHints && existsSync(join(root, SETTINGS_LOCAL)))
+      ? loadDoc(
+          root,
+          SETTINGS_LOCAL,
+          false,
+          moveAllow
+            ? `nothing was changed; fix it, or move the rules by hand (mocactl sbx up ` +
+                `--no-move-allow stops instead of moving them)`
+            : 'nothing was changed; fix it, or run mocactl sbx up without --lease-hints',
+        )
+      : undefined;
+  if (localDoc && moveAllow) needArray(localDoc, ['permissions', 'allow']);
+  const hooks = o.leaseHints
+    ? claudeHookEvents(o.claudeVersion).map((h) => ({
+        path: ['hooks', h.event],
+        entry: claudeHookEntry(CLAUDE_SERVER.command, h),
+      }))
+    : [];
+  for (const h of hooks) needArray(localDoc!, h.path);
   for (const [file, data] of [
     [settings.rel, settings.data],
     [SETTINGS_LOCAL, local],
@@ -1486,7 +1546,7 @@ export function writeAgentConfig(
 
   // Then merge, in memory. The move first, so its record's `after` is settings.json without the
   // rules and before anything `up` adds: removal takes the additions back, then the move.
-  if (localDoc) {
+  if (localDoc && moveAllow) {
     const before = settings.text;
     const list = at(settings.data, ['permissions', 'allow']) as unknown[];
     for (let i = list.length - 1; i >= 0; i--) {
@@ -1509,6 +1569,57 @@ export function writeAgentConfig(
       before,
       after: settings.text,
     });
+  }
+  // The lease hooks: ours are found by their command, so a later version's entry replaces an
+  // earlier one's rather than adding a second. An entry that also holds the developer's hooks
+  // keeps them: only our hook leaves it.
+  const stale: JsonRec[] = [];
+  const takeOut = (path: JsonPath, keep?: unknown) => {
+    const list = at(localDoc!.data, path);
+    if (!Array.isArray(list)) return;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const v = (at(localDoc!.data, path) as unknown[])[i];
+      const inner = (v as { hooks?: unknown } | null)?.hooks;
+      if (!Array.isArray(inner) || (keep !== undefined && same(v, keep))) continue;
+      const ours = inner.flatMap((h, j) => (isOurClaudeHook(h, CLAUDE_SERVER.command) ? [j] : []));
+      if (!ours.length) continue;
+      if (ours.length < inner.length) {
+        for (const j of ours.reverse()) dropAt(localDoc!, [...path, i, 'hooks', j]);
+        continue;
+      }
+      dropAt(localDoc!, [...path, i], prev?.json ?? []);
+      stale.push(
+        ...(prev?.json ?? []).filter(
+          (r) =>
+            r.op === 'item' && r.file === localDoc!.rel && same(r.path, path) && same(r.value, v),
+        ),
+      );
+    }
+  };
+  for (const h of hooks) {
+    takeOut(h.path, h.entry);
+    const there = at(localDoc!.data, h.path);
+    if (Array.isArray(there) && there.some((x) => same(x, h.entry))) continue;
+    addItems(localDoc!, h.path, [h.entry], recs);
+  }
+  if ((o.leaseHints || o.noLeaseHints) && localDoc) {
+    // Our entries for events not installed now: all of them for --no-lease-hints, and after a
+    // Claude Code downgrade the ones it no longer has. An unread version is no downgrade.
+    for (const h of CLAUDE_HOOK_EVENTS) {
+      if (o.leaseHints && !claudeVersionKnown(o.claudeVersion)) break;
+      if (!hooks.some((x) => x.path[1] === h.event)) takeOut(['hooks', h.event]);
+    }
+    // The lists, and `hooks`, that an earlier `up` created and nothing is left in.
+    const made = (prev?.json ?? [])
+      .filter((r) => r.op === 'container' && r.file === localDoc.rel && r.path[0] === 'hooks')
+      .sort((a, b) => b.path.length - a.path.length);
+    for (const r of made) {
+      const v = at(localDoc.data, r.path);
+      const empty = Array.isArray(v) ? v.length === 0 : isObj(v) && Object.keys(v).length === 0;
+      if (!empty) continue;
+      dropAt(localDoc, r.path, prev!.json);
+      stale.push(r);
+    }
   }
   if (have === undefined) setKey(mcp, ['mcpServers', SERVER], { ...CLAUDE_SERVER }, recs);
   if (bobHave === undefined) setKey(bob, ['mcpServers', SERVER], { ...BOB_SERVER }, recs);
@@ -1602,19 +1713,34 @@ export function writeAgentConfig(
     const dir = dirname(d.rel);
     if (!existsSync(join(root, dir))) dirs.push(dir);
   }
-  const changed = writes.map((w) => w.t.rel);
-  const moved = localDoc ? reenabled : [];
+  // `--no-lease-hints` deletes the hooks file when sbx up created it and only `{}` is left, as rm.
+  const dropLocal =
+    o.noLeaseHints === true &&
+    localDoc !== undefined &&
+    (prev?.files ?? []).includes(localDoc.rel) &&
+    finalText(localDoc).replace(/\s/g, '') === '{}';
+  const removed = dropLocal ? [localDoc.rel] : [];
+  const changed = writes.map((w) => w.t.rel).filter((r) => !removed.includes(r));
+  const moved = localDoc && moveAllow ? reenabled : [];
   const enteringCortex = cortex && prev?.cortex !== true;
-  if (o.dryRun || (!writes.length && !enteringCortex)) return { changed, moved };
+  // The lease hooks' file stays out of git, by info/exclude (never .gitignore), unless it
+  // already is.
+  const exclude = o.leaseHints === true && !o.dryRun && localIgnored(root) === false;
+  if (o.dryRun || (!writes.length && !enteringCortex && !exclude && !dropLocal))
+    return { changed, moved, removed };
 
   // The record first: if a write below fails, removal still knows what may have been added.
   const mdRecs = md.flatMap((p) => (p.rec ? [p.rec] : []));
   const merged: Manifest = {
     version: 1,
     ...(cortex ? { cortex: true as const } : {}),
-    files: uniq([...(prev?.files ?? []), ...created]),
+    // A deleted one is no longer up's: a `{}` the developer writes there later stays theirs.
+    files: uniq([...(prev?.files ?? []), ...created]).filter((r) => !removed.includes(r)),
     dirs: uniq([...(prev?.dirs ?? []), ...dirs]),
-    json: uniq([...(prev?.json ?? []).filter((r) => !dropped.includes(r)), ...recs]),
+    json: uniq([
+      ...(prev?.json ?? []).filter((r) => !dropped.includes(r) && !stale.includes(r)),
+      ...recs,
+    ]),
     // An earlier run's record of a file wins: it knows what was there before sbx touched it.
     markdown: [
       ...(prev?.markdown ?? []),
@@ -1628,9 +1754,22 @@ export function writeAgentConfig(
   // neither, and rm takes back the copy in settings.local.json (#1231).
   const first = localDoc ? writes.filter((w) => w.t.abs === localDoc.abs) : [];
   for (const w of [...first, ...writes.filter((w) => !first.includes(w))]) {
-    writeAtomic(w.t.abs, w.body);
+    if (!(dropLocal && w.t.abs === localDoc?.abs)) writeAtomic(w.t.abs, w.body);
   }
-  return { changed, moved };
+  if (dropLocal) rmSync(localDoc!.abs, { force: true });
+  if (exclude) {
+    // Appended, as the binding's line is: a linked or concurrently written file is kept.
+    const f = excludeFile(root);
+    mkdirSync(dirname(f), { recursive: true });
+    let cur = '';
+    try {
+      cur = readFileSync(f, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    appendFileSync(f, `${cur && !cur.endsWith('\n') ? '\n' : ''}${LOCAL_EXCLUDE}\n`);
+  }
+  return { changed, moved, removed };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1863,6 +2002,21 @@ export function takeBackAgentConfig(root: string): TakeBack {
   }
   rmSync(join(root, MANIFEST), { force: true });
   return { removed: touched, warnings, recordKept: false };
+}
+
+/**
+ * The Claude Code events whose `sbx hook` entry, as `sbx up --lease-hints` writes it, is not in
+ * `.claude/settings.local.json`: [] when all are.
+ */
+export function missingLeaseHooks(root: string, claudeVersion?: string): string[] {
+  const local = readLocalSettings(root);
+  return claudeHookEvents(claudeVersion)
+    .filter((h) => {
+      const there = at(local, ['hooks', h.event]);
+      const entry = claudeHookEntry(CLAUDE_SERVER.command, h);
+      return !(Array.isArray(there) && there.some((x) => same(x, entry)));
+    })
+    .map((h) => h.event);
 }
 
 /**

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { q, type Exec, type SandboxModeName } from '@moca/sandbox-client';
 import { ApiError } from '../api/errors.js';
@@ -11,8 +12,10 @@ import {
   checkAgentConfig,
   claudeTooOld,
   cortexMode,
+  missingLeaseHooks,
   piTooOld,
 } from './agent-config.js';
+import { readBindingFile } from './state.js';
 import {
   agentopProblem,
   CORTEX_INSTALL,
@@ -477,6 +480,8 @@ export async function runDoctor(
   let live = false;
   /** The sandbox's mode, from its record: the rules block must be that mode's. */
   let mode: SandboxModeName | undefined;
+  /** `claude --version`'s output, for the lease hooks a version has. */
+  let version: string | undefined;
   if (!id) {
     out.push({
       name: 'sandbox',
@@ -493,7 +498,8 @@ export async function runDoctor(
   if (root !== undefined) {
     out.push(configCheck(root, mode));
     if (cortexMode(root)) out.push(await cortexCheck(agentop));
-    const old = claudeVersionCheck(await claudeVersion());
+    version = await claudeVersion();
+    const old = claudeVersionCheck(version);
     if (old) out.push(old);
     const oldPi = piVersionCheck(await piVersion());
     if (oldPi) out.push(oldPi);
@@ -503,7 +509,58 @@ export async function runDoctor(
   if (id && live) out.push(...(await execChecks(c, id, factory)));
   if (id) out.push(recorderCheck(c, id));
   if (id && hints) out.push(hintSessionsCheck(hintSessions(hints.root, id, hints.probe)));
+  const hooksAt = hints?.root ?? root;
+  if (hooksAt && readBindingFile(join(hooksAt, '.sbx', 'sandbox.json'))?.leaseHints === true) {
+    out.push(
+      leaseHooksCheck(missingLeaseHooks(hooksAt, version), id ? lastHookHint(c, id) : undefined),
+    );
+  }
   return out;
+}
+
+/** The last hint `sbx hook` started, from the flight recorder: its kind, event, outcome and why. */
+function lastHookHint(c: SbxCtx, id: string): { text: string; lost: boolean } | undefined {
+  try {
+    const r = readRecords(c.rt.paths.stateDir, id)
+      .filter((x) => x.event === 'hint' && x.via === 'hook')
+      .at(-1);
+    if (!r) return { text: 'no hook hint recorded yet', lost: false };
+    const from = typeof r.hook_event === 'string' ? ` (${r.hook_event})` : '';
+    const why = typeof r.error === 'string' ? `: ${r.error}` : '';
+    return {
+      text: `last hook hint ${String(r.kind)}${from}: ${String(r.outcome)}${why}`,
+      lost: r.outcome === 'lost',
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * With `leaseHints` on: whether Claude Code's `sbx hook` entries are in, and the last hint; a lost
+ * one warns (a skipped one is expected: headless `claude -p` closes its server before `Stop`).
+ */
+function leaseHooksCheck(
+  missing: string[],
+  last: { text: string; lost: boolean } | undefined,
+): DoctorCheck {
+  const tail = last ? `; ${last.text}` : '';
+  return missing.length
+    ? {
+        name: 'lease hooks',
+        ok: true,
+        warn: true,
+        detail:
+          `leaseHints is on, but .claude/settings.local.json has no sbx hook for ` +
+          `${missing.join(', ')}${tail}`,
+        fix: `${UP} --lease-hints`,
+      }
+    : {
+        name: 'lease hooks',
+        ok: true,
+        detail: `Claude Code's turns reach the lease through sbx hook (.claude/settings.local.json)${tail}`,
+        ...(last?.lost ? { warn: true } : {}),
+      };
 }
 
 /**
