@@ -47,10 +47,13 @@ Facts that shape the choice:
    The epoch goes up when the owning host changes. The relay refuses an attach with a lower epoch,
    and an attach with a higher epoch replaces the live session.
 4. **Fence by waiting, not by Ceph eviction.** A crashed or unreachable host's build moves only
-   after `T_fence`, which exceeds Ceph's session auto-close (which evicts and blocklists the client).
-   Workers fence themselves on losing the relay or their shared storage. A worker writes no shared
-   state before it has attached with a current epoch. A crash takes about 5–6 minutes to fail over.
-   A planned drain releases ownership and switches over at once.
+   after `T_fence`, which exceeds the time Ceph takes to evict and blocklist the client. Measured:
+   about 60 s (`session_timeout`) once another client wants its caps. The target is about 100 s; the
+   default stays 330 s (`session_autoclose`) until a repeat run confirms it. Workers fence themselves
+   on losing the relay or their shared storage, and fail an exec whose fsync exceeds a bound below
+   `session_timeout`, because an fsync that spans an eviction can report success for lost data. A
+   worker writes no shared state before it has attached with a current epoch. A planned drain
+   releases ownership and switches over at once.
 5. **A finished exec is durable.** The worker fsyncs `workspace.img` before it reports an exec done.
    On CephFS this was measured at a few milliseconds for typical writes, and about 0.1 s for 128 MiB.
 6. **Lease and process mode fall back to per-Exec on a move**, through the existing
@@ -76,7 +79,7 @@ Facts that shape the choice:
   files would be shared, and nothing would make a workspace exclusive.
 - **Rebuild templates on every host.** Each host would get a new build id and worker id, so failover
   would have to rewrite every sandbox record, and the hosts' builds could drift apart.
-- **Evict the dead client through Ceph.** Takeover would be faster (about 15–35 s), but moca would
-  need Ceph administrator credentials.
+- **Evict the dead client through Ceph.** Takeover would be faster (about 15–35 s, against about
+  100 s by waiting), but moca would need Ceph administrator credentials.
 - **Accept losing the page-cache window** (up to about 30 s of finished commands' writes on a
   crash). The measured fsync cost made durability cheap enough to take.

@@ -1,7 +1,10 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.1 — December 22, 2026
+Version: 0.2 — December 22, 2026
 Status: Draft, for review. Nothing built.
+v0.2 records the fencing experiment (§9.1): Ceph evicts a partitioned client at `session_timeout`
+when another client wants its caps, so the takeover target is about 100 s (§6.4); and an fsync that
+spans an eviction can report success for lost data, so a bound on it is added (§6.7).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -80,7 +83,7 @@ should run on another host, against the same files.
 | What stays local to each host  | Golden snapshots, jails, VM ids, lock files, verify cache, egress cursor                                                                                         |
 | How a template gets to host B  | **Built once, copied everywhere**: same bytes, same build id, same worker id on every host (§5)                                                                  |
 | How a crash is fenced          | **No Ceph admin.** Wait out Ceph's session auto-close (it evicts and blocklists the dead client), plus a moca-level ownership epoch and worker self-fencing (§6) |
-| Crash takeover time            | About 5–6 minutes (accepted; §6.4)                                                                                                                               |
+| Crash takeover time            | About 100 s target, 330 s default until a repeat run confirms the target (§6.4)                                                                                  |
 | Maintenance takeover time      | One cold restore: an explicit drain releases ownership (§6.5)                                                                                                    |
 | Lease / process mode on a move | Fall back to per-Exec; the existing `worker_restart` end does it (§7)                                                                                            |
 | Live migration of a running VM | Not a goal (§11)                                                                                                                                                 |
@@ -169,14 +172,13 @@ record's, and an attach with a **higher** epoch than the live session's closes t
 of being refused as a duplicate (today's rule, `relay.ts:568-577`, keeps the first). A host that comes
 back after a takeover can't attach its old worker, so it gets no exec, so it starts no VM.
 
-### 6.3 Three fences, each covering a failure
+### 6.3 The fences, each covering a failure
 
-| Failure                            | What stops host A writing                                                                                                                                                                                                                                                                                                                                        |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A is dead                          | Nothing needed for writes, but A's CephFS session still holds caps; Ceph auto-closes it after `mds_session_autoclose` (300 s default)                                                                                                                                                                                                                            |
-| A lost CephFS, still has the relay | Ceph evicts and, with `mds_session_blocklist_on_timeout` (default on), blocklists A after the auto-close: A's late writeback of dirty pages is refused                                                                                                                                                                                                           |
-| A lost the relay, still has CephFS | **Worker self-fence**: a worker that has had no relay connection for `T_self` kills its VMs and closes its workspace files (flushes), and serves nothing until it re-attaches with a current epoch                                                                                                                                                               |
-| A lost CephFS, still has the relay | **Worker self-fence on storage loss** too: a worker whose shared root fails a probe (a bounded stat or small write under `SBX_SHARED`) or returns I/O errors detaches from the relay and stops as above. Its detach starts the orphan clock, and the host agent reports the stale mount. Without this, the worker stays attached and nothing triggers a takeover |
+| Failure                            | What stops host A writing                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A is dead, or lost CephFS          | **Ceph.** A's session goes stale at `session_timeout` (60 s). Once another client wants caps A holds, the MDS evicts A and, with `mds_session_blocklist_on_timeout` (default on), blocklists it. A's later writeback is refused. An idle stale session is auto-closed at `session_autoclose` (300 s) anyway. Measured (§9.1): evicted and blocklisted at about 60 s; B's open blocked until then           |
+| A lost the relay, still has CephFS | **Worker self-fence**: a worker that has had no relay connection for `T_self` kills its VMs and closes its workspace files (flushes), and serves nothing until it re-attaches with a current epoch. Ceph would not stop it: two live clients may write one file at once (§9.1)                                                                                                                             |
+| A lost CephFS, still has the relay | **Ceph**, as in the first row, plus **worker self-fence on storage loss**: a worker whose shared root fails a probe (a bounded stat or small write under `SBX_SHARED`), or whose fsync exceeds its bound (§6.7), detaches from the relay and stops. Its detach starts the orphan clock, and the host agent reports the stale mount. Without this the worker stays attached and nothing triggers a takeover |
 
 **A worker never writes shared state before it has attached.** Today a worker ends open leases at
 start (`lease_event.go:303-311`), which writes `.lease-state` on the shared root. That step moves to
@@ -192,8 +194,11 @@ host owns.
    its host agent is not reporting (or reports the shared root stale). A worker that crashes on a
    healthy host is restarted there by systemd, as today, and is no orphan: a live, healthy agent
    cancels the clock. The clock starts at the detach.
-3. It waits `T_fence` from that moment: `T_fence ≥ max(mds_session_autoclose, T_self + flush time) +
-margin`. With the defaults: `max(300, 60 + 10) + 30 = 330 s`.
+3. It waits `T_fence` from that moment: `T_fence ≥ max(T_ceph, T_self + flush time) + margin`.
+   `T_ceph` is `session_timeout` (60 s by default) if eviction on contention holds, which the
+   experiment showed once (§9.1). That gives `max(60, 60 + 10) + 30 = 100 s`, the **target**. Until a
+   repeat run (including a frozen client, not only a partitioned one) confirms it, `T_ceph` is
+   `session_autoclose` (300 s), giving the **default** `max(300, 70) + 30 = 330 s`.
 4. It moves ownership to another host that holds the build (`epoch + 1`), and that host's agent
    starts the worker (the existing wanted-state install).
 5. The worker attaches with the new epoch, ends any open leases on its sandboxes (§7), and serves.
@@ -202,10 +207,11 @@ While a sandbox waits, a mint or exec gets a distinct answer, `503 host_unavaila
 `Retry-After` and the expected takeover time, instead of a hang or `no live worker`. The client prints
 it plainly.
 
-**Why the wait is safe on its own.** Ceph's auto-close runs from the MDS's last contact with A. The
+**Why the wait is safe on its own.** Ceph's timeouts run from the MDS's last contact with A. The
 control plane's clock runs from the relay detach. Take the cases in turn. If A stopped as a whole
-(crash, freeze), the MDS heard from it no later than the relay did, so a clock that starts at the
-detach ends after the auto-close, and A is blocklisted before B mounts. A frozen A that thaws later
+(crash, freeze), the MDS heard from it no later than the relay did, so a clock that starts at the detach ends after
+Ceph's, and A is blocklisted before B mounts. B's first access is a second guard: it blocks until
+A is evicted (§9.1). A frozen A that thaws later
 finds itself blocklisted. One that thaws sooner re-attaches with its own epoch and cancels the
 orphan. If A kept CephFS longer than the relay, it self-fences `T_self` after the detach, well
 before `T_fence`. If A kept the relay longer than CephFS, it self-fences on the storage probe and
@@ -217,7 +223,7 @@ that reports it off gets no failover.
 ext4's journal replay on the next mount makes the filesystem consistent (acceptance 2).
 
 `T_fence` must be read from the cluster, not assumed: a deployment that raises
-`mds_session_autoclose` must raise `T_fence`. The host agent reports the value it reads (it has the
+`session_timeout` or `session_autoclose` must raise `T_fence`. The host agent reports the value it reads (it has the
 Ceph mount; a read-only `ceph` config query or the mount's session timeout, builder's choice), and
 the control plane uses the largest reported value. Without a report, failover is off for that host.
 
@@ -255,6 +261,20 @@ Against an exec of 250–550 ms, a typical command pays a few milliseconds. Acce
 "no change beyond this fsync", which applies with or without failover on, since it also closes the
 same window on a single host.
 
+### 6.7 An fsync that spans an eviction can't be trusted
+
+The experiment (§9.1) found that a client evicted with unflushed data, once its network came back,
+got **success** from `fsync` although the data was gone. Its next write hung in uninterruptible
+I/O on the dead mount. A worker that kept the relay but briefly lost CephFS could therefore report
+an exec done, and durable, when it isn't.
+
+**Rule.** The worker bounds the fsync at the end of an exec by `T_fsync`, set below
+`session_timeout` (30 s by default). If the bound is exceeded, or the storage probe failed at any
+point during the exec, the exec is reported failed, never done, and the worker self-fences (§6.3).
+It doesn't re-attach until the host agent has remounted the shared root and reported it healthy.
+A blocklisted kernel mount doesn't recover on its own. The agent remounts it (lazy unmount, then
+mount, or `recover_session=clean`, builder's choice) only after the worker has stopped.
+
 ## 7. Lease and process mode
 
 A move ends every open lease, as a worker restart does today: the new worker sees each sandbox's
@@ -280,15 +300,28 @@ These need no moca change and decide whether the design holds:
 
 1. **Snapshot portability**: copy a sealed snapshot from one host to another; restore it and
    run an exec. Repeat with a 16 GiB-memfile build.
-2. **Ceph fencing by waiting**: on the cluster, read `mds_session_autoclose` and
-   `mds_session_blocklist_on_timeout`. With host A writing to a file on CephFS, cut A's network to the
-   MDS (and separately, freeze A). Confirm that host B can open and write the file after the
-   auto-close, and that A's later writeback is refused when its network returns.
+2. **Ceph fencing by waiting**: **done**, results in §9.1. Still to run: a repeat, and a frozen
+   client (`SIGSTOP` of a whole VM standing in for a host) rather than a partitioned one.
 3. **Bind-mounted workspace in a jail**: bind-mount a `workspace.img` from CephFS into a Firecracker
    jail on local disk; restore and exec; measure exec latency against today's all-CephFS layout.
 4. **Fsync cost in a real VM**: confirm §6.6's synthetic figures with exec latency before and after
    the fsync, on a workload that writes through ext4 (a `git clone`, a package install).
 5. **Copy cost**: time to copy a build's snapshot from `dist/` to local disk, to size eager copying.
+
+### 9.1 Fencing experiment, 2026-12-22
+
+Two kernel CephFS clients in privileged pods with their own network namespaces (so each is its own
+client session at its own address), on a storage node that runs no sandbox workers, mounting a
+scratch directory on the workspace volume. Ceph 20.2, `session_timeout` 60 s, `session_autoclose`
+300 s, `mds_session_blocklist_on_timeout` true, `mds_cap_revoke_eviction_timeout` 0. A writes block 0
+and fsyncs it, writes block 1 without fsync and keeps the file open. B opens the file, reads blocks 0
+and 1, writes block 2 and fsyncs.
+
+| Case                                                   | Result                                                                                                                                               |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Both healthy                                           | No exclusion: B opened, read and wrote in 0.1 s while A held the file. B didn't see A's unflushed block 1 (read past end of file). All writes landed |
+| A partitioned (blackhole routes to every Ceph address) | B's open blocked. At about 60 s the MDS evicted A and blocklisted its address; B's open returned at +64 s, saw block 0 and not block 1               |
+| A's network restored, 9 min later                      | A's `fsync` of block 1 returned **success**; block 1 is zeros on B's side. A's late write of block 3 never landed (its writer hung in D state)       |
 
 ## 10. Rollout
 
@@ -331,6 +364,8 @@ holder, not only the builder).
 - **A torn file in the interrupted exec is accepted**; the filesystem is consistent (§1.2).
 - **The epoch is checked by the relay at attach** rather than by the worker on each write (§6.2).
 - **`T_self` = 60 s**, well inside `T_fence` (§6.3).
+- **Takeover target 100 s, default 330 s** until a repeat run, including a frozen client (§6.4).
+- **`T_fsync` = 30 s**, below `session_timeout`; exceeding it fails the exec and fences the worker (§6.7).
 - **`503 host_unavailable` with `Retry-After`** while a sandbox waits, and a new lease end reason
   `host_moved` (§6.4, §7).
 - **The default template is folded in** as an ordinary copied build, in the last phase (§10).
