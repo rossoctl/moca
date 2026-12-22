@@ -1684,12 +1684,27 @@ pub_log="$pub_tmproot/publish.log"
   fn_body cleanup_on_exit
   fn_body build_vm_cgroup_release
   fn_body lock_down
+  fn_body refuse_unreplaceable_out
   fn_body publish_snapshot
   fn_body seed_verify_cache
   printf '%s\n' "$main_body"
 } >"$pub_snippet"
 
-# $1 = verify outcome (0 or 1), $2 = "pre" to seed a previously-good $OUT, $3 = the mock
+# Two snapshots in $1, as in a snapshots root that --out names by mistake.
+pub_seed_tree() {
+  mkdir -p "$1/a" "$1/b"
+  printf 'SNAP-A\n' >"$1/a/manifest.json"
+  printf 'SNAP-B\n' >"$1/b/manifest.json"
+}
+
+# $1 = verify outcome (0 or 1), $2 = what $OUT holds before the build: "pre" (a previously-good
+# snapshot), "tree" (a directory of two snapshots), "files" (a directory of other files),
+# "hidden" (a directory holding only a dotfile), "file" (a regular file), "link-tree" (a symlink
+# to a directory of two snapshots), "dangling" (a symlink to nothing), "unreadable" (a
+# directory of other files, mode 000), "nested" (a snapshot with two snapshots under it),
+# "empty" (an empty directory), "late-tree" (nothing, until the build writes a directory of two
+# snapshots there), or anything else for no $OUT. The path of $OUT is written to
+# $pub_tmproot/last_out. $3 = the mock
 # microvm-worker's exit code for the verify-cache seed ("none": no binary at all), $4 = the
 # faults publish_snapshot meets, space-separated: "mv-out" (renaming the previous $OUT aside
 # fails), "mv-pending" (renaming $PENDING onto $OUT fails), "mv-back" (renaming the previous
@@ -1704,6 +1719,18 @@ run_publish_scenario() {
   local root out rc manifest mode leftovers seeded
   root="$(mktemp -d "$pub_tmproot/scenario.XXXXXX")"
   out="$root/snapshots/default"
+  printf '%s\n' "$out" >"$pub_tmproot/last_out"
+  case "$seed" in
+    tree) pub_seed_tree "$out" ;;
+    files) mkdir -p "$out" && printf 'keep\n' >"$out/notes.txt" ;;
+    hidden) mkdir -p "$out" && printf 'keep\n' >"$out/.keep" ;;
+    file) mkdir -p "${out%/*}" && printf 'keep\n' >"$out" ;;
+    link-tree) pub_seed_tree "$root/elsewhere" && mkdir -p "${out%/*}" && ln -s "$root/elsewhere" "$out" ;;
+    dangling) mkdir -p "${out%/*}" && ln -s "$root/nowhere" "$out" ;;
+    unreadable) mkdir -p "$out" && printf 'keep\n' >"$out/notes.txt" && chmod 000 "$out" ;;
+    nested) mkdir -p "$out" && printf 'PREVIOUS-GOOD\n' >"$out/manifest.json" && pub_seed_tree "$out" ;;
+    empty) mkdir -p "$out" ;;
+  esac
   if [ "$worker_rc" != none ]; then
     # The mock records its argv, its environment's SH_SNAPSHOT_DIR (env -i must clear it),
     # and the published manifest it was pointed at, then exits as told. Literal: the mock's
@@ -1781,10 +1808,13 @@ run_publish_scenario() {
     jail_unmount_dev() { :; }
     require_root() { :; }
     preflight() { :; }
-    build_agent() { :; }
+    # This harness's $OUT is far deeper than a real one; the length check has its own tests.
+    refuse_long_out_parent() { :; }
+    build_agent() { log "BUILD-STARTED"; }
     assemble_rootfs() { :; }
     boot_quiesce_snapshot() { :; }
-    write_manifest() { :; }
+    # late-tree: $OUT changes while the build runs, after main()'s first look at it.
+    write_manifest() { if [ "$seed" = late-tree ]; then pub_seed_tree "$OUT"; fi; }
     # Shadow only what a non-root runner cannot do. The real lock_down (sourced from
     # the snippet below) is what decides WHERE the snapshot is sealed, which is the
     # whole question here.
@@ -1870,9 +1900,127 @@ check "the seal fails once: main fails, and cleanup_on_exit seals the published 
 got="$(run_publish_scenario 0 pre 0 seal)"
 check "the seal keeps failing: main fails rather than report a writable \$OUT published" \
   "$got" "1|FRESHLY-BUILT|rw|0|NONE"
+
+# --out names a directory that is not one snapshot (e.g. the snapshots root): it is never
+# replaced, so nothing under it is moved or deleted.
+pub_out() { cat "$pub_tmproot/last_out"; }
+pub_tree() {
+  local o
+  o="$(pub_out)"
+  printf '%s %s' "$(cat "$o/a/manifest.json" 2>/dev/null || echo GONE)" \
+    "$(cat "$o/b/manifest.json" 2>/dev/null || echo GONE)"
+}
+got="$(run_publish_scenario 0 tree)"
+check "\$OUT is a directory of snapshots: main fails and publishes nothing" "$got" "1|MISSING|rw|0|NONE"
+check "  ... both snapshots under it are untouched" "$(pub_tree)" "SNAP-A SNAP-B"
+check "  ... it stops before building" "$(grep -c '^BUILD-STARTED$' "$pub_log")" "0"
+check "  ... and the log names what it found" \
+  "$(grep -c '^--out .*/snapshots/default holds 2 snapshot(s), so it is not one snapshot: pass the snapshot'"'"'s own directory, e.g. .*/snapshots/default/a$' "$pub_log")" "1"
+got="$(run_publish_scenario 0 files)"
+check "\$OUT is a directory of other files: main fails, the files are untouched" \
+  "$got|$(cat "$(pub_out)/notes.txt" 2>/dev/null)" "1|MISSING|rw|0|NONE|keep"
+check "  ... and the log says what it holds and what to do" \
+  "$(grep -c '^--out .*/snapshots/default is not empty and has no manifest.json, so it is not a snapshot: remove it, or pass a new or empty directory$' "$pub_log")" "1"
+got="$(run_publish_scenario 0 hidden)"
+check "\$OUT holds only a dotfile: main fails, the dotfile is untouched" \
+  "$got|$(cat "$(pub_out)/.keep" 2>/dev/null)" "1|MISSING|rw|0|NONE|keep"
+got="$(run_publish_scenario 0 file)"
+check "\$OUT is a regular file: main fails, the file is untouched" \
+  "$got|$(cat "$(pub_out)" 2>/dev/null)" "1|MISSING|-|0|NONE|keep"
+got="$(run_publish_scenario 0 link-tree)"
+check "\$OUT is a symlink to a directory of snapshots: main fails, the link and both snapshots are untouched" \
+  "$got|$([ -L "$(pub_out)" ] && echo link)|$(pub_tree)" "1|MISSING|ro|0|NONE|link|SNAP-A SNAP-B"
+got="$(run_publish_scenario 0 dangling)"
+check "\$OUT is a symlink to nothing: main fails, the link is untouched" \
+  "$got|$([ -L "$(pub_out)" ] && echo link)" "1|MISSING|-|0|NONE|link"
+check "  ... and the log says so" "$(grep -c '^--out .*/snapshots/default is a symlink to nothing: nothing was changed$' "$pub_log")" "1"
+got="$(run_publish_scenario 0 unreadable)"
+chmod 0755 "$(pub_out)"
+# Root can list a mode-000 directory, so there it is refused for holding a file instead.
+check "\$OUT is a directory it cannot list: main fails, its files are untouched" \
+  "$got|$(cat "$(pub_out)/notes.txt" 2>/dev/null)" "1|MISSING|ro|0|NONE|keep"
+if [ "$(id -u)" != 0 ]; then
+  check "  ... and the log says it cannot be checked" \
+    "$(grep -c '^--out .*/snapshots/default cannot be listed, so it cannot be checked for snapshots: nothing was changed$' "$pub_log")" "1"
+fi
+got="$(run_publish_scenario 0 nested)"
+check "\$OUT is a snapshot with snapshots under it: main fails, all three are untouched" \
+  "$got|$(pub_tree)" "1|PREVIOUS-GOOD|rw|0|NONE|SNAP-A SNAP-B"
+got="$(run_publish_scenario 0 empty)"
+check "\$OUT is an empty directory: the snapshot is published there" \
+  "$got" "0|FRESHLY-BUILT|ro|0|BIN -verify-snapshot FRESHLY-BUILT snapdir=unset|"
+got="$(run_publish_scenario 0 late-tree)"
+check "\$OUT becomes a directory of snapshots during the build: publishing refuses, nothing left behind" \
+  "$got" "1|MISSING|rw|0|NONE"
+check "  ... both snapshots under it are untouched" "$(pub_tree)" "SNAP-A SNAP-B"
+check "  ... the build ran, and the log says its snapshot is discarded" \
+  "$(grep -c '^BUILD-STARTED$' "$pub_log")|$(grep -c '^--out .* holds 2 snapshot(s), .*; the snapshot this build made is discarded$' "$pub_log")" "1|1"
+check "the usage text says --out is the snapshot's own directory and what an existing one gets" \
+  "$(grep -c -E '^--out DIR +the snapshot.s own directory, not a parent of snapshots' "$SCRIPT")|$(grep -c 'A snapshot already there is replaced;' "$SCRIPT")" "1|1"
 chmod -R u+rwX "$pub_tmproot" 2>/dev/null
 rm -rf "$pub_tmproot"
 trap - EXIT
+
+echo "== --out's parent is short enough for the verify step's sockets"
+lp_snippet="$(fn_body max_pid_digits; fn_body refuse_long_out_parent)"
+# $1 = VMM, $2 = the parent's length in bytes, $3 = pid digits, or "host" for this host's own,
+# $4 = "default" when --out was not given. Echoes "<exit code>|<last line printed>".
+lp_run() {
+  local out rc=0
+  out="$(
+    set -euo pipefail
+    VMM="$1"
+    OUT_GIVEN=yes
+    if [ "${4:-}" = default ]; then OUT_GIVEN=""; fi
+    : "$OUT_GIVEN" # read by refuse_long_out_parent, defined through eval below
+    OUT="/$(printf 'p%.0s' $(seq 2 "$2"))/img"
+    log() { echo "$*"; }
+    eval "$lp_snippet"
+    if [ "$3" != host ]; then eval "max_pid_digits() { echo $3; }"; fi
+    refuse_long_out_parent
+    echo ok
+  )" || rc=$?
+  printf '%s|%s\n' "$rc" "$(printf '%s\n' "$out" | tail -n1)"
+}
+check "firecracker, 7-digit pids: a 37-byte parent is accepted" "$(lp_run firecracker 37 7)" "0|ok"
+check "firecracker, 7-digit pids: a 38-byte parent is refused, naming both lengths" \
+  "$(lp_run firecracker 38 7 | grep -c '^1|--out /p*/img is too deep: its parent (/p*) is 38 bytes, and the verify step.s sockets under it allow at most 37 for firecracker: use a shorter --out$')" "1"
+check "a defaulted --out that is too deep is refused as the default, with a path to pass instead" \
+  "$(lp_run firecracker 38 7 default | grep -c '^1|the default --out /p*/img is too deep for this checkout: .*: pass a shorter --out, e.g. /srv/sbx/snapshots/<image>$')" "1"
+check "cloud-hypervisor, 7-digit pids: 34 bytes accepted, 35 refused" \
+  "$(lp_run cloud-hypervisor 34 7)|$(lp_run cloud-hypervisor 35 7 | cut -d'|' -f1)" "0|ok|1"
+check "firecracker, 5-digit pids: 39 bytes accepted, 40 refused" \
+  "$(lp_run firecracker 39 5)|$(lp_run firecracker 40 5 | cut -d'|' -f1)" "0|ok|1"
+lp_main_check="$(printf '%s\n' "$main_body" | grep -nE '^  refuse_long_out_parent$' | head -n1 | cut -d: -f1)"
+lp_main_build="$(printf '%s\n' "$main_body" | grep -nE '^  build_agent$' | head -n1 | cut -d: -f1)"
+check "main() checks the length before the build starts" \
+  "$([ -n "$lp_main_check" ] && [ -n "$lp_main_build" ] && [ "$lp_main_check" -lt "$lp_main_build" ] && echo yes || echo no)" "yes"
+lp_host_max="$(cat /proc/sys/kernel/pid_max 2>/dev/null || true)"
+# Computed outside $(): bash 3.2 misparses a case statement inside a command substitution.
+if [ -n "$lp_host_max" ] && [ -z "${lp_host_max//[0-9]/}" ]; then
+  lp_want_digits="${#lp_host_max}"
+else
+  lp_want_digits=7
+fi
+check "max_pid_digits reads this host's pid_max, or assumes 7 digits without one" \
+  "$(eval "$lp_snippet"; max_pid_digits)" "$lp_want_digits"
+# The check mirrors names the verify step builds its socket paths from; pin them so a rename
+# there cannot leave the check measuring the wrong path.
+check "the verify root and jail are named as the length check assumes" \
+  "$(fn_body new_verify_dir | grep -cF 'mktemp -d "$base/.build-snapshot-verify.$$.XXXXXX"')|$(grep -cF 'local jail="$verify_root/verify-jail"' "$SCRIPT")" "1|2"
+# The longest "$jail/...sock" path in the functions named, less its quotes and "$jail" (7 bytes).
+# It sees only socket paths written that way: a new socket named otherwise needs adding here.
+lp_longest() {
+  local f
+  for f in "$@"; do fn_body "$f"; done |
+    grep -oE '"\$jail/[^"]*\.sock"' | awk '{ if (length($0) > m) m = length($0) } END { print m - 7 }'
+}
+lp_fc_sock="/run/verify-api.sock"
+lp_ch_sock="/run/verify-ch-api.sock"
+check "no firecracker verify socket is longer than the one the check measures ($lp_fc_sock)" \
+  "$(lp_longest verify_restore_firecracker)" "${#lp_fc_sock}"
+check "no cloud-hypervisor verify socket is longer than the one the check measures ($lp_ch_sock)" \
+  "$(lp_longest verify_restore_cloud_hypervisor start_workspace_virtiofsd)" "${#lp_ch_sock}"
 
 echo "== the guest probe asks for every capability the container tier advertises"
 # Parity is pinned against the container worker's OWN list, read from source, so a tool added
