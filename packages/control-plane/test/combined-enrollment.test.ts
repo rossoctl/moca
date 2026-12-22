@@ -9,7 +9,7 @@ import { FilePolicyStore } from '../src/template-policy-store.js';
 import { isEnrolled, isEnrolledForSandbox } from '../src/sandbox-config.js';
 import { mintSandboxToken } from '../src/sandbox-token.js';
 import { DEFAULT_ISSUER } from '../src/token.js';
-import { alice, codeOf, ctx, makeDeps, type TestDeps } from './helpers/deps.js';
+import { alice, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 /** The error code a call throws, or 'ok' when it does not throw. */
 const outcome = async (fn: () => Promise<unknown>) => {
@@ -59,6 +59,42 @@ describe('who may call what on the combined profile', () => {
         'not_enrolled',
       );
     }
+  });
+
+  // The group mark that admitted the create is stamped onto the record, because the gates that
+  // re-evaluate the OWNER server-side (the egress credential lookup is machine-to-machine) can
+  // never read the owner's login token: without the stamp, a group-enrolled owner is enrolled
+  // for create and refused for injection (#1282 follow-up).
+  it('stamps the login’s group mark onto the created sandbox record', async () => {
+    let seq = 0;
+    const dir = mkdtempSync(join(tmpdir(), 'cp-enroll-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    const base = makeDeps().config.sandbox!;
+    const d = makeDeps({
+      newId: () => (++seq).toString(16).padStart(26, '0'),
+      templates: new FileTemplateCatalog({
+        dir,
+        declared: [{ id: 'default', worker: 'sbx_default', description: 'default', tools: [] }],
+        provenance,
+        now: () => NOW_MS,
+      }),
+      provenance,
+      config: { routeProfile: 'combined', sandbox: { ...base, allowedSubjects: [alice.sub] } },
+    });
+    const marked = { ...outsider, idpEnrolled: true } as typeof outsider;
+    const r = (await HANDLERS.createSandbox!(
+      ctx({ principal: marked, body: { template: 'default' } }),
+      d,
+    )) as { body: { id: string } };
+    const rec = await d.sandboxes!.get(r.body.id, Math.floor(NOW_MS / 1000));
+    expect(rec?.ownerIdpEnrolled).toBe(true);
+    // And only the claim does this: an allowed-list create (no claim) leaves it absent.
+    const r2 = (await HANDLERS.createSandbox!(
+      ctx({ principal: alice, body: { template: 'default' } }),
+      d,
+    )) as { body: { id: string } };
+    const rec2 = await d.sandboxes!.get(r2.body.id, Math.floor(NOW_MS / 1000));
+    expect(rec2?.ownerIdpEnrolled).toBeUndefined();
   });
 
   // ADR-0045 + `mocactl sbx login --test-user N`: a test user is not enrolled by DEFAULT, which is

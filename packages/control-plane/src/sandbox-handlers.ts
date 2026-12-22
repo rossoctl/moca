@@ -4070,6 +4070,10 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
           createdAt: now,
           expiresAt: now + idleLifetimeS,
           idleLifetimeS,
+          // The login's group mark (#1282), stamped where the owner's token cannot go: the
+          // egress credential lookup re-evaluates the owner server-side and would otherwise
+          // refuse a group-enrolled owner whose only enrollment is this claim.
+          ...(p.idpEnrolled === true ? { ownerIdpEnrolled: true } : {}),
           mode,
           idleTimeoutS,
           ...(cacheDropS ? { cacheDropS } : {}),

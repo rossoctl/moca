@@ -557,6 +557,7 @@ function toHash(r: SandboxRecord): Record<string, string> {
     ...(r.cacheDropS ? { cacheDropS: String(r.cacheDropS) } : {}),
     modeEpoch: String(r.modeEpoch),
     ...(r.idleLifetimeS !== undefined ? { idleLifetimeS: String(r.idleLifetimeS) } : {}),
+    ...(r.ownerIdpEnrolled !== undefined ? { ownerIdpEnrolled: String(r.ownerIdpEnrolled) } : {}),
   };
 }
 
@@ -590,5 +591,10 @@ function fromHash(h: Record<string, string>): SandboxRecord | null {
     ...(h.cacheDropS !== undefined ? { cacheDropS: Number(h.cacheDropS) } : {}),
     modeEpoch: Number(h.modeEpoch ?? 0),
     ...(h.idleLifetimeS !== undefined ? { idleLifetimeS: Number(h.idleLifetimeS) } : {}),
+    // The create-time IdP group mark (#1282): absent on a hash written before the field, which
+    // reads as "no claim" -- the durable enrollment sources answer alone, as they always did.
+    ...(h.ownerIdpEnrolled !== undefined
+      ? { ownerIdpEnrolled: h.ownerIdpEnrolled === 'true' }
+      : {}),
   };
 }

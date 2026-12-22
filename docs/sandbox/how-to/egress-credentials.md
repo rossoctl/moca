@@ -41,7 +41,12 @@ example). It is not a secret and is useless anywhere else: sent straight to GitH
    `200` means the proxy injected your token: in the sandbox, `GH_TOKEN` is still
    `moca-placeholder`. `401` means no credential was injected. The proxy caches a missing
    credential for up to 60 s by default, so a check right after `credentials add` may still say
-   `401`; there is nothing to add again.
+   `401`; there is nothing to add again. A `401` that persists past that minute may mean the
+   proxy is not injecting for your account (your account may not be enrolled for the sandbox
+   service on that deployment) — ask your operator; but an expired or revoked stored token
+   answers the same `401`, so re-store a current one first. If your sandbox was created before
+   your deployment carried this fix, delete and recreate it — an existing record keeps the
+   enrollment decision it was created with.
 
 In the sandbox, `git clone`, `git push` and `gh pr create` now work against those repositories.
 
@@ -176,6 +181,10 @@ For one-off commands the file can be skipped: `kubectl --server https://api.clus
 
 - **`this sandbox service does not offer egress credentials`** means your operator has not enabled
   the feature. Nothing is wrong with your setup.
+- If your enrollment comes from your login's group (an operator-configured IdP group), the
+  create-time group mark answers the injection lookup for the sandbox's whole life: an operator
+  unenrolling you stops injection for sandboxes created under other enrollment sources, but for
+  yours it takes deleting the sandbox.
 - A service the proxy has no credential of yours for is passed through untouched, so a `curl`
   there sends only what you give it.
 - An upstream can send back a cookie it minted from your token, or echo the request's headers in

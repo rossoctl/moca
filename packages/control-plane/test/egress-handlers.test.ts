@@ -3,8 +3,10 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseCredentialBody } from '../src/credential-store.js';
 import type { EgressHost } from '../src/egress-config.js';
+import { CpError } from '../src/errors.js';
 import type { ResolvedHeaders } from '../src/egress-resolver.js';
 import { HANDLERS, type CpDeps } from '../src/handlers.js';
+import type { MembersStore } from '../src/members.js';
 import { buildHandler } from '../src/server.js';
 import type { SandboxRecord } from '../src/sandbox-store.js';
 import type { TemplateDoc } from '../src/template-catalog.js';
@@ -172,6 +174,101 @@ describe('lookupEgressCredential', () => {
     expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
       'no_credential',
     );
+  });
+
+  it('answers egress_not_enrolled, audited, for an unenrolled owner with no claim on the record', async () => {
+    d.config.sandbox!.allowedSubjects = [];
+    // The wire answer stays no_credential (moca-egress treats both as an uncovered
+    // destination); the audit says which it was.
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
+      'no_credential',
+    );
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({
+        decision: 'egress_not_enrolled',
+        subject: ALICE,
+        sandboxId: sbxA,
+        destination: 'github.com',
+        egressHost: 'kvm',
+      }),
+    );
+    // And it is distinct from a genuine no-match for an enrolled owner.
+    d.config.sandbox!.allowedSubjects = [ALICE];
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'gitlab.com' }))).toBe(
+      'no_credential',
+    );
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({ decision: 'egress_credential_none', destination: 'gitlab.com' }),
+    );
+  });
+
+  it('serves an IdP-group-enrolled owner from the record’s creation-time claim — and the stamp is sticky past an unenrollment', async () => {
+    // The group mark (#1282) rides the owner's LOGIN token, which this machine-to-machine
+    // lookup never sees; the sandbox record's stamp is what carries the decision. The owner
+    // here is enrolled by NOTHING durable, and the allow list is a REAL one that names
+    // someone else: a non-empty list excluding the owner is what distinguishes these
+    // semantics from "absent from a list in use wins" (the option (a) the review weighed) --
+    // with an empty list the two are indistinguishable.
+    const stamped = 'sbx-' + 'd'.repeat(26);
+    const limits = { perSubject: 99, total: 99, retentionS: 1000 };
+    await d.sandboxes!.create(
+      rec(stamped, 'sbx_default', { ownerIdpEnrolled: true }),
+      limits,
+      NOW_S,
+    );
+    d.config.sandbox!.allowedSubjects = ['github:9999'];
+    const r = await call(d, KVM, { sandbox: stamped, host: 'github.com' });
+    expect(r.status).toBe(200);
+    expect((r.body as Body).credentials.map((x) => x.name)).toEqual(['gh']);
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({
+        decision: 'egress_credential_issued',
+        subject: ALICE,
+        sandboxId: stamped,
+        credential: 'gh',
+      }),
+    );
+    // PINNED, deliberately: a list in use that does not name the owner does NOT stop a
+    // stamped sandbox's injection. The stamp answers for the record's whole life, so deleting
+    // the sandbox is the revoke path (users-and-roles.md, "When a user leaves"); absence from
+    // the allow list is not a denial, or a group-only deployment (no list entries at all)
+    // could never inject. A record WITHOUT the stamp is what an unenrollment reaches, next
+    // lookup:
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
+      'no_credential',
+    );
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({ decision: 'egress_not_enrolled', sandboxId: sbxA }),
+    );
+  });
+
+  it('serves a stamped record without reading the members store, which fails closed when unreadable', async () => {
+    // MembersStore.membershipNow throws for a subject the settings do not name when members.json
+    // cannot be read -- the group-enrolled-only owner the stamp serves. The stamp is read first,
+    // so it holds through a store outage; an unstamped record still fails closed.
+    const stamped = 'sbx-' + 'd'.repeat(26);
+    const limits = { perSubject: 99, total: 99, retentionS: 1000 };
+    await d.sandboxes!.create(
+      rec(stamped, 'sbx_default', { ownerIdpEnrolled: true }),
+      limits,
+      NOW_S,
+    );
+    d.config.sandbox!.allowedSubjects = [];
+    let reads = 0;
+    d.members = {
+      membershipNow: async () => {
+        reads++;
+        throw new CpError('internal_error', 'members.json is unreadable');
+      },
+    } as unknown as MembersStore;
+    const r = await call(d, KVM, { sandbox: stamped, host: 'github.com' });
+    expect(r.status).toBe(200);
+    expect((r.body as Body).credentials.map((x) => x.name)).toEqual(['gh']);
+    expect(reads).toBe(0);
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
+      'internal_error',
+    );
+    expect(reads).toBe(1);
   });
 
   it('returns every path-scoped credential for a gateway host, longest prefix first', async () => {
