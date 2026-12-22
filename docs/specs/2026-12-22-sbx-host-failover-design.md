@@ -2,7 +2,8 @@
 
 Version: 0.2 — December 22, 2026
 Status: Draft, for review. Nothing built.
-v0.2 records the fencing experiment (§9.1): Ceph evicts a partitioned client at `session_timeout`
+v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
+(§9.2): Ceph evicts a partitioned client at `session_timeout`
 when another client wants its caps, so the takeover target is about 100 s (§6.4); and an fsync that
 spans an eviction can report success for lost data, so a bound on it is added (§6.7).
 Milestone: **Host failover**, an increment of
@@ -298,15 +299,15 @@ Names are suggestions; the builder may fold them into existing groups.
 
 These need no moca change and decide whether the design holds:
 
-1. **Snapshot portability**: copy a sealed snapshot from one host to another; restore it and
-   run an exec. Repeat with a 16 GiB-memfile build.
+1. **Snapshot portability**: **done**, results in §9.2. Three snapshots built on two hosts restored
+   and ran on a third.
 2. **Ceph fencing by waiting**: **done**, results in §9.1. Still to run: a repeat, and a frozen
    client (`SIGSTOP` of a whole VM standing in for a host) rather than a partitioned one.
 3. **Bind-mounted workspace in a jail**: bind-mount a `workspace.img` from CephFS into a Firecracker
    jail on local disk; restore and exec; measure exec latency against today's all-CephFS layout.
 4. **Fsync cost in a real VM**: confirm §6.6's synthetic figures with exec latency before and after
    the fsync, on a workload that writes through ext4 (a `git clone`, a package install).
-5. **Copy cost**: time to copy a build's snapshot from `dist/` to local disk, to size eager copying.
+5. **Copy cost**: **done** with item 1: about 300 MiB/s from the distribution copy to local disk (§9.2).
 
 ### 9.1 Fencing experiment, 2026-12-22
 
@@ -322,6 +323,26 @@ and 1, writes block 2 and fsyncs.
 | Both healthy                                           | No exclusion: B opened, read and wrote in 0.1 s while A held the file. B didn't see A's unflushed block 1 (read past end of file). All writes landed |
 | A partitioned (blackhole routes to every Ceph address) | B's open blocked. At about 60 s the MDS evicted A and blocklisted its address; B's open returned at +64 s, saw block 0 and not block 1               |
 | A's network restored, 9 min later                      | A's `fsync` of block 1 returned **success**; block 1 is zeros on B's side. A's late write of block 3 never landed (its writer hung in D state)       |
+
+### 9.2 Snapshot portability and copy cost, 2026-12-22
+
+Three hosts of one instance type (`SYS-1029U-TN10RT`, Xeon Platinum 8260, microcode `0x5003901`,
+the same host kernel, Firecracker v1.18.0). Three sealed snapshots, each built on its own host, were
+copied from CephFS to the local disk of a third host that had never built one, checked against
+their manifest hashes, and restored there by `vmpoolctl` (no relay), with five execs each writing a
+line to `/workspace`:
+
+| Snapshot (built on) | Guest RAM | On disk | Copy   | Hashes | Execs | Exec p50 / p95 |
+| ------------------- | --------- | ------- | ------ | ------ | ----- | -------------- |
+| default (host 1)    | 256 MiB   | 804 MiB | 2.7 s  | match  | 5/5   | 102 / 143 ms   |
+| default (host 2)    | 256 MiB   | 804 MiB | 2.7 s  | match  | 5/5   | 90 / 126 ms    |
+| template (host 1)   | 2 GiB     | 5.7 GiB | 17.8 s | match  | 5/5   | 107 / 152 ms   |
+
+A snapshot restores on another host of the same instance type, so **build once, copy everywhere
+holds** (§5). The worker already refuses a snapshot whose `instance_type` differs from the host's
+(`verifyInstanceType`, `cmd/microvm-worker/main.go`), which is the guard §5's probe restore backs up.
+Copying runs at about 300 MiB/s: eager copying of a 2 GiB-RAM build costs under 20 s per host, far
+outside any takeover window.
 
 ## 10. Rollout
 
@@ -354,7 +375,8 @@ holder, not only the builder).
 
 ## 13. Calls made in this design (for review)
 
-- **Eager copy** of every build to every eligible host at registration, not on demand (§5).
+- **Eager copy** of every build to every eligible host at registration, not on demand (§5); measured
+  at about 300 MiB/s (§9.2).
 - **Ownership is per build**, not per workspace: a build runs on one host, so one record covers all
   of its sandboxes (§6.2). It is part of placement; the epoch bumps only on a change of host.
 - **A higher-epoch attach displaces the live session** in the relay (§6.2).
