@@ -273,6 +273,29 @@ grep -q '"janitor":"error","wrk":"sbx_py312","wsk":"","why":"the worker env name
   fail 'the root its env does not name is not reported'
 pass "skips, as errors, a symlinked root and a root its worker's env does not name"
 
+# 11b. A worker in shared mode (SH_WORKSPACE_SHARED=1, its root on the shared directory, host failover
+# spec §6.3) is skipped, not an error: its own worker reclaims, and another host may own the root.
+# Nothing in it, or in a local root of the same name, is freed; the other workers are swept as before.
+setup_dirs
+list
+SH="$TMP/shared/workspaces/sbx_default"
+workspace "$SH/$TERM_OLD"
+mkdir -p "$SH/.reclaiming-old" "$D/.reclaiming-old"
+old "$SH/$TERM_OLD" "$SH/$TERM_OLD/workspace.img" "$SH/.reclaiming-old" "$D/.reclaiming-old"
+printf 'SH_WORKSPACE_ROOT=%s\nSH_WORKSPACE_SHARED=1\nSH_WORKSPACE_IDLE=216h\n' "$SH" >"$SBX_ENV_DIR/workers/sbx_default.env"
+# The tombstones' ctime (their age: no time in the name) is shimmed to long ago, so a sweep would take them.
+MOCK_STAT_PATH=.reclaiming-old MOCK_STAT_VAL=1000 bash "$J" >"$TMP/out" 2>&1 || fail 'janitor failed'
+grep -qx '{"janitor":"skip","wrk":"sbx_default","why":"shared workspace root: the worker reclaims its own"}' "$TMP/out" ||
+  fail 'no skip line for the shared-mode worker'
+! grep -q '"wrk":"sbx_default","wsk":"","why":"the worker env names another SH_WORKSPACE_ROOT' "$TMP/out" ||
+  fail 'the shared-mode worker is reported as naming another root'
+[[ -f "$SH/$TERM_OLD/workspace.img" && -d "$SH/.reclaiming-old" ]] || fail 'freed a workspace on the shared root'
+[[ -f "$D/$TERM_OLD/workspace.img" && -f "$D/$UNK_OLD/workspace.img" && -d "$D/.reclaiming-old" ]] ||
+  fail "freed a workspace in the shared-mode worker's local root"
+[[ ! -e "$P/$PY_TERM" ]] || fail 'the other worker was not swept'
+rm -rf "$TMP/shared"
+pass 'skips, with one skip line and not an error, a worker in shared mode: nothing of it freed'
+
 # 12. An unknown directory under a worker whose env has no valid SH_WORKSPACE_IDLE: kept, as an error.
 setup_dirs
 echo '{"live":[],"terminated":[]}' >"$MOCK_JSON"

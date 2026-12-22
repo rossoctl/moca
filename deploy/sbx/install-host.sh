@@ -123,6 +123,13 @@
 # from the control plane's wanted state (#796). Every re-install applies the value it is given, so a
 # unit an earlier install enabled is disabled by a re-install with 0. An empty value is refused.
 #
+# SBX_SHARED (host failover spec §3; unset by default, the feature off): a directory on storage every
+# host of the deployment mounts (CephFS). Set, a worker install puts the workspace root there,
+# SH_WORKSPACE_ROOT=$SBX_SHARED/workspaces/<id>, with SH_WORKSPACE_SHARED=1 (the worker's shared mode);
+# the jail (SH_CHROOT_BASE) and the snapshots (SH_SNAPSHOT_DIR) stay under the local SBX_SRV, so their
+# hardlinks keep working. It must be an existing directory, else the install is refused before
+# anything is written. Unset, the worker env is exactly as before.
+#
 # --janitor takes deploy/sbx/.generated/janitor (janitor.env, janitor.token [+ api-ca.crt]) and
 # installs the host janitor (spec §8.3): $SBX_LIBEXEC_DIR/sbx-janitor.sh, $SBX_ENV_DIR/janitor.env
 # and janitor.token (0600), sbx-janitor.service and .timer (enabled). Its files are their own
@@ -200,6 +207,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Seconds between host samples, 5..3600; 0 installs no sampler (and removes the one a previous
 # install left).
 : "${SBX_SAMPLER_INTERVAL_S:=15}"
+# The shared workspace directory (see the header); empty is unset.
+: "${SBX_SHARED:=}"
 # moca-egress's control socket: the path inside the unit is fixed (RuntimeDirectory=moca-egress); the
 # override exists for tests only. The wait is as setup-microvm.sh's.
 : "${MOCA_EGRESS_SOCKET:=/run/moca-egress/control.sock}"
@@ -950,7 +959,18 @@ check_worker_target() {
   check_jail_path "$id"
   check_lease_state "$id"
   check_template_record "$id"
+  check_shared
   [[ -n "$FORCE" ]] || check_worker_idle "$id"
+}
+
+# check_shared: SBX_SHARED, when set, is an existing directory named by a plain absolute path (it goes
+# into the worker env as a line of its own). Sets W_ROOT_BASE, the directory the workspace roots go in.
+check_shared() {
+  W_ROOT_BASE="$SBX_SRV/workspaces"
+  [[ -n "$SBX_SHARED" ]] || return 0
+  [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE && -d "$SBX_SHARED" ]] ||
+    die "SBX_SHARED='$SBX_SHARED' must be an existing directory (the shared workspace storage), named by a plain absolute path"
+  W_ROOT_BASE="$SBX_SHARED/workspaces"
 }
 
 # validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
@@ -1137,6 +1157,7 @@ install_worker() {
     record "file $ca"
   fi
   install -d -m 0700 "$SBX_SRV/workspaces/$id" "$(jail_dir "$id")"
+  [[ -z "$SBX_SHARED" ]] || install -d -m 0700 "$W_ROOT_BASE/$id"
   clear_boot_marker "$id"
   (
     umask 077
@@ -1150,7 +1171,8 @@ install_worker() {
       [[ -z "$ca" ]] || printf 'RELAY_CA_FILE=%s\n' "$ca"
       printf 'SH_SNAPSHOT_DIR=%s\nSH_SNAPSHOT_IMAGE=%s\nSH_GUEST_RAM_MB=%s\n' "$SBX_SRV/snapshots" "$SNAPSHOT" "$guest_mb"
       [[ -z "$W_RECORD" ]] || printf 'SH_TEMPLATE_RECORD=%s\nSANDBOX_TEMPLATE=%s\n' "$W_RECORD" "$W_TEMPLATE"
-      printf 'SH_WORKSPACE_ROOT=%s\nSH_CHROOT_BASE=%s\n' "$SBX_SRV/workspaces/$id" "$(jail_dir "$id")"
+      printf 'SH_WORKSPACE_ROOT=%s\nSH_CHROOT_BASE=%s\n' "$W_ROOT_BASE/$id" "$(jail_dir "$id")"
+      [[ -z "$SBX_SHARED" ]] || printf 'SH_WORKSPACE_SHARED=1\n'
       printf 'SH_PARENT_CGROUP=sbx.slice/sbx-%s.slice\n' "$id"
       # The worker's control socket, in the unit's RuntimeDirectory= (sbx-worker@.service).
       printf 'SH_CONTROL_SOCKET=/run/sbx/workers/%s/control.sock\n' "$id"

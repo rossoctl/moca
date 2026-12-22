@@ -178,6 +178,33 @@ grep -qx 'SANDBOX_TEMPLATE=py312' "$B" || fail "$B: SANDBOX_TEMPLATE is not the 
 grep -qx "SH_VERIFY_CACHE_DIR=$SBX_SRV/verify-cache" "$B" || fail 'the verify cache is not under SBX_SRV'
 pass "two workers: 0600 env files, own slice, jail and workspace root, the bundle's idle, image size, idle ceiling, cache drop and page order, the template record and its id as SANDBOX_TEMPLATE when there is one"
 
+# SBX_SHARED (host failover spec §3): the workspace root moves to the shared directory and the worker
+# runs in shared mode; the jail and the snapshots stay under SBX_SRV. Unset (sbx_default above), the
+# env is as before: no SH_WORKSPACE_SHARED, the root under SBX_SRV.
+! grep -q '^SH_WORKSPACE_SHARED=' "$A" || fail "$A: SH_WORKSPACE_SHARED set with SBX_SHARED unset"
+grep -qx "SH_WORKSPACE_ROOT=$SBX_SRV/workspaces/sbx_default" "$A" || fail "$A: SH_WORKSPACE_ROOT is not under SBX_SRV with SBX_SHARED unset"
+# Its own mock log: the checks below read what the two installs above logged.
+MAIN_LOG="$MOCK_LOG" MOCK_LOG="$TMP/mock-shared.log"
+mkdir -p "$TMP/shared"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_shared with SBX_SHARED'
+S="$SBX_ENV_DIR/workers/sbx_shared.env"
+grep -qx "SH_WORKSPACE_ROOT=$TMP/shared/workspaces/sbx_shared" "$S" || fail "$S: SH_WORKSPACE_ROOT is not under SBX_SHARED"
+grep -qx 'SH_WORKSPACE_SHARED=1' "$S" || fail "$S: no SH_WORKSPACE_SHARED=1"
+[[ "$(grep -c '^SH_WORKSPACE_ROOT=' "$S")" == 1 ]] || fail "$S: SH_WORKSPACE_ROOT written twice"
+[[ -d "$TMP/shared/workspaces/sbx_shared" ]] || fail 'the shared workspace root was not created'
+grep -q "^SH_CHROOT_BASE=$SBX_SRV/jail/" "$S" || fail "$S: SH_CHROOT_BASE is not under SBX_SRV"
+grep -qx "SH_SNAPSHOT_DIR=$SBX_SRV/snapshots" "$S" || fail "$S: SH_SNAPSHOT_DIR is not under SBX_SRV"
+# A missing directory is refused, naming SBX_SHARED, before anything is written.
+: >"$MOCK_LOG"
+rc=0; SBX_SHARED="$TMP/missing" bash "$INSTALL" "$(bundle sbx_shared2)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" != 0 ]] || fail 'installed with SBX_SHARED naming a missing directory'
+grep -q 'SBX_SHARED' "$TMP/out" || fail "the missing SBX_SHARED refusal does not name it: $(cat "$TMP/out")"
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared2.env" ]] || fail 'a missing SBX_SHARED still wrote the worker env'
+! grep -q systemctl "$MOCK_LOG" || fail 'touched systemd before refusing a missing SBX_SHARED'
+bash "$INSTALL" --uninstall sbx_shared >"$TMP/out" 2>&1 || fail 'uninstall sbx_shared'
+MOCK_LOG="$MAIN_LOG"
+pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing one is refused; unset, as before'
+
 # The jail is keyed by a short digest of the worker id, so the longest worker id SBX0 can have
 # (a 31-character template) still fits the VMs' API socket paths; too long a SBX_SRV is refused.
 LONG=sbx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_0123456789ab
