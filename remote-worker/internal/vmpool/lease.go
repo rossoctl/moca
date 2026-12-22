@@ -1201,15 +1201,19 @@ func (p *pool) destroyLeaseVictimsThen(vs []*leaseVictim, after func(*leaseVicti
 	wg.Wait()
 }
 
-// destroyLeaseVM tears a lease VM down synchronously; the caller holds its gate. Not
-// pool.destroy: a lease VM holds no inFlight charge, and its run gets no replenishment.
-// The error is counted and logged here; only Close has a use for it.
+// destroyLeaseVM tears a lease VM down synchronously, then fsyncs its workspace; the caller
+// holds its gate. Not pool.destroy: a lease VM holds no inFlight charge, and its run gets
+// no replenishment. The destroy's error is counted and logged here; only Close has a use
+// for it.
 func (p *pool) destroyLeaseVM(key string, vm VM) error {
 	err := vm.Destroy()
 	if err != nil {
 		p.counters.destroyFailed()
 		log.Printf("vmpool: destroy lease VM for %q: %v", key, err)
 	}
+	// The lease's writes, as a per-Exec Exec's (ExecPhased). Its failure is logged by
+	// syncWorkspace and not returned: a lease end has no caller to fail.
+	_ = p.syncWorkspace(key)
 	return err
 }
 

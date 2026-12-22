@@ -292,6 +292,13 @@ func NewFirecrackerLauncher(opts FirecrackerOptions) (Launcher, error) {
 
 func (l *firecrackerLauncher) Kind() VMMKind { return Firecracker }
 
+// WorkspaceImage implements workspaceImager: the run's ext4 image, which the VMM writes
+// without fsync (the drive has no cache_type, so Firecracker runs it Unsafe), so the pool
+// fsyncs it at the end of every Exec and lease (workspace_sync.go).
+func (l *firecrackerLauncher) WorkspaceImage(dir string) string {
+	return filepath.Join(dir, "workspace.img")
+}
+
 // checkDeviceSharing implements deviceRequirer. Restore hardlinks (os.Link, never
 // a copy) every golden-snapshot component from l.opts.SnapshotDir, AND the
 // per-run workspace image from cfg.WorkspaceRoot, into the jail under
@@ -518,7 +525,7 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	// depends on build-snapshot.sh closing: nothing makes the guest see this file as
 	// /dev/vdb until the golden image is built with that drive already attached.
 	phPrep = time.Since(phaseStart)
-	imgPath := filepath.Join(req.WorkspaceDir, "workspace.img")
+	imgPath := l.WorkspaceImage(req.WorkspaceDir)
 	if err := ensureWorkspaceImage(ctx, imgPath, l.opts.WorkspaceImageBytes); err != nil {
 		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: workspace image: %w", req.ID, err), cleanup())
 	}

@@ -603,6 +603,34 @@ func TestPoolConfigRefusesABadWorkspaceIdle(t *testing.T) {
 	}
 }
 
+// SH_EXEC_FSYNC_SECONDS bounds the workspace.img fsync that ends every Exec (spec §6.7):
+// whole seconds, unset leaving vmpool's default, and a malformed value refused.
+func TestPoolConfigReadsExecFsyncSeconds(t *testing.T) {
+	cfg, err := poolConfig(baseEnv(map[string]string{"SH_EXEC_FSYNC_SECONDS": "45"}))
+	if err != nil {
+		t.Fatalf("poolConfig: %v", err)
+	}
+	if want := 45 * time.Second; cfg.ExecFsyncTimeout != want {
+		t.Fatalf("ExecFsyncTimeout = %v, want %v", cfg.ExecFsyncTimeout, want)
+	}
+	cfg, err = poolConfig(baseEnv(nil))
+	if err != nil {
+		t.Fatalf("poolConfig: %v", err)
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if cfg.ExecFsyncTimeout != vmpool.DefaultExecFsyncTimeout {
+		t.Fatalf("ExecFsyncTimeout = %v, want the default %v", cfg.ExecFsyncTimeout, vmpool.DefaultExecFsyncTimeout)
+	}
+	for _, v := range []string{"0", "-1", "soon", "30s", "9223372036854775807"} {
+		_, err := poolConfig(baseEnv(map[string]string{"SH_EXEC_FSYNC_SECONDS": v}))
+		if err == nil || !strings.Contains(err.Error(), "SH_EXEC_FSYNC_SECONDS") {
+			t.Fatalf("SH_EXEC_FSYNC_SECONDS=%q: err = %v, want a refusal naming the variable", v, err)
+		}
+	}
+}
+
 // A workspace lifetime shorter than the standby lifetime inverts spec §4.4's "RAM is urgent and
 // disk is not". poolConfig accepts the value; Normalize must refuse it.
 func TestAWorkspaceIdleBelowStandbyIdleIsRefusedAtNormalize(t *testing.T) {

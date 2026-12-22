@@ -254,6 +254,21 @@ func poolConfig(get func(string) string) (vmpool.Config, error) {
 			cfg.WorkspaceIdle = d
 		}
 	}
+	// SH_EXEC_FSYNC_SECONDS bounds the workspace.img fsync that ends every Exec (spec §6.7):
+	// an Exec whose fsync has not returned by then is reported failed. Whole seconds, as the
+	// SH_LEASE_*_S knobs; unset leaves vmpool.DefaultExecFsyncTimeout, and a value whose
+	// Duration would overflow is refused rather than wrapped negative into the default.
+	if v := get("SH_EXEC_FSYNC_SECONDS"); v != "" {
+		n, e := envInt64(get, "SH_EXEC_FSYNC_SECONDS", 0)
+		if e == nil && n > math.MaxInt64/int64(time.Second) {
+			e = fmt.Errorf("SH_EXEC_FSYNC_SECONDS=%q is too large", v)
+		}
+		if e != nil && err == nil {
+			err = e
+		} else if e == nil {
+			cfg.ExecFsyncTimeout = time.Duration(n) * time.Second
+		}
+	}
 	if e := leaseConfig(get, &cfg); e != nil && err == nil {
 		err = e
 	}

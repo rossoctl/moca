@@ -668,6 +668,14 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	if cErr := p.classify(ctx, &timedOut, timeoutS); cErr != nil {
 		return res, cErr
 	}
+	if runErr == nil {
+		// Before the deferred destroy, with the guest idle: the command's writes reached
+		// workspace.img (the guest syncs at the end of every command) but sit in the host's
+		// page cache until this, and an Exec is not done until they would survive a crash.
+		if sErr := p.syncWorkspace(key); sErr != nil {
+			return res, sErr
+		}
+	}
 	return res, runErr
 }
 

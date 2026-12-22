@@ -154,8 +154,12 @@ func realMain(args []string, stdout io.Writer) error {
 				"reap is ~53 ms, so ~46 tails are in flight there, and they are blocking latency "+
 				"rather than CPU -- the kernel absorbs reaps concurrently (49/s at c=1 to 1131/s at c=64)")
 		timeoutS = fs.Uint("timeout-s", 30, "per-Exec timeout")
-		asJSON   = fs.Bool("json", false, "emit one runResult JSON record")
-		mode     = fs.String("mode", "exec",
+		fsyncS   = fs.Uint("exec-fsync-seconds", 0,
+			"SH_EXEC_FSYNC_SECONDS: the bound on the workspace.img fsync that ends every Exec on the "+
+				"Firecracker arm (spec §6.7). 0 means the built-in default ("+vmpool.DefaultExecFsyncTimeout.String()+
+				"); the fake arm has no image and does not fsync")
+		asJSON = fs.Bool("json", false, "emit one runResult JSON record")
+		mode   = fs.String("mode", "exec",
 			"exec | replenish | teardown-inflight | teardown-standby | teardown-bulk (spec §7.2)")
 		warmup = fs.Int("warmup", -1,
 			"iterations to discard before measuring; -1 means min(iterations/10, 5) (spec §7.5)")
@@ -316,6 +320,7 @@ func realMain(args []string, stdout io.Writer) error {
 		MaxCommittedBytes: *committedMB << 20,
 		DeferReapWorkers:  *deferReap,
 		ReplenishDelay:    time.Duration(*replenishMs) * time.Millisecond,
+		ExecFsyncTimeout:  time.Duration(*fsyncS) * time.Second,
 	}
 	// Normalize the LOCAL copy, not just vmpool.New's: New normalizes its own
 	// by-value copy, so without this the run record would carry the UNRESOLVED
