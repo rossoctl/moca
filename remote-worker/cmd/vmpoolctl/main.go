@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -158,6 +159,10 @@ func realMain(args []string, stdout io.Writer) error {
 			"SH_EXEC_FSYNC_SECONDS: the bound on the workspace.img fsync that ends every Exec on the "+
 				"Firecracker arm (spec §6.7). 0 means the built-in default ("+vmpool.DefaultExecFsyncTimeout.String()+
 				"); the fake arm has no image and does not fsync")
+		shared = fs.Bool("shared", false,
+			"SH_WORKSPACE_SHARED: serve --workspace-root as a shared root (spec §6.3), workspace.img bind-mounted "+
+				"into each jail; the pool is adopted at once, there being no relay to attach to. Linux and the "+
+				"firecracker arm only")
 		asJSON = fs.Bool("json", false, "emit one runResult JSON record")
 		mode   = fs.String("mode", "exec",
 			"exec | replenish | teardown-inflight | teardown-standby | teardown-bulk (spec §7.2)")
@@ -177,6 +182,11 @@ func realMain(args []string, stdout io.Writer) error {
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	// The worker's refusal (sharedConfig): bind mounts are Linux-only, so off Linux every
+	// restore would fail and keep its jail.
+	if *shared && goos != "linux" {
+		return fmt.Errorf("-shared (SH_WORKSPACE_SHARED) needs Linux: the jail bind-mounts workspace.img, and %s has no bind mounts", goos)
 	}
 	switch *mode {
 	case "exec", "replenish", "teardown-inflight", "teardown-standby", "teardown-bulk":
@@ -305,7 +315,7 @@ func realMain(args []string, stdout io.Writer) error {
 		}
 	}
 
-	lc, err := launcher(*vmm, *snapshotDir, perVMBytes)
+	lc, err := launcher(*vmm, *snapshotDir, perVMBytes, *shared)
 	if err != nil {
 		return err
 	}
@@ -321,6 +331,7 @@ func realMain(args []string, stdout io.Writer) error {
 		DeferReapWorkers:  *deferReap,
 		ReplenishDelay:    time.Duration(*replenishMs) * time.Millisecond,
 		ExecFsyncTimeout:  time.Duration(*fsyncS) * time.Second,
+		SharedWorkspaces:  *shared,
 	}
 	// Normalize the LOCAL copy, not just vmpool.New's: New normalizes its own
 	// by-value copy, so without this the run record would carry the UNRESOLVED
@@ -331,7 +342,7 @@ func realMain(args []string, stdout io.Writer) error {
 	if err := cfg.Normalize(); err != nil {
 		return err
 	}
-	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())
+	pool, err := newPool(cfg, lc)
 	if err != nil {
 		return err
 	}
@@ -797,7 +808,10 @@ func runTeardownBulkMode(hooks vmpool.BenchmarkHooks, key string, iterations, wa
 // helper (internal/vmpool/gates_kvm_test.go's launcherForArm, which already called
 // NewCloudHypervisorLauncher directly and never carried this placeholder) — no third
 // site is left uninspected.
-func launcher(kind string, snapshotDir string, perVMBytes int64) (vmpool.Launcher, error) {
+//
+// shared is -shared: the launcher reads SH_WORKSPACE_SHARED for BindWorkspace, as the
+// worker's does, and sharedGet makes the flag, not the environment, decide it.
+func launcher(kind string, snapshotDir string, perVMBytes int64, shared bool) (vmpool.Launcher, error) {
 	switch kind {
 	case "fake":
 		return vmpool.NewFakeLauncher(), nil
@@ -808,10 +822,43 @@ func launcher(kind string, snapshotDir string, perVMBytes int64) (vmpool.Launche
 		// never collides with microvm-worker's own default when this CLI is run for
 		// diagnostics on the same host as a live microvm-worker daemon pointed at the
 		// same snapshot; SH_CHV_RUN_DIR still overrides either the same way.
-		return vmpool.LauncherFromEnv(vmpool.VMMKind(kind), os.Getenv, snapshotDir, perVMBytes, "vmpoolctl")
+		return vmpool.LauncherFromEnv(vmpool.VMMKind(kind), sharedGet(shared), snapshotDir, perVMBytes, "vmpoolctl")
 	default:
 		return nil, fmt.Errorf("--vmm=%q is not one of cloud-hypervisor, firecracker, fake", kind)
 	}
+}
+
+// goos is runtime.GOOS, a variable so a test can refuse -shared as off Linux.
+var goos = runtime.GOOS
+
+// sharedGet is os.Getenv with SH_WORKSPACE_SHARED set by -shared: "1" or unset.
+func sharedGet(shared bool) func(string) string {
+	return func(k string) string {
+		if k != "SH_WORKSPACE_SHARED" {
+			return os.Getenv(k)
+		}
+		if shared {
+			return "1"
+		}
+		return ""
+	}
+}
+
+// newPool is vmpool.New, then, for a shared pool, Adopt: the worker adopts on the relay's
+// welcome, and vmpoolctl has no relay, so a -shared pool would otherwise refuse every Exec
+// not-attached.
+func newPool(cfg vmpool.Config, lc vmpool.Launcher) (vmpool.Pool, error) {
+	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())
+	if err != nil {
+		return nil, err
+	}
+	if cfg.SharedWorkspaces {
+		if err := pool.Adopt(); err != nil {
+			_ = pool.Close()
+			return nil, fmt.Errorf("adopt %s: %w", cfg.WorkspaceRoot, err)
+		}
+	}
+	return pool, nil
 }
 
 type discardSink struct{}

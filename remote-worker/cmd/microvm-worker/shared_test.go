@@ -1,0 +1,437 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
+	"github.com/rossoctl/moca/remote-worker/internal/selffence"
+	"github.com/rossoctl/moca/remote-worker/internal/vmpool"
+)
+
+// fakeAfter is an injected AfterFunc: it records each timer and fires one only when the test
+// says so.
+type fakeAfter struct {
+	mu     sync.Mutex
+	timers []*fakeTimer
+	armed  chan struct{} // nil, or told of each timer created
+}
+
+type fakeTimer struct {
+	d       time.Duration
+	f       func()
+	mu      sync.Mutex
+	stopped bool
+}
+
+func (t *fakeTimer) Stop() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	was := !t.stopped
+	t.stopped = true
+	return was
+}
+
+func (a *fakeAfter) after(d time.Duration, f func()) selffence.Timer {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t := &fakeTimer{d: d, f: f}
+	a.timers = append(a.timers, t)
+	if a.armed != nil {
+		a.armed <- struct{}{}
+	}
+	return t
+}
+
+func (a *fakeAfter) count() int { a.mu.Lock(); defer a.mu.Unlock(); return len(a.timers) }
+
+// fire runs timer i's callback whether or not it was stopped: a real timer's Stop can lose the
+// race with its expiry, so a callback must be safe to run late.
+func (a *fakeAfter) fire(i int) { a.mu.Lock(); t := a.timers[i]; a.mu.Unlock(); t.f() }
+
+// fakePool records the calls the shared wiring makes. The embedded nil Pool panics on any
+// other method, which no test here reaches.
+type fakePool struct {
+	vmpool.Pool
+	mu        sync.Mutex
+	calls     []string
+	adopts    int
+	adoptErr  error
+	closeHold chan struct{} // nil: Close returns at once
+}
+
+func (p *fakePool) record(c string) { p.mu.Lock(); p.calls = append(p.calls, c); p.mu.Unlock() }
+
+func (p *fakePool) Adopt() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.adopts++
+	return p.adoptErr
+}
+
+func (p *fakePool) Kill() int { p.record("kill"); return 1 }
+
+func (p *fakePool) Close() error {
+	p.record("close")
+	if p.closeHold != nil {
+		<-p.closeHold
+	}
+	return nil
+}
+
+func (p *fakePool) adoptCount() int { p.mu.Lock(); defer p.mu.Unlock(); return p.adopts }
+
+func (p *fakePool) callList() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.calls...)
+}
+
+// guardOn is a Guard on fake timers whose fence records its reasons.
+func guardOn(a *fakeAfter) (*selffence.Guard, func() []string) {
+	var mu sync.Mutex
+	var reasons []string
+	g := selffence.New(selffence.Config{AfterFunc: a.after}, func(r string) {
+		mu.Lock()
+		reasons = append(reasons, r)
+		mu.Unlock()
+	})
+	return g, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), reasons...) }
+}
+
+func TestWelcomeWithoutEpochCheckIsNotAdopted(t *testing.T) {
+	a := &fakeAfter{}
+	g, _ := guardOn(a)
+	p := &fakePool{}
+	if err := onWelcome(p, g, true)(false); !errors.Is(err, errRelayUnchecked) {
+		t.Fatalf("onWelcome(false) = %v, want errRelayUnchecked", err)
+	}
+	if n := p.adoptCount(); n != 0 {
+		t.Fatalf("Adopt called %d time(s) for a relay that does not check epochs", n)
+	}
+	g.Detached()
+	if n := a.count(); n != 0 {
+		t.Fatalf("Detached armed %d timer(s): the guard was attached by a refused welcome", n)
+	}
+}
+
+func TestWelcomeWithEpochCheckAdopts(t *testing.T) {
+	a := &fakeAfter{}
+	g, _ := guardOn(a)
+	p := &fakePool{}
+	if err := onWelcome(p, g, true)(true); err != nil {
+		t.Fatalf("onWelcome(true) = %v", err)
+	}
+	if n := p.adoptCount(); n != 1 {
+		t.Fatalf("Adopt called %d times, want 1", n)
+	}
+	g.Detached()
+	if n := a.count(); n != 1 {
+		t.Fatalf("Detached armed %d timers, want 1: the guard was not attached", n)
+	}
+}
+
+func TestAdoptFailureFences(t *testing.T) {
+	a := &fakeAfter{}
+	g, reasons := guardOn(a)
+	p := &fakePool{adoptErr: errors.New("boot marker: EIO")}
+	if err := onWelcome(p, g, true)(true); err == nil {
+		t.Fatal("onWelcome = nil after a failed Adopt")
+	}
+	r := reasons()
+	if len(r) != 1 || !strings.Contains(r[0], "adopt") {
+		t.Fatalf("fence reasons = %q, want one naming adopt", r)
+	}
+	if g.Healthy() {
+		t.Fatal("a failed Adopt left the storage reported healthy")
+	}
+}
+
+func TestUnsharedWelcomeAlwaysAccepted(t *testing.T) {
+	g, _ := guardOn(&fakeAfter{})
+	if err := onWelcome(&fakePool{}, g, false)(false); err != nil {
+		t.Fatalf("unshared onWelcome(false) = %v, want nil", err)
+	}
+}
+
+// attachFake is a dial whose stream lives as long as the context it was opened on, as a gRPC
+// stream does, and a serve that runs until that stream ends or the test ends it.
+type attachFake struct {
+	mu      sync.Mutex
+	streams []context.Context
+	opened  chan struct{}
+}
+
+func (f *attachFake) dial(ctx context.Context) (pb.SandboxWorker_AttachClient, error) {
+	f.mu.Lock()
+	f.streams = append(f.streams, ctx)
+	f.mu.Unlock()
+	f.opened <- struct{}{}
+	return nil, nil
+}
+
+func (f *attachFake) stream(i int) context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.streams[i]
+}
+
+func TestNoWelcomeWithinBoundEndsTheAttach(t *testing.T) {
+	a := &fakeAfter{}
+	g, reasons := guardOn(a)
+	p := &fakePool{}
+	w := newWelcomeWatch(7*time.Second, a.after)
+	hook := w.hook(onWelcome(p, g, true))
+	f := &attachFake{opened: make(chan struct{}, 1)}
+	token := func() (string, error) { return "t", nil }
+
+	// First attach: the stream opens and no welcome comes.
+	type result struct{ err error }
+	done := make(chan result, 1)
+	go func() {
+		_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(context.Context, pb.SandboxWorker_AttachClient) error {
+			<-f.stream(0).Done()
+			return f.stream(0).Err()
+		}))
+		done <- result{err}
+	}()
+	<-f.opened
+	if n := a.count(); n != 1 || a.timers[0].d != 7*time.Second {
+		t.Fatalf("timers after the stream opened = %d, want one of 7s", n)
+	}
+	a.fire(0)
+	if r := <-done; !errors.Is(r.err, errNoWelcome) {
+		t.Fatalf("attach ended with %v, want errNoWelcome", r.err)
+	}
+	if n := p.adoptCount(); n != 0 || len(reasons()) != 0 {
+		t.Fatalf("no-welcome bound: Adopt=%d fences=%q, want neither", n, reasons())
+	}
+
+	// Second attach: an accepted welcome stops its timer, and a late fire does nothing.
+	end, welcomed := make(chan struct{}), make(chan struct{})
+	go func() {
+		_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(context.Context, pb.SandboxWorker_AttachClient) error {
+			if err := hook(true); err != nil {
+				return err
+			}
+			close(welcomed)
+			select {
+			case <-end:
+				return nil
+			case <-f.stream(1).Done():
+				return f.stream(1).Err()
+			}
+		}))
+		done <- result{err}
+	}()
+	<-f.opened
+	<-welcomed
+	if n := p.adoptCount(); n != 1 {
+		t.Fatalf("Adopt called %d times on the accepted welcome, want 1", n)
+	}
+	if !a.timers[1].stoppedNow() {
+		t.Fatal("an accepted welcome did not stop the attach's timer")
+	}
+	a.fire(1)
+	if err := f.stream(1).Err(); err != nil {
+		t.Fatalf("a late welcome timer ended an accepted attach: %v", err)
+	}
+	close(end)
+	if r := <-done; r.err != nil {
+		t.Fatalf("accepted attach ended with %v, want nil", r.err)
+	}
+	// Firing the first attach's timer again, long after, does nothing either.
+	a.fire(0)
+}
+
+func (t *fakeTimer) stoppedNow() bool { t.mu.Lock(); defer t.mu.Unlock(); return t.stopped }
+
+func TestFenceClosesThenExits75(t *testing.T) {
+	a := &fakeAfter{}
+	p := &fakePool{}
+	exited := make(chan int, 1)
+	fence(p, "", a.after, func(c int) { exited <- c })("x")
+	if c := <-exited; c != 75 {
+		t.Fatalf("exit(%d), want 75", c)
+	}
+	if got := p.callList(); len(got) != 2 || got[0] != "kill" || got[1] != "close" {
+		t.Fatalf("pool calls = %q, want kill then close", got)
+	}
+
+	// Close blocking: the call returns at once, and firing the bound still reaches exit(75).
+	a2 := &fakeAfter{armed: make(chan struct{}, 4)}
+	p2 := &fakePool{closeHold: make(chan struct{})}
+	defer close(p2.closeHold)
+	exited2 := make(chan int, 1)
+	fence(p2, "", a2.after, func(c int) { exited2 <- c })("relay lost")
+	// fence has returned, with Close still running; its bound is armed on the fence's own
+	// goroutine.
+	<-a2.armed
+	if a2.timers[0].d != fenceCloseBound {
+		t.Fatalf("bound = %v, want fenceCloseBound", a2.timers[0].d)
+	}
+	select {
+	case c := <-exited2:
+		t.Fatalf("exit(%d) before the bound, with Close still running", c)
+	default:
+	}
+	a2.fire(0)
+	if c := <-exited2; c != 75 {
+		t.Fatalf("exit(%d), want 75", c)
+	}
+	if got := p2.callList(); len(got) == 0 || got[0] != "kill" {
+		t.Fatalf("pool calls = %q, want kill first", got)
+	}
+}
+
+// TestFenceSyncsTheRootWithinItsBound: after Close, syncfs runs on the shared root, and a
+// syncfs hung on dead storage is cut by the same bound.
+func TestFenceSyncsTheRootWithinItsBound(t *testing.T) {
+	synced, hold := make(chan string, 1), make(chan struct{})
+	defer close(hold)
+	prev := syncfs
+	syncfs = func(root string) error { synced <- root; <-hold; return nil }
+	t.Cleanup(func() { syncfs = prev })
+
+	a := &fakeAfter{armed: make(chan struct{}, 4)}
+	p := &fakePool{}
+	exited := make(chan int, 1)
+	fence(p, "/srv/shared", a.after, func(c int) { exited <- c })("storage probe: EIO")
+	<-a.armed // Close's bound
+	<-a.armed // syncfs's bound, armed once Close returned
+	if root := <-synced; root != "/srv/shared" {
+		t.Fatalf("syncfs(%q), want the shared root", root)
+	}
+	a.fire(1)
+	if c := <-exited; c != 75 {
+		t.Fatalf("exit(%d), want 75", c)
+	}
+}
+
+// TestFenceBeforeThePoolExistsKillsItOnArrival: the guard probes from before vmpool.New, so a
+// fence can run with no pool. It exits without one, and a pool that New hands over afterwards
+// is killed at once.
+func TestFenceBeforeThePoolExistsKillsItOnArrival(t *testing.T) {
+	a := &fakeAfter{}
+	exited := make(chan int, 1)
+	lf := newLateFence("", a.after, func(c int) { exited <- c })
+	lf.fence("storage probe: EIO")
+	if c := <-exited; c != 75 {
+		t.Fatalf("exit(%d), want 75", c)
+	}
+	p := &fakePool{}
+	lf.setPool(p)
+	if got := p.callList(); len(got) != 1 || got[0] != "kill" {
+		t.Fatalf("pool calls after a fence that ran first = %q, want kill", got)
+	}
+
+	// The ordinary order: the pool is set first, and the fence uses it.
+	lf2 := newLateFence("", a.after, func(c int) { exited <- c })
+	p2 := &fakePool{}
+	lf2.setPool(p2)
+	if got := p2.callList(); len(got) != 0 {
+		t.Fatalf("setPool before any fence called %q", got)
+	}
+	lf2.fence("relay lost")
+	<-exited
+	if got := p2.callList(); len(got) != 2 || got[0] != "kill" || got[1] != "close" {
+		t.Fatalf("pool calls = %q, want kill then close", got)
+	}
+}
+
+// TestStorageLostDuringShutdownDoesNotFence (C4): once graceful shutdown has begun, Close's
+// shutdown bound can cut a healthy fsync, which vmpool reports as storage lost. That must not
+// turn a SIGTERM into a fence and exit 75; before shutdown the same report fences.
+func TestStorageLostDuringShutdownDoesNotFence(t *testing.T) {
+	g, reasons := guardOn(&fakeAfter{})
+	s := &shutdownGate{lost: g.StorageLost}
+	s.shutdown()
+	s.storageLost("fsync /w/workspace.img: shutdown bound passed")
+	if r := reasons(); len(r) != 0 {
+		t.Fatalf("storage lost during shutdown fenced: %q", r)
+	}
+
+	g2, reasons2 := guardOn(&fakeAfter{})
+	s2 := &shutdownGate{lost: g2.StorageLost}
+	s2.storageLost("fsync /w/workspace.img: EIO")
+	if r := reasons2(); len(r) != 1 {
+		t.Fatalf("storage lost before shutdown: fences = %q, want one", r)
+	}
+}
+
+func TestSharedEnvReadsSettings(t *testing.T) {
+	prev := goos
+	goos = "linux"
+	t.Cleanup(func() { goos = prev })
+
+	read := func(extra map[string]string) (vmpool.Config, sharedSettings, error) {
+		cfg, err := poolConfig(baseEnv(extra))
+		if err != nil {
+			return cfg, sharedSettings{}, err
+		}
+		sh, err := sharedConfig(baseEnv(extra), &cfg)
+		return cfg, sh, err
+	}
+	cfg, sh, err := read(map[string]string{
+		"SH_WORKSPACE_SHARED":          "1",
+		"SH_WORKER_SELF_FENCE_SECONDS": "45",
+		"SH_STORAGE_PROBE_SECONDS":     "5",
+		"SH_EXEC_FSYNC_SECONDS":        "20",
+		"SH_WELCOME_SECONDS":           "7",
+	})
+	if err != nil {
+		t.Fatalf("shared settings: %v", err)
+	}
+	if !sh.Shared || !cfg.SharedWorkspaces {
+		t.Fatalf("SH_WORKSPACE_SHARED=1: settings %+v, cfg.SharedWorkspaces=%v", sh, cfg.SharedWorkspaces)
+	}
+	if sh.SelfFenceAfter != 45*time.Second || sh.ProbeEvery != 5*time.Second || sh.WelcomeBound != 7*time.Second ||
+		cfg.ExecFsyncTimeout != 20*time.Second {
+		t.Fatalf("settings %+v, exec fsync %v; want 45s/5s/7s and 20s", sh, cfg.ExecFsyncTimeout)
+	}
+
+	cfg, sh, err = read(nil)
+	if err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	if sh.Shared || cfg.SharedWorkspaces {
+		t.Fatalf("unset SH_WORKSPACE_SHARED read as shared")
+	}
+	n := cfg
+	if err := n.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if sh.SelfFenceAfter != 60*time.Second || sh.ProbeEvery != 10*time.Second || n.ExecFsyncTimeout != 30*time.Second ||
+		sh.WelcomeBound != 10*time.Second {
+		t.Fatalf("defaults %+v, exec fsync %v; want 60s/10s/30s/10s", sh, n.ExecFsyncTimeout)
+	}
+
+	if _, _, err := read(map[string]string{"SH_WORKSPACE_SHARED": "1", "SH_VMM": "cloud-hypervisor"}); err == nil {
+		t.Fatal("SH_WORKSPACE_SHARED=1 with SH_VMM=cloud-hypervisor was accepted")
+	}
+	for _, bad := range []map[string]string{
+		{"SH_WORKSPACE_SHARED": "yes"},
+		{"SH_WORKER_SELF_FENCE_SECONDS": "0"},
+		{"SH_STORAGE_PROBE_SECONDS": "x"},
+		{"SH_WELCOME_SECONDS": "-1"},
+		{"SH_WELCOME_SECONDS": "9223372037"},
+	} {
+		if _, _, err := read(bad); err == nil {
+			t.Fatalf("%v was accepted", bad)
+		}
+	}
+
+	// C1: bind mounts are Linux-only, so shared mode is refused anywhere else.
+	goos = "darwin"
+	if _, _, err := read(map[string]string{"SH_WORKSPACE_SHARED": "1"}); err == nil ||
+		!strings.Contains(err.Error(), "SH_WORKSPACE_SHARED") {
+		t.Fatalf("SH_WORKSPACE_SHARED=1 off Linux: err = %v, want a refusal naming it", err)
+	}
+	if _, _, err := read(nil); err != nil {
+		t.Fatalf("unshared off Linux: %v", err)
+	}
+}

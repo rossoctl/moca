@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
+	"github.com/rossoctl/moca/remote-worker/internal/selffence"
 	"github.com/rossoctl/moca/remote-worker/internal/session"
 	"github.com/rossoctl/moca/remote-worker/internal/vmpool"
 )
@@ -983,6 +985,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("microvm-worker: %v", err)
 	}
+	sh, err := sharedConfig(get, &cfg)
+	if err != nil {
+		log.Fatalf("microvm-worker: %v", err)
+	}
 	// snapDir must be resolved before launcherFor: the Firecracker arm's
 	// FirecrackerOptions.SnapshotDir IS this directory (the golden vmstate/memfile/
 	// kernel/rootfs/agent/manifest.json set), not cfg.SnapshotDir itself, which is
@@ -1008,11 +1014,51 @@ func main() {
 		log.Fatalf("microvm-worker: %v", err)
 	}
 	cfg.ManifestFeatures = man.Features
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// lost is vmpool's OnStorageLost: the guard's, until a signal begins graceful shutdown.
+	// The handler is installed here in shared mode, so a signal during the storage wait
+	// below ends it cleanly; unshared, where it always was, just before the dial loop.
+	lost := &shutdownGate{}
+	handleSignals := sync.OnceFunc(func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-sig
+			log.Println("microvm-worker: signal received, shutting down")
+			lost.shutdown()
+			cancel()
+		}()
+	})
+	// Unshared, the guard is never attached and vmpool never reports storage lost, so its
+	// fence cannot run; it only answers StorageHealthy, true.
+	g := selffence.New(selffence.Config{}, func(reason string) {
+		log.Printf("microvm-worker: storage lost outside shared mode, not fencing: %s", reason)
+	})
+	var lf *lateFence
+	if sh.Shared {
+		handleSignals()
+		hostname, err := os.Hostname()
+		if err != nil {
+			log.Fatalf("microvm-worker: hostname for the storage probe: %v", err)
+		}
+		if g, lf, err = startShared(ctx, sh, cfg.WorkspaceRoot, env(get, "SH_CHROOT_BASE", vmpool.DefaultChrootBase), hostname); err != nil {
+			log.Printf("microvm-worker: stopped before the shared root answered a probe: %v", err)
+			return
+		}
+	}
+	lost.lost = g.StorageLost
+	cfg.OnStorageLost = lost.storageLost
+	cfg.StorageHealthy = g.Healthy
 	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())
 	if err != nil {
 		log.Fatalf("microvm-worker: %v", err)
 	}
 	defer func() { _ = pool.Close() }()
+	if lf != nil {
+		lf.setPool(pool)
+	}
 
 	// Verify, pin and probe BEFORE the Attach stream opens, because registration IS
 	// the live stream (remote-worker/DESIGN.md:29-30): a worker that registers and then
@@ -1186,11 +1232,7 @@ func main() {
 	defer conn.Close()
 	client := pb.NewSandboxWorkerClient(conn)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() { <-sig; log.Println("microvm-worker: signal received, shutting down"); cancel() }()
+	handleSignals()
 
 	// Capabilities are NOT probed from the worker's own PATH here: the commands run in
 	// a guest, so the worker's PATH says nothing about what an Exec can use. They come
@@ -1202,7 +1244,18 @@ func main() {
 	// moca.dev/build: the manifest hash verified above, so a session pinned to a build runs only here
 	// (combined control plane spec §3.4).
 	labels := session.WithBuild(session.Labels(os.LookupEnv, "microvm"), man.Hash)
+	// Shared mode only: the hook is what advertises sbx:welcome-v1, so an unshared Hello is
+	// unchanged. An attach with no accepted welcome within SH_WELCOME_SECONDS is ended.
+	attach := func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) }
+	var welcome func(bool) error
+	var watch *welcomeWatch
+	if sh.Shared {
+		watch = newWelcomeWatch(sh.WelcomeBound, realAfter)
+		welcome = watch.hook(onWelcome(pool, g, true))
+		attach = watch.attach(attach)
+	}
 	sess := session.New(session.Config{
+		OnWelcome:     welcome,
 		SandboxID:     env(get, "SANDBOX_ID", "sbx-microvm-1"),
 		Image:         env(get, "SANDBOX_IMAGE", ""),
 		Trust:         env(get, "SANDBOX_TRUST", "untrusted"),
@@ -1246,11 +1299,14 @@ func main() {
 		defer stopControl()
 	}
 
+	serve := func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) }
+	if watch != nil {
+		serve = watch.serve(serve)
+	}
 	backoff := backoffMin
 	for ctx.Err() == nil {
-		tokenErr, err, lasted := serveOnce(ctx, token,
-			func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) },
-			func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) })
+		tokenErr, err, lasted := serveOnce(ctx, token, attach, serve)
+		g.Detached()
 		if lasted > 30*time.Second {
 			backoff = backoffMin
 		}

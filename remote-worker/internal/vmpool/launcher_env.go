@@ -133,6 +133,10 @@ func chvDefaultRunDir(snapshotDir, name string) (dir string, createdHere bool, e
 	return dir, createdHere, nil
 }
 
+// DefaultChrootBase is SH_CHROOT_BASE's default: jailer's --chroot-base-dir, under which
+// every jail is built.
+const DefaultChrootBase = "/srv/jail"
+
 // LauncherFromEnv maps a real VMMKind (Firecracker or CloudHypervisor) to a Launcher,
 // reading the environment variables both binaries that drive real hardware need to
 // agree on.
@@ -175,13 +179,17 @@ func LauncherFromEnv(kind VMMKind, get func(string) string, snapshotDir string, 
 			SnapshotDir:          snapshotDir,
 			JailerBin:            vmmBin(get, "SH_JAILER_BIN", "jailer", "/usr/bin/jailer"),
 			FirecrackerBin:       vmmBin(get, "SH_FIRECRACKER_BIN", "firecracker", "/usr/bin/firecracker"),
-			ChrootBase:           env(get, "SH_CHROOT_BASE", "/srv/jail"),
+			ChrootBase:           env(get, "SH_CHROOT_BASE", DefaultChrootBase),
 			UID:                  os.Getuid(),
 			GID:                  os.Getgid(),
 			ParentCgroup:         env(get, "SH_PARENT_CGROUP", DefaultParentCgroup),
 			CgroupMemoryMaxBytes: perVMBytes,
 			WorkspaceImageBytes:  wsImageMB << 20,
 			VsockPort:            1024,
+			// Shared mode's workspace root is on another filesystem than the jail, where a
+			// hardlink cannot reach (BindWorkspace). The same key and value the worker's
+			// sharedConfig reads for Config.SharedWorkspaces, so the two cannot disagree.
+			BindWorkspace: get("SH_WORKSPACE_SHARED") == "1",
 		}
 		if sock := get("MOCA_EGRESS_CONTROL_SOCK"); sock != "" {
 			b, err := newEgressBinder(sock)

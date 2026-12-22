@@ -87,7 +87,9 @@ func checkSharedVMM(cfg Config) error {
 // past its closed check to finish its writes, and holds adoptMu until Close returns, by
 // which time p.closed refuses any later one. The unlock is deferred. On storage that hangs
 // mid-Adopt, Close hangs with it; that is the storage-lost case the worker's self-fence
-// ends. Without SharedWorkspaces it does nothing.
+// ends: it kills every VM (Kill), runs Close on its own goroutine, and exits once
+// fenceCloseBound (cmd/microvm-worker/shared.go) passes, so a hung Close bounds nothing but
+// itself. Without SharedWorkspaces it does nothing.
 func (p *pool) lockOutAdopt() (unlock func()) {
 	if !p.cfg.SharedWorkspaces {
 		return func() {}
