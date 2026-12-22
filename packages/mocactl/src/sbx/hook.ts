@@ -81,19 +81,18 @@ export function claudeHookEvents(version: string | undefined): ClaudeHookEvent[]
 export const claudeHookCommand = (mocactl: string, event: string) =>
   `${mocactl} sbx hook ${event} --agent claude-code || true`;
 
-/** Whether a `hooks.<event>` entry is one `sbx up --lease-hints` wrote, of any version. */
-export function isOurClaudeHook(entry: unknown, mocactl: string): boolean {
-  const hooks = (entry as { hooks?: unknown } | null)?.hooks;
+/** Whether one hook of an entry's `hooks` list is our `sbx hook` command. */
+export function isOurClaudeHook(hook: unknown, mocactl: string): boolean {
+  const c = (hook as { command?: unknown } | null)?.command;
   return (
-    Array.isArray(hooks) &&
-    hooks.some(
-      (h) =>
-        typeof (h as { command?: unknown })?.command === 'string' &&
-        (h as { command: string }).command.startsWith(`${mocactl} sbx hook `) &&
-        (h as { command: string }).command.includes(' --agent claude-code'),
-    )
+    typeof c === 'string' &&
+    c.startsWith(`${mocactl} sbx hook `) &&
+    c.includes(' --agent claude-code')
   );
 }
+
+/** Whether `claude --version` was read: only then may `up` drop the hooks a version lacks. */
+export const claudeVersionKnown = (v: string | undefined) => versionParts(v ?? '').length === 3;
 
 /** One `hooks.<event>` entry of Claude Code's settings. */
 export function claudeHookEntry(mocactl: string, h: { event: string; matcher?: string }) {

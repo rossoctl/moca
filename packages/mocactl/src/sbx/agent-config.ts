@@ -18,7 +18,13 @@ import {
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { sandboxRules, WORKSPACE, type SandboxModeName } from '@moca/sandbox-client';
 import { excludeFile, sbxDirProblem } from './state.js';
-import { CLAUDE_HOOK_EVENTS, claudeHookEntry, claudeHookEvents, isOurClaudeHook } from './hook.js';
+import {
+  CLAUDE_HOOK_EVENTS,
+  claudeHookEntry,
+  claudeHookEvents,
+  claudeVersionKnown,
+  isOurClaudeHook,
+} from './hook.js';
 import { parse, parseTree, ParseErrorCode, type Node, type ParseError } from 'jsonc-parser';
 import {
   append,
@@ -1565,14 +1571,20 @@ export function writeAgentConfig(
     });
   }
   // The lease hooks: ours are found by their command, so a later version's entry replaces an
-  // earlier one's rather than adding a second.
+  // earlier one's rather than adding a second. An entry that also holds the developer's hooks
+  // keeps them: only our hook leaves it.
   const stale: JsonRec[] = [];
   const takeOut = (path: JsonPath, keep?: unknown) => {
     const list = at(localDoc!.data, path);
     if (!Array.isArray(list)) return;
     for (let i = list.length - 1; i >= 0; i--) {
       const v = (at(localDoc!.data, path) as unknown[])[i];
-      if (!isOurClaudeHook(v, CLAUDE_SERVER.command) || (keep !== undefined && same(v, keep))) {
+      const inner = (v as { hooks?: unknown } | null)?.hooks;
+      if (!Array.isArray(inner) || (keep !== undefined && same(v, keep))) continue;
+      const ours = inner.flatMap((h, j) => (isOurClaudeHook(h, CLAUDE_SERVER.command) ? [j] : []));
+      if (!ours.length) continue;
+      if (ours.length < inner.length) {
+        for (const j of ours.reverse()) dropAt(localDoc!, [...path, i, 'hooks', j]);
         continue;
       }
       dropAt(localDoc!, [...path, i], prev?.json ?? []);
@@ -1592,8 +1604,9 @@ export function writeAgentConfig(
   }
   if ((o.leaseHints || o.noLeaseHints) && localDoc) {
     // Our entries for events not installed now: all of them for --no-lease-hints, and after a
-    // Claude Code downgrade the ones it no longer has.
+    // Claude Code downgrade the ones it no longer has. An unread version is no downgrade.
     for (const h of CLAUDE_HOOK_EVENTS) {
+      if (o.leaseHints && !claudeVersionKnown(o.claudeVersion)) break;
       if (!hooks.some((x) => x.path[1] === h.event)) takeOut(['hooks', h.event]);
     }
     // The lists, and `hooks`, that an earlier `up` created and nothing is left in.

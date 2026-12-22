@@ -1548,6 +1548,23 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
       'StopFailure',
       'Notification',
     ]);
+    // A version not read is no downgrade: the hooks an earlier run installed stay.
+    const unread = harness();
+    writeAgentConfig(unread.r, { leaseHints: true, claudeVersion: '2.1.348 (Claude Code)' });
+    const all = local(unread);
+    writeAgentConfig(unread.r, { leaseHints: true });
+    writeAgentConfig(unread.r, { leaseHints: true, claudeVersion: 'not a version' });
+    expect(local(unread)).toBe(all);
+  });
+
+  it('up --lease-hints and --no-lease-hints keep a hook of yours that shares our entry', async () => {
+    const h = harness();
+    const yours = { type: 'command', command: 'say done' };
+    withLocal(h, { hooks: { Stop: [{ hooks: [yours, entry('Stop').hooks[0]] }] } });
+    expect(await h.run(['up', '--lease-hints'])).toBe(0);
+    expect(JSON.parse(local(h)).hooks.Stop).toEqual([{ hooks: [yours] }, entry('Stop')]);
+    expect(await h.run(['up', '--no-lease-hints'])).toBe(0);
+    expect(JSON.parse(local(h)).hooks.Stop).toEqual([{ hooks: [yours] }]);
   });
 
   it('up --no-lease-hints takes back the hooks and the opt-in, and leaves the rest', async () => {
