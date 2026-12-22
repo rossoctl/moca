@@ -5,7 +5,11 @@
 - **Deciders:** MOCA team
 - **Spec:** [`../specs/2026-12-22-sbx-host-failover-design.md`](../specs/2026-12-22-sbx-host-failover-design.md)
 - **Refines:** the [self-serve templates design](../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
-  §3.2 (a worker token is issued only to the building host) and §3.3 (a build's sandboxes don't move).
+  §3.1 (the worker token gains an `epoch` claim), §3.2 (a worker token is issued only to the
+  building host) and §3.3 (a build's sandboxes don't move); and
+  [ADR-0051](0051-template-workers-installed-by-host-agent.md)'s "issued only to the host that built
+  the build". The token is still keyed to the control plane's own record (the hosts it told to copy
+  the build), never to a host's self-reported inventory alone (spec §5).
 - **Issues:** rossoctl/moca#1438.
 
 ## Context
@@ -85,7 +89,8 @@ Facts that shape the choice:
   files would be shared, and nothing would make a workspace exclusive.
 - **Rebuild templates on every host.** Each host would get a new build id and worker id, so failover
   would have to rewrite every sandbox record, and the hosts' builds could drift apart.
-- **Evict the dead client through Ceph.** Takeover would be faster (about 15–35 s, against about
-  100 s by waiting), but moca would need Ceph administrator credentials.
+- **Evict the dead client through Ceph.** The eviction would be immediate, so takeover would wait
+  only for the relay to declare the worker dead (about 30 s, its keepalive) instead of about 100 s,
+  but moca would need Ceph administrator credentials.
 - **Accept losing the page-cache window** (up to about 30 s of finished commands' writes on a
   crash). The measured fsync cost made durability cheap enough to take.

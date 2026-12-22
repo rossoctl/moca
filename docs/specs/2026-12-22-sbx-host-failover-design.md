@@ -1,6 +1,6 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.6 — December 22, 2026
+Version: 0.7 — December 22, 2026
 Status: Draft, for review. Nothing built.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
@@ -18,6 +18,9 @@ next wanted-state pass (§6.2); acceptance 1 scoped to store builds; the forced-
 an experiment and a fallback (§6.7, §9 item 6).
 v0.6: fencing repeated (eviction on contention in four runs, uncontended eviction at 109 s) and
 mount recovery measured: unmount recovers, `recover_session=clean` doesn't (§6.3, §6.4, §6.7, §9.1).
+v0.7: the relay, not the worker, stamps the upgrade-gate marker (§10); tokens for holders stay keyed
+to the control plane's copy assignment (§5, ADR-0051); disk in copy eligibility (§5); `T_fsync` gets
+a setting and its invariant (§8); acceptance 1's budget (§1.2); the `Writeback` route's cost (§6.6).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -71,8 +74,11 @@ should run on another host, against the same files.
 ### 1.2 Acceptance
 
 1. **Crash.** Host A is powered off while a user's per-Exec sandbox of a store build is idle
-   (static-token workers, including the default template until §10 item 6, are out of scope, §11). Within 6 minutes, the
+   (static-token workers, including the default template until §10 item 6, are out of scope, §11). Within 7 minutes at the default `T_fence`, the
    user's next `exec` runs on host B and sees every file written by the last exec that finished on A.
+   The budget: `T_fence` (330 s, §6.4), then the ownership move (up to one wanted-state pass, 15 s,
+   `deploy/sbx/sbx-host-agent-wanted.timer`), then worker start, attach and a cold restore, leaving
+   about a minute for those and the exec. At the 100 s target the bound would be 3 minutes.
 2. **Crash mid-exec.** As 1, but A dies during an exec that is writing. That exec is reported
    failed. The next exec on B sees a consistent filesystem (ext4 replayed its journal): every exec
    that finished before the crash is there; the interrupted one's writes may be partly there.
@@ -149,8 +155,14 @@ only then reports the build as **held** on that host. Same bytes, so the same bu
 id on every host: the sandbox record, the token and the relay don't change on a move.
 
 - **Worker tokens**: the control plane issues a token for a build to any host that holds it, not
-  only the builder (changes self-serve spec §3.2's "not the building host" refusal). The token stays
-  bound to one host and one build; the relay still checks it at attach.
+  only the builder. This changes self-serve spec §3.2's "not the building host" refusal and
+  ADR-0051's "issued only to the host that built the build". ADR-0051 keyed the token to the
+  control plane's own claim record, not to a host's inventory, so a host can't get a token by
+  claiming a build. That principle stays: the control plane records which hosts it **told** to copy
+  a build (the copy assignment, its own record, like the claim), and issues a token only to a host
+  in that set that also reports the build held. The held report alone, being self-reported, is
+  necessary but never sufficient. The token stays bound to one host and one build; the relay still
+  checks it at attach.
 - **Placement**: unchanged in spirit. A build still runs on one host at a time; `place()` may choose
   any host that holds it. Held-but-not-running costs disk, not memory.
 - **When to copy**: eagerly, when the build is registered, to every eligible host (calls, §13). Lazy
@@ -159,6 +171,12 @@ id on every host: the sandbox record, the token and the relay don't change on a 
   Firecracker/CH version. The copying host proves it by restoring the copy once (a probe restore, as
   the build's own smoke check does) before reporting it held. A host that fails reports the build
   `incompatible`, and placement never moves it there.
+- **Disk**: a host is eligible for a copy only if its snapshot disk keeps the host agent's reserve
+  free after the copy (the build's size from its manifest, plus a margin). Otherwise the control
+  plane doesn't assign the copy, logs it, and shows the build's failover hosts as fewer than its
+  eligible hosts: that host simply gets no failover for the build. It never evicts another build to
+  make room, since a full snapshot disk would stop VMs already running there. The assignment is
+  retried on the next wanted-state pass, so a host that frees space picks the copy up.
 - **Removal**: retiring a build removes the distribution copy after every host has removed its local
   copy (existing removal step, per host).
 - **Default template**: becomes N ordinary builds (N = the number of hosts it spreads over today),
@@ -183,7 +201,8 @@ stickiness), and the epoch goes up only when the owning host **changes**, not on
 start. Idle-grace stops, displacement, preemption and drains are clean stops reported by the host
 agent; they release or keep ownership as placement decides, and none of them is an orphan (§6.4).
 
-The epoch goes into the worker token. The relay refuses an attach whose epoch is lower than the
+The epoch goes into the worker token as a new claim, `epoch`, added to the self-serve spec §3.1's
+list (`iss, aud, sub, host, bld, iat, exp, jti`). The relay refuses an attach whose epoch is lower than the
 record's, and an attach with a **higher** epoch than the live session's closes that session instead
 of being refused as a duplicate (today's rule, `relay.ts:568-577`, keeps the first). A host that comes
 back after a takeover can't attach its old worker, so it gets no exec, so it starts no VM.
@@ -301,9 +320,11 @@ writeback interval (about 30 s). A drain loses nothing (the host is alive, and C
 back before another client gets the file). A crash would lose writes of commands that already
 reported success.
 
-**Decision: the worker fsyncs `workspace.img` before it reports an exec done** (or the drive is set
-to `Writeback`, so the guest's `sync` becomes a host fsync; builder's choice, same effect). A lease
-end does the same. Measured on a deployment's CephFS, 2026-12-22 (synthetic: scattered
+**Decision: the worker fsyncs `workspace.img` before it reports an exec done.** A lease end does
+the same. Setting the drive to `Writeback` (so the guest's `sync` becomes a host fsync) would have
+the same effect but is not a cheap alternative: the drive is configured only while the golden
+snapshot is built (`deploy/microvm/build-snapshot.sh:2806`; a restore can't change it), so it means
+rebuilding every snapshot first. The worker-side fsync needs no rebuild. Measured on a deployment's CephFS, 2026-12-22 (synthetic: scattered
 writes into a sparse 16 GiB file, fsync timed alone, one host, light load):
 
 | Dirty data | CephFS fsync p50 / max | local xfs p50 |
@@ -370,12 +391,13 @@ host as normal. The user sees a lease end with a new reason, `host_moved`, so th
 
 ## 8. Settings
 
-| Setting                        | Where                   | Default             | Meaning                                                                                                                 |
-| ------------------------------ | ----------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `SBX_SHARED`                   | host bundle             | unset (feature off) | Shared root for workspaces and the distribution copy                                                                    |
-| `SH_FAILOVER`                  | control plane and relay | off                 | Control plane: allow ownership moves of orphaned builds. Relay: enforce the epoch check on signed-token attaches (§6.2) |
-| `SH_FAILOVER_MARGIN_SECONDS`   | control plane           | 30                  | Added to the largest reported fence time                                                                                |
-| `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`)       | 60                  | No relay for this long: kill VMs, close workspaces                                                                      |
+| Setting                        | Where                   | Default             | Meaning                                                                                                                                                                                                      |
+| ------------------------------ | ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SBX_SHARED`                   | host bundle             | unset (feature off) | Shared root for workspaces and the distribution copy                                                                                                                                                         |
+| `SH_FAILOVER`                  | control plane and relay | off                 | Control plane: allow ownership moves of orphaned builds. Relay: enforce the epoch check on signed-token attaches (§6.2)                                                                                      |
+| `SH_FAILOVER_MARGIN_SECONDS`   | control plane           | 30                  | Added to the largest reported fence time                                                                                                                                                                     |
+| `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`)       | 60                  | No relay for this long: kill VMs, close workspaces                                                                                                                                                           |
+| `SH_EXEC_FSYNC_SECONDS`        | worker (`T_fsync`)      | 30                  | Bound on the end-of-exec fsync report (§6.7). **Must stay below the reported `session_timeout`**: the host agent reports both, and the control plane gives no failover to a host whose bound is not below it |
 
 Names are suggestions; the builder may fold them into existing groups.
 
@@ -467,8 +489,12 @@ target.
 4. Failover: orphan detection, `T_fence`, `503 host_unavailable`, `host_moved` lease end, drain.
    **Upgrade order: the relay first.** In a mixed fleet an old relay would ignore the epoch and admit
    a stale attach, so the control plane moves no ownership until every relay that serves attaches
-   reports that it carries the epoch check (a capability in its presence record). `SH_FAILOVER` stays
-   off until then. `503 host_unavailable` and the `host_moved` lease end are client-visible: they get
+   reports that it carries the epoch check. The marker is **written by the relay process**, not
+   copied from the worker: presence `capabilities` are the worker's `Hello.capabilities` as sent
+   (`relay.ts:600`), so a new worker behind an old relay would report them while the old relay
+   skips the check. The relay stamps a field of its own on each presence record it writes (for
+   example `relayEpochCheck: true`); a live record without it, as an old relay writes, keeps the gate
+   closed. `SH_FAILOVER` stays off until then. `503 host_unavailable` and the `host_moved` lease end are client-visible: they get
    an OpenAPI contract entry, a CHANGELOG line and a change-policy decision when this phase lands.
 5. A deployment already on CephFS: set `SBX_SHARED` to a directory on the CephFS volume, move snapshots and jails back to local
    `/srv/sbx`. Existing workspaces already live on the same CephFS volume, so moving them into the
