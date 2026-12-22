@@ -127,6 +127,44 @@ describe('K8sSecretStore', () => {
     store = new K8sSecretStore({ namespace: NS, keks: [KEK], run: cluster.run });
   });
 
+  describe('scopes are refused', () => {
+    const MSG = 'credential scopes need the file or Vault credential store';
+    const scoped = (): StoredCredential => {
+      const c = cred('gh');
+      return { ...c, descriptor: { ...c.descriptor, scope: [{ project: 'p1' }] } };
+    };
+
+    it('a scoped put is invalid_request with the exact message, and nothing is patched', async () => {
+      await expect(store.put(ALICE, scoped())).rejects.toMatchObject({
+        code: 'invalid_request',
+        message: MSG,
+      });
+      expect(cluster.calls).toEqual([]);
+    });
+
+    it('a dormant scope ([]) is refused too', async () => {
+      const c = scoped();
+      c.descriptor.scope = [];
+      await expect(store.put(ALICE, c)).rejects.toMatchObject({ message: MSG });
+      expect(cluster.calls).toEqual([]);
+    });
+
+    it('updateScope is refused, clearing included, with no kubectl call', async () => {
+      await expect(store.updateScope(ALICE, 'gh', null, null)).rejects.toMatchObject({
+        code: 'invalid_request',
+        message: MSG,
+      });
+      expect(cluster.calls).toEqual([]);
+    });
+
+    it('an unscoped put with keepScope works as today, and lists with no scope', async () => {
+      await store.put(ALICE, cred('gh'), { keepScope: true });
+      const listed = await store.list(ALICE);
+      expect(listed).toHaveLength(1);
+      expect(listed[0]!.scope).toBeUndefined();
+    });
+  });
+
   it('creates the Secret on first put and tolerates it already existing', async () => {
     await store.put(ALICE, cred('a'));
     await store.put(ALICE, cred('b'));

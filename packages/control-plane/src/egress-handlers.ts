@@ -1,3 +1,4 @@
+import { scopeApplies } from './credential-scope.js';
 import { CpError } from './errors.js';
 import { hostMatches, parseDestination } from './egress-destination.js';
 import { resolverFor } from './egress-resolver.js';
@@ -22,6 +23,8 @@ interface Element {
   name: string;
   port: number;
   pathPrefix: string;
+  /** The credential carries a scope (a dormant `[]` never gets this far). */
+  scoped: boolean;
   descriptor: Parameters<ReturnType<typeof resolverFor>>[1];
 }
 
@@ -118,6 +121,8 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
     const elements: Element[] = [];
     for (const d of await deps.credentials.list(owner)) {
       if (d.consumer !== 'sandbox-egress') continue;
+      // Scope (spec §3.3): a scoped credential is for the sandboxes whose labels match; `[]` for none.
+      if (!scopeApplies(d.scope, rec.labels)) continue;
       for (const entry of d.destination.hosts) {
         let dest;
         try {
@@ -130,6 +135,7 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
           name: d.name,
           port: dest.port,
           pathPrefix: dest.pathPrefix,
+          scoped: d.scope != null,
           descriptor: d,
         });
       }
@@ -144,9 +150,15 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
         cmp(x.pathPrefix, y.pathPrefix) ||
         cmp(x.name, y.name),
     );
+    // Precedence (spec §2): per (port, path prefix), a scoped credential that applies displaces the
+    // unscoped ones, which stay the fallback for the sandboxes it does not match.
+    const scopedKeys = new Set(
+      elements.filter((e) => e.scoped).map((e) => `${e.port} ${e.pathPrefix}`),
+    );
+    const live = elements.filter((e) => e.scoped || !scopedKeys.has(`${e.port} ${e.pathPrefix}`));
     // Detection must not depend on sort order: a same-length prefix can sort between duplicates.
     const seen = new Map<string, string>();
-    for (const e of elements) {
+    for (const e of live) {
       const key = `${e.port} ${e.pathPrefix}`;
       const other = seen.get(key);
       if (other !== undefined) {
@@ -163,7 +175,7 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
     const credentials = [];
     const resolved = new Map<string, Awaited<ReturnType<ReturnType<typeof resolverFor>>>>();
     const kept: Element[] = [];
-    for (const e of elements) {
+    for (const e of live) {
       // One decrypt per credential per lookup, however many entries of it match the host.
       if (!resolved.has(e.name)) {
         try {

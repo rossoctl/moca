@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FileCredentialStore } from '../src/file-store.js';
 import { subjectHash } from '../src/subject-document.js';
-import { ALICE, BOB, cred, newKek, storeContract } from './helpers/store-contract.js';
+import { ALICE, BOB, cred, newKek, scopedCred, storeContract } from './helpers/store-contract.js';
 
 const freshDir = (): string => mkdtempSync(join(tmpdir(), 'cp-file-store-'));
 
@@ -128,5 +128,83 @@ describe('FileCredentialStore', () => {
     chmodSync(dir, 0o700);
     await store.put(ALICE, cred('two'));
     expect((await store.list(ALICE)).map((d) => d.name)).toEqual(['two']);
+  });
+
+  describe('scopes', () => {
+    const P1 = [{ project: 'p1' }];
+    const P2 = [{ project: 'p2' }];
+    const fileOf = (dir: string) => join(dir, `${subjectHash(ALICE)}.json`);
+    const rawEntry = (dir: string, name = 'gh') =>
+      JSON.parse(readFileSync(fileOf(dir), 'utf8')).credentials[name];
+
+    it('lists a scoped credential with its scope', async () => {
+      const dir = freshDir();
+      const store = new FileCredentialStore({ dir, keks: [newKek()] });
+      await store.put(ALICE, scopedCred('gh', P1));
+      expect((await store.list(ALICE))[0]!.scope).toEqual(P1);
+      expect((await store.get(ALICE, 'gh'))!.descriptor.scope).toEqual(P1);
+    });
+
+    it('keep mode leaves the stored entry scoped, in the file itself', async () => {
+      const dir = freshDir();
+      const store = new FileCredentialStore({ dir, keks: [newKek()] });
+      await store.put(ALICE, scopedCred('gh', P1));
+      await store.put(ALICE, cred('gh'), { keepScope: true });
+      expect(rawEntry(dir).scoped.scope).toEqual(P1);
+      expect((await store.list(ALICE))[0]!.scope).toEqual(P1);
+    });
+
+    it('updateScope changes the scope and returns the new descriptor', async () => {
+      const dir = freshDir();
+      const store = new FileCredentialStore({ dir, keks: [newKek()] });
+      await store.put(ALICE, cred('gh'));
+      const d = await store.updateScope(ALICE, 'gh', null, P1);
+      expect(d.scope).toEqual(P1);
+      expect(rawEntry(dir).scoped.scope).toEqual(P1);
+    });
+
+    it('a stale expect is scope_changed and leaves the file unchanged', async () => {
+      const dir = freshDir();
+      const store = new FileCredentialStore({ dir, keks: [newKek()] });
+      await store.put(ALICE, scopedCred('gh', P1));
+      const before = readFileSync(fileOf(dir), 'utf8');
+      await expect(store.updateScope(ALICE, 'gh', P2, null)).rejects.toMatchObject({
+        code: 'scope_changed',
+      });
+      expect(readFileSync(fileOf(dir), 'utf8')).toBe(before);
+    });
+
+    it('two queued updates with the same expect: one wins, one is scope_changed', async () => {
+      const dir = freshDir();
+      const store = new FileCredentialStore({ dir, keks: [newKek()] });
+      await store.put(ALICE, cred('gh'));
+      const results = await Promise.allSettled([
+        store.updateScope(ALICE, 'gh', null, P1),
+        store.updateScope(ALICE, 'gh', null, P2),
+      ]);
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected']);
+      expect((results[1] as PromiseRejectedResult).reason).toMatchObject({
+        code: 'scope_changed',
+      });
+      expect(rawEntry(dir).scoped.scope).toEqual(P1);
+    });
+
+    it('updateScope on a missing credential is credential_not_found, and on a missing subject too', async () => {
+      const store = new FileCredentialStore({ dir: freshDir(), keks: [newKek()] });
+      await expect(store.updateScope(ALICE, 'gh', null, P1)).rejects.toMatchObject({
+        code: 'credential_not_found',
+      });
+    });
+
+    it('updateScope on a missing name inside an existing subject file is credential_not_found', async () => {
+      const dir = freshDir();
+      const store = new FileCredentialStore({ dir, keks: [newKek()] });
+      await store.put(ALICE, cred('other'));
+      const before = readFileSync(fileOf(dir), 'utf8');
+      await expect(store.updateScope(ALICE, 'gh', null, P1)).rejects.toMatchObject({
+        code: 'credential_not_found',
+      });
+      expect(readFileSync(fileOf(dir), 'utf8')).toBe(before);
+    });
   });
 });

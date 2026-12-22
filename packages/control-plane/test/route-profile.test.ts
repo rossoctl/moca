@@ -113,6 +113,7 @@ const SANDBOX_ONLY = [
 const EGRESS = [
   'GET /v1/credentials',
   'PUT /v1/credentials/{name}',
+  'PATCH /v1/credentials/{name}',
   'DELETE /v1/credentials/{name}',
   'POST /v1/egress/credential',
 ];

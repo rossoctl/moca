@@ -1,5 +1,6 @@
 import { CpError } from './errors.js';
 import { checkEgressBindings } from './egress-binding.js';
+import { sameScope, type Scope } from './credential-scope.js';
 import { formatDestination, parseDestination } from './egress-destination.js';
 
 /**
@@ -112,6 +113,18 @@ export interface CredentialDescriptor {
   binding: CredentialBinding | CredentialBinding[];
   /** Full gateway origin; meaningful only for consumer `inference`, else null (spec §6.2). */
   endpoint: string | null;
+  /**
+   * Which sandboxes this credential applies to (consumer `sandbox-egress` only; spec §3.2).
+   * `undefined` is unscoped (every sandbox), `[]` is dormant (none), else the sandbox label selectors
+   * it applies to. Stored apart from `destination` so an older reader sees no hosts, never "all".
+   */
+  scope?: Scope;
+}
+
+/** Options for a credential write. */
+export interface PutOptions {
+  /** Keep the stored credential's scope (a rotation does not name one); the request's is ignored. */
+  keepScope?: boolean;
 }
 
 /** The single binding every non-egress consumer holds (parse refuses an array for them). */
@@ -126,12 +139,24 @@ export interface StoredCredential {
 }
 
 export interface CredentialStore {
-  put(subject: string, cred: StoredCredential): Promise<void>;
+  /** `opts.keepScope`: a rotation, which keeps the stored credential's scope (see PutOptions). */
+  put(subject: string, cred: StoredCredential, opts?: PutOptions): Promise<void>;
   /** By EXACT name only -- there is deliberately no search or prefix path (spec §6.5). */
   get(subject: string, name: string): Promise<StoredCredential | null>;
   /** Descriptors only: `GET /v1/credentials` must list without decrypting anything. */
   list(subject: string): Promise<CredentialDescriptor[]>;
   delete(subject: string, name: string): Promise<void>;
+  /**
+   * Set (`null` clears) an egress credential's scope without touching its secret, atomically with the
+   * check that its stored scope still equals `expect` (`scope_changed` otherwise). Returns the new
+   * descriptor. The Kubernetes store refuses: it has no place for a scope.
+   */
+  updateScope(
+    subject: string,
+    name: string,
+    expect: Scope | null,
+    scope: Scope | null,
+  ): Promise<CredentialDescriptor>;
 }
 
 /**
@@ -417,10 +442,44 @@ export function resolveInferenceName(
 export class InMemoryCredentialStore implements CredentialStore {
   private readonly bySubject = new Map<string, Map<string, StoredCredential>>();
 
-  async put(subject: string, cred: StoredCredential): Promise<void> {
+  async put(subject: string, cred: StoredCredential, opts?: PutOptions): Promise<void> {
     const forSubject = this.bySubject.get(subject) ?? new Map<string, StoredCredential>();
-    forSubject.set(cred.descriptor.name, cred);
+    let descriptor = cred.descriptor;
+    if (opts?.keepScope) {
+      // Same rule as subject-document.ts: the stored scope stands, and only an egress credential has one.
+      const stored = forSubject.get(descriptor.name)?.descriptor.scope;
+      const { scope: _drop, ...rest } = descriptor;
+      descriptor =
+        stored && descriptor.consumer === 'sandbox-egress' ? { ...rest, scope: stored } : rest;
+    }
+    if (descriptor.scope !== undefined && descriptor.consumer !== 'sandbox-egress') {
+      throw new CpError('invalid_request', 'a scope is only valid for consumer: sandbox-egress');
+    }
+    forSubject.set(descriptor.name, { ...cred, descriptor });
     this.bySubject.set(subject, forSubject);
+  }
+
+  async updateScope(
+    subject: string,
+    name: string,
+    expect: Scope | null,
+    scope: Scope | null,
+  ): Promise<CredentialDescriptor> {
+    const stored = this.bySubject.get(subject)?.get(name);
+    if (!stored) throw new CpError('credential_not_found', `no credential named '${name}'`);
+    if (stored.descriptor.consumer !== 'sandbox-egress') {
+      throw new CpError('invalid_request', 'a scope is only valid for consumer: sandbox-egress');
+    }
+    if (!sameScope(stored.descriptor.scope, expect)) {
+      throw new CpError(
+        'scope_changed',
+        "the credential's scope changed since it was read; read it again",
+      );
+    }
+    const { scope: _old, ...rest } = stored.descriptor;
+    const descriptor: CredentialDescriptor = scope === null ? rest : { ...rest, scope };
+    this.bySubject.get(subject)!.set(name, { ...stored, descriptor });
+    return descriptor;
   }
 
   async get(subject: string, name: string): Promise<StoredCredential | null> {
@@ -455,6 +514,9 @@ export class UnavailableCredentialStore implements CredentialStore {
     this.refuse();
   }
   async delete(): Promise<void> {
+    this.refuse();
+  }
+  async updateScope(): Promise<CredentialDescriptor> {
     this.refuse();
   }
 }

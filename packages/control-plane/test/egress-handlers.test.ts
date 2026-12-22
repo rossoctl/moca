@@ -387,6 +387,124 @@ describe('lookupEgressCredential', () => {
   });
 });
 
+describe('scoped credentials (#1411)', () => {
+  const sbxP = 'sbx-' + 'e'.repeat(26);
+  const sbxQ = 'sbx-' + 'f'.repeat(26);
+  const sbxNone = 'sbx-' + '1'.repeat(26);
+  const P1 = [{ project: 'p1' }];
+  let d: TestDeps;
+  const putScoped = (
+    name: string,
+    hosts: string[],
+    scope: Array<Record<string, string>> | undefined,
+  ) => {
+    const c = cred(name, 'bearer', hosts, { token: 'tok-' + name }); // notsecret
+    if (scope !== undefined) c.descriptor.scope = scope;
+    return d.credentials.put(ALICE, c);
+  };
+  const names = async (sbx: string, host: string): Promise<string[]> => {
+    const r = await call(d, KVM, { sandbox: sbx, host });
+    return (r.body as Body).credentials.map((c) => c.name);
+  };
+  const auditDecisions = () => d.logLines.map((l: any) => l.decision);
+  beforeEach(async () => {
+    seam.stub = null;
+    const base = makeDeps().config.sandbox!;
+    d = makeDeps({
+      config: {
+        routeProfile: 'sandbox',
+        sandbox: { ...base, egress: { hosts: [KVM, KVM2], ttlSeconds: 60 } },
+      },
+    });
+    const limits = { perSubject: 99, total: 99, retentionS: 1000 };
+    await d.sandboxes!.create(
+      rec(sbxP, 'sbx_default', { labels: { project: 'p1' } }),
+      limits,
+      NOW_S,
+    );
+    await d.sandboxes!.create(
+      rec(sbxQ, 'sbx_default', { labels: { project: 'p2' } }),
+      limits,
+      NOW_S,
+    );
+    await d.sandboxes!.create(rec(sbxNone, 'sbx_default', { labels: {} }), limits, NOW_S);
+  });
+
+  it('serves a scoped credential only to a matching sandbox', async () => {
+    await putScoped('only-p1', ['github.com'], P1);
+    expect(await names(sbxP, 'github.com')).toEqual(['only-p1']);
+    expect(auditDecisions()).toContain('egress_credential_issued');
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxQ, host: 'github.com' }))).toBe(
+      'no_credential',
+    );
+    expect(auditDecisions()).toContain('egress_credential_none');
+  });
+
+  it('a scoped credential wins over an unscoped one for the same destination', async () => {
+    const hosts = ['github.com', 'api.github.com'];
+    await putScoped('github-read', hosts, undefined);
+    await putScoped('github-write', hosts, P1);
+    for (const h of hosts) {
+      expect(await names(sbxP, h)).toEqual(['github-write']);
+      expect(await names(sbxQ, h)).toEqual(['github-read']);
+    }
+  });
+
+  it('the same two sandboxes get different credentials for one host', async () => {
+    await putScoped('github-read', ['github.com'], undefined);
+    await putScoped('github-write', ['github.com'], P1);
+    expect(await names(sbxP, 'github.com')).not.toEqual(await names(sbxQ, 'github.com'));
+  });
+
+  it('precedence is per destination', async () => {
+    await putScoped('github-read', ['github.com', 'api.github.com'], undefined);
+    await putScoped('github-write', ['github.com'], P1);
+    expect(await names(sbxP, 'github.com')).toEqual(['github-write']);
+    expect(await names(sbxP, 'api.github.com')).toEqual(['github-read']);
+  });
+
+  it('precedence is per (port, path prefix): the longer prefix still comes first', async () => {
+    await putScoped('gw', ['gw.corp/jira'], undefined);
+    await putScoped('gw2', ['gw.corp'], P1);
+    expect(await names(sbxP, 'gw.corp')).toEqual(['gw', 'gw2']);
+  });
+
+  it('two scoped credentials both matching are ambiguous', async () => {
+    await putScoped('w1', ['github.com'], P1);
+    await putScoped('w2', ['github.com'], P1);
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxP, host: 'github.com' }))).toBe(
+      'destination_ambiguous',
+    );
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({ decision: 'egress_credential_refused', credential: 'w1,w2' }),
+    );
+  });
+
+  it('a null scope behaves as unscoped: no precedence over another unscoped credential', async () => {
+    await putScoped('a', ['github.com'], null as unknown as undefined);
+    await putScoped('b', ['github.com'], undefined);
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxQ, host: 'github.com' }))).toBe(
+      'destination_ambiguous',
+    );
+  });
+
+  it('a dormant credential (empty scope) is served to no sandbox', async () => {
+    await putScoped('dormant', ['github.com'], []);
+    for (const s of [sbxP, sbxQ, sbxNone]) {
+      expect(await codeOf(() => call(d, KVM, { sandbox: s, host: 'github.com' }))).toBe(
+        'no_credential',
+      );
+    }
+  });
+
+  it('a sandbox with no labels gets no scoped credential', async () => {
+    await putScoped('only-p1', ['github.com'], P1);
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxNone, host: 'github.com' }))).toBe(
+      'no_credential',
+    );
+  });
+});
+
 // #1146: a store-built sandbox's worker is in no host's `workers`; the build's claim names its host.
 describe('lookupEgressCredential for a store-built sandbox (#1146)', () => {
   const BUILD = 'sha256:' + '1'.repeat(64);

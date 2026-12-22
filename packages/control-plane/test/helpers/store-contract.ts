@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { Scope } from '../../src/credential-scope.js';
 import { asyncCounters, resetAsyncCounters } from '../../src/counters.js';
 import { KEK_BYTES } from '../../src/envelope.js';
 import {
@@ -20,6 +21,16 @@ export const cred = (name: string, over: Record<string, unknown> = {}): StoredCr
     secret: { token: 'ghp-fake' }, // notsecret
     ...over,
   });
+
+/** An egress credential carrying `scope` on its descriptor (the body parser does not take one). */
+export const scopedCred = (
+  name: string,
+  scope: Scope,
+  over: Record<string, unknown> = {},
+): StoredCredential => {
+  const c = cred(name, over);
+  return { ...c, descriptor: { ...c.descriptor, scope } };
+};
 
 export const newKek = (): Buffer => randomBytes(KEK_BYTES); // notsecret -- generated per run
 

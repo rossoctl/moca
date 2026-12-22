@@ -13,8 +13,10 @@ import type {
   Consumer,
   CredentialDescriptor,
   CredentialStore,
+  PutOptions,
   StoredCredential,
 } from './credential-store.js';
+import type { Scope } from './credential-scope.js';
 import { openOrBlameSubject, subjectHash } from './subject-document.js';
 
 // Re-exported: the hash is also every other store's object-name input (subject-document.ts), and
@@ -109,6 +111,8 @@ function parseSecretJson(raw: string): SecretJson {
 const READ_TTL_MS = 3_000;
 const READ_MAX = 256;
 
+const SCOPES_UNSUPPORTED = 'credential scopes need the file or Vault credential store';
+
 export class K8sSecretStore implements CredentialStore {
   private readonly namespace: string;
   /** The KEK ring, newest first: `seal` uses the first, `open` tries each (envelope.ts). */
@@ -193,8 +197,11 @@ export class K8sSecretStore implements CredentialStore {
     }
   }
 
-  async put(subject: string, cred: StoredCredential): Promise<void> {
+  async put(subject: string, cred: StoredCredential, _opts?: PutOptions): Promise<void> {
     const { descriptor, secret } = cred;
+    // Annotations have no place for a scope, and dropping one would widen the credential to every
+    // sandbox. `keepScope` is a no-op here: nothing stored here is ever scoped.
+    if (descriptor.scope !== undefined) throw new CpError('invalid_request', SCOPES_UNSUPPORTED);
     await this.ensureSecret(subject);
     const patch = {
       metadata: {
@@ -259,6 +266,15 @@ export class K8sSecretStore implements CredentialStore {
       if (descriptor) out.push(descriptor);
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async updateScope(
+    _subject: string,
+    _name: string,
+    _expect: Scope | null,
+    _scope: Scope | null,
+  ): Promise<CredentialDescriptor> {
+    throw new CpError('invalid_request', SCOPES_UNSUPPORTED);
   }
 
   async delete(subject: string, name: string): Promise<void> {

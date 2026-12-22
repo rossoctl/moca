@@ -2,10 +2,12 @@ import { accessSync, constants, mkdirSync } from 'node:fs';
 import { open as openFile, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import type { Scope } from './credential-scope.js';
 import { CpError } from './errors.js';
 import type {
   CredentialDescriptor,
   CredentialStore,
+  PutOptions,
   StoredCredential,
 } from './credential-store.js';
 import {
@@ -17,6 +19,7 @@ import {
   SubjectQueue,
   withCredential,
   withoutCredential,
+  withScope,
   type SubjectDocument,
 } from './subject-document.js';
 
@@ -93,10 +96,26 @@ export class FileCredentialStore implements CredentialStore {
     }
   }
 
-  async put(subject: string, cred: StoredCredential): Promise<void> {
+  async put(subject: string, cred: StoredCredential, opts?: PutOptions): Promise<void> {
     await this.queue.run(subject, async () => {
       const doc = (await this.read(subject)) ?? emptyDocument();
-      await this.write(subject, withCredential(doc, this.keks, subject, cred));
+      await this.write(subject, withCredential(doc, this.keks, subject, cred, opts));
+    });
+  }
+
+  async updateScope(
+    subject: string,
+    name: string,
+    expect: Scope | null,
+    scope: Scope | null,
+  ): Promise<CredentialDescriptor> {
+    // Inside the subject's queue, so the `expect` check and the write are one step in this process.
+    return this.queue.run(subject, async () => {
+      const doc = await this.read(subject);
+      if (!doc) throw new CpError('credential_not_found', `no credential named '${name}'`);
+      const next = withScope(doc, name, expect, scope);
+      await this.write(subject, next.doc);
+      return next.descriptor;
     });
   }
 

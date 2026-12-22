@@ -141,6 +141,7 @@ describe('sandbox-scoped routes (SBX0 §5.1)', () => {
     ).toEqual([
       'DELETE /v1/credentials/{name}',
       'GET /v1/credentials',
+      'PATCH /v1/credentials/{name}',
       'POST /v1/egress/credential',
       'PUT /v1/credentials/{name}',
     ]);
