@@ -3,8 +3,10 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseCredentialBody } from '../src/credential-store.js';
 import type { EgressHost } from '../src/egress-config.js';
+import { CpError } from '../src/errors.js';
 import type { ResolvedHeaders } from '../src/egress-resolver.js';
 import { HANDLERS, type CpDeps } from '../src/handlers.js';
+import type { MembersStore } from '../src/members.js';
 import { buildHandler } from '../src/server.js';
 import type { SandboxRecord } from '../src/sandbox-store.js';
 import type { TemplateDoc } from '../src/template-catalog.js';
@@ -238,6 +240,35 @@ describe('lookupEgressCredential', () => {
     expect(d.logLines).toContainEqual(
       expect.objectContaining({ decision: 'egress_not_enrolled', sandboxId: sbxA }),
     );
+  });
+
+  it('serves a stamped record without reading the members store, which fails closed when unreadable', async () => {
+    // MembersStore.membershipNow throws for a subject the settings do not name when members.json
+    // cannot be read -- the group-enrolled-only owner the stamp serves. The stamp is read first,
+    // so it holds through a store outage; an unstamped record still fails closed.
+    const stamped = 'sbx-' + 'd'.repeat(26);
+    const limits = { perSubject: 99, total: 99, retentionS: 1000 };
+    await d.sandboxes!.create(
+      rec(stamped, 'sbx_default', { ownerIdpEnrolled: true }),
+      limits,
+      NOW_S,
+    );
+    d.config.sandbox!.allowedSubjects = [];
+    let reads = 0;
+    d.members = {
+      membershipNow: async () => {
+        reads++;
+        throw new CpError('internal_error', 'members.json is unreadable');
+      },
+    } as unknown as MembersStore;
+    const r = await call(d, KVM, { sandbox: stamped, host: 'github.com' });
+    expect(r.status).toBe(200);
+    expect((r.body as Body).credentials.map((x) => x.name)).toEqual(['gh']);
+    expect(reads).toBe(0);
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
+      'internal_error',
+    );
+    expect(reads).toBe(1);
   });
 
   it('returns every path-scoped credential for a gateway host, longest prefix first', async () => {

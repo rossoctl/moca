@@ -143,12 +143,14 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
     // leaves"). Absence from the allow list is NOT a denial (the group and the list are parallel
     // enrollment sources; a group-only deployment has users who are on neither), so it cannot
     // win against the stamp.
-    const m = await membershipNow(deps, owner, deps.identity.rolesFor(owner));
-    if (
-      !isEnrolledForSandbox(owner, m.roles, deps.config, m.enrolled) &&
-      rec.ownerIdpEnrolled !== true
-    )
-      return notEnrolled();
+    //
+    // The stamp is read first: the members store fails closed (throws) for a subject the settings
+    // do not name when members.json is unreadable -- the group-enrolled-only owner the stamp
+    // serves -- so the sticky answer must not depend on it.
+    if (rec.ownerIdpEnrolled !== true) {
+      const m = await membershipNow(deps, owner, deps.identity.rolesFor(owner));
+      if (!isEnrolledForSandbox(owner, m.roles, deps.config, m.enrolled)) return notEnrolled();
+    }
 
     // 3. Credentials: one element per (credential, matching destination entry).
     const elements: Element[] = [];
