@@ -201,6 +201,31 @@ func (l *lateFence) setPool(p vmpool.Pool) {
 	}
 }
 
+// fatalf and blockForever are log.Fatalf and a block that never returns, variables so a
+// test can see which one lateFence.fatalf chose.
+var (
+	fatalf       = log.Fatalf
+	blockForever = func() { select {} }
+)
+
+// fatalf is log.Fatalf for a start-up step after the guard exists, until the pool has been
+// probed. Once the fence has fired it logs and blocks instead: the fence has killed the
+// launcher, so the step (Probe's restore, say) fails because of it, and exiting 1 here would
+// race the fence's exit 75 and usually win. Nil-safe: unshared there is no fence.
+func (l *lateFence) fatalf(format string, args ...any) {
+	if l != nil {
+		l.mu.Lock()
+		fired := l.fired
+		l.mu.Unlock()
+		if fired {
+			log.Printf(format+" (self-fence in progress; waiting for its exit %d)", append(args, fenceExitCode)...)
+			blockForever()
+			return
+		}
+	}
+	fatalf(format, args...)
+}
+
 func (l *lateFence) fence(reason string) {
 	l.mu.Lock()
 	l.fired = true
@@ -284,6 +309,10 @@ func (w *welcomeWatch) hook(h func(bool) error) func(bool) error {
 		if err := h(epochChecked); err != nil {
 			return err
 		}
+		// A bound expiring between h's return and this lock still ends the attach: one
+		// spurious re-dial, harmless (Adopt is once per pool, Attached idempotent). w.mu is
+		// not held across h because h runs Adopt, which can block on storage, and expired
+		// would then block the timer goroutine behind it.
 		w.mu.Lock()
 		if w.timer != nil {
 			w.timer.Stop()
@@ -310,6 +339,15 @@ func (w *welcomeWatch) serve(serve func(context.Context, pb.SandboxWorker_Attach
 			return fmt.Errorf("%w within %v (%v)", errNoWelcome, w.bound, err)
 		}
 		return err
+	}
+}
+
+// detach is g.Detached after a stream ended, unless the worker is stopping: then the stream
+// ended because ctx did, and arming the relay-loss timer would let a long Close turn the
+// SIGTERM into a fence and exit 75.
+func detach(ctx context.Context, g *selffence.Guard) {
+	if ctx.Err() == nil {
+		g.Detached()
 	}
 }
 

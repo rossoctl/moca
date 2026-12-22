@@ -1043,17 +1043,23 @@ func main() {
 		if err != nil {
 			log.Fatalf("microvm-worker: hostname for the storage probe: %v", err)
 		}
-		if g, lf, err = startShared(ctx, sh, cfg.WorkspaceRoot, env(get, "SH_CHROOT_BASE", vmpool.DefaultChrootBase), hostname); err != nil {
+		chrootBase := env(get, "SH_CHROOT_BASE", vmpool.DefaultChrootBase)
+		if g, lf, err = startShared(ctx, sh, cfg.WorkspaceRoot, chrootBase, hostname); err != nil {
 			log.Printf("microvm-worker: stopped before the shared root answered a probe: %v", err)
 			return
 		}
+		// Host-local: the startup probe runs before Adopt, so its workspace must not be
+		// on the shared root (vmpool.Config.ProbeDir).
+		cfg.ProbeDir = filepath.Join(chrootBase, "_probe")
 	}
 	lost.lost = g.StorageLost
 	cfg.OnStorageLost = lost.storageLost
 	cfg.StorageHealthy = g.Healthy
+	// From here to Probe a failure is lf.fatalf: after a shared-mode fence it waits for the
+	// fence's exit 75 rather than exit 1 because of the VMs the fence killed.
 	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())
 	if err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	defer func() { _ = pool.Close() }()
 	if lf != nil {
@@ -1071,26 +1077,26 @@ func main() {
 	// the manifest; the comparison with the manifest is made either way.
 	verifyCache, err := verifyCachePath(get, snapDir)
 	if err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	if err := man.VerifyWith(snapDir, vmpool.VerifyOptions{Memfile: get("SH_VERIFY_MEMFILE") == "1", Cache: verifyCache}); err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	if err := verifyInstanceType(get, man.InstanceType, detectHostInstanceType); err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	// SH_TEMPLATE_RECORD: the template record this worker serves (template-build.sh's),
 	// checked against the snapshot and the worker's own identity. Unset: no check, as before.
 	if rec := get("SH_TEMPLATE_RECORD"); rec != "" {
 		if err := verifyTemplateRecord(rec, man, env(get, "SH_SNAPSHOT_IMAGE", "default"),
 			get("SANDBOX_ID"), strings.TrimSpace(get("SANDBOX_TEMPLATE"))); err != nil {
-			log.Fatalf("microvm-worker: %v", err)
+			lf.fatalf("microvm-worker: %v", err)
 		}
 		log.Printf("microvm-worker: template record %s matches the snapshot (manifest %s, image %s)", rec, man.Hash, man.SourceImageDigest)
 	}
 	unpin, err := vmpool.PinMemoryFile(filepath.Join(snapDir, "memfile"))
 	if err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	defer func() { _ = unpin() }()
 
@@ -1099,7 +1105,7 @@ func main() {
 	// request" posture as everything else in this block.
 	soft, hard, err := vmpool.RaiseMemlockLimit()
 	if err != nil {
-		log.Fatalf("microvm-worker: RLIMIT_MEMLOCK: %v", err)
+		lf.fatalf("microvm-worker: RLIMIT_MEMLOCK: %v", err)
 	}
 	// Recorded, per spec §7.5: a kernel limit mistaken for a density ceiling fails at
 	// 500 VMs after working at 20, indistinguishably from the real thing.
@@ -1129,7 +1135,7 @@ func main() {
 	// OUTSIDE the slice systemd accounts.
 	parentCgroup := env(get, "SH_PARENT_CGROUP", vmpool.DefaultParentCgroup)
 	if err := vmpool.ValidateParentCgroup(parentCgroup); err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	sweepPath := vmpool.ParentCgroupPath(parentCgroup)
 	// Under systemd the slice is created before this unit starts, so an absent path is a
@@ -1139,7 +1145,7 @@ func main() {
 	// unit it starts.
 	if _, statErr := os.Stat(sweepPath); statErr != nil {
 		if get("INVOCATION_ID") != "" {
-			log.Fatalf("microvm-worker: SH_PARENT_CGROUP=%q resolves to %s, which does not exist, "+
+			lf.fatalf("microvm-worker: SH_PARENT_CGROUP=%q resolves to %s, which does not exist, "+
 				"so the orphan sweep would do nothing and crash-leaked VMs from a previous "+
 				"incarnation would stay resident against the memory gate. Note systemd expands a "+
 				"dashed slice name into a hierarchy, so the unit microvm-vms.slice lives at %q",
@@ -1151,12 +1157,12 @@ func main() {
 	} else {
 		log.Printf("microvm-worker: orphan sweep: %s", res.Summary())
 		if err := settleSweep(res, func(d time.Duration) []string { return vmpool.WaitForHeldJails(lc, d) }); err != nil {
-			log.Fatalf("microvm-worker: %v", err)
+			lf.fatalf("microvm-worker: %v", err)
 		}
 	}
 
 	if err := pool.Probe(context.Background()); err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	log.Printf("microvm-worker: snapshot %s verified and pinned (%s, built %s on %s)",
 		man.Image, man.Hash, man.BuiltAt.Format(time.RFC3339), man.InstanceType)
@@ -1306,7 +1312,7 @@ func main() {
 	backoff := backoffMin
 	for ctx.Err() == nil {
 		tokenErr, err, lasted := serveOnce(ctx, token, attach, serve)
-		g.Detached()
+		detach(ctx, g)
 		if lasted > 30*time.Second {
 			backoff = backoffMin
 		}

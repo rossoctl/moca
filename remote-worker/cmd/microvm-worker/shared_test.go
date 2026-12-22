@@ -435,3 +435,51 @@ func TestSharedEnvReadsSettings(t *testing.T) {
 		t.Fatalf("unshared off Linux: %v", err)
 	}
 }
+
+// TestStartupFailureAfterAFenceWaitsForTheFence (m1): once the fence has fired, a start-up
+// step it broke (Probe's restore refused by the killed launcher, say) must not exit 1 under
+// the fence's exit 75; it waits for the fence. Before any fence it is log.Fatalf.
+func TestStartupFailureAfterAFenceWaitsForTheFence(t *testing.T) {
+	var fataled, blocked int
+	prevFatal, prevBlock := fatalf, blockForever
+	fatalf = func(string, ...any) { fataled++ }
+	blockForever = func() { blocked++ }
+	t.Cleanup(func() { fatalf, blockForever = prevFatal, prevBlock })
+
+	var none *lateFence
+	none.fatalf("microvm-worker: %v", errors.New("probe"))
+	if fataled != 1 || blocked != 0 {
+		t.Fatalf("no shared fence: fatal=%d block=%d, want a fatal", fataled, blocked)
+	}
+	exited := make(chan int, 1)
+	lf := newLateFence("", (&fakeAfter{}).after, func(c int) { exited <- c })
+	lf.fatalf("microvm-worker: %v", errors.New("probe"))
+	if fataled != 2 || blocked != 0 {
+		t.Fatalf("unfired fence: fatal=%d block=%d, want a fatal", fataled, blocked)
+	}
+	lf.fence("storage probe: EIO")
+	<-exited
+	lf.fatalf("microvm-worker: %v", errors.New("probe: launcher killed"))
+	if fataled != 2 || blocked != 1 {
+		t.Fatalf("fired fence: fatal=%d block=%d, want a block", fataled, blocked)
+	}
+}
+
+// TestNoDetachAfterShutdownBegan (m3): once ctx is cancelled the stream ended because the
+// worker is stopping, so the relay-loss timer is not armed; a long Close would otherwise turn
+// a SIGTERM into exit 75.
+func TestNoDetachAfterShutdownBegan(t *testing.T) {
+	a := &fakeAfter{}
+	g, _ := guardOn(a)
+	g.Attached()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	detach(ctx, g)
+	if n := a.count(); n != 0 {
+		t.Fatalf("detach after shutdown armed %d timer(s), want none", n)
+	}
+	detach(context.Background(), g)
+	if n := a.count(); n != 1 {
+		t.Fatalf("detach while running armed %d timers, want 1", n)
+	}
+}

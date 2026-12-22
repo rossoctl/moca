@@ -321,7 +321,18 @@ func (l *firecrackerLauncher) WorkspaceImage(dir string) string {
 // run's Execs, because that is how a file written in Exec N is still there in
 // Exec N+1 (TestGateWriteDurability pins exactly this); a copy would silently
 // break that durability guarantee instead of failing loudly, which is worse.
+//
+// With BindWorkspace the image is bind-mounted, which crosses devices, so only the
+// snapshot and the jail are checked: WorkspaceRoot is then the shared root, on another
+// filesystem by design.
 func (l *firecrackerLauncher) checkDeviceSharing(cfg Config) error {
+	if l.opts.BindWorkspace {
+		return checkPathsShareDevice(
+			"Restore hardlinks the golden snapshot's components into the jail, and hardlink(2) cannot cross devices",
+			namedPath{"FirecrackerOptions.SnapshotDir", l.opts.SnapshotDir},
+			namedPath{"FirecrackerOptions.ChrootBase", l.opts.ChrootBase},
+		)
+	}
 	return checkPathsShareDevice(
 		"Restore hardlinks the golden snapshot's components and the per-run "+
 			"workspace image into the jail, and hardlink(2) cannot cross devices",

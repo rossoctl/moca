@@ -211,6 +211,10 @@ type Config struct {
 	// under WorkspaceRoot, and the pool serves nothing, until Adopt (adopt.go): another
 	// host may own the root until the relay has accepted this worker. Firecracker only.
 	SharedWorkspaces bool
+	// ProbeDir is where Probe makes its workspace; "" = WorkspaceRoot. Shared mode must set it
+	// to a host-local directory: Probe runs before Adopt, and a probe workspace on the shared
+	// root is one image every starting host would mount (Probe refuses an empty one there).
+	ProbeDir string
 	// OnStorageLost, if set, is told the reason when shared storage is lost. nil = only
 	// logged.
 	OnStorageLost func(reason string)
