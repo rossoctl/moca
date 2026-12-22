@@ -1,0 +1,339 @@
+# SBX0 — A sandbox survives the loss of its host — Design
+
+Version: 0.1 — December 22, 2026
+Status: Draft, for review. Nothing built.
+Milestone: **Host failover**, an increment of
+[SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
+[the milestone registry](README.md).
+Decision record: [ADR-0054](../adrs/0054-sbx-host-failover-shared-workspaces.md).
+Issue: rossoctl/moca#1438.
+
+Builds on these, reusing them without redesign:
+
+- [Self-serve templates](2026-12-04-self-serve-templates-without-an-operator-design.md): one
+  worker, snapshot and record per build (§3.3), the host agent and its wanted state, worker tokens
+  bound to a host and a build (ADR-0051).
+- [Lease mode](2026-11-08-sbx-lease-mode-design.md): the worker-side lease state and its
+  `worker_restart` end, which is exactly the fallback this design wants (§7).
+- [Idle lifetime](2026-11-16-sbx-idle-lifetime-design.md): the sandbox record and its expiry,
+  which a move does not touch.
+
+## 1. Problem
+
+A KVM host goes away: planned (maintenance, an OS upgrade) or not (a crash, a hung kernel, a lost
+link). Today every sandbox whose worker ran there is dead until the host comes back, and if the
+host's disk is lost, so is every workspace on it. Users want to keep working: their next command
+should run on another host, against the same files.
+
+### 1.1 Current state (`rossoctl/main` @ `c3aedcb4`, and a two-host deployment on CephFS, 2026-12-22)
+
+- **A sandbox is bound to a worker id, not a host.** The record's `worker` comes from its build at
+  create (`sandbox-handlers.ts:3964-3978`), goes into the exec token as `wrk`
+  (`sandbox-token.ts:25-26`), and the relay routes to whichever live worker attached with that id
+  (`relay.ts:342`, `:515`). A store build's worker id is derived from the build
+  (`sbx_<template>_<HEX12>`, `host-handlers.ts:516-518`), not from the host.
+- **A build runs on one host at a time**, chosen by `place()` (`activation.ts:199`, `:437`). The
+  control plane only issues a worker token to the host that built the build (self-serve spec
+  §3.2), so a build can't run anywhere else.
+- **No failover.** A dead worker answers `no live worker for sandbox` (`relay.ts:643`) or
+  `worker disconnected` (`relay.ts:598-599`); nothing reassigns the sandbox.
+- **Everything is on one filesystem per worker, by necessity.** Restore hardlinks the golden
+  snapshot's files (`vmstate`, `memfile`, kernel, rootfs, agent) into the VM's jail
+  (`launcher_firecracker.go:497`; CH: `launcher_chv.go:760`) so every VM shares one page-cache
+  copy of `memfile`, and hardlinks the sandbox's `workspace.img` into the jail too (`:528`).
+  `SH_SNAPSHOT_DIR`, `SH_WORKSPACE_ROOT` and `SH_CHROOT_BASE` must therefore share a filesystem.
+- **Workspace exclusion is in-process only**: `p.mu`, a `runs` map keyed by workspace key and a
+  per-run exec gate (`pool.go:220`, `:916-940`). No file lock. Two workers on one workspace would
+  corrupt it.
+- **A deployment can already run on a distributed filesystem**: two KVM hosts run all of `SBX_SRV`
+  on one CephFS volume, each under its own subtree (`<cephfs>/<worker>`): snapshots, workspaces,
+  jails, verify cache. It
+  works (exec 250–550 ms), but nothing is shared: each host's subtree is private to it, so a lost
+  host still strands its sandboxes. The default template runs as one operator-installed worker per
+  host (`<default>_1`, `<default>_2`), so a default sandbox is pinned to a host by its worker name.
+
+### 1.2 Acceptance
+
+1. **Crash.** Host A is powered off while a user's per-Exec sandbox is idle. Within 6 minutes, the
+   user's next `exec` runs on host B and sees every file written by the last exec that finished on A.
+2. **Crash mid-exec.** As 1, but A dies during an exec that is writing. That exec is reported
+   failed. The next exec on B sees a consistent filesystem (ext4 replayed its journal): every exec
+   that finished before the crash is there; the interrupted one's writes may be partly there.
+   A file the interrupted exec was writing may be torn: the guarantee is a consistent filesystem
+   (ext4 ordered mode), not consistent files, the same as a power cut on one machine.
+3. **Partition.** Host A loses its link to the control plane and relay but keeps CephFS (and the
+   reverse: keeps the relay, loses CephFS). After takeover, A never writes to the workspace again,
+   including when its link comes back.
+4. **Maintenance.** The operator drains A. Each of A's sandboxes moves to B with no wait beyond a
+   cold restore; no exec that started before the drain is lost (it finishes, or the drain waits for
+   it up to a bound and then fails it).
+5. **Lease and process mode.** A sandbox in lease mode on A runs per-Exec on B after the move and
+   the user is told the session was reset (§7). Files are kept.
+6. **No regression**: exec latency on a host that never fails is unchanged (the golden snapshot
+   stays on local disk, §4).
+
+## 2. Decision summary
+
+| Question                       | Decision                                                                                                                                                         |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| What is shared between hosts   | Only workspaces (`workspace.img` and the sandbox's lease state), on CephFS, at host-independent paths                                                            |
+| What stays local to each host  | Golden snapshots, jails, VM ids, lock files, verify cache, egress cursor                                                                                         |
+| How a template gets to host B  | **Built once, copied everywhere**: same bytes, same build id, same worker id on every host (§5)                                                                  |
+| How a crash is fenced          | **No Ceph admin.** Wait out Ceph's session auto-close (it evicts and blocklists the dead client), plus a moca-level ownership epoch and worker self-fencing (§6) |
+| Crash takeover time            | About 5–6 minutes (accepted; §6.4)                                                                                                                               |
+| Maintenance takeover time      | One cold restore: an explicit drain releases ownership (§6.5)                                                                                                    |
+| Lease / process mode on a move | Fall back to per-Exec; the existing `worker_restart` end does it (§7)                                                                                            |
+| Live migration of a running VM | Not a goal (§11)                                                                                                                                                 |
+
+The shape follows from the per-Exec model: between execs nothing of a sandbox is running. Its state
+is `workspace.img` plus the Redis record. A parked VM is a warm cache and can be thrown away. A
+"move" is therefore: the next exec cold-starts on another host, against the same shared image.
+
+## 3. Layout
+
+Two roots per host instead of one:
+
+| Path (example)                    | Filesystem | Holds                                                                                    |
+| --------------------------------- | ---------- | ---------------------------------------------------------------------------------------- |
+| `/srv/sbx` (`SBX_SRV`, local)     | local xfs  | `snapshots/`, `templates/`, `jail/`, `verify-cache/`, lock files, egress cursor, logs    |
+| `/srv/shared` (`SBX_SHARED`, new) | CephFS     | `workspaces/<worker>/<workspace key>/workspace.img`, `workspaces/<worker>/.lease-state/` |
+| `/srv/shared/dist` (new)          | CephFS     | the distribution copy of each sealed build (§5)                                          |
+
+- `SH_WORKSPACE_ROOT` becomes `$SBX_SHARED/workspaces/<worker>`. The worker id is the same on every
+  host (§5), so the path is too. Workspace keys are sandbox ids, globally unique.
+- `SH_SNAPSHOT_DIR` and `SH_CHROOT_BASE` stay under the local `SBX_SRV`, so the snapshot-to-jail
+  hardlinks keep working and `memfile` stays one local page-cache object (acceptance 6).
+- **The `workspace.img` hardlink becomes a bind mount** (`launcher_firecracker.go:528`). A
+  hardlink can't cross from CephFS to the local jail (`EXDEV`). A read-write bind mount of the file
+  onto the jail's `workspace.img` is the same inode, works across filesystems and needs no change
+  to the guest. The launcher already runs as root (it `chown`s jail files). It unmounts on
+  `Destroy`. A crashed worker leaves stale mounts; the worker clears its own jail's mounts at start,
+  before serving (it already removes stale jail links, `:496`). CH references disks by absolute
+  path, unjailed, so its workspace path just points at the shared root.
+- With `SBX_SHARED` unset, everything is as today: one root, hardlinks. This is the default and
+  how every other deployment keeps running.
+
+## 4. What does not move to shared storage, and why
+
+- **Snapshots**: restore hardlinks them so VMs share `memfile` pages; a local copy keeps exec
+  latency and page sharing exactly as today. Golden files are read-only, so one copy per host is
+  only disk.
+- **Jails and VM ids**: per host by construction; sharing them is what would make ids collide.
+- **Lock files, verify cache, egress cursor/mark, activation state**: host-local facts.
+
+## 5. Templates: built once, copied everywhere
+
+**Rule.** A build is built and sealed on one host, as today. The building host also publishes the
+sealed snapshot directory to `$SBX_SHARED/dist/<snapshot name>/`. Every other eligible host's agent
+copies it to its local `snapshots/<snapshot name>/`, checks it against the build's manifest hash, and
+only then reports the build as **held** on that host. Same bytes, so the same build id and worker
+id on every host: the sandbox record, the token and the relay don't change on a move.
+
+- **Worker tokens**: the control plane issues a token for a build to any host that holds it, not
+  only the builder (changes self-serve spec §3.2's "not the building host" refusal). The token stays
+  bound to one host and one build; the relay still checks it at attach.
+- **Placement**: unchanged in spirit. A build still runs on one host at a time; `place()` may choose
+  any host that holds it. Held-but-not-running costs disk, not memory.
+- **When to copy**: eagerly, when the build is registered, to every eligible host (calls, §13). Lazy
+  copying would put a multi-GiB copy (the `memfile` is the guest's RAM) inside the takeover window.
+- **Restore compatibility**: a snapshot restores only on a host with the same CPU model, KVM and
+  Firecracker/CH version. The copying host proves it by restoring the copy once (a probe restore, as
+  the build's own smoke check does) before reporting it held. A host that fails reports the build
+  `incompatible`, and placement never moves it there.
+- **Removal**: retiring a build removes the distribution copy after every host has removed its local
+  copy (existing removal step, per host).
+- **Default template**: becomes N ordinary builds (N = the number of hosts it spreads over today),
+  each copied everywhere and each with its own host-independent worker id, in place of the per-host
+  `<default>_1`/`<default>_2`. Placement keeps them on different hosts while it can; create assigns a
+  new default sandbox to one of them as today's operator config does. The spread is kept, and each
+  copy can fail over on its own. Its migration is the last phase (§10).
+
+## 6. Ownership and fencing, without Ceph admin
+
+### 6.1 Why moca needs its own guard
+
+CephFS keeps two writers of one file coherent but doesn't stop them. Exclusion has to come from
+moca. Fencing a dead or partitioned host has to come from waiting, since moca may not evict a Ceph
+client (no Ceph admin credentials, by decision).
+
+### 6.2 Ownership record
+
+One record per build, in the control plane's Redis: `owner = {host, epoch}`. It is part of
+placement, not beside it: `place()` keeps a build on its owner while the owner is healthy (today's
+stickiness), and the epoch goes up only when the owning host **changes**, not on every stop and
+start. Idle-grace stops, displacement, preemption and drains are clean stops reported by the host
+agent; they release or keep ownership as placement decides, and none of them is an orphan (§6.4).
+
+The epoch goes into the worker token. The relay refuses an attach whose epoch is lower than the
+record's, and an attach with a **higher** epoch than the live session's closes that session instead
+of being refused as a duplicate (today's rule, `relay.ts:568-577`, keeps the first). A host that comes
+back after a takeover can't attach its old worker, so it gets no exec, so it starts no VM.
+
+### 6.3 Three fences, each covering a failure
+
+| Failure                            | What stops host A writing                                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A is dead                          | Nothing needed for writes, but A's CephFS session still holds caps; Ceph auto-closes it after `mds_session_autoclose` (300 s default)                                                                                                                                                                                                                            |
+| A lost CephFS, still has the relay | Ceph evicts and, with `mds_session_blocklist_on_timeout` (default on), blocklists A after the auto-close: A's late writeback of dirty pages is refused                                                                                                                                                                                                           |
+| A lost the relay, still has CephFS | **Worker self-fence**: a worker that has had no relay connection for `T_self` kills its VMs and closes its workspace files (flushes), and serves nothing until it re-attaches with a current epoch                                                                                                                                                               |
+| A lost CephFS, still has the relay | **Worker self-fence on storage loss** too: a worker whose shared root fails a probe (a bounded stat or small write under `SBX_SHARED`) or returns I/O errors detaches from the relay and stops as above. Its detach starts the orphan clock, and the host agent reports the stale mount. Without this, the worker stays attached and nothing triggers a takeover |
+
+**A worker never writes shared state before it has attached.** Today a worker ends open leases at
+start (`lease_event.go:303-311`), which writes `.lease-state` on the shared root. That step moves to
+after a successful attach (with a current epoch). The same holds for the worker's idle workspace
+reclaim (`SH_WORKSPACE_IDLE`) and the janitor: they touch shared workspaces only for a build this
+host owns.
+
+### 6.4 Crash takeover
+
+1. The worker's relay stream drops; with no clean close, the relay's keepalive declares it dead
+   (`RELAY_KEEPALIVE` 20 s + 10 s, `sandbox-relay/src/main.ts:297`).
+2. The control plane counts the build **orphaned** when its worker detached without a clean stop and
+   its host agent is not reporting (or reports the shared root stale). A worker that crashes on a
+   healthy host is restarted there by systemd, as today, and is no orphan: a live, healthy agent
+   cancels the clock. The clock starts at the detach.
+3. It waits `T_fence` from that moment: `T_fence ≥ max(mds_session_autoclose, T_self + flush time) +
+margin`. With the defaults: `max(300, 60 + 10) + 30 = 330 s`.
+4. It moves ownership to another host that holds the build (`epoch + 1`), and that host's agent
+   starts the worker (the existing wanted-state install).
+5. The worker attaches with the new epoch, ends any open leases on its sandboxes (§7), and serves.
+
+While a sandbox waits, a mint or exec gets a distinct answer, `503 host_unavailable` with
+`Retry-After` and the expected takeover time, instead of a hang or `no live worker`. The client prints
+it plainly.
+
+**Why the wait is safe on its own.** Ceph's auto-close runs from the MDS's last contact with A. The
+control plane's clock runs from the relay detach. Take the cases in turn. If A stopped as a whole
+(crash, freeze), the MDS heard from it no later than the relay did, so a clock that starts at the
+detach ends after the auto-close, and A is blocklisted before B mounts. A frozen A that thaws later
+finds itself blocklisted. One that thaws sooner re-attaches with its own epoch and cancels the
+orphan. If A kept CephFS longer than the relay, it self-fences `T_self` after the detach, well
+before `T_fence`. If A kept the relay longer than CephFS, it self-fences on the storage probe and
+detaches, and the MDS's last contact came before that. The margin covers clock and probe jitter. It
+is not what the argument rests on. Failover needs `mds_session_blocklist_on_timeout` on. A host
+that reports it off gets no failover.
+
+**Mid-exec crash**: the interrupted exec is failed. Its partial writes are whatever reached Ceph;
+ext4's journal replay on the next mount makes the filesystem consistent (acceptance 2).
+
+`T_fence` must be read from the cluster, not assumed: a deployment that raises
+`mds_session_autoclose` must raise `T_fence`. The host agent reports the value it reads (it has the
+Ceph mount; a read-only `ceph` config query or the mount's session timeout, builder's choice), and
+the control plane uses the largest reported value. Without a report, failover is off for that host.
+
+### 6.5 Maintenance drain
+
+An operator command (shape left to the builder, alongside the existing host settings) marks a host
+draining. For each build it owns: the relay stops routing new execs to its worker, in-flight execs
+finish (bounded; then failed), the worker destroys its VMs, closes its workspaces, and **releases**
+ownership explicitly. A released build has no fence wait: placement moves it at once. The host
+then takes no new builds until undrained.
+
+### 6.6 Durability of a finished exec
+
+Every per-Exec command already ends with a guest `sync` (`wrapCommand`, `launcher_firecracker.go:1445`),
+so its writes reach the workspace drive. But no drive sets a `cache_type`, so Firecracker runs `Unsafe`
+and never fsyncs `workspace.img`: the writes sit in the host's page cache for up to the kernel's
+writeback interval (about 30 s). A drain loses nothing (the host is alive, and Ceph makes it write
+back before another client gets the file). A crash would lose writes of commands that already
+reported success.
+
+**Decision: the worker fsyncs `workspace.img` before it reports an exec done** (or the drive is set
+to `Writeback`, so the guest's `sync` becomes a host fsync; builder's choice, same effect). A lease
+end does the same. Measured on a deployment's CephFS, 2026-12-22 (synthetic: scattered
+writes into a sparse 16 GiB file, fsync timed alone, one host, light load):
+
+| Dirty data | CephFS fsync p50 / max | local xfs p50 |
+| ---------- | ---------------------- | ------------- |
+| 4 KiB      | 1.3 / 3.9 ms           | 0.2 ms        |
+| 64 KiB     | 1.3 / 6.4 ms           | 0.6 ms        |
+| 1 MiB      | 6.5 / 25.8 ms          | 7.0 ms        |
+| 16 MiB     | 21.7 / 28.5 ms         | 43.0 ms       |
+| 128 MiB    | 78.3 / 99.8 ms         | 76.9 ms       |
+
+Against an exec of 250–550 ms, a typical command pays a few milliseconds. Acceptance 6 is read as
+"no change beyond this fsync", which applies with or without failover on, since it also closes the
+same window on a single host.
+
+## 7. Lease and process mode
+
+A move ends every open lease, as a worker restart does today: the new worker sees each sandbox's
+`.lease-state` (now shared, §3), ends open leases with `worker_restart`, and runs per-Exec
+(`lease_state.go:48-60`). The Redis record keeps `mode: lease`, and the next lease opens on the new
+host as normal. The user sees a lease end with a new reason, `host_moved`, so the client can say
+"your session was reset because its host went away; files are kept" rather than a silent change.
+
+## 8. Settings
+
+| Setting                        | Where             | Default             | Meaning                                              |
+| ------------------------------ | ----------------- | ------------------- | ---------------------------------------------------- |
+| `SBX_SHARED`                   | host bundle       | unset (feature off) | Shared root for workspaces and the distribution copy |
+| `SH_FAILOVER`                  | control plane     | off                 | Allow ownership moves of orphaned builds             |
+| `SH_FAILOVER_MARGIN_SECONDS`   | control plane     | 30                  | Added to the largest reported fence time             |
+| `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`) | 60                  | No relay for this long: kill VMs, close workspaces   |
+
+Names are suggestions; the builder may fold them into existing groups.
+
+## 9. Feasibility experiments (before any build)
+
+These need no moca change and decide whether the design holds:
+
+1. **Snapshot portability**: copy a sealed snapshot from one host to another; restore it and
+   run an exec. Repeat with a 16 GiB-memfile build.
+2. **Ceph fencing by waiting**: on the cluster, read `mds_session_autoclose` and
+   `mds_session_blocklist_on_timeout`. With host A writing to a file on CephFS, cut A's network to the
+   MDS (and separately, freeze A). Confirm that host B can open and write the file after the
+   auto-close, and that A's later writeback is refused when its network returns.
+3. **Bind-mounted workspace in a jail**: bind-mount a `workspace.img` from CephFS into a Firecracker
+   jail on local disk; restore and exec; measure exec latency against today's all-CephFS layout.
+4. **Fsync cost in a real VM**: confirm §6.6's synthetic figures with exec latency before and after
+   the fsync, on a workload that writes through ext4 (a `git clone`, a package install).
+5. **Copy cost**: time to copy a build's snapshot from `dist/` to local disk, to size eager copying.
+
+## 10. Rollout
+
+1. Experiments (§9).
+2. Worker: bind-mount path, attach-before-write rule, self-fence. Inert with `SBX_SHARED` unset.
+3. Control plane and host agent: distribution copy, held builds, tokens for holders, ownership record
+   and epoch, relay epoch check.
+4. Failover: orphan detection, `T_fence`, `503 host_unavailable`, `host_moved` lease end, drain.
+5. A deployment already on CephFS: set `SBX_SHARED` to a directory on the CephFS volume, move snapshots and jails back to local
+   `/srv/sbx`. Existing workspaces already live on the same CephFS volume, so moving them into the
+   shared tree is a rename, not a copy.
+6. Default template: replace the per-host default workers with one copied build. Existing default
+   sandboxes' records name `<default>_1`/`<default>_2`; they are rewritten to the new worker id once,
+   with their workspace directories renamed alongside (builder's call how, §13).
+
+## 11. Scope — explicitly not building
+
+- Live migration of a running VM, and moving a lease or process VM as it is.
+- Ceph client eviction by moca (decided against: no Ceph admin credentials).
+- Shared golden snapshots or shared jails.
+- Running one build on several hosts at once (more capacity per template). Ownership stays single-host.
+- Failover for the container tier.
+
+## 12. ADR
+
+[ADR-0054](../adrs/0054-sbx-host-failover-shared-workspaces.md), Proposed, records: workspaces
+shared, templates copied; per-build ownership with an epoch and fence-by-waiting instead of Ceph
+eviction; fsync before an exec is reported done; the change to self-serve spec §3.2 (tokens for every
+holder, not only the builder).
+
+## 13. Calls made in this design (for review)
+
+- **Eager copy** of every build to every eligible host at registration, not on demand (§5).
+- **Ownership is per build**, not per workspace: a build runs on one host, so one record covers all
+  of its sandboxes (§6.2). It is part of placement; the epoch bumps only on a change of host.
+- **A higher-epoch attach displaces the live session** in the relay (§6.2).
+- **Workers also self-fence on storage loss** (shared-root probe), so relay-yes/CephFS-no takes over (§6.3).
+- **A worker crash on a healthy host restarts locally**; only an unreachable host fails over (§6.4).
+- **Default template as N copied builds**, kept on different hosts, to keep today's spread (§5).
+- **A torn file in the interrupted exec is accepted**; the filesystem is consistent (§1.2).
+- **The epoch is checked by the relay at attach** rather than by the worker on each write (§6.2).
+- **`T_self` = 60 s**, well inside `T_fence` (§6.3).
+- **`503 host_unavailable` with `Retry-After`** while a sandbox waits, and a new lease end reason
+  `host_moved` (§6.4, §7).
+- **The default template is folded in** as an ordinary copied build, in the last phase (§10).
+- **Fsync before an exec is reported done** (§6.6), on the measured cost.
+- **Bind mount** for `workspace.img` rather than another way into the jail (§3); the builder may pick
+  another mechanism that crosses filesystems and keeps one inode.

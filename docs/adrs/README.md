@@ -64,6 +64,7 @@ spec). Chronological by the spec's date; numbers are permanent.
 | [0051](0051-template-workers-installed-by-host-agent.md)  | Host agents install template workers with signed tokens; personal templates draw on an allowance | Accepted                                                        |
 | [0052](0052-sbx-lease-hints.md)                           | Clients report turns as facts; the worker ends an idle lease sooner, never later than today      | Accepted                                                        |
 | [0053](0053-sbx-egress-credential-scopes.md)              | Egress credentials scoped to sandbox labels; scoped takes precedence over unscoped               | Accepted                                                        |
+| [0054](0054-sbx-host-failover-shared-workspaces.md)       | Hosts fail over: shared workspaces, templates copied to every host, fencing by waiting           | Proposed                                                        |
 
 ## What an ADR is (and isn't)
 
