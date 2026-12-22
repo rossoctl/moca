@@ -1321,3 +1321,90 @@ func TestIdleWaitsForTheTerminalFrameToBeSent(t *testing.T) {
 	waitFor(t, "terminal frame", func() bool { return terminalFor(st.sent(), 1) != nil })
 	waitFor(t, "idle once it is sent", s.Idle)
 }
+
+// welcomeFrame is the relay's one-shot answer to a Hello advertising sbx:welcome-v1.
+func welcomeFrame(epochChecked bool) *pb.ServerFrame {
+	return &pb.ServerFrame{Msg: &pb.ServerFrame_Welcome{Welcome: &pb.Welcome{EpochChecked: epochChecked}}}
+}
+
+func TestHelloAdvertisesWelcomeWhenHooked(t *testing.T) {
+	st := newFakeStream()
+	cfg := testConfig()
+	// Listed by the caller too: the session must not advertise it twice.
+	cfg.Capabilities = []string{"bash", session.WelcomeCapability}
+	cfg.OnWelcome = func(bool) error { return nil }
+	s := session.New(cfg, &scriptedRunner{})
+	serve(t, s, st)
+
+	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
+	caps := st.sent()[0].GetHello().GetCapabilities()
+	if len(caps) == 0 || caps[len(caps)-1] != "sbx:welcome-v1" {
+		t.Fatalf("capabilities = %v, want them to end with sbx:welcome-v1", caps)
+	}
+	n := 0
+	for _, c := range caps {
+		if c == "sbx:welcome-v1" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("capabilities = %v, want sbx:welcome-v1 exactly once", caps)
+	}
+	if cfg.Capabilities[0] != "bash" || len(cfg.Capabilities) != 2 {
+		t.Errorf("caller's Capabilities changed to %v", cfg.Capabilities)
+	}
+}
+
+func TestHelloUnchangedWithoutWelcomeHook(t *testing.T) {
+	st := newFakeStream()
+	s := session.New(testConfig(), &scriptedRunner{})
+	serve(t, s, st)
+
+	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
+	caps := st.sent()[0].GetHello().GetCapabilities()
+	if len(caps) != 1 || caps[0] != "bash" {
+		t.Errorf("capabilities = %v, want exactly Config.Capabilities [bash]", caps)
+	}
+}
+
+func TestWelcomeFrameCallsHook(t *testing.T) {
+	st := newFakeStream()
+	got := make(chan bool, 4)
+	cfg := testConfig()
+	cfg.OnWelcome = func(epochChecked bool) error {
+		got <- epochChecked
+		return nil
+	}
+	s := session.New(cfg, &scriptedRunner{})
+	serve(t, s, st)
+
+	st.in <- welcomeFrame(true)
+	select {
+	case v := <-got:
+		if !v {
+			t.Errorf("OnWelcome(%v), want OnWelcome(true)", v)
+		}
+	case <-joinBound(t):
+		t.Fatal("OnWelcome was not called for the welcome frame")
+	}
+	// The hook runs inline on recvLoop, so its next Recv proves dispatch of the welcome
+	// returned: by then any second call would already be in got.
+	waitFor(t, "recvLoop back in Recv", func() bool { return st.recvEntries() >= 2 })
+	if n := len(got); n != 0 {
+		t.Errorf("OnWelcome called %d more time(s), want exactly once", n)
+	}
+}
+
+func TestWelcomeHookErrorEndsServe(t *testing.T) {
+	st := newFakeStream()
+	refused := errors.New("refused")
+	cfg := testConfig()
+	cfg.OnWelcome = func(bool) error { return refused }
+	s := session.New(cfg, &scriptedRunner{})
+	sv := serve(t, s, st)
+
+	st.in <- welcomeFrame(false)
+	if err := sv.wait(t, "after OnWelcome refused the relay"); !errors.Is(err, refused) {
+		t.Errorf("Serve = %v, want an error wrapping %v", err, refused)
+	}
+}

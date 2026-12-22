@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,7 +78,18 @@ type Config struct {
 	// reserve before the connection is given up as wedged (#705). Zero means
 	// DefaultWedgeAfter.
 	WedgeAfter time.Duration
+	// OnWelcome, when set, is called for the relay's Welcome frame, which it sends once right
+	// after accepting the Hello, and only to a worker advertising WelcomeCapability; setting
+	// the hook is what makes Serve advertise it. It runs inline on the receive loop: no later
+	// frame is read until it returns. A non-nil error ends the connection like any other fatal
+	// receive error: Serve returns it and the caller re-dials. That is how a worker refuses a
+	// relay it cannot trust (one that does not check epochs). Nil leaves the Hello exactly as
+	// configured.
+	OnWelcome func(epochChecked bool) error
 }
+
+// WelcomeCapability is the Hello capability that asks the relay for a Welcome frame.
+const WelcomeCapability = "sbx:welcome-v1"
 
 // ErrEgressWedged ends a session whose terminal frames cannot be delivered: the
 // sender has been blocked in one Send for Config.WedgeAfter while terminal frames
@@ -443,10 +455,16 @@ func (s *Session) Serve(ctx context.Context, st Stream) error {
 	// Hello goes out directly, before any goroutine exists. No concurrency yet,
 	// so there is nothing to race and no need for the outbound channel just to
 	// guarantee it is first.
+	caps := s.cfg.Capabilities
+	if s.cfg.OnWelcome != nil {
+		// A fresh slice, so appending never writes into the caller's backing array.
+		caps = slices.DeleteFunc(slices.Clone(caps), func(c string) bool { return c == WelcomeCapability })
+		caps = append(caps, WelcomeCapability)
+	}
 	if err := st.Send(&pb.WorkerFrame{Msg: &pb.WorkerFrame_Hello{Hello: &pb.Hello{
 		SandboxId:    s.cfg.SandboxID,
 		Labels:       s.cfg.Labels,
-		Capabilities: s.cfg.Capabilities,
+		Capabilities: caps,
 		Image:        s.cfg.Image,
 		Arch:         runtime.GOARCH,
 		CapacityMax:  uint32(s.cfg.MaxConcurrent),
@@ -697,6 +715,16 @@ func (s *Session) recvLoop(ctx context.Context, c *conn) error {
 			// Off this loop, like LeaseControl: the release removes a workspace tree.
 			if err := s.release(ctx, c, m.Release); err != nil {
 				return err
+			}
+		case *pb.ServerFrame_Welcome:
+			// Inline: the hook decides whether this relay may be served at all, so nothing
+			// read after the Welcome should be dispatched before it has answered. A relay
+			// sends one only when the Hello advertised WelcomeCapability, which needs the hook.
+			if s.cfg.OnWelcome == nil {
+				continue
+			}
+			if err := s.cfg.OnWelcome(m.Welcome.GetEpochChecked()); err != nil {
+				return fmt.Errorf("welcome: %w", err)
 			}
 		}
 	}
