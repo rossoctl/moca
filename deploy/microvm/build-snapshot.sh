@@ -195,6 +195,12 @@ and records "egress_ca_sha256" (sha256 of the DER) in manifest.json, inside "has
 manifest.json the worker verifies at start, then restores one VM to prove the
 artifact works.
 
+--out DIR                  the snapshot's own directory, not a parent of snapshots (default
+                           .build/microvm-snapshots/IMAGE). A snapshot already there is replaced;
+                           anything else that is not an empty directory is refused unchanged.
+                           Its parent must be short (about 34-37 bytes, e.g. /srv/sbx/snapshots):
+                           the verify step's Unix sockets sit under it. The default fits only a
+                           checkout path of about 12 bytes or less.
 --skip-git-identity-check  do not require a usable git identity in the guest (for images
                            that refuse agent commits on purpose; default: required, #415).
 --guest-home /tmp/DIR      export HOME=DIR to guest commands, created by init on the /tmp
@@ -657,6 +663,8 @@ build_vm_scope_enter() {
 build_vm_scope_reexec ${BUILD_SNAPSHOT_ARGV[@]+"${BUILD_SNAPSHOT_ARGV[@]}"}
 build_vm_scope_enter
 
+# Whether --out was given, for refusals that would otherwise name a flag nobody passed.
+OUT_GIVEN="${OUT:+yes}"
 OUT="${OUT:-$REPO_ROOT/.build/microvm-snapshots/$IMAGE}"
 # Named for this build's pid, so a later build's build_vm_sweep_stale_jails can tell whether the build
 # that left it is gone.
@@ -3453,6 +3461,85 @@ verify_restore_cloud_hypervisor() {
   fi
 }
 
+# --out is the snapshot's own directory, and publishing replaces the snapshot already there.
+# Anything else at $OUT -- a directory holding snapshots (the snapshots root), other files, a
+# non-directory, a directory it cannot list -- would be deleted by that replacement, so it is
+# refused before anything touches it. An empty directory has nothing to lose and is replaced.
+# Reads $OUT only. $1, when given, is appended to the refusal (what happens to this build).
+refuse_unreplaceable_out() {
+  local why="${1:+; $1}"
+  if [ ! -e "$OUT" ] && [ ! -L "$OUT" ]; then
+    return 0
+  fi
+  if [ ! -e "$OUT" ]; then
+    log "--out $OUT is a symlink to nothing: nothing was changed$why"
+    exit 1
+  fi
+  if [ ! -d "$OUT" ]; then
+    log "--out $OUT exists and is not a directory: nothing was changed$why"
+    exit 1
+  fi
+  if [ ! -r "$OUT" ] || [ ! -x "$OUT" ]; then
+    log "--out $OUT cannot be listed, so it cannot be checked for snapshots: nothing was changed$why"
+    exit 1
+  fi
+  local base="${OUT%/}" e entries=0 snaps=0 first=""
+  for e in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+    if [ ! -e "$e" ] && [ ! -L "$e" ]; then
+      continue
+    fi
+    entries=$((entries + 1))
+    if [ -f "$e/manifest.json" ]; then
+      snaps=$((snaps + 1))
+      [ -n "$first" ] || first="$e"
+    fi
+  done
+  # A snapshot holds files only; one with snapshots under it is a snapshots root as well.
+  if [ "$snaps" -gt 0 ]; then
+    log "--out $OUT holds $snaps snapshot(s), so it is not one snapshot: pass the snapshot's own directory, e.g. $first$why"
+    exit 1
+  fi
+  if [ -f "$OUT/manifest.json" ] || [ "$entries" -eq 0 ]; then
+    return 0
+  fi
+  log "--out $OUT is not empty and has no manifest.json, so it is not a snapshot: remove it, or pass a new or empty directory$why"
+  exit 1
+}
+
+# The digits in the longest pid this host can give the build: the verify root's name has one.
+max_pid_digits() {
+  local max=""
+  max="$(cat /proc/sys/kernel/pid_max 2>/dev/null || true)"
+  case "$max" in
+    '' | *[!0-9]*) echo 7 ;;
+    *) echo "${#max}" ;;
+  esac
+}
+
+# verify_restore talks to the restored VM over Unix sockets in a jail under the parent of $OUT
+# (new_verify_dir), by their full host path, and a socket path is at most 107 bytes. So a deep
+# --out fails at verify, after the whole build; refuse it first instead. The names below are
+# new_verify_dir's and verify_restore_<vmm>'s, pinned against them by build-snapshot.test.sh.
+refuse_long_out_parent() {
+  local LC_ALL=C parent sock suffix limit
+  parent="$(dirname "$OUT")"
+  case "$VMM" in
+    cloud-hypervisor) sock="/run/verify-ch-api.sock" ;;
+    *) sock="/run/verify-api.sock" ;;
+  esac
+  suffix="/.build-snapshot-verify.$(printf '%*s' "$(max_pid_digits)" '').XXXXXX/verify-jail$sock"
+  limit=$((107 - ${#suffix}))
+  if [ "${#parent}" -le "$limit" ]; then
+    return 0
+  fi
+  if [ "${OUT_GIVEN:-}" = yes ]; then
+    log "--out $OUT is too deep: its parent ($parent) is ${#parent} bytes, and the verify step's sockets under it allow at most $limit for $VMM: use a shorter --out"
+  else
+    log "the default --out $OUT is too deep for this checkout: its parent ($parent) is ${#parent} bytes, and the verify step's sockets under it allow at most $limit for $VMM: pass a shorter --out, e.g. /srv/sbx/snapshots/<image>"
+  fi
+  exit 1
+}
+
 # ---------------------------------------------------------------------------
 # 8. publish_snapshot
 # ---------------------------------------------------------------------------
@@ -3478,6 +3565,8 @@ verify_restore_cloud_hypervisor() {
 publish_snapshot() {
   log "publishing the verified snapshot to $OUT"
   local retired=""
+  # Again here, where the replacement happens: $OUT can change while the build runs.
+  refuse_unreplaceable_out "the snapshot this build made is discarded"
   chmod u+w "$PENDING"
   if [ -e "$OUT" ]; then
     retired="$(dirname "$OUT")/.build-snapshot-retired.$$"
@@ -3559,6 +3648,9 @@ seed_verify_cache() {
 # ---------------------------------------------------------------------------
 main() {
   require_root
+  # Before the build as well as at publish, so a wrong --out fails at once.
+  refuse_unreplaceable_out
+  refuse_long_out_parent
   preflight
   build_agent
   assemble_rootfs
