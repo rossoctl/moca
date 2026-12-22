@@ -44,6 +44,8 @@ example). It is not a secret and is useless anywhere else: sent straight to GitH
    `401`; there is nothing to add again. A `401` that persists past that minute means the proxy
    is not injecting for your account at all — nothing you store or re-store changes that; ask
    your operator (your account may not be enrolled for the sandbox service on that deployment).
+   If your sandbox was created before your deployment carried this fix, delete and recreate it —
+   an existing record keeps the enrollment decision it was created with.
 
 In the sandbox, `git clone`, `git push` and `gh pr create` now work against those repositories.
 

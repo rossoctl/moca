@@ -203,7 +203,10 @@ describe('lookupEgressCredential', () => {
   it('serves an IdP-group-enrolled owner from the record’s creation-time claim — and the stamp is sticky past an unenrollment', async () => {
     // The group mark (#1282) rides the owner's LOGIN token, which this machine-to-machine
     // lookup never sees; the sandbox record's stamp is what carries the decision. The owner
-    // here is enrolled by NOTHING durable: the allowlist is empty and there is no store.
+    // here is enrolled by NOTHING durable, and the allow list is a REAL one that names
+    // someone else: a non-empty list excluding the owner is what distinguishes these
+    // semantics from "absent from a list in use wins" (the option (a) the review weighed) --
+    // with an empty list the two are indistinguishable.
     const stamped = 'sbx-' + 'd'.repeat(26);
     const limits = { perSubject: 99, total: 99, retentionS: 1000 };
     await d.sandboxes!.create(
@@ -211,7 +214,7 @@ describe('lookupEgressCredential', () => {
       limits,
       NOW_S,
     );
-    d.config.sandbox!.allowedSubjects = [];
+    d.config.sandbox!.allowedSubjects = ['github:9999'];
     const r = await call(d, KVM, { sandbox: stamped, host: 'github.com' });
     expect(r.status).toBe(200);
     expect((r.body as Body).credentials.map((x) => x.name)).toEqual(['gh']);
@@ -223,11 +226,12 @@ describe('lookupEgressCredential', () => {
         credential: 'gh',
       }),
     );
-    // PINNED, deliberately: removing the owner from the allow list does NOT stop a stamped
-    // sandbox's injection. The stamp answers for the record's whole life, so deleting the
-    // sandbox is the revoke path (users-and-roles.md, "When a user leaves"); absence from the
-    // allow list is not a denial, or a group-only deployment (no list entries at all) could
-    // never inject. A record WITHOUT the stamp is what an unenrollment reaches, next lookup:
+    // PINNED, deliberately: a list in use that does not name the owner does NOT stop a
+    // stamped sandbox's injection. The stamp answers for the record's whole life, so deleting
+    // the sandbox is the revoke path (users-and-roles.md, "When a user leaves"); absence from
+    // the allow list is not a denial, or a group-only deployment (no list entries at all)
+    // could never inject. A record WITHOUT the stamp is what an unenrollment reaches, next
+    // lookup:
     expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
       'no_credential',
     );

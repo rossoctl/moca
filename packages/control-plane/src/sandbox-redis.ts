@@ -557,7 +557,7 @@ function toHash(r: SandboxRecord): Record<string, string> {
     ...(r.cacheDropS ? { cacheDropS: String(r.cacheDropS) } : {}),
     modeEpoch: String(r.modeEpoch),
     ...(r.idleLifetimeS !== undefined ? { idleLifetimeS: String(r.idleLifetimeS) } : {}),
-    ...(r.ownerIdpEnrolled ? { ownerIdpEnrolled: 'true' } : {}),
+    ...(r.ownerIdpEnrolled !== undefined ? { ownerIdpEnrolled: String(r.ownerIdpEnrolled) } : {}),
   };
 }
 

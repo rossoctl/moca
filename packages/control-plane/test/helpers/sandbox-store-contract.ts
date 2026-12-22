@@ -366,11 +366,17 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       const { store, done } = await make();
       const stamped = rec({ ownerIdpEnrolled: true });
       const plain = rec();
+      // explicit false: the two stores must agree on it (a record nobody writes today, but
+      // the contract exists so they cannot drift apart when someone starts). Another owner,
+      // because LIMITS allows only two live sandboxes per subject.
+      const negative = rec({ ownerIdpEnrolled: false, owner: 'github:2', tenant: 'github:2' });
       await store.create(stamped, LIMITS, T0);
       await store.create(plain, LIMITS, T0);
+      await store.create(negative, LIMITS, T0);
       expect(await store.get(stamped.id, T0)).toEqual(stamped);
       const got = (await store.get(plain.id, T0))!;
       expect('ownerIdpEnrolled' in got).toBe(false);
+      expect(await store.get(negative.id, T0)).toEqual(negative);
       await done();
     });
 
