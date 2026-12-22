@@ -89,6 +89,10 @@ func syncPool(t *testing.T, lc Launcher, tweak func(*Config)) (*pool, *fakeClock
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
+	// A shared-mode pool serves nothing before Adopt (adopt.go).
+	if err := p.Adopt(); err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
 	return p.(*pool), clk
 }
 

@@ -207,7 +207,9 @@ type Config struct {
 	ExecFsyncTimeout time.Duration
 	// SharedWorkspaces is SH_WORKSPACE_SHARED: WorkspaceRoot is on a filesystem other
 	// hosts mount. A failed or timed-out fsync then means the storage is lost to this
-	// host, not one bad Exec, and is reported to OnStorageLost.
+	// host, not one bad Exec, and is reported to OnStorageLost. New then writes nothing
+	// under WorkspaceRoot, and the pool serves nothing, until Adopt (adopt.go): another
+	// host may own the root until the relay has accepted this worker. Firecracker only.
 	SharedWorkspaces bool
 	// OnStorageLost, if set, is told the reason when shared storage is lost. nil = only
 	// logged.

@@ -110,6 +110,10 @@ const (
 	// worker_stopping: <detail> on the wire, a fixed prefix the relay can map to a
 	// retryable status (template auto-install spec §7.3).
 	RefuseDraining RefusalReason = "draining"
+	// RefuseNotAttached is an Exec or a Release reaching a shared-workspace pool
+	// (Config.SharedWorkspaces) before Adopt: the worker has not yet been accepted by a
+	// relay that checks it owns the shared root, so it serves nothing there (adopt.go).
+	RefuseNotAttached RefusalReason = "not-attached"
 )
 
 // RefusalError carries a reason to microvm-worker, which counts it and returns an
