@@ -44,6 +44,7 @@ a repository's sandbox, in the order you use it:
                                                  shared secret in MOCA_TEST_USER_SECRET)
   mocactl sbx up [--template T] [--name N] [--include-secrets] [--max-push MiB] [--max-file MiB]
                  [--no-agent-config] [--no-move-allow] [--cortex] [--lifetime DURATION]
+                 [--lease-hints | --no-lease-hints]
                                                  in a git repository: create or reuse its sandbox,
                                                  push the working tree, bind it in .sbx/sandbox.json,
                                                  and point Claude Code, OpenCode, IBM Bob and Pi at
@@ -83,6 +84,11 @@ a repository's sandbox, in the order you use it:
                                                  use; default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default; a reused sandbox keeps
                                                  its own)
+                                                 (--lease-hints: report Claude Code's turns to the
+                                                 lease: leaseHints in .sbx/sandbox.json, and
+                                                 sbx hook in .claude/settings.local.json, kept
+                                                 out of git; kept by later runs, taken back by rm
+                                                 or --no-lease-hints)
   mocactl sbx claude [-- CLAUDE_ARGS ...]        run Claude Code on this sandbox's MCP tools, for
                                                  one run (--mcp-config + --strict-mcp-config,
                                                  nothing written, no approval asked: the first
@@ -115,6 +121,14 @@ a repository's sandbox, in the order you use it:
                                                  --session S's; nothing with none or several; at
                                                  most 5 s; always exits 0, saying why on stderr
                                                  (--sandbox: the sandbox whose lease it is)
+  mocactl sbx hook EVENT --agent claude-code [--sandbox SANDBOX]
+                                                 an agent hook's command (sbx up --lease-hints
+                                                 installs it): reads the hook's JSON on stdin,
+                                                 maps EVENT to a hint and sends it with sbx hint,
+                                                 detached; prints nothing and always exits 0
+                                                 (--agent: whose events; --sandbox: as sbx hint's,
+                                                 default MOCACTL_SBX_HOOK_SANDBOX, which sbx
+                                                 claude --sandbox sets)
   mocactl sbx run [--sandbox SANDBOX] [--timeout S] [-- CMD ...]   run CMD (or the script on stdin) in /workspace
                                                  (CMD's words are quoted, so they run exactly as typed:
                                                  for pipes, $VARS or globs use stdin or -- sh -c '...';

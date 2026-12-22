@@ -13,7 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { LeaseControlError, type LeaseHint, type LeaseHintKindName } from '@moca/sandbox-client';
 import { describeError } from '../core/messages.js';
 import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
@@ -116,15 +116,96 @@ export const realProbe: ProcessProbe = makeProbe({
   signal0: (pid) => void process.kill(pid, 0),
 });
 
+/** A process's parent and command name. */
+export interface ProcInfo {
+  ppid: number;
+  comm: string;
+}
+/** Reads a process's `ProcInfo`, or undefined when it cannot (tests pass fakes). */
+export type ProcOf = (pid: number) => ProcInfo | undefined;
+
+/**
+ * On Linux `/proc/<pid>/stat` (the name in its parentheses, the parent after the last `)`);
+ * elsewhere one `ps -A -o pid=,ppid=,comm=`, read at the first lookup and kept.
+ */
+export function makeProcOf(d: Pick<ProbeDeps, 'platform' | 'readFile' | 'run'>): ProcOf {
+  let table: Map<number, ProcInfo> | undefined;
+  return (pid) => {
+    try {
+      if (d.platform === 'linux') {
+        const stat = d.readFile(`/proc/${pid}/stat`);
+        const close = stat.lastIndexOf(')');
+        const ppid = stat.slice(close + 2).split(' ')[1] ?? '';
+        if (!/^\d+$/.test(ppid)) return undefined;
+        return { ppid: Number(ppid), comm: stat.slice(stat.indexOf('(') + 1, close) };
+      }
+      if (!table) {
+        table = new Map();
+        for (const line of d.run('ps', ['-A', '-o', 'pid=,ppid=,comm='], process.env).split('\n')) {
+          const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+          if (m) table.set(Number(m[1]), { ppid: Number(m[2]), comm: m[3]!.trim() });
+        }
+      }
+      return table.get(pid);
+    } catch {
+      return undefined;
+    }
+  };
+}
+
+export const realProcOf: ProcOf = makeProcOf({
+  platform: process.platform,
+  readFile: (p) => readFileSync(p, 'utf8'),
+  run: (cmd, args, env) =>
+    execFileSync(cmd, args, {
+      encoding: 'utf8',
+      env,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1_000,
+      maxBuffer: 16 << 20,
+    }),
+});
+
+/** The shells a hook's command runs under: walked through to the agent. */
+export const SHELLS: ReadonlySet<string> = new Set(['sh', 'bash', 'zsh', 'dash', 'fish']);
+const isShell = (comm: string) => SHELLS.has(basename(comm).replace(/^-/, ''));
+
+/** How far `nearestAgent` walks up. */
+export const ANCESTRY_MAX_DEPTH = 16;
+
+/**
+ * The nearest ancestor that is not a shell, from `pid` (the hook's parent) up, pid 1 included:
+ * the agent that ran the hook. Undefined when a process cannot be read, or after
+ * ANCESTRY_MAX_DEPTH shells.
+ */
+export function nearestAgent(pid: number, procOf: ProcOf = realProcOf): number | undefined {
+  let p = pid;
+  for (let i = 0; i < ANCESTRY_MAX_DEPTH && p >= 1; i++) {
+    const info = procOf(p);
+    if (!info) return undefined;
+    if (!isShell(info.comm)) return p;
+    if (p === 1) return undefined;
+    p = info.ppid;
+  }
+  return undefined;
+}
+
 /** The host's monotonic clock in microseconds: each sender's `seq`, exact as a JS number. */
 export const monotonicUs = (): bigint => process.hrtime.bigint() / 1000n;
 
+/** MCP clientInfo names that differ from the agent's short name. */
+const AGENT_SHORT_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  'codex-mcp-client': 'codex',
+});
+
 /**
- * The agent's name from MCP clientInfo: C0 and C1 controls, DEL, U+2028 and U+2029 removed, then
- * cut to at most 128 bytes of UTF-8 at a character boundary.
+ * The agent's name from MCP clientInfo: its short name where known; otherwise as sent, with C0 and
+ * C1 controls, DEL, U+2028 and U+2029 removed, then cut to at most 128 bytes of UTF-8 at a
+ * character boundary.
  */
 export function agentName(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
+  if (Object.hasOwn(AGENT_SHORT_NAMES, raw)) return AGENT_SHORT_NAMES[raw];
   const s = raw.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, '');
   let out = '';
   let bytes = 0;
@@ -286,19 +367,29 @@ export const hintSessionsJson = (live: HintSessionRecord[]) =>
 /** `sbx hint`'s whole budget, from the command's start: a hook must not hang. */
 export const HINT_BUDGET_MS = 5_000;
 
-/** Which session `sbx hint` names, or why it names none. */
+/**
+ * Which session `sbx hint` names, or why it names none. With `agentPid` (a hook's agent, 0 when not
+ * found), only the live record whose parent it is, even the only live one (spec §3.3).
+ */
 export function pickSession(
   live: HintSessionRecord[],
   session: string | undefined,
+  agentPid?: number,
 ): HintSessionRecord | string {
   if (session !== undefined) {
     const r = live.find((x) => x.sessionId === session);
     return r ?? `no live \`sbx mcp\` has session ${sanitizeRemote(session)}`;
   }
+  if (agentPid !== undefined) {
+    const mine = agentPid > 0 ? live.filter((r) => r.ppid === agentPid) : [];
+    if (mine.length === 1) return mine[0]!;
+    return mine.length === 0
+      ? "this hook's agent has no live `sbx mcp` here"
+      : `this hook's agent has ${mine.length} live \`sbx mcp\` here`;
+  }
   if (live.length === 1) return live[0]!;
-  return live.length === 0
-    ? 'no live `sbx mcp` here'
-    : `${live.length} live \`sbx mcp\` sessions here; name one with --session`;
+  if (live.length === 0) return 'no live `sbx mcp` here';
+  return `${live.length} live \`sbx mcp\` sessions here; name one with --session`;
 }
 
 /** `p`, or a rejection once `signal` aborts first (what `p` was doing is left to finish). */
@@ -324,7 +415,7 @@ export function bounded<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-/** The facts a sender may add; no CLI flag sets them yet. */
+/** The facts a sender may add. */
 export type HintExtras = Pick<
   LeaseHint,
   'conversationId' | 'backgroundTasks' | 'endsWithQuestion' | 'sessionKind'
@@ -357,6 +448,10 @@ export function recordHint(
     seq: number;
     at_unix_ms: number;
     outcome: 'sent' | 'skipped' | 'lost';
+    /** `hook`: sent for `sbx hook`, which passed its agent. */
+    via?: 'hook';
+    /** The agent's hook event that sent it (`Stop`, `Interrupt`). */
+    hook_event?: string;
     error?: string;
     live?: number;
     mint_ms?: number;
@@ -434,15 +529,21 @@ export async function sendHint(api: SandboxApiClient, a: HintArgs): Promise<Hint
   return out;
 }
 
+/** gRPC UNIMPLEMENTED: a relay that predates lease hints. */
+export const GRPC_UNIMPLEMENTED = 12;
+
 /**
- * ` (code): message` or `: message` for a lost hint; once `signal` (its bound) has aborted, no
- * answer within `withinMs`, or in time.
+ * ` (code): message` or `: message` for a lost hint; for UNIMPLEMENTED, that the relay predates
+ * lease hints; once `signal` (its bound) has aborted, no answer within `withinMs`, or in time.
  */
 export function lostText(err: unknown, signal?: AbortSignal, withinMs?: number): string {
   if (signal?.aborted) {
     return withinMs !== undefined
       ? `: no answer within ${withinMs / 1000} s`
       : ': no answer in time';
+  }
+  if (err instanceof LeaseControlError && err.grpcCode === GRPC_UNIMPLEMENTED) {
+    return ': the relay does not take lease hints yet (it predates them)';
   }
   if (err instanceof LeaseControlError) return ` (${err.code}): ${err.message}`;
   return `: ${describeError(err)}`;

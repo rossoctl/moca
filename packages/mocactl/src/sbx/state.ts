@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 /**
  * What a sandbox id may look like on this side: `sbx-` and lowercase alphanumerics (the control
@@ -149,4 +149,13 @@ export function readBindingFile(f: string): Binding | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** `info/exclude` of the repository at `root`: the common one, for a linked worktree too. */
+export function excludeFile(root: string): string {
+  const p = execFileSync('git', ['rev-parse', '--git-path', 'info/exclude'], {
+    cwd: root,
+    encoding: 'utf8',
+  }).trim();
+  return resolve(root, p);
 }

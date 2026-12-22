@@ -55,7 +55,7 @@ import {
   SBX_EXIT,
   type SbxCtx,
 } from './commands.js';
-import { cmdDoctor } from './doctor.js';
+import { cmdDoctor, installedClaudeVersion } from './doctor.js';
 import { type ExecFactory } from './exec.js';
 import { cmdCodex, type CodexDeps } from './codex.js';
 import { cmdClaude, type ClaudeDeps } from './claude.js';
@@ -87,6 +87,7 @@ import {
   type RunRetry,
 } from './run.js';
 import {
+  agentName,
   bounded,
   HINT_BUDGET_MS,
   hintSessions,
@@ -96,10 +97,12 @@ import {
   realProbe,
   recordHint,
   sendHint,
+  SESSION_ID_RE,
   type HintSessionRecord,
   type ProcessProbe,
 } from './hint.js';
 import { leaseHintsEnv, readImages } from './mcp.js';
+import { cmdHook, type HookDeps } from './hook.js';
 import { PushError, repoRoot, type PullSelection } from './push.js';
 import {
   findSandboxFile,
@@ -196,6 +199,7 @@ a repository's sandbox, in the order you use it:
                                                  shared secret in MOCA_TEST_USER_SECRET)
   mocactl sbx up [--template T] [--name N] [--include-secrets] [--max-push MiB] [--max-file MiB]
                  [--no-agent-config] [--no-move-allow] [--cortex] [--lifetime DURATION]
+                 [--lease-hints | --no-lease-hints]
                                                  in a git repository: create or reuse its sandbox,
                                                  push the working tree, bind it in .sbx/sandbox.json,
                                                  and point Claude Code, OpenCode, IBM Bob and Pi at
@@ -235,6 +239,11 @@ a repository's sandbox, in the order you use it:
                                                  use; default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default; a reused sandbox keeps
                                                  its own)
+                                                 (--lease-hints: report Claude Code's turns to the
+                                                 lease: leaseHints in .sbx/sandbox.json, and
+                                                 sbx hook in .claude/settings.local.json, kept
+                                                 out of git; kept by later runs, taken back by rm
+                                                 or --no-lease-hints)
   mocactl sbx claude [-- CLAUDE_ARGS ...]        run Claude Code on this sandbox's MCP tools, for
                                                  one run (--mcp-config + --strict-mcp-config,
                                                  nothing written, no approval asked: the first
@@ -267,6 +276,14 @@ a repository's sandbox, in the order you use it:
                                                  --session S's; nothing with none or several; at
                                                  most 5 s; always exits 0, saying why on stderr
                                                  (--sandbox: the sandbox whose lease it is)
+  mocactl sbx hook EVENT --agent claude-code [--sandbox SANDBOX]
+                                                 an agent hook's command (sbx up --lease-hints
+                                                 installs it): reads the hook's JSON on stdin,
+                                                 maps EVENT to a hint and sends it with sbx hint,
+                                                 detached; prints nothing and always exits 0
+                                                 (--agent: whose events; --sandbox: as sbx hint's,
+                                                 default MOCACTL_SBX_HOOK_SANDBOX, which sbx
+                                                 claude --sandbox sets)
   mocactl sbx run [--sandbox SANDBOX] [--timeout S] [-- CMD ...]   run CMD (or the script on stdin) in /workspace
                                                  (CMD's words are quoted, so they run exactly as typed:
                                                  for pipes, $VARS or globs use stdin or -- sh -c '...';
@@ -709,6 +726,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   codex: "run Codex CLI on this sandbox's tools",
   mcp: 'the stdio MCP server for your agent',
   hint: "report a turn's fact for the sandbox's lease",
+  hook: "an agent hook's command: its event as a hint",
   run: 'run a command in /workspace',
   put: 'write a file under /workspace',
   status: 'the files the sandbox has changed since the last pull, and their sizes',
@@ -877,6 +895,10 @@ export interface SbxDeps {
   hintBudget?: () => AbortSignal;
   /** Told when `hint` returns with a request still pending (its budget ran out): exit at once. */
   leftPending?: () => void;
+  // `hook`'s three: see `HookDeps`.
+  agentPid?: HookDeps['agentPid'];
+  spawnHint?: HookDeps['spawnHint'];
+  stdinBudget?: HookDeps['stdinBudget'];
   /** `mcp`'s bound on its shutdown `session-end` (default 2 s); tests only. */
   mcpSessionEndMs?: number;
 }
@@ -1160,6 +1182,8 @@ const SYNC_FLAGS: [
     | 'no-agent-config'
     | 'no-move-allow'
     | 'cortex'
+    | 'lease-hints'
+    | 'no-lease-hints'
     | 'keep-config'
     | 'no-browser'
     | 'test-user'
@@ -1189,6 +1213,8 @@ const SYNC_FLAGS: [
   ['no-agent-config', ['up']],
   ['no-move-allow', ['up']],
   ['cortex', ['up']],
+  ['lease-hints', ['up']],
+  ['no-lease-hints', ['up']],
   ['keep-config', ['rm']],
   ['no-browser', ['login']],
   ['test-user', ['login']],
@@ -1340,6 +1366,8 @@ const SBX_OPTIONS = {
   'no-agent-config': { type: 'boolean' },
   'no-move-allow': { type: 'boolean' },
   cortex: { type: 'boolean' },
+  'lease-hints': { type: 'boolean' },
+  'no-lease-hints': { type: 'boolean' },
   'keep-config': { type: 'boolean' },
   'no-browser': { type: 'boolean' },
   'test-user': { type: 'string' },
@@ -1385,6 +1413,7 @@ async function sbxMainWith(
   const words = listForLs(typedWords(argv, SBX_OPTIONS));
   // `hint` is a hook's call: its own parse, so every failure, a usage error included, exits 0.
   if (words[0] === 'hint') return sbxHint(argv, env, io, deps);
+  if (words[0] === 'hook') return cmdHook(argv, env, io, deps, sbxCommandUsage(['hook']) ?? '');
   const usage = sbxCommandUsage(words, { forError: true }) ?? SBX_OVERVIEW;
   let parsed;
   try {
@@ -1715,6 +1744,21 @@ async function sbxMainWith(
   if (values['no-move-allow'] && values['no-agent-config']) {
     io.err(
       `sbx: --no-move-allow is a choice about the agent configuration, which --no-agent-config does not write\n${usage}`,
+    );
+    return SBX_EXIT.usage;
+  }
+  if (values['lease-hints'] && values['no-lease-hints']) {
+    io.err(`sbx: --lease-hints and --no-lease-hints contradict each other\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  const hintsFlag = values['lease-hints']
+    ? 'lease-hints'
+    : values['no-lease-hints']
+      ? 'no-lease-hints'
+      : undefined;
+  if (hintsFlag && values['no-agent-config']) {
+    io.err(
+      `sbx: --${hintsFlag} is a choice about the agent configuration, which --no-agent-config does not write\n${usage}`,
     );
     return SBX_EXIT.usage;
   }
@@ -2522,6 +2566,15 @@ async function sbxMainWith(
           noAgentConfig: values['no-agent-config'] === true,
           ...(values['no-move-allow'] === true ? { noMoveAllow: true } : {}),
           cortex: values.cortex === true,
+          ...(values['lease-hints'] === true
+            ? {
+                leaseHints: true,
+                claudeVersion: await Promise.resolve(
+                  (deps.claudeVersion ?? installedClaudeVersion)(),
+                ),
+              }
+            : {}),
+          ...(values['no-lease-hints'] === true ? { noLeaseHints: true } : {}),
           ...(upBound ? { boundId: upBound } : {}),
           cwd,
         },
@@ -2593,7 +2646,19 @@ const HINT_OPTIONS = {
   sandbox: { type: 'string' },
   'control-plane-url': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
+  // `sbx hook`'s, to its detached `sbx hint` (always the same binary): internal.
+  seq: { type: 'string' },
+  'at-ms': { type: 'string' },
+  agent: { type: 'string' },
+  conversation: { type: 'string' },
+  'agent-pid': { type: 'string' },
+  'hook-event': { type: 'string' },
 } satisfies ParseArgsConfig['options'];
+/** A decimal integer JS holds exactly, or undefined. */
+const exactInt = (raw: string | undefined): number | undefined =>
+  raw !== undefined && /^\d{1,16}$/.test(raw) && Number.isSafeInteger(Number(raw))
+    ? Number(raw)
+    : undefined;
 /** git's `.sbx/` check within `hint`'s budget. */
 const HINT_GIT_MS = 2_000;
 
@@ -2611,16 +2676,23 @@ async function sbxHint(
   deps: SbxDeps,
 ): Promise<number> {
   const now = deps.now ?? Date.now;
-  const seq = (deps.monotonicUs ?? monotonicUs)();
-  const atUnixMs = now();
+  let seq = (deps.monotonicUs ?? monotonicUs)();
+  let atUnixMs = now();
   const deadlineAt = Date.now() + HINT_BUDGET_MS;
   const budget = deps.hintBudget?.() ?? AbortSignal.timeout(HINT_BUDGET_MS);
   const signal = deps.signal ? AbortSignal.any([deps.signal, budget]) : budget;
-  const stateDir = resolvePaths(env, deps.home ?? homedir()).stateDir;
+  let stateDir: string | undefined;
+  try {
+    stateDir = resolvePaths(env, deps.home ?? homedir()).stateDir;
+  } catch {
+    // An unusable MOCACTL_PROFILE: said when the login is opened; nothing is recorded.
+  }
   let kind = 'hint';
   let sbxId: string | undefined;
   let session: string | null = null;
   let live: number | undefined;
+  let via: 'hook' | undefined;
+  let hookEvent: string | undefined;
   /** Ends the command: says why nothing was sent (unless already said), records it; exit 0. */
   const done = (
     outcome: 'sent' | 'skipped' | 'lost',
@@ -2628,7 +2700,7 @@ async function sbxHint(
     o: { said?: boolean; mintMs?: number; callMs?: number } = {},
   ) => {
     if (why !== undefined && !o.said) io.err(`sbx hint: ${kind} not sent${why}`);
-    if (sbxId !== undefined && SANDBOX_ID_RE.test(sbxId)) {
+    if (stateDir !== undefined && sbxId !== undefined && SANDBOX_ID_RE.test(sbxId)) {
       recordHint(
         stateDir,
         sbxId,
@@ -2638,6 +2710,8 @@ async function sbxHint(
           seq: Number(seq),
           at_unix_ms: atUnixMs,
           outcome,
+          ...(via ? { via } : {}),
+          ...(hookEvent !== undefined ? { hook_event: hookEvent } : {}),
           ...(why !== undefined ? { error: why.trim().replace(/^: /, '') } : {}),
           ...(outcome === 'skipped' && live !== undefined ? { live } : {}),
           ...(o.mintMs !== undefined ? { mint_ms: o.mintMs } : {}),
@@ -2672,6 +2746,31 @@ async function sbxHint(
       return done('skipped', `: hint takes one KIND: ${LEASE_HINT_KINDS.join(', ')}${got}`);
     }
     kind = positionals[1]!;
+    // A hook's stamps, taken when the hook ran, in place of this command's.
+    const handed = { seq: exactInt(values.seq), atMs: exactInt(values['at-ms']) };
+    const agentPid = exactInt(values['agent-pid']);
+    if (
+      (values.seq !== undefined && handed.seq === undefined) ||
+      (values['at-ms'] !== undefined && handed.atMs === undefined) ||
+      (values['agent-pid'] !== undefined && agentPid === undefined)
+    ) {
+      return done('skipped', ': --seq, --at-ms and --agent-pid take a whole number');
+    }
+    if (handed.seq !== undefined) seq = BigInt(handed.seq);
+    if (handed.atMs !== undefined) atUnixMs = handed.atMs;
+    if (agentPid !== undefined) via = 'hook';
+    if (
+      via &&
+      values['hook-event'] !== undefined &&
+      /^[A-Za-z]{1,32}$/.test(values['hook-event'])
+    ) {
+      hookEvent = values['hook-event'];
+    }
+    const conversation =
+      values.conversation !== undefined && SESSION_ID_RE.test(values.conversation)
+        ? values.conversation
+        : undefined;
+    const agent = agentName(values.agent);
     const f = findSandboxFile(deps.cwd ?? process.cwd(), HINT_GIT_MS);
     const root = f ? dirname(dirname(f)) : undefined;
     const binding = f ? readBindingFile(f) : undefined;
@@ -2685,14 +2784,14 @@ async function sbxHint(
     const pick = (x: string): HintSessionRecord | string => {
       const found = root ? hintSessions(root, x, probe).live : [];
       live = found.length;
-      return pickSession(found, values.session);
+      return pickSession(found, values.session, agentPid);
     };
     let rec: HintSessionRecord | undefined;
     if (byName === undefined) {
       sbxId = id;
       const p = pick(id);
       if (typeof p === 'string') return done('skipped', `: ${p}`);
-      rec = p;
+      rec = agent !== undefined ? { ...p, agent } : p;
       session = p.sessionId;
     }
     const boundUrl = values.sandbox === undefined ? binding?.controlPlaneUrl : undefined;
@@ -2713,7 +2812,7 @@ async function sbxHint(
       sbxId = found;
       const p = pick(found);
       if (typeof p === 'string') return done('skipped', `: ${p}`);
-      rec = p;
+      rec = agent !== undefined ? { ...p, agent } : p;
       session = p.sessionId;
     }
     const r = await sendHint(opened.api, {
@@ -2726,6 +2825,7 @@ async function sbxHint(
       deadlineAt,
       now,
       ...(deps.execFactory ? { factory: deps.execFactory } : {}),
+      ...(conversation !== undefined ? { extras: { conversationId: conversation } } : {}),
     });
     const times = {
       ...(r.mintMs !== undefined ? { mintMs: r.mintMs } : {}),

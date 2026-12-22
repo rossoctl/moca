@@ -408,7 +408,9 @@ async function mainWith(
   // Every command reaches `resolvePaths`, which throws on an unusable profile name, so the check
   // runs before the `sbx` dispatch too -- MOCACTL_PROFILE is how `mocactl sbx` picks a profile
   // (there `--profile` is a template's policy profile), and a stack trace is not a usage message.
-  const badEnvProfile = refuseProfile(env, io);
+  // Except an agent hook's `sbx hook` and `sbx hint`, which exit 0 on any error, this one included.
+  const hookCall = argv[0] === 'sbx' && (argv[1] === 'hook' || argv[1] === 'hint');
+  const badEnvProfile = hookCall ? undefined : refuseProfile(env, io);
   if (badEnvProfile !== undefined) return badEnvProfile;
   // `mocactl sbx` (SBX0) is its own command group with its own flags and its own control plane, so
   // it is dispatched before the global flag table rather than widening it.

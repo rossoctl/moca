@@ -21,6 +21,7 @@ import {
   type DoctorCheck,
 } from '../src/sbx/doctor.js';
 import type { ExecFactory } from '../src/sbx/exec.js';
+import { recordHint } from '../src/sbx/hint.js';
 import { recordCall } from '../src/sbx/recorder.js';
 import {
   CLAUDE_CURRENT,
@@ -107,6 +108,50 @@ describe('mocactl sbx doctor (SBX0 §6.1)', () => {
     const d = byName(os, 'sandbox').detail;
     expect(d).not.toContain('without use');
     expect(d).not.toContain('undefined');
+  });
+
+  it("reports Claude Code's lease hooks for its version once leaseHints is on, and the last hook hint", async () => {
+    const w = world();
+    const checks = () =>
+      runDoctor(w.ctx(), w.r, SBX, fakeExec().factory, CLAUDE_CURRENT, PI_CURRENT);
+    expect((await checks()).map((k) => k.name)).not.toContain('lease hooks');
+    writeFileSync(join(w.r, '.sbx/sandbox.json'), JSON.stringify({ id: SBX, leaseHints: true }));
+    expect(byName(await checks(), 'lease hooks')).toMatchObject({
+      ok: true,
+      warn: true,
+      detail: expect.stringMatching(
+        /no sbx hook for UserPromptSubmit, Stop, StopFailure, Notification; no hook hint recorded yet$/,
+      ),
+      fix: 'mocactl sbx up --lease-hints',
+    });
+    writeAgentConfig(w.r, { leaseHints: true, claudeVersion: CLAUDE_CURRENT() });
+    const hint = (o: Partial<Parameters<typeof recordHint>[2]>) =>
+      recordHint(w.paths.stateDir, SBX, {
+        kind: 'turn-end',
+        session: null,
+        seq: 1,
+        at_unix_ms: 1,
+        outcome: 'lost',
+        ...o,
+      });
+    // The newest hook hint, past an older one and a later direct one.
+    hint({ via: 'hook', hook_event: 'Stop', error: 'older' });
+    hint({ via: 'hook', hook_event: 'Stop', outcome: 'skipped', error: 'no live `sbx mcp`' });
+    hint({ error: 'direct' });
+    const ok = byName(await checks(), 'lease hooks');
+    expect(ok).not.toHaveProperty('warn');
+    expect(ok.detail).toMatch(/; last hook hint turn-end \(Stop\): skipped: no live `sbx mcp`$/);
+    hint({
+      via: 'hook',
+      hook_event: 'Interrupt',
+      error: 'the relay does not take lease hints yet',
+    });
+    expect(byName(await checks(), 'lease hooks')).toMatchObject({
+      warn: true,
+      detail: expect.stringMatching(
+        /\(Interrupt\): lost: the relay does not take lease hints yet$/,
+      ),
+    });
   });
 
   it('passes all six checks for a configured repository and a sandbox with days left', async () => {

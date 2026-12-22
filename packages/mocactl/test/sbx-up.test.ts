@@ -21,7 +21,7 @@ import {
   WORKSPACE,
   type LeaseEvent,
 } from '@moca/sandbox-client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DEFAULT_CONFIG, saveAuth, saveConfig } from '../src/config.js';
 import { SBX_USAGE, sbxMain, sbxPaths } from '../src/sbx/cli.js';
 import { checkAgentConfig } from '../src/sbx/agent-config.js';
@@ -349,6 +349,10 @@ describe('mocactl sbx up (SBX0 §6.1)', () => {
       ['up', '--template', ''],
       ['up', '--template', '  '],
       ['create', '--template', ''],
+      ['list', '--lease-hints'],
+      ['up', '--lease-hints', '--no-agent-config'],
+      ['up', '--no-lease-hints', '--no-agent-config'],
+      ['up', '--lease-hints', '--no-lease-hints'],
     ]) {
       expect(await h.run(argv), argv.join(' ')).toBe(2);
     }
@@ -1450,6 +1454,131 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
     expect(h.err()).toMatch(/kept \.sbx\//);
     expect(existsSync(join(h.r, '.sbx/agent-config.json'))).toBe(true);
     expect(existsSync(join(h.r, '.mcp.json'))).toBe(true);
+  });
+
+  const LOCAL = '.claude/settings.local.json';
+  const hookCmd = (e: string) => `mocactl sbx hook ${e} --agent claude-code || true`;
+  const entry = (e: string) => ({ hooks: [{ type: 'command', command: hookCmd(e) }] });
+  /** No global ignore: Claude Code's own install may add settings.local.json to one. */
+  const noGlobalIgnore = () => {
+    vi.stubEnv('GIT_CONFIG_GLOBAL', join(tmp('sbx-gitconfig-'), 'none'));
+    vi.stubEnv('XDG_CONFIG_HOME', tmp('sbx-xdg-'));
+    onTestFinished(() => void vi.unstubAllEnvs());
+  };
+  const withLocal = (h: ReturnType<typeof harness>, v: unknown) => {
+    mkdirSync(join(h.r, '.claude'), { recursive: true });
+    const text = JSON.stringify(v, null, 2) + '\n';
+    writeFileSync(join(h.r, LOCAL), text);
+    return text;
+  };
+  const local = (h: ReturnType<typeof harness>) => readFileSync(join(h.r, LOCAL), 'utf8');
+
+  it("up --lease-hints opts in and installs the version's hooks, kept by a plain up; rm takes back only them", async () => {
+    noGlobalIgnore();
+    const h = harness();
+    const mine = { hooks: [{ type: 'command', command: 'say done' }] };
+    const own = withLocal(h, { hooks: { Stop: [mine] }, permissions: { allow: [] } });
+    expect(await h.run(['up', '--lease-hints'])).toBe(0);
+    expect(binding(h.r)).toMatchObject({ leaseHints: true });
+    const installed = local(h);
+    // Claude Code 2.1.304 (CLAUDE_CURRENT): StopFailure, but no Interrupt yet.
+    expect(JSON.parse(installed)).toEqual({
+      hooks: {
+        Stop: [mine, entry('Stop')],
+        UserPromptSubmit: [entry('UserPromptSubmit')],
+        StopFailure: [entry('StopFailure')],
+        Notification: [
+          { matcher: 'permission_prompt|elicitation_dialog', ...entry('Notification') },
+        ],
+      },
+      permissions: { allow: [] },
+    });
+    // Idempotent, and a plain up keeps the opt-in and the hooks.
+    expect(await h.run(['up', '--lease-hints'])).toBe(0);
+    expect(await h.run(['up'])).toBe(0);
+    expect(local(h)).toBe(installed);
+    expect(binding(h.r)).toMatchObject({ leaseHints: true });
+    // Kept out of git by info/exclude, once, for good; the tracked .gitignore is untouched.
+    const exclude = () => readFileSync(join(h.r, '.git/info/exclude'), 'utf8').split('\n');
+    expect(exclude().filter((l) => l === `/${LOCAL}`)).toHaveLength(1);
+    expect(readFileSync(join(h.r, '.gitignore'), 'utf8')).toBe('build/\n');
+    expect(await h.run(['rm'])).toBe(0);
+    expect(local(h)).toBe(own);
+    expect(exclude()).toContain(`/${LOCAL}`);
+  });
+
+  it('up --lease-hints creates settings.local.json when there is none, and rm deletes it', async () => {
+    const h = harness();
+    expect(await h.run(['up', '--lease-hints'])).toBe(0);
+    expect(existsSync(join(h.r, LOCAL))).toBe(true);
+    expect(await h.run(['rm'])).toBe(0);
+    expect(existsSync(join(h.r, LOCAL))).toBe(false);
+  });
+
+  it('up --lease-hints adds no exclude line for a settings.local.json git already ignores', async () => {
+    noGlobalIgnore();
+    const h = harness();
+    const f = join(h.r, '.git/info/exclude');
+    // `.sbx/` too, so the binding adds no line of its own.
+    writeFileSync(f, readFileSync(f, 'utf8') + '.claude/\n.sbx/\n');
+    const before = readFileSync(f, 'utf8');
+    expect(await h.run(['up', '--lease-hints'])).toBe(0);
+    expect(readFileSync(f, 'utf8')).toBe(before);
+  });
+
+  it("up --lease-hints replaces an earlier version's hook, not adding a second", async () => {
+    const h = harness();
+    withLocal(h, {
+      hooks: {
+        Stop: [
+          { hooks: [{ type: 'command', command: 'mocactl sbx hook Stop --agent claude-code' }] },
+        ],
+      },
+    });
+    expect(await h.run(['up', '--lease-hints'])).toBe(0);
+    expect(JSON.parse(local(h)).hooks.Stop).toEqual([entry('Stop')]);
+  });
+
+  it('up --no-lease-hints takes back the hooks and the opt-in, and leaves the rest', async () => {
+    const h = harness();
+    const mine = { hooks: [{ type: 'command', command: 'say done' }] };
+    const own = withLocal(h, { hooks: { Stop: [mine] } });
+    expect(await h.run(['up', '--lease-hints'])).toBe(0);
+    expect(await h.run(['up', '--no-lease-hints'])).toBe(0);
+    expect(local(h)).toBe(own);
+    expect(binding(h.r)).not.toHaveProperty('leaseHints');
+    expect(checkAgentConfig(h.r)).toEqual([]);
+    // A file up created goes, and rm then has nothing of it to take back.
+    const fresh = harness();
+    expect(await fresh.run(['up', '--lease-hints'])).toBe(0);
+    expect(await fresh.run(['up', '--no-lease-hints'])).toBe(0);
+    expect(existsSync(join(fresh.r, LOCAL))).toBe(false);
+    expect(fresh.err()).toContain(`removed ${LOCAL}`);
+    expect(fresh.err()).not.toMatch(/configured .*settings\.local\.json/);
+    // A `{}` the developer writes there afterwards is theirs: rm leaves it.
+    withLocal(fresh, {});
+    expect(await fresh.run(['up', '--lease-hints'])).toBe(0);
+    expect(await fresh.run(['rm'])).toBe(0);
+    expect(local(fresh)).toBe('{}\n');
+    // An empty one the developer wrote stays.
+    const empty = harness();
+    withLocal(empty, {});
+    expect(await empty.run(['up', '--lease-hints'])).toBe(0);
+    expect(await empty.run(['up', '--no-lease-hints'])).toBe(0);
+    expect(local(empty)).toBe('{}\n');
+  });
+
+  it('up --lease-hints refuses, installing nothing: a tracked settings.local.json, a hooks.Stop not a list', async () => {
+    const h = harness();
+    withLocal(h, { hooks: { Stop: {} } });
+    expect(await h.run(['up', '--lease-hints'])).toBe(1);
+    expect(h.err()).toContain(`${LOCAL}: hooks.Stop is there but not a list`);
+    withLocal(h, {});
+    git(h.r, 'add', '-f', LOCAL);
+    expect(await h.run(['up', '--lease-hints'])).toBe(1);
+    expect(h.err()).toContain(`${LOCAL} is tracked in git, so the lease hooks would be committed`);
+    expect(local(h)).toBe('{}\n');
+    expect(h.cp.calls.filter((c) => c.method === 'POST' && c.path === '/v1/sandboxes')).toEqual([]);
   });
 
   it('rm --keep-config, or of another sandbox, leaves the configuration and the binding', async () => {

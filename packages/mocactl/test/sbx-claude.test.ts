@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CLAUDE_DENY, SERVER } from '../src/sbx/agent-config.js';
 import { claudeArgs, serverConfig } from '../src/sbx/claude.js';
 import { sbxMain } from '../src/sbx/cli.js';
-import { cleanupTmp, fakeCp, repo, SBX, setup, tmp, TOKEN, URL_ } from './helpers/sbx.js';
+import { bound, cleanupTmp, fakeCp, repo, SBX, setup, tmp, TOKEN, URL_ } from './helpers/sbx.js';
 
 afterEach(() => {
   cleanupTmp();
@@ -202,6 +202,17 @@ describe('mocactl sbx claude (#577)', () => {
       claude: c.deps,
     });
     expect(c.envs[0]?.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+  });
+
+  it("names its server's sandbox and control plane to the hooks, and drops an inherited MOCACTL_SBX_HOOK_SANDBOX", async () => {
+    vi.stubEnv('MOCACTL_SBX_HOOK_SANDBOX', 'sbx-stale');
+    const { home, env, io } = setup();
+    const c = fakeClaude();
+    const deps = { home, fetchImpl: mint().fetchImpl, cwd: tmp('sbx-not-a-repo-'), claude: c.deps };
+    await sbxMain(['claude', '--sandbox', SBX, '--control-plane-url', URL_], env, io, deps);
+    expect(c.envs[0]).toMatchObject({ MOCACTL_SBX_HOOK_SANDBOX: SBX, MOCACTL_SBX_URL: URL_ });
+    await sbxMain(['claude'], env, io, { ...deps, cwd: bound() });
+    expect(c.envs[1]).not.toHaveProperty('MOCACTL_SBX_HOOK_SANDBOX');
   });
 
   it('builds the config as the JSON --mcp-config takes, naming the mcp server it starts', () => {

@@ -38,6 +38,7 @@ import {
 } from './exec.js';
 import { afterText, lifetimeNotTakenText, lifetimeText, validLifetime } from './lifetime.js';
 import { noticingExec } from './notices.js';
+import { readBindingFile } from './state.js';
 import {
   PushError,
   advanceBaseline,
@@ -560,6 +561,12 @@ export interface UpFlags extends PushFlags {
   noMoveAllow?: boolean;
   /** `--cortex`: Cortex's moca-sandbox script blocks local tools, so none are denied. */
   cortex?: boolean;
+  /** `--lease-hints`: the binding's `leaseHints`, and Claude Code's hooks in .claude/. */
+  leaseHints?: boolean;
+  /** `--no-lease-hints`: both taken back. */
+  noLeaseHints?: boolean;
+  /** `claude --version`'s output: which events the hooks cover. */
+  claudeVersion?: string;
   /** The id in `.sbx/sandbox.json`, if valid. */
   boundId?: string;
 }
@@ -665,7 +672,14 @@ export async function cmdUp(
   // bound or pushed; it is written after the push, so the push carries the developer's tree.
   if (!f.noAgentConfig) {
     try {
-      writeAgentConfig(root, { dryRun: true, cortex, moveAllow: f.noMoveAllow !== true });
+      writeAgentConfig(root, {
+        dryRun: true,
+        cortex,
+        moveAllow: f.noMoveAllow !== true,
+        leaseHints: f.leaseHints === true,
+        noLeaseHints: f.noLeaseHints === true,
+        ...(f.claudeVersion !== undefined ? { claudeVersion: f.claudeVersion } : {}),
+      });
     } catch (err) {
       if (!(err instanceof ConfigConflict)) throw err;
       say(c, err.message);
@@ -692,8 +706,18 @@ export async function cmdUp(
   const found = await findOrCreate(c, rid, f);
   if (typeof found === 'number') return found;
   const { sandbox: s, reused } = found;
+  // The opt-in sticks: a later plain `up` keeps it.
+  const leaseHints =
+    f.noLeaseHints !== true &&
+    (f.leaseHints === true ||
+      readBindingFile(join(root, '.sbx', 'sandbox.json'))?.leaseHints === true);
   try {
-    writeBinding(root, { id: s.id, controlPlaneUrl: c.url, template: s.template });
+    writeBinding(root, {
+      id: s.id,
+      controlPlaneUrl: c.url,
+      template: s.template,
+      ...(leaseHints ? { leaseHints: true as const } : {}),
+    });
   } catch (err) {
     if (!(err instanceof PushError)) throw err;
     say(c, err.message);
@@ -716,10 +740,13 @@ export async function cmdUp(
   if (code !== SBX_EXIT.ok) return code;
   if (!f.noAgentConfig) {
     try {
-      const { changed, moved } = writeAgentConfig(root, {
+      const { changed, moved, removed } = writeAgentConfig(root, {
         cortex,
         mode: s.mode,
         moveAllow: f.noMoveAllow !== true,
+        leaseHints: f.leaseHints === true,
+        noLeaseHints: f.noLeaseHints === true,
+        ...(f.claudeVersion !== undefined ? { claudeVersion: f.claudeVersion } : {}),
       });
       if (cortex) c.io.err(CORTEX_NOTE);
       if (moved.length) {
@@ -730,6 +757,7 @@ export async function cmdUp(
             `instead): ${moved.join(', ')}`,
         );
       }
+      if (removed.length) c.io.err(`removed ${removed.join(', ')}`);
       if (changed.length) {
         c.io.err(`configured Claude Code, OpenCode, IBM Bob and Pi: ${changed.join(', ')}`);
         // The server prompt this warning used to describe is gone (#1266): with the folder trusted

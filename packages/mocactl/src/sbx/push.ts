@@ -25,7 +25,14 @@ import { gzipSync } from 'node:zlib';
 import { MAX_STDIN_BYTES, q, WORKSPACE, type Exec, type ExecResult } from '@moca/sandbox-client';
 import { sanitizeRemote } from '../core/sanitize.js';
 import { MARK_BEGIN, MARK_END } from './agent-config.js';
-import { BINDING_URL_RE, SANDBOX_ID_RE, sbxDirProblem, folds, segments } from './state.js';
+import {
+  BINDING_URL_RE,
+  excludeFile,
+  folds,
+  SANDBOX_ID_RE,
+  sbxDirProblem,
+  segments,
+} from './state.js';
 import { PY_TAR_EXTRACT, tarEntries, type TarEntry } from './tar.js';
 
 /**
@@ -1715,15 +1722,6 @@ export function bindingUrl(url: string): string {
   throw new PushError(`the control-plane URL cannot be recorded: ${sanitizeRemote(url)}`);
 }
 
-/** `info/exclude` of the repository at `root`: the common one, for a linked worktree too. */
-function excludeFile(root: string): string {
-  const p = execFileSync('git', ['rev-parse', '--git-path', 'info/exclude'], {
-    cwd: root,
-    encoding: 'utf8',
-  }).trim();
-  return resolve(root, p);
-}
-
 /**
  * Binds the repository to its sandbox: `.sbx/sandbox.json`, with `.sbx/` added to the
  * repository's `info/exclude`, never to `.gitignore` (spec §6.1). Refuses a binding later commands
@@ -1731,7 +1729,7 @@ function excludeFile(root: string): string {
  */
 export function writeBinding(
   root: string,
-  b: { id: string; controlPlaneUrl: string; template: string },
+  b: { id: string; controlPlaneUrl: string; template: string; leaseHints?: true },
 ): void {
   if (!SANDBOX_ID_RE.test(b.id)) throw new PushError(`not a sandbox id: ${sanitizeRemote(b.id)}`);
   const sbxBad = sbxDirProblem(root);
@@ -1760,7 +1758,16 @@ export function writeBinding(
   // 0600: the binding names the user's sandbox and control plane, for no one else on the machine.
   writeFileSync(
     tmp,
-    JSON.stringify({ id: b.id, controlPlaneUrl, template: b.template }, null, 2) + '\n',
+    JSON.stringify(
+      {
+        id: b.id,
+        controlPlaneUrl,
+        template: b.template,
+        ...(b.leaseHints ? { leaseHints: true } : {}),
+      },
+      null,
+      2,
+    ) + '\n',
     { mode: 0o600 },
   );
   renameSync(tmp, f);
