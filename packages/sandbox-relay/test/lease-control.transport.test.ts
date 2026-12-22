@@ -32,11 +32,14 @@ import {
   ISS,
   K,
   REQ_ID_KEY,
+  abort,
   closeAll,
+  exec,
   manualTimers,
   now,
   reasons,
   relay,
+  release,
   setModeToken,
   token,
   tokenB,
@@ -871,5 +874,43 @@ describe('LeaseKeepalive carries the request (lease hints §3.3)', () => {
     await w.untilLength(w.keepalives, 4);
     const agents = w.keepalives.map((k) => LeaseKeepaliveRequest.decode(k.keepalive).agent);
     expect(agents).toEqual(['first', 'other-session', 'next-window', 'sentinel']);
+  });
+});
+
+describe('hint-only tokens (lease hints §7)', () => {
+  const SCOPE = 'token scope does not include exec';
+
+  it('reach LeaseHint, and every other route answers PERMISSION_DENIED, audited where it audits', async () => {
+    const r = await relay();
+    const w = await hintWorker(r.attach);
+    const t = token({ scope: 'lease-hint' });
+    expect(await send(r.exec, 'leaseHint', hintBytes(), t)).toEqual({
+      code: status.OK,
+      details: '',
+    });
+    await w.untilLength(w.hints, 1);
+
+    const refused = [
+      await exec(r.exec, { token: t }).done,
+      await abort(r.exec, t, 1),
+      await leaseControl(r.exec, t, LeaseOp.LEASE_OP_STATUS),
+      await leaseKeepalive(r.exec, t),
+      await release(r.exec, t),
+    ];
+    for (const got of refused) {
+      expect(got).toMatchObject({ code: status.PERMISSION_DENIED, details: SCOPE });
+    }
+    expect([w.execs, w.aborts, w.controls, w.keepalives, w.releases]).toEqual([[], [], [], [], []]);
+    // Each audited route logs one refusal; the Exec line has no `wid`: nothing was routed.
+    const lines = reasons(r.lines);
+    const execLine = JSON.parse(r.lines[0]!);
+    expect(execLine).toMatchObject({ sub: 'github:1', req_id: expect.any(Number) });
+    expect(execLine).not.toHaveProperty('wid');
+    expect(lines.map((l) => [l.audit, l.outcome, l.reason, l.sbx])).toEqual([
+      ['sandbox_exec', 'refused', SCOPE, 'sbx-aaaa'],
+      ['sandbox_abort', 'refused', SCOPE, 'sbx-aaaa'],
+      ['sandbox_lease_control', 'refused', SCOPE, 'sbx-aaaa'],
+      ['sandbox_workspace_release', 'refused', SCOPE, 'sbx-aaaa'],
+    ]);
   });
 });

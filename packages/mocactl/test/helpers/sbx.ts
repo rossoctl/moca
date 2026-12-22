@@ -22,6 +22,7 @@ import { resolvePaths, saveAuth } from '../../src/config.js';
 import { sbxMain, sbxPaths, type SbxDeps } from '../../src/sbx/cli.js';
 import type { AgentopExec } from '../../src/sbx/agentop.js';
 import type { ExecFactory } from '../../src/sbx/exec.js';
+import { publishSession, type HintSessionRecord, type ProcessProbe } from '../../src/sbx/hint.js';
 
 /** The fakes `mocactl sbx`'s tests share: a scripted control plane, a login, a sandbox, a token. */
 
@@ -215,6 +216,21 @@ export function tmp(prefix: string): string {
   made.push(d);
   return d;
 }
+
+/** A repository bound to SBX (`extra` in its `.sbx/sandbox.json`), with these session records. */
+export function bound(o: { extra?: Record<string, unknown>; records?: HintSessionRecord[] } = {}) {
+  const root = tmp('mocactl-bound-');
+  mkdirSync(join(root, '.sbx'), { recursive: true });
+  writeFileSync(join(root, '.sbx', 'sandbox.json'), JSON.stringify({ id: SBX, ...o.extra }));
+  for (const r of o.records ?? []) publishSession(root, r);
+  return root;
+}
+
+/** A process probe over `procs`, pid to start time; a pid not in it is not running. */
+export const probeOf = (procs: Record<number, string>): ProcessProbe => ({
+  alive: (pid) => pid in procs,
+  startTime: (pid) => procs[pid],
+});
 
 /**
  * The tools a sandbox Exec may need, linked into a bin directory of their own, so a test can take

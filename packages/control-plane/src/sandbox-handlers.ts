@@ -106,7 +106,14 @@ import {
   type SandboxStore,
   type SandboxView,
 } from './sandbox-store.js';
-import { mintSandboxToken, mintSetModeToken } from './sandbox-token.js';
+import {
+  LEASE_HINT_TOKEN_TTL_S,
+  SANDBOX_SCOPE_EXEC,
+  SANDBOX_SCOPE_LEASE_HINT,
+  mintSandboxToken,
+  mintSetModeToken,
+  type SandboxScope,
+} from './sandbox-token.js';
 import {
   allLines,
   EGRESS_GRACE_S,
@@ -366,6 +373,18 @@ function parseActivity(raw: unknown): boolean {
   if (typeof raw !== 'boolean')
     throw new CpError('invalid_request', 'activity must be true or false');
   return raw;
+}
+
+/** The mint's scope (lease hints spec §7): omitted is exec, else ["exec"] or ["lease-hint"]. */
+function parseScope(raw: unknown): SandboxScope {
+  if (raw === undefined) return SANDBOX_SCOPE_EXEC;
+  if (
+    Array.isArray(raw) &&
+    raw.length === 1 &&
+    (raw[0] === SANDBOX_SCOPE_EXEC || raw[0] === SANDBOX_SCOPE_LEASE_HINT)
+  )
+    return raw[0];
+  throw new CpError('invalid_request', 'scope must be ["exec"] or ["lease-hint"]');
 }
 
 /**
@@ -4241,16 +4260,24 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   },
 
   /**
-   * Mint an exec token. An activity mint (the default; `activity: false` opts out) first slides the
-   * sandbox's deadline to at least now plus its idle lifetime (idle-lifetime spec §4.2), and the
+   * Mint a sandbox token. An activity mint (the default; `activity: false` opts out) first slides
+   * the sandbox's deadline to at least now plus its idle lifetime (idle-lifetime spec §4.2), and the
    * token is capped at that moved deadline, which the response reports as `sandboxExpiresAt`.
    * Only an activity mint waits for a worker that is not attached (self-serve templates §7.4).
+   * A `scope: ["lease-hint"]` mint runs no command: it is never activity (`activity: true` is
+   * refused) and lives at most LEASE_HINT_TOKEN_TTL_S.
    */
   mintSandboxToken: async (ctx, deps) => {
     const read = await assertSandboxOwner(ctx, deps, { admin: false });
     const { cfg } = service(deps);
     const now = seconds(deps);
-    const activity = parseActivity(asRecord(ctx.body).activity);
+    const body = asRecord(ctx.body);
+    const scope = parseScope(body.scope);
+    const hintOnly = scope === SANDBOX_SCOPE_LEASE_HINT;
+    // A lease-hint mint is never activity: omitted reads as false, and true is refused.
+    const activity = parseActivity(hintOnly && body.activity === undefined ? false : body.activity);
+    if (hintOnly && activity)
+      throw new CpError('invalid_request', 'a lease-hint token is never activity');
     requireLive(read, now);
     // A worker that won't come back without someone acting: refused before any write (§7.4).
     await refuseWorkerGone(deps, read, now);
@@ -4271,7 +4298,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       modeEpoch: rec.modeEpoch,
       idleTimeoutS: idleClaim(deps, rec),
       cacheDropS: cacheDropClaim(deps, rec),
-      ttlSeconds: cfg.tokenTtlS,
+      scope,
+      ttlSeconds: hintOnly ? Math.min(cfg.tokenTtlS, LEASE_HINT_TOKEN_TTL_S) : cfg.tokenTtlS,
       notAfter: rec.expiresAt,
       iss: cfg.issuer,
       now,
@@ -4280,6 +4308,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       status: 200,
       body: {
         token,
+        scope: [scope],
         expiresAt: exp,
         sandboxExpiresAt: rec.expiresAt,
         execEndpoint: cfg.execEndpoint,

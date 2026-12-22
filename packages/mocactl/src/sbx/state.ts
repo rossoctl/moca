@@ -33,7 +33,15 @@ export const segments = (p: string): string[] => p.split(/[\\/]/);
  * the repository's say-so, not this laptop's (#554 review). `sbx up` keeps `.sbx/` untracked by
  * excluding it, so neither is ever its own doing.
  */
-export function sbxDirProblem(root: string): string | undefined {
+export function sbxDirProblem(
+  root: string,
+  o: {
+    /** git's bound: a check cut short is not trusted. */
+    timeoutMs?: number;
+    /** `git ls-files -z` (tests pass a fake). */
+    lsFiles?: (root: string, timeoutMs?: number) => string;
+  } = {},
+): string | undefined {
   const dir = join(root, '.sbx');
   let st;
   try {
@@ -45,13 +53,10 @@ export function sbxDirProblem(root: string): string | undefined {
   if (!st.isDirectory()) return 'is not a directory';
   let tracked = '';
   try {
-    tracked = execFileSync('git', ['ls-files', '-z'], {
-      cwd: root,
-      encoding: 'utf8',
-      maxBuffer: 1 << 30,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-  } catch {
+    tracked = (o.lsFiles ?? gitLsFiles)(root, o.timeoutMs);
+  } catch (err) {
+    // Killed at `timeoutMs`: unchecked, so not trusted.
+    if ((err as { signal?: unknown }).signal) return 'could not be checked in time';
     return undefined; // not a git repository: nothing can be tracked
   }
   // Folded as the filesystem resolves it, not git's case-sensitive pathspec: on macOS and Windows a
@@ -62,17 +67,29 @@ export function sbxDirProblem(root: string): string | undefined {
   return isTracked ? 'is tracked by git (it came with the repository)' : undefined;
 }
 
+function gitLsFiles(root: string, timeoutMs?: number): string {
+  return execFileSync('git', ['ls-files', '-z'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 1 << 30,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
+  });
+}
+
 /**
  * The repository's bound sandbox: `.sbx/sandbox.json` in the nearest directory up from `cwd`,
  * stopping at a repository root (a `.git` entry) or `/`. `mocactl sbx up` (1c) writes it; every
  * other command reads it when no id is given (SBX0 §6.1).
  */
-export function findSandboxFile(cwd: string): string | undefined {
+export function findSandboxFile(cwd: string, timeoutMs?: number): string | undefined {
   let dir = cwd;
   for (;;) {
     const f = join(dir, '.sbx', 'sandbox.json');
     // A symlinked or tracked .sbx/ is never this laptop's binding (sbxDirProblem).
-    if (existsSync(f)) return sbxDirProblem(dir) ? undefined : f;
+    if (existsSync(f)) {
+      return sbxDirProblem(dir, timeoutMs !== undefined ? { timeoutMs } : {}) ? undefined : f;
+    }
     if (existsSync(join(dir, '.git'))) return undefined;
     const up = dirname(dir);
     if (up === dir) return undefined;
@@ -102,16 +119,32 @@ export const BINDING_URL_RE = /^https?:\/\/[\x21-\x7e]+$/i;
  * one, rather than treating it as no binding. `controlPlaneUrl` is the control plane `sbx up` used,
  * kept only when it is an http(s) URL.
  */
-export function readBinding(cwd: string): { id: string; controlPlaneUrl?: string } | undefined {
+export function readBinding(cwd: string): Binding | undefined {
   const f = findSandboxFile(cwd);
-  if (!f) return undefined;
+  return f ? readBindingFile(f) : undefined;
+}
+
+/** A binding as written; `leaseHints`: the repository opted in to the MCP server's startup beat. */
+export interface Binding {
+  id: string;
+  controlPlaneUrl?: string;
+  leaseHints?: boolean;
+}
+
+/** `readBinding` of a `.sbx/sandbox.json` already found. */
+export function readBindingFile(f: string): Binding | undefined {
   try {
-    const b = JSON.parse(readFileSync(f, 'utf8')) as { id?: unknown; controlPlaneUrl?: unknown };
+    const b = JSON.parse(readFileSync(f, 'utf8')) as {
+      id?: unknown;
+      controlPlaneUrl?: unknown;
+      leaseHints?: unknown;
+    };
     if (typeof b.id !== 'string') return undefined;
     const url = typeof b.controlPlaneUrl === 'string' ? b.controlPlaneUrl : undefined;
     return {
       id: b.id,
       ...(url && BINDING_URL_RE.test(url) ? { controlPlaneUrl: url } : {}),
+      ...(b.leaseHints === true ? { leaseHints: true } : {}),
     };
   } catch {
     return undefined;

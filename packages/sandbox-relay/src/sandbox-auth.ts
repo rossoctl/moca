@@ -2,6 +2,8 @@ import { createHmac, type KeyObject } from 'node:crypto';
 import {
   CpError,
   KeysetError,
+  SANDBOX_SCOPE_EXEC,
+  SANDBOX_SCOPE_LEASE_HINT,
   parseKeyset,
   verifySandboxToken,
   verifySetModeToken,
@@ -78,7 +80,16 @@ export function keysetFromEnv(varName: string, raw: string): Map<string, KeyObje
  */
 export function makeSandboxTokenVerifier(env: NodeJS.ProcessEnv): SandboxVerifier | undefined {
   const cfg = sandboxKeys(env);
-  return cfg && verifierOf((t) => verifySandboxToken(t, cfg.keys, { issuer: cfg.issuer }));
+  // Both scopes: execCaller refuses a hint-only token on every route but LeaseHint.
+  return (
+    cfg &&
+    verifierOf((t) =>
+      verifySandboxToken(t, cfg.keys, {
+        issuer: cfg.issuer,
+        scopes: [SANDBOX_SCOPE_EXEC, SANDBOX_SCOPE_LEASE_HINT],
+      }),
+    )
+  );
 }
 
 /**

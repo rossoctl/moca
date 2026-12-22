@@ -1,11 +1,13 @@
 # `sbx` lease hints: report a session's turns so the worker can end an idle lease sooner — Design
 
-Version: 0.4 — December 18, 2026
+Version: 0.6 — December 21, 2026
 Status: Accepted (2026-12-16).
 Decision record: [ADR-0052](../adrs/0052-sbx-lease-hints.md).
 v0.2 aligns the direct path with the agreed design: it names an MCP server's session and carries every hint until the MCP server's socket ships (§2, §3.3, §4.1, §9).
 v0.3 records the relay's limits from the first implementation (§3.3).
 v0.4 records what shadow mode logs and counts: facts only, scored afterwards (§3.3, §5, §8).
+v0.5 records the hint-only token as built: its mint, a relay that predates it, and why it is a scope (§2, §3.1, §5, §7).
+v0.6 records the senders as built: `seq` in microseconds, the opt-in startup beat, the session record, and the MCP server as `session-end`'s only sender (§2, §3.3, §5).
 Builds on:
 
 - [Lease mode](2026-11-08-sbx-lease-mode-design.md) (ADR-0048): the lease, its idle timeout and its ends.
@@ -55,7 +57,7 @@ message LeaseHintRequest {
   string   session_id         = 2;
   HintKind kind               = 3;
   uint64   seq                = 4;    // per session; one at or below the last is ignored; 0 is unordered until the first nonzero
-  string   agent              = 5;    // only if the session sends no keepalives
+  string   agent              = 5;    // the session's agent, as its keepalives carry it
   int64    at_unix_ms         = 6;    // the sender's clock, for logs only
   uint32   background_tasks   = 7;    // > 0: no after-turn end
   bool     ends_with_question = 8;    // logged; no rule uses it yet
@@ -95,7 +97,7 @@ message LeaseSession {
 }
 ```
 
-Control plane: the token mint (`POST /v1/sandboxes/{id}/token`) takes a `scope` option (today always `["exec"]`); the shared verifier accepts `exec` or `lease-hint`, and every route but `LeaseHint` still requires `exec` (§7). An older control plane mints `exec`, a superset.
+Control plane: the token mint (`POST /v1/sandboxes/{id}/token`) takes a `scope` option, `["exec"]` (the default) or `["lease-hint"]`, and its reply names the scope it minted. A `lease-hint` mint is never activity and lives at most 300 s; a sender also sends `activity: false`, for an older control plane. The shared verifier accepts `exec`, or `lease-hint` for a caller that names it; the relay does, and every route but `LeaseHint` still requires `exec` (§7). Older components: §5.
 
 ```sh
 # worker settings; a value not set here comes from the next setting down (format illustrative)
@@ -145,7 +147,7 @@ Rules:
 - **An Exec or keepalive with no `session_id`** (an older client) counts for one anonymous session: an Exec puts it in turn, so the lease cannot end early while untagged Execs are recent, and the lease-wide keepalive end applies as today. Clients without an MCP server (`mocactl sbx run`, the static `sbx` client, `sandbox/v1` callers) keep today's behavior.
 - **Running work:** while a tracked process runs or `background_tasks > 0`, the after-turn and waiting values do not apply; the idle timeout still does, and today it ends a lease with tracked processes running. Other processes an Exec starts do not outlive it. `background_tasks` counts the agent's own background work, such as a background subagent; unset reads as 0.
 - **Maximum duration:** a hint deadline on an expiring lease ends it as `max_duration`, as its next idle would.
-- **Lost or unsupported:** a lost or late hint never keeps a lease longer than today; a lost `turn-start` or `session-end` can end one early. `LeaseHint` returns success whether or not the hint is used; only an invalid request is refused. A sender treats an error (an older relay's `UNIMPLEMENTED`, `DEADLINE_EXCEEDED`, `UNAVAILABLE`) as a lost hint: it logs once and does not retry, and a hook exits 0. The relay drops and counts hints for a worker without `sbx:lease-hints-v1`.
+- **Lost or unsupported:** a lost or late hint never keeps a lease longer than today; a lost `turn-start` or `session-end` can end one early. `LeaseHint` returns success whether or not the hint is used; only an invalid request is refused. A sender treats an error (an older relay's `UNIMPLEMENTED`, or its `UNAUTHENTICATED` for a hint-only token; `PERMISSION_DENIED`, `DEADLINE_EXCEEDED`, `UNAVAILABLE`) as a lost hint: it logs once and does not retry, and a hook exits 0. The relay drops and counts hints for a worker without `sbx:lease-hints-v1`.
 - **Forward compatible:** a worker ignores a `HintKind` or field it does not know, and the relay forwards requests as raw bytes (§3.3), so later kinds and fields need no relay change. A hint with no lease starts none; a later kind that would start or hold a lease needs its own bound.
 
 ### 3.2 Timing: one default now, layers when the data asks for them
@@ -171,15 +173,15 @@ Each value is at least `LeaseIdleMin` (30 s today) and at most the lease's idle 
 
 **Hooks.** `sbx hint` is the primitive; `sbx hook <event> --agent <agent>` maps an agent's hook events to hints through a table per agent (Claude Code's first); `sbx up` installs it and `sbx rm` removes it. The Claude Code mapping, per Claude Code's [hooks reference](https://code.claude.com/docs/en/hooks) as of December 2026:
 
-| Event                                                              | Hint                                                                                 |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| `Stop`                                                             | `turn-end`                                                                           |
-| `UserPromptSubmit`                                                 | `turn-start`                                                                         |
-| `Interrupt` (v2.1.335+: `Esc`, `Ctrl+C` or a denial ends the turn) | `turn-end`                                                                           |
-| `Notification` with `permission_prompt`                            | `waiting-on-user` (it fires about 6 s into the prompt, later while the user types)   |
-| `Notification` with `idle_prompt`                                  | none: it fires about 60 s after Claude finishes, when the user has already been idle |
-| `StopFailure` (the turn ends on an API error)                      | `turn-end`                                                                           |
-| `SessionEnd`                                                       | `session-end` (§4.6)                                                                 |
+| Event                                                              | Hint                                                                                                              |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `Stop`                                                             | `turn-end`                                                                                                        |
+| `UserPromptSubmit`                                                 | `turn-start`                                                                                                      |
+| `Interrupt` (v2.1.335+: `Esc`, `Ctrl+C` or a denial ends the turn) | `turn-end`                                                                                                        |
+| `Notification` with `permission_prompt`                            | `waiting-on-user` (it fires about 6 s into the prompt, later while the user types)                                |
+| `Notification` with `idle_prompt`                                  | none: it fires about 60 s after Claude finishes, when the user has already been idle                              |
+| `StopFailure` (the turn ends on an API error)                      | `turn-end`                                                                                                        |
+| `SessionEnd`                                                       | none: the MCP server sends `session-end` (§4.6); `SessionEnd` also fires on `/clear`, with the session still live |
 
 ```mermaid
 flowchart LR
@@ -201,9 +203,9 @@ flowchart LR
 
 **Path.** The first release sends every hint over the **direct path**: `sbx hint` mints a hint-only token (`scope: ["lease-hint"]`, with `activity: false`, unlike `sbx reset`) and sends the hint to the relay itself. It names the MCP server's session from its record in `.sbx/run/`, and only when exactly one live server has a record for the repository: the record holds the server's PID and start time, and a server is live while both match a running process (later, while its socket answers). With two or none it sends nothing, and with two `sbx get` and `sbx doctor` say so (§10). `--session S` names the session directly, for a sender that knows it (such as Cortex, from a tool result), and only if S is a live server's record; otherwise it too sends nothing. Once finding a hook's own MCP server is verified per agent (§10), a hook passes the hint to its window's MCP server (`mocactl sbx mcp`, which holds a token and a relay connection) over an owner-only Unix socket under `.sbx/run/`, with no mint per hint; a path too long for a Unix socket goes under mocactl's state directory instead (`run/<hash of the repository root>/<session>.sock`, also owner-only). The hook finds the server through the agent process they share, walking up the process tree for an in-process plugin (Pi, OpenCode; to verify per agent). A `sandbox/v1` caller that tags its own Execs with `session_id` can send `LeaseHint` itself.
 
-**Sessions.** The session is the MCP server. It mints (with `activity: false`) and starts keepalives at startup (today it waits for its first call); if that mint is refused, as for an expired or deleted sandbox, it keeps serving and starts at its first successful mint. It publishes its record (`session_id`, `agent`, `session_kind`, its PID and start time, its socket) in `.sbx/run/`, so a sender outside the agent can name it. Where one agent process hosts several conversations, adapters set `conversation_id` and filter out subagents.
+**Sessions.** The session is the MCP server: its Execs and keepalives always carry its id. Where the repository opts in (`"leaseHints": true` in `.sbx/sandbox.json`, which `sbx up --lease-hints` writes), it mints with `activity: false` and starts keepalives at startup, otherwise at its first call; keepalives bring the lease's `keepalive_lost` end (§4). A refused startup mint does not stop it serving. It publishes an owner-only record in `.sbx/run/`, `{v: 1, session_id, agent?, session_kind?, pid, ppid, start_time, sandbox_id, created_at}`, so a sender outside the agent can name it; a record is live while its process runs with the same start time, and readers ignore other versions and remove none. As it shuts down it removes its record, then, on a lease, sends `session-end`. Where one agent process hosts several conversations, adapters set `conversation_id` and filter out subagents.
 
-**`seq`.** Each sender stamps its own increasing value. mocactl stamps it in `sbx hint` when it starts, or in the MCP server for a hint it originates, from the host's monotonic clock in nanoseconds, so hints through either path order correctly for one session. Ordering needs a stamped `seq`: a hint with `seq` 0 is unordered, so until a session's first stamped hint, hints apply in arrival order, and a late, older one still applies. After a stamped hint, one at or below it, `seq` 0 included, is stale. Ordering hints from senders on different hosts needs a later, additive field.
+**`seq`.** Each sender stamps its own increasing value. mocactl stamps it, and `at_unix_ms` beside it, in `sbx hint` when it starts, or in the MCP server for a hint it originates, from the host's monotonic clock in microseconds (exact in the relay's JavaScript decoding, which nanoseconds outgrow after about 104 days of uptime), so hints through either path order correctly for one session. Ordering needs a stamped `seq`: a hint with `seq` 0 is unordered, so until a session's first stamped hint, hints apply in arrival order, and a late, older one still applies. After a stamped hint, one at or below it, `seq` 0 included, is stale. Ordering hints from senders on different hosts needs a later, additive field.
 
 **Cortex** (the `moca-lease` script in Cortex, observe-only, sending through `mocactl sbx hint`; a follow-up) reports main-agent requests only (no subagent, title or compaction calls):
 
@@ -301,12 +303,13 @@ Headless `claude -p` fires `SessionEnd` and exits its MCP server on every call, 
 
 **Upgrade order:** the relay first. It rebuilds each Exec, overwriting the request id and the mode fields, so `Exec.session_id` needs a relay built from the new proto. Any mix of versions behaves as today:
 
-| Older component | What happens                                                                   |
-| --------------- | ------------------------------------------------------------------------------ |
-| Relay           | `LeaseHint` is `UNIMPLEMENTED`; Execs carry no session (the anonymous session) |
-| Worker          | Hints dropped and counted; new fields ignored                                  |
-| mocactl         | No session ids or hints (the anonymous session)                                |
-| Control plane   | An `exec` token, a superset                                                    |
+| Older component                                 | What happens                                                                                                                                                                 |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Relay                                           | `LeaseHint` is `UNIMPLEMENTED` (the MCP server's `session-end` is noted only in its flight recorder); Execs and keepalives carry no session (the anonymous session)          |
+| Relay with `LeaseHint`, before hint-only tokens | A `lease-hint` token is `UNAUTHENTICATED`: a lost hint, not re-minted                                                                                                        |
+| Worker                                          | Hints dropped and counted; new fields ignored                                                                                                                                |
+| mocactl                                         | No session ids or hints (the anonymous session)                                                                                                                              |
+| Control plane                                   | An `exec` token, which `LeaseHint` accepts, with the exec token's lifetime; no `scope` in the reply; before 1.25.0 it ignores `activity: false`, so every mint counts as use |
 
 ## 6. Not in scope
 
@@ -316,7 +319,7 @@ Suspending or snapshotting a lease; changing the default idle timeout; session k
 
 A hint needs a sandbox token, whose holder can already keep the lease alive. No hint holds a lease past today's rules: a forged one (say, a `turn-start`) at worst holds memory to that bound, and a lost one at worst costs a cold start. Session ids and agent names are unauthenticated labels, but every session on a sandbox belongs to its owner.
 
-- **Direct-path tokens are hint-only** (`scope: ["lease-hint"]`; today every sandbox token is `exec`): only `LeaseHint` accepts one, and every other route (`Exec`, `Abort`, `LeaseControl`, `Release`, `LeaseKeepalive`) still requires `exec`. mocactl keeps the token in memory for the one call.
+- **Direct-path tokens are hint-only** (`scope: ["lease-hint"]`): only `LeaseHint` accepts one, and every other route (`Exec`, `Abort`, `LeaseControl`, `Release`, `LeaseKeepalive`) answers `PERMISSION_DENIED`. It is a scope of the sandbox token, not a token type of its own like the set-mode token, because an `exec` token must pass `LeaseHint` too. mocactl's direct-path sender (`sbx hint`) mints one for each hint and keeps it in memory for that call, so it is never refreshed. A leaked one can only send hints for 300 s. Minting is owner-only and costs what an `activity: false` mint does; the relay's 16 hints per sandbox per second bounds its use.
 - **The MCP server's socket and its directory are owner-only** (0700 directory, 0600 socket, in `.sbx/run/` or the state directory), so another local user cannot send hints through them.
 
 ## 8. Testing

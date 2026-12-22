@@ -12,6 +12,10 @@ export const SANDBOX_TOKEN_TYP = 'moca-sandbox+jwt';
 export const SANDBOX_TOKEN_AUDIENCE = 'moca-sandbox';
 export const DEFAULT_SANDBOX_ISSUER = 'sbx-control-plane';
 export const SANDBOX_SCOPE_EXEC = 'exec';
+/** A hint-only token (lease hints spec §7): the relay accepts it on LeaseHint alone. */
+export const SANDBOX_SCOPE_LEASE_HINT = 'lease-hint';
+export const LEASE_HINT_TOKEN_TTL_S = 300;
+export type SandboxScope = typeof SANDBOX_SCOPE_EXEC | typeof SANDBOX_SCOPE_LEASE_HINT;
 /** Clock skew the relay tolerates between itself and the control plane. */
 export const SANDBOX_CLOCK_LEEWAY_S = 30;
 
@@ -57,6 +61,8 @@ export interface SandboxMintInput {
   idleTimeoutS?: number;
   /** The record's cache drop, clamped to the ceiling; absent means 0. */
   cacheDropS?: number;
+  /** The token's one scope; absent means exec. */
+  scope?: SandboxScope;
   ttlSeconds: number;
   /** The sandbox's expiresAt (epoch s): no token outlives its sandbox (spec §5.4 invariant 2). */
   notAfter: number;
@@ -143,7 +149,7 @@ export function mintSandboxToken(
     sbx: i.sbx,
     wrk: i.wrk,
     wsk: i.wsk,
-    scope: [SANDBOX_SCOPE_EXEC],
+    scope: [i.scope ?? SANDBOX_SCOPE_EXEC],
     mode: i.mode ?? 'per-exec',
     mode_epoch: i.modeEpoch ?? 0,
     idle_timeout_s: i.idleTimeoutS ?? 0,
@@ -155,16 +161,26 @@ export function mintSandboxToken(
   return { token: signer.signJws(SANDBOX_TOKEN_TYP, claims), exp };
 }
 
+/**
+ * `scopes` is what the caller accepts, exec by default: a token whose scope holds none of them is
+ * refused. A caller that accepts lease-hint must check claims.scope per call itself.
+ */
 export function verifySandboxToken(
   token: string,
   keys: Map<string, KeyObject>,
-  opts: { issuer: string; now?: number; leewayS?: number },
+  opts: {
+    issuer: string;
+    now?: number;
+    leewayS?: number;
+    scopes?: readonly SandboxScope[];
+  },
 ): SandboxTokenClaims {
   const c = verifyJws(token, keys, SANDBOX_TOKEN_TYP).claims;
   commonClaims(c, ['sub', 'tenant', 'sbx', 'wrk', 'wsk'], opts);
+  const scopes = opts.scopes ?? [SANDBOX_SCOPE_EXEC];
   const scope = c.scope;
-  if (!Array.isArray(scope) || !scope.includes(SANDBOX_SCOPE_EXEC)) {
-    bad('token scope does not include exec');
+  if (!Array.isArray(scope) || !scopes.some((s) => scope.includes(s))) {
+    bad(`token scope includes none of ${scopes.join(', ')}`);
   }
   if (c.cache_drop_s !== undefined && !isCount(c.cache_drop_s))
     bad('token has no valid cache_drop_s');

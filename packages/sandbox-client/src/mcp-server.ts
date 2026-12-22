@@ -196,6 +196,8 @@ export interface SandboxMcpOptions {
    * that throws never fails the call.
    */
   record?: (r: FlightRecord) => void;
+  /** Called once the client has initialized, after the session line: its clientInfo is known. */
+  initialized?: () => void;
   /** MOCACTL_SBX_RUN_ID, if the caller set one: written on the session line, never required. */
   runId?: string;
   /** How long a call may wait behind this server's running one before it is refused as busy. */
@@ -644,7 +646,7 @@ export function createSandboxMcpServer(o: SandboxMcpOptions): SandboxMcpServer {
     { name: o.name ?? 'moca-sandbox', version: o.version ?? '0.0.0' },
     { capabilities: { tools: { listChanged: true } }, instructions: sandboxRules(ws, mode) },
   );
-  server.oninitialized = () =>
+  server.oninitialized = () => {
     write({
       v: 2,
       event: 'session',
@@ -655,6 +657,12 @@ export function createSandboxMcpServer(o: SandboxMcpOptions): SandboxMcpServer {
       mocactl: o.version ?? '0.0.0',
       run: o.runId ?? null,
     });
+    try {
+      o.initialized?.();
+    } catch {
+      // An observer never fails the handshake.
+    }
+  };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     const m = toolMode();

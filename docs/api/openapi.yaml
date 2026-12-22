@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.61.0
+  version: 1.62.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -6357,6 +6357,11 @@ paths:
         §8.1). The optional body `{ "activity": false }` mints without moving the deadline; a
         non-boolean `activity` is refused (400).
 
+        `scope: ["lease-hint"]` (1.61.0) mints a hint-only token: the relay accepts it on
+        `LeaseHint` alone and answers every other call `PERMISSION_DENIED`. It is never activity
+        (`activity: true` with it is refused, 400) and lives at most 300 s. Send `activity: false`
+        with it: an older control plane ignores `scope` and mints an `exec` token.
+
         A sandbox whose worker won't come back without someone acting is refused (1.43.0,
         self-serve templates design §7.4): on a deployment with template hosts, when the
         sandbox's build is a host's, the relay's presence does not list its worker, and the build
@@ -6405,6 +6410,14 @@ paths:
                   description: >-
                     false: mint without counting as activity (the deadline does not move); for
                     mints that run no command, e.g. a lease keepalive
+                scope:
+                  type: array
+                  items: { type: string, enum: [exec, lease-hint] }
+                  minItems: 1
+                  maxItems: 1
+                  default: [exec]
+                  description: >-
+                    exactly ["exec"] or ["lease-hint"] (1.61.0); anything else is refused (400)
       responses:
         '400': { $ref: '#/components/responses/BadRequest' }
         '200':
@@ -6416,6 +6429,14 @@ paths:
                 required: [token, expiresAt, sandboxExpiresAt, execEndpoint, wrk, wsk, execCa]
                 properties:
                   token: { type: string, description: 'JWT, typ moca-sandbox+jwt' }
+                  scope:
+                    type: array
+                    items: { type: string, enum: [exec, lease-hint] }
+                    minItems: 1
+                    maxItems: 1
+                    description: >-
+                      the token's scope, as asked for (1.61.0); absent from an older control plane,
+                      whose token is exec
                   expiresAt: { type: integer, description: epoch seconds }
                   sandboxExpiresAt:
                     type: integer

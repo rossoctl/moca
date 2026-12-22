@@ -23,9 +23,10 @@ import {
   type ExecConnOptions,
   type ExecResult,
   type LeaseEvent,
+  type LeaseHint,
   type LeaseStatusView,
 } from '@moca/sandbox-client';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api/errors.js';
 import { DEFAULT_CONFIG, saveAuth, saveConfig } from '../src/config.js';
 import { SandboxApiClient, type SbxToken } from '../src/sbx/api.js';
@@ -34,6 +35,7 @@ import { jwtMode, sandboxTokenFn, type ExecFactory } from '../src/sbx/exec.js';
 import { busyRetries } from '../src/sbx/run.js';
 import { readImages } from '../src/sbx/mcp.js';
 import { readRecords, recordCall } from '../src/sbx/recorder.js';
+import type { ProcessProbe } from '../src/sbx/hint.js';
 import { fakeExecRelay } from '../../sandbox-client/test/helpers/fake-relay.js';
 import { conditions } from '../../sandbox-relay/test/helpers/conditions.js';
 import {
@@ -43,13 +45,18 @@ import {
   SBX,
   TOKEN,
   TOKEN_IAT,
+  bound,
+  cleanupTmp,
   fakeCp,
   leaseEnd,
+  probeOf,
   sandbox,
   setup,
   URL_,
 } from './helpers/sbx.js';
-import { nextTurn } from './helpers/until.js';
+import { nextTurn, until } from './helpers/until.js';
+
+afterEach(cleanupTmp);
 
 const res = (over: Partial<ExecResult> = {}): ExecResult => ({
   stdout: Buffer.from('out\n'),
@@ -1284,6 +1291,7 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     const recs = readRecords(paths.stateDir, SBX);
     expect(recs).toMatchObject([
       { v: 2, event: 'session', sbx: SBX, client: { name: 't', version: '0' }, run: null },
+      { v: 2, event: 'agent', sbx: SBX, agent: 't' },
       { v: 2, event: 'call', tool: 'bash', execs: 1, ok: true, n: 1 },
       { v: 2, event: 'call', tool: 'sandbox_info', execs: 0, n: 2, exec: [] },
       { v: 2, event: 'session_end', sbx: SBX, why: 'eof' },
@@ -1452,7 +1460,8 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
   };
   /**
    * A lease sandbox's MCP session: each token mint takes the next of `modes` (the last repeats);
-   * a `remint` command forces a mint, as the exec client's retry does.
+   * with `optIn`, the startup mint comes first and also takes `modes[0]`. A `remint` command forces
+   * a mint, as the exec client's retry does. `started()` waits for the first keepalive.
    */
   function leaseSession(
     modes: string[],
@@ -1469,19 +1478,35 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
       token?: Record<string, unknown>;
       /** Extra fields on the sandbox record. */
       sandbox?: Record<string, unknown>;
+      /** The lease hint's answer (default OK). */
+      hint?: () => Promise<void>;
+      /** The working directory: a binding there gets the session record. */
+      cwd?: string;
+      /** The SIGTERM seam: the test calls the handler it is given. */
+      onTerminate?: (fn: () => void) => () => void;
+      probe?: ProcessProbe;
+      /** MOCACTL_SBX_LEASE_HINTS=1: the startup beat. */
+      optIn?: boolean;
+      /** session-end's bound. */
+      sessionEndMs?: number;
+      /** Sees each hint's signal. */
+      onHint?: (signal?: AbortSignal) => void;
     } = {},
   ) {
-    const { home, env, io } = setup();
+    const s0 = setup();
+    const { home, io, paths } = s0;
+    const env = over.optIn ? { ...s0.env, MOCACTL_SBX_LEASE_HINTS: '1' } : s0.env;
     let minted = 0;
+    const startup = over.optIn === true && (over.record?.() ?? 'lease') !== 'per-exec';
     const cp = fakeCp({
-      [`POST /v1/sandboxes/${SBX}/token`]: () => ({
-        status: 200,
-        body: {
-          ...TOKEN,
-          ...over.token,
-          token: modeJwt(modes[Math.min(minted++, modes.length - 1)]!),
-        },
-      }),
+      [`POST /v1/sandboxes/${SBX}/token`]: () => {
+        const n = minted++;
+        const k = startup ? Math.max(0, n - 1) : n;
+        return {
+          status: 200,
+          body: { ...TOKEN, ...over.token, token: modeJwt(modes[Math.min(k, modes.length - 1)]!) },
+        };
+      },
       [`GET /v1/sandboxes/${SBX}`]: () => ({
         status: 200,
         body: sandbox({ mode: over.record?.() ?? 'lease', ...over.sandbox }),
@@ -1492,37 +1517,54 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     const processOps: string[] = [];
     const signals: (AbortSignal | undefined)[] = [];
     let keepalives = 0;
-    const factory: ExecFactory = (o) => ({
-      exec: async (command) => {
-        await o.token({ force: command === 'remint', minValidS: 60, activity: true });
-        flags.push(typeof o.keepalive === 'function' ? o.keepalive() : Boolean(o.keepalive));
-        return res({ stderr: Buffer.alloc(0) });
-      },
-      close: () => {},
-      leaseControl: async (op, _token, x) => {
-        ops.push(op);
-        signals.push(x?.signal);
-        if (op === 'reset' && over.reset) return over.reset(x?.signal);
-        // A reset of the live lease leaves its end pending, as the worker does (spec §5).
-        return op === 'reset' ? { ...ACTIVE, state: 'none', pending: RESET_END } : ACTIVE;
-      },
-      leaseKeepalive: async () => {
-        keepalives++;
-        if (over.keepaliveAsks) await o.token({ force: false, minValidS: 60, activity: false });
-        await over.keepalive?.();
-      },
-      process: (async (op: string) => {
-        await o.token({ force: false, minValidS: 60, activity: true });
-        processOps.push(op);
-        return { result: [], lease: [] };
-      }) as never,
-    });
+    const keepaliveArgs: unknown[] = [];
+    const hints: { h: LeaseHint; deadlineMs?: number }[] = [];
+    const conns: ExecConnOptions[] = [];
+    const factory: ExecFactory = (o) => (
+      conns.push(o),
+      {
+        exec: async (command) => {
+          await o.token({ force: command === 'remint', minValidS: 60, activity: true });
+          flags.push(typeof o.keepalive === 'function' ? o.keepalive() : Boolean(o.keepalive));
+          return res({ stderr: Buffer.alloc(0) });
+        },
+        close: () => {},
+        leaseControl: async (op, _token, x) => {
+          ops.push(op);
+          signals.push(x?.signal);
+          if (op === 'reset' && over.reset) return over.reset(x?.signal);
+          // A reset of the live lease leaves its end pending, as the worker does (spec §5).
+          return op === 'reset' ? { ...ACTIVE, state: 'none', pending: RESET_END } : ACTIVE;
+        },
+        leaseKeepalive: async (s) => {
+          keepalives++;
+          keepaliveArgs.push(s);
+          if (over.keepaliveAsks) await o.token({ force: false, minValidS: 60, activity: false });
+          await over.keepalive?.();
+        },
+        process: (async (op: string) => {
+          await o.token({ force: false, minValidS: 60, activity: true });
+          processOps.push(op);
+          return { result: [], lease: [] };
+        }) as never,
+        leaseHint: async (h, x) => {
+          hints.push({ h, ...(x?.deadlineMs !== undefined ? { deadlineMs: x.deadlineMs } : {}) });
+          over.onHint?.(x?.signal);
+          await over.hint?.();
+        },
+      }
+    );
     const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
     const served = sbxMain(['mcp', '--sandbox', SBX], env, io, {
       home,
       fetchImpl: over.fetchWrap ? over.fetchWrap(cp.fetchImpl) : cp.fetchImpl,
       execFactory: factory,
       mcpTransport: serverSide,
+      ...(over.cwd !== undefined ? { cwd: over.cwd } : {}),
+      ...(over.onTerminate ? { onTerminate: over.onTerminate } : {}),
+      ...(over.probe ? { probe: over.probe } : {}),
+      ...(over.sessionEndMs !== undefined ? { mcpSessionEndMs: over.sessionEndMs } : {}),
+      monotonicUs: () => 987_654_321n,
     });
     const client = new Client({ name: 't', version: '0' });
     const bash = (command: string) =>
@@ -1531,6 +1573,7 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
       }>;
     return {
       io,
+      paths,
       served,
       client,
       bash,
@@ -1539,6 +1582,10 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
       processOps,
       signals,
       keepalives: () => keepalives,
+      keepaliveArgs,
+      hints,
+      conns,
+      started: () => until(() => keepalives > 0),
       mints: () => minted,
       mintBodies: () =>
         cp.calls.filter((c) => c.path === `/v1/sandboxes/${SBX}/token`).map((c) => c.body),
@@ -1573,6 +1620,248 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  /** This process, as the session record's probe reads it. */
+  const SELF = probeOf({ [process.pid]: 'Mon Dec 21 09:00:00 2026' });
+
+  it('opted in, starts its session at startup: a no-activity mint, a keepalive at once, the agent once known (lease hints §3.3)', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const m = leaseSession(['lease'], { optIn: true });
+      await m.started(); // before any client: the startup mint and its keepalive
+      expect(m.mintBodies()).toEqual([{ activity: false }]);
+      const session = m.conns[0]!.sessionId!;
+      expect(session).toMatch(/^ms_[0-9a-f]{32}$/);
+      expect(m.keepaliveArgs).toEqual([{ sessionId: session }]);
+      await m.connect(); // clientInfo: { name: 't' }
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(m.keepaliveArgs.at(-1)).toEqual({ sessionId: session, agent: 't' });
+      await m.bash('echo'); // a command never runs on the no-activity token: one activity mint
+      expect(m.mintBodies()).toEqual([{ activity: false }, undefined]);
+      expect(m.conns).toHaveLength(1);
+      await m.client.close();
+      expect(await m.served).toBe(0);
+      expect(m.io.errs).toEqual([]);
+      const recs = readRecords(m.paths.stateDir, SBX);
+      expect(recs.find((r) => r.event === 'keepalive_start')).toMatchObject({
+        mcp_session: session,
+        from: 'startup',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('not opted in, the session starts at the first call, as before; Execs and keepalives carry it', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const m = leaseSession(['lease']);
+      await m.connect();
+      await m.client.ping();
+      expect(m.mintBodies()).toEqual([]);
+      await m.bash('echo');
+      expect(m.mintBodies()).toEqual([undefined]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(m.keepaliveArgs).toEqual([{ sessionId: m.conns[0]!.sessionId, agent: 't' }]);
+      await m.client.close();
+      await m.served;
+      expect(
+        readRecords(m.paths.stateDir, SBX).find((r) => r.event === 'keepalive_start'),
+      ).toMatchObject({ from: 'first call' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the binding's leaseHints opts in too", async () => {
+    const root = bound({ extra: { leaseHints: true } });
+    const m = leaseSession(['lease'], { cwd: root, probe: SELF });
+    await m.started();
+    expect(m.mintBodies()).toEqual([{ activity: false }]);
+    await m.connect();
+    await m.client.close();
+    await m.served;
+  });
+
+  it('a call during a startup opening that fails waits for it, opens on its own, and starts the session', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let fail!: () => void;
+      let reached!: () => void;
+      const atMint = new Promise<void>((r) => (reached = r));
+      let n = 0;
+      const m = leaseSession(['lease'], {
+        optIn: true,
+        fetchWrap: (f) =>
+          (async (input: string | URL, init?: RequestInit) => {
+            const mint = init?.method === 'POST' && String(input).endsWith('/token');
+            if (mint && n++ === 0) {
+              reached();
+              return new Promise<Response>(
+                (_, reject) => (fail = () => reject(new TypeError('fetch failed'))),
+              );
+            }
+            return f(input, init);
+          }) as typeof fetch,
+      });
+      await m.connect();
+      await atMint;
+      const call = m.bash('echo');
+      await m.client.ping();
+      expect(n).toBe(1); // the call waits on the startup opening
+      fail();
+      expect((await call).content[0]!.text).toBe('out\n');
+      expect(n).toBe(2);
+      expect(m.keepalives()).toBe(0);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(m.keepalives()).toBe(1);
+      expect(m.keepaliveArgs[0]).toMatchObject({ sessionId: m.conns[0]!.sessionId });
+      await m.client.close();
+      await m.served;
+      expect(m.io.errs).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('publishes a v1 record under .sbx/run; at stdin close removes it, then sends session-end', async () => {
+    const root = bound();
+    let present: boolean | undefined;
+    let f = '';
+    const m = leaseSession(['lease'], {
+      cwd: root,
+      probe: SELF,
+      hint: async () => {
+        present = existsSync(f);
+      },
+    });
+    await m.connect();
+    await m.client.ping();
+    await m.bash('echo');
+    const session = m.conns[0]!.sessionId!;
+    f = join(root, '.sbx', 'run', `${session}.json`);
+    expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({
+      v: 1,
+      session_id: session,
+      agent: 't',
+      pid: process.pid,
+      ppid: process.ppid,
+      start_time: 'Mon Dec 21 09:00:00 2026',
+      sandbox_id: SBX,
+      created_at: expect.any(String),
+    });
+    expect(m.hints).toEqual([]);
+    await m.client.close(); // stdin closed
+    expect(await m.served).toBe(0);
+    expect(m.hints).toEqual([
+      {
+        h: {
+          sessionId: session,
+          kind: 'session-end',
+          seq: 987_654_321,
+          agent: 't',
+          atUnixMs: expect.any(Number),
+        },
+        deadlineMs: 2_000,
+      },
+    ]);
+    expect(present).toBe(false); // the record went first
+    expect(existsSync(f)).toBe(false);
+    expect(m.io.errs).toEqual([]);
+    expect(readRecords(m.paths.stateDir, SBX).at(-1)).toMatchObject({
+      event: 'session_end',
+      hint: 'sent',
+    });
+  });
+
+  it('a probe that cannot read writes no record, said once', async () => {
+    const root = bound();
+    const m = leaseSession(['lease'], {
+      cwd: root,
+      probe: { alive: () => true, startTime: () => undefined },
+    });
+    await m.connect();
+    await m.bash('echo');
+    await m.client.close();
+    await m.served;
+    expect(existsSync(join(root, '.sbx', 'run'))).toBe(false);
+    expect(m.io.errs).toEqual([
+      "sbx mcp: no session record for `sbx hint`: this process's start time is unreadable",
+    ]);
+  });
+
+  it('sends session-end on SIGTERM, and stops serving', async () => {
+    let term: (() => void) | undefined;
+    let off = 0;
+    const m = leaseSession(['lease'], {
+      onTerminate: (fn) => {
+        term = fn;
+        return () => void off++;
+      },
+    });
+    await m.connect();
+    await m.bash('echo');
+    term!();
+    expect(await m.served).toBe(0);
+    expect(m.hints.map((x) => x.h.kind)).toEqual(['session-end']);
+    expect(off).toBe(1);
+    const recs = readRecords(m.paths.stateDir, SBX);
+    expect(recs.at(-1)).toMatchObject({ event: 'session_end', why: 'signal' });
+  });
+
+  it.each([
+    {
+      what: "an older relay's UNIMPLEMENTED is quiet",
+      err: () => LeaseControlError.fromStatus(12, 'unknown method LeaseHint'),
+      errs: [],
+      hint: 'unsupported',
+    },
+    {
+      what: 'another failure is said once',
+      err: () => new LeaseControlError('unavailable', 'relay down'),
+      errs: ['sbx mcp: session-end hint not sent (unavailable): relay down'],
+      hint: 'lost',
+    },
+  ])('session-end: $what, and shutdown goes on', async ({ err, errs, hint }) => {
+    const m = leaseSession(['lease'], {
+      hint: async () => {
+        throw err();
+      },
+    });
+    await m.connect();
+    await m.bash('echo');
+    await m.client.close();
+    expect(await m.served).toBe(0);
+    expect(m.hints).toHaveLength(1);
+    expect(m.io.errs).toEqual(errs);
+    expect(readRecords(m.paths.stateDir, SBX).at(-1)).toMatchObject({ event: 'session_end', hint });
+  });
+
+  it('a per-exec record sends no session-end; its Execs still carry the session', async () => {
+    const p = leaseSession(['per-exec'], { record: () => 'per-exec' });
+    await p.connect();
+    await p.bash('echo');
+    await p.client.close();
+    await p.served;
+    expect(p.mintBodies()).toEqual([undefined]);
+    expect(p.hints).toEqual([]);
+    expect(p.conns[0]!.sessionId).toMatch(/^ms_/);
+  });
+
+  it("session-end's bound lets shutdown go on when it never answers", async () => {
+    let signal: AbortSignal | undefined;
+    const m = leaseSession(['lease'], {
+      sessionEndMs: 0,
+      hint: () => new Promise<void>(() => {}),
+      onHint: (x) => (signal = x),
+    });
+    await m.connect();
+    await m.bash('echo');
+    await m.client.close();
+    expect(await m.served).toBe(0);
+    expect(signal?.aborted).toBe(true);
+    expect(m.io.errs).toEqual(['sbx mcp: session-end hint not sent: no answer in time']);
   });
 
   it('a failing keepalive is ignored and logged once', async () => {

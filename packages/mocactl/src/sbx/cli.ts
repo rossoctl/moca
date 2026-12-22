@@ -7,8 +7,10 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { randomUUID } from 'node:crypto';
 import {
   CALL_ID_RE,
+  LEASE_HINT_KINDS,
   MAX_STDIN_BYTES,
   q,
+  type LeaseHintKindName,
   WORKSPACE,
   type SandboxModeName,
 } from '@moca/sandbox-client';
@@ -71,12 +73,32 @@ import {
   cmdRun,
   parseTimeout,
   workspacePath,
+  type OnTerminate,
   type PutFile,
   type RunRetry,
 } from './run.js';
-import { readImages } from './mcp.js';
+import {
+  bounded,
+  HINT_BUDGET_MS,
+  hintSessions,
+  lostText,
+  monotonicUs,
+  pickSession,
+  realProbe,
+  recordHint,
+  sendHint,
+  type HintSessionRecord,
+  type ProcessProbe,
+} from './hint.js';
+import { leaseHintsEnv, readImages } from './mcp.js';
 import { PushError, repoRoot, type PullSelection } from './push.js';
-import { findSandboxFile, readBinding, readBoundSandbox, SANDBOX_ID_RE } from './state.js';
+import {
+  findSandboxFile,
+  readBinding,
+  readBindingFile,
+  readBoundSandbox,
+  SANDBOX_ID_RE,
+} from './state.js';
 import {
   checkBeforeRm,
   cmdPull,
@@ -226,6 +248,12 @@ a repository's sandbox, in the order you use it:
                                                  MOCACTL_SBX_READ_IMAGES=0: read describes an
                                                  image instead of sending it, for a model that
                                                  takes no images)
+  mocactl sbx hint turn-start|turn-end|waiting-on-user|session-end [--session S] [--sandbox SANDBOX]
+                                                 tell the lease where the agent's turn is (for
+                                                 agent hooks): the one live sbx mcp here, or
+                                                 --session S's; nothing with none or several; at
+                                                 most 5 s; always exits 0, saying why on stderr
+                                                 (--sandbox: the sandbox whose lease it is)
   mocactl sbx run [--sandbox SANDBOX] [--timeout S] [-- CMD ...]   run CMD (or the script on stdin) in /workspace
                                                  (CMD's words are quoted, so they run exactly as typed:
                                                  for pipes, $VARS or globs use stdin or -- sh -c '...';
@@ -649,6 +677,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   claude: "run Claude Code on this sandbox's tools",
   codex: "run Codex CLI on this sandbox's tools",
   mcp: 'the stdio MCP server for your agent',
+  hint: "report a turn's fact for the sandbox's lease",
   run: 'run a command in /workspace',
   put: 'write a file under /workspace',
   status: 'the files the sandbox has changed since the last pull, and their sizes',
@@ -807,6 +836,24 @@ export interface SbxDeps {
    * $VISUAL or $EDITOR, policyEditor).
    */
   editor?: (file: string) => Promise<number> | number;
+  /** `mcp`'s SIGTERM (default: the process's). */
+  onTerminate?: OnTerminate;
+  /** Whether a session record's process runs, and its start time (default: `ps`). */
+  probe?: ProcessProbe;
+  /** The host's monotonic clock in µs: a hint's `seq` (default process.hrtime). */
+  monotonicUs?: () => bigint;
+  /** `hint`'s whole budget (default HINT_BUDGET_MS from its start); tests abort their own. */
+  hintBudget?: () => AbortSignal;
+  /** Told when `hint` returns with a request still pending (its budget ran out): exit at once. */
+  leftPending?: () => void;
+  /** `mcp`'s bound on its shutdown `session-end` (default 2 s); tests only. */
+  mcpSessionEndMs?: number;
+}
+
+/** The root of the nearest binding up from `cwd` (where `.sbx/` is), if any. */
+function bindingRoot(cwd: string): string | undefined {
+  const f = findSandboxFile(cwd);
+  return f ? dirname(dirname(f)) : undefined;
 }
 
 /**
@@ -1092,6 +1139,7 @@ const SYNC_FLAGS: [
     | 'cache-drop'
     | 'lifetime'
     | 'fromfile'
+    | 'session'
   ),
   string[],
 ][] = [
@@ -1115,6 +1163,7 @@ const SYNC_FLAGS: [
   ['test-user', ['login']],
   ['renew-every', ['token']],
   ['fromfile', ['put']],
+  ['session', ['hint']],
 ];
 
 /** A whole number of seconds, at least 1, for `flag`; null (after saying why) when malformed. */
@@ -1219,6 +1268,7 @@ const SBX_OPTIONS = {
   verbose: { type: 'boolean' },
   sandbox: { type: 'string' },
   fromfile: { type: 'string' },
+  session: { type: 'string' },
   timeout: { type: 'string' },
   lease: { type: 'string' },
   wait: { type: 'boolean' },
@@ -1286,6 +1336,8 @@ async function sbxMainWith(
 ): Promise<number> {
   // A usage error shows the help of the command it is about (sbxCommandUsage), as --help does.
   const words = listForLs(typedWords(argv, SBX_OPTIONS));
+  // `hint` is a hook's call: its own parse, so every failure, a usage error included, exits 0.
+  if (words[0] === 'hint') return sbxHint(argv, env, io, deps);
   const usage = sbxCommandUsage(words, { forError: true }) ?? SBX_OVERVIEW;
   let parsed;
   try {
@@ -2128,6 +2180,11 @@ async function sbxMainWith(
     if (typeof found === 'number') return found;
     id = found;
   }
+  /** Where `get` and `doctor` look for the live `sbx mcp` sessions: the binding root, when it binds this sandbox. */
+  const hintsAt = (r: string | undefined) =>
+    r !== undefined && id !== undefined && readBoundSandbox(r) === id
+      ? { root: r, probe: deps.probe ?? realProbe }
+      : undefined;
   // claude and codex pass an explicit sandbox on to the `sbx mcp` they start: as the id it resolved
   // to, which codex's TOML can carry only because an id needs no escaping.
   const sandboxFlag = values.sandbox !== undefined ? id : undefined;
@@ -2239,7 +2296,7 @@ async function sbxMainWith(
         includeDeleted: values['include-deleted'] === true,
       });
     case 'get':
-      return cmdGet(ctx, id!, deps.execFactory);
+      return cmdGet(ctx, id!, deps.execFactory, hintsAt(bindingRoot(cwd)));
     case 'mode':
       return cmdMode(ctx, id!, arg as SandboxModeName, {
         ...(modeIdle !== undefined ? { idleTimeoutS: modeIdle } : {}),
@@ -2292,6 +2349,7 @@ async function sbxMainWith(
         deps.claudeVersion,
         deps.piVersion,
         deps.agentop,
+        hintsAt(bindingRoot(root ?? cwd)),
       );
     case 'token':
       return cmdToken(ctx, id!, renewEvery);
@@ -2309,8 +2367,20 @@ async function sbxMainWith(
         runRetry(env, deps, ctx),
         deps.putPartBytes,
       );
-    case 'mcp':
-      return cmdMcp(ctx, id!, deps.mcpTransport, deps.execFactory, readImages(env));
+    case 'mcp': {
+      const root = bindingRoot(cwd);
+      const optedIn =
+        root !== undefined &&
+        readBindingFile(join(root, '.sbx', 'sandbox.json'))?.leaseHints === true;
+      return cmdMcp(ctx, id!, deps.mcpTransport, deps.execFactory, readImages(env), {
+        ...(root !== undefined ? { hintRoot: root } : {}),
+        startupBeat: optedIn || leaseHintsEnv(env),
+        ...(deps.probe ? { probe: deps.probe } : {}),
+        ...(deps.monotonicUs ? { monotonicUs: deps.monotonicUs } : {}),
+        ...(deps.onTerminate ? { onTerminate: deps.onTerminate } : {}),
+        ...(deps.mcpSessionEndMs !== undefined ? { sessionEndMs: deps.mcpSessionEndMs } : {}),
+      });
+    }
     case 'claude':
       // As for codex: only an explicit --sandbox is passed on — without one, the `mocactl sbx mcp`
       // that claude starts resolves the binding itself, so the agent follows .sbx/sandbox.json as
@@ -2418,4 +2488,155 @@ export function parseUntil(raw: string, nowS: number): number | undefined {
       ? Number(raw)
       : Number.NaN;
   return Number.isSafeInteger(n) && n > nowS && n <= nowS + MAX_GRANT_SECONDS ? n : undefined;
+}
+
+/** `hint`'s flags: its own table, so a flag it does not take is its own (exit 0) refusal. */
+const HINT_OPTIONS = {
+  session: { type: 'string' },
+  sandbox: { type: 'string' },
+  'control-plane-url': { type: 'string' },
+  help: { type: 'boolean', short: 'h' },
+} satisfies ParseArgsConfig['options'];
+/** git's `.sbx/` check within `hint`'s budget. */
+const HINT_GIT_MS = 2_000;
+
+/**
+ * `mocactl sbx hint KIND` (lease hints spec §3.3): one hint on the direct path, for the session of
+ * the one live `sbx mcp` record here (or `--session`'s). A hook's call: it exits 0 on every
+ * outcome, with one stderr line when nothing was sent, and all of it (the login and its refresh,
+ * a name's lookup, the mint and the call) within one budget from its start. `seq` and
+ * `at_unix_ms` are stamped first.
+ */
+async function sbxHint(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  io: Io,
+  deps: SbxDeps,
+): Promise<number> {
+  const now = deps.now ?? Date.now;
+  const seq = (deps.monotonicUs ?? monotonicUs)();
+  const atUnixMs = now();
+  const deadlineAt = Date.now() + HINT_BUDGET_MS;
+  const budget = deps.hintBudget?.() ?? AbortSignal.timeout(HINT_BUDGET_MS);
+  const signal = deps.signal ? AbortSignal.any([deps.signal, budget]) : budget;
+  const stateDir = resolvePaths(env, deps.home ?? homedir()).stateDir;
+  let kind = 'hint';
+  let sbxId: string | undefined;
+  let session: string | null = null;
+  let live: number | undefined;
+  /** Ends the command: says why nothing was sent (unless already said), records it; exit 0. */
+  const done = (
+    outcome: 'sent' | 'skipped' | 'lost',
+    why?: string,
+    o: { said?: boolean; mintMs?: number; callMs?: number } = {},
+  ) => {
+    if (why !== undefined && !o.said) io.err(`sbx hint: ${kind} not sent${why}`);
+    if (sbxId !== undefined && SANDBOX_ID_RE.test(sbxId)) {
+      recordHint(
+        stateDir,
+        sbxId,
+        {
+          kind,
+          session,
+          seq: Number(seq),
+          at_unix_ms: atUnixMs,
+          outcome,
+          ...(why !== undefined ? { error: why.trim().replace(/^: /, '') } : {}),
+          ...(outcome === 'skipped' && live !== undefined ? { live } : {}),
+          ...(o.mintMs !== undefined ? { mint_ms: o.mintMs } : {}),
+          ...(o.callMs !== undefined ? { call_ms: o.callMs } : {}),
+        },
+        now,
+      );
+    }
+    if (budget.aborted) deps.leftPending?.();
+    return SBX_EXIT.ok;
+  };
+  try {
+    let parsed;
+    try {
+      parsed = parseArgs({
+        args: argv,
+        allowPositionals: true,
+        strict: true,
+        options: HINT_OPTIONS,
+      });
+    } catch (err) {
+      return done('skipped', `: ${sanitizeRemote((err as Error).message)}`);
+    }
+    const { values, positionals } = parsed;
+    if (values.help) {
+      io.out((sbxCommandUsage(['hint']) ?? '') + '\n');
+      return SBX_EXIT.ok;
+    }
+    const kinds = LEASE_HINT_KINDS as readonly string[];
+    if (positionals.length !== 2 || !kinds.includes(positionals[1]!)) {
+      const got = positionals[1] !== undefined ? ` (got '${sanitizeRemote(positionals[1])}')` : '';
+      return done('skipped', `: hint takes one KIND: ${LEASE_HINT_KINDS.join(', ')}${got}`);
+    }
+    kind = positionals[1]!;
+    const f = findSandboxFile(deps.cwd ?? process.cwd(), HINT_GIT_MS);
+    const root = f ? dirname(dirname(f)) : undefined;
+    const binding = f ? readBindingFile(f) : undefined;
+    const id = values.sandbox ?? binding?.id;
+    if (!id) return done('skipped', ': no sandbox is bound here');
+    const byName = !SANDBOX_ID_RE.test(id) && SANDBOX_NAME_RE.test(id) ? id : undefined;
+    if (!SANDBOX_ID_RE.test(id) && byName === undefined) {
+      return done('skipped', `: '${sanitizeRemote(id)}' is not a sandbox id (sbx-…) or name`);
+    }
+    const probe = deps.probe ?? realProbe;
+    const pick = (x: string): HintSessionRecord | string => {
+      const found = root ? hintSessions(root, x, probe).live : [];
+      live = found.length;
+      return pickSession(found, values.session);
+    };
+    let rec: HintSessionRecord | undefined;
+    if (byName === undefined) {
+      sbxId = id;
+      const p = pick(id);
+      if (typeof p === 'string') return done('skipped', `: ${p}`);
+      rec = p;
+      session = p.sessionId;
+    }
+    const boundUrl = values.sandbox === undefined ? binding?.controlPlaneUrl : undefined;
+    const flagUrl = values['control-plane-url'] || (env.MOCACTL_SBX_URL ? undefined : boundUrl);
+    const fromBinding = !values['control-plane-url'] && flagUrl !== undefined;
+    const opened = await bounded(
+      openSbx({ controlPlaneUrl: flagUrl }, env, io, deps, {
+        ...(fromBinding ? { urlFrom: '.sbx/sandbox.json' } : {}),
+      }),
+      signal,
+    );
+    // openSbx said why (no login, the control plane unreachable).
+    if (typeof opened === 'number') return done('lost', ': no login', { said: true });
+    if (byName !== undefined) {
+      const ctx: SbxCtx = { ...opened, io, json: false, signal };
+      const found = await bounded(resolveSandboxName(ctx, byName, { expired: false }), signal);
+      if (typeof found === 'number') return done('lost', ': no such sandbox', { said: true });
+      sbxId = found;
+      const p = pick(found);
+      if (typeof p === 'string') return done('skipped', `: ${p}`);
+      rec = p;
+      session = p.sessionId;
+    }
+    const r = await sendHint(opened.api, {
+      kind: kind as LeaseHintKindName,
+      sandboxId: sbxId!,
+      session: rec!,
+      seq,
+      atUnixMs,
+      signal,
+      deadlineAt,
+      now,
+      ...(deps.execFactory ? { factory: deps.execFactory } : {}),
+    });
+    const times = {
+      ...(r.mintMs !== undefined ? { mintMs: r.mintMs } : {}),
+      ...(r.callMs !== undefined ? { callMs: r.callMs } : {}),
+    };
+    if (r.error !== undefined) return done('lost', sanitizeRemote(r.error), times);
+    return done('sent', undefined, times);
+  } catch (err) {
+    return done('lost', sanitizeRemote(lostText(err, signal, HINT_BUDGET_MS)));
+  }
 }

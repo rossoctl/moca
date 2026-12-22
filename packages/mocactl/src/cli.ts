@@ -306,6 +306,10 @@ export interface MainDeps {
    * MOCACTL_DEBUG=http, and `run --record` wraps it. Nothing reads its presence as a sign of a test.
    */
   fetchImpl?: typeof fetch;
+  /** `sbx mcp`'s SIGTERM: runs the handler until the returned function is called. */
+  onTerminate?: (fn: () => void) => () => void;
+  /** `sbx hint` returned with a request pending (its budget ran out): exit without waiting. */
+  leftPending?: () => void;
 }
 
 export async function main(
@@ -417,6 +421,8 @@ async function mainWith(
       readStdinBytes: deps.readStdinBytes,
       loginHelpers: deps.loginHelpers,
       fetchImpl: deps.fetchImpl,
+      ...(deps.onTerminate ? { onTerminate: deps.onTerminate } : {}),
+      ...(deps.leftPending ? { leftPending: deps.leftPending } : {}),
     });
   }
   // A usage error shows the help of the command it is about, as --help does.

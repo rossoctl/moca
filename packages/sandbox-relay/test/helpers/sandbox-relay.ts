@@ -17,6 +17,7 @@ import {
   ReleaseResult,
   type ExecEvent,
   type ReleaseFrame,
+  type ReleaseResponse,
   type LeaseControlFrame,
   type LeaseHintFrame,
   type LeaseKeepaliveFrame,
@@ -471,6 +472,23 @@ export function abort(
   return new Promise<{ code: number; details: string }>((resolve) =>
     client.abort({ sandboxId, reqId }, md, (err) =>
       resolve(err ? { code: err.code, details: err.details } : { code: status.OK, details: '' }),
+    ),
+  ).finally(() => client.close());
+}
+
+export function release(
+  addr: string,
+  t: string | undefined,
+  sandboxId = 'sbx_default',
+): Promise<{ code: number; details: string; res?: ReleaseResponse }> {
+  const client = new SandboxExecClient(addr, credentials.createInsecure());
+  const md = new Metadata();
+  if (t !== undefined) md.set('authorization', `Bearer ${t}`);
+  return new Promise<{ code: number; details: string; res?: ReleaseResponse }>((resolve) =>
+    client.release({ sandboxId }, md, (err, res) =>
+      resolve(
+        err ? { code: err.code, details: err.details } : { code: status.OK, details: '', res },
+      ),
     ),
   ).finally(() => client.close());
 }
