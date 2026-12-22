@@ -14,6 +14,9 @@ plugins:
       - esModuleInterop=true
       - forceLong=number
       - useOptionals=none
+      # TypeScript 7.1 rejects ts-proto 2.6.1's Exact<> helper (TS2344/TS2536 in the
+      # generated stub). Dropping it only costs excess-property checks on create/fromPartial.
+      - useExactTypes=false
     exclude_types:
       - egress.v1
   # TypeScript (SBX0 clients) -- the same stubs for @moca/sandbox-client, which mocactl bundles
@@ -25,6 +28,7 @@ plugins:
       - esModuleInterop=true
       - forceLong=number
       - useOptionals=none
+      - useExactTypes=false # same TS 7.1 reason as above
     exclude_types:
       - egress.v1
   # Go (worker) — messages + gRPC service stubs.
