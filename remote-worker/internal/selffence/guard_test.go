@@ -1,0 +1,225 @@
+package selffence
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestDetachedBeforeAnyAttachDoesNotFence(t *testing.T) {
+	g, clk, fs := newTestGuard(t, nil)
+	g.Detached()
+	if n := clk.count(); n != 0 {
+		t.Fatalf("Detached before any Attached armed %d timers, want 0", n)
+	}
+	if got := fs.got(); len(got) != 0 {
+		t.Fatalf("fence called: %q", got)
+	}
+}
+
+func TestRelayLossFencesAfterSelfFenceAfter(t *testing.T) {
+	g, clk, fs := newTestGuard(t, nil)
+	g.Attached()
+	g.Detached()
+	if n := clk.count(); n != 1 {
+		t.Fatalf("armed %d timers, want 1", n)
+	}
+	tm := clk.timers[0]
+	if tm.d != 60*time.Second {
+		t.Fatalf("relay timer is %v, want 60s", tm.d)
+	}
+	if got := fs.got(); len(got) != 0 {
+		t.Fatalf("fence called before the timer fired: %q", got)
+	}
+	tm.fire()
+	got := fs.got()
+	if len(got) != 1 || got[0] != "relay lost for 1m0s" {
+		t.Fatalf("fence calls = %q, want one %q", got, "relay lost for 1m0s")
+	}
+	if !g.Healthy() {
+		t.Fatal("relay loss marked storage unhealthy")
+	}
+}
+
+func TestReattachCancelsTheRelayTimer(t *testing.T) {
+	g, clk, fs := newTestGuard(t, nil)
+	g.Attached()
+	g.Detached()
+	g.Attached()
+	tm := clk.timers[0]
+	if !tm.isStopped() {
+		t.Fatal("re-attach did not stop the relay timer")
+	}
+	// A Stop that lost the race with the expiry: the callback still runs, and must not fence.
+	tm.fire()
+	if got := fs.got(); len(got) != 0 {
+		t.Fatalf("a stopped relay timer fenced: %q", got)
+	}
+}
+
+// A second detach while one relay timer is pending keeps that timer: the relay has been gone
+// since the first, and re-arming would push the fence out.
+func TestSecondDetachKeepsThePendingTimer(t *testing.T) {
+	g, clk, fs := newTestGuard(t, nil)
+	g.Attached()
+	g.Detached()
+	g.Detached()
+	if n := clk.count(); n != 1 {
+		t.Fatalf("armed %d timers, want 1", n)
+	}
+	clk.timers[0].fire()
+	if got := fs.got(); len(got) != 1 {
+		t.Fatalf("fence calls = %q, want one", got)
+	}
+}
+
+// After a re-attach and a second loss, only the new timer fences: the old one's late callback
+// does not, though the guard is detached again.
+func TestOldRelayTimerDoesNotFenceASecondLoss(t *testing.T) {
+	g, clk, fs := newTestGuard(t, nil)
+	g.Attached()
+	g.Detached()
+	g.Attached()
+	g.Detached()
+	if n := clk.count(); n != 2 {
+		t.Fatalf("armed %d timers, want 2", n)
+	}
+	clk.timers[0].fire()
+	if got := fs.got(); len(got) != 0 {
+		t.Fatalf("the first loss's timer fenced the second: %q", got)
+	}
+	clk.timers[1].fire()
+	if got := fs.got(); len(got) != 1 {
+		t.Fatalf("fence calls = %q, want one", got)
+	}
+}
+
+func TestFenceRunsOnce(t *testing.T) {
+	g, clk, fs := newTestGuard(t, nil)
+	g.Attached()
+	g.Detached()
+	g.StorageLost("a")
+	clk.timers[0].fire()
+	g.StorageLost("b")
+	got := fs.got()
+	if len(got) != 1 || got[0] != "a" {
+		t.Fatalf("fence calls = %q, want one %q", got, "a")
+	}
+	if g.Healthy() {
+		t.Fatal("Healthy after StorageLost")
+	}
+}
+
+func TestStorageLostLatchesHealthy(t *testing.T) {
+	g, _, _ := newTestGuard(t, nil)
+	if !g.Healthy() {
+		t.Fatal("a new guard is not healthy")
+	}
+	g.StorageLost("x")
+	g.Attached()
+	if g.Healthy() {
+		t.Fatal("Healthy came back after StorageLost")
+	}
+}
+
+func TestDefaultsApplyToZeroConfig(t *testing.T) {
+	g := New(Config{}, func(string) {})
+	if g.cfg.SelfFenceAfter != 60*time.Second || g.cfg.ProbeEvery != 10*time.Second {
+		t.Fatalf("defaults = %v, %v; want 1m0s, 10s", g.cfg.SelfFenceAfter, g.cfg.ProbeEvery)
+	}
+	if g.cfg.AfterFunc == nil || g.cfg.Probe == nil {
+		t.Fatal("nil AfterFunc or Probe not defaulted")
+	}
+	if !strings.Contains(relayLostReason(g.cfg.SelfFenceAfter), "1m0s") {
+		t.Fatal("relay reason does not name the bound")
+	}
+}
+
+// fakeTimer is one AfterFunc call: the test fires it, and sees whether the guard stopped it.
+type fakeTimer struct {
+	d       time.Duration
+	f       func()
+	mu      sync.Mutex
+	stopped bool
+}
+
+func (t *fakeTimer) Stop() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	was := !t.stopped
+	t.stopped = true
+	return was
+}
+
+func (t *fakeTimer) isStopped() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stopped
+}
+
+// fire runs the callback as a real timer's goroutine would, whether or not it was stopped: a
+// stopped real timer cannot fire, but a Stop that loses the race with the expiry can.
+func (t *fakeTimer) fire() { t.f() }
+
+// fakeClock records every AfterFunc and announces each on armed, so a test can wait for the
+// guard to reach the timer it is about to fire.
+type fakeClock struct {
+	mu     sync.Mutex
+	timers []*fakeTimer
+	armed  chan *fakeTimer
+}
+
+func newFakeClock() *fakeClock { return &fakeClock{armed: make(chan *fakeTimer, 64)} }
+
+func (c *fakeClock) AfterFunc(d time.Duration, f func()) Timer {
+	t := &fakeTimer{d: d, f: f}
+	c.mu.Lock()
+	c.timers = append(c.timers, t)
+	c.mu.Unlock()
+	c.armed <- t
+	return t
+}
+
+func (c *fakeClock) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.timers)
+}
+
+// fences records the fence calls.
+type fences struct {
+	mu      sync.Mutex
+	reasons []string
+	called  chan struct{} // closed by the first call
+}
+
+func newFences() *fences { return &fences{called: make(chan struct{})} }
+
+func (f *fences) fence(reason string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reasons = append(f.reasons, reason)
+	if len(f.reasons) == 1 {
+		close(f.called)
+	}
+}
+
+func (f *fences) got() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.reasons...)
+}
+
+func newTestGuard(t *testing.T, probe func(string) error) (*Guard, *fakeClock, *fences) {
+	t.Helper()
+	clk, fs := newFakeClock(), newFences()
+	g := New(Config{
+		SelfFenceAfter: DefaultSelfFenceAfter,
+		ProbeEvery:     DefaultProbeEvery,
+		ProbePath:      "/shared/.probe-test",
+		AfterFunc:      clk.AfterFunc,
+		Probe:          probe,
+	}, fs.fence)
+	return g, clk, fs
+}
