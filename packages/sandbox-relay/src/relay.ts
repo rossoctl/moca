@@ -14,7 +14,12 @@ import {
   type ServerFrame,
   type WorkerFrame,
 } from '@moca/k8s-sandbox';
-import { TEMPLATE_WORKER_RE } from '@moca/control-plane';
+import {
+  SANDBOX_SCOPE_EXEC,
+  SANDBOX_SCOPE_LEASE_HINT,
+  TEMPLATE_WORKER_RE,
+  type SandboxScope,
+} from '@moca/control-plane';
 import type { WorkerVerdict } from './sandbox-auth.js';
 
 /**
@@ -79,8 +84,21 @@ export const LEASE_HINT_WINDOW_MS = 1_000;
  */
 export const LEASE_HINTS_PER_WINDOW = 16;
 
-/** Why routeHint did not write a hint, and how many it did write. */
+/**
+ * The most often the relay logs its hint counts, the totals since it started: one line per this,
+ * and only once a hint has arrived since the previous line.
+ */
+export const LEASE_HINT_LOG_MS = 60_000;
+
+/**
+ * What routeHint has done: the hints it took, by the token's scope, and what became of each.
+ * received* add up to forwarded plus the four drop reasons; a workload refusal throws uncounted.
+ */
 export interface HintCounts {
+  /** From an exec-scope sandbox token. */
+  receivedExec: number;
+  /** From a hint-only (lease-hint scope) token. */
+  receivedLeaseHint: number;
   forwarded: number;
   /** No worker attached for the sandbox. */
   noWorker: number;
@@ -177,6 +195,8 @@ export interface RelayDeps {
    * is monotonic: a wall clock stepped back must not hold keepalives off. Tests set one.
    */
   now?: () => number;
+  /** The wall clock in epoch ms, for the hint count line's started_ms and now_ms. Defaults to Date.now. */
+  wallNow?: () => number;
   /** In [0, 1): picks each session's refresh jitter. Defaults to Math.random; tests set one. */
   random?: () => number;
 }
@@ -392,9 +412,15 @@ export interface Relay {
    * A lease hint: `request`, the client's encoded LeaseHintRequest, forwarded unchanged with the
    * token's `workspaceKey`. Fire-and-forget, as routeKeepalive: a hint not written (no worker, a
    * worker without LEASE_HINTS_CAPABILITY, a failed write) is counted in hintCounts, not thrown.
-   * Throws PERMISSION_DENIED only for a workload sandbox.
+   * Throws PERMISSION_DENIED only for a workload sandbox. `scope` is the caller's token's, for the
+   * counts. At most every LEASE_HINT_LOG_MS, and at drain, the totals are logged.
    */
-  routeHint(sandboxId: string, workspaceKey: string, request: Uint8Array): void;
+  routeHint(
+    sandboxId: string,
+    workspaceKey: string,
+    request: Uint8Array,
+    scope: SandboxScope,
+  ): void;
   /** What routeHint has done since the relay started. */
   hintCounts(): Readonly<HintCounts>;
   /**
@@ -418,6 +444,7 @@ export function createRelay(deps: RelayDeps): Relay {
   const sessions = new Map<string, Parked>();
   const timers = deps.timers ?? defaultTimers;
   const now = deps.now ?? (() => performance.now());
+  const wallNow = deps.wallNow ?? Date.now;
   const random = deps.random ?? Math.random;
   const refreshMs = deps.presenceRefreshMs;
   if (
@@ -957,21 +984,65 @@ export function createRelay(deps: RelayDeps): Relay {
   }
 
   const hints: HintCounts = {
+    receivedExec: 0,
+    receivedLeaseHint: 0,
     forwarded: 0,
     noWorker: 0,
     noCapability: 0,
     writeFailed: 0,
     rateLimited: 0,
   };
+  const startedMs = wallNow();
+  // The timer for the next count line: armed by the first hint since start or the last line, so an
+  // idle relay holds no timer and logs nothing. Wrapped: a fake timer's handle may be falsy.
+  let hintLog: { handle: unknown } | undefined;
+  let hintLogStopped = false;
 
-  function routeHint(sandboxId: string, workspaceKey: string, request: Uint8Array): void {
+  function logHints(): void {
+    hintLog = undefined;
+    const h = hints;
+    console.log(
+      `lease hint counts: started_ms=${startedMs} now_ms=${wallNow()} ` +
+        `received_exec=${h.receivedExec} received_lease_hint=${h.receivedLeaseHint} ` +
+        `forwarded=${h.forwarded} no_worker=${h.noWorker} no_capability=${h.noCapability} ` +
+        `rate_limited=${h.rateLimited} write_failed=${h.writeFailed}`,
+    );
+  }
+
+  function routeHint(
+    sandboxId: string,
+    workspaceKey: string,
+    request: Uint8Array,
+    scope: SandboxScope,
+  ): void {
     const parked = sessions.get(sandboxId);
+    if (parked) {
+      const refused = leaseOnWorkload(sandboxId, parked, 'lease hint');
+      if (refused) throw refused;
+    }
+    switch (scope) {
+      case SANDBOX_SCOPE_EXEC:
+        hints.receivedExec += 1;
+        break;
+      case SANDBOX_SCOPE_LEASE_HINT:
+        hints.receivedLeaseHint += 1;
+        break;
+      default: {
+        // A new scope must be counted here first.
+        const unknown: never = scope;
+        throw new Error(`lease hint: unknown token scope ${String(unknown)}`);
+      }
+    }
+    if (!hintLog && !hintLogStopped) {
+      const handle = timers.setTimeout(logHints, LEASE_HINT_LOG_MS);
+      // A count line is no reason to keep the process up.
+      (handle as { unref?: () => void } | undefined)?.unref?.();
+      hintLog = { handle };
+    }
     if (!parked) {
       hints.noWorker += 1;
       return;
     }
-    const refused = leaseOnWorkload(sandboxId, parked, 'lease hint');
-    if (refused) throw refused;
     if (!parked.capabilities.includes(LEASE_HINTS_CAPABILITY)) {
       hints.noCapability += 1;
       if (!parked.hintDropLogged) {
@@ -1027,6 +1098,14 @@ export function createRelay(deps: RelayDeps): Relay {
 
   async function drain(graceMs = EXEC_DRAIN_GRACE_MS): Promise<void> {
     draining = true;
+    // The count line first, so a hung teardown below cannot lose it. The servers take no new calls
+    // by now, but grpc-js can still run handlers for calls already open: those few hints are
+    // counted, not logged.
+    hintLogStopped = true;
+    if (hintLog) {
+      timers.clearTimeout(hintLog.handle);
+      logHints();
+    }
     // The Execs already in flight first: `draining` refuses new ones from here on, so this waits on
     // a set that only shrinks, and a stream that dies meanwhile ends its own Execs through teardown.
     if (inflight > 0 && graceMs > 0) {

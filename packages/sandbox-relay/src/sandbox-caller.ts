@@ -16,7 +16,13 @@ import {
   type ReleaseRequest,
   type ReleaseResponse,
 } from '@moca/k8s-sandbox';
-import type { SandboxModeName, SandboxTokenClaims, SetModeClaims } from '@moca/control-plane';
+import {
+  SANDBOX_SCOPE_EXEC,
+  SANDBOX_SCOPE_LEASE_HINT,
+  type SandboxModeName,
+  type SandboxTokenClaims,
+  type SetModeClaims,
+} from '@moca/control-plane';
 import {
   LEASE_PROCESSES_CAPABILITY,
   LEASE_SESSION_ID_MAX_BYTES,
@@ -916,7 +922,11 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
       throw grpcError(status.INVALID_ARGUMENT, 'lease hint: kind is required');
     }
     checkSessionId('lease hint', req.sessionId);
-    relay.routeHint(req.sandboxId, claims.wsk, request);
+    // A token verified here holds exec or lease-hint; one holding exec counts as exec.
+    const scope = claims.scope.includes(SANDBOX_SCOPE_EXEC)
+      ? SANDBOX_SCOPE_EXEC
+      : SANDBOX_SCOPE_LEASE_HINT;
+    relay.routeHint(req.sandboxId, claims.wsk, request, scope);
   }
 
   /** INVALID_ARGUMENT for a session id the relay will not key coalescing on: too long, or with NUL. */
