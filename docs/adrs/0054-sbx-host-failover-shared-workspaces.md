@@ -49,8 +49,9 @@ Facts that shape the choice:
    any host that holds the build.
 3. **Single-host ownership per build, with an epoch.** The ownership record is part of placement.
    The epoch goes up when the owning host changes. The relay refuses an attach with a lower epoch,
-   and an ownership move and an attach can't interleave (conditional writes on the record and the
-   presence key). The check fails closed: an unreadable or missing record, or a signed token with no
+   and an ownership move and an attach can't interleave: both serialize on the per-build ownership
+   record, which carries a bounded `live` marker the relay refreshes, so a dead host's marker
+   expires instead of blocking the move. The check fails closed: an unreadable or missing record, or a signed token with no
    epoch, is refused. It covers signed worker tokens only; static-token workers (declared
    templates, and the default template until it is copied builds) stay pinned to their host. The
    relay is upgraded first, and the worker enforces it: a relay with the check acknowledges an

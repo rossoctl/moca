@@ -1,6 +1,6 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.8 — December 22, 2026
+Version: 0.9 — December 22, 2026
 Status: Draft, for review. Nothing built.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
@@ -25,6 +25,9 @@ v0.8: the worker enforces the relay upgrade through a relay `welcome` on attach,
 show an old or idle relay (§10); a move and an attach can't interleave (§6.2); the detection step in
 acceptance 1's budget (§1.2); the disk rule's inputs named (§5, §8); measured eviction stated as
 measured (§6.3, §6.4, §6.7).
+v0.9: the move/attach guard serializes on the per-build ownership key with a bounded `live`
+marker, not on presence (§6.2); `SH_WELCOME_SECONDS` and what a worker does without a welcome
+(§10 item 4); the janitor frees nothing on a shared root (§6.3).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -220,12 +223,20 @@ no exec, so it starts no VM.
 worker detached (§6.4), so normally no session is live at the move. The race is an old worker
 re-attaching at the moment of the move, possibly through a different relay process (the relay may
 run as one process per host, or as a shared deployment), and one relay can't close another's
-session. So both sides are conditional writes on the same two keys in Redis: the move bumps the
-epoch only if the build's worker id has no live presence record, and the relay writes presence
-only if the record's epoch is still the one it checked at attach (one transaction each, watching
-both keys). Whichever lands second fails: an aborted move is retried on the next pass (the worker
-is live again, so the orphan is cancelled), and a refused presence write closes the attach as
-stale. Within one relay process, a higher-epoch attach that finds a live session for the same id
+session. Presence can't be the guard: it is one hash for every sandbox (`sh:sandbox:records`,
+`harness/src/pool-records.ts:21`), rewritten by every attached worker on a 30 s refresh
+(`PRESENCE_REFRESH_MS`, `relay.ts:272`), and its fields have no expiry, so a dead per-host relay's
+fields never clear (`pool-records.ts:142,164`). So both sides serialize on the **one per-build
+ownership key**, which carries the attach marker itself: `owner = {host, epoch, live: {at}}`. The
+relay writes `live.at` when it accepts the attach and refreshes it with each presence refresh, in a
+transaction that `WATCH`es only that key and writes only if the epoch is still the one it checked.
+`live` counts as live for `SH_OWNER_LIVE_SECONDS` (90 s, three refreshes) after `at`. The move
+`WATCH`es the same key and bumps the epoch only when `live` is absent or older than that. Whichever
+lands second fails, and the conflict is that build's alone: an aborted move is retried on the next
+pass (the worker is live again, so the orphan is cancelled); an aborted relay write re-reads the
+record, retries if the epoch did not move, and closes the attach as stale if it did. A dead host's
+marker expires on its own, long before `T_fence`, so the crash path is never blocked by it. The
+relay clears `live` on a clean detach. Within one relay process, a higher-epoch attach that finds a live session for the same id
 (possible only once that session's presence has lapsed) tears the old session down first and
 installs the new one under the identity guard the presence retry already uses
 (`const live = () => sessions.get(id) === session`, `relay.ts:478`), so the old session's in-flight
@@ -277,8 +288,10 @@ With its flag off, attaches are checked as today and no epoch is read.
 relay's `welcome`, §10 item 4). Today a worker ends open leases at
 start (the `LeaseEndWorkerRestart` end, `lease_event.go:338-348`), which writes `.lease-state` on the shared root. That step moves to
 after a successful attach (with a current epoch). The same holds for the worker's idle workspace
-reclaim (`SH_WORKSPACE_IDLE`) and the janitor: they touch shared workspaces only for a build this
-host owns.
+reclaim (`SH_WORKSPACE_IDLE`): it runs only in a worker that has adopted the shared root, so only
+for a build this host owns. The host janitor (`deploy/sbx/janitor.sh`) never attaches and so never
+sees a `welcome`; on a shared root it frees nothing and leaves reclaim to the owning worker. It
+ships with the worker change (§10 item 2).
 
 ### 6.4 Crash takeover
 
@@ -425,6 +438,8 @@ host as normal. The user sees a lease end with a new reason, `host_moved`, so th
 | ------------------------------ | ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `SBX_SHARED`                   | host bundle             | unset (feature off) | Shared root for workspaces and the distribution copy                                                                                                                                                         |
 | `SH_FAILOVER`                  | control plane and relay | off                 | Control plane: allow ownership moves of orphaned builds. Relay: enforce the epoch check on signed-token attaches (§6.2), and only then send `welcome` with `epoch_checked: true` (§10 item 4)                |
+| `SH_OWNER_LIVE_SECONDS`        | control plane and relay | 90                  | How long a relay's `live` marker on the ownership record holds a move off after its last refresh (§6.2)                                                                                                      |
+| `SH_WELCOME_SECONDS`           | worker                  | 10                  | No `welcome` with `epoch_checked: true` this long after the Hello: end the stream and re-dial (§10 item 4)                                                                                                   |
 | `SH_COPY_DISK_MARGIN_GB`       | control plane           | 10                  | Free disk kept above a host's `diskFloorGb` after a copy, or the copy isn't assigned (§5)                                                                                                                    |
 | `SH_FAILOVER_MARGIN_SECONDS`   | control plane           | 30                  | Added to the largest reported fence time                                                                                                                                                                     |
 | `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`)       | 60                  | No relay for this long: kill VMs, close workspaces                                                                                                                                                           |
@@ -529,8 +544,11 @@ target.
    while its own `SH_FAILOVER` is on, and only to a worker whose Hello advertises it (a new
    capability, as `sbx:lease-hints-v1` gates the hint frame), so old workers never see it. A
    worker with `SBX_SHARED` set serves nothing and touches no shared state until it has that
-   welcome (§6.3's attach-before-write rule). From an old relay it never comes, so the worker
-   detaches after a bound and logs it. Only new workers can reach the shared workspaces (the layout
+   welcome (§6.3's attach-before-write rule). From an old relay it never comes: a worker with no
+   welcome within `SH_WELCOME_SECONDS` (10 s) of its Hello ends the stream, logs it, and re-dials
+   with its usual backoff, in the same process. It does not exit: it has written nothing shared, so
+   there is nothing to fence, and exiting would only spend systemd's restart budget. A welcome with
+   `epoch_checked: false` is handled the same way. Only new workers can reach the shared workspaces (the layout
    is new), so every possible writer demands the welcome, and an old relay fails closed on its own,
    with no enumeration of relays. A worker upgraded before its relay loses availability, not
    safety. The control plane's `SH_FAILOVER` is then an operator switch, not the safety gate. `503 host_unavailable` and the `host_moved` lease end are client-visible: they get
@@ -565,8 +583,8 @@ holder, not only the builder).
   at about 300 MiB/s; it costs about 70 s and about 20 GiB of disk per host for a 16 GiB build (§9.2).
 - **Ownership is per build**, not per workspace: a build runs on one host, so one record covers all
   of its sandboxes (§6.2). It is part of placement; the epoch bumps only on a change of host.
-- **A move and an attach can't interleave**: conditional writes on the ownership record and the
-  presence key; within one relay, a higher-epoch attach displaces a lapsed session under the
+- **A move and an attach can't interleave**: both serialize on the per-build ownership key, which
+  carries a bounded `live` marker (`SH_OWNER_LIVE_SECONDS`); within one relay, a higher-epoch attach displaces a lapsed session under the
   identity guard (§6.2).
 - **The worker enforces the relay upgrade**: it serves nothing on shared storage without the
   relay's `welcome` (§10 item 4).
