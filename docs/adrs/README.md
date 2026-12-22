@@ -63,7 +63,7 @@ spec). Chronological by the spec's date; numbers are permanent.
 | [0050](0050-multi-tenant-egress-in-moca-egress-first.md)  | Build grant-bound egress in `moca-egress` first; Cortex replaces it only as a conforming process | Proposed                                                        |
 | [0051](0051-template-workers-installed-by-host-agent.md)  | Host agents install template workers with signed tokens; personal templates draw on an allowance | Accepted                                                        |
 | [0052](0052-sbx-lease-hints.md)                           | Clients report turns as facts; the worker ends an idle lease sooner, never later than today      | Accepted                                                        |
-| [0053](0053-sbx-egress-credential-scopes.md)              | Egress credentials scoped to sandbox labels; scoped takes precedence over unscoped               | Proposed                                                        |
+| [0053](0053-sbx-egress-credential-scopes.md)              | Egress credentials scoped to sandbox labels; scoped takes precedence over unscoped               | Accepted                                                        |
 
 ## What an ADR is (and isn't)
 
