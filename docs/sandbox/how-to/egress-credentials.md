@@ -126,6 +126,10 @@ For one-off commands the file can be skipped: `kubectl --server https://api.clus
 
 - **`this sandbox service does not offer egress credentials`** means your operator has not enabled
   the feature. Nothing is wrong with your setup.
+- If your enrollment comes from your login's group (an operator-configured IdP group), the
+  create-time group mark answers the injection lookup for the sandbox's whole life: an operator
+  unenrolling you stops injection for sandboxes created under other enrollment sources, but for
+  yours it takes deleting the sandbox.
 - A service the proxy has no credential of yours for is passed through untouched, so a `curl`
   there sends only what you give it.
 - An upstream can send back a cookie it minted from your token, or echo the request's headers in

@@ -200,7 +200,7 @@ describe('lookupEgressCredential', () => {
     );
   });
 
-  it('serves an IdP-group-enrolled owner from the record’s creation-time claim', async () => {
+  it('serves an IdP-group-enrolled owner from the record’s creation-time claim — and the stamp is sticky past an unenrollment', async () => {
     // The group mark (#1282) rides the owner's LOGIN token, which this machine-to-machine
     // lookup never sees; the sandbox record's stamp is what carries the decision. The owner
     // here is enrolled by NOTHING durable: the allowlist is empty and there is no store.
@@ -222,6 +222,17 @@ describe('lookupEgressCredential', () => {
         sandboxId: stamped,
         credential: 'gh',
       }),
+    );
+    // PINNED, deliberately: removing the owner from the allow list does NOT stop a stamped
+    // sandbox's injection. The stamp answers for the record's whole life, so deleting the
+    // sandbox is the revoke path (users-and-roles.md, "When a user leaves"); absence from the
+    // allow list is not a denial, or a group-only deployment (no list entries at all) could
+    // never inject. A record WITHOUT the stamp is what an unenrollment reaches, next lookup:
+    expect(await codeOf(() => call(d, KVM, { sandbox: sbxA, host: 'github.com' }))).toBe(
+      'no_credential',
+    );
+    expect(d.logLines).toContainEqual(
+      expect.objectContaining({ decision: 'egress_not_enrolled', sandboxId: sbxA }),
     );
   });
 

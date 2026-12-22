@@ -132,9 +132,17 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
     // principal (requireEnrolledPrincipal accepts the IdP group mark, #1282), and that mark rides
     // the owner's LOGIN token only. This lookup is machine-to-machine (moca-egress's token; the
     // owner is read off the record), so the mark is otherwise invisible here and a group-enrolled
-    // owner -- enrolled for login, create and every token-carried gate -- would be refused. The
-    // stamp carries the login's decision for the record's life; the durable sources beside it are
-    // still evaluated live, so an operator's revoke takes effect at the next lookup.
+    // owner -- enrolled for login, create and every token-carried gate -- would be refused.
+    //
+    // The stamp is deliberately STICKY: once set, it answers this gate for the record's whole
+    // life, even after a durable source that once enrolled the owner stops doing so. Unenrolling
+    // the owner therefore stops injection at the next lookup only for records WITHOUT the stamp
+    // (created under allow-list/store/admin enrollment); a stamped sandbox keeps injection until
+    // it is deleted -- the same lifetime its commands and workspace already have, so deleting
+    // the sandbox is the documented revoke path (docs/reference/users-and-roles.md, "When a user
+    // leaves"). Absence from the allow list is NOT a denial (the group and the list are parallel
+    // enrollment sources; a group-only deployment has users who are on neither), so it cannot
+    // win against the stamp.
     const m = await membershipNow(deps, owner, deps.identity.rolesFor(owner));
     if (
       !isEnrolledForSandbox(owner, m.roles, deps.config, m.enrolled) &&
