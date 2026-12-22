@@ -6,6 +6,7 @@ import type { RecordStore } from '@moca/harness';
 import {
   LEASE_HINTS_CAPABILITY,
   LEASE_HINTS_PER_WINDOW,
+  LEASE_HINT_LOG_MS,
   LEASE_HINT_WINDOW_MS,
   LEASE_KEEPALIVE_MAX_SESSIONS,
   createRelay,
@@ -33,29 +34,50 @@ function fakeAttach(write: (f: any) => void = () => {}) {
   return s;
 }
 
+interface Held {
+  fn: () => void;
+  ms: number;
+  unrefd: boolean;
+  unref: () => void;
+}
+
 /** Timers that never fire on their own, so a test sees what settles without the timeout. */
 function heldTimers() {
-  const live = new Set<object>();
+  const live = new Set<Held>();
   return {
     live,
     timers: {
-      setTimeout: () => {
-        const h = {};
+      setTimeout: (fn: () => void, ms: number) => {
+        const h: Held = { fn, ms, unrefd: false, unref: () => void (h.unrefd = true) };
         live.add(h);
         return h;
       },
-      clearTimeout: (h: unknown) => void live.delete(h as object),
+      clearTimeout: (h: unknown) => void live.delete(h as Held),
     },
   };
 }
 
-function parked(write?: (f: any) => void, now?: () => number, capabilities: string[] = []) {
+/** Fires every held timer armed now. */
+function fireAll(live: Set<Held>): void {
+  for (const h of [...live]) {
+    live.delete(h);
+    h.fn();
+  }
+}
+
+function parked(
+  write?: (f: any) => void,
+  now?: () => number,
+  capabilities: string[] = [],
+  wallNow?: () => number,
+) {
   const t = heldTimers();
   const relay = createRelay({
     records,
     validateToken: () => true,
     timers: t.timers,
     ...(now ? { now } : {}),
+    ...(wallNow ? { wallNow } : {}),
   } as never);
   const s = fakeAttach(write);
   relay.onAttach(s as never);
@@ -258,11 +280,13 @@ const REQUEST = Uint8Array.from([0x0a, 0x01, 0x73, 0x98, 0x06, 0x01]);
 describe('relay routeHint', () => {
   it('writes one frame with the given workspace and the request bytes, and counts it', () => {
     const { relay, s } = parked(undefined, undefined, [LEASE_HINTS_CAPABILITY]);
-    relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST);
+    relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST, 'exec');
     expect(s.written.filter((f) => f.hint)).toEqual([
       { hint: { workspaceKey: 'sbx-aaaa', hint: REQUEST } },
     ]);
     expect(relay.hintCounts()).toEqual({
+      receivedExec: 1,
+      receivedLeaseHint: 0,
       forwarded: 1,
       noWorker: 0,
       noCapability: 0,
@@ -275,9 +299,9 @@ describe('relay routeHint', () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const { relay, s } = parked(undefined, undefined, ['sbx:release-v1']);
-      relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST);
-      relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST);
-      relay.routeHint('sbx-unattached', 'sbx-bbbb', REQUEST);
+      relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST, 'exec');
+      relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST, 'exec');
+      relay.routeHint('sbx-unattached', 'sbx-bbbb', REQUEST, 'exec');
       expect(s.written.filter((f) => f.hint)).toEqual([]);
       expect(relay.hintCounts()).toMatchObject({ forwarded: 0, noCapability: 2, noWorker: 1 });
       // Said once per attach, not once per hint.
@@ -293,15 +317,16 @@ describe('relay routeHint', () => {
     let t = 10_000;
     const { relay, s } = parked(undefined, () => t, [LEASE_HINTS_CAPABILITY]);
     const hints = (ws: string) => s.written.filter((f) => f.hint?.workspaceKey === ws).length;
-    for (let i = 0; i <= LEASE_HINTS_PER_WINDOW; i++) relay.routeHint('sbx-1', 'ws', REQUEST);
+    for (let i = 0; i <= LEASE_HINTS_PER_WINDOW; i++)
+      relay.routeHint('sbx-1', 'ws', REQUEST, 'exec');
     expect(hints('ws')).toBe(LEASE_HINTS_PER_WINDOW);
     expect(relay.hintCounts()).toMatchObject({ forwarded: LEASE_HINTS_PER_WINDOW, rateLimited: 1 });
     // Another workspace on the same worker has its own budget.
-    relay.routeHint('sbx-1', 'ws-other', REQUEST);
+    relay.routeHint('sbx-1', 'ws-other', REQUEST, 'exec');
     expect(hints('ws-other')).toBe(1);
     // A new window, a new budget.
     t += LEASE_HINT_WINDOW_MS;
-    relay.routeHint('sbx-1', 'ws', REQUEST);
+    relay.routeHint('sbx-1', 'ws', REQUEST, 'exec');
     expect(hints('ws')).toBe(LEASE_HINTS_PER_WINDOW + 1);
   });
 
@@ -315,10 +340,58 @@ describe('relay routeHint', () => {
       [LEASE_HINTS_CAPABILITY],
     );
     try {
-      expect(() => relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST)).not.toThrow();
+      expect(() => relay.routeHint('sbx-1', 'sbx-aaaa', REQUEST, 'exec')).not.toThrow();
       expect(relay.hintCounts()).toMatchObject({ forwarded: 0, writeFailed: 1 });
     } finally {
       err.mockRestore();
+    }
+  });
+
+  it('logs the totals since start, by token scope, one timer per window', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      let wall = 1_000;
+      const { relay, live } = parked(undefined, undefined, [LEASE_HINTS_CAPABILITY], () => wall);
+      wall = 5_000;
+      relay.routeHint('sbx-1', 'ws', REQUEST, 'exec');
+      relay.routeHint('sbx-1', 'ws', REQUEST, 'lease-hint');
+      relay.routeHint('sbx-gone', 'ws', REQUEST, 'lease-hint');
+      // One timer for the window, not one per hint, and it does not hold the process up.
+      expect([...live].map((h) => [h.ms, h.unrefd])).toEqual([[LEASE_HINT_LOG_MS, true]]);
+      expect(log).not.toHaveBeenCalled();
+      wall = 61_000;
+      fireAll(live);
+      relay.routeHint('sbx-gone', 'ws', REQUEST, 'exec');
+      wall = 121_000;
+      fireAll(live);
+      // Nothing since the last line: no timer, and no line, drain's included.
+      expect(live.size).toBe(0);
+      await relay.drain(0);
+      expect(log.mock.calls.map((c) => String(c[0]))).toEqual([
+        'lease hint counts: started_ms=1000 now_ms=61000 received_exec=1 received_lease_hint=2 forwarded=2 no_worker=1 no_capability=0 rate_limited=0 write_failed=0',
+        'lease hint counts: started_ms=1000 now_ms=121000 received_exec=2 received_lease_hint=2 forwarded=2 no_worker=2 no_capability=0 rate_limited=0 write_failed=0',
+      ]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('drain logs the totals before its teardown, and nothing after', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const { relay, live } = parked(undefined, undefined, [LEASE_HINTS_CAPABILITY], () => 7);
+      relay.routeHint('sbx-1', 'ws', REQUEST, 'exec');
+      const drained = relay.drain(0);
+      expect(log).toHaveBeenCalledTimes(1);
+      await drained;
+      expect(live.size).toBe(0);
+      relay.routeHint('sbx-1', 'ws', REQUEST, 'exec');
+      expect(live.size).toBe(0);
+      expect(log.mock.calls.map((c) => String(c[0]))).toEqual([
+        'lease hint counts: started_ms=7 now_ms=7 received_exec=1 received_lease_hint=0 forwarded=1 no_worker=0 no_capability=0 rate_limited=0 write_failed=0',
+      ]);
+    } finally {
+      log.mockRestore();
     }
   });
 });

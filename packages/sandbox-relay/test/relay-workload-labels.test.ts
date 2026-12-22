@@ -382,9 +382,10 @@ describe('relay lease routes: the workload check (SBX0 §3.3 parity with Exec)',
     expect(() => r.relay.routeKeepalive(`${WL}-0`, 'wsk')).toThrow(
       expect.objectContaining({ code: status.PERMISSION_DENIED }),
     );
-    expect(() => r.relay.routeHint(`${WL}-0`, 'wsk', new Uint8Array([0x0a, 0x00]))).toThrow(
+    expect(() => r.relay.routeHint(`${WL}-0`, 'wsk', new Uint8Array([0x0a, 0x00]), 'exec')).toThrow(
       expect.objectContaining({ code: status.PERMISSION_DENIED }),
     );
+    expect(r.relay.hintCounts().receivedExec).toBe(0);
     expect(stream.written.filter((f) => f.leaseControl || f.keepalive || f.hint)).toHaveLength(0);
   });
 

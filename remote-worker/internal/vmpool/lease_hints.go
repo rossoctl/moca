@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
@@ -54,6 +55,8 @@ const (
 	// one line when the next window opens. A session's normal traffic is a few lines a turn.
 	hintLogBudget = 120
 	hintLogWindow = time.Minute
+	// hintCountEvery is the most often the pool logs its hint count line.
+	hintCountEvery = time.Minute
 )
 
 // HintOutcome is what the worker did with one hint's record, counted in Stats.LeaseHints.
@@ -71,6 +74,10 @@ const (
 	HintMalformed   HintOutcome = "malformed"    // undecodable, oversized, or no valid session
 	HintOff         HintOutcome = "off"          // SH_LEASE_HINTS=off
 )
+
+// hintOutcomes is every HintOutcome, in the count line's order.
+var hintOutcomes = []HintOutcome{HintApplied, HintRepeat, HintStale, HintUnknownKind, HintNoWorkspace, HintFull,
+	HintMalformed, HintOff}
 
 type sessionState uint8
 
@@ -164,6 +171,56 @@ func (h *hintLines) flush() {
 		hintLogf("%s", l)
 	}
 	*h = nil
+}
+
+// hintCountLog is the pool's hint count line: the LeaseHints totals since the pool started,
+// at most every hintCountEvery and only after a hint, and once more at Close. Outside every
+// workspace's hintLogBudget. Its mu is taken without p.mu held, and before counters.mu.
+type hintCountLog struct {
+	mu      sync.Mutex
+	started time.Time
+	timer   Timer // armed by a hint since the last line
+	closed  bool
+}
+
+// hinted counts a hint's outcome, and arms the count line's timer if it is not armed.
+func (p *pool) hinted(o HintOutcome) {
+	h := &p.hintCounts
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p.counters.hinted(o)
+	if h.timer == nil && !h.closed {
+		h.timer = p.clk.AfterFunc(hintCountEvery, p.logHintCounts)
+	}
+}
+
+// logHintCounts writes the count line if a hint arrived since the last one.
+func (p *pool) logHintCounts() {
+	h := &p.hintCounts
+	h.mu.Lock()
+	if h.timer == nil {
+		h.mu.Unlock()
+		return
+	}
+	h.timer.Stop()
+	h.timer = nil
+	var b strings.Builder
+	fmt.Fprintf(&b, "vmpool: lease hint counts: started_ms=%d now_ms=%d", h.started.UnixMilli(), p.clk.Now().UnixMilli())
+	p.counters.mu.Lock()
+	for _, o := range hintOutcomes {
+		fmt.Fprintf(&b, " %s=%d", o, p.counters.hints[o])
+	}
+	p.counters.mu.unlockQuiet()
+	h.mu.Unlock()
+	hintLogf("%s", b.String())
+}
+
+// closeHintCounts writes the count line a hint since the last one is owed, and arms no more.
+func (p *pool) closeHintCounts() {
+	p.hintCounts.mu.Lock()
+	p.hintCounts.closed = true
+	p.hintCounts.mu.Unlock()
+	p.logHintCounts()
 }
 
 // hintLogLocked queues one line for rp's workspace, within its hintLogBudget. Caller holds
@@ -265,17 +322,17 @@ func (p *pool) enterLocked(rp *runPool, id string, s *hintSession, st sessionSta
 // the request's sandbox_id is not read. It never changes a lease.
 func (p *pool) LeaseHint(key string, raw []byte) HintOutcome {
 	if p.cfg.LeaseHints == LeaseHintsOff {
-		p.counters.hinted(HintOff)
+		p.hinted(HintOff)
 		return HintOff
 	}
 	if checkKey(key) != nil {
-		p.counters.hinted(HintNoWorkspace)
+		p.hinted(HintNoWorkspace)
 		return HintNoWorkspace
 	}
 	var h pb.LeaseHintRequest
 	if len(raw) > maxHintBytes || proto.Unmarshal(raw, &h) != nil || h.GetSessionId() == "" ||
 		!validHintSessionID(h.GetSessionId()) {
-		p.counters.hinted(HintMalformed)
+		p.hinted(HintMalformed)
 		var out hintLines
 		p.mu.Lock()
 		if rp := p.runs[key]; rp != nil {
@@ -294,7 +351,7 @@ func (p *pool) LeaseHint(key string, raw []byte) HintOutcome {
 	rp := p.runs[key]
 	if rp == nil || p.closed {
 		p.mu.unlockQuiet()
-		p.counters.hinted(HintNoWorkspace)
+		p.hinted(HintNoWorkspace)
 		return HintNoWorkspace
 	}
 	live := leaseLiveLocked(rp)
@@ -340,7 +397,7 @@ func (p *pool) LeaseHint(key string, raw []byte) HintOutcome {
 		h.GetBackgroundTasks(), h.GetEndsWithQuestion(), h.GetAtUnixMs(), now.UnixMilli(), live, outcome, state, stateAge)
 	p.mu.unlockQuiet()
 	out.flush()
-	p.counters.hinted(outcome)
+	p.hinted(outcome)
 	if !live && (outcome == HintApplied || outcome == HintRepeat) {
 		p.counters.hintNoLease()
 	}

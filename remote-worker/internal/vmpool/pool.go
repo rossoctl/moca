@@ -254,7 +254,8 @@ type pool struct {
 	syncCancel context.CancelFunc
 	seq        uint64
 
-	counters *counters
+	counters   *counters
+	hintCounts hintCountLog
 
 	// ticker is spec §4.2's second sweep trigger: the per-Exec sweep alone cannot
 	// reclaim a run whose last Exec was also its last (Task 6).
@@ -321,6 +322,7 @@ func New(cfg Config, lc Launcher, clk Clock) (Pool, error) {
 		return nil, err
 	}
 	p := &pool{cfg: cfg, lc: lc, clk: clk, serialize: lc.SerializesExecsPerRun(), runs: map[string]*runPool{}, released: map[string]time.Time{}, counters: newCounters()}
+	p.hintCounts.started = clk.Now()
 	p.syncCtx, p.syncCancel = context.WithCancel(context.Background())
 	// nil unless DeferReapWorkers > 0, and nil is the whole "off" implementation: destroy
 	// below checks it, and reaper's methods are nil-safe.
@@ -1135,6 +1137,7 @@ func (p *pool) Close() error {
 		rp.pending = nil
 	}
 	p.mu.Unlock()
+	p.closeHintCounts()
 
 	// Wait for background replenishment warms already in flight. p.closed is now set,
 	// so each one takes replenishOne's post-warm `case p.closed` branch and destroys

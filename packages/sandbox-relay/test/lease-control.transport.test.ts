@@ -880,6 +880,33 @@ describe('LeaseKeepalive carries the request (lease hints §3.3)', () => {
 describe('hint-only tokens (lease hints §7)', () => {
   const SCOPE = 'token scope does not include exec';
 
+  it('reach routeHint with their scope, so the relay counts them apart from exec tokens', () => {
+    const scopes: string[] = [];
+    const fake = {
+      routeHint: (_s: string, _w: string, _r: Uint8Array, scope: string) => void scopes.push(scope),
+    } as unknown as Relay;
+    const caller = makeSandboxCaller(fake, {
+      maxInflight: 2,
+      leewayS: 30,
+      drainGraceS: 60,
+      reqIdKey: REQ_ID_KEY,
+      audit: makeAudit(undefined, false),
+    });
+    const verify = makeSandboxTokenVerifier({
+      SH_SANDBOX_TOKEN_PUBLIC_KEYS: K.keyset,
+      SH_SANDBOX_TOKEN_ISSUER: ISS,
+    })!;
+    const req = LeaseHintRequest.fromPartial({
+      sandboxId: 'sbx_default',
+      sessionId: 'session-1',
+      kind: HintKind.HINT_KIND_TURN_END,
+    });
+    for (const t of [token(), token({ scope: 'lease-hint' })]) {
+      caller.leaseHint(verify(t).claims!, req, hintBytes());
+    }
+    expect(scopes).toEqual(['exec', 'lease-hint']);
+  });
+
   it('reach LeaseHint, and every other route answers PERMISSION_DENIED, audited where it audits', async () => {
     const r = await relay();
     const w = await hintWorker(r.attach);

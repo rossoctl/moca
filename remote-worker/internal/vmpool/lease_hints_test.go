@@ -583,3 +583,75 @@ func TestHintLinesCarryTheStateAge(t *testing.T) {
 		t.Fatalf("lines %q", lines())
 	}
 }
+
+// countLines is the hint count lines among lines.
+func countLines(lines []string) []string {
+	var out []string
+	for _, l := range lines {
+		if strings.HasPrefix(l, "vmpool: lease hint counts:") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// The count line carries the pool-wide totals of every outcome, at most once per
+// hintCountEvery and only after a hint, and at Close outside the workspace's line budget.
+func TestHintCountLine(t *testing.T) {
+	lines := captureHintLines(t)
+	p, _, clk := shadowPool(t)
+	start := clk.Now().UnixMilli()
+	// Live timers due when the first window closes: the count line's must be one, however many hints.
+	due := func() (n int) {
+		clk.mu.Lock()
+		defer clk.mu.unlockQuiet()
+		for _, tm := range clk.timers {
+			if !tm.stopped && tm.at.Equal(time.UnixMilli(start).Add(hintCountEvery)) {
+				n++
+			}
+		}
+		return n
+	}
+	before := due()
+	hint(t, p, "s1", turnEnd, 1) // no_workspace
+	mustSetMode(t, p, "k", ModeLease, 1)
+	mustExec(t, p, "k", leaseExecIdle("one", 3600*time.Second))
+	hint(t, p, "s1", turnEnd, 1)
+	p.LeaseHint("k", []byte{0xff})
+	if got := due() - before; got != 1 {
+		t.Fatalf("%d count-line timers armed for three hints, want 1", got)
+	}
+	clk.Advance(hintCountEvery)
+	clk.Advance(hintCountEvery) // no hint since the last line: no line
+	want := []string{fmt.Sprintf("vmpool: lease hint counts: started_ms=%d now_ms=%d applied=1 repeat=0 stale=0"+
+		" unknown_kind=0 no_workspace=1 full=0 malformed=1 off=0", start, start+hintCountEvery.Milliseconds())}
+	if got := countLines(lines()); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("count lines %q, want %q", got, want)
+	}
+	for range hintLogBudget + 1 {
+		hint(t, p, "s1", turnEnd, 1) // stale, past the workspace's budget
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	hint(t, p, "s1", turnEnd, 2) // after Close: counted, arms nothing
+	clk.Advance(hintCountEvery)
+	got := countLines(lines())
+	if len(got) != 2 || !strings.HasSuffix(got[1], fmt.Sprintf(" stale=%d unknown_kind=0 no_workspace=1 full=0 malformed=1 off=0", hintLogBudget+1)) {
+		t.Fatalf("count lines %q, want a second at Close with stale=%d", got, hintLogBudget+1)
+	}
+}
+
+// With hints off, every hint is counted as off, and the count line still reports it.
+func TestHintCountLineWithHintsOff(t *testing.T) {
+	lines := captureHintLines(t)
+	p, _, clk := leasePool(t, nil)
+	hint(t, p, "s1", turnEnd, 1)
+	clk.Advance(hintCountEvery)
+	if err := p.Close(); err != nil { // no hint since the line: no line at Close
+		t.Fatalf("Close: %v", err)
+	}
+	if got := countLines(lines()); len(got) != 1 || !strings.HasSuffix(got[0], " malformed=0 off=1") {
+		t.Fatalf("count lines %q, want one with off=1", got)
+	}
+}
