@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, mkdirSync } from 'node:fs';
 import { access, open as openFile, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { CopyAssignment, DistCopy } from './distribution.js';
 import type { ProvenanceStore } from './provenance.js';
 import { SubjectQueue } from './subject-document.js';
 import type { SandboxTemplate } from './sandbox-config.js';
@@ -122,6 +123,17 @@ export interface TemplateBuild {
    * ended at or before it gets no idle grace (forced cold).
    */
   stopNowAt?: number;
+  /**
+   * The distribution copy (host failover §5): the sealed snapshot its builder (`claim.host`)
+   * published to the shared filesystem, as that host reported it. Internal: never on the wire.
+   */
+  dist?: DistCopy;
+  /**
+   * The copy assignment (host failover §5): host -> when the control plane told it to copy this
+   * build, and its last failure to. Written only by the wanted pass; a worker token for a host
+   * other than the builder needs an entry here. Internal: never on the wire.
+   */
+  copies?: Record<string, CopyAssignment>;
   /** The host agent's build log, newest last, at most LOG_MAX entries (§4 logs). */
   log?: { at: number; level: 'info' | 'warn' | 'error'; step: string; message: string }[];
 }

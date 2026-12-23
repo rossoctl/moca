@@ -1654,6 +1654,7 @@ describe('host authentication', () => {
       'hostBuildLog',
       'hostBuildReport',
       'hostClaimBuilds',
+      'hostDistributionReport',
       'hostEgress',
       'hostInventory',
       'hostWanted',

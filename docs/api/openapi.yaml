@@ -5658,6 +5658,58 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/distribution:
+    post:
+      operationId: hostDistributionReport
+      summary: A host agent reports a build's distribution copy published or unpublished, or its own copy failed
+      description: |
+        Host failover design §5. (Minimal entry; the full description and the CHANGELOG land with
+        the plan's documentation task.)
+      security: [{ hostToken: [] }]
+      parameters:
+        - { name: host, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event, buildId]
+              properties:
+                event: { type: string, enum: [published, copy_failed, unpublished] }
+                buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                snapshot: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$' }
+                sizeBytes: { type: integer, minimum: 1 }
+                code: { type: string, enum: [incompatible, hash_mismatch, copy_failed, disk] }
+                reason: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: the report was recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recorded]
+                properties:
+                  recorded: { type: string, enum: [published, copy_failed, unpublished] }
+        '400':
+          description: '`invalid_request`: an unknown event, or a field missing or malformed'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `forbidden`: `published` or `unpublished` from a host that did not build the build, or
+            `copy_failed` from a host not assigned its copy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`unknown_build`: no such host-managed build (registered; or, for `unpublished`, published)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/hosts:
     get:
       operationId: listTemplateHosts

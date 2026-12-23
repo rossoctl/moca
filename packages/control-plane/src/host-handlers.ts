@@ -13,6 +13,7 @@ import {
   type TemplateDoc,
 } from './template-catalog.js';
 import { activationLock } from './activation-lock.js';
+import { COPY_FAILURES, SNAPSHOT_NAME_RE, type CopyFailure } from './distribution.js';
 import {
   PREEMPT_ASK_TTL_S,
   PREEMPT_BUSY_S,
@@ -79,6 +80,10 @@ import {
  *   POST /v1/hosts/{host}/workers/{worker}/token  a worker token (self-serve templates §3.2) for
  *                                            a registered store build's worker, only to the host
  *                                            that built it and still holds it; SH_WORKER_TOKENS=1
+ *   POST /v1/hosts/{host}/distribution       {buildId, event: published (snapshot, sizeBytes) |
+ *                                            unpublished, from its builder | copy_failed (code,
+ *                                            reason), from a host assigned its copy} (host
+ *                                            failover §5)
  *
  * `active` is never taken from a report: it is the relay's attached record (§3.3). A `refused`
  * report's code can give an `unavailable` build its readiness reason (self-serve templates §4.3:
@@ -205,6 +210,12 @@ export interface HostState {
      * ignores `preempt`, §8.2) or anything but `true`. Only such a host's workers are asked.
      */
     preempt?: boolean;
+    /**
+     * The host mounts the shared filesystem (`SBX_SHARED`, host failover §5): it can publish a
+     * build it built and copy others' published builds. Sent as `limits.shared: true`; false when
+     * the inventory says nothing (an older agent) or anything but `true`.
+     */
+    shared?: boolean;
   };
   /**
    * The inventory's `memory` (memory-aware placement), as far as it is well-formed; absent from an
@@ -1162,6 +1173,92 @@ export const HOST_HANDLERS: Record<string, Handler> = {
   }),
 
   /**
+   * The host's distribution report (host failover §5), for a host-managed build named by its build
+   * id. From the host that built it (`claim.host`): `published` (it published the sealed snapshot
+   * to the shared filesystem: `dist` is stored, a repeat moving its time and size) for a registered
+   * build, `unpublished` (it removed that copy: `dist` is dropped) for any. From a host the control
+   * plane told to copy it (`copies[host]`, the wanted pass's own record): `copy_failed`, its code
+   * and reason stored on that assignment, the reason as sent (the agent redacts it), as an
+   * install_failed's. The snapshot name is not matched against anything the catalog holds (it
+   * keeps none): a copy is verified against the manifest hash, the build id, on the copying host,
+   * so a wrong name can only make a copy fail. Each is a catalog update under the activation lock,
+   * as the wanted pass's copy assignment is, so an assignment and its failure never cross; no
+   * provenance record (distribution moves bytes, not a lifecycle event).
+   */
+  hostDistributionReport: withWake(async (ctx, deps) => {
+    const host = hostOf(ctx);
+    const { cat } = catalogOf(deps);
+    const b = asRecord(ctx.body);
+    const event = b.event;
+    if (event !== 'published' && event !== 'copy_failed' && event !== 'unpublished')
+      throw new CpError('invalid_request', 'event must be published, copy_failed or unpublished');
+    const buildId = typeof b.buildId === 'string' ? b.buildId : '';
+    if (!MANIFEST_HASH_RE.test(buildId))
+      throw new CpError('invalid_request', 'buildId must be sha256:<64 hex>');
+    let patch: (y: TemplateBuild, nowS: number) => TemplateBuild;
+    if (event === 'published') {
+      const { snapshot, sizeBytes } = b;
+      if (typeof snapshot !== 'string' || !SNAPSHOT_NAME_RE.test(snapshot))
+        throw new CpError('invalid_request', 'snapshot must be a snapshot directory name');
+      if (typeof sizeBytes !== 'number' || !Number.isSafeInteger(sizeBytes) || sizeBytes < 1)
+        throw new CpError('invalid_request', 'sizeBytes must be a positive whole number');
+      patch = (y, nowS) => ({ ...y, dist: { snapshot, sizeBytes, at: nowS } });
+    } else if (event === 'copy_failed') {
+      const code = b.code;
+      if (typeof code !== 'string' || !(COPY_FAILURES as readonly string[]).includes(code))
+        throw new CpError('invalid_request', `code must be one of ${COPY_FAILURES.join(', ')}`);
+      if (typeof b.reason !== 'string' || b.reason === '')
+        throw new CpError('invalid_request', 'a copy_failed report carries a reason');
+      const reason = b.reason.slice(0, 1024);
+      patch = (y, nowS) => ({
+        ...y,
+        copies: {
+          ...y.copies,
+          [host]: { ...y.copies![host]!, failed: { code: code as CopyFailure, reason, at: nowS } },
+        },
+      });
+    } else {
+      patch = ({ dist: _dist, ...y }) => y;
+    }
+    // A build id names one build in use (buildById); `published` and `copy_failed` are for a
+    // registered build, `unpublished` also for a retired one (the copy goes after the build ends).
+    const ok = (x: TemplateBuild) =>
+      hostManaged(x) && (x.status === 'registered' || (event === 'unpublished' && x.dist));
+    const find = (docs: TemplateDoc[]) => {
+      for (const doc of docs) {
+        const y = buildById(doc.builds.filter(ok), buildId);
+        if (y) return { doc, y };
+      }
+      return undefined;
+    };
+    const allowed = (y: TemplateBuild) => {
+      if (event === 'copy_failed') {
+        if (!y.copies || !Object.hasOwn(y.copies, host))
+          throw new CpError('forbidden', 'this host was not assigned a copy of this build');
+      } else if (y.claim?.host !== host) {
+        throw new CpError('forbidden', 'this host did not build this build');
+      }
+    };
+    const found = find(await cat.list());
+    if (!found) throw new CpError('unknown_build', 'no such host-managed build');
+    allowed(found.y);
+    // Checked again inside the write, under the lock: the build can change in between.
+    await activationLock(cat).run('activation', () =>
+      cat.update(found.doc.id, async (cur) => {
+        const again = cur ? find([cur]) : undefined;
+        if (!cur || !again) throw new CpError('unknown_build', 'no such host-managed build');
+        allowed(again.y);
+        const nowS = seconds(deps);
+        return {
+          ...cur,
+          builds: cur.builds.map((x) => (x === again.y ? patch(x, nowS) : x)),
+        };
+      }),
+    );
+    return { status: 200, body: { recorded: event } };
+  }),
+
+  /**
    * A worker token (self-serve templates §3.2) for the worker of a registered, host-managed build,
    * issued only to the host that built it (`claim.host`, the control plane's own record, so listing
    * another host's build in an inventory gets nothing), while it still holds the snapshot: its last
@@ -1262,6 +1359,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       diskFloorGb: nonNeg(l.diskFloorGb) ?? 0,
       agentInstall: l.agentInstall === true,
       preempt: l.preempt === true,
+      shared: l.shared === true,
     };
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);
