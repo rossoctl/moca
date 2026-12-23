@@ -23,7 +23,7 @@ import (
 // after KillAll is refused. The fake jailer holds a FIFO open; the test's read of it ends when
 // the process exits, which is the event the kill must cause.
 func TestKillAllKillsAJailerMidRestore(t *testing.T) {
-	base := shortdir.New(t, "fckl", len("/firecracker/vm-1/root/run/firecracker.socket"))
+	base := shortdir.New(t, "fckl", len("/firecracker/vm-99999999999999999999/root/run/firecracker.socket"))
 	started, held := filepath.Join(base, "started"), filepath.Join(base, "held")
 	for _, f := range []string{started, held} {
 		if err := syscall.Mkfifo(f, 0o600); err != nil {
