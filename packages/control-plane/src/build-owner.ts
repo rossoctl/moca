@@ -33,8 +33,10 @@ export interface BuildOwners {
   clearLive(buildId: string, host: string, epoch: number): Promise<void>;
   /**
    * {host: toHost, epoch: fromEpoch + 1}, liveAt removed, iff the record's epoch is fromEpoch and
-   * liveAt is absent or nowMs - liveAt >= liveMs. Checks in order: no record 'missing'; toHost the
-   * record's host throws RangeError; epoch differs 'stale'; marker fresh 'live'; else 'moved'.
+   * liveAt is absent or nowMs - liveAt >= liveMs. Checks in order: no record 'missing'; epoch differs
+   * 'stale'; toHost the record's host throws RangeError; marker fresh 'live'; else 'moved'. Stale
+   * before the throw: a mover retrying on an out-of-date view (a lost reply, the record already at
+   * {toHost, fromEpoch + 1}) gets 'stale', not a crash.
    */
   move(
     buildId: string,
@@ -96,8 +98,8 @@ export class MemoryBuildOwners implements BuildOwners {
   ): Promise<MoveResult> {
     const r = this.recs.get(buildId);
     if (!r) return 'missing';
-    if (r.host === toHost) throw sameHost(buildId, toHost);
     if (r.epoch !== fromEpoch) return 'stale';
+    if (r.host === toHost) throw sameHost(buildId, toHost);
     if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return 'live';
     this.recs.set(buildId, { host: toHost, epoch: fromEpoch + 1 });
     return 'moved';
@@ -171,9 +173,9 @@ local v = redis.call('HGET', KEYS[1], ARGV[1])
 if not v then return 'missing' end
 local o = dec(v)
 if not o then return 'malformed' end
-if o.host == ARGV[3] then return 'same_host' end
 local from = tonumber(ARGV[2])
 if o.epoch ~= from then return 'stale' end
+if o.host == ARGV[3] then return 'same_host' end
 if o.liveAt ~= nil and tonumber(ARGV[4]) - o.liveAt < tonumber(ARGV[5]) then return 'live' end
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode({ host = ARGV[3], epoch = from + 1 }))
 return 'moved'

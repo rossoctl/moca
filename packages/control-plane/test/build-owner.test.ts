@@ -93,6 +93,29 @@ function ownersContract(name: string, make: MakeOwners): void {
       await done();
     });
 
+    it('move on an out-of-date epoch is stale even when toHost is the owner', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000)).toBe('moved');
+      // A retry after a lost reply: the record is already {h2, 1}.
+      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000)).toBe('stale');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
+      await done();
+    });
+
+    it('clearLive leaves the marker for a token epoch below the record epoch', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await owners.move('sha256:a', 0, 'h2', 1e12, 90_000);
+      await owners.move('sha256:a', 1, 'h1', 1e12, 90_000);
+      expect(await owners.live('sha256:a', 'h1', 2, 5)).toBe('ok');
+      await owners.clearLive('sha256:a', 'h1', 1);
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 2, liveAt: 5 });
+      await owners.clearLive('sha256:a', 'h1', 2);
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 2 });
+      await done();
+    });
+
     it("after a move the old host's live write and clear do nothing", async () => {
       const { owners, done } = await make();
       await owners.ensure('sha256:a', 'h1');
