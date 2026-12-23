@@ -960,6 +960,7 @@ check_worker_target() {
   check_lease_state "$id"
   check_template_record "$id"
   check_shared
+  check_shared_kept "$id"
   [[ -n "$FORCE" ]] || check_worker_idle "$id"
 }
 
@@ -995,7 +996,22 @@ check_shared() {
   W_ROOT_BASE="$SBX_SHARED/workspaces"
 }
 
-# validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
+# check_shared_kept WORKER_ID: a worker installed in shared mode is re-installed only with SBX_SHARED
+# set. SBX_SHARED is an operator's setting, carried by no bundle, so a re-install without it (an
+# agent's, or an operator's who left it out) would write the local root into the worker env, and the
+# worker would serve empty workspaces while its data stays on the shared root. Refused even with
+# --force, which overrides a busy worker, not this. Shared unless the value is empty or 0, the
+# janitor's fail-safe rule.
+check_shared_kept() {
+  local env="$SBX_ENV_DIR/workers/$1.env" shared root
+  [[ -z "$SBX_SHARED" && -f "$env" ]] || return 0
+  shared="$(env_value SH_WORKSPACE_SHARED "$env")"
+  [[ -n "$shared" && "$shared" != 0 ]] || return 0
+  root="$(env_value SH_WORKSPACE_ROOT "$env")"
+  die "worker $1 is installed in shared mode ($env has SH_WORKSPACE_SHARED=$shared, SH_WORKSPACE_ROOT=$root), and SBX_SHARED is unset: this install would move its workspace root to local storage, away from its data. Re-run with SBX_SHARED set to the shared directory (the one $root is under); --force does not override this"
+}
+
+# validate_worker reads and checks the bundle# validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
 # CA to copy, if it exists) and, through check_worker_settings and check_worker_target, W_ADDR, W_IDLE,
 # W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS, W_GUEST_MB,
 # W_RECORD and W_TEMPLATE.

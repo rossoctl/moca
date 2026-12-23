@@ -222,6 +222,21 @@ echo '{"mode":"lease","epoch":2,"known":true,"root_wrote":false,"open":{"vm_id":
 grep -q "is busy: 0 VM cgroup(s) in use in .* and 1 open lease(s) in $SR/.lease-state" "$TMP/out" || fail "the shared open lease was not counted: $(cat "$TMP/out")"
 grep -q 'may be served by another host: --force restarts this worker regardless' "$TMP/out" || fail "the shared busy refusal does not say another host may serve the leases: $(cat "$TMP/out")"
 rm -f "$SR/.lease-state/sbx-open.json"
+# A re-install of the shared worker without SBX_SHARED is refused, --force or not, naming SBX_SHARED
+# and the shared root, and leaves the worker env as it was: it would move the root to local storage.
+cp "$S" "$TMP/shared-env.before"
+for force in '' --force; do
+  rc=0; bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default $force >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" != 0 ]] || fail "re-installed a shared worker without SBX_SHARED (${force:-no --force})"
+  grep -q "SBX_SHARED is unset" "$TMP/out" && grep -qF "SH_WORKSPACE_ROOT=$SR" "$TMP/out" && grep -q 'Re-run with SBX_SHARED set' "$TMP/out" ||
+    fail "the shared re-install refusal does not name SBX_SHARED and the shared root: $(cat "$TMP/out")"
+  cmp -s "$S" "$TMP/shared-env.before" || fail "a refused shared re-install changed $S"
+done
+# Any value but empty or 0 is shared, as the janitor reads it.
+sed -i.bak 's/^SH_WORKSPACE_SHARED=1$/SH_WORKSPACE_SHARED=yes/' "$S" && rm -f "$S.bak"
+! bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-installed a worker with SH_WORKSPACE_SHARED=yes without SBX_SHARED'
+grep -q "SBX_SHARED is unset" "$TMP/out" || fail "SH_WORKSPACE_SHARED=yes was not read as shared: $(cat "$TMP/out")"
+cp "$TMP/shared-env.before" "$S"
 # A missing directory is refused, naming SBX_SHARED, before anything is written.
 : >"$MOCK_LOG"
 rc=0; SBX_SHARED="$TMP/missing" bash "$INSTALL" "$(bundle sbx_shared2)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
@@ -245,7 +260,7 @@ SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_shared >"$TMP/out" 2>&1
 grep -qF "left in place: $SR (shared workspace data: do not remove it by hand while another host may serve worker sbx_shared)" "$TMP/out" ||
   fail "the uninstall does not name the shared root: $(cat "$TMP/out")"
 MOCK_LOG="$MAIN_LOG" PATH="$NOSHIM_PATH"
-pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; the shared root keeps its mode and marker; uninstall names it; unset, as before'
+pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
 
 # The jail is keyed by a short digest of the worker id, so the longest worker id SBX0 can have
 # (a 31-character template) still fits the VMs' API socket paths; too long a SBX_SRV is refused.
