@@ -456,6 +456,23 @@ describe('worker token settings in every profile (self-serve templates §3.1)', 
       'SH_WORKER_TOKENS must be 1 or 0',
     );
   });
+  it.each([
+    ['harness', baseEnv],
+    ['sandbox', sandboxEnv],
+    ['combined', { ...sandboxEnv, SH_CREDENTIAL_KEK: KEK, SH_ROUTE_PROFILE: 'combined' }],
+  ] as const)(
+    'the %s profile carries SH_COPY_DISK_MARGIN_GB, default 10 (host failover §5)',
+    (_p, env) => {
+      const e = env as NodeJS.ProcessEnv;
+      expect(configFromEnv(e).copyDiskMarginGb).toBe(10);
+      expect(configFromEnv({ ...e, SH_COPY_DISK_MARGIN_GB: '0' }).copyDiskMarginGb).toBe(0);
+      expect(configFromEnv({ ...e, SH_COPY_DISK_MARGIN_GB: '25' }).copyDiskMarginGb).toBe(25);
+      for (const bad of ['-1', '1.5', 'ten', '010'])
+        expect(() => configFromEnv({ ...e, SH_COPY_DISK_MARGIN_GB: bad })).toThrow(
+          'SH_COPY_DISK_MARGIN_GB',
+        );
+    },
+  );
 });
 
 describe('egress on a template host with no curated worker (#1130)', () => {

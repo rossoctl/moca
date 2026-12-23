@@ -2,10 +2,18 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { until } from '@moca/test-utils';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { activationLock } from '../src/activation-lock.js';
+import {
+  COPY_RETRY_S,
+  copiesFor,
+  copyEligible,
+  publishFor,
+  unpublishFor,
+  type DistHost,
+} from '../src/distribution.js';
 import { HANDLERS } from '../src/handlers.js';
-import { HostRegistry } from '../src/host-handlers.js';
+import { HOST_STALE_S, HostRegistry, wantedVersion } from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import {
   FileTemplateCatalog,
@@ -273,5 +281,404 @@ describe('the inventory limit `shared` (host failover §5)', () => {
       await inventory(d, sent === undefined ? {} : { shared: sent });
       expect(d.hosts!.get('host-a')!.limits.shared, String(sent)).toBe(want);
     }
+  });
+});
+
+describe('unpublished and copy_failed after a rebuild with the same build id', () => {
+  /** t1 holds a retired build and its registered rebuild, both built on host-a, one build id. */
+  async function rebuilt(
+    cat: FileTemplateCatalog,
+    retired: Partial<TemplateBuild>,
+    live: Partial<TemplateBuild>,
+  ) {
+    await seed(cat, { status: 'retired', ...retired });
+    await cat.update('t1', async (cur) => {
+      const { dist: _d, copies: _c, ...base } = cur!.builds[0]!;
+      const rebuild = { ...base, handle: `b-${'2'.repeat(26)}`, status: 'registered' as const };
+      return { ...cur!, builds: [...cur!.builds, { ...rebuild, ...live }] };
+    });
+  }
+
+  it('unpublished deletes the dist copy of the retired build, not the registered rebuild', async () => {
+    const { d, cat } = setup();
+    const dist = { snapshot: 'snap-1', sizeBytes: 1, at: NOW_S };
+    await rebuilt(cat, { dist }, {});
+    await report(d, 'host-a', { event: 'unpublished', buildId: BUILD });
+    const [old, rebuild] = (await cat.get('t1'))!.builds;
+    expect(old!.dist).toBeUndefined();
+    expect(rebuild!.status).toBe('registered');
+    expect(rebuild!.dist).toBeUndefined();
+  });
+
+  it('unpublished acts on the retired build when the rebuild carries a dist copy too', async () => {
+    const { d, cat } = setup();
+    const dist = { snapshot: 'snap-1', sizeBytes: 1, at: NOW_S };
+    const own = { snapshot: 'snap-2', sizeBytes: 2, at: NOW_S };
+    await rebuilt(cat, { dist }, { dist: own });
+    await report(d, 'host-a', { event: 'unpublished', buildId: BUILD });
+    const [old, rebuild] = (await cat.get('t1'))!.builds;
+    expect(old!.dist).toBeUndefined();
+    expect(rebuild!.dist).toEqual(own);
+  });
+
+  it('copy_failed records on the registered rebuild, not the retired build', async () => {
+    const { d, cat } = setup();
+    await rebuilt(
+      cat,
+      { copies: { 'host-b': { at: NOW_S - 9 } } },
+      { copies: { 'host-b': { at: NOW_S - 1 } } },
+    );
+    await report(d, 'host-b', {
+      event: 'copy_failed',
+      buildId: BUILD,
+      code: 'disk',
+      reason: 'full',
+    });
+    const [old, rebuild] = (await cat.get('t1'))!.builds;
+    expect(old!.copies!['host-b']!.failed).toBeUndefined();
+    expect(rebuild!.copies!['host-b']!.failed).toMatchObject({ code: 'disk' });
+  });
+});
+
+const GiB = 2 ** 30;
+
+/** A host as its last inventory reported it, for the pure rules. */
+const hostOf = (over: Partial<DistHost['limits']> = {}, holds: string[] = []): DistHost => ({
+  holds: Object.fromEntries(holds.map((h) => [h, 't1'])),
+  limits: { shared: true, diskFreeGb: 100, diskFloorGb: 20, ...over },
+});
+
+/** Template t1 with the given builds; each defaults to a registered build of host-a. */
+function docOf(...over: Partial<TemplateBuild>[]): TemplateDoc {
+  return {
+    schema: TEMPLATE_DOC_SCHEMA,
+    id: 't1',
+    owner: 'github:1',
+    visibility: 'private',
+    description: '',
+    tags: {},
+    createdAt: NOW_S,
+    builds: over.map((o, i) => ({
+      handle: `b-${String(i + 1).repeat(26)}`,
+      buildId: BUILD,
+      status: 'registered',
+      profile: 'default',
+      worker: 't1_b1',
+      spec: { tools: [] },
+      createdAt: NOW_S,
+      claim: { host: 'host-a', at: NOW_S },
+      ...o,
+    })),
+  };
+}
+
+const DIST = { snapshot: 'snap-1', sizeBytes: 10 * GiB, at: NOW_S };
+const COPY = {
+  template: 't1',
+  buildId: BUILD,
+  worker: 't1_b1',
+  snapshot: 'snap-1',
+  sizeBytes: 10 * GiB,
+};
+
+describe('publishFor (host failover §5)', () => {
+  it('lists a registered build this shared host built and holds, with no dist copy yet', () => {
+    expect(publishFor([docOf({})], 'host-a', hostOf({}, [BUILD]))).toEqual([
+      { template: 't1', buildId: BUILD, worker: 't1_b1' },
+    ]);
+  });
+
+  it('lists nothing once the build is published', () => {
+    expect(publishFor([docOf({ dist: DIST })], 'host-a', hostOf({}, [BUILD]))).toEqual([]);
+  });
+
+  it('lists nothing to a host that did not build it, does not hold it, or is not shared', () => {
+    expect(publishFor([docOf({})], 'host-b', hostOf({}, [BUILD]))).toEqual([]);
+    expect(publishFor([docOf({})], 'host-a', hostOf({}, []))).toEqual([]);
+    expect(publishFor([docOf({})], 'host-a', hostOf({ shared: false }, [BUILD]))).toEqual([]);
+  });
+
+  it('lists no retired, queued or imported build', () => {
+    for (const b of [
+      { status: 'retired' },
+      { status: 'queued' },
+      { buildId: 'imported:abcdefabcdef' },
+    ] as const)
+      expect(
+        publishFor([docOf(b)], 'host-a', hostOf({}, [BUILD, 'imported:abcdefabcdef'])),
+      ).toEqual([]);
+  });
+});
+
+describe('copyEligible: the disk rule (host failover §5)', () => {
+  // 100 free - 10 GiB build - margin 10 = 80: eligible at a floor of 80, not 81.
+  it('is eligible when what is left equals the floor, and not one GiB short of it', () => {
+    expect(copyEligible(hostOf({ diskFloorGb: 80 }), 10 * GiB, 10)).toBe(true);
+    expect(copyEligible(hostOf({ diskFloorGb: 81 }), 10 * GiB, 10)).toBe(false);
+  });
+
+  it('rounds the build size up to a whole GiB', () => {
+    expect(copyEligible(hostOf({ diskFloorGb: 80 }), 10 * GiB + 1, 10)).toBe(false);
+    expect(copyEligible(hostOf({ diskFloorGb: 79 }), 10 * GiB + 1, 10)).toBe(true);
+  });
+
+  it('counts the margin', () => {
+    expect(copyEligible(hostOf({ diskFloorGb: 80 }), 10 * GiB, 11)).toBe(false);
+    expect(copyEligible(hostOf({ diskFloorGb: 90 }), 10 * GiB, 0)).toBe(true);
+  });
+});
+
+describe('copiesFor (host failover §5)', () => {
+  const run = (doc: TemplateDoc, host = 'host-b', st = hostOf(), nowS = NOW_S, margin = 10) =>
+    copiesFor([doc], host, st, nowS, margin);
+
+  it('assigns a published build to an eligible shared host with no assignment', () => {
+    expect(run(docOf({ dist: DIST }))).toEqual({ listed: [], assign: [COPY], notAssigned: [] });
+  });
+
+  it('lists an existing assignment again, whatever the disk', () => {
+    const doc = docOf({ dist: DIST, copies: { 'host-b': { at: NOW_S - 30 } } });
+    expect(run(doc, 'host-b', hostOf({ diskFreeGb: 0 }))).toEqual({
+      listed: [COPY],
+      assign: [],
+      notAssigned: [],
+    });
+  });
+
+  it('assigns nothing to an ineligible host and says why', () => {
+    expect(run(docOf({ dist: DIST }), 'host-b', hostOf({ diskFloorGb: 81 }))).toEqual({
+      listed: [],
+      assign: [],
+      notAssigned: [
+        `copy not assigned: build ${BUILD} to host host-b: 100 GiB free, 10 GiB build, floor 81 + margin 10`,
+      ],
+    });
+  });
+
+  it('gives nothing for a build not yet published, to its builder, or to a host that holds it', () => {
+    const none = { listed: [], assign: [], notAssigned: [] };
+    expect(run(docOf({}))).toEqual(none);
+    expect(run(docOf({ dist: DIST }), 'host-a')).toEqual(none);
+    expect(run(docOf({ dist: DIST }), 'host-b', hostOf({}, [BUILD]))).toEqual(none);
+  });
+
+  it('never lists an incompatible copy again', () => {
+    const failed = { code: 'incompatible' as const, reason: 'cpu', at: NOW_S - 10 * COPY_RETRY_S };
+    const doc = docOf({ dist: DIST, copies: { 'host-b': { at: NOW_S - 99_999, failed } } });
+    expect(run(doc)).toEqual({ listed: [], assign: [], notAssigned: [] });
+  });
+
+  it('lists another failure again only once COPY_RETRY_S has passed', () => {
+    const failed = { code: 'hash_mismatch' as const, reason: 'bad', at: NOW_S };
+    const doc = docOf({ dist: DIST, copies: { 'host-b': { at: NOW_S - 50, failed } } });
+    expect(run(doc, 'host-b', hostOf(), NOW_S + COPY_RETRY_S - 1).listed).toEqual([]);
+    expect(run(doc, 'host-b', hostOf(), NOW_S + COPY_RETRY_S).listed).toEqual([COPY]);
+  });
+
+  it('gives a retired build neither a copy nor an assignment (Review Focus 2)', () => {
+    const doc = docOf({ status: 'retired', dist: DIST, copies: { 'host-b': { at: NOW_S } } });
+    expect(run(doc)).toEqual({ listed: [], assign: [], notAssigned: [] });
+    expect(run(docOf({ status: 'retired', dist: DIST }))).toEqual({
+      listed: [],
+      assign: [],
+      notAssigned: [],
+    });
+  });
+
+  it('gives a host that is not shared nothing, even with an assignment (Review Focus 4)', () => {
+    const doc = docOf({ dist: DIST, copies: { 'host-b': { at: NOW_S } } });
+    expect(run(doc, 'host-b', hostOf({ shared: false }))).toEqual({
+      listed: [],
+      assign: [],
+      notAssigned: [],
+    });
+    expect(run(docOf({ dist: DIST }), 'host-b', hostOf({ shared: false }))).toEqual({
+      listed: [],
+      assign: [],
+      notAssigned: [],
+    });
+  });
+});
+
+describe('unpublishFor (host failover §5)', () => {
+  const retired = { status: 'retired' as const, dist: DIST };
+
+  it('lists a retired build with a dist copy that no host holds, to its builder', () => {
+    expect(unpublishFor([docOf(retired)], 'host-a', [{}, {}])).toEqual([
+      { buildId: BUILD, snapshot: 'snap-1' },
+    ]);
+    expect(unpublishFor([docOf(retired)], 'host-b', [{}])).toEqual([]);
+  });
+
+  it('waits while any host, a stale one included, still holds it', () => {
+    expect(unpublishFor([docOf(retired)], 'host-a', [{}, { [BUILD]: 't1' }])).toEqual([]);
+  });
+
+  it('waits while a build with the same build id is registered (a rebuild)', () => {
+    expect(unpublishFor([docOf(retired, {})], 'host-a', [{}])).toEqual([]);
+  });
+
+  it('lists no registered build and no build without a dist copy', () => {
+    expect(unpublishFor([docOf({ dist: DIST })], 'host-a', [{}])).toEqual([]);
+    expect(unpublishFor([docOf({ status: 'retired' })], 'host-a', [{}])).toEqual([]);
+  });
+});
+
+describe('the wanted answer: publish, copy and unpublish (host failover §5)', () => {
+  const asHost = (host: string, body: Record<string, unknown> = {}) =>
+    ({ ...ctx({ params: { host }, body }), host }) as ReturnType<typeof ctx>;
+  const inventory = (
+    d: TestDeps,
+    host: string,
+    holds: string[],
+    limits: Record<string, unknown> = {},
+  ) =>
+    HANDLERS.hostInventory!(
+      asHost(host, {
+        holds: holds.map((manifestHash) => ({ manifestHash, template: 't1' })),
+        limits: { activeLimit: 4, shared: true, diskFreeGb: 100, diskFloorGb: 20, ...limits },
+      }),
+      d,
+    );
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Body = Record<string, any>;
+  const wanted = async (d: TestDeps, host: string) =>
+    (await HANDLERS.hostWanted!(asHost(host), d)).body as Body;
+
+  it('lists publish to the builder, and none of the three keys when all are empty', async () => {
+    const { d, cat } = setup();
+    await seed(cat);
+    await inventory(d, 'host-a', [BUILD]);
+    await inventory(d, 'host-b', []);
+    expect((await wanted(d, 'host-a')).publish).toEqual([
+      { template: 't1', buildId: BUILD, worker: 't1_b1' },
+    ]);
+    const b = await wanted(d, 'host-b');
+    expect(b).not.toHaveProperty('publish');
+    expect(b).not.toHaveProperty('copy');
+    expect(b).not.toHaveProperty('unpublish');
+  });
+
+  it('assigns the copy on the first pass after publish, records it, and lists it again', async () => {
+    const { d, cat, advance } = setup();
+    await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+    await inventory(d, 'host-b', []);
+    const entry = {
+      template: 't1',
+      buildId: BUILD,
+      worker: 't1_b1',
+      snapshot: 'snap-1',
+      sizeBytes: GiB,
+    };
+    expect((await wanted(d, 'host-b')).copy).toEqual([entry]);
+    expect((await stored(cat)).copies).toEqual({ 'host-b': { at: NOW_S } });
+    advance(30);
+    expect((await wanted(d, 'host-b')).copy).toEqual([entry]);
+    // Written once: the assignment keeps its first time.
+    expect((await stored(cat)).copies).toEqual({ 'host-b': { at: NOW_S } });
+  });
+
+  it('makes the assignment under the activation lock, only if still absent', async () => {
+    const { d, cat } = setup();
+    await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+    await inventory(d, 'host-b', []);
+    const lock = activationLock(cat);
+    const watched = lockOn('activation', lock);
+    let release: (() => void) | undefined;
+    const held = lock.run('activation', () => new Promise<void>((r) => (release = r)));
+    await until(() => release !== undefined);
+    const w = wanted(d, 'host-b');
+    await until(() => watched.held() === 1);
+    // Another pass assigned it, and the copy failed, while this one waited for the lock.
+    const failed = { code: 'copy_failed' as const, reason: 'io', at: NOW_S };
+    await cat.update('t1', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) => ({ ...b, copies: { 'host-b': { at: NOW_S - 7, failed } } })),
+    }));
+    release!();
+    await held;
+    expect((await w).copy).toBeUndefined();
+    expect((await stored(cat)).copies).toEqual({ 'host-b': { at: NOW_S - 7, failed } });
+  });
+
+  it('logs and assigns nothing when the host has no room, and assigns once it has', async () => {
+    const { d, cat } = setup();
+    await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+    await inventory(d, 'host-b', [], { diskFreeGb: 30 });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect((await wanted(d, 'host-b')).copy).toBeUndefined();
+      expect(log).toHaveBeenCalledWith(
+        `copy not assigned: build ${BUILD} to host host-b: 30 GiB free, 1 GiB build, floor 20 + margin 10`,
+      );
+    } finally {
+      log.mockRestore();
+    }
+    expect((await stored(cat)).copies).toBeUndefined();
+    await inventory(d, 'host-b', [], { diskFreeGb: 31 });
+    expect((await wanted(d, 'host-b')).copy).toHaveLength(1);
+  });
+
+  it('reads SH_COPY_DISK_MARGIN_GB from the config', async () => {
+    const { d, cat } = setup();
+    d.config.copyDiskMarginGb = 0;
+    await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+    await inventory(d, 'host-b', [], { diskFreeGb: 21 });
+    expect((await wanted(d, 'host-b')).copy).toHaveLength(1);
+  });
+
+  it('assigns nothing to a host whose inventory is stale', async () => {
+    const { d, cat, advance } = setup();
+    await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+    await inventory(d, 'host-b', []);
+    advance(HOST_STALE_S + 1);
+    expect((await wanted(d, 'host-b')).copy).toBeUndefined();
+    expect((await stored(cat)).copies).toBeUndefined();
+  });
+
+  it('keeps the assignments of a host that lost SBX_SHARED, and lists it no copy (Review Focus 4)', async () => {
+    const { d, cat } = setup();
+    const copies = { 'host-b': { at: NOW_S - 5 } };
+    await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S }, copies });
+    await inventory(d, 'host-b', [], { shared: false });
+    expect((await wanted(d, 'host-b')).copy).toBeUndefined();
+    expect((await stored(cat)).copies).toEqual(copies);
+  });
+
+  it('lists no copy of a build retired since it was assigned (Review Focus 2)', async () => {
+    const { d, cat } = setup();
+    await seed(cat, {
+      status: 'retired',
+      dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S } },
+    });
+    await inventory(d, 'host-b', []);
+    expect((await wanted(d, 'host-b')).copy).toBeUndefined();
+  });
+
+  it('lists unpublish to the builder only once no host, a stale one included, holds the build', async () => {
+    const { d, cat, advance } = setup();
+    await seed(cat, { status: 'retired', dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+    await inventory(d, 'host-b', [BUILD]);
+    advance(HOST_STALE_S + 1);
+    await inventory(d, 'host-a', []);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
+    await inventory(d, 'host-b', []);
+    expect((await wanted(d, 'host-a')).unpublish).toEqual([{ buildId: BUILD, snapshot: 'snap-1' }]);
+  });
+
+  it('changes the wanted version when a copy is listed', async () => {
+    const { d, cat } = setup();
+    await seed(cat);
+    await inventory(d, 'host-b', []);
+    const before = wantedVersion(await wanted(d, 'host-b'));
+    await cat.update('t1', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) => ({
+        ...b,
+        dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S },
+      })),
+    }));
+    expect(wantedVersion(await wanted(d, 'host-b'))).not.toBe(before);
   });
 });

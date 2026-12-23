@@ -13,7 +13,17 @@ import {
   type TemplateDoc,
 } from './template-catalog.js';
 import { activationLock } from './activation-lock.js';
-import { COPY_FAILURES, SNAPSHOT_NAME_RE, type CopyFailure } from './distribution.js';
+import {
+  copiesFor,
+  copyRelisted,
+  COPY_FAILURES,
+  DEFAULT_COPY_DISK_MARGIN_GB,
+  publishFor,
+  SNAPSHOT_NAME_RE,
+  unpublishFor,
+  type CopyEntry,
+  type CopyFailure,
+} from './distribution.js';
 import {
   PREEMPT_ASK_TTL_S,
   PREEMPT_BUSY_S,
@@ -1222,11 +1232,18 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     }
     // A build id names one build in use (buildById); `published` and `copy_failed` are for a
     // registered build, `unpublished` also for a retired one (the copy goes after the build ends).
+    // One build id can name a retired build and its registered rebuild: `unpublished` acts on the
+    // ended build, which carries the dist copy (`ok`; the wanted pass lists `unpublish` only for a
+    // retired build), before the rebuild; `copy_failed` reaches only the registered one.
     const ok = (x: TemplateBuild) =>
       hostManaged(x) && (x.status === 'registered' || (event === 'unpublished' && x.dist));
     const find = (docs: TemplateDoc[]) => {
       for (const doc of docs) {
-        const y = buildById(doc.builds.filter(ok), buildId);
+        const all = doc.builds.filter(ok);
+        const y =
+          (event === 'unpublished'
+            ? all.find((x) => x.buildId === buildId && x.status !== 'registered')
+            : undefined) ?? buildById(all, buildId);
         if (y) return { doc, y };
       }
       return undefined;
@@ -1860,7 +1877,10 @@ export function wantedVersion(body: Record<string, unknown>): string {
   // places, which is not stable across reads, and a reordering is no change the agent acts on.
   const sorted = (v: unknown) =>
     Array.isArray(v) ? v.map((x) => canonicalJson(x)).sort() : (v ?? null);
-  const { run, stop, remove, preempt, starting, graced } = body;
+  const { run, stop, remove, preempt, starting, graced, publish, copy, unpublish } = body;
+  // The distribution lists (host failover §5) only when present, so an answer without them keeps
+  // the version it had before they existed.
+  const extra = (name: string, v: unknown) => (v === undefined ? {} : { [name]: sorted(v) });
   const key = JSON.stringify({
     run: sorted(run),
     stop: sorted(stop),
@@ -1868,6 +1888,9 @@ export function wantedVersion(body: Record<string, unknown>): string {
     preempt: sorted(preempt),
     starting: sorted(starting),
     graced: sorted(graced),
+    ...extra('publish', publish),
+    ...extra('copy', copy),
+    ...extra('unpublish', unpublish),
   });
   return `w1:${sha256Hex(key).slice(0, 32)}`;
 }
@@ -2074,6 +2097,9 @@ async function wantedAnswer(
       starting = undefined;
     }
   }
+  const { publish, copy, unpublish } = mine
+    ? await distributionOf(deps, cat, docs, host, mine, views, nowS)
+    : { publish: [], copy: [], unpublish: [] };
   return {
     status: 200,
     body: {
@@ -2083,6 +2109,92 @@ async function wantedAnswer(
       preempt,
       ...(starting ? { starting } : {}),
       ...(grace ? { graced: keep.map((x) => x.buildId as string) } : {}),
+      ...(publish.length > 0 ? { publish } : {}),
+      ...(copy.length > 0 ? { copy } : {}),
+      ...(unpublish.length > 0 ? { unpublish } : {}),
     },
   };
+}
+
+/**
+ * The wanted answer's distribution lists (host failover §5; the rules are distribution.ts's):
+ * `publish` and `unpublish` to the builder, `copy` to an assigned host. `unpublish` waits for every
+ * host's last inventory, stale ones included. A copy is listed and assigned only to a host placement
+ * reads (fresh, `views`), by its last inventory's figures. A new assignment, `copies[host] =
+ * {at}`, is written before it is listed: in one activation-lock section per pass, as the host's
+ * `copy_failed` is (hostDistributionReport), and only if the build, read again there, is still
+ * registered, published and unassigned to this host; an assignment found there is listed as an
+ * existing one is (copyRelisted). A failed write is logged and lists nothing for its template: the
+ * rest of the answer stands, and the next pass tries again.
+ */
+async function distributionOf(
+  deps: CpDeps,
+  cat: Required<NonNullable<CpDeps['templates']>>,
+  docs: TemplateDoc[],
+  host: string,
+  mine: HostState,
+  views: HostView[],
+  nowS: number,
+) {
+  const publish = publishFor(docs, host, mine);
+  const unpublish = unpublishFor(
+    docs,
+    host,
+    (deps.hosts?.all() ?? []).map(([, h]) => h.holds),
+  );
+  const copy: CopyEntry[] = [];
+  if (!views.some((v) => v.id === host)) return { publish, copy, unpublish };
+  const margin = deps.config.copyDiskMarginGb ?? DEFAULT_COPY_DISK_MARGIN_GB;
+  const c = copiesFor(docs, host, mine, nowS, margin);
+  copy.push(...c.listed);
+  for (const line of c.notAssigned) console.error(line);
+  if (c.assign.length === 0) return { publish, copy, unpublish };
+  const byDoc = new Map<string, CopyEntry[]>();
+  for (const e of c.assign) byDoc.set(e.template, [...(byDoc.get(e.template) ?? []), e]);
+  await activationLock(cat).run('activation', async () => {
+    const t = seconds(deps);
+    for (const [id, entries] of byDoc) {
+      let listed: CopyEntry[] = [];
+      try {
+        await cat.update(id, async (cur) => {
+          listed = [];
+          if (!cur) throw new CpError('unknown_build', `template ${id} is gone`);
+          const want = new Set(entries.map((e) => e.buildId));
+          const done = new Set<string>();
+          const builds = cur.builds.map((b) => {
+            if (
+              !want.has(b.buildId) ||
+              done.has(b.buildId) ||
+              b.status !== 'registered' ||
+              !hostManaged(b) ||
+              !b.dist
+            )
+              return b;
+            done.add(b.buildId);
+            const entry: CopyEntry = {
+              template: id,
+              buildId: b.buildId,
+              worker: b.worker,
+              snapshot: b.dist.snapshot,
+              sizeBytes: b.dist.sizeBytes,
+            };
+            const a = b.copies && Object.hasOwn(b.copies, host) ? b.copies[host] : undefined;
+            if (a) {
+              if (copyRelisted(a, t)) listed.push(entry);
+              return b;
+            }
+            listed.push(entry);
+            return { ...b, copies: { ...b.copies, [host]: { at: t } } };
+          });
+          return { ...cur, builds };
+        });
+        copy.push(...listed);
+      } catch (err) {
+        console.error(
+          `copy assignment failed: template ${id} to host ${host}: ${(err as Error)?.message ?? String(err)}`,
+        );
+      }
+    }
+  });
+  return { publish, copy, unpublish };
 }

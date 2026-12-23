@@ -1450,6 +1450,54 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
   });
 });
 
+describe('a build published by its builder is copied to another shared host (host failover §5)', () => {
+  const shared = (d: TestDeps, host: string, hashes: string[]) =>
+    HANDLERS.hostInventory!(
+      asHost(
+        host,
+        {},
+        {
+          holds: hashes.map((manifestHash) => ({ manifestHash, template: ID })),
+          limits: {
+            activeLimit: 4,
+            idleLimitSeconds: 3600,
+            shared: true,
+            diskFreeGb: 200,
+            diskFloorGb: 20,
+          },
+        },
+      ),
+      d,
+    );
+  const wanted = async (d: TestDeps, host: string) =>
+    (await HANDLERS.hostWanted!(asHost(host), d)).body as Body;
+
+  it('lists publish to the builder, then copy to the other host, which is recorded as assigned', async () => {
+    const d = await setup();
+    const build = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records() }),
+      d,
+    );
+    await shared(d, 'host-1', [HASH]);
+    await shared(d, 'host-2', []);
+    const worker = 'sbx_django_django_11133_3d3e705ff379';
+    expect((await wanted(d, 'host-1')).publish).toEqual([{ template: ID, buildId: HASH, worker }]);
+    expect(await wanted(d, 'host-2')).not.toHaveProperty('copy');
+    const snapshot = 'django-django-11133-3d3e705ff379';
+    await HANDLERS.hostDistributionReport!(
+      asHost('host-1', {}, { event: 'published', buildId: HASH, snapshot, sizeBytes: 5 * 2 ** 30 }),
+      d,
+    );
+    expect(await wanted(d, 'host-1')).not.toHaveProperty('publish');
+    expect((await wanted(d, 'host-2')).copy).toEqual([
+      { template: ID, buildId: HASH, worker, snapshot, sizeBytes: 5 * 2 ** 30 },
+    ]);
+    const b = (await d.templates!.get(ID))!.builds.find((x) => x.buildId === HASH)!;
+    expect(Object.keys(b.copies!)).toEqual(['host-2']);
+  });
+});
+
 describe('healOwners (host failover §6.2)', () => {
   it('heals the builds after a malformed record, and logs the failure once', async () => {
     const owners = new MemoryBuildOwners();
