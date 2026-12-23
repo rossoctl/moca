@@ -1,10 +1,11 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.9 — December 22, 2026
-Status: Draft, for review. Nothing built.
+Version: 0.10 — December 22, 2026
+Status: Draft, for review. Plan 1 (the worker) is built and in review (rossoctl/moca#1443), and
+§9.3 measures it; nothing else is built.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
-when another client wants its caps, so the takeover target is about 100 s (§6.4); and an fsync that
+when another client wants its caps, so the takeover target is about 100 s (§6.4; 190 s since v0.10); and an fsync that
 spans an eviction can report success for lost data, so a bound on it is added (§6.7).
 v0.3 answers the design review: the fencing timeouts are filesystem-wide and read with moca's own
 credential (§6.4); the epoch check fails closed and failover waits for every relay to carry it
@@ -28,6 +29,11 @@ measured (§6.3, §6.4, §6.7).
 v0.9: the move/attach guard serializes on the per-build ownership key with a bounded `live`
 marker, not on presence (§6.2); `SH_WELCOME_SECONDS` and what a worker does without a welcome
 (§10 item 4); the janitor frees nothing on a shared root (§6.3).
+v0.10, from building the worker (plan 1): `T_fence` counts the worker's lag in noticing the
+detach and the fence's own flush bound, which moves the target from 100 s to 190 s (§6.4, §1.2);
+a lease keeps files as of its last end, not every exec's (§6.6, §7, §1.2); the bind-mounted
+workspace and the fsync measured in a real VM (§9.3); `T_detect` and `T_flush` in §8; the two writes
+before attach named (§6.3).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -86,8 +92,8 @@ should run on another host, against the same files.
    on A. The budget: up to 30 s for the relay to declare the worker dead (`RELAY_KEEPALIVE` 20 s +
    10 s, §6.4 step 1), then `T_fence` (330 s, §6.4), then the ownership move (up to one wanted-state
    pass, 15 s, `deploy/sbx/sbx-host-agent-wanted.timer`), leaving about 75 s for worker start,
-   attach, a cold restore and the exec. At the 100 s target the same steps take 145 s, and the bound
-   would be 3 minutes, leaving about 35 s.
+   attach, a cold restore and the exec. At the 190 s target the same steps take 235 s, and the bound
+   would be 4 minutes 30 seconds, leaving about 35 s.
 2. **Crash mid-exec.** As 1, but A dies during an exec that is writing. That exec is reported
    failed. The next exec on B sees a consistent filesystem (ext4 replayed its journal): every exec
    that finished before the crash is there; the interrupted one's writes may be partly there.
@@ -100,10 +106,12 @@ should run on another host, against the same files.
    cold restore; no exec that started before the drain is lost (it finishes, or the drain waits for
    it up to a bound and then fails it).
 5. **Lease and process mode.** A sandbox in lease mode on A runs per-Exec on B after the move and
-   the user is told the session was reset (§7). Files are kept.
+   the user is told the session was reset (§7). After a drain every file is kept. After a crash,
+   files are kept as of the lease's last end, or the guest's own writeback (§6.6).
 6. **No regression**: exec latency on a host that never fails is unchanged apart from the exec
    fsync (§6.6), on every deployment, with or without failover: the golden snapshot stays on local
-   disk (§4). The fsync's measured cost (§6.6) is the budget, a few milliseconds for a typical exec.
+   disk (§4). The fsync's measured cost (§6.6) is the budget, a few milliseconds for a typical exec; §9.3 measures
+   it in a real VM on all three layouts.
 
 ## 2. Decision summary
 
@@ -113,7 +121,7 @@ should run on another host, against the same files.
 | What stays local to each host  | Golden snapshots, jails, VM ids, lock files, verify cache, egress cursor                                                                                         |
 | How a template gets to host B  | **Built once, copied everywhere**: same bytes, same build id, same worker id on every host (§5)                                                                  |
 | How a crash is fenced          | **No Ceph admin.** Wait out Ceph's session auto-close (it evicts and blocklists the dead client), plus a moca-level ownership epoch and worker self-fencing (§6) |
-| Crash takeover time            | About 100 s target, 330 s default until a frozen-client run confirms the target (§6.4)                                                                           |
+| Crash takeover time            | About 190 s target, 330 s default until a frozen-client run confirms the target (§6.4)                                                                           |
 | Maintenance takeover time      | One cold restore: an explicit drain releases ownership (§6.5)                                                                                                    |
 | Lease / process mode on a move | Fall back to per-Exec; the existing `worker_restart` end does it (§7)                                                                                            |
 | Live migration of a running VM | Not a goal (§11)                                                                                                                                                 |
@@ -293,6 +301,12 @@ for a build this host owns. The host janitor (`deploy/sbx/janitor.sh`) never att
 sees a `welcome`; on a shared root it frees nothing and leaves reclaim to the owning worker. It
 ships with the worker change (§10 item 2).
 
+Two writes come before attach, and both are safe because no other host makes them. The host
+bundle creates the worker's empty directory on the shared root at install, if it is absent, and
+never changes one that exists. The storage probe (§6.3's third row) writes one small file there
+under a fixed per-host name, `.probe-<hostname>`, overwritten in place. Neither touches a
+workspace, a lease state or anything another host reads.
+
 ### 6.4 Crash takeover
 
 1. The worker's relay stream drops; with no clean close, the relay's keepalive declares it dead
@@ -301,14 +315,27 @@ ships with the worker change (§10 item 2).
    its host agent is not reporting (or reports the shared root stale). A worker that crashes on a
    healthy host is restarted there by systemd, as today, and is no orphan: a live, healthy agent
    cancels the clock. The clock starts at the detach.
-3. It waits `T_fence` from that moment: `T_fence ≥ max(T_ceph, T_self + flush time) + margin`.
+3. It waits `T_fence` from that moment:
+   `T_fence ≥ max(T_ceph, T_detect + T_self + T_flush) + margin`.
    `T_ceph` is `session_timeout` (60 s by default) if eviction on contention holds. Measured
    (§9.1): the first experiment evicted at about `session_timeout` with a peer waiting from the
    start, and in three repeat runs a contending open evicted the partitioned client within 1–3 s.
-   The latter is the case takeover meets, since B's first access comes at `T_fence`. That gives `max(60, 60 + 10) + 30 = 100 s`,
-   the **target**. Until a frozen client (not only a partitioned one) confirms it, `T_ceph` is
-   `session_autoclose` (300 s), giving the **default** `max(300, 70) + 30 = 330 s`. The 300 s is a
-   loose bound: an uncontended partitioned client was evicted at 109 s.
+   The latter is the case takeover meets, since B's first access comes at `T_fence`.
+   - `T_detect` is how much later than the relay the worker can notice the stream is dead. The relay
+     sends the worker no periodic frame, so the worker learns it only from its own gRPC keepalive
+     (30 s + 10 s, `remote-worker/internal/session/dial.go`): up to 40 s. `T_self` runs from the
+     worker's notice, not the relay's detach.
+   - `T_flush` is how long the fence can still write once it starts: it kills every VM at once,
+     then bounds the pool's close and a `syncfs` of the shared root by 30 s each (`fenceCloseBound`),
+     so up to 60 s.
+
+   That gives `max(60, 40 + 60 + 60) + 30 = 190 s`, the **target**. Until a frozen client (not only
+   a partitioned one) confirms `T_ceph`, it is `session_autoclose` (300 s), giving the **default**
+   `max(300, 160) + 30 = 330 s`. The 300 s is a loose bound: an uncontended partitioned client was
+   evicted at 109 s. Two levers bring the target back toward 100 s, both for later plans: a
+   relay-to-worker liveness frame (`T_detect` falls to the frame interval), and running the fence's
+   close and `syncfs` together under a shorter bound (`T_flush`).
+
 4. It moves ownership to another host that holds the build (`epoch + 1`), and that host's agent
    starts the worker (the existing wanted-state install).
 5. The worker attaches with the new epoch, ends any open leases on its sandboxes (§7), and serves.
@@ -323,8 +350,8 @@ control plane's clock runs from the relay detach. Take the cases in turn. If A s
 Ceph's, and A is blocklisted before B mounts. B's first access is a second guard: it blocks until
 A is evicted (§9.1). A frozen A that thaws later
 finds itself blocklisted. One that thaws sooner re-attaches with its own epoch and cancels the
-orphan. If A kept CephFS longer than the relay, it self-fences `T_self` after the detach, well
-before `T_fence`. If A kept the relay longer than CephFS, it self-fences on the storage probe and
+orphan. If A kept CephFS longer than the relay, it self-fences `T_self` after it notices the
+detach (at most `T_detect` after it) and stops writing within `T_flush`, all before `T_fence`. If A kept the relay longer than CephFS, it self-fences on the storage probe and
 detaches, and the MDS's last contact came before that. The margin covers clock and probe jitter. It
 is not what the argument rests on. Failover needs `mds_session_blocklist_on_timeout` on. A host
 that reports it off gets no failover.
@@ -380,6 +407,14 @@ Against an exec of 250–550 ms, a typical command pays a few milliseconds. Acce
 "no change beyond this fsync", which applies with or without failover on, since it also closes the
 same window on a single host.
 
+**A lease keeps files as of its last end.** A lease Exec gets no guest `sync` (`wrapCommand` is the
+per-Exec path) and no host fsync, so its writes sit in the guest's page cache and then the host's.
+A crash loses whatever a lease's Execs wrote since the lease last ended or the guest last wrote
+back, even if those Execs were reported done. A drain loses nothing, since it ends the lease and so
+fsyncs. A guest `sync` and a host fsync per lease Exec would close this, at a cost on every
+command that works against what lease mode is for, so lease mode keeps the weaker promise. A
+periodic sync, giving a bounded loss window, is left for later.
+
 ### 6.7 An fsync that spans an eviction can't be trusted
 
 The experiment (§9.1) found, in four runs out of four, that a client evicted with unflushed data,
@@ -430,7 +465,9 @@ A move ends every open lease, as a worker restart does today: the new worker see
 `.lease-state` (now shared, §3), ends open leases with `worker_restart`, and runs per-Exec
 (`leaseState{Known: false}`, `lease_state.go:47`). The Redis record keeps `mode: lease`, and the next lease opens on the new
 host as normal. The user sees a lease end with a new reason, `host_moved`, so the client can say
-"your session was reset because its host went away; files are kept" rather than a silent change.
+"your session was reset because its host went away" rather than a silent change. After a drain it
+can add that every file is kept. After a crash, files are kept as of the lease's last end (§6.6),
+and the message must not promise more.
 
 ## 8. Settings
 
@@ -443,9 +480,15 @@ host as normal. The user sees a lease end with a new reason, `host_moved`, so th
 | `SH_COPY_DISK_MARGIN_GB`       | control plane           | 10                  | Free disk kept above a host's `diskFloorGb` after a copy, or the copy isn't assigned (§5)                                                                                                                    |
 | `SH_FAILOVER_MARGIN_SECONDS`   | control plane           | 30                  | Added to the largest reported fence time                                                                                                                                                                     |
 | `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`)       | 60                  | No relay for this long: kill VMs, close workspaces                                                                                                                                                           |
+| `T_detect`                     | worker (constant)       | 40                  | How long after the relay the worker can notice its stream is dead: its gRPC keepalive, 30 s + 10 s (`remote-worker/internal/session/dial.go`). Not a setting (§6.4)                                          |
+| `T_flush`                      | worker (constant)       | 60                  | How long the fence can still write once it starts: the pool close and the `syncfs`, 30 s each (`fenceCloseBound`). Not a setting (§6.4)                                                                      |
 | `SH_EXEC_FSYNC_SECONDS`        | worker (`T_fsync`)      | 30                  | Bound on the end-of-exec fsync report (§6.7). **Must stay below the reported `session_timeout`**: the host agent reports both, and the control plane gives no failover to a host whose bound is not below it |
 
-Names are suggestions; the builder may fold them into existing groups.
+Names are suggestions; the builder may fold them into existing groups. `T_detect` and `T_flush`
+are constants of the worker build. The host agent reports them with `T_self` and the Ceph settings,
+and the control plane computes the worker's side of `T_fence`, `T_detect + T_self + T_flush`, from
+the report. Then `SH_FAILOVER_MARGIN_SECONDS` is added to the larger of that and `T_ceph`, so a
+build that shortens either constant shortens the wait only once its hosts report it.
 
 ## 9. Feasibility experiments (before any build)
 
@@ -457,10 +500,11 @@ These need no moca change and decide whether the design holds:
 2. **Ceph fencing by waiting**: **done and repeated** (four partitioned runs), results in §9.1.
    Still to run: a frozen client (`SIGSTOP` of a whole VM standing in for a host) rather than a
    partitioned one.
-3. **Bind-mounted workspace in a jail**: bind-mount a `workspace.img` from CephFS into a Firecracker
-   jail on local disk; restore and exec; measure exec latency against today's all-CephFS layout.
-4. **Fsync cost in a real VM**: confirm §6.6's synthetic figures with exec latency before and after
-   the fsync, on a workload that writes through ext4 (a `git clone`, a package install).
+3. **Bind-mounted workspace in a jail**: **done** (§9.3): it works, leaves no mount behind, costs
+   about 2 ms per exec over all-local, and is 3–16 ms per exec faster than today's all-CephFS
+   layout, round by round.
+4. **Fsync cost in a real VM**: **done** (§9.3): a few milliseconds for a small exec, about
+   50–70 ms for a clone or unpack of tens of MiB, as §6.6's figures predicted.
 5. **Copy cost**: **done** with item 1: about 300 MiB/s from the distribution copy to local disk (§9.2).
 6. **Recovery of a wedged mount by forced unmount** (§6.7): extend §9.1's rig. After the writer
    hangs in D state on the blocklisted mount, run `umount -f`. Record whether the blocked call
@@ -521,8 +565,67 @@ Copying runs at about 300 MiB/s. **Sizing rule:** copy time is linear in a build
 which is its memfile (the guest's RAM) plus a rootfs and kernel that don't grow with RAM (about
 3.7 GiB for this template). A 16 GiB build is about 20 GiB on disk: about 70 s per host at this
 rate, and that much disk per host. Eager copying at registration (§5) keeps the copy out of every
-takeover window whatever the build's size. Without it, a large build's copy would not fit the 100 s
+takeover window whatever the build's size. Without it, a large build's copy would not fit the 190 s
 target.
+
+### 9.3 Bind-mounted workspace and fsync cost, 2026-12-22
+
+Items 3 and 4, run with the plan-1 worker build (`vmpoolctl`, no relay) on a third host of the
+same type with no workers, a 256 MiB default build, and its CephFS mounted by the kernel client as
+the workers mount it. A `main` build of `vmpoolctl` gives the without-fsync numbers. Three
+layouts: **(a)** snapshot, jail and workspaces all on CephFS with hardlinks (today's layout);
+**(b)** snapshot and jail on local disk, workspaces on CephFS, `workspace.img` bind-mounted into
+the jail (`-shared`, §3); **(c)** all on local disk. `main` can't run (b): it requires one device
+for the snapshot, workspaces and jail.
+
+The bind mount works as root on the host: the test that writes through a bind mount and reads
+through its source passes, and after every run no mount is left under any jail base, and no jail
+root is left (each jail base keeps only empty per-VM directories, as `main` does).
+
+**Exec latency.** Four interleaved rounds of 50 execs per arm, every exec writing 1 MiB and
+syncing in the guest, one standby, execs back to back. The mean is a run's wall time over its
+execs.
+
+| Layout                     | Mean per exec, plan 1 | Mean per exec, `main` | Acquire p50, plan 1 / `main` |
+| -------------------------- | --------------------- | --------------------- | ---------------------------- |
+| (a) all CephFS, hardlinks  | 100–116 ms            | 85–101 ms             | 34–42 / 0–41 ms              |
+| (b) bind-mounted workspace | 82–85 ms              | (not possible)        | 3–7 ms                       |
+| (c) all local              | 80–82 ms              | 79–82 ms              | 7–21 / 10–26 ms              |
+
+The command's own run time is 10.0–10.3 ms in every arm. Reading the rows:
+
+- **(b) against (c)**: about 2 ms more per exec, and about 3 ms more than `main` on (c). That is
+  the fsync of 1 MiB through CephFS (§6.6), and the whole price of the bind-mounted layout.
+- **(b) against today's layout**, `main` on (a): 3–16 ms faster per exec, round by round. Part of
+  it is teardown, a jail on local disk tearing down in 35 ms against 45–49 ms on CephFS. The rest
+  is acquire: on (a), a standby restored from CephFS is often not ready by the next back-to-back
+  exec, so acquire swings between warm (0 ms) and cold (35–42 ms). `main` was warm in two rounds
+  and cold in two, and the 3 ms rounds are its warm ones. A user's exec rarely follows the last
+  one this closely, so this part of the gap is a property of the loop as much as of the layout.
+- **Plan 1 against `main` on (a)**: plan 1 stayed cold in all four rounds, which is the whole
+  9–21 ms gap of the first runs. Run and teardown are the same for both builds, and with acquire
+  set aside plan 1 is within ±4 ms of `main`, the fsync again. What tips (a)'s standby toward cold
+  under plan 1 was not established; an exec's fsync on CephFS and the standby's restore from
+  CephFS share the same client, which is the likely link. So acceptance 6 holds on every layout
+  for the exec itself, and on (a) a back-to-back exec may find its standby not ready more often.
+  Layout (b), where failover runs, doesn't show it.
+
+**Writing through ext4.** The guest has no network and no `pip`, so the workloads are offline
+stand-ins: a `git clone --no-hardlinks` of a 4,000-file, 65 MiB repository in the workspace (one
+round), and an unpack of its 37 MiB tarball (two rounds), which writes many small files as a
+package install does. 9 measured execs each. The table gives p50 total minus p50 run, which is the
+fsync plus the fixed per-exec overhead.
+
+| Workload  | Plan 1 (a) | Plan 1 (b) | Plan 1 (c) | `main` (a) | `main` (c) |
+| --------- | ---------- | ---------- | ---------- | ---------- | ---------- |
+| git clone | (not run)  | 190 ms     | 183 ms     | 140 ms     | 126 ms     |
+| unpack    | 182–202 ms | 170–171 ms | 162–187 ms | 130–135 ms | 116–125 ms |
+
+The clone pays about 50–65 ms for its fsync, about 70 MiB of dirty data; §6.6's table gives about
+50 ms at that size. The unpack pays 35–70 ms, about 40 ms in (b) against today's layout. A first
+single round had put plan 1's unpack on (c) at 267 ms; the two repeat rounds didn't reproduce it.
+An exec of a second or more pays a few percent, and the 1 MiB exec a few milliseconds, as §6.6
+predicted.
 
 ## 10. Rollout
 
@@ -594,7 +697,7 @@ holder, not only the builder).
 - **A torn file in the interrupted exec is accepted**; the filesystem is consistent (§1.2).
 - **The epoch is checked by the relay at attach** rather than by the worker on each write (§6.2).
 - **`T_self` = 60 s**, well inside `T_fence` (§6.3).
-- **Takeover target 100 s, default 330 s** until a frozen-client run confirms the target (§6.4).
+- **Takeover target 190 s, default 330 s** until a frozen-client run confirms the target (§6.4).
 - **`T_fsync` = 30 s**, below `session_timeout`; exceeding it fails the exec and fences the worker (§6.7).
 - **`503 host_unavailable` with `Retry-After`** while a sandbox waits, and a new lease end reason
   `host_moved` (§6.4, §7).
