@@ -224,10 +224,12 @@ a non-OK status. There is no exit status to report. Four have a meaning of their
   a sandbox whose token's mode is not `lease+processes`. Nothing ran. If the sandbox's mode was
   changed to `lease+processes`, mint a fresh token and retry once; otherwise the sandbox isn't in
   that mode ([Tracked processes](#tracked-processes-leaseprocesses)).
-- **`UNAVAILABLE` after an `error` event whose message starts `worker_stopping:`:** the worker is
-  draining before it stops, and refused the new Exec. The refusal arrives as the call's first
-  event, then the status. It is the one `error` event that is safe to resend: nothing ran, so mint
-  a new token and send it again, once.
+- **`UNAVAILABLE` after an `error` event whose message starts `worker_stopping:` or
+  `worker_starting:`:** the worker refused the new Exec before starting it: `worker_stopping:`, it
+  is draining before it stops; `worker_starting:`, it is not serving yet (a worker on shared
+  workspaces serves nothing until a relay that checks ownership has accepted its current attach).
+  The refusal arrives as the call's first event, then the status. These are the `error` events
+  that are safe to resend: nothing ran, so mint a new token and send it again, once.
 
 **gRPC status codes:**
 
@@ -242,6 +244,7 @@ a non-OK status. There is no exit status to report. Four have a meaning of their
 | `FAILED_PRECONDITION` with `processes_not_enabled:`     | A process Exec on a sandbox whose token's mode is not `lease+processes`. If the mode was changed to it, mint a fresh token and retry once; otherwise the sandbox isn't in that mode |
 | `UNKNOWN` with `no live worker for...`                  | The template's worker is not attached: the template is unavailable (`Exec`; `LeaseControl` answers `UNAVAILABLE`)                                                                   |
 | `UNAVAILABLE` after an `error` event `worker_stopping:` | The worker is draining and refused the new Exec; nothing ran, as above                                                                                                              |
+| `UNAVAILABLE` after an `error` event `worker_starting:` | The worker is not serving yet and refused the new Exec; nothing ran, as above                                                                                                       |
 | `UNAVAILABLE` with `sandbox-relay is draining`          | The relay is shutting down and refused the new Exec; nothing ran. Send it again                                                                                                     |
 | `INTERNAL`                                              | An `error` event, as above, including a timeout                                                                                                                                     |
 

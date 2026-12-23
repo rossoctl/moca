@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.62.0
+  version: 1.63.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -5615,7 +5615,11 @@ paths:
         nothing). And the host still holds it: its last inventory lists it, or it reported the
         build `built` after that inventory (times are whole seconds: a build reported built in the
         same second as the last inventory counts as built after it). A host that has sent no inventory since the control
-        plane started counts as not holding it, until its next inventory.
+        plane started counts as not holding it, until its next inventory. (1.63.0, host failover
+        design §6.2) And the build's ownership record names this host: the route writes
+        `{host: <this host>, epoch: 0}` when the build has none, and the token then carries the
+        record's epoch as a further claim, `epoch`, which a relay with `SH_FAILOVER=1` checks at
+        attach.
 
         A refusal issues nothing. An issue writes an audit line, `worker_token_issued`, with the
         host, the worker, the build id and the token's `jti`, never the token. It writes no
@@ -5642,7 +5646,8 @@ paths:
             is off, or the profile has no sandbox service). `forbidden`: the worker id does not have
             the template-worker shape, is a declared template's worker, or is not named from its
             build's handle (`W.id`); this host did not build it; or this host's last inventory does
-            not hold it (or it has sent none). (1.47.0) An agent refused `forbidden` reports the build
+            not hold it (or it has sent none); or (1.63.0) the build's ownership record names
+            another host ("this host does not own this build"). (1.47.0) An agent refused `forbidden` reports the build
             `refused` with code `not_agent_installable` and this answer's message, and asks again
             no sooner than 5 minutes after
           content:

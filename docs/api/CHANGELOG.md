@@ -20,6 +20,32 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.63.0
+
+Build ownership for host failover ([#1438](https://github.com/rossoctl/moca/issues/1438), host
+failover design §6.2). The control plane keeps an ownership record, `{host, epoch}`, for every
+store build, whether or not failover is on; nothing moves ownership yet. Additive:
+
+- `POST /v1/hosts/{host}/workers/{worker}/token`: the worker token carries a new claim, `epoch`, the
+  build's ownership epoch. The route writes the build's record, `{host: <the caller>, epoch: 0}`,
+  when it has none, and refuses a host the record does not name `403 forbidden` "this host does
+  not own this build". Nothing moves ownership yet, so the record names the host the build
+  was first placed on or issued a token to.
+- The relay (`sandbox/v1`) answers a starting worker's refusal of a new Exec (`worker_starting:`,
+  a worker that is not serving yet) with the retryable gRPC status `UNAVAILABLE`, as it answers
+  `worker_stopping:`: the command never started. `mocactl` sends such an Exec once more after a
+  fresh mint.
+
+What clients should know:
+
+- A relay with `SH_FAILOVER=1` refuses the attach of a worker whose token has no `epoch` (one
+  minted by a control plane older than 1.63.0). Before turning it on, upgrade the control plane
+  and let every store-built worker's token be renewed (the host agent renews one once half its
+  life is gone).
+- `worker_starting:` is the second `error` event that is safe to resend, beside `worker_stopping:`.
+  A client that resends only `worker_stopping:` reports a starting worker's refusal as a failure,
+  as before.
+
 ## 1.62.0
 
 Sandbox-egress credentials scoped to sandbox label selectors
