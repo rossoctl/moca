@@ -113,6 +113,23 @@ describe.skipIf(NO_KUBECTL)('deploy/k8s base: control plane', () => {
     expect(podSpec(dep()).automountServiceAccountToken).toBe(true);
   });
 
+  // #1405: the process binds :8080 only after its Redis connect and schema read, and a slow Redis
+  // connect (two ~10 s client timeouts on SBX0) outran the liveness budget, so the kubelet killed
+  // a healthy start. A startupProbe holds liveness off until /healthz first answers.
+  it('gives a slow Redis connect a startup budget before liveness can kill the pod', () => {
+    const s = cp().startupProbe;
+    expect(s.httpGet).toEqual({ path: '/healthz', port: 'http' });
+    // A short period keeps a healthy start's readiness latency where it was.
+    expect(s.periodSeconds).toBeLessThanOrEqual(2);
+    // About a minute, covering a 15-20 s Redis connect with room; a pod that never listens is
+    // still killed when it runs out.
+    expect(s.periodSeconds * s.failureThreshold).toBeGreaterThanOrEqual(60);
+    expect(s.periodSeconds * s.failureThreshold).toBeLessThanOrEqual(120);
+    // Liveness is unchanged once startup has passed.
+    expect(cp().livenessProbe.periodSeconds).toBe(10);
+    expect(cp().livenessProbe.failureThreshold ?? 3).toBe(3);
+  });
+
   it('admits the supervisor, and egresses to Redis and the kube API / GitHub only', () => {
     const p = find(render('base'), 'NetworkPolicy', 'moca-control-plane', 'moca');
     expect(p.spec.ingress).toEqual([

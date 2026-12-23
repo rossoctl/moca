@@ -234,6 +234,14 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
+          # #1405: :8080 binds only after the Redis connect and schema read, which a slow Redis can
+          # stretch past the liveness budget (SBX0 saw 46 s). Liveness and readiness wait until
+          # /healthz first answers; 30 x 2s gives a minute, and the short period keeps a healthy
+          # start's readiness latency where it was. A pod that never listens is killed at 60 s.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             initialDelaySeconds: 2
