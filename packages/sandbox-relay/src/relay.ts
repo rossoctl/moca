@@ -208,8 +208,12 @@ export interface RelayDeps {
    * by verifyWorker is then checked before it parks: its token must carry an epoch, the build's
    * record must name the token's host at an epoch no higher than the token's, and a live write on
    * the record must succeed. Any failure, or an unreadable record, refuses the Hello; a pass parks
-   * it and its welcome says epochChecked. Hellos admitted any other way are not checked. Needs
-   * presenceRefreshMs, or createRelay throws.
+   * it and its welcome says epochChecked. Hellos admitted any other way are not checked. A checked
+   * session then refreshes the record's live marker before each presence refresh (and each presence
+   * retry), so the marker is renewed on presenceRefreshMs's cadence: 'stale' (the build moved) closes
+   * the attach, 'missing' keeps it, logged, for the wanted pass to rewrite the record. Its teardown
+   * clears its own marker, under the same host-and-epoch condition, so a newer owner's is left
+   * alone. Needs presenceRefreshMs, or createRelay throws.
    */
   owners?: RelayOwners;
   /** Defaults to the global timers. */
@@ -524,24 +528,61 @@ export function createRelay(deps: RelayDeps): Relay {
    * hDel. If the put is still waiting on a reconnect, the remove waits on the same connect promise
    * and is issued after it. A refresh is the same attempt on a longer timer, so all of this holds for
    * it too; a refresh that fails falls back to the retry backoff from its base.
+   *
+   * A checked session (one with `owner`) also refreshes its build's live marker (host failover
+   * §6.2), so the marker is renewed on this cadence, well inside SH_OWNER_LIVE_SECONDS. Every attempt
+   * after the first writes it before the put; the first needs none, the attach having just written
+   * it. 'stale' means the build moved to another owner: the session is torn down, its stream closed,
+   * and nothing is put. 'missing' (a Redis that lost the record) keeps the attach, logged, until the
+   * control plane's wanted pass rewrites the record. A live write that fails is a failed attempt.
    */
   function putPresence(id: string, session: Parked, rec: SandboxRecord): void {
     let delay = PRESENCE_RETRY_BASE_MS;
     let failures = 0;
     let handle: unknown;
+    let first = true;
     // Chosen once, so this session keeps its place in the period.
     const refresh =
       refreshMs === undefined
         ? undefined
         : Math.max(1, Math.round(refreshMs * (1 - PRESENCE_REFRESH_JITTER * random())));
     const live = () => sessions.get(id) === session;
+    // Resolves true once the put landed, false if the attempt ended without one. Async, so a
+    // synchronous throw from a store is a failed attempt too, not an escape from the retry; without
+    // an owner the put is still issued synchronously, as before.
+    const put = async (refreshLive: boolean): Promise<boolean> => {
+      const owner = session.owner;
+      if (owner && refreshLive) {
+        let result: LiveResult;
+        try {
+          result = await deps.owners!.live(owner.buildId, owner.host, owner.epoch, wallNow());
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          throw new Error(`ownership live write failed: ${message}`);
+        }
+        if (!live()) return false;
+        if (result === 'stale') {
+          console.error(`attach for ${id} closed: its build moved to another owner`);
+          void session.teardown().then(() => close(session.stream));
+          return false;
+        }
+        if (result === 'missing') {
+          console.error(
+            `ownership record for ${owner.buildId} is missing; keeping the attach until the wanted pass rewrites it`,
+          );
+        }
+      }
+      await deps.records.put(rec);
+      return true;
+    };
     const attempt = () => {
       handle = undefined;
       if (!live()) return;
-      // A synchronous throw from a store is a failed attempt too, not an escape from the retry.
-      new Promise<void>((resolve) => resolve(deps.records.put(rec))).then(
-        () => {
-          if (!live()) return;
+      const refreshLive = !first;
+      first = false;
+      put(refreshLive).then(
+        (landed) => {
+          if (!landed || !live()) return;
           if (failures > 0) {
             console.log(`presence put for ${id} landed after ${failures} failed attempt(s)`);
           }
@@ -839,6 +880,19 @@ export function createRelay(deps: RelayDeps): Relay {
       const marked = deps.detach
         ?.mark(sandboxId)
         .catch((e) => console.error('detach mark write failed', e));
+      // A checked session clears its own live marker, after the remove, so a move need not wait the
+      // marker out. Fire-and-forget: a failed clear only lapses. The store's host-and-epoch condition
+      // leaves alone the marker of a session that displaced this one, or of the build's new owner.
+      const owner = parked.owner;
+      if (owner) {
+        const gone = sandboxId;
+        new Promise<void>((resolve) =>
+          resolve(deps.owners!.clearLive(owner.buildId, owner.host, owner.epoch)),
+        ).catch((e: unknown) => {
+          const message = e instanceof Error ? e.message : String(e);
+          console.error(`ownership live clear failed for ${gone}: ${message}`);
+        });
+      }
       return Promise.all([removed, marked]).then(() => {});
     }
     stream.on('end', () => {

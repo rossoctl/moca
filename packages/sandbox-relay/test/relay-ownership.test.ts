@@ -1,9 +1,15 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTurn, until } from '@moca/test-utils';
-import type { BuildOwner, LiveResult, WorkerTokenClaims } from '@moca/control-plane';
-import { createRelay, type RelayDeps, type RelayOwners } from '../src/relay.js';
+import {
+  MemoryBuildOwners,
+  type BuildOwner,
+  type LiveResult,
+  type WorkerTokenClaims,
+} from '@moca/control-plane';
+import { createRelay, type RelayDeps, type RelayOwners, type RelayTimers } from '../src/relay.js';
 import type { SandboxRecord, RecordStore } from '@moca/harness';
+import { conditions } from './helpers/conditions.js';
 
 // fakeRecords, fakeAttach and hello are copied from relay-welcome.test.ts, where they are file-local.
 function fakeRecords() {
@@ -128,8 +134,45 @@ function fakeOwners() {
   };
 }
 
-/** A relay with failover on: worker tokens 'wt-<n>' carry tokenClaims[n], 'static' is static. */
-function setup(tokenClaims: WorkerTokenClaims[], opts: { owners?: boolean } = {}) {
+/**
+ * Injected timers, as in relay-presence-retry.test.ts: nothing runs until the test fires it, and
+ * every requested delay is recorded. `armed(n)` resolves once `n` timers in all have been set.
+ */
+function manualTimers() {
+  let next = 0;
+  const pending = new Map<number, { fn: () => void; ms: number }>();
+  const delays: number[] = [];
+  const seen = conditions();
+  const timers: RelayTimers = {
+    setTimeout: (fn, ms) => {
+      next += 1;
+      pending.set(next, { fn, ms });
+      delays.push(ms);
+      seen.changed();
+      return next;
+    },
+    clearTimeout: (h) => void pending.delete(h as number),
+  };
+  const armed = (n: number) => seen.until(() => delays.length >= n);
+  /** Fire the single pending timer (a checked session arms no expiry, so there is only presence's). */
+  const fire = () => {
+    expect(pending.size).toBe(1);
+    const [h, t] = [...pending][0]!;
+    pending.delete(h);
+    t.fn();
+  };
+  return { timers, pending, delays, fire, armed };
+}
+
+/**
+ * A relay with failover on: worker tokens 'wt-<n>' carry tokenClaims[n], 'static' is static.
+ * `owners`: false turns failover off; a RelayOwners replaces the fake. `timers` replace the ones
+ * that never fire; `wallNow` the fixed WALL.
+ */
+function setup(
+  tokenClaims: WorkerTokenClaims[],
+  opts: { owners?: false | RelayOwners; timers?: RelayTimers; wallNow?: () => number } = {},
+) {
   const { store } = fakeRecords();
   const fo = fakeOwners();
   const deps: RelayDeps = {
@@ -142,12 +185,30 @@ function setup(tokenClaims: WorkerTokenClaims[], opts: { owners?: boolean } = {}
     },
     // An hour, on timers that never fire: the refresh is not under test.
     presenceRefreshMs: 3_600_000,
-    timers: { setTimeout: () => 0, clearTimeout: () => {} },
-    wallNow: () => WALL,
-    ...(opts.owners === false ? {} : { owners: fo.owners }),
+    timers: opts.timers ?? { setTimeout: () => 0, clearTimeout: () => {} },
+    wallNow: opts.wallNow ?? (() => WALL),
+    // No jitter: the refresh is armed at presenceRefreshMs exactly.
+    random: () => 0,
+    ...(opts.owners === false ? {} : { owners: opts.owners ?? fo.owners }),
   };
   const relay = createRelay(deps);
   return { relay, store, ...fo };
+}
+
+/** Sends `s`'s Hello for ID and passes the check against record `rec`, `live` answering ok. */
+async function checkedPark(
+  t: ReturnType<typeof setup>,
+  s: ReturnType<typeof fakeAttach>,
+  rec: BuildOwner,
+) {
+  const g = t.gets.length;
+  const l = t.lives.length;
+  t.relay.onAttach(s as never);
+  s.emitData(hello(ID, ['python3', WELCOME]));
+  await t.getArrives();
+  t.gets[g]!.resolve(rec);
+  await t.liveArrives();
+  t.lives[l]!.resolve('ok');
 }
 
 let errors: ReturnType<typeof vi.spyOn>;
@@ -337,22 +398,6 @@ describe('the checked attach (host failover §6.2)', () => {
     expect(s.written).toEqual([{ welcome: { epochChecked: true } }]);
   });
 
-  /** Sends `s`'s Hello for ID and passes the check against record `rec`, `live` answering ok. */
-  async function checkedPark(
-    t: ReturnType<typeof setup>,
-    s: ReturnType<typeof fakeAttach>,
-    rec: BuildOwner,
-  ) {
-    const g = t.gets.length;
-    const l = t.lives.length;
-    t.relay.onAttach(s as never);
-    s.emitData(hello(ID, ['python3', WELCOME]));
-    await t.getArrives();
-    t.gets[g]!.resolve(rec);
-    await t.liveArrives();
-    t.lives[l]!.resolve('ok');
-  }
-
   it('a higher epoch displaces a lower one', async () => {
     const t = setup([claims({ epoch: 1 }), claims({ epoch: 2 })]);
     // A's end() emits no 'end', as on grpc-js: the displacement must tear A down itself.
@@ -446,5 +491,151 @@ describe('the checked attach (host failover §6.2)', () => {
     expect(errors).toHaveBeenCalledWith(
       `attach refused for ${ID}: another worker is attached for this sandbox`,
     );
+  });
+});
+
+describe('the live marker refresh and clear (host failover §6.2)', () => {
+  /** A checked session for ID parked on manual timers, its first presence put landed. */
+  async function refreshed(opts: { quietEnd?: boolean } = {}) {
+    spyErrors();
+    const mt = manualTimers();
+    let wall = WALL;
+    const t = setup([claims()], { timers: mt.timers, wallNow: () => wall });
+    const s = fakeAttach('wt-0', opts);
+    await checkedPark(t, s, { host: 'h1', epoch: 2 });
+    // The put landed: the refresh is armed.
+    await mt.armed(1);
+    expect(mt.delays).toEqual([3_600_000]);
+    // The first attempt wrote no marker of its own: the check's live write was the only one.
+    expect(t.owners.live).toHaveBeenCalledTimes(1);
+    expect(t.store.put).toHaveBeenCalledTimes(1);
+    return { t, s, mt, setWall: (ms: number) => (wall = ms) };
+  }
+
+  it('a refresh writes the marker, then presence', async () => {
+    const { t, mt, setWall } = await refreshed();
+    setWall(WALL + 1);
+    mt.fire();
+    await t.liveArrives();
+    expect(t.owners.live).toHaveBeenLastCalledWith(BLD, 'h1', 2, WALL + 1);
+    // Presence waits on the marker.
+    expect(t.store.put).toHaveBeenCalledTimes(1);
+    t.lives[1]!.resolve('ok');
+    await mt.armed(2);
+    expect(t.store.put).toHaveBeenCalledTimes(2);
+    const live = vi.mocked(t.owners.live).mock.invocationCallOrder[1]!;
+    const put = vi.mocked(t.store.put).mock.invocationCallOrder[1]!;
+    expect(live).toBeLessThan(put);
+    expect(mt.delays).toEqual([3_600_000, 3_600_000]);
+  });
+
+  it('a stale refresh closes the attach', async () => {
+    // end() emits no 'end', as on grpc-js: the relay must tear the session down itself.
+    const { t, s, mt } = await refreshed({ quietEnd: true });
+    mt.fire();
+    await t.liveArrives();
+    t.lives[1]!.resolve('stale');
+    await until(() => s.ended);
+    expect(errors).toHaveBeenCalledWith(
+      `attach for ${ID} closed: its build moved to another owner`,
+    );
+    expect(t.relay.parked()).toEqual([]);
+    expect(t.store.remove).toHaveBeenCalledWith(ID);
+    // Nothing more is put or armed.
+    await nextTurn();
+    expect(t.store.put).toHaveBeenCalledTimes(1);
+    expect(mt.pending.size).toBe(0);
+  });
+
+  it('a missing record keeps the attach', async () => {
+    const { t, s, mt } = await refreshed();
+    mt.fire();
+    await t.liveArrives();
+    t.lives[1]!.resolve('missing');
+    await mt.armed(2);
+    expect(errors).toHaveBeenCalledWith(
+      `ownership record for ${BLD} is missing; keeping the attach until the wanted pass rewrites it`,
+    );
+    expect(t.store.put).toHaveBeenCalledTimes(2);
+    expect(t.relay.parked()).toEqual([ID]);
+    expect(s.ended).toBe(false);
+    expect(mt.delays).toEqual([3_600_000, 3_600_000]);
+  });
+
+  it('a rejected refresh is retried', async () => {
+    const { t, s, mt } = await refreshed();
+    mt.fire();
+    await t.liveArrives();
+    t.lives[1]!.reject(new Error('redis down'));
+    // PRESENCE_RETRY_BASE_MS.
+    await mt.armed(2);
+    expect(mt.delays).toEqual([3_600_000, 250]);
+    expect(t.store.put).toHaveBeenCalledTimes(1);
+    expect(s.ended).toBe(false);
+    // The retry writes the marker again, then presence.
+    mt.fire();
+    await t.liveArrives();
+    t.lives[2]!.resolve('ok');
+    await mt.armed(3);
+    expect(t.store.put).toHaveBeenCalledTimes(2);
+    expect(mt.delays).toEqual([3_600_000, 250, 3_600_000]);
+  });
+
+  it('a stream end clears its own marker, after the record remove', async () => {
+    const { t, s } = await refreshed();
+    s.emit('end');
+    await until(() => t.owners.clearLive.mock.calls.length > 0);
+    expect(t.owners.clearLive).toHaveBeenCalledTimes(1);
+    expect(t.owners.clearLive).toHaveBeenCalledWith(BLD, 'h1', 2);
+    const remove = vi.mocked(t.store.remove).mock.invocationCallOrder[0]!;
+    const clear = t.owners.clearLive.mock.invocationCallOrder[0]!;
+    expect(remove).toBeLessThan(clear);
+  });
+
+  it("a displaced session's clear carries its old epoch and leaves the new marker alone", async () => {
+    // On the real model: A attaches on h1 at epoch 0, the build moves to h2 (epoch 1), B attaches
+    // there and displaces A, whose teardown then clears with (h1, 0) after B's live write.
+    const store = new MemoryBuildOwners();
+    await store.ensure(BLD, 'h1');
+    const clearLive = vi.spyOn(store, 'clearLive');
+    const t = setup([claims({ host: 'h1', epoch: 0 }), claims({ host: 'h2', epoch: 1 })], {
+      owners: store,
+    });
+    const a = fakeAttach('wt-0', { quietEnd: true });
+    t.relay.onAttach(a as never);
+    a.emitData(hello(ID, ['python3', WELCOME]));
+    await until(() => a.written.length > 0);
+    expect(await store.move(BLD, 0, 'h2', WALL, 0)).toBe('moved');
+    expect((await store.get(BLD))!.liveAt).toBeUndefined();
+
+    const b = fakeAttach('wt-1');
+    t.relay.onAttach(b as never);
+    b.emitData(hello(ID, ['python3', WELCOME]));
+    await until(() => b.written.length > 0);
+    expect(a.ended).toBe(true);
+    await until(() => clearLive.mock.calls.length > 0);
+    expect(clearLive).toHaveBeenCalledTimes(1);
+    expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 0);
+    await nextTurn();
+    // B's marker stands.
+    expect(await store.get(BLD)).toEqual({ host: 'h2', epoch: 1, liveAt: WALL });
+  });
+
+  it('an unchecked session never touches the store', async () => {
+    const mt = manualTimers();
+    const t = setup([], { timers: mt.timers });
+    const s = fakeAttach('static');
+    t.relay.onAttach(s as never);
+    s.emitData(hello(ID, ['python3', WELCOME]));
+    await mt.armed(1);
+    mt.fire();
+    await mt.armed(2);
+    expect(t.store.put).toHaveBeenCalledTimes(2);
+    s.emit('end');
+    await until(() => vi.mocked(t.store.remove).mock.calls.length > 0);
+    await nextTurn();
+    expect(t.owners.get).not.toHaveBeenCalled();
+    expect(t.owners.live).not.toHaveBeenCalled();
+    expect(t.owners.clearLive).not.toHaveBeenCalled();
   });
 });
