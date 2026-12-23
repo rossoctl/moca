@@ -1808,8 +1808,6 @@ run_publish_scenario() {
     jail_unmount_dev() { :; }
     require_root() { :; }
     preflight() { :; }
-    # This harness's $OUT is far deeper than a real one; the length check has its own tests.
-    refuse_long_out_parent() { :; }
     build_agent() { log "BUILD-STARTED"; }
     assemble_rootfs() { :; }
     boot_quiesce_snapshot() { :; }
@@ -1961,66 +1959,42 @@ chmod -R u+rwX "$pub_tmproot" 2>/dev/null
 rm -rf "$pub_tmproot"
 trap - EXIT
 
-echo "== --out's parent is short enough for the verify step's sockets"
-lp_snippet="$(fn_body max_pid_digits; fn_body refuse_long_out_parent)"
-# $1 = VMM, $2 = the parent's length in bytes, $3 = pid digits, or "host" for this host's own,
-# $4 = "default" when --out was not given. Echoes "<exit code>|<last line printed>".
-lp_run() {
-  local out rc=0
-  out="$(
-    set -euo pipefail
-    VMM="$1"
-    OUT_GIVEN=yes
-    if [ "${4:-}" = default ]; then OUT_GIVEN=""; fi
-    : "$OUT_GIVEN" # read by refuse_long_out_parent, defined through eval below
-    OUT="/$(printf 'p%.0s' $(seq 2 "$2"))/img"
-    log() { echo "$*"; }
-    eval "$lp_snippet"
-    if [ "$3" != host ]; then eval "max_pid_digits() { echo $3; }"; fi
-    refuse_long_out_parent
-    echo ok
-  )" || rc=$?
-  printf '%s|%s\n' "$rc" "$(printf '%s\n' "$out" | tail -n1)"
-}
-check "firecracker, 7-digit pids: a 37-byte parent is accepted" "$(lp_run firecracker 37 7)" "0|ok"
-check "firecracker, 7-digit pids: a 38-byte parent is refused, naming both lengths" \
-  "$(lp_run firecracker 38 7 | grep -c '^1|--out /p*/img is too deep: its parent (/p*) is 38 bytes, and the verify step.s sockets under it allow at most 37 for firecracker: use a shorter --out$')" "1"
-check "a defaulted --out that is too deep is refused as the default, with a path to pass instead" \
-  "$(lp_run firecracker 38 7 default | grep -c '^1|the default --out /p*/img is too deep for this checkout: .*: pass a shorter --out, e.g. /srv/sbx/snapshots/<image>$')" "1"
-check "cloud-hypervisor, 7-digit pids: 34 bytes accepted, 35 refused" \
-  "$(lp_run cloud-hypervisor 34 7)|$(lp_run cloud-hypervisor 35 7 | cut -d'|' -f1)" "0|ok|1"
-check "firecracker, 5-digit pids: 39 bytes accepted, 40 refused" \
-  "$(lp_run firecracker 39 5)|$(lp_run firecracker 40 5 | cut -d'|' -f1)" "0|ok|1"
-lp_main_check="$(printf '%s\n' "$main_body" | grep -nE '^  refuse_long_out_parent$' | head -n1 | cut -d: -f1)"
-lp_main_build="$(printf '%s\n' "$main_body" | grep -nE '^  build_agent$' | head -n1 | cut -d: -f1)"
-check "main() checks the length before the build starts" \
-  "$([ -n "$lp_main_check" ] && [ -n "$lp_main_build" ] && [ "$lp_main_check" -lt "$lp_main_build" ] && echo yes || echo no)" "yes"
-lp_host_max="$(cat /proc/sys/kernel/pid_max 2>/dev/null || true)"
-# Computed outside $(): bash 3.2 misparses a case statement inside a command substitution.
-if [ -n "$lp_host_max" ] && [ -z "${lp_host_max//[0-9]/}" ]; then
-  lp_want_digits="${#lp_host_max}"
-else
-  lp_want_digits=7
-fi
-check "max_pid_digits reads this host's pid_max, or assumes 7 digits without one" \
-  "$(eval "$lp_snippet"; max_pid_digits)" "$lp_want_digits"
-# The check mirrors names the verify step builds its socket paths from; pin them so a rename
-# there cannot leave the check measuring the wrong path.
-check "the verify root and jail are named as the length check assumes" \
-  "$(fn_body new_verify_dir | grep -cF 'mktemp -d "$base/.build-snapshot-verify.$$.XXXXXX"')|$(grep -cF 'local jail="$verify_root/verify-jail"' "$SCRIPT")" "1|2"
-# The longest "$jail/...sock" path in the functions named, less its quotes and "$jail" (7 bytes).
-# It sees only socket paths written that way: a new socket named otherwise needs adding here.
-lp_longest() {
-  local f
-  for f in "$@"; do fn_body "$f"; done |
-    grep -oE '"\$jail/[^"]*\.sock"' | awk '{ if (length($0) > m) m = length($0) } END { print m - 7 }'
-}
-lp_fc_sock="/run/verify-api.sock"
-lp_ch_sock="/run/verify-ch-api.sock"
-check "no firecracker verify socket is longer than the one the check measures ($lp_fc_sock)" \
-  "$(lp_longest verify_restore_firecracker)" "${#lp_fc_sock}"
-check "no cloud-hypervisor verify socket is longer than the one the check measures ($lp_ch_sock)" \
-  "$(lp_longest verify_restore_cloud_hypervisor start_workspace_virtiofsd)" "${#lp_ch_sock}"
+echo "== #1396: the verify step's sockets work under a deep --out"
+# The verify jail sits beside $OUT, so its socket paths are as long as --out is deep. The host
+# reaches them through verify_sock_root's short link instead; a Unix socket path holds at most
+# 107 bytes (103 on macOS), and this jail's own path is well past that.
+vs_tmp="$(mktemp -d /tmp/bsvs.XXXXXX)"
+vs_jail="$vs_tmp/$(printf 'd%.0s' $(seq 1 60))/$(printf 'e%.0s' $(seq 1 60))/verify-jail"
+mkdir -p "$vs_jail/run" "$vs_tmp/stage"
+vs_root="$(STAGE="$vs_tmp/stage"; eval "$(fn_body verify_sock_root)"; verify_sock_root "$vs_jail")"
+check "verify_sock_root links \$STAGE/v to the jail" \
+  "$vs_root|$(readlink "$vs_root")" "$vs_tmp/stage/v|$vs_jail"
+check "  ... and replaces a link a previous call left" \
+  "$(STAGE="$vs_tmp/stage"; eval "$(fn_body verify_sock_root)"; verify_sock_root "$vs_tmp" >/dev/null; verify_sock_root "$vs_jail" >/dev/null; readlink "$vs_tmp/stage/v")" "$vs_jail"
+vs_sock="/run/verify-ch-api.sock"
+check "the jail's own socket path is too long for a Unix socket (the case under test)" \
+  "$([ $((${#vs_jail} + ${#vs_sock})) -gt 107 ] && echo yes || echo no)" "yes"
+# Bind through the link, as virtiofsd and the VMM's socket are reached, then connect through it,
+# as curl and guest_client do; the socket lands in the jail itself.
+check "a socket bound and reached through the link works, and lives in the jail" \
+  "$(python3 -I -c '
+import os, socket, sys
+link, real = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX); s.bind(link); s.listen(1)
+c = socket.socket(socket.AF_UNIX); c.connect(link)
+print("yes" if os.path.exists(real) else "no")
+' "$vs_root$vs_sock" "$vs_jail$vs_sock" 2>&1)" "yes"
+rm -rf "$vs_tmp"
+# Every socket the host opens in a verify jail goes through the link; a "$jail/...sock" path
+# there would be as deep as --out again.
+check "no verify arm opens a socket by the jail's own path" \
+  "$({ fn_body verify_restore_firecracker; fn_body verify_restore_cloud_hypervisor; } | grep -cE '"\$jail/[^"]*\.sock"')" "0"
+check "both verify arms take their socket paths from verify_sock_root" \
+  "$(grep -cF 'sock_root="$(verify_sock_root "$jail")"' "$SCRIPT")|$(grep -cF 'local api_sock="$sock_root/run/verify' "$SCRIPT")" "2|2"
+check "the cloud-hypervisor verify arm binds virtiofsd's socket through the link" \
+  "$(fn_body verify_restore_cloud_hypervisor | grep -cF 'start_workspace_virtiofsd "$jail" "$console_log" "$sock_root"')|$(fn_body start_workspace_virtiofsd | grep -cF 'sock="$sock_root/fs.sock"')" "1|1"
+check "the build no longer refuses a deep --out" \
+  "$(grep -c 'refuse_long_out_parent\|max_pid_digits' "$SCRIPT")" "0"
 
 echo "== the guest probe asks for every capability the container tier advertises"
 # Parity is pinned against the container worker's OWN list, read from source, so a tool added
