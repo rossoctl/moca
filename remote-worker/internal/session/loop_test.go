@@ -1422,8 +1422,9 @@ func (r *gatedRunner) Release(context.Context, string) (pb.ReleaseOutcome, error
 }
 
 // I1 (final review): with Config.Serving false, an Exec, a Release and a LeaseControl are each
-// refused not-attached and never reach the runner; once it is true, the redelivered Exec runs,
-// so the refusal was not cached.
+// refused not-attached (worker_starting: on the wire, as vmpool's refusal before Adopt) and
+// never reach the runner; once it is true, the redelivered Exec runs, so the refusal was not
+// cached.
 func TestNotServingRefusesNotAttached(t *testing.T) {
 	st := newFakeStream()
 	var serving atomic.Bool
@@ -1442,6 +1443,9 @@ func TestNotServingRefusesNotAttached(t *testing.T) {
 		return terminalFor(f, 1) != nil && releaseResultFor(f, 2) != nil && leaseResultFor(f, 3) != nil
 	})
 	f := st.sent()
+	if m := terminalFor(f, 1).GetError().GetMessage(); !strings.HasPrefix(m, "worker_starting: ") {
+		t.Errorf("exec refusal = %q, want the worker_starting: prefix a client retries", m)
+	}
 	if e := terminalFor(f, 1).GetError(); e.GetMessage() != session.NotAttachedMsg {
 		t.Errorf("exec terminal = %v, want ExecError %q", terminalFor(f, 1), session.NotAttachedMsg)
 	}
