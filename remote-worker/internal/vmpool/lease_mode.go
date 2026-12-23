@@ -106,6 +106,7 @@ const (
 	LeaseEndTeardownFailed LeaseEndReason = "teardown_failed"
 	LeaseEndAgentDead      LeaseEndReason = "agent_dead"
 	LeaseEndSandboxDeleted LeaseEndReason = "sandbox_deleted"
+	LeaseEndTurnEndHint    LeaseEndReason = "turn_end_hint" // every session past its hint deadline (lease_hints.go)
 )
 
 // LeaseEvent is one lease start or end, as the worker reports it until acknowledged

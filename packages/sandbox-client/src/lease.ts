@@ -2,6 +2,7 @@ import { status } from '@grpc/grpc-js';
 import {
   SandboxMode,
   type LeaseEvent,
+  type LeaseSession,
   type LeaseStatus,
   type TrackedProcess,
 } from './gen/sandbox/v1/sandbox.js';
@@ -50,7 +51,32 @@ export interface LeaseStatusView {
    * (P5-R19), and empty when a racing lease Exec did the stop (P5-R21); absent when empty.
    */
   stopped?: TrackedProcessView[];
+  /** The sessions on the live lease, from a worker with lease hints on; absent when empty. */
+  sessions?: LeaseSessionView[];
 }
+
+/**
+ * One session on a live lease (lease hints spec §3.2): its state and resolved timing record, in
+ * seconds (`afterTurnS` 0: off), and which setting each value came from (`default`, or
+ * `lease_idle` for an unset one).
+ */
+export interface LeaseSessionView {
+  sessionId: string;
+  state: string;
+  inTurnS: number;
+  afterTurnS: number;
+  waitingS: number;
+  source: Record<string, string>;
+}
+
+const leaseSessionView = (s: LeaseSession): LeaseSessionView => ({
+  sessionId: s.sessionId,
+  state: s.state,
+  inTurnS: s.inTurnS,
+  afterTurnS: s.afterTurnS,
+  waitingS: s.waitingS,
+  source: { ...s.source },
+});
 
 /**
  * One tracked process (spec §7), as `process_list`, `process_stop` and `LeaseStatus.processes`
@@ -131,6 +157,7 @@ export function leaseStatusView(s: LeaseStatus | undefined): LeaseStatusView {
     ...(s?.pending ? { pending: s.pending } : {}),
     ...(s?.processes.length ? { processes: s.processes.map(trackedProcessView) } : {}),
     ...(s?.stopped.length ? { stopped: s.stopped.map(trackedProcessView) } : {}),
+    ...(s?.sessions.length ? { sessions: s.sessions.map(leaseSessionView) } : {}),
   };
 }
 

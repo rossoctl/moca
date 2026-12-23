@@ -112,11 +112,16 @@
 #                           guest gets on its first request (#1314), in blocks of 2^order pages; 0
 #                           returns 4 KiB blocks, kernel keeps the kernel's. Every worker bundle's
 #                           SH_LEASE_FPR_ORDER; the control plane does not read it
-#   SBX_LEASE_HINTS         optional; off or shadow, default off: what the workers do with lease hints.
-#                           shadow advertises them, keeps per-session records and logs each hint,
-#                           and never changes when a lease ends. Every worker bundle's
-#                           SH_LEASE_HINTS, written only when not off; the control plane does not
-#                           read it
+#   SBX_LEASE_HINTS         optional; off, shadow or on, default off: what the workers do with
+#                           lease hints. shadow advertises them, keeps per-session records and
+#                           logs each hint, and never changes when a lease ends; on also ends a
+#                           lease once every session on it is past its SBX_LEASE_TIMING deadline.
+#                           Every worker bundle's SH_LEASE_HINTS, written only when not off; the
+#                           control plane does not read it
+#   SBX_LEASE_TIMING        optional, unset by default: the sessions' timing with
+#                           SBX_LEASE_HINTS=on, e.g. after_turn:60,waiting:120 (format:
+#                           SH_LEASE_TIMING in docs/reference/configuration.md). Every worker
+#                           bundle's SH_LEASE_TIMING, written only when set
 #   SBX_EGRESS_CREDENTIALS  optional; unset, 0 or 1 (SBX0.2b, spec §4.3). 1 turns on user-scoped egress
 #                           credentials: the control plane's file store (a PVC) and credential routes,
 #                           a KEK and one bearer per KVM host in the Secret sbx-egress, and an egress
@@ -349,6 +354,9 @@ kc() { kubectl "$@"; }
 USAGE='setup.sh [--env-file FILE]'
 # shellcheck source=deploy/sbx/lib.sh
 . "$SBX_DIR/lib.sh"
+# valid_lease_timing and LEASE_TIMING_RULE, shared with install-host.sh.
+# shellcheck source=deploy/sbx/lease-timing.sh
+. "$SBX_DIR/lease-timing.sh"
 
 # The control plane's SUBJECT_RE (packages/control-plane/src/identity.ts): github:<numeric id>,
 # oidc:<provider sub> (the sub per OIDC_SUB_PATTERN), or test:<n> (ADR-0045). The member routes'
@@ -578,12 +586,17 @@ validate() {
   # No leading zero, so the bundle compares as a string in check_host_value.
   [[ "$SBX_LEASE_FPR_ORDER" == kernel || "$SBX_LEASE_FPR_ORDER" =~ ^(0|[1-9]|10)$ ]] ||
     die 'SBX_LEASE_FPR_ORDER must be a page order from 0 to 10, or kernel'
-  # microvm-worker's values. on, acting on hints, is not available yet.
-  [[ "$SBX_LEASE_HINTS" != on ]] || die 'SBX_LEASE_HINTS=on is not available yet: use off or shadow'
-  [[ "$SBX_LEASE_HINTS" =~ ^(off|shadow)$ ]] || die 'SBX_LEASE_HINTS must be off or shadow'
-  # The bundles' SH_LEASE_HINTS line: none for off, the workers' default.
+  [[ "$SBX_LEASE_HINTS" =~ ^(off|shadow|on)$ ]] || die 'SBX_LEASE_HINTS must be off, shadow or on'
+  [[ -z "${SBX_LEASE_TIMING:-}" ]] || valid_lease_timing "$SBX_LEASE_TIMING" ||
+    die "SBX_LEASE_TIMING must be $LEASE_TIMING_RULE (after_turn:60,waiting:120)"
+  # Accepted, so a setting can be staged.
+  [[ -z "${SBX_LEASE_TIMING:-}" || "$SBX_LEASE_HINTS" == on ]] ||
+    log 'WARNING: SBX_LEASE_TIMING has no effect unless SBX_LEASE_HINTS=on'
+  # The bundles' SH_LEASE_HINTS and SH_LEASE_TIMING lines: none for off or unset, the workers'
+  # default.
   LEASE_HINTS_LINE=''
   [[ "$SBX_LEASE_HINTS" == off ]] || LEASE_HINTS_LINE="SH_LEASE_HINTS=$SBX_LEASE_HINTS"$'\n'
+  [[ -z "${SBX_LEASE_TIMING:-}" ]] || LEASE_HINTS_LINE+="SH_LEASE_TIMING=$SBX_LEASE_TIMING"$'\n'
   # A token minted just before a delete reaches the sandbox for its lifetime plus the relay's 30 s
   # leeway, and each Exec it sends restarts the lease's idle clock, so a lease can stay live that long
   # plus the idle timeout. The janitor must not free the workspace (and its lease state file) under
@@ -1050,6 +1063,7 @@ preflight() {
   check_host_value SH_LEASE_CACHE_DROP_CEILING_S "$SBX_LEASE_CACHE_DROP_CEILING_S" 1800
   check_host_value SH_LEASE_FPR_ORDER "$SBX_LEASE_FPR_ORDER" 4
   check_host_value SH_LEASE_HINTS "$SBX_LEASE_HINTS" off
+  check_host_value SH_LEASE_TIMING "${SBX_LEASE_TIMING:-unset}" unset
   check_unknown_bundles
   check_policy_store
 }
@@ -2070,8 +2084,9 @@ write_bundles() {
       # SH_LEASE_CACHE_DROP_S: SBX_LEASE_CACHE_DROP_S, the workers' alone (#1011).
       # SH_LEASE_CACHE_DROP_CEILING_S: the control plane's SH_SANDBOX_CACHE_DROP_CEILING_S, likewise.
       # SH_LEASE_FPR_ORDER: SBX_LEASE_FPR_ORDER, likewise the workers' alone (#1349).
-      # SH_LEASE_HINTS: SBX_LEASE_HINTS, likewise, and only when not off, so a deployment that
-      # never sets it keeps its bundles (and the host agents' defaults digest) unchanged.
+      # SH_LEASE_HINTS and SH_LEASE_TIMING: SBX_LEASE_HINTS and SBX_LEASE_TIMING, likewise, and only
+      # when not off or unset, so a deployment that never sets them keeps its bundles (and the host
+      # agents' defaults digest) unchanged.
       printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSANDBOX_ID=%s\nSANDBOX_TOKEN=%s\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\n%s' \
         "$SBX_ATTACH_HOST" "$id" "$tok" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" "$SBX_LEASE_FPR_ORDER" "$LEASE_HINTS_LINE" >"$d/worker.env"
       if [[ -f "$GEN/attach-ca.crt" ]]; then cp "$GEN/attach-ca.crt" "$d/relay-ca.crt"; else rm -f "$d/relay-ca.crt"; fi
@@ -2153,10 +2168,11 @@ write_egress_bundles() {
 # the host id and SBX_AGENT_INSTALL; no secret), host-agent.token (the host's bearer alone, no
 # newline) and, with SBX_API_CA_FILE, api-ca.crt. With auto-install on (template auto-install design
 # §4.4) also worker-defaults.env, the settings install-host.sh --agent gives every worker the agent
-# installs (exactly its eight keys, nine with SH_LEASE_HINTS: the worker bundles' values, less a
-# worker's id and token), and relay-ca.crt with a self-signed attach certificate; off, those two are
-# removed. On the host, the env and token go to /etc/sbx/, worker-defaults.env and relay-ca.crt to
-# /etc/sbx/host-agent/ (the agent's SBX_AGENT_BUNDLE). A host no longer listed loses its directory.
+# installs (exactly its eight keys, plus SH_LEASE_HINTS and SH_LEASE_TIMING when set: the worker
+# bundles' values, less a worker's id and token), and relay-ca.crt with a self-signed attach
+# certificate; off, those two are removed. On the host, the env and token go to /etc/sbx/,
+# worker-defaults.env and relay-ca.crt to /etc/sbx/host-agent/ (the agent's SBX_AGENT_BUNDLE). A
+# host no longer listed loses its directory.
 write_store_bundles() {
   [[ -n "$STORE_ON" ]] || return 0
   local json d id tok where

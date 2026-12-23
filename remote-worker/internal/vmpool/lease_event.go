@@ -33,6 +33,8 @@ type LeaseInfo struct {
 	// and At is when the status was read: their ages count to it.
 	Tracked []TrackedProcess
 	At      time.Time
+	// Sessions is the sessions on the live lease, in on mode (lease_hints.go).
+	Sessions []LeaseSessionInfo
 }
 
 // LeaseExpiry is an expiring lease's notice (spec §5, plan 4): its level, when it passed
@@ -90,6 +92,7 @@ func (p *pool) LeaseStatus(key string) LeaseInfo {
 		now := p.clk.Now()
 		info.Age, info.IdleTimeout, info.CacheDrop = now.Sub(l.started), l.idle, l.cacheDrop
 		info.Tracked, info.At = slices.Clone(l.tracked), now
+		info.Sessions = p.leaseSessionsLocked(rp)
 		// Computed as well as read: the sweep sets expiring only on its next tick. l.expiring
 		// implies the maximum duration has passed (the sweep and setLeaseLevelLocked set it
 		// from the same comparison), so Since is never in the future.

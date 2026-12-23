@@ -46,7 +46,8 @@ type Exec struct {
 	Process ProcessArgs
 
 	// SessionID is the client session the Exec belongs to (Exec.session_id), "" for an
-	// untagged Exec. In shadow mode a lease Exec puts its session in turn (lease_hints.go).
+	// untagged Exec. In shadow and on modes, a lease Exec puts its session in turn once it has
+	// sent a hint (lease_hints.go).
 	SessionID string
 }
 

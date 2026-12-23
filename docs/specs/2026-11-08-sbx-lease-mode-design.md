@@ -332,9 +332,10 @@ both lease levels:
 ### 4.1 End reasons
 
 `idle`, `max_duration`, `grace_limit`, `keepalive_lost`, `reset`, `mode_change`, `memory_reclaim`,
-`worker_restart`, `teardown_failed`, `agent_dead`, `sandbox_deleted`. Every end writes an audit record
-with the reason, the mode, the lease age and, at level 2, the tracked processes (id, name, exit state).
-Like every SBX record, it has no command text.
+`worker_restart`, `teardown_failed`, `agent_dead`, `sandbox_deleted`, and `turn_end_hint` (every
+session past its hint deadline: the [lease hints spec](2026-12-15-sbx-lease-hints-design.md) §3.1).
+Every end writes an audit record with the reason, the mode, the lease age and, at level 2, the
+tracked processes (id, name, exit state). Like every SBX record, it has no command text.
 
 A lease Exec's timeout keeps the lease: the guest kills the Exec's cgroup and reports the timeout,
 and the next Exec runs in the same guest. So does an abort of a command (the caller cancels the

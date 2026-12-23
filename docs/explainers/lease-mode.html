@@ -156,8 +156,8 @@
         <p class="muted text-sm mt-2 leading-relaxed">Every end reason sends one notice on the next tool result and in
         <span class="mono text-xs">sandbox_info</span>. Every end writes an audit record. At level 2 the notice
         lists the stopped processes. The end reasons are idle, max_duration, grace_limit,
-        keepalive_lost, reset, mode_change, memory_reclaim, worker_restart, teardown_failed,
-        agent_dead, sandbox_deleted.</p></div>
+        keepalive_lost, turn_end_hint, reset, mode_change, memory_reclaim, worker_restart,
+        teardown_failed, agent_dead, sandbox_deleted.</p></div>
     </div>
   </section>
 
@@ -757,7 +757,7 @@ var L1 = [
   title: 'The lease ends',
   body: 'No Exec ends for 300 s. The idle timeout fires. The worker destroys the VM. The VM never returns to the standby pool. The workspace stays on the host. The worker writes an audit record. The reason is idle.',
   wire: ['worker: lease end — reason: idle · VM destroyed · audit record'],
-  chips: ['idle timeout 300 s (default)', 'other reasons: keepalive_lost · max_duration · grace_limit · reset · mode_change · memory_reclaim · worker_restart · teardown_failed · agent_dead', 'workspace kept'],
+  chips: ['idle timeout 300 s (default)', 'other reasons: keepalive_lost · turn_end_hint · max_duration · grace_limit · reset · mode_change · memory_reclaim · worker_restart · teardown_failed · agent_dead · sandbox_deleted', 'workspace kept'],
   dur: 5200,
   commit: function(){
     scene.vm = 'gone'; scene.lease = 'ended'; scene.execPhase = null; scene.vmWarm = false;

@@ -200,6 +200,9 @@ type Config struct {
 	LeaseFPROrder *int
 	// LeaseHints is SH_LEASE_HINTS (lease_hints.go); the zero value is LeaseHintsOff.
 	LeaseHints LeaseHintsMode
+	// LeaseTiming is SH_LEASE_TIMING, the sessions' timing default in on mode; the zero
+	// value leaves every value unset, so no lease ends sooner than without hints.
+	LeaseTiming LeaseTiming
 
 	// Workspace durability (workspace_sync.go, spec §6.6-§6.7). ExecFsyncTimeout bounds the
 	// fsync of a run's workspace.img that ends every successful Exec and every lease
@@ -292,9 +295,12 @@ func (c *Config) Normalize() error {
 		return fmt.Errorf("vmpool: VMM %q is not one of %q, %q, %q", c.VMM, CloudHypervisor, Firecracker, FakeVMM)
 	}
 	switch c.LeaseHints {
-	case LeaseHintsOff, LeaseHintsShadow:
+	case LeaseHintsOff, LeaseHintsShadow, LeaseHintsOn:
 	default:
-		return fmt.Errorf("vmpool: LeaseHints %s is not off or shadow", c.LeaseHints)
+		return fmt.Errorf("vmpool: LeaseHints %s is not off, shadow or on", c.LeaseHints)
+	}
+	if err := c.LeaseTiming.validate(); err != nil {
+		return err
 	}
 	if c.SnapshotDir == "" {
 		return fmt.Errorf("vmpool: SnapshotDir is required (the golden snapshot has no default location)")

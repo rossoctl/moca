@@ -398,14 +398,19 @@ func leaseConfig(get func(string) string, cfg *vmpool.Config) error {
 		case "shadow":
 			cfg.LeaseHints = vmpool.LeaseHintsShadow
 		case "on":
-			if err == nil {
-				err = fmt.Errorf("SH_LEASE_HINTS=on is not available yet: use off or shadow")
-			}
+			cfg.LeaseHints = vmpool.LeaseHintsOn
 		default:
 			if err == nil {
-				err = fmt.Errorf("SH_LEASE_HINTS=%q must be off or shadow", v)
+				err = fmt.Errorf("SH_LEASE_HINTS=%q must be off, shadow or on", v)
 			}
 		}
+	}
+	if v := get("SH_LEASE_TIMING"); v != "" {
+		t, e := vmpool.ParseLeaseTiming(v)
+		if e != nil && err == nil {
+			err = fmt.Errorf("SH_LEASE_TIMING=%q: %v (e.g. after_turn:60,waiting:120)", v, e)
+		}
+		cfg.LeaseTiming = t
 	}
 	if get("SH_LEASE_MAX_PROCESSES") != "" {
 		// Level 2's cap on running tracked processes (spec §7), at most the tracked uids
@@ -452,10 +457,21 @@ func leaseBanner(cfg vmpool.Config) string {
 		fpr = strconv.Itoa(*c.LeaseFPROrder)
 	}
 	return fmt.Sprintf("lease=on lease_idle=%s/%s lease_max=%s/%s lease_grace=%s lease_start=%dMiB "+
-		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s/%s lease_fpr_order=%s lease_hints=%s",
+		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s/%s lease_fpr_order=%s lease_hints=%s"+
+		" lease_timing=%s",
 		c.LeaseIdleDefault, c.LeaseIdleCeiling, c.LeaseMaxDuration, c.LeaseMaxDurationProcesses,
 		c.LeaseGraceLimit, c.LeaseStartBytes>>20, strconv.FormatFloat(c.LeaseHeadroom, 'g', -1, 64),
-		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop, c.LeaseCacheDropCeiling, fpr, c.LeaseHints)
+		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop, c.LeaseCacheDropCeiling, fpr, c.LeaseHints,
+		c.LeaseTiming)
+}
+
+// leaseTimingWarning is the start-up warning for SH_LEASE_TIMING set with hints not on: it is
+// accepted, so a setting can be staged, but nothing reads it.
+func leaseTimingWarning(cfg vmpool.Config) string {
+	if cfg.LeaseTiming == (vmpool.LeaseTiming{}) || cfg.LeaseHints == vmpool.LeaseHintsOn {
+		return ""
+	}
+	return "WARNING: SH_LEASE_TIMING has no effect unless SH_LEASE_HINTS=on"
 }
 
 // balloonWarning is the start-up warning for a lease-v1 snapshot built without the
@@ -1315,6 +1331,9 @@ func main() {
 		log.Printf("microvm-worker: %s", w)
 	}
 	if w := balloonWarning(cfg.ManifestFeatures); w != "" {
+		log.Printf("microvm-worker: %s", w)
+	}
+	if w := leaseTimingWarning(cfg); w != "" {
 		log.Printf("microvm-worker: %s", w)
 	}
 

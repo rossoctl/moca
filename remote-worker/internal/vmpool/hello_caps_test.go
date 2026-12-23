@@ -53,6 +53,7 @@ func TestHelloCapabilitiesAdvertiseLeaseHints(t *testing.T) {
 		want     int
 	}{
 		{"shadow with lease", Firecracker, lease, LeaseHintsShadow, 1},
+		{"on with lease", Firecracker, lease, LeaseHintsOn, 1},
 		{"off with lease", Firecracker, lease, LeaseHintsOff, 0},
 		{"shadow without lease-v1", Firecracker, nil, LeaseHintsShadow, 0},
 	}
