@@ -107,9 +107,15 @@ describe.skipIf(NO_KUBECTL)('deploy/k8s base: control plane', () => {
     });
   });
 
-  it('keeps the existing probes and needs its ServiceAccount token for the kube API', () => {
+  it('probes /healthz for startup and liveness, /readyz for readiness, and needs its ServiceAccount token', () => {
     expect(cp().readinessProbe.httpGet).toEqual({ path: '/readyz', port: 'http' });
     expect(cp().livenessProbe.httpGet).toEqual({ path: '/healthz', port: 'http' });
+    // A slow first start is not killed, and one that never listens is, after 120 s.
+    expect(cp().startupProbe).toEqual({
+      httpGet: { path: '/healthz', port: 'http' },
+      periodSeconds: 2,
+      failureThreshold: 60,
+    });
     expect(podSpec(dep()).automountServiceAccountToken).toBe(true);
   });
 

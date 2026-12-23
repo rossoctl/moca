@@ -42,7 +42,7 @@ pulled from the Service.
 | Workload      | Probes                                                                                                 |
 | ------------- | ------------------------------------------------------------------------------------------------------ |
 | Supervisor    | Startup on `/readyz` (5 s x 30), readiness on `/readyz`, liveness on `/healthz`; all on the admin port |
-| Control plane | Readiness `/readyz`, liveness `/healthz`                                                               |
+| Control plane | Startup on `/healthz` (2 s x 60), readiness on `/readyz`, liveness on `/healthz`                       |
 | Relay         | TCP on the attach port only; it has no health endpoint                                                 |
 | Redis         | `redis-cli ping`                                                                                       |
 | Sandbox       | **None**                                                                                               |

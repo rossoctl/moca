@@ -234,6 +234,12 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
+          # tsx compiles the server at boot, slowly on a busy node; 60 x 2s covers it. On /healthz,
+          # not /readyz, which fails until Redis answers: a Redis outage must not restart the pod.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 60
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             initialDelaySeconds: 2
