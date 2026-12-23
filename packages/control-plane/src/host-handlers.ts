@@ -1,6 +1,7 @@
 import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
+import type { BuildOwners } from './build-owner.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
 import { limitsOf, narrowLimits, type HostLimits } from './host-limits.js';
@@ -1799,6 +1800,24 @@ function realSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
+ * The wanted pass's heal (host failover §6.2): each build's own ensure, which writes {host, 0} when
+ * the build has no ownership record and nothing when it has one, so no record but these is read.
+ * A failure costs only its own build: a malformed record (ensure parses the stored value) would
+ * otherwise stop every build after it on every poll. The failures are logged in one line.
+ */
+export async function healOwners(owners: BuildOwners, buildIds: string[], host: string) {
+  const failed: string[] = [];
+  for (const id of buildIds) {
+    try {
+      await owners.ensure(id, host);
+    } catch (e) {
+      failed.push(`${id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (failed.length > 0) console.error(`build owner heal failed: ${failed.join('; ')}`);
+}
+
+/**
  * The wanted answer (§6.3), for GET /v1/hosts/{host}/wanted: `run` in the wanted order (first
  * leased first, the order the agent starts them in), `stop`, `starting` (§6.5), `remove`
  * (§6.1 step 7) and `preempt` (self-serve templates §7.2). `grace`: the
@@ -1928,18 +1947,13 @@ async function wantedAnswer(
   // naming one that did not build it would refuse the builder's token once tokens are on. Placement
   // is sticky to the host running a worker, so placed here is the host whose inventory shows it
   // running, else placement's choice.
-  // Each build's own ensure, which writes nothing when a record exists: no read of every record ever
-  // written, and a malformed record stops the heal at its own build rather than at that read.
-  // Best effort: a store error is logged once and the answer, which never reads the records, stands.
+  // Best effort, per build (healOwners): the answer, which never reads the records, stands.
   if (deps.buildOwners) {
-    try {
-      for (const e of run) {
-        const id = e.buildId as string;
-        if (builtHere.has(id)) await deps.buildOwners.ensure(id, host);
-      }
-    } catch (e) {
-      console.error(`build owner heal failed: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    await healOwners(
+      deps.buildOwners,
+      run.map((e) => e.buildId as string).filter((id) => builtHere.has(id)),
+      host,
+    );
   }
   // One worker id can serve two builds (two builds of one template from one image): a worker in
   // `run` for one (wanted or graced) is never in `stop` for the other, or every poll would stop and

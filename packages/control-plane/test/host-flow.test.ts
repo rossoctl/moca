@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
-import { buildJobSpec, declaredWorkers, HostRegistry, workerIdOf } from '../src/host-handlers.js';
+import {
+  buildJobSpec,
+  declaredWorkers,
+  healOwners,
+  HostRegistry,
+  workerIdOf,
+} from '../src/host-handlers.js';
 import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
 import { verifyWorkerToken } from '../src/sandbox-token.js';
 import {
@@ -1436,11 +1442,33 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
     try {
       expect(await wanted(d, 'host-1')).toEqual(base);
       expect(err).toHaveBeenCalledTimes(1);
-      expect(err).toHaveBeenCalledWith('build owner heal failed: redis down');
+      expect(err).toHaveBeenCalledWith(`build owner heal failed: ${HASH}: redis down`);
     } finally {
       err.mockRestore();
     }
     expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
+  });
+});
+
+describe('healOwners (host failover §6.2)', () => {
+  it('heals the builds after a malformed record, and logs the failure once', async () => {
+    const owners = new MemoryBuildOwners();
+    const ensure = owners.ensure.bind(owners);
+    vi.spyOn(owners, 'ensure').mockImplementation(async (id, host) => {
+      if (id === 'sha256:bad') throw new Error('build owner record for sha256:bad is malformed');
+      return ensure(id, host);
+    });
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await healOwners(owners, ['sha256:bad', 'sha256:good'], 'host-1');
+      expect(await owners.get('sha256:good')).toEqual({ host: 'host-1', epoch: 0 });
+      expect(err).toHaveBeenCalledTimes(1);
+      expect(err).toHaveBeenCalledWith(
+        'build owner heal failed: sha256:bad: build owner record for sha256:bad is malformed',
+      );
+    } finally {
+      err.mockRestore();
+    }
   });
 });
 
