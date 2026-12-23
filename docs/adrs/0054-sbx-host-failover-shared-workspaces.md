@@ -78,12 +78,14 @@ Facts that shape the choice:
 ## Consequences
 
 - Users keep their sandboxes and files across host maintenance and crashes. A crash costs minutes
-  of `503 host_unavailable`, and the interrupted exec.
+  of `503 host_unavailable`, and the interrupted exec. After a crash, a lease keeps its files only
+  as of its last end (decision 5, spec §6.6).
 - Every eligible host stores a local copy of every build, so disk use grows with the number of hosts.
   Memory doesn't, since a held build that isn't running costs no RAM.
 - Snapshots must restore across hosts. That requires the same CPU model and VMM version, checked by
   a probe restore per host. A host that fails gets no failover for that build.
-- Every exec pays one fsync, whether or not failover is on.
+- Every per-Exec exec pays one fsync, and a lease pays one at each of its ends, whether or not
+  failover is on.
 - `T_fence` depends on the cluster's Ceph settings. Failover is off on a host that can't report them,
   or that reports blocklisting off.
 - Not decided here: live migration, shared golden snapshots, running one build on several hosts at
@@ -99,4 +101,6 @@ Facts that shape the choice:
   only for the relay to declare the worker dead (about 30 s, its keepalive) instead of about 190 s,
   but moca would need Ceph administrator credentials.
 - **Accept losing the page-cache window** (up to about 30 s of finished commands' writes on a
-  crash). The measured fsync cost made durability cheap enough to take.
+  crash). The measured fsync cost made durability cheap enough to take for per-Exec execs. For
+  lease Execs this trade is taken: a per-command sync would cost every lease command, against what
+  lease mode is for (spec §6.6).

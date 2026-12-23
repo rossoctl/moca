@@ -1,10 +1,11 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
 Version: 0.10 — December 22, 2026
-Status: Draft, for review. Nothing built.
+Status: Draft, for review. Plan 1 (the worker) is built and in review (rossoctl/moca#1443), and
+§9.3 measures it; nothing else is built.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
-when another client wants its caps, so the takeover target is about 100 s (§6.4); and an fsync that
+when another client wants its caps, so the takeover target is about 100 s (§6.4; 190 s since v0.10); and an fsync that
 spans an eviction can report success for lost data, so a bound on it is added (§6.7).
 v0.3 answers the design review: the fencing timeouts are filesystem-wide and read with moca's own
 credential (§6.4); the epoch check fails closed and failover waits for every relay to carry it
@@ -31,7 +32,8 @@ marker, not on presence (§6.2); `SH_WELCOME_SECONDS` and what a worker does wit
 v0.10, from building the worker (plan 1): `T_fence` counts the worker's lag in noticing the
 detach and the fence's own flush bound, which moves the target from 100 s to 190 s (§6.4, §1.2);
 a lease keeps files as of its last end, not every exec's (§6.6, §7, §1.2); the bind-mounted
-workspace and the fsync measured in a real VM (§9.3).
+workspace and the fsync measured in a real VM (§9.3); `T_detect` and `T_flush` in §8; the two writes
+before attach named (§6.3).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -108,7 +110,8 @@ should run on another host, against the same files.
    files are kept as of the lease's last end, or the guest's own writeback (§6.6).
 6. **No regression**: exec latency on a host that never fails is unchanged apart from the exec
    fsync (§6.6), on every deployment, with or without failover: the golden snapshot stays on local
-   disk (§4). The fsync's measured cost (§6.6) is the budget, a few milliseconds for a typical exec.
+   disk (§4). The fsync's measured cost (§6.6) is the budget, a few milliseconds for a typical exec; §9.3 measures
+   it in a real VM on all three layouts.
 
 ## 2. Decision summary
 
@@ -298,6 +301,12 @@ for a build this host owns. The host janitor (`deploy/sbx/janitor.sh`) never att
 sees a `welcome`; on a shared root it frees nothing and leaves reclaim to the owning worker. It
 ships with the worker change (§10 item 2).
 
+Two writes come before attach, and both are safe because no other host makes them. The host
+bundle creates the worker's empty directory on the shared root at install, if it is absent, and
+never changes one that exists. The storage probe (§6.3's third row) writes one small file there
+under a fixed per-host name, `.probe-<hostname>`, overwritten in place. Neither touches a
+workspace, a lease state or anything another host reads.
+
 ### 6.4 Crash takeover
 
 1. The worker's relay stream drops; with no clean close, the relay's keepalive declares it dead
@@ -471,9 +480,15 @@ and the message must not promise more.
 | `SH_COPY_DISK_MARGIN_GB`       | control plane           | 10                  | Free disk kept above a host's `diskFloorGb` after a copy, or the copy isn't assigned (§5)                                                                                                                    |
 | `SH_FAILOVER_MARGIN_SECONDS`   | control plane           | 30                  | Added to the largest reported fence time                                                                                                                                                                     |
 | `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`)       | 60                  | No relay for this long: kill VMs, close workspaces                                                                                                                                                           |
+| `T_detect`                     | worker (constant)       | 40                  | How long after the relay the worker can notice its stream is dead: its gRPC keepalive, 30 s + 10 s (`remote-worker/internal/session/dial.go`). Not a setting (§6.4)                                          |
+| `T_flush`                      | worker (constant)       | 60                  | How long the fence can still write once it starts: the pool close and the `syncfs`, 30 s each (`fenceCloseBound`). Not a setting (§6.4)                                                                      |
 | `SH_EXEC_FSYNC_SECONDS`        | worker (`T_fsync`)      | 30                  | Bound on the end-of-exec fsync report (§6.7). **Must stay below the reported `session_timeout`**: the host agent reports both, and the control plane gives no failover to a host whose bound is not below it |
 
-Names are suggestions; the builder may fold them into existing groups.
+Names are suggestions; the builder may fold them into existing groups. `T_detect` and `T_flush`
+are constants of the worker build. The host agent reports them with `T_self` and the Ceph settings,
+and the control plane computes the worker's side of `T_fence`, `T_detect + T_self + T_flush`, from
+the report. Then `SH_FAILOVER_MARGIN_SECONDS` is added to the larger of that and `T_ceph`, so a
+build that shortens either constant shortens the wait only once its hosts report it.
 
 ## 9. Feasibility experiments (before any build)
 
@@ -485,8 +500,9 @@ These need no moca change and decide whether the design holds:
 2. **Ceph fencing by waiting**: **done and repeated** (four partitioned runs), results in §9.1.
    Still to run: a frozen client (`SIGSTOP` of a whole VM standing in for a host) rather than a
    partitioned one.
-3. **Bind-mounted workspace in a jail**: **done** (§9.3): it works, leaves no mount behind, and
-   is 11–28 ms per exec faster than today's all-CephFS layout.
+3. **Bind-mounted workspace in a jail**: **done** (§9.3): it works, leaves no mount behind, costs
+   about 2 ms per exec over all-local, and is 3–16 ms per exec faster than today's all-CephFS
+   layout, round by round.
 4. **Fsync cost in a real VM**: **done** (§9.3): a few milliseconds for a small exec, about
    50–70 ms for a clone or unpack of tens of MiB, as §6.6's figures predicted.
 5. **Copy cost**: **done** with item 1: about 300 MiB/s from the distribution copy to local disk (§9.2).
@@ -559,42 +575,57 @@ same type with no workers, a 256 MiB default build, and its CephFS mounted by th
 the workers mount it. A `main` build of `vmpoolctl` gives the without-fsync numbers. Three
 layouts: **(a)** snapshot, jail and workspaces all on CephFS with hardlinks (today's layout);
 **(b)** snapshot and jail on local disk, workspaces on CephFS, `workspace.img` bind-mounted into
-the jail (`-shared`, §3); **(c)** all on local disk.
+the jail (`-shared`, §3); **(c)** all on local disk. `main` can't run (b): it requires one device
+for the snapshot, workspaces and jail.
 
 The bind mount works as root on the host: the test that writes through a bind mount and reads
 through its source passes, and after every run no mount is left under any jail base, and no jail
 root is left (each jail base keeps only empty per-VM directories, as `main` does).
 
-**Exec latency**, two rounds of 50 execs each, every exec writing 1 MiB and syncing in the guest.
-The mean is a run's wall time over its execs. The p50 totals vary by up to 30 ms between rounds,
-with acquire switching between warm and cold VMs, so the mean is the steadier figure.
+**Exec latency.** Four interleaved rounds of 50 execs per arm, every exec writing 1 MiB and
+syncing in the guest, one standby, execs back to back. The mean is a run's wall time over its
+execs.
 
-| Layout                     | Mean per exec, plan 1 | Mean per exec, `main` |
-| -------------------------- | --------------------- | --------------------- |
-| (a) all CephFS, hardlinks  | 93.8 / 110.1 ms       | 84.4 / 88.9 ms        |
-| (b) bind-mounted workspace | 82.3 / 82.7 ms        | (not possible)        |
-| (c) all local              | 81.1 / 81.1 ms        | 79.0 / 79.9 ms        |
+| Layout                     | Mean per exec, plan 1 | Mean per exec, `main` | Acquire p50, plan 1 / `main` |
+| -------------------------- | --------------------- | --------------------- | ---------------------------- |
+| (a) all CephFS, hardlinks  | 100–116 ms            | 85–101 ms             | 34–42 / 0–41 ms              |
+| (b) bind-mounted workspace | 82–85 ms              | (not possible)        | 3–7 ms                       |
+| (c) all local              | 80–82 ms              | 79–82 ms              | 7–21 / 10–26 ms              |
 
-The command's own run time is 10.1–10.2 ms in every arm. (b) costs about 1.5 ms more than (c),
-and about 3 ms more than `main` on (c), which matches the fsync of 1 MiB in §6.6. It is 11–28 ms
-faster than (a), because tearing down a jail on local disk is cheaper (destroy p50 35 ms against
-45 ms). `main` can't run (b): it requires one device for the snapshot, workspaces and jail.
+The command's own run time is 10.0–10.3 ms in every arm. Reading the rows:
 
-**Writing through ext4**, 9 measured execs of each workload. The guest has no network and no
-`pip`, so the workloads are offline stand-ins: a `git clone --no-hardlinks` of a 4,000-file,
-65 MiB repository in the workspace, and an unpack of its 37 MiB tarball (many small files, as a
-package install writes). The table gives p50 total minus p50 run, which is the fsync plus the
-fixed per-exec overhead.
+- **(b) against (c)**: about 2 ms more per exec, and about 3 ms more than `main` on (c). That is
+  the fsync of 1 MiB through CephFS (§6.6), and the whole price of the bind-mounted layout.
+- **(b) against today's layout**, `main` on (a): 3–16 ms faster per exec, round by round. Part of
+  it is teardown, a jail on local disk tearing down in 35 ms against 45–49 ms on CephFS. The rest
+  is acquire: on (a), a standby restored from CephFS is often not ready by the next back-to-back
+  exec, so acquire swings between warm (0 ms) and cold (35–42 ms). `main` was warm in two rounds
+  and cold in two, and the 3 ms rounds are its warm ones. A user's exec rarely follows the last
+  one this closely, so this part of the gap is a property of the loop as much as of the layout.
+- **Plan 1 against `main` on (a)**: plan 1 stayed cold in all four rounds, which is the whole
+  9–21 ms gap of the first runs. Run and teardown are the same for both builds, and with acquire
+  set aside plan 1 is within ±4 ms of `main`, the fsync again. What tips (a)'s standby toward cold
+  under plan 1 was not established; an exec's fsync on CephFS and the standby's restore from
+  CephFS share the same client, which is the likely link. So acceptance 6 holds on every layout
+  for the exec itself, and on (a) a back-to-back exec may find its standby not ready more often.
+  Layout (b), where failover runs, doesn't show it.
 
-| Workload  | Plan 1 (b) | Plan 1 (c) | `main` (c) | `main` (a) |
-| --------- | ---------- | ---------- | ---------- | ---------- |
-| git clone | 190 ms     | 183 ms     | 126 ms     | 140 ms     |
-| unpack    | 188 ms     | 267 ms     | 118 ms     | 137 ms     |
+**Writing through ext4.** The guest has no network and no `pip`, so the workloads are offline
+stand-ins: a `git clone --no-hardlinks` of a 4,000-file, 65 MiB repository in the workspace (one
+round), and an unpack of its 37 MiB tarball (two rounds), which writes many small files as a
+package install does. 9 measured execs each. The table gives p50 total minus p50 run, which is the
+fsync plus the fixed per-exec overhead.
 
-The git clone pays about 50–65 ms for its fsync, about 70 MiB of dirty data. §6.6's table gives
-about 50 ms at that size. The unpack pays about 50–70 ms in (b); the local arms are noisier
-(one `main` exec took 2.8 s). An exec of a second or more pays a few percent, and the 1 MiB exec
-a few milliseconds, as §6.6 predicted.
+| Workload  | Plan 1 (a) | Plan 1 (b) | Plan 1 (c) | `main` (a) | `main` (c) |
+| --------- | ---------- | ---------- | ---------- | ---------- | ---------- |
+| git clone | (not run)  | 190 ms     | 183 ms     | 140 ms     | 126 ms     |
+| unpack    | 182–202 ms | 170–171 ms | 162–187 ms | 130–135 ms | 116–125 ms |
+
+The clone pays about 50–65 ms for its fsync, about 70 MiB of dirty data; §6.6's table gives about
+50 ms at that size. The unpack pays 35–70 ms, about 40 ms in (b) against today's layout. A first
+single round had put plan 1's unpack on (c) at 267 ms; the two repeat rounds didn't reproduce it.
+An exec of a second or more pays a few percent, and the 1 MiB exec a few milliseconds, as §6.6
+predicted.
 
 ## 10. Rollout
 
