@@ -312,9 +312,11 @@
 #     worker's cost counts it. A slice whose memory.stat cannot be read, or has no anon line, is left
 #     out, never guessed; the summary lists it ("sliceUnread").
 #   - memfileMismatch: the held builds whose memory file (snapshots/<snapshot>/memfile) is not exactly
-#     the manifest's guest_ram_mb x 1 MiB (or is missing): each is an error line, the summary counts
-#     them ("memfileMismatch"), the control plane never places one here, and this agent refuses to
-#     start one (reported `refused`) whatever a control plane asks.
+#     the manifest's guest_ram_mb x 1 MiB (or is missing), and those whose snapshot directory has no
+#     manifest.json at all (removed outside this agent, #1401: its error line and refusal say
+#     "snapshot missing"; the build stays held so that its retire removes the record here): each is
+#     an error line, the summary counts them ("memfileMismatch"), the control plane never places one
+#     here, and this agent refuses to start one (reported `refused`) whatever a control plane asks.
 #
 # Nothing that names where an image lives leaves the host: a failed build's reason and its log are
 # redacted (see redact()), the full log stays in $SBX_SRV/agent-logs (0700), and a template record or
@@ -586,11 +588,12 @@ active_worker_units() {
 # The inventory's memory object (see the header) into $WORK/memory.json, without the figures (and an
 # error line) when /proc/meminfo gives no MemTotal or MemAvailable. Notes for the summary go into
 # MEM_SUMMARY, and the builds whose memory file does not match into $WORK/memfile-mismatch (one
-# manifest hash a line), which activation() refuses to start.
+# manifest hash a line), which activation() refuses to start. A build whose snapshot directory is gone
+# is one of them, and is also in $WORK/snapshot-missing, so its error and refusal say so.
 memory_report() {
   local root="${SBX_SYS_ROOT%/}" total avail psi='' floor rec hash snap w guest size cur mm=0
   local running="$WORK/mem.running" committed="$WORK/mem.committed" unread="$WORK/mem.unread"
-  : >"$running"; : >"$committed"; : >"$unread"; : >"$WORK/memfile-mismatch"
+  : >"$running"; : >"$committed"; : >"$unread"; : >"$WORK/memfile-mismatch"; : >"$WORK/snapshot-missing"
   MEM_SUMMARY=''
   total="$(awk '$1 == "MemTotal:" { printf "%d", $2 / 1024 }' "$root/proc/meminfo" 2>/dev/null || true)"
   avail="$(awk '$1 == "MemAvailable:" { printf "%d", $2 / 1024 }' "$root/proc/meminfo" 2>/dev/null || true)"
@@ -608,7 +611,15 @@ memory_report() {
       guest="$(jq -r '.guest_ram_mb // empty' "$SBX_SRV/snapshots/$snap/manifest.json" 2>/dev/null || true)"
       size="$(file_size "$SBX_SRV/snapshots/$snap/memfile")"
     fi
-    if ! [[ "$guest" =~ ^[1-9][0-9]*$ && "$size" =~ ^[0-9]+$ ]] || ((size != guest * 1048576)); then
+    if [[ "$snap" =~ ^[A-Za-z0-9._-]+$ && "$snap" != . && "$snap" != .. && ! -f "$SBX_SRV/snapshots/$snap/manifest.json" ]]; then
+      # The snapshot directory is gone (removed by hand, or a removal cut between the snapshot's
+      # delete and the record's), its record left (#1401). Still held and still a mismatch, so a
+      # retire's removal reaches this host and deletes the record; but said for what it is.
+      mm=$((mm + 1))
+      printf '%s\n' "$hash" >>"$WORK/memfile-mismatch"
+      printf '%s\n' "$hash" >>"$WORK/snapshot-missing"
+      error "snapshot missing: build $hash (snapshot $snap): $SBX_SRV/snapshots/$snap has no manifest.json, but its record $rec is still here; it is not placed or started on this host. Retire the build (that removes the record) and rebuild it"
+    elif ! [[ "$guest" =~ ^[1-9][0-9]*$ && "$size" =~ ^[0-9]+$ ]] || ((size != guest * 1048576)); then
       mm=$((mm + 1))
       printf '%s\n' "$hash" >>"$WORK/memfile-mismatch"
       error "memfile mismatch: build $hash (snapshot ${snap:-?}): its memory file is ${size:-missing}${size:+ bytes}, not guest_ram_mb ${guest:-?} x 1 MiB; it is not placed or started on this host"
@@ -1050,8 +1061,7 @@ install_worker_agent() {
   fi
   # Never installed (and so started) here: a memory file that does not match (memory_report).
   if [[ -s "$WORK/memfile-mismatch" ]] && grep -qxF -- "$b" "$WORK/memfile-mismatch"; then
-    worker_report "$b" refused 'memfile mismatch: its memory file is not guest_ram_mb x 1 MiB on this host' memfile_mismatch
-    say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"memfile mismatch\"}"
+    memfile_refusal "$w" "$b"
     return 0
   fi
   # This host's own bounds, before a slot or a token: a refused install asks for nothing.
@@ -1125,6 +1135,18 @@ install_worker_agent() {
   [[ -e "$SBX_ENV_DIR/workers/$w.env" ]] || rm -f -- "$tf"
   [[ -e "$tf" ]] || rm -f -- "$tf.times"
   install_failed "$w" "$b" "$now" "$why"
+}
+
+# memfile_refusal WORKER BUILD: the build's start refused memfile_mismatch (memory_report), with why:
+# its snapshot directory gone, or its memory file not the guest's size.
+memfile_refusal() {
+  if [[ -s "$WORK/snapshot-missing" ]] && grep -qxF -- "$2" "$WORK/snapshot-missing"; then
+    worker_report "$2" refused 'snapshot missing: its snapshot directory is gone on this host (rebuild it)' memfile_mismatch
+    say "{\"agent\":\"refused\",\"worker\":\"$1\",\"why\":\"snapshot missing\"}"
+  else
+    worker_report "$2" refused 'memfile mismatch: its memory file is not guest_ram_mb x 1 MiB on this host' memfile_mismatch
+    say "{\"agent\":\"refused\",\"worker\":\"$1\",\"why\":\"memfile mismatch\"}"
+  fi
 }
 
 # held_worker WORKER: true when a template record this host holds names the worker. The held workers
@@ -1458,8 +1480,7 @@ activation() {
     # A build whose memory file does not match its guest size (memory_report) is never started here,
     # whatever the control plane asks (one older than openapi 1.12.0 does not read memfileMismatch).
     if [[ -s "$WORK/memfile-mismatch" ]] && grep -qxF -- "$b" "$WORK/memfile-mismatch"; then
-      worker_report "$b" refused 'memfile mismatch: its memory file is not guest_ram_mb x 1 MiB on this host' memfile_mismatch
-      say "{\"agent\":\"refused\",\"worker\":\"$w\",\"why\":\"memfile mismatch\"}"
+      memfile_refusal "$w" "$b"
       continue
     fi
     # A stopped worker whose worker-defaults.env changed is started by its reinstall (reinstall_stale).

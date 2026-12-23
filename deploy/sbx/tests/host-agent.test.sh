@@ -824,6 +824,18 @@ jq -e '.code == "memfile_mismatch"' "$TMP/state/POST_v1_hosts_host-1_workers_rep
 rm -f "$TMP/srv/snapshots/m2-snap/memfile"
 mem_run || fail 'the missing-memfile run failed'
 jq -e --arg h "$HM2" '.memory.memfileMismatch == [$h]' "$INV" >/dev/null || fail 'a missing memfile is not a mismatch'
+# The snapshot directory gone, its record left (#1401): still held (so a retire's removal reaches the
+# record) and still refused, but said as a missing snapshot, never as a memory file of the wrong size.
+rm -rf "$TMP/srv/snapshots/m2-snap"
+mem_run || fail 'the missing-snapshot run failed'
+jq -e --arg h "$HM2" '.memory.memfileMismatch == [$h] and ([.holds[].manifestHash] | index($h) != null)' "$INV" >/dev/null ||
+  fail "a missing snapshot is not held and refused: $(jq -c . "$INV")"
+grep -q '"agent":"error","why":"snapshot missing: build '"$HM2"' (snapshot m2-snap): .*/snapshots/m2-snap has no manifest.json, but its record .*/templates/m2-snap.json is still here; .*Retire the build' "$TMP/out" ||
+  fail "a missing snapshot is not said as one: $(grep '"agent":"error"' "$TMP/out")"
+grep -q 'memfile mismatch' "$TMP/out" && fail 'a missing snapshot is called a memfile mismatch'
+grep -q 'systemctl start sbx-worker@sbx_m2.service' "$MOCK_LOG" && fail 'started a build whose snapshot is missing'
+jq -e --arg h "$HM2" '.event == "refused" and .buildId == $h and .code == "memfile_mismatch" and (.reason | startswith("snapshot missing"))' \
+  "$TMP/state/POST_v1_hosts_host-1_workers_report" >/dev/null || fail "the missing-snapshot refusal: $(cat "$TMP/state/POST_v1_hosts_host-1_workers_report")"
 snapfiles "$TMP/srv/snapshots/m2-snap" 4096
 mem_run || fail 'the fixed run failed'
 jq -e '.memory.memfileMismatch == []' "$INV" >/dev/null || fail 'a matching memfile is still a mismatch'
@@ -1349,6 +1361,15 @@ fi
 wo || fail 'the retried removal failed'
 [[ ! -e "$TMP/srv/snapshots/unin-1" && ! -e "$TMP/srv/templates/unin-1.json" ]] || fail 'the retried removal left the snapshot or its record'
 jq -e --arg h "$H3" '.event == "removed" and .buildId == $h' "$TMP/state/POST_v1_hosts_host-1_workers_report" >/dev/null || fail 'the retried removal was not reported'
+# A record whose snapshot directory was deleted outside the agent (#1401): its retire's removal
+# deletes the record and is reported, so the build leaves the host's holds.
+H4="sha256:$(printf 'd%.0s' {1..64})" W4=sbx_gone_1
+jq -n --arg h "$H4" --arg w "$W4" '{schema: "moca-sbx-template/1", worker: $w, snapshot: "gone-1", manifest_hash: $h}' >"$TMP/srv/templates/gone-1.json"
+rm_wanted "$H4" "$W4"
+wo || fail 'the removal of a build with no snapshot directory failed'
+[[ ! -e "$TMP/srv/templates/gone-1.json" ]] || fail 'the removal of a build with no snapshot directory left its record'
+jq -e --arg h "$H4" '.event == "removed" and .buildId == $h' "$TMP/state/POST_v1_hosts_host-1_workers_report" >/dev/null ||
+  fail 'the removal of a build with no snapshot directory was not reported'
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 wo || fail 'a wanted state without remove failed'
 grep -q '"removed":0,"errors":0' "$TMP/out" || fail 'a wanted state without remove (an older control plane) is not taken'

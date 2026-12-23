@@ -404,6 +404,12 @@ personal worker's, for a system-wide build.
   `memfileMismatch`. The control plane never places it on that host (`409 template_unavailable`,
   `reason: memfile_mismatch`, when every holder reports it), and the agent refuses to start it
   (reported `refused`). Rebuild the snapshot.
+- **A snapshot removed by hand.** Don't delete `$SBX_SRV/snapshots/<snapshot>` yourself: retire the
+  build (`mocactl sbx templates retire ID --build B --wait`), and the agent deletes the snapshot and
+  then its record. A snapshot directory deleted outside the agent (or a removal cut between the two
+  deletes) leaves the record, so the build stays held and is counted as a memory-file mismatch: the
+  agent's error line says `snapshot missing: build … (snapshot …)` and names the record, and its
+  refusal says `snapshot missing`. Retire that build; its removal deletes the record. Then rebuild.
 - **A slice it cannot read** (`memory.stat` missing, or with no `anon` line): that worker's VMs are
   left out of `vmCommittedMib`, never guessed, and the summary names it (`"sliceUnread":[...]`).
 - **What a client sees.** An activation refused for memory is `409 no_active_slot` with

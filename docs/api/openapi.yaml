@@ -192,7 +192,7 @@ components:
             active limit has the memory for the worker (1.12.0; absent at the active limit, as
             before); (1.47.0) `not_held` when the build registered since its host's last inventory
             (a wait: the host lists it at its next one). template_unavailable: `memfile_mismatch` when every holder reports the
-            snapshot's memory file is not the guest's size; (1.43.0) `not_installed`,
+            snapshot's memory file is missing or not the guest's size; (1.43.0) `not_installed`,
             `start_failed` or `install_failed` when the host the build is placed on can't start
             its worker (ReadinessReason). template_not_active with readiness
             `unavailable`: the build's readinessReason
@@ -851,7 +851,7 @@ components:
         `no_slot` every holder is at its active limit; `memory` a holder under its limit has no
         memory headroom for the worker now (template lifecycle spec §6.2: its floor, a pressure
         brake, or an inventory older than 60 s); `memfile_mismatch` every holder reports the
-        snapshot's memory file is not the guest's size (a rebuild clears it, not a wait).
+        snapshot's memory file is missing or not the guest's size (a rebuild clears it, not a wait).
 
         1.43.0 (self-serve templates design §4.3): the build is placed, its worker not attached,
         and the last `refused` report from the host it is placed on says its worker won't start
@@ -3319,7 +3319,7 @@ paths:
                             memfileMismatch:
                               type: array
                               items: { type: string }
-                              description: build ids never placed there (their memory file is not the guest's size)
+                              description: build ids never placed there (their memory file is missing or not the guest's size)
                             reportedAt:
                               { type: integer, description: epoch seconds of its last inventory }
                         start:

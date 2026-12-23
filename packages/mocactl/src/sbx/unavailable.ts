@@ -6,7 +6,7 @@ export const UNAVAILABLE: Record<SbxReadinessReason, string> = {
   no_slot: 'unavailable: every host holding it is at its active limit',
   memory: 'unavailable: no host holding it has the memory for its worker now',
   memfile_mismatch:
-    "unavailable: every host holding it reports its memory file is not the guest's size (rebuild it)",
+    "unavailable: every host holding it reports its memory file missing or not the guest's size (rebuild it)",
   not_installed: 'unavailable: its worker is not installed on its host (an operator installs it)',
   start_failed:
     'unavailable: its worker failed to start on its host (an operator must look at the host)',
