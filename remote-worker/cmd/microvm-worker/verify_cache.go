@@ -70,44 +70,67 @@ func verifyCachePath(get func(string) string, snapDir string) (string, error) {
 	return filepath.Join(dir, name+"-"+hex.EncodeToString(sum[:8])+".json"), nil
 }
 
-// runCLI is microvm-worker invoked with arguments; with none, main runs the worker. Today
-// its one mode is -verify-snapshot DIR: the full start-time verify of DIR (memfile included),
-// recording what matched in the cache the worker for DIR will read. build-snapshot.sh runs
-// it after publishing a snapshot, while the files are still in the page cache, so the
-// first cold start skips the re-hash too (Settle waits out the cache's ~2 s
-// racy window for files the build touched last). Exit 0 verified, 1 not, 2 usage.
+// runCLI is microvm-worker invoked with arguments; with none, main runs the worker. It has
+// two modes, one per run:
+//
+//   - -verify-snapshot DIR: the full start-time verify of DIR (memfile included), recording
+//     what matched in the cache the worker for DIR will read. build-snapshot.sh runs it after
+//     publishing a snapshot, while the files are still in the page cache, so the first cold
+//     start skips the re-hash too (Settle waits out the cache's ~2 s racy window for files the
+//     build touched last). Exit 0 verified, 1 not, 2 usage.
+//   - -probe-restore DIR: that verify, then one VM restored from DIR on this host
+//     (probeRestore, probe_restore.go). Exit 0, 2, 3 or 4, as probeRestore documents.
 func runCLI(args []string, get func(string) string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("microvm-worker", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("verify-snapshot", "", "verify the snapshot in `DIR` against its manifest.json, "+
 		"memfile included, and record the matches in the worker's verify cache (SH_VERIFY_CACHE, SH_VERIFY_CACHE_PATH); then exit")
+	probe := fs.String("probe-restore", "", "verify the snapshot in `DIR` as -verify-snapshot does, check its instance type, "+
+		"then restore one VM from it on this host, run `true` and destroy it; then exit (0 ok, 2 usage or unverified, "+
+		"3 other instance type, 4 the restore or the command failed)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *dir == "" || fs.NArg() != 0 {
+	if (*dir == "") == (*probe == "") || fs.NArg() != 0 {
 		fmt.Fprintln(stderr, "usage: microvm-worker            (the worker, configured by its environment)")
 		fmt.Fprintln(stderr, "       microvm-worker -verify-snapshot DIR")
+		fmt.Fprintln(stderr, "       microvm-worker -probe-restore DIR")
 		return 2
+	}
+	if *probe != "" {
+		return probeRestore(*probe, get, probeLauncherFor, detectHostInstanceType, stderr)
 	}
 	logger := log.New(stderr, "", log.LstdFlags)
-	cache, err := verifyCachePath(get, *dir)
-	if err != nil {
-		logger.Printf("microvm-worker: -verify-snapshot: %v", err)
-		return 2
-	}
-	man, err := vmpool.LoadManifest(*dir)
-	if err != nil {
-		logger.Printf("microvm-worker: -verify-snapshot: %v", err)
-		return 1
-	}
-	if err := man.VerifyWith(*dir, vmpool.VerifyOptions{Memfile: true, Cache: cache, Settle: true, Logf: logger.Printf}); err != nil {
-		logger.Printf("microvm-worker: -verify-snapshot: %v", err)
-		return 1
-	}
-	where := "no verify cache (SH_VERIFY_CACHE=0)"
-	if cache != "" {
-		where = "verify cache " + cache
+	man, where, code := verifySnapshot(*dir, get, "-verify-snapshot", logger)
+	if code != 0 {
+		return code
 	}
 	logger.Printf("microvm-worker: -verify-snapshot %s: verified (manifest %s), %s", *dir, man.Hash, where)
 	return 0
+}
+
+// verifySnapshot is -verify-snapshot's check, shared with -probe-restore: DIR's manifest
+// loaded and every file hashed against it, the memfile included, through the worker's verify
+// cache. The failure is logged under mode; the code is 2 for a bad cache setting, 1 for a
+// snapshot that does not verify, 0 with where naming the cache used.
+func verifySnapshot(dir string, get func(string) string, mode string, logger *log.Logger) (man vmpool.Manifest, where string, code int) {
+	cache, err := verifyCachePath(get, dir)
+	if err != nil {
+		logger.Printf("microvm-worker: %s: %v", mode, err)
+		return man, "", 2
+	}
+	man, err = vmpool.LoadManifest(dir)
+	if err != nil {
+		logger.Printf("microvm-worker: %s: %v", mode, err)
+		return man, "", 1
+	}
+	if err := man.VerifyWith(dir, vmpool.VerifyOptions{Memfile: true, Cache: cache, Settle: true, Logf: logger.Printf}); err != nil {
+		logger.Printf("microvm-worker: %s: %v", mode, err)
+		return man, "", 1
+	}
+	where = "no verify cache (SH_VERIFY_CACHE=0)"
+	if cache != "" {
+		where = "verify cache " + cache
+	}
+	return man, where, 0
 }
