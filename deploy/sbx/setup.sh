@@ -354,6 +354,9 @@ kc() { kubectl "$@"; }
 USAGE='setup.sh [--env-file FILE]'
 # shellcheck source=deploy/sbx/lib.sh
 . "$SBX_DIR/lib.sh"
+# valid_lease_timing and LEASE_TIMING_RULE, shared with install-host.sh.
+# shellcheck source=deploy/sbx/lease-timing.sh
+. "$SBX_DIR/lease-timing.sh"
 
 # The control plane's SUBJECT_RE (packages/control-plane/src/identity.ts): github:<numeric id>,
 # oidc:<provider sub> (the sub per OIDC_SUB_PATTERN), or test:<n> (ADR-0045). The member routes'
@@ -585,8 +588,7 @@ validate() {
     die 'SBX_LEASE_FPR_ORDER must be a page order from 0 to 10, or kernel'
   [[ "$SBX_LEASE_HINTS" =~ ^(off|shadow|on)$ ]] || die 'SBX_LEASE_HINTS must be off, shadow or on'
   [[ -z "${SBX_LEASE_TIMING:-}" ]] || valid_lease_timing "$SBX_LEASE_TIMING" ||
-    die 'SBX_LEASE_TIMING must be after_turn:<s> or after_turn:off, with optional in_turn:<s> and' \
-      'waiting:<s>, ,-separated, each once, 1-86400 s (after_turn:60,waiting:120)'
+    die "SBX_LEASE_TIMING must be $LEASE_TIMING_RULE (after_turn:60,waiting:120)"
   # Accepted, so a setting can be staged.
   [[ -z "${SBX_LEASE_TIMING:-}" || "$SBX_LEASE_HINTS" == on ]] ||
     log 'WARNING: SBX_LEASE_TIMING has no effect unless SBX_LEASE_HINTS=on'
@@ -990,23 +992,6 @@ check_host_ceiling() {
   [[ -n "$changed" ]] || return 0
   REINSTALL_SETTINGS+="${REINSTALL_SETTINGS:+ and }SH_LEASE_IDLE_CEILING_S"
   log "WARNING: SH_LEASE_IDLE_CEILING_S changes from${olds} to ${SBX_IDLE_CEILING_S} for worker(s)${changed}, and a running worker keeps its old ceiling until deploy/sbx/install-host.sh is re-run on its host with the new bundle"
-}
-
-# valid_lease_timing VALUE: microvm-worker's SH_LEASE_TIMING rules (vmpool.ParseLeaseTiming); a copy
-# of install-host.sh's. Change both.
-valid_lease_timing() {
-  local part key val seen=' ' parts
-  [[ "$1" != *',' ]] || return 1
-  IFS=',' read -ra parts <<<"$1"
-  for part in "${parts[@]}"; do
-    key="${part%%:*}" val="${part#*:}"
-    [[ "$part" == *:* && " in_turn after_turn waiting " == *" $key "* ]] || return 1
-    [[ "$seen" != *" $key "* ]] || return 1
-    seen+="$key "
-    [[ "$key" == after_turn && "$val" == off ]] && continue
-    [[ "$val" =~ ^[1-9][0-9]{0,4}$ ]] && ((val <= 86400)) || return 1
-  done
-  [[ "$seen" == *' after_turn '* ]]
 }
 
 # And the SH_LEASE_CACHE_DROP_S and SH_LEASE_CACHE_DROP_CEILING_S it was installed with: a stale value

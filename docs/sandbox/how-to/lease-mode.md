@@ -50,7 +50,7 @@ a worker with the drop turned off ignores it.
 ## Check and change the mode
 
 ```bash
-mocactl sbx get [SANDBOX]               # the build (memory, vCPUs), mode, epoch, idle timeout and cache drop (for a live lease, the values the worker applies), and the lease's state
+mocactl sbx get [SANDBOX]               # the build (memory, vCPUs), mode, epoch, idle timeout and cache drop (for a live lease, the values the worker applies), the lease's state and, on a worker that acts on hints, its sessions
 mocactl sbx mode lease [SANDBOX]        # change the mode (keeps the idle timeout unless given)
 mocactl sbx mode per-exec [SANDBOX]     # a downgrade to per-exec ends the lease
 mocactl sbx reset [SANDBOX]             # end the lease now: the next command starts a new guest
@@ -85,6 +85,11 @@ A lease ends in one of these ways, and `mocactl sbx` and its MCP server print a 
   command never is.
 - **You ended it**, with `mocactl sbx reset` or a change to `per-exec`.
 - **The worker restarted** (an upgrade, a host reboot).
+- **Every session is past its deadline**, on a worker that acts on
+  [hints](#report-the-agents-turns-sbx-hint): every session on the lease has been where it is in its
+  turn (in it, after it, or waiting on you) for longer than the operator allows (`turn_end_hint`). A
+  session that never sent a hint holds the lease to the idle timeout; after its turn or waiting, a
+  tracked process still running holds it too.
 
 Whatever the reason, `/workspace` is kept and the next command starts a new lease; `/tmp`, `/var`,
 installs outside `/workspace` and tracked processes are gone.
@@ -115,7 +120,10 @@ mocactl sbx hint turn-end --session ms_…
   is not counted as use; an older one counts it.
 - The whole command takes at most 5 s. A hint not sent (a usage error, no login, an older relay, no
   answer in time) is said on stderr; the command still exits 0, so a hook never fails over it.
-- Workers only log hints for now (shadow mode).
+- What a worker does with hints is its operator's setting: by default nothing; it can log them or,
+  for a trial, act on them. Then the lease can end before the idle timeout
+  ([When a lease ends](#when-a-lease-ends)), and `mocactl sbx get` lists each session's state and
+  timing.
 
 ### Claude Code's hooks (`sbx up --lease-hints`)
 

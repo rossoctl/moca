@@ -940,7 +940,7 @@ pass 'the last uninstall removes the egress unit, and the env file unless it was
 # never seeds from it and so never warns.
 COPY="$TMP/scriptcopy/deploy/sbx"
 mkdir -p "$COPY/../microvm"
-cp "$SRC/deploy/sbx/install-host.sh" "$SRC/deploy/sbx/sbx.slice" "$SRC/deploy/sbx/sbx-worker@.service" "$SRC/deploy/sbx/reap-vms.sh" "$COPY/"
+cp "$SRC/deploy/sbx/install-host.sh" "$SRC/deploy/sbx/sbx.slice" "$SRC/deploy/sbx/sbx-worker@.service" "$SRC/deploy/sbx/reap-vms.sh" "$SRC/deploy/sbx/lease-timing.sh" "$COPY/"
 cp "$SRC/deploy/microvm/moca-egress.service" "$COPY/../microvm/"
 bash "$COPY/install-host.sh" "$(bundle sbx_fb)" --snapshot default >"$TMP/out" 2>&1 || fail 'install from a script copy without egress-allow.env'
 grep -q 'falling back to the GitHub hosts' "$TMP/out" || fail 'no fallback warning beside a missing egress-allow.env'

@@ -46,7 +46,7 @@ service SandboxExec {
   rpc Abort(AbortRequest) returns (AbortResponse);    // cancel a running command
   rpc LeaseControl(LeaseControlRequest) returns (LeaseControlResponse);       // lease mode only
   rpc LeaseKeepalive(LeaseKeepaliveRequest) returns (LeaseKeepaliveResponse); // lease mode only
-  rpc LeaseHint(LeaseHintRequest) returns (LeaseHintResponse);                // lease mode only; no effect yet
+  rpc LeaseHint(LeaseHintRequest) returns (LeaseHintResponse);                // lease mode only
   rpc Release(ReleaseRequest) returns (ReleaseResponse);   // the sandbox has ended: free its workspace
 }
 ```
@@ -340,13 +340,14 @@ session that sends it.
 
 **`LeaseHint {sandbox_id, session_id, kind, seq, …}`** reports a fact about one session's turns
 (`HINT_KIND_TURN_END`, `TURN_START`, `WAITING_ON_USER`, `SESSION_END`); the client sets the same
-`session_id` on that session's `Exec`s. No worker acts on a hint yet: the relay answers OK once the
-token checks pass, and passes at most 16 hints per sandbox per second, only to a worker that
-supports hints. It refuses `INVALID_ARGUMENT` a hint with no `session_id` or `kind`, a `session_id`
-over 128 bytes or containing a NUL character, U+0000 (on `LeaseKeepalive` and `Exec` too), and a
-`LeaseHint` or `LeaseKeepalive` over 4 KiB. `LeaseHint` takes an `exec` token or a hint-only one
-(see [Tokens](#tokens)); a relay older than hint-only tokens answers one `UNAUTHENTICATED`. Treat
-that, like any error from `LeaseHint`, as a lost hint: do not re-mint or retry.
+`session_id` on that session's `Exec`s. A worker acts on hints only where its operator turned that
+on; the relay answers OK once the token checks pass, and passes at most 16 hints per sandbox per
+second, only to a worker that supports hints. It refuses `INVALID_ARGUMENT` a hint with no
+`session_id` or `kind`, a `session_id` over 128 bytes or containing a NUL character, U+0000 (on
+`LeaseKeepalive` and `Exec` too), and a `LeaseHint` or `LeaseKeepalive` over 4 KiB. `LeaseHint`
+takes an `exec` token or a hint-only one (see [Tokens](#tokens)); a relay older than hint-only
+tokens answers one `UNAUTHENTICATED`. Treat that, like any error from `LeaseHint`, as a lost hint:
+do not re-mint or retry.
 
 ## Tracked processes (`lease+processes`)
 

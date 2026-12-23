@@ -72,7 +72,7 @@ func ParseLeaseTiming(v string) (LeaseTiming, error) {
 	return t, nil
 }
 
-// parseTimingRecord reads a timing record: ,-separated key:seconds pairs, each of in_turn,
+// parseTimingRecord reads a timing record: comma-separated key:seconds pairs, each of in_turn,
 // after_turn and waiting at most once (after_turn:60,waiting:120); after_turn may be off. An
 // unknown or repeated key, an empty part, or a value that is not whole seconds from 1 to 86400
 // is refused. It returns the keys set.
@@ -439,7 +439,8 @@ func (p *pool) sessionEventLocked(rp *runPool, id string, s *hintSession, now ti
 
 // touchSessionLocked returns rp's record for id at a hint, keepalive or Exec (by), opening
 // one if there is none, and joining it to the live lease if it has not joined it: a kept
-// record carries only its seq and labels into a later lease, so its state restarts. The
+// record carries only its seq, labels and hinted into a later lease, so its state restarts
+// (hinted lets the Exec that opens a lease restore the turn a turn-start sent before it). The
 // caller then sets the state its event enters. nil when the records are at MaxHintSessions
 // and none can be dropped. Caller holds p.mu.
 func (p *pool) touchSessionLocked(rp *runPool, id string, now time.Time, by string, out *hintLines) *hintSession {

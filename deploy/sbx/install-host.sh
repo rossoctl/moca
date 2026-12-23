@@ -264,6 +264,12 @@ log() { printf '==> %s\n' "$*"; }
 DIE_SAID=''
 die() { echo "deploy/sbx/install-host.sh: $*" >&2; DIE_SAID=1; exit 1; }
 
+# valid_lease_timing and LEASE_TIMING_RULE, shared with setup.sh.
+[[ -f "$SCRIPT_DIR/lease-timing.sh" ]] ||
+  die "no $SCRIPT_DIR/lease-timing.sh beside this script: copy deploy/sbx whole"
+# shellcheck source=deploy/sbx/lease-timing.sh
+. "$SCRIPT_DIR/lease-timing.sh"
+
 env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-; }
 
 BUNDLE='' SNAPSHOT='' BUDGET_MB="$DEFAULT_BUDGET_MB" BUDGET_GIVEN='' FORCE='' UNINSTALL='' KEEP_SHARED='' JANITOR='' UNINSTALL_JANITOR='' NO_EGRESS='' EGRESS_BUNDLE='' UNINSTALL_EGRESS='' EGRESS_CA_OUT=''
@@ -934,28 +940,10 @@ check_worker_settings() {
   [[ -n "$timing" ]] || ! grep -q '^SH_LEASE_TIMING=' "$env" ||
     die "SH_LEASE_TIMING in $env must not be empty"
   [[ -z "$timing" ]] || valid_lease_timing "$timing" ||
-    die "SH_LEASE_TIMING in $env must be after_turn:<s> or after_turn:off, with optional" \
-      "in_turn:<s> and waiting:<s>, ,-separated, each once, 1-86400 s"
+    die "SH_LEASE_TIMING in $env must be $LEASE_TIMING_RULE"
   W_ADDR="$addr" W_IDLE="$idle" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
   W_CACHE_DROP_CEILING="$cache_drop_ceiling" W_FPR_ORDER="$fpr_order" W_LEASE_HINTS="$hints"
   W_LEASE_TIMING="$timing"
-}
-
-# valid_lease_timing VALUE: microvm-worker's SH_LEASE_TIMING rules (vmpool.ParseLeaseTiming); a copy
-# of setup.sh's, which checks SBX_LEASE_TIMING. Change both.
-valid_lease_timing() {
-  local part key val seen=' ' parts
-  [[ "$1" != *',' ]] || return 1
-  IFS=',' read -ra parts <<<"$1"
-  for part in "${parts[@]}"; do
-    key="${part%%:*}" val="${part#*:}"
-    [[ "$part" == *:* && " in_turn after_turn waiting " == *" $key "* ]] || return 1
-    [[ "$seen" != *" $key "* ]] || return 1
-    seen+="$key "
-    [[ "$key" == after_turn && "$val" == off ]] && continue
-    [[ "$val" =~ ^[1-9][0-9]{0,4}$ ]] && ((val <= 86400)) || return 1
-  done
-  [[ "$seen" == *' after_turn '* ]]
 }
 
 # check_snapshot_arg: --snapshot is given and names a directory, not a path.

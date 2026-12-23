@@ -340,12 +340,14 @@ seconds; in turn, `in_turn` seconds from its last command's end or `turn-start` 
 for example `after_turn:60,waiting:120`; format in the
 [configuration reference](../../reference/configuration.md#microvm-worker-remote-workercmdmicrovm-worker)).
 These hold the lease until its idle end: a session whose state's value is unset, one with no hint
-yet (commands with no session included), one after its `session-end` until it is gone, and one
-after its turn or waiting while a tracked process runs or its `background_tasks` is above 0. A lease
-with a command no session record took never ends on hints. A session gone silent for
-`SH_LEASE_KEEPALIVE_LOSS_S` holds nothing, even if it still sends commands (the relay coalesces
-keepalives past its session cap); with every session gone, the lease ends as without hints. The end
-line lists each value as applied, unset as `unset`, and each session's state and age:
+yet (commands with no session included), one after its `session-end` until it is gone, and one after
+its turn or waiting while a tracked process runs or its `background_tasks` is above 0. A lease with
+a command no session record took never ends on hints. A session gone silent for
+`SH_LEASE_KEEPALIVE_LOSS_S` holds nothing until its next keepalive, hint or command rejoins it (a
+keepalive as unknown, a hint in its state, a command in turn if it has hinted, else unknown); the
+relay coalesces keepalives past its session cap, so a live agent can be marked gone. With every
+session gone, the lease ends as without hints. The end line lists each value as applied, unset as
+`unset`, and each session's state and age:
 
 ```
 vmpool: lease end workspace_key="<workspace key>" vm=vm-9 mode=lease reason=turn_end_hint age=4m10s idle=1m2s idle_timeout=5m0s charge_mib=152 timing=in_turn:unset,after_turn:60,waiting:unset sessions=["ms_1":after_turn/62s "ms_2":waiting/41s]
@@ -367,8 +369,7 @@ vmpool: lease hint counts: started_ms=… now_ms=… applied=9 repeat=3 stale=0 
 - **`started_ms`**: when the relay or the worker's pool started, epoch ms; a new value is a restart.
 - The relay's two `received_` counts split by the caller's token scope and add up to `forwarded`
   plus the drop counts.
-- On Kubernetes, a replaced relay pod's logs go with it: scoring needs a log collector. How the
-  lines are scored: [lease hints spec](../../specs/2026-12-15-sbx-lease-hints-design.md) §5 step 4.
+- On Kubernetes, a replaced relay pod's logs go with it: scoring needs a log collector.
 
 **Per build, without reading every line.** A worker that runs with `SH_DIAG_STATS_ADDR` (see "The
 host sampler" in the [Moca Sandbox runbook](../sandbox-service/runbook.md)) also reports these

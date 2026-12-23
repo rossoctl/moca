@@ -1323,7 +1323,7 @@ func (p *pool) leaseEndDueLocked(rp *runPool, l *vmLease, now time.Time, graceOv
 		return LeaseEndGraceLimit
 	case l.keepalive && now.Sub(l.lastKeepalive) >= p.cfg.LeaseKeepaliveLoss:
 		return LeaseEndKeepaliveLost
-	case now.Sub(l.lastEnd) >= l.idle:
+	case now.Sub(l.lastEnd) >= l.idle: // idle: max_duration or idle, after the switch
 	case !p.hintEndDueLocked(rp, l, now):
 		return ""
 	case !l.expiring:

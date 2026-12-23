@@ -394,7 +394,7 @@ func TestSessionKeepaliveRecords(t *testing.T) {
 	}
 }
 
-// A kept record carries only its seq and labels into a later lease: its first event there
+// A kept record carries only its seq, labels and hinted into a later lease: its first event there
 // is applied in the state it enters, and logged as joined.
 func TestKeptRecordJoinsALaterLease(t *testing.T) {
 	lines := captureHintLines(t)
@@ -1007,13 +1007,22 @@ func TestHintEndOnAnExpiringLeaseIsMaxDuration(t *testing.T) {
 
 // A lease with an Exec no session recorded never ends on hints.
 func TestUnrecordedExecBlindsTheLease(t *testing.T) {
-	p, lc, clk := onPool(t, "after_turn:60", nil)
-	mustExec(t, p, "k", idleSessionExec("bad", "s\x00x"))
-	hint(t, p, "s1", turnEnd, 1)
-	clk.Advance(299 * time.Second)
-	leaseAlive(t, p, "after an unrecorded Exec")
-	clk.Advance(time.Second)
-	leaseEnded(t, p, lc, LeaseEndIdle)
+	for _, tc := range []struct {
+		name, id string
+		sessions int // s1 to sN after their turns, all on the live lease
+	}{{"invalid id", "s\x00x", 1}, {"records full", "late", MaxHintSessions}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, lc, clk := onPool(t, "after_turn:60", nil)
+			for i := 1; i <= tc.sessions; i++ {
+				hint(t, p, fmt.Sprintf("s%d", i), turnEnd, 1)
+			}
+			mustExec(t, p, "k", idleSessionExec("unrecorded", tc.id))
+			clk.Advance(299 * time.Second)
+			leaseAlive(t, p, "after an unrecorded Exec")
+			clk.Advance(time.Second)
+			leaseEnded(t, p, lc, LeaseEndIdle)
+		})
+	}
 }
 
 // A record kept from an earlier lease holds nothing on a later one until its next event, which
@@ -1031,6 +1040,25 @@ func TestKeptRecordDeadlineOnALaterLease(t *testing.T) {
 	hint(t, p, "s1", turnEnd, 2) // joins, after its turn from now
 	clk.Advance(59 * time.Second)
 	leaseAlive(t, p, "past s2's deadline, before s1's")
+	clk.Advance(time.Second)
+	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
+}
+
+// A record that hinted on an earlier lease enters in turn at its first Exec on a later one: its
+// turn-start came before that lease.
+func TestKeptHintedRecordEntersInTurn(t *testing.T) {
+	p, lc, clk := onPool(t, "in_turn:120,after_turn:60", nil)
+	hint(t, p, "s1", turnEnd, 1)
+	if err := p.EndLease("k", LeaseEndReset); err != nil {
+		t.Fatalf("EndLease: %v", err)
+	}
+	leaseEnded(t, p, lc, LeaseEndReset)
+	mustExec(t, p, "k", idleSessionExec("two", "s1"))
+	if got := stateOf(t, p, "s1"); got != sessionInTurn {
+		t.Fatalf("state %s, want in_turn", got)
+	}
+	clk.Advance(119 * time.Second)
+	leaseAlive(t, p, "a second before the in-turn deadline")
 	clk.Advance(time.Second)
 	leaseEnded(t, p, lc, LeaseEndTurnEndHint)
 }
