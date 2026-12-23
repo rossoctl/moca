@@ -42,6 +42,11 @@ standby until a move names its host. Additive:
 - `POST /v1/hosts/{host}/inventory` takes `limits.shared` (the host mounts the shared filesystem:
   only such a host is told to publish or copy) and a top-level `copying` (the build ids whose copy
   is in progress there: a published copy is not unpublished under a running copy).
+- Placement pins each registered store build to one host: the owner its ownership record names,
+  else the host that built it. It is placed only there, and preemption makes room only there. A
+  build another host also holds is no longer placed on that host, nor kept running there; with its
+  pin not holding it, its readiness reads `not_held`. A build with neither an owner nor a builder
+  is placed on any holder, as before. This applies with or without `SBX_SHARED`.
 - `POST /v1/hosts/{host}/workers/{worker}/token` also issues to a host assigned the build's copy
   that holds it and has not reported it `incompatible`, when the build's ownership record names
   that host; such a host never writes the record. Its refusal for any other host now reads "this
@@ -50,9 +55,10 @@ standby until a move names its host. Additive:
 
 What clients should know:
 
-- Nothing changes for a deployment whose hosts do not set `SBX_SHARED`: no host reports
-  `limits.shared`, so no list is sent and no copy is made, and placement pins each build to the
-  host that built it, where it already ran.
+- A deployment whose hosts do not set `SBX_SHARED` gets no distribution: no host reports
+  `limits.shared`, so no list is sent and no copy is made. It still gets the placement pin: a
+  store build only its builder holds is placed as before, but one also held elsewhere (a worker
+  installed on another host by hand) now runs only on its owner, else its builder.
 - A host agent from before 1.64.0 reports neither field, so it is never told to publish or copy.
   An agent from 1.64.0 against an older control plane gets no list, and does nothing new.
 - The worker-token refusal is still `403 forbidden`; only its message changed, which an agent

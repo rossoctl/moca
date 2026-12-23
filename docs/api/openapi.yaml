@@ -5423,8 +5423,9 @@ paths:
                     description: |
                       1.54.0 (#1281), only when the request names `wait`: a digest of `run`, `stop`,
                       `remove`, `preempt`, `starting` and `graced` (not `egressSids`), and (1.64.0)
-                      `publish`, `copy` and `unpublish` when present, for the next read's `since`. Absent from a control plane before 1.54.0: the agent then
-                      polls on its timer.
+                      `publish`, `copy` and `unpublish` when present, for the next read's `since`.
+                      Absent from a control plane before 1.54.0: the agent then polls on its
+                      timer.
                   egressSids:
                     type: array
                     items: { type: string }
@@ -5516,8 +5517,11 @@ paths:
                       builds this host is assigned to copy, for a host that did not build them, does
                       not hold them, and whose inventory is fresh. A build with no assignment for
                       the host is assigned (the control plane's own record, written before it is
-                      listed) only when the copy fits: `diskFreeGb` less the copies assigned to it
-                      and not landed yet, less the build's size in GiB (rounded up), less
+                      listed) only when the copy fits: `diskFreeGb` less its pending copies (the
+                      registered builds assigned to it that it does not hold yet and whose
+                      assignment records no failure, a failed one not counted even while listed
+                      again for a retry, plus those assigned to it earlier in the same answer),
+                      less the build's size in GiB (rounded up), less
                       SH_COPY_DISK_MARGIN_GB (default 10), is at least its `diskFloorGb`, both from
                       its last inventory. A copy never evicts anything: one that does not fit is not
                       assigned, the control plane logs `copy not assigned` (the same line at most

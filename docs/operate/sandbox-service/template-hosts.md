@@ -578,9 +578,12 @@ replaced. A failed publish is an error line: the next poll tries again. Each pol
 host's own leftover temp copies first, never another host's.
 
 **Copying.** The control plane assigns a copy only to a host whose inventory is fresh and that has
-room: its `diskFreeGb`, less the copies already assigned to it that have not landed, less the
+room: its `diskFreeGb`, less its pending copies, less the
 build's size in GiB (rounded up), less `SH_COPY_DISK_MARGIN_GB` (default 10), must be at least its
-`diskFloorGb` (`SBX_DISK_FLOOR_GB`). A copy never evicts anything. A host that does not fit gets
+`diskFloorGb` (`SBX_DISK_FLOOR_GB`). Its pending copies are, in GiB, the registered builds
+assigned to it that it does not hold yet and whose assignment records no failure (a failed one is
+not counted, even while it is listed again for a retry), plus those assigned to it earlier in the
+same pass. A copy never evicts anything. A host that does not fit gets
 no copy, the control plane logs `copy not assigned: build <id> to host <host>: ...` with the
 figures (the same line at most hourly), and the next wanted-state pass tries again, so a host that
 frees space picks the copy up. Each host needs room for a local copy of every build it holds; the
@@ -593,7 +596,7 @@ probe-restored:
    copy's manifest and no record is probed in place rather than copied again.
 2. A worker binary (`SBX_WORKER_BIN`) without `-probe-restore` fails the copy before anything is
    copied: upgrade the host. Free disk less the copy's size below `SBX_DISK_FLOOR_GB` is `disk`,
-   and ends the step.
+   and ends the step (not checked for a snapshot probed in place, which copies nothing).
 3. It writes `/srv/sbx/copying/<hex of the build id>`, so every inventory lists the build in
    `copying` until the copy is held or its failure reported: the control plane does not unpublish
    a copy while a host assigned it may be copying it.
@@ -611,12 +614,29 @@ probe-restored:
 
 A failure removes what the copy left and is reported `copy_failed` with a code:
 
-| Code            | What failed                                                                                                                                                                               | Retried             |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
-| `incompatible`  | the snapshot's instance type is not this host's (probe exit 3), or the restore or `true` failed twice in a row (probe exit 4, after an earlier 4 left `/srv/sbx/copy-probe-failed/<hex>`) | never, on this host |
-| `hash_mismatch` | the copy does not verify against the build id (probe exit 2, a record that is not the build's, a bad record name, or `-verify-snapshot` under the final name)                             | after 600 s         |
-| `copy_failed`   | the copy itself, a name taken on this host, a worker binary with no `-probe-restore`, the first probe exit 4, or the probe not able to run (exit 5)                                       | after 600 s         |
-| `disk`          | not enough free disk on this host above `SBX_DISK_FLOOR_GB`                                                                                                                               | after 600 s         |
+| Code            | What failed                                                                                                                                                                                  | Retried             |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `incompatible`  | the snapshot's instance type is not this host's (probe exit 3), or the restore or `true` failed twice in a row (probe exit 4, after an earlier 4 left `/srv/sbx/copy-probe-failed/<hex>`)    | never, on this host |
+| `hash_mismatch` | the copy does not verify against the build id (a record that is not the build's, a bad record name, or `-verify-snapshot` under the final name), or the probe exited 2 (unusable: see below) | after 600 s         |
+| `copy_failed`   | the copy itself, a name taken on this host, a worker binary with no `-probe-restore`, the first probe exit 4, or the probe not able to run (exit 5)                                          | after 600 s         |
+| `disk`          | not enough free disk on this host above `SBX_DISK_FLOOR_GB`                                                                                                                                  | after 600 s         |
+
+Probe exit 2 (unusable) is not always bad bytes: the reason, the probe's last line, says which.
+
+- `the snapshot did not verify (above)`: a file does not match the manifest. Nothing to do: the
+  copy is taken again from the shared filesystem after 600 s. If it keeps failing, the published
+  copy itself is bad: retire the build and rebuild it.
+- The worker's refusal of the VMM (`SH_VMM` not `firecracker`, `cloud-hypervisor` aside, which is
+  exit 5), of `SH_GUEST_RAM_MB` (read only for a snapshot whose manifest records no guest size) or
+  of a pool setting the worker would also refuse (its memory and standby settings): a setting in the host bundle's `worker-defaults.env`, which the
+  probe runs with. Fix it there; the copy is retried after 600 s.
+- The workspace image check (the snapshot's workspace drive against its manifest): the build
+  itself; a rebuild is the fix.
+- A bad `SH_PARENT_CGROUP`: the agent always sets `sbx.slice/sbx-probe.slice`, so only a hand
+  run hits it.
+- A usage error (a bad flag, or no snapshot directory, printed as `usage: microvm-worker ...`): the
+  agent always passes one directory, so only a hand run hits it, or a worker binary whose flags
+  differ: check `SBX_WORKER_BIN`.
 
 A held copy is a standby. Placement keeps each build on its owner, the host its ownership record
 names, else the host that built it; a copy's host runs the build only once a move names it. Until
