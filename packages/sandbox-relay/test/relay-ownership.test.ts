@@ -19,8 +19,9 @@ function fakeRecords() {
 /**
  * Fake bidi Attach stream. Worker writes via emitData; relay writes via .write. `quietEnd`: end()
  * only records, as grpc-js's server-side end() does, rather than emitting 'end' as well.
+ * `writeThrows`: every write throws that error.
  */
-function fakeAttach(token?: string, opts: { quietEnd?: boolean } = {}) {
+function fakeAttach(token?: string, opts: { quietEnd?: boolean; writeThrows?: Error } = {}) {
   const s = new EventEmitter() as EventEmitter & {
     metadata: { get: (k: string) => string[] };
     write: (f: unknown) => void;
@@ -32,7 +33,10 @@ function fakeAttach(token?: string, opts: { quietEnd?: boolean } = {}) {
   s.metadata = { get: (k) => (k === 'authorization' && token ? [`Bearer ${token}`] : []) };
   s.written = [];
   s.ended = false;
-  s.write = (f) => s.written.push(f);
+  s.write = (f) => {
+    if (opts.writeThrows) throw opts.writeThrows;
+    s.written.push(f);
+  };
   s.end = () => (opts.quietEnd ? (s.ended = true) : s.emit('end'));
   s.on('end', () => (s.ended = true));
   s.emitData = (f) => s.emit('data', f);
@@ -406,5 +410,41 @@ describe('the checked attach (host failover §6.2)', () => {
     expect(b.written).toEqual([]);
     expect(a.ended).toBe(false);
     expect(t.store.remove).not.toHaveBeenCalled();
+  });
+
+  it('a throw while parking tears the session down and logs only a fixed reason and the message', async () => {
+    spyErrors();
+    const t = setup([claims()]);
+    const err = new Error('stream write failed');
+    const s = fakeAttach('wt-0', { quietEnd: true, writeThrows: err });
+    await checkedPark(t, s, { host: 'h1', epoch: 2 });
+    await until(() => s.ended);
+    await until(() => vi.mocked(t.store.remove).mock.calls.length > 0);
+    // Parked, its presence put, then torn down: the record is removed and nothing stays parked.
+    expect(t.relay.parked()).toEqual([]);
+    expect(t.store.put).toHaveBeenCalledTimes(1);
+    expect(t.store.remove).toHaveBeenCalledWith(ID);
+    expect(errors).toHaveBeenCalledWith(
+      `attach refused for ${ID}: ownership check failed: stream write failed`,
+    );
+    // One string argument per line: never the error object.
+    for (const call of errors.mock.calls) {
+      expect(call).toHaveLength(1);
+      expect(typeof call[0]).toBe('string');
+    }
+  });
+
+  it('a duplicate refusal on the checked path is logged', async () => {
+    spyErrors();
+    const t = setup([claims({ epoch: 2 }), claims({ epoch: 2 })]);
+    const a = fakeAttach('wt-0');
+    await checkedPark(t, a, { host: 'h1', epoch: 2 });
+    await until(() => a.written.length > 0);
+    const b = fakeAttach('wt-1');
+    await checkedPark(t, b, { host: 'h1', epoch: 2 });
+    await until(() => b.ended);
+    expect(errors).toHaveBeenCalledWith(
+      `attach refused for ${ID}: another worker is attached for this sandbox`,
+    );
   });
 });

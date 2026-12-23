@@ -609,10 +609,14 @@ export function createRelay(deps: RelayDeps): Relay {
           }
           if (deps.owners) {
             checking = true;
-            // A throw past the awaits is a refusal too: logged, and the stream closed.
+            // A throw past the awaits is a refusal too: logged with a fixed reason and the error's
+            // message only, never the object. It can come from park after the session is set (a
+            // welcome write that throws), so the session is torn down, as an expiry does, before
+            // the stream is closed; teardown is identity-guarded, so with nothing parked it is a no-op.
             checkOwner(id, frame.hello, verdict.claims, deps.owners).catch((e: unknown) => {
-              console.error(`attach refused for ${id}: ownership check failed`, e);
-              close(stream);
+              const message = e instanceof Error ? e.message : String(e);
+              console.error(`attach refused for ${id}: ownership check failed: ${message}`);
+              void teardown().then(() => close(stream));
             });
             return;
           }
@@ -762,8 +766,7 @@ export function createRelay(deps: RelayDeps): Relay {
       const other = sessions.get(id);
       if (other) {
         if (!other.owner || other.owner.epoch >= epoch) {
-          close(stream);
-          return;
+          return refuse('another worker is attached for this sandbox');
         }
         void other.teardown();
         close(other.stream);
