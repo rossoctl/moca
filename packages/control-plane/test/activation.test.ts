@@ -1592,7 +1592,8 @@ describe('activation on first use (§6.4)', () => {
     await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2, [], { memfileMismatch: [hash('1')] });
     expect(await refusedWhy(() => createSandbox(d, { template: 't1' }))).toEqual({
       code: 'template_unavailable',
-      message: "every host holding this build reports its memory file is not the guest's size",
+      message:
+        "every host holding this build reports its memory file missing or not the guest's size (rebuild it)",
       readiness: 'unavailable',
       reason: 'memfile_mismatch',
       retryAfterS: undefined,
@@ -2224,7 +2225,8 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     });
     const mismatch = {
       code: 'template_unavailable',
-      message: "every host holding this build reports its memory file is not the guest's size",
+      message:
+        "every host holding this build reports its memory file missing or not the guest's size (rebuild it)",
       readiness: 'unavailable',
       reason: 'memfile_mismatch',
       retryAfterS: undefined,

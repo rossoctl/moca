@@ -287,12 +287,13 @@ doctor` names what is wrong. Check your user-level settings too, which `doctor` 
   **"template '…' build … cannot start yet: installing its worker on host … failed (…); the host
   tries again in N s"**: the host retries on its own. If it still fails after a few retries, tell
   an admin.
-- **"every host holding this build reports its memory file is not the guest's size"** (an
-  activation, a sandbox create, a sandbox token mint or a command such as `run`,
-  `409 template_unavailable` with `reason: memfile_mismatch`), or `templates activate --wait`
+- **"every host holding this build reports its memory file missing or not the guest's size
+  (rebuild it)"** (an activation, a sandbox create, a sandbox token mint or a command such as
+  `run`, `409 template_unavailable` with `reason: memfile_mismatch`), or `templates activate --wait`
   exiting 1 with "cannot become active: unavailable: every host holding it reports its memory file
-  is not the guest's size (rebuild it)"; `templates show` gives the code in the build's row,
-  `unavailable (memfile_mismatch)`. Waiting won't fix it. Delete the sandboxes on the build first
+  missing or not the guest's size (rebuild it)"; `templates show` gives the code in the build's
+  row, `unavailable (memfile_mismatch)`. The host's snapshot is the wrong size, or it is gone from
+  the host (an operator removed it by hand). Waiting won't fix it. Delete the sandboxes on the build first
   (a retire is refused `409 build_in_use` while one runs on it or a session is pinned to it),
   retire the build and wait for it (`mocactl sbx templates retire ID --build B --wait`), then
   create it again; or change the spec or image. On a template you don't own, tell its owner.

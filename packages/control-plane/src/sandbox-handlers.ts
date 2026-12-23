@@ -2625,9 +2625,12 @@ const FIRST_USE_RETRY_S = 30;
 /** The wait for a build registered since its host's last inventory (the agent's next run). */
 const NOT_LISTED_RETRY_S = 15;
 
-/** The refusal of a build every holder reports a wrong memory file for: a rebuild clears it. */
+/**
+ * The refusal of a build every holder reports a wrong memory file for (its size, or its snapshot
+ * gone from the host, #1401): a rebuild clears it, not a wait.
+ */
 const MEMFILE_MISMATCH_MESSAGE =
-  "every host holding this build reports its memory file is not the guest's size";
+  "every host holding this build reports its memory file missing or not the guest's size (rebuild it)";
 
 /**
  * Why an `unavailable` build's worker won't start without someone acting: its placing host's
