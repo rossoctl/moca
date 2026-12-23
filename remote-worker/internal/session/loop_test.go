@@ -1408,3 +1408,56 @@ func TestWelcomeHookErrorEndsServe(t *testing.T) {
 		t.Errorf("Serve = %v, want an error wrapping %v", err, refused)
 	}
 }
+
+// gatedRunner serves Exec, LeaseControl and Release, and counts what reached it.
+type gatedRunner struct {
+	leaseRunner
+	releases atomic.Int32
+}
+
+func (r *gatedRunner) Release(context.Context, string) (pb.ReleaseOutcome, error) {
+	r.releases.Add(1)
+	session.Changed()
+	return pb.ReleaseOutcome_RELEASE_OUTCOME_RELEASED, nil
+}
+
+// I1 (final review): with Config.Serving false, an Exec, a Release and a LeaseControl are each
+// refused not-attached and never reach the runner; once it is true, the redelivered Exec runs,
+// so the refusal was not cached.
+func TestNotServingRefusesNotAttached(t *testing.T) {
+	st := newFakeStream()
+	var serving atomic.Bool
+	cfg := testConfig()
+	cfg.Serving = serving.Load
+	cfg.OnWelcome = func(bool) error { serving.Store(true); return nil }
+	r := &gatedRunner{}
+	s := session.New(cfg, r)
+	serve(t, s, st)
+
+	st.exec(&pb.Exec{ReqId: 1, Command: "true"})
+	st.release(&pb.ReleaseFrame{CtlId: 2, WorkspaceKey: "leaf-a"})
+	st.leaseControl(&pb.LeaseControlFrame{CtlId: 3, WorkspaceKey: "leaf-a", Op: pb.LeaseOp_LEASE_OP_STATUS})
+	waitFor(t, "three refusals", func() bool {
+		f := st.sent()
+		return terminalFor(f, 1) != nil && releaseResultFor(f, 2) != nil && leaseResultFor(f, 3) != nil
+	})
+	f := st.sent()
+	if e := terminalFor(f, 1).GetError(); e.GetMessage() != session.NotAttachedMsg {
+		t.Errorf("exec terminal = %v, want ExecError %q", terminalFor(f, 1), session.NotAttachedMsg)
+	}
+	if e := releaseResultFor(f, 2).GetError(); e != session.NotAttachedMsg {
+		t.Errorf("release error = %q, want %q", e, session.NotAttachedMsg)
+	}
+	if e := leaseResultFor(f, 3).GetError(); e != session.NotAttachedMsg {
+		t.Errorf("lease_control error = %q, want %q", e, session.NotAttachedMsg)
+	}
+	if n, rel, lc := r.count(), r.releases.Load(), r.callCount(); n != 0 || rel != 0 || lc != 0 {
+		t.Fatalf("runner reached before serving: exec=%d release=%d lease_control=%d", n, rel, lc)
+	}
+
+	st.in <- welcomeFrame(true)
+	st.exec(&pb.Exec{ReqId: 4, Command: "true"})
+	waitFor(t, "the exec after the welcome", func() bool { return terminalFor(st.sent(), 4) != nil })
+	st.exec(&pb.Exec{ReqId: 1, Command: "true"})
+	waitFor(t, "the redelivered exec to run", func() bool { return r.count() == 2 })
+}

@@ -3,13 +3,17 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
+	wexec "github.com/rossoctl/moca/remote-worker/internal/exec"
 	"github.com/rossoctl/moca/remote-worker/internal/selffence"
+	"github.com/rossoctl/moca/remote-worker/internal/session"
 	"github.com/rossoctl/moca/remote-worker/internal/vmpool"
 )
 
@@ -482,4 +486,107 @@ func TestNoDetachAfterShutdownBegan(t *testing.T) {
 	if n := a.count(); n != 1 {
 		t.Fatalf("detach while running armed %d timers, want 1", n)
 	}
+}
+
+// frameStream is a session.Stream for one attach: Recv reads in until the test closes gone
+// (the relay went away) or the attach's context ends, and every frame sent goes to out.
+type frameStream struct {
+	ctx  context.Context
+	in   chan *pb.ServerFrame
+	out  chan *pb.WorkerFrame
+	gone chan struct{}
+}
+
+func newFrameStream() *frameStream {
+	return &frameStream{in: make(chan *pb.ServerFrame, 4), out: make(chan *pb.WorkerFrame, 16), gone: make(chan struct{})}
+}
+
+func (f *frameStream) Send(fr *pb.WorkerFrame) error { f.out <- fr; return nil }
+
+func (f *frameStream) Recv() (*pb.ServerFrame, error) {
+	select {
+	case fr := <-f.in:
+		return fr, nil
+	case <-f.gone:
+		return nil, io.EOF
+	case <-f.ctx.Done():
+		return nil, f.ctx.Err()
+	}
+}
+
+// terminal reads out until the terminal frame for reqID.
+func terminal(out <-chan *pb.WorkerFrame, reqID uint64) *pb.WorkerFrame {
+	for fr := range out {
+		if fr.GetEnd().GetReqId() == reqID || fr.GetError().GetReqId() == reqID {
+			return fr
+		}
+	}
+	return nil
+}
+
+// countRunner counts the Execs that reach it.
+type countRunner struct{ runs atomic.Int32 }
+
+func (r *countRunner) Run(context.Context, wexec.Spec, wexec.Sink) (int32, error) {
+	r.runs.Add(1)
+	return 0, nil
+}
+
+// I1 (final review): Adopt is once per process, but serving is per attach. After an adopted
+// attach ends, a re-attach whose relay sends no welcome (an old relay) gets its Exec refused
+// not-attached, and the runner never sees it.
+func TestReattachWithoutWelcomeServesNothing(t *testing.T) {
+	a := &fakeAfter{}
+	g, _ := guardOn(a)
+	p := &fakePool{}
+	w := newWelcomeWatch(7*time.Second, a.after)
+	r := &countRunner{}
+	sess := session.New(session.Config{
+		SandboxID: "sbx-1", OnWelcome: w.hook(onWelcome(p, g, true)), Serving: w.serving,
+	}, r)
+	f := &attachFake{opened: make(chan struct{}, 1)}
+	token := func() (string, error) { return "t", nil }
+	attach := func(i int, st *frameStream) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(ctx context.Context, _ pb.SandboxWorker_AttachClient) error {
+				st.ctx = f.stream(i)
+				return sess.Serve(ctx, st)
+			}))
+			done <- err
+		}()
+		<-f.opened
+		return done
+	}
+	execFrame := func(id uint64) *pb.ServerFrame {
+		return &pb.ServerFrame{Msg: &pb.ServerFrame_Exec{Exec: &pb.Exec{ReqId: id, Command: "true"}}}
+	}
+
+	// First attach: welcomed, adopted, served.
+	st1 := newFrameStream()
+	done := attach(0, st1)
+	st1.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Welcome{Welcome: &pb.Welcome{EpochChecked: true}}}
+	st1.in <- execFrame(1)
+	if fr := terminal(st1.out, 1); fr.GetEnd() == nil {
+		t.Fatalf("exec on the welcomed attach = %v, want an End", fr)
+	}
+	if p.adoptCount() != 1 || r.runs.Load() != 1 {
+		t.Fatalf("first attach: Adopt=%d runs=%d, want 1 and 1", p.adoptCount(), r.runs.Load())
+	}
+	close(st1.gone) // the relay goes away
+	<-done
+
+	// Second attach, to a relay that sends no welcome: its Exec is refused.
+	st2 := newFrameStream()
+	done = attach(1, st2)
+	st2.in <- execFrame(2)
+	fr := terminal(st2.out, 2)
+	if fr.GetError().GetMessage() != session.NotAttachedMsg {
+		t.Fatalf("exec on the unwelcomed re-attach = %v, want ExecError %q", fr, session.NotAttachedMsg)
+	}
+	if n := r.runs.Load(); n != 1 {
+		t.Fatalf("runner reached %d times, want 1: the unwelcomed re-attach served an Exec", n)
+	}
+	close(st2.gone)
+	<-done
 }

@@ -1253,15 +1253,20 @@ func main() {
 	// Shared mode only: the hook is what advertises sbx:welcome-v1, so an unshared Hello is
 	// unchanged. An attach with no accepted welcome within SH_WELCOME_SECONDS is ended.
 	attach := func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) }
+	// It also gates serving per attach: nothing is dispatched until this attach's welcome has
+	// been accepted (welcomeWatch.serving).
 	var welcome func(bool) error
+	var serving func() bool
 	var watch *welcomeWatch
 	if sh.Shared {
 		watch = newWelcomeWatch(sh.WelcomeBound, realAfter)
 		welcome = watch.hook(onWelcome(pool, g, true))
+		serving = watch.serving
 		attach = watch.attach(attach)
 	}
 	sess := session.New(session.Config{
 		OnWelcome:     welcome,
+		Serving:       serving,
 		SandboxID:     env(get, "SANDBOX_ID", "sbx-microvm-1"),
 		Image:         env(get, "SANDBOX_IMAGE", ""),
 		Trust:         env(get, "SANDBOX_TRUST", "untrusted"),

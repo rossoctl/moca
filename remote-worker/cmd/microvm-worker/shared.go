@@ -257,14 +257,27 @@ func (s *shutdownGate) storageLost(reason string) {
 // is armed when the stream opens, stopped by an accepted welcome, and on expiry it cancels
 // the stream's context. gen names the current attach, so a timer that lost its Stop race, or
 // one from an earlier attach, does nothing when it fires.
+//
+// It is also session.Config.Serving: the current attach is served only once its own welcome
+// has been accepted. Adopt is once per process, so without this an attach after the first
+// would serve a relay that never checked epochs (an old one, or one with SH_FAILOVER off)
+// for the bound's whole window, and on every re-dial (spec §10 item 4).
 type welcomeWatch struct {
 	bound time.Duration
 	after func(time.Duration, func()) selffence.Timer
 
-	mu    sync.Mutex
-	gen   uint64
-	timer selffence.Timer // the current attach's, nil once stopped or fired
-	ended bool            // the current attach was ended by its timer
+	mu       sync.Mutex
+	gen      uint64
+	timer    selffence.Timer // the current attach's, nil once stopped or fired
+	ended    bool            // the current attach was ended by its timer
+	accepted bool            // the current attach's welcome was accepted
+}
+
+// serving is session.Config.Serving.
+func (w *welcomeWatch) serving() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.accepted
 }
 
 func newWelcomeWatch(bound time.Duration, after func(time.Duration, func()) selffence.Timer) *welcomeWatch {
@@ -285,7 +298,7 @@ func (w *welcomeWatch) attach(dial func(context.Context) (pb.SandboxWorker_Attac
 		defer w.mu.Unlock()
 		w.gen++
 		gen := w.gen
-		w.ended = false
+		w.ended, w.accepted = false, false
 		w.timer = w.after(w.bound, func() { w.expired(gen, cancel) })
 		return st, nil
 	}
@@ -314,6 +327,7 @@ func (w *welcomeWatch) hook(h func(bool) error) func(bool) error {
 		// not held across h because h runs Adopt, which can block on storage, and expired
 		// would then block the timer goroutine behind it.
 		w.mu.Lock()
+		w.accepted = true
 		if w.timer != nil {
 			w.timer.Stop()
 			w.timer = nil

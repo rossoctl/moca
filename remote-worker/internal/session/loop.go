@@ -86,7 +86,18 @@ type Config struct {
 	// relay it cannot trust (one that does not check epochs). Nil leaves the Hello exactly as
 	// configured.
 	OnWelcome func(epochChecked bool) error
+	// Serving, when set, is asked before each Exec, Release and LeaseControl is dispatched;
+	// false refuses it at once with NotAttachedMsg and the runner never sees it. It is how a
+	// shared-workspace worker serves an attach only once that attach's own welcome has been
+	// accepted (spec §10 item 4): one accepted on an earlier stream does not vouch for this
+	// relay. Nil serves every frame, as before.
+	Serving func() bool
 }
+
+// NotAttachedMsg is the refusal Config.Serving answers with: vmpool's not-attached reason,
+// so a caller sees the same code whichever gate refused.
+const NotAttachedMsg = "not-attached: this worker has no accepted welcome on its current attach, " +
+	"and serves nothing until it has"
 
 // WelcomeCapability is the Hello capability that asks the relay for a Welcome frame.
 const WelcomeCapability = "sbx:welcome-v1"
@@ -683,6 +694,12 @@ func (s *Session) recvLoop(ctx context.Context, c *conn) error {
 		if err != nil {
 			return err
 		}
+		if refused, err := s.refuseUnwelcomed(c, sf); refused || err != nil {
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		switch m := sf.Msg.(type) {
 		case *pb.ServerFrame_Exec:
 			// accept's only error is ErrEgressWedged, and it is fatal to the
@@ -728,6 +745,34 @@ func (s *Session) recvLoop(ctx context.Context, c *conn) error {
 			}
 		}
 	}
+}
+
+// refuseUnwelcomed answers sf with NotAttachedMsg when it is an Exec, a Release or a
+// LeaseControl and Config.Serving says the current attach is not being served. It runs
+// ahead of accept, so a refused Exec takes no slot and leaves the dedup cache alone: its
+// redelivery after the welcome runs. Its only error is ErrEgressWedged, as accept's.
+func (s *Session) refuseUnwelcomed(c *conn, sf *pb.ServerFrame) (bool, error) {
+	if s.cfg.Serving == nil {
+		return false, nil
+	}
+	var f *pb.WorkerFrame
+	switch m := sf.Msg.(type) {
+	case *pb.ServerFrame_Exec:
+		f = errFrame(m.Exec.GetReqId(), NotAttachedMsg)
+	case *pb.ServerFrame_Release:
+		f = releaseResultFrame(m.Release.GetCtlId(), pb.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED, NotAttachedMsg)
+	case *pb.ServerFrame_LeaseControl:
+		f = leaseResultFrame(m.LeaseControl.GetCtlId(), nil, NotAttachedMsg)
+	default:
+		return false, nil
+	}
+	if s.cfg.Serving() {
+		return false, nil
+	}
+	if !c.trySend(f) {
+		return true, ErrEgressWedged
+	}
+	return true, nil
 }
 
 // accept decides an exec's fate without blocking: cached, queued, coalesced
