@@ -30,7 +30,8 @@ marker, not on presence (§6.2); `SH_WELCOME_SECONDS` and what a worker does wit
 (§10 item 4); the janitor frees nothing on a shared root (§6.3).
 v0.10, from building the worker (plan 1): `T_fence` counts the worker's lag in noticing the
 detach and the fence's own flush bound, which moves the target from 100 s to 190 s (§6.4, §1.2);
-a lease keeps files as of its last end, not every exec's (§6.6, §7, §1.2).
+a lease keeps files as of its last end, not every exec's (§6.6, §7, §1.2); the bind-mounted
+workspace and the fsync measured in a real VM (§9.3).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -484,10 +485,10 @@ These need no moca change and decide whether the design holds:
 2. **Ceph fencing by waiting**: **done and repeated** (four partitioned runs), results in §9.1.
    Still to run: a frozen client (`SIGSTOP` of a whole VM standing in for a host) rather than a
    partitioned one.
-3. **Bind-mounted workspace in a jail**: bind-mount a `workspace.img` from CephFS into a Firecracker
-   jail on local disk; restore and exec; measure exec latency against today's all-CephFS layout.
-4. **Fsync cost in a real VM**: confirm §6.6's synthetic figures with exec latency before and after
-   the fsync, on a workload that writes through ext4 (a `git clone`, a package install).
+3. **Bind-mounted workspace in a jail**: **done** (§9.3): it works, leaves no mount behind, and
+   is 11–28 ms per exec faster than today's all-CephFS layout.
+4. **Fsync cost in a real VM**: **done** (§9.3): a few milliseconds for a small exec, about
+   50–70 ms for a clone or unpack of tens of MiB, as §6.6's figures predicted.
 5. **Copy cost**: **done** with item 1: about 300 MiB/s from the distribution copy to local disk (§9.2).
 6. **Recovery of a wedged mount by forced unmount** (§6.7): extend §9.1's rig. After the writer
    hangs in D state on the blocklisted mount, run `umount -f`. Record whether the blocked call
@@ -550,6 +551,50 @@ which is its memfile (the guest's RAM) plus a rootfs and kernel that don't grow 
 rate, and that much disk per host. Eager copying at registration (§5) keeps the copy out of every
 takeover window whatever the build's size. Without it, a large build's copy would not fit the 190 s
 target.
+
+### 9.3 Bind-mounted workspace and fsync cost, 2026-12-22
+
+Items 3 and 4, run with the plan-1 worker build (`vmpoolctl`, no relay) on a third host of the
+same type with no workers, a 256 MiB default build, and its CephFS mounted by the kernel client as
+the workers mount it. A `main` build of `vmpoolctl` gives the without-fsync numbers. Three
+layouts: **(a)** snapshot, jail and workspaces all on CephFS with hardlinks (today's layout);
+**(b)** snapshot and jail on local disk, workspaces on CephFS, `workspace.img` bind-mounted into
+the jail (`-shared`, §3); **(c)** all on local disk.
+
+The bind mount works as root on the host: the test that writes through a bind mount and reads
+through its source passes, and after every run no mount is left under any jail base, and no jail
+root is left (each jail base keeps only empty per-VM directories, as `main` does).
+
+**Exec latency**, two rounds of 50 execs each, every exec writing 1 MiB and syncing in the guest.
+The mean is a run's wall time over its execs. The p50 totals vary by up to 30 ms between rounds,
+with acquire switching between warm and cold VMs, so the mean is the steadier figure.
+
+| Layout                     | Mean per exec, plan 1 | Mean per exec, `main` |
+| -------------------------- | --------------------- | --------------------- |
+| (a) all CephFS, hardlinks  | 93.8 / 110.1 ms       | 84.4 / 88.9 ms        |
+| (b) bind-mounted workspace | 82.3 / 82.7 ms        | (not possible)        |
+| (c) all local              | 81.1 / 81.1 ms        | 79.0 / 79.9 ms        |
+
+The command's own run time is 10.1–10.2 ms in every arm. (b) costs about 1.5 ms more than (c),
+and about 3 ms more than `main` on (c), which matches the fsync of 1 MiB in §6.6. It is 11–28 ms
+faster than (a), because tearing down a jail on local disk is cheaper (destroy p50 35 ms against
+45 ms). `main` can't run (b): it requires one device for the snapshot, workspaces and jail.
+
+**Writing through ext4**, 9 measured execs of each workload. The guest has no network and no
+`pip`, so the workloads are offline stand-ins: a `git clone --no-hardlinks` of a 4,000-file,
+65 MiB repository in the workspace, and an unpack of its 37 MiB tarball (many small files, as a
+package install writes). The table gives p50 total minus p50 run, which is the fsync plus the
+fixed per-exec overhead.
+
+| Workload  | Plan 1 (b) | Plan 1 (c) | `main` (c) | `main` (a) |
+| --------- | ---------- | ---------- | ---------- | ---------- |
+| git clone | 190 ms     | 183 ms     | 126 ms     | 140 ms     |
+| unpack    | 188 ms     | 267 ms     | 118 ms     | 137 ms     |
+
+The git clone pays about 50–65 ms for its fsync, about 70 MiB of dirty data. §6.6's table gives
+about 50 ms at that size. The unpack pays about 50–70 ms in (b); the local arms are noisier
+(one `main` exec took 2.8 s). An exec of a second or more pays a few percent, and the 1 MiB exec
+a few milliseconds, as §6.6 predicted.
 
 ## 10. Rollout
 
