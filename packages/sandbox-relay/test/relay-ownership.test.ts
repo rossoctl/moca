@@ -618,7 +618,36 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 0);
     await nextTurn();
     // B's marker stands.
-    expect(await store.get(BLD)).toEqual({ host: 'h2', epoch: 1, liveAt: WALL });
+    expect(await store.get(BLD)).toEqual({ host: 'h2', epoch: 1, liveAt: WALL, liveEpoch: 1 });
+  });
+
+  it("a same-host displacement after a heal leaves the displacing session's marker", async () => {
+    // A heal rewrote the record at {h1, 0}. A (h1, epoch 1) attaches, B (h1, epoch 2) displaces it
+    // and writes live; A's teardown clears with epoch 1 and must leave B's marker standing.
+    const store = new MemoryBuildOwners();
+    await store.ensure(BLD, 'h1');
+    const clearLive = vi.spyOn(store, 'clearLive');
+    let wall = WALL;
+    const t = setup([claims({ host: 'h1', epoch: 1 }), claims({ host: 'h1', epoch: 2 })], {
+      owners: store,
+      wallNow: () => wall,
+    });
+    const a = fakeAttach('wt-0', { quietEnd: true });
+    t.relay.onAttach(a as never);
+    a.emitData(hello(ID, ['python3', WELCOME]));
+    await until(() => a.written.length > 0);
+    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL, liveEpoch: 1 });
+
+    wall = WALL + 1;
+    const b = fakeAttach('wt-1');
+    t.relay.onAttach(b as never);
+    b.emitData(hello(ID, ['python3', WELCOME]));
+    await until(() => b.written.length > 0);
+    expect(a.ended).toBe(true);
+    await until(() => clearLive.mock.calls.length > 0);
+    expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 1);
+    await nextTurn();
+    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL + 1, liveEpoch: 2 });
   });
 
   it('an unchecked session never touches the store', async () => {

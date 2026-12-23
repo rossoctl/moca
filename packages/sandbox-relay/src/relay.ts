@@ -212,8 +212,9 @@ export interface RelayDeps {
    * session then refreshes the record's live marker before each presence refresh (and each presence
    * retry), so the marker is renewed on presenceRefreshMs's cadence: 'stale' (the build moved) closes
    * the attach, 'missing' keeps it, logged, for the wanted pass to rewrite the record. Its teardown
-   * clears its own marker, under the same host-and-epoch condition, so a newer owner's is left
-   * alone. Needs presenceRefreshMs, or createRelay throws.
+   * clears its own marker: the store clears only when the record's host and the marker's liveEpoch
+   * are the session's, so a marker since rewritten by a displacing session (same host, higher
+   * epoch) or by the build's new owner is left alone. Needs presenceRefreshMs, or createRelay throws.
    */
   owners?: RelayOwners;
   /** Defaults to the global timers. */
@@ -881,8 +882,9 @@ export function createRelay(deps: RelayDeps): Relay {
         ?.mark(sandboxId)
         .catch((e) => console.error('detach mark write failed', e));
       // A checked session clears its own live marker, after the remove, so a move need not wait the
-      // marker out. Fire-and-forget: a failed clear only lapses. The store's host-and-epoch condition
-      // leaves alone the marker of a session that displaced this one, or of the build's new owner.
+      // marker out. Fire-and-forget: a failed clear only lapses. The store clears only a marker whose
+      // host and liveEpoch are this session's: one since rewritten by the session that displaced
+      // this one (on the same host too, at a higher epoch) or by the build's new owner stays.
       const owner = parked.owner;
       if (owner) {
         const gone = sandboxId;

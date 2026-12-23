@@ -44,9 +44,19 @@ function ownersContract(name: string, make: MakeOwners): void {
       const { owners, done } = await make();
       await owners.ensure('sha256:a', 'h1');
       expect(await owners.live('sha256:a', 'h1', 0, 1000)).toBe('ok');
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveAt: 1000 });
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveAt: 1000,
+        liveEpoch: 0,
+      });
       expect(await owners.live('sha256:a', 'h1', 3, 2000)).toBe('ok'); // record epoch 0 <= token epoch 3
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveAt: 2000 });
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveAt: 2000,
+        liveEpoch: 3,
+      });
       await done();
     });
 
@@ -56,7 +66,12 @@ function ownersContract(name: string, make: MakeOwners): void {
       await owners.live('sha256:a', 'h1', 0, 1000);
       expect(await owners.live('sha256:a', 'h2', 0, 2000)).toBe('stale');
       expect(await owners.live('sha256:none', 'h1', 0, 2000)).toBe('missing');
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveAt: 1000 });
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveAt: 1000,
+        liveEpoch: 0,
+      });
       expect(await owners.get('sha256:none')).toBeUndefined();
       await done();
     });
@@ -75,7 +90,12 @@ function ownersContract(name: string, make: MakeOwners): void {
       await owners.ensure('sha256:a', 'h1');
       await owners.live('sha256:a', 'h1', 0, 2000);
       expect(await owners.move('sha256:a', 0, 'h2', 2000 + 89_999, 90_000)).toBe('live');
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveAt: 2000 });
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveAt: 2000,
+        liveEpoch: 0,
+      });
       expect(await owners.move('sha256:a', 0, 'h2', 2000 + 90_000, 90_000)).toBe('moved');
       expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
       await done();
@@ -110,7 +130,12 @@ function ownersContract(name: string, make: MakeOwners): void {
       await owners.move('sha256:a', 1, 'h1', 1e12, 90_000);
       expect(await owners.live('sha256:a', 'h1', 2, 5)).toBe('ok');
       await owners.clearLive('sha256:a', 'h1', 1);
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 2, liveAt: 5 });
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 2,
+        liveAt: 5,
+        liveEpoch: 2,
+      });
       await owners.clearLive('sha256:a', 'h1', 2);
       expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 2 });
       await done();
@@ -123,7 +148,30 @@ function ownersContract(name: string, make: MakeOwners): void {
       expect(await owners.live('sha256:a', 'h1', 0, 1e12)).toBe('stale');
       await owners.live('sha256:a', 'h2', 1, 5);
       await owners.clearLive('sha256:a', 'h1', 0); // no throw, no change
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1, liveAt: 5 });
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h2',
+        epoch: 1,
+        liveAt: 5,
+        liveEpoch: 1,
+      });
+      await done();
+    });
+
+    it("clearLive by a lower epoch on the same host leaves a higher epoch's marker", async () => {
+      // A heal rewrote the record at {h1, 0}. B (h1, epoch 2) displaced A (h1, epoch 1) and wrote
+      // live; A's teardown clears with epoch 1 and must not remove B's marker.
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      expect(await owners.live('sha256:a', 'h1', 2, 5)).toBe('ok');
+      await owners.clearLive('sha256:a', 'h1', 1);
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveAt: 5,
+        liveEpoch: 2,
+      });
+      await owners.clearLive('sha256:a', 'h1', 2);
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0 });
       await done();
     });
 
@@ -164,7 +212,7 @@ describe('RedisBuildOwners', () => {
       const rec = await owners.get(id);
       if (live === 'ok') {
         expect(move).toBe('live');
-        expect(rec).toEqual({ host: 'h1', epoch: 0, liveAt: t });
+        expect(rec).toEqual({ host: 'h1', epoch: 0, liveAt: t, liveEpoch: 0 });
       } else {
         expect([live, move]).toEqual(['stale', 'moved']);
         expect(rec).toEqual({ host: 'h2', epoch: 1 });
@@ -179,6 +227,17 @@ describe('RedisBuildOwners', () => {
     await client.hSet(key, 'sha256:bad', JSON.stringify({ host: 'h1', epoch: -1 }));
     await client.hSet(key, 'sha256:junk', 'not json');
     await client.hSet(key, 'sha256:late', JSON.stringify({ host: 'h1', epoch: 0, liveAt: 'x' }));
+    await client.hSet(
+      key,
+      'sha256:lep',
+      JSON.stringify({ host: 'h1', epoch: 0, liveAt: 1, liveEpoch: 1.5 }),
+    );
+    await expect(owners.get('sha256:lep')).rejects.toThrow(
+      'build owner record for sha256:lep is malformed',
+    );
+    await expect(owners.clearLive('sha256:lep', 'h1', 1)).rejects.toThrow(
+      'build owner record for sha256:lep is malformed',
+    );
     await expect(owners.get('sha256:late')).rejects.toThrow(
       'build owner record for sha256:late is malformed',
     );
