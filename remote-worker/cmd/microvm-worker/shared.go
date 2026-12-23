@@ -338,23 +338,21 @@ func (w *welcomeWatch) expired(gen uint64, cancel context.CancelFunc) {
 	cancel()
 }
 
-// hook wraps the welcome hook. A welcome with epochChecked stops the current attach's timer
-// before h runs: the bound is on the relay's welcome, and h runs Adopt, which can be slow on
-// shared storage, so a slow Adopt must not end an attach whose relay did answer in time. The
-// attach is served (accepted) only once h returns nil; an error from h (a refused relay, a
-// failed Adopt, which fences) ends the stream as before. w.mu is not held across h, so expired
-// never blocks the timer goroutine behind storage; a timer that fires before the Stop takes
-// effect finds w.timer nil and does nothing.
+// hook wraps the welcome hook. Every welcome stops the current attach's timer before h runs:
+// the bound is on the relay's welcome arriving, not on what it says, and h runs Adopt, which
+// can be slow on shared storage, so a slow Adopt must not end an attach whose relay did answer
+// in time. The attach is served (accepted) only once h returns nil; an error from h (a refused
+// relay, a failed Adopt, which fences) ends the stream as before. w.mu is not held across h, so
+// expired never blocks the timer goroutine behind storage; a timer that fires before the Stop
+// takes effect finds w.timer nil and does nothing.
 func (w *welcomeWatch) hook(h func(bool) error) func(bool) error {
 	return func(epochChecked bool) error {
-		if epochChecked {
-			w.mu.Lock()
-			if w.timer != nil {
-				w.timer.Stop()
-				w.timer = nil
-			}
-			w.mu.Unlock()
+		w.mu.Lock()
+		if w.timer != nil {
+			w.timer.Stop()
+			w.timer = nil
 		}
+		w.mu.Unlock()
 		if err := h(epochChecked); err != nil {
 			return err
 		}
