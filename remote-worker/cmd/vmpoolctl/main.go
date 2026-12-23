@@ -188,6 +188,9 @@ func realMain(args []string, stdout io.Writer) error {
 	if *shared && goos != "linux" {
 		return fmt.Errorf("-shared (SH_WORKSPACE_SHARED) needs Linux: the jail bind-mounts workspace.img, and %s has no bind mounts", goos)
 	}
+	if *shared {
+		startShared(sharedGet(true))
+	}
 	switch *mode {
 	case "exec", "replenish", "teardown-inflight", "teardown-standby", "teardown-bulk":
 	default:
@@ -841,6 +844,35 @@ func sharedGet(shared bool) func(string) string {
 			return "1"
 		}
 		return ""
+	}
+}
+
+// stderr and sweepJailMounts are os.Stderr and vmpool.SweepJailMounts, variables so a test
+// sees what -shared prints and sweeps.
+var (
+	stderr          io.Writer = os.Stderr
+	sweepJailMounts           = vmpool.SweepJailMounts
+)
+
+// startShared is -shared's start-up, before vmpool.New. It warns that the pool is adopted at
+// once: with no relay there is no attach and no ownership check, so a run pointed at a root
+// another host serves writes it unguarded. Then it detaches the jail mounts a previous run
+// left, as the worker does (cmd/microvm-worker startShared): a crashed run's bind mounts
+// still reach the shared root. A mount it cannot detach keeps its jail, and a restore into
+// that jail fails rather than writing through it, so the sweep's error is reported, not fatal.
+func startShared(get func(string) string) {
+	fmt.Fprintln(stderr, "vmpoolctl: warning: -shared adopts the workspace root at once, bypassing the attach "+
+		"and ownership gate; never point it at a shared root another host may be serving")
+	base := get("SH_CHROOT_BASE")
+	if base == "" {
+		base = vmpool.DefaultChrootBase
+	}
+	n, err := sweepJailMounts(base)
+	switch {
+	case err != nil:
+		fmt.Fprintf(stderr, "vmpoolctl: jail mount sweep under %s: detached %d; %v\n", base, n, err)
+	case n > 0:
+		fmt.Fprintf(stderr, "vmpoolctl: jail mount sweep under %s: detached %d left by a previous run\n", base, n)
 	}
 }
 

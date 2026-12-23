@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -65,5 +66,34 @@ func TestSharedIsRefusedOffLinux(t *testing.T) {
 	_, err := run(t, "--vmm=fake", "--snapshot-dir="+dir, "--workspace-root="+dir, "--key=k", "-shared", "--", "true")
 	if err == nil || !strings.Contains(err.Error(), "-shared") || !strings.Contains(err.Error(), "SH_WORKSPACE_SHARED") {
 		t.Fatalf("-shared off Linux: err = %v, want a refusal naming -shared and SH_WORKSPACE_SHARED", err)
+	}
+}
+
+// TestSharedWarnsAndSweepsJailMounts (final review M2): -shared prints that it bypasses the
+// attach gate, and detaches the jail mounts a previous run left under SH_CHROOT_BASE, before
+// the pool is made.
+func TestSharedWarnsAndSweepsJailMounts(t *testing.T) {
+	prevOS, prevErr, prevSweep := goos, stderr, sweepJailMounts
+	t.Cleanup(func() { goos, stderr, sweepJailMounts = prevOS, prevErr, prevSweep })
+	goos = "linux"
+	var errOut bytes.Buffer
+	stderr = &errOut
+	var swept []string
+	sweepJailMounts = func(base string) (int, error) { swept = append(swept, base); return 2, nil }
+	t.Setenv("SH_CHROOT_BASE", "/tmp/jail-x")
+	dir := t.TempDir()
+	// The fake arm is not Firecracker, so New refuses the shared pool: after the sweep.
+	_, _ = run(t, "--vmm=fake", "--snapshot-dir="+dir, "--workspace-root="+dir, "--key=k", "-shared", "--", "true")
+	if len(swept) != 1 || swept[0] != "/tmp/jail-x" {
+		t.Fatalf("swept %q, want once under SH_CHROOT_BASE /tmp/jail-x", swept)
+	}
+	if !strings.Contains(errOut.String(), "bypassing the attach and ownership gate") ||
+		!strings.Contains(errOut.String(), "detached 2 left by a previous run") {
+		t.Fatalf("stderr = %q, want the -shared warning and the sweep count", errOut.String())
+	}
+	swept, errOut = nil, bytes.Buffer{}
+	_, _ = run(t, "--vmm=fake", "--snapshot-dir="+dir, "--workspace-root="+dir, "--key=k", "--", "true")
+	if len(swept) != 0 || errOut.Len() != 0 {
+		t.Fatalf("without -shared: swept %q, stderr %q, want neither", swept, errOut.String())
 	}
 }
