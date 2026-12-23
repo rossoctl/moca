@@ -188,9 +188,6 @@ func realMain(args []string, stdout io.Writer) error {
 	if *shared && goos != "linux" {
 		return fmt.Errorf("-shared (SH_WORKSPACE_SHARED) needs Linux: the jail bind-mounts workspace.img, and %s has no bind mounts", goos)
 	}
-	if *shared {
-		startShared(sharedGet(true))
-	}
 	switch *mode {
 	case "exec", "replenish", "teardown-inflight", "teardown-standby", "teardown-bulk":
 	default:
@@ -344,6 +341,11 @@ func realMain(args []string, stdout io.Writer) error {
 	// (#644 review). Normalize is idempotent, so New's own call is unaffected.
 	if err := cfg.Normalize(); err != nil {
 		return err
+	}
+	// The sweep detaches mounts, so it runs only once every flag has been checked: a bad flag
+	// refuses the run before anything is touched.
+	if *shared {
+		startShared(sharedGet(true))
 	}
 	pool, err := newPool(cfg, lc)
 	if err != nil {

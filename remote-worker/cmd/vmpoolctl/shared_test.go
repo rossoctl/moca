@@ -99,3 +99,25 @@ func TestSharedWarnsAndSweepsJailMounts(t *testing.T) {
 		t.Fatalf("without -shared: swept %q, stderr %q, want neither", swept, errOut.String())
 	}
 }
+
+// TestSharedSweepsOnlyAfterTheFlagsPass: the sweep detaches mounts, so a run its flags refuse
+// (a bad --mode, a bad --vmm) never reaches it.
+func TestSharedSweepsOnlyAfterTheFlagsPass(t *testing.T) {
+	prevOS, prevErr, prevSweep := goos, stderr, sweepJailMounts
+	t.Cleanup(func() { goos, stderr, sweepJailMounts = prevOS, prevErr, prevSweep })
+	goos = "linux"
+	var errOut bytes.Buffer
+	stderr = &errOut
+	swept := 0
+	sweepJailMounts = func(string) (int, error) { swept++; return 0, nil }
+	dir := t.TempDir()
+	for _, bad := range []string{"--mode=bogus", "--vmm=bogus"} {
+		_, err := run(t, "--vmm=fake", "--snapshot-dir="+dir, "--workspace-root="+dir, "--key=k", "-shared", bad, "--", "true")
+		if err == nil {
+			t.Fatalf("%s: run succeeded, want a flag refusal", bad)
+		}
+		if swept != 0 || errOut.Len() != 0 {
+			t.Fatalf("%s: swept %d time(s), stderr %q, want no sweep and no warning before the refusal", bad, swept, errOut.String())
+		}
+	}
+}
