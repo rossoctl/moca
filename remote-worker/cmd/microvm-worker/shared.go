@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -66,20 +65,9 @@ func sharedConfig(get func(string) string, cfg *vmpool.Config) (sharedSettings, 
 	}
 	var err error
 	seconds := func(k string, dst *time.Duration) {
-		if get(k) == "" {
-			return
+		if e := envSeconds(get, k, dst); e != nil && err == nil {
+			err = e
 		}
-		n, e := envInt64(get, k, 0)
-		if e == nil && n > math.MaxInt64/int64(time.Second) {
-			e = fmt.Errorf("%s=%q is too large", k, get(k))
-		}
-		if e != nil {
-			if err == nil {
-				err = e
-			}
-			return
-		}
-		*dst = time.Duration(n) * time.Second
 	}
 	seconds("SH_WORKER_SELF_FENCE_SECONDS", &sh.SelfFenceAfter)
 	seconds("SH_STORAGE_PROBE_SECONDS", &sh.ProbeEvery)

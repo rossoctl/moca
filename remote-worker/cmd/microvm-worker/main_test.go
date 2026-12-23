@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1103,5 +1104,34 @@ func TestLauncherVMBytesIsWhatAdmissionCharges(t *testing.T) {
 			t.Fatalf("guest %s MiB: launcher bound %d, admission charges %d (guest %d + overhead %d)",
 				mb, got, want, cfg.GuestRAMBytes, vmpool.DefaultVMOverheadBytes)
 		}
+	}
+}
+
+// M1 (final review): the three whole-seconds readers share envSeconds, and each keeps the
+// refusal it had: leaseConfig names the limit, the other two do not.
+func TestEnvSecondsRefusalsKeepTheirWording(t *testing.T) {
+	over := strconv.FormatInt(maxEnvSeconds+1, 10)
+	_, err := poolConfig(baseEnv(map[string]string{"SH_EXEC_FSYNC_SECONDS": over}))
+	if want := `SH_EXEC_FSYNC_SECONDS="` + over + `" is too large`; err == nil || err.Error() != want {
+		t.Errorf("fsync: err = %v, want %q", err, want)
+	}
+	err = leaseConfig(baseEnv(map[string]string{"SH_LEASE_IDLE_DEFAULT_S": over}), &vmpool.Config{})
+	if want := fmt.Sprintf(`SH_LEASE_IDLE_DEFAULT_S="%s" is too large (at most %d)`, over, maxEnvSeconds); err == nil || err.Error() != want {
+		t.Errorf("lease: err = %v, want %q", err, want)
+	}
+	_, err = sharedConfig(envFrom(map[string]string{"SH_WELCOME_SECONDS": over}), &vmpool.Config{})
+	if want := `SH_WELCOME_SECONDS="` + over + `" is too large`; err == nil || err.Error() != want {
+		t.Errorf("shared: err = %v, want %q", err, want)
+	}
+	_, err = sharedConfig(envFrom(map[string]string{"SH_WELCOME_SECONDS": "10s"}), &vmpool.Config{})
+	if want := `SH_WELCOME_SECONDS="10s" must be a positive integer`; err == nil || err.Error() != want {
+		t.Errorf("malformed: err = %v, want %q", err, want)
+	}
+	d := 7 * time.Second
+	if err := envSeconds(envFrom(nil), "SH_WELCOME_SECONDS", &d); err != nil || d != 7*time.Second {
+		t.Errorf("unset: d=%v err=%v, want 7s untouched", d, err)
+	}
+	if err := envSeconds(envFrom(map[string]string{"K": "12"}), "K", &d); err != nil || d != 12*time.Second {
+		t.Errorf("K=12: d=%v err=%v, want 12s", d, err)
 	}
 }

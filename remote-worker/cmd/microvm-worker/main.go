@@ -68,6 +68,31 @@ func envInt64(get func(string) string, k string, def int64) (int64, error) {
 	return n, nil
 }
 
+// maxEnvSeconds is the largest whole-seconds value whose Duration does not overflow.
+const maxEnvSeconds = math.MaxInt64 / int64(time.Second)
+
+// errTooLarge is wrapped by envSeconds' refusal of a value above maxEnvSeconds, so a caller
+// can add its own wording (leaseConfig names the limit).
+var errTooLarge = errors.New("too large")
+
+// envSeconds reads k as a positive whole number of seconds into *dst; unset leaves *dst as it
+// is. A malformed value is envInt64's refusal, and one whose Duration would overflow is
+// refused too, rather than wrapped negative into whatever default the caller falls back to.
+func envSeconds(get func(string) string, k string, dst *time.Duration) error {
+	if get(k) == "" {
+		return nil
+	}
+	n, err := envInt64(get, k, 0)
+	if err != nil {
+		return err
+	}
+	if n > maxEnvSeconds {
+		return fmt.Errorf("%s=%q is %w", k, get(k), errTooLarge)
+	}
+	*dst = time.Duration(n) * time.Second
+	return nil
+}
+
 // microvmDefaultConcurrency is THIS TIER's default concurrency-slot count, deliberately not
 // session.DefaultConcurrency (4).
 //
@@ -260,16 +285,8 @@ func poolConfig(get func(string) string) (vmpool.Config, error) {
 	// an Exec whose fsync has not returned by then is reported failed. Whole seconds, as the
 	// SH_LEASE_*_S knobs; unset leaves vmpool.DefaultExecFsyncTimeout, and a value whose
 	// Duration would overflow is refused rather than wrapped negative into the default.
-	if v := get("SH_EXEC_FSYNC_SECONDS"); v != "" {
-		n, e := envInt64(get, "SH_EXEC_FSYNC_SECONDS", 0)
-		if e == nil && n > math.MaxInt64/int64(time.Second) {
-			e = fmt.Errorf("SH_EXEC_FSYNC_SECONDS=%q is too large", v)
-		}
-		if e != nil && err == nil {
-			err = e
-		} else if e == nil {
-			cfg.ExecFsyncTimeout = time.Duration(n) * time.Second
-		}
+	if e := envSeconds(get, "SH_EXEC_FSYNC_SECONDS", &cfg.ExecFsyncTimeout); e != nil && err == nil {
+		err = e
 	}
 	if e := leaseConfig(get, &cfg); e != nil && err == nil {
 		err = e
@@ -314,11 +331,12 @@ func leaseConfig(get func(string) string, cfg *vmpool.Config) error {
 		return v, true
 	}
 	seconds := func(k string, dst *time.Duration) {
-		if get(k) == "" {
-			return
+		e := envSeconds(get, k, dst)
+		if errors.Is(e, errTooLarge) {
+			e = fmt.Errorf("%w (at most %d)", e, maxEnvSeconds)
 		}
-		if v, ok := read(k, math.MaxInt64/int64(time.Second)); ok {
-			*dst = time.Duration(v) * time.Second
+		if e != nil && err == nil {
+			err = e
 		}
 	}
 	mib := func(k string, dst *int64) {
