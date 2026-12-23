@@ -409,7 +409,9 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 	g := selffence.New(selffence.Config{
 		SelfFenceAfter: sh.SelfFenceAfter,
 		ProbeEvery:     sh.ProbeEvery,
-		ProbePath:      filepath.Join(root, ".probe-"+hostname),
+		// The probe file is the one write shared mode makes before Adopt: it is per host and at a
+		// fixed name, so it races with no other host.
+		ProbePath: filepath.Join(root, ".probe-"+hostname),
 	}, lf.fence)
 	log.Printf("microvm-worker: shared workspace root %s: waiting for a storage probe to succeed", root)
 	if err := g.WaitHealthy(ctx); err != nil {
