@@ -160,15 +160,16 @@ schema of [`openapi.yaml`](openapi.yaml).
 [Outcomes versus failures](../sandbox/reference/direct-api.md#outcomes-versus-failures). What a client
 does about them:
 
-| Status                                                      | What a client should do                                                                                                                                                                                                                   |
-| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `UNAUTHENTICATED`                                           | mint a new sandbox token once and retry with the same `req_id`, only if no event of the call had arrived                                                                                                                                  |
-| `RESOURCE_EXHAUSTED` "sandbox busy"                         | nothing ran: send it again as a new Exec with a new `req_id`, after a backoff                                                                                                                                                             |
-| `UNAVAILABLE` after an `error` event `worker_stopping: ...` | the refusal arrives as the call's first event, an `error` whose message starts `worker_stopping:`, then `UNAVAILABLE`; it is the one `error` event that is safe to resend: mint a new sandbox token and send it again as a new Exec, once |
-| `UNAVAILABLE` "sandbox-relay is draining; retry"            | nothing ran (no event arrives): send it again as a new Exec                                                                                                                                                                               |
-| `DEADLINE_EXCEEDED` "sandbox token expired during the Exec" | never retry as is: shorten or split the command                                                                                                                                                                                           |
-| `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `ALREADY_EXISTS`   | fix the request (`sandbox_id`, `workspace_key`, `req_id`); a `LeaseControl set_mode` re-mints its set-mode token once                                                                                                                     |
-| an `error` event or a non-OK status after the first event   | the command may have run: report it, never run it again                                                                                                                                                                                   |
+| Status                                                      | What a client should do                                                                                                                                                                                                     |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UNAUTHENTICATED`                                           | mint a new sandbox token once and retry with the same `req_id`, only if no event of the call had arrived                                                                                                                    |
+| `RESOURCE_EXHAUSTED` "sandbox busy"                         | nothing ran: send it again as a new Exec with a new `req_id`, after a backoff                                                                                                                                               |
+| `UNAVAILABLE` after an `error` event `worker_stopping: ...` | the refusal arrives as the call's first event, an `error` whose message starts `worker_stopping:`, then `UNAVAILABLE`; nothing ran, so it is safe to resend: mint a new sandbox token and send it again as a new Exec, once |
+| `UNAVAILABLE` after an `error` event `worker_starting: ...` | the worker is not serving yet; the refusal arrives as the call's first event, then `UNAVAILABLE`; nothing ran: do as for `worker_stopping:`                                                                                 |
+| `UNAVAILABLE` "sandbox-relay is draining; retry"            | nothing ran (no event arrives): send it again as a new Exec                                                                                                                                                                 |
+| `DEADLINE_EXCEEDED` "sandbox token expired during the Exec" | never retry as is: shorten or split the command                                                                                                                                                                             |
+| `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `ALREADY_EXISTS`   | fix the request (`sandbox_id`, `workspace_key`, `req_id`); a `LeaseControl set_mode` re-mints its set-mode token once                                                                                                       |
+| an `error` event or a non-OK status after the first event   | the command may have run: report it, never run it again                                                                                                                                                                     |
 
 ## Exit codes
 
@@ -225,8 +226,8 @@ The defaults a client runs into are documented with what they bound:
   "sandbox busy", or the worker's `memory-budget:`, `max-runs:`, `busy: queue full`). `mocactl sbx
 run` and `put` retry 4 times by default (`MOCACTL_SBX_BUSY_RETRIES`, at most 20), after about 1, 2,
   4 and 8 s with jitter, then exit 75. Each wait spends the sandbox token's lifetime. Send a draining
-  worker's refusal (`UNAVAILABLE`, `worker_stopping:`) again once, after minting a new sandbox
-  token, as `mocactl` does.
+  worker's refusal (`UNAVAILABLE`, `worker_stopping:`) or a starting worker's (`UNAVAILABLE`,
+  `worker_starting:`) again once, after minting a new sandbox token, as `mocactl` does.
 - **Never retry as is:** anything after an Exec's first event (the command may have run);
   `DEADLINE_EXCEEDED`; a `4xx` that names a rule, a quota you must free, or a conflict;
   `409 template_unavailable` but for `install_failed`; `503 no_build_host`; `500 internal_error`;

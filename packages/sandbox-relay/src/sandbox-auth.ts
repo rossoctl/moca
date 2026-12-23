@@ -11,6 +11,7 @@ import {
   workerTokensEnabled,
   type SandboxTokenClaims,
   type SetModeClaims,
+  type WorkerTokenClaims,
 } from '@moca/control-plane';
 
 /**
@@ -101,8 +102,12 @@ export function makeSetModeTokenVerifier(env: NodeJS.ProcessEnv): SetModeVerifie
   return cfg && verifierOf((t) => verifySetModeToken(t, cfg.keys, { issuer: cfg.issuer }));
 }
 
-/** The verdict on a worker token; `reason` as SandboxVerdict's: fixed, never the token. */
-export type WorkerVerdict = { ok: true; reason?: undefined } | { ok?: false; reason: string };
+/**
+ * The verdict on a worker token; `reason` as SandboxVerdict's: fixed, never the token. A pass carries
+ * the verified claims, whose `epoch` the relay's ownership check reads (host failover §6.2).
+ */
+export type WorkerVerdict =
+  { ok: true; claims: WorkerTokenClaims; reason?: undefined } | { ok?: false; reason: string };
 
 /**
  * The relay's third attach check (self-serve templates spec §3.4): a `moca-worker+jwt` the control
@@ -128,8 +133,10 @@ export function makeWorkerTokenVerifier(
     if (hasStaticToken(id)) return { reason: 'a static token exists for this worker' };
     if (!token) return { reason: 'no bearer token' };
     try {
-      verifyWorkerToken(token, cfg.keys, { issuer: cfg.issuer, worker: id });
-      return { ok: true };
+      return {
+        ok: true,
+        claims: verifyWorkerToken(token, cfg.keys, { issuer: cfg.issuer, worker: id }),
+      };
     } catch (err) {
       // As verifierOf: only the verifier's own fixed messages are logged.
       return { reason: err instanceof CpError ? err.message : 'invalid worker token' };

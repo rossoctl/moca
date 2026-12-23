@@ -548,6 +548,16 @@ func TestStaleModeWireString(t *testing.T) {
 	}
 }
 
+// A shared-workspace worker refuses an Exec before its Adopt as worker_starting: <detail>,
+// a fixed prefix the relay maps to a retryable status, as it does worker_stopping:.
+func TestNotAttachedWireString(t *testing.T) {
+	p := sharedStartupPool(t, t.TempDir(), true) // not adopted
+	_, err := Runner{Pool: p}.Run(t.Context(), wexec.Spec{ReqID: 1, Command: "true", TimeoutS: 5, WorkspaceKey: "k"}, newFrameSink())
+	if err == nil || !strings.HasPrefix(err.Error(), "worker_starting: ") || !strings.Contains(err.Error(), "has not attached to a relay yet") {
+		t.Fatalf("err = %v, want worker_starting: <detail>", err)
+	}
+}
+
 func TestLeaseUnsupportedWireString(t *testing.T) {
 	p, _, _ := testPool(t) // no lease-v1: LeaseEnabled is false
 	_, err := Runner{Pool: p}.Run(t.Context(), leaseSpec(1, 1), newLeaseSink())

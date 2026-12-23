@@ -372,6 +372,21 @@ describe('SandboxExecConn (SBX0 §6.5)', () => {
     });
   });
 
+  it("classifies a starting worker's worker_starting refusal (UNAVAILABLE) as refused before the start", async () => {
+    // A shared-workspace worker refuses every Exec until its Adopt returns (host failover §6.2).
+    const m = 'worker_starting: this worker has not attached to a relay yet';
+    const r = await fakeRelay((call, n) => {
+      call.write({ error: { reqId: 0, message: m } } as ExecEvent);
+      fail(status.UNAVAILABLE, m)(call, n);
+    });
+    await expect(conn(r.addr).c.exec('x')).rejects.toMatchObject({
+      kind: 'machinery',
+      grpcCode: status.UNAVAILABLE,
+      mayHaveRun: false,
+      wire: m,
+    });
+  });
+
   it('reports an in-stream ExecError as a machinery failure', async () => {
     const r = await fakeRelay(execError('vm boot failed'));
     const { c } = conn(r.addr);

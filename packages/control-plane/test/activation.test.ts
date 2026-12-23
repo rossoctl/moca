@@ -46,6 +46,7 @@ import {
   type TestDeps,
 } from './helpers/deps.js';
 import { activationLock } from '../src/activation-lock.js';
+import { MemoryBuildOwners } from '../src/build-owner.js';
 import { WantedWake } from '../src/wanted-wake.js';
 import { lockOn, queuedOn } from './helpers/locks.js';
 import { until } from '@moca/test-utils';
@@ -5567,6 +5568,15 @@ describe('cold-start pacing: the idle grace', () => {
     expect(w.graced).toEqual([]);
     expect(await build(d, 't1')).not.toHaveProperty('graced');
     expect((await hostsBlock(d)).graced).toBe(0);
+  });
+
+  it('writes the ownership record of a graced build it keeps on the host (host failover §6.2)', async () => {
+    const d = await released();
+    const owners = new MemoryBuildOwners();
+    d.buildOwners = owners;
+    const w = await wanted(d);
+    expect(w.graced).toEqual([hash('1')]);
+    expect(await owners.get(hash('1'))).toEqual({ host: 'host-1', epoch: 0 });
   });
 
   it('never graces a retired build: a graced one retired is stopped at once', async () => {

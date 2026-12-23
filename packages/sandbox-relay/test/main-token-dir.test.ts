@@ -172,6 +172,6 @@ describe('static tokens beside worker tokens (self-serve templates §3.4)', () =
     };
     const open = makeStaticTokenProbe(e, { readFile: enoent });
     expect(open(TW)).toBe(false);
-    expect(makeWorkerTokenVerifier(e, open)!(token, TW)).toEqual({ ok: true });
+    expect(makeWorkerTokenVerifier(e, open)!(token, TW).ok).toBe(true);
   });
 });

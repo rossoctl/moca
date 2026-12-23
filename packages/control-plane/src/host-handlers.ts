@@ -1,6 +1,7 @@
 import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
+import type { BuildOwners } from './build-owner.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
 import { limitsOf, narrowLimits, type HostLimits } from './host-limits.js';
@@ -1165,10 +1166,12 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    * issued only to the host that built it (`claim.host`, the control plane's own record, so listing
    * another host's build in an inventory gets nothing), while it still holds the snapshot: its last
    * inventory lists it, or it reported the build `built` after that inventory (a host with no
-   * inventory since the control plane started gets nothing until it sends one). Never for a declared
-   * template's worker, nor one not named from the build's handle (`W.id`). Each refusal issues
-   * nothing and has a fixed message; an issue is audited by its jti, never the token, and writes no
-   * provenance record (a token is a credential, not a lifecycle event).
+   * inventory since the control plane started gets nothing until it sends one), and, with an
+   * ownership store, while the build's ownership record names it: the token then carries the
+   * record's epoch (host failover §6.2). Never for a declared template's worker, nor one not named
+   * from the build's handle (`W.id`). Each refusal issues nothing and has a fixed message; an issue
+   * is audited by its jti, never the token, and writes no provenance record (a token is a
+   * credential, not a lifecycle event).
    */
   hostWorkerToken: async (ctx, deps) => {
     const host = hostOf(ctx);
@@ -1208,11 +1211,18 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const builtSince = build.builtAt !== undefined && st !== undefined && build.builtAt >= st.at;
     if (st?.holds[build.buildId] === undefined && !builtSince)
       throw new CpError('forbidden', "this host's last inventory does not hold this build");
+    // The ownership record (host failover §6.2), written {host, 0} on the build's first issue: a
+    // build moved to another host is no longer this host's to run. A store error propagates, so the
+    // route fails and the agent asks again at its next poll.
+    const owner = await deps.buildOwners?.ensure(build.buildId, host);
+    if (owner && owner.host !== host)
+      throw new CpError('forbidden', 'this host does not own this build');
     const { token, exp, jti } = mintWorkerToken(deps.signer, {
       iss: sandbox.issuer,
       worker,
       host,
       buildId: build.buildId,
+      ...(owner ? { epoch: owner.epoch } : {}),
       ttlSeconds: deps.config.workerTokenTtlS ?? DEFAULT_WORKER_TOKEN_TTL_S,
       now: seconds(deps),
     });
@@ -1790,6 +1800,24 @@ function realSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
+ * The wanted pass's heal (host failover §6.2): each build's own ensure, which writes {host, 0} when
+ * the build has no ownership record and nothing when it has one, so no record but these is read.
+ * A failure costs only its own build: a malformed record (ensure parses the stored value) would
+ * otherwise stop every build after it on every poll. The failures are logged in one line.
+ */
+export async function healOwners(owners: BuildOwners, buildIds: string[], host: string) {
+  const failed: string[] = [];
+  for (const id of buildIds) {
+    try {
+      await owners.ensure(id, host);
+    } catch (e) {
+      failed.push(`${id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (failed.length > 0) console.error(`build owner heal failed: ${failed.join('; ')}`);
+}
+
+/**
  * The wanted answer (§6.3), for GET /v1/hosts/{host}/wanted: `run` in the wanted order (first
  * leased first, the order the agent starts them in), `stop`, `starting` (§6.5), `remove`
  * (§6.1 step 7) and `preempt` (self-serve templates §7.2). `grace`: the
@@ -1839,9 +1867,12 @@ async function wantedAnswer(
   const egressOpen = new Set(
     egressAccepts(await hostSandboxes(deps, host, nowS), nowS).map((r) => r.worker),
   );
+  // The held builds this host built (claim.host): the only ones its poll heals a record for.
+  const builtHere = new Set<string>();
   for (const d of docs) {
     for (const b of d.builds) {
       if (!mine || mine.holds[b.buildId] === undefined || !hostManaged(b)) continue;
+      if (b.claim?.host === host) builtHere.add(b.buildId);
       const entry = { template: d.id, buildId: b.buildId, worker: b.worker };
       // A retired build has no lease and is never placed or graced: once its worker is idle (no
       // live sandbox, no pinned session's hold) it is stopped, then removed from the host with its
@@ -1909,6 +1940,21 @@ async function wantedAnswer(
       ((a.buildId as string) < (b.buildId as string) ? -1 : 1),
   );
   run.push(...keep);
+  // Every build this poll keeps on this host (placed here, or graced here) and that this host built
+  // (its claim.host, the worker-token route's own rule) has an ownership record (host failover
+  // §6.2): a missing one is written {host, 0}. A build another host built, or one with no claim, is
+  // left to its builder: with worker tokens off, several hosts can hold one build, and a record
+  // naming one that did not build it would refuse the builder's token once tokens are on. Placement
+  // is sticky to the host running a worker, so placed here is the host whose inventory shows it
+  // running, else placement's choice.
+  // Best effort, per build (healOwners): the answer, which never reads the records, stands.
+  if (deps.buildOwners) {
+    await healOwners(
+      deps.buildOwners,
+      run.map((e) => e.buildId as string).filter((id) => builtHere.has(id)),
+      host,
+    );
+  }
   // One worker id can serve two builds (two builds of one template from one image): a worker in
   // `run` for one (wanted or graced) is never in `stop` for the other, or every poll would stop and
   // restart it. A retired build in `remove` shares no worker with a build in `run` (liveSnapshots).

@@ -1,8 +1,9 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.10 — December 22, 2026
+Version: 0.11 — December 23, 2026
 Status: Draft, for review. Plan 1 (the worker) is built and in review (rossoctl/moca#1443), and
-§9.3 measures it; nothing else is built.
+§9.3 measures it. Plan 2 (the ownership record and the relay's epoch check, §6.2) is built; nothing
+moves ownership yet.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
 when another client wants its caps, so the takeover target is about 100 s (§6.4; 190 s since v0.10); and an fsync that
@@ -34,6 +35,12 @@ detach and the fence's own flush bound, which moves the target from 100 s to 190
 a lease keeps files as of its last end, not every exec's (§6.6, §7, §1.2); the bind-mounted
 workspace and the fsync measured in a real VM (§9.3); `T_detect` and `T_flush` in §8; the two writes
 before attach named (§6.3).
+v0.11, from building the ownership record (plan 2): one hash field per build, every check-and-write
+a Lua script instead of a `WATCH` transaction; the relay admits a record epoch at or below the
+token's, and clears only the live marker it wrote (`liveEpoch`); the wanted-state pass's heal is the
+backfill, with no separate boot step; the worker-token route writes and checks the record (§6.2); a
+worker that is not serving yet refuses an Exec as `worker_starting:`, retryable (§6.3); the liveness
+frame is plan 4's (§6.4); placement's pin to the owner comes with copies, plan 3 (§10 item 3).
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -216,7 +223,9 @@ client (no Ceph admin credentials, by decision).
 
 ### 6.2 Ownership record
 
-One record per build, in the control plane's Redis: `owner = {host, epoch}`. It is part of
+One record per build, in the control plane's Redis: `owner = {host, epoch}`. All of them live in
+one hash, `sbx:build-owner`: the field is the build id, the value the record as JSON,
+`{host, epoch, liveAt?, liveEpoch?}` (`packages/control-plane/src/build-owner.ts`). It is part of
 placement, not beside it: `place()` keeps a build on its owner while the owner is healthy (today's
 stickiness), and the epoch goes up only when the owning host **changes**, not on every stop and
 start. Idle-grace stops, displacement, preemption and drains are clean stops reported by the host
@@ -235,21 +244,38 @@ session. Presence can't be the guard: it is one hash for every sandbox (`sh:sand
 `harness/src/pool-records.ts:21`), rewritten by every attached worker on a 30 s refresh
 (`PRESENCE_REFRESH_MS`, `relay.ts:272`), and its fields have no expiry, so a dead per-host relay's
 fields never clear (`pool-records.ts:142,164`). So both sides serialize on the **one per-build
-ownership key**, which carries the attach marker itself: `owner = {host, epoch, live: {at}}`. The
-relay writes `live.at` when it accepts the attach and refreshes it with each presence refresh, in a
-transaction that `WATCH`es only that key and writes only if the epoch is still the one it checked.
-`live` counts as live for `SH_OWNER_LIVE_SECONDS` (90 s, three refreshes) after `at`. The move
-`WATCH`es the same key and bumps the epoch only when `live` is absent or older than that. Whichever
-lands second fails, and the conflict is that build's alone: an aborted move is retried on the next
-pass (the worker is live again, so the orphan is cancelled); an aborted relay write re-reads the
-record, retries if the epoch did not move, and closes the attach as stale if it did. A dead host's
-marker expires on its own, long before `T_fence`, so the crash path is never blocked by it. The
-relay clears `live` on a clean detach. Within one relay process, a higher-epoch attach that finds a live session for the same id
+ownership record**, which carries the attach marker itself: `liveAt`, the epoch ms of the relay's
+last live write, and `liveEpoch`, the token epoch that write carried. Each check-and-write on a
+record is one Lua script over its hash field, atomic per call: a script reads the record, checks it
+and writes it with nothing between, which gives what a `WATCH` transaction on a per-build key would
+(whichever lands second sees the other's write) with no retry loop. The relay's live write sets
+`liveAt` and `liveEpoch` only when the record's `host` is the token's and the record's epoch is
+**at or below** the token's; it answers `stale` otherwise and `missing` with no record. At or
+below, not equal: a record rewritten at epoch 0 by the heal below, after a Redis restore, must keep
+admitting the worker whose token carries a higher epoch for the same host. The relay writes the
+marker when it accepts the attach and again before each presence put, the first included: a
+session the attach displaced may have a refresh in flight, and that session's clear would then
+delete the marker the attach wrote. `liveAt` counts as live
+for `SH_OWNER_LIVE_SECONDS` (90 s, three refreshes). The move takes the epoch it read and moves only
+when the record is still at that epoch and `liveAt` is absent or older than that; it writes
+`{host: new, epoch + 1}` with no marker. Whichever lands second fails, and the conflict is that
+build's alone: a move answered `live` is retried on the next pass (the worker is live again, so the
+orphan is cancelled); a refresh answered `stale` closes the attach, since the build moved, and one
+answered `missing` (a Redis that lost the record) keeps the attach, logged, until the heal below
+rewrites the record. A dead host's marker expires on its own, long before `T_fence`, so the crash
+path is never blocked by it. The relay clears the marker when its session ends, and only a marker
+its own session wrote: the clear removes `liveAt` and `liveEpoch` only when the record's `host` is
+the session's and `liveEpoch` is the session's epoch, exactly, not the live write's at or below.
+After a heal to epoch 0, a session displaced at a lower epoch on the same host would otherwise
+clear the marker of the session that displaced it.
+
+Within one relay process, a higher-epoch attach that finds a live session for the same id
 (possible only once that session's presence has lapsed) tears the old session down first and
 installs the new one under the identity guard the presence retry already uses
 (`const live = () => sessions.get(id) === session`, `relay.ts:478`), so the old session's in-flight
 teardown and presence remove can't touch the new one. Today's duplicate refusal
-(`relay.ts:568-580`) still applies to equal epochs.
+(`relay.ts:568-580`) still applies to equal epochs, and to a live session that was never checked
+(a static-token one).
 
 **The check fails closed.** The relay reads the ownership record at attach (it already holds a Redis
 connection, for presence). **The check applies to signed worker tokens only** (`moca-worker+jwt`, verified through
@@ -260,18 +286,24 @@ placement can move. Workers that attach with a static relay token (`makeDefaultV
 and stay on today's path, pinned to their host (§11). The default template joins failover when it
 becomes copied builds (§10 item 6).
 
-**Where the records come from.** From rollout item 3 on, placement maintains the ownership record
-for every store build it places, whether or not failover is on, and that control plane's first
-start backfills `{host, epoch: 0}` for every build already placed. By the time anyone turns failover
-on, every placed build has a record. A record can still go missing later: a build placed by an
-older control plane during the rolling restart, after the backfill ran, or a Redis restore to a
-snapshot from before the feature. Each wanted-state pass heals it. That pass recomputes `place()`
-over every build each time a host agent asks (`wantedAnswer`, `host-handlers.ts:1814`, every 15 s),
-and it writes the record for any placed build that lacks one. The owner comes from the host whose
-inventory shows the worker running, else placement's choice. Until then, that build's attaches are
-refused as retryable, so the gap is a transient 503 of at most one pass, never a sandbox that can't
-attach again. A record rewritten at epoch 0 admits nothing extra, because the token's host must
-also be the record's owner.
+**Where the records come from.** From rollout item 3 on, the control plane maintains the
+ownership record for every store build it places, whether or not failover is on. There is no
+separate boot-time backfill: the wanted-state pass's heal is the backfill. That pass recomputes
+`place()` over every build each time a host agent asks (`wantedAnswer`, `host-handlers.ts`, every
+15 s), and it writes `{host, epoch: 0}` for every build it keeps on that host (placed or graced
+there) that lacks a record; a store error there is logged and the answer stands. It writes only
+for a build that host built (its `claim.host`, the worker-token route's own rule), never for one
+another host built or one with no claim; plan 3 widens this to the build's copies. So within one pass
+of the upgrade every placed build has a record, and by the time anyone turns failover on, all of
+them do. The same heal covers a record that goes missing later: a build placed by an older control
+plane during the rolling restart, or a Redis restore to a snapshot from before the feature. The
+owner comes from the host whose inventory shows the worker running, else placement's choice. Until
+then, that build's attaches are refused as retryable, so the gap is a transient 503 of at most one
+pass, never a sandbox that can't attach again. A record rewritten at epoch 0 admits nothing extra,
+because the token's host must also be the record's owner. The worker-token route writes the record
+too: it writes `{host, epoch: 0}` for a build that has none (its first issue), puts the record's
+epoch in the token, and refuses a host the record does not name, `403 forbidden` "this host does
+not own this build".
 
 **How the relay knows failover is on**: from its own `SH_FAILOVER`, not from a record's presence.
 Reading "no record, no check" would reopen the fail-open this section closes. With its flag on, the
@@ -281,6 +313,13 @@ relay refuses a signed-token attach when:
   retryable. An attach is never accepted on the strength of the token alone.
 - **A token with no epoch** (minted before this feature, or from an older control plane): refused.
 - **A token whose host is not the record's owner**: refused, whatever its epoch.
+- **A token whose epoch is below the record's**: refused (the build moved away and back, or the
+  token predates a move).
+- **A record that changed between the read and the live write** (the script answered `stale` or
+  `missing`): refused.
+
+Each refusal logs a fixed reason, parks nothing and writes nothing; the worker re-dials. An attach
+that passes parks, and its `welcome` says `epoch_checked: true` (§10 item 4).
 
 With its flag off, attaches are checked as today and no epoch is read.
 
@@ -300,6 +339,16 @@ reclaim (`SH_WORKSPACE_IDLE`): it runs only in a worker that has adopted the sha
 for a build this host owns. The host janitor (`deploy/sbx/janitor.sh`) never attaches and so never
 sees a `welcome`; on a shared root it frees nothing and leaves reclaim to the owning worker. It
 ships with the worker change (§10 item 2).
+
+**What a client sees meanwhile.** An Exec reaching such a worker before then is refused with
+`worker_starting: <detail>`. Two gates produce it: the workspace pool, which refuses until its
+start-up writes have run (`Adopt`, on the relay's accepted `welcome`;
+`remote-worker/internal/vmpool`), and the session layer, which refuses every Exec, Release and lease
+control on an attach whose own `welcome` has not been accepted, one accepted on an earlier stream
+notwithstanding (`NotAttachedMsg`, `remote-worker/internal/session/loop.go`).
+The relay answers it as `UNAVAILABLE`, not `INTERNAL`; the sandbox client classifies it as refused
+before the start, and `mocactl` sends the Exec once more after a fresh mint, exactly as for a
+draining worker's `worker_stopping:`. The command never started, so the resend is safe.
 
 Two writes come before attach, and both are safe because no other host makes them. The host
 bundle creates the worker's empty directory on the shared root at install, if it is absent, and
@@ -333,8 +382,9 @@ workspace, a lease state or anything another host reads.
    a partitioned one) confirms `T_ceph`, it is `session_autoclose` (300 s), giving the **default**
    `max(300, 160) + 30 = 330 s`. The 300 s is a loose bound: an uncontended partitioned client was
    evicted at 109 s. Two levers bring the target back toward 100 s, both for later plans: a
-   relay-to-worker liveness frame (`T_detect` falls to the frame interval), and running the fence's
-   close and `syncfs` together under a shorter bound (`T_flush`).
+   relay-to-worker liveness frame (`T_detect` falls to the frame interval; plan 4, where `T_fence`
+   consumes it), and running the fence's close and `syncfs` together under a shorter bound
+   (`T_flush`).
 
 4. It moves ownership to another host that holds the build (`epoch + 1`), and that host's agent
    starts the worker (the existing wanted-state install).
@@ -475,7 +525,7 @@ and the message must not promise more.
 | ------------------------------ | ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `SBX_SHARED`                   | host bundle             | unset (feature off) | Shared root for workspaces and the distribution copy                                                                                                                                                         |
 | `SH_FAILOVER`                  | control plane and relay | off                 | Control plane: allow ownership moves of orphaned builds. Relay: enforce the epoch check on signed-token attaches (§6.2), and only then send `welcome` with `epoch_checked: true` (§10 item 4)                |
-| `SH_OWNER_LIVE_SECONDS`        | control plane and relay | 90                  | How long a relay's `live` marker on the ownership record holds a move off after its last refresh (§6.2)                                                                                                      |
+| `SH_OWNER_LIVE_SECONDS`        | control plane           | 90                  | How long a relay's live marker (`liveAt`) on the ownership record holds a move off after its last refresh (§6.2). Read by the move (plan 4); the relay only writes the marker                                |
 | `SH_WELCOME_SECONDS`           | worker                  | 10                  | No `welcome` with `epoch_checked: true` this long after the Hello: end the stream and re-dial (§10 item 4)                                                                                                   |
 | `SH_COPY_DISK_MARGIN_GB`       | control plane           | 10                  | Free disk kept above a host's `diskFloorGb` after a copy, or the copy isn't assigned (§5)                                                                                                                    |
 | `SH_FAILOVER_MARGIN_SECONDS`   | control plane           | 30                  | Added to the largest reported fence time                                                                                                                                                                     |
@@ -632,9 +682,12 @@ predicted.
 1. Experiments (§9).
 2. Worker: bind-mount path, attach-before-write rule, self-fence. Inert with `SBX_SHARED` unset.
 3. Control plane and host agent: distribution copy, held builds, tokens for holders, ownership record
-   and epoch (maintained by placement with failover off too, plus a one-time backfill of
-   `{host, epoch: 0}` for builds already placed, §6.2), relay epoch check behind the relay's
-   `SH_FAILOVER`.
+   and epoch (maintained with failover off too: the wanted-state pass writes `{host, epoch: 0}` for
+   any placed build without a record, which is also the backfill for builds already placed, §6.2),
+   relay epoch check behind the relay's `SH_FAILOVER`. Plan 2 built the record, the epoch claim and
+   the relay's check. Placement's pin to the owner, and clean ownership moves, come with copies
+   (plan 3): until a build is copied to a second host only its builder holds it, so placement has no
+   other host to choose.
 4. Failover: orphan detection, `T_fence`, `503 host_unavailable`, `host_moved` lease end, drain.
    **Upgrade order: the relay first, enforced by the worker.** In a mixed fleet an old relay would
    ignore the epoch and admit a stale attach. A gate that counts relays can't see an old one: an

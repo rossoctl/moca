@@ -98,6 +98,7 @@ import {
 import { SANDBOX_HANDLERS, requireActive, resolveForUse } from './sandbox-handlers.js';
 import { MY_SETTINGS_HANDLERS } from './my-settings.js';
 import type { TemplateHost } from './host-config.js';
+import type { BuildOwners } from './build-owner.js';
 import { HOST_HANDLERS, type HostRegistry } from './host-handlers.js';
 import { MEMBER_HANDLERS } from './member-handlers.js';
 import { HOST_LIMITS_HANDLERS } from './host-limits-handlers.js';
@@ -443,6 +444,8 @@ export interface CpDeps {
   policy?: PolicyStore;
   /** The template hosts' inventories and limits (§6.1), as their agents last reported them. */
   hosts?: HostRegistry;
+  /** The per-build ownership records (host failover §6.2), whose epoch worker tokens carry. */
+  buildOwners?: BuildOwners;
   /**
    * The limits an admin narrowed per template host (#1210, host-limits.ts), opened with
    * `provenance`: absent without SH_PROVENANCE_DIR, and then each host uses its own limits.

@@ -12,13 +12,18 @@ import {
   type LeaseControlResult,
   type ReleaseResult,
   type ServerFrame,
+  type Hello,
   type WorkerFrame,
 } from '@moca/k8s-sandbox';
 import {
   SANDBOX_SCOPE_EXEC,
   SANDBOX_SCOPE_LEASE_HINT,
   TEMPLATE_WORKER_RE,
+  type BuildOwner,
+  type BuildOwners,
+  type LiveResult,
   type SandboxScope,
+  type WorkerTokenClaims,
 } from '@moca/control-plane';
 import type { WorkerVerdict } from './sandbox-auth.js';
 
@@ -162,6 +167,9 @@ export type AttachVerifier = (
   token: string | undefined,
 ) => { binding: AttachBinding; reason?: undefined } | { binding?: undefined; reason: string };
 
+/** The ownership store's calls the relay makes (host failover §6.2). */
+export type RelayOwners = Pick<BuildOwners, 'get' | 'live' | 'clearLive'>;
+
 export interface RelayDeps {
   records: RecordStore;
   validateToken: (token: string | undefined, sandboxId: string) => boolean;
@@ -195,6 +203,21 @@ export interface RelayDeps {
    * a put on every turn.
    */
   presenceRefreshMs?: number;
+  /**
+   * The build ownership store (host failover §6.2); set means SH_FAILOVER is on. A Hello admitted
+   * by verifyWorker is then checked before it parks: its token must carry an epoch, the build's
+   * record must name the token's host at an epoch no higher than the token's, and a live write on
+   * the record must succeed. Any failure, or an unreadable record, refuses the Hello; a pass parks
+   * it and its welcome says epochChecked. Hellos admitted any other way are not checked. A checked
+   * session then writes the record's live marker before each presence put (the first, each refresh
+   * and each retry), so the marker is renewed on presenceRefreshMs's cadence: 'stale' (the build
+   * moved) closes the attach, 'missing' keeps it, logged, for the wanted pass to rewrite the
+   * record. Its teardown clears its own marker: the store clears only when the record's host and
+   * the marker's liveEpoch are the session's, so a marker since rewritten by a displacing session
+   * (same host, higher epoch) or by the build's new owner is left alone. Needs presenceRefreshMs, or
+   * createRelay throws.
+   */
+  owners?: RelayOwners;
   /** Defaults to the global timers. */
   timers?: RelayTimers;
   /**
@@ -250,6 +273,11 @@ interface Parked {
   hintWindows: Map<string, { openedMs: number; count: number }>;
   // This stream's teardown, so drain can run it; settles once the remove and the mark have.
   teardown: () => Promise<void>;
+  /**
+   * The build ownership this session was checked against (host failover §6.2): set only for a
+   * Hello that passed the attach check, from its worker token's claims.
+   */
+  owner?: { buildId: string; host: string; epoch: number };
 }
 
 /** One routeLeaseControl awaiting the worker's LeaseControlResult. */
@@ -462,6 +490,9 @@ export function createRelay(deps: RelayDeps): Relay {
       `presenceRefreshMs must be a whole number of ms in 1..${MAX_TIMER_MS}, got ${refreshMs}`,
     );
   }
+  if (deps.owners && refreshMs === undefined) {
+    throw new Error('owners need presenceRefreshMs: the live marker is refreshed with presence');
+  }
   let draining = false;
   // Execs with a sink registered, over every session: what drain waits for. A counter, not a sum
   // over the session map, because teardown drops a session while its generators are still returning.
@@ -499,6 +530,17 @@ export function createRelay(deps: RelayDeps): Relay {
    * hDel. If the put is still waiting on a reconnect, the remove waits on the same connect promise
    * and is issued after it. A refresh is the same attempt on a longer timer, so all of this holds for
    * it too; a refresh that fails falls back to the retry backoff from its base.
+   *
+   * A checked session (one with `owner`) also refreshes its build's live marker (host failover
+   * §6.2), so the marker is renewed on this cadence, well inside SH_OWNER_LIVE_SECONDS. Every attempt
+   * writes it before the put, the first too, though the attach has just written it: a session this
+   * one displaced may have a refresh in flight that lands after this one's check wrote the marker,
+   * and its teardown's clear then matches that refresh's liveEpoch and deletes the marker. The first
+   * attempt's write is issued after that clear, through the same FIFO client, so it writes the
+   * marker back. 'stale' means the build moved to another owner: the session is torn down, its
+   * stream closed, and nothing is put. 'missing' (a Redis that lost the record) keeps the attach,
+   * logged, until the control plane's wanted pass rewrites the record. A live write that fails is a
+   * failed attempt.
    */
   function putPresence(id: string, session: Parked, rec: SandboxRecord): void {
     let delay = PRESENCE_RETRY_BASE_MS;
@@ -510,13 +552,40 @@ export function createRelay(deps: RelayDeps): Relay {
         ? undefined
         : Math.max(1, Math.round(refreshMs * (1 - PRESENCE_REFRESH_JITTER * random())));
     const live = () => sessions.get(id) === session;
+    // Resolves true once the put landed, false if the attempt ended without one. Async, so a
+    // synchronous throw from a store is a failed attempt too, not an escape from the retry; without
+    // an owner the put is still issued synchronously, as before.
+    const put = async (): Promise<boolean> => {
+      const owner = session.owner;
+      if (owner) {
+        let result: LiveResult;
+        try {
+          result = await deps.owners!.live(owner.buildId, owner.host, owner.epoch, wallNow());
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          throw new Error(`ownership live write failed: ${message}`);
+        }
+        if (!live()) return false;
+        if (result === 'stale') {
+          console.error(`attach for ${id} closed: its build moved to another owner`);
+          void session.teardown().then(() => close(session.stream));
+          return false;
+        }
+        if (result === 'missing') {
+          console.error(
+            `ownership record for ${owner.buildId} is missing; keeping the attach until the wanted pass rewrites it`,
+          );
+        }
+      }
+      await deps.records.put(rec);
+      return true;
+    };
     const attempt = () => {
       handle = undefined;
       if (!live()) return;
-      // A synchronous throw from a store is a failed attempt too, not an escape from the retry.
-      new Promise<void>((resolve) => resolve(deps.records.put(rec))).then(
-        () => {
-          if (!live()) return;
+      put().then(
+        (landed) => {
+          if (!landed || !live()) return;
           if (failures > 0) {
             console.log(`presence put for ${id} landed after ${failures} failed attempt(s)`);
           }
@@ -553,8 +622,11 @@ export function createRelay(deps: RelayDeps): Relay {
     let sandboxId: string | undefined;
     // The session THIS stream's Hello parked, so teardown acts on it and on nothing else.
     let own: Parked | undefined;
+    // Set once a Hello's ownership check has started: a later Hello is ignored, as one is once
+    // sandboxId is set. Never cleared: a check that fails closes the stream.
+    let checking = false;
     stream.on('data', (frame: WorkerFrame) => {
-      if (frame.hello && !sandboxId) {
+      if (frame.hello && !sandboxId && !checking) {
         const id = frame.hello.sandboxId;
         // Draining: the stop already removed every record, so a session parked now would write one
         // that nothing removes.
@@ -577,6 +649,19 @@ export function createRelay(deps: RelayDeps): Relay {
             // Only reported when a token was presented, as below; the reason is fixed, never the token.
             if (token) console.error(`attach refused for ${id}: ${verdict.reason}`);
             close(stream);
+            return;
+          }
+          if (deps.owners) {
+            checking = true;
+            // A throw past the awaits is a refusal too: logged with a fixed reason and the error's
+            // message only, never the object. It can come from park after the session is set (a
+            // welcome write that throws), so the session is torn down, as an expiry does, before
+            // the stream is closed; teardown is identity-guarded, so with nothing parked it is a no-op.
+            checkOwner(id, frame.hello, verdict.claims, deps.owners).catch((e: unknown) => {
+              const message = e instanceof Error ? e.message : String(e);
+              console.error(`attach refused for ${id}: ownership check failed: ${message}`);
+              void teardown().then(() => close(stream));
+            });
             return;
           }
         } else if (deps.verifyAttach) {
@@ -610,42 +695,7 @@ export function createRelay(deps: RelayDeps): Relay {
           close(stream);
           return;
         }
-        sandboxId = id;
-        const session: Parked = {
-          stream,
-          capabilities: [...frame.hello.capabilities],
-          sinks: new Map(),
-          controls: new Map(),
-          releases: new Map(),
-          keepaliveAtMs: new Map(),
-          hintWindows: new Map(),
-          teardown,
-          ...(binding ? { workload: binding.workload } : {}),
-        };
-        own = session;
-        sessions.set(id, session);
-        if (binding) armExpiry(session, binding.expiresAtMs);
-        const rec: SandboxRecord = {
-          sandboxId: id,
-          // Without attach keys, exactly as sent (today's behaviour).
-          labels: deps.verifyAttach
-            ? trustedLabels(frame.hello.labels, binding)
-            : frame.hello.labels,
-          capabilities: frame.hello.capabilities,
-          // Advertised by the worker but not yet consulted for leasing —
-          // select-sandbox still leases against its own opts.cap. Wiring
-          // capacityMax into leasing decisions is a later slice.
-          capacityMax: frame.hello.capacityMax,
-          transport: 'grpc',
-        };
-        // Cleared BEFORE the presence put: both go through the record store's one client, whose queue
-        // is FIFO, so the DEL reaches Redis first and no reader sees a present sandbox with a stale mark.
-        void deps.detach?.clear(id).catch((e) => console.error('detach mark clear failed', e));
-        putPresence(id, session, rec);
-        // epochChecked stays false until this relay enforces the ownership-epoch check itself.
-        if (frame.hello.capabilities.includes(WELCOME_CAPABILITY)) {
-          stream.write({ welcome: { epochChecked: false } });
-        }
+        park(id, frame.hello, binding);
         return;
       }
       // chunk/end/error/lease frames are dispatched to the per-reqId sink registered by routeExec
@@ -665,6 +715,108 @@ export function createRelay(deps: RelayDeps): Relay {
         frame.chunk?.reqId ?? frame.end?.reqId ?? frame.error?.reqId ?? frame.lease?.reqId;
       if (reqId !== undefined) parked.sinks.get(reqId)?.(toExecEvent(frame));
     });
+    /**
+     * Park this stream's Hello as `id`: the session, its expiry timer, its presence and its welcome.
+     * The one place a session is made, so the synchronous Hello paths and the checked one cannot
+     * differ in what parking writes. The caller has already refused a duplicate.
+     */
+    function park(
+      id: string,
+      hello: Hello,
+      binding: AttachBinding | undefined,
+      owner?: Parked['owner'],
+    ): void {
+      sandboxId = id;
+      const session: Parked = {
+        stream,
+        capabilities: [...hello.capabilities],
+        sinks: new Map(),
+        controls: new Map(),
+        releases: new Map(),
+        keepaliveAtMs: new Map(),
+        hintWindows: new Map(),
+        teardown,
+        ...(binding ? { workload: binding.workload } : {}),
+        ...(owner ? { owner } : {}),
+      };
+      own = session;
+      sessions.set(id, session);
+      if (binding) armExpiry(session, binding.expiresAtMs);
+      const rec: SandboxRecord = {
+        sandboxId: id,
+        // Without attach keys, exactly as sent (today's behaviour).
+        labels: deps.verifyAttach ? trustedLabels(hello.labels, binding) : hello.labels,
+        capabilities: hello.capabilities,
+        // Advertised by the worker but not yet consulted for leasing —
+        // select-sandbox still leases against its own opts.cap. Wiring
+        // capacityMax into leasing decisions is a later slice.
+        capacityMax: hello.capacityMax,
+        transport: 'grpc',
+      };
+      // Cleared BEFORE the presence put: both go through the record store's one client, whose queue
+      // is FIFO, so the DEL reaches Redis first and no reader sees a present sandbox with a stale mark.
+      void deps.detach?.clear(id).catch((e) => console.error('detach mark clear failed', e));
+      putPresence(id, session, rec);
+      // epochChecked only for a session that passed the ownership check (host failover §6.2).
+      if (hello.capabilities.includes(WELCOME_CAPABILITY)) {
+        stream.write({ welcome: { epochChecked: owner !== undefined } });
+      }
+    }
+    /**
+     * The ownership check of a Hello verifyWorker admitted (host failover §6.2), with SH_FAILOVER on.
+     * Every refusal is logged with a fixed reason and closes the stream; nothing parks or is written
+     * before the check passes. Fails closed: a record that cannot be read refuses.
+     */
+    async function checkOwner(
+      id: string,
+      hello: Hello,
+      claims: WorkerTokenClaims,
+      owners: RelayOwners,
+    ): Promise<void> {
+      const refuse = (reason: string) => {
+        console.error(`attach refused for ${id}: ${reason}`);
+        close(stream);
+      };
+      const epoch = claims.epoch;
+      if (epoch === undefined) return refuse('worker token has no epoch');
+      let rec: BuildOwner | undefined;
+      try {
+        rec = await owners.get(claims.bld);
+      } catch {
+        return refuse('ownership record unreadable');
+      }
+      if (!rec) return refuse('no ownership record for its build');
+      if (rec.host !== claims.host) return refuse("worker token host is not the build's owner");
+      if (epoch < rec.epoch) return refuse("worker token epoch is below the ownership record's");
+      let live: LiveResult;
+      try {
+        live = await owners.live(claims.bld, claims.host, epoch, wallNow());
+      } catch {
+        return refuse('ownership record unreadable');
+      }
+      if (live !== 'ok') return refuse('ownership record moved during the attach');
+      // The stream ended, or a drain began, during the awaits: nothing parks and nothing is
+      // written. The live marker just written is left to lapse; it holds a move off for at most
+      // SH_OWNER_LIVE_SECONDS.
+      if (draining || !open.has(stream)) {
+        close(stream);
+        return;
+      }
+      // The duplicate rule, re-checked now that the awaits are over. A checked session at a lower
+      // epoch is a worker the build has moved away from: it is displaced, torn down (its record
+      // removed, through the same FIFO client, before this one's put) and its stream ended. Its
+      // teardown is the identity-guarded one, so its stream's own end later does nothing. Any
+      // other live session, a static-token one included, refuses this Hello as before.
+      const other = sessions.get(id);
+      if (other) {
+        if (!other.owner || other.owner.epoch >= epoch) {
+          return refuse('another worker is attached for this sandbox');
+        }
+        void other.teardown();
+        close(other.stream);
+      }
+      park(id, hello, undefined, { buildId: claims.bld, host: claims.host, epoch });
+    }
     /**
      * Registered for both 'end' and 'error', and a stream can emit both. Guarded by session
      * identity (#434): only while the map still holds THIS stream's session does teardown act. The
@@ -731,6 +883,20 @@ export function createRelay(deps: RelayDeps): Relay {
       const marked = deps.detach
         ?.mark(sandboxId)
         .catch((e) => console.error('detach mark write failed', e));
+      // A checked session clears its own live marker, after the remove, so a move need not wait the
+      // marker out. Fire-and-forget: a failed clear only lapses. The store clears only a marker whose
+      // host and liveEpoch are this session's: one since rewritten by the session that displaced
+      // this one (on the same host too, at a higher epoch) or by the build's new owner stays.
+      const owner = parked.owner;
+      if (owner) {
+        const gone = sandboxId;
+        new Promise<void>((resolve) =>
+          resolve(deps.owners!.clearLive(owner.buildId, owner.host, owner.epoch)),
+        ).catch((e: unknown) => {
+          const message = e instanceof Error ? e.message : String(e);
+          console.error(`ownership live clear failed for ${gone}: ${message}`);
+        });
+      }
       return Promise.all([removed, marked]).then(() => {});
     }
     stream.on('end', () => {

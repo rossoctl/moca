@@ -94,9 +94,11 @@ type Config struct {
 	Serving func() bool
 }
 
-// NotAttachedMsg is the refusal Config.Serving answers with: vmpool's not-attached reason,
-// so a caller sees the same code whichever gate refused.
-const NotAttachedMsg = "not-attached: this worker has no accepted welcome on its current attach, " +
+// NotAttachedMsg is the refusal Config.Serving answers with: the wire string of vmpool's
+// not-attached reason, worker_starting: <detail> (host failover spec §6.2), so a caller sees
+// the same wire string whichever gate refused, and retries an Exec refused here as it does
+// one refused before Adopt: the command never started.
+const NotAttachedMsg = "worker_starting: this worker has no accepted welcome on its current attach, " +
 	"and serves nothing until it has"
 
 // WelcomeCapability is the Hello capability that asks the relay for a Welcome frame.

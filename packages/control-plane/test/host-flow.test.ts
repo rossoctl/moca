@@ -3,9 +3,16 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
-import { buildJobSpec, declaredWorkers, HostRegistry, workerIdOf } from '../src/host-handlers.js';
+import {
+  buildJobSpec,
+  declaredWorkers,
+  healOwners,
+  HostRegistry,
+  workerIdOf,
+} from '../src/host-handlers.js';
+import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
 import { verifyWorkerToken } from '../src/sandbox-token.js';
 import {
   templateHostsFromEnv,
@@ -1298,6 +1305,170 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     // With no sandbox config, there is no issuer to sign for.
     d.config.sandbox = undefined;
     expect(await refusal(d, 'host-1', worker)).toEqual(OFF);
+  });
+
+  describe("with the build's ownership record (host failover §6.2)", () => {
+    /** Built by host-1, which holds it; the deps carry a fresh MemoryBuildOwners. */
+    async function owned() {
+      const b = await built();
+      const owners = new MemoryBuildOwners();
+      b.d.buildOwners = owners;
+      await inventory(b.d, 'host-1', [HASH]);
+      return { ...b, owners };
+    }
+    const claimsOf = (d: TestDeps, body: Body, worker: string) =>
+      verifyWorkerToken(body.token, d.verifyKeys, { issuer: ISSUER, worker, now: NOW_S });
+    const issued = (d: TestDeps) =>
+      [...d.streams.values()].flat().filter((e) => e.decision === 'worker_token_issued');
+
+    it('writes {host-1, 0} on the first issue to the building host, and the token carries epoch 0', async () => {
+      const { d, worker, owners } = await owned();
+      expect(await owners.get(HASH)).toBeUndefined();
+      const r = await tokenOf(d, 'host-1', worker);
+      expect(r.status).toBe(200);
+      expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 0 });
+      expect(claimsOf(d, r.body as Body, worker).epoch).toBe(0);
+    });
+
+    it('refuses the building host once the build has moved away, and audits nothing', async () => {
+      const { d, worker, owners } = await owned();
+      expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+      expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+      const before = issued(d).length;
+      expect(await refusal(d, 'host-1', worker)).toEqual({
+        code: 'forbidden',
+        message: 'this host does not own this build',
+      });
+      expect(issued(d).length).toBe(before);
+      expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 1 });
+    });
+
+    it("carries the record's epoch: 2 after a move away and back", async () => {
+      const { d, worker, owners } = await owned();
+      await owners.ensure(HASH, 'host-1');
+      expect(await owners.move(HASH, 0, 'host-2', 1e15, 0)).toBe('moved');
+      expect(await owners.move(HASH, 1, 'host-1', 1e15, 0)).toBe('moved');
+      const r = await tokenOf(d, 'host-1', worker);
+      expect(r.status).toBe(200);
+      expect(claimsOf(d, r.body as Body, worker).epoch).toBe(2);
+    });
+
+    it('mints no epoch claim with no ownership store, as before', async () => {
+      const { d, worker } = await built();
+      await inventory(d, 'host-1', [HASH]);
+      const r = await tokenOf(d, 'host-1', worker);
+      expect('epoch' in claimsOf(d, r.body as Body, worker)).toBe(false);
+    });
+  });
+});
+
+describe('the wanted pass heals a missing ownership record (host failover §6.2)', () => {
+  /** Built by host-1, held there and leased by alice: placed on host-1. host-2 reports, holding nothing. */
+  async function placed(owners?: BuildOwners) {
+    const d = await setup();
+    if (owners) d.buildOwners = owners;
+    const build = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records() }),
+      d,
+    );
+    await inventory(d, 'host-1', [HASH]);
+    await inventory(d, 'host-2', []);
+    await HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id: ID }, body: {} }), d);
+    return d;
+  }
+  const wanted = async (d: TestDeps, host: string) =>
+    (await HANDLERS.hostWanted!(asHost(host), d)).body as Body;
+
+  it("writes {host-1, 0} on host-1's poll; host-2, which does not hold it, writes nothing", async () => {
+    const owners = new MemoryBuildOwners();
+    const d = await placed(owners);
+    expect((await wanted(d, 'host-2')).run).toEqual([]);
+    expect(await owners.get(HASH)).toBeUndefined();
+    const w = await wanted(d, 'host-1');
+    expect(w.run.map((e: Body) => e.buildId)).toEqual([HASH]);
+    expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 0 });
+  });
+
+  it('leaves an existing record alone', async () => {
+    const owners = new MemoryBuildOwners();
+    await owners.ensure(HASH, 'host-1');
+    for (let e = 0; e < 3; e++) {
+      const to = e % 2 === 0 ? 'host-2' : 'host-1';
+      expect(await owners.move(HASH, e, to, 1e15, 0)).toBe('moved');
+    }
+    const d = await placed(owners);
+    expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+    await wanted(d, 'host-1');
+    expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+  });
+
+  it('reads no record but the builds it heals', async () => {
+    const owners = new MemoryBuildOwners();
+    const all = vi.spyOn(owners, 'all');
+    const ensure = vi.spyOn(owners, 'ensure');
+    const d = await placed(owners);
+    await wanted(d, 'host-1');
+    expect(all).not.toHaveBeenCalled();
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
+  });
+
+  it('writes no record for a build placed here that another host built, or that has no claim', async () => {
+    for (const claim of [{ host: 'host-2', at: 0 }, undefined]) {
+      const owners = new MemoryBuildOwners();
+      const ensure = vi.spyOn(owners, 'ensure');
+      const d = await placed(owners);
+      await d.templates!.update!(ID, async (cur) => ({
+        ...cur!,
+        builds: cur!.builds.map((x) => {
+          const { claim: _, ...rest } = x;
+          return claim ? { ...rest, claim } : rest;
+        }),
+      }));
+      const w = await wanted(d, 'host-1');
+      expect(w.run.map((e: Body) => e.buildId)).toEqual([HASH]);
+      expect(ensure).not.toHaveBeenCalled();
+      expect(await owners.get(HASH)).toBeUndefined();
+    }
+  });
+
+  it('answers as the no-owners deployment when ensure rejects, and logs the failure', async () => {
+    const base = await wanted(await placed(), 'host-1');
+    const owners = new MemoryBuildOwners();
+    const ensure = vi.spyOn(owners, 'ensure').mockRejectedValue(new Error('redis down'));
+    const d = await placed(owners);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await wanted(d, 'host-1')).toEqual(base);
+      expect(err).toHaveBeenCalledTimes(1);
+      expect(err).toHaveBeenCalledWith(`build owner heal failed: ${HASH}: redis down`);
+    } finally {
+      err.mockRestore();
+    }
+    expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
+  });
+});
+
+describe('healOwners (host failover §6.2)', () => {
+  it('heals the builds after a malformed record, and logs the failure once', async () => {
+    const owners = new MemoryBuildOwners();
+    const ensure = owners.ensure.bind(owners);
+    vi.spyOn(owners, 'ensure').mockImplementation(async (id, host) => {
+      if (id === 'sha256:bad') throw new Error('build owner record for sha256:bad is malformed');
+      return ensure(id, host);
+    });
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await healOwners(owners, ['sha256:bad', 'sha256:good'], 'host-1');
+      expect(await owners.get('sha256:good')).toEqual({ host: 'host-1', epoch: 0 });
+      expect(err).toHaveBeenCalledTimes(1);
+      expect(err).toHaveBeenCalledWith(
+        'build owner heal failed: sha256:bad: build owner record for sha256:bad is malformed',
+      );
+    } finally {
+      err.mockRestore();
+    }
   });
 });
 

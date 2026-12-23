@@ -695,6 +695,42 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         expect(m.mints()).toBe(1);
       }
     });
+
+    // A shared-workspace worker refuses every Exec until its Adopt returns (host failover §6.2):
+    // nothing ran, so it is retried once, after a fresh mint, as worker_stopping is.
+    it('retries an Exec refused worker_starting once, after a fresh mint', async () => {
+      const STARTING = 'worker_starting: this worker has not attached to a relay yet';
+      const { home, env, io } = setup();
+      const m = minting([minted]);
+      const x = execs(async (n) => {
+        if (n === 1)
+          throw new ExecMachineryError(
+            `sandbox failure: ${STARTING}`,
+            GRPC_UNAVAILABLE,
+            'machinery',
+            false,
+            STARTING,
+          );
+        return {
+          stdout: Buffer.from('ran\n'),
+          stderr: Buffer.alloc(0),
+          exitCode: 0,
+          truncated: false,
+          lease: [],
+        };
+      });
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+        }),
+      ).toBe(0);
+      expect(x.sent()).toBe(2);
+      expect(m.mints()).toBe(2);
+      expect(x.callIds[1]).toBe(x.callIds[0]);
+      expect(Buffer.concat(io.outB).toString()).toBe('ran\n');
+    });
   });
 
   it('needs a control plane URL, and says how to give one', async () => {

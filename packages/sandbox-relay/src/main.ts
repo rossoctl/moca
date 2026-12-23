@@ -43,8 +43,10 @@ import {
   SANDBOX_SCOPE_EXEC,
   SANDBOX_SCOPE_LEASE_HINT,
   TEMPLATE_WORKER_RE,
+  RedisBuildOwners,
   guardSchemaVersion,
   verifyAttachToken,
+  type OwnerRedisLike,
   type SandboxScope,
   type SandboxTokenClaims,
 } from '@moca/control-plane';
@@ -332,6 +334,16 @@ export function relayKeepalive(env: NodeJS.ProcessEnv): Keepalive {
     timeMs: keepaliveMs(env, 'MOCA_RELAY_KEEPALIVE_TIME_MS', RELAY_KEEPALIVE.timeMs),
     timeoutMs: keepaliveMs(env, 'MOCA_RELAY_KEEPALIVE_TIMEOUT_MS', RELAY_KEEPALIVE.timeoutMs),
   };
+}
+
+/**
+ * SH_FAILOVER (host failover §6.2): `1` turns on the relay's build ownership check; unset, `0` or
+ * empty is off; anything else is a boot error. The parse rule of SH_WORKER_TOKENS.
+ */
+export function relayFailover(env: NodeJS.ProcessEnv): boolean {
+  const on = env.SH_FAILOVER ?? '';
+  if (on !== '' && on !== '0' && on !== '1') throw new Error('SH_FAILOVER must be 1, 0 or empty');
+  return on === '1';
 }
 
 export function relayServerOptions(keepalive: Keepalive = RELAY_KEEPALIVE): ChannelOptions {
@@ -883,6 +895,50 @@ export function makeAttachVerifier(env: NodeJS.ProcessEnv): AttachVerifier | und
   };
 }
 
+/**
+ * The relay's deps from its environment, as startRelay builds them when none are injected, with the
+ * record store it made (the caller closes it). Throws on any malformed or missing credential before
+ * a store is made. Exported so the wiring can be checked without binding a port.
+ */
+export function relayDepsFromEnv(
+  env: NodeJS.ProcessEnv,
+  controlAddr: string | undefined,
+): { deps: RelayServerDeps; records: RedisRecordStore } {
+  // The exec auth first: it throws on a missing credential before anything touches Redis.
+  const auth = makeExecAuth(env);
+  // Before Redis too: a malformed keyset is a boot error.
+  const verifyAttach = makeAttachVerifier(env);
+  // And the release bearer: missing, short or equal to another bearer refuses the boot.
+  const release = controlAddr ? makeReleaseTokenValidator(env) : undefined;
+  // And worker tokens (self-serve templates spec §3.4): SH_WORKER_TOKENS=1 with no sandbox
+  // keyset, or any value but 1, 0 or empty, refuses the boot.
+  const verifyWorker = makeWorkerTokenVerifier(env, makeStaticTokenProbe(env));
+  // And SH_FAILOVER (host failover §6.2): the epoch it checks is a worker-token claim.
+  const failover = relayFailover(env);
+  if (failover && !verifyWorker) {
+    throw new Error(
+      'SH_FAILOVER=1 needs SH_WORKER_TOKENS=1: the epoch check applies to signed worker tokens',
+    );
+  }
+  const records = new RedisRecordStore();
+  const deps: RelayServerDeps = {
+    records,
+    detach: detachMarks(records, env),
+    presenceRefreshMs: PRESENCE_REFRESH_MS,
+    validateToken: makeDefaultValidateToken(env, {
+      ...(release ? { releaseToken: release.token } : {}),
+      workerTokens: verifyWorker !== undefined,
+    }),
+    ...(verifyWorker ? { verifyWorker } : {}),
+    // On the records client, so ownership calls queue FIFO with presence.
+    ...(failover ? { owners: new RedisBuildOwners(records as unknown as OwnerRedisLike) } : {}),
+    ...auth,
+    ...(verifyAttach ? { verifyAttach } : {}),
+    ...(release ? { releaseAuth: { validate: release.validate } } : {}),
+  };
+  return { deps, records };
+}
+
 export async function startRelay(
   opts: {
     port?: number;
@@ -906,33 +962,12 @@ export async function startRelay(
   const controlAddr = opts.controlAddr ?? (env.MOCA_RELAY_CONTROL_ADDR || undefined);
   // The store startRelay built itself, and so closes on shutdown; injected deps belong to the caller.
   let ownedRecords: RedisRecordStore | undefined;
-  // The exec auth first: it throws on a missing credential before anything touches Redis.
   const deps: RelayServerDeps =
     opts.deps ??
     (() => {
-      const auth = makeExecAuth(env);
-      // Before Redis too: a malformed keyset is a boot error.
-      const verifyAttach = makeAttachVerifier(env);
-      // And the release bearer: missing, short or equal to another bearer refuses the boot.
-      const release = controlAddr ? makeReleaseTokenValidator(env) : undefined;
-      // And worker tokens (self-serve templates spec §3.4): SH_WORKER_TOKENS=1 with no sandbox
-      // keyset, or any value but 1, 0 or empty, refuses the boot.
-      const verifyWorker = makeWorkerTokenVerifier(env, makeStaticTokenProbe(env));
-      const records = new RedisRecordStore();
-      ownedRecords = records;
-      return {
-        records,
-        detach: detachMarks(records, env),
-        presenceRefreshMs: PRESENCE_REFRESH_MS,
-        validateToken: makeDefaultValidateToken(env, {
-          ...(release ? { releaseToken: release.token } : {}),
-          workerTokens: verifyWorker !== undefined,
-        }),
-        ...(verifyWorker ? { verifyWorker } : {}),
-        ...auth,
-        ...(verifyAttach ? { verifyAttach } : {}),
-        ...(release ? { releaseAuth: { validate: release.validate } } : {}),
-      };
+      const built = relayDepsFromEnv(env, controlAddr);
+      ownedRecords = built.records;
+      return built.deps;
     })();
   if (controlAddr && !deps.releaseAuth) {
     throw new Error(

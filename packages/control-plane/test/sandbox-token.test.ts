@@ -1,5 +1,6 @@
 import { generateKeyPairSync, type KeyObject } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { CpError } from '../src/errors.js';
 import { makeSigner, publicKeyFromBase64, verifyToken } from '../src/token.js';
 import {
   DEFAULT_SANDBOX_ISSUER,
@@ -561,6 +562,37 @@ describe('worker token (self-serve templates §3.1)', () => {
     });
     expect(() => verifyWorkerToken(t, ring, { ...opts, worker: WORKER })).toThrow(
       expect.objectContaining({ code: 'token_invalid', message: expect.stringContaining(field) }),
+    );
+  });
+
+  it('carries the ownership epoch it was minted with, and none when given none', () => {
+    const { signer, ring } = keys();
+    const c = verifyWorkerToken(
+      mintWorkerToken(signer, workerInput({ epoch: 4 })).token,
+      ring,
+      opts,
+    );
+    expect(c.epoch).toBe(4);
+    const none = verifyWorkerToken(mintWorkerToken(signer, workerInput()).token, ring, opts);
+    expect('epoch' in none).toBe(false);
+  });
+
+  it.each([-1, 1.5, '4'])('refuses a present but malformed epoch claim (%j)', (epoch) => {
+    const { signer, ring } = keys();
+    const t = signer.signJws(WORKER_TOKEN_TYP, {
+      iss: DEFAULT_SANDBOX_ISSUER,
+      aud: WORKER_TOKEN_AUDIENCE,
+      sub: WORKER,
+      host: 'host-1',
+      bld: BLD,
+      iat: NOW,
+      exp: NOW + 60,
+      jti: 'j-1',
+      epoch,
+    });
+    expect(() => verifyWorkerToken(t, ring, opts)).toThrow(CpError);
+    expect(() => verifyWorkerToken(t, ring, opts)).toThrow(
+      expect.objectContaining({ code: 'token_invalid', message: 'token has no valid epoch' }),
     );
   });
 
