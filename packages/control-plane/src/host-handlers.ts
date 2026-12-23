@@ -1918,6 +1918,21 @@ async function wantedAnswer(
       ((a.buildId as string) < (b.buildId as string) ? -1 : 1),
   );
   run.push(...keep);
+  // Every build this poll keeps on this host (placed here, or graced here) has an ownership record
+  // (host failover §6.2): a missing one is written {host, 0}. Placement is sticky to the host running
+  // a worker, so placed here is the host whose inventory shows it running, else placement's choice.
+  // Best effort: a store error is logged once and the answer, which never reads the records, stands.
+  if (deps.buildOwners) {
+    try {
+      const have = await deps.buildOwners.all();
+      for (const e of run) {
+        const id = e.buildId as string;
+        if (!have.has(id)) await deps.buildOwners.ensure(id, host);
+      }
+    } catch (e) {
+      console.error(`build owner heal failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
   // One worker id can serve two builds (two builds of one template from one image): a worker in
   // `run` for one (wanted or graced) is never in `stop` for the other, or every poll would stop and
   // restart it. A retired build in `remove` shares no worker with a build in `run` (liveSnapshots).

@@ -3,10 +3,10 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
 import { buildJobSpec, declaredWorkers, HostRegistry, workerIdOf } from '../src/host-handlers.js';
-import { MemoryBuildOwners } from '../src/build-owner.js';
+import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
 import { verifyWorkerToken } from '../src/sandbox-token.js';
 import {
   templateHostsFromEnv,
@@ -1353,6 +1353,65 @@ describe('worker tokens (self-serve templates §3.2)', () => {
       const r = await tokenOf(d, 'host-1', worker);
       expect('epoch' in claimsOf(d, r.body as Body, worker)).toBe(false);
     });
+  });
+});
+
+describe('the wanted pass heals a missing ownership record (host failover §6.2)', () => {
+  /** Built by host-1, held there and leased by alice: placed on host-1. host-2 reports, holding nothing. */
+  async function placed(owners?: BuildOwners) {
+    const d = await setup();
+    if (owners) d.buildOwners = owners;
+    const build = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build }, { event: 'built', ...records() }),
+      d,
+    );
+    await inventory(d, 'host-1', [HASH]);
+    await inventory(d, 'host-2', []);
+    await HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id: ID }, body: {} }), d);
+    return d;
+  }
+  const wanted = async (d: TestDeps, host: string) =>
+    (await HANDLERS.hostWanted!(asHost(host), d)).body as Body;
+
+  it("writes {host-1, 0} on host-1's poll; host-2, which does not hold it, writes nothing", async () => {
+    const owners = new MemoryBuildOwners();
+    const d = await placed(owners);
+    expect((await wanted(d, 'host-2')).run).toEqual([]);
+    expect(await owners.get(HASH)).toBeUndefined();
+    const w = await wanted(d, 'host-1');
+    expect(w.run.map((e: Body) => e.buildId)).toEqual([HASH]);
+    expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 0 });
+  });
+
+  it('leaves an existing record alone', async () => {
+    const owners = new MemoryBuildOwners();
+    await owners.ensure(HASH, 'host-1');
+    for (let e = 0; e < 3; e++) {
+      const to = e % 2 === 0 ? 'host-2' : 'host-1';
+      expect(await owners.move(HASH, e, to, 1e15, 0)).toBe('moved');
+    }
+    const d = await placed(owners);
+    expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+    await wanted(d, 'host-1');
+    expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+  });
+
+  it('answers as the no-owners deployment when the store fails, and logs the failure', async () => {
+    const base = await wanted(await placed(), 'host-1');
+    const owners = new MemoryBuildOwners();
+    owners.all = () => Promise.reject(new Error('redis down'));
+    const ensure = vi.spyOn(owners, 'ensure');
+    const d = await placed(owners);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await wanted(d, 'host-1')).toEqual(base);
+      expect(err).toHaveBeenCalledTimes(1);
+      expect(err).toHaveBeenCalledWith('build owner heal failed: redis down');
+    } finally {
+      err.mockRestore();
+    }
+    expect(ensure).not.toHaveBeenCalled();
   });
 });
 
