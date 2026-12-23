@@ -186,6 +186,21 @@ grep -qx "SH_WORKSPACE_ROOT=$SBX_SRV/workspaces/sbx_default" "$A" || fail "$A: S
 # Its own mock log: the checks below read what the two installs above logged.
 MAIN_LOG="$MOCK_LOG" MOCK_LOG="$TMP/mock-shared.log"
 mkdir -p "$TMP/shared"
+# Every directory here is on one device, and SBX_SHARED must be on another than SBX_SRV (spec §3):
+# a stat shim reports a device of its own for $TMP/shared and what is in it.
+SHARED_REAL="$(cd "$TMP/shared" && pwd -P)"
+mkdir -p "$TMP/devshim"
+printf '#!/usr/bin/env bash\nd=; last=; for a in "$@"; do [[ "$a" != %%d ]] || d=1; last="$a"; done\n[[ -z "$d" || ( "$last" != %q && "$last" != %q/* ) ]] || { echo 4242424; exit 0; }\nexec %q "$@"\n' \
+  "$SHARED_REAL" "$SHARED_REAL" "$(command -v stat)" >"$TMP/devshim/stat"
+chmod +x "$TMP/devshim/stat"
+# Without the shim, the shared directory is on SBX_SRV's device: refused, naming §3, before anything
+# is written.
+rc=0; SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" != 0 ]] || fail 'installed with SBX_SHARED on the same filesystem as SBX_SRV'
+grep -q 'is on the same filesystem as SBX_SRV .*spec §3.*fails closed at its own same-device check' "$TMP/out" ||
+  fail "the same-device refusal does not name spec §3 and why: $(cat "$TMP/out")"
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared.env" ]] || fail 'a same-device SBX_SHARED still wrote the worker env'
+NOSHIM_PATH="$PATH" PATH="$TMP/devshim:$PATH"
 SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_shared with SBX_SHARED'
 S="$SBX_ENV_DIR/workers/sbx_shared.env"
 grep -qx "SH_WORKSPACE_ROOT=$TMP/shared/workspaces/sbx_shared" "$S" || fail "$S: SH_WORKSPACE_ROOT is not under SBX_SHARED"
@@ -229,8 +244,8 @@ rmdir "$TMP/sh space" "$SBX_SRV/shared"
 SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_shared >"$TMP/out" 2>&1 || fail 'uninstall sbx_shared'
 grep -qF "left in place: $SR (shared workspace data: do not remove it by hand while another host may serve worker sbx_shared)" "$TMP/out" ||
   fail "the uninstall does not name the shared root: $(cat "$TMP/out")"
-MOCK_LOG="$MAIN_LOG"
-pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing, non-plain or SBX_SRV-overlapping one is refused; open shared leases refuse a re-install; the shared root keeps its mode and marker; uninstall names it; unset, as before'
+MOCK_LOG="$MAIN_LOG" PATH="$NOSHIM_PATH"
+pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; the shared root keeps its mode and marker; uninstall names it; unset, as before'
 
 # The jail is keyed by a short digest of the worker id, so the longest worker id SBX0 can have
 # (a 31-character template) still fits the VMs' API socket paths; too long a SBX_SRV is refused.

@@ -963,10 +963,17 @@ check_worker_target() {
   [[ -n "$FORCE" ]] || check_worker_idle "$id"
 }
 
+# dev_of PATH: the device number of the filesystem PATH is on (GNU stat on Linux, BSD stat elsewhere).
+# The install tests shim stat to put a directory on a device of its own.
+dev_of() { stat -c %d "$1" 2>/dev/null || stat -f %d "$1"; }
+
 # check_shared: SBX_SHARED, when set, is an existing directory named by a plain absolute path (it goes
 # into the worker env as a line of its own), and is neither SBX_SRV nor inside it nor around it: the
-# janitor frees SBX_SRV's workspaces, and only the owning worker may free a shared one. Sets
-# W_ROOT_BASE, the directory the workspace roots go in.
+# janitor frees SBX_SRV's workspaces, and only the owning worker may free a shared one. It is on another
+# filesystem than SBX_SRV, too (host failover spec §3): a worker binary from before shared mode ignores
+# SH_WORKSPACE_SHARED and would write the shared root with no attach gate, but it refuses to start
+# unless its snapshots, workspaces and jail share one device, so this layout makes it fail closed.
+# Sets W_ROOT_BASE, the directory the workspace roots go in.
 check_shared() {
   local shared srv
   W_ROOT_BASE="$SBX_SRV/workspaces"
@@ -977,6 +984,8 @@ check_shared() {
   srv="$(cd "$SBX_SRV" && pwd -P)" || die "cannot resolve SBX_SRV='$SBX_SRV'"
   [[ "$shared" != "$srv" && "$shared" != "$srv"/* && "$srv" != "$shared"/* ]] ||
     die "SBX_SHARED='$SBX_SHARED' ($shared) must not be SBX_SRV ($srv), inside it or contain it: SBX_SRV is this host's own storage"
+  [[ "$(dev_of "$shared")" != "$(dev_of "$srv")" ]] ||
+    die "SBX_SHARED='$SBX_SHARED' ($shared) is on the same filesystem as SBX_SRV ($srv): host failover spec §3 puts them on different storage, so that an older worker binary, which knows nothing of shared mode, fails closed at its own same-device check instead of writing the shared root unguarded"
   W_ROOT_BASE="$SBX_SHARED/workspaces"
 }
 
