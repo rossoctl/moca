@@ -1408,6 +1408,25 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
     expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
   });
 
+  it('writes no record for a build placed here that another host built, or that has no claim', async () => {
+    for (const claim of [{ host: 'host-2', at: 0 }, undefined]) {
+      const owners = new MemoryBuildOwners();
+      const ensure = vi.spyOn(owners, 'ensure');
+      const d = await placed(owners);
+      await d.templates!.update!(ID, async (cur) => ({
+        ...cur!,
+        builds: cur!.builds.map((x) => {
+          const { claim: _, ...rest } = x;
+          return claim ? { ...rest, claim } : rest;
+        }),
+      }));
+      const w = await wanted(d, 'host-1');
+      expect(w.run.map((e: Body) => e.buildId)).toEqual([HASH]);
+      expect(ensure).not.toHaveBeenCalled();
+      expect(await owners.get(HASH)).toBeUndefined();
+    }
+  });
+
   it('answers as the no-owners deployment when ensure rejects, and logs the failure', async () => {
     const base = await wanted(await placed(), 'host-1');
     const owners = new MemoryBuildOwners();

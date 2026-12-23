@@ -1848,9 +1848,12 @@ async function wantedAnswer(
   const egressOpen = new Set(
     egressAccepts(await hostSandboxes(deps, host, nowS), nowS).map((r) => r.worker),
   );
+  // The held builds this host built (claim.host): the only ones its poll heals a record for.
+  const builtHere = new Set<string>();
   for (const d of docs) {
     for (const b of d.builds) {
       if (!mine || mine.holds[b.buildId] === undefined || !hostManaged(b)) continue;
+      if (b.claim?.host === host) builtHere.add(b.buildId);
       const entry = { template: d.id, buildId: b.buildId, worker: b.worker };
       // A retired build has no lease and is never placed or graced: once its worker is idle (no
       // live sandbox, no pinned session's hold) it is stopped, then removed from the host with its
@@ -1918,15 +1921,22 @@ async function wantedAnswer(
       ((a.buildId as string) < (b.buildId as string) ? -1 : 1),
   );
   run.push(...keep);
-  // Every build this poll keeps on this host (placed here, or graced here) has an ownership record
-  // (host failover §6.2): a missing one is written {host, 0}. Placement is sticky to the host running
-  // a worker, so placed here is the host whose inventory shows it running, else placement's choice.
+  // Every build this poll keeps on this host (placed here, or graced here) and that this host built
+  // (its claim.host, the worker-token route's own rule) has an ownership record (host failover
+  // §6.2): a missing one is written {host, 0}. A build another host built, or one with no claim, is
+  // left to its builder: with worker tokens off, several hosts can hold one build, and a record
+  // naming one that did not build it would refuse the builder's token once tokens are on. Placement
+  // is sticky to the host running a worker, so placed here is the host whose inventory shows it
+  // running, else placement's choice.
   // Each build's own ensure, which writes nothing when a record exists: no read of every record ever
   // written, and a malformed record stops the heal at its own build rather than at that read.
   // Best effort: a store error is logged once and the answer, which never reads the records, stands.
   if (deps.buildOwners) {
     try {
-      for (const e of run) await deps.buildOwners.ensure(e.buildId as string, host);
+      for (const e of run) {
+        const id = e.buildId as string;
+        if (builtHere.has(id)) await deps.buildOwners.ensure(id, host);
+      }
     } catch (e) {
       console.error(`build owner heal failed: ${e instanceof Error ? e.message : String(e)}`);
     }

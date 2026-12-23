@@ -291,7 +291,9 @@ ownership record for every store build it places, whether or not failover is on.
 separate boot-time backfill: the wanted-state pass's heal is the backfill. That pass recomputes
 `place()` over every build each time a host agent asks (`wantedAnswer`, `host-handlers.ts`, every
 15 s), and it writes `{host, epoch: 0}` for every build it keeps on that host (placed or graced
-there) that lacks a record; a store error there is logged and the answer stands. So within one pass
+there) that lacks a record; a store error there is logged and the answer stands. It writes only
+for a build that host built (its `claim.host`, the worker-token route's own rule), never for one
+another host built or one with no claim; plan 3 widens this to the build's copies. So within one pass
 of the upgrade every placed build has a record, and by the time anyone turns failover on, all of
 them do. The same heal covers a record that goes missing later: a build placed by an older control
 plane during the rolling restart, or a Redis restore to a snapshot from before the feature. The
