@@ -21,17 +21,18 @@ import (
 // TestKillAllKillsAJailerMidRestore pins the self-fence's kill on the real launcher: a jailer
 // Restore has started is SIGKILLed by KillAll while Restore still waits on it, and a Restore
 // after KillAll is refused. The fake jailer holds a FIFO open; the test's read of it ends when
-// the process exits, which is the event the kill must cause.
+// the process exits, which is the event the kill must cause. It then blocks opening another
+// FIFO that the test never opens for writing, so only a kill ends it: no lifetime to outlast.
 func TestKillAllKillsAJailerMidRestore(t *testing.T) {
 	base := shortdir.New(t, "fckl", len("/firecracker/vm-99999999999999999999/root/run/firecracker.socket"))
-	started, held := filepath.Join(base, "started"), filepath.Join(base, "held")
-	for _, f := range []string{started, held} {
+	started, held, block := filepath.Join(base, "started"), filepath.Join(base, "held"), filepath.Join(base, "block")
+	for _, f := range []string{started, held, block} {
 		if err := syscall.Mkfifo(f, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	jailer := filepath.Join(base, "jailer")
-	script := "#!/bin/sh\nexec 3>" + held + "\necho >" + started + "\nexec sleep 300\n"
+	script := "#!/bin/sh\nexec 3>" + held + "\necho >" + started + "\nread _ <" + block + "\n"
 	if err := os.WriteFile(jailer, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake jailer: %v", err)
 	}
@@ -51,8 +52,8 @@ func TestKillAllKillsAJailerMidRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFirecrackerLauncher: %v", err)
 	}
-	// A test that fails before its own KillAll must not leave the fake jailer's sleep 300
-	// behind; after it, this kills nothing.
+	// A test that fails before its own KillAll must not leave the fake jailer blocked behind;
+	// after it, this kills nothing.
 	t.Cleanup(func() { lc.(groupKiller).KillAll() })
 	prevMkfs := mkfsExt4
 	var mkfsCalls atomic.Int32
@@ -118,7 +119,12 @@ func TestKillAllKillsAJailerMidRestore(t *testing.T) {
 // TestDestroyedVMLeavesTheLiveGroups: the VM's own kill removes its group, so a later KillAll
 // cannot signal a pid the kernel has since reused for an unrelated process group.
 func TestDestroyedVMLeavesTheLiveGroups(t *testing.T) {
-	cmd := exec.Command("sleep", "300")
+	// Blocks opening a FIFO the test never opens for writing: only Destroy's kill ends it.
+	block := filepath.Join(t.TempDir(), "block")
+	if err := syscall.Mkfifo(block, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", `read _ <"$1"`, "sh", block)
 	fcIsolateProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
