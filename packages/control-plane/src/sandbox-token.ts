@@ -284,6 +284,11 @@ export interface WorkerTokenClaims {
   host: string;
   /** The build id (`sha256:…`). */
   bld: string;
+  /**
+   * The build's ownership epoch (host failover §6.2), from its ownership record when the token was
+   * minted; absent on a token minted with no ownership store.
+   */
+  epoch?: number;
   iat: number;
   exp: number;
   jti: string;
@@ -296,6 +301,8 @@ export function mintWorkerToken(
     worker: string;
     host: string;
     buildId: string;
+    /** Written as the `epoch` claim only when given. */
+    epoch?: number;
     ttlSeconds: number;
     now: number;
   },
@@ -308,6 +315,7 @@ export function mintWorkerToken(
     sub: i.worker,
     host: i.host,
     bld: i.buildId,
+    ...(i.epoch !== undefined ? { epoch: i.epoch } : {}),
     iat: i.now,
     exp,
     jti,
@@ -315,7 +323,11 @@ export function mintWorkerToken(
   return { token: signer.signJws(WORKER_TOKEN_TYP, claims), exp, jti };
 }
 
-/** Every claim is required, and the token must be for the worker presenting it. */
+/**
+ * Every claim but `epoch` is required, and the token must be for the worker presenting it. `epoch`
+ * may be absent (minted with no ownership store); a present one is checked, so a malformed one never
+ * reads as absent.
+ */
 export function verifyWorkerToken(
   token: string,
   keys: Map<string, KeyObject>,
@@ -324,6 +336,7 @@ export function verifyWorkerToken(
   const c = verifyJws(token, keys, WORKER_TOKEN_TYP).claims;
   commonClaims(c, ['sub', 'host', 'bld'], opts, WORKER_TOKEN_AUDIENCE);
   if (!BUILD_ID_RE.test(c.bld as string)) bad('token has no valid bld');
+  if (c.epoch !== undefined && !isCount(c.epoch)) bad('token has no valid epoch');
   if (c.sub !== opts.worker) bad('token is for another worker');
   return {
     iss: c.iss as string,
@@ -331,6 +344,7 @@ export function verifyWorkerToken(
     sub: c.sub as string,
     host: c.host as string,
     bld: c.bld as string,
+    ...(c.epoch !== undefined ? { epoch: c.epoch as number } : {}),
     iat: c.iat as number,
     exp: c.exp as number,
     jti: c.jti as string,

@@ -1165,10 +1165,12 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    * issued only to the host that built it (`claim.host`, the control plane's own record, so listing
    * another host's build in an inventory gets nothing), while it still holds the snapshot: its last
    * inventory lists it, or it reported the build `built` after that inventory (a host with no
-   * inventory since the control plane started gets nothing until it sends one). Never for a declared
-   * template's worker, nor one not named from the build's handle (`W.id`). Each refusal issues
-   * nothing and has a fixed message; an issue is audited by its jti, never the token, and writes no
-   * provenance record (a token is a credential, not a lifecycle event).
+   * inventory since the control plane started gets nothing until it sends one), and, with an
+   * ownership store, while the build's ownership record names it: the token then carries the
+   * record's epoch (host failover §6.2). Never for a declared template's worker, nor one not named
+   * from the build's handle (`W.id`). Each refusal issues nothing and has a fixed message; an issue
+   * is audited by its jti, never the token, and writes no provenance record (a token is a
+   * credential, not a lifecycle event).
    */
   hostWorkerToken: async (ctx, deps) => {
     const host = hostOf(ctx);
@@ -1208,11 +1210,18 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const builtSince = build.builtAt !== undefined && st !== undefined && build.builtAt >= st.at;
     if (st?.holds[build.buildId] === undefined && !builtSince)
       throw new CpError('forbidden', "this host's last inventory does not hold this build");
+    // The ownership record (host failover §6.2), written {host, 0} on the build's first issue: a
+    // build moved to another host is no longer this host's to run. A store error propagates, so the
+    // route fails and the agent asks again at its next poll.
+    const owner = await deps.buildOwners?.ensure(build.buildId, host);
+    if (owner && owner.host !== host)
+      throw new CpError('forbidden', 'this host does not own this build');
     const { token, exp, jti } = mintWorkerToken(deps.signer, {
       iss: sandbox.issuer,
       worker,
       host,
       buildId: build.buildId,
+      ...(owner ? { epoch: owner.epoch } : {}),
       ttlSeconds: deps.config.workerTokenTtlS ?? DEFAULT_WORKER_TOKEN_TTL_S,
       now: seconds(deps),
     });

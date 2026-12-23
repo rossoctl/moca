@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
 import { buildJobSpec, declaredWorkers, HostRegistry, workerIdOf } from '../src/host-handlers.js';
+import { MemoryBuildOwners } from '../src/build-owner.js';
 import { verifyWorkerToken } from '../src/sandbox-token.js';
 import {
   templateHostsFromEnv,
@@ -1298,6 +1299,60 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     // With no sandbox config, there is no issuer to sign for.
     d.config.sandbox = undefined;
     expect(await refusal(d, 'host-1', worker)).toEqual(OFF);
+  });
+
+  describe("with the build's ownership record (host failover §6.2)", () => {
+    /** Built by host-1, which holds it; the deps carry a fresh MemoryBuildOwners. */
+    async function owned() {
+      const b = await built();
+      const owners = new MemoryBuildOwners();
+      b.d.buildOwners = owners;
+      await inventory(b.d, 'host-1', [HASH]);
+      return { ...b, owners };
+    }
+    const claimsOf = (d: TestDeps, body: Body, worker: string) =>
+      verifyWorkerToken(body.token, d.verifyKeys, { issuer: ISSUER, worker, now: NOW_S });
+    const issued = (d: TestDeps) =>
+      [...d.streams.values()].flat().filter((e) => e.decision === 'worker_token_issued');
+
+    it('writes {host-1, 0} on the first issue to the building host, and the token carries epoch 0', async () => {
+      const { d, worker, owners } = await owned();
+      expect(await owners.get(HASH)).toBeUndefined();
+      const r = await tokenOf(d, 'host-1', worker);
+      expect(r.status).toBe(200);
+      expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 0 });
+      expect(claimsOf(d, r.body as Body, worker).epoch).toBe(0);
+    });
+
+    it('refuses the building host once the build has moved away, and audits nothing', async () => {
+      const { d, worker, owners } = await owned();
+      expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+      expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+      const before = issued(d).length;
+      expect(await refusal(d, 'host-1', worker)).toEqual({
+        code: 'forbidden',
+        message: 'this host does not own this build',
+      });
+      expect(issued(d).length).toBe(before);
+      expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 1 });
+    });
+
+    it("carries the record's epoch: 2 after a move away and back", async () => {
+      const { d, worker, owners } = await owned();
+      await owners.ensure(HASH, 'host-1');
+      expect(await owners.move(HASH, 0, 'host-2', 1e15, 0)).toBe('moved');
+      expect(await owners.move(HASH, 1, 'host-1', 1e15, 0)).toBe('moved');
+      const r = await tokenOf(d, 'host-1', worker);
+      expect(r.status).toBe(200);
+      expect(claimsOf(d, r.body as Body, worker).epoch).toBe(2);
+    });
+
+    it('mints no epoch claim with no ownership store, as before', async () => {
+      const { d, worker } = await built();
+      await inventory(d, 'host-1', [HASH]);
+      const r = await tokenOf(d, 'host-1', worker);
+      expect('epoch' in claimsOf(d, r.body as Body, worker)).toBe(false);
+    });
   });
 });
 

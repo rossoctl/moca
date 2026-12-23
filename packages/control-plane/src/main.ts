@@ -1,6 +1,7 @@
 import { ProvenanceStore } from './provenance.js';
 import { FilePolicyStore } from './template-policy-store.js';
 import { HostRegistry } from './host-handlers.js';
+import { RedisBuildOwners, type OwnerRedisLike } from './build-owner.js';
 import { templateHostsFromEnv, workerTokensFromEnv } from './host-config.js';
 import type { PolicyStore } from './template-policy.js';
 import { MembersStore } from './members.js';
@@ -1015,6 +1016,8 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
     // Readiness (template lifecycle spec §3.3) from the relay's presence records, which the relay
     // writes into this same Redis on either profile.
     presence: redisPresenceReader(client as unknown as PresenceRedisLike),
+    // Kept with failover off too (host failover spec §6.2), so turning it on finds every record.
+    buildOwners: new RedisBuildOwners(client as unknown as OwnerRedisLike),
     ...stores,
     // Each host's narrowing (#1210) applies from its first inventory after the start.
     hosts: new HostRegistry(stores.hostLimits?.all()),
