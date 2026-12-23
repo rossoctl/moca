@@ -562,6 +562,12 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	// /dev/vdb until the golden image is built with that drive already attached.
 	phPrep = time.Since(phaseStart)
 	imgPath := l.WorkspaceImage(req.WorkspaceDir)
+	// After a self-fence's KillAll, no new workspace image: in shared mode it would be a write
+	// to the shared root after the fence, which only Close's teardown may still make. A
+	// restore already past this check is refused at its jailer's start (live.add) instead.
+	if l.live.wasKilled() {
+		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: %w", req.ID, errLauncherKilled), cleanup())
+	}
 	if err := ensureWorkspaceImage(ctx, imgPath, l.opts.WorkspaceImageBytes); err != nil {
 		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: workspace image: %w", req.ID, err), cleanup())
 	}

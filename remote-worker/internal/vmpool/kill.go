@@ -54,6 +54,13 @@ func (g *liveGroups) add(pid int) bool {
 	return true
 }
 
+// wasKilled reports whether killAll has run.
+func (g *liveGroups) wasKilled() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.killed
+}
+
 // remove forgets pid's group. Nil-safe, for a VM built without a launcher.
 func (g *liveGroups) remove(pid int) {
 	if g == nil {
