@@ -1921,14 +1921,12 @@ async function wantedAnswer(
   // Every build this poll keeps on this host (placed here, or graced here) has an ownership record
   // (host failover §6.2): a missing one is written {host, 0}. Placement is sticky to the host running
   // a worker, so placed here is the host whose inventory shows it running, else placement's choice.
+  // Each build's own ensure, which writes nothing when a record exists: no read of every record ever
+  // written, and a malformed record stops the heal at its own build rather than at that read.
   // Best effort: a store error is logged once and the answer, which never reads the records, stands.
   if (deps.buildOwners) {
     try {
-      const have = await deps.buildOwners.all();
-      for (const e of run) {
-        const id = e.buildId as string;
-        if (!have.has(id)) await deps.buildOwners.ensure(id, host);
-      }
+      for (const e of run) await deps.buildOwners.ensure(e.buildId as string, host);
     } catch (e) {
       console.error(`build owner heal failed: ${e instanceof Error ? e.message : String(e)}`);
     }

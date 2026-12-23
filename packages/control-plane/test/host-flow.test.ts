@@ -1397,11 +1397,21 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
     expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
   });
 
-  it('answers as the no-owners deployment when the store fails, and logs the failure', async () => {
+  it('reads no record but the builds it heals', async () => {
+    const owners = new MemoryBuildOwners();
+    const all = vi.spyOn(owners, 'all');
+    const ensure = vi.spyOn(owners, 'ensure');
+    const d = await placed(owners);
+    await wanted(d, 'host-1');
+    expect(all).not.toHaveBeenCalled();
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
+  });
+
+  it('answers as the no-owners deployment when ensure rejects, and logs the failure', async () => {
     const base = await wanted(await placed(), 'host-1');
     const owners = new MemoryBuildOwners();
-    owners.all = () => Promise.reject(new Error('redis down'));
-    const ensure = vi.spyOn(owners, 'ensure');
+    const ensure = vi.spyOn(owners, 'ensure').mockRejectedValue(new Error('redis down'));
     const d = await placed(owners);
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
@@ -1411,7 +1421,7 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
     } finally {
       err.mockRestore();
     }
-    expect(ensure).not.toHaveBeenCalled();
+    expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
   });
 });
 
