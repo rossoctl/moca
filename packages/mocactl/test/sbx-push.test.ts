@@ -34,6 +34,7 @@ import {
   DEFAULT_MAX_PUSH,
   MAX_FILE,
   MAX_STDIN,
+  NoGitError,
   PushError,
   UnpulledError,
   advanceBaseline,
@@ -977,10 +978,17 @@ describe('pull (SBX0 §6.2, §10.3)', () => {
   });
 
   it('reports a failing sandbox command with its stderr', async () => {
-    const { exec } = localWorkspace({ without: ['git'] });
+    const { exec } = localWorkspace({ without: ['tar', 'python3'] });
     await expect(pushTree(exec, await planPush(repo()))).rejects.toThrow(
-      /the push \(part 1 of 1\) failed in the sandbox: .*git: command not found/,
+      /the push \(part 1 of 1\) failed in the sandbox: .*python3: command not found/,
     );
+  });
+
+  it('refuses a guest without git before it empties the workspace', async () => {
+    const { ws, exec } = localWorkspace({ without: ['git'] });
+    writeFileSync(join(ws, 'keep.txt'), 'kept\n');
+    await expect(pushTree(exec, await planPush(repo()))).rejects.toThrow(NoGitError);
+    expect(readFileSync(join(ws, 'keep.txt'), 'utf8')).toBe('kept\n');
   });
 });
 

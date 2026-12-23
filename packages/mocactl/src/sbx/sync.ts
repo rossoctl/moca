@@ -24,6 +24,7 @@ import {
   displayWidth,
   failed,
   namedText,
+  removeSandbox,
   SBX_EXIT,
   type SbxCtx,
 } from './commands.js';
@@ -50,6 +51,8 @@ import {
   isPromptPath,
   listChanges,
   MAX_STDOUT,
+  NO_GIT_TEXT,
+  NoGitError,
   patchChanges,
   planPush,
   pushTree,
@@ -643,6 +646,36 @@ async function findOrCreate(
 }
 
 /**
+ * `up` on a template whose guest has no git: the push changed nothing. A sandbox created for this
+ * `up` is removed and its binding with it, so nothing is left behind; a reused one is left as it was.
+ */
+async function noGitUp(
+  c: SbxCtx,
+  root: string,
+  s: SbxSandbox,
+  reused: boolean,
+  factory: ExecFactory | undefined,
+): Promise<number> {
+  const id = sanitizeRemote(s.id);
+  if (reused) {
+    say(c, `${NO_GIT_TEXT}; ${id} was left as it was`);
+    return SBX_EXIT.failed;
+  }
+  try {
+    await removeSandbox(c, s.id, factory);
+  } catch {
+    say(
+      c,
+      `${NO_GIT_TEXT}; ${id}, created for this up, could not be removed: run mocactl sbx rm ${id}`,
+    );
+    return SBX_EXIT.failed;
+  }
+  rmSync(join(root, '.sbx', 'sandbox.json'), { force: true });
+  say(c, `${NO_GIT_TEXT}; removed ${id}, created for this up`);
+  return SBX_EXIT.failed;
+}
+
+/**
  * `mocactl sbx up` (SBX0 §6.1): in a git repository, find or create its sandbox, bind it in
  * `.sbx/sandbox.json`, and push the working tree -- unless a reused sandbox holds changes not yet
  * pulled, which are left untouched with a warning.
@@ -723,11 +756,16 @@ export async function cmdUp(
     say(c, err.message);
     return SBX_EXIT.failed;
   }
+  let noGit = false;
   const code = await withExec(c, s.id, factory, async (x) => {
     try {
       // A reused sandbox is checked in the Exec that empties it; a new one has nothing to lose.
       await doPush(c, x, s.id, p, reused);
     } catch (err) {
+      if (err instanceof NoGitError) {
+        noGit = true;
+        return SBX_EXIT.failed;
+      }
       if (!(err instanceof UnpulledError)) throw err;
       say(
         c,
@@ -737,6 +775,7 @@ export async function cmdUp(
     }
     return SBX_EXIT.ok;
   });
+  if (noGit) return noGitUp(c, root, s, reused, factory);
   if (code !== SBX_EXIT.ok) return code;
   if (!f.noAgentConfig) {
     try {

@@ -1100,6 +1100,20 @@ export async function cmdRm(
 }
 
 /**
+ * `sbx rm`'s removal without its output: end the lease and release the workspace on the worker,
+ * delete, and forget the sandbox's notices. Throws the DELETE's error.
+ */
+export async function removeSandbox(
+  c: SbxCtx,
+  id: string,
+  factory: ExecFactory | undefined,
+): Promise<void> {
+  await endOnWorker(c, id, factory);
+  await c.api.deleteSandbox(id);
+  forgetNotices(c.rt.paths.stateDir, id);
+}
+
+/**
  * `sbx egress`: a sandbox's egress, as its KVM host's proxy logged it. Text: the
  * summary per host, then whether the log is complete, whether it is sealed (final: the control
  * plane takes no more events, 600 s after the sandbox ended) and its digest. `--json`: every event and the

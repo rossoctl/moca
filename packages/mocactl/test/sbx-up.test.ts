@@ -99,6 +99,32 @@ describe('mocactl sbx up (SBX0 §6.1)', () => {
     expect(binding(h.r).template).toBe('default');
   });
 
+  it('refuses a template whose guest has no git, and removes the sandbox it created', async () => {
+    const h = harness({ ws: { without: ['git'] } });
+    expect(await h.run(['up', '--template', 'py'])).not.toBe(0);
+    expect(h.err()).toMatch(
+      /has no git, which sbx up and sbx push need.*; removed .* created for this up/,
+    );
+    // Removed as sbx rm removes it: its workspace released on the worker, then deleted.
+    expect(h.ws.calls().released).toBe(1);
+    expect(h.cp.calls.some((c) => c.method === 'DELETE' && c.path === `/v1/sandboxes/${NEW}`)).toBe(
+      true,
+    );
+    expect(existsSync(join(h.r, '.sbx/sandbox.json'))).toBe(false);
+  });
+
+  it('refuses a reused sandbox whose guest has no git, and leaves it as it was', async () => {
+    const r0 = repo();
+    const h = harness({
+      boxes: [sandbox({ id: SBX, labels: { project: await repoId(r0) } })],
+      ws: { without: ['git'] },
+    });
+    expect(await h.run(['up'], { cwd: r0 })).not.toBe(0);
+    expect(h.err()).toMatch(new RegExp(`has no git, .*; ${SBX} was left as it was`));
+    expect(h.cp.calls.some((c) => c.method === 'DELETE')).toBe(false);
+    expect(binding(r0).id).toBe(SBX);
+  });
+
   it('reuses the bound sandbox when it is ready, and pushes again', async () => {
     const h = harness();
     expect(await h.run(['up', '--template', 'node22'])).toBe(0);
