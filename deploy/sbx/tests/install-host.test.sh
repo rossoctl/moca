@@ -237,6 +237,18 @@ sed -i.bak 's/^SH_WORKSPACE_SHARED=1$/SH_WORKSPACE_SHARED=yes/' "$S" && rm -f "$
 ! bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-installed a worker with SH_WORKSPACE_SHARED=yes without SBX_SHARED'
 grep -q "SBX_SHARED is unset" "$TMP/out" || fail "SH_WORKSPACE_SHARED=yes was not read as shared: $(cat "$TMP/out")"
 cp "$TMP/shared-env.before" "$S"
+# So is one with SBX_SHARED naming another directory than the one the root is under, --force or not:
+# the root would move beside the data.
+mkdir -p "$TMP/shared/other"
+for force in '' --force; do
+  rc=0; SBX_SHARED="$TMP/shared/other" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default $force >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" != 0 ]] || fail "re-installed a shared worker with SBX_SHARED naming another directory (${force:-no --force})"
+  grep -qF "SH_WORKSPACE_ROOT=$SR" "$TMP/out" && grep -qF "would move it to $TMP/shared/other/workspaces/sbx_shared" "$TMP/out" ||
+    fail "the moved shared root refusal does not name both roots: $(cat "$TMP/out")"
+  cmp -s "$S" "$TMP/shared-env.before" || fail "a refused shared re-install with another SBX_SHARED changed $S"
+done
+[[ ! -e "$TMP/shared/other/workspaces" ]] || fail 'a refused shared re-install created a root under the other SBX_SHARED'
+rmdir "$TMP/shared/other"
 # A missing directory is refused, naming SBX_SHARED, before anything is written.
 : >"$MOCK_LOG"
 rc=0; SBX_SHARED="$TMP/missing" bash "$INSTALL" "$(bundle sbx_shared2)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
@@ -260,7 +272,7 @@ SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_shared >"$TMP/out" 2>&1
 grep -qF "left in place: $SR (shared workspace data: do not remove it by hand while another host may serve worker sbx_shared)" "$TMP/out" ||
   fail "the uninstall does not name the shared root: $(cat "$TMP/out")"
 MOCK_LOG="$MAIN_LOG" PATH="$NOSHIM_PATH"
-pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
+pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED or with another one, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
 
 # The jail is keyed by a short digest of the worker id, so the longest worker id SBX0 can have
 # (a 31-character template) still fits the VMs' API socket paths; too long a SBX_SRV is refused.
