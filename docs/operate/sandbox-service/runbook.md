@@ -712,7 +712,8 @@ kubectl logs deployment/sandbox-relay -c sandbox-relay -n <namespace> --since=1h
 
 **Health checks.** The control plane's readiness probe is `/readyz`, which fails with
 `503 redis_unavailable` when Redis is not ready or does not answer within 500 ms. Its liveness
-probe, `/healthz`, does not depend on Redis, so a Redis outage does not restart it. The relay has
+probe, `/healthz`, does not depend on Redis, so a Redis outage does not restart it. A startup probe
+on `/healthz` gives a slow first start 120 s before liveness applies. The relay has
 no health endpoint: its probes are TCP on the attach port. Redis is probed with `redis-cli ping`.
 
 **Worth alerting on:** a `workers not attached` list that is not `none`; repeated
