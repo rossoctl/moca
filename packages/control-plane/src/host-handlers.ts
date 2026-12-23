@@ -265,6 +265,9 @@ export interface HostState {
  * when it changes, so placement, preemption, a lease's default length and the hosts block all
  * read the narrowed limits through `limits`, and none of them needs to know a narrowing exists.
  */
+/** How often an unchanged `copy not assigned` line is logged again, seconds (logCopyRefusal). */
+export const COPY_REFUSAL_LOG_S = 3600;
+
 export class HostRegistry {
   private readonly hosts = new Map<string, HostState>();
   /** host id -> the admin's narrowing (host-limits.ts), as the hosts store holds it. */
@@ -278,6 +281,40 @@ export class HostRegistry {
    * (holdPinnedWorker). In memory, as the host state: a restart forgets it until the next turn.
    */
   private readonly sessionUse = new Map<string, { worker: string; until: number }>();
+  /**
+   * `${host} ${buildId}` -> when the wanted pass last listed `copy` of that build to that host
+   * (epoch s): a host whose last inventory is no later may still be copying it (unpublishFor). In
+   * memory: after a restart a host counts as possibly copying until it reports again.
+   */
+  private readonly copyListedAt = new Map<string, number>();
+  /** `${host} ${buildId}` -> the last `copy not assigned` line logged, and when (logCopyRefusal). */
+  private readonly copyRefusals = new Map<string, { line: string; at: number }>();
+  copyListed(host: string, buildId: string, nowS: number): void {
+    this.copyListedAt.set(`${host} ${buildId}`, nowS);
+  }
+  /**
+   * Whether the host may still be copying the build: it has not reported since this control plane
+   * started, or `copy` of the build was listed to it no earlier than its last inventory (the agent
+   * sends none while it copies; it reports the build held, or fails, before its next one).
+   */
+  mayBeCopying(host: string, buildId: string): boolean {
+    const st = this.hosts.get(host);
+    if (!st) return true;
+    const listed = this.copyListedAt.get(`${host} ${buildId}`);
+    return listed !== undefined && listed >= st.at;
+  }
+  /**
+   * Whether to log this `copy not assigned` line: when it differs from the last one logged for its
+   * (host, build), or COPY_REFUSAL_LOG_S after it. The held wanted reads re-read every few seconds,
+   * and an ineligible host stays so for long: the same figures are logged once an hour at most.
+   */
+  logCopyRefusal(host: string, buildId: string, line: string, nowS: number): boolean {
+    const key = `${host} ${buildId}`;
+    const last = this.copyRefusals.get(key);
+    if (last && last.line === line && nowS - last.at < COPY_REFUSAL_LOG_S) return false;
+    this.copyRefusals.set(key, { line, at: nowS });
+    return true;
+  }
   /** Stores a host's state from its inventory: `st.limits` as reported, narrowed here. */
   set(id: string, st: HostState): void {
     const { reported: _old, ...rest } = st;
@@ -2141,23 +2178,29 @@ async function distributionOf(
     docs,
     host,
     (deps.hosts?.all() ?? []).map(([, h]) => h.holds),
+    (h, id) => deps.hosts?.mayBeCopying(h, id) ?? true,
   );
   const copy: CopyEntry[] = [];
   if (!views.some((v) => v.id === host)) return { publish, copy, unpublish };
   const margin = deps.config.copyDiskMarginGb ?? DEFAULT_COPY_DISK_MARGIN_GB;
   const c = copiesFor(docs, host, mine, nowS, margin);
   copy.push(...c.listed);
-  for (const line of c.notAssigned) console.error(line);
-  if (c.assign.length === 0) return { publish, copy, unpublish };
+  for (const n of c.notAssigned)
+    if (deps.hosts?.logCopyRefusal(host, n.buildId, n.line, nowS) ?? true) console.error(n.line);
+  const listed = () => {
+    for (const e of copy) deps.hosts?.copyListed(host, e.buildId, nowS);
+    return { publish, copy, unpublish };
+  };
+  if (c.assign.length === 0) return listed();
   const byDoc = new Map<string, CopyEntry[]>();
   for (const e of c.assign) byDoc.set(e.template, [...(byDoc.get(e.template) ?? []), e]);
   await activationLock(cat).run('activation', async () => {
     const t = seconds(deps);
     for (const [id, entries] of byDoc) {
-      let listed: CopyEntry[] = [];
+      let got: CopyEntry[] = [];
       try {
         await cat.update(id, async (cur) => {
-          listed = [];
+          got = [];
           if (!cur) throw new CpError('unknown_build', `template ${id} is gone`);
           const want = new Set(entries.map((e) => e.buildId));
           const done = new Set<string>();
@@ -2180,15 +2223,15 @@ async function distributionOf(
             };
             const a = b.copies && Object.hasOwn(b.copies, host) ? b.copies[host] : undefined;
             if (a) {
-              if (copyRelisted(a, t)) listed.push(entry);
+              if (copyRelisted(a, t)) got.push(entry);
               return b;
             }
-            listed.push(entry);
+            got.push(entry);
             return { ...b, copies: { ...b.copies, [host]: { at: t } } };
           });
           return { ...cur, builds };
         });
-        copy.push(...listed);
+        copy.push(...got);
       } catch (err) {
         console.error(
           `copy assignment failed: template ${id} to host ${host}: ${(err as Error)?.message ?? String(err)}`,
@@ -2196,5 +2239,5 @@ async function distributionOf(
       }
     }
   });
-  return { publish, copy, unpublish };
+  return listed();
 }

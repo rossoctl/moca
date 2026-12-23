@@ -7,13 +7,19 @@ import { activationLock } from '../src/activation-lock.js';
 import {
   COPY_RETRY_S,
   copiesFor,
+  sizeGbOf,
   copyEligible,
   publishFor,
   unpublishFor,
   type DistHost,
 } from '../src/distribution.js';
 import { HANDLERS } from '../src/handlers.js';
-import { HOST_STALE_S, HostRegistry, wantedVersion } from '../src/host-handlers.js';
+import {
+  COPY_REFUSAL_LOG_S,
+  HOST_STALE_S,
+  HostRegistry,
+  wantedVersion,
+} from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import {
   FileTemplateCatalog,
@@ -450,7 +456,10 @@ describe('copiesFor (host failover §5)', () => {
       listed: [],
       assign: [],
       notAssigned: [
-        `copy not assigned: build ${BUILD} to host host-b: 100 GiB free, 10 GiB build, floor 81 + margin 10`,
+        {
+          buildId: BUILD,
+          line: `copy not assigned: build ${BUILD} to host host-b: 100 GiB free, 10 GiB build, floor 81 + margin 10`,
+        },
       ],
     });
   });
@@ -500,6 +509,60 @@ describe('copiesFor (host failover §5)', () => {
   });
 });
 
+describe('copiesFor counts the copies pending on the host (host failover §5)', () => {
+  const B = [hash('1'), hash('2'), hash('3')];
+  const twelve = (buildId: string, copies?: TemplateBuild['copies']) => ({
+    buildId,
+    worker: `w${buildId.slice(7, 8)}`,
+    dist: { snapshot: `s${buildId.slice(7, 8)}`, sizeBytes: 12 * GiB, at: NOW_S },
+    ...(copies ? { copies } : {}),
+  });
+  const ids = (es: { buildId: string }[]) => es.map((e) => e.buildId);
+
+  it('assigns one of three 12 GiB builds to a host with 50 GiB free, floor 20, margin 10', () => {
+    const c = copiesFor(
+      [docOf(...B.map((b) => twelve(b)))],
+      'host-b',
+      hostOf({ diskFreeGb: 50 }),
+      NOW_S,
+      10,
+    );
+    // 50 - 12 - 10 = 28 >= 20; with it pending, 50 - 12 - 12 - 10 = 16 < 20.
+    expect(ids(c.assign)).toEqual([B[0]]);
+    expect(ids(c.notAssigned)).toEqual([B[1], B[2]]);
+    expect(c.notAssigned[0]!.line).toBe(
+      `copy not assigned: build ${B[1]} to host host-b: 50 GiB free, 12 GiB pending, 12 GiB build, floor 20 + margin 10`,
+    );
+  });
+
+  it('counts an assignment made on an earlier pass that has not landed yet', () => {
+    const doc = docOf(twelve(B[0]!, { 'host-b': { at: NOW_S } }), twelve(B[1]!), twelve(B[2]!));
+    const c = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 50 }), NOW_S, 10);
+    expect(ids(c.listed)).toEqual([B[0]]);
+    expect(c.assign).toEqual([]);
+  });
+
+  it('once the first copy lands (held, less free), judges the rest by the rule alone', () => {
+    const doc = docOf(twelve(B[0]!, { 'host-b': { at: NOW_S } }), twelve(B[1]!), twelve(B[2]!));
+    // 38 - 12 - 10 = 16 < 20: still no room for the second.
+    expect(
+      copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 38 }, [B[0]!]), NOW_S, 10).assign,
+    ).toEqual([]);
+    // 44 - 12 - 10 = 22 >= 20: room for one more, not two.
+    const c = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 44 }, [B[0]!]), NOW_S, 10);
+    expect(ids(c.assign)).toEqual([B[1]]);
+    expect(ids(c.notAssigned)).toEqual([B[2]]);
+  });
+
+  it('does not count a failed assignment as pending', () => {
+    const failed = { code: 'disk' as const, reason: 'full', at: NOW_S };
+    const doc = docOf(twelve(B[0]!, { 'host-b': { at: NOW_S, failed } }), twelve(B[1]!));
+    const c = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 42 }), NOW_S, 10);
+    expect(ids(c.assign)).toEqual([B[1]]);
+    expect(sizeGbOf(12 * GiB)).toBe(12);
+  });
+});
+
 describe('unpublishFor (host failover §5)', () => {
   const retired = { status: 'retired' as const, dist: DIST };
 
@@ -516,6 +579,21 @@ describe('unpublishFor (host failover §5)', () => {
 
   it('waits while a build with the same build id is registered (a rebuild)', () => {
     expect(unpublishFor([docOf(retired, {})], 'host-a', [{}])).toEqual([]);
+  });
+
+  it('waits while an assigned host may still be copying it, not for a failed assignment', () => {
+    const copies = { 'host-b': { at: NOW_S } };
+    const failed = {
+      'host-b': { at: NOW_S, failed: { code: 'disk' as const, reason: 'r', at: NOW_S } },
+    };
+    const copying = (h: string, id: string) => h === 'host-b' && id === BUILD;
+    expect(unpublishFor([docOf({ ...retired, copies })], 'host-a', [{}], copying)).toEqual([]);
+    expect(unpublishFor([docOf({ ...retired, copies })], 'host-a', [{}], () => false)).toHaveLength(
+      1,
+    );
+    expect(
+      unpublishFor([docOf({ ...retired, copies: failed })], 'host-a', [{}], copying),
+    ).toHaveLength(1);
   });
 
   it('lists no registered build and no build without a dist copy', () => {
@@ -665,6 +743,66 @@ describe('the wanted answer: publish, copy and unpublish (host failover §5)', (
     expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
     await inventory(d, 'host-b', []);
     expect((await wanted(d, 'host-a')).unpublish).toEqual([{ buildId: BUILD, snapshot: 'snap-1' }]);
+  });
+
+  it('logs an unchanged refusal once, a changed one again, and the same one again after an hour', async () => {
+    const { d, cat, advance } = setup();
+    await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+    await inventory(d, 'host-b', [], { diskFreeGb: 30 });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const lines = () =>
+      log.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('copy not assigned'));
+    try {
+      await wanted(d, 'host-b');
+      await wanted(d, 'host-b');
+      expect(lines()).toHaveLength(1);
+      await inventory(d, 'host-b', [], { diskFreeGb: 29 });
+      await wanted(d, 'host-b');
+      await wanted(d, 'host-b');
+      expect(lines()).toHaveLength(2);
+      expect(lines()[1]).toContain('29 GiB free');
+      advance(COPY_REFUSAL_LOG_S - 1);
+      await inventory(d, 'host-b', [], { diskFreeGb: 29 });
+      await wanted(d, 'host-b');
+      expect(lines()).toHaveLength(2);
+      advance(1);
+      await inventory(d, 'host-b', [], { diskFreeGb: 29 });
+      await wanted(d, 'host-b');
+      expect(lines()).toHaveLength(3);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('waits to unpublish while a host it listed the copy to has not reported since (Review M2)', async () => {
+    const { d, cat, advance } = setup();
+    await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+    await inventory(d, 'host-a', []);
+    await inventory(d, 'host-b', []);
+    expect((await wanted(d, 'host-b')).copy).toHaveLength(1);
+    // Retired while host-b copies it: host-b holds nothing yet, and sends no inventory mid-copy.
+    await cat.update('t1', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) => ({ ...b, status: 'retired' as const })),
+    }));
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
+    advance(1);
+    // Its next inventory comes after the copy ended (held, then removed, or failed): not held now.
+    await inventory(d, 'host-b', []);
+    expect((await wanted(d, 'host-a')).unpublish).toEqual([{ buildId: BUILD, snapshot: 'snap-1' }]);
+  });
+
+  it('waits to unpublish for an assigned host that has not reported since a restart', async () => {
+    const { d, cat } = setup();
+    await seed(cat, {
+      status: 'retired',
+      dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S } },
+    });
+    await inventory(d, 'host-a', []);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
+    await inventory(d, 'host-b', []);
+    expect((await wanted(d, 'host-a')).unpublish).toHaveLength(1);
   });
 
   it('changes the wanted version when a copy is listed', async () => {

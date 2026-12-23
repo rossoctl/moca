@@ -90,10 +90,16 @@ export const sizeGbOf = (sizeBytes: number): number => Math.ceil(sizeBytes / 2 *
 /**
  * The disk rule (spec §5): a host may be assigned a copy only if what is left after it and the
  * margin is at least its floor, `diskFreeGb - ceil(size / 2^30) - margin >= diskFloorGb`, both
- * figures from its last inventory. A copy never evicts anything.
+ * figures from its last inventory. A copy never evicts anything. `pendingGb`: the copies already
+ * assigned to the host that have not landed, which the reported free disk does not count yet.
  */
-export function copyEligible(st: DistHost, sizeBytes: number, marginGb: number): boolean {
-  return st.limits.diskFreeGb - sizeGbOf(sizeBytes) - marginGb >= st.limits.diskFloorGb;
+export function copyEligible(
+  st: DistHost,
+  sizeBytes: number,
+  marginGb: number,
+  pendingGb = 0,
+): boolean {
+  return st.limits.diskFreeGb - pendingGb - sizeGbOf(sizeBytes) - marginGb >= st.limits.diskFloorGb;
 }
 
 /**
@@ -131,6 +137,12 @@ export function publishFor(
   return [...out.values()];
 }
 
+/** A copy the host was not assigned for lack of disk: the build, and the line to log. */
+export interface NotAssigned {
+  buildId: string;
+  line: string;
+}
+
 /**
  * `copy`, for a shared host that is not the builder and does not hold the build, of each
  * registered, host-managed build with a dist copy:
@@ -138,6 +150,9 @@ export function publishFor(
  * - `assign`: it has none and the host is eligible (copyEligible): the caller writes the
  *   assignment, then lists it;
  * - `notAssigned`: it has none and the host is not eligible: one log line each, retried next pass.
+ * Eligibility counts the copies pending on the host (assigned, not failed, not held yet) and those
+ * assigned earlier in this pass, so several copies judged against one reported free figure never
+ * overcommit the disk together.
  * A retired build gets nothing (an assignment made before it retired is not copied), and a host
  * that is not `shared` gets nothing, though its assignments are kept.
  */
@@ -147,33 +162,49 @@ export function copiesFor(
   st: DistHost,
   nowS: number,
   marginGb: number,
-): { listed: CopyEntry[]; assign: CopyEntry[]; notAssigned: string[] } {
-  const out = { listed: [] as CopyEntry[], assign: [] as CopyEntry[], notAssigned: [] as string[] };
+): { listed: CopyEntry[]; assign: CopyEntry[]; notAssigned: NotAssigned[] } {
+  const out = {
+    listed: [] as CopyEntry[],
+    assign: [] as CopyEntry[],
+    notAssigned: [] as NotAssigned[],
+  };
   if (st.limits.shared !== true) return out;
+  const candidates: { entry: CopyEntry; a: CopyAssignment | undefined }[] = [];
   const seen = new Set<string>();
   for (const d of docs) {
     for (const b of d.builds) {
       if (!registered(b) || !b.dist || b.claim?.host === host || seen.has(b.buildId)) continue;
       if (st.holds[b.buildId] !== undefined) continue;
       seen.add(b.buildId);
-      const entry: CopyEntry = {
-        template: d.id,
-        buildId: b.buildId,
-        worker: b.worker,
-        snapshot: b.dist.snapshot,
-        sizeBytes: b.dist.sizeBytes,
-      };
       const a = b.copies && Object.hasOwn(b.copies, host) ? b.copies[host] : undefined;
-      if (a) {
-        if (copyRelisted(a, nowS)) out.listed.push(entry);
-      } else if (copyEligible(st, b.dist.sizeBytes, marginGb)) {
-        out.assign.push(entry);
-      } else {
-        out.notAssigned.push(
-          `copy not assigned: build ${b.buildId} to host ${host}: ${st.limits.diskFreeGb} GiB free, ` +
-            `${sizeGbOf(b.dist.sizeBytes)} GiB build, floor ${st.limits.diskFloorGb} + margin ${marginGb}`,
-        );
-      }
+      candidates.push({
+        a,
+        entry: {
+          template: d.id,
+          buildId: b.buildId,
+          worker: b.worker,
+          snapshot: b.dist.snapshot,
+          sizeBytes: b.dist.sizeBytes,
+        },
+      });
+    }
+  }
+  let pendingGb = 0;
+  for (const { entry, a } of candidates) if (a && !a.failed) pendingGb += sizeGbOf(entry.sizeBytes);
+  for (const { entry, a } of candidates) {
+    if (a) {
+      if (copyRelisted(a, nowS)) out.listed.push(entry);
+    } else if (copyEligible(st, entry.sizeBytes, marginGb, pendingGb)) {
+      out.assign.push(entry);
+      pendingGb += sizeGbOf(entry.sizeBytes);
+    } else {
+      const pending = pendingGb > 0 ? `, ${pendingGb} GiB pending` : '';
+      out.notAssigned.push({
+        buildId: entry.buildId,
+        line:
+          `copy not assigned: build ${entry.buildId} to host ${host}: ${st.limits.diskFreeGb} GiB free${pending}, ` +
+          `${sizeGbOf(entry.sizeBytes)} GiB build, floor ${st.limits.diskFloorGb} + margin ${marginGb}`,
+      });
     }
   }
   return out;
@@ -181,13 +212,16 @@ export function copiesFor(
 
 /**
  * `unpublish`, to the builder: a retired, host-managed build with a dist copy, held by no host in
- * `holders` (every host's last inventory, stale ones included), and with no registered build of the
- * same build id (a rebuild of the same bytes, whose copies the dist copy still serves).
+ * `holders` (every host's last inventory, stale ones included), with no registered build of the
+ * same build id (a rebuild of the same bytes, whose copies the dist copy still serves), and with no
+ * host that may still be copying it: an assigned host (`copies`, not failed) for which `copying`
+ * says so, so the dist copy is never deleted under a running copy.
  */
 export function unpublishFor(
   docs: readonly TemplateDoc[],
   host: string,
   holders: Iterable<Record<string, string>>,
+  copying: (host: string, buildId: string) => boolean = () => false,
 ): UnpublishEntry[] {
   const live = new Set<string>();
   for (const d of docs) for (const b of d.builds) if (registered(b)) live.add(b.buildId);
@@ -202,7 +236,8 @@ export function unpublishFor(
         b.dist &&
         b.claim?.host === host &&
         !live.has(b.buildId) &&
-        !held.has(b.buildId)
+        !held.has(b.buildId) &&
+        !Object.entries(b.copies ?? {}).some(([h, a]) => !a.failed && copying(h, b.buildId))
       )
         out.set(`${b.buildId} ${b.dist.snapshot}`, {
           buildId: b.buildId,
