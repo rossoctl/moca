@@ -12,14 +12,18 @@ import {
   type LeaseControlResult,
   type ReleaseResult,
   type ServerFrame,
+  type Hello,
   type WorkerFrame,
 } from '@moca/k8s-sandbox';
 import {
   SANDBOX_SCOPE_EXEC,
   SANDBOX_SCOPE_LEASE_HINT,
   TEMPLATE_WORKER_RE,
+  type BuildOwner,
   type BuildOwners,
+  type LiveResult,
   type SandboxScope,
+  type WorkerTokenClaims,
 } from '@moca/control-plane';
 import type { WorkerVerdict } from './sandbox-auth.js';
 
@@ -200,10 +204,12 @@ export interface RelayDeps {
    */
   presenceRefreshMs?: number;
   /**
-   * The build ownership store (host failover §6.2); set means SH_FAILOVER is on. The attach check
-   * reads a store-build worker's record against its token's epoch, and the live marker is written
-   * beside presence and cleared at teardown. Needs presenceRefreshMs, or createRelay throws: the
-   * marker is refreshed with presence.
+   * The build ownership store (host failover §6.2); set means SH_FAILOVER is on. A Hello admitted
+   * by verifyWorker is then checked before it parks: its token must carry an epoch, the build's
+   * record must name the token's host at an epoch no higher than the token's, and a live write on
+   * the record must succeed. Any failure, or an unreadable record, refuses the Hello; a pass parks
+   * it and its welcome says epochChecked. Hellos admitted any other way are not checked. Needs
+   * presenceRefreshMs, or createRelay throws.
    */
   owners?: RelayOwners;
   /** Defaults to the global timers. */
@@ -261,6 +267,11 @@ interface Parked {
   hintWindows: Map<string, { openedMs: number; count: number }>;
   // This stream's teardown, so drain can run it; settles once the remove and the mark have.
   teardown: () => Promise<void>;
+  /**
+   * The build ownership this session was checked against (host failover §6.2): set only for a
+   * Hello that passed the attach check, from its worker token's claims.
+   */
+  owner?: { buildId: string; host: string; epoch: number };
 }
 
 /** One routeLeaseControl awaiting the worker's LeaseControlResult. */
@@ -567,8 +578,11 @@ export function createRelay(deps: RelayDeps): Relay {
     let sandboxId: string | undefined;
     // The session THIS stream's Hello parked, so teardown acts on it and on nothing else.
     let own: Parked | undefined;
+    // Set once a Hello's ownership check has started: a later Hello is ignored, as one is once
+    // sandboxId is set. Never cleared: a check that fails closes the stream.
+    let checking = false;
     stream.on('data', (frame: WorkerFrame) => {
-      if (frame.hello && !sandboxId) {
+      if (frame.hello && !sandboxId && !checking) {
         const id = frame.hello.sandboxId;
         // Draining: the stop already removed every record, so a session parked now would write one
         // that nothing removes.
@@ -591,6 +605,15 @@ export function createRelay(deps: RelayDeps): Relay {
             // Only reported when a token was presented, as below; the reason is fixed, never the token.
             if (token) console.error(`attach refused for ${id}: ${verdict.reason}`);
             close(stream);
+            return;
+          }
+          if (deps.owners) {
+            checking = true;
+            // A throw past the awaits is a refusal too: logged, and the stream closed.
+            checkOwner(id, frame.hello, verdict.claims, deps.owners).catch((e: unknown) => {
+              console.error(`attach refused for ${id}: ownership check failed`, e);
+              close(stream);
+            });
             return;
           }
         } else if (deps.verifyAttach) {
@@ -624,42 +647,7 @@ export function createRelay(deps: RelayDeps): Relay {
           close(stream);
           return;
         }
-        sandboxId = id;
-        const session: Parked = {
-          stream,
-          capabilities: [...frame.hello.capabilities],
-          sinks: new Map(),
-          controls: new Map(),
-          releases: new Map(),
-          keepaliveAtMs: new Map(),
-          hintWindows: new Map(),
-          teardown,
-          ...(binding ? { workload: binding.workload } : {}),
-        };
-        own = session;
-        sessions.set(id, session);
-        if (binding) armExpiry(session, binding.expiresAtMs);
-        const rec: SandboxRecord = {
-          sandboxId: id,
-          // Without attach keys, exactly as sent (today's behaviour).
-          labels: deps.verifyAttach
-            ? trustedLabels(frame.hello.labels, binding)
-            : frame.hello.labels,
-          capabilities: frame.hello.capabilities,
-          // Advertised by the worker but not yet consulted for leasing —
-          // select-sandbox still leases against its own opts.cap. Wiring
-          // capacityMax into leasing decisions is a later slice.
-          capacityMax: frame.hello.capacityMax,
-          transport: 'grpc',
-        };
-        // Cleared BEFORE the presence put: both go through the record store's one client, whose queue
-        // is FIFO, so the DEL reaches Redis first and no reader sees a present sandbox with a stale mark.
-        void deps.detach?.clear(id).catch((e) => console.error('detach mark clear failed', e));
-        putPresence(id, session, rec);
-        // epochChecked stays false until this relay enforces the ownership-epoch check itself.
-        if (frame.hello.capabilities.includes(WELCOME_CAPABILITY)) {
-          stream.write({ welcome: { epochChecked: false } });
-        }
+        park(id, frame.hello, binding);
         return;
       }
       // chunk/end/error/lease frames are dispatched to the per-reqId sink registered by routeExec
@@ -679,6 +667,109 @@ export function createRelay(deps: RelayDeps): Relay {
         frame.chunk?.reqId ?? frame.end?.reqId ?? frame.error?.reqId ?? frame.lease?.reqId;
       if (reqId !== undefined) parked.sinks.get(reqId)?.(toExecEvent(frame));
     });
+    /**
+     * Park this stream's Hello as `id`: the session, its expiry timer, its presence and its welcome.
+     * The one place a session is made, so the synchronous Hello paths and the checked one cannot
+     * differ in what parking writes. The caller has already refused a duplicate.
+     */
+    function park(
+      id: string,
+      hello: Hello,
+      binding: AttachBinding | undefined,
+      owner?: Parked['owner'],
+    ): void {
+      sandboxId = id;
+      const session: Parked = {
+        stream,
+        capabilities: [...hello.capabilities],
+        sinks: new Map(),
+        controls: new Map(),
+        releases: new Map(),
+        keepaliveAtMs: new Map(),
+        hintWindows: new Map(),
+        teardown,
+        ...(binding ? { workload: binding.workload } : {}),
+        ...(owner ? { owner } : {}),
+      };
+      own = session;
+      sessions.set(id, session);
+      if (binding) armExpiry(session, binding.expiresAtMs);
+      const rec: SandboxRecord = {
+        sandboxId: id,
+        // Without attach keys, exactly as sent (today's behaviour).
+        labels: deps.verifyAttach ? trustedLabels(hello.labels, binding) : hello.labels,
+        capabilities: hello.capabilities,
+        // Advertised by the worker but not yet consulted for leasing —
+        // select-sandbox still leases against its own opts.cap. Wiring
+        // capacityMax into leasing decisions is a later slice.
+        capacityMax: hello.capacityMax,
+        transport: 'grpc',
+      };
+      // Cleared BEFORE the presence put: both go through the record store's one client, whose queue
+      // is FIFO, so the DEL reaches Redis first and no reader sees a present sandbox with a stale mark.
+      void deps.detach?.clear(id).catch((e) => console.error('detach mark clear failed', e));
+      putPresence(id, session, rec);
+      // epochChecked only for a session that passed the ownership check (host failover §6.2).
+      if (hello.capabilities.includes(WELCOME_CAPABILITY)) {
+        stream.write({ welcome: { epochChecked: owner !== undefined } });
+      }
+    }
+    /**
+     * The ownership check of a Hello verifyWorker admitted (host failover §6.2), with SH_FAILOVER on.
+     * Every refusal is logged with a fixed reason and closes the stream; nothing parks or is written
+     * before the check passes. Fails closed: a record that cannot be read refuses.
+     */
+    async function checkOwner(
+      id: string,
+      hello: Hello,
+      claims: WorkerTokenClaims,
+      owners: RelayOwners,
+    ): Promise<void> {
+      const refuse = (reason: string) => {
+        console.error(`attach refused for ${id}: ${reason}`);
+        close(stream);
+      };
+      const epoch = claims.epoch;
+      if (epoch === undefined) return refuse('worker token has no epoch');
+      let rec: BuildOwner | undefined;
+      try {
+        rec = await owners.get(claims.bld);
+      } catch {
+        return refuse('ownership record unreadable');
+      }
+      if (!rec) return refuse('no ownership record for its build');
+      if (rec.host !== claims.host) return refuse("worker token host is not the build's owner");
+      if (epoch < rec.epoch) return refuse("worker token epoch is below the ownership record's");
+      let live: LiveResult;
+      try {
+        live = await owners.live(claims.bld, claims.host, epoch, wallNow());
+      } catch {
+        return refuse('ownership record unreadable');
+      }
+      if (live !== 'ok') return refuse('ownership record moved during the attach');
+      // The stream ended, or a drain began, during the awaits: nothing parks and nothing is
+      // written. The live marker just written is left to lapse; it holds a move off for at most
+      // SH_OWNER_LIVE_SECONDS.
+      if (draining || !open.has(stream)) {
+        close(stream);
+        return;
+      }
+      // The duplicate rule, re-checked now that the awaits are over. A checked session at a lower
+      // epoch is a worker the build has moved away from: it is displaced, torn down (its record
+      // removed, through the same FIFO client, before this one's put) and its stream ended. Its
+      // teardown is the identity-guarded one, so its stream's own end later does nothing. Any
+      // other live session, a static-token one included, refuses this Hello as before.
+      const other = sessions.get(id);
+      if (other) {
+        if (!other.owner || other.owner.epoch >= epoch) {
+          close(stream);
+          return;
+        }
+        void other.teardown();
+        close(other.stream);
+      }
+      park(id, hello, undefined, { buildId: claims.bld, host: claims.host, epoch });
+    }
     /**
      * Registered for both 'end' and 'error', and a stream can emit both. Guarded by session
      * identity (#434): only while the map still holds THIS stream's session does teardown act. The

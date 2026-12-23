@@ -1,11 +1,13 @@
 import { EventEmitter } from 'node:events';
 import { status } from '@grpc/grpc-js';
 import { describe, expect, it } from 'vitest';
-import { buildServer, relayFailover, startRelay } from '../src/main.js';
+import { buildServer, relayDepsFromEnv, relayFailover, startRelay } from '../src/main.js';
 import { createRelay, type RelayOwners } from '../src/relay.js';
 import type { RecordStore } from '@moca/harness';
 import { MAX_EXEC_MESSAGE_BYTES } from '@moca/k8s-sandbox';
+import { RedisBuildOwners } from '@moca/control-plane';
 import { conditions } from './helpers/conditions.js';
+import { ISS, K } from './helpers/sandbox-relay.js';
 
 const records: RecordStore = { put: async () => {}, remove: async () => {}, list: async () => [] };
 
@@ -369,6 +371,26 @@ describe('SH_FAILOVER wiring (host failover §6.2)', () => {
     ).rejects.toThrow(
       'SH_FAILOVER=1 needs SH_WORKER_TOKENS=1: the epoch check applies to signed worker tokens',
     ));
+
+  it('with SH_FAILOVER=1 and worker tokens on, the relay deps carry the ownership store', async () => {
+    const env = {
+      MOCA_RELAY_EXEC_TOKEN: 'harness-token', // notsecret
+      SH_WORKER_TOKENS: '1',
+      SH_SANDBOX_TOKEN_PUBLIC_KEYS: K.keyset,
+      SH_SANDBOX_TOKEN_ISSUER: ISS,
+    };
+    const on = relayDepsFromEnv({ ...env, SH_FAILOVER: '1' }, undefined);
+    const off = relayDepsFromEnv(env, undefined);
+    try {
+      expect(on.deps.owners).toBeInstanceOf(RedisBuildOwners);
+      expect(on.deps.verifyWorker).toBeDefined();
+      expect(off.deps.owners).toBeUndefined();
+    } finally {
+      // Never connected: close() only marks the stores closed.
+      await on.records.close();
+      await off.records.close();
+    }
+  });
 
   it('createRelay refuses owners without a presence refresh', () => {
     const owners: RelayOwners = {
