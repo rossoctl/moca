@@ -164,6 +164,14 @@ export class RedisRecordStore implements RecordStore {
     const all = await this.client.hGetAll(recordsKey());
     return Object.values(all).map((v) => JSON.parse(v) as SandboxRecord);
   }
+  /**
+   * One Lua script on this store's client. The relay's ownership calls (host failover §6.2) share it,
+   * so they queue FIFO with the presence writes, as the detach marks do.
+   */
+  async eval(script: string, opts: { keys: string[]; arguments: string[] }): Promise<unknown> {
+    await this.connectOnce();
+    return this.client.eval(script, opts);
+  }
   async close(): Promise<void> {
     // close() must not resurrect a connection just to shut it down, and must not throw when
     // nothing was ever connected — a caller tearing down after a failed start is the normal

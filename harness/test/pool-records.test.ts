@@ -44,4 +44,8 @@ describe('RedisRecordStore', () => {
       await raw.close();
     }
   });
+
+  it("eval runs a script on the store's own client", async () => {
+    expect(await store.eval('return ARGV[1]', { keys: ['k'], arguments: ['x'] })).toBe('x');
+  });
 });

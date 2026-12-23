@@ -411,7 +411,13 @@ describe('makeWorkerTokenVerifier (self-serve templates §3.4)', () => {
   };
   const t = Math.floor(Date.now() / 1000);
   const mint = (
-    over: { worker?: string; now?: number; ttl?: number; signer?: typeof K.signer } = {},
+    over: {
+      worker?: string;
+      now?: number;
+      ttl?: number;
+      signer?: typeof K.signer;
+      epoch?: number;
+    } = {},
   ) =>
     mintWorkerToken(over.signer ?? K.signer, {
       iss: ISS,
@@ -420,6 +426,7 @@ describe('makeWorkerTokenVerifier (self-serve templates §3.4)', () => {
       buildId: BLD,
       ttlSeconds: over.ttl ?? 3600,
       now: over.now ?? t,
+      ...(over.epoch !== undefined ? { epoch: over.epoch } : {}),
     }).token;
   const claims = {
     iss: ISS,
@@ -434,8 +441,21 @@ describe('makeWorkerTokenVerifier (self-serve templates §3.4)', () => {
   const verifier = (hasStatic: (id: string) => boolean = () => false) =>
     makeWorkerTokenVerifier(env, hasStatic)!;
 
-  it('admits a worker token for its own id', () =>
-    expect(verifier()(mint(), W)).toEqual({ ok: true }));
+  it('admits a worker token for its own id', () => {
+    const r = verifier()(mint(), W);
+    expect(r.ok).toBe(true);
+    expect(r.ok && r.claims.sub).toBe(W);
+  });
+
+  it('a pass carries the verified claims, the epoch as minted (host failover §6.2)', () => {
+    const r = verifier()(mint({ epoch: 3 }), W);
+    if (!r.ok) throw new Error(r.reason);
+    expect(r.claims.sub).toBe(W);
+    expect(r.claims.epoch).toBe(3);
+    const none = verifier()(mint(), W);
+    if (!none.ok) throw new Error(none.reason);
+    expect(none.claims.epoch).toBeUndefined();
+  });
 
   it('refuses another id, a sandbox token, a wrong typ or aud, an expired one, a bad signature', () => {
     const v = verifier();
@@ -475,7 +495,7 @@ describe('makeWorkerTokenVerifier (self-serve templates §3.4)', () => {
   it('refuses an id with a static token', () => {
     const v = verifier((id) => id === W);
     expect(v(mint(), W)).toEqual({ reason: 'a static token exists for this worker' });
-    expect(v(mint({ worker: OTHER }), OTHER)).toEqual({ ok: true });
+    expect(v(mint({ worker: OTHER }), OTHER).ok).toBe(true);
   });
 
   it('is off without SH_WORKER_TOKENS=1', () => {

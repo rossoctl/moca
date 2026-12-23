@@ -18,6 +18,7 @@ import {
   SANDBOX_SCOPE_EXEC,
   SANDBOX_SCOPE_LEASE_HINT,
   TEMPLATE_WORKER_RE,
+  type BuildOwners,
   type SandboxScope,
 } from '@moca/control-plane';
 import type { WorkerVerdict } from './sandbox-auth.js';
@@ -162,6 +163,9 @@ export type AttachVerifier = (
   token: string | undefined,
 ) => { binding: AttachBinding; reason?: undefined } | { binding?: undefined; reason: string };
 
+/** The ownership store's calls the relay makes (host failover §6.2). */
+export type RelayOwners = Pick<BuildOwners, 'get' | 'live' | 'clearLive'>;
+
 export interface RelayDeps {
   records: RecordStore;
   validateToken: (token: string | undefined, sandboxId: string) => boolean;
@@ -195,6 +199,13 @@ export interface RelayDeps {
    * a put on every turn.
    */
   presenceRefreshMs?: number;
+  /**
+   * The build ownership store (host failover §6.2); set means SH_FAILOVER is on. The attach check
+   * reads a store-build worker's record against its token's epoch, and the live marker is written
+   * beside presence and cleared at teardown. Needs presenceRefreshMs, or createRelay throws: the
+   * marker is refreshed with presence.
+   */
+  owners?: RelayOwners;
   /** Defaults to the global timers. */
   timers?: RelayTimers;
   /**
@@ -461,6 +472,9 @@ export function createRelay(deps: RelayDeps): Relay {
     throw new RangeError(
       `presenceRefreshMs must be a whole number of ms in 1..${MAX_TIMER_MS}, got ${refreshMs}`,
     );
+  }
+  if (deps.owners && refreshMs === undefined) {
+    throw new Error('owners need presenceRefreshMs: the live marker is refreshed with presence');
   }
   let draining = false;
   // Execs with a sink registered, over every session: what drain waits for. A counter, not a sum

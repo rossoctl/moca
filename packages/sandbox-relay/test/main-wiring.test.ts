@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { status } from '@grpc/grpc-js';
 import { describe, expect, it } from 'vitest';
-import { buildServer } from '../src/main.js';
+import { buildServer, relayFailover, startRelay } from '../src/main.js';
+import { createRelay, type RelayOwners } from '../src/relay.js';
 import type { RecordStore } from '@moca/harness';
 import { MAX_EXEC_MESSAGE_BYTES } from '@moca/k8s-sandbox';
 import { conditions } from './helpers/conditions.js';
@@ -344,5 +345,39 @@ describe('relay server exec workload wiring (workload sandboxes spec §3.3)', ()
     expect(call.streamError).toBeInstanceOf(Error);
     expect((call.streamError as { code?: number }).code).toBe(status.PERMISSION_DENIED);
     expect(worker.written).toEqual([]);
+  });
+});
+
+// Host failover §6.2: SH_FAILOVER turns on the relay's ownership check; this task only wires it.
+describe('SH_FAILOVER wiring (host failover §6.2)', () => {
+  it('relayFailover: 1 on; unset, empty or 0 off; anything else a boot error', () => {
+    expect(relayFailover({})).toBe(false);
+    expect(relayFailover({ SH_FAILOVER: '' })).toBe(false);
+    expect(relayFailover({ SH_FAILOVER: '0' })).toBe(false);
+    expect(relayFailover({ SH_FAILOVER: '1' })).toBe(true);
+    expect(() => relayFailover({ SH_FAILOVER: 'yes' })).toThrow(
+      'SH_FAILOVER must be 1, 0 or empty',
+    );
+  });
+
+  it('startRelay refuses SH_FAILOVER=1 without worker tokens', () =>
+    expect(
+      startRelay({
+        port: 0,
+        env: { MOCA_RELAY_EXEC_TOKEN: 'harness-token', SH_FAILOVER: '1' }, // notsecret
+      }),
+    ).rejects.toThrow(
+      'SH_FAILOVER=1 needs SH_WORKER_TOKENS=1: the epoch check applies to signed worker tokens',
+    ));
+
+  it('createRelay refuses owners without a presence refresh', () => {
+    const owners: RelayOwners = {
+      get: async () => undefined,
+      live: async () => 'missing',
+      clearLive: async () => {},
+    };
+    expect(() => createRelay({ records, validateToken: () => true, owners })).toThrow(
+      'owners need presenceRefreshMs: the live marker is refreshed with presence',
+    );
   });
 });
