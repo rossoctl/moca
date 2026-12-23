@@ -51,6 +51,9 @@ func unmountJailWorkspace(jailRoot string) error {
 // have left: run at start-up in shared-workspace mode, before vmpool.New, so no jail of this
 // process exists yet. It returns how many it detached. A mount it cannot detach is reported and
 // the rest are still tried. chrootBase itself is not touched, even if it is a mount point.
+//
+// The caller must own chrootBase exclusively: the sweep cannot tell a stale mount from a live
+// one, so it detaches every mount under the base, a running worker's included.
 func SweepJailMounts(chrootBase string) (int, error) {
 	base := filepath.Clean(chrootBase) + string(filepath.Separator)
 	points, err := mountPointsUnder(base)

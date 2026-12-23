@@ -862,7 +862,9 @@ var (
 // that jail fails rather than writing through it, so the sweep's error is reported, not fatal.
 func startShared(get func(string) string) {
 	fmt.Fprintln(stderr, "vmpoolctl: warning: -shared adopts the workspace root at once, bypassing the attach "+
-		"and ownership gate; never point it at a shared root another host may be serving")
+		"and ownership gate; never point it at a shared root another host may be serving; use it only with an "+
+		"SH_CHROOT_BASE (default "+vmpool.DefaultChrootBase+") that no running worker uses, because it detaches "+
+		"every mount under it")
 	base := get("SH_CHROOT_BASE")
 	if base == "" {
 		base = vmpool.DefaultChrootBase

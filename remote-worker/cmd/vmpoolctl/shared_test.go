@@ -88,6 +88,8 @@ func TestSharedWarnsAndSweepsJailMounts(t *testing.T) {
 		t.Fatalf("swept %q, want once under SH_CHROOT_BASE /tmp/jail-x", swept)
 	}
 	if !strings.Contains(errOut.String(), "bypassing the attach and ownership gate") ||
+		!strings.Contains(errOut.String(), "use it only with an SH_CHROOT_BASE (default /srv/jail) that no running "+
+			"worker uses, because it detaches every mount under it") ||
 		!strings.Contains(errOut.String(), "detached 2 left by a previous run") {
 		t.Fatalf("stderr = %q, want the -shared warning and the sweep count", errOut.String())
 	}
