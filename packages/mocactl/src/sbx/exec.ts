@@ -401,16 +401,17 @@ export async function openExec(
     ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
   });
   const tag = execTagger(ctx.execRecord, id);
-  // A draining worker's refusal (decision 9): the command never started, so it is sent once
-  // more, after a fresh mint, which waits for the worker to be attached again (§7.4). Both tries
-  // are one Exec of the command's: one correlation id, each attempt recorded once under it, as
-  // the connection's own retry after a token refusal is.
+  // A draining worker's refusal (decision 9), or a shared-workspace worker's before its Adopt
+  // (host failover §6.2): the command never started, so it is sent once more, after a fresh
+  // mint, which waits for the worker to be attached again (§7.4). Both tries are one Exec of the
+  // command's: one correlation id, each attempt recorded once under it, as the connection's own
+  // retry after a token refusal is.
   const exec: Exec = async (command, opts) => {
     const tagged = tag ? tag(opts) : opts;
     try {
       return await c.exec(command, tagged);
     } catch (err) {
-      if (!workerStopping(err)) throw err;
+      if (!workerRefusedRetryable(err)) throw err;
       // An activity mint, whatever the opening's hint: an Exec's own token ask is always activity
       // (sandbox-client's exec path), so this asks only what the Exec itself already did, and an
       // `activity: false` opening's reads and deletes never reach here.
@@ -485,16 +486,16 @@ export const EXIT_BUSY = 75;
 const GRPC_UNAVAILABLE = 14;
 
 /**
- * Whether an Exec was refused by a draining worker (`worker_stopping:`, which the relay sends as
- * UNAVAILABLE) before its command started: safe to send once more after a fresh mint.
+ * Whether an Exec was refused before its command started by a draining worker
+ * (`worker_stopping:`) or by a shared-workspace worker whose Adopt has not returned
+ * (`worker_starting:`), each of which the relay sends as UNAVAILABLE: safe to send once more
+ * after a fresh mint.
  */
-export function workerStopping(err: unknown): boolean {
-  return (
-    err instanceof ExecMachineryError &&
-    err.grpcCode === GRPC_UNAVAILABLE &&
-    (err.wire ?? '').startsWith('worker_stopping:') &&
-    !err.mayHaveRun
-  );
+export function workerRefusedRetryable(err: unknown): boolean {
+  if (!(err instanceof ExecMachineryError) || err.grpcCode !== GRPC_UNAVAILABLE || err.mayHaveRun)
+    return false;
+  const wire = err.wire ?? '';
+  return wire.startsWith('worker_stopping:') || wire.startsWith('worker_starting:');
 }
 
 /** Whether an Exec failed before its command started, for want of capacity: safe to send again. */

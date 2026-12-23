@@ -289,8 +289,8 @@ func TestRunnerDeliversNoLeaseEventBeforeAdopt(t *testing.T) {
 	sink := newLeaseSink()
 	_, err := Runner{Pool: p}.Run(t.Context(), wexec.Spec{ReqID: 1, Command: "true", TimeoutS: 30, WorkspaceKey: "k",
 		Mode: ModeLease.String(), ModeEpoch: 1}, sink)
-	if err == nil || !strings.Contains(err.Error(), "not-attached") {
-		t.Fatalf("Run before Adopt: err = %v, want a not-attached refusal", err)
+	if err == nil || !strings.HasPrefix(err.Error(), "worker_starting: ") {
+		t.Fatalf("Run before Adopt: err = %v, want a not-attached refusal (worker_starting: on the wire)", err)
 	}
 	if got := sink.got(); len(got) != 0 {
 		t.Fatalf("lease events delivered before Adopt = %v, want none", got)

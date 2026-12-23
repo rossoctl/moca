@@ -113,6 +113,8 @@ const (
 	// RefuseNotAttached is an Exec or a Release reaching a shared-workspace pool
 	// (Config.SharedWorkspaces) before Adopt: the worker has not yet been accepted by a
 	// relay that checks it owns the shared root, so it serves nothing there (adopt.go).
+	// worker_starting: <detail> on the wire, a fixed prefix the relay maps to a retryable
+	// status as it does worker_stopping: (host failover spec §6.2).
 	RefuseNotAttached RefusalReason = "not-attached"
 )
 
