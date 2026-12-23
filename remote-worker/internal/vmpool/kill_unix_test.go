@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -50,8 +51,12 @@ func TestKillAllKillsAJailerMidRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFirecrackerLauncher: %v", err)
 	}
+	// A test that fails before its own KillAll must not leave the fake jailer's sleep 300
+	// behind; after it, this kills nothing.
+	t.Cleanup(func() { lc.(groupKiller).KillAll() })
 	prevMkfs := mkfsExt4
-	mkfsExt4 = func(context.Context, string) error { return nil }
+	var mkfsCalls atomic.Int32
+	mkfsExt4 = func(context.Context, string) error { mkfsCalls.Add(1); return nil }
 	t.Cleanup(func() { mkfsExt4 = prevMkfs })
 	prevWait := apiSocketWait
 	apiSocketWait = time.Hour // never fires: the kill, then the cancel, end the wait
@@ -94,10 +99,19 @@ func TestKillAllKillsAJailerMidRestore(t *testing.T) {
 	cancel()
 	<-restored
 
-	// A Restore after the fence starts its jailer, then kills it and fails.
-	_, err = lc.Restore(context.Background(), RestoreRequest{ID: "vm-2", Key: "k", WorkspaceDir: t.TempDir(), GuestRAMBytes: 256 << 20})
+	// A Restore after the fence is refused before it makes a workspace image (final review
+	// T7 m4): in shared mode that would be a new write to the shared root.
+	before := mkfsCalls.Load()
+	ws := t.TempDir()
+	_, err = lc.Restore(context.Background(), RestoreRequest{ID: "vm-2", Key: "k", WorkspaceDir: ws, GuestRAMBytes: 256 << 20})
 	if !errors.Is(err, errLauncherKilled) {
 		t.Fatalf("Restore after KillAll = %v, want errLauncherKilled", err)
+	}
+	if n := mkfsCalls.Load() - before; n != 0 {
+		t.Fatalf("Restore after KillAll ran mkfs %d time(s), want none", n)
+	}
+	if _, err := os.Stat(lc.(interface{ WorkspaceImage(string) string }).WorkspaceImage(ws)); !os.IsNotExist(err) {
+		t.Fatalf("Restore after KillAll left a workspace image (stat err %v), want none", err)
 	}
 }
 
@@ -109,6 +123,13 @@ func TestDestroyedVMLeavesTheLiveGroups(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// Not left running if the test fails before Destroy reaps it.
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
 	var killed []int
 	g := newLiveGroups(func(pid int) error { killed = append(killed, pid); return fcKillProcessGroup(pid) })
 	g.add(cmd.Process.Pid)
