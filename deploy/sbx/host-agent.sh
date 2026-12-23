@@ -375,7 +375,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 : "${SBX_INSTALL_HOST:=$REPO_ROOT/deploy/sbx/install-host.sh}"
 HOST_ID_RE='^[a-z0-9][a-z0-9-]{0,30}$'
 HANDLE_RE='^b-[0-9a-f]{26}$'
-WORKER_RE='^[A-Za-z_][A-Za-z0-9_]*$'
+# A worker id: a shell-safe name, but never `probe`, whose slice (sbx.slice/sbx-probe.slice) is the copy
+# probe's own (copy_builds; install-host.sh's valid_id refuses it too). Spelled out without `probe`, as
+# ERE has no negative lookahead.
+WORKER_RE='^(p(r(o(b(e[A-Za-z0-9_]+|[A-Za-df-z0-9_][A-Za-z0-9_]*)?|[A-Za-ac-z0-9_][A-Za-z0-9_]*)?|[A-Za-np-z0-9_][A-Za-z0-9_]*)?|[A-Za-qs-z0-9_][A-Za-z0-9_]*)?|[A-Za-oq-z_][A-Za-z0-9_]*)$'
 TEMPLATE_ID_RE='^[a-z0-9][a-z0-9-]{0,30}$'
 DIGEST_RE='^sha256:[0-9a-f]{64}$'
 PLAIN_PATH_RE='^/[A-Za-z0-9._/-]*[A-Za-z0-9._-]$' # install-host.sh's, for SBX_UNIT_DIR (it reads the same drop-in)
@@ -1630,7 +1633,7 @@ dist_rename() {
 # answer has no list); another host's .tmp/<host id>/ is never touched. Publish, unpublish, then
 # copy_builds, under the one lock.
 distribution() {
-  local wanted='' t
+  local wanted='' t s
   [[ ! -s "$WORK/wanted.json" ]] || wanted="$(<"$WORK/wanted.json")"
   if ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$wanted"; then
     wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted$( ((SBX_AGENT_WANTED_WAIT_S > 0)) && printf '?wait=0')")" ||
@@ -1650,6 +1653,13 @@ distribution() {
     for t in "$SBX_SHARED/dist/.tmp/$SBX_HOST_ID"/*; do [[ ! -e "$t" ]] || rm -rf -- "$t"; done
   fi
   # So are this host's copies (copy_builds): a .copy- dir or a copying marker is a run's that died.
+  # A marker's snapshot directory goes too when no record holds it (a run that died after the rename
+  # and before the record); any other snapshot directory, an operator's included, is never touched.
+  for t in "$SBX_SRV"/copying/*; do
+    [[ -f "$t" ]] || continue
+    s="$(head -n 1 "$t" 2>/dev/null)" || s=''
+    if [[ "$s" =~ $COPY_RE && -e "$SBX_SRV/snapshots/$s" ]] && ! snapshot_held "$s"; then rm -rf -- "${SBX_SRV:?}/snapshots/$s"; fi
+  done
   for t in "$SBX_SRV"/snapshots/.copy-* "$SBX_SRV"/copying/*; do [[ ! -e "$t" ]] || rm -rf -- "$t"; done
   [[ "$(jq -r '.publish | type' <<<"$wanted")" != array ]] || publish "$wanted"
   [[ "$(jq -r '.unpublish | type' <<<"$wanted")" != array ]] || unpublish "$wanted"
@@ -1718,35 +1728,44 @@ unpublish() {
 
 # The copy (host failover §5): `copy` names a build another host published ({template, buildId,
 # worker, snapshot, sizeBytes}), for this host to hold. At most one copy a run (a run stays bounded;
-# the control plane lists the rest again), under the distribution lock, after publish and unpublish:
-#   1. A build this host holds already (a record with its manifest hash), or one whose snapshot
-#      directory is there with the dist copy's manifest (a run that died between the rename and the
-#      record: the record is written, no copy), is a repeat: nothing copied, nothing reported.
-#   2. free disk less the copy's size (GiB, rounded up) below SBX_DISK_FLOOR_GB: `disk`, and the
-#      step ends.
-#   3. $SBX_SRV/copying/<hex> is written, so every inventory (either unit's) lists the build in
-#      `copying` until the record is written or the failure reported.
+# the control plane lists the rest again), under the distribution lock, after publish and unpublish.
+# No bytes are held that this host did not probe-restore:
+#   1. A build this host holds already (a record with its manifest hash), or one copied in this run,
+#      is a repeat: nothing done. A snapshot directory already there with the dist copy's manifest
+#      and no record is probed in place (below) rather than copied again; one with another manifest
+#      is copy_failed.
+#   2. A microvm-worker (SBX_WORKER_BIN) without -probe-restore, as an older build has, is copy_failed
+#      before anything is copied (upgrade the host). Free disk less the copy's size (GiB, rounded up)
+#      below SBX_DISK_FLOOR_GB: `disk`, and the step ends.
+#   3. $SBX_SRV/copying/<hex> (holding the snapshot name) is written, so every inventory (either
+#      unit's) lists the build in `copying` until the record is written or the failure reported.
 #   4. The dist copy is copied (cp -a, the sealed modes kept) to snapshots/.copy-<snapshot>, its two
 #      record files kept apart; the dist copy must still be there with the same manifest afterwards
-#      (copy_failed). The manifest's hash and the record's manifest_hash must be the build id, the
-#      record's snapshot and worker the entry's, and its name (template-record.name) a plain .json
-#      name (hash_mismatch otherwise).
-#   5. microvm-worker -probe-restore .copy-<snapshot> (SBX_WORKER_BIN) verifies every file in full and
-#      restores one VM from it, run with the worker defaults ($SBX_AGENT_BUNDLE/worker-defaults.env,
-#      when readable), the VMM settings sbx-worker@.service sets, SH_PARENT_CGROUP
-#      sbx.slice/sbx-probe.slice and the workers' jail base, SH_CHROOT_BASE=$SBX_SRV/jail (the probe
-#      works in its own probe/ under it). Its exit: 0 held; 2 hash_mismatch; 3 incompatible; 4
-#      copy_failed the first time, with $SBX_SRV/copy-probe-failed/<hex>, and incompatible the second
-#      time in a row (the marker there); 5, or anything else, copy_failed. Any exit but 4 removes the
-#      marker. The reason is the probe's last stderr line, redacted.
-#   6. The directory is renamed onto snapshots/<snapshot> (mv -T), and -verify-snapshot run on it
-#      there, best effort: it only seeds the workers' verify cache ($SBX_SRV/verify-cache) under the
-#      final name, and a failure is a note.
-#   7. The record goes last, byte for byte, as templates/<its name> (a .tmp, then a rename): only
-#      then is the build held (held_records). Logged `copied`.
-# A failure removes .copy-<snapshot> and the marker and is reported copy_failed {code, reason}; a 404
-# answer (the build retired or unknown) is final, a note; any other failed report an error line (the
-# control plane lists the copy again). Without SBX_SHARED each entry is an error line.
+#      (copy_failed). The record's name (template-record.name) must be a plain .json name, checked
+#      before any use of it; the manifest's hash and the record's manifest_hash must be the build id,
+#      its schema the template record's and its snapshot and worker the entry's (hash_mismatch
+#      otherwise, for each).
+#   5. microvm-worker -probe-restore DIR (the .copy- dir, or the snapshot in place) verifies every file
+#      in full and restores one VM from it, run with the worker defaults
+#      ($SBX_AGENT_BUNDLE/worker-defaults.env, when readable), the VMM settings sbx-worker@.service sets
+#      (kept in step with it by hand), SH_PARENT_CGROUP sbx.slice/sbx-probe.slice (so no worker may be
+#      named `probe`: WORKER_RE) and the workers' jail base, SH_CHROOT_BASE=$SBX_SRV/jail (the probe
+#      works in its own probe/ under it), with fd 7 (the lock) closed. Its exit: 0 held; 2
+#      hash_mismatch; 3 incompatible; 4 copy_failed the first time, with
+#      $SBX_SRV/copy-probe-failed/<hex>, and incompatible the second time in a row (the marker there);
+#      5, or anything else, copy_failed. Any exit but 4 removes the marker. The reason is the probe's
+#      last stderr line, redacted.
+#   6. The .copy- dir is renamed onto snapshots/<snapshot> (mv -T) and synced (sync -f where it has
+#      it). -verify-snapshot then runs on it under its final name, seeding the workers' verify cache
+#      ($SBX_SRV/verify-cache); any exit but 0 (1: it did not verify, 2: a bad cache setting) removes
+#      the directory and is hash_mismatch: the bytes about to be held are not proven the probed ones.
+#   7. The record goes last, byte for byte, as templates/<its name> (a .tmp, then a rename, then a
+#      sync): only then is the build held (held_records). Logged `copied`.
+# A failure removes the .copy- dir (and a snapshot in place that failed its probe or verify) and the
+# marker, and is reported copy_failed {code, reason}; a 404 answer (the build retired or unknown) is
+# final, a note; any other failed report an error line (the control plane lists the copy again).
+# Without SBX_SHARED each entry is an error line. A marker left by a run that died is swept with the
+# snapshot directory it names, if no record holds it (distribution()).
 COPY_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 
 # copy_report BUILD CODE REASON: the copy_failed report (REASON redacted, at most 500 characters),
@@ -1803,8 +1822,20 @@ copy_leftovers() {
   return 1
 }
 
+# copy_name NAME: true for a record name this host may write: a plain .json name under templates/.
+copy_name() { [[ "$1" =~ $COPY_RE && "$1" == *.json ]]; }
+
+# snapshot_held SNAPSHOT: true when a held record names the snapshot directory.
+snapshot_held() {
+  local rec
+  while IFS= read -r rec; do
+    jq -e --arg s "$1" '.snapshot == $s' "$rec" >/dev/null 2>&1 && return 0
+  done < <(held_records)
+  return 1
+}
+
 copy_builds() {
-  local b w snap size hex dist tmp name rec dest free need rc why bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" copied=0
+  local b w snap size hex dist tmp name dest dir inplace free need rc why bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" copied=0
   local -a PROBE_ENV
   while IFS=$'\t' read -r b w snap size; do
     [[ "$b" != '!' ]] || { error 'a copy entry is not an object'; continue; }
@@ -1815,24 +1846,18 @@ copy_builds() {
     # A repeat: held already, or copied in this run.
     ! held_build "$b" || continue
     [[ ! -e "$SBX_SRV/copying/$hex" ]] || continue
-    # The snapshot renamed in place by a run that died before the record: the record, nothing more.
+    # The snapshot directory there with no record (a record write that failed, an operator's copy):
+    # probed in place, never held on its manifest alone.
+    inplace=0
     if [[ -e "$dest" ]]; then
       if [[ ! -f "$dist/manifest.json" ]]; then
-        error "copy of $snap: $dest is there with no record, and there is no dist copy to restore it from"
-      elif [[ -f "$dest/manifest.json" ]] && cmp -s -- "$dest/manifest.json" "$dist/manifest.json"; then
-        name="$(head -n 1 "$dist/template-record.name" 2>/dev/null)" || name=''
-        if [[ "$name" =~ $COPY_RE && "$name" == *.json && ! -e "$SBX_SRV/templates/$name" ]] &&
-          jq -e --arg b "$b" --arg s "$snap" --arg w "$w" '.manifest_hash == $b and .snapshot == $s and .worker == $w' "$dist/template-record.json" >/dev/null 2>&1 &&
-          cp -a -- "$dist/template-record.json" "$SBX_SRV/templates/$name.tmp" && mv -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/templates/$name"; then
-          say "{\"agent\":\"copied\",\"snapshot\":\"$snap\",\"buildId\":\"$b\",\"why\":\"its snapshot was there: the record restored\"}"
-        else
-          rm -f -- "$SBX_SRV/templates/$name.tmp"
-          error "copy of $snap: $dest is there, but the dist copy's record could not be restored: retried next run"
-        fi
-      else
+        error "copy of $snap: $dest is there with no record, and there is no dist copy to compare it with"
+        continue
+      elif ! { [[ -f "$dest/manifest.json" ]] && cmp -s -- "$dest/manifest.json" "$dist/manifest.json"; }; then
         copy_report "$b" copy_failed "snapshot directory $snap is taken on this host by another manifest" || :
+        continue
       fi
-      continue
+      inplace=1
     fi
     if ((copied)); then
       say "{\"agent\":\"waiting\",\"snapshot\":\"$snap\",\"why\":\"one copy a run: it waits for the next poll\"}"
@@ -1840,29 +1865,46 @@ copy_builds() {
     fi
     copied=1
     [[ -x "$bin" ]] || { copy_report "$b" copy_failed "no worker binary at $bin (SBX_WORKER_BIN) to probe the copy with" || :; continue; }
+    # An older build's flag parse would exit 2, read as hash_mismatch: tell it by the flag's name in
+    # the binary (as install-host.sh tells SH_LEASE_TIMING support), before a multi-GiB copy.
+    grep -qa -- '-probe-restore' "$bin" || { copy_report "$b" copy_failed 'microvm-worker has no -probe-restore (upgrade the host)' || :; continue; }
     free="$(free_gb)" need=$(((size + 1073741823) / 1073741824))
-    if [[ -z "$free" ]] || ((free - need < SBX_DISK_FLOOR_GB)); then
+    if ((!inplace)) && { [[ -z "$free" ]] || ((free - need < SBX_DISK_FLOOR_GB)); }; then
       copy_report "$b" disk "free disk ${free:-?} GB less the copy's $need GB is below the floor $SBX_DISK_FLOOR_GB GB" || :
       break
     fi
-    { mkdir -p -- "$SBX_SRV/copying" && : >"$SBX_SRV/copying/$hex"; } || { error "copy of $snap: cannot write its copying marker"; continue; }
+    { mkdir -p -- "$SBX_SRV/copying" && printf '%s\n' "$snap" >"$SBX_SRV/copying/$hex"; } || { error "copy of $snap: cannot write its copying marker"; continue; }
     rm -f -- "$WORK/copy-record.json" "$WORK/copy-record.name"
-    if ! { [[ -f "$dist/manifest.json" ]] && cp -a -- "$dist" "$tmp" &&
-      mv -- "$tmp/template-record.json" "$WORK/copy-record.json" && mv -- "$tmp/template-record.name" "$WORK/copy-record.name"; } \
-      >"$WORK/copy.log" 2>&1; then
-      copy_fail "$b" "$snap" copy_failed "the copy from the shared dist failed: $(tail -n 1 "$WORK/copy.log")" || :
-      continue
+    if ((inplace)); then
+      dir="$dest"
+      if ! { cp -- "$dist/template-record.json" "$WORK/copy-record.json" && cp -- "$dist/template-record.name" "$WORK/copy-record.name"; } >"$WORK/copy.log" 2>&1; then
+        copy_fail "$b" "$snap" copy_failed "the dist copy's record could not be read: $(tail -n 1 "$WORK/copy.log")" || :
+        continue
+      fi
+    else
+      dir="$tmp"
+      if ! { [[ -f "$dist/manifest.json" ]] && cp -a -- "$dist" "$tmp" &&
+        mv -- "$tmp/template-record.json" "$WORK/copy-record.json" && mv -- "$tmp/template-record.name" "$WORK/copy-record.name"; } \
+        >"$WORK/copy.log" 2>&1; then
+        copy_fail "$b" "$snap" copy_failed "the copy from the shared dist failed: $(tail -n 1 "$WORK/copy.log")" || :
+        continue
+      fi
     fi
     # The dist copy unpublished or replaced while it was copied: what is here is not whole.
-    if ! cmp -s -- "$dist/manifest.json" "$tmp/manifest.json"; then
+    if ! cmp -s -- "$dist/manifest.json" "$dir/manifest.json"; then
       copy_fail "$b" "$snap" copy_failed "the dist copy of $snap went or changed during the copy" || :
       continue
     fi
+    # The name comes from shared storage: checked before any use of it.
     name="$(head -n 1 "$WORK/copy-record.name")" || name=''
-    if [[ "$(jq -r '.hash | strings' "$tmp/manifest.json" 2>/dev/null)" != "$b" ]] ||
+    if ! copy_name "$name"; then
+      copy_fail "$b" "$snap" hash_mismatch "the dist copy of $snap names its record with a name that is not a plain .json name" || :
+      continue
+    fi
+    if [[ "$(jq -r '.hash | strings' "$dir/manifest.json" 2>/dev/null)" != "$b" ]] ||
       ! jq -e --arg b "$b" --arg s "$snap" --arg w "$w" '.schema == "moca-sbx-template/1" and .manifest_hash == $b and .snapshot == $s and .worker == $w' \
-        "$WORK/copy-record.json" >/dev/null 2>&1 || ! [[ "$name" =~ $COPY_RE && "$name" == *.json ]]; then
-      copy_fail "$b" "$snap" hash_mismatch "the dist copy of $snap is not build $b's (its manifest hash, or its record's hash, snapshot, worker or name)" || :
+        "$WORK/copy-record.json" >/dev/null 2>&1; then
+      copy_fail "$b" "$snap" hash_mismatch "the dist copy of $snap is not build $b's (its manifest hash, or its record's schema, hash, snapshot or worker)" || :
       continue
     fi
     if [[ -e "$SBX_SRV/templates/$name" ]]; then
@@ -1871,10 +1913,12 @@ copy_builds() {
     fi
     probe_env
     rc=0
-    env "${PROBE_ENV[@]}" "$bin" -probe-restore "$tmp" </dev/null >/dev/null 2>"$WORK/probe.log" || rc=$?
+    env "${PROBE_ENV[@]}" "$bin" -probe-restore "$dir" </dev/null >/dev/null 2>"$WORK/probe.log" 7>&- || rc=$?
     why="$(tail -n 1 "$WORK/probe.log")"
     [[ -n "$why" ]] || why="microvm-worker -probe-restore exited $rc"
     ((rc == 4)) || rm -f -- "$SBX_SRV/copy-probe-failed/$hex"
+    # A snapshot in place that failed its probe is not held, and goes as a .copy- dir does.
+    ((rc == 0 || !inplace)) || rm -rf -- "$dest"
     case "$rc" in
     0) ;;
     2) copy_fail "$b" "$snap" hash_mismatch "$why" || :; continue ;;
@@ -1892,22 +1936,31 @@ copy_builds() {
       continue ;;
     *) copy_fail "$b" "$snap" copy_failed "$why" || :; continue ;;
     esac
-    # Synced before the rename: a snapshot under its final name was probed whole, and a repeat (above)
-    # holds it with no probe.
-    if ! { { sync -f "$tmp" 2>/dev/null || sync; } && dist_rename "$tmp" "$dest"; } >"$WORK/copy.log" 2>&1; then
+    # Renamed, then synced (data and rename) before anything says it is there.
+    if ((!inplace)) && ! dist_rename "$tmp" "$dest" >"$WORK/copy.log" 2>&1; then
       copy_fail "$b" "$snap" copy_failed "the rename onto snapshots/$snap failed: $(tail -n 1 "$WORK/copy.log")" || :
       continue
     fi
-    env "${PROBE_ENV[@]}" "SH_VERIFY_CACHE_DIR=$SBX_SRV/verify-cache" "$bin" -verify-snapshot "$dest" </dev/null >/dev/null 2>"$WORK/probe.log" ||
-      say "{\"agent\":\"note\",\"snapshot\":\"$snap\",\"why\":$(jq -Rn --arg w "the verify cache was not seeded (the worker verifies at its start): $(tail -n 1 "$WORK/probe.log" | redact | cut -c1-500)" '$w')}"
+    sync -f "$dest" 2>/dev/null || sync || :
+    # The verify under the final name seeds the workers' cache and proves the bytes still the probed
+    # ones; any failure (1 unverified, 2 a cache setting) holds nothing.
+    rc=0
+    env "${PROBE_ENV[@]}" "SH_VERIFY_CACHE_DIR=$SBX_SRV/verify-cache" "$bin" -verify-snapshot "$dest" </dev/null >/dev/null 2>"$WORK/probe.log" 7>&- || rc=$?
+    if ((rc != 0)); then
+      rm -rf -- "$dest"
+      copy_fail "$b" "$snap" hash_mismatch "-verify-snapshot under its final name exited $rc: $(tail -n 1 "$WORK/probe.log")" || :
+      continue
+    fi
     if ! { cp -a -- "$WORK/copy-record.json" "$SBX_SRV/templates/$name.tmp" && mv -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/templates/$name"; }; then
-      # The snapshot stays: the next run's repeat (step 1) writes the record from the dist copy.
-      rm -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/copying/$hex"
+      # Nothing half-held: the snapshot goes with the record that could not be written.
+      rm -rf -- "$SBX_SRV/templates/$name.tmp" "$dest"
+      rm -f -- "$SBX_SRV/copying/$hex"
       error "copy of $snap: its record could not be written: retried next run"
       continue
     fi
+    sync -f "$SBX_SRV/templates" 2>/dev/null || sync || :
     rm -f -- "$SBX_SRV/copying/$hex" "$SBX_SRV/copy-probe-failed/$hex"
-    say "{\"agent\":\"copied\",\"snapshot\":\"$snap\",\"buildId\":\"$b\"}"
+    say "{\"agent\":\"copied\",\"snapshot\":\"$snap\",\"buildId\":\"$b\"$( ((inplace)) && printf ',"why":"probed in place"')}"
   done < <(jq -r '.copy[] | if type == "object" then [(.buildId | tostring), (.worker | tostring), (.snapshot | tostring), (.sizeBytes | tostring)] else ["!", "", "", ""] end | @tsv' <<<"$1")
 }
 

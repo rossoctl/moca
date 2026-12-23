@@ -302,7 +302,12 @@ parse_args() {
   done
 }
 
-valid_id() { [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && "$1" != DIR ]]; }
+# valid_id ID: a worker id. `probe` is reserved: its slice, sbx.slice/sbx-probe.slice, is the host agent's
+# copy probe's (microvm-worker -probe-restore), which a worker of that id would share; said on stderr.
+valid_id() {
+  [[ "$1" != probe ]] || { echo "deploy/sbx/install-host.sh: the worker id probe is reserved: sbx.slice/sbx-probe.slice is the host agent's copy probe slice" >&2; return 1; }
+  [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && "$1" != DIR ]]
+}
 
 record() { mkdir -p "$SBX_ENV_DIR"; touch "$SBX_ENV_DIR/manifest"; grep -qxF "$1" "$SBX_ENV_DIR/manifest" || echo "$1" >>"$SBX_ENV_DIR/manifest"; }
 
