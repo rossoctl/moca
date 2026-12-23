@@ -62,16 +62,18 @@ Facts that shape the choice:
    timeouts are filesystem-wide and read with moca's own Ceph credential; the control plane keeps
    each host's last report and uses the largest, including the failed host's. Measured:
    about 60 s (`session_timeout`) with another client waiting for its caps, within 1–3 s of a
-   contending open after that, and 109 s with no contention. The target is about 100 s; the
-   default stays 330 s (`session_autoclose`) until a frozen-client run confirms it. Workers fence themselves
+   contending open after that, and 109 s with no contention. The target is about 190 s, counting the worker's lag in noticing
+   the detach and the fence's own flush bound; the default stays 330 s (`session_autoclose`) until a frozen-client run confirms it. Workers fence themselves
    on losing the relay or their shared storage, and fail an exec whose fsync exceeds a bound below
    `session_timeout`, because an fsync that spans an eviction can report success for lost data. A
    worker writes no shared state before it has attached with a current epoch. A planned drain
    releases ownership and switches over at once.
-5. **A finished exec is durable.** The worker fsyncs `workspace.img` before it reports an exec done.
+5. **A finished per-Exec exec is durable.** The worker fsyncs `workspace.img` before it reports an
+   exec done. A lease keeps files as of its last end: its Execs get no per-command sync.
    On CephFS this was measured at a few milliseconds for typical writes, and about 0.1 s for 128 MiB.
 6. **Lease and process mode fall back to per-Exec on a move**, through the existing
-   `worker_restart` end with a new reason, `host_moved`. Files are kept.
+   `worker_restart` end with a new reason, `host_moved`. A drain keeps every file; a crash keeps
+   files as of the lease's last end.
 
 ## Consequences
 
@@ -94,7 +96,7 @@ Facts that shape the choice:
 - **Rebuild templates on every host.** Each host would get a new build id and worker id, so failover
   would have to rewrite every sandbox record, and the hosts' builds could drift apart.
 - **Evict the dead client through Ceph.** The eviction would be immediate, so takeover would wait
-  only for the relay to declare the worker dead (about 30 s, its keepalive) instead of about 100 s,
+  only for the relay to declare the worker dead (about 30 s, its keepalive) instead of about 190 s,
   but moca would need Ceph administrator credentials.
 - **Accept losing the page-cache window** (up to about 30 s of finished commands' writes on a
   crash). The measured fsync cost made durability cheap enough to take.
