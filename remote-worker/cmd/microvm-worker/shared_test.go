@@ -53,6 +53,8 @@ func (a *fakeAfter) after(d time.Duration, f func()) selffence.Timer {
 
 func (a *fakeAfter) count() int { a.mu.Lock(); defer a.mu.Unlock(); return len(a.timers) }
 
+func (a *fakeAfter) timer(i int) *fakeTimer { a.mu.Lock(); defer a.mu.Unlock(); return a.timers[i] }
+
 // fire runs timer i's callback whether or not it was stopped: a real timer's Stop can lose the
 // race with its expiry, so a callback must be safe to run late.
 func (a *fakeAfter) fire(i int) { a.mu.Lock(); t := a.timers[i]; a.mu.Unlock(); t.f() }
@@ -185,9 +187,11 @@ func (f *attachFake) stream(i int) context.Context {
 }
 
 func TestNoWelcomeWithinBoundEndsTheAttach(t *testing.T) {
-	a := &fakeAfter{}
-	g, reasons := guardOn(a)
+	g, reasons := guardOn(&fakeAfter{})
 	p := &fakePool{}
+	// The watch's own timers, told of each arm: the timer is armed after dial returns, so the
+	// stream opening is not yet the arm.
+	a := &fakeAfter{armed: make(chan struct{}, 2)}
 	w := newWelcomeWatch(7*time.Second, a.after)
 	hook := w.hook(onWelcome(p, g, true))
 	f := &attachFake{opened: make(chan struct{}, 1)}
@@ -204,7 +208,8 @@ func TestNoWelcomeWithinBoundEndsTheAttach(t *testing.T) {
 		done <- result{err}
 	}()
 	<-f.opened
-	if n := a.count(); n != 1 || a.timers[0].d != 7*time.Second {
+	<-a.armed
+	if n := a.count(); n != 1 || a.timer(0).d != 7*time.Second {
 		t.Fatalf("timers after the stream opened = %d, want one of 7s", n)
 	}
 	a.fire(0)
@@ -233,11 +238,12 @@ func TestNoWelcomeWithinBoundEndsTheAttach(t *testing.T) {
 		done <- result{err}
 	}()
 	<-f.opened
+	<-a.armed
 	<-welcomed
 	if n := p.adoptCount(); n != 1 {
 		t.Fatalf("Adopt called %d times on the accepted welcome, want 1", n)
 	}
-	if !a.timers[1].stoppedNow() {
+	if !a.timer(1).stoppedNow() {
 		t.Fatal("an accepted welcome did not stop the attach's timer")
 	}
 	a.fire(1)
