@@ -660,8 +660,6 @@ build_vm_scope_enter() {
 build_vm_scope_reexec ${BUILD_SNAPSHOT_ARGV[@]+"${BUILD_SNAPSHOT_ARGV[@]}"}
 build_vm_scope_enter
 
-# Whether --out was given, for refusals that would otherwise name a flag nobody passed.
-OUT_GIVEN="${OUT:+yes}"
 OUT="${OUT:-$REPO_ROOT/.build/microvm-snapshots/$IMAGE}"
 # Named for this build's pid, so a later build's build_vm_sweep_stale_jails can tell whether the build
 # that left it is gone.
@@ -2695,9 +2693,12 @@ new_verify_dir() {
 # sits beside $OUT (new_verify_dir), however deep that is, and a Unix socket path is at most
 # 107 bytes, so the host -- curl, guest_client, virtiofsd -- reaches the jail's sockets
 # through this link instead: the kernel resolves the link, and only the path's own length is
-# bounded. The VMM inside the chroot uses jail-relative paths and never sees it. $STAGE
-# already holds the build jail's own sockets (it IS that jail), so the link adds no limit of
-# its own; it goes with $STAGE on every exit path, and rm -rf removes the link, not the jail.
+# bounded. The VMM inside the chroot uses jail-relative paths and never sees it. $STAGE is
+# the build jail, so its sockets are already under it: for firecracker the verify sockets
+# through the link are no longer than the build's own, and add no limit. For
+# cloud-hypervisor they are 9 bytes longer than the build's $STAGE/run/ch-api.sock, which a
+# $STAGE over 82 bytes (a TMPDIR of about 48 or more) would turn into a failure at verify.
+# The link goes with $STAGE on every exit path, and rm -rf removes the link, not the jail.
 verify_sock_root() {
   local link="$STAGE/v"
   rm -f "$link"

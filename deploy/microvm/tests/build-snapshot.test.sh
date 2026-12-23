@@ -1993,6 +1993,19 @@ check "both verify arms take their socket paths from verify_sock_root" \
   "$(grep -cF 'sock_root="$(verify_sock_root "$jail")"' "$SCRIPT")|$(grep -cF 'local api_sock="$sock_root/run/verify' "$SCRIPT")" "2|2"
 check "the cloud-hypervisor verify arm binds virtiofsd's socket through the link" \
   "$(fn_body verify_restore_cloud_hypervisor | grep -cF 'start_workspace_virtiofsd "$jail" "$console_log" "$sock_root"')|$(fn_body start_workspace_virtiofsd | grep -cF 'sock="$sock_root/fs.sock"')" "1|1"
+# The longest '"$<var>/...sock"' path written in the functions named, less the quotes and "$<var>".
+vs_longest() {
+  local var="$1" f
+  shift
+  for f in "$@"; do fn_body "$f"; done |
+    grep -oE "\"\\\$$var/[^\"]*\\.sock(et)?\"" | awk -v n="$((${#var} + 3))" '{ if (length($0) - n > m) m = length($0) - n } END { print m + 0 }'
+}
+vs_fc_build="$(vs_longest jail boot_quiesce_snapshot_firecracker)"
+vs_fc_verify="$(vs_longest sock_root verify_restore_firecracker)"
+# The link's own name under $STAGE ("/v"), as verify_sock_root writes it.
+vs_link="$(fn_body verify_sock_root | sed -nE 's|.*local link="\$STAGE(/[^"]*)".*|\1|p')"
+check "firecracker: no verify socket through the link is longer than the build's own under \$STAGE" \
+  "$([ -n "$vs_link" ] && [ "$vs_fc_build" -gt 0 ] && [ "$vs_fc_verify" -gt 0 ] && [ $((${#vs_link} + vs_fc_verify)) -le "$vs_fc_build" ] && echo yes || echo "no: '$vs_link' + $vs_fc_verify vs $vs_fc_build")" "yes"
 check "the build no longer refuses a deep --out" \
   "$(grep -c 'refuse_long_out_parent\|max_pid_digits' "$SCRIPT")" "0"
 
