@@ -192,6 +192,16 @@ export {
 } from './sandbox-store.js';
 export { RedisSandboxStore, type SandboxRedisLike } from './sandbox-redis.js';
 export {
+  MemoryBuildOwners,
+  OWNER_KEY,
+  RedisBuildOwners,
+  type BuildOwner,
+  type BuildOwners,
+  type LiveResult,
+  type MoveResult,
+  type OwnerRedisLike,
+} from './build-owner.js';
+export {
   isEnrolled,
   parseTemplates,
   routeProfileFromEnv,

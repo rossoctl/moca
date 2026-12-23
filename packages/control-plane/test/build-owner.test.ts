@@ -1,0 +1,180 @@
+import { randomUUID } from 'node:crypto';
+import { createClient } from 'redis';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  MemoryBuildOwners,
+  RedisBuildOwners,
+  type BuildOwners,
+  type OwnerRedisLike,
+} from '../src/build-owner.js';
+
+// Needs Redis on 6379, as sandbox-redis.test.ts does; CI provides a redis:7 service.
+const client = createClient({ url: process.env.REDIS_URL ?? 'redis://127.0.0.1:6379' });
+const redis = client as unknown as OwnerRedisLike;
+beforeAll(async () => void (await client.connect()));
+afterAll(async () => void client.destroy());
+
+type MakeOwners = () => Promise<{ owners: BuildOwners; done: () => Promise<void> }>;
+
+function isolated() {
+  const key = `test:owner:${process.pid}:${randomUUID()}`;
+  return {
+    key,
+    owners: new RedisBuildOwners(redis, key),
+    done: async () => void (await client.del(key)),
+  };
+}
+
+/**
+ * Host failover §6.2: the behaviour both stores share. Handler tests run on the memory store,
+ * production on the Lua scripts; the two disagreeing is the failure this exists for.
+ */
+function ownersContract(name: string, make: MakeOwners): void {
+  describe(`BuildOwners contract (${name})`, () => {
+    it('ensure writes {host, epoch: 0} once and never overwrites', async () => {
+      const { owners, done } = await make();
+      expect(await owners.get('sha256:a')).toBeUndefined();
+      expect(await owners.ensure('sha256:a', 'h1')).toEqual({ host: 'h1', epoch: 0 });
+      expect(await owners.ensure('sha256:a', 'h2')).toEqual({ host: 'h1', epoch: 0 });
+      expect(await owners.all()).toEqual(new Map([['sha256:a', { host: 'h1', epoch: 0 }]]));
+      await done();
+    });
+
+    it('live sets liveAt for the owning host at the record epoch or a higher token epoch', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      expect(await owners.live('sha256:a', 'h1', 0, 1000)).toBe('ok');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveAt: 1000 });
+      expect(await owners.live('sha256:a', 'h1', 3, 2000)).toBe('ok'); // record epoch 0 <= token epoch 3
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveAt: 2000 });
+      await done();
+    });
+
+    it('live is stale for another host and missing without a record', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await owners.live('sha256:a', 'h1', 0, 1000);
+      expect(await owners.live('sha256:a', 'h2', 0, 2000)).toBe('stale');
+      expect(await owners.live('sha256:none', 'h1', 0, 2000)).toBe('missing');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveAt: 1000 });
+      expect(await owners.get('sha256:none')).toBeUndefined();
+      await done();
+    });
+
+    it('live is stale when the record epoch is above the token epoch', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      expect(await owners.move('sha256:a', 0, 'h2', 0, 90_000)).toBe('moved');
+      expect(await owners.live('sha256:a', 'h2', 0, 1000)).toBe('stale');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
+      await done();
+    });
+
+    it('move is held off by a fresh marker and goes through on an old one', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await owners.live('sha256:a', 'h1', 0, 2000);
+      expect(await owners.move('sha256:a', 0, 'h2', 2000 + 89_999, 90_000)).toBe('live');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveAt: 2000 });
+      expect(await owners.move('sha256:a', 0, 'h2', 2000 + 90_000, 90_000)).toBe('moved');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
+      await done();
+    });
+
+    it('move is stale at another epoch, missing without a record, and refuses the same host', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000)).toBe('moved');
+      expect(await owners.move('sha256:a', 0, 'h3', 1e12, 90_000)).toBe('stale');
+      expect(await owners.move('sha256:none', 0, 'h3', 1e12, 90_000)).toBe('missing');
+      await expect(owners.move('sha256:a', 1, 'h2', 1e12, 90_000)).rejects.toThrow(RangeError);
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
+      expect(await owners.get('sha256:none')).toBeUndefined();
+      await done();
+    });
+
+    it("after a move the old host's live write and clear do nothing", async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await owners.move('sha256:a', 0, 'h2', 1e12, 90_000);
+      expect(await owners.live('sha256:a', 'h1', 0, 1e12)).toBe('stale');
+      await owners.live('sha256:a', 'h2', 1, 5);
+      await owners.clearLive('sha256:a', 'h1', 0); // no throw, no change
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1, liveAt: 5 });
+      await done();
+    });
+
+    it('clearLive removes the marker for the owning host', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h2');
+      await owners.live('sha256:a', 'h2', 1, 5);
+      await owners.clearLive('sha256:a', 'h2', 1);
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 0 });
+      await owners.clearLive('sha256:none', 'h2', 0); // no record: nothing written
+      expect(await owners.get('sha256:none')).toBeUndefined();
+      await done();
+    });
+  });
+}
+
+ownersContract('memory', async () => ({ owners: new MemoryBuildOwners(), done: async () => {} }));
+ownersContract('redis', async () => isolated());
+
+describe('RedisBuildOwners', () => {
+  it('a live write and a move racing on one record never both succeed', async () => {
+    // The move goes through a second connection, as another control-plane or relay process would,
+    // and the two calls are issued in alternating order, so neither always reaches Redis first.
+    const other = client.duplicate();
+    await other.connect();
+    const { key, owners, done } = isolated();
+    const mover = new RedisBuildOwners(other as unknown as OwnerRedisLike, key);
+    const t = 1_000_000;
+    for (let round = 0; round < 50; round++) {
+      const id = `sha256:race-${round}`;
+      await owners.ensure(id, 'h1');
+      await owners.live(id, 'h1', 0, 0); // old: t - 0 >= 90_000
+      const liveFirst = round % 2 === 0;
+      const first = liveFirst ? owners.live(id, 'h1', 0, t) : mover.move(id, 0, 'h2', t, 90_000);
+      const second = liveFirst ? mover.move(id, 0, 'h2', t, 90_000) : owners.live(id, 'h1', 0, t);
+      const [a, b] = await Promise.all([first, second]);
+      const [live, move] = liveFirst ? [a, b] : [b, a];
+      const rec = await owners.get(id);
+      if (live === 'ok') {
+        expect(move).toBe('live');
+        expect(rec).toEqual({ host: 'h1', epoch: 0, liveAt: t });
+      } else {
+        expect([live, move]).toEqual(['stale', 'moved']);
+        expect(rec).toEqual({ host: 'h2', epoch: 1 });
+      }
+    }
+    other.destroy();
+    await done();
+  });
+
+  it('throws on a malformed stored value', async () => {
+    const { key, owners, done } = isolated();
+    await client.hSet(key, 'sha256:bad', JSON.stringify({ host: 'h1', epoch: -1 }));
+    await client.hSet(key, 'sha256:junk', 'not json');
+    await client.hSet(key, 'sha256:late', JSON.stringify({ host: 'h1', epoch: 0, liveAt: 'x' }));
+    await expect(owners.get('sha256:late')).rejects.toThrow(
+      'build owner record for sha256:late is malformed',
+    );
+    await expect(owners.move('sha256:late', 0, 'h2', 1, 90_000)).rejects.toThrow(
+      'build owner record for sha256:late is malformed',
+    );
+    await expect(owners.get('sha256:bad')).rejects.toThrow(
+      'build owner record for sha256:bad is malformed',
+    );
+    await expect(owners.get('sha256:junk')).rejects.toThrow(
+      'build owner record for sha256:junk is malformed',
+    );
+    await expect(owners.all()).rejects.toThrow(/is malformed/);
+    await expect(owners.live('sha256:bad', 'h1', 0, 1)).rejects.toThrow(
+      'build owner record for sha256:bad is malformed',
+    );
+    await expect(owners.move('sha256:junk', 0, 'h2', 1, 90_000)).rejects.toThrow(
+      'build owner record for sha256:junk is malformed',
+    );
+    await done();
+  });
+});
