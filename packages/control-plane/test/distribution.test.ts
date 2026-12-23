@@ -5,8 +5,11 @@ import { until } from '@moca/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import { activationLock } from '../src/activation-lock.js';
 import {
+  COPY_RETRY_MAX_S,
   COPY_RETRY_S,
   copiesFor,
+  copiesToClear,
+  copyRetryS,
   sizeGbOf,
   copyEligible,
   publishFor,
@@ -135,9 +138,45 @@ describe('the host distribution report (host failover §5)', () => {
     expect((await stored(cat)).copies).toEqual({
       'host-b': {
         at: NOW_S - 5,
-        failed: { code: 'incompatible', reason: 'instance type m8i != m7i', at: NOW_S },
+        failed: { code: 'incompatible', reason: 'instance type m8i != m7i', at: NOW_S, count: 1 },
       },
     });
+  });
+
+  it('copy_failed counts the failures in a row on that assignment (I1)', async () => {
+    const { d, cat, advance } = setup();
+    await seed(cat, {
+      dist: { snapshot: 'snap-1', sizeBytes: 1, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S - 5 } },
+    });
+    const fail = (code: string) =>
+      report(d, 'host-b', { event: 'copy_failed', buildId: BUILD, code, reason: 'probe exit 5' });
+    await fail('copy_failed');
+    expect((await stored(cat)).copies!['host-b']!.failed).toEqual({
+      code: 'copy_failed',
+      reason: 'probe exit 5',
+      at: NOW_S,
+      count: 1,
+    });
+    advance(COPY_RETRY_S);
+    await fail('hash_mismatch');
+    expect((await stored(cat)).copies!['host-b']!.failed).toEqual({
+      code: 'hash_mismatch',
+      reason: 'probe exit 5',
+      at: NOW_S + COPY_RETRY_S,
+      count: 2,
+    });
+  });
+
+  it('copy_failed after a failure stored with no count (an older control plane) counts it as one', async () => {
+    const { d, cat } = setup();
+    const failed = { code: 'disk' as const, reason: 'full', at: NOW_S - 700 };
+    await seed(cat, {
+      dist: { snapshot: 'snap-1', sizeBytes: 1, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S - 800, failed } },
+    });
+    await report(d, 'host-b', { event: 'copy_failed', buildId: BUILD, code: 'disk', reason: 'x' });
+    expect((await stored(cat)).copies!['host-b']!.failed!.count).toBe(2);
   });
 
   it('copy_failed keeps at most 1024 characters of its reason', async () => {
@@ -484,6 +523,25 @@ describe('copiesFor (host failover §5)', () => {
     expect(run(doc, 'host-b', hostOf(), NOW_S + COPY_RETRY_S).listed).toEqual([COPY]);
   });
 
+  it('doubles the wait per failure in a row, capped at a day (I1)', () => {
+    expect(copyRetryS(1)).toBe(600);
+    expect(copyRetryS(2)).toBe(1200);
+    expect(copyRetryS(8)).toBe(600 * 128);
+    expect(copyRetryS(9)).toBe(COPY_RETRY_MAX_S);
+    expect(copyRetryS(1000)).toBe(86400);
+    const listedAt = (count: number | undefined, nowS: number) => {
+      const failed = { code: 'copy_failed' as const, reason: 'exit 5', at: NOW_S, count };
+      const doc = docOf({ dist: DIST, copies: { 'host-b': { at: NOW_S - 50, failed } } });
+      return run(doc, 'host-b', hostOf(), nowS).listed.length === 1;
+    };
+    expect(listedAt(undefined, NOW_S + 599)).toBe(false);
+    expect(listedAt(undefined, NOW_S + 600)).toBe(true);
+    expect(listedAt(2, NOW_S + 1199)).toBe(false);
+    expect(listedAt(2, NOW_S + 1200)).toBe(true);
+    expect(listedAt(50, NOW_S + 86399)).toBe(false);
+    expect(listedAt(50, NOW_S + 86400)).toBe(true);
+  });
+
   it('gives a retired build neither a copy nor an assignment (Review Focus 2)', () => {
     const doc = docOf({ status: 'retired', dist: DIST, copies: { 'host-b': { at: NOW_S } } });
     expect(run(doc)).toEqual({ listed: [], assign: [], notAssigned: [] });
@@ -506,6 +564,40 @@ describe('copiesFor (host failover §5)', () => {
       assign: [],
       notAssigned: [],
     });
+  });
+});
+
+describe('copiesToClear: a held copy ends its failures in a row (I1)', () => {
+  const failed = (code: 'copy_failed' | 'incompatible') => ({
+    code,
+    reason: 'r',
+    at: NOW_S,
+    count: 4,
+  });
+
+  it('names a build the host holds whose assignment has a failure other than incompatible', () => {
+    const doc = docOf({
+      dist: DIST,
+      copies: { 'host-b': { at: NOW_S, failed: failed('copy_failed') } },
+    });
+    expect(copiesToClear([doc], 'host-b', hostOf({}, [BUILD]))).toEqual([
+      { template: 't1', buildId: BUILD },
+    ]);
+  });
+
+  it('names nothing the host does not hold, never failed, or found incompatible', () => {
+    const doc = docOf({
+      dist: DIST,
+      copies: { 'host-b': { at: NOW_S, failed: failed('copy_failed') } },
+    });
+    expect(copiesToClear([doc], 'host-b', hostOf())).toEqual([]);
+    const ok = docOf({ dist: DIST, copies: { 'host-b': { at: NOW_S } } });
+    expect(copiesToClear([ok], 'host-b', hostOf({}, [BUILD]))).toEqual([]);
+    const bad = docOf({
+      dist: DIST,
+      copies: { 'host-b': { at: NOW_S, failed: failed('incompatible') } },
+    });
+    expect(copiesToClear([bad], 'host-b', hostOf({}, [BUILD]))).toEqual([]);
   });
 });
 
@@ -699,6 +791,40 @@ describe('the wanted answer: publish, copy and unpublish (host failover §5)', (
     expect((await stored(cat)).copies).toBeUndefined();
     await inventory(d, 'host-b', [], { diskFreeGb: 31 });
     expect((await wanted(d, 'host-b')).copy).toHaveLength(1);
+  });
+
+  it('clears the failures of a copy the host comes to hold, under the lock, once (I1)', async () => {
+    const { d, cat, advance } = setup();
+    const failed = { code: 'copy_failed' as const, reason: 'exit 5', at: NOW_S - 9, count: 6 };
+    await seed(cat, {
+      dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S - 99, failed } },
+    });
+    await inventory(d, 'host-b', [BUILD]);
+    const b = await wanted(d, 'host-b');
+    expect(b).not.toHaveProperty('copy');
+    expect((await stored(cat)).copies).toEqual({ 'host-b': { at: NOW_S - 99 } });
+    // Removed from the host later: listed again at once, and a new failure counts from one.
+    advance(30);
+    await inventory(d, 'host-b', []);
+    expect((await wanted(d, 'host-b')).copy).toHaveLength(1);
+    await HANDLERS.hostDistributionReport!(
+      asHost('host-b', { event: 'copy_failed', buildId: BUILD, code: 'disk', reason: 'full' }),
+      d,
+    );
+    expect((await stored(cat)).copies!['host-b']!.failed!.count).toBe(1);
+  });
+
+  it('keeps an incompatible failure on a copy the host holds', async () => {
+    const { d, cat } = setup();
+    const failed = { code: 'incompatible' as const, reason: 'cpu', at: NOW_S - 9, count: 2 };
+    await seed(cat, {
+      dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S - 99, failed } },
+    });
+    await inventory(d, 'host-b', [BUILD]);
+    await wanted(d, 'host-b');
+    expect((await stored(cat)).copies).toEqual({ 'host-b': { at: NOW_S - 99, failed } });
   });
 
   it('reads SH_COPY_DISK_MARGIN_GB from the config', async () => {

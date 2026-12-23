@@ -16,6 +16,7 @@ import { activationLock } from './activation-lock.js';
 import {
   copiesFor,
   copyRelisted,
+  copiesToClear,
   COPY_FAILURES,
   DEFAULT_COPY_DISK_MARGIN_GB,
   publishFor,
@@ -1251,13 +1252,19 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       if (typeof b.reason !== 'string' || b.reason === '')
         throw new CpError('invalid_request', 'a copy_failed report carries a reason');
       const reason = b.reason.slice(0, 1024);
-      patch = (y, nowS) => ({
-        ...y,
-        copies: {
-          ...y.copies,
-          [host]: { ...y.copies![host]!, failed: { code: code as CopyFailure, reason, at: nowS } },
-        },
-      });
+      // `count`: the failures in a row (copyRetryS doubles the wait per one); the wanted pass
+      // clears the failure once the host holds the build (copiesToClear).
+      patch = (y, nowS) => {
+        const a = y.copies![host]!;
+        const count = (a.failed ? (a.failed.count ?? 1) : 0) + 1;
+        return {
+          ...y,
+          copies: {
+            ...y.copies,
+            [host]: { ...a, failed: { code: code as CopyFailure, reason, at: nowS, count } },
+          },
+        };
+      };
     } else {
       patch = ({ dist: _dist, ...y }) => y;
     }
@@ -1345,8 +1352,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const { build } = found;
     // The host that built it (claim.host), or one the control plane told to copy it (copies, its
     // own record, as the claim is; host failover §5): never one that only says it holds the build.
-    // A copy's `failed` is the last failure, kept after a retry that succeeds (the held report
-    // below is what shows a copy landed), so it does not refuse, except `incompatible`, which is
+    // A copy's `failed` is the last failure, kept after a retry that succeeds until the wanted pass
+    // clears it (the held report below is what shows a copy landed), so it does not refuse, except `incompatible`, which is
     // never retried: a host whose probe restore failed holds no copy it may run.
     const builder = build.claim?.host === host;
     const copy = build.copies && Object.hasOwn(build.copies, host) ? build.copies[host] : undefined;
@@ -2212,8 +2219,9 @@ async function wantedAnswer(
  * {at}`, is written before it is listed: in one activation-lock section per pass, as the host's
  * `copy_failed` is (hostDistributionReport), and only if the build, read again there, is still
  * registered, published and unassigned to this host; an assignment found there is listed as an
- * existing one is (copyRelisted). A failed write is logged and lists nothing for its template: the
- * rest of the answer stands, and the next pass tries again.
+ * existing one is (copyRelisted). The same section clears the failure of a copy the host now holds
+ * (copiesToClear). A failed write is logged and lists nothing for its template: the rest of the
+ * answer stands, and the next pass tries again.
  */
 async function distributionOf(
   deps: CpDeps,
@@ -2238,12 +2246,19 @@ async function distributionOf(
   copy.push(...c.listed);
   for (const n of c.notAssigned)
     if (deps.hosts?.logCopyRefusal(host, n.buildId, n.line, nowS) ?? true) console.error(n.line);
-  if (c.assign.length === 0) return { publish, copy, unpublish };
-  const byDoc = new Map<string, CopyEntry[]>();
-  for (const e of c.assign) byDoc.set(e.template, [...(byDoc.get(e.template) ?? []), e]);
+  const clear = copiesToClear(docs, host, mine);
+  if (c.assign.length === 0 && clear.length === 0) return { publish, copy, unpublish };
+  const byDoc = new Map<string, { entries: CopyEntry[]; clear: Set<string> }>();
+  const docOf = (id: string) => {
+    let v = byDoc.get(id);
+    if (!v) byDoc.set(id, (v = { entries: [], clear: new Set() }));
+    return v;
+  };
+  for (const e of c.assign) docOf(e.template).entries.push(e);
+  for (const e of clear) docOf(e.template).clear.add(e.buildId);
   await activationLock(cat).run('activation', async () => {
     const t = seconds(deps);
-    for (const [id, entries] of byDoc) {
+    for (const [id, { entries, clear: held }] of byDoc) {
       let got: CopyEntry[] = [];
       try {
         await cat.update(id, async (cur) => {
@@ -2252,6 +2267,15 @@ async function distributionOf(
           const want = new Set(entries.map((e) => e.buildId));
           const done = new Set<string>();
           const builds = cur.builds.map((b) => {
+            // A copy the host holds: its failures in a row end (copiesToClear), unless incompatible.
+            const was = b.copies && Object.hasOwn(b.copies, host) ? b.copies[host] : undefined;
+            if (
+              held.has(b.buildId) &&
+              b.status === 'registered' &&
+              was?.failed !== undefined &&
+              was.failed.code !== 'incompatible'
+            )
+              return { ...b, copies: { ...b.copies, [host]: { at: was.at } } };
             if (
               !want.has(b.buildId) ||
               done.has(b.buildId) ||

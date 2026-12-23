@@ -34,10 +34,14 @@ export interface DistCopy {
   at: number;
 }
 
-/** One host's copy assignment: when it was assigned (epoch seconds), and its last failure. */
+/**
+ * One host's copy assignment: when it was assigned (epoch seconds), and its last failure, with
+ * `count`, the failures in a row (absent, from an older control plane: one). The wanted pass
+ * clears a failure other than `incompatible` once the host holds the build (copiesToClear).
+ */
 export interface CopyAssignment {
   at: number;
-  failed?: { code: CopyFailure; reason: string; at: number };
+  failed?: { code: CopyFailure; reason: string; at: number; count?: number };
 }
 
 /**
@@ -48,6 +52,20 @@ export const SNAPSHOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 
 /** How long a failed copy (any code but `incompatible`) waits before it is listed again, seconds. */
 export const COPY_RETRY_S = 600;
+
+/** The longest wait after failures in a row (copyRetryS), seconds: a day. */
+export const COPY_RETRY_MAX_S = 86400;
+
+/**
+ * The wait after `count` failures in a row: COPY_RETRY_S, doubled per failure after the first,
+ * capped at COPY_RETRY_MAX_S, so a host-side fault that fails every copy (the probe unable to run,
+ * a bad verify setting) does not re-read the whole snapshot from the shared filesystem every
+ * COPY_RETRY_S.
+ */
+export function copyRetryS(count: number): number {
+  const n = Math.max(1, Math.floor(count));
+  return n > 32 ? COPY_RETRY_MAX_S : Math.min(COPY_RETRY_S * 2 ** (n - 1), COPY_RETRY_MAX_S);
+}
 
 /** SH_COPY_DISK_MARGIN_GB's default: free disk kept above a host's floor after a copy. */
 export const DEFAULT_COPY_DISK_MARGIN_GB = 10;
@@ -104,11 +122,38 @@ export function copyEligible(
 
 /**
  * Whether an existing assignment is listed again: never after `incompatible` (the probe restore
- * failed on this host), and after any other failure only once COPY_RETRY_S has passed.
+ * failed on this host), and after any other failure only once copyRetryS of its count has passed.
  */
 export function copyRelisted(a: CopyAssignment, nowS: number): boolean {
   if (!a.failed) return true;
-  return a.failed.code !== 'incompatible' && nowS - a.failed.at >= COPY_RETRY_S;
+  return a.failed.code !== 'incompatible' && nowS - a.failed.at >= copyRetryS(a.failed.count ?? 1);
+}
+
+/**
+ * The registered, host-managed builds this host holds (its last inventory) whose assignment still
+ * carries a failure other than `incompatible`: the copy landed, so the failures in a row end, and
+ * the caller clears them, so a later failure (the copy removed, then taken again) waits COPY_RETRY_S
+ * again. An `incompatible` failure is kept: it is never retried, nor issued a worker token.
+ */
+export function copiesToClear(
+  docs: readonly TemplateDoc[],
+  host: string,
+  st: DistHost,
+): { template: string; buildId: string }[] {
+  const out = new Map<string, { template: string; buildId: string }>();
+  for (const d of docs)
+    for (const b of d.builds) {
+      const a = b.copies && Object.hasOwn(b.copies, host) ? b.copies[host] : undefined;
+      if (
+        registered(b) &&
+        st.holds[b.buildId] !== undefined &&
+        a?.failed !== undefined &&
+        a.failed.code !== 'incompatible' &&
+        !out.has(b.buildId)
+      )
+        out.set(b.buildId, { template: d.id, buildId: b.buildId });
+    }
+  return [...out.values()];
 }
 
 const registered = (b: TemplateBuild) => b.status === 'registered' && hostManaged(b);
