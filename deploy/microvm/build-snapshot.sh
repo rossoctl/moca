@@ -198,9 +198,6 @@ artifact works.
 --out DIR                  the snapshot's own directory, not a parent of snapshots (default
                            .build/microvm-snapshots/IMAGE). A snapshot already there is replaced;
                            anything else that is not an empty directory is refused unchanged.
-                           Its parent must be short (about 34-37 bytes, e.g. /srv/sbx/snapshots):
-                           the verify step's Unix sockets sit under it. The default fits only a
-                           checkout path of about 12 bytes or less.
 --skip-git-identity-check  do not require a usable git identity in the guest (for images
                            that refuse agent commits on purpose; default: required, #415).
 --guest-home /tmp/DIR      export HOME=DIR to guest commands, created by init on the /tmp
@@ -663,8 +660,6 @@ build_vm_scope_enter() {
 build_vm_scope_reexec ${BUILD_SNAPSHOT_ARGV[@]+"${BUILD_SNAPSHOT_ARGV[@]}"}
 build_vm_scope_enter
 
-# Whether --out was given, for refusals that would otherwise name a flag nobody passed.
-OUT_GIVEN="${OUT:+yes}"
 OUT="${OUT:-$REPO_ROOT/.build/microvm-snapshots/$IMAGE}"
 # Named for this build's pid, so a later build's build_vm_sweep_stale_jails can tell whether the build
 # that left it is gone.
@@ -2452,9 +2447,12 @@ build_vm_cgroup_release() {
 # fix-round comment) match the runtime virtiofsd's own argv choices exactly;
 # only the privilege and jail/chroot treatment differ, and both differences
 # are explained above.
+#
+# $3, when given, is a short path to the same jail (verify_sock_root): the socket is
+# bound through it, so its path fits a Unix socket's 107 bytes however deep $jail is.
 start_workspace_virtiofsd() {
-  local jail="$1" console_log="$2"
-  local workspace_dir="$jail/workspace" sock="$jail/fs.sock"
+  local jail="$1" console_log="$2" sock_root="${3:-$1}"
+  local workspace_dir="$jail/workspace" sock="$sock_root/fs.sock"
   command -v virtiofsd >/dev/null 2>&1 || {
     echo "build-snapshot.sh: virtiofsd not found on PATH (required to bake a" >&2
     echo "  virtio-fs device into a --vmm cloud-hypervisor golden snapshot)" >&2
@@ -2689,6 +2687,23 @@ new_verify_dir() {
   local base
   base="$(dirname "$OUT")"
   mktemp -d "$base/.build-snapshot-verify.$$.XXXXXX"
+}
+
+# verify_sock_root JAIL: a short path to the verify jail, $STAGE/v, a symlink to it. The jail
+# sits beside $OUT (new_verify_dir), however deep that is, and a Unix socket path is at most
+# 107 bytes, so the host -- curl, guest_client, virtiofsd -- reaches the jail's sockets
+# through this link instead: the kernel resolves the link, and only the path's own length is
+# bounded. The VMM inside the chroot uses jail-relative paths and never sees it. $STAGE is
+# the build jail, so its sockets are already under it: for firecracker the verify sockets
+# through the link are no longer than the build's own, and add no limit. For
+# cloud-hypervisor they are 9 bytes longer than the build's $STAGE/run/ch-api.sock, which a
+# $STAGE over 82 bytes (a TMPDIR of about 48 or more) would turn into a failure at verify.
+# The link goes with $STAGE on every exit path, and rm -rf removes the link, not the jail.
+verify_sock_root() {
+  local link="$STAGE/v"
+  rm -f "$link"
+  ln -s "$1" "$link"
+  printf '%s\n' "$link"
 }
 
 # link_snapshot_file hard-links $1 (a file inside $PENDING, i.e. a component of
@@ -3271,8 +3286,9 @@ verify_restore_firecracker() {
   local verify_root
   verify_root="$(new_verify_dir)"
   CLEANUP_EXTRA_DIR="$verify_root"
-  local jail="$verify_root/verify-jail"
-  local api_sock="$jail/run/verify-api.sock" vsock_uds="$jail/vsock.sock" \
+  local jail="$verify_root/verify-jail" sock_root
+  sock_root="$(verify_sock_root "$jail")"
+  local api_sock="$sock_root/run/verify-api.sock" vsock_uds="$sock_root/vsock.sock" \
     console_log="$STAGE/verify-console.log"
   # Fix-round-9: jail skeleton via the shared prepare_jail helper -- see its
   # definition next to jail_mount_dev. Same call shape as
@@ -3385,8 +3401,9 @@ verify_restore_cloud_hypervisor() {
   local verify_root
   verify_root="$(new_verify_dir)"
   CLEANUP_EXTRA_DIR="$verify_root"
-  local jail="$verify_root/verify-jail"
-  local api_sock="$jail/run/verify-ch-api.sock" vsock_uds="$jail/vsock.sock" \
+  local jail="$verify_root/verify-jail" sock_root
+  sock_root="$(verify_sock_root "$jail")"
+  local api_sock="$sock_root/run/verify-ch-api.sock" vsock_uds="$sock_root/vsock.sock" \
     console_log="$STAGE/verify-console.log"
   # Fix-round-9: jail skeleton via the shared prepare_jail helper -- see its
   # definition next to jail_mount_dev. This call's "$jail/ch-snapshot" extra
@@ -3420,7 +3437,7 @@ verify_restore_cloud_hypervisor() {
   # to /fs.sock as soon as it starts. No --fs CLI flag needed here: the golden
   # config.json (linked in above, replayed verbatim by vm.restore below)
   # already carries the device, tag "workspace" included.
-  start_workspace_virtiofsd "$jail" "$console_log"
+  start_workspace_virtiofsd "$jail" "$console_log" "$sock_root"
 
   build_vm_cgroup_create verify
   build_vm_exec chroot "$jail" /cloud-hypervisor --api-socket /run/verify-ch-api.sock \
@@ -3503,40 +3520,6 @@ refuse_unreplaceable_out() {
     return 0
   fi
   log "--out $OUT is not empty and has no manifest.json, so it is not a snapshot: remove it, or pass a new or empty directory$why"
-  exit 1
-}
-
-# The digits in the longest pid this host can give the build: the verify root's name has one.
-max_pid_digits() {
-  local max=""
-  max="$(cat /proc/sys/kernel/pid_max 2>/dev/null || true)"
-  case "$max" in
-    '' | *[!0-9]*) echo 7 ;;
-    *) echo "${#max}" ;;
-  esac
-}
-
-# verify_restore talks to the restored VM over Unix sockets in a jail under the parent of $OUT
-# (new_verify_dir), by their full host path, and a socket path is at most 107 bytes. So a deep
-# --out fails at verify, after the whole build; refuse it first instead. The names below are
-# new_verify_dir's and verify_restore_<vmm>'s, pinned against them by build-snapshot.test.sh.
-refuse_long_out_parent() {
-  local LC_ALL=C parent sock suffix limit
-  parent="$(dirname "$OUT")"
-  case "$VMM" in
-    cloud-hypervisor) sock="/run/verify-ch-api.sock" ;;
-    *) sock="/run/verify-api.sock" ;;
-  esac
-  suffix="/.build-snapshot-verify.$(printf '%*s' "$(max_pid_digits)" '').XXXXXX/verify-jail$sock"
-  limit=$((107 - ${#suffix}))
-  if [ "${#parent}" -le "$limit" ]; then
-    return 0
-  fi
-  if [ "${OUT_GIVEN:-}" = yes ]; then
-    log "--out $OUT is too deep: its parent ($parent) is ${#parent} bytes, and the verify step's sockets under it allow at most $limit for $VMM: use a shorter --out"
-  else
-    log "the default --out $OUT is too deep for this checkout: its parent ($parent) is ${#parent} bytes, and the verify step's sockets under it allow at most $limit for $VMM: pass a shorter --out, e.g. /srv/sbx/snapshots/<image>"
-  fi
   exit 1
 }
 
@@ -3650,7 +3633,6 @@ main() {
   require_root
   # Before the build as well as at publish, so a wrong --out fails at once.
   refuse_unreplaceable_out
-  refuse_long_out_parent
   preflight
   build_agent
   assemble_rootfs
