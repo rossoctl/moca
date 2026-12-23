@@ -581,19 +581,21 @@ describe('unpublishFor (host failover §5)', () => {
     expect(unpublishFor([docOf(retired, {})], 'host-a', [{}])).toEqual([]);
   });
 
-  it('waits while an assigned host may still be copying it, not for a failed assignment', () => {
+  it('waits while an assigned host may be copying it, a retry of a failed copy included', () => {
     const copies = { 'host-b': { at: NOW_S } };
     const failed = {
       'host-b': { at: NOW_S, failed: { code: 'disk' as const, reason: 'r', at: NOW_S } },
     };
     const copying = (h: string, id: string) => h === 'host-b' && id === BUILD;
     expect(unpublishFor([docOf({ ...retired, copies })], 'host-a', [{}], copying)).toEqual([]);
+    expect(unpublishFor([docOf({ ...retired, copies: failed })], 'host-a', [{}], copying)).toEqual(
+      [],
+    );
     expect(unpublishFor([docOf({ ...retired, copies })], 'host-a', [{}], () => false)).toHaveLength(
       1,
     );
-    expect(
-      unpublishFor([docOf({ ...retired, copies: failed })], 'host-a', [{}], copying),
-    ).toHaveLength(1);
+    // Only an assigned host's copy counts: no other host copies a build.
+    expect(unpublishFor([docOf(retired)], 'host-a', [{}], copying)).toHaveLength(1);
   });
 
   it('lists no registered build and no build without a dist copy', () => {
@@ -610,11 +612,13 @@ describe('the wanted answer: publish, copy and unpublish (host failover §5)', (
     host: string,
     holds: string[],
     limits: Record<string, unknown> = {},
+    copying?: unknown,
   ) =>
     HANDLERS.hostInventory!(
       asHost(host, {
         holds: holds.map((manifestHash) => ({ manifestHash, template: 't1' })),
         limits: { activeLimit: 4, shared: true, diskFreeGb: 100, diskFloorGb: 20, ...limits },
+        ...(copying === undefined ? {} : { copying }),
       }),
       d,
     );
@@ -774,22 +778,45 @@ describe('the wanted answer: publish, copy and unpublish (host failover §5)', (
     }
   });
 
-  it('waits to unpublish while a host it listed the copy to has not reported since (Review M2)', async () => {
+  it('waits to unpublish while the assigned host reports the copy in progress, however recent its inventory', async () => {
     const { d, cat, advance } = setup();
     await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
     await inventory(d, 'host-a', []);
     await inventory(d, 'host-b', []);
     expect((await wanted(d, 'host-b')).copy).toHaveLength(1);
-    // Retired while host-b copies it: host-b holds nothing yet, and sends no inventory mid-copy.
+    // Retired while host-b copies it; host-b's inventories keep coming (another unit), newer than
+    // the last listing, and each lists the copy in progress.
     await cat.update('t1', async (cur) => ({
       ...cur!,
       builds: cur!.builds.map((b) => ({ ...b, status: 'retired' as const })),
     }));
+    advance(60);
+    await inventory(d, 'host-b', [], {}, [BUILD]);
     expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
-    advance(1);
-    // Its next inventory comes after the copy ended (held, then removed, or failed): not held now.
+    advance(60);
+    await inventory(d, 'host-b', [], {}, [BUILD]);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
+    // The copy ended (failed, or held and then removed): the next inventory omits it.
+    advance(60);
     await inventory(d, 'host-b', []);
     expect((await wanted(d, 'host-a')).unpublish).toEqual([{ buildId: BUILD, snapshot: 'snap-1' }]);
+  });
+
+  it('keeps only valid build ids from the inventory`s copying, and none when it is not a list', async () => {
+    const { d } = setup();
+    await inventory(d, 'host-b', [], {}, [
+      'sha256:zz',
+      7,
+      BUILD,
+      'imported:abcdefabcdef',
+      BUILD,
+      null,
+    ]);
+    expect(d.hosts!.get('host-b')!.copying).toEqual([BUILD]);
+    await inventory(d, 'host-b', [], {}, BUILD);
+    expect(d.hosts!.get('host-b')!.copying).toEqual([]);
+    await inventory(d, 'host-b', []);
+    expect(d.hosts!.get('host-b')!.copying).toEqual([]);
   });
 
   it('waits to unpublish for an assigned host that has not reported since a restart', async () => {

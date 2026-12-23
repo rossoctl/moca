@@ -213,9 +213,9 @@ export function copiesFor(
 /**
  * `unpublish`, to the builder: a retired, host-managed build with a dist copy, held by no host in
  * `holders` (every host's last inventory, stale ones included), with no registered build of the
- * same build id (a rebuild of the same bytes, whose copies the dist copy still serves), and with no
- * host that may still be copying it: an assigned host (`copies`, not failed) for which `copying`
- * says so, so the dist copy is never deleted under a running copy.
+ * same build id (a rebuild of the same bytes, whose copies the dist copy still serves), and copied
+ * by no assigned host (`copies`) for which `copying` says it may be (its inventory's `copying`, a
+ * retry of a failed copy included), so the dist copy is never deleted under a running copy.
  */
 export function unpublishFor(
   docs: readonly TemplateDoc[],
@@ -237,7 +237,7 @@ export function unpublishFor(
         b.claim?.host === host &&
         !live.has(b.buildId) &&
         !held.has(b.buildId) &&
-        !Object.entries(b.copies ?? {}).some(([h, a]) => !a.failed && copying(h, b.buildId))
+        !Object.keys(b.copies ?? {}).some((h) => copying(h, b.buildId))
       )
         out.set(`${b.buildId} ${b.dist.snapshot}`, {
           buildId: b.buildId,

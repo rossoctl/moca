@@ -190,6 +190,11 @@ export interface HostState {
   /** manifest hash -> template id, what the host holds. */
   holds: Record<string, string>;
   /**
+   * The build ids whose copy is in progress on the host (host failover §5), as its last inventory
+   * listed them: a copy lands, or fails, before an inventory omits it. Absent from an older agent.
+   */
+  copying?: string[];
+  /**
    * The held builds whose worker unit runs: as the last inventory said, then kept current by the
    * host's attached and detached reports, so placement counts what the host really runs.
    */
@@ -281,27 +286,16 @@ export class HostRegistry {
    * (holdPinnedWorker). In memory, as the host state: a restart forgets it until the next turn.
    */
   private readonly sessionUse = new Map<string, { worker: string; until: number }>();
-  /**
-   * `${host} ${buildId}` -> when the wanted pass last listed `copy` of that build to that host
-   * (epoch s): a host whose last inventory is no later may still be copying it (unpublishFor). In
-   * memory: after a restart a host counts as possibly copying until it reports again.
-   */
-  private readonly copyListedAt = new Map<string, number>();
   /** `${host} ${buildId}` -> the last `copy not assigned` line logged, and when (logCopyRefusal). */
   private readonly copyRefusals = new Map<string, { line: string; at: number }>();
-  copyListed(host: string, buildId: string, nowS: number): void {
-    this.copyListedAt.set(`${host} ${buildId}`, nowS);
-  }
   /**
-   * Whether the host may still be copying the build: it has not reported since this control plane
-   * started, or `copy` of the build was listed to it no earlier than its last inventory (the agent
-   * sends none while it copies; it reports the build held, or fails, before its next one).
+   * Whether the host may be copying the build (unpublishFor): its last inventory lists the build in
+   * `copying`, or it has not reported since this control plane started (in memory, as all host
+   * state: a host copying across a restart says so in its first inventory).
    */
   mayBeCopying(host: string, buildId: string): boolean {
     const st = this.hosts.get(host);
-    if (!st) return true;
-    const listed = this.copyListedAt.get(`${host} ${buildId}`);
-    return listed !== undefined && listed >= st.at;
+    return st === undefined || (st.copying ?? []).includes(buildId);
   }
   /**
    * Whether to log this `copy not assigned` line: when it differs from the last one logged for its
@@ -1404,6 +1398,14 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         if (r.running === true) running.push(r.manifestHash);
       }
     }
+    // The copies in progress (host failover §5): valid build ids only, anything else dropped.
+    const copying = Array.isArray(b.copying)
+      ? [
+          ...new Set(
+            b.copying.filter((x): x is string => typeof x === 'string' && MANIFEST_HASH_RE.test(x)),
+          ),
+        ]
+      : [];
     const l = asRecord(b.limits);
     const limits = {
       activeLimit: nonNeg(l.activeLimit) ?? 0,
@@ -1436,6 +1438,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     deps.hosts?.set(host, {
       at: seconds(deps),
       holds,
+      copying,
       running,
       refused,
       limits,
@@ -2187,11 +2190,7 @@ async function distributionOf(
   copy.push(...c.listed);
   for (const n of c.notAssigned)
     if (deps.hosts?.logCopyRefusal(host, n.buildId, n.line, nowS) ?? true) console.error(n.line);
-  const listed = () => {
-    for (const e of copy) deps.hosts?.copyListed(host, e.buildId, nowS);
-    return { publish, copy, unpublish };
-  };
-  if (c.assign.length === 0) return listed();
+  if (c.assign.length === 0) return { publish, copy, unpublish };
   const byDoc = new Map<string, CopyEntry[]>();
   for (const e of c.assign) byDoc.set(e.template, [...(byDoc.get(e.template) ?? []), e]);
   await activationLock(cat).run('activation', async () => {
@@ -2239,5 +2238,5 @@ async function distributionOf(
       }
     }
   });
-  return listed();
+  return { publish, copy, unpublish };
 }
