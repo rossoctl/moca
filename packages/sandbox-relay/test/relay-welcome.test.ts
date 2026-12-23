@@ -65,6 +65,19 @@ describe('relay welcome frame', () => {
     expect(s.written).toEqual([]);
   });
 
+  it('sends no welcome to a Hello refused for a bad token', () => {
+    const { store } = fakeRecords();
+    const relay = createRelay({ records: store, validateToken: () => false } as never);
+    const s = fakeAttach('bad');
+    let ended = false;
+    s.on('end', () => (ended = true));
+    relay.onAttach(s as never);
+    s.emitData(hello('sbx-1', ['python3', 'sbx:welcome-v1']));
+    expect(ended).toBe(true);
+    expect(relay.parked()).not.toContain('sbx-1');
+    expect(s.written).toEqual([]);
+  });
+
   it('sends no welcome to a refused duplicate', () => {
     const { store } = fakeRecords();
     const relay = createRelay({ records: store, validateToken: () => true } as never);
