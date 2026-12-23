@@ -104,7 +104,8 @@
 # (`refused`, with why and a code) and stop (`detached`) to POST /v1/hosts/<id>/workers/report. `remove` lists
 # the retired builds it holds with no live sandbox (each also in `stop`, so a running worker is
 # stopped first): see removal(), reported `removed`. `publish` and `unpublish` (host failover §5, on a
-# host with SBX_SHARED, whose inventory then says `limits.shared`): see publish().
+# host with SBX_SHARED, whose inventory then says `limits.shared`): see distribution(), in --once runs
+# only and outside this lock.
 #
 # Preemption (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §7.3): the
 # wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
@@ -1513,9 +1514,6 @@ activation() {
   fi
   # A control plane older than API 1.19.0 sends no `remove`.
   [[ "$(jq -r '.remove | type' <<<"$wanted")" != array ]] || removal "$wanted"
-  # One older than the distribution (host failover §5), or a host not `shared`, gets neither list.
-  [[ "$(jq -r '.publish | type' <<<"$wanted")" != array ]] || publish "$wanted"
-  [[ "$(jq -r '.unpublish | type' <<<"$wanted")" != array ]] || unpublish "$wanted"
   exec 9>&-
 }
 
@@ -1570,35 +1568,74 @@ removal() {
 # build and worker, never from a name the control plane sends. A dist copy,
 # $SBX_SHARED/dist/<snapshot>/, holds the snapshot directory's files as they were sealed (cp -a: the
 # modes kept) and, beside them, the build's template record as template-record.json, with
-# template-record.name holding the record's own file name (its basename under templates/), so a
-# copying host restores the record byte for byte, under its name. A copy is made in
-# dist/.tmp-<snapshot>-<host>-<pid>, synced, then renamed into place: a dist copy is whole or absent.
-# Each is reported to POST /v1/hosts/<id>/distribution: `published` with the dist copy's size
-# (sizeBytes), `unpublished`. A failure is an error line and no report: the control plane lists the
-# build again, so the next run retries it. Without SBX_SHARED, each entry is an error line, no more.
+# template-record.name holding the record's own file name (its basename under templates/, and a
+# newline), so a copying host restores the record byte for byte, under its name. A copy is made in
+# dist/.tmp/<host id>/<snapshot>.<pid> (each host its own directory, on the same filesystem), synced,
+# then renamed into place: a dist copy is whole or absent. Each is reported to
+# POST /v1/hosts/<id>/distribution: `published` with the copy's size (sizeBytes), `unpublished`. A
+# failure is an error line and no report: the control plane lists the build again, so the next run
+# retries it. Without SBX_SHARED, each entry is an error line, no more.
 dist_report() { # dist_report BODY_JSON
   printf '%s' "$1" >"$WORK/distribution.json"
   api POST "/v1/hosts/$SBX_HOST_ID/distribution" "$WORK/distribution.json" >/dev/null
 }
 
-# dir_bytes DIR: the bytes of DIR's files, as `du -sb` (GNU) counts them; summed with stat where du has
-# no -b (a developer's Mac).
-dir_bytes() {
-  local n
-  n="$(du -sb -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')" || n=''
-  [[ -n "$n" ]] || n="$(find "$1" -exec stat -f %z {} + 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')" || n=''
+# dist_bytes DIR FILE...: the bytes of DIR's regular files and of each FILE, summed from file_size.
+# Regular files only: a directory's own size is no measure (CephFS can report a directory's recursive
+# bytes as its size). Fails when one cannot be read.
+dist_bytes() {
+  local f s n=0 d="$1"
+  shift
+  while IFS= read -r -d '' f; do
+    s="$(file_size "$f")"; [[ "$s" =~ ^[0-9]+$ ]] || return 1; n=$((n + s))
+  done < <(find "$d" -type f -print0)
+  for f in "$@"; do s="$(file_size "$f")"; [[ "$s" =~ ^[0-9]+$ ]] || return 1; n=$((n + s)); done
   printf '%s' "$n"
 }
 
-# dist_rename TMP DEST: TMP renamed to DEST, never into a DEST that is a directory (mv -T, GNU); where
-# mv has no -T (a developer's Mac), only while DEST is absent.
+# dist_rename TMP DEST: TMP renamed to DEST, never into a DEST that is a directory (mv -T, GNU: one
+# rename). Where mv has no -T (a developer's Mac), only while DEST is absent: a check, then the move,
+# not race-free, which only a test run on a Mac relies on.
 dist_rename() {
   if mv --version >/dev/null 2>&1; then mv -T -- "$1" "$2"; else [[ ! -e "$2" ]] && mv -- "$1" "$2"; fi
 }
 
+# distribution: the distribution step of a --once run, after activation() and outside its lock, so a
+# multi-GiB copy never holds off a start, a stop or a removal, and never runs in the --wanted-only unit
+# (its 5 min TimeoutStartSec would kill a long copy over and over). Its own lock,
+# $SBX_SRV/.dist.lock (flock -n): held, the step is skipped with a note and the next poll does it. The
+# lists come from the wanted state activation() kept ($WORK/wanted.json), or one read here when it
+# kept none (the activation lock was held). Under the lock no other run of this host's is copying, so
+# this host's leftover temp copies (a run that died part way) are cleared first, any snapshot's;
+# another host's .tmp/<host id>/ is never touched. Each kind of distribution work goes below, under
+# the one lock.
+distribution() {
+  local wanted='' t
+  [[ ! -s "$WORK/wanted.json" ]] || wanted="$(<"$WORK/wanted.json")"
+  if ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$wanted"; then
+    wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted$( ((SBX_AGENT_WANTED_WAIT_S > 0)) && printf '?wait=0')")" ||
+      { error 'wanted state unreadable: distribution skipped'; return 0; }
+  fi
+  # One older than the distribution (host failover §5), or a host not `shared`, gets no list.
+  jq -e '(.publish | type) == "array" or (.unpublish | type) == "array"' >/dev/null 2>&1 <<<"$wanted" || return 0
+  exec 7>"$SBX_SRV/.dist.lock"
+  if ! flock -n 7; then
+    say '{"agent":"skipped","why":"another run holds the distribution lock: publishing waits for the next poll"}'
+    exec 7>&-
+    return 0
+  fi
+  if [[ -n "${SBX_SHARED:-}" && -d "$SBX_SHARED/dist/.tmp/$SBX_HOST_ID" ]]; then
+    for t in "$SBX_SHARED/dist/.tmp/$SBX_HOST_ID"/*; do [[ ! -e "$t" ]] || rm -rf -- "$t"; done
+  fi
+  [[ "$(jq -r '.publish | type' <<<"$wanted")" != array ]] || publish "$wanted"
+  [[ "$(jq -r '.unpublish | type' <<<"$wanted")" != array ]] || unpublish "$wanted"
+  exec 7>&-
+}
+
 publish() {
-  local b w rec snap dist dest tmp size
+  local b w rec snap tmpd dest tmp size
   while IFS=$'\t' read -r b w; do
+    [[ "$b" != '!' ]] || { error 'a publish entry is not an object'; continue; }
     [[ -n "${SBX_SHARED:-}" ]] || { error "publish of build $b skipped: SBX_SHARED is not set on this host"; continue; }
     [[ "$w" =~ $WORKER_RE ]] || { error 'a worker id to publish is malformed'; continue; }
     [[ "$b" =~ $DIGEST_RE ]] || { error 'a build id to publish is malformed'; continue; }
@@ -1607,20 +1644,15 @@ publish() {
     snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''
     [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { error 'a template record names a bad snapshot'; continue; }
     [[ -f "$SBX_SRV/snapshots/$snap/manifest.json" ]] || { error "publish of $snap: no sealed snapshot here (no manifest.json)"; continue; }
-    dist="$SBX_SHARED/dist" dest="$SBX_SHARED/dist/$snap"
+    dest="$SBX_SHARED/dist/$snap" tmpd="$SBX_SHARED/dist/.tmp/$SBX_HOST_ID"
     if [[ -e "$dest" ]]; then
       # Already there: the same build's (a lost report) or a rebuild's of the same bytes, reported
       # again without a copy; another manifest under the name is not this build's to replace.
       cmp -s -- "$dest/manifest.json" "$SBX_SRV/snapshots/$snap/manifest.json" ||
         { error "publish of $snap refused: $dest holds another manifest"; continue; }
     else
-      mkdir -p -- "$dist" || { error "publish of $snap: cannot create $dist"; continue; }
-      # A copy this host's earlier run left (it died part way): under the activation lock, no run of
-      # this host's is copying it now. Another host's is never touched (the name ends in a pid).
-      for tmp in "$dist/.tmp-$snap-$SBX_HOST_ID-"*; do
-        if [[ "${tmp#"$dist/.tmp-$snap-$SBX_HOST_ID-"}" =~ ^[0-9]+$ ]]; then rm -rf -- "$tmp"; fi
-      done
-      tmp="$dist/.tmp-$snap-$SBX_HOST_ID-$$"
+      mkdir -p -- "$tmpd" || { error "publish of $snap: cannot create $tmpd"; continue; }
+      tmp="$tmpd/$snap.$$"
       if ! { cp -a -- "$SBX_SRV/snapshots/$snap" "$tmp" && cp -a -- "$rec" "$tmp/template-record.json" &&
         printf '%s\n' "${rec##*/}" >"$tmp/template-record.name" &&
         { sync -f "$tmp" 2>/dev/null || sync; } && dist_rename "$tmp" "$dest"; } >"$WORK/publish.log" 2>&1; then
@@ -1629,26 +1661,34 @@ publish() {
         continue
       fi
     fi
-    size="$(dir_bytes "$dest")"
-    [[ "$size" =~ ^[1-9][0-9]*$ ]] || { error "publish of $snap: cannot measure $dest"; continue; }
+    # The sealed snapshot's files here (local storage) and the dist copy's two record files.
+    size="$(dist_bytes "$SBX_SRV/snapshots/$snap" "$dest/template-record.json" "$dest/template-record.name")" || size=''
+    [[ "$size" =~ ^[1-9][0-9]*$ ]] || { error "publish of $snap: cannot measure its size"; continue; }
     dist_report "$(jq -cn --arg b "$b" --arg s "$snap" --argjson n "$size" '{event: "published", buildId: $b, snapshot: $s, sizeBytes: $n}')" ||
       { error "distribution report for $b failed"; continue; }
     say "{\"agent\":\"published\",\"snapshot\":\"$snap\",\"sizeBytes\":$size}"
-  done < <(jq -r '.publish[] | objects | [(.buildId | tostring), (.worker | tostring)] | @tsv' <<<"$1")
+  done < <(jq -r '.publish[] | if type == "object" then [(.buildId | tostring), (.worker | tostring)] else ["!", ""] end | @tsv' <<<"$1")
 }
 
 unpublish() {
-  local b snap dest
+  local b snap dest h
   while IFS=$'\t' read -r b snap; do
+    [[ "$b" != '!' ]] || { error 'an unpublish entry is not an object'; continue; }
     [[ -n "${SBX_SHARED:-}" ]] || { error "unpublish of build $b skipped: SBX_SHARED is not set on this host"; continue; }
     [[ "$b" =~ $DIGEST_RE ]] || { error 'a build id to unpublish is malformed'; continue; }
-    # One plain entry under dist/, as a snapshot name: never a path, a parent or a .tmp- copy.
+    # One plain entry under dist/, as a snapshot name: never a path, a parent or the .tmp directory.
     [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { error 'a snapshot to unpublish is malformed'; continue; }
     dest="$SBX_SHARED/dist/$snap"
+    # The name is the control plane's: a dist copy is deleted only when its own record is the named
+    # build's. One already gone is reported again (a lost report).
+    if [[ -e "$dest" ]]; then
+      h="$(jq -r '.manifest_hash | strings' "$dest/template-record.json" 2>/dev/null)" || h=''
+      [[ "$h" == "$b" ]] || { error "unpublish of $snap refused: its template record is not build $b's"; continue; }
+    fi
     rm -rf -- "$dest" && [[ ! -e "$dest" ]] || { error "could not delete $dest: retried next run"; continue; }
     dist_report "$(jq -cn --arg b "$b" '{event: "unpublished", buildId: $b}')" || { error "distribution report for $b failed"; continue; }
     say "{\"agent\":\"unpublished\",\"snapshot\":\"$snap\"}"
-  done < <(jq -r '.unpublish[] | objects | [(.buildId | tostring), (.snapshot | tostring)] | @tsv' <<<"$1")
+  done < <(jq -r '.unpublish[] | if type == "object" then [(.buildId | tostring), (.snapshot | tostring)] else ["!", ""] end | @tsv' <<<"$1")
 }
 
 # The egress post, with curl's status rather than -f's failure, so a 400 can be told from a 503: the
@@ -2109,6 +2149,7 @@ main() {
   # The wanted state is applied whether or not a build was claimed (a registry login or the disk
   # floor holds builds, never activations).
   activation
+  distribution
   summary
 }
 

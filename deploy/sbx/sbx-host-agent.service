@@ -3,7 +3,9 @@
 # SBX_HOST_ID, SBX_KERNEL and, optionally, SBX_API_CA_FILE, SBX_REGISTRY and the limits; the token is
 # only in host-agent.token, which the script reads itself. Installed by hand, with the timer and
 # host-agent.sh (docs/operate/sandbox-service/template-hosts.md). After its builds, a poll also applies the wanted
-# state; sbx-host-agent-wanted.service does that alone, every 15 s.
+# state; sbx-host-agent-wanted.service does that alone, every 15 s. Then, on a host with SBX_SHARED,
+# it publishes and unpublishes the builds' distribution copies (host failover §5), under a lock of its
+# own: only this unit does, with the time a multi-GiB copy takes.
 [Unit]
 Description=SBX0 template host agent: build queued templates, report them, apply the wanted state
 After=network-online.target
