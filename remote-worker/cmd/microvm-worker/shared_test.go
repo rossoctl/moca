@@ -590,3 +590,40 @@ func TestReattachWithoutWelcomeServesNothing(t *testing.T) {
 	close(st2.gone)
 	<-done
 }
+
+// TestFenceStopsTheDialLoop (final review M4): the fence ends the attach open when it fires,
+// and no later pass of the loop dials: a fenced worker never looks live to a relay again.
+func TestFenceStopsTheDialLoop(t *testing.T) {
+	a := &fakeAfter{}
+	exited := make(chan int, 1)
+	lf := newLateFence("", a.after, func(c int) { exited <- c })
+	f := &attachFake{opened: make(chan struct{}, 1)}
+	token := func() (string, error) { return "t", nil }
+	done := make(chan error, 1)
+	go func() {
+		_, err, _ := serveOnce(context.Background(), token, lf.gate(f.dial), func(context.Context, pb.SandboxWorker_AttachClient) error {
+			<-f.stream(0).Done()
+			return f.stream(0).Err()
+		})
+		done <- err
+	}()
+	<-f.opened
+	lf.fence("relay lost")
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("attach open at the fence ended with %v, want its context cancelled", err)
+	}
+	<-exited
+	_, err, _ := serveOnce(context.Background(), token, lf.gate(f.dial), func(context.Context, pb.SandboxWorker_AttachClient) error {
+		t.Fatal("served a stream after the fence")
+		return nil
+	})
+	if !errors.Is(err, errFenced) {
+		t.Fatalf("dial after the fence = %v, want errFenced", err)
+	}
+	f.mu.Lock()
+	n := len(f.streams)
+	f.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("dialled %d times, want 1: the loop re-attached after the fence", n)
+	}
+}

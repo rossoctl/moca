@@ -1280,7 +1280,7 @@ func main() {
 		watch = newWelcomeWatch(sh.WelcomeBound, realAfter)
 		welcome = watch.hook(onWelcome(pool, g, true))
 		serving = watch.serving
-		attach = watch.attach(attach)
+		attach = lf.gate(watch.attach(attach))
 	}
 	sess := session.New(session.Config{
 		OnWelcome:     welcome,

@@ -174,10 +174,43 @@ type lateFence struct {
 	mu    sync.Mutex
 	pool  vmpool.Pool
 	fired bool
+
+	// fenced ends when the fence fires: gate ends the attach and refuses every later dial.
+	fenced    context.Context
+	endFenced context.CancelFunc
 }
 
 func newLateFence(root string, after func(time.Duration, func()) selffence.Timer, exit func(int)) *lateFence {
-	return &lateFence{root: root, after: after, exit: exit}
+	l := &lateFence{root: root, after: after, exit: exit}
+	l.fenced, l.endFenced = context.WithCancel(context.Background())
+	return l
+}
+
+// errFenced is gate's refusal to dial once the fence has fired.
+var errFenced = errors.New("self-fence in progress; not attaching")
+
+// gate wraps serveOnce's dial so a fenced worker is not attached (final review M4): during
+// the fence's up to 2 x fenceCloseBound before exit 75, a re-attach would have the relay write
+// presence and route work to a worker that is killing its VMs and will not serve it. The
+// stream open when the fence fires is ended, as the welcome bound ends one: by cancelling the
+// stream's own context.
+func (l *lateFence) gate(dial func(context.Context) (pb.SandboxWorker_AttachClient, error)) func(context.Context) (pb.SandboxWorker_AttachClient, error) {
+	return func(ctx context.Context) (pb.SandboxWorker_AttachClient, error) {
+		if l.fenced.Err() != nil {
+			return nil, errFenced
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(l.fenced, cancel)
+		// Once the stream's context ends (serveOnce cancels it on return), drop the
+		// registration, so re-dials do not pile them up on fenced.
+		context.AfterFunc(ctx, func() { stop() })
+		st, err := dial(ctx)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		return st, nil
+	}
 }
 
 func (l *lateFence) setPool(p vmpool.Pool) {
@@ -219,6 +252,7 @@ func (l *lateFence) fence(reason string) {
 	l.fired = true
 	p := l.pool
 	l.mu.Unlock()
+	l.endFenced()
 	fence(p, l.root, l.after, l.exit)(reason)
 }
 
