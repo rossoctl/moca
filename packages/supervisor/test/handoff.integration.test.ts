@@ -102,7 +102,8 @@ describe('socket hand-off, end to end', () => {
         // and `speak` resolves on 'end' -- which a 429 produces too. It therefore passed green
         // over twelve refusals while the monotonic-estimate defect wedged the pool at S=8: the
         // fd count is a valid measurement only if the connections it counts were handed off.
-        expect(text, `connection ${i + 1}`).not.toContain('429');
+        // Check the status line only: the /ping body carries the worker's PID.
+        expect(text.split('\r\n')[0], `connection ${i + 1}`).toBe('HTTP/1.1 200 OK');
         socket.destroy();
       }
       // Allow for a handful of transient descriptors; a leak shows up as ~20.
