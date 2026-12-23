@@ -58,6 +58,7 @@ import {
   hostViewsOf,
   liveSnapshots,
   ownRegistryHashes,
+  pinsOf,
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { SubjectQueue } from './subject-document.js';
@@ -854,9 +855,10 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
   // Every template, not only those the caller sees: sharing is judged across the catalog.
   const all = docs ?? (await catalog(deps).list());
   const shared = liveSnapshots(all);
-  const placement = hosts.length > 0 ? place(all, hosts, nowS, busy) : null;
+  const pins = hosts.length > 0 ? await pinsOf(deps, all) : undefined;
+  const placement = hosts.length > 0 ? place(all, hosts, nowS, busy, pins) : null;
   const preempt = placement ? deps.hosts!.preemptInputs(nowS) : undefined;
-  if (placement) planPreemption(all, hosts, placement, nowS, preempt!);
+  if (placement) planPreemption(all, hosts, placement, nowS, preempt!, pins);
   // Fresh hosts only for placement (HOST_STALE_S); every reported host for `heldBy`.
   const holders = viewsOrNull(
     deps,
@@ -2105,11 +2107,13 @@ async function takeLeaseLocked(
   const trial = docs.map((d) =>
     d.id !== d0.id ? d : { ...d, builds: d.builds.map((x) => (x === fresh ? withLease(x) : x)) },
   );
-  const pl = place(trial, hosts, nowS, busy);
+  // Both judged on the same pins (the trial adds a lease, which moves no owner).
+  const pins = await pinsOf(deps, docs);
+  const pl = place(trial, hosts, nowS, busy, pins);
   // A held build is never evicted to make room (§6.3): placement breaks a tie of equal `since` (whole
   // seconds) by buildId, so a lease taken in the same second as a placed one could otherwise sort
   // ahead of it and push it off its host. Such a lease waits, as one that does not fit.
-  const before = place(docs, hosts, nowS, busy);
+  const before = place(docs, hosts, nowS, busy, pins);
   // A system-wide lease (self-serve templates §7.1) takes a placed personal build's place, which
   // only a personal build not started yet can lose (a running one is sticky), and is kept when it
   // doesn't fit while preemption can make room for it. A personal lease never displaces anything.
@@ -2161,7 +2165,7 @@ async function takeLeaseLocked(
   // workers on its holders would let fit (planPreemption's `waiting`). Placed later, by itself.
   let queued = false;
   if (systemWide && !displaces && (why === 'no_slot' || why === 'memory')) {
-    planPreemption(trial, hosts, pl, nowS, deps.hosts!.preemptInputs(nowS));
+    planPreemption(trial, hosts, pl, nowS, deps.hosts!.preemptInputs(nowS), pins);
     queued = pl.waiting.has(target.buildId);
   }
   if (!queued && (why === 'no_slot' || why === 'memory' || displaces)) {

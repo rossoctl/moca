@@ -13,6 +13,7 @@ import {
   workerIdOf,
 } from '../src/host-handlers.js';
 import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
+import type { CopyAssignment } from '../src/distribution.js';
 import { verifyWorkerToken } from '../src/sandbox-token.js';
 import {
   templateHostsFromEnv,
@@ -1048,7 +1049,10 @@ describe('worker tokens (self-serve templates §3.2)', () => {
       code: 'forbidden',
       message: "the worker is not named from its build's handle (W.id)",
     },
-    host: { code: 'forbidden', message: 'this host did not build this worker' },
+    host: {
+      code: 'forbidden',
+      message: 'this host did not build this build and was not assigned a copy',
+    },
     held: { code: 'forbidden', message: "this host's last inventory does not hold this build" },
   };
   const UNKNOWN = { code: 'unknown_build', message: 'no registered build has this worker' };
@@ -1353,6 +1357,104 @@ describe('worker tokens (self-serve templates §3.2)', () => {
       expect(claimsOf(d, r.body as Body, worker).epoch).toBe(2);
     });
 
+    describe('to a host assigned a copy (host failover §5)', () => {
+      /** host-1 built it and holds it; host-2 is assigned a copy (`failed` as given). */
+      async function assigned(failed?: CopyAssignment['failed']) {
+        const b = await owned();
+        await b.d.templates!.update!(ID, async (cur) => ({
+          ...cur!,
+          builds: cur!.builds.map((x) =>
+            x.buildId === HASH
+              ? { ...x, copies: { 'host-2': { at: NOW_S, ...(failed ? { failed } : {}) } } }
+              : x,
+          ),
+        }));
+        return b;
+      }
+
+      it('issues one to an assigned host that holds the build, once the record makes it owner', async () => {
+        const { d, worker, owners } = await assigned();
+        expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+        at(d, 60);
+        await inventory(d, 'host-2', [HASH]);
+        expect(await refusal(d, 'host-2', worker)).toEqual({
+          code: 'forbidden',
+          message: 'this host does not own this build',
+        });
+        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+        const r = await tokenOf(d, 'host-2', worker);
+        expect(r.status).toBe(200);
+        const c = verifyWorkerToken((r.body as Body).token, d.verifyKeys, {
+          issuer: ISSUER,
+          worker,
+          now: NOW_S + 60,
+        });
+        expect(c).toMatchObject({ host: 'host-2', bld: HASH, epoch: 1 });
+      });
+
+      it('writes no record for an assigned host: with none, it is refused and the builder still owns it', async () => {
+        const { d, worker, owners } = await assigned();
+        at(d, 60);
+        await inventory(d, 'host-2', [HASH]);
+        expect(await refusal(d, 'host-2', worker)).toEqual({
+          code: 'forbidden',
+          message: 'this host does not own this build',
+        });
+        expect(await owners.get(HASH)).toBeUndefined();
+        expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
+        expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 0 });
+      });
+
+      it('refuses an assigned host that does not hold it, even reported built after its inventory', async () => {
+        const { d, worker, owners } = await assigned();
+        await owners.ensure(HASH, 'host-1');
+        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+        // host-2's inventory is older than the build's `built` report: that rule is the builder's.
+        at(d, -60);
+        await inventory(d, 'host-2', []);
+        at(d, 60);
+        expect(await refusal(d, 'host-2', worker)).toEqual(FORBIDDEN.held);
+      });
+
+      it('refuses a host whose copy failed incompatible, though it lists the build', async () => {
+        const { d, worker, owners } = await assigned({
+          code: 'incompatible',
+          reason: 'probe restore failed',
+          at: NOW_S,
+        });
+        await owners.ensure(HASH, 'host-1');
+        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+        at(d, 60);
+        await inventory(d, 'host-2', [HASH]);
+        expect(await refusal(d, 'host-2', worker)).toEqual(FORBIDDEN.host);
+      });
+
+      it('issues one to a host holding a copy whose earlier failure was retried (the failure is a retry note)', async () => {
+        const { d, worker, owners } = await assigned({
+          code: 'copy_failed',
+          reason: 'rsync: connection reset',
+          at: NOW_S,
+        });
+        await owners.ensure(HASH, 'host-1');
+        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+        at(d, 60);
+        await inventory(d, 'host-2', []);
+        expect(await refusal(d, 'host-2', worker)).toEqual(FORBIDDEN.held);
+        at(d, 700);
+        await inventory(d, 'host-2', [HASH]);
+        expect((await tokenOf(d, 'host-2', worker)).status).toBe(200);
+      });
+
+      it('refuses an unassigned host that lists the build, with the new message', async () => {
+        const { d, worker, owners } = await owned();
+        await owners.ensure(HASH, 'host-1');
+        expect(await owners.move(HASH, 0, 'host-3', NOW_MS, 0)).toBe('moved');
+        at(d, 60);
+        await inventory(d, 'host-3', [HASH]);
+        expect(await refusal(d, 'host-3', worker)).toEqual(FORBIDDEN.host);
+      });
+    });
+
     it('mints no epoch claim with no ownership store, as before', async () => {
       const { d, worker } = await built();
       await inventory(d, 'host-1', [HASH]);
@@ -1393,28 +1495,28 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
   it('leaves an existing record alone', async () => {
     const owners = new MemoryBuildOwners();
     await owners.ensure(HASH, 'host-1');
-    for (let e = 0; e < 3; e++) {
+    for (let e = 0; e < 4; e++) {
       const to = e % 2 === 0 ? 'host-2' : 'host-1';
       expect(await owners.move(HASH, e, to, 1e15, 0)).toBe('moved');
     }
     const d = await placed(owners);
-    expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
-    await wanted(d, 'host-1');
-    expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+    expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 4 });
+    expect((await wanted(d, 'host-1')).run.map((e: Body) => e.buildId)).toEqual([HASH]);
+    expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 4 });
   });
 
-  it('reads no record but the builds it heals', async () => {
+  it("reads the records once, for placement's pins, and ensures only the builds it heals", async () => {
     const owners = new MemoryBuildOwners();
+    const d = await placed(owners);
     const all = vi.spyOn(owners, 'all');
     const ensure = vi.spyOn(owners, 'ensure');
-    const d = await placed(owners);
     await wanted(d, 'host-1');
-    expect(all).not.toHaveBeenCalled();
+    expect(all).toHaveBeenCalledTimes(1);
     expect(ensure).toHaveBeenCalledTimes(1);
     expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
   });
 
-  it('writes no record for a build placed here that another host built, or that has no claim', async () => {
+  it('writes no record for a build another host built (pinned there, so not placed here), or that has no claim', async () => {
     for (const claim of [{ host: 'host-2', at: 0 }, undefined]) {
       const owners = new MemoryBuildOwners();
       const ensure = vi.spyOn(owners, 'ensure');
@@ -1427,7 +1529,7 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
         }),
       }));
       const w = await wanted(d, 'host-1');
-      expect(w.run.map((e: Body) => e.buildId)).toEqual([HASH]);
+      expect(w.run.map((e: Body) => e.buildId)).toEqual(claim ? [] : [HASH]);
       expect(ensure).not.toHaveBeenCalled();
       expect(await owners.get(HASH)).toBeUndefined();
     }

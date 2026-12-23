@@ -1343,24 +1343,39 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     if (!found)
       throw new CpError('forbidden', "the worker is not named from its build's handle (W.id)");
     const { build } = found;
-    if (build.claim?.host !== host)
-      throw new CpError('forbidden', 'this host did not build this worker');
-    // Held: the host's last inventory lists it, or it reported the build built after that
-    // inventory. Fail closed with no inventory at all: host state is in memory and builtAt is
-    // durable, so after a control-plane restart "no inventory" must not read as "built after it"
-    // (the agent's next poll sends one). Both times are whole seconds, and the comparison is
-    // inclusive: a build reported built in the same second as the last inventory counts as built
-    // after it (a fast build's report can land in the inventory's second; that inventory, sent
-    // before the snapshot existed, does not list it).
+    // The host that built it (claim.host), or one the control plane told to copy it (copies, its
+    // own record, as the claim is; host failover §5): never one that only says it holds the build.
+    // A copy's `failed` is the last failure, kept after a retry that succeeds (the held report
+    // below is what shows a copy landed), so it does not refuse, except `incompatible`, which is
+    // never retried: a host whose probe restore failed holds no copy it may run.
+    const builder = build.claim?.host === host;
+    const copy = build.copies && Object.hasOwn(build.copies, host) ? build.copies[host] : undefined;
+    if (!builder && (copy === undefined || copy.failed?.code === 'incompatible'))
+      throw new CpError(
+        'forbidden',
+        'this host did not build this build and was not assigned a copy',
+      );
+    // Held: the host's last inventory lists it, or (the builder only) it reported the build built
+    // after that inventory. Fail closed with no inventory at all: host state is in memory and
+    // builtAt is durable, so after a control-plane restart "no inventory" must not read as "built
+    // after it" (the agent's next poll sends one). Both times are whole seconds, and the
+    // comparison is inclusive: a build reported built in the same second as the last inventory
+    // counts as built after it (a fast build's report can land in the inventory's second; that
+    // inventory, sent before the snapshot existed, does not list it). A copying host shows a copy
+    // held only by listing it: the built report is the builder's.
     const st = deps.hosts?.get(host);
-    const builtSince = build.builtAt !== undefined && st !== undefined && build.builtAt >= st.at;
+    const builtSince =
+      builder && build.builtAt !== undefined && st !== undefined && build.builtAt >= st.at;
     if (st?.holds[build.buildId] === undefined && !builtSince)
       throw new CpError('forbidden', "this host's last inventory does not hold this build");
-    // The ownership record (host failover §6.2), written {host, 0} on the build's first issue: a
-    // build moved to another host is no longer this host's to run. A store error propagates, so the
-    // route fails and the agent asks again at its next poll.
-    const owner = await deps.buildOwners?.ensure(build.buildId, host);
-    if (owner && owner.host !== host)
+    // The ownership record (host failover §6.2): a build moved to another host is no longer this
+    // host's to run. The builder's first issue writes it {host, 0}; an assigned host's never does
+    // (it runs the build only once a move names it), so with no record it is refused. A store
+    // error propagates, so the route fails and the agent asks again at its next poll.
+    const owner = builder
+      ? await deps.buildOwners?.ensure(build.buildId, host)
+      : await deps.buildOwners?.get(build.buildId);
+    if (deps.buildOwners && owner?.host !== host)
       throw new CpError('forbidden', 'this host does not own this build');
     const { token, exp, jti } = mintWorkerToken(deps.signer, {
       iss: sandbox.issuer,
@@ -1961,6 +1976,38 @@ function realSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
+ * Placement's pins (host failover §6.2): each registered, host-managed build to the one host
+ * place() may put it on, the owner its record names, else its builder (claim.host); a build with
+ * neither is unpinned (placed on any holder, as before). Without an ownership store, every build
+ * is pinned to its builder. A failed read of the records pins every build to its builder, logged
+ * once per call: placement stands, as on a deployment without the records, and the next pass reads
+ * them again.
+ */
+export async function pinsOf(
+  deps: CpDeps,
+  docs: readonly TemplateDoc[],
+): Promise<Map<string, string>> {
+  let owners: Map<string, { host: string }> | undefined;
+  if (deps.buildOwners) {
+    try {
+      owners = await deps.buildOwners.all();
+    } catch (e) {
+      console.error(
+        `build owner read failed: ${e instanceof Error ? e.message : String(e)}; placing on builders`,
+      );
+    }
+  }
+  const pins = new Map<string, string>();
+  for (const d of docs)
+    for (const b of d.builds) {
+      if (b.status !== 'registered' || !hostManaged(b) || pins.has(b.buildId)) continue;
+      const host = owners?.get(b.buildId)?.host ?? b.claim?.host;
+      if (host !== undefined) pins.set(b.buildId, host);
+    }
+  return pins;
+}
+
+/**
  * The wanted pass's heal (host failover §6.2): each build's own ensure, which writes {host, 0} when
  * the build has no ownership record and nothing when it has one, so no record but these is read.
  * A failure costs only its own build: a malformed record (ensure parses the stored value) would
@@ -2000,14 +2047,15 @@ async function wantedAnswer(
   const busy = await busyWorkers(deps, nowS);
   // Read-only: the same placement takeLease judges by (hostViewsOf). With a grace on any host it
   // also says which unleased builds keep their running worker there (`graced`).
-  const p = place(docs, views, nowS, busy);
+  const pins = await pinsOf(deps, docs);
+  const p = place(docs, views, nowS, busy, pins);
   // Preemption (self-serve templates §7.2): the idle personal workers this host is asked to stop
   // for a system-wide build waiting for room. Each stays in `run` until its `detached`
   // (`preempted`); the build it makes room for is not placed, so not in `run`, until the room shows.
   // Only a host whose agent reports `limits.preempt: true` is asked (planPreemption): on any other
   // (an older agent, which would ignore the list) nothing is stopped, and a system-wide build only
   // such a host could make room for is not waiting, so its lease is refused no_active_slot.
-  if (deps.hosts) planPreemption(docs, views, p, nowS, deps.hosts.preemptInputs(nowS));
+  if (deps.hosts) planPreemption(docs, views, p, nowS, deps.hosts.preemptInputs(nowS), pins);
   const preempt = p.preempt.get(host) ?? [];
   // The plan is the asks: one it no longer lists ends now, and each one it lists is asked again,
   // keeping its first ask's time (HostRegistry.ask), so one unanswered PREEMPT_ASK_TTL_S expires.
