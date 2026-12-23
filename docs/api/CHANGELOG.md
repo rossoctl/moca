@@ -20,6 +20,44 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.64.0
+
+Template distribution for host failover ([#1438](https://github.com/rossoctl/moca/issues/1438),
+host failover design §5, §6.2). A build is built and sealed on one host, published to the shared
+filesystem, and copied to every other host that mounts it, which verifies it and probe-restores it
+before it holds it. Placement keeps each build on its owner, else its builder, so a copy is a
+standby until a move names its host. Additive:
+
+- New `POST /v1/hosts/{host}/distribution` (`hostDistributionReport`), for host agents: `published`
+  (`snapshot`, `sizeBytes`) and `unpublished` from a build's builder, `copy_failed` (`code`:
+  `incompatible`, `hash_mismatch`, `copy_failed` or `disk`; `reason`, kept to 1024 characters) from
+  a host assigned its copy. `403 forbidden` from any other host, `404 unknown_build` for no such
+  build.
+- `GET /v1/hosts/{host}/wanted` gains three optional lists, each present only when it has an
+  entry: `publish` (`{template, buildId, worker}`) and `unpublish` (`{buildId, snapshot}`) to a
+  build's builder, `copy` (`{template, buildId, worker, snapshot, sizeBytes}`) to a host assigned
+  the copy. A copy is assigned only when it fits the host's disk with `SH_COPY_DISK_MARGIN_GB`
+  (default 10) to spare, and a failed one is listed again after 600 s, except `incompatible`,
+  never. A long-poll `version` covers the three lists when present.
+- `POST /v1/hosts/{host}/inventory` takes `limits.shared` (the host mounts the shared filesystem:
+  only such a host is told to publish or copy) and a top-level `copying` (the build ids whose copy
+  is in progress there: a published copy is not unpublished under a running copy).
+- `POST /v1/hosts/{host}/workers/{worker}/token` also issues to a host assigned the build's copy
+  that holds it and has not reported it `incompatible`, when the build's ownership record names
+  that host; such a host never writes the record. Its refusal for any other host now reads "this
+  host did not build this build and was not assigned a copy" (it read "this host did not build
+  this worker").
+
+What clients should know:
+
+- Nothing changes for a deployment whose hosts do not set `SBX_SHARED`: no host reports
+  `limits.shared`, so no list is sent and no copy is made, and placement pins each build to the
+  host that built it, where it already ran.
+- A host agent from before 1.64.0 reports neither field, so it is never told to publish or copy.
+  An agent from 1.64.0 against an older control plane gets no list, and does nothing new.
+- The worker-token refusal is still `403 forbidden`; only its message changed, which an agent
+  carries into its `not_agent_installable` report. Branch on the code, not the text.
+
 ## 1.63.0
 
 Build ownership for host failover ([#1438](https://github.com/rossoctl/moca/issues/1438), host
