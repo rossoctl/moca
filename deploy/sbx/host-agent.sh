@@ -103,9 +103,9 @@
 # sbx-worker@<id> unit is installed and not active, reporting each start (`attached`), refusal
 # (`refused`, with why and a code) and stop (`detached`) to POST /v1/hosts/<id>/workers/report. `remove` lists
 # the retired builds it holds with no live sandbox (each also in `stop`, so a running worker is
-# stopped first): see removal(), reported `removed`. `publish` and `unpublish` (host failover §5, on a
-# host with SBX_SHARED, whose inventory then says `limits.shared`): see distribution(), in --once runs
-# only and outside this lock.
+# stopped first): see removal(), reported `removed`. `publish`, `unpublish` and `copy` (host failover
+# §5, on a host with SBX_SHARED, whose inventory then says `limits.shared`): see distribution(), in
+# --once runs only and outside this lock; the inventory's `copying` lists the copies in progress.
 #
 # Preemption (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §7.3): the
 # wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
@@ -585,6 +585,19 @@ held_records() {
   done
 }
 
+# copying_list: the copies in progress ($SBX_SRV/copying/<hex>, copy_builds' markers) as a JSON array
+# of build ids.
+copying_list() {
+  local f sep=''
+  printf '['
+  for f in "$SBX_SRV"/copying/*; do
+    [[ -f "$f" && "${f##*/}" =~ ^[0-9a-f]{64}$ ]] || continue
+    printf '%s"sha256:%s"' "$sep" "${f##*/}"
+    sep=','
+  done
+  printf ']'
+}
+
 # Every active sbx-worker@<id> unit on this host, one worker id a line. A worker imported from
 # SH_SANDBOX_TEMPLATES has no template record, so held_records() never names it, but its active unit
 # is still this host's claim that it runs — as a held build's is — and its sandboxes' egress events
@@ -696,7 +709,10 @@ memory_report() {
 # agent installs the run workers it lacks (a build placed here then reads `activating`, not
 # not_installed, while it does). preempt is SBX_AGENT_PREEMPT: true (the default) says this agent
 # handles the wanted answer's `preempt` list (preemption()), so the control plane may ask this host to
-# make room; false (SBX_AGENT_PREEMPT=0, #1211) opts the host out, and it is never asked.
+# make room; false (SBX_AGENT_PREEMPT=0, #1211) opts the host out, and it is never asked. copying
+# lists the builds this host is copying now (copy_builds: from before the copy starts until its record
+# is written or its failure reported), so the control plane never unpublishes a dist copy under a
+# running copy; sent by either unit's inventory, empty when none.
 inventory() {
   local f w r out="$WORK/inventory.json" mem='{}' secs reg='' ver=''
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
@@ -726,8 +742,8 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s}' \
-      "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
+    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s}' \
+      "$(copying_list)" "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
       "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
       "${SBX_SHARED:+,\"shared\":true}" \
@@ -1558,6 +1574,9 @@ removal() {
     # the token, but an install that failed before install-host.sh's rollback trap left it).
     rm -f -- "$SBX_SRV/install-failed/$w" "$SBX_SRV/renew-refused/$w" "$SBX_ENV_DIR/workers/$w.token" \
       "$SBX_ENV_DIR/workers/$w.token.times"
+    # A copy's leftovers (copy_builds): its .copy- dir and its markers.
+    rm -rf -- "${SBX_SRV:?}/snapshots/.copy-$snap"
+    rm -f -- "$SBX_SRV/copying/${b#sha256:}" "$SBX_SRV/copy-probe-failed/${b#sha256:}"
     REMOVED=$((REMOVED + 1)); worker_report "$b" removed; say "{\"agent\":\"removed\",\"worker\":\"$w\"}"
   done < <(jq -r '.remove[] | [.worker, .buildId] | @tsv' <<<"$1")
 }
@@ -1606,9 +1625,10 @@ dist_rename() {
 # $SBX_SRV/.dist.lock (flock -n): held, the step is skipped with a note and the next poll does it. The
 # lists come from the wanted state activation() kept ($WORK/wanted.json), or one read here when it
 # kept none (the activation lock was held). Under the lock no other run of this host's is copying, so
-# this host's leftover temp copies (a run that died part way) are cleared first, any snapshot's;
-# another host's .tmp/<host id>/ is never touched. Each kind of distribution work goes below, under
-# the one lock.
+# this host's leftover temp copies (a run that died part way) are cleared first, any snapshot's, and
+# so are its dead copies' .copy- dirs and copying markers (taking the lock for them alone when the
+# answer has no list); another host's .tmp/<host id>/ is never touched. Publish, unpublish, then
+# copy_builds, under the one lock.
 distribution() {
   local wanted='' t
   [[ ! -s "$WORK/wanted.json" ]] || wanted="$(<"$WORK/wanted.json")"
@@ -1616,8 +1636,10 @@ distribution() {
     wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted$( ((SBX_AGENT_WANTED_WAIT_S > 0)) && printf '?wait=0')")" ||
       { error 'wanted state unreadable: distribution skipped'; return 0; }
   fi
-  # One older than the distribution (host failover §5), or a host not `shared`, gets no list.
-  jq -e '(.publish | type) == "array" or (.unpublish | type) == "array"' >/dev/null 2>&1 <<<"$wanted" || return 0
+  # One older than the distribution (host failover §5), or a host not `shared`, gets no list; the step
+  # still takes the lock to sweep a dead copy's leftovers.
+  jq -e '(.publish | type) == "array" or (.unpublish | type) == "array" or (.copy | type) == "array"' >/dev/null 2>&1 <<<"$wanted" ||
+    copy_leftovers || return 0
   exec 7>"$SBX_SRV/.dist.lock"
   if ! flock -n 7; then
     say '{"agent":"skipped","why":"another run holds the distribution lock: publishing waits for the next poll"}'
@@ -1627,8 +1649,11 @@ distribution() {
   if [[ -n "${SBX_SHARED:-}" && -d "$SBX_SHARED/dist/.tmp/$SBX_HOST_ID" ]]; then
     for t in "$SBX_SHARED/dist/.tmp/$SBX_HOST_ID"/*; do [[ ! -e "$t" ]] || rm -rf -- "$t"; done
   fi
+  # So are this host's copies (copy_builds): a .copy- dir or a copying marker is a run's that died.
+  for t in "$SBX_SRV"/snapshots/.copy-* "$SBX_SRV"/copying/*; do [[ ! -e "$t" ]] || rm -rf -- "$t"; done
   [[ "$(jq -r '.publish | type' <<<"$wanted")" != array ]] || publish "$wanted"
   [[ "$(jq -r '.unpublish | type' <<<"$wanted")" != array ]] || unpublish "$wanted"
+  [[ "$(jq -r '.copy | type' <<<"$wanted")" != array ]] || copy_builds "$wanted"
   exec 7>&-
 }
 
@@ -1689,6 +1714,201 @@ unpublish() {
     dist_report "$(jq -cn --arg b "$b" '{event: "unpublished", buildId: $b}')" || { error "distribution report for $b failed"; continue; }
     say "{\"agent\":\"unpublished\",\"snapshot\":\"$snap\"}"
   done < <(jq -r '.unpublish[] | if type == "object" then [(.buildId | tostring), (.snapshot | tostring)] else ["!", ""] end | @tsv' <<<"$1")
+}
+
+# The copy (host failover §5): `copy` names a build another host published ({template, buildId,
+# worker, snapshot, sizeBytes}), for this host to hold. At most one copy a run (a run stays bounded;
+# the control plane lists the rest again), under the distribution lock, after publish and unpublish:
+#   1. A build this host holds already (a record with its manifest hash), or one whose snapshot
+#      directory is there with the dist copy's manifest (a run that died between the rename and the
+#      record: the record is written, no copy), is a repeat: nothing copied, nothing reported.
+#   2. free disk less the copy's size (GiB, rounded up) below SBX_DISK_FLOOR_GB: `disk`, and the
+#      step ends.
+#   3. $SBX_SRV/copying/<hex> is written, so every inventory (either unit's) lists the build in
+#      `copying` until the record is written or the failure reported.
+#   4. The dist copy is copied (cp -a, the sealed modes kept) to snapshots/.copy-<snapshot>, its two
+#      record files kept apart; the dist copy must still be there with the same manifest afterwards
+#      (copy_failed). The manifest's hash and the record's manifest_hash must be the build id, the
+#      record's snapshot and worker the entry's, and its name (template-record.name) a plain .json
+#      name (hash_mismatch otherwise).
+#   5. microvm-worker -probe-restore .copy-<snapshot> (SBX_WORKER_BIN) verifies every file in full and
+#      restores one VM from it, run with the worker defaults ($SBX_AGENT_BUNDLE/worker-defaults.env,
+#      when readable), the VMM settings sbx-worker@.service sets, SH_PARENT_CGROUP
+#      sbx.slice/sbx-probe.slice and the workers' jail base, SH_CHROOT_BASE=$SBX_SRV/jail (the probe
+#      works in its own probe/ under it). Its exit: 0 held; 2 hash_mismatch; 3 incompatible; 4
+#      copy_failed the first time, with $SBX_SRV/copy-probe-failed/<hex>, and incompatible the second
+#      time in a row (the marker there); 5, or anything else, copy_failed. Any exit but 4 removes the
+#      marker. The reason is the probe's last stderr line, redacted.
+#   6. The directory is renamed onto snapshots/<snapshot> (mv -T), and -verify-snapshot run on it
+#      there, best effort: it only seeds the workers' verify cache ($SBX_SRV/verify-cache) under the
+#      final name, and a failure is a note.
+#   7. The record goes last, byte for byte, as templates/<its name> (a .tmp, then a rename): only
+#      then is the build held (held_records). Logged `copied`.
+# A failure removes .copy-<snapshot> and the marker and is reported copy_failed {code, reason}; a 404
+# answer (the build retired or unknown) is final, a note; any other failed report an error line (the
+# control plane lists the copy again). Without SBX_SHARED each entry is an error line.
+COPY_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+
+# copy_report BUILD CODE REASON: the copy_failed report (REASON redacted, at most 500 characters),
+# through api_status so a 404 is told apart. True once the control plane has it, or answered 404 (the
+# build retired or unknown: final, nothing to retry); false, with an error line, for any other answer.
+copy_report() {
+  local st why
+  why="$(printf '%s' "$3" | redact | cut -c1-500)"
+  printf '%s' "$(jq -cn --arg b "$1" --arg c "$2" --arg r "$why" '{event: "copy_failed", buildId: $b, code: $c, reason: $r}')" >"$WORK/distribution.json"
+  st="$(api_status POST "/v1/hosts/$SBX_HOST_ID/distribution" "$WORK/distribution.json" "$WORK/distribution.answer")"
+  case "$st" in
+  2[0-9][0-9]) say "{\"agent\":\"copy_failed\",\"buildId\":\"$1\",\"code\":\"$2\",\"why\":$(jq -Rn --arg w "$why" '$w')}" ;;
+  404) say "{\"agent\":\"note\",\"buildId\":\"$1\",\"why\":\"copy_failed ($2) answered 404: the build is retired or unknown, nothing more to do\"}" ;;
+  *) error "copy_failed report for $1 ($2: $why) failed with $st: the control plane lists the copy again"; return 1 ;;
+  esac
+}
+
+# copy_fail BUILD SNAPSHOT CODE REASON: a failed copy cleaned up (its .copy- dir, then its copying
+# marker, once the failure is reported or the report failed) and reported, as copy_report.
+copy_fail() {
+  local rc=0
+  rm -rf -- "${SBX_SRV:?}/snapshots/.copy-$2"
+  copy_report "$1" "$3" "$4" || rc=$?
+  rm -f -- "$SBX_SRV/copying/${1#sha256:}"
+  return "$rc"
+}
+
+# held_build BUILD: true when this host holds the build (a record with its manifest hash).
+held_build() {
+  local rec
+  while IFS= read -r rec; do
+    jq -e --arg b "$1" '.manifest_hash == $b' "$rec" >/dev/null 2>&1 && return 0
+  done < <(held_records)
+  return 1
+}
+
+# probe_env: the probe's environment into PROBE_ENV: the VMM settings sbx-worker@.service sets, the
+# worker defaults' KEY=VALUE lines (never sourced), then the probe slice and the workers' jail base.
+probe_env() {
+  local line f="$SBX_AGENT_BUNDLE/worker-defaults.env"
+  PROBE_ENV=(SH_JAILER_BIN=/usr/local/bin/jailer SH_FIRECRACKER_BIN=/usr/local/bin/firecracker SH_VMM=firecracker)
+  if [[ -r "$f" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || PROBE_ENV+=("$line")
+    done <"$f"
+  fi
+  PROBE_ENV+=(SH_PARENT_CGROUP=sbx.slice/sbx-probe.slice "SH_CHROOT_BASE=$SBX_SRV/jail")
+}
+
+# copy_leftovers: true when a copy's leftovers (a .copy- dir, a copying marker) are on this host.
+copy_leftovers() {
+  local t
+  for t in "$SBX_SRV"/snapshots/.copy-* "$SBX_SRV"/copying/*; do [[ ! -e "$t" ]] || return 0; done
+  return 1
+}
+
+copy_builds() {
+  local b w snap size hex dist tmp name rec dest free need rc why bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" copied=0
+  local -a PROBE_ENV
+  while IFS=$'\t' read -r b w snap size; do
+    [[ "$b" != '!' ]] || { error 'a copy entry is not an object'; continue; }
+    [[ -n "${SBX_SHARED:-}" ]] || { error "copy of build $b skipped: SBX_SHARED is not set on this host"; continue; }
+    [[ "$b" =~ $DIGEST_RE && "$w" =~ $WORKER_RE && "$snap" =~ $COPY_RE && "$size" =~ ^[1-9][0-9]{0,15}$ ]] ||
+      { error 'a copy entry is malformed'; continue; }
+    hex="${b#sha256:}" dist="$SBX_SHARED/dist/$snap" dest="$SBX_SRV/snapshots/$snap" tmp="$SBX_SRV/snapshots/.copy-$snap"
+    # A repeat: held already, or copied in this run.
+    ! held_build "$b" || continue
+    [[ ! -e "$SBX_SRV/copying/$hex" ]] || continue
+    # The snapshot renamed in place by a run that died before the record: the record, nothing more.
+    if [[ -e "$dest" ]]; then
+      if [[ ! -f "$dist/manifest.json" ]]; then
+        error "copy of $snap: $dest is there with no record, and there is no dist copy to restore it from"
+      elif [[ -f "$dest/manifest.json" ]] && cmp -s -- "$dest/manifest.json" "$dist/manifest.json"; then
+        name="$(head -n 1 "$dist/template-record.name" 2>/dev/null)" || name=''
+        if [[ "$name" =~ $COPY_RE && "$name" == *.json && ! -e "$SBX_SRV/templates/$name" ]] &&
+          jq -e --arg b "$b" --arg s "$snap" --arg w "$w" '.manifest_hash == $b and .snapshot == $s and .worker == $w' "$dist/template-record.json" >/dev/null 2>&1 &&
+          cp -a -- "$dist/template-record.json" "$SBX_SRV/templates/$name.tmp" && mv -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/templates/$name"; then
+          say "{\"agent\":\"copied\",\"snapshot\":\"$snap\",\"buildId\":\"$b\",\"why\":\"its snapshot was there: the record restored\"}"
+        else
+          rm -f -- "$SBX_SRV/templates/$name.tmp"
+          error "copy of $snap: $dest is there, but the dist copy's record could not be restored: retried next run"
+        fi
+      else
+        copy_report "$b" copy_failed "snapshot directory $snap is taken on this host by another manifest" || :
+      fi
+      continue
+    fi
+    if ((copied)); then
+      say "{\"agent\":\"waiting\",\"snapshot\":\"$snap\",\"why\":\"one copy a run: it waits for the next poll\"}"
+      continue
+    fi
+    copied=1
+    [[ -x "$bin" ]] || { copy_report "$b" copy_failed "no worker binary at $bin (SBX_WORKER_BIN) to probe the copy with" || :; continue; }
+    free="$(free_gb)" need=$(((size + 1073741823) / 1073741824))
+    if [[ -z "$free" ]] || ((free - need < SBX_DISK_FLOOR_GB)); then
+      copy_report "$b" disk "free disk ${free:-?} GB less the copy's $need GB is below the floor $SBX_DISK_FLOOR_GB GB" || :
+      break
+    fi
+    { mkdir -p -- "$SBX_SRV/copying" && : >"$SBX_SRV/copying/$hex"; } || { error "copy of $snap: cannot write its copying marker"; continue; }
+    rm -f -- "$WORK/copy-record.json" "$WORK/copy-record.name"
+    if ! { [[ -f "$dist/manifest.json" ]] && cp -a -- "$dist" "$tmp" &&
+      mv -- "$tmp/template-record.json" "$WORK/copy-record.json" && mv -- "$tmp/template-record.name" "$WORK/copy-record.name"; } \
+      >"$WORK/copy.log" 2>&1; then
+      copy_fail "$b" "$snap" copy_failed "the copy from the shared dist failed: $(tail -n 1 "$WORK/copy.log")" || :
+      continue
+    fi
+    # The dist copy unpublished or replaced while it was copied: what is here is not whole.
+    if ! cmp -s -- "$dist/manifest.json" "$tmp/manifest.json"; then
+      copy_fail "$b" "$snap" copy_failed "the dist copy of $snap went or changed during the copy" || :
+      continue
+    fi
+    name="$(head -n 1 "$WORK/copy-record.name")" || name=''
+    if [[ "$(jq -r '.hash | strings' "$tmp/manifest.json" 2>/dev/null)" != "$b" ]] ||
+      ! jq -e --arg b "$b" --arg s "$snap" --arg w "$w" '.schema == "moca-sbx-template/1" and .manifest_hash == $b and .snapshot == $s and .worker == $w' \
+        "$WORK/copy-record.json" >/dev/null 2>&1 || ! [[ "$name" =~ $COPY_RE && "$name" == *.json ]]; then
+      copy_fail "$b" "$snap" hash_mismatch "the dist copy of $snap is not build $b's (its manifest hash, or its record's hash, snapshot, worker or name)" || :
+      continue
+    fi
+    if [[ -e "$SBX_SRV/templates/$name" ]]; then
+      copy_fail "$b" "$snap" copy_failed "template record $name is taken on this host by another build" || :
+      continue
+    fi
+    probe_env
+    rc=0
+    env "${PROBE_ENV[@]}" "$bin" -probe-restore "$tmp" </dev/null >/dev/null 2>"$WORK/probe.log" || rc=$?
+    why="$(tail -n 1 "$WORK/probe.log")"
+    [[ -n "$why" ]] || why="microvm-worker -probe-restore exited $rc"
+    ((rc == 4)) || rm -f -- "$SBX_SRV/copy-probe-failed/$hex"
+    case "$rc" in
+    0) ;;
+    2) copy_fail "$b" "$snap" hash_mismatch "$why" || :; continue ;;
+    3) copy_fail "$b" "$snap" incompatible "$why" || :; continue ;;
+    4)
+      if [[ -f "$SBX_SRV/copy-probe-failed/$hex" ]]; then
+        # Final once reported: the control plane lists it no more. A report that failed keeps the
+        # marker, so the next probe exit 4 is incompatible too.
+        ! copy_fail "$b" "$snap" incompatible "the probe failed twice in a row: $why" || rm -f -- "$SBX_SRV/copy-probe-failed/$hex"
+      else
+        { mkdir -p -- "$SBX_SRV/copy-probe-failed" && : >"$SBX_SRV/copy-probe-failed/$hex"; } ||
+          error "copy of $snap: cannot write its probe-failed marker"
+        copy_fail "$b" "$snap" copy_failed "$why" || :
+      fi
+      continue ;;
+    *) copy_fail "$b" "$snap" copy_failed "$why" || :; continue ;;
+    esac
+    # Synced before the rename: a snapshot under its final name was probed whole, and a repeat (above)
+    # holds it with no probe.
+    if ! { { sync -f "$tmp" 2>/dev/null || sync; } && dist_rename "$tmp" "$dest"; } >"$WORK/copy.log" 2>&1; then
+      copy_fail "$b" "$snap" copy_failed "the rename onto snapshots/$snap failed: $(tail -n 1 "$WORK/copy.log")" || :
+      continue
+    fi
+    env "${PROBE_ENV[@]}" "SH_VERIFY_CACHE_DIR=$SBX_SRV/verify-cache" "$bin" -verify-snapshot "$dest" </dev/null >/dev/null 2>"$WORK/probe.log" ||
+      say "{\"agent\":\"note\",\"snapshot\":\"$snap\",\"why\":$(jq -Rn --arg w "the verify cache was not seeded (the worker verifies at its start): $(tail -n 1 "$WORK/probe.log" | redact | cut -c1-500)" '$w')}"
+    if ! { cp -a -- "$WORK/copy-record.json" "$SBX_SRV/templates/$name.tmp" && mv -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/templates/$name"; }; then
+      # The snapshot stays: the next run's repeat (step 1) writes the record from the dist copy.
+      rm -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/copying/$hex"
+      error "copy of $snap: its record could not be written: retried next run"
+      continue
+    fi
+    rm -f -- "$SBX_SRV/copying/$hex" "$SBX_SRV/copy-probe-failed/$hex"
+    say "{\"agent\":\"copied\",\"snapshot\":\"$snap\",\"buildId\":\"$b\"}"
+  done < <(jq -r '.copy[] | if type == "object" then [(.buildId | tostring), (.worker | tostring), (.snapshot | tostring), (.sizeBytes | tostring)] else ["!", "", "", ""] end | @tsv' <<<"$1")
 }
 
 # The egress post, with curl's status rather than -f's failure, so a 400 can be told from a 503: the

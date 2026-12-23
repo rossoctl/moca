@@ -15,7 +15,8 @@
 # reported; a graced build is kept running, never started; the egress step (journalctl mocked) ships
 # only this host's sandboxes' proxy events, as written, never acting on moca-egress; a retired build
 # is removed only when named and matched by this host's own record, never under a running worker;
-# with SBX_SHARED, a sealed build is published to the shared dist and unpublished as named (§5);
+# with SBX_SHARED, a sealed build is published to the shared dist and unpublished as named, and a
+# published build is copied, probe-restored and only then held (§5);
 # and the agent refuses its own bad settings before it calls anything.
 set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -92,7 +93,18 @@ case "$method $path" in
     fi
   fi ;;
 "POST /v1/hosts/host-1/workers/report") jq -c . "$data" >>"$MOCK_STATE/worker-reports"; echo '{"recorded":"x"}' ;;
-"POST /v1/hosts/host-1/distribution") jq -c . "$data" >>"$MOCK_STATE/dist-reports"; echo '{"ok":true}' ;;
+"POST /v1/hosts/host-1/distribution")
+  # dist-status: the status to answer (default 200), with an unknown_build body for any other. As
+  # api() calls it (-fsS, the body on stdout) or as api_status does (-o, -w).
+  jq -c . "$data" >>"$MOCK_STATE/dist-reports"
+  st=200; [[ ! -f "$MOCK_STATE/dist-status" ]] || st="$(<"$MOCK_STATE/dist-status")"
+  if [[ -n "$outf" ]]; then
+    if [[ "$st" == 200 ]]; then echo '{"recorded":"x"}' >"$outf"; else echo '{"error":"unknown_build"}' >"$outf"; fi
+    [[ -z "$wfmt" ]] || printf '%s' "$st"
+  else
+    [[ "$st" == 200 ]] || { echo "curl: (22) The requested URL returned error: $st" >&2; exit 22; }
+    echo '{"ok":true}'
+  fi ;;
 "POST /v1/hosts/host-1/workers/"*/token)
   # As the agent calls it (api_status): -o ANSWER -w '%{http_code}', no -f. Each request's worker goes
   # to token-requests. token-status: the status to answer (default 200; 000: no answer at all);
@@ -1527,6 +1539,229 @@ grep -q 'SBX_SHARED is not set' "$TMP/out" || fail 'an unpublish without SBX_SHA
 rm -rf "$SH" "$TMP/srv/templates/pub-rec.json" "$TMP/srv/snapshots/pub-1" "$TMP/state/dist-reports" "$TMP/state/active-"*
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 pass 'with SBX_SHARED (validated) the inventory says shared; in --once runs only, under its own lock, publish copies a sealed build and its record to the dist through this host'"'"'s temp dir, reported with its bytes, idempotent on an equal manifest, refused on another, nothing left by a failed copy; unpublish removes only the named build'"'"'s copy and reports; neither without SBX_SHARED'
+
+# 27c. The copy (host failover §5): in the same distribution step, under .dist.lock, in --once runs
+#      only and at most one per run, the wanted answer's `copy` entry ({template, buildId, worker,
+#      snapshot, sizeBytes}) is copied from $SBX_SHARED/dist/<snapshot>/ to snapshots/.copy-<snapshot>
+#      (the two record files left out), checked against the dist copy and the build id,
+#      probe-restored there (microvm-worker -probe-restore, with the worker defaults, the probe slice
+#      and the jail base), renamed onto snapshots/<snapshot>, its verify cache seeded (best effort),
+#      and only then held, by its record restored byte for byte under its own name. While it runs,
+#      $SBX_SRV/copying/<hex> lists it in every inventory's `copying` (either unit's). A failure is
+#      reported copy_failed with its code (probe exit 2 hash_mismatch, 3 incompatible, 4 copy_failed
+#      then, again, incompatible, 5 copy_failed; disk below the floor) and leaves nothing; a 404 to it
+#      is final. Leftovers of a run that died are swept under the lock; a repeat is a no-op; removal
+#      takes a build's copy leftovers too.
+cp "$TMP/template-build.orig" "$TMP/bin/template-build"
+rm -rf "$TMP/srv/templates" "$TMP/srv/snapshots" "$TMP/srv/copying" "$TMP/srv/copy-probe-failed"
+mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
+rm -f "$TMP/state/active-"* "$TMP/state/dist-reports" "$TMP/state/dist-status"
+printf '{"builds":[]}' >"$TMP/state/claim-answer"
+SH="$TMP/shared" WC=sbx_cpy_1 INV="$TMP/state/POST_v1_hosts_host-1_inventory"
+HC1="sha256:$(printf 'd%.0s' {1..64})" HC2="sha256:$(printf 'e%.0s' {1..64})"
+mkdir -p "$TMP/cp-bundle"
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\nSH_WORKSPACE_IDLE=600\n' >"$TMP/cp-bundle/worker-defaults.env"
+# microvm-worker: logs its argv. -probe-restore DIR exits with $MOCK_STATE/probe-rc (default 0), its
+# last stderr line naming a registry host (redacted on the way out); it keeps what it saw: its env's SH_
+# lines (probe-env), the copying markers (probe-copying), whether the record was there (probe-record)
+# and, with $MOCK_STATE/probe-inventory, the inventory a --wanted-only run sends mid-copy
+# (probe-inventory.json). -verify-snapshot DIR exits $MOCK_STATE/verify-rc (default 0) and keeps
+# whether the record was there (verify-record).
+cat >"$TMP/bin/microvm-worker" <<'MOCK'
+#!/usr/bin/env bash
+printf 'microvm-worker %s\n' "$*" >>"$MOCK_LOG"
+rec="$SBX_SRV/templates/$(cat "$MOCK_STATE/probe-rec-name" 2>/dev/null)"
+case "$1" in
+-probe-restore)
+  env | grep '^SH_\|^RELAY_' | sort >"$MOCK_STATE/probe-env"
+  ls "$SBX_SRV/copying" >"$MOCK_STATE/probe-copying" 2>/dev/null || :
+  if [[ -f "$rec" ]]; then echo yes; else echo no; fi >"$MOCK_STATE/probe-record"
+  if [[ -f "$MOCK_STATE/probe-inventory" ]]; then
+    bash "$MOCK_AGENT" --wanted-only >/dev/null 2>&1
+    cp "$MOCK_STATE/POST_v1_hosts_host-1_inventory" "$MOCK_STATE/probe-inventory.json"
+  fi
+  rc="$(cat "$MOCK_STATE/probe-rc" 2>/dev/null || echo 0)"
+  echo 'verifying ...' >&2
+  echo "microvm-worker: -probe-restore $2: outcome $rc pulling registry.example.com/img" >&2
+  exit "$rc" ;;
+-verify-snapshot)
+  if [[ -f "$rec" ]]; then echo yes; else echo no; fi >"$MOCK_STATE/verify-record"
+  exit "$(cat "$MOCK_STATE/verify-rc" 2>/dev/null || echo 0)" ;;
+esac
+exit 2
+MOCK
+chmod +x "$TMP/bin/microvm-worker"
+echo cpy-rec.json >"$TMP/state/probe-rec-name"
+# df: a fixed 100 GiB free on SBX_SRV, so the floor is exact (the real free space moves).
+mkdir -p "$TMP/dfbin"
+cat >"$TMP/dfbin/df" <<'MOCK'
+#!/usr/bin/env bash
+echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+echo '/dev/x 209715200 104857600 104857600 50% /'
+MOCK
+chmod +x "$TMP/dfbin/df"
+# dist_make SNAP HASH: a published dist copy, as publish leaves it (the record named <SNAP minus -1>-rec.json).
+dist_make() {
+  local d="$SH/dist/$1"
+  rm -rf "$d"; mkdir -p "$d"
+  printf '{"hash_version":2,"hash":"%s","guest_ram_mb":1}' "$2" >"$d/manifest.json"
+  dd if=/dev/zero of="$d/memfile" bs=1 count=0 seek=1048576 2>/dev/null
+  chmod 0444 "$d/memfile"
+  jq -n --arg h "$2" --arg w "$WC" --arg s "$1" '{schema: "moca-sbx-template/1", id: "cpy", worker: $w, snapshot: $s, manifest_hash: $h}' >"$d/template-record.json"
+  printf '%s-rec.json\n' "${1%-1}" >"$d/template-record.name"
+}
+# copy_entry SNAP HASH [SIZE]: one copy entry; copy_wanted ENTRY...: the wanted answer with them.
+copy_entry() { jq -cn --arg s "$1" --arg h "$2" --arg w "$WC" --argjson n "${3:-1048700}" '{template: "cpy", buildId: $h, worker: $w, snapshot: $s, sizeBytes: $n}'; }
+copy_wanted() { jq -s '{run: [], stop: [], copy: .}' <<<"$*" >"$TMP/state/wanted-answer"; }
+cpo() {
+  : >"$MOCK_LOG"; rm -f "$TMP/state/POST_"* "$TMP/state/dist-reports" "$TMP/state/probe-"{env,copying,record,inventory.json} "$TMP/state/verify-record"
+  PATH="$TMP/dfbin:$PATH" SBX_SHARED="$SH" SBX_WORKER_BIN="$TMP/bin/microvm-worker" SBX_AGENT_BUNDLE="$TMP/cp-bundle" MOCK_AGENT="$A" \
+    bash "$A" --once >"$TMP/out" 2>&1
+}
+cpwo() { PATH="$TMP/dfbin:$PATH" SBX_SHARED="$SH" SBX_WORKER_BIN="$TMP/bin/microvm-worker" SBX_AGENT_BUNDLE="$TMP/cp-bundle" wo; }
+no_leftovers() { [[ -z "$(find "$TMP/srv/snapshots" -maxdepth 1 -name '.copy-*')" && -z "$(ls "$TMP/srv/copying" 2>/dev/null)" ]]; }
+probe_calls() { grep -c '^microvm-worker -probe-restore' "$MOCK_LOG" || true; }
+D1="$SH/dist/cpy-1" S1="$TMP/srv/snapshots/cpy-1" R1="$TMP/srv/templates/cpy-rec.json"
+dist_make cpy-1 "$HC1"
+# Never in the --wanted-only unit: nothing copied, no probe.
+copy_wanted "$(copy_entry cpy-1 "$HC1")"
+cpwo || fail 'the wanted-only run with a copy failed'
+[[ ! -e "$S1" && ! -e "$R1" && "$(probe_calls)" == 0 ]] && no_leftovers || fail 'a --wanted-only run copied'
+jq -e '.copying == []' "$INV" >/dev/null || fail "an inventory with no copy running does not say copying []: $(cat "$INV")"
+# A good copy: probed in .copy-cpy-1, listed in `copying` (a --wanted-only inventory mid-copy too),
+# then renamed, its verify cache seeded, and only then held by its record (byte for byte, its own
+# name); nothing reported, nothing left.
+touch "$TMP/state/probe-inventory"
+cpo || fail 'the copy run failed'
+rm -f "$TMP/state/probe-inventory"
+grep -q "^microvm-worker -probe-restore $TMP/srv/snapshots/.copy-cpy-1\$" "$MOCK_LOG" || fail "the probe did not run on the .copy- dir: $(cat "$MOCK_LOG")"
+grep -q "^microvm-worker -verify-snapshot $S1\$" "$MOCK_LOG" || fail 'the verify cache was not seeded on the final dir'
+[[ "$(grep -n '^microvm-worker' "$MOCK_LOG" | cut -d: -f2 | cut -d' ' -f2 | tr '\n' ' ')" == '-probe-restore -verify-snapshot ' ]] ||
+  fail 'the probe did not run before the verify-snapshot'
+[[ "$(<"$TMP/state/probe-record")" == no && "$(<"$TMP/state/verify-record")" == no ]] || fail 'the record was written before the probe or the rename'
+[[ "$(<"$TMP/state/probe-copying")" == "${HC1#sha256:}" ]] || fail 'no copying marker while the probe ran'
+jq -e --arg h "$HC1" '.copying == [$h] and (.holds | length) == 0' "$TMP/state/probe-inventory.json" >/dev/null ||
+  fail "the mid-copy inventory does not list the build in copying: $(cat "$TMP/state/probe-inventory.json")"
+grep -qx 'SH_PARENT_CGROUP=sbx.slice/sbx-probe.slice' "$TMP/state/probe-env" && grep -qx "SH_CHROOT_BASE=$TMP/srv/jail" "$TMP/state/probe-env" &&
+  grep -qx 'SH_WORKSPACE_IDLE=600' "$TMP/state/probe-env" && grep -qx 'SH_VMM=firecracker' "$TMP/state/probe-env" ||
+  fail "the probe did not get the worker defaults, the probe slice and the jail base: $(cat "$TMP/state/probe-env")"
+cmp -s "$R1" "$D1/template-record.json" || fail 'the record was not restored byte for byte under its own name'
+cmp -s "$S1/manifest.json" "$D1/manifest.json" && cmp -s "$S1/memfile" "$D1/memfile" || fail 'the snapshot was not copied'
+[[ "$(mode_of "$S1/memfile")" == 444 ]] || fail 'the copy lost the sealed mode (cp -a)'
+[[ ! -e "$S1/template-record.json" && ! -e "$S1/template-record.name" ]] || fail 'the record files went into the snapshot dir'
+no_leftovers || fail 'a good copy left a .copy- dir or a marker'
+[[ ! -s "$TMP/state/dist-reports" ]] || fail "a good copy was reported: $(cat "$TMP/state/dist-reports")"
+grep -q '"agent":"copied","snapshot":"cpy-1"' "$TMP/out" && grep -q '"errors":0' "$TMP/out" || fail 'a good copy is not logged copied, or had an error'
+cpwo || fail 'the inventory run after the copy failed'
+jq -e --arg h "$HC1" '.copying == [] and ([.holds[].manifestHash] == [$h])' "$INV" >/dev/null || fail "after the copy the inventory still says copying, or does not hold it: $(cat "$INV")"
+# A repeat (the entry listed again, twice): a no-op, no probe, no report.
+copy_wanted "$(copy_entry cpy-1 "$HC1")" "$(copy_entry cpy-1 "$HC1")"
+cpo || fail 'the repeated copy run failed'
+[[ "$(probe_calls)" == 0 && ! -s "$TMP/state/dist-reports" ]] && grep -q '"errors":0' "$TMP/out" || fail 'a repeat entry was copied again or reported'
+! grep -q '"agent":"copied"' "$TMP/out" || fail 'a repeat of a held build did anything'
+# A run killed between the rename and the record: the snapshot there with the same manifest, no
+# record. The repeat restores the record, with no copy and no probe.
+rm -f "$R1"
+cpo || fail 'the run after a lost record failed'
+cmp -s "$R1" "$D1/template-record.json" && [[ "$(probe_calls)" == 0 && ! -s "$TMP/state/dist-reports" ]] || fail 'a snapshot renamed in place did not get its record back, or was probed again'
+pass 'a copy is probed in .copy-<snap> while every inventory lists it copying, renamed, its cache seeded, and held by its record last; a repeat is a no-op'
+
+# Each probe exit's report; nothing left. 4 once is copy_failed (and marked), 4 again incompatible.
+rm -rf "$S1" "$R1"
+copy_wanted "$(copy_entry cpy-1 "$HC1")"
+for e in '2 hash_mismatch' '3 incompatible' '4 copy_failed' '5 copy_failed' '4 copy_failed' '4 incompatible' '7 copy_failed'; do
+  echo "${e% *}" >"$TMP/state/probe-rc"
+  cpo || fail "the copy run with probe exit ${e% *} failed"
+  jq -e --arg h "$HC1" --arg c "${e#* }" '.event == "copy_failed" and .buildId == $h and .code == $c and
+    (.reason | test("outcome [0-9] pulling <registry>/img$"))' "$TMP/state/dist-reports" >/dev/null ||
+    fail "probe exit ${e% *}: want ${e#* }: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+  [[ "$(wc -l <"$TMP/state/dist-reports")" -eq 1 ]] || fail 'a failed copy was reported more than once'
+  [[ ! -e "$S1" && ! -e "$R1" ]] && no_leftovers || fail "probe exit ${e% *} left a snapshot, a record, a .copy- dir or a marker"
+  case "$e" in
+  '4 copy_failed') [[ -f "$TMP/srv/copy-probe-failed/${HC1#sha256:}" ]] || fail 'a first probe exit 4 left no probe-failed marker' ;;
+  *) [[ ! -e "$TMP/srv/copy-probe-failed/${HC1#sha256:}" ]] || fail "probe exit ${e% *} kept the probe-failed marker" ;;
+  esac
+done
+# 4, then 0: held, and the probe-failed marker cleared.
+echo 4 >"$TMP/state/probe-rc"; cpo || fail 'the copy run with probe exit 4 failed'
+[[ -f "$TMP/srv/copy-probe-failed/${HC1#sha256:}" ]] || fail 'probe exit 4 left no probe-failed marker'
+echo 0 >"$TMP/state/probe-rc"; cpo || fail 'the copy run after a probe exit 4 failed'
+[[ -f "$R1" && ! -s "$TMP/state/dist-reports" && ! -e "$TMP/srv/copy-probe-failed/${HC1#sha256:}" ]] || fail 'a 4 then a 0 is not held with the marker cleared'
+# The verify-cache seed failing is logged, not reported: still held.
+rm -rf "$S1" "$R1"; echo 1 >"$TMP/state/verify-rc"
+cpo || fail 'the copy run with a failing verify-snapshot failed'
+rm -f "$TMP/state/verify-rc"
+[[ -f "$R1" && ! -s "$TMP/state/dist-reports" ]] && grep -q 'verify cache' "$TMP/out" || fail 'a failed verify-cache seed was reported, or not held, or not logged'
+pass 'each probe exit is reported with its code and redacted reason, leaving nothing; a second consecutive 4 is incompatible, a 4 then a 0 held; a failed cache seed is only logged'
+
+# A 404 to copy_failed is final: cleaned, a note, no error. Another failure is an error line, cleaned.
+rm -rf "$S1" "$R1"; echo 3 >"$TMP/state/probe-rc"; echo 404 >"$TMP/state/dist-status"
+cpo || fail 'the copy run with a 404 report failed'
+grep -q '"errors":0' "$TMP/out" && grep -q 'retired or unknown' "$TMP/out" || fail 'a 404 to copy_failed is not final'
+[[ ! -e "$S1" ]] && no_leftovers || fail 'a 404 to copy_failed left something'
+echo 503 >"$TMP/state/dist-status"
+cpo || fail 'the copy run with a 503 report failed'
+grep -q '"agent":"error".*copy_failed report' "$TMP/out" && no_leftovers || fail 'a failed copy_failed report is not an error line, or left something'
+rm -f "$TMP/state/dist-status" "$TMP/state/probe-rc"
+# A dist copy whose record or manifest is not the build's: hash_mismatch, nothing probed.
+jq '.manifest_hash = "sha256:'"$(printf 'f%.0s' {1..64})"'"' "$D1/template-record.json" >"$TMP/rec.x" && mv "$TMP/rec.x" "$D1/template-record.json"
+cpo || fail 'the copy run of a mismatched record failed'
+jq -e '.code == "hash_mismatch"' "$TMP/state/dist-reports" >/dev/null && [[ "$(probe_calls)" == 0 ]] && no_leftovers || fail 'a record of another build is not hash_mismatch'
+# A manifest that is not the build's (its hash; the record the build's): hash_mismatch, nothing probed.
+dist_make cpy-1 "$HC1"
+printf '{"hash_version":2,"hash":"sha256:%s","guest_ram_mb":1}' "$(printf 'f%.0s' {1..64})" >"$D1/manifest.json"
+cpo || fail 'the copy run of a mismatched manifest failed'
+jq -e '.code == "hash_mismatch"' "$TMP/state/dist-reports" >/dev/null && [[ "$(probe_calls)" == 0 ]] && no_leftovers || fail 'a manifest of another build is not hash_mismatch'
+# The dist copy unpublished while it was copied (cp copies, then the dist copy goes): copy_failed,
+# nothing probed, nothing left.
+dist_make cpy-1 "$HC1"
+mkdir -p "$TMP/cpgone"
+cat >"$TMP/cpgone/cp" <<'MOCK'
+#!/usr/bin/env bash
+/bin/cp "$@" || exit
+if [[ "${!#}" == */.copy-* ]]; then rm -rf "${@: -2:1}"; fi
+MOCK
+chmod +x "$TMP/cpgone/cp"
+PATH="$TMP/cpgone:$PATH" cpo || fail 'the copy run with the dist copy going failed'
+jq -e '.code == "copy_failed" and (.reason | test("went or changed"))' "$TMP/state/dist-reports" >/dev/null && [[ "$(probe_calls)" == 0 && ! -e "$S1" ]] && no_leftovers ||
+  fail "a dist copy that went during the copy is not copy_failed: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+dist_make cpy-1 "$HC1"
+# The disk: free (100 GiB) less the copy's GiB rounded up (2) at the floor is allowed; below it, disk.
+copy_wanted "$(copy_entry cpy-1 "$HC1" $((1073741824 + 1)))"
+SBX_DISK_FLOOR_GB=99 cpo || fail 'the copy run below the floor failed'
+jq -e '.code == "disk"' "$TMP/state/dist-reports" >/dev/null && [[ "$(probe_calls)" == 0 && ! -e "$S1" ]] && no_leftovers || fail 'a copy below the disk floor is not refused disk'
+SBX_DISK_FLOOR_GB=98 cpo || fail 'the copy run at the floor failed'
+[[ -f "$R1" && ! -s "$TMP/state/dist-reports" ]] || fail 'a copy that leaves exactly the floor is refused'
+# Leftovers of a killed run (a .copy- dir, a marker) are swept at the start of the step, under the lock.
+mkdir -p "$TMP/srv/snapshots/.copy-old-1" "$TMP/srv/copying"; : >"$TMP/srv/copying/${HC2#sha256:}"
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+touch "$TMP/state/locked-7"; cpo || fail 'the sweep run with the lock held failed'; rm -f "$TMP/state/locked-7"
+[[ -d "$TMP/srv/snapshots/.copy-old-1" && -f "$TMP/srv/copying/${HC2#sha256:}" ]] || fail 'swept without the distribution lock'
+cpo || fail 'the sweep run failed'
+no_leftovers || fail 'a stale .copy- dir or marker was not swept'
+# One copy per run: of two entries the second waits for the next run.
+rm -rf "$S1" "$R1"; dist_make cpy-2 "$HC2"
+copy_wanted "$(copy_entry cpy-1 "$HC1")" "$(copy_entry cpy-2 "$HC2")"
+cpo || fail 'the two-copy run failed'
+[[ -f "$R1" && ! -e "$TMP/srv/templates/cpy-2-rec.json" && "$(probe_calls)" == 1 ]] || fail 'more (or less) than one copy in a run'
+grep -q 'waits for the next poll' "$TMP/out" || fail 'the waiting copy is not said'
+cpo || fail 'the second two-copy run failed'
+[[ -f "$TMP/srv/templates/cpy-2-rec.json" && "$(probe_calls)" == 1 ]] || fail 'the second copy did not run in the next run'
+# Removal takes a build's copy leftovers with it.
+mkdir -p "$TMP/srv/snapshots/.copy-cpy-1" "$TMP/srv/copying" "$TMP/srv/copy-probe-failed"
+: >"$TMP/srv/copying/${HC1#sha256:}"; : >"$TMP/srv/copy-probe-failed/${HC1#sha256:}"
+jq -n --arg h "$HC1" --arg w "$WC" '{run: [], stop: [], remove: [{worker: $w, buildId: $h}]}' >"$TMP/state/wanted-answer"
+cpwo || fail 'the removal run failed'
+[[ ! -e "$S1" && ! -e "$R1" && ! -e "$TMP/srv/snapshots/.copy-cpy-1" && ! -e "$TMP/srv/copying/${HC1#sha256:}" && ! -e "$TMP/srv/copy-probe-failed/${HC1#sha256:}" ]] ||
+  fail 'removal left a copy leftover of the build'
+# Without SBX_SHARED, an entry is an error line.
+copy_wanted "$(copy_entry cpy-1 "$HC1")"
+: >"$MOCK_LOG"; SBX_WORKER_BIN="$TMP/bin/microvm-worker" bash "$A" --once >"$TMP/out" 2>&1 || fail 'the copy run without SBX_SHARED failed'
+grep -q 'SBX_SHARED is not set' "$TMP/out" && [[ "$(probe_calls)" == 0 ]] || fail 'a copy without SBX_SHARED is not an error line'
+rm -rf "$SH" "$TMP/srv/templates" "$TMP/srv/snapshots" "$TMP/srv/copying" "$TMP/srv/copy-probe-failed" "$TMP/state/dist-reports"
+mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+pass 'a copy_failed 404 is final; a record of another build is hash_mismatch; the disk floor is kept; stale leftovers are swept under the lock; one copy per run; removal takes copy leftovers'
 
 # 28. Template auto-install (self-serve templates §3.3, §8.1): SBX_AGENT_INSTALL (0 or 1, default 0) and
 #     SBX_AGENT_BUNDLE (default $SBX_ENV_DIR/host-agent). With 1, a build gets --build-tag (the first 12
