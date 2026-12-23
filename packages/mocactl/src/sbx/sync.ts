@@ -1,4 +1,4 @@
-import { realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import nodePath, { join, posix, resolve, type PlatformPath } from 'node:path';
 import { q } from '@moca/sandbox-client';
 import { ApiError, TOKEN_CODES } from '../api/errors.js';
@@ -25,6 +25,7 @@ import {
   failed,
   namedText,
   removeSandbox,
+  sandboxGone,
   SBX_EXIT,
   type SbxCtx,
 } from './commands.js';
@@ -647,13 +648,16 @@ async function findOrCreate(
 
 /**
  * `up` on a template whose guest has no git: the push changed nothing. A sandbox created for this
- * `up` is removed and its binding with it, so nothing is left behind; a reused one is left as it was.
+ * `up` is removed, and the binding goes back to what it was (`before`: the earlier file, so an
+ * opt-in it held is kept; none: the file, and `.sbx/` if then empty, are removed). A reused one is
+ * left as it was.
  */
 async function noGitUp(
   c: SbxCtx,
   root: string,
   s: SbxSandbox,
   reused: boolean,
+  before: string | undefined,
   factory: ExecFactory | undefined,
 ): Promise<number> {
   const id = sanitizeRemote(s.id);
@@ -661,16 +665,24 @@ async function noGitUp(
     say(c, `${NO_GIT_TEXT}; ${id} was left as it was`);
     return SBX_EXIT.failed;
   }
-  try {
-    await removeSandbox(c, s.id, factory);
-  } catch {
-    say(
-      c,
-      `${NO_GIT_TEXT}; ${id}, created for this up, could not be removed: run mocactl sbx rm ${id}`,
-    );
-    return SBX_EXIT.failed;
+  const rm = await removeSandbox(c, s.id, factory);
+  if (!('r' in rm) && !('err' in rm && sandboxGone(rm.err))) {
+    let code: number = SBX_EXIT.interrupted;
+    if ('err' in rm) code = failed(c, rm.err);
+    else c.io.err(`sbx: interrupted (exit ${code})`);
+    say(c, `${NO_GIT_TEXT}; ${id}, created for this up, was not removed: run mocactl sbx rm ${id}`);
+    return code;
   }
-  rmSync(join(root, '.sbx', 'sandbox.json'), { force: true });
+  const f = join(root, '.sbx', 'sandbox.json');
+  if (before !== undefined) writeFileSync(f, before);
+  else {
+    rmSync(f, { force: true });
+    try {
+      rmdirSync(join(root, '.sbx'));
+    } catch {
+      // Not empty: an earlier up's record stays.
+    }
+  }
   say(c, `${NO_GIT_TEXT}; removed ${id}, created for this up`);
   return SBX_EXIT.failed;
 }
@@ -739,11 +751,17 @@ export async function cmdUp(
   const found = await findOrCreate(c, rid, f);
   if (typeof found === 'number') return found;
   const { sandbox: s, reused } = found;
+  const bindingFile = join(root, '.sbx', 'sandbox.json');
+  let before: string | undefined;
+  try {
+    before = readFileSync(bindingFile, 'utf8');
+  } catch {
+    // None, or one writeBinding replaces anyway.
+  }
   // The opt-in sticks: a later plain `up` keeps it.
   const leaseHints =
     f.noLeaseHints !== true &&
-    (f.leaseHints === true ||
-      readBindingFile(join(root, '.sbx', 'sandbox.json'))?.leaseHints === true);
+    (f.leaseHints === true || readBindingFile(bindingFile)?.leaseHints === true);
   try {
     writeBinding(root, {
       id: s.id,
@@ -775,7 +793,7 @@ export async function cmdUp(
     }
     return SBX_EXIT.ok;
   });
-  if (noGit) return noGitUp(c, root, s, reused, factory);
+  if (noGit) return noGitUp(c, root, s, reused, before, factory);
   if (code !== SBX_EXIT.ok) return code;
   if (!f.noAgentConfig) {
     try {

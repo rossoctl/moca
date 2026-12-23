@@ -110,7 +110,42 @@ describe('mocactl sbx up (SBX0 §6.1)', () => {
     expect(h.cp.calls.some((c) => c.method === 'DELETE' && c.path === `/v1/sandboxes/${NEW}`)).toBe(
       true,
     );
-    expect(existsSync(join(h.r, '.sbx/sandbox.json'))).toBe(false);
+    expect(existsSync(join(h.r, '.sbx'))).toBe(false);
+  });
+
+  it('puts back the earlier binding, its lease-hints opt-in with it, after removing the sandbox it created', async () => {
+    const h = harness({ ws: { without: ['git'] } });
+    mkdirSync(join(h.r, '.sbx'));
+    const before = JSON.stringify({ id: OTHER, controlPlaneUrl: URL_, leaseHints: true });
+    writeFileSync(join(h.r, '.sbx/sandbox.json'), before);
+    expect(await h.run(['up', '--template', 'py'])).not.toBe(0);
+    expect(h.err()).toMatch(/; removed .* created for this up/);
+    expect(readFileSync(join(h.r, '.sbx/sandbox.json'), 'utf8')).toBe(before);
+  });
+
+  it('says why the sandbox it created was not removed, and counts one already gone as removed', async () => {
+    const deleteAnswers = (status: number, body: object) => {
+      const h = harness({ ws: { without: ['git'] } });
+      const real = h.cp.fetchImpl;
+      h.cp.fetchImpl = (async (input: string | URL, init?: RequestInit) =>
+        init?.method === 'DELETE'
+          ? new Response(JSON.stringify(body), {
+              status,
+              headers: { 'content-type': 'application/json' },
+            })
+          : real(input, init)) as typeof fetch;
+      return h;
+    };
+    const refused = deleteAnswers(409, { error: 'conflict', message: 'deletes are paused' });
+    expect(await refused.run(['up', '--template', 'py'])).not.toBe(0);
+    expect(refused.err()).toContain('deletes are paused');
+    expect(refused.err()).toContain(
+      `${NEW}, created for this up, was not removed: run mocactl sbx rm ${NEW}`,
+    );
+    const gone = deleteAnswers(404, { error: 'sandbox_not_found', message: 'no such sandbox' });
+    expect(await gone.run(['up', '--template', 'py'])).not.toBe(0);
+    expect(gone.err()).toContain(`; removed ${NEW}, created for this up`);
+    expect(existsSync(join(gone.r, '.sbx'))).toBe(false);
   });
 
   it('refuses a reused sandbox whose guest has no git, and leaves it as it was', async () => {

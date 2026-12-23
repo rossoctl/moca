@@ -237,8 +237,13 @@ export const probeOf = (procs: Record<number, string>): ProcessProbe => ({
  * one away (`without: ['tar']`: the Python fallback). `python3` is resolved to its real binary
  * (a pyenv shim needs pyenv on PATH).
  */
-function toolDir(without: string[]): string {
+function toolDir(without: string[], fake: Record<string, string> = {}): string {
   const bin = tmp('sbx-bin-');
+  for (const [t, body] of Object.entries(fake)) {
+    writeFileSync(join(bin, t), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, t), 0o755);
+    without = [...without, t];
+  }
   const tools = ['bash', 'sh', 'git', 'tar', 'gzip', 'find', 'rm', 'mkdir', 'mktemp', 'mv', 'head'];
   for (const t of [...tools, 'cat', 'wc', 'ls', 'env', 'dirname', 'basename', 'sed', 'tr']) {
     if (without.includes(t)) continue;
@@ -257,11 +262,17 @@ function toolDir(without: string[]): string {
 /**
  * A temp directory standing in for /workspace: each command runs in a real bash with `/workspace`
  * rewritten to it, as the worker would run it. `capBytes` cuts stdout as the worker's 8 MiB cap
- * does (`truncated`); `without` hides tools from PATH; `sent` records every command and stdin.
+ * does (`truncated`); `without` hides tools from PATH; `fake` puts a shell script in a tool's place;
+ * `sent` records every command and stdin.
  */
-export function localWorkspace(o: { capBytes?: number; without?: string[] } = {}) {
+export function localWorkspace(
+  o: { capBytes?: number; without?: string[]; fake?: Record<string, string> } = {},
+) {
   const ws = tmp('sbx-ws-');
-  const env = o.without?.length ? { ...process.env, PATH: toolDir(o.without) } : process.env;
+  const env =
+    o.without?.length || o.fake
+      ? { ...process.env, PATH: toolDir(o.without ?? [], o.fake) }
+      : process.env;
   const sent: { command: string; stdin?: Buffer; timeoutS?: number }[] = [];
   const exec: Exec = (command, x = {}) =>
     new Promise((resolve) => {

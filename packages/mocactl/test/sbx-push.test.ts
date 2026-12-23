@@ -990,6 +990,13 @@ describe('pull (SBX0 §6.2, §10.3)', () => {
     await expect(pushTree(exec, await planPush(repo()))).rejects.toThrow(NoGitError);
     expect(readFileSync(join(ws, 'keep.txt'), 'utf8')).toBe('kept\n');
   });
+
+  it('refuses a guest whose git is there but does not run', async () => {
+    const { ws, exec } = localWorkspace({ fake: { git: 'exit 127' } });
+    writeFileSync(join(ws, 'keep.txt'), 'kept\n');
+    await expect(pushTree(exec, await planPush(repo()))).rejects.toThrow(NoGitError);
+    expect(readFileSync(join(ws, 'keep.txt'), 'utf8')).toBe('kept\n');
+  });
 });
 
 describe("status's list of changes, built in the sandbox (#1357)", () => {

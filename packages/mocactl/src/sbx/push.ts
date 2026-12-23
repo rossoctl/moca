@@ -895,9 +895,9 @@ export async function pushTree(
   const guard = o.guard
     ? `${STATE}; case "$s" in dirty|no_baseline) echo sbx-state:unpulled >&2; exit ${NO_BASELINE};; esac; `
     : '';
-  // git is checked first: without it the push would empty the workspace and then fail.
+  // git is run first: without one that works, the push would empty the workspace and then fail.
   const first =
-    `command -v git >/dev/null 2>&1 || { echo sbx-state:no-git >&2; exit ${NO_GIT}; }; ` +
+    `git --version >/dev/null 2>&1 || { echo sbx-state:no-git >&2; exit ${NO_GIT}; }; ` +
     `${guard}${EMPTY} && ${G} init -q && mkdir -p .git/info && : > ${INCOMPLETE} && ` +
     `printf '%s\\n' ${[...SANDBOX_EXCLUDES, ...plan.reinclude].map(q).join(' ')} > .git/info/exclude && ` +
     (plan.reinclude.length
