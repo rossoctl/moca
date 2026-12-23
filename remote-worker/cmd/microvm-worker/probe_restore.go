@@ -2,34 +2,99 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 
 	"github.com/rossoctl/moca/remote-worker/internal/vmpool"
 )
 
-// probeChrootDir is the subdirectory of SH_CHROOT_BASE the probe's jails go under, so a probe
-// run beside live workers never builds, inventories or removes a jail of theirs.
+// Exit codes of -probe-restore. The host agent turns probeIncompatible into a build that is
+// never placed on this host again, so it is kept for one meaning only: this snapshot was
+// asked to restore here, and the restore or its `true` failed. Anything that says nothing
+// about the snapshot (the host's own setup, an interrupted probe) is probeHostFailed, which
+// the agent may retry.
+const (
+	probeOK           = 0
+	probeUnusable     = 2 // usage, or a snapshot that fails verification or its own workspace check
+	probeOtherType    = 3 // the manifest's instance_type is not this host's
+	probeIncompatible = 4 // the restore or `true` failed
+	probeHostFailed   = 5 // the probe could not run on this host
+)
+
+// probeChrootDir is the subdirectory of SH_CHROOT_BASE the probe works under. Each run has its
+// own directory there (run-*), holding its jails and its workspace root, so a probe never
+// builds, inventories or removes a jail of a worker's, nor reuses another probe's vm-1 path.
 const probeChrootDir = "probe"
 
-// probeUsageError is an environment the probe refuses before trying a restore: exit 2, not
-// the 4 that would mark the snapshot as unrestorable on this host.
-type probeUsageError struct{ error }
+// probeRunPrefix names one run's directory under probe/ and its cgroup under the probe slice.
+const probeRunPrefix = "run-"
 
-// probeLauncherFor is -probe-restore's launcher: launcherFor, so the probe restores with the
-// same arms and the same refusal of anything else (no host fallback, spec §3.5) as the
-// worker. An SH_VMM the worker would refuse is a usage error.
-func probeLauncherFor(get func(string) string, snapDir string, perVMBytes int64) (vmpool.Launcher, error) {
-	kind := vmpool.VMMKind(env(get, "SH_VMM", string(vmpool.Firecracker)))
-	if kind != vmpool.Firecracker && kind != vmpool.CloudHypervisor {
-		_, err := launcherFor(kind, get, snapDir, perVMBytes)
-		return nil, probeUsageError{err}
+// probePool is what the probe uses of a vmpool.Pool: its start-up probe and its Close.
+type probePool interface {
+	Probe(ctx context.Context) error
+	Close() error
+}
+
+// probeHost is what probeRestore takes from the host: seams, all of them, so the tests need
+// neither KVM, cgroupfs, IMDS nor signals. productionProbeHost fills them for runCLI.
+type probeHost struct {
+	newLauncher func(get func(string) string, snapDir string, perVMBytes int64) (vmpool.Launcher, error)
+	newPool     func(cfg vmpool.Config, lc vmpool.Launcher) (probePool, error)
+	detect      func(context.Context) string
+	cgroupRoot  string           // the cgroup2 mount; "" = vmpool.Cgroup2Root
+	signals     <-chan os.Signal // a receive cancels the probe; nil = SIGINT and SIGTERM
+	stderr      io.Writer
+}
+
+func productionProbeHost(stderr io.Writer) probeHost {
+	return probeHost{
+		newLauncher: func(get func(string) string, snapDir string, perVMBytes int64) (vmpool.Launcher, error) {
+			return launcherFor(vmpool.VMMKind(env(get, "SH_VMM", string(vmpool.Firecracker))), get, snapDir, perVMBytes)
+		},
+		newPool: func(cfg vmpool.Config, lc vmpool.Launcher) (probePool, error) {
+			p, err := vmpool.New(cfg, lc, vmpool.RealClock())
+			if err != nil {
+				return nil, err
+			}
+			return p, nil
+		},
+		detect: detectHostInstanceType,
+		stderr: stderr,
 	}
-	return launcherFor(kind, get, snapDir, perVMBytes)
+}
+
+// overlay is get with the keys of set answered from set instead.
+func overlay(get func(string) string, set map[string]string) func(string) string {
+	return func(k string) string {
+		if v, ok := set[k]; ok {
+			return v
+		}
+		return get(k)
+	}
+}
+
+// probeSliceFor is the cgroup the probe's runs go under, given the workers' SH_PARENT_CGROUP:
+// a sibling slice named after their common parent, sbx.slice/sbx-<id>.slice giving
+// sbx.slice/sbx-probe.slice and microvm.slice/microvm-vms.slice giving
+// microvm.slice/microvm-probe.slice. A sibling because SH_PARENT_CGROUP is slice-relative and
+// systemd spells a dashed slice under the slice its prefix names, and because the parent is
+// where the memory controller is already delegated to the workers' slices. A one-segment
+// parent (sbx.slice) gets the probe slice as its child. Never the worker's own slice: there a
+// fresh cgroup pool mints pool-0, which a live worker can hold, and would rewrite its
+// memory.max and move a second guest into it.
+func probeSliceFor(parent string) string {
+	dir := filepath.Dir(parent)
+	if dir == "." {
+		dir = parent
+	}
+	return filepath.Join(dir, strings.TrimSuffix(filepath.Base(dir), ".slice")+"-probe.slice")
 }
 
 // probeRestore is -probe-restore DIR (host failover spec §5): it proves a copied snapshot
@@ -38,53 +103,113 @@ func probeLauncherFor(get func(string) string, snapDir string, perVMBytes int64)
 // (verifyInstanceType), and then one VM is restored from it, runs `true` and is destroyed:
 // the worker's own start-up probe (vmpool's Pool.Probe), in a one-VM pool of its own.
 //
-// It reads the environment a worker reads (SH_VMM, SH_GUEST_RAM_MB, the jailer, Firecracker
-// and cgroup settings), so the host agent runs it with its worker defaults. Two settings are
-// its own: the jails go under <SH_CHROOT_BASE>/probe (created if absent), and the workspace
-// root is a temporary directory there, on the jail's filesystem as the Firecracker arm's
-// hardlinked workspace needs, removed on return.
+// It reads the environment a worker reads (SH_VMM, the jailer and Firecracker binaries,
+// SH_CHROOT_BASE, SH_PARENT_CGROUP), so the host agent can run it with its worker defaults.
+// It trusts that environment for nothing that could touch a live worker or the result:
 //
-// Exit 0: verified, restored, `true` ran and the VM was destroyed. 2: usage, or a snapshot
-// that fails verification. 3: the manifest's instance_type is not this host's. 4: the restore
-// or the command failed. The last stderr line names the failure. newLauncher and detect are
-// seams: probeLauncherFor and detectHostInstanceType outside tests.
-func probeRestore(
-	dir string,
-	get func(string) string,
-	newLauncher func(get func(string) string, snapDir string, perVMBytes int64) (vmpool.Launcher, error),
-	detect func(context.Context) string,
-	stderr io.Writer,
-) int {
-	logger := log.New(stderr, "", log.LstdFlags)
-	fail := func(code int, format string, args ...any) int {
-		logger.Printf("microvm-worker: -probe-restore %s: "+format, append([]any{dir}, args...)...)
-		return code
+//   - jails and the workspace root go in a run directory of its own under
+//     <SH_CHROOT_BASE>/probe, and VM cgroups under a run cgroup of its own in the probe slice
+//     (probeSliceFor), both removed on return;
+//   - no egress registration (MOCA_EGRESS_CONTROL_SOCK), whose VM ids would supersede a live
+//     worker's binding of the same id;
+//   - no verify cache: every file of the copy is hashed in full;
+//   - unshared workspaces (SH_WORKSPACE_SHARED);
+//   - guest RAM and the workspace drive come from the snapshot's manifest, and the
+//     workspace is checked against it as the worker checks it (checkWorkspaceImage).
+//
+// At start it sweeps the runs of probes that died (a run whose lock it can take): their VM
+// processes killed (vmpool.SweepOrphans), their cgroups and directories removed. SIGINT and
+// SIGTERM cancel the probe, whose VM is then destroyed and its run removed before exit.
+//
+// Exit 0 (probeOK): verified, restored, `true` ran and the VM was destroyed. 2: usage, or a
+// snapshot that fails verification. 3: another instance type. 4: the restore or `true`
+// failed. 5: the probe could not run on this host (its setup, the launcher, the pool, a
+// failed close, a signal). The last stderr line names the outcome. Firecracker only: the
+// Cloud Hypervisor arm's systemd scopes and run directory are not per-run, so it exits 5.
+func probeRestore(dir string, get func(string) string, h probeHost) int {
+	logger := log.New(h.stderr, "", log.LstdFlags)
+	var cleanups []func()
+	code, msg := runProbe(dir, get, h, logger, func(f func()) { cleanups = append(cleanups, f) })
+	for i := len(cleanups) - 1; i >= 0; i-- {
+		cleanups[i]()
 	}
-	man, _, code := verifySnapshot(dir, get, "-probe-restore "+dir, logger)
+	logger.Printf("microvm-worker: -probe-restore %s: %s", dir, msg)
+	return code
+}
+
+// runProbe is probeRestore's body. It returns the exit code and the last line, and registers
+// its clean-up with defer, which probeRestore runs before printing that line.
+func runProbe(dir string, get func(string) string, h probeHost, logger *log.Logger, deferFn func(func())) (int, string) {
+	iso := overlay(get, map[string]string{
+		"SH_VERIFY_CACHE":          "0",
+		"SH_VERIFY_CACHE_PATH":     "",
+		"SH_VERIFY_CACHE_DIR":      "",
+		"MOCA_EGRESS_CONTROL_SOCK": "",
+		"SH_WORKSPACE_SHARED":      "",
+	})
+	man, _, code := verifySnapshot(dir, iso, "-probe-restore "+dir, logger)
 	if code != 0 {
-		return 2
+		return probeUnusable, "the snapshot did not verify (above)"
 	}
-	if err := verifyInstanceType(get, man.InstanceType, detect); err != nil {
-		return fail(3, "%v", err)
+	if err := verifyInstanceType(iso, man.InstanceType, h.detect); err != nil {
+		return probeOtherType, err.Error()
+	}
+	switch kind := vmpool.VMMKind(env(iso, "SH_VMM", string(vmpool.Firecracker))); kind {
+	case vmpool.Firecracker:
+	case vmpool.CloudHypervisor:
+		return probeHostFailed, "SH_VMM=cloud-hypervisor: the probe runs on the firecracker VMM only"
+	default:
+		// The worker's refusal, and its words: no host fallback (spec §3.5).
+		_, err := launcherFor(kind, iso, dir, 0)
+		return probeUnusable, err.Error()
 	}
 
-	ramMB, err := envInt64(get, "SH_GUEST_RAM_MB", vmpool.DefaultGuestRAMBytes>>20)
+	// The snapshot decides the guest's size, never the environment (install-host.sh's rule).
+	ramMB := man.GuestRAMMB
+	if ramMB <= 0 {
+		v, err := envInt64(iso, "SH_GUEST_RAM_MB", vmpool.DefaultGuestRAMBytes>>20)
+		if err != nil {
+			return probeUnusable, err.Error()
+		}
+		ramMB = v
+	}
+	wsMB := man.WorkspaceMB
+	if wsMB <= 0 {
+		wsMB = vmpool.LegacyWorkspaceImageMB
+	}
+	parent := env(iso, "SH_PARENT_CGROUP", vmpool.DefaultParentCgroup)
+	if err := vmpool.ValidateParentCgroup(parent); err != nil {
+		return probeUnusable, err.Error()
+	}
+	slice := probeSliceFor(parent)
+	cgRoot := h.cgroupRoot
+	if cgRoot == "" {
+		cgRoot = vmpool.Cgroup2Root
+	}
+
+	base := filepath.Join(env(iso, "SH_CHROOT_BASE", vmpool.DefaultChrootBase), probeChrootDir)
+	runDir, runCgroup, err := startProbeRun(base, cgRoot, slice, logger, deferFn)
 	if err != nil {
-		return fail(2, "%v", err)
+		return probeHostFailed, err.Error()
 	}
-	base := filepath.Join(env(get, "SH_CHROOT_BASE", vmpool.DefaultChrootBase), probeChrootDir)
-	if err := os.MkdirAll(base, 0o755); err != nil {
-		return fail(4, "jail base: %v", err)
+	workspaces := filepath.Join(runDir, "workspaces")
+	if err := os.Mkdir(workspaces, 0o700); err != nil {
+		return probeHostFailed, fmt.Sprintf("workspace root: %v", err)
 	}
-	root, err := os.MkdirTemp(base, "workspaces-")
-	if err != nil {
-		return fail(4, "workspace root: %v", err)
+
+	probeGet := overlay(iso, map[string]string{
+		"SH_CHROOT_BASE":        runDir,
+		"SH_PARENT_CGROUP":      runCgroup,
+		"SH_GUEST_RAM_MB":       strconv.FormatInt(ramMB, 10),
+		"SH_WORKSPACE_IMAGE_MB": strconv.FormatInt(wsMB, 10),
+	})
+	if err := checkWorkspaceImage(vmpool.Firecracker, probeGet, man); err != nil {
+		return probeUnusable, err.Error()
 	}
-	defer func() { _ = os.RemoveAll(root) }()
 	cfg := vmpool.Config{
-		VMM:               vmpool.VMMKind(env(get, "SH_VMM", string(vmpool.Firecracker))),
+		VMM:               vmpool.Firecracker,
 		SnapshotDir:       filepath.Dir(dir),
-		WorkspaceRoot:     root,
+		WorkspaceRoot:     workspaces,
 		GuestRAMBytes:     ramMB << 20,
 		MaxRuns:           1,
 		MaxCommittedBytes: 1, // replaced below: valid until PerVMBytes is known
@@ -92,36 +217,170 @@ func probeRestore(
 	}
 	perVM, err := launcherVMBytes(cfg)
 	if err != nil {
-		return fail(2, "%v", err)
+		return probeUnusable, err.Error()
 	}
 	// One VM, and Probe takes no admission: the budget only has to make the config valid.
 	cfg.MaxCommittedBytes = perVM
-	probeGet := func(k string) string {
-		if k == "SH_CHROOT_BASE" {
-			return base
-		}
-		return get(k)
+
+	lc, err := h.newLauncher(probeGet, dir, perVM)
+	if err != nil {
+		return probeHostFailed, fmt.Sprintf("launcher: %v", err)
+	}
+	cfg.VMM = lc.Kind() // firecracker outside tests: launcherFor builds that arm only
+	pool, err := h.newPool(cfg, lc)
+	if err != nil {
+		return probeHostFailed, fmt.Sprintf("pool: %v", err)
 	}
 
-	lc, err := newLauncher(probeGet, dir, perVM)
-	if err != nil {
-		if errors.As(err, new(probeUsageError)) {
-			return fail(2, "%v", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigs := h.signals
+	if sigs == nil {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(ch)
+		sigs = ch
+	}
+	var got os.Signal
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case got = <-sigs:
+			cancel()
+		case <-stop:
 		}
-		return fail(4, "launcher: %v", err)
+	}()
+	probeErr := pool.Probe(ctx)
+	close(stop)
+	<-done
+	closeErr := pool.Close()
+	switch {
+	case got != nil:
+		return probeHostFailed, fmt.Sprintf("interrupted by %v; the VM was destroyed", got)
+	case probeErr != nil:
+		return probeIncompatible, probeErr.Error()
+	case closeErr != nil:
+		return probeHostFailed, fmt.Sprintf("the probe passed, but closing its pool failed: %v", closeErr)
 	}
-	cfg.VMM = lc.Kind() // the launcher's: SH_VMM's outside tests, where launcherFor refuses any other
-	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())
+	return probeOK, fmt.Sprintf("restored and ran `true` (manifest %s, %s)", man.Hash, lc.Kind())
+}
+
+// startProbeRun creates this run's directory and cgroup, after sweeping the runs of dead
+// probes. Both are created under base's lock, so a sweep never takes a run another probe has
+// made but not yet locked. The run's own lock is held until probeRestore returns, and the
+// run is removed then (deferFn), as a dead one is.
+func startProbeRun(base, cgRoot, slice string, logger *log.Logger, deferFn func(func())) (runDir, runCgroup string, err error) {
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return "", "", fmt.Errorf("probe base: %w", err)
+	}
+	unlockBase, _, err := lockProbeFile(filepath.Join(base, ".lock"), true)
 	if err != nil {
-		return fail(4, "%v", err)
+		return "", "", fmt.Errorf("probe base lock: %w", err)
 	}
-	err = pool.Probe(context.Background())
-	if cerr := pool.Close(); err == nil && cerr != nil {
-		err = fmt.Errorf("close: %w", cerr)
-	}
+	defer unlockBase()
+	sweepDeadProbeRuns(base, cgRoot, slice, logger)
+
+	runDir, err = os.MkdirTemp(base, probeRunPrefix)
 	if err != nil {
-		return fail(4, "%v", err)
+		return "", "", fmt.Errorf("run directory: %w", err)
 	}
-	logger.Printf("microvm-worker: -probe-restore %s: restored and ran `true` (manifest %s, %s)", dir, man.Hash, lc.Kind())
-	return 0
+	unlockRun, ok, err := lockProbeFile(filepath.Join(runDir, ".lock"), false)
+	if err != nil || !ok {
+		_ = os.RemoveAll(runDir)
+		return "", "", fmt.Errorf("run lock: held=%v, %v", !ok, err)
+	}
+	runCgroup = filepath.Join(slice, filepath.Base(runDir))
+	deferFn(func() {
+		removeProbeRun(runDir, filepath.Join(cgRoot, runCgroup), logger)
+		unlockRun()
+	})
+	// The VM cgroups below the run need the memory controller for their memory.max: enabled
+	// on the probe slice (the workers' parent already delegates it) and on the run.
+	for _, d := range []string{filepath.Join(cgRoot, slice), filepath.Join(cgRoot, runCgroup)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return "", "", fmt.Errorf("probe cgroup: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "cgroup.subtree_control"), []byte("+memory"), 0o644); err != nil {
+			return "", "", fmt.Errorf("probe cgroup: enable memory in %s: %w", d, err)
+		}
+	}
+	return runDir, runCgroup, nil
+}
+
+// sweepDeadProbeRuns removes the run of every probe that died without removing its own: one
+// whose lock nothing holds. Its VM processes are killed and their cgroups removed by
+// vmpool.SweepOrphans (the worker's own start-time sweep), then its run cgroup and directory.
+// A run whose VMs could not be swept is kept, and logged. Called with base's lock held.
+func sweepDeadProbeRuns(base, cgRoot, slice string, logger *log.Logger) {
+	ents, err := os.ReadDir(base)
+	if err != nil {
+		logger.Printf("microvm-worker: -probe-restore: sweep %s: %v", base, err)
+		return
+	}
+	for _, e := range ents {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), probeRunPrefix) {
+			continue
+		}
+		dir := filepath.Join(base, e.Name())
+		unlock, ok, err := lockProbeFile(filepath.Join(dir, ".lock"), false)
+		if err != nil {
+			logger.Printf("microvm-worker: -probe-restore: sweep %s: %v", dir, err)
+			continue
+		}
+		if !ok {
+			continue // a live probe's
+		}
+		logger.Printf("microvm-worker: -probe-restore: sweeping %s, left by a probe that died", dir)
+		removeProbeRun(dir, filepath.Join(cgRoot, slice, e.Name()), logger)
+		unlock()
+	}
+}
+
+// removeProbeRun kills what is left in a run's VM cgroups, removes them and the run cgroup,
+// then the run directory. Unshared, the jails hold hardlinks and no mounts, so RemoveAll
+// reaches nothing outside the run. A run whose cgroups are not all gone is kept: a VMM may
+// still be inside, using its jail.
+func removeProbeRun(dir, cgroup string, logger *log.Logger) {
+	res, err := vmpool.SweepOrphans(cgroup)
+	if err != nil || len(res.Stuck) > 0 {
+		logger.Printf("microvm-worker: -probe-restore: keeping %s: its VM cgroups were not swept (stuck %v): %v", dir, res.Stuck, err)
+		return
+	}
+	if res.Killed > 0 {
+		logger.Printf("microvm-worker: -probe-restore: killed %d VM(s) left in %s", res.Killed, cgroup)
+	}
+	if err := removeCgroupLeaf(cgroup); err != nil {
+		logger.Printf("microvm-worker: -probe-restore: keeping %s: %v", dir, err)
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		logger.Printf("microvm-worker: -probe-restore: remove %s: %v", dir, err)
+	}
+}
+
+// removeCgroupLeaf rmdirs a cgroup with no child cgroups left. On cgroupfs the rmdir is the
+// whole of it; a test's cgroup-shaped tree holds plain files, which are removed first, as
+// vmpool's removeCgroupDir does. Absent is removed.
+func removeCgroupLeaf(dir string) error {
+	if err := os.Remove(dir); err == nil || os.IsNotExist(err) {
+		return nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("rmdir %s: %w", dir, err)
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			return fmt.Errorf("rmdir %s: child cgroup %s remains", dir, e.Name())
+		}
+	}
+	for _, e := range ents {
+		_ = os.Remove(filepath.Join(dir, e.Name()))
+	}
+	if err := os.Remove(dir); err != nil {
+		return fmt.Errorf("rmdir %s: %w", dir, err)
+	}
+	return nil
 }

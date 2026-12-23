@@ -79,15 +79,15 @@ func verifyCachePath(get func(string) string, snapDir string) (string, error) {
 //     start skips the re-hash too (Settle waits out the cache's ~2 s racy window for files the
 //     build touched last). Exit 0 verified, 1 not, 2 usage.
 //   - -probe-restore DIR: that verify, then one VM restored from DIR on this host
-//     (probeRestore, probe_restore.go). Exit 0, 2, 3 or 4, as probeRestore documents.
+//     (probeRestore, probe_restore.go). Exit 0, 2, 3, 4 or 5, as probeRestore documents.
 func runCLI(args []string, get func(string) string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("microvm-worker", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("verify-snapshot", "", "verify the snapshot in `DIR` against its manifest.json, "+
 		"memfile included, and record the matches in the worker's verify cache (SH_VERIFY_CACHE, SH_VERIFY_CACHE_PATH); then exit")
-	probe := fs.String("probe-restore", "", "verify the snapshot in `DIR` as -verify-snapshot does, check its instance type, "+
+	probe := fs.String("probe-restore", "", "verify the snapshot in `DIR` as -verify-snapshot does but in full (no verify cache), check its instance type, "+
 		"then restore one VM from it on this host, run `true` and destroy it; then exit (0 ok, 2 usage or unverified, "+
-		"3 other instance type, 4 the restore or the command failed)")
+		"3 other instance type, 4 the restore or the command failed, 5 the probe could not run on this host)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -98,7 +98,7 @@ func runCLI(args []string, get func(string) string, stderr io.Writer) int {
 		return 2
 	}
 	if *probe != "" {
-		return probeRestore(*probe, get, probeLauncherFor, detectHostInstanceType, stderr)
+		return probeRestore(*probe, get, productionProbeHost(stderr))
 	}
 	logger := log.New(stderr, "", log.LstdFlags)
 	man, where, code := verifySnapshot(*dir, get, "-verify-snapshot", logger)
