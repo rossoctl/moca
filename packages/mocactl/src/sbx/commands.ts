@@ -1087,7 +1087,6 @@ export async function cmdRm(
     return SBX_EXIT.ok;
   }
   if (o.goneOk && sandboxGone(rm.err)) {
-    forgetNotices(c.rt.paths.stateDir, id);
     if (c.json) c.io.out(JSON.stringify({ id, state: 'terminated', reason: 'gone' }) + '\n');
     c.io.err(`${id} is already gone (the control plane no longer has it)`);
     return SBX_EXIT.ok;
@@ -1103,8 +1102,9 @@ export const sandboxGone = (err: unknown): boolean =>
 
 /**
  * `sbx rm`'s removal, in its order: end the lease and release the workspace on the worker, then,
- * unless interrupted, delete and forget the sandbox's notices. `released` is what the worker
- * release did, for a DELETE that did not happen; `err` is the DELETE's error.
+ * unless interrupted, delete and forget the sandbox's notices (also when the control plane no
+ * longer has it). `released` is what the worker release did, for a DELETE that did not happen;
+ * `err` is the DELETE's error.
  */
 export async function removeSandbox(
   c: SbxCtx,
@@ -1124,6 +1124,7 @@ export async function removeSandbox(
     forgetNotices(c.rt.paths.stateDir, id);
     return { released, r };
   } catch (err) {
+    if (sandboxGone(err)) forgetNotices(c.rt.paths.stateDir, id);
     return { released, err };
   }
 }

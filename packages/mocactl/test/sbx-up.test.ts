@@ -143,9 +143,13 @@ describe('mocactl sbx up (SBX0 §6.1)', () => {
       `${NEW}, created for this up, was not removed: run mocactl sbx rm ${NEW}`,
     );
     const gone = deleteAnswers(404, { error: 'sandbox_not_found', message: 'no such sandbox' });
+    const notices = join(gone.paths.stateDir, 'sbx', 'notices.json');
+    mkdirSync(join(gone.paths.stateDir, 'sbx'), { recursive: true });
+    writeFileSync(notices, JSON.stringify({ [NEW]: 1 }));
     expect(await gone.run(['up', '--template', 'py'])).not.toBe(0);
     expect(gone.err()).toContain(`; removed ${NEW}, created for this up`);
     expect(existsSync(join(gone.r, '.sbx'))).toBe(false);
+    expect(JSON.parse(readFileSync(notices, 'utf8'))).not.toHaveProperty(NEW);
   });
 
   it('refuses a reused sandbox whose guest has no git, and leaves it as it was', async () => {
