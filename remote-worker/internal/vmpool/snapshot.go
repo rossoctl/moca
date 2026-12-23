@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -412,7 +413,15 @@ func (p *pool) Probe(ctx context.Context) error {
 		p.mu.Unlock()
 		return ErrClosed
 	}
-	dir := filepath.Join(p.cfg.WorkspaceRoot, probeKey)
+	parent := p.cfg.WorkspaceRoot
+	if p.cfg.ProbeDir != "" {
+		parent = p.cfg.ProbeDir
+	} else if p.cfg.SharedWorkspaces {
+		p.mu.Unlock()
+		return errors.New("startup probe: a shared-workspace pool needs Config.ProbeDir, a host-local directory: " +
+			"the probe runs before Adopt and must not write the shared root")
+	}
+	dir := filepath.Join(parent, probeKey)
 	id := p.nextIDLocked()
 	p.mu.Unlock()
 

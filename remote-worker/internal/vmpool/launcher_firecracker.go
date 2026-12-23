@@ -127,6 +127,13 @@ type FirecrackerOptions struct {
 	Egress EgressBinder
 	// EgressPort is the guest-initiated vsock port. Defaults to 1025 when zero.
 	EgressPort uint32
+
+	// BindWorkspace puts the run's workspace.img into the jail as a read-write bind mount over
+	// an empty file instead of a hardlink. A hardlink needs the jail and the run's image on one
+	// filesystem, which a shared workspace root (on another filesystem than ChrootBase) is not.
+	// Every jail removal then unmounts first and keeps the jail if that fails (jail_mount.go).
+	// Linux only. False is the hardlink, exactly as before.
+	BindWorkspace bool
 }
 
 func (o *FirecrackerOptions) setDefaults() {
@@ -273,6 +280,8 @@ type firecrackerLauncher struct {
 	// cgroups hands out reusable per-VM cgroups (#258). Nil when ParentCgroup is unset, in which
 	// case jailer's own default placement is used and there is no cgroup of ours at all.
 	cgroups *cgroupPool
+	// live is every jailer this launcher started and has not killed, for KillAll (kill.go).
+	live *liveGroups
 }
 
 // NewFirecrackerLauncher validates opts, applies defaults, and returns a Launcher.
@@ -283,7 +292,7 @@ func NewFirecrackerLauncher(opts FirecrackerOptions) (Launcher, error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
-	l := &firecrackerLauncher{opts: opts}
+	l := &firecrackerLauncher{opts: opts, live: newLiveGroups(fcKillProcessGroup)}
 	if opts.ParentCgroup != "" {
 		l.cgroups = newCgroupPool(opts.ParentCgroup, opts.CgroupMemoryMaxBytes, opts.cgroupRoot)
 	}
@@ -291,6 +300,17 @@ func NewFirecrackerLauncher(opts FirecrackerOptions) (Launcher, error) {
 }
 
 func (l *firecrackerLauncher) Kind() VMMKind { return Firecracker }
+
+// KillAll implements groupKiller: Pool.Kill's SIGKILL of every jailer's process group, a
+// restore's still in flight included, and a refusal of every restore after it.
+func (l *firecrackerLauncher) KillAll() int { return l.live.killAll() }
+
+// WorkspaceImage implements workspaceImager: the run's ext4 image, which the VMM writes
+// without fsync (the drive has no cache_type, so Firecracker runs it Unsafe), so the pool
+// fsyncs it at the end of every Exec and lease (workspace_sync.go).
+func (l *firecrackerLauncher) WorkspaceImage(dir string) string {
+	return filepath.Join(dir, "workspace.img")
+}
 
 // checkDeviceSharing implements deviceRequirer. Restore hardlinks (os.Link, never
 // a copy) every golden-snapshot component from l.opts.SnapshotDir, AND the
@@ -301,7 +321,18 @@ func (l *firecrackerLauncher) Kind() VMMKind { return Firecracker }
 // run's Execs, because that is how a file written in Exec N is still there in
 // Exec N+1 (TestGateWriteDurability pins exactly this); a copy would silently
 // break that durability guarantee instead of failing loudly, which is worse.
+//
+// With BindWorkspace the image is bind-mounted, which crosses devices, so only the
+// snapshot and the jail are checked: WorkspaceRoot is then the shared root, on another
+// filesystem by design.
 func (l *firecrackerLauncher) checkDeviceSharing(cfg Config) error {
+	if l.opts.BindWorkspace {
+		return checkPathsShareDevice(
+			"Restore hardlinks the golden snapshot's components into the jail, and hardlink(2) cannot cross devices",
+			namedPath{"FirecrackerOptions.SnapshotDir", l.opts.SnapshotDir},
+			namedPath{"FirecrackerOptions.ChrootBase", l.opts.ChrootBase},
+		)
+	}
 	return checkPathsShareDevice(
 		"Restore hardlinks the golden snapshot's components and the per-run "+
 			"workspace image into the jail, and hardlink(2) cannot cross devices",
@@ -400,6 +431,7 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 			if err := fcKillProcessGroup(pid); err != nil && !fcProcessNotFound(err) {
 				errs = append(errs, fmt.Errorf("kill -%d: %w", pid, err))
 			}
+			l.live.remove(pid)
 			_ = cmd.Wait()
 		}
 		// SIGKILL, then Unregister, then unlink (P4.1 §6): nothing the dead guest could still
@@ -417,8 +449,19 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 		if egressLn != nil {
 			_ = egressLn.Close() // unlinks the path (ListenUnix's unlink-on-close)
 		}
-		if err := os.RemoveAll(jailRoot); err != nil {
-			errs = append(errs, fmt.Errorf("remove jail %s: %w", jailRoot, err))
+		// Bind mode unmounts workspace.img first on every failure path, including the ones before
+		// it was mounted (nothing mounted is nil), and keeps the jail when that fails: RemoveAll
+		// would otherwise unlink through the mount into the run's image.
+		var unmountErr error
+		if l.opts.BindWorkspace {
+			if unmountErr = unmountJailWorkspace(jailRoot); unmountErr != nil {
+				errs = append(errs, unmountErr)
+			}
+		}
+		if unmountErr == nil {
+			if err := os.RemoveAll(jailRoot); err != nil {
+				errs = append(errs, fmt.Errorf("remove jail %s: %w", jailRoot, err))
+			}
 		}
 		// The same per-VM cgroup Destroy removes (#255), on the path that actually
 		// provokes the leak. cleanup() runs after cmd.Start(), so jailer has already
@@ -518,16 +561,40 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	// depends on build-snapshot.sh closing: nothing makes the guest see this file as
 	// /dev/vdb until the golden image is built with that drive already attached.
 	phPrep = time.Since(phaseStart)
-	imgPath := filepath.Join(req.WorkspaceDir, "workspace.img")
+	imgPath := l.WorkspaceImage(req.WorkspaceDir)
+	// After a self-fence's KillAll, no new workspace image: in shared mode it would be a write
+	// to the shared root after the fence, which only Close's teardown may still make. A
+	// restore already past this check is refused at its jailer's start (live.add) instead.
+	if l.live.wasKilled() {
+		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: %w", req.ID, errLauncherKilled), cleanup())
+	}
 	if err := ensureWorkspaceImage(ctx, imgPath, l.opts.WorkspaceImageBytes); err != nil {
 		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: workspace image: %w", req.ID, err), cleanup())
 	}
 	phWsImg = time.Since(phaseStart) - phPrep
 	workspaceDst := filepath.Join(jailRoot, "workspace.img")
-	_ = os.Remove(workspaceDst)
-	if err := os.Link(imgPath, workspaceDst); err != nil {
-		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: hardlink workspace.img: %w", req.ID, err), cleanup())
+	if l.opts.BindWorkspace {
+		// A stale mount from an aborted attempt at this id is unmounted before the file under it
+		// is removed: never unlink through a mount.
+		if err := unmountFile(workspaceDst); err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: restore %s: unmount stale workspace.img: %w", req.ID, err), cleanup())
+		}
+		_ = os.Remove(workspaceDst)
+		f, err := os.OpenFile(workspaceDst, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: restore %s: create workspace.img mount point: %w", req.ID, err), cleanup())
+		}
+		_ = f.Close()
+		if err := bindMount(imgPath, workspaceDst); err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: restore %s: bind-mount workspace.img: %w", req.ID, err), cleanup())
+		}
+	} else {
+		_ = os.Remove(workspaceDst)
+		if err := os.Link(imgPath, workspaceDst); err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: restore %s: hardlink workspace.img: %w", req.ID, err), cleanup())
+		}
 	}
+	// Through the bind mount as through the hardlink, this reaches the run's image inode.
 	if err := os.Chown(workspaceDst, l.opts.UID, l.opts.GID); err != nil {
 		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: chown workspace.img to %d:%d: %w", req.ID, l.opts.UID, l.opts.GID, err), cleanup())
 	}
@@ -579,6 +646,11 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	fcIsolateProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: start jailer: %w", req.ID, err), cleanup())
+	}
+	// Recorded for KillAll before anything waits on the jailer, so a self-fence during the
+	// socket wait or the load reaches it. After a KillAll, cleanup kills it at once.
+	if !l.live.add(cmd.Process.Pid) {
+		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: %w", req.ID, errLauncherKilled), cleanup())
 	}
 
 	// phSpawn times cmd.Start() RETURNING, which is all it ever measured -- it used to be
@@ -658,6 +730,8 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 		cmd:           cmd,
 		console:       jailerOut,
 		jailRoot:      jailRoot,
+		bindWorkspace: l.opts.BindWorkspace,
+		live:          l.live,
 		cgroups:       l.cgroups,
 		cgroupRel:     cgroupRel,
 		apiSockHost:   apiSockHost,
@@ -1171,6 +1245,12 @@ type firecrackerVM struct {
 
 	cmd      *exec.Cmd // the jailer process; execve's into FirecrackerBin, same pid
 	jailRoot string
+	// bindWorkspace is FirecrackerOptions.BindWorkspace at restore: the jail's workspace.img is
+	// a mount, which Reap unmounts before it removes the jail.
+	bindWorkspace bool
+	// live is the launcher's KillAll record; kill removes this VM's group from it. Nil for a
+	// VM built outside the launcher.
+	live *liveGroups
 	// console is cmd's stdout and stderr: the guest's serial port, Firecracker's log and
 	// the jailer's own errors, last jailerOutputTail bytes only. The restore reads it for
 	// its error message; it is kept here for the VM's life because a guest that dies
@@ -1531,6 +1611,7 @@ func (v *firecrackerVM) kill(waitForBarrier bool) error {
 	if err := fcKillProcessGroup(pid); err != nil && !fcProcessNotFound(err) {
 		errs = append(errs, fmt.Errorf("kill -%d: %w", pid, err))
 	}
+	v.live.remove(pid)
 	phKill := time.Since(killStart)
 	var phBarrier time.Duration
 	seen := false
@@ -1661,8 +1742,18 @@ func (v *firecrackerVM) Reap() error {
 			inv.owned, inv.ownedBytes, inv.ownedBlocks512)
 	}
 	removeAllStart := time.Now()
-	if err := os.RemoveAll(v.jailRoot); err != nil {
-		errs = append(errs, fmt.Errorf("remove jail %s: %w", v.jailRoot, err))
+	// Bind mode: unmount, and keep a jail whose unmount failed, since RemoveAll would unlink
+	// through the mount into the run's image. The rest of the teardown still runs.
+	var unmountErr error
+	if v.bindWorkspace {
+		if unmountErr = unmountJailWorkspace(v.jailRoot); unmountErr != nil {
+			errs = append(errs, unmountErr)
+		}
+	}
+	if unmountErr == nil {
+		if err := os.RemoveAll(v.jailRoot); err != nil {
+			errs = append(errs, fmt.Errorf("remove jail %s: %w", v.jailRoot, err))
+		}
 	}
 	phRemoveAll = time.Since(removeAllStart)
 	// Issue #255. Until this existed, the per-VM cgroup was removed only by SweepOrphans,

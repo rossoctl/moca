@@ -303,6 +303,11 @@ func (p *pool) SetMode(key string, m Mode, epoch uint64) ([]TrackedProcess, erro
 	if err := checkKey(key); err != nil {
 		return nil, err
 	}
+	// With no run, which is every key before Adopt, SetMode saves the state file on the
+	// shared root (adopt.go).
+	if re := p.refuseNotAttached(key); re != nil {
+		return nil, re
+	}
 	if m > ModeLeaseProcesses {
 		return nil, fmt.Errorf("vmpool: SetMode: unknown mode %s", m)
 	}

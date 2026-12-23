@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -603,6 +604,34 @@ func TestPoolConfigRefusesABadWorkspaceIdle(t *testing.T) {
 	}
 }
 
+// SH_EXEC_FSYNC_SECONDS bounds the workspace.img fsync that ends every Exec (spec §6.7):
+// whole seconds, unset leaving vmpool's default, and a malformed value refused.
+func TestPoolConfigReadsExecFsyncSeconds(t *testing.T) {
+	cfg, err := poolConfig(baseEnv(map[string]string{"SH_EXEC_FSYNC_SECONDS": "45"}))
+	if err != nil {
+		t.Fatalf("poolConfig: %v", err)
+	}
+	if want := 45 * time.Second; cfg.ExecFsyncTimeout != want {
+		t.Fatalf("ExecFsyncTimeout = %v, want %v", cfg.ExecFsyncTimeout, want)
+	}
+	cfg, err = poolConfig(baseEnv(nil))
+	if err != nil {
+		t.Fatalf("poolConfig: %v", err)
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if cfg.ExecFsyncTimeout != vmpool.DefaultExecFsyncTimeout {
+		t.Fatalf("ExecFsyncTimeout = %v, want the default %v", cfg.ExecFsyncTimeout, vmpool.DefaultExecFsyncTimeout)
+	}
+	for _, v := range []string{"0", "-1", "soon", "30s", "9223372036854775807"} {
+		_, err := poolConfig(baseEnv(map[string]string{"SH_EXEC_FSYNC_SECONDS": v}))
+		if err == nil || !strings.Contains(err.Error(), "SH_EXEC_FSYNC_SECONDS") {
+			t.Fatalf("SH_EXEC_FSYNC_SECONDS=%q: err = %v, want a refusal naming the variable", v, err)
+		}
+	}
+}
+
 // A workspace lifetime shorter than the standby lifetime inverts spec §4.4's "RAM is urgent and
 // disk is not". poolConfig accepts the value; Normalize must refuse it.
 func TestAWorkspaceIdleBelowStandbyIdleIsRefusedAtNormalize(t *testing.T) {
@@ -1075,5 +1104,34 @@ func TestLauncherVMBytesIsWhatAdmissionCharges(t *testing.T) {
 			t.Fatalf("guest %s MiB: launcher bound %d, admission charges %d (guest %d + overhead %d)",
 				mb, got, want, cfg.GuestRAMBytes, vmpool.DefaultVMOverheadBytes)
 		}
+	}
+}
+
+// M1 (final review): the three whole-seconds readers share envSeconds, and each keeps the
+// refusal it had: leaseConfig names the limit, the other two do not.
+func TestEnvSecondsRefusalsKeepTheirWording(t *testing.T) {
+	over := strconv.FormatInt(maxEnvSeconds+1, 10)
+	_, err := poolConfig(baseEnv(map[string]string{"SH_EXEC_FSYNC_SECONDS": over}))
+	if want := `SH_EXEC_FSYNC_SECONDS="` + over + `" is too large`; err == nil || err.Error() != want {
+		t.Errorf("fsync: err = %v, want %q", err, want)
+	}
+	err = leaseConfig(baseEnv(map[string]string{"SH_LEASE_IDLE_DEFAULT_S": over}), &vmpool.Config{})
+	if want := fmt.Sprintf(`SH_LEASE_IDLE_DEFAULT_S="%s" is too large (at most %d)`, over, maxEnvSeconds); err == nil || err.Error() != want {
+		t.Errorf("lease: err = %v, want %q", err, want)
+	}
+	_, err = sharedConfig(envFrom(map[string]string{"SH_WELCOME_SECONDS": over}), &vmpool.Config{})
+	if want := `SH_WELCOME_SECONDS="` + over + `" is too large`; err == nil || err.Error() != want {
+		t.Errorf("shared: err = %v, want %q", err, want)
+	}
+	_, err = sharedConfig(envFrom(map[string]string{"SH_WELCOME_SECONDS": "10s"}), &vmpool.Config{})
+	if want := `SH_WELCOME_SECONDS="10s" must be a positive integer`; err == nil || err.Error() != want {
+		t.Errorf("malformed: err = %v, want %q", err, want)
+	}
+	d := 7 * time.Second
+	if err := envSeconds(envFrom(nil), "SH_WELCOME_SECONDS", &d); err != nil || d != 7*time.Second {
+		t.Errorf("unset: d=%v err=%v, want 7s untouched", d, err)
+	}
+	if err := envSeconds(envFrom(map[string]string{"K": "12"}), "K", &d); err != nil || d != 12*time.Second {
+		t.Errorf("K=12: d=%v err=%v, want 12s", d, err)
 	}
 }

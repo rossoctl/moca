@@ -397,7 +397,23 @@ export interface ServerFrame {
     | ReleaseFrame
     | undefined;
   /** a session's turn fact for a lease; no answer; only to a worker with sbx:lease-hints-v1 */
-  hint?: LeaseHintFrame | undefined;
+  hint?:
+    | LeaseHintFrame
+    | undefined;
+  /** sent once on an accepted Hello; no answer; only to a worker with sbx:welcome-v1 */
+  welcome?: Welcome | undefined;
+}
+
+/**
+ * The relay's answer to an accepted Hello, sent once and only to a worker whose Hello lists
+ * sbx:welcome-v1 (a worker from before it would drop the frame unread). A refused Hello gets none.
+ */
+export interface Welcome {
+  /**
+   * Whether this relay enforces the workspace ownership-epoch check on the worker's behalf.
+   * Always false until the relay's epoch check exists.
+   */
+  epochChecked: boolean;
 }
 
 export interface Hello {
@@ -1021,6 +1037,7 @@ function createBaseServerFrame(): ServerFrame {
     keepalive: undefined,
     release: undefined,
     hint: undefined,
+    welcome: undefined,
   };
 }
 
@@ -1043,6 +1060,9 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     }
     if (message.hint !== undefined) {
       LeaseHintFrame.encode(message.hint, writer.uint32(50).fork()).join();
+    }
+    if (message.welcome !== undefined) {
+      Welcome.encode(message.welcome, writer.uint32(58).fork()).join();
     }
     return writer;
   },
@@ -1102,6 +1122,14 @@ export const ServerFrame: MessageFns<ServerFrame> = {
           message.hint = LeaseHintFrame.decode(reader, reader.uint32());
           continue;
         }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.welcome = Welcome.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1119,6 +1147,7 @@ export const ServerFrame: MessageFns<ServerFrame> = {
       keepalive: isSet(object.keepalive) ? LeaseKeepaliveFrame.fromJSON(object.keepalive) : undefined,
       release: isSet(object.release) ? ReleaseFrame.fromJSON(object.release) : undefined,
       hint: isSet(object.hint) ? LeaseHintFrame.fromJSON(object.hint) : undefined,
+      welcome: isSet(object.welcome) ? Welcome.fromJSON(object.welcome) : undefined,
     };
   },
 
@@ -1142,6 +1171,9 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     if (message.hint !== undefined) {
       obj.hint = LeaseHintFrame.toJSON(message.hint);
     }
+    if (message.welcome !== undefined) {
+      obj.welcome = Welcome.toJSON(message.welcome);
+    }
     return obj;
   },
 
@@ -1164,6 +1196,67 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     message.hint = (object.hint !== undefined && object.hint !== null)
       ? LeaseHintFrame.fromPartial(object.hint)
       : undefined;
+    message.welcome = (object.welcome !== undefined && object.welcome !== null)
+      ? Welcome.fromPartial(object.welcome)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseWelcome(): Welcome {
+  return { epochChecked: false };
+}
+
+export const Welcome: MessageFns<Welcome> = {
+  encode(message: Welcome, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.epochChecked !== false) {
+      writer.uint32(8).bool(message.epochChecked);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): Welcome {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseWelcome();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.epochChecked = reader.bool();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): Welcome {
+    return { epochChecked: isSet(object.epochChecked) ? globalThis.Boolean(object.epochChecked) : false };
+  },
+
+  toJSON(message: Welcome): unknown {
+    const obj: any = {};
+    if (message.epochChecked !== false) {
+      obj.epochChecked = message.epochChecked;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<Welcome>): Welcome {
+    return Welcome.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<Welcome>): Welcome {
+    const message = createBaseWelcome();
+    message.epochChecked = object.epochChecked ?? false;
     return message;
   },
 };

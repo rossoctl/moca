@@ -27,7 +27,7 @@ const testPerVMBytes = int64(256 << 20)
 // fix never propagated into this file's own copy of the switch. Mirrors
 // TestLauncherForWiresCloudHypervisor's shape exactly.
 func TestLauncherWiresCloudHypervisor(t *testing.T) {
-	lc, err := launcher(string(vmpool.CloudHypervisor), t.TempDir(), testPerVMBytes)
+	lc, err := launcher(string(vmpool.CloudHypervisor), t.TempDir(), testPerVMBytes, false)
 	if err != nil {
 		t.Fatalf("launcher(cloud-hypervisor): %v", err)
 	}

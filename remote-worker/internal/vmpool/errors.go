@@ -20,6 +20,12 @@ var ErrAborted = errors.New("vmpool: aborted")
 // not the requested one. A programming error, never retried.
 var ErrKeyMismatch = errors.New("vmpool: popped VM is bound to a different workspace_key")
 
+// ErrWorkspaceSync means the fsync of the run's workspace.img that ends a successful Exec
+// failed, did not finish within ExecFsyncTimeout, or was followed by an unhealthy storage
+// probe: the command's writes may not be durable, so the Exec is reported failed. It wraps
+// the cause (workspace_sync.go).
+var ErrWorkspaceSync = errors.New("workspace sync failed")
+
 // ErrClosed means the pool is shutting down.
 var ErrClosed = errors.New("vmpool: closed")
 
@@ -104,6 +110,10 @@ const (
 	// worker_stopping: <detail> on the wire, a fixed prefix the relay can map to a
 	// retryable status (template auto-install spec §7.3).
 	RefuseDraining RefusalReason = "draining"
+	// RefuseNotAttached is an Exec or a Release reaching a shared-workspace pool
+	// (Config.SharedWorkspaces) before Adopt: the worker has not yet been accepted by a
+	// relay that checks it owns the shared root, so it serves nothing there (adopt.go).
+	RefuseNotAttached RefusalReason = "not-attached"
 )
 
 // RefusalError carries a reason to microvm-worker, which counts it and returns an

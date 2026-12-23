@@ -42,6 +42,9 @@ const (
 	DefaultWorkspaceIdle      = 30 * time.Minute
 	DefaultReplenishDelay     = 200 * time.Millisecond
 	DefaultMaxReclaimsPerScan = 8
+	// DefaultExecFsyncTimeout is SH_EXEC_FSYNC_SECONDS' default (spec §6.7): how long an
+	// Exec waits for its workspace.img fsync before it is reported failed.
+	DefaultExecFsyncTimeout = 30 * time.Second
 	// DefaultVMOverheadBytes is the per-VM cost OUTSIDE guest RAM: the VMM's own
 	// anonymous memory, plus virtiofsd's where it runs. Charged to the budget so
 	// MaxCommittedBytes bounds what the host actually commits — spec §7.3's
@@ -197,6 +200,29 @@ type Config struct {
 	LeaseFPROrder *int
 	// LeaseHints is SH_LEASE_HINTS (lease_hints.go); the zero value is LeaseHintsOff.
 	LeaseHints LeaseHintsMode
+
+	// Workspace durability (workspace_sync.go, spec §6.6-§6.7). ExecFsyncTimeout bounds the
+	// fsync of a run's workspace.img that ends every successful Exec and every lease
+	// (SH_EXEC_FSYNC_SECONDS); 0 fills DefaultExecFsyncTimeout.
+	ExecFsyncTimeout time.Duration
+	// SharedWorkspaces is SH_WORKSPACE_SHARED: WorkspaceRoot is on a filesystem other
+	// hosts mount. A failed or timed-out fsync then means the storage is lost to this
+	// host, not one bad Exec, and is reported to OnStorageLost. New then writes nothing
+	// under WorkspaceRoot, and the pool serves nothing, until Adopt (adopt.go): another
+	// host may own the root until the relay has accepted this worker. Firecracker only.
+	SharedWorkspaces bool
+	// ProbeDir is where Probe makes its workspace; "" = WorkspaceRoot. Shared mode must set it
+	// to a host-local directory: Probe runs before Adopt, and a probe workspace on the shared
+	// root is one image every starting host would mount (Probe refuses an empty one there).
+	ProbeDir string
+	// OnStorageLost, if set, is told the reason when shared storage is lost. nil = only
+	// logged.
+	OnStorageLost func(reason string)
+	// StorageHealthy, if set, is asked after a successful fsync whether the storage is
+	// still healthy; false fails the Exec. nil = always healthy.
+	StorageHealthy func() bool
+	// syncImage fsyncs one workspace image; a test seam. nil = fsyncFile.
+	syncImage func(path string) error
 }
 
 // Normalize fills defaults and then validates, returning the first violation.
@@ -226,6 +252,9 @@ func (c *Config) Normalize() error {
 	}
 	if c.MaxReclaimsPerScan <= 0 {
 		c.MaxReclaimsPerScan = DefaultMaxReclaimsPerScan
+	}
+	if c.ExecFsyncTimeout <= 0 {
+		c.ExecFsyncTimeout = DefaultExecFsyncTimeout
 	}
 	// Derived, not a constant of its own: spec §4.1 says StandbyIdle/4, and a
 	// separate default would silently stop tracking a tuned StandbyIdle.

@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
+	"github.com/rossoctl/moca/remote-worker/internal/selffence"
 	"github.com/rossoctl/moca/remote-worker/internal/session"
 	"github.com/rossoctl/moca/remote-worker/internal/vmpool"
 )
@@ -64,6 +66,31 @@ func envInt64(get func(string) string, k string, def int64) (int64, error) {
 		return 0, fmt.Errorf("%s=%q must be a positive integer", k, v)
 	}
 	return n, nil
+}
+
+// maxEnvSeconds is the largest whole-seconds value whose Duration does not overflow.
+const maxEnvSeconds = math.MaxInt64 / int64(time.Second)
+
+// errTooLarge is wrapped by envSeconds' refusal of a value above maxEnvSeconds, so a caller
+// can add its own wording (leaseConfig names the limit).
+var errTooLarge = errors.New("too large")
+
+// envSeconds reads k as a positive whole number of seconds into *dst; unset leaves *dst as it
+// is. A malformed value is envInt64's refusal, and one whose Duration would overflow is
+// refused too, rather than wrapped negative into whatever default the caller falls back to.
+func envSeconds(get func(string) string, k string, dst *time.Duration) error {
+	if get(k) == "" {
+		return nil
+	}
+	n, err := envInt64(get, k, 0)
+	if err != nil {
+		return err
+	}
+	if n > maxEnvSeconds {
+		return fmt.Errorf("%s=%q is %w", k, get(k), errTooLarge)
+	}
+	*dst = time.Duration(n) * time.Second
+	return nil
 }
 
 // microvmDefaultConcurrency is THIS TIER's default concurrency-slot count, deliberately not
@@ -254,6 +281,13 @@ func poolConfig(get func(string) string) (vmpool.Config, error) {
 			cfg.WorkspaceIdle = d
 		}
 	}
+	// SH_EXEC_FSYNC_SECONDS bounds the workspace.img fsync that ends every Exec (spec §6.7):
+	// an Exec whose fsync has not returned by then is reported failed. Whole seconds, as the
+	// SH_LEASE_*_S knobs; unset leaves vmpool.DefaultExecFsyncTimeout, and a value whose
+	// Duration would overflow is refused rather than wrapped negative into the default.
+	if e := envSeconds(get, "SH_EXEC_FSYNC_SECONDS", &cfg.ExecFsyncTimeout); e != nil && err == nil {
+		err = e
+	}
 	if e := leaseConfig(get, &cfg); e != nil && err == nil {
 		err = e
 	}
@@ -297,11 +331,12 @@ func leaseConfig(get func(string) string, cfg *vmpool.Config) error {
 		return v, true
 	}
 	seconds := func(k string, dst *time.Duration) {
-		if get(k) == "" {
-			return
+		e := envSeconds(get, k, dst)
+		if errors.Is(e, errTooLarge) {
+			e = fmt.Errorf("%w (at most %d)", e, maxEnvSeconds)
 		}
-		if v, ok := read(k, math.MaxInt64/int64(time.Second)); ok {
-			*dst = time.Duration(v) * time.Second
+		if e != nil && err == nil {
+			err = e
 		}
 	}
 	mib := func(k string, dst *int64) {
@@ -968,6 +1003,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("microvm-worker: %v", err)
 	}
+	sh, err := sharedConfig(get, &cfg)
+	if err != nil {
+		log.Fatalf("microvm-worker: %v", err)
+	}
 	// snapDir must be resolved before launcherFor: the Firecracker arm's
 	// FirecrackerOptions.SnapshotDir IS this directory (the golden vmstate/memfile/
 	// kernel/rootfs/agent/manifest.json set), not cfg.SnapshotDir itself, which is
@@ -993,11 +1032,57 @@ func main() {
 		log.Fatalf("microvm-worker: %v", err)
 	}
 	cfg.ManifestFeatures = man.Features
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// lost is vmpool's OnStorageLost: the guard's, until a signal begins graceful shutdown.
+	// The handler is installed here in shared mode, so a signal during the storage wait
+	// below ends it cleanly; unshared, where it always was, just before the dial loop.
+	lost := &shutdownGate{}
+	handleSignals := sync.OnceFunc(func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-sig
+			log.Println("microvm-worker: signal received, shutting down")
+			lost.shutdown()
+			cancel()
+		}()
+	})
+	// Unshared, the guard is never attached and vmpool never reports storage lost, so its
+	// fence cannot run; it only answers StorageHealthy, true.
+	g := selffence.New(selffence.Config{}, func(reason string) {
+		log.Printf("microvm-worker: storage lost outside shared mode, not fencing: %s", reason)
+	})
+	var lf *lateFence
+	if sh.Shared {
+		handleSignals()
+		hostname, err := os.Hostname()
+		if err != nil {
+			log.Fatalf("microvm-worker: hostname for the storage probe: %v", err)
+		}
+		chrootBase := env(get, "SH_CHROOT_BASE", vmpool.DefaultChrootBase)
+		if g, lf, err = startShared(ctx, sh, cfg.WorkspaceRoot, chrootBase, hostname); err != nil {
+			log.Printf("microvm-worker: stopped before the shared root answered a probe: %v", err)
+			return
+		}
+		// Host-local: the startup probe runs before Adopt, so its workspace must not be
+		// on the shared root (vmpool.Config.ProbeDir).
+		cfg.ProbeDir = filepath.Join(chrootBase, "_probe")
+	}
+	lost.lost = g.StorageLost
+	cfg.OnStorageLost = lost.storageLost
+	cfg.StorageHealthy = g.Healthy
+	// From here to Probe a failure is lf.fatalf: after a shared-mode fence it waits for the
+	// fence's exit 75 rather than exit 1 because of the VMs the fence killed.
 	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())
 	if err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	defer func() { _ = pool.Close() }()
+	if lf != nil {
+		lf.setPool(pool)
+	}
 
 	// Verify, pin and probe BEFORE the Attach stream opens, because registration IS
 	// the live stream (remote-worker/DESIGN.md:29-30): a worker that registers and then
@@ -1010,26 +1095,26 @@ func main() {
 	// the manifest; the comparison with the manifest is made either way.
 	verifyCache, err := verifyCachePath(get, snapDir)
 	if err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	if err := man.VerifyWith(snapDir, vmpool.VerifyOptions{Memfile: get("SH_VERIFY_MEMFILE") == "1", Cache: verifyCache}); err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	if err := verifyInstanceType(get, man.InstanceType, detectHostInstanceType); err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	// SH_TEMPLATE_RECORD: the template record this worker serves (template-build.sh's),
 	// checked against the snapshot and the worker's own identity. Unset: no check, as before.
 	if rec := get("SH_TEMPLATE_RECORD"); rec != "" {
 		if err := verifyTemplateRecord(rec, man, env(get, "SH_SNAPSHOT_IMAGE", "default"),
 			get("SANDBOX_ID"), strings.TrimSpace(get("SANDBOX_TEMPLATE"))); err != nil {
-			log.Fatalf("microvm-worker: %v", err)
+			lf.fatalf("microvm-worker: %v", err)
 		}
 		log.Printf("microvm-worker: template record %s matches the snapshot (manifest %s, image %s)", rec, man.Hash, man.SourceImageDigest)
 	}
 	unpin, err := vmpool.PinMemoryFile(filepath.Join(snapDir, "memfile"))
 	if err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	defer func() { _ = unpin() }()
 
@@ -1038,7 +1123,7 @@ func main() {
 	// request" posture as everything else in this block.
 	soft, hard, err := vmpool.RaiseMemlockLimit()
 	if err != nil {
-		log.Fatalf("microvm-worker: RLIMIT_MEMLOCK: %v", err)
+		lf.fatalf("microvm-worker: RLIMIT_MEMLOCK: %v", err)
 	}
 	// Recorded, per spec §7.5: a kernel limit mistaken for a density ceiling fails at
 	// 500 VMs after working at 20, indistinguishably from the real thing.
@@ -1068,7 +1153,7 @@ func main() {
 	// OUTSIDE the slice systemd accounts.
 	parentCgroup := env(get, "SH_PARENT_CGROUP", vmpool.DefaultParentCgroup)
 	if err := vmpool.ValidateParentCgroup(parentCgroup); err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	sweepPath := vmpool.ParentCgroupPath(parentCgroup)
 	// Under systemd the slice is created before this unit starts, so an absent path is a
@@ -1078,7 +1163,7 @@ func main() {
 	// unit it starts.
 	if _, statErr := os.Stat(sweepPath); statErr != nil {
 		if get("INVOCATION_ID") != "" {
-			log.Fatalf("microvm-worker: SH_PARENT_CGROUP=%q resolves to %s, which does not exist, "+
+			lf.fatalf("microvm-worker: SH_PARENT_CGROUP=%q resolves to %s, which does not exist, "+
 				"so the orphan sweep would do nothing and crash-leaked VMs from a previous "+
 				"incarnation would stay resident against the memory gate. Note systemd expands a "+
 				"dashed slice name into a hierarchy, so the unit microvm-vms.slice lives at %q",
@@ -1090,12 +1175,12 @@ func main() {
 	} else {
 		log.Printf("microvm-worker: orphan sweep: %s", res.Summary())
 		if err := settleSweep(res, func(d time.Duration) []string { return vmpool.WaitForHeldJails(lc, d) }); err != nil {
-			log.Fatalf("microvm-worker: %v", err)
+			lf.fatalf("microvm-worker: %v", err)
 		}
 	}
 
 	if err := pool.Probe(context.Background()); err != nil {
-		log.Fatalf("microvm-worker: %v", err)
+		lf.fatalf("microvm-worker: %v", err)
 	}
 	log.Printf("microvm-worker: snapshot %s verified and pinned (%s, built %s on %s)",
 		man.Image, man.Hash, man.BuiltAt.Format(time.RFC3339), man.InstanceType)
@@ -1171,11 +1256,7 @@ func main() {
 	defer conn.Close()
 	client := pb.NewSandboxWorkerClient(conn)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() { <-sig; log.Println("microvm-worker: signal received, shutting down"); cancel() }()
+	handleSignals()
 
 	// Capabilities are NOT probed from the worker's own PATH here: the commands run in
 	// a guest, so the worker's PATH says nothing about what an Exec can use. They come
@@ -1187,7 +1268,23 @@ func main() {
 	// moca.dev/build: the manifest hash verified above, so a session pinned to a build runs only here
 	// (combined control plane spec §3.4).
 	labels := session.WithBuild(session.Labels(os.LookupEnv, "microvm"), man.Hash)
+	// Shared mode only: the hook is what advertises sbx:welcome-v1, so an unshared Hello is
+	// unchanged. An attach with no accepted welcome within SH_WELCOME_SECONDS is ended.
+	attach := func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) }
+	// It also gates serving per attach: nothing is dispatched until this attach's welcome has
+	// been accepted (welcomeWatch.serving).
+	var welcome func(bool) error
+	var serving func() bool
+	var watch *welcomeWatch
+	if sh.Shared {
+		watch = newWelcomeWatch(sh.WelcomeBound, realAfter)
+		welcome = watch.hook(onWelcome(pool, g, true))
+		serving = watch.serving
+		attach = lf.gate(watch.attach(attach))
+	}
 	sess := session.New(session.Config{
+		OnWelcome:     welcome,
+		Serving:       serving,
 		SandboxID:     env(get, "SANDBOX_ID", "sbx-microvm-1"),
 		Image:         env(get, "SANDBOX_IMAGE", ""),
 		Trust:         env(get, "SANDBOX_TRUST", "untrusted"),
@@ -1231,11 +1328,14 @@ func main() {
 		defer stopControl()
 	}
 
+	serve := func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) }
+	if watch != nil {
+		serve = watch.serve(serve)
+	}
 	backoff := backoffMin
 	for ctx.Err() == nil {
-		tokenErr, err, lasted := serveOnce(ctx, token,
-			func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) },
-			func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) })
+		tokenErr, err, lasted := serveOnce(ctx, token, attach, serve)
+		detach(ctx, g)
 		if lasted > 30*time.Second {
 			backoff = backoffMin
 		}

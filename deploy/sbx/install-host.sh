@@ -123,6 +123,13 @@
 # from the control plane's wanted state (#796). Every re-install applies the value it is given, so a
 # unit an earlier install enabled is disabled by a re-install with 0. An empty value is refused.
 #
+# SBX_SHARED (host failover spec §3; unset by default, the feature off): a directory on storage every
+# host of the deployment mounts (CephFS). Set, a worker install puts the workspace root there,
+# SH_WORKSPACE_ROOT=$SBX_SHARED/workspaces/<id>, with SH_WORKSPACE_SHARED=1 (the worker's shared mode);
+# the jail (SH_CHROOT_BASE) and the snapshots (SH_SNAPSHOT_DIR) stay under the local SBX_SRV, so their
+# hardlinks keep working. It must be an existing directory, else the install is refused before
+# anything is written. Unset, the worker env is exactly as before.
+#
 # --janitor takes deploy/sbx/.generated/janitor (janitor.env, janitor.token [+ api-ca.crt]) and
 # installs the host janitor (spec §8.3): $SBX_LIBEXEC_DIR/sbx-janitor.sh, $SBX_ENV_DIR/janitor.env
 # and janitor.token (0600), sbx-janitor.service and .timer (enabled). Its files are their own
@@ -200,6 +207,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Seconds between host samples, 5..3600; 0 installs no sampler (and removes the one a previous
 # install left).
 : "${SBX_SAMPLER_INTERVAL_S:=15}"
+# The shared workspace directory (see the header); empty is unset.
+: "${SBX_SHARED:=}"
 # moca-egress's control socket: the path inside the unit is fixed (RuntimeDirectory=moca-egress); the
 # override exists for tests only. The wait is as setup-microvm.sh's.
 : "${MOCA_EGRESS_SOCKET:=/run/moca-egress/control.sock}"
@@ -950,7 +959,62 @@ check_worker_target() {
   check_jail_path "$id"
   check_lease_state "$id"
   check_template_record "$id"
+  check_shared
+  check_shared_kept "$id"
   [[ -n "$FORCE" ]] || check_worker_idle "$id"
+}
+
+# dev_of PATH: the device number of the filesystem PATH is on (GNU stat on Linux, BSD stat elsewhere).
+# The form is chosen by the kernel, not by falling back: GNU stat's -f %d is the free inode count.
+# The install tests shim stat to put a directory on a device of its own.
+dev_of() {
+  if [[ "$(uname -s)" == Linux ]]; then stat -c %d "$1"; else stat -f %d "$1"; fi
+}
+
+# check_shared: SBX_SHARED, when set, is an existing directory named by a plain absolute path (it goes
+# into the worker env as a line of its own), and is neither SBX_SRV nor inside it nor around it: the
+# janitor frees SBX_SRV's workspaces, and only the owning worker may free a shared one. It is on another
+# filesystem than SBX_SRV, too (host failover spec §3): a worker binary from before shared mode ignores
+# SH_WORKSPACE_SHARED and would write the shared root with no attach gate, but it refuses to start
+# unless its snapshots, workspaces and jail share one device, so this layout makes it fail closed.
+# Sets W_ROOT_BASE, the directory the workspace roots go in.
+check_shared() {
+  local shared srv shared_dev srv_dev
+  W_ROOT_BASE="$SBX_SRV/workspaces"
+  [[ -n "$SBX_SHARED" ]] || return 0
+  [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE && -d "$SBX_SHARED" ]] ||
+    die "SBX_SHARED='$SBX_SHARED' must be an existing directory (the shared workspace storage), named by an absolute path with no spaces and no trailing slash"
+  shared="$(cd "$SBX_SHARED" && pwd -P)" || die "cannot resolve SBX_SHARED='$SBX_SHARED'"
+  srv="$(cd "$SBX_SRV" && pwd -P)" || die "cannot resolve SBX_SRV='$SBX_SRV'"
+  [[ "$shared" != "$srv" && "$shared" != "$srv"/* && "$srv" != "$shared"/* ]] ||
+    die "SBX_SHARED='$SBX_SHARED' ($shared) must not be SBX_SRV ($srv), inside it or contain it: SBX_SRV is this host's own storage"
+  shared_dev="$(dev_of "$shared")" && srv_dev="$(dev_of "$srv")" &&
+    [[ "$shared_dev" =~ ^[0-9]+$ && "$srv_dev" =~ ^[0-9]+$ ]] ||
+    die "cannot read the device of SBX_SHARED ($shared) or SBX_SRV ($srv)"
+  [[ "$shared_dev" != "$srv_dev" ]] ||
+    die "SBX_SHARED='$SBX_SHARED' ($shared) is on the same filesystem as SBX_SRV ($srv): host failover spec §3 puts them on different storage, so that an older worker binary, which knows nothing of shared mode, fails closed at its own same-device check instead of writing the shared root unguarded"
+  W_ROOT_BASE="$SBX_SHARED/workspaces"
+}
+
+# check_shared_kept WORKER_ID: a worker installed in shared mode is re-installed only with SBX_SHARED
+# set, and set to the directory its workspace root is under. SBX_SHARED is an operator's setting,
+# carried by no bundle, so a re-install without it (an agent's, or an operator's who left it out) would
+# write the local root into the worker env, and one with another directory (a typo, or another mount
+# point of the same storage) would write a root beside the data: either way the worker would serve
+# empty workspaces while its data stays where it was. The path is compared as written, since it is
+# what the worker env holds. Refused even with --force, which overrides a busy worker, not this.
+# Shared unless the value is empty or 0, the janitor's fail-safe rule. Must run after check_shared,
+# which sets W_ROOT_BASE.
+check_shared_kept() {
+  local env="$SBX_ENV_DIR/workers/$1.env" shared root
+  [[ -f "$env" ]] || return 0
+  shared="$(env_value SH_WORKSPACE_SHARED "$env")"
+  [[ -n "$shared" && "$shared" != 0 ]] || return 0
+  root="$(env_value SH_WORKSPACE_ROOT "$env")"
+  [[ -n "$SBX_SHARED" ]] ||
+    die "worker $1 is installed in shared mode ($env has SH_WORKSPACE_SHARED=$shared, SH_WORKSPACE_ROOT=$root), and SBX_SHARED is unset: this install would move its workspace root to local storage, away from its data. Re-run with SBX_SHARED set to the shared directory (the one $root is under); --force does not override this"
+  [[ "$root" == "$W_ROOT_BASE/$1" ]] ||
+    die "worker $1 is installed in shared mode with SH_WORKSPACE_ROOT=$root ($env), and SBX_SHARED='$SBX_SHARED' would move it to $W_ROOT_BASE/$1, away from its data. Re-run with SBX_SHARED set to the directory $root is under, written the same way; --force does not override this"
 }
 
 # validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
@@ -1050,8 +1114,12 @@ check_lease_state() {
 # (<key>.json) whose `open` record is set, the ones the next start ends as worker_restart. The host
 # is read first, so an idle host asks systemd nothing; an inactive or failed unit has nothing a
 # start would not end too, but one between states (activating, deactivating, reloading) counts as active.
+# The leases are read in the workspace root (W_ROOT_BASE, check_shared): with SBX_SHARED, on the shared
+# root, read only, so from any host. There an open lease may be another host's (the owner of the root,
+# serving it), so the count fails closed and the refusal says so. A hung shared mount (CephFS) blocks
+# this read, and the install with it.
 check_worker_idle() {
-  local slice="${SBX_CGROUP_ROOT:-/sys/fs/cgroup}/sbx.slice/sbx-$1.slice" state="$SBX_SRV/workspaces/$1/.lease-state" d f vms=0 leases=0
+  local slice="${SBX_CGROUP_ROOT:-/sys/fs/cgroup}/sbx.slice/sbx-$1.slice" state="$W_ROOT_BASE/$1/.lease-state" d f vms=0 leases=0 shared=''
   for d in "$slice"/pool-*/; do
     d="${d%/}"
     [[ -d "$d" && "${d##*/}" =~ ^pool-[0-9]+$ ]] || continue
@@ -1072,7 +1140,9 @@ check_worker_idle() {
     *) return 0 ;;
     esac
   fi
-  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart). Re-run when it is idle, or pass --force to restart it anyway"
+  [[ -z "$SBX_SHARED" ]] ||
+    shared="; $state is on the shared root (SBX_SHARED), so its open leases may be served by another host: --force restarts this worker regardless"
+  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart). Re-run when it is idle, or pass --force to restart it anyway$shared"
 }
 
 # clear_boot_marker WORKER_ID: deletes the worker's lease boot marker, .lease-state/.boot, before the
@@ -1082,7 +1152,11 @@ check_worker_idle() {
 # known state, conservatively. A symlinked marker goes as the link (rm never follows it); the
 # directory itself was checked by check_lease_state.
 clear_boot_marker() {
-  local f="$SBX_SRV/workspaces/$1/.lease-state/.boot"
+  # Not on a shared root: this host may not own it, and nothing may write there before the worker
+  # attaches (attach-before-write, host failover spec §6.3). The worker's Adopt, after attach, writes
+  # the marker itself.
+  [[ -z "$SBX_SHARED" ]] || return 0
+  local f="$W_ROOT_BASE/$1/.lease-state/.boot"
   [[ -e "$f" || -L "$f" ]] || return 0
   rm -f -- "$f"
 }
@@ -1137,6 +1211,8 @@ install_worker() {
     record "file $ca"
   fi
   install -d -m 0700 "$SBX_SRV/workspaces/$id" "$(jail_dir "$id")"
+  # An existing shared root keeps its mode: other hosts' installs made it.
+  [[ -z "$SBX_SHARED" || -d "$W_ROOT_BASE/$id" ]] || install -d -m 0700 "$W_ROOT_BASE/$id"
   clear_boot_marker "$id"
   (
     umask 077
@@ -1150,7 +1226,8 @@ install_worker() {
       [[ -z "$ca" ]] || printf 'RELAY_CA_FILE=%s\n' "$ca"
       printf 'SH_SNAPSHOT_DIR=%s\nSH_SNAPSHOT_IMAGE=%s\nSH_GUEST_RAM_MB=%s\n' "$SBX_SRV/snapshots" "$SNAPSHOT" "$guest_mb"
       [[ -z "$W_RECORD" ]] || printf 'SH_TEMPLATE_RECORD=%s\nSANDBOX_TEMPLATE=%s\n' "$W_RECORD" "$W_TEMPLATE"
-      printf 'SH_WORKSPACE_ROOT=%s\nSH_CHROOT_BASE=%s\n' "$SBX_SRV/workspaces/$id" "$(jail_dir "$id")"
+      printf 'SH_WORKSPACE_ROOT=%s\nSH_CHROOT_BASE=%s\n' "$W_ROOT_BASE/$id" "$(jail_dir "$id")"
+      [[ -z "$SBX_SHARED" ]] || printf 'SH_WORKSPACE_SHARED=1\n'
       printf 'SH_PARENT_CGROUP=sbx.slice/sbx-%s.slice\n' "$id"
       # The worker's control socket, in the unit's RuntimeDirectory= (sbx-worker@.service).
       printf 'SH_CONTROL_SOCKET=/run/sbx/workers/%s/control.sock\n' "$id"
@@ -1668,6 +1745,8 @@ uninstall_worker() {
   fi
   systemctl daemon-reload
   log "left in place: $SBX_SRV/workspaces/$id and $(jail_dir "$id") (workspace data; remove by hand when no sandbox needs it)"
+  [[ -z "$SBX_SHARED" ]] ||
+    log "left in place: $SBX_SHARED/workspaces/$id (shared workspace data: do not remove it by hand while another host may serve worker $id)"
 }
 
 main() {

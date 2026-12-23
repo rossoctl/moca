@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,7 +78,29 @@ type Config struct {
 	// reserve before the connection is given up as wedged (#705). Zero means
 	// DefaultWedgeAfter.
 	WedgeAfter time.Duration
+	// OnWelcome, when set, is called for the relay's Welcome frame, which it sends once right
+	// after accepting the Hello, and only to a worker advertising WelcomeCapability; setting
+	// the hook is what makes Serve advertise it. It runs inline on the receive loop: no later
+	// frame is read until it returns. A non-nil error ends the connection like any other fatal
+	// receive error: Serve returns it and the caller re-dials. That is how a worker refuses a
+	// relay it cannot trust (one that does not check epochs). Nil leaves the Hello exactly as
+	// configured.
+	OnWelcome func(epochChecked bool) error
+	// Serving, when set, is asked before each Exec, Release and LeaseControl is dispatched;
+	// false refuses it at once with NotAttachedMsg and the runner never sees it. It is how a
+	// shared-workspace worker serves an attach only once that attach's own welcome has been
+	// accepted (spec §10 item 4): one accepted on an earlier stream does not vouch for this
+	// relay. Nil serves every frame, as before.
+	Serving func() bool
 }
+
+// NotAttachedMsg is the refusal Config.Serving answers with: vmpool's not-attached reason,
+// so a caller sees the same code whichever gate refused.
+const NotAttachedMsg = "not-attached: this worker has no accepted welcome on its current attach, " +
+	"and serves nothing until it has"
+
+// WelcomeCapability is the Hello capability that asks the relay for a Welcome frame.
+const WelcomeCapability = "sbx:welcome-v1"
 
 // ErrEgressWedged ends a session whose terminal frames cannot be delivered: the
 // sender has been blocked in one Send for Config.WedgeAfter while terminal frames
@@ -443,10 +466,16 @@ func (s *Session) Serve(ctx context.Context, st Stream) error {
 	// Hello goes out directly, before any goroutine exists. No concurrency yet,
 	// so there is nothing to race and no need for the outbound channel just to
 	// guarantee it is first.
+	caps := s.cfg.Capabilities
+	if s.cfg.OnWelcome != nil {
+		// A fresh slice, so appending never writes into the caller's backing array.
+		caps = slices.DeleteFunc(slices.Clone(caps), func(c string) bool { return c == WelcomeCapability })
+		caps = append(caps, WelcomeCapability)
+	}
 	if err := st.Send(&pb.WorkerFrame{Msg: &pb.WorkerFrame_Hello{Hello: &pb.Hello{
 		SandboxId:    s.cfg.SandboxID,
 		Labels:       s.cfg.Labels,
-		Capabilities: s.cfg.Capabilities,
+		Capabilities: caps,
 		Image:        s.cfg.Image,
 		Arch:         runtime.GOARCH,
 		CapacityMax:  uint32(s.cfg.MaxConcurrent),
@@ -665,6 +694,12 @@ func (s *Session) recvLoop(ctx context.Context, c *conn) error {
 		if err != nil {
 			return err
 		}
+		if refused, err := s.refuseUnwelcomed(c, sf); refused || err != nil {
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		switch m := sf.Msg.(type) {
 		case *pb.ServerFrame_Exec:
 			// accept's only error is ErrEgressWedged, and it is fatal to the
@@ -698,8 +733,46 @@ func (s *Session) recvLoop(ctx context.Context, c *conn) error {
 			if err := s.release(ctx, c, m.Release); err != nil {
 				return err
 			}
+		case *pb.ServerFrame_Welcome:
+			// Inline: the hook decides whether this relay may be served at all, so nothing
+			// read after the Welcome should be dispatched before it has answered. A relay
+			// sends one only when the Hello advertised WelcomeCapability, which needs the hook.
+			if s.cfg.OnWelcome == nil {
+				continue
+			}
+			if err := s.cfg.OnWelcome(m.Welcome.GetEpochChecked()); err != nil {
+				return fmt.Errorf("welcome: %w", err)
+			}
 		}
 	}
+}
+
+// refuseUnwelcomed answers sf with NotAttachedMsg when it is an Exec, a Release or a
+// LeaseControl and Config.Serving says the current attach is not being served. It runs
+// ahead of accept, so a refused Exec takes no slot and leaves the dedup cache alone: its
+// redelivery after the welcome runs. Its only error is ErrEgressWedged, as accept's.
+func (s *Session) refuseUnwelcomed(c *conn, sf *pb.ServerFrame) (bool, error) {
+	if s.cfg.Serving == nil {
+		return false, nil
+	}
+	var f *pb.WorkerFrame
+	switch m := sf.Msg.(type) {
+	case *pb.ServerFrame_Exec:
+		f = errFrame(m.Exec.GetReqId(), NotAttachedMsg)
+	case *pb.ServerFrame_Release:
+		f = releaseResultFrame(m.Release.GetCtlId(), pb.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED, NotAttachedMsg)
+	case *pb.ServerFrame_LeaseControl:
+		f = leaseResultFrame(m.LeaseControl.GetCtlId(), nil, NotAttachedMsg)
+	default:
+		return false, nil
+	}
+	if s.cfg.Serving() {
+		return false, nil
+	}
+	if !c.trySend(f) {
+		return true, ErrEgressWedged
+	}
+	return true, nil
 }
 
 // accept decides an exec's fate without blocking: cached, queued, coalesced

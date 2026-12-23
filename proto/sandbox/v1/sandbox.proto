@@ -62,7 +62,16 @@ message ServerFrame {
     LeaseKeepaliveFrame keepalive     = 4;   // keepalive-loss heartbeat for a live lease; never resets idle; no answer
     ReleaseFrame        release       = 5;   // the workspace's session or sandbox has ended; answered by release_result
     LeaseHintFrame      hint          = 6;   // a session's turn fact for a lease; no answer; only to a worker with sbx:lease-hints-v1
+    Welcome             welcome       = 7;   // sent once on an accepted Hello; no answer; only to a worker with sbx:welcome-v1
   }
+}
+
+// The relay's answer to an accepted Hello, sent once and only to a worker whose Hello lists
+// sbx:welcome-v1 (a worker from before it would drop the frame unread). A refused Hello gets none.
+message Welcome {
+  // Whether this relay enforces the workspace ownership-epoch check on the worker's behalf.
+  // Always false until the relay's epoch check exists.
+  bool epoch_checked = 1;
 }
 
 message Hello {

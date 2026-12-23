@@ -40,6 +40,9 @@ func (p *pool) Release(_ context.Context, key string) (ReleaseOutcome, error) {
 	if err := checkKey(key); err != nil {
 		return "", err
 	}
+	if re := p.refuseNotAttached(key); re != nil {
+		return "", re
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()

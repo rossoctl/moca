@@ -211,6 +211,15 @@ type Pool interface {
 	// nothing and answers the counts. Standbys do not count. A repeat while draining re-arms
 	// the timer.
 	DrainIfIdle() DrainAnswer
+	// Adopt is the attach a shared-workspace pool waits for (Config.SharedWorkspaces,
+	// adopt.go): it performs the start-up writes under WorkspaceRoot that New skipped and
+	// from then on serves. Once per pool; without SharedWorkspaces a no-op.
+	Adopt() error
+	// Kill SIGKILLs every VM the launcher has started, a lease VM gated by an Exec in flight
+	// included, and refuses any it starts after; it waits for no gate, guest or storage, and
+	// returns how many it signalled. The self-fence's first step (spec §6.3, kill.go); the
+	// pool is fit only for Close after it.
+	Kill() int
 	// Close stops the sweep and destroys everything. Beyond spec §4.1's listing:
 	// §6 requires a shutdown that leaves no orphan VMs.
 	Close() error
@@ -237,6 +246,11 @@ type pool struct {
 	// every Exec, takes no lock when none is (dropRunLocked keeps it).
 	pendingReleases atomic.Int64
 	closed          bool
+	// adopted is set once Adopt has performed the start-up writes a shared-workspace pool
+	// defers (adopt.go); before it, ExecPhased and Release refuse RefuseNotAttached. Unused
+	// without Config.SharedWorkspaces. Guarded by mu; adoptMu serializes Adopt itself.
+	adopted bool
+	adoptMu sync.Mutex
 	// draining is DrainIfIdle's mark (drain.go). The invariant: every transition that starts
 	// a command or installs a lease VM tests it under mu, in the same critical section that
 	// counts the Exec (acquire's loop top and its cold hand-off, routeExec), so an Exec is
@@ -317,9 +331,17 @@ func New(cfg Config, lc Launcher, clk Clock) (Pool, error) {
 	// Computed, never configured: a Config claiming lease support the VMM or the
 	// snapshot cannot back would put lease Execs on a guest without plan 1's half.
 	cfg.LeaseEnabled = LeaseSupported(cfg)
-	// Before anything is served, and before endLeasesOpenAtStart reads the state files.
-	if err := markLeaseBoot(cfg.WorkspaceRoot, cfg.LeaseEnabled); err != nil {
+	if err := checkSharedVMM(cfg); err != nil {
 		return nil, err
+	}
+	// The three start-up writes under WorkspaceRoot below (the boot marker, the open
+	// leases, the startup sweep) wait for Adopt in shared mode (adopt.go).
+	shared := cfg.SharedWorkspaces
+	// Before anything is served, and before endLeasesOpenAtStart reads the state files.
+	if !shared {
+		if err := markLeaseBoot(cfg.WorkspaceRoot, cfg.LeaseEnabled); err != nil {
+			return nil, err
+		}
 	}
 	p := &pool{cfg: cfg, lc: lc, clk: clk, serialize: lc.SerializesExecsPerRun(), runs: map[string]*runPool{}, released: map[string]time.Time{}, counters: newCounters()}
 	p.hintCounts.started = clk.Now()
@@ -328,7 +350,9 @@ func New(cfg Config, lc Launcher, clk Clock) (Pool, error) {
 	// below checks it, and reaper's methods are nil-safe.
 	p.reaper = newReaper(cfg.DeferReapWorkers)
 	// Before anything is served: the previous process's open leases ended with it.
-	p.endLeasesOpenAtStart()
+	if !shared {
+		p.endLeasesOpenAtStart()
+	}
 	// Sized so a full host's worth of sweeps queues rather than blocking; a full
 	// queue falls back to an inline destroy (see sweep).
 	p.reclaimQ = make(chan reclaimBatch, 64)
@@ -336,9 +360,8 @@ func New(cfg Config, lc Launcher, clk Clock) (Pool, error) {
 	go p.reclaimLoop()
 	// Before anything is served, and after endLeasesOpenAtStart: what a previous process
 	// left under WorkspaceRoot (#338's restart leak). The deletes run on reclaimLoop.
-	if swept, tombs := p.startupSweep(); swept > 0 || tombs > 0 {
-		log.Printf("vmpool: startup sweep: %d unknown workspace(s) idle past %s and %d tombstone(s) queued for removal",
-			swept, cfg.WorkspaceIdle, tombs)
+	if !shared {
+		p.sweepAtStart()
 	}
 	p.mu.Lock()
 	p.armTickerLocked()
@@ -440,6 +463,9 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 
 	if err := checkKey(key); err != nil {
 		return Result{}, p.countRefusal(err)
+	}
+	if re := p.refuseNotAttached(key); re != nil {
+		return Result{}, p.countRefusal(re)
 	}
 	if err := p.refuseReleased(key); err != nil {
 		return Result{}, err
@@ -667,6 +693,14 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 
 	if cErr := p.classify(ctx, &timedOut, timeoutS); cErr != nil {
 		return res, cErr
+	}
+	if runErr == nil {
+		// Before the deferred destroy, with the guest idle: the command's writes reached
+		// workspace.img (the guest syncs at the end of every command) but sit in the host's
+		// page cache until this, and an Exec is not done until they would survive a crash.
+		if sErr := p.syncWorkspace(key); sErr != nil {
+			return res, sErr
+		}
 	}
 	return res, runErr
 }
@@ -1105,6 +1139,7 @@ func (p *pool) Stats() Stats {
 func (p *pool) perVMBytes() int64 { return PerVMBytes(p.cfg) }
 
 func (p *pool) Close() error {
+	defer p.lockOutAdopt()()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -1172,13 +1207,20 @@ func (p *pool) Close() error {
 		}
 	}
 	// The detached leases: synced concurrently under one bound (LeaseCloseSyncTimeout,
-	// below the units' TimeoutStopSec), then destroyed, each gate released after its VM.
+	// below the units' TimeoutStopSec), then destroyed and their workspaces fsynced, each
+	// gate released after its VM.
 	waitSyncs := p.syncLeaseVictimsWithin(leases, LeaseCloseSyncTimeout)
+	keys := make([]string, 0, len(leases))
 	for _, v := range leases {
-		if err := p.destroyLeaseVM(v.key, v.vm); err != nil && firstErr == nil {
+		if err := p.tearDownLeaseVM(v.key, v.vm); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		keys = append(keys, v.key)
 	}
+	// Their workspace fsyncs, concurrently and under the same bound (syncCtx, which
+	// boundTimer cancels): serially, each at ExecFsyncTimeout, wedged storage would hold
+	// Close past TimeoutStopSec.
+	p.syncWorkspaces(p.syncCtx, keys)
 	waitSyncs()
 	for _, v := range leases {
 		<-v.gate

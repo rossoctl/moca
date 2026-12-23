@@ -1321,3 +1321,143 @@ func TestIdleWaitsForTheTerminalFrameToBeSent(t *testing.T) {
 	waitFor(t, "terminal frame", func() bool { return terminalFor(st.sent(), 1) != nil })
 	waitFor(t, "idle once it is sent", s.Idle)
 }
+
+// welcomeFrame is the relay's one-shot answer to a Hello advertising sbx:welcome-v1.
+func welcomeFrame(epochChecked bool) *pb.ServerFrame {
+	return &pb.ServerFrame{Msg: &pb.ServerFrame_Welcome{Welcome: &pb.Welcome{EpochChecked: epochChecked}}}
+}
+
+func TestHelloAdvertisesWelcomeWhenHooked(t *testing.T) {
+	st := newFakeStream()
+	cfg := testConfig()
+	// Listed by the caller too: the session must not advertise it twice.
+	cfg.Capabilities = []string{"bash", session.WelcomeCapability}
+	cfg.OnWelcome = func(bool) error { return nil }
+	s := session.New(cfg, &scriptedRunner{})
+	serve(t, s, st)
+
+	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
+	caps := st.sent()[0].GetHello().GetCapabilities()
+	if len(caps) == 0 || caps[len(caps)-1] != "sbx:welcome-v1" {
+		t.Fatalf("capabilities = %v, want them to end with sbx:welcome-v1", caps)
+	}
+	n := 0
+	for _, c := range caps {
+		if c == "sbx:welcome-v1" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("capabilities = %v, want sbx:welcome-v1 exactly once", caps)
+	}
+	if cfg.Capabilities[0] != "bash" || len(cfg.Capabilities) != 2 {
+		t.Errorf("caller's Capabilities changed to %v", cfg.Capabilities)
+	}
+}
+
+func TestHelloUnchangedWithoutWelcomeHook(t *testing.T) {
+	st := newFakeStream()
+	s := session.New(testConfig(), &scriptedRunner{})
+	serve(t, s, st)
+
+	waitFor(t, "hello", func() bool { return len(st.sent()) >= 1 })
+	caps := st.sent()[0].GetHello().GetCapabilities()
+	if len(caps) != 1 || caps[0] != "bash" {
+		t.Errorf("capabilities = %v, want exactly Config.Capabilities [bash]", caps)
+	}
+}
+
+func TestWelcomeFrameCallsHook(t *testing.T) {
+	st := newFakeStream()
+	got := make(chan bool, 4)
+	cfg := testConfig()
+	cfg.OnWelcome = func(epochChecked bool) error {
+		got <- epochChecked
+		return nil
+	}
+	s := session.New(cfg, &scriptedRunner{})
+	serve(t, s, st)
+
+	st.in <- welcomeFrame(true)
+	select {
+	case v := <-got:
+		if !v {
+			t.Errorf("OnWelcome(%v), want OnWelcome(true)", v)
+		}
+	case <-joinBound(t):
+		t.Fatal("OnWelcome was not called for the welcome frame")
+	}
+	// The hook runs inline on recvLoop, so its next Recv proves dispatch of the welcome
+	// returned: by then any second call would already be in got.
+	waitFor(t, "recvLoop back in Recv", func() bool { return st.recvEntries() >= 2 })
+	if n := len(got); n != 0 {
+		t.Errorf("OnWelcome called %d more time(s), want exactly once", n)
+	}
+}
+
+func TestWelcomeHookErrorEndsServe(t *testing.T) {
+	st := newFakeStream()
+	refused := errors.New("refused")
+	cfg := testConfig()
+	cfg.OnWelcome = func(bool) error { return refused }
+	s := session.New(cfg, &scriptedRunner{})
+	sv := serve(t, s, st)
+
+	st.in <- welcomeFrame(false)
+	if err := sv.wait(t, "after OnWelcome refused the relay"); !errors.Is(err, refused) {
+		t.Errorf("Serve = %v, want an error wrapping %v", err, refused)
+	}
+}
+
+// gatedRunner serves Exec, LeaseControl and Release, and counts what reached it.
+type gatedRunner struct {
+	leaseRunner
+	releases atomic.Int32
+}
+
+func (r *gatedRunner) Release(context.Context, string) (pb.ReleaseOutcome, error) {
+	r.releases.Add(1)
+	session.Changed()
+	return pb.ReleaseOutcome_RELEASE_OUTCOME_RELEASED, nil
+}
+
+// I1 (final review): with Config.Serving false, an Exec, a Release and a LeaseControl are each
+// refused not-attached and never reach the runner; once it is true, the redelivered Exec runs,
+// so the refusal was not cached.
+func TestNotServingRefusesNotAttached(t *testing.T) {
+	st := newFakeStream()
+	var serving atomic.Bool
+	cfg := testConfig()
+	cfg.Serving = serving.Load
+	cfg.OnWelcome = func(bool) error { serving.Store(true); return nil }
+	r := &gatedRunner{}
+	s := session.New(cfg, r)
+	serve(t, s, st)
+
+	st.exec(&pb.Exec{ReqId: 1, Command: "true"})
+	st.release(&pb.ReleaseFrame{CtlId: 2, WorkspaceKey: "leaf-a"})
+	st.leaseControl(&pb.LeaseControlFrame{CtlId: 3, WorkspaceKey: "leaf-a", Op: pb.LeaseOp_LEASE_OP_STATUS})
+	waitFor(t, "three refusals", func() bool {
+		f := st.sent()
+		return terminalFor(f, 1) != nil && releaseResultFor(f, 2) != nil && leaseResultFor(f, 3) != nil
+	})
+	f := st.sent()
+	if e := terminalFor(f, 1).GetError(); e.GetMessage() != session.NotAttachedMsg {
+		t.Errorf("exec terminal = %v, want ExecError %q", terminalFor(f, 1), session.NotAttachedMsg)
+	}
+	if e := releaseResultFor(f, 2).GetError(); e != session.NotAttachedMsg {
+		t.Errorf("release error = %q, want %q", e, session.NotAttachedMsg)
+	}
+	if e := leaseResultFor(f, 3).GetError(); e != session.NotAttachedMsg {
+		t.Errorf("lease_control error = %q, want %q", e, session.NotAttachedMsg)
+	}
+	if n, rel, lc := r.count(), r.releases.Load(), r.callCount(); n != 0 || rel != 0 || lc != 0 {
+		t.Fatalf("runner reached before serving: exec=%d release=%d lease_control=%d", n, rel, lc)
+	}
+
+	st.in <- welcomeFrame(true)
+	st.exec(&pb.Exec{ReqId: 4, Command: "true"})
+	waitFor(t, "the exec after the welcome", func() bool { return terminalFor(st.sent(), 4) != nil })
+	st.exec(&pb.Exec{ReqId: 1, Command: "true"})
+	waitFor(t, "the redelivered exec to run", func() bool { return r.count() == 2 })
+}

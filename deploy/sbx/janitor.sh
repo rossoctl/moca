@@ -40,8 +40,9 @@
 # Everything else stays: a live sandbox (live wins over any terminated record), a recent
 # termination, a newer unknown directory (reported), a known one in another worker's root, the
 # worker's _probe key and any other name that is not a workspace key, symlinks and what they point
-# to, and every tree of a worker with no usable env file. When the control plane cannot be asked,
-# or answers anything but the expected shape, NOTHING is touched.
+# to, every tree of a worker with no usable env file, and every tree of a worker in shared mode
+# (SH_WORKSPACE_SHARED=1 in its env file; one skip line: the worker reclaims its own). When the
+# control plane cannot be asked, or answers anything but the expected shape, NOTHING is touched.
 #
 # Output: one JSON line per action or anomaly, then exactly one summary line
 # {"janitor":"summary","ts","examined","removed","unknown","bytes_freed","errors"}; or, when it did
@@ -206,17 +207,27 @@ fetch() {
 
 # validate_root WRK: ROOT[WRK] once $SRV_REAL/workspaces/WRK is a real directory (no symlink in
 # any component below $SBX_SRV); INSTALLED[WRK] and IDLE_S[WRK] from its env file, only when that
-# file names this same root.
+# file names this same root. A worker in shared mode (SH_WORKSPACE_SHARED=1, host failover spec
+# §6.3) fails with one skip line, not an error: its root is on storage other hosts mount, where only
+# the worker that owns it may reclaim, and this janitor never learns which host that is.
 validate_root() {
-  local wrk="$1" root env idle sh_root
+  local wrk="$1" root env idle sh_root shared
   [[ "$wrk" =~ $WORKER_RE && -n "$SRV_REAL" ]] || return 1
   root="$SRV_REAL/workspaces/$wrk"
   if [[ -L "$root" || ! -d "$root" || "$(realpath "$root")" != "$root" ]]; then
     error "$wrk" '' 'workspace root is a symlink or not a directory; skipped'
     return 1
   fi
-  ROOT[$wrk]="$root"
   env="$SBX_ENV_DIR/workers/$wrk.env"
+  # Any value but empty or 0 counts, so a hand-edited "1" or `1 ` (which systemd hands the worker as 1)
+  # fails safe.
+  shared=''
+  [[ ! -f "$env" ]] || shared="$(env_value SH_WORKSPACE_SHARED "$env")"
+  if [[ -n "$shared" && "$shared" != 0 ]]; then
+    say "{\"janitor\":\"skip\",\"wrk\":\"$wrk\",\"why\":\"shared workspace root: the worker reclaims its own\"}"
+    return 1
+  fi
+  ROOT[$wrk]="$root"
   [[ -f "$env" ]] || return 0 # not installed here: examined, never freed
   sh_root="$(env_value SH_WORKSPACE_ROOT "$env")"
   if [[ -z "$sh_root" || ! -d "$sh_root" || "$(realpath "$sh_root")" != "$root" ]]; then

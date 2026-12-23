@@ -42,6 +42,10 @@ func TestNormalizeAppliesSpecDefaults(t *testing.T) {
 	if c.MaxReclaimsPerScan != DefaultMaxReclaimsPerScan {
 		t.Errorf("MaxReclaimsPerScan = %d, want %d", c.MaxReclaimsPerScan, DefaultMaxReclaimsPerScan)
 	}
+	// SH_EXEC_FSYNC_SECONDS' spec default (§6.7) is 30.
+	if c.ExecFsyncTimeout != DefaultExecFsyncTimeout || DefaultExecFsyncTimeout != 30*time.Second {
+		t.Errorf("ExecFsyncTimeout = %v (default %v), want 30s", c.ExecFsyncTimeout, DefaultExecFsyncTimeout)
+	}
 	// Spec §4.1: "default StandbyIdle/4" — derived, not a separate constant, so the
 	// two cannot drift when StandbyIdle is tuned.
 	if want := c.StandbyIdle / 4; c.ReclaimScanInterval != want {

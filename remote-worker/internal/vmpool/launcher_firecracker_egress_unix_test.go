@@ -440,3 +440,17 @@ func TestTailBufferKeepsTheLastBytes(t *testing.T) {
 		t.Fatalf("tail = %q, want the last 8 bytes on one line", got)
 	}
 }
+
+// TestLauncherFromEnvBindsTheWorkspaceInSharedMode: SH_WORKSPACE_SHARED=1, the key the worker
+// reads for Config.SharedWorkspaces, turns on BindWorkspace; anything else leaves the hardlink.
+func TestLauncherFromEnvBindsTheWorkspaceInSharedMode(t *testing.T) {
+	for v, want := range map[string]bool{"1": true, "": false, "0": false} {
+		lc, err := LauncherFromEnv(Firecracker, envFrom(map[string]string{"SH_WORKSPACE_SHARED": v}), t.TempDir(), 256<<20, "t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := lc.(*firecrackerLauncher).opts.BindWorkspace; got != want {
+			t.Errorf("SH_WORKSPACE_SHARED=%q: BindWorkspace = %v, want %v", v, got, want)
+		}
+	}
+}

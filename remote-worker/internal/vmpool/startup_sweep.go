@@ -12,16 +12,18 @@ import (
 // startupSweep frees what a previous worker process left under WorkspaceRoot (#338): a
 // restarted worker starts with an empty runs map, so its idle sweep never reaches a
 // directory it does not know about, and on a host with no janitor (deploy/microvm) those
-// workspaces stayed on disk for good. New calls it once, before anything is served.
+// workspaces stayed on disk for good. New calls it once, before anything is served (Adopt
+// does, in shared mode).
 //
 // The rule is the host janitor's for an UNKNOWN directory (deploy/sbx/janitor.sh): an
 // entry named as a workspace key, owned by no run here, whose newest mtime -- the
 // directory's own or its workspace.img's -- is older than WorkspaceIdle. No live session
 // can be that stale: this pool's own idle reclaim would have freed it by now. Anything
-// checkKey refuses (.lease-state, _probe, a stray file name) is left alone, and so is a
-// younger directory: it may belong to a session that is between turns, and its next Exec
-// re-adopts it as before. So is a plain file, even one named as a key and old: the janitor
-// leaves every non-directory alone, and no workspace is ever a plain file.
+// checkKey refuses (.lease-state, a storage probe's .probe-<host>, _probe, a stray file
+// name) is left alone, and so is a younger directory: it may belong to a session that is
+// between turns, and its next Exec re-adopts it as before. So is a plain file, even one
+// named as a key and old: the janitor leaves every non-directory alone, and no workspace is
+// ever a plain file.
 //
 // The entry must also be WORKSPACE-SHAPED for the configured VMM (#1125): the name and age
 // alone would take ordinary directories from a mistyped or shared root (/srv, a home
@@ -106,6 +108,15 @@ func (p *pool) startupSweep() (swept, tombs int) {
 	}
 	p.doReclaim(left)
 	return swept, tombs
+}
+
+// sweepAtStart is the startup sweep with New's log line, run by New, or by Adopt in shared
+// mode.
+func (p *pool) sweepAtStart() {
+	if swept, tombs := p.startupSweep(); swept > 0 || tombs > 0 {
+		log.Printf("vmpool: startup sweep: %d unknown workspace(s) idle past %s and %d tombstone(s) queued for removal",
+			swept, p.cfg.WorkspaceIdle, tombs)
+	}
 }
 
 // workspaceOwnerer is implemented by a launcher whose workspace directories are recognized
