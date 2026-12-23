@@ -276,7 +276,7 @@ func (s *shutdownGate) storageLost(reason string) {
 }
 
 // welcomeWatch ends an attach whose relay sends no accepted welcome within bound: the timer
-// is armed when the stream opens, stopped by an accepted welcome, and on expiry it cancels
+// is armed when the stream opens, stopped by a welcome with the epoch checked, and on expiry it cancels
 // the stream's context. gen names the current attach, so a timer that lost its Stop race, or
 // one from an earlier attach, does nothing when it fires.
 //
@@ -338,22 +338,28 @@ func (w *welcomeWatch) expired(gen uint64, cancel context.CancelFunc) {
 	cancel()
 }
 
-// hook wraps the welcome hook: a welcome it accepts stops the current attach's timer.
+// hook wraps the welcome hook. A welcome with epochChecked stops the current attach's timer
+// before h runs: the bound is on the relay's welcome, and h runs Adopt, which can be slow on
+// shared storage, so a slow Adopt must not end an attach whose relay did answer in time. The
+// attach is served (accepted) only once h returns nil; an error from h (a refused relay, a
+// failed Adopt, which fences) ends the stream as before. w.mu is not held across h, so expired
+// never blocks the timer goroutine behind storage; a timer that fires before the Stop takes
+// effect finds w.timer nil and does nothing.
 func (w *welcomeWatch) hook(h func(bool) error) func(bool) error {
 	return func(epochChecked bool) error {
+		if epochChecked {
+			w.mu.Lock()
+			if w.timer != nil {
+				w.timer.Stop()
+				w.timer = nil
+			}
+			w.mu.Unlock()
+		}
 		if err := h(epochChecked); err != nil {
 			return err
 		}
-		// A bound expiring between h's return and this lock still ends the attach: one
-		// spurious re-dial, harmless (Adopt is once per pool, Attached idempotent). w.mu is
-		// not held across h because h runs Adopt, which can block on storage, and expired
-		// would then block the timer goroutine behind it.
 		w.mu.Lock()
 		w.accepted = true
-		if w.timer != nil {
-			w.timer.Stop()
-			w.timer = nil
-		}
 		w.mu.Unlock()
 		return nil
 	}

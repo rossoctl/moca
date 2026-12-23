@@ -67,12 +67,20 @@ type fakePool struct {
 	calls     []string
 	adopts    int
 	adoptErr  error
+	adoptIn   chan struct{} // nil, or told when Adopt is entered
+	adoptHold chan struct{} // nil: Adopt returns at once
 	closeHold chan struct{} // nil: Close returns at once
 }
 
 func (p *fakePool) record(c string) { p.mu.Lock(); p.calls = append(p.calls, c); p.mu.Unlock() }
 
 func (p *fakePool) Adopt() error {
+	if p.adoptIn != nil {
+		p.adoptIn <- struct{}{}
+	}
+	if p.adoptHold != nil {
+		<-p.adoptHold // a slow Adopt, on storage that is slow to answer
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.adopts++
@@ -259,6 +267,86 @@ func TestNoWelcomeWithinBoundEndsTheAttach(t *testing.T) {
 }
 
 func (t *fakeTimer) stoppedNow() bool { t.mu.Lock(); defer t.mu.Unlock(); return t.stopped }
+
+// The welcome bound is on the relay's welcome, not on Adopt: a welcome with the epoch checked
+// stops the timer before Adopt runs, so a slow Adopt (CephFS) does not end the attach when the
+// bound passes; the attach is served only once Adopt returns nil.
+func TestSlowAdoptIsNotCutByTheWelcomeBound(t *testing.T) {
+	g, reasons := guardOn(&fakeAfter{})
+	p := &fakePool{adoptIn: make(chan struct{}, 1), adoptHold: make(chan struct{})}
+	a := &fakeAfter{armed: make(chan struct{}, 1)}
+	w := newWelcomeWatch(7*time.Second, a.after)
+	hook := w.hook(onWelcome(p, g, true))
+	f := &attachFake{opened: make(chan struct{}, 1)}
+	token := func() (string, error) { return "t", nil }
+	end, welcomed := make(chan struct{}), make(chan error, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(context.Context, pb.SandboxWorker_AttachClient) error {
+			err := hook(true)
+			welcomed <- err
+			if err != nil {
+				return err
+			}
+			select {
+			case <-end:
+				return nil
+			case <-f.stream(0).Done():
+				return f.stream(0).Err()
+			}
+		}))
+		done <- err
+	}()
+	<-f.opened
+	<-a.armed
+	<-p.adoptIn // the welcome came, and Adopt is blocked on storage
+	a.fire(0)   // the bound passes while Adopt runs
+	if err := f.stream(0).Err(); err != nil {
+		t.Fatalf("the welcome bound ended an attach whose Adopt was still running: %v", err)
+	}
+	if w.serving() {
+		t.Fatal("the attach is served before its Adopt returned")
+	}
+	close(p.adoptHold)
+	if err := <-welcomed; err != nil {
+		t.Fatalf("welcome hook = %v, want nil", err)
+	}
+	if !w.serving() {
+		t.Fatal("the attach is not served after its Adopt returned nil")
+	}
+	close(end)
+	if err := <-done; err != nil {
+		t.Fatalf("attach ended with %v, want nil", err)
+	}
+	if len(reasons()) != 0 {
+		t.Fatalf("fences = %q, want none", reasons())
+	}
+}
+
+// An Adopt that fails through the welcome watch still fences, and its attach is never served.
+func TestAdoptFailureThroughTheWatchFences(t *testing.T) {
+	g, reasons := guardOn(&fakeAfter{})
+	p := &fakePool{adoptErr: errors.New("boot marker: EIO")}
+	a := &fakeAfter{armed: make(chan struct{}, 1)}
+	w := newWelcomeWatch(7*time.Second, a.after)
+	hook := w.hook(onWelcome(p, g, true))
+	f := &attachFake{opened: make(chan struct{}, 1)}
+	token := func() (string, error) { return "t", nil }
+	_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(context.Context, pb.SandboxWorker_AttachClient) error {
+		return hook(true)
+	}))
+	<-f.opened
+	<-a.armed
+	if err == nil || !strings.Contains(err.Error(), "adopt") {
+		t.Fatalf("attach ended with %v, want the adopt error", err)
+	}
+	if r := reasons(); len(r) != 1 || !strings.Contains(r[0], "adopt") {
+		t.Fatalf("fence reasons = %q, want one naming adopt", r)
+	}
+	if w.serving() {
+		t.Fatal("an attach whose Adopt failed is served")
+	}
+}
 
 func TestFenceClosesThenExits75(t *testing.T) {
 	a := &fakeAfter{}
