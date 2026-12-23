@@ -964,8 +964,11 @@ check_worker_target() {
 }
 
 # dev_of PATH: the device number of the filesystem PATH is on (GNU stat on Linux, BSD stat elsewhere).
+# The form is chosen by the kernel, not by falling back: GNU stat's -f %d is the free inode count.
 # The install tests shim stat to put a directory on a device of its own.
-dev_of() { stat -c %d "$1" 2>/dev/null || stat -f %d "$1"; }
+dev_of() {
+  if [[ "$(uname -s)" == Linux ]]; then stat -c %d "$1"; else stat -f %d "$1"; fi
+}
 
 # check_shared: SBX_SHARED, when set, is an existing directory named by a plain absolute path (it goes
 # into the worker env as a line of its own), and is neither SBX_SRV nor inside it nor around it: the
@@ -975,7 +978,7 @@ dev_of() { stat -c %d "$1" 2>/dev/null || stat -f %d "$1"; }
 # unless its snapshots, workspaces and jail share one device, so this layout makes it fail closed.
 # Sets W_ROOT_BASE, the directory the workspace roots go in.
 check_shared() {
-  local shared srv
+  local shared srv shared_dev srv_dev
   W_ROOT_BASE="$SBX_SRV/workspaces"
   [[ -n "$SBX_SHARED" ]] || return 0
   [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE && -d "$SBX_SHARED" ]] ||
@@ -984,7 +987,10 @@ check_shared() {
   srv="$(cd "$SBX_SRV" && pwd -P)" || die "cannot resolve SBX_SRV='$SBX_SRV'"
   [[ "$shared" != "$srv" && "$shared" != "$srv"/* && "$srv" != "$shared"/* ]] ||
     die "SBX_SHARED='$SBX_SHARED' ($shared) must not be SBX_SRV ($srv), inside it or contain it: SBX_SRV is this host's own storage"
-  [[ "$(dev_of "$shared")" != "$(dev_of "$srv")" ]] ||
+  shared_dev="$(dev_of "$shared")" && srv_dev="$(dev_of "$srv")" &&
+    [[ "$shared_dev" =~ ^[0-9]+$ && "$srv_dev" =~ ^[0-9]+$ ]] ||
+    die "cannot read the device of SBX_SHARED ($shared) or SBX_SRV ($srv)"
+  [[ "$shared_dev" != "$srv_dev" ]] ||
     die "SBX_SHARED='$SBX_SHARED' ($shared) is on the same filesystem as SBX_SRV ($srv): host failover spec §3 puts them on different storage, so that an older worker binary, which knows nothing of shared mode, fails closed at its own same-device check instead of writing the shared root unguarded"
   W_ROOT_BASE="$SBX_SHARED/workspaces"
 }
