@@ -1061,15 +1061,14 @@ export async function cmdRm(
   id: string,
   o: { goneOk?: boolean; factory?: ExecFactory } = {},
 ): Promise<number> {
-  const released = await endOnWorker(c, id, o.factory);
-  if (c.signal?.aborted) {
+  const rm = await removeSandbox(c, id, o.factory);
+  if ('interrupted' in rm) {
     c.io.err(`sbx: interrupted (exit ${SBX_EXIT.interrupted}): nothing was deleted`);
-    if (released !== 'none') c.io.err(releasedNotDeleted(id, released));
+    if (rm.released !== 'none') c.io.err(releasedNotDeleted(id, rm.released));
     return SBX_EXIT.interrupted;
   }
-  try {
-    const r = await c.api.deleteSandbox(id);
-    forgetNotices(c.rt.paths.stateDir, id);
+  if ('r' in rm) {
+    const { r } = rm;
     if (c.json) c.io.out(JSON.stringify(r) + '\n');
     // Delete is not immediate (SBX0 §5.4): a token already minted works until it expires, plus the
     // relay's 30 s leeway. The client does not know the deployment's token lifetime, so the default.
@@ -1086,16 +1085,47 @@ export async function cmdRm(
             : `${id} had already expired; it stays in its owner's mocactl sbx list`,
     );
     return SBX_EXIT.ok;
+  }
+  if (o.goneOk && sandboxGone(rm.err)) {
+    if (c.json) c.io.out(JSON.stringify({ id, state: 'terminated', reason: 'gone' }) + '\n');
+    c.io.err(`${id} is already gone (the control plane no longer has it)`);
+    return SBX_EXIT.ok;
+  }
+  const code = failed(c, rm.err);
+  if (rm.released !== 'none') c.io.err(releasedNotDeleted(id, rm.released));
+  return code;
+}
+
+/** The DELETE's answer when the control plane no longer has the sandbox. */
+export const sandboxGone = (err: unknown): boolean =>
+  err instanceof ApiError && err.code === 'sandbox_not_found';
+
+/**
+ * `sbx rm`'s removal, in its order: end the lease and release the workspace on the worker, then,
+ * unless interrupted, delete and forget the sandbox's notices (also when the control plane no
+ * longer has it). `released` is what the worker release did, for a DELETE that did not happen;
+ * `err` is the DELETE's error.
+ */
+export async function removeSandbox(
+  c: SbxCtx,
+  id: string,
+  factory: ExecFactory | undefined,
+): Promise<
+  { released: ReleaseKnown } & (
+    | { r: Awaited<ReturnType<SbxCtx['api']['deleteSandbox']>> }
+    | { interrupted: true }
+    | { err: unknown }
+  )
+> {
+  const released = await endOnWorker(c, id, factory);
+  if (c.signal?.aborted) return { released, interrupted: true };
+  try {
+    const r = await c.api.deleteSandbox(id);
+    forgetNotices(c.rt.paths.stateDir, id);
+    return { released, r };
   } catch (err) {
-    if (o.goneOk && err instanceof ApiError && err.code === 'sandbox_not_found') {
-      forgetNotices(c.rt.paths.stateDir, id);
-      if (c.json) c.io.out(JSON.stringify({ id, state: 'terminated', reason: 'gone' }) + '\n');
-      c.io.err(`${id} is already gone (the control plane no longer has it)`);
-      return SBX_EXIT.ok;
-    }
-    const code = failed(c, err);
-    if (released !== 'none') c.io.err(releasedNotDeleted(id, released));
-    return code;
+    if (sandboxGone(err)) forgetNotices(c.rt.paths.stateDir, id);
+    return { released, err };
   }
 }
 

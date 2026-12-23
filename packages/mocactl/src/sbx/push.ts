@@ -131,6 +131,18 @@ export class UnpulledError extends PushError {
   }
 }
 
+/** Why a push stops on a guest without git; `up` and `push` each add what became of the sandbox. */
+export const NO_GIT_TEXT =
+  "the sandbox has no git, which sbx up and sbx push need: add git to its template's image, " +
+  'or copy files in with sbx put instead';
+
+/** The sandbox has no git, which a push needs; it changed nothing. */
+export class NoGitError extends PushError {
+  constructor() {
+    super(`${NO_GIT_TEXT}; nothing in it was changed`);
+  }
+}
+
 /**
  * An 8.3 short name (`CLAUDE~1`, `MCPJSO~1.JSO`) can stand for any long name on NTFS, guarded ones
  * included, and which one depends on the volume: a pull refuses every such component. Its shape
@@ -883,7 +895,9 @@ export async function pushTree(
   const guard = o.guard
     ? `${STATE}; case "$s" in dirty|no_baseline) echo sbx-state:unpulled >&2; exit ${NO_BASELINE};; esac; `
     : '';
+  // git is run first: without one that works, the push would empty the workspace and then fail.
   const first =
+    `git --version >/dev/null 2>&1 || { echo sbx-state:no-git >&2; exit ${NO_GIT}; }; ` +
     `${guard}${EMPTY} && ${G} init -q && mkdir -p .git/info && : > ${INCOMPLETE} && ` +
     `printf '%s\\n' ${[...SANDBOX_EXCLUDES, ...plan.reinclude].map(q).join(' ')} > .git/info/exclude && ` +
     (plan.reinclude.length
@@ -899,6 +913,9 @@ export async function pushTree(
     });
     if (i === 0 && guard && r.exitCode === NO_BASELINE && r.stderr.includes('sbx-state:unpulled')) {
       throw new UnpulledError();
+    }
+    if (i === 0 && r.exitCode === NO_GIT && r.stderr.includes('sbx-state:no-git')) {
+      throw new NoGitError();
     }
     if (r.exitCode !== 0) {
       throw new PushError(`the push (part ${i + 1} of ${n}) failed in the sandbox: ${outcome(r)}`);
@@ -984,6 +1001,7 @@ export async function hasUnpulled(exec: Exec, ws = WORKSPACE, o: SyncOpts = {}):
 
 const TREE_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const NO_BASELINE = 3;
+const NO_GIT = 5;
 /** Stops a command unless the state is clean or dirty, naming the state on stderr. */
 const NEED_BASELINE = `case "$s" in clean|dirty) ;; *) echo "sbx-state:$s" >&2; exit ${NO_BASELINE};; esac`;
 

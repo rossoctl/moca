@@ -89,6 +89,8 @@ published images need a small layer on top first. Check:
 - [ ] **The guest agent's tools are there:** `bash`, `ls`, `cat`, `base64` and `file`. Slim images
       often lack `file`.
 - [ ] **Every tool your spec's `tools` lists is there.** The build refuses an image missing one.
+- [ ] **`git` is there, if you will use `sbx up` or `sbx push`** with this template. Slim images
+      often lack it; an image with git also needs a git identity (below).
 - [ ] **`ca-certificates` is installed.** The example below uses egress (`egress: true`), and HTTPS
       clients in the guest need the system trust store.
 - [ ] **Every tool runs from the guest's fixed `PATH`** ([below](#what-your-image-gets-in-the-guest)):
@@ -265,7 +267,7 @@ mocactl sbx run --sandbox <sandbox id> -- python3 --version
 
 `--seed` runs the build's seed as the sandbox's first command; with `"seed": ""` there is nothing to
 run. In a git repository, `mocactl sbx up --template my-python` brings the repository up in a
-sandbox of your template instead.
+sandbox of your template instead; `sbx up` and `sbx push` need git in the image.
 
 **The first activation may install the worker.** On a deployment with template auto-install,
 the host that built your template installs its worker the first time a lease wants it, and nobody
