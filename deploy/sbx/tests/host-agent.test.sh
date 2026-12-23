@@ -15,6 +15,7 @@
 # reported; a graced build is kept running, never started; the egress step (journalctl mocked) ships
 # only this host's sandboxes' proxy events, as written, never acting on moca-egress; a retired build
 # is removed only when named and matched by this host's own record, never under a running worker;
+# with SBX_SHARED, a sealed build is published to the shared dist and unpublished as named (§5);
 # and the agent refuses its own bad settings before it calls anything.
 set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -91,6 +92,7 @@ case "$method $path" in
     fi
   fi ;;
 "POST /v1/hosts/host-1/workers/report") jq -c . "$data" >>"$MOCK_STATE/worker-reports"; echo '{"recorded":"x"}' ;;
+"POST /v1/hosts/host-1/distribution") jq -c . "$data" >>"$MOCK_STATE/dist-reports"; echo '{"ok":true}' ;;
 "POST /v1/hosts/host-1/workers/"*/token)
   # As the agent calls it (api_status): -o ANSWER -w '%{http_code}', no -f. Each request's worker goes
   # to token-requests. token-status: the status to answer (default 200; 000: no answer at all);
@@ -1375,6 +1377,135 @@ wo || fail 'a wanted state without remove failed'
 grep -q '"removed":0,"errors":0' "$TMP/out" || fail 'a wanted state without remove (an older control plane) is not taken'
 pass 'removes a retired build only when named and matched by its own record, never a running worker or a bad snapshot name; a failed uninstall or delete keeps the record and is not reported'
 
+# 27b. Distribution (host failover §5): with SBX_SHARED set (a plain absolute path, an existing
+#      directory, not SBX_SRV, inside it or around it; refused at start otherwise) the inventory says
+#      `shared`, and the wanted answer's `publish` copies a sealed build (its snapshot, its own record's,
+#      and the record) to $SBX_SHARED/dist/<snapshot>/ through a .tmp- directory, reported `published`
+#      with its measured size; a dist copy already there with a byte-equal manifest is reported again
+#      without a copy, one with another manifest is refused and kept; a copy that fails leaves nothing
+#      and reports nothing. `unpublish` removes the dist copy and reports `unpublished`. Without
+#      SBX_SHARED, either list is an error line and nothing more.
+rm -rf "$TMP/srv/templates" "$TMP/srv/snapshots"; mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
+rm -f "$TMP/state/active-"* "$TMP/state/dist-reports"
+SH="$TMP/shared" HP="sha256:$(printf 'b%.0s' {1..64})" WP=sbx_pub_1
+mkdir -p "$SH"
+# The record's file name is not the snapshot's: the dist copy keeps it (template-record.name).
+snapfiles "$TMP/srv/snapshots/pub-1" 1
+chmod 0444 "$TMP/srv/snapshots/pub-1/memfile"; touch -t 202001020304 "$TMP/srv/snapshots/pub-1/memfile"
+jq -n --arg h "$HP" --arg w "$WP" '{schema: "moca-sbx-template/1", id: "pub", worker: $w, snapshot: "pub-1", manifest_hash: $h}' >"$TMP/srv/templates/pub-rec.json"
+pub_wanted() { jq -n --arg h "$1" --arg w "$2" '{run: [], stop: [], publish: [{template: "pub", buildId: $h, worker: $w}]}' >"$TMP/state/wanted-answer"; }
+dwo() { rm -f "$TMP/state/dist-reports"; SBX_SHARED="${DWO_SHARED-$SH}" wo; }
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+# The inventory: `shared` only with SBX_SHARED set.
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+wo || fail 'the run without SBX_SHARED failed'
+jq -e '.limits | has("shared") | not' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'the inventory says shared without SBX_SHARED'
+dwo || fail 'the run with SBX_SHARED failed'
+jq -e '.limits.shared == true' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'the inventory does not say shared with SBX_SHARED'
+# Bad values refused (exit 2) before any call: relative, padded, trailing slash, missing, SBX_SRV,
+# inside it, around it.
+mkdir -p "$TMP/srv/inner"
+for bad in shared "$SH " "$SH/" "$TMP/no-such-shared" "$TMP/srv" "$TMP/srv/inner" "$TMP"; do
+  : >"$MOCK_LOG"
+  rc=0; SBX_SHARED="$bad" bash "$A" --wanted-only >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] && grep -q 'SBX_SHARED=' "$TMP/out" || fail "accepted SBX_SHARED='$bad' (rc $rc)"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing SBX_SHARED='$bad'"
+done
+rmdir "$TMP/srv/inner"
+# A publish: the snapshot (its sealed modes kept) and the record beside it, no .tmp- left, reported with
+# its measured size (the files' bytes, plus at most the directory entries'). A .tmp- dir this host left
+# for the snapshot (a run that died) is cleared; another host's is not this host's to clear.
+mkdir -p "$SH/dist/.tmp-pub-1-host-1-999" "$SH/dist/.tmp-pub-1-host-2-999" "$SH/dist/.tmp-pub-1-host-1-x-host-1-9"
+pub_wanted "$HP" "$WP"
+dwo || fail 'the publish run failed'
+D="$SH/dist/pub-1"
+cmp -s "$D/manifest.json" "$TMP/srv/snapshots/pub-1/manifest.json" && cmp -s "$D/memfile" "$TMP/srv/snapshots/pub-1/memfile" ||
+  fail 'the dist copy does not hold the snapshot'
+[[ "$(mode_of "$D/memfile")" == 444 && "$(mtime_of "$D/memfile")" == "$(mtime_of "$TMP/srv/snapshots/pub-1/memfile")" ]] ||
+  fail 'the dist copy lost the sealed mode or time (cp -a)'
+cmp -s "$D/template-record.json" "$TMP/srv/templates/pub-rec.json" || fail 'the dist copy does not hold the template record'
+[[ "$(<"$D/template-record.name")" == pub-rec.json ]] || fail 'the dist copy does not name the record file'
+[[ ! -e "$SH/dist/.tmp-pub-1-host-1-999" && -d "$SH/dist/.tmp-pub-1-host-2-999" && -d "$SH/dist/.tmp-pub-1-host-1-x-host-1-9" ]] ||
+  fail 'the leftover .tmp- dirs are not cleared as this host owns them'
+rmdir "$SH/dist/.tmp-pub-1-host-2-999" "$SH/dist/.tmp-pub-1-host-1-x-host-1-9"
+[[ -z "$(find "$SH/dist" -maxdepth 1 -name '.tmp-*')" ]] || fail 'a publish left a .tmp- dir'
+bytes=0; for x in "$D"/*; do bytes=$((bytes + $(wc -c <"$x"))); done
+jq -e --arg h "$HP" --argjson lo "$bytes" '.event == "published" and .buildId == $h and .snapshot == "pub-1"
+  and (.sizeBytes | type == "number") and .sizeBytes >= $lo and .sizeBytes <= $lo + 65536' "$TMP/state/dist-reports" >/dev/null ||
+  fail "the published report is wrong (files $bytes bytes): $(cat "$TMP/state/dist-reports")"
+[[ "$(wc -l <"$TMP/state/dist-reports")" -eq 1 ]] || fail 'a publish was reported more than once'
+grep -q '"errors":0' "$TMP/out" || fail 'a publish ran with an error'
+# Again, with a byte-equal manifest there: reported again, nothing copied (cp would fail).
+mkdir -p "$TMP/cpfail"
+cat >"$TMP/cpfail/cp" <<'MOCK'
+#!/usr/bin/env bash
+# cp into the shared dist fails part way: the target made, one file in it, exit 1. Any other cp is cp.
+if [[ "${!#}" == */dist/* ]]; then mkdir -p "${!#}"; : >"${!#}/partial"; echo 'cp: write error: No space left on device' >&2; exit 1; fi
+exec /bin/cp "$@"
+MOCK
+chmod +x "$TMP/cpfail/cp"
+PATH="$TMP/cpfail:$PATH" dwo || fail 'the repeated publish run failed'
+jq -e --arg h "$HP" '.event == "published" and .buildId == $h and .snapshot == "pub-1" and .sizeBytes > 0' "$TMP/state/dist-reports" >/dev/null ||
+  fail 'a repeated publish with an equal manifest is not reported published'
+[[ ! -e "$D/partial" && -z "$(find "$SH/dist" -maxdepth 1 -name '.tmp-*')" ]] || fail 'a repeated publish copied'
+# Another manifest under the name: refused, the dist copy untouched, nothing reported.
+printf '{"hash_version":2,"guest_ram_mb":2}' >"$D/manifest.json"
+dwo || fail 'the publish run over another manifest failed'
+grep -q 'another manifest' "$TMP/out" || fail 'a dist copy with another manifest is not an error line'
+[[ "$(<"$D/manifest.json")" == '{"hash_version":2,"guest_ram_mb":2}' && -f "$D/template-record.json" ]] || fail 'a publish over another manifest touched the dist copy'
+[[ ! -s "$TMP/state/dist-reports" ]] || fail 'a publish over another manifest was reported'
+[[ -z "$(find "$SH/dist" -maxdepth 1 -name '.tmp-*')" ]] || fail 'a refused publish left a .tmp- dir'
+# A copy that fails part way: no dist copy, no .tmp- dir, no report; the next poll publishes it.
+rm -rf "$D"
+PATH="$TMP/cpfail:$PATH" dwo || fail 'the publish run with a failing copy failed'
+grep -q '"agent":"error".*publish' "$TMP/out" || fail 'a failed copy is not an error line'
+[[ ! -e "$D" && -z "$(find "$SH/dist" -maxdepth 1 -name '.tmp-*')" ]] || fail 'a failed copy left a dist or .tmp- dir'
+[[ ! -s "$TMP/state/dist-reports" ]] || fail 'a failed copy was reported'
+dwo || fail 'the retried publish failed'
+[[ -f "$D/manifest.json" ]] && jq -e '.event == "published"' "$TMP/state/dist-reports" >/dev/null || fail 'the retried publish did not publish'
+# Refused as removal refuses: a malformed build or worker id, no record here, a record naming a bad snapshot.
+for e in "sha256:x $WP" "$HP sbx-bad" "sha256:$(printf '9%.0s' {1..64}) $WP"; do
+  pub_wanted "${e% *}" "${e#* }"
+  dwo || fail "the publish run of $e failed"
+  grep -q '"agent":"error"' "$TMP/out" || fail "a publish of $e is not refused"
+  [[ ! -s "$TMP/state/dist-reports" ]] || fail "a publish of $e was reported"
+done
+HB="sha256:$(printf '8%.0s' {1..64})"
+jq -n --arg h "$HB" --arg w "$WP" '{schema: "moca-sbx-template/1", worker: $w, snapshot: "..", manifest_hash: $h}' >"$TMP/srv/templates/bad-pub.json"
+pub_wanted "$HB" "$WP"
+dwo || fail 'the publish run of a bad snapshot name failed'
+grep -q 'a template record names a bad snapshot' "$TMP/out" || fail 'a bad snapshot name is not refused'
+[[ ! -s "$TMP/state/dist-reports" ]] || fail 'a bad snapshot name was published'
+rm -f "$TMP/srv/templates/bad-pub.json"
+# Unpublish: the dist copy goes and is reported; again (a lost report), it is reported again; a bad name
+# is refused and deletes nothing.
+jq -n --arg h "$HP" '{run: [], stop: [], unpublish: [{buildId: $h, snapshot: "pub-1"}]}' >"$TMP/state/wanted-answer"
+dwo || fail 'the unpublish run failed'
+[[ ! -e "$D" ]] || fail 'unpublish left the dist copy'
+jq -e --arg h "$HP" '. == {event: "unpublished", buildId: $h}' "$TMP/state/dist-reports" >/dev/null || fail 'the unpublish was not reported'
+dwo || fail 'the repeated unpublish run failed'
+jq -e '.event == "unpublished"' "$TMP/state/dist-reports" >/dev/null || fail 'a repeated unpublish was not reported'
+mkdir -p "$SH/dist/keep-1"
+for bad in '..' '.tmp-x' 'a/b' ''; do
+  jq -n --arg h "$HP" --arg s "$bad" '{run: [], stop: [], unpublish: [{buildId: $h, snapshot: $s}]}' >"$TMP/state/wanted-answer"
+  dwo || fail "the unpublish run of '$bad' failed"
+  grep -q '"agent":"error"' "$TMP/out" || fail "an unpublish of '$bad' is not refused"
+  [[ -d "$SH/dist/keep-1" && ! -s "$TMP/state/dist-reports" ]] || fail "an unpublish of '$bad' deleted or reported"
+done
+# Without SBX_SHARED: an error line each, nothing copied, deleted or reported.
+pub_wanted "$HP" "$WP"
+DWO_SHARED='' dwo || fail 'the publish run without SBX_SHARED failed'
+grep -q 'SBX_SHARED is not set' "$TMP/out" || fail 'a publish without SBX_SHARED is not an error line'
+[[ ! -e "$D" && ! -s "$TMP/state/dist-reports" ]] || fail 'a publish without SBX_SHARED published'
+jq -n '{run: [], stop: [], unpublish: [{buildId: "'"$HP"'", snapshot: "keep-1"}]}' >"$TMP/state/wanted-answer"
+DWO_SHARED='' dwo || fail 'the unpublish run without SBX_SHARED failed'
+grep -q 'SBX_SHARED is not set' "$TMP/out" || fail 'an unpublish without SBX_SHARED is not an error line'
+[[ -d "$SH/dist/keep-1" && ! -s "$TMP/state/dist-reports" ]] || fail 'an unpublish without SBX_SHARED deleted or reported'
+rm -rf "$SH" "$TMP/srv/templates/pub-rec.json" "$TMP/srv/snapshots/pub-1" "$TMP/state/dist-reports"
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+pass 'with SBX_SHARED (validated) the inventory says shared; publish copies a sealed build and its record to the dist, reported with its size, idempotent on an equal manifest, refused on another, nothing left by a failed copy; unpublish removes and reports; neither without SBX_SHARED'
+
 # 28. Template auto-install (self-serve templates §3.3, §8.1): SBX_AGENT_INSTALL (0 or 1, default 0) and
 #     SBX_AGENT_BUNDLE (default $SBX_ENV_DIR/host-agent). With 1, a build gets --build-tag (the first 12
 #     hex after "b-" of its handle) and its record is <id>-<tag>.json, and the inventory says
@@ -1481,7 +1612,6 @@ ai() {
   SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY="${SBX_AGENT_INSTALL_ONLY-*}" SBX_AGENT_EGRESS="${SBX_AGENT_EGRESS-1}" wo
 }
 reports() { jq -rs --arg h "${1:-$HA}" 'map(select(.buildId == $h) | .event) | join(" ")' "$TMP/state/worker-reports"; }
-mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 TF="$TMP/workers/$WA.token"
 INSTALL_ARGV="install-host --agent $TMP/host-agent --token-file $TF --snapshot tpl-a-0123456789ab --no-wait"
 

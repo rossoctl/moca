@@ -103,7 +103,8 @@
 # sbx-worker@<id> unit is installed and not active, reporting each start (`attached`), refusal
 # (`refused`, with why and a code) and stop (`detached`) to POST /v1/hosts/<id>/workers/report. `remove` lists
 # the retired builds it holds with no live sandbox (each also in `stop`, so a running worker is
-# stopped first): see removal(), reported `removed`.
+# stopped first): see removal(), reported `removed`. `publish` and `unpublish` (host failover §5, on a
+# host with SBX_SHARED, whose inventory then says `limits.shared`): see publish().
 #
 # Preemption (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §7.3): the
 # wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
@@ -417,6 +418,18 @@ check_settings() {
   [[ "$SBX_SRV" =~ ^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$ ]] || refuse "SBX_SRV='$SBX_SRV' must be an absolute path other than /"
   # A relative or padded unit dir would read as "credentials off" and build a snapshot without the CA.
   [[ "$SBX_UNIT_DIR" =~ $PLAIN_PATH_RE ]] || refuse "SBX_UNIT_DIR='$SBX_UNIT_DIR' must be a plain absolute path"
+  # The shared root (host failover §3, §5; unset: the feature off), install-host.sh's check_shared rule
+  # but for its device check: that one keeps an old worker binary off the shared root, and the
+  # workers' installs make it; the agent writes only $SBX_SHARED/dist (publish, unpublish).
+  if [[ -n "${SBX_SHARED:-}" ]]; then
+    local shared srv
+    [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE && -d "$SBX_SHARED" ]] ||
+      refuse "SBX_SHARED='$SBX_SHARED' must be an existing directory (the shared storage), named by an absolute path with no spaces and no trailing slash"
+    shared="$(cd "$SBX_SHARED" && pwd -P)" && srv="$(cd "$SBX_SRV" && pwd -P)" ||
+      refuse "cannot resolve SBX_SHARED='$SBX_SHARED' or SBX_SRV='$SBX_SRV'"
+    [[ "$shared" != "$srv" && "$shared" != "$srv"/* && "$srv" != "$shared"/* ]] ||
+      refuse "SBX_SHARED='$SBX_SHARED' ($shared) must not be SBX_SRV ($srv), inside it or contain it: SBX_SRV is this host's own storage"
+  fi
   [[ "${SBX_API_URL:-}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || refuse 'SBX_API_URL must be https://<api host>'
   [[ "${SBX_HOST_ID:-}" =~ $HOST_ID_RE ]] || refuse "SBX_HOST_ID must match $HOST_ID_RE"
   : "${SBX_HOST_TOKEN_FILE:=$SBX_ENV_DIR/host-agent.token}"
@@ -712,10 +725,11 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s}%s%s}' \
+    printf '],"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s}' \
       "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
       "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
+      "${SBX_SHARED:+,\"shared\":true}" \
       "${reg:+,\"registrySha256\":\"$reg\"}" "${ver:+,\"version\":\"$ver\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null
@@ -1499,6 +1513,9 @@ activation() {
   fi
   # A control plane older than API 1.19.0 sends no `remove`.
   [[ "$(jq -r '.remove | type' <<<"$wanted")" != array ]] || removal "$wanted"
+  # One older than the distribution (host failover §5), or a host not `shared`, gets neither list.
+  [[ "$(jq -r '.publish | type' <<<"$wanted")" != array ]] || publish "$wanted"
+  [[ "$(jq -r '.unpublish | type' <<<"$wanted")" != array ]] || unpublish "$wanted"
   exec 9>&-
 }
 
@@ -1545,6 +1562,93 @@ removal() {
       "$SBX_ENV_DIR/workers/$w.token.times"
     REMOVED=$((REMOVED + 1)); worker_report "$b" removed; say "{\"agent\":\"removed\",\"worker\":\"$w\"}"
   done < <(jq -r '.remove[] | [.worker, .buildId] | @tsv' <<<"$1")
+}
+
+# The distribution copy (host failover §5): `publish` names a build this host built and holds
+# ({template, buildId, worker}), `unpublish` a retired one's dist copy ({buildId, snapshot}). The
+# snapshot to publish is found as removal() finds it, from this host's own template record of the
+# build and worker, never from a name the control plane sends. A dist copy,
+# $SBX_SHARED/dist/<snapshot>/, holds the snapshot directory's files as they were sealed (cp -a: the
+# modes kept) and, beside them, the build's template record as template-record.json, with
+# template-record.name holding the record's own file name (its basename under templates/), so a
+# copying host restores the record byte for byte, under its name. A copy is made in
+# dist/.tmp-<snapshot>-<host>-<pid>, synced, then renamed into place: a dist copy is whole or absent.
+# Each is reported to POST /v1/hosts/<id>/distribution: `published` with the dist copy's size
+# (sizeBytes), `unpublished`. A failure is an error line and no report: the control plane lists the
+# build again, so the next run retries it. Without SBX_SHARED, each entry is an error line, no more.
+dist_report() { # dist_report BODY_JSON
+  printf '%s' "$1" >"$WORK/distribution.json"
+  api POST "/v1/hosts/$SBX_HOST_ID/distribution" "$WORK/distribution.json" >/dev/null
+}
+
+# dir_bytes DIR: the bytes of DIR's files, as `du -sb` (GNU) counts them; summed with stat where du has
+# no -b (a developer's Mac).
+dir_bytes() {
+  local n
+  n="$(du -sb -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')" || n=''
+  [[ -n "$n" ]] || n="$(find "$1" -exec stat -f %z {} + 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')" || n=''
+  printf '%s' "$n"
+}
+
+# dist_rename TMP DEST: TMP renamed to DEST, never into a DEST that is a directory (mv -T, GNU); where
+# mv has no -T (a developer's Mac), only while DEST is absent.
+dist_rename() {
+  if mv --version >/dev/null 2>&1; then mv -T -- "$1" "$2"; else [[ ! -e "$2" ]] && mv -- "$1" "$2"; fi
+}
+
+publish() {
+  local b w rec snap dist dest tmp size
+  while IFS=$'\t' read -r b w; do
+    [[ -n "${SBX_SHARED:-}" ]] || { error "publish of build $b skipped: SBX_SHARED is not set on this host"; continue; }
+    [[ "$w" =~ $WORKER_RE ]] || { error 'a worker id to publish is malformed'; continue; }
+    [[ "$b" =~ $DIGEST_RE ]] || { error 'a build id to publish is malformed'; continue; }
+    rec="$(record_of "$b" "$w")"
+    [[ -n "$rec" ]] || { error "no template record here for build $b of worker $w: not published"; continue; }
+    snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''
+    [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { error 'a template record names a bad snapshot'; continue; }
+    [[ -f "$SBX_SRV/snapshots/$snap/manifest.json" ]] || { error "publish of $snap: no sealed snapshot here (no manifest.json)"; continue; }
+    dist="$SBX_SHARED/dist" dest="$SBX_SHARED/dist/$snap"
+    if [[ -e "$dest" ]]; then
+      # Already there: the same build's (a lost report) or a rebuild's of the same bytes, reported
+      # again without a copy; another manifest under the name is not this build's to replace.
+      cmp -s -- "$dest/manifest.json" "$SBX_SRV/snapshots/$snap/manifest.json" ||
+        { error "publish of $snap refused: $dest holds another manifest"; continue; }
+    else
+      mkdir -p -- "$dist" || { error "publish of $snap: cannot create $dist"; continue; }
+      # A copy this host's earlier run left (it died part way): under the activation lock, no run of
+      # this host's is copying it now. Another host's is never touched (the name ends in a pid).
+      for tmp in "$dist/.tmp-$snap-$SBX_HOST_ID-"*; do
+        if [[ "${tmp#"$dist/.tmp-$snap-$SBX_HOST_ID-"}" =~ ^[0-9]+$ ]]; then rm -rf -- "$tmp"; fi
+      done
+      tmp="$dist/.tmp-$snap-$SBX_HOST_ID-$$"
+      if ! { cp -a -- "$SBX_SRV/snapshots/$snap" "$tmp" && cp -a -- "$rec" "$tmp/template-record.json" &&
+        printf '%s\n' "${rec##*/}" >"$tmp/template-record.name" &&
+        { sync -f "$tmp" 2>/dev/null || sync; } && dist_rename "$tmp" "$dest"; } >"$WORK/publish.log" 2>&1; then
+        rm -rf -- "$tmp"
+        error "publish of $snap failed: $(tail -n 3 "$WORK/publish.log" | tr '\n' ' ')"
+        continue
+      fi
+    fi
+    size="$(dir_bytes "$dest")"
+    [[ "$size" =~ ^[1-9][0-9]*$ ]] || { error "publish of $snap: cannot measure $dest"; continue; }
+    dist_report "$(jq -cn --arg b "$b" --arg s "$snap" --argjson n "$size" '{event: "published", buildId: $b, snapshot: $s, sizeBytes: $n}')" ||
+      { error "distribution report for $b failed"; continue; }
+    say "{\"agent\":\"published\",\"snapshot\":\"$snap\",\"sizeBytes\":$size}"
+  done < <(jq -r '.publish[] | objects | [(.buildId | tostring), (.worker | tostring)] | @tsv' <<<"$1")
+}
+
+unpublish() {
+  local b snap dest
+  while IFS=$'\t' read -r b snap; do
+    [[ -n "${SBX_SHARED:-}" ]] || { error "unpublish of build $b skipped: SBX_SHARED is not set on this host"; continue; }
+    [[ "$b" =~ $DIGEST_RE ]] || { error 'a build id to unpublish is malformed'; continue; }
+    # One plain entry under dist/, as a snapshot name: never a path, a parent or a .tmp- copy.
+    [[ "$snap" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { error 'a snapshot to unpublish is malformed'; continue; }
+    dest="$SBX_SHARED/dist/$snap"
+    rm -rf -- "$dest" && [[ ! -e "$dest" ]] || { error "could not delete $dest: retried next run"; continue; }
+    dist_report "$(jq -cn --arg b "$b" '{event: "unpublished", buildId: $b}')" || { error "distribution report for $b failed"; continue; }
+    say "{\"agent\":\"unpublished\",\"snapshot\":\"$snap\"}"
+  done < <(jq -r '.unpublish[] | objects | [(.buildId | tostring), (.snapshot | tostring)] | @tsv' <<<"$1")
 }
 
 # The egress post, with curl's status rather than -f's failure, so a 400 can be told from a 503: the
