@@ -195,11 +195,16 @@ function setup(
   return { relay, store, ...fo };
 }
 
-/** Sends `s`'s Hello for ID and passes the check against record `rec`, `live` answering ok. */
+/**
+ * Sends `s`'s Hello for ID and passes the check against record `rec`, `live` answering ok. With
+ * `parks` (the default), the session parks and its first presence attempt's live write is answered
+ * ok too; `parks: false` for a Hello refused after the check (a duplicate).
+ */
 async function checkedPark(
   t: ReturnType<typeof setup>,
   s: ReturnType<typeof fakeAttach>,
   rec: BuildOwner,
+  opts: { parks?: boolean } = {},
 ) {
   const g = t.gets.length;
   const l = t.lives.length;
@@ -209,6 +214,9 @@ async function checkedPark(
   t.gets[g]!.resolve(rec);
   await t.liveArrives();
   t.lives[l]!.resolve('ok');
+  if (opts.parks === false) return;
+  await t.liveArrives();
+  t.lives[l + 1]!.resolve('ok');
 }
 
 let errors: ReturnType<typeof vi.spyOn>;
@@ -235,9 +243,16 @@ describe('the checked attach (host failover §6.2)', () => {
       t.lives[0]!.resolve('ok');
       await until(() => s.written.length > 0);
       expect(t.relay.parked()).toEqual([ID]);
-      expect(t.store.put).toHaveBeenCalledTimes(1);
       expect(s.written).toEqual([{ welcome: { epochChecked: true } }]);
       expect(s.ended).toBe(false);
+      // The first presence attempt writes the marker again, then puts.
+      await t.liveArrives();
+      expect(t.owners.live).toHaveBeenCalledTimes(2);
+      expect(t.owners.live).toHaveBeenLastCalledWith(BLD, 'h1', epoch, WALL);
+      expect(t.store.put).not.toHaveBeenCalled();
+      t.lives[1]!.resolve('ok');
+      await until(() => vi.mocked(t.store.put).mock.calls.length > 0);
+      expect(t.store.put).toHaveBeenCalledTimes(1);
     }
   });
 
@@ -390,9 +405,13 @@ describe('the checked attach (host failover §6.2)', () => {
     await t.liveArrives();
     t.lives[0]!.resolve('ok');
     await until(() => s.written.length > 0);
+    await t.liveArrives();
+    t.lives[1]!.resolve('ok');
+    await until(() => vi.mocked(t.store.put).mock.calls.length > 0);
     await nextTurn();
     expect(t.owners.get).toHaveBeenCalledTimes(1);
-    expect(t.owners.live).toHaveBeenCalledTimes(1);
+    // The check's live write and the first presence attempt's.
+    expect(t.owners.live).toHaveBeenCalledTimes(2);
     expect(t.relay.parked()).toEqual([ID]);
     expect(t.store.put).toHaveBeenCalledTimes(1);
     expect(s.written).toEqual([{ welcome: { epochChecked: true } }]);
@@ -418,6 +437,7 @@ describe('the checked attach (host failover §6.2)', () => {
     expect(t.relay.parked()).toEqual([ID]);
     expect(t.relay.workerCapabilities(ID)).toEqual(['python3', WELCOME]);
     // A's remove came before B's put.
+    await until(() => vi.mocked(t.store.put).mock.calls.length >= 2);
     const puts = vi.mocked(t.store.put).mock.invocationCallOrder;
     const removes = vi.mocked(t.store.remove).mock.invocationCallOrder;
     expect(puts).toHaveLength(2);
@@ -433,7 +453,7 @@ describe('the checked attach (host failover §6.2)', () => {
     await until(() => a.written.length > 0);
 
     const b = fakeAttach('wt-1');
-    await checkedPark(t, b, { host: 'h1', epoch: 2 });
+    await checkedPark(t, b, { host: 'h1', epoch: 2 }, { parks: false });
     await until(() => b.ended);
     expect(b.written).toEqual([]);
     expect(a.ended).toBe(false);
@@ -450,7 +470,7 @@ describe('the checked attach (host failover §6.2)', () => {
     expect(t.relay.parked()).toEqual([ID]);
 
     const b = fakeAttach('wt-0');
-    await checkedPark(t, b, { host: 'h1', epoch: 5 });
+    await checkedPark(t, b, { host: 'h1', epoch: 5 }, { parks: false });
     await until(() => b.ended);
     expect(b.written).toEqual([]);
     expect(a.ended).toBe(false);
@@ -465,9 +485,11 @@ describe('the checked attach (host failover §6.2)', () => {
     await checkedPark(t, s, { host: 'h1', epoch: 2 });
     await until(() => s.ended);
     await until(() => vi.mocked(t.store.remove).mock.calls.length > 0);
-    // Parked, its presence put, then torn down: the record is removed and nothing stays parked.
+    // Parked, then torn down while its first presence attempt waited on its live write: the record
+    // is removed, nothing is put and nothing stays parked.
+    await nextTurn();
     expect(t.relay.parked()).toEqual([]);
-    expect(t.store.put).toHaveBeenCalledTimes(1);
+    expect(t.store.put).not.toHaveBeenCalled();
     expect(t.store.remove).toHaveBeenCalledWith(ID);
     expect(errors).toHaveBeenCalledWith(
       `attach refused for ${ID}: ownership check failed: stream write failed`,
@@ -486,7 +508,7 @@ describe('the checked attach (host failover §6.2)', () => {
     await checkedPark(t, a, { host: 'h1', epoch: 2 });
     await until(() => a.written.length > 0);
     const b = fakeAttach('wt-1');
-    await checkedPark(t, b, { host: 'h1', epoch: 2 });
+    await checkedPark(t, b, { host: 'h1', epoch: 2 }, { parks: false });
     await until(() => b.ended);
     expect(errors).toHaveBeenCalledWith(
       `attach refused for ${ID}: another worker is attached for this sandbox`,
@@ -506,9 +528,11 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     // The put landed: the refresh is armed.
     await mt.armed(1);
     expect(mt.delays).toEqual([3_600_000]);
-    // The first attempt wrote no marker of its own: the check's live write was the only one.
-    expect(t.owners.live).toHaveBeenCalledTimes(1);
+    // The first attempt wrote the marker again, after the check's write, then put.
+    expect(t.owners.live).toHaveBeenCalledTimes(2);
     expect(t.store.put).toHaveBeenCalledTimes(1);
+    const live = vi.mocked(t.owners.live).mock.invocationCallOrder[1]!;
+    expect(live).toBeLessThan(vi.mocked(t.store.put).mock.invocationCallOrder[0]!);
     return { t, s, mt, setWall: (ms: number) => (wall = ms) };
   }
 
@@ -520,10 +544,10 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(t.owners.live).toHaveBeenLastCalledWith(BLD, 'h1', 2, WALL + 1);
     // Presence waits on the marker.
     expect(t.store.put).toHaveBeenCalledTimes(1);
-    t.lives[1]!.resolve('ok');
+    t.lives[2]!.resolve('ok');
     await mt.armed(2);
     expect(t.store.put).toHaveBeenCalledTimes(2);
-    const live = vi.mocked(t.owners.live).mock.invocationCallOrder[1]!;
+    const live = vi.mocked(t.owners.live).mock.invocationCallOrder[2]!;
     const put = vi.mocked(t.store.put).mock.invocationCallOrder[1]!;
     expect(live).toBeLessThan(put);
     expect(mt.delays).toEqual([3_600_000, 3_600_000]);
@@ -534,7 +558,7 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     const { t, s, mt } = await refreshed({ quietEnd: true });
     mt.fire();
     await t.liveArrives();
-    t.lives[1]!.resolve('stale');
+    t.lives[2]!.resolve('stale');
     await until(() => s.ended);
     expect(errors).toHaveBeenCalledWith(
       `attach for ${ID} closed: its build moved to another owner`,
@@ -551,7 +575,7 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     const { t, s, mt } = await refreshed();
     mt.fire();
     await t.liveArrives();
-    t.lives[1]!.resolve('missing');
+    t.lives[2]!.resolve('missing');
     await mt.armed(2);
     expect(errors).toHaveBeenCalledWith(
       `ownership record for ${BLD} is missing; keeping the attach until the wanted pass rewrites it`,
@@ -566,7 +590,7 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     const { t, s, mt } = await refreshed();
     mt.fire();
     await t.liveArrives();
-    t.lives[1]!.reject(new Error('redis down'));
+    t.lives[2]!.reject(new Error('redis down'));
     // PRESENCE_RETRY_BASE_MS.
     await mt.armed(2);
     expect(mt.delays).toEqual([3_600_000, 250]);
@@ -575,7 +599,7 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     // The retry writes the marker again, then presence.
     mt.fire();
     await t.liveArrives();
-    t.lives[2]!.resolve('ok');
+    t.lives[3]!.resolve('ok');
     await mt.armed(3);
     expect(t.store.put).toHaveBeenCalledTimes(2);
     expect(mt.delays).toEqual([3_600_000, 250, 3_600_000]);
@@ -648,6 +672,65 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 1);
     await nextTurn();
     expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL + 1, liveEpoch: 2 });
+  });
+
+  it("a displaced session's late refresh and clear leave the displacing session's marker", async () => {
+    // On the real model, ordered as one FIFO Redis client orders it: each call runs on the store when
+    // issued, and only its reply can be held. A heal left {h1, 0}. A (h1, epoch 1) is attached; B
+    // (h1, epoch 2) writes live in its check, and while B's reply is held A's refresh writes live
+    // again (liveEpoch 1). B's reply then displaces A, whose clear (epoch 1) matches and deletes the
+    // marker. B's first presence attempt must write it back.
+    const store = new MemoryBuildOwners();
+    await store.ensure(BLD, 'h1');
+    let hold = false;
+    const held: { reply: Promise<LiveResult>; release: () => void }[] = [];
+    const heldArrived = conditions();
+    const owners: RelayOwners = {
+      get: (bld) => store.get(bld),
+      live: (bld, host, epoch, atMs) => {
+        const reply = store.live(bld, host, epoch, atMs);
+        if (!hold) return reply;
+        const gate = deferred<void>();
+        held.push({ reply, release: () => gate.resolve() });
+        heldArrived.changed();
+        return gate.promise.then(() => reply);
+      },
+      clearLive: (bld, host, epoch) => store.clearLive(bld, host, epoch),
+    };
+    const clearLive = vi.spyOn(owners, 'clearLive');
+    const mt = manualTimers();
+    const t = setup([claims({ host: 'h1', epoch: 1 }), claims({ host: 'h1', epoch: 2 })], {
+      owners,
+      timers: mt.timers,
+    });
+    const a = fakeAttach('wt-0', { quietEnd: true });
+    t.relay.onAttach(a as never);
+    a.emitData(hello(ID, ['python3', WELCOME]));
+    await until(() => a.written.length > 0);
+    // A's presence put landed: its refresh is armed.
+    await mt.armed(1);
+
+    hold = true;
+    const b = fakeAttach('wt-1');
+    t.relay.onAttach(b as never);
+    b.emitData(hello(ID, ['python3', WELCOME]));
+    await heldArrived.until(() => held.length >= 1);
+    expect((await store.get(BLD))!.liveEpoch).toBe(2);
+    // A's refresh lands after B's live write.
+    mt.fire();
+    await heldArrived.until(() => held.length >= 2);
+    expect((await store.get(BLD))!.liveEpoch).toBe(1);
+
+    hold = false;
+    held[0]!.release();
+    await until(() => b.written.length > 0);
+    expect(a.ended).toBe(true);
+    expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 1);
+    held[1]!.release();
+    // B's first presence put landed: its refresh is armed.
+    await mt.armed(2);
+    expect(t.relay.parked()).toEqual([ID]);
+    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL, liveEpoch: 2 });
   });
 
   it('an unchecked session never touches the store', async () => {

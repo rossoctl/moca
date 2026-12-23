@@ -209,12 +209,13 @@ export interface RelayDeps {
    * record must name the token's host at an epoch no higher than the token's, and a live write on
    * the record must succeed. Any failure, or an unreadable record, refuses the Hello; a pass parks
    * it and its welcome says epochChecked. Hellos admitted any other way are not checked. A checked
-   * session then refreshes the record's live marker before each presence refresh (and each presence
-   * retry), so the marker is renewed on presenceRefreshMs's cadence: 'stale' (the build moved) closes
-   * the attach, 'missing' keeps it, logged, for the wanted pass to rewrite the record. Its teardown
-   * clears its own marker: the store clears only when the record's host and the marker's liveEpoch
-   * are the session's, so a marker since rewritten by a displacing session (same host, higher
-   * epoch) or by the build's new owner is left alone. Needs presenceRefreshMs, or createRelay throws.
+   * session then writes the record's live marker before each presence put (the first, each refresh
+   * and each retry), so the marker is renewed on presenceRefreshMs's cadence: 'stale' (the build
+   * moved) closes the attach, 'missing' keeps it, logged, for the wanted pass to rewrite the
+   * record. Its teardown clears its own marker: the store clears only when the record's host and
+   * the marker's liveEpoch are the session's, so a marker since rewritten by a displacing session
+   * (same host, higher epoch) or by the build's new owner is left alone. Needs presenceRefreshMs, or
+   * createRelay throws.
    */
   owners?: RelayOwners;
   /** Defaults to the global timers. */
@@ -532,16 +533,19 @@ export function createRelay(deps: RelayDeps): Relay {
    *
    * A checked session (one with `owner`) also refreshes its build's live marker (host failover
    * §6.2), so the marker is renewed on this cadence, well inside SH_OWNER_LIVE_SECONDS. Every attempt
-   * after the first writes it before the put; the first needs none, the attach having just written
-   * it. 'stale' means the build moved to another owner: the session is torn down, its stream closed,
-   * and nothing is put. 'missing' (a Redis that lost the record) keeps the attach, logged, until the
-   * control plane's wanted pass rewrites the record. A live write that fails is a failed attempt.
+   * writes it before the put, the first too, though the attach has just written it: a session this
+   * one displaced may have a refresh in flight that lands after this one's check wrote the marker,
+   * and its teardown's clear then matches that refresh's liveEpoch and deletes the marker. The first
+   * attempt's write is issued after that clear, through the same FIFO client, so it writes the
+   * marker back. 'stale' means the build moved to another owner: the session is torn down, its
+   * stream closed, and nothing is put. 'missing' (a Redis that lost the record) keeps the attach,
+   * logged, until the control plane's wanted pass rewrites the record. A live write that fails is a
+   * failed attempt.
    */
   function putPresence(id: string, session: Parked, rec: SandboxRecord): void {
     let delay = PRESENCE_RETRY_BASE_MS;
     let failures = 0;
     let handle: unknown;
-    let first = true;
     // Chosen once, so this session keeps its place in the period.
     const refresh =
       refreshMs === undefined
@@ -551,9 +555,9 @@ export function createRelay(deps: RelayDeps): Relay {
     // Resolves true once the put landed, false if the attempt ended without one. Async, so a
     // synchronous throw from a store is a failed attempt too, not an escape from the retry; without
     // an owner the put is still issued synchronously, as before.
-    const put = async (refreshLive: boolean): Promise<boolean> => {
+    const put = async (): Promise<boolean> => {
       const owner = session.owner;
-      if (owner && refreshLive) {
+      if (owner) {
         let result: LiveResult;
         try {
           result = await deps.owners!.live(owner.buildId, owner.host, owner.epoch, wallNow());
@@ -579,9 +583,7 @@ export function createRelay(deps: RelayDeps): Relay {
     const attempt = () => {
       handle = undefined;
       if (!live()) return;
-      const refreshLive = !first;
-      first = false;
-      put(refreshLive).then(
+      put().then(
         (landed) => {
           if (!landed || !live()) return;
           if (failures > 0) {

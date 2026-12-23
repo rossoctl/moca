@@ -253,7 +253,9 @@ and writes it with nothing between, which gives what a `WATCH` transaction on a 
 **at or below** the token's; it answers `stale` otherwise and `missing` with no record. At or
 below, not equal: a record rewritten at epoch 0 by the heal below, after a Redis restore, must keep
 admitting the worker whose token carries a higher epoch for the same host. The relay writes the
-marker when it accepts the attach and again before each presence refresh. `liveAt` counts as live
+marker when it accepts the attach and again before each presence put, the first included: a
+session the attach displaced may have a refresh in flight, and that session's clear would then
+delete the marker the attach wrote. `liveAt` counts as live
 for `SH_OWNER_LIVE_SECONDS` (90 s, three refreshes). The move takes the epoch it read and moves only
 when the record is still at that epoch and `liveAt` is absent or older than that; it writes
 `{host: new, epoch + 1}` with no marker. Whichever lands second fails, and the conflict is that
