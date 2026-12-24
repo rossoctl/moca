@@ -2937,15 +2937,20 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     };
     /**
      * stopped(), with failover on (unless `failover` is false) and t1's build orphaned on host-1 at
-     * `orphanAt` (epoch ms), host-1 reporting a full fence block.
+     * `orphanAt` (epoch ms), host-1 reporting a full fence block. Its worker last attached through a
+     * relay at this release (relayCurrent) and detached, unless `relayMark` is false.
      */
-    const orphaned = async (failover = true) => {
+    const orphaned = async (failover = true, relayMark = true) => {
       const { d, id } = await stopped();
       d.config.failover = failover;
       d.buildOwners = new MemoryBuildOwners();
       d.hostFence = new MemoryHostFenceStore();
       d.failover = new FailoverMemory();
       await d.buildOwners.ensure(hash('1'), 'host-1');
+      if (relayMark) {
+        expect(await d.buildOwners.live(hash('1'), 'host-1', 0, now - 100_000)).toBe('ok');
+        await d.buildOwners.clearLive(hash('1'), 'host-1', 0);
+      }
       const orphanAt = now;
       expect(await d.buildOwners.markOrphan(hash('1'), 0, orphanAt, 90_000)).toBe('marked');
       await d.hostFence.put('host-1', { at: nowS(), shared: true, fence: FENCE });
@@ -3017,6 +3022,26 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
         retryAfter: '30',
         json: expect.objectContaining({ stuck: 'blocklist_off' }),
       });
+    });
+
+    it('with no sweep state, answers stuck relay_too_old for a record no relay at this release wrote, after the fence', async () => {
+      // The sweep's order (orphanDecisions): the fence's refusal first, then the owner's relay.
+      const { d, id } = await orphaned(true, false);
+      expect(await body503(d, id)).toEqual({
+        retryAfter: '30',
+        json: expect.objectContaining({ error: 'host_unavailable', stuck: 'relay_too_old' }),
+      });
+      expect((await body503(d, id)).json.until).toBeUndefined();
+      expect(await activate(d, 't1').catch((x) => x)).toMatchObject({
+        code: 'host_unavailable',
+        extra: { stuck: 'relay_too_old' },
+      });
+      await d.hostFence!.put('host-1', {
+        at: nowS(),
+        shared: true,
+        fence: { ...FENCE, blocklistOnTimeout: false },
+      });
+      expect((await body503(d, id)).json.stuck).toBe('blocklist_off');
     });
 
     it('with SH_FAILOVER off, an orphan mark changes nothing: 409 template_not_active as before', async () => {

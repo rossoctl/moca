@@ -554,6 +554,23 @@ describe('RedisBuildOwners', () => {
     await done();
   });
 
+  it("clearLive after an older relay's live write drops the mark: no liveAt left beside a stale liveVAt", async () => {
+    // A mixed rollout: an older relay wrote liveAt last, then this release's teardown cleared it.
+    // Keeping {liveV: 2, liveVAt} with no liveAt would read as current; the clear must not.
+    const old = { host: 'h1', epoch: 0, liveAt: 5000, liveEpoch: 0, liveV: 2, liveVAt: 1000 };
+    const { key, owners, done } = isolated();
+    await client.hSet(key, 'sha256:old', JSON.stringify(old));
+    const memory = new MemoryBuildOwners();
+    (memory as unknown as { recs: Map<string, unknown> }).recs.set('sha256:old', { ...old });
+    for (const o of [owners, memory]) {
+      expect(relayCurrent((await o.get('sha256:old'))!)).toBe(false);
+      await o.clearLive('sha256:old', 'h1', 0);
+      expect(await o.get('sha256:old')).toEqual({ host: 'h1', epoch: 0 });
+      expect(relayCurrent((await o.get('sha256:old'))!)).toBe(false);
+    }
+    await done();
+  });
+
   it('reads a non-number orphanAt as malformed', async () => {
     const { key, owners, done } = isolated();
     await client.hSet(key, 'sha256:orph', JSON.stringify({ host: 'h1', epoch: 0, orphanAt: 'x' }));

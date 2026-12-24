@@ -34,8 +34,9 @@ export const LIVE_V = 2;
  * - no mark: the build has had no live write from this release since its record was made or moved
  *   (a build that never attached included), so nothing shows its relay has the drop;
  * - liveAt not liveVAt: an older relay wrote liveAt last (its script keeps the fields it does not
- *   know, liveV and liveVAt included, so only the two times disagreeing show it). With liveAt
- *   cleared, the last session detached cleanly, whichever relay held it, and so holds nothing.
+ *   know, liveV and liveVAt included, so only the two times disagreeing show it). This release's
+ *   clearLive drops the mark along with such a liveAt, so a clear cannot turn it current. With
+ *   liveAt cleared, the last session detached cleanly, whichever relay held it, and so holds nothing.
  */
 export function relayCurrent(o: BuildOwner): boolean {
   return (
@@ -85,7 +86,9 @@ export interface BuildOwners {
    * Deletes liveAt and liveEpoch iff the record's host is `host` and its liveEpoch is `epoch`: the
    * marker's own writer. Not live's `<=`: after a heal to epoch 0, a session displaced at a lower
    * epoch on the same host would otherwise clear the marker of the session that displaced it. Any
-   * other state is left alone. liveV and liveVAt stay: they describe the relay, not the session.
+   * other state is left alone. liveV and liveVAt stay, as they describe the relay, not the
+   * session; unless liveAt is not liveVAt: an older relay made the last live write, and keeping the
+   * mark once liveAt is gone would read as current (relayCurrent), so it goes too.
    */
   clearLive(buildId: string, host: string, epoch: number): Promise<void>;
   /**
@@ -173,6 +176,10 @@ export class MemoryBuildOwners implements BuildOwners {
   async clearLive(buildId: string, host: string, epoch: number): Promise<void> {
     const r = this.recs.get(buildId);
     if (r && r.host === host && r.liveEpoch === epoch) {
+      if (r.liveAt !== r.liveVAt) {
+        delete r.liveV;
+        delete r.liveVAt;
+      }
       delete r.liveAt;
       delete r.liveEpoch;
     }
@@ -282,12 +289,17 @@ return 'ok'
 
 // KEYS: hash. ARGV: build id, host, token epoch. Removes the marker only for its own writer: the
 // record's host and the marker's liveEpoch; a record with no marker has no liveEpoch to match.
+// liveAt not liveVAt: an older relay made the last live write, so the mark goes with it.
 const CLEAR_LIVE = `${DECODE}
 local v = redis.call('HGET', KEYS[1], ARGV[1])
 if not v then return 'missing' end
 local o = dec(v)
 if not o then return 'malformed' end
 if o.host ~= ARGV[2] or o.liveEpoch ~= tonumber(ARGV[3]) then return 'stale' end
+if o.liveAt ~= o.liveVAt then
+  o.liveV = nil
+  o.liveVAt = nil
+end
 o.liveAt = nil
 o.liveEpoch = nil
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))

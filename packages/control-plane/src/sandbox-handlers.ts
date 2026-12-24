@@ -63,6 +63,7 @@ import {
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { DEFAULT_FAILOVER_MARGIN_S, type FailoverState } from './failover.js';
+import { relayCurrent, type BuildOwner } from './build-owner.js';
 import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
 import { runtimeRead } from './runtime-read.js';
@@ -2818,9 +2819,10 @@ async function unattachedBuild(
  * attached build with no state, the hot path, reads no record once this process's sweep has
  * settled (FailoverMemory.settled); before that, in the first ~75 s after a start, it is read too:
  * a relay that died with the host leaves its worker listed by presence (#1453). With
- * no state, the takeover time is orphanAt plus T_fence over the persisted fence reports, or the
- * fence's refusal is the stuck reason. That fallback checks the fence only: a build with no move
- * target reads as a wait until its sweep state says `no_failover_target`. A record that cannot be
+ * no state, the takeover time is orphanAt plus T_fence over the persisted fence reports; or, in the
+ * sweep's order, the fence's refusal is the stuck reason, then `relay_too_old` for a record with no
+ * live write from a relay at this release (relayCurrent). That fallback checks no move target: a
+ * build with none reads as a wait until its sweep state says `no_failover_target`. A record that cannot be
  * read, the ownership record or the fence reports, is `503 redis_unavailable`: going on could
  * take the lease this check exists to prevent.
  */
@@ -2833,13 +2835,14 @@ async function orphanRefusal(
   if (deps.config.failover !== true || !deps.buildOwners) return null;
   let state = deps.failover?.state(buildId);
   if (!state && !unattached && deps.failover?.settled === true) return null;
-  let orphanAt: number | undefined;
+  let owner: BuildOwner | undefined;
   try {
-    orphanAt = (await deps.buildOwners.get(buildId))?.orphanAt;
+    owner = await deps.buildOwners.get(buildId);
   } catch {
     throw new CpError('redis_unavailable', 'redis is not answering');
   }
-  if (orphanAt === undefined) return null;
+  const orphanAt = owner?.orphanAt;
+  if (owner === undefined || orphanAt === undefined) return null;
   if (!state) {
     let fence: Fence = { ok: false, reason: 'no_report' };
     if (deps.hostFence) {
@@ -2851,9 +2854,11 @@ async function orphanRefusal(
       }
       fence = fenceOf(records, deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S);
     }
-    state = fence.ok
-      ? { kind: 'wait', until: orphanAt + fence.fenceS * 1000 }
-      : { kind: 'stuck', reason: fence.reason };
+    state = !fence.ok
+      ? { kind: 'stuck', reason: fence.reason }
+      : !relayCurrent(owner)
+        ? { kind: 'stuck', reason: 'relay_too_old' }
+        : { kind: 'wait', until: orphanAt + fence.fenceS * 1000 };
   }
   const head = `template '${templateId}' build ${buildId}'s host is unavailable`;
   if (state.kind === 'stuck')
