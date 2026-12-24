@@ -100,6 +100,7 @@ import { MY_SETTINGS_HANDLERS } from './my-settings.js';
 import type { TemplateHost } from './host-config.js';
 import type { BuildOwners } from './build-owner.js';
 import type { HostFenceStore } from './host-fence.js';
+import type { FailoverMemory } from './failover.js';
 import { HOST_HANDLERS, type HostRegistry } from './host-handlers.js';
 import { MEMBER_HANDLERS } from './member-handlers.js';
 import { HOST_LIMITS_HANDLERS } from './host-limits-handlers.js';
@@ -463,6 +464,11 @@ export interface CpDeps {
   buildOwners?: BuildOwners;
   /** Each template host's last inventory time and fence report (host failover §6.4), in Redis. */
   hostFence?: HostFenceStore;
+  /**
+   * The failover sweep's memory (failover.ts): each build's last wait or stuck decision, for
+   * readiness and the mint's 503. In memory: the next tick after a restart recomputes it.
+   */
+  failover?: FailoverMemory;
   /**
    * The limits an admin narrowed per template host (#1210, host-limits.ts), opened with
    * `provenance`: absent without SH_PROVENANCE_DIR, and then each host uses its own limits.

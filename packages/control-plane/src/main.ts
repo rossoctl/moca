@@ -73,6 +73,7 @@ import type { ResultRedisLike } from './turn-result.js';
 import { parseDestination } from './egress-destination.js';
 import { NotifyStore } from './notify-store.js';
 import { startNotifySweep } from './notify-sweep.js';
+import { FailoverMemory, startFailoverSweep } from './failover.js';
 import { WantedWake } from './wanted-wake.js';
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -1074,6 +1075,8 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
     buildOwners: new RedisBuildOwners(client as unknown as OwnerRedisLike),
     // Each host's last inventory time and fence report (§6.4), kept across a restart.
     hostFence: new RedisHostFenceStore(client as unknown as HostFenceRedisLike),
+    // The failover sweep's per-build wait or stuck state (§6.4), empty while SH_FAILOVER is off.
+    failover: new FailoverMemory(),
     ...stores,
     // Each host's narrowing (#1210) applies from its first inventory after the start.
     // Its start time bounds how long an unseen host may be copying (mayBeCopying).
@@ -1132,6 +1135,9 @@ if (isMainModule) {
   // #394: pushes paused and finished turns to the owner's sinks. With MOCA_NOTIFY_ALLOW unset the
   // pass returns before it reads the owner index, so an un-opted deployment pays nothing per tick.
   startNotifySweep(deps);
+  // Host failover §6.4: marks a build orphaned when its owner is silent, and moves it after
+  // T_fence. Only with SH_FAILOVER=1; off, no build is ever marked or moved.
+  if (deps.config.failover === true) startFailoverSweep(deps);
   // The Redis schema version (#509): written if absent, and the process exits on a newer one once
   // Redis answers. In the background, because this server starts before Redis and waits for it.
   void guardSchemaVersion({
