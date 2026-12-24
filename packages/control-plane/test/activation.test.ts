@@ -20,6 +20,7 @@ import { MembersStore } from '../src/members.js';
 import { HostLimitsStore } from '../src/host-limits.js';
 import { buildSessionsKey, type CpRedisLike } from '../src/ownership.js';
 import {
+  holdPinnedWorker,
   HOST_STALE_S,
   HostRegistry,
   hostViewsOf,
@@ -356,6 +357,31 @@ describe('activation (§6.2-§6.3)', () => {
         code: 'invalid_request',
       });
     }
+  });
+
+  it("takes a pinned build's default lease from its pin's idle limit, not a copy holder's (host failover §6.2)", async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    const idle = (host: string, idleLimitSeconds: number) =>
+      HANDLERS.hostInventory!(
+        asHost(
+          host,
+          {},
+          {
+            holds: [{ manifestHash: hash('1'), template: 't1' }],
+            limits: { activeLimit: 2, idleLimitSeconds },
+          },
+        ),
+        d,
+      );
+    const nowS = () => Math.floor(now / 1000);
+    // Pinned to its builder, host-1 (600 s); host-2 holds a copy with a longer limit.
+    await idle('host-1', 600);
+    await idle('host-2', 7200);
+    expect(((await activate(d, 't1')).body as Body).leaseUntil).toBe(nowS() + 600);
+    // Unpinned: the largest over every holder, as before.
+    await unclaim(d, 't1');
+    expect(((await activate(d, 't1')).body as Body).leaseUntil).toBe(nowS() + 7200);
   });
 
   it('places by an admin-narrowed activeLimit and lease default, with no agent change (#1210)', async () => {
@@ -1928,6 +1954,39 @@ describe('activation on first use (§6.4)', () => {
     expect(stopped(await wanted(9000))).toBe(false);
     // No turn for the hold's length: the worker stops, as an unleased one does.
     expect(stopped(await wanted(9700))).toBe(true);
+  });
+
+  it("holds a pinned session's worker for its pin's idle limit, not a copy holder's (host failover §6.2)", async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    const idle = (host: string, idleLimitSeconds: number) =>
+      HANDLERS.hostInventory!(
+        asHost(
+          host,
+          {},
+          {
+            holds: [{ manifestHash: hash('1'), template: 't1' }],
+            limits: { activeLimit: 2, idleLimitSeconds },
+          },
+        ),
+        d,
+      );
+    // Pinned to its builder, host-1 (600 s); host-2 holds a copy with a longer limit.
+    await idle('host-1', 600);
+    await idle('host-2', 7200);
+    const nowS = Math.floor(now / 1000);
+    const turn = () => holdPinnedWorker({ owner: alice.sub, sandboxBuildId: hash('1') }, d);
+    await turn();
+    expect(d.hosts!.sessionWorkers(nowS + 599)).toEqual(['sbx_t1']);
+    // A later turn of the hold (no catalog read) keeps the pin's limit.
+    await turn();
+    expect(d.hosts!.sessionWorkers(nowS + 599)).toEqual(['sbx_t1']);
+    expect(d.hosts!.sessionWorkers(nowS + 600)).toEqual([]);
+    // Unpinned: the largest over every holder, as before (the hold above ran out, so this turn
+    // reads the catalog again).
+    await unclaim(d, 't1');
+    await turn();
+    expect(d.hosts!.sessionWorkers(nowS + 7199)).toEqual(['sbx_t1']);
   });
 
   it('keeps no worker for the turns of a subject not enrolled: it stops once the leases end', async () => {

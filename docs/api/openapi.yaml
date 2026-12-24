@@ -4273,7 +4273,8 @@ paths:
         Template lifecycle spec §6.3. Body `{tag?, build?, leaseSeconds?}`: the build by tag
         (default `default`) or `build`, its build id or (1.52.0) the `b-<26 hex>` handle its create
         answered, as on the build routes; the lease 60-86400 s (default the largest
-        `idleLimitSeconds` of the hosts that hold it, clamped to 60-86400, else 3600), renewed by calling again, without limit.
+        `idleLimitSeconds` of the hosts that hold it, clamped to 60-86400, else 3600; since 1.64.0 a
+        build pinned to a host takes its pin's alone), renewed by calling again, without limit.
         A build is wanted running only while a lease stands, and a leased build is never evicted,
         except (1.48.0) an idle personal build's worker stopped to make room for a system-wide one
         (below).

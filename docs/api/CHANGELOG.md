@@ -53,8 +53,11 @@ standby until a move names its host. Additive:
   records, which only a token's epoch can fence, are not read). It is placed only there, and
   preemption makes room only there. A build another host also holds is no longer placed on that
   host, nor kept running there; with its pin not holding it, its readiness reads `not_held`. A build
-  with neither an owner nor a builder is placed on any holder, as before. This applies with or
-  without `SBX_SHARED`.
+  with neither an owner nor a builder is placed on any holder, as before. A pinned build's default
+  lease length (`activate` with no `leaseSeconds`), and the hold a pinned session's turn keeps on
+  its worker, are its pin's `idleLimitSeconds` alone, not the largest over every holder; an
+  unpinned build's are still the largest over its holders. This applies with or without
+  `SBX_SHARED`.
 - `POST /v1/hosts/{host}/workers/{worker}/token` also issues to a host assigned the build's copy
   that holds it and has not reported it `incompatible`, when the build's ownership record names
   that host; such a host never writes the record. Its refusal for any other host now reads "this

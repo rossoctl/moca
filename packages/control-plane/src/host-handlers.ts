@@ -294,7 +294,7 @@ export class HostRegistry {
    * worker as a live sandbox does (busyWorkers): set by each turn's credential exchange
    * (holdPinnedWorker). In memory, as the host state: a restart forgets it until the next turn.
    */
-  private readonly sessionUse = new Map<string, { worker: string; until: number }>();
+  private readonly sessionUse = new Map<string, { worker: string; until: number; pin?: string }>();
   /** `${host} ${buildId}` -> the last `copy not assigned` line logged, and when (logCopyRefusal). */
   private readonly copyRefusals = new Map<string, { line: string; at: number }>();
   /**
@@ -360,22 +360,29 @@ export class HostRegistry {
   }
   /**
    * How long a pinned session's turn keeps its build's worker: the largest idle limit of the fresh
-   * hosts holding the build, 3600 s when none reports one, clamped to 60-86400 s (the same rule as a
-   * lease's default length, takeLease).
+   * hosts holding the build as placement judges it (heldBy: the build's `pin` alone when it has
+   * one, any holder when unpinned), 3600 s when none reports one, clamped to 60-86400 s (the same
+   * rule as a lease's default length, takeLease).
    */
-  sessionHoldSeconds(buildId: string, nowS: number): number {
-    const idle = [...this.hosts.values()]
-      .filter((h) => nowS - h.at <= HOST_STALE_S && h.holds[buildId] !== undefined)
-      .map((h) => h.limits.idleLimitSeconds);
+  sessionHoldSeconds(buildId: string, nowS: number, pin?: string): number {
+    const fresh = [...this.hosts.entries()]
+      .filter(([, h]) => nowS - h.at <= HOST_STALE_S)
+      .map(([id, h]) => ({ id, holds: h.holds, idle: h.limits.idleLimitSeconds }));
+    const idle = heldBy(fresh, buildId, pin).map((h) => h.idle);
     return Math.min(86_400, Math.max(60, Math.max(0, ...idle) || 3600));
   }
-  /** The worker a pinned session's turn last kept for `buildId`, if that hold has not run out. */
-  sessionWorker(buildId: string, nowS: number): string | undefined {
+  /**
+   * The worker a pinned session's turn last kept for `buildId`, and the build's pin then, if that
+   * hold has not run out.
+   */
+  sessionWorker(buildId: string, nowS: number): { worker: string; pin?: string } | undefined {
     const u = this.sessionUse.get(buildId);
-    return u && u.until > nowS ? u.worker : undefined;
+    return u && u.until > nowS
+      ? { worker: u.worker, ...(u.pin !== undefined ? { pin: u.pin } : {}) }
+      : undefined;
   }
-  markSessionUse(buildId: string, worker: string, until: number): void {
-    this.sessionUse.set(buildId, { worker, until });
+  markSessionUse(buildId: string, worker: string, until: number, pin?: string): void {
+    this.sessionUse.set(buildId, { worker, until, ...(pin !== undefined ? { pin } : {}) });
   }
   /** The workers a pinned session's turn keeps now; the holds that ran out are dropped. */
   sessionWorkers(nowS: number): string[] {
@@ -568,13 +575,24 @@ export async function holdPinnedWorker(
     const m = await membershipNow(deps, rec.owner, deps.identity.rolesFor(rec.owner));
     if (!isEnrolledForSandbox(rec.owner, m.roles, deps.config, m.enrolled)) return;
     const nowS = seconds(deps);
-    let worker = hosts.sessionWorker(build, nowS);
-    if (worker === undefined) {
-      worker = (await deps.templates.list())
+    // The hold's length is its pin's idle limit (sessionHoldSeconds), the pin read with the
+    // catalog at the hold's first turn and kept with it.
+    let use = hosts.sessionWorker(build, nowS);
+    if (use === undefined) {
+      const docs = await deps.templates.list();
+      const worker = docs
         .flatMap((d) => d.builds)
         .find((b) => b.buildId === build && b.status === 'registered')?.worker;
+      const pin = worker ? (await pinsOf(deps, docs)).get(build) : undefined;
+      use = worker ? { worker, ...(pin !== undefined ? { pin } : {}) } : undefined;
     }
-    if (worker) hosts.markSessionUse(build, worker, nowS + hosts.sessionHoldSeconds(build, nowS));
+    if (use)
+      hosts.markSessionUse(
+        build,
+        use.worker,
+        nowS + hosts.sessionHoldSeconds(build, nowS, use.pin),
+        use.pin,
+      );
   } catch (err) {
     console.error(
       `[control-plane] holding the worker of build ${build} for a session turn failed: ` +

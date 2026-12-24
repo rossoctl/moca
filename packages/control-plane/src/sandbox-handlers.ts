@@ -1898,8 +1898,8 @@ const leasedBy = (
 
 /**
  * Activate (§6.3): take or renew this subject's lease on a registered build, by `tag` (default
- * `default`) or `build` (its handle or build id), `leaseSeconds` long (default the largest idle limit of the hosts that hold it, clamped
- * to 60-86400, else 3600; at most a day per grant, renewals unlimited). Refused with template_unavailable when no
+ * `default`) or `build` (its handle or build id), `leaseSeconds` long (default the largest idle limit of the hosts that hold it as
+ * placement judges it, heldBy: its pin's alone when pinned; clamped to 60-86400, else 3600; at most a day per grant, renewals unlimited). Refused with template_unavailable when no
  * registered build or no host holds it, no_active_slot (Retry-After) when every holder is full,
  * quota_exceeded over the subject's active quota; on a refusal no lease is kept.
  */
@@ -2001,9 +2001,11 @@ async function takeLeaseLocked(
   const DAY = 86_400;
   const hosts = hostViewsOf(deps);
   // An explicit leaseSeconds is the client's, range-checked. The default is the largest idle limit
-  // of the hosts that hold this build (3600 when none reports one), clamped into the range: a
-  // host's SBX_IDLE_LIMIT_S outside it never refuses a request that named no lease.
-  let want: number;
+  // of the hosts that hold this build as placement judges it (heldBy: its pin alone when it has
+  // one, so not a host holding a copy it is never placed on; any holder when unpinned), 3600 when
+  // none reports one, clamped into the range: a host's SBX_IDLE_LIMIT_S outside it never refuses a
+  // request that named no lease. Set below, once the pins are read.
+  let want: number | undefined;
   if (leaseSeconds !== undefined && leaseSeconds !== null) {
     if (
       typeof leaseSeconds !== 'number' ||
@@ -2014,14 +2016,19 @@ async function takeLeaseLocked(
       throw new CpError('invalid_request', 'leaseSeconds must be 60-86400 (renew to hold longer)');
     }
     want = leaseSeconds;
-  } else {
-    const idle = hosts
-      .filter((h) => h.holds[target.buildId] !== undefined)
-      .map((h) => deps.hosts!.get(h.id)!.limits.idleLimitSeconds);
-    want = Math.min(DAY, Math.max(60, Math.max(0, ...idle) || 3600));
   }
   const { policy: pol } = await policy.current();
   const docs = await cat.list();
+  // Placement's pins, read once: the default lease's holders, and both placements below (the trial
+  // adds a lease, which moves no owner).
+  const pins = await pinsOf(deps, docs);
+  if (want === undefined) {
+    const idle = heldBy(hosts, target.buildId, pins.get(target.buildId)).map(
+      (h) => deps.hosts!.get(h.id)!.limits.idleLimitSeconds,
+    );
+    want = Math.min(DAY, Math.max(60, Math.max(0, ...idle) || 3600));
+  }
+  const leaseS = want;
   // `target` was resolved before the lock; a retire, and an admin's reject after the fact, take the
   // lock too, so this read is current. A build retired or rejected since is refused here (retired:
   // template_retired; rejected, as any build no longer registered: template_unavailable), so no
@@ -2105,7 +2112,7 @@ async function takeLeaseLocked(
         ...others,
         {
           subject: p.sub,
-          until: nowS + want,
+          until: nowS + leaseS,
           since: mine?.since ?? nowS,
           ...(record ? { record } : {}),
         },
@@ -2116,8 +2123,7 @@ async function takeLeaseLocked(
   const trial = docs.map((d) =>
     d.id !== d0.id ? d : { ...d, builds: d.builds.map((x) => (x === fresh ? withLease(x) : x)) },
   );
-  // Both judged on the same pins (the trial adds a lease, which moves no owner).
-  const pins = await pinsOf(deps, docs);
+  // Both judged on the same pins (read above).
   const pl = place(trial, hosts, nowS, busy, pins);
   // A held build is never evicted to make room (§6.3): placement breaks a tie of equal `since` (whole
   // seconds) by buildId, so a lease taken in the same second as a placed one could otherwise sort
@@ -2220,8 +2226,8 @@ async function takeLeaseLocked(
     subject: p.sub,
     body: {
       buildId: target.buildId,
-      leaseSeconds: want,
-      until: nowS + want,
+      leaseSeconds: leaseS,
+      until: nowS + leaseS,
       ...(host ? { host } : {}),
       ...(reason === 'first_use' ? { reason } : {}),
     },
@@ -2234,7 +2240,7 @@ async function takeLeaseLocked(
       builds: cur!.builds.map((x) => (x === into ? withLease(x, rec.digest) : x)),
     };
   });
-  return { until: nowS + want, host, ...(queued ? { queued: true as const } : {}) };
+  return { until: nowS + leaseS, host, ...(queued ? { queued: true as const } : {}) };
 }
 
 /**
