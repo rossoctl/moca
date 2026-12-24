@@ -267,10 +267,11 @@ components:
             ]
           description: |
             1.65.0, host_unavailable: why no other host can take the build over (a host's fence
-            report missing, incomplete or unsafe; `relay_too_old`, nothing on the build's record
-            shows its last attach went through a relay with the live-lost drop (this release on);
-            or no fresh host holding a copy); the build waits for its own host's return. Absent
-            with `until`
+            report missing, incomplete or unsafe; `relay_too_old`, the build's record shows no live
+            write from a relay with the live-lost drop (this release on) since it was written: an
+            older relay attached it last, or no worker has attached since a move, a heal or the
+            upgrade, most likely an un-upgraded relay; or no fresh host holding a copy); the build
+            waits for its own host's return. Absent with `until`
     TurnGrants:
       type: object
       description: |

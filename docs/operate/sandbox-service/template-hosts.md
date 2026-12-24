@@ -744,8 +744,9 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
    Upgrade the relay to this release first: only it drops a checked session whose live writes stop
    landing (the `attach for <id> closed: ...` line under [Reading the logs](#reading-the-logs)),
    which is what makes a lapsed marker mean the old worker stopped. The control plane
-   checks it per build: a build whose record shows no live write from such a relay stays at
-   `relay_too_old` (it waits for its own host) until its worker attaches through one. Both
+   checks it per build: a build whose record shows no live write from such a relay since the
+   record was written stays at `relay_too_old` and waits for its own host; once its worker has
+   attached through an upgraded relay, a later loss of its host can move it. Both
    `SH_FAILOVER`s need `SH_WORKER_TOKENS=1`. The relay's turns on the epoch check, and must be on
    before every store worker re-attaches with a checked token (its
    [configuration entry](../../reference/configuration.md#sandbox-relay)); the control plane's
@@ -781,8 +782,9 @@ host its ownership record names) last reported `limits.shared`, that host's last
 60 s old, and no relay's live marker on the record is fresher than `SH_OWNER_LIVE_SECONDS`. The
 first sweep that sees it writes `orphanAt` on the record, and the wait runs from there. Until 60 s
 after a control-plane process starts, no host reads as silent: after an outage every stored time is
-old because nobody was listening. A mark set before the start is kept through that grace, and its
-wait answered. A report or a re-attach clears the mark.
+old because nobody was listening. A mark set before the start is kept through that grace and
+answered: its wait, or stuck with a fence refusal or `relay_too_old`. A report or a re-attach
+clears the mark.
 
 `T_fence` is computed from every host's last `fence` report, kept in the Redis hash
 `sbx:host-fence` across control-plane restarts, the lost host's own included:
@@ -801,14 +803,14 @@ then the host id. The move lands only if the record still has the same epoch and
 
 A build that cannot move stays orphaned, with a reason:
 
-| Reason                    | Means                                                                                                                                                                     |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `no_report`               | no host has a stored report with `limits.shared`                                                                                                                          |
-| `incomplete`              | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read), or a stored record is malformed         |
-| `blocklist_off`           | a host reports `SBX_CEPH_BLOCKLIST_ON_TIMEOUT=0`                                                                                                                          |
-| `fsync_not_below_timeout` | a host's `fsyncS` is not below its `sessionTimeoutS`                                                                                                                      |
-| `relay_too_old`           | the build's record shows no live write from a relay at this release (one with the live-lost drop): upgrade the relay; the build moves once its worker attaches through it |
-| `no_failover_target`      | no other fresh shared host holds a verified copy                                                                                                                          |
+| Reason                    | Means                                                                                                                                                                                                                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `no_report`               | no host has a stored report with `limits.shared`                                                                                                                                                                                                                                                                   |
+| `incomplete`              | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read), or a stored record is malformed                                                                                                                                                  |
+| `blocklist_off`           | a host reports `SBX_CEPH_BLOCKLIST_ON_TIMEOUT=0`                                                                                                                                                                                                                                                                   |
+| `fsync_not_below_timeout` | a host's `fsyncS` is not below its `sessionTimeoutS`                                                                                                                                                                                                                                                               |
+| `relay_too_old`           | no live write from a relay at this release (one with the live-lost drop) since the record was written: an older relay attached it last, or none has since a move, a heal or the upgrade. Most likely an un-upgraded relay: upgrade it first. The build waits for its own host, whose return clears the orphan mark |
+| `no_failover_target`      | no other fresh shared host holds a verified copy                                                                                                                                                                                                                                                                   |
 
 A host with no stored report at all, or a malformed one, is unknown: its builds get no decision,
 and it is never read as silent.

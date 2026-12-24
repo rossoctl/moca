@@ -170,7 +170,8 @@ const STUCK: Record<string, string> = {
   incomplete: "a host's fence report is incomplete",
   blocklist_off: "a host reports CephFS's blocklist on session timeout off",
   fsync_not_below_timeout: "a host's fsync bound is not below its CephFS session timeout",
-  relay_too_old: 'the relay has not been upgraded to a release with the live-lost drop',
+  relay_too_old:
+    "the build's record shows no live write from a relay at this release since it was written (most likely an un-upgraded relay: upgrade it first)",
 };
 
 /**

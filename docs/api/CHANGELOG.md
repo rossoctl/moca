@@ -34,8 +34,9 @@ that holds a verified copy. Additive:
   `reason: host_unavailable`, and either `until` (epoch seconds: when another host is due to take
   the build over) or `stuck` (why none can: `no_report`, `incomplete`, `blocklist_off`,
   `fsync_not_below_timeout`, `relay_too_old` or `no_failover_target`; `relay_too_old`: the build's
-  record shows no live write from a relay at this release). Retry-After is the seconds to `until` (at
-  least 1) plus 30, or 30 with `stuck`. A failed read of the build's ownership record there is
+  record shows no live write from a relay at this release since it was written, as after a move
+  or a heal, or for a build never attached, or not since the upgrade). Retry-After is the seconds
+  to `until` (at least 1) plus 30, or 30 with `stuck`. A failed read of the build's ownership record there is
   `503 redis_unavailable`, as is a failed read of the hosts' fence reports.
 - New `readinessReason` `host_unavailable`: an orphaned build reads `unavailable` whatever
   placement and presence say, with the build's new `takeoverAt` (the body's `until`) or
@@ -61,7 +62,10 @@ What clients should know:
   ends every checked attach and its in-flight Execs, and one that lasts about 60 s more fences the
   shared workers. That is the safe direction: a Redis outage already breaks presence and attaches.
 - Upgrade every relay to this release before turning on the control plane's `SH_FAILOVER`: a build
-  last attached through an older relay stays `stuck: relay_too_old` and does not move.
+  last attached through an older relay stays `stuck: relay_too_old` and does not move. So does a
+  build with no live write from a relay at this release since its record was written: one never
+  attached, or not since the upgrade, or whose record a move or a heal rewrote. It waits for its
+  own host instead.
 - Open risks, until a later release: a host that keeps CephFS but loses both the relay and the
   control plane can write to a workspace another host has taken over, through the kernel's
   writeback after a timed-out `syncfs`, or after it froze and thawed into that partition before

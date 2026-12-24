@@ -517,7 +517,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         "sbx: the sandbox's host is unavailable; its takeover by another host, due at 1970-01-01T00:05:00Z, is overdue; waiting 31 s for the template's worker",
         "sbx: the sandbox's host is unavailable, and no other host can take it over yet: no other host holds a verified copy; waiting 30 s for the template's worker",
         "sbx: the sandbox's host is unavailable, and no other host can take it over yet: a host's fsync bound is not below its CephFS session timeout; waiting 30 s for the template's worker",
-        "sbx: the sandbox's host is unavailable, and no other host can take it over yet: the relay has not been upgraded to a release with the live-lost drop; waiting 30 s for the template's worker",
+        "sbx: the sandbox's host is unavailable, and no other host can take it over yet: the build's record shows no live write from a relay at this release since it was written (most likely an un-upgraded relay: upgrade it first); waiting 30 s for the template's worker",
       ]);
     });
 
