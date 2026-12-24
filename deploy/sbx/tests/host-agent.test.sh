@@ -1602,7 +1602,13 @@ case "$1" in
   for v in "${SH_WORKER_SELF_FENCE_SECONDS:-60}" "${SH_EXEC_FSYNC_SECONDS:-30}"; do
     [[ "$v" =~ ^[1-9][0-9]*$ ]] || { echo "microvm-worker: -fence-times: \"$v\" must be a positive integer" >&2; exit 2; }
   done
-  printf '{"selfFenceS":%s,"fsyncS":%s,"detectS":40,"flushS":60}\n' "${SH_WORKER_SELF_FENCE_SECONDS:-60}" "${SH_EXEC_FSYNC_SECONDS:-30}"
+  # As the worker: SH_RELAY_LIVENESS=1 reports the liveness deadline, 15; unset or 0 the keepalive's 40.
+  case "${SH_RELAY_LIVENESS-}" in
+  1) detect=15 ;;
+  '' | 0) detect=40 ;;
+  *) echo "microvm-worker: -fence-times: SH_RELAY_LIVENESS=\"$SH_RELAY_LIVENESS\" must be 0, 1 or unset" >&2; exit 2 ;;
+  esac
+  printf '{"selfFenceS":%s,"fsyncS":%s,"detectS":%s,"flushS":60}\n' "${SH_WORKER_SELF_FENCE_SECONDS:-60}" "${SH_EXEC_FSYNC_SECONDS:-30}" "$detect"
   exit 0 ;;
 -verify-snapshot)
   if [[ -f "$rec" ]]; then echo yes; else echo no; fi >"$MOCK_STATE/verify-record"
@@ -2073,6 +2079,25 @@ fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout
 rm -rf "$FE"
 SH_WORKER_SELF_FENCE_SECONDS=900 SH_EXEC_FSYNC_SECONDS=900 SBX_SHARED="$SH" fwo || fail 'the fence run with the terms in the agent env failed'
 fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":60,\"fsyncS\":90,\"detectS\":40,\"flushS\":60}" 'the agent'"'"'s own environment reached -fence-times'
+# SH_RELAY_LIVENESS (host failover §6.4) is a term line too: a worker env's reaches its run, and
+# only that run; the agent's own never reaches one. detectS is the largest, so 15 needs every run's.
+SH_RELAY_LIVENESS=1 SBX_SHARED="$SH" fwo || fail 'the fence run with SH_RELAY_LIVENESS in the agent env failed'
+jq -e '.fence.detectS == 40' "$INV" >/dev/null && ! grep -q '^SH_RELAY_LIVENESS=' "$TMP/state/fence-env" ||
+  fail "the agent's own SH_RELAY_LIVENESS reached -fence-times: $(jq -c .fence "$INV")"
+FE="$TMP/fence-env-dir"
+rm -rf "$FE"; mkdir -p "$FE/workers" "$TMP/fence-live-bundle"
+printf 'SH_WORKSPACE_IDLE=900\nSH_RELAY_LIVENESS=1\n' >"$FE/workers/sbx_fence_9.env"
+SBX_ENV_DIR="$FE" SBX_SHARED="$SH" fwo || fail 'the fence run with a worker that requires the frames failed'
+[[ "$(grep -c '^SH_RELAY_LIVENESS=1$' "$TMP/state/fence-env")" == 1 ]] && ! grep -q '^SH_WORKSPACE_IDLE=' "$TMP/state/fence-env" ||
+  fail "a worker env's SH_RELAY_LIVENESS did not reach its run alone: $(grep '^SH_' "$TMP/state/fence-env")"
+jq -e '.fence.detectS == 40' "$INV" >/dev/null || fail "one worker's 15 lowered the defaults' detectS 40: $(jq -c .fence "$INV")"
+printf 'RELAY_ADDR=relay.example.invalid:443\nSH_RELAY_LIVENESS=1\n' >"$TMP/fence-live-bundle/worker-defaults.env"
+FWO_BUNDLE="$TMP/fence-live-bundle" SBX_ENV_DIR="$FE" SBX_SHARED="$SH" fwo || fail 'the fence run with the frames required everywhere failed'
+jq -e '.fence.detectS == 15' "$INV" >/dev/null || fail "frames required by the defaults and every worker do not report detectS 15: $(jq -c .fence "$INV")"
+printf 'SH_RELAY_LIVENESS=2\n' >"$FE/workers/sbx_fence_9.env"
+FWO_BUNDLE="$TMP/fence-live-bundle" SBX_ENV_DIR="$FE" SBX_SHARED="$SH" fwo || fail 'the fence run with a bad SH_RELAY_LIVENESS failed'
+fence_is "$CEPH" 'a worker env with SH_RELAY_LIVENESS=2 does not leave the worker'"'"'s terms out'
+rm -rf "$FE" "$TMP/fence-live-bundle"
 printf 'SH_EXEC_FSYNC_SECONDS=x\n' >"$FW2"
 SBX_SHARED="$SH" fwo || fail 'the fence run with a broken worker env failed'
 fence_is "$CEPH" 'a broken worker env does not leave the worker'"'"'s terms out'

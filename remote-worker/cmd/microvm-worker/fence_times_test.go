@@ -50,9 +50,26 @@ func TestFenceTimesEnvOverrides(t *testing.T) {
 	}
 }
 
+// detectS is what the worker enforces: with SH_RELAY_LIVENESS=1 it requires the relay's
+// frames and ends an attach session.LivenessDeadline after the last one, 15; otherwise (unset or
+// 0) a relay may send none, and the keepalive's 30 + 10 is what it can count on.
+func TestFenceTimesDetectFollowsRelayLiveness(t *testing.T) {
+	for v, want := range map[string]int64{"": 40, "0": 40, "1": 15} {
+		code, got, stderr := fenceTimesOut(t, map[string]string{"SH_RELAY_LIVENESS": v})
+		if code != 0 {
+			t.Fatalf("-fence-times with SH_RELAY_LIVENESS=%q = %d, want 0 (stderr %q)", v, code, stderr)
+		}
+		if got["detectS"] != want || got["selfFenceS"] != 60 || got["fsyncS"] != 30 || got["flushS"] != 60 {
+			t.Errorf("-fence-times with SH_RELAY_LIVENESS=%q = %v, want detectS %d and the other defaults", v, got, want)
+		}
+	}
+}
+
 // A value the worker would refuse is exit 2, naming the variable; nothing is printed.
 func TestFenceTimesBadEnvExits2(t *testing.T) {
 	for _, kv := range []map[string]string{
+		{"SH_RELAY_LIVENESS": "2"},
+		{"SH_RELAY_LIVENESS": "true"},
 		{"SH_WORKER_SELF_FENCE_SECONDS": "0"},
 		{"SH_WORKER_SELF_FENCE_SECONDS": "1m"},
 		{"SH_EXEC_FSYNC_SECONDS": "-3"},

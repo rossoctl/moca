@@ -731,11 +731,11 @@ memory_report() {
 # each the largest over a run with the worker defaults ($SBX_AGENT_BUNDLE/worker-defaults.env: a
 # worker yet to be installed) and one run per installed worker, with its $SBX_ENV_DIR/workers/<id>.env
 # over the unit's Environment= lines, as sbx-worker@.service layers them (install-host.sh writes the
-# defaults into that file). Each run gets only the unit's lines and the file's two term lines
-# (fence_env), never the rest of the file. A
-# longer term is the safe reading, so a worker an operator gave a longer one raises the report, and
-# none lowers it. The agent's own environment never sets the two terms a worker reads (the agent's
-# host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
+# defaults into that file). Each run gets only the unit's lines and the file's term lines
+# (fence_env), never the rest of the file. A longer term is the safe reading, so a worker an operator
+# gave a longer one raises the report, and none lowers it: detectS is 15 only when every run requires
+# the relay's liveness frames. The agent's own environment never sets the terms a worker reads (the
+# agent's host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
 # flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the four
 # whole numbers) leaves all four out, with an error line naming its env file: no worker terms is no
 # failover of this host.
@@ -774,14 +774,15 @@ fence_report() {
     + $w')"
 }
 
-# fence_env FILE: FILE's lines that set a fence term, appended to fence_report's envs. Only these:
+# fence_env FILE: FILE's lines that set a fence term, appended to fence_report's envs: the two
+# durations and SH_RELAY_LIVENESS, which decides the worker's detectS (15 with 1, else 40). Only these:
 # the run's environment is env's argv, which any user can read in the process list, and a worker's
 # env file can hold its SANDBOX_TOKEN (an install without --token-file). A later line wins, as in
 # systemd's EnvironmentFile=.
 fence_env() {
   local line
   while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ ! "$line" =~ ^(SH_WORKER_SELF_FENCE_SECONDS|SH_EXEC_FSYNC_SECONDS)= ]] || envs+=("$line")
+    [[ ! "$line" =~ ^(SH_WORKER_SELF_FENCE_SECONDS|SH_EXEC_FSYNC_SECONDS|SH_RELAY_LIVENESS)= ]] || envs+=("$line")
   done <"$1"
 }
 
@@ -792,7 +793,7 @@ fence_env() {
 fence_run() {
   local name="$1" out rc=0 t
   shift
-  out="$(env -u SH_WORKER_SELF_FENCE_SECONDS -u SH_EXEC_FSYNC_SECONDS "$@" "$bin" -fence-times </dev/null 2>"$WORK/fence.log")" || rc=$?
+  out="$(env -u SH_WORKER_SELF_FENCE_SECONDS -u SH_EXEC_FSYNC_SECONDS -u SH_RELAY_LIVENESS "$@" "$bin" -fence-times </dev/null 2>"$WORK/fence.log")" || rc=$?
   if ((rc != 0)); then
     error "fence terms: microvm-worker -fence-times with $name exited $rc ($(tail -n 1 "$WORK/fence.log")): the inventory's fence leaves the worker's out"
     return 1

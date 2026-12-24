@@ -121,8 +121,8 @@ func TestWelcomeWithoutEpochCheckIsNotAdopted(t *testing.T) {
 	a := &fakeAfter{}
 	g, _ := guardOn(a)
 	p := &fakePool{}
-	if err := onWelcome(p, g, true)(false); !errors.Is(err, errRelayUnchecked) {
-		t.Fatalf("onWelcome(false) = %v, want errRelayUnchecked", err)
+	if err := onWelcome(p, g, true, false)(session.Welcome{EpochChecked: false}); !errors.Is(err, errRelayUnchecked) {
+		t.Fatalf("onWelcome(unchecked) = %v, want errRelayUnchecked", err)
 	}
 	if n := p.adoptCount(); n != 0 {
 		t.Fatalf("Adopt called %d time(s) for a relay that does not check epochs", n)
@@ -137,8 +137,8 @@ func TestWelcomeWithEpochCheckAdopts(t *testing.T) {
 	a := &fakeAfter{}
 	g, _ := guardOn(a)
 	p := &fakePool{}
-	if err := onWelcome(p, g, true)(true); err != nil {
-		t.Fatalf("onWelcome(true) = %v", err)
+	if err := onWelcome(p, g, true, false)(session.Welcome{EpochChecked: true}); err != nil {
+		t.Fatalf("onWelcome(checked) = %v", err)
 	}
 	if n := p.adoptCount(); n != 1 {
 		t.Fatalf("Adopt called %d times, want 1", n)
@@ -153,7 +153,7 @@ func TestAdoptFailureFences(t *testing.T) {
 	a := &fakeAfter{}
 	g, reasons := guardOn(a)
 	p := &fakePool{adoptErr: errors.New("boot marker: EIO")}
-	if err := onWelcome(p, g, true)(true); err == nil {
+	if err := onWelcome(p, g, true, false)(session.Welcome{EpochChecked: true}); err == nil {
 		t.Fatal("onWelcome = nil after a failed Adopt")
 	}
 	r := reasons()
@@ -167,8 +167,8 @@ func TestAdoptFailureFences(t *testing.T) {
 
 func TestUnsharedWelcomeAlwaysAccepted(t *testing.T) {
 	g, _ := guardOn(&fakeAfter{})
-	if err := onWelcome(&fakePool{}, g, false)(false); err != nil {
-		t.Fatalf("unshared onWelcome(false) = %v, want nil", err)
+	if err := onWelcome(&fakePool{}, g, false, false)(session.Welcome{EpochChecked: false}); err != nil {
+		t.Fatalf("unshared onWelcome(unchecked) = %v, want nil", err)
 	}
 }
 
@@ -201,7 +201,7 @@ func TestNoWelcomeWithinBoundEndsTheAttach(t *testing.T) {
 	// stream opening is not yet the arm.
 	a := &fakeAfter{armed: make(chan struct{}, 2)}
 	w := newWelcomeWatch(7*time.Second, a.after)
-	hook := w.hook(onWelcome(p, g, true))
+	hook := w.hook(onWelcome(p, g, true, false))
 	f := &attachFake{opened: make(chan struct{}, 1)}
 	token := func() (string, error) { return "t", nil }
 
@@ -232,7 +232,7 @@ func TestNoWelcomeWithinBoundEndsTheAttach(t *testing.T) {
 	end, welcomed := make(chan struct{}), make(chan struct{})
 	go func() {
 		_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(context.Context, pb.SandboxWorker_AttachClient) error {
-			if err := hook(true); err != nil {
+			if err := hook(session.Welcome{EpochChecked: true}); err != nil {
 				return err
 			}
 			close(welcomed)
@@ -276,14 +276,14 @@ func TestSlowAdoptIsNotCutByTheWelcomeBound(t *testing.T) {
 	p := &fakePool{adoptIn: make(chan struct{}, 1), adoptHold: make(chan struct{})}
 	a := &fakeAfter{armed: make(chan struct{}, 1)}
 	w := newWelcomeWatch(7*time.Second, a.after)
-	hook := w.hook(onWelcome(p, g, true))
+	hook := w.hook(onWelcome(p, g, true, false))
 	f := &attachFake{opened: make(chan struct{}, 1)}
 	token := func() (string, error) { return "t", nil }
 	end, welcomed := make(chan struct{}), make(chan error, 1)
 	done := make(chan error, 1)
 	go func() {
 		_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(context.Context, pb.SandboxWorker_AttachClient) error {
-			err := hook(true)
+			err := hook(session.Welcome{EpochChecked: true})
 			welcomed <- err
 			if err != nil {
 				return err
@@ -328,14 +328,14 @@ func TestSlowAdoptIsNotCutByTheWelcomeBound(t *testing.T) {
 func TestAcceptedUncheckedWelcomeStopsTheBound(t *testing.T) {
 	a := &fakeAfter{armed: make(chan struct{}, 1)}
 	w := newWelcomeWatch(7*time.Second, a.after)
-	hook := w.hook(func(bool) error { return nil })
+	hook := w.hook(func(session.Welcome) error { return nil })
 	f := &attachFake{opened: make(chan struct{}, 1)}
 	token := func() (string, error) { return "t", nil }
 	end, welcomed := make(chan struct{}), make(chan error, 1)
 	done := make(chan error, 1)
 	go func() {
 		_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(context.Context, pb.SandboxWorker_AttachClient) error {
-			welcomed <- hook(false)
+			welcomed <- hook(session.Welcome{EpochChecked: false})
 			select {
 			case <-end:
 				return nil
@@ -372,11 +372,11 @@ func TestAdoptFailureThroughTheWatchFences(t *testing.T) {
 	p := &fakePool{adoptErr: errors.New("boot marker: EIO")}
 	a := &fakeAfter{armed: make(chan struct{}, 1)}
 	w := newWelcomeWatch(7*time.Second, a.after)
-	hook := w.hook(onWelcome(p, g, true))
+	hook := w.hook(onWelcome(p, g, true, false))
 	f := &attachFake{opened: make(chan struct{}, 1)}
 	token := func() (string, error) { return "t", nil }
 	_, err, _ := serveOnce(context.Background(), token, w.attach(f.dial), w.serve(func(context.Context, pb.SandboxWorker_AttachClient) error {
-		return hook(true)
+		return hook(session.Welcome{EpochChecked: true})
 	}))
 	<-f.opened
 	<-a.armed
@@ -679,7 +679,7 @@ func TestReattachWithoutWelcomeServesNothing(t *testing.T) {
 	w := newWelcomeWatch(7*time.Second, a.after)
 	r := &countRunner{}
 	sess := session.New(session.Config{
-		SandboxID: "sbx-1", OnWelcome: w.hook(onWelcome(p, g, true)), Serving: w.serving,
+		SandboxID: "sbx-1", OnWelcome: w.hook(onWelcome(p, g, true, false)), Serving: w.serving,
 	}, r)
 	f := &attachFake{opened: make(chan struct{}, 1)}
 	token := func() (string, error) { return "t", nil }

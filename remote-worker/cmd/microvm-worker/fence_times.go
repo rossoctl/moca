@@ -25,7 +25,7 @@ import (
 type fenceTimes struct {
 	SelfFenceS int64 `json:"selfFenceS"` // T_self: SH_WORKER_SELF_FENCE_SECONDS, as sharedConfig reads it
 	FsyncS     int64 `json:"fsyncS"`     // T_fsync: SH_EXEC_FSYNC_SECONDS, as poolConfig reads it
-	DetectS    int64 `json:"detectS"`    // T_detect: the relay connection's keepalive, ping and answer
+	DetectS    int64 `json:"detectS"`    // T_detect: the liveness deadline with SH_RELAY_LIVENESS=1, else the keepalive's ping and answer
 	FlushS     int64 `json:"flushS"`     // T_flush: the fence's bounded steps
 }
 
@@ -39,11 +39,22 @@ func readFenceTimes(get func(string) string) (fenceTimes, error) {
 	if err := envSeconds(get, "SH_EXEC_FSYNC_SECONDS", &fsync); err != nil {
 		return fenceTimes{}, err
 	}
+	// What the worker enforces, not what its relay last offered (host failover §6.4): only a
+	// worker that requires the relay's frames is sure to end a silent attach within the liveness
+	// deadline; one that does not may sit behind a relay that sends none, on the keepalive alone.
+	requireLiveness, err := relayLiveness(get)
+	if err != nil {
+		return fenceTimes{}, err
+	}
+	detect := session.KeepaliveTime + session.KeepaliveTimeout
+	if requireLiveness {
+		detect = session.LivenessDeadline
+	}
 	s := func(d time.Duration) int64 { return int64(d / time.Second) }
 	return fenceTimes{
 		SelfFenceS: s(selfFence),
 		FsyncS:     s(fsync),
-		DetectS:    s(session.KeepaliveTime + session.KeepaliveTimeout),
+		DetectS:    s(detect),
 		// The fence waits on storage in two steps, the pool's Close and the root's syncfs, each
 		// bounded by fenceCloseBound (fence, shared.go): the longest it takes to exit.
 		FlushS: s(2 * fenceCloseBound),

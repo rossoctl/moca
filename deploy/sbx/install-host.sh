@@ -85,8 +85,8 @@
 # DIR is the host bundle (the agent passes /etc/sbx/host-agent): worker-defaults.env holds the
 # deployment's worker settings, exactly RELAY_ADDR, RELAY_TLS, SH_WORKSPACE_IDLE, SH_WORKSPACE_IMAGE_MB,
 # SH_LEASE_IDLE_CEILING_S, SH_LEASE_CACHE_DROP_S, SH_LEASE_CACHE_DROP_CEILING_S, SH_LEASE_FPR_ORDER
-# and, when set, SH_LEASE_HINTS, SH_LEASE_TIMING, SH_WORKER_SELF_FENCE_SECONDS and
-# SH_EXEC_FSYNC_SECONDS (any other line, a SANDBOX_TOKEN or SANDBOX_ID
+# and, when set, SH_LEASE_HINTS, SH_LEASE_TIMING, SH_WORKER_SELF_FENCE_SECONDS,
+# SH_EXEC_FSYNC_SECONDS and SH_RELAY_LIVENESS (any other line, a SANDBOX_TOKEN or SANDBOX_ID
 # included, is refused, naming the key and not its value), checked by the rules a bundle's
 # worker.env is; relay-ca.crt, if present, is the relay's CA.
 # The worker id is the template record's `worker` ($SBX_SRV/templates/IMAGE.json, which must exist),
@@ -904,10 +904,10 @@ remove_sampler() {
 # check_worker_settings ENV_FILE: the deployment's worker settings in a bundle's worker.env or the host
 # bundle's worker-defaults.env, each refused naming the setting and ENV_FILE. Sets W_ADDR, W_IDLE,
 # W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS, W_LEASE_TIMING,
-# W_SELF_FENCE and W_FSYNC.
+# W_SELF_FENCE, W_FSYNC and W_RELAY_LIVENESS.
 # SH_WORKSPACE_IMAGE_MB is not one: the snapshot decides the workspace image (snapshot_workspace, from check_worker_target).
 check_worker_settings() {
-  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order hints timing self_fence fsync key v
+  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order hints timing self_fence fsync liveness key v
   addr="$(env_value RELAY_ADDR "$env")"
   [[ "$addr" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || die "RELAY_ADDR in $env must be host:port"
   [[ "$(env_value RELAY_TLS "$env")" == true ]] || die "RELAY_TLS in $env must be true"
@@ -970,9 +970,15 @@ check_worker_settings() {
     [[ -z "$v" ]] || { [[ "$v" =~ ^[1-9][0-9]{0,9}$ ]] && ((v <= MAX_ENV_SECONDS)); } ||
       die "$key in $env must be a whole number of seconds, 1-$MAX_ENV_SECONDS"
   done
+  # SH_RELAY_LIVENESS (host failover §6.4): 1 makes the worker require the relay's liveness frames, 0
+  # uses them when offered, as microvm-worker reads it. Absent leaves it unset (0); an empty line is
+  # refused.
+  liveness="$(env_value SH_RELAY_LIVENESS "$env")"
+  [[ -n "$liveness" ]] || ! grep -q '^SH_RELAY_LIVENESS=' "$env" || die "SH_RELAY_LIVENESS in $env must not be empty"
+  [[ -z "$liveness" || "$liveness" =~ ^[01]$ ]] || die "SH_RELAY_LIVENESS in $env must be 0 or 1"
   W_ADDR="$addr" W_IDLE="$idle" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
   W_CACHE_DROP_CEILING="$cache_drop_ceiling" W_FPR_ORDER="$fpr_order" W_LEASE_HINTS="$hints"
-  W_LEASE_TIMING="$timing" W_SELF_FENCE="$self_fence" W_FSYNC="$fsync"
+  W_LEASE_TIMING="$timing" W_SELF_FENCE="$self_fence" W_FSYNC="$fsync" W_RELAY_LIVENESS="$liveness"
 }
 
 # check_snapshot_arg: --snapshot is given and names a directory, not a path.
@@ -1069,7 +1075,7 @@ check_shared_kept() {
 # validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
 # CA to copy, if it exists) and, through check_worker_settings and check_worker_target, W_ADDR, W_IDLE,
 # W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS,
-# W_LEASE_TIMING, W_SELF_FENCE, W_FSYNC, W_GUEST_MB, W_RECORD and W_TEMPLATE.
+# W_LEASE_TIMING, W_SELF_FENCE, W_FSYNC, W_RELAY_LIVENESS, W_GUEST_MB, W_RECORD and W_TEMPLATE.
 # It writes nothing and touches no unit, so a refusal comes before install_egress starts one.
 validate_worker() {
   local env="$BUNDLE/worker.env" id tok
@@ -1085,7 +1091,7 @@ validate_worker() {
 
 # The keys of the host bundle's worker-defaults.env (see the header): validate_worker's keys of a
 # worker.env, minus SANDBOX_ID and SANDBOX_TOKEN.
-AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER SH_LEASE_HINTS SH_LEASE_TIMING SH_WORKER_SELF_FENCE_SECONDS SH_EXEC_FSYNC_SECONDS'
+AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER SH_LEASE_HINTS SH_LEASE_TIMING SH_WORKER_SELF_FENCE_SECONDS SH_EXEC_FSYNC_SECONDS SH_RELAY_LIVENESS'
 # A template worker's id, the relay's shape for a worker that attaches with a worker token:
 # sbx_<template id with - as _>_<12 hex>.
 TEMPLATE_WORKER_RE='^sbx_[a-z0-9_]+_[0-9a-f]{12}$'
@@ -1290,6 +1296,7 @@ install_worker() {
       # The fence terms the host agent reports (host-agent.sh's fence_report), only when set.
       [[ -z "$W_SELF_FENCE" ]] || printf 'SH_WORKER_SELF_FENCE_SECONDS=%s\n' "$W_SELF_FENCE"
       [[ -z "$W_FSYNC" ]] || printf 'SH_EXEC_FSYNC_SECONDS=%s\n' "$W_FSYNC"
+      [[ -z "$W_RELAY_LIVENESS" ]] || printf 'SH_RELAY_LIVENESS=%s\n' "$W_RELAY_LIVENESS"
       [[ -n "$NO_EGRESS" ]] || printf 'MOCA_EGRESS_CONTROL_SOCK=/run/moca-egress/control.sock\n'
     } >"$SBX_ENV_DIR/workers/$id.env"
   )

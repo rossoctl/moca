@@ -21,6 +21,7 @@ import (
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
 	"github.com/rossoctl/moca/remote-worker/internal/selffence"
+	"github.com/rossoctl/moca/remote-worker/internal/session"
 	"github.com/rossoctl/moca/remote-worker/internal/vmpool"
 )
 
@@ -50,6 +51,9 @@ type sharedSettings struct {
 	SelfFenceAfter time.Duration // SH_WORKER_SELF_FENCE_SECONDS
 	ProbeEvery     time.Duration // SH_STORAGE_PROBE_SECONDS
 	WelcomeBound   time.Duration // SH_WELCOME_SECONDS
+	// RequireLiveness (SH_RELAY_LIVENESS=1): a relay whose welcome offers no liveness frames is
+	// refused (onWelcome), so the worker always detects a silent relay in session.LivenessDeadline.
+	RequireLiveness bool
 }
 
 // sharedConfig reads the shared-mode settings and sets cfg.SharedWorkspaces. The durations are
@@ -72,6 +76,11 @@ func sharedConfig(get func(string) string, cfg *vmpool.Config) (sharedSettings, 
 	seconds("SH_WORKER_SELF_FENCE_SECONDS", &sh.SelfFenceAfter)
 	seconds("SH_STORAGE_PROBE_SECONDS", &sh.ProbeEvery)
 	seconds("SH_WELCOME_SECONDS", &sh.WelcomeBound)
+	req, e := relayLiveness(get)
+	if e != nil && err == nil {
+		err = e
+	}
+	sh.RequireLiveness = req
 	switch v := get("SH_WORKSPACE_SHARED"); v {
 	case "", "0":
 	case "1":
@@ -97,14 +106,19 @@ func sharedConfig(get func(string) string, cfg *vmpool.Config) (sharedSettings, 
 }
 
 // onWelcome is session.Config.OnWelcome. Shared, it adopts the root only for a relay that
-// checks epochs, and refuses any other (the stream ends and the loop re-dials); a failed
+// checks epochs and, with requireLiveness (SH_RELAY_LIVENESS=1), sends liveness frames on a
+// usable interval, and refuses any other (the stream ends and the loop re-dials); a failed
 // Adopt is storage lost. Unshared, every welcome is accepted (main sets the hook only in
 // shared mode, so an unshared Hello is unchanged).
-func onWelcome(pool vmpool.Pool, g *selffence.Guard, shared bool) func(epochChecked bool) error {
-	return func(epochChecked bool) error {
-		if shared && !epochChecked {
+func onWelcome(pool vmpool.Pool, g *selffence.Guard, shared, requireLiveness bool) func(session.Welcome) error {
+	return func(w session.Welcome) error {
+		if shared && !w.EpochChecked {
 			log.Printf("microvm-worker: %v", errRelayUnchecked)
 			return errRelayUnchecked
+		}
+		if shared && requireLiveness && !livenessUsable(w.LivenessInterval) {
+			log.Printf("microvm-worker: %v (interval %v; at most %v needed)", errRelayNoLiveness, w.LivenessInterval, session.LivenessDeadline/3)
+			return errRelayNoLiveness
 		}
 		if err := pool.Adopt(); err != nil {
 			g.StorageLost("adopt: " + err.Error())
@@ -345,15 +359,15 @@ func (w *welcomeWatch) expired(gen uint64, cancel context.CancelFunc) {
 // relay, a failed Adopt, which fences) ends the stream as before. w.mu is not held across h, so
 // expired never blocks the timer goroutine behind storage; a timer that fires before the Stop
 // takes effect finds w.timer nil and does nothing.
-func (w *welcomeWatch) hook(h func(bool) error) func(bool) error {
-	return func(epochChecked bool) error {
+func (w *welcomeWatch) hook(h func(session.Welcome) error) func(session.Welcome) error {
+	return func(wl session.Welcome) error {
 		w.mu.Lock()
 		if w.timer != nil {
 			w.timer.Stop()
 			w.timer = nil
 		}
 		w.mu.Unlock()
-		if err := h(epochChecked); err != nil {
+		if err := h(wl); err != nil {
 			return err
 		}
 		w.mu.Lock()

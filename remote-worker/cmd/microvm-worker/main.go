@@ -1305,18 +1305,27 @@ func main() {
 	// unchanged. An attach with no accepted welcome within SH_WELCOME_SECONDS is ended.
 	attach := func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) }
 	// It also gates serving per attach: nothing is dispatched until this attach's welcome has
-	// been accepted (welcomeWatch.serving).
-	var welcome func(bool) error
+	// been accepted (welcomeWatch.serving). The hook also asks for the relay's liveness frames
+	// (sbx:relay-liveness-v1): after a welcome that offers them, an attach with no frame for
+	// session.LivenessDeadline is ended (livenessWatch), and SH_RELAY_LIVENESS=1 refuses a relay
+	// that offers none.
+	var welcome func(session.Welcome) error
 	var serving func() bool
+	var onFrame func()
 	var watch *welcomeWatch
+	var live *livenessWatch
 	if sh.Shared {
 		watch = newWelcomeWatch(sh.WelcomeBound, realAfter)
-		welcome = watch.hook(onWelcome(pool, g, true))
+		live = newLivenessWatch(realAfter)
+		welcome = live.hook(watch.hook(onWelcome(pool, g, true, sh.RequireLiveness)))
 		serving = watch.serving
-		attach = lf.gate(watch.attach(attach))
+		onFrame = live.frame
+		attach = lf.gate(watch.attach(live.attach(attach)))
 	}
 	sess := session.New(session.Config{
 		OnWelcome:     welcome,
+		Liveness:      sh.Shared,
+		OnFrame:       onFrame,
 		Serving:       serving,
 		SandboxID:     env(get, "SANDBOX_ID", "sbx-microvm-1"),
 		Image:         env(get, "SANDBOX_IMAGE", ""),
@@ -1366,7 +1375,7 @@ func main() {
 
 	serve := func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) }
 	if watch != nil {
-		serve = watch.serve(serve)
+		serve = live.serve(watch.serve(serve))
 	}
 	backoff := backoffMin
 	for ctx.Err() == nil {
