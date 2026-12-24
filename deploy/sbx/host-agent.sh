@@ -728,9 +728,11 @@ memory_report() {
 # blocklistOnTimeout are SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S and
 # SBX_CEPH_BLOCKLIST_ON_TIMEOUT (1 true, 0 false), each left out when unset. selfFenceS, fsyncS,
 # detectS and flushS are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them:
-# each the largest over a run with the worker defaults (probe_env: a worker yet to be installed) and
-# one run per installed worker, with its $SBX_ENV_DIR/workers/<id>.env over the unit's Environment=
-# lines, as sbx-worker@.service layers them (install-host.sh writes the defaults into that file). A
+# each the largest over a run with the worker defaults ($SBX_AGENT_BUNDLE/worker-defaults.env: a
+# worker yet to be installed) and one run per installed worker, with its $SBX_ENV_DIR/workers/<id>.env
+# over the unit's Environment= lines, as sbx-worker@.service layers them (install-host.sh writes the
+# defaults into that file). Each run gets only the unit's lines and the file's two term lines
+# (fence_env), never the rest of the file. A
 # longer term is the safe reading, so a worker an operator gave a longer one raises the report, and
 # none lowers it. The agent's own environment never sets the two terms a worker reads (the agent's
 # host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
@@ -738,13 +740,17 @@ memory_report() {
 # whole numbers) leaves all four out, with an error line naming its env file: no worker terms is no
 # failover of this host.
 fence_report() {
-  local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f line
-  local -a PROBE_ENV envs
+  local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f
+  local -a envs
   if [[ ! -x "$bin" ]]; then
     error "fence terms: no worker binary at $bin (SBX_WORKER_BIN): the inventory's fence leaves the worker's out"
   else
-    probe_env
-    fence_run "$SBX_AGENT_BUNDLE/worker-defaults.env" "${PROBE_ENV[@]}" || failed=1
+    # The defaults file is optional (SBX_AGENT_INSTALL=0 needs none): without it, the built-in
+    # defaults.
+    envs=("${WORKER_UNIT_ENV[@]}")
+    f="$SBX_AGENT_BUNDLE/worker-defaults.env"
+    [[ ! -r "$f" ]] || fence_env "$f"
+    fence_run "$f" "${envs[@]}" || failed=1
     for f in "$SBX_ENV_DIR"/workers/*.env; do
       [[ -e "$f" ]] || continue
       if [[ ! -f "$f" || ! -r "$f" ]]; then
@@ -753,9 +759,7 @@ fence_report() {
         continue
       fi
       envs=("${WORKER_UNIT_ENV[@]}")
-      while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || envs+=("$line")
-      done <"$f"
+      fence_env "$f"
       fence_run "$f" "${envs[@]}" || failed=1
     done
     [[ -n "$failed" ]] ||
@@ -768,6 +772,17 @@ fence_report() {
     + (if $a == "" then {} else {sessionAutocloseS: ($a | tonumber)} end)
     + (if $b == "" then {} else {blocklistOnTimeout: ($b == "1")} end)
     + $w')"
+}
+
+# fence_env FILE: FILE's lines that set a fence term, appended to fence_report's envs. Only these:
+# the run's environment is env's argv, which any user can read in the process list, and a worker's
+# env file can hold its SANDBOX_TOKEN (an install without --token-file). A later line wins, as in
+# systemd's EnvironmentFile=.
+fence_env() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ ! "$line" =~ ^(SH_WORKER_SELF_FENCE_SECONDS|SH_EXEC_FSYNC_SECONDS)= ]] || envs+=("$line")
+  done <"$1"
 }
 
 # fence_run ENV_FILE VAR=VALUE...: fence_report's one run of $bin -fence-times with that environment
