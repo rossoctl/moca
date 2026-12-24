@@ -579,7 +579,12 @@ export function createRelay(deps: RelayDeps): Relay {
       console.error(
         `attach for ${id} closed: its ownership live marker could not be refreshed for ${RELAY_LIVE_LOST_MS / 1000} s`,
       );
-      void session.teardown().then(() => close(session.stream));
+      // The stream ends at once, not after teardown's Redis writes: a Redis that hangs is what armed
+      // this timer, and the worker self-fences only once its stream ends. Teardown's synchronous
+      // part (the session leaves the map, the remove is issued) runs first; the 'end' it may emit
+      // then finds the session gone (identity-guarded) and does nothing.
+      void session.teardown();
+      close(session.stream);
     };
     const armLost = (fromMs: number) => {
       if (lostHandle !== undefined) timers.clearTimeout(lostHandle);
@@ -604,7 +609,9 @@ export function createRelay(deps: RelayDeps): Relay {
         if (result !== 'stale') armLost(issuedAt);
         if (result === 'stale') {
           console.error(`attach for ${id} closed: its build moved to another owner`);
-          void session.teardown().then(() => close(session.stream));
+          // At once, as liveLost does: never behind teardown's Redis writes.
+          void session.teardown();
+          close(session.stream);
           return false;
         }
         if (result === 'missing') {

@@ -10,6 +10,7 @@ import {
 import {
   createRelay,
   RELAY_LIVE_LOST_MS,
+  type DetachMarks,
   type RelayDeps,
   type RelayOwners,
   type RelayTimers,
@@ -201,12 +202,15 @@ function setup(
     timers?: RelayTimers;
     wallNow?: () => number;
     now?: () => number;
+    records?: RecordStore;
+    detach?: DetachMarks;
   } = {},
 ) {
-  const { store } = fakeRecords();
+  const store = opts.records ?? fakeRecords().store;
   const fo = fakeOwners();
   const deps: RelayDeps = {
     records: store,
+    ...(opts.detach ? { detach: opts.detach } : {}),
     validateToken: (t) => t === 'static',
     verifyWorker: (t) => {
       const n = t?.startsWith('wt-') ? Number(t.slice(3)) : NaN;
@@ -603,6 +607,47 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(mt.pending.size).toBe(0);
   });
 
+  it('a stale refresh ends the stream though teardown hangs on Redis', async () => {
+    spyErrors();
+    const mt = manualTimers();
+    const never = () => new Promise<void>(() => {});
+    const records: RecordStore = {
+      put: vi.fn(async () => {}),
+      remove: vi.fn(never),
+      list: async () => [],
+    };
+    const t = setup([claims()], {
+      timers: mt.timers,
+      records,
+      detach: { mark: vi.fn(never), clear: vi.fn(async () => {}) },
+    });
+    const s = fakeAttach('wt-0', { quietEnd: true });
+    await checkedPark(t, s, { host: 'h1', epoch: 2 });
+    await mt.armed(1);
+    mt.fire();
+    await t.liveArrives();
+    t.lives[2]!.resolve('stale');
+    // A hang here is the failure: the old close waited on the remove that never settles.
+    await until(() => s.ended);
+    expect(t.relay.parked()).toEqual([]);
+    expect(records.remove).toHaveBeenCalledWith(ID);
+  });
+
+  it('a stream whose end emits end tears down once when dropped', async () => {
+    spyErrors();
+    const mt = manualTimers();
+    const t = setup([claims()], { timers: mt.timers });
+    const s = fakeAttach('wt-0');
+    await checkedPark(t, s, { host: 'h1', epoch: 2 });
+    await mt.armed(1);
+    mt.fireLost();
+    expect(s.ended).toBe(true);
+    await until(() => vi.mocked(t.owners.clearLive).mock.calls.length > 0);
+    await nextTurn();
+    expect(t.store.remove).toHaveBeenCalledTimes(1);
+    expect(t.owners.clearLive).toHaveBeenCalledTimes(1);
+  });
+
   it('a missing record keeps the attach', async () => {
     const { t, s, mt } = await refreshed();
     mt.fire();
@@ -721,6 +766,36 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
       t.lives[0]!.resolve('ok');
       await t.liveArrives();
       expect(mt.lostDelays).toEqual([RELAY_LIVE_LOST_MS - 10_000]);
+    });
+
+    /**
+     * A Redis that hangs: the presence put lands (the session parks), then every remove and detach
+     * mark never settles, as a command on a wedged connection with an offline queue never does.
+     */
+    function hungRedis() {
+      const never = () => new Promise<void>(() => {});
+      const records: RecordStore = {
+        put: vi.fn(async () => {}),
+        remove: vi.fn(never),
+        list: async () => [],
+      };
+      const detach: DetachMarks = { mark: vi.fn(never), clear: vi.fn(async () => {}) };
+      return { records, detach };
+    }
+
+    it('ends the stream at once though teardown hangs on Redis', async () => {
+      spyErrors();
+      const mt = manualTimers();
+      const t = setup([claims()], { timers: mt.timers, ...hungRedis() });
+      const s = fakeAttach('wt-0', { quietEnd: true });
+      await checkedPark(t, s, { host: 'h1', epoch: 2 });
+      await mt.armed(1);
+      mt.fire();
+      await t.liveArrives(); // the refresh's live write: never answered
+      mt.fireLost();
+      expect(s.ended).toBe(true);
+      expect(t.relay.parked()).toEqual([]);
+      expect(t.store.remove).toHaveBeenCalledWith(ID);
     });
 
     it('a teardown cancels it', async () => {
